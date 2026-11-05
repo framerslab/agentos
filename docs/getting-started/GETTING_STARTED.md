@@ -46,7 +46,7 @@ AgentOS resolves credentials in three layers, highest priority first:
 
 1. **Inline `apiKey` / `provider` / `baseUrl`** on the call.
 2. **Module-level default** set via `setDefaultProvider()` (see below).
-3. **Environment variable auto-detect chain**: `OPENROUTER_API_KEY` → `OPENAI_API_KEY` → `ANTHROPIC_API_KEY` → `GEMINI_API_KEY` → `GROQ_API_KEY` → `TOGETHER_API_KEY` → `MISTRAL_API_KEY` → `XAI_API_KEY` → `REQUESTY_API_KEY` → `MINIMAX_API_KEY` (text) → `which claude` → `which gemini` → `OLLAMA_BASE_URL` → `STABILITY_API_KEY` → `REPLICATE_API_TOKEN` → `STABLE_DIFFUSION_LOCAL_BASE_URL` → `BFL_API_KEY` → `FAL_API_KEY` → `MINIMAX_API_KEY` (images). An empty or whitespace-only `OLLAMA_BASE_URL` or `STABLE_DIFFUSION_LOCAL_BASE_URL` is unset here, as the call reads it, so the chain goes on to the next runtime.
+3. **Environment variable auto-detect chain**: `OPENROUTER_API_KEY` → `OPENAI_API_KEY` → `ANTHROPIC_API_KEY` → `GEMINI_API_KEY` → `GROQ_API_KEY` → `TOGETHER_API_KEY` → `MISTRAL_API_KEY` → `XAI_API_KEY` → `REQUESTY_API_KEY` → `MINIMAX_API_KEY` (text) → `OPPER_API_KEY` → `which claude` → `which gemini` → `OLLAMA_BASE_URL` → `STABILITY_API_KEY` → `REPLICATE_API_TOKEN` → `STABLE_DIFFUSION_LOCAL_BASE_URL` → `BFL_API_KEY` → `FAL_API_KEY` → `MINIMAX_API_KEY` (images). An empty or whitespace-only `OLLAMA_BASE_URL` or `STABLE_DIFFUSION_LOCAL_BASE_URL` is unset here, as the call reads it, so the chain goes on to the next runtime.
 
 You only need one of these — pick whichever fits your deployment.
 
@@ -211,7 +211,7 @@ Every entry point (`generateText`, [`streamText`](https://github.com/framerslab/
 
 | Field | Required? | Default | Notes |
 |---|---|---|---|
-| `provider` | no | auto-detected from the environment ([Environment Setup](#environment-setup)) | One of `openai`, `anthropic`, `gemini`, `openrouter`, `requesty`, `groq`, `together`, `mistral`, `xai`, `ollama`, `litellm`, and the CLI bridges `claude-code-cli` and `gemini-cli`. `litellm` is never auto-detected and needs a `model` and an `apiKey`, on the call or in `setDefaultProvider()`, because it has no default model and reads no environment variable ([LiteLLM](../features/LLM_PROVIDERS.md#litellm)). Another OpenAI-compatible service runs through `openai` with `baseUrl`. |
+| `provider` | no | auto-detected from the environment ([Environment Setup](#environment-setup)) | One of `openai`, `anthropic`, `gemini`, `openrouter`, `requesty`, `opper`, `groq`, `together`, `mistral`, `xai`, `ollama`, `litellm`, and the CLI bridges `claude-code-cli` and `gemini-cli`. `litellm` is never auto-detected and needs a `model` and an `apiKey`, on the call or in `setDefaultProvider()`, because it has no default model and reads no environment variable ([LiteLLM](../features/LLM_PROVIDERS.md#litellm)). Another OpenAI-compatible service runs through `openai` with `baseUrl`. |
 | `model` | no | provider-specific (`gpt-4o`, `claude-sonnet-4-6`, `gemini-2.5-flash`, `llama3.2` for Ollama, etc.) | Pin explicitly for stability across package upgrades. Use a current model id; retired snapshots return 404. |
 | `apiKey` | no | env auto-detect (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, etc.; full chain in [Environment Setup](#environment-setup)) | Pass explicitly for multi-tenant apps and to avoid coupling code to env var names. |
 

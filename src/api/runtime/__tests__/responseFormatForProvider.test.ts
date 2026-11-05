@@ -111,6 +111,14 @@ describe('buildResponseFormatForProvider', () => {
     ).toEqual({ type: 'json_object' });
   });
 
+  it('opper -> json_object for any schema (JSON mode, the schema is not sent)', () => {
+    for (const schema of [plainSchema, recordSchema]) {
+      expect(
+        buildResponseFormatForProvider(inputs('opper', 'claude-sonnet-4-6', schema)),
+      ).toEqual({ type: 'json_object' });
+    }
+  });
+
   it('unknown provider -> undefined (schema rides the system prompt)', () => {
     expect(
       buildResponseFormatForProvider(inputs('ollama', 'llama3', plainSchema)),

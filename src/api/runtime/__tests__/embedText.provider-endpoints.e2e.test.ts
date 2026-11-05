@@ -33,6 +33,8 @@ const PROVIDER_VARIABLES = [
   'OPENROUTER_BASE_URL',
   'REQUESTY_API_KEY',
   'REQUESTY_BASE_URL',
+  'OPPER_API_KEY',
+  'OPPER_BASE_URL',
   'MISTRAL_API_KEY',
   'ANTHROPIC_API_KEY',
   'GEMINI_API_KEY',
@@ -171,6 +173,13 @@ describe("embedText posts a key to its provider's own embeddings endpoint", () =
       env: { REQUESTY_API_KEY: 'requesty-test-key' },
       url: 'https://router.requesty.ai/v1/embeddings',
       key: 'requesty-test-key',
+    },
+    {
+      label: "Opper's key to Opper",
+      target: { provider: 'opper', model: 'text-embedding-3-small' },
+      env: { OPPER_API_KEY: 'opper-test-key' },
+      url: 'https://api.opper.ai/v3/compat/embeddings',
+      key: 'opper-test-key',
     },
     {
       label: "OpenAI's key to OPENAI_BASE_URL",

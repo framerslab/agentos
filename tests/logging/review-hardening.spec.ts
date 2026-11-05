@@ -50,7 +50,7 @@ describe('error fields', () => {
 
 describe('provider names', () => {
   it('names every provider the manager starts', () => {
-    for (const provider of ['openai', 'openrouter', 'anthropic', 'gemini', 'ollama', 'requesty', 'groq', 'mistral', 'together', 'xai', 'litellm', 'minimax', 'claude-code-cli', 'gemini-cli']) {
+    for (const provider of ['openai', 'openrouter', 'anthropic', 'gemini', 'ollama', 'requesty', 'groq', 'mistral', 'together', 'xai', 'litellm', 'minimax', 'opper', 'claude-code-cli', 'gemini-cli']) {
       expect(providerName(provider)).toBe(provider);
     }
     expect(providerName('private-words-5520')).toBe('unknown');

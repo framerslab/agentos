@@ -18,6 +18,7 @@
  *   - gemini     → generationConfig.responseMimeType + responseSchema
  *   - openrouter → degrades to json_object (OpenRouter has no schema enforcement)
  *   - requesty   → degrades to json_object (aggregator; no cross-upstream schema enforcement)
+ *   - opper      → degrades to json_object (gateway; no cross-upstream schema enforcement)
  *
  * @module agentos/core/llm/providers/structuredOutputFormat
  */
@@ -294,8 +295,9 @@ export function buildResponseFormat(
       };
     case 'openrouter':
     case 'requesty':
+    case 'opper':
     default:
-      // OpenRouter, Requesty, and unknown providers: best-effort json_object. The
+      // OpenRouter, Requesty, Opper, and unknown providers: best-effort json_object. The
       // model is asked to return JSON but the schema is not enforced
       // by the provider. Caller-side Zod validation still runs and
       // throws on invalid output rather than retrying.

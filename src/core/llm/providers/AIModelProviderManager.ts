@@ -22,6 +22,7 @@ import { IProvider, ModelInfo } from './IProvider';
 import { OpenAIProvider, OpenAIProviderConfig } from './implementations/OpenAIProvider';
 import { OpenRouterProvider, OpenRouterProviderConfig } from './implementations/OpenRouterProvider';
 import { RequestyProvider, RequestyProviderConfig } from './implementations/RequestyProvider';
+import { OpperProvider, OpperProviderConfig } from './implementations/OpperProvider';
 import { OllamaProvider, OllamaProviderConfig } from './implementations/OllamaProvider';
 import { AnthropicProvider, AnthropicProviderConfig } from './implementations/AnthropicProvider';
 import { GroqProvider, GroqProviderConfig } from './implementations/GroqProvider';
@@ -49,7 +50,7 @@ const log = moduleLogger('llm.manager', 'provider_manager');
 export interface ProviderConfigEntry {
   providerId: string;
   enabled: boolean;
-  config: Partial<OpenAIProviderConfig | OpenRouterProviderConfig | RequestyProviderConfig | OllamaProviderConfig | AnthropicProviderConfig | GroqProviderConfig | TogetherProviderConfig | MistralProviderConfig | XAIProviderConfig | GeminiProviderConfig | ClaudeCodeProviderConfig | GeminiCLIProviderConfig | MiniMaxProviderConfig | Record<string, any>>;
+  config: Partial<OpenAIProviderConfig | OpenRouterProviderConfig | RequestyProviderConfig | OpperProviderConfig | OllamaProviderConfig | AnthropicProviderConfig | GroqProviderConfig | TogetherProviderConfig | MistralProviderConfig | XAIProviderConfig | GeminiProviderConfig | ClaudeCodeProviderConfig | GeminiCLIProviderConfig | MiniMaxProviderConfig | Record<string, any>>;
   isDefault?: boolean;
 }
 
@@ -149,6 +150,9 @@ export class AIModelProviderManager {
             break;
           case 'requesty':
             providerInstance = new RequestyProvider();
+            break;
+          case 'opper':
+            providerInstance = new OpperProvider();
             break;
           case 'ollama':
             providerInstance = new OllamaProvider();

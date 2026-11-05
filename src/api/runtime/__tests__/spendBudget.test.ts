@@ -306,9 +306,9 @@ describe('the estimates', () => {
   });
 
   it("keeps a bill the provider's API reported over the host's row, and the host's row over a cost the OpenAI client computed", () => {
-    // Every provider built on the OpenAI client: Groq, LiteLLM, Mistral, Together and xAI send through it, and MiniMax
-    // extends it. Each reports OpenAI's list price for an id OpenAI's table holds.
-    const throughOpenAI = ['groq', 'litellm', 'mistral', 'together', 'xai', 'minimax'];
+    // Every provider built on the OpenAI client: Groq, LiteLLM, Mistral, Opper, Together and xAI send through it, and
+    // MiniMax extends it. Each reports OpenAI's list price for an id OpenAI's table holds.
+    const throughOpenAI = ['groq', 'litellm', 'mistral', 'opper', 'together', 'xai', 'minimax'];
     registerModelPricing('openrouter', (id) => (id === 'vendor/model' ? { inputPerMTokUSD: 1, outputPerMTokUSD: 2 } : undefined));
     for (const provider of throughOpenAI) {
       registerModelPricing(provider, (id) => (id === 'gpt-4o' ? { inputPerMTokUSD: 1, outputPerMTokUSD: 2 } : undefined));
