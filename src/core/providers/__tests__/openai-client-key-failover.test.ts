@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { embedText } from '../../../api/embedText.js';
 import { generateText } from '../../../api/generateText.js';
 import { shutdownProviderManagers } from '../../../api/model.js';
+import { LanguageService } from '../../../cognition/nlp/language/LanguageService.js';
 import { OpenAITranslationProvider } from '../../../cognition/nlp/language/providers/OpenAITranslationProvider.js';
 import { OpenAIWhisperSpeechToTextProvider } from '../../../io/hearing/providers/OpenAIWhisperSpeechToTextProvider.js';
 import { OpenAIImageProvider } from '../../../io/media/images/providers/OpenAIImageProvider.js';
@@ -18,6 +19,8 @@ const INVALID = { message: 'Incorrect API key', type: 'invalid_request_error', c
 const BAD_REQUEST = { message: 'Invalid input', type: 'invalid_request_error', code: 'invalid_value' };
 const REFUSALS = { 400: BAD_REQUEST, 401: INVALID, 429: QUOTA };
 const IMAGE = { created: 1, data: [{ url: 'https://example.test/image.png' }] };
+let testEndpoint: string;
+let endpointNumber = 0;
 const AUDIO = Buffer.from('synthetic audio');
 const TRANSCRIPT = { text: 'bonjour', duration: 1 };
 const COMPLETION = {
@@ -51,7 +54,7 @@ const clients: Client[] = [
     name: 'image generation',
     request: async (apiKey) => {
       const provider = new OpenAIImageProvider();
-      await provider.initialize({ apiKey });
+      await provider.initialize({ apiKey, baseURL: testEndpoint });
       return (await provider.generateImage({ prompt: 'a cat' })).images[0].url;
     },
     response: () => Response.json(IMAGE),
@@ -61,8 +64,10 @@ const clients: Client[] = [
     name: 'image editing',
     request: async (apiKey) => {
       const provider = new OpenAIImageProvider();
-      await provider.initialize({ apiKey });
-      return (await provider.editImage({ image: Buffer.from('test image'), prompt: 'a cat' })).images[0].url;
+      await provider.initialize({ apiKey, baseURL: testEndpoint });
+      return (await provider.editImage({
+        image: Buffer.from('test image'), prompt: 'a cat', modelId: 'gpt-image-2.5-sunburst',
+      })).images[0].url;
     },
     response: () => Response.json(IMAGE),
     output: IMAGE.data[0].url,
@@ -83,7 +88,7 @@ const clients: Client[] = [
     name: 'embeddings',
     request: async (apiKey) => {
       vi.stubEnv('OPENAI_API_KEY', apiKey);
-      return (await embedText({ provider: 'openai', model: 'text-embedding-3-small', input: 'hello' })).embeddings;
+      return (await embedText({ provider: 'openai', model: 'text-embedding-3-small', input: 'hello', baseUrl: testEndpoint })).embeddings;
     },
     response: () => Response.json({
       object: 'list', data: [{ object: 'embedding', index: 0, embedding: [1, 0] }],
@@ -113,6 +118,7 @@ const clients: Client[] = [
 
 beforeEach(() => {
   vi.stubEnv('AGENTOS_KEY_POOL_STRATEGY_OPENAI', 'ordered');
+  testEndpoint = `https://example.test/openai/${++endpointNumber}`;
 });
 
 afterEach(async () => {
@@ -124,7 +130,9 @@ afterEach(async () => {
 
 function stubFetch(client: Client, status?: keyof typeof REFUSALS) {
   const fetchStub = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-    if (String(input).endsWith('/models')) return Response.json({ object: 'list', data: [] });
+    if (String(input).endsWith('/models')) {
+      return Response.json({ object: 'list', data: [{ id: 'gpt-4o-mini', created: 1, owned_by: 'openai' }] });
+    }
     const authorization = new Headers(init?.headers).get('authorization');
     if (authorization === `Bearer ${SECOND}` || (!status && authorization === `Bearer ${FIRST}`)) {
       return client.response();
@@ -164,4 +172,31 @@ describe.each(clients)('$name', (client) => {
     expect(sent.keys()).toEqual([`Bearer ${FIRST}`]);
     expect(failed).not.toHaveBeenCalled();
   });
+});
+
+it.each(['embeddings', 'image generation', 'image editing'])('retains %s key failures across calls', async (name) => {
+  const client = clients.find((candidate) => candidate.name === name)!;
+  const sent = stubFetch(client, 429);
+  await expect(client.request(KEYS)).resolves.toEqual(client.output);
+  await expect(client.request(KEYS)).resolves.toEqual(client.output);
+  expect(sent.keys()).toEqual([`Bearer ${FIRST}`, `Bearer ${SECOND}`, `Bearer ${SECOND}`]);
+});
+
+it('passes the environment key list through LanguageService to the chat pool', async () => {
+  vi.stubEnv('OPENAI_API_KEY', KEYS);
+  const client = clients.find((candidate) => candidate.name === 'translation through the chat provider')!;
+  const sent = stubFetch(client, 429);
+  const service = new LanguageService({
+    defaultLanguage: 'en',
+    supportedLanguages: ['en', 'fr'],
+    translationProviderConfigs: [{ id: 'openai_chat' }],
+  });
+  await service.initialize();
+  try {
+    const result = await service.maybeTranslateForDisplay('hello', 'en', 'fr');
+    expect(result?.output).toBe('bonjour');
+    expect(sent.keys()).toEqual([`Bearer ${FIRST}`, `Bearer ${SECOND}`]);
+  } finally {
+    await service.shutdown();
+  }
 });
