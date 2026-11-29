@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { OpenAIRealtimeTranscriptionSTT } from '../../../io/voice-pipeline/providers/OpenAIRealtimeTranscriptionSTT.js';
 import { OpenAIRealtimeTTS } from '../../../io/voice-pipeline/providers/OpenAIRealtimeTTS.js';
 import { readUpgradeRefusal } from '../../../io/voice-pipeline/providers/openAIRealtimeRefusal.js';
+import { VoicePipelineError } from '../../../io/voice-pipeline/VoicePipelineError.js';
 import { ApiKeyPool } from '../ApiKeyPool.js';
 import { OpenAIConnectionRefusal } from '../OpenAIKeyPool.js';
 
@@ -127,6 +128,16 @@ describe.each([
   it('opens a session with a single configured key', async () => {
     const session = await start(FIRST);
     session.close();
+    expect(FakeSocket.keys).toEqual([`Bearer ${FIRST}`]);
+  });
+
+  it('keeps the status of a refused upgrade whose body is interrupted', async () => {
+    FakeSocket.mode = 'upgrade body error';
+    FakeSocket.status = 401;
+
+    const error = await start(FIRST).then(() => undefined, (err: unknown) => err as Error);
+    expect(error?.message).toMatch(/\b401\b/);
+    expect(VoicePipelineError.classifyError(error, { kind: 'stt', provider: 'openai' }).errorClass).toBe('auth');
     expect(FakeSocket.keys).toEqual([`Bearer ${FIRST}`]);
   });
 });

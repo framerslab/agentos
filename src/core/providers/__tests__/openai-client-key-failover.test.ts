@@ -182,6 +182,32 @@ it.each(['embeddings', 'image generation', 'image editing', 'hearing Whisper'])(
   expect(sent.keys()).toEqual([`Bearer ${FIRST}`, `Bearer ${SECOND}`, `Bearer ${SECOND}`]);
 });
 
+it.each(['batch TTS', 'batch Whisper'])('gives each %s key attempt a timeout of its own', async (name) => {
+  const client = clients.find((candidate) => candidate.name === name)!;
+  // Each timeout the provider arms is a controller the test fires by hand.
+  const timeouts: AbortController[] = [];
+  const timeout = vi.spyOn(AbortSignal, 'timeout').mockImplementation(() => {
+    const controller = new AbortController();
+    timeouts.push(controller);
+    return controller.signal;
+  });
+  const signals: Array<AbortSignal | null | undefined> = [];
+  vi.stubGlobal('fetch', vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+    signals.push(init?.signal);
+    // The first key is refused just before its timeout runs out.
+    if (signals.length === 1) return Response.json({ error: INVALID }, { status: 401 });
+    // The first attempt's timeout then fires while the second key's request runs.
+    timeouts[0].abort(new DOMException('The operation was aborted due to timeout', 'TimeoutError'));
+    if (init?.signal?.aborted) throw init.signal.reason;
+    return client.response();
+  }));
+
+  await expect(client.request(KEYS)).resolves.toEqual(client.output);
+  expect(signals).toHaveLength(2);
+  expect(signals[1]).not.toBe(signals[0]);
+  expect(timeout.mock.calls).toEqual([[60_000], [60_000]]);
+});
+
 it('passes the environment key list through LanguageService to the chat pool', async () => {
   vi.stubEnv('OPENAI_API_KEY', KEYS);
   const client = clients.find((candidate) => candidate.name === 'translation through the chat provider')!;
