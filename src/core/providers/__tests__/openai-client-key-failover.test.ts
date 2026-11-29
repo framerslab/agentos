@@ -200,3 +200,41 @@ it('passes the environment key list through LanguageService to the chat pool', a
     await service.shutdown();
   }
 });
+
+it.each(['before', 'after'] as const)(
+  'keeps a billing failure when a health check succeeds %s the refusal',
+  async (order) => {
+    let now = 100;
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+    let refuseSynthesis!: (response: Response) => void;
+    let acceptProbe!: (response: Response) => void;
+    const firstSynthesis = new Promise<Response>((resolve) => { refuseSynthesis = resolve; });
+    const healthProbe = new Promise<Response>((resolve) => { acceptProbe = resolve; });
+    const synthesisKeys: Array<string | null> = [];
+    const fetchStub = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).endsWith('/models')) return healthProbe;
+      synthesisKeys.push(new Headers(init?.headers).get('authorization'));
+      return synthesisKeys.length === 1 ? firstSynthesis : new Response('synthetic audio');
+    });
+    vi.stubGlobal('fetch', fetchStub);
+    const provider = new OpenAIBatchTTS({ apiKey: KEYS });
+    const synthesis = provider.synthesize('first call');
+    now += 10;
+    const health = provider.healthCheck();
+
+    if (order === 'before') {
+      acceptProbe(Response.json({ data: [] }));
+      await expect(health).resolves.toMatchObject({ ok: true });
+    }
+    now += 10;
+    refuseSynthesis(Response.json({ error: QUOTA }, { status: 429 }));
+    await expect(synthesis).resolves.toMatchObject({ audio: AUDIO });
+    if (order === 'after') {
+      acceptProbe(Response.json({ data: [] }));
+      await expect(health).resolves.toMatchObject({ ok: true });
+    }
+
+    await expect(provider.synthesize('next call')).resolves.toMatchObject({ audio: AUDIO });
+    expect(synthesisKeys).toEqual([`Bearer ${FIRST}`, `Bearer ${SECOND}`, `Bearer ${SECOND}`]);
+  }
+);

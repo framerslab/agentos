@@ -13,7 +13,7 @@ const REFUSALS = {
   429: { type: 'insufficient_quota', code: 'insufficient_quota', message: 'You exceeded your current quota' },
 };
 
-type Mode = 'upgrade' | 'session';
+type Mode = 'upgrade' | 'upgrade body error' | 'session';
 type Status = keyof typeof REFUSALS;
 
 class FakeSocket extends EventEmitter {
@@ -30,14 +30,18 @@ class FakeSocket extends EventEmitter {
     FakeSocket.keys.push(headers.Authorization);
     this.refusal = headers.Authorization === `Bearer ${SECOND}` ? undefined : FakeSocket.status;
     queueMicrotask(() => {
-      if (this.refusal && FakeSocket.mode === 'upgrade') {
+      if (this.refusal && FakeSocket.mode !== 'session') {
         const response = Object.assign(new EventEmitter(), { statusCode: this.refusal, headers: {} });
         if (!this.emit('unexpected-response', {}, response)) {
           this.emit('error', new Error(`Unexpected server response: ${this.refusal}`));
           return;
         }
-        response.emit('data', Buffer.from(JSON.stringify({ error: REFUSALS[this.refusal] })));
-        response.emit('end');
+        if (FakeSocket.mode === 'upgrade body error') {
+          response.emit('error', new Error('Upgrade response body interrupted'));
+        } else {
+          response.emit('data', Buffer.from(JSON.stringify({ error: REFUSALS[this.refusal] })));
+          response.emit('end');
+        }
         return;
       }
       this.emit('open');
@@ -92,6 +96,8 @@ describe.each([
   it.each([
     ['upgrade', 429, 'billing'],
     ['upgrade', 401, 'auth'],
+    ['upgrade body error', 429, 'quota'],
+    ['upgrade body error', 401, 'auth'],
     ['session', 429, 'billing'],
     ['session', 401, 'auth'],
   ] as const)('fails over after %s refusal %s', async (mode, status, kind) => {
