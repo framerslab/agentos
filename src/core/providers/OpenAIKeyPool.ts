@@ -28,7 +28,8 @@ export class OpenAIKeyPool extends ApiKeyPool {
    */
   async run<T>(
     send: (key: string) => Promise<T>,
-    refusalOf?: (value: T) => KeyRefusal | undefined | Promise<KeyRefusal | undefined>
+    refusalOf?: (value: T) => KeyRefusal | undefined | Promise<KeyRefusal | undefined>,
+    options?: { recordSuccess?: boolean }
   ): Promise<T> {
     let key = this.next();
     if (this.size < 2) return send(key);
@@ -65,13 +66,18 @@ export class OpenAIKeyPool extends ApiKeyPool {
             continue;
           }
         }
-      } else if (result.ok) {
+      } else if (result.ok && options?.recordSuccess !== false) {
         this.markSuccess(key, at);
       }
 
       if (result.ok) return result.value;
       throw result.error;
     }
+  }
+
+  /** Rotate on a health-check refusal without using success to clear request failures. */
+  checkHealth<T extends KeyRefusal & { ok: boolean }>(check: (key: string) => Promise<T>): Promise<T> {
+    return this.run(check, (result) => result.ok ? undefined : result, { recordSuccess: false });
   }
 
   /** Share the error body between classification and the caller's error handling. */

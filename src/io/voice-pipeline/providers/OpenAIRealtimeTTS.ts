@@ -570,10 +570,7 @@ export class OpenAIRealtimeTTS implements IStreamingTTS, HealthyProvider {
       return { ok: false, error: { class: 'auth', message: 'no api key available' } };
     }
     try {
-      const res = await this.keyPool.run(
-        (key) => this.healthProbe(key),
-        (result) => result.ok ? undefined : result
-      );
+      const res = await this.keyPool.checkHealth((key) => this.healthProbe(key));
       if (res.ok) return { ok: true, latencyMs: res.latencyMs };
       const classified = VoicePipelineError.classifyError(
         new Error(`HTTP ${res.status}`),

@@ -9,16 +9,16 @@ export function readUpgradeRefusal(
 ): void {
   let body = '';
   response.on('data', (chunk: Buffer | string) => { body += chunk.toString(); });
-  response.on('error', reject);
-  response.on('end', () => {
+  const rejectRefusal = (error: Error): void => {
     const status = response.statusCode;
-    const details = message(status, body);
-    reject(status === undefined ? new Error(details) : new OpenAIConnectionRefusal(details, {
+    reject(status === undefined ? error : new OpenAIConnectionRefusal(error.message, {
       status,
       body,
       retryAfter: response.headers?.['retry-after'],
     }));
-  });
+  };
+  response.on('error', rejectRefusal);
+  response.on('end', () => rejectRefusal(new Error(message(response.statusCode, body))));
 }
 
 /** Translate key-related session error envelopes into the HTTP classifier's inputs. */
