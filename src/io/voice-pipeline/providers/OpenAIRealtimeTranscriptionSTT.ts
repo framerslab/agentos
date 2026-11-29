@@ -56,7 +56,8 @@
 
 import { EventEmitter } from 'node:events';
 import WebSocket from 'ws';
-import { ApiKeyPool } from '../../../core/providers/ApiKeyPool.js';
+import { readUpgradeRefusal, sessionRefusal } from './openAIRealtimeRefusal.js';
+import { OpenAIKeyPool, type OpenAIKeyPoolOptions } from '../../../core/providers/OpenAIKeyPool.js';
 import type {
   IStreamingSTT,
   StreamingSTTSession,
@@ -101,13 +102,21 @@ const MINUTE_MS = 60_000;
 const FIRST_RETRY_DELAY_MS = 100;
 
 /** GETs the models endpoint beside the sessions' URL with the key: reachable, and the key accepted. */
-async function defaultOpenAIProbe(apiKey: string, baseUrl?: string) {
+async function defaultOpenAIProbe(apiKey: string, inspectFailure: boolean, baseUrl?: string) {
   const start = Date.now();
   const res = await fetch(buildModelsUrl(baseUrl), {
     headers: { Authorization: `Bearer ${apiKey}` },
     signal: AbortSignal.timeout(1000),
   });
-  return { ok: res.ok, status: res.status, latencyMs: Date.now() - start };
+  return {
+    ok: res.ok,
+    status: res.status,
+    latencyMs: Date.now() - start,
+    ...(!res.ok && inspectFailure ? {
+      body: await res.text().catch(() => ''),
+      retryAfter: res.headers.get('retry-after'),
+    } : {}),
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -195,8 +204,10 @@ export interface OpenAIRealtimeTranscriptionRollover {
  * `safetyIdentifier` (string) and `prompt` (string).
  */
 export interface OpenAIRealtimeTranscriptionSTTConfig {
-  /** OpenAI API key, or comma-separated keys rotated per session. Sent as a Bearer token on the upgrade. */
+  /** OpenAI API key, or comma-separated keys selected per connection. Sent as a Bearer token on the upgrade. */
   apiKey: string;
+  /** Selection strategy for a comma-separated key list. */
+  keyPool?: OpenAIKeyPoolOptions;
 
   /**
    * Realtime API WebSocket URL, without query parameters. A host other than
@@ -592,10 +603,10 @@ class TranscriptionConnection {
    * @throws {SttConnectionAuthorizationError} When the host's hooks refuse the socket, or {@link close} ended
    *   the authorization; no socket is constructed.
    */
-  async connect(): Promise<void> {
+  async connect(apiKey: string): Promise<void> {
     await this.meter.authorize();
     if (this.isClosed()) throw new SttConnectionAuthorizationError();
-    await this.connectSocket();
+    await this.connectSocket(apiKey);
   }
 
   /**
@@ -605,7 +616,7 @@ class TranscriptionConnection {
    * `connectTimeoutMs`, and when {@link close} abandons it. A connect that
    * fails reports the socket's final zero.
    */
-  private connectSocket(): Promise<void> {
+  private connectSocket(apiKey: string): Promise<void> {
     return new Promise<void>((resolve, reject) => {
       let ready = false;
       let settled = false;
@@ -635,25 +646,20 @@ class TranscriptionConnection {
 
       let ws: WebSocket;
       try {
-        ws = new WebSocket(this.settings.url, { headers: this.settings.headers });
+        ws = new WebSocket(this.settings.url, {
+          headers: { ...this.settings.headers, Authorization: `Bearer ${apiKey}` },
+        });
       } catch (err) {
         fail(toError(err));
         return;
       }
       this.ws = ws;
 
-      ws.on('unexpected-response', (_req, res) => {
-        let body = '';
-        res.on('data', (chunk: Buffer) => {
-          body += chunk.toString('utf-8');
-        });
-        res.on('end', () => {
-          fail(
-            new Error(
-              `openai realtime transcription ws rejected: HTTP ${res.statusCode}${body ? ` - ${body.slice(0, 300)}` : ''}`
-            )
-          );
-        });
+      ws.on('unexpected-response', (_request, response) => {
+        readUpgradeRefusal(response, (status, body) =>
+          `openai realtime transcription ws rejected: HTTP ${status}${body ? ` - ${body.slice(0, 300)}` : ''}`,
+          fail
+        );
       });
 
       ws.on('open', () => {
@@ -678,9 +684,10 @@ class TranscriptionConnection {
             if (this.ageStartAt === 0) this.ageStartAt = this.readyAt;
             resolve();
           } else if (event.type === 'error') {
-            fail(
-              new Error(`openai realtime transcription session update refused: ${describeServerError(event)}`)
-            );
+            fail(sessionRefusal(
+              `openai realtime transcription session update refused: ${describeServerError(event)}`,
+              event.error
+            ));
           }
           return;
         }
@@ -917,20 +924,22 @@ class OpenAIRealtimeTranscriptionSession extends EventEmitter implements Streami
   private retired: ConnectionAudio | undefined;
   private usageTimer: ReturnType<typeof setInterval> | undefined;
 
-  constructor(private readonly settings: SessionSettings) {
+  constructor(
+    private readonly settings: SessionSettings,
+    private readonly keyPool: OpenAIKeyPool
+  ) {
     super();
   }
 
   /**
-   * Opens the first connection. Rejects when it cannot open; a connect that fails is not retried here,
-   * so a chain can fall back at once. A first connection whose socket closes in the turn its session
+   * Opens the first connection, trying another usable key on a key refusal. Other setup failures
+   * reject so a chain can fall back at once. A first connection whose socket closes in the turn its session
    * update is confirmed never joins the session: a replacement opens by the retry rules before the
    * start resolves, and the start rejects with the error that ends them, so the caller is not handed a
    * session that fails before it can listen.
    */
   async start(): Promise<void> {
-    const first = this.createConnection();
-    await first.connect();
+    const first = await this.connectWithKey();
     const connection = first.dropReason ? await this.openConnection(first.dropReason) : first;
     // openConnection() resolves no connection only once the session is closed, and nobody holds it yet.
     if (!connection) return;
@@ -1055,10 +1064,20 @@ class OpenAIRealtimeTranscriptionSession extends EventEmitter implements Streami
   // Connections
   // -------------------------------------------------------------------------
 
-  private createConnection(): TranscriptionConnection {
-    return new TranscriptionConnection(this.settings, {
-      onEvent: (connection, event) => this.handleServerEvent(connection, event),
-      onDrop: (connection, reason) => this.handleDrop(connection, reason),
+  private connectWithKey(): Promise<TranscriptionConnection> {
+    return this.keyPool.run(async (key) => {
+      if (this.closed) throw new SttConnectionAuthorizationError();
+      const connection = new TranscriptionConnection(this.settings, {
+        onEvent: (current, event) => this.handleServerEvent(current, event),
+        onDrop: (current, reason) => this.handleDrop(current, reason),
+      });
+      this.connecting.add(connection);
+      try {
+        await connection.connect(key);
+        return connection;
+      } finally {
+        this.connecting.delete(connection);
+      }
     });
   }
 
@@ -1224,17 +1243,14 @@ class OpenAIRealtimeTranscriptionSession extends EventEmitter implements Streami
         await this.waitRetry(delay);
         if (this.closed) return undefined;
       }
-      const connection = this.createConnection();
-      this.connecting.add(connection);
+      let connection: TranscriptionConnection;
       try {
-        await connection.connect();
+        connection = await this.connectWithKey();
       } catch (err) {
         // A funding refusal is no failed attempt: it uses no retry and opens no other socket.
         if (err instanceof SttConnectionAuthorizationError) throw err;
         lastError = toError(err);
         continue;
-      } finally {
-        this.connecting.delete(connection);
       }
       if (this.closed) {
         connection.close();
@@ -1885,7 +1901,7 @@ function resolveSettings(
   const language = toTranscriptionLanguage(sessionConfig.language);
   const turnDetection =
     config.turnDetection !== undefined ? config.turnDetection : takesClientCommits(model) ? null : {};
-  const headers: Record<string, string> = { Authorization: `Bearer ${config.apiKey}` };
+  const headers: Record<string, string> = {};
   if (safetyIdentifier) headers['OpenAI-Safety-Identifier'] = safetyIdentifier;
   const rollover = config.rollover === false ? undefined : (config.rollover ?? {});
   return {
@@ -1940,11 +1956,11 @@ export class OpenAIRealtimeTranscriptionSTT implements IStreamingSTT, HealthyPro
   readonly isStreaming = true;
   readonly priority: number;
   readonly capabilities: ProviderCapabilities;
-  private readonly keyPool: ApiKeyPool;
+  private readonly keyPool: OpenAIKeyPool;
   private readonly healthProbe: NonNullable<OpenAIRealtimeTranscriptionSTTConfig['healthProbe']>;
 
   constructor(private readonly config: OpenAIRealtimeTranscriptionSTTConfig) {
-    this.keyPool = new ApiKeyPool(config.apiKey);
+    this.keyPool = new OpenAIKeyPool(config.apiKey, this.providerId, config.keyPool);
     this.priority = config.priority ?? 15;
     this.capabilities = defaultCapabilities({
       languages: ['*'],
@@ -1953,16 +1969,15 @@ export class OpenAIRealtimeTranscriptionSTT implements IStreamingSTT, HealthyPro
       latencyClass: 'realtime',
       ...(config.capabilities ?? {}),
     });
-    this.healthProbe = config.healthProbe ?? ((apiKey) => defaultOpenAIProbe(apiKey, config.baseUrl));
+    this.healthProbe = config.healthProbe ?? ((apiKey) => defaultOpenAIProbe(apiKey, this.keyPool.size > 1, config.baseUrl));
   }
 
   async healthCheck(): Promise<HealthCheckResult> {
     if (!this.keyPool.hasKeys) {
       return { ok: false, error: { class: 'auth', message: 'no api key available' } };
     }
-    const key = this.keyPool.next();
     try {
-      const res = await this.healthProbe(key);
+      const res = await this.keyPool.checkHealth((key) => this.healthProbe(key));
       if (res.ok) return { ok: true, latencyMs: res.latencyMs };
       const classified = VoicePipelineError.classifyError(new Error(`HTTP ${res.status}`), {
         kind: 'stt',
@@ -1980,21 +1995,17 @@ export class OpenAIRealtimeTranscriptionSTT implements IStreamingSTT, HealthyPro
   }
 
   /**
-   * Opens a transcription session on a fresh key from the pool. Resolves once
-   * OpenAI has confirmed the session update; rejects (with no retry) when the
-   * first connection cannot open, so a `StreamingSTTChain` (exported from
+   * Opens a transcription session with a key from the pool. Resolves once
+   * OpenAI confirms the session update. Key refusals try the next usable key.
+   * Other setup failures reject so a `StreamingSTTChain` (exported from
    * `@framers/agentos/io/voice-pipeline`) falls back.
    * A first connection that closes as its session update is confirmed is
    * replaced by the retry rules first: this resolves once the replacement is
    * open, and rejects with the error that ends the retries.
    */
   async startSession(config?: StreamingSTTConfig): Promise<StreamingSTTSession> {
-    const settings = resolveSettings(
-      this.providerId,
-      { ...this.config, apiKey: this.keyPool.next() },
-      config ?? {}
-    );
-    const session = new OpenAIRealtimeTranscriptionSession(settings);
+    const settings = resolveSettings(this.providerId, this.config, config ?? {});
+    const session = new OpenAIRealtimeTranscriptionSession(settings, this.keyPool);
     await session.start();
     return session;
   }

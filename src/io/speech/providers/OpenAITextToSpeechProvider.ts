@@ -4,7 +4,7 @@ import type {
   SpeechVoice,
   TextToSpeechProvider,
 } from '../types.js';
-import { ApiKeyPool } from '../../../core/providers/ApiKeyPool.js';
+import { OpenAIKeyPool, type OpenAIKeyPoolOptions } from '../../../core/providers/OpenAIKeyPool.js';
 import { isQuotaError } from '../../../core/providers/quotaErrors.js';
 
 /**
@@ -16,9 +16,11 @@ import { isQuotaError } from '../../../core/providers/quotaErrors.js';
 export interface OpenAITextToSpeechProviderConfig {
   /**
    * OpenAI API key used for authentication.
-   * Sent as `Authorization: Bearer <apiKey>`.
+   * A single key or a comma-separated list.
    */
   apiKey: string;
+  /** Selection strategy for a comma-separated key list. */
+  keyPool?: OpenAIKeyPoolOptions;
 
   /**
    * Base URL for the OpenAI API. Override for proxies, Azure OpenAI, or
@@ -153,7 +155,7 @@ export class OpenAITextToSpeechProvider implements TextToSpeechProvider {
   private readonly fetchImpl: typeof fetch;
 
   /** API key pool for round-robin rotation and quota failover. */
-  private readonly keyPool: ApiKeyPool;
+  private readonly keyPool: OpenAIKeyPool;
 
   /**
    * Creates a new OpenAITextToSpeechProvider.
@@ -170,7 +172,7 @@ export class OpenAITextToSpeechProvider implements TextToSpeechProvider {
    */
   constructor(private readonly config: OpenAITextToSpeechProviderConfig) {
     this.fetchImpl = config.fetchImpl ?? fetch;
-    this.keyPool = new ApiKeyPool(config.apiKey);
+    this.keyPool = new OpenAIKeyPool(config.apiKey, this.id, config.keyPool);
   }
 
   /**
@@ -215,26 +217,27 @@ export class OpenAITextToSpeechProvider implements TextToSpeechProvider {
     const voice = options.voice ?? this.config.voice ?? 'nova';
     const outputFormat = options.outputFormat ?? 'mp3';
 
-    const response = await this.fetchImpl(
-      `${this.config.baseUrl ?? 'https://api.openai.com/v1'}/audio/speech`,
-      {
+    const url = `${this.config.baseUrl ?? 'https://api.openai.com/v1'}/audio/speech`;
+    const body = JSON.stringify({
+      model,
+      voice,
+      input: text,
+      response_format: outputFormat,
+      speed: options.speed,
+    });
+    const { response, readErrorText } = await this.keyPool.fetch((key) =>
+      this.fetchImpl(url, {
         method: 'POST',
         headers: {
-          Authorization: `Bearer ${this.keyPool.next()}`,
+          Authorization: `Bearer ${key}`,
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({
-          model,
-          voice,
-          input: text,
-          response_format: outputFormat,
-          speed: options.speed, // undefined is omitted by JSON.stringify
-        }),
-      }
+        body,
+      })
     );
 
     if (!response.ok) {
-      const message = await response.text();
+      const message = await readErrorText();
       throw new Error(`OpenAI TTS synthesis failed (${response.status}): ${message}`);
     }
 
