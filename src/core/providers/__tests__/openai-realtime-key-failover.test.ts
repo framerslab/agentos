@@ -1,0 +1,124 @@
+import { EventEmitter } from 'node:events';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { OpenAIRealtimeTranscriptionSTT } from '../../../io/voice-pipeline/providers/OpenAIRealtimeTranscriptionSTT.js';
+import { OpenAIRealtimeTTS } from '../../../io/voice-pipeline/providers/OpenAIRealtimeTTS.js';
+import { ApiKeyPool } from '../ApiKeyPool.js';
+
+const FIRST = 'sk-test-first';
+const SECOND = 'sk-test-second';
+const KEYS = `${FIRST},${SECOND}`;
+const REFUSALS = {
+  400: { type: 'invalid_request_error', code: 'invalid_value', message: 'Invalid input' },
+  401: { type: 'invalid_request_error', code: 'invalid_api_key', message: 'Incorrect API key' },
+  429: { type: 'insufficient_quota', code: 'insufficient_quota', message: 'You exceeded your current quota' },
+};
+
+type Mode = 'upgrade' | 'session';
+type Status = keyof typeof REFUSALS;
+
+class FakeSocket extends EventEmitter {
+  static readonly OPEN = 1;
+  static readonly CLOSED = 3;
+  static keys: string[] = [];
+  static status: Status | undefined;
+  static mode: Mode = 'upgrade';
+  readyState = FakeSocket.OPEN;
+  private readonly refusal: Status | undefined;
+
+  constructor(_url: string, { headers }: { headers: Record<string, string> }) {
+    super();
+    FakeSocket.keys.push(headers.Authorization);
+    this.refusal = headers.Authorization === `Bearer ${SECOND}` ? undefined : FakeSocket.status;
+    queueMicrotask(() => {
+      if (this.refusal && FakeSocket.mode === 'upgrade') {
+        const response = Object.assign(new EventEmitter(), { statusCode: this.refusal, headers: {} });
+        if (!this.emit('unexpected-response', {}, response)) {
+          this.emit('error', new Error(`Unexpected server response: ${this.refusal}`));
+          return;
+        }
+        response.emit('data', Buffer.from(JSON.stringify({ error: REFUSALS[this.refusal] })));
+        response.emit('end');
+        return;
+      }
+      this.emit('open');
+      this.emit('message', JSON.stringify({ type: 'session.created' }));
+    });
+  }
+
+  send(data: string): void {
+    if (JSON.parse(data).type !== 'session.update') return;
+    queueMicrotask(() => {
+      const event = this.refusal
+        ? { type: 'error', error: REFUSALS[this.refusal] }
+        : { type: 'session.updated' };
+      this.emit('message', JSON.stringify(event));
+    });
+  }
+
+  close(): void {
+    this.readyState = FakeSocket.CLOSED;
+    this.emit('close', 1000);
+  }
+
+  terminate(): void {
+    this.close();
+  }
+}
+
+// Use a hoisted factory to avoid loading ws or referencing the fake before initialization.
+vi.mock('ws', () => ({
+  default: new Proxy(class {}, {
+    construct: (_target, args: ConstructorParameters<typeof FakeSocket>) => new FakeSocket(...args),
+    get: (_target, prop) => Reflect.get(FakeSocket, prop),
+  }),
+}));
+
+beforeEach(() => {
+  vi.stubEnv('AGENTOS_KEY_POOL_STRATEGY_OPENAI', 'ordered');
+  FakeSocket.keys = [];
+  FakeSocket.status = undefined;
+  FakeSocket.mode = 'upgrade';
+});
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+  vi.restoreAllMocks();
+});
+
+describe.each([
+  { name: 'Realtime TTS', start: (apiKey: string) => new OpenAIRealtimeTTS({ apiKey }).startSession() },
+  { name: 'Realtime transcription', start: (apiKey: string) => new OpenAIRealtimeTranscriptionSTT({ apiKey }).startSession() },
+])('$name', ({ start }) => {
+  it.each([
+    ['upgrade', 429, 'billing'],
+    ['upgrade', 401, 'auth'],
+    ['session', 429, 'billing'],
+    ['session', 401, 'auth'],
+  ] as const)('fails over after %s refusal %s', async (mode, status, kind) => {
+    FakeSocket.mode = mode;
+    FakeSocket.status = status;
+    const failed = vi.spyOn(ApiKeyPool.prototype, 'markFailed');
+
+    const session = await start(KEYS);
+    session.close();
+
+    expect(FakeSocket.keys).toEqual([`Bearer ${FIRST}`, `Bearer ${SECOND}`]);
+    expect(failed).toHaveBeenCalledWith(FIRST, kind, expect.objectContaining({ status }));
+  });
+
+  it.each(['upgrade', 'session'] as const)('returns bad request after one %s attempt', async (mode) => {
+    FakeSocket.mode = mode;
+    FakeSocket.status = 400;
+    const failed = vi.spyOn(ApiKeyPool.prototype, 'markFailed');
+
+    await expect(start(KEYS)).rejects.toThrow(/400|Invalid input/);
+    expect(FakeSocket.keys).toEqual([`Bearer ${FIRST}`]);
+    expect(failed).not.toHaveBeenCalled();
+  });
+
+  it('opens a session with a single configured key', async () => {
+    const session = await start(FIRST);
+    session.close();
+    expect(FakeSocket.keys).toEqual([`Bearer ${FIRST}`]);
+  });
+});
