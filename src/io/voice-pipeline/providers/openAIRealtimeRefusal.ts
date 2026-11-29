@@ -15,16 +15,22 @@ export function readUpgradeRefusal(
   response.on('data', (chunk: Buffer | string) => {
     if (body.length < MAX_REFUSAL_BODY_CHARS) body = (body + chunk.toString()).slice(0, MAX_REFUSAL_BODY_CHARS);
   });
-  const rejectRefusal = (error: Error): void => {
+  // The message always carries the status, read by VoicePipelineError.classifyError(), even when the body broke off.
+  const rejectRefusal = (streamError?: Error): void => {
     const status = response.statusCode;
-    reject(status === undefined ? error : new OpenAIConnectionRefusal(error.message, {
+    if (status === undefined) {
+      reject(streamError ?? new Error(message(status, body)));
+      return;
+    }
+    const text = message(status, body);
+    reject(new OpenAIConnectionRefusal(streamError ? `${text} (body interrupted: ${streamError.message})` : text, {
       status,
       body,
       retryAfter: response.headers?.['retry-after'],
     }));
   };
-  response.on('error', rejectRefusal);
-  response.on('end', () => rejectRefusal(new Error(message(response.statusCode, body))));
+  response.on('error', (error: Error) => rejectRefusal(error));
+  response.on('end', () => rejectRefusal());
 }
 
 /** Translate key-related session error envelopes into the HTTP classifier's inputs. */

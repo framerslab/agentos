@@ -96,13 +96,13 @@ export class OpenAIWhisperBatchSTT implements IBatchSTT {
     // which carries the duration.
     form.append('response_format', model.startsWith('gpt-') ? 'json' : 'verbose_json');
 
-    const signal = AbortSignal.timeout(this.timeoutMs);
     const { response: res, readErrorText } = await this.keyPool.fetch((key) =>
       this.fetchImpl(this.baseUrl, {
         method: 'POST',
         headers: { Authorization: `Bearer ${key}` },
         body: form as unknown as BodyInit,
-        signal,
+        // Armed for each key attempt, so a key refused late leaves the next key the whole timeout.
+        signal: AbortSignal.timeout(this.timeoutMs),
       })
     );
 

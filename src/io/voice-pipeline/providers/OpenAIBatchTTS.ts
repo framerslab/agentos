@@ -150,7 +150,6 @@ export class OpenAIBatchTTS implements IBatchTTS, HealthyProvider {
     const speed = config?.speed ?? config?.expressiveness?.speed;
     if (speed != null) body.speed = speed;
 
-    const signal = AbortSignal.timeout(SYNTHESIZE_TIMEOUT_MS);
     const payload = JSON.stringify(body);
     const { response: res, readErrorText } = await this.keyPool.fetch((key) =>
       fetch(`${this.baseUrl}/audio/speech`, {
@@ -160,7 +159,8 @@ export class OpenAIBatchTTS implements IBatchTTS, HealthyProvider {
           'Content-Type': 'application/json',
         },
         body: payload,
-        signal,
+        // Armed for each key attempt, so a key refused late leaves the next key the whole timeout.
+        signal: AbortSignal.timeout(SYNTHESIZE_TIMEOUT_MS),
       })
     );
 
