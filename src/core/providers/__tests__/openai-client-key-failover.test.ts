@@ -45,7 +45,7 @@ const clients: Client[] = [
   },
   {
     name: 'hearing Whisper',
-    request: async (apiKey) => (await new OpenAIWhisperSpeechToTextProvider({ apiKey })
+    request: async (apiKey) => (await new OpenAIWhisperSpeechToTextProvider({ apiKey, baseUrl: testEndpoint })
       .transcribe({ data: AUDIO, mimeType: 'audio/wav' })).text,
     response: () => Response.json(TRANSCRIPT),
     output: 'bonjour',
@@ -174,7 +174,7 @@ describe.each(clients)('$name', (client) => {
   });
 });
 
-it.each(['embeddings', 'image generation', 'image editing'])('retains %s key failures across calls', async (name) => {
+it.each(['embeddings', 'image generation', 'image editing', 'hearing Whisper'])('retains %s key failures across calls', async (name) => {
   const client = clients.find((candidate) => candidate.name === name)!;
   const sent = stubFetch(client, 429);
   await expect(client.request(KEYS)).resolves.toEqual(client.output);

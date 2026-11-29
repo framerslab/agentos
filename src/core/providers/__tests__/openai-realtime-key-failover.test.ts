@@ -2,7 +2,9 @@ import { EventEmitter } from 'node:events';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { OpenAIRealtimeTranscriptionSTT } from '../../../io/voice-pipeline/providers/OpenAIRealtimeTranscriptionSTT.js';
 import { OpenAIRealtimeTTS } from '../../../io/voice-pipeline/providers/OpenAIRealtimeTTS.js';
+import { readUpgradeRefusal } from '../../../io/voice-pipeline/providers/openAIRealtimeRefusal.js';
 import { ApiKeyPool } from '../ApiKeyPool.js';
+import { OpenAIConnectionRefusal } from '../OpenAIKeyPool.js';
 
 const FIRST = 'sk-test-first';
 const SECOND = 'sk-test-second';
@@ -127,4 +129,19 @@ describe.each([
     session.close();
     expect(FakeSocket.keys).toEqual([`Bearer ${FIRST}`]);
   });
+});
+
+it('keeps a bounded part of a refused upgrade body', async () => {
+  const response = Object.assign(new EventEmitter(), { statusCode: 429, headers: {} });
+  const refused = new Promise<Error>((resolve) => {
+    readUpgradeRefusal(response as never, (status) => `Unexpected server response: ${status}`, resolve);
+  });
+  for (let chunk = 0; chunk < 64; chunk++) response.emit('data', Buffer.alloc(64 * 1024, 'x'));
+  response.emit('end');
+
+  const error = await refused;
+  expect(error).toBeInstanceOf(OpenAIConnectionRefusal);
+  const { refusal } = error as OpenAIConnectionRefusal;
+  expect(refusal.status).toBe(429);
+  expect(refusal.body?.length).toBeLessThanOrEqual(8 * 1024);
 });
