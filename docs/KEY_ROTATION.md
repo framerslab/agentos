@@ -31,6 +31,29 @@ await provider.initialize({
 });
 ```
 
+## OpenAI keys in cost order
+
+Every OpenAI client in AgentOS accepts a comma-separated `OPENAI_API_KEY`.
+
+```dotenv
+OPENAI_API_KEY=<credited key>,<paid key>
+AGENTOS_KEY_POOL_STRATEGY_OPENAI=ordered
+```
+
+`ordered` selects the first usable key. Put credited keys first and the paid key last. On a key failure, the client marks that key and retries the same request with the next usable key. Realtime clients open a new connection if the key is refused during the upgrade or session setup.
+
+| Client | Requests |
+|---|---|
+| `OpenAIProvider` | Chat Completions, Responses, streaming, vision, model listing and embeddings for cognitive memory and query routing |
+| `OpenAITranslationProvider` and `LanguageService` | Translation through the chat provider |
+| `embedText()` | Direct embedding batches |
+| `OpenAIImageProvider` | Image generation, edits and style transfer |
+| `OpenAITextToSpeechProvider` and `OpenAIBatchTTS` | Speech synthesis |
+| `OpenAIWhisperSpeechToTextProvider` and `OpenAIWhisperBatchSTT` | File and batch transcription, including chunked Whisper adapters |
+| `OpenAIRealtimeTTS` and `OpenAIRealtimeTranscriptionSTT` | Realtime speech synthesis and transcription |
+
+Chat pools probe failed keys before returning them to rotation. The other OpenAI pools return failed keys after the pool's cooldown or recheck delay. The standalone `probeProviderKey()` diagnostic takes one key per call.
+
 ## How It Works
 
 **Strategies.** `round-robin` (the default) is weighted: the first key fills two rotation slots and every other key one, so in a 3-key pool the selection frequency is 50% / 25% / 25%. `ordered` prefers the earliest usable key in the configured order, so a working key keeps being used until it fails. The strategy comes from the provider's `keyPool.strategy`, else from `AGENTOS_KEY_POOL_STRATEGY_<PROVIDER>` for that provider alone (`AGENTOS_KEY_POOL_STRATEGY_ANTHROPIC`, `_OPENAI`, `_GEMINI`, `_OPENROUTER`, `_REQUESTY`, `_GROQ`, `_MISTRAL`, `_TOGETHER`, `_XAI`, `_LITELLM`, `_MINIMAX`), else from `AGENTOS_KEY_POOL_STRATEGY` for every provider (`ordered` or `round-robin`), else round-robin; so a product can order its Anthropic keys and keep spreading load over its OpenAI keys. A variable that names neither strategy is skipped and logged as `key_pool.strategy_ignored`, once for each value it holds (the line names the variable, not the value), so a typo in a provider's own variable leaves `AGENTOS_KEY_POOL_STRATEGY` in force. Groq, Mistral, Together, xAI, LiteLLM and MiniMax send through an `OpenAIProvider` but read their own variable, never `AGENTOS_KEY_POOL_STRATEGY_OPENAI`. A single key is used as given, whatever the strategy.
@@ -54,7 +77,8 @@ Every other answer (a bad request, a missing model, a server error, a 403 `permi
 | Gemini | Yes, inside the request, outside its attempt count (`maxAttempts`) | Hops before the first event reaches the caller. |
 | OpenRouter | Yes, inside the request, outside its attempt count (`maxAttempts`) | The same. |
 | Requesty | Yes, inside the request (a per-request override is marked when it is a pool key, never hopped); a request whose answer takes out the last usable key for `auth` or `billing` throws `ALL_KEYS_FAILED` with that answer's status, as the other four do | Hops before the first event, as the same request path serves both; a streamed request's error body is read (8 KB at most, the keys masked) before it is classified, as OpenRouter's is. |
-| ElevenLabs TTS and SFX, Deepgram TTS, and the voice pipeline's batch TTS for OpenAI, ElevenLabs, Cartesia, Hume and Deepgram Aura | An error `isQuotaError()` recognizes rests the key, and the request is retried once on the next key | n/a |
+| OpenAI embeddings, images and speech | Yes, for each key failure classified by `classifyKeyFailure()` | Realtime sessions try another key if the upgrade or session setup is refused. |
+| ElevenLabs TTS and SFX, Deepgram TTS, and the voice pipeline's batch TTS for ElevenLabs, Cartesia, Hume and Deepgram Aura | An error `isQuotaError()` recognizes rests the key, and the request is retried once on the next key | n/a |
 | Serper, Tavily, Brave and Firecrawl (web search) | No: an answer that names the key (a 401, Serper's 403 "Unauthorized.", Brave's 422 `SUBSCRIPTION_TOKEN_INVALID`, a 402, Tavily's 432 and 433 for a spent key, plan or pay-as-you-go limit, which take the key out as `billing`, and a 429, which rests it) marks the key and the search throws an error naming the provider and the status, as every answer that is not 2xx does; the next search draws another key, and a pool whose every key is out throws without a request. They have no probe: a key out for `auth` or `billing` returns by time, once its recheck delay has run | n/a |
 
 Every other provider in the list below rotates its keys and never marks one.
@@ -142,20 +166,22 @@ The variable names Anthropic alone, so a product that also holds a list of OpenA
 - **LLM:** OpenAI, Anthropic, Gemini, OpenRouter and Requesty; Groq, Mistral, Together and xAI, each of which sends its requests through an `OpenAIProvider` instance and draws its key from that instance's pool, built with the provider's own pool options, pool id and strategy variable; MiniMax text, whose provider extends `OpenAIProvider` and builds that pool with its own strategy variable
 - **Speech TTS:** ElevenLabs, OpenAI TTS, Deepgram, MiniMax
 - **Speech STT:** OpenAI Whisper, Deepgram, AssemblyAI
-- **Voice Pipeline:** OpenAI batch TTS, Realtime TTS and Realtime transcription STT, ElevenLabs batch and streaming TTS and streaming STT, Cartesia batch and streaming TTS, Hume batch and streaming TTS, Deepgram Aura batch and streaming TTS and Deepgram streaming STT
+- **Voice Pipeline:** OpenAI batch TTS, Whisper batch STT, Realtime TTS and Realtime transcription STT, ElevenLabs batch and streaming TTS and streaming STT, Cartesia batch and streaming TTS, Hume batch and streaming TTS, Deepgram Aura batch and streaming TTS and Deepgram streaming STT
+- **Embeddings and translation:** OpenAI
 - **Image:** OpenAI, Stability, Flux, Fal, Replicate, OpenRouter
 - **Video:** Fal, Replicate, Runway, Gemini
 - **Audio:** ElevenLabs SFX, Suno, Udio, Stable Audio, Fal, Replicate
 - **Segmentation:** Replicate
 - **Web Search:** Serper, Tavily, Brave, Firecrawl
 
-A provider that is not on this list sends the key it is configured with as given, so give it a single key. That covers Azure Speech (TTS and STT), DeepL and OpenAI translation, the voice pipeline's batch STT for OpenAI Whisper and for Deepgram, the MiniMax image provider and the Cohere reranker, among others. Give LiteLLM a single key too: its completions, streams, embeddings and health check draw a key from an `OpenAIProvider` pool, and its model listing sends the configured string as given.
+A provider that is not on this list sends the key it is configured with as given, so give it a single key. That covers Azure Speech (TTS and STT), DeepL translation, the voice pipeline's batch STT for Deepgram, the MiniMax image provider and the Cohere reranker, among others. Give LiteLLM a single key too: its completions, streams, embeddings and health check draw a key from an `OpenAIProvider` pool, and its model listing sends the configured string as given.
 
 ## Implementation
 
 The key pool is implemented in [`src/core/providers/`](https://github.com/framerslab/agentos/tree/master/src/core/providers):
 
 - `ApiKeyPool.ts`: the strategies, `markFailed()` / `markSuccess()`, the probes and rechecks, the persisted state and the log lines; `keyPoolStrategyFromEnv()` reads `AGENTOS_KEY_POOL_STRATEGY`
+- `OpenAIKeyPool.ts`: key selection and request failover for direct OpenAI HTTP and Realtime clients
 - `KeyPoolStateStore.ts`: `KeyState`, `KeyPoolStateStore`, `InMemoryKeyPoolStateStore`, `SqlKeyPoolStateStore` and the table's DDL
 - `quotaErrors.ts`: `classifyKeyFailure()` (the kinds above), `retryAfterMs()` (a Retry-After header as bounded milliseconds), `isQuotaError()` (the broad rotation test), and `QUOTA_STATUS_CODES`, `QUOTA_BODY_SIGNALS` and `hasQuotaBodySignal()`, the statuses and body signals that test reads, which the voice pipeline's `VoicePipelineError.classifyError()` reads too, to class a failure as `quota`
 - `keyProbe.ts`: what one probe found (`KeyProbeAnswer`), read from its answer; `probeProviderKey()` in [`src/api/probeProviderKey.ts`](https://github.com/framerslab/agentos/blob/master/src/api/probeProviderKey.ts) turns it into a key's state
@@ -163,4 +189,4 @@ The key pool is implemented in [`src/core/providers/`](https://github.com/framer
 
 The web-search providers settle each answer through [`searchKeyFailure.ts`](https://github.com/framerslab/agentos/blob/master/src/cognition/web-search/providers/searchKeyFailure.ts): the draw, the mark and the error a search throws.
 
-The first version's `markExhausted()` and `isQuotaError()` keep their behaviour, and the speech, image, video and audio providers keep rotating through them alone: their pools never hand out an empty key, since only `markFailed()` (the LLM and web-search providers') takes a key out. A web-search search that used to resolve to an empty list on a rejected key or a spent plan now throws, naming the status; `WebSearchService` already settles each provider on its own, so the other providers' results still come back. What a caller of the first version sees differently, for the record: a 401, 402 or credit-balance 400 on one key of several moves the request to the next key instead of failing it; a 429 on one key of several moves at once and rests the key for its Retry-After (else the cooldown) instead of always the cooldown; `AGENTOS_KEY_POOL_STRATEGY` and the per-provider variables change the strategy of a pool whose config names none; once every key is out the error's code is `ALL_KEYS_FAILED` where `API_CLIENT_ERROR`, `RATE_LIMIT_EXCEEDED` or `API_REQUEST_FAILED` came before; a key list given as an array is trimmed and deduplicated as a string list always was; and the LLM providers probe their failed keys on a timer.
+The OpenAI HTTP and Realtime clients record failures through `markFailed()`. The `key_pool.key_failed` log includes the pool's provider id and the key fingerprint. Other speech, image, video and audio providers can use `markExhausted()` for quota-only cooldowns.

@@ -278,21 +278,8 @@ export class ApiKeyPool {
     const now = Date.now();
     this.scheduleDueRechecks(now);
 
-    if (this.strategy === 'ordered') {
-      for (const entry of this.entries) {
-        if (this.isUsable(entry, now)) return entry.key;
-      }
-    } else {
-      const totalSlots = this.weightedSlots.length;
-      for (let i = 0; i < totalSlots; i++) {
-        const slotIdx = (this.slotIndex + i) % totalSlots;
-        const entry = this.entries[this.weightedSlots[slotIdx]];
-        if (this.isUsable(entry, now)) {
-          this.slotIndex = (slotIdx + 1) % totalSlots;
-          return entry.key;
-        }
-      }
-    }
+    const key = this.nextUsable();
+    if (key) return key;
 
     // None usable. A resting key is merely throttled: the one whose rest ends
     // soonest goes out (the first version's behaviour), never a failed key (a
@@ -302,6 +289,27 @@ export class ApiKeyPool {
     if (resting.length === 0) return '';
     resting.sort((a, b) => (a.state.until ?? 0) - (b.state.until ?? 0));
     return resting[0].key;
+  }
+
+  /** Draws a usable key, skipping credentials already tried for the current request. */
+  protected nextUsable(excluded?: ReadonlySet<string>): string {
+    const now = Date.now();
+    if (this.strategy === 'ordered') {
+      for (const entry of this.entries) {
+        if (!excluded?.has(entry.key) && this.isUsable(entry, now)) return entry.key;
+      }
+    } else {
+      const totalSlots = this.weightedSlots.length;
+      for (let i = 0; i < totalSlots; i++) {
+        const slotIdx = (this.slotIndex + i) % totalSlots;
+        const entry = this.entries[this.weightedSlots[slotIdx]];
+        if (!excluded?.has(entry.key) && this.isUsable(entry, now)) {
+          this.slotIndex = (slotIdx + 1) % totalSlots;
+          return entry.key;
+        }
+      }
+    }
+    return '';
   }
 
   /**
@@ -547,7 +555,7 @@ export class ApiKeyPool {
     return Math.min(this.recheckMs * 2 ** doublings, this.maxRecheckMs);
   }
 
-  private kindsSeen(): KeyFailureKind[] {
+  protected kindsSeen(): KeyFailureKind[] {
     const kinds = new Set<KeyFailureKind>();
     for (const entry of this.entries) if (entry.state.kind) kinds.add(entry.state.kind);
     return Array.from(kinds);
@@ -811,7 +819,12 @@ export class ApiKeyPool {
       if (now - last < this.cooldownMs) return;
     }
     this.lastLogged.set(throttleKey, now);
-    const fields: Record<string, unknown> = { poolId: this.id || undefined, label: entry?.state.label, keyStatus: entry?.state.status };
+    const fields: Record<string, unknown> = {
+      poolId: this.id || undefined,
+      fingerprint: entry?.state.fingerprint,
+      label: entry && entry.key.length > 4 ? entry.state.label : undefined,
+      keyStatus: entry?.state.status,
+    };
     for (const [k, v] of Object.entries(meta)) if (v !== undefined) fields[k] = v;
     this.logger()[level](event, fields);
   }

@@ -25,13 +25,14 @@
 
 import { EventEmitter } from 'node:events';
 import WebSocket from 'ws';
+import { readUpgradeRefusal, sessionRefusal } from './openAIRealtimeRefusal.js';
 import type {
   IStreamingTTS,
   StreamingTTSSession,
   StreamingTTSConfig,
   EncodedAudioChunk,
 } from '../types.js';
-import { ApiKeyPool } from '../../../core/providers/ApiKeyPool.js';
+import { OpenAIKeyPool, type OpenAIKeyPoolOptions } from '../../../core/providers/OpenAIKeyPool.js';
 import {
   defaultCapabilities,
   type HealthyProvider,
@@ -41,18 +42,28 @@ import {
 import { VoicePipelineError } from '../VoicePipelineError.js';
 import { spokenMatch, type SpokenMatch } from '../spokenMatch.js';
 
-async function defaultOpenAIProbe(apiKey: string) {
+async function defaultOpenAIProbe(apiKey: string, inspectFailure: boolean) {
   const start = Date.now();
   const res = await fetch('https://api.openai.com/v1/models', {
     headers: { Authorization: `Bearer ${apiKey}` },
     signal: AbortSignal.timeout(1000),
   });
-  return { ok: res.ok, status: res.status, latencyMs: Date.now() - start };
+  return {
+    ok: res.ok,
+    status: res.status,
+    latencyMs: Date.now() - start,
+    ...(!res.ok && inspectFailure ? {
+      body: await res.text().catch(() => ''),
+      retryAfter: res.headers.get('retry-after'),
+    } : {}),
+  };
 }
 
 /** Configuration for {@link OpenAIRealtimeTTS}. */
 export interface OpenAIRealtimeTTSConfig {
   apiKey: string;
+  /** Selection strategy for a comma-separated key list. */
+  keyPool?: OpenAIKeyPoolOptions;
   /** A Realtime model. @default 'gpt-realtime-2.1-mini' */
   model?: string;
   /** Realtime WebSocket URL, without query parameters. @default 'wss://api.openai.com/v1/realtime' */
@@ -182,7 +193,7 @@ class OpenAIRealtimeTTSSession extends EventEmitter implements StreamingTTSSessi
    * Opens the socket and sets up the session. A refused upgrade, a refused session, a socket that closes first and a
    * server that takes longer than `connectTimeoutMs` all reject, and none emits `'error'`: nothing can be listening yet.
    */
-  async connect(): Promise<void> {
+  async connect(apiKey: string): Promise<void> {
     const model = this.config.model ?? 'gpt-realtime-2.1-mini';
     const baseUrl = this.config.baseUrl ?? 'wss://api.openai.com/v1/realtime';
     const url = `${baseUrl}?model=${encodeURIComponent(model)}`;
@@ -200,11 +211,15 @@ class OpenAIRealtimeTTSSession extends EventEmitter implements StreamingTTSSessi
       };
       // Built first: a URL it refuses throws here, which rejects with no timer armed and no socket to end.
       const ws = new WebSocket(url, {
-        headers: { Authorization: `Bearer ${this.config.apiKey}` },
+        headers: { Authorization: `Bearer ${apiKey}` },
       });
       const timeoutMs = this.config.connectTimeoutMs ?? 10_000;
       const timer = setTimeout(() => fail(new Error(`OpenAI Realtime session setup timed out after ${timeoutMs} ms`)), timeoutMs);
       this.ws = ws;
+
+      ws.on('unexpected-response', (_request, response) => {
+        readUpgradeRefusal(response, (status) => `Unexpected server response: ${status}`, fail);
+      });
 
       ws.on('error', (err: Error) => {
         if (ready) this.reportError(err);
@@ -213,11 +228,11 @@ class OpenAIRealtimeTTSSession extends EventEmitter implements StreamingTTSSessi
 
       ws.on('message', (data: Buffer | string) => {
         const msg = this.parse(data);
-        if (!msg) return;
+        if (!msg || failed) return;
         if (ready) {
           this._handleMessage(msg);
         } else if (msg.type === 'error') {
-          fail(new Error(String(msg.error?.message ?? 'Unknown error')));
+          fail(sessionRefusal(String(msg.error?.message ?? 'Unknown error'), msg.error));
         } else if (msg.type === 'session.created') {
           ws.send(JSON.stringify({
             type: 'session.update',
@@ -232,7 +247,7 @@ class OpenAIRealtimeTTSSession extends EventEmitter implements StreamingTTSSessi
               },
             },
           }));
-        } else if (msg.type === 'session.updated' && !failed) {
+        } else if (msg.type === 'session.updated') {
           ready = true;
           clearTimeout(timer);
           resolve();
@@ -533,12 +548,12 @@ export class OpenAIRealtimeTTS implements IStreamingTTS, HealthyProvider {
   readonly priority: number;
   readonly capabilities: ProviderCapabilities;
   private readonly config: OpenAIRealtimeTTSConfig;
-  private readonly keyPool: ApiKeyPool;
+  private readonly keyPool: OpenAIKeyPool;
   private readonly healthProbe: NonNullable<OpenAIRealtimeTTSConfig['healthProbe']>;
 
   constructor(config: OpenAIRealtimeTTSConfig) {
     this.config = config;
-    this.keyPool = new ApiKeyPool(config.apiKey);
+    this.keyPool = new OpenAIKeyPool(config.apiKey, this.providerId, config.keyPool);
     this.priority = config.priority ?? 20;
     this.capabilities = defaultCapabilities({
       languages: ['*'],
@@ -547,16 +562,18 @@ export class OpenAIRealtimeTTS implements IStreamingTTS, HealthyProvider {
       latencyClass: 'realtime',
       ...(config.capabilities ?? {}),
     });
-    this.healthProbe = config.healthProbe ?? defaultOpenAIProbe;
+    this.healthProbe = config.healthProbe ?? ((apiKey) => defaultOpenAIProbe(apiKey, this.keyPool.size > 1));
   }
 
   async healthCheck(): Promise<HealthCheckResult> {
     if (!this.keyPool.hasKeys) {
       return { ok: false, error: { class: 'auth', message: 'no api key available' } };
     }
-    const key = this.keyPool.next();
     try {
-      const res = await this.healthProbe(key);
+      const res = await this.keyPool.run(
+        (key) => this.healthProbe(key),
+        (result) => result.ok ? undefined : result
+      );
       if (res.ok) return { ok: true, latencyMs: res.latencyMs };
       const classified = VoicePipelineError.classifyError(
         new Error(`HTTP ${res.status}`),
@@ -580,9 +597,11 @@ export class OpenAIRealtimeTTS implements IStreamingTTS, HealthyProvider {
   }
 
   async startSession(config?: StreamingTTSConfig): Promise<StreamingTTSSession> {
-    const resolvedConfig = { ...this.config, apiKey: this.keyPool.next() };
-    const session = new OpenAIRealtimeTTSSession(resolvedConfig, config ?? {});
-    await session.connect();
-    return session;
+    const providerConfig = { ...this.config };
+    return this.keyPool.run(async (apiKey) => {
+      const session = new OpenAIRealtimeTTSSession(providerConfig, config ?? {});
+      await session.connect(apiKey);
+      return session;
+    });
   }
 }

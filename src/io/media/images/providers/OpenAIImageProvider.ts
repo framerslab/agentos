@@ -20,7 +20,7 @@ import {
   styleTransferModelError,
   styleTransferPrompt,
 } from '../styleTransfer.js';
-import { ApiKeyPool } from '../../../../core/providers/ApiKeyPool.js';
+import { openAIEndpointKeyPool, type OpenAIKeyPool, type OpenAIKeyPoolOptions } from '../../../../core/providers/OpenAIKeyPool.js';
 
 /** OpenAI's API, the provider's base URL unless one is configured. */
 const OPENAI_BASE_URL = 'https://api.openai.com/v1';
@@ -87,6 +87,8 @@ function isGptImageModel(modelId: string): boolean {
 
 export interface OpenAIImageProviderConfig {
   apiKey: string;
+  /** Selection strategy for a comma-separated key list. */
+  keyPool?: OpenAIKeyPoolOptions;
   baseURL?: string;
   defaultModelId?: string;
   organizationId?: string;
@@ -107,7 +109,7 @@ export class OpenAIImageProvider implements IImageProvider {
   public defaultModelId?: string;
 
   private config!: Required<Pick<OpenAIImageProviderConfig, 'apiKey'>> & OpenAIImageProviderConfig;
-  private keyPool!: ApiKeyPool;
+  private keyPool!: OpenAIKeyPool;
 
   async initialize(config: Record<string, unknown>): Promise<void> {
     const apiKey = typeof config.apiKey === 'string' ? config.apiKey.trim() : '';
@@ -115,21 +117,22 @@ export class OpenAIImageProvider implements IImageProvider {
       throw new Error('OpenAI image provider requires apiKey.');
     }
 
-    this.keyPool = new ApiKeyPool(apiKey);
+    const strategy = (config.keyPool as OpenAIKeyPoolOptions | undefined)?.strategy;
+    const baseURL = typeof config.baseURL === 'string' && config.baseURL.trim()
+      ? config.baseURL.trim()
+      : OPENAI_BASE_URL;
+    const organizationId = typeof config.organizationId === 'string' && config.organizationId.trim()
+      ? config.organizationId.trim()
+      : undefined;
+    this.keyPool = openAIEndpointKeyPool(apiKey, this.providerId, baseURL, { strategy, organizationId });
     this.config = {
       apiKey,
-      baseURL:
-        typeof config.baseURL === 'string' && config.baseURL.trim()
-          ? config.baseURL.trim()
-          : OPENAI_BASE_URL,
+      baseURL,
       defaultModelId:
         typeof config.defaultModelId === 'string' && config.defaultModelId.trim()
           ? config.defaultModelId.trim()
           : undefined,
-      organizationId:
-        typeof config.organizationId === 'string' && config.organizationId.trim()
-          ? config.organizationId.trim()
-          : undefined,
+      organizationId,
     };
     this.defaultModelId = this.config.defaultModelId;
     this.isInitialized = true;
@@ -181,18 +184,21 @@ export class OpenAIImageProvider implements IImageProvider {
     }
 
     const headers: Record<string, string> = {
-      Authorization: `Bearer ${this.keyPool.next()}`,
       'Content-Type': 'application/json',
     };
     if (this.config.organizationId) headers['OpenAI-Organization'] = this.config.organizationId;
 
-    const response = await fetch(`${this.config.baseURL}/images/generations`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(body),
-    });
+    const payload = JSON.stringify(body);
+    const url = `${this.config.baseURL}/images/generations`;
+    const { response, readErrorText } = await this.keyPool.fetch((key) =>
+      fetch(url, {
+        method: 'POST',
+        headers: { ...headers, Authorization: `Bearer ${key}` },
+        body: payload,
+      })
+    );
     if (!response.ok) {
-      const errorText = await response.text();
+      const errorText = await readErrorText();
       throw new Error(`OpenAI image generation failed (${response.status}): ${errorText}`);
     }
 
@@ -361,20 +367,22 @@ export class OpenAIImageProvider implements IImageProvider {
    */
   private async postEdit(formData: FormData, model: string, what: string): Promise<ImageGenerationResult> {
     const headers: Record<string, string> = {
-      Authorization: `Bearer ${this.keyPool.next()}`,
       // Content-Type is NOT set manually — the browser/Node runtime sets the
       // correct multipart boundary when FormData is used as the body.
     };
     if (this.config.organizationId) headers['OpenAI-Organization'] = this.config.organizationId;
 
-    const response = await fetch(`${this.config.baseURL}/images/edits`, {
-      method: 'POST',
-      headers,
-      body: formData,
-    });
+    const url = `${this.config.baseURL}/images/edits`;
+    const { response, readErrorText } = await this.keyPool.fetch((key) =>
+      fetch(url, {
+        method: 'POST',
+        headers: { ...headers, Authorization: `Bearer ${key}` },
+        body: formData,
+      })
+    );
 
     if (!response.ok) {
-      const errorText = await response.text();
+      const errorText = await readErrorText();
       throw new Error(`${what} failed (${response.status}): ${errorText}`);
     }
 
