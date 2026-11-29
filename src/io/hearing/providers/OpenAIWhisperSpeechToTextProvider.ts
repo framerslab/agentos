@@ -6,7 +6,7 @@ import type {
   SpeechTranscriptionResult,
   SpeechTranscriptionSegment,
 } from '../../speech/types.js';
-import { OpenAIKeyPool, type OpenAIKeyPoolOptions } from '../../../core/providers/OpenAIKeyPool.js';
+import { openAIEndpointKeyPool, type OpenAIKeyPool, type OpenAIKeyPoolOptions } from '../../../core/providers/OpenAIKeyPool.js';
 
 /**
  * Configuration for the {@link OpenAIWhisperSpeechToTextProvider}.
@@ -270,7 +270,14 @@ export class OpenAIWhisperSpeechToTextProvider implements SpeechToTextProvider {
 
   constructor(private readonly config: OpenAIWhisperSpeechToTextProviderConfig) {
     this.fetchImpl = config.fetchImpl ?? fetch;
-    this.keyPool = new OpenAIKeyPool(config.apiKey, this.id, config.keyPool);
+    // Shared by instances on the same keys and endpoint: analyzeVideo() builds a provider for each
+    // call, and a key refused on one call is not sent first again on the next.
+    this.keyPool = openAIEndpointKeyPool(
+      config.apiKey,
+      this.id,
+      config.baseUrl ?? 'https://api.openai.com/v1',
+      config.keyPool
+    );
   }
 
   /**

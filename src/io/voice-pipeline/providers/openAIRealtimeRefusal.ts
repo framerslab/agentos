@@ -2,13 +2,19 @@ import type { IncomingMessage } from 'node:http';
 import { OpenAIConnectionRefusal } from '../../../core/providers/OpenAIKeyPool.js';
 import { classifyKeyFailure } from '../../../core/providers/quotaErrors.js';
 
+/** The most of a refused upgrade's body kept for classification and the error; OpenAI's error envelopes are far smaller. */
+const MAX_REFUSAL_BODY_CHARS = 8 * 1024;
+
 export function readUpgradeRefusal(
   response: IncomingMessage,
   message: (status: number | undefined, body: string) => string,
   reject: (error: Error) => void
 ): void {
   let body = '';
-  response.on('data', (chunk: Buffer | string) => { body += chunk.toString(); });
+  // The rest of the body is still read, so 'end' arrives, but not kept.
+  response.on('data', (chunk: Buffer | string) => {
+    if (body.length < MAX_REFUSAL_BODY_CHARS) body = (body + chunk.toString()).slice(0, MAX_REFUSAL_BODY_CHARS);
+  });
   const rejectRefusal = (error: Error): void => {
     const status = response.statusCode;
     reject(status === undefined ? error : new OpenAIConnectionRefusal(error.message, {
