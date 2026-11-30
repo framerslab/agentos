@@ -679,6 +679,9 @@ describe('MemoryPromptAssembler', () => {
       const trace = makeScoredTrace({ type: 'episodic', createdAt: now * 1_000_000 });
       expect(() => formatMemoryTrace(trace, 'structured', { now })).not.toThrow();
       expect(formatMemoryTrace(trace, 'structured', { now })).not.toMatch(/\d{4}-\d{2}-\d{2}/);
+      // Its age reads as it did before a memory could read as ahead of the turn: no age is told of a time with no date.
+      expect(formatMemoryTrace(trace, 'structured', { now })).toContain('(just now |');
+      expect(formatMemoryTrace(trace, 'narrative', { now })).toMatch(/^just now: /);
       const result = assembleMemoryContext({ totalTokenBudget: 1000, traits: {}, retrievedTraces: [trace] });
       expect(result.includedMemoryIds).toContain(trace.id);
     });

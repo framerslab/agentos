@@ -35,6 +35,8 @@ const LATE = 'Locker key: Mara keeps it inside the green tin on the pantry shelf
 const EARLY = 'Locker key: Theo hid it under the porch mat beside the old bicycle.';
 const FERRY = 'The ferry to the island leaves from pier 3 at dawn.';
 const GUESS = 'The guest likely prefers window seats on long trains.';
+/** A candidate the caller supplies to a recall, stored nowhere. */
+const SUPPLIED = 'Mara moved the tin to the top shelf.';
 const NOTES = [
   'The garden hose hangs on the hook by the shed door.',
   'The spare fuses sit in the drawer under the stove.',
@@ -240,9 +242,24 @@ describe.each(ENGINES)('a memory manager filing and recalling at a given time, o
     expect((await mem.manager.retrieve(QUESTION, NEUTRAL, { scopes: U1 })).retrieved).toEqual([]);
   });
 
-  it('i: an `at` a memory line cannot date (at or before the epoch, or past the last instant a Date holds) is refused by all three calls, naming it', async () => {
+  it('i: an `at` no memory can hold (at or before the epoch, more than a day after the wall clock, or not a whole millisecond) is refused by all three calls, naming it', async () => {
     const { mem } = await memory();
-    for (const bad of [0, -1, Date.UTC(1969, 6, 20), 8.64e15 + 1, 1e16]) {
+    const refused = [
+      0,
+      -1,
+      Date.UTC(1969, 6, 20),
+      // Ahead of the wall clock by more than a day: microseconds passed for milliseconds, a far future, the last
+      // instant a Date holds and past it.
+      WALL + DAY + 1,
+      Date.now() * 1000,
+      8.64e15,
+      8.64e15 + 1,
+      1e16,
+      // Not a whole millisecond: float seconds times 1000, a high-resolution clock.
+      1684540800123.5,
+      MAY_20 + 0.25,
+    ];
+    for (const bad of refused) {
       for (const call of [
         () => file(mem, FERRY, { at: bad }),
         () => mem.manager.retrieve(QUESTION, NEUTRAL, { scopes: U1, at: bad }),
@@ -254,11 +271,11 @@ describe.each(ENGINES)('a memory manager filing and recalling at a given time, o
       }
     }
     expect((await mem.manager.retrieve(QUESTION, NEUTRAL, { scopes: U1 })).retrieved).toEqual([]);
-    // The bound itself is a time a line dates, with its whole date (an expanded year).
-    const last = await file(mem, FERRY, { at: 8.64e15 });
-    expect(last.createdAt).toBe(8.64e15);
-    const block = await mem.manager.assembleForPrompt(QUESTION, 1600, NEUTRAL, { scopes: U1, at: 8.64e15 });
-    expect(lineOf(block.contextText, FERRY)).toContain('just now, +275760-09-13');
+    // A day after the wall clock, the allowance for a host whose clock runs ahead, is still a time a memory holds.
+    const ahead = await file(mem, FERRY, { at: WALL + DAY });
+    expect(ahead.createdAt).toBe(WALL + DAY);
+    const block = await mem.manager.assembleForPrompt(QUESTION, 1600, NEUTRAL, { scopes: U1, at: WALL + DAY });
+    expect(lineOf(block.contextText, FERRY)).toContain('just now, 2026-11-11');
   });
 
   it('j: a recall at a time before a memory was filed says how far ahead the memory lies, never "just now"', async () => {
@@ -278,5 +295,17 @@ describe.each(ENGINES)('a memory manager filing and recalling at a given time, o
     const smaller = await mem.manager.reassembleForBudget!(first, 600);
     expect(smaller.contextText.length).toBeLessThanOrEqual(first.contextText.length);
     expect(lineOf(smaller.contextText, FERRY)).toContain('10 days ago, 2023-05-20');
+  });
+
+  it("k: under hybrid recall, a supplied candidate with no createdAt is dated at the call's time", async () => {
+    const { mem } = await memory({ retrieval: 'hybrid' });
+    await file(mem, FERRY, { at: MAY_20 });
+    const block = await mem.manager.assembleForPrompt(QUESTION, 1600, NEUTRAL, {
+      scopes: U1,
+      at: MAY_30,
+      supplied: [{ id: 's1', text: SUPPLIED, scope: U1[0] }],
+    });
+    expect(lineOf(block.contextText, FERRY)).toContain('10 days ago, 2023-05-20');
+    expect(lineOf(block.contextText, SUPPLIED)).toContain('just now, 2023-05-30');
   });
 });
