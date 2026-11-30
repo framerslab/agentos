@@ -19,8 +19,9 @@
  * `just now`, `Nm ago` and `Nh ago` under a day; from a day on, the number of
  * UTC calendar days between the filed date and the date of `now`, as `Nd ago`
  * under a week and `N days ago` from a week on; then `, YYYY-MM-DD` (for
- * example `26 days ago, 2026-10-13`). Counted in calendar days, the age
- * always agrees with the printed date.
+ * example `26 days ago, 2026-10-13`). A trace filed a minute or more after
+ * `now` reads as ahead of it (`in 5d, 2023-05-30`). Counted in calendar days,
+ * the age always agrees with the printed date.
  *
  * @module agentos/memory/prompt/MemoryFormatters
  */
@@ -84,10 +85,22 @@ const DAY_MS = 86_400_000;
  * The age of a timestamp: `just now`, `Nm ago` and `Nh ago` under a day; from
  * a day on, the UTC calendar days between the timestamp's date and `now`'s
  * date, as `Nd ago` under a week and `N days ago` from a week on, so a model
- * can count days and the age agrees with the date printed beside it.
+ * can count days and the age agrees with the date printed beside it. A
+ * timestamp a minute or more after `now` (a memory filed at a time after the
+ * recall's own) reads the same way ahead: `in Nm`, `in Nh`, `in Nd`,
+ * `in N days`.
  */
 function timeAgo(timestampMs: number, now: number): string {
   const elapsed = now - timestampMs;
+  if (elapsed <= -MINUTE_MS) {
+    const ahead = Math.floor(-elapsed / MINUTE_MS);
+    if (ahead < 60) return `in ${ahead}m`;
+    const hours = Math.floor(ahead / 60);
+    if (hours < 24) return `in ${hours}h`;
+    const days = Math.floor(timestampMs / DAY_MS) - Math.floor(now / DAY_MS);
+    if (days < 7) return `in ${days}d`;
+    return `in ${days} days`;
+  }
   const minutes = Math.floor(elapsed / MINUTE_MS);
   if (minutes < 1) return 'just now';
   if (minutes < 60) return `${minutes}m ago`;
