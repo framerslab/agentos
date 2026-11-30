@@ -778,6 +778,48 @@ describe.each(RUNTIMES)('with %s', (_name, runtime) => {
       expect(merged).toContain('eats millet');
     });
 
+    it.each<[string, Record<string, unknown>]>([
+      ["the soul's mind files the turn (cognitive memory on)", {}],
+      ["the soul's provider files the turn (cognitive memory off)", { cognition: { memory: false } }],
+    ])('a turn sent ahead of the wall clock leaves the next turn at the clock, and the compiles read each turn once: %s', async (_filer, extra) => {
+      const a = await open(extra);
+      const brain = storeBrain(a);
+      const key = keyOf('alice');
+      const session = a.session('s1', { userId: 'alice' });
+      const createdAtOf = async (id: string): Promise<number> =>
+        Number((await brain.get<{ created_at: number | string }>('SELECT created_at FROM memory_traces WHERE brain_id = ? AND id = ?', [brain.brainId, id]))?.created_at);
+      const before = merges().length;
+      await writeOf(await session.send('My canary is named LARK-7.'));
+
+      // Said half a day ahead of this process's clock: a host whose clock runs ahead, within the day `at` allows.
+      const ahead = Date.now() + 43_200_000;
+      const dated = writtenIds(await writeOf(await session.send('My canary sings at dawn.', sentAt(ahead))));
+      expect(dated).toHaveLength(2);
+      for (const id of dated) expect(await createdAtOf(id)).toBe(ahead);
+      await a.memory!.compileWiki({ scopes: [key] });
+
+      // The next turn names no time: its rows carry the clock's time, never one after the turn dated ahead of it.
+      const undated = writtenIds(await writeOf(await session.send('My canary eats millet.')));
+      expect(undated).toHaveLength(2);
+      for (const id of undated) expect(await createdAtOf(id)).toBeLessThan(ahead);
+      await a.memory!.compileWiki({ scopes: [key] });
+
+      // Once the clock has passed the dated turn's time, a compile reads whatever is left.
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(ahead + 1);
+      try {
+        await a.memory!.compileWiki({ scopes: [key] });
+      } finally {
+        clock.mockRestore();
+      }
+      // Every turn reached a compile, and none reached two.
+      const read = merges()
+        .slice(before)
+        .map((call) => JSON.stringify(call.messages));
+      for (const said of ['named LARK-7', 'sings at dawn', 'eats millet']) {
+        expect(read.filter((prompt) => prompt.includes(said))).toHaveLength(1);
+      }
+    });
+
     it('a session whose user id no memory key can be built from files nothing', async () => {
       const managers = managersBuilt();
       const a = await open({}, [reply.text('Hello.'), ...spare()]);

@@ -621,6 +621,26 @@ describe.each(STORES)('the compile per scope on %s', (store) => {
     expect(compiledAt.get(B)).toBe(b1.createdAt);
   });
 
+  it("keeps every id that writers at once name for a scope's next compile", async () => {
+    const { memory, brain } = await open(store);
+    await memory.remember('Alice likes tea.', { scope: 'conversation', scopeId: A });
+    const listed = async (): Promise<string[]> => {
+      const row = await brain.get<{ rebuild_sources: string | null }>(
+        'SELECT rebuild_sources FROM memory_scopes WHERE brain_id = ? AND scope = ? AND scope_id = ?',
+        [brain.brainId, 'conversation', A],
+      );
+      return (JSON.parse(row?.rebuild_sources ?? '[]') as string[]).slice().sort();
+    };
+
+    // Three writers at once: none loses an id another added.
+    await Promise.all(['mt-one', 'mt-two', 'mt-three'].map((id) => memory.addRebuildSources(A, [id])));
+    expect(await listed()).toEqual(['mt-one', 'mt-three', 'mt-two']);
+
+    // Once more, onto a list that holds ids already: each id once.
+    await Promise.all(['mt-two', 'mt-four'].map((id) => memory.addRebuildSources(A, [id])));
+    expect(await listed()).toEqual(['mt-four', 'mt-one', 'mt-three', 'mt-two']);
+  });
+
   it('two compiles at once send the traces of a scope to the model once', async () => {
     const { memory } = await open(store);
     let release!: () => void;
