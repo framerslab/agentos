@@ -20,7 +20,9 @@
  * UTC calendar days between the filed date and the date of `now`, as `Nd ago`
  * under a week and `N days ago` from a week on; then `, YYYY-MM-DD` (for
  * example `26 days ago, 2026-10-13`; a year past 9999 in ISO's expanded form,
- * `+275760-09-13`). A trace filed a minute or more after
+ * `+275760-09-13`). A stored time with no calendar date, at or before the
+ * epoch or past the last instant a Date holds, shows its age alone. A trace
+ * filed a minute or more after
  * `now` reads as ahead of it (`in 5d, 2023-05-30`). Counted in calendar days,
  * the age always agrees with the printed date.
  *
