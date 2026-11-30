@@ -190,8 +190,11 @@ export class GeminiBatchTTS implements IBatchTTS {
   private async request(key: string, body: string): Promise<InteractionResponse> {
     let response: Response;
     let result: InteractionResponse | undefined;
+    // Called as a plain function: browsers and Workers refuse a fetch whose `this`
+    // is another object ("Illegal invocation"), as a call through this.fetchImpl would be.
+    const fetchImpl = this.fetchImpl;
     try {
-      response = await this.fetchImpl(this.endpoint, {
+      response = await fetchImpl(this.endpoint, {
         method: 'POST',
         headers: { 'x-goog-api-key': key, 'Content-Type': 'application/json' },
         body,
