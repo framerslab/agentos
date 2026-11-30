@@ -166,7 +166,7 @@ const clip = await tts.synthesize('Take your time. We have all night.', {
 });
 ```
 
-This provider always returns a 24 kHz mono PCM16 WAV. The result also contains duration from the WAV data chunk and token usage. Emotion, delivery, and pace become a style annotation. Matching emphasis, pauses, and vocal reactions become inline cues. `appliedDirection` lists the fields that affected the request. With a comma-separated key pool, the provider tries another available key once after a quota failure. Without a `fetchImpl` it uses the runtime's global `fetch`, so it runs in Node, browsers and Workers alike; a `fetchImpl` passed in is called as a plain function, so the global `fetch` itself can be passed.
+This provider always returns a 24 kHz mono PCM16 WAV. The result also contains duration from the WAV data chunk and token usage. Emotion, delivery, and pace become a style annotation. Matching emphasis, pauses, and vocal reactions become inline cues. `appliedDirection` lists the fields that affected the request. With a comma-separated key pool, the provider tries another available key once after a quota failure. Without a `fetchImpl` it calls the runtime's global `fetch`. A `fetchImpl` passed in is called as a plain function, so the global `fetch` itself can be passed, even where `fetch` refuses another `this`. The result's `audio` is a Node `Buffer`, so the provider needs a runtime with a global `Buffer`.
 
 ### OpenAI Realtime TTS
 
