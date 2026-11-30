@@ -553,8 +553,11 @@ export interface SessionSendOptions<S extends ZodType | undefined = undefined> {
   budget?: SpendBudget | SpendBudgetOptions;
   /**
    * Text from the host for this reply only, with `runtime: 'gmi'`, on the contract `AgentOSInput.applicationNote` has on
-   * the full runtime. It rides the newest user message in the application note (`APPLICATION_NOTE_FRAME`), before the
-   * memory block, in each request the turn's own model calls send: every step of its tool loop and every fallback hop.
+   * the full runtime. It rides the newest user message in the application note (`APPLICATION_NOTE_FRAME`) in each
+   * request the turn's own model calls send: every step of its tool loop and every fallback hop. On the turn's first
+   * request it comes before the memory block and the person's words; a request after a tool's result carries it alone,
+   * as a user message of its own after that result. A `memoryProvider`'s `<memory_recall>` message stays a user message
+   * of its own, right before the turn's own message on each request.
    * It never enters the system prompt, the session's history, the memory block's share or the traces the turn files,
    * and it is never cut to fit: a note larger than a fallback model's context is that provider's refusal, so size it
    * for the smallest model the turn may reach. Leading and trailing whitespace is trimmed; a blank note sends nothing.
