@@ -46,10 +46,8 @@ import type { ChatMessage } from '../../core/llm/providers/IProvider';
 import { globalLLMProviderHealth } from '../../core/safety/LLMProviderHealthRegistry';
 import { reply, script, type ProviderScript } from './helpers/stubProviders';
 
-/** A send's options, with the turn's time. */
-type SendOptions = SessionSendOptions & { at?: number };
-/** A stream's options, with the turn's time. */
-type StreamOptions = NonNullable<Parameters<AgentSession['stream']>[1]> & { at?: number };
+/** A stream's options. */
+type StreamOptions = NonNullable<Parameters<AgentSession['stream']>[1]>;
 
 const POSTGRES_URL = process.env.AGENTOS_TEST_POSTGRES_URL;
 /** The key of every agent built here, and the brain id of a SQLite store. */
@@ -237,7 +235,7 @@ interface Turn {
 /** Sends one turn through `via`; returns the reply's text and the turn's recall record. */
 async function turnOf(session: AgentSession, turn: Turn, via: Via): Promise<{ text: string; memoryRecall: MemoryRecallCapture | undefined }> {
   if (via === 'send') {
-    const options: SendOptions = turn.at === undefined ? {} : { at: turn.at };
+    const options: SessionSendOptions = turn.at === undefined ? {} : { at: turn.at };
     const result = await session.send(turn.text, options);
     return { text: result.text, memoryRecall: result.memoryRecall };
   }
@@ -461,7 +459,7 @@ describe.each(ENGINES)("a session turn's own time on agent({ runtime: 'gmi' }), 
           const session = a.session('user-1');
           for (const value of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, '2023-05-20']) {
             if (via === 'send') {
-              await expect(session.send(STATEMENT, { at: value } as unknown as SendOptions)).rejects.toThrow(/`at`/);
+              await expect(session.send(STATEMENT, { at: value } as unknown as SessionSendOptions)).rejects.toThrow(/`at`/);
             } else {
               expect(() => session.stream(STATEMENT, { at: value } as unknown as StreamOptions)).toThrow(/`at`/);
             }

@@ -8,6 +8,7 @@
 import type { MemoryHookContext } from '../agent.js';
 import { DEFAULT_ANONYMOUS_USER_IDS } from '../../cognition/learning/types.js';
 import { memoryLog } from '../../cognition/memory/log.js';
+import { eventTimeOf } from '../../cognition/memory/core/eventTime.js';
 
 /**
  * The user a session's options name. Undefined when they name none, and for an anonymous id (`system`, `anonymous`,
@@ -36,14 +37,18 @@ export function isAnonymousUserId(userId: string, anonymousUserIds: readonly str
   return Array.isArray(anonymousUserIds) && anonymousUserIds.some((other) => typeof other === 'string' && other.trim() === id);
 }
 
-/** The context of one session turn, or of one one-shot call, whose own id is its session and its subject. */
+/**
+ * The context of one session turn, or of one one-shot call, whose own id is its session and its subject. `at`, the
+ * time a session turn's words were said, is on the context only when the turn named one.
+ */
 export function memoryHookContextOf(input: {
   sessionId: string;
   namedUser?: string;
   agentId?: string;
   call: 'session' | 'one-shot';
+  at?: number;
 }): MemoryHookContext {
-  const { sessionId, namedUser, agentId, call } = input;
+  const { sessionId, namedUser, agentId, call, at } = input;
   return {
     sessionId,
     userId: namedUser ?? sessionId,
@@ -51,5 +56,22 @@ export function memoryHookContextOf(input: {
     ...(namedUser !== undefined ? { providerUserId: namedUser } : {}),
     ...(agentId !== undefined ? { agentId } : {}),
     call,
+    ...(at !== undefined ? { at } : {}),
   };
+}
+
+/**
+ * The time a session turn names (`at` on `AgentSession.send()` and `stream()`), checked before the turn starts, by
+ * the rule the cognitive memory manager holds its own `at` to: a whole number of Unix milliseconds after the epoch, and
+ * no more than a day after the wall clock.
+ *
+ * @param options - The send's or the stream's options.
+ * @param method - The method that took them, named in the error.
+ * @returns The time, or `undefined` when the turn names none.
+ * @throws {TypeError} For an `at` that is not a finite number, naming `at`.
+ * @throws {RangeError} For a finite `at` that is not a whole number, is at or before the epoch, or lies more than a day
+ *   after the wall clock, naming `at`.
+ */
+export function sessionTurnTimeOf(options: { at?: unknown } | undefined, method: 'send' | 'stream'): number | undefined {
+  return eventTimeOf(options?.at, `AgentSession.${method}`);
 }

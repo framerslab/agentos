@@ -64,7 +64,7 @@ import { LAUNCH_AGENCY_TOOL_NAME, MIN_LAUNCH_TOKENS, resolveLaunchLimits, type A
 import { createGmiLaunchTool } from './runtime/agencyLaunch/gmiLaunchTool.js';
 import { resolveCognition, type ResolvedCognition } from './runtime/gmiCognition.js';
 import { agentStableIdOf, personaFromAgentOptions, stablePersonaIdOf } from './runtime/gmiPersona.js';
-import { memoryHookContextOf, namedSessionUser } from './runtime/memorySubject.js';
+import { memoryHookContextOf, namedSessionUser, sessionTurnTimeOf } from './runtime/memorySubject.js';
 import { warnSoulBesideSystemBlocks, withOneSoulWarning } from './runtime/soulLoadWarning.js';
 import { soulLog } from '../cognition/substrate/personas/soulLog.js';
 import { soulAgentIdOf } from '../cognition/substrate/personas/SoulLoader.js';
@@ -1443,8 +1443,9 @@ export function gmi(opts: GmiOptions): GmiHandle {
       // A souled agent sends it only when its host opts in (sendUserIdToProvider), a seat's turn included, and so does
       // the seat of a team such an agent's turn launched.
       const withheldUser = (soulStore !== undefined && !soulStore.sendUserIdToProvider) || seat?.withholdUserId === true;
-      const deps = (source: 'agent.session.send' | 'agent.session.stream', sendOpts?: unknown): GmiSessionDeps => {
-        const memoryHook = memoryHookContextOf({ sessionId, namedUser: hookUser, agentId: agentStableId, call: 'session' });
+      const deps = (source: 'agent.session.send' | 'agent.session.stream', sendOpts?: unknown, at?: number): GmiSessionDeps => {
+        // The hooks, the soul's view of the turn and its tools' subject see the time the turn names, when it names one.
+        const memoryHook = memoryHookContextOf({ sessionId, namedUser: hookUser, agentId: agentStableId, call: 'session', at });
         // A souled agent's view of its memory rules for the turn, by the context its hooks share; a seat's turn has none.
         const soulMemory = soulStore && !seat ? soulStore.forTurn(memoryHook) : undefined;
         return {
@@ -1555,6 +1556,8 @@ export function gmi(opts: GmiOptions): GmiHandle {
         elapsedMs: (): number => Math.max(0, Date.now() - startedAt),
         send: async (input: MessageContent, sendOpts?: SessionSendOptions<GmiTurnOptions['responseSchema']>) => {
           refuseGuards(sendOpts);
+          // The time the turn's words were said; a time it refuses starts no turn.
+          const at = sessionTurnTimeOf(sendOpts, 'send');
           const callerSignal = sendOpts?.abortSignal;
           // A send whose signal has already aborted starts no turn.
           callerSignal?.throwIfAborted();
@@ -1571,7 +1574,7 @@ export function gmi(opts: GmiOptions): GmiHandle {
           // agent()'s send does, and a failure that came before the stop keeps
           // its own error (sendGmiTurn decides when the turn's failure is
           // recorded); a turn that close() alone ended keeps the GMI's error.
-          return sendGmiTurn(deps('agent.session.send', sendOpts), input, {
+          return sendGmiTurn(deps('agent.session.send', sendOpts, at), input, {
             options,
             responseSchema: sendOpts?.responseSchema,
             schemaName: sendOpts?.schemaName,
@@ -1583,21 +1586,26 @@ export function gmi(opts: GmiOptions): GmiHandle {
             ...(sendOpts?.guards ? { guards: sendOpts.guards } : {}),
             // The host's note rides each request of the turn and is kept nowhere.
             ...(sendOpts?.applicationNote !== undefined ? { applicationNote: sendOpts.applicationNote } : {}),
+            // The turn's memory files and recalls at its time.
+            ...(at !== undefined ? { at } : {}),
             ...seatTurnOf(sendOpts),
           });
         },
         // As in send(), the turn takes the caller's budget and the gate, tool names and hooks a seat puts on its calls.
         stream: (
           input: MessageContent,
-          streamOpts?: { abortSignal?: AbortSignal; budget?: SpendBudget | SpendBudgetOptions; guards?: GenerateTextOptions['guards']; applicationNote?: string },
+          streamOpts?: { abortSignal?: AbortSignal; budget?: SpendBudget | SpendBudgetOptions; guards?: GenerateTextOptions['guards']; applicationNote?: string; at?: number },
         ) => {
           refuseGuards(streamOpts);
-          return streamGmiTurn(deps('agent.session.stream', streamOpts), input, {
+          // Thrown when called, as a refused guard is.
+          const at = sessionTurnTimeOf(streamOpts, 'stream');
+          return streamGmiTurn(deps('agent.session.stream', streamOpts, at), input, {
             abortSignal: turnSignal(streamOpts?.abortSignal),
             ...(streamOpts?.abortSignal ? { callerSignal: streamOpts.abortSignal } : {}),
             budget: turnBudget(streamOpts?.budget),
             ...(streamOpts?.guards ? { guards: streamOpts.guards } : {}),
             ...(streamOpts?.applicationNote !== undefined ? { applicationNote: streamOpts.applicationNote } : {}),
+            ...(at !== undefined ? { at } : {}),
             ...seatTurnOf(streamOpts),
           });
         },

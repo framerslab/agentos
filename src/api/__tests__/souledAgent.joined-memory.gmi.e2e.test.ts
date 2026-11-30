@@ -122,7 +122,7 @@ const lines = (event: string) => events.filter((line) => line.event === event);
 
 const keyOf = (id: string) => conversationScopeKey('aria-1', { kind: 'user', id });
 /** A send's options naming the time its words were said. */
-const sentAt = (at: number): SessionSendOptions & { at?: number } => ({ at });
+const sentAt = (at: number): SessionSendOptions => ({ at });
 
 let replyNo = 0;
 /** Replies to spare, each with words of its own: the store keeps one trace for a text a person's memory already holds. */

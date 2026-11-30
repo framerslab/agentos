@@ -616,14 +616,17 @@ const PAGE_TAG = 'page:';
 interface RecallLine {
   /** The trace id of a recalled message. A wiki note is identified by its page. */
   id?: string;
-  /** `[user, 26 days ago, 2026-10-14] `: who spoke it and when it was stored; ends with a space. Empty when dropped. */
+  /** `[user, 26 days ago, 2026-10-14] `: who spoke it and when it was said; ends with a space. Empty when dropped. */
   prefix: string;
   content: string;
   /** Who spoke it, or `note` for a chunk of a wiki page; undefined when no speaker was recorded. */
   speaker?: 'user' | 'assistant' | 'note';
   /** The page id of a chunk of a wiki page. */
   page?: string;
-  /** When it was stored, as its label shows it (`26 days ago, 2026-10-14`). */
+  /**
+   * When it was said, as its label shows it (`26 days ago, 2026-10-14`): the row's time, measured from the recalling
+   * turn's time.
+   */
   when: string;
 }
 
@@ -641,9 +644,10 @@ function speakerIn(metadata: string | undefined): Speaker | undefined {
 
 /**
  * The label a recalled trace's line opens with: who spoke it (`user` or `assistant`, as the observer recorded it, or
- * `note` and the page id for a chunk of a wiki page) and when it was stored, in the memory block's wording
- * (`26 days ago, 2026-10-14`). A trace with no speaker, such as one stored before speakers were recorded, has the date
- * alone.
+ * `note` and the page id for a chunk of a wiki page) and when it was said, in the memory block's wording
+ * (`26 days ago, 2026-10-14`), its age measured from `now`, the recalling turn's time. A row's time is the time its
+ * turn named (`MemoryHookContext.at`), else the time it was stored. A trace with no speaker, such as one stored before
+ * speakers were recorded, has the date alone.
  */
 function recallPrefix(trace: { createdAt: number }, speaker: string | undefined, now: number): string {
   const when = formatMemoryAge(trace.createdAt, now);
@@ -2134,7 +2138,8 @@ export async function souledAgent(opts: SouledAgentOptions): Promise<SouledAgent
       }
       // The whole write, its policy and its screening with it, runs on the subject's chain, and close() waits for it.
       // The user's message and the reply alike go under the subject's key. Who spoke goes in the trace's metadata:
-      // outside its text and its tags, which full-text search reads.
+      // outside its text and its tags, which full-text search reads. A turn that names its time files at it.
+      const at = context.at;
       return onSubject(scopeId, () =>
         fileTurn(
           role,
@@ -2142,8 +2147,8 @@ export async function souledAgent(opts: SouledAgentOptions): Promise<SouledAgent
           context,
           subject,
           scopeId,
-          (filed) =>
-            memory.remember(filed, {
+          async (filed) => {
+            const trace = await memory.remember(filed, {
               type: 'episodic',
               scope: 'conversation',
               scopeId,
@@ -2152,7 +2157,20 @@ export async function souledAgent(opts: SouledAgentOptions): Promise<SouledAgent
                 subject: { kind: subject.kind, id: subject.id },
                 ...(subject.kind === 'user' ? { turnUserId: subject.id } : {}),
               },
-            }),
+              ...(at !== undefined ? { createdAt: at } : {}),
+            });
+            // A row dated at or before its key's compile watermark is named for the key's next compile, as the mind's
+            // are; one stored at the clock is stamped after the last compile read. The trace is stored: a failure here
+            // is the provider's, and leaves the row written.
+            if (at !== undefined) {
+              try {
+                await namedForNextCompile(scopeId, trace.id);
+              } catch (err) {
+                reportObserveFailure(provider, err);
+              }
+            }
+            return trace;
+          },
           async (trace) => {
             await memory.deleteTraces([trace.id]);
           },
@@ -2197,7 +2215,8 @@ export async function souledAgent(opts: SouledAgentOptions): Promise<SouledAgent
       // Best match first across the two reads; a score that is not a number ranks last.
       const rank = (score: number): number => (Number.isFinite(score) ? score : 0);
       const scored = [...own, ...shared].sort((a, b) => rank(b.score) - rank(a.score));
-      const now = Date.now();
+      // Each row's age is measured from the turn's own time, when it names one.
+      const now = context?.at ?? Date.now();
       // A recalled trace carries no metadata, so each one's speaker is read from its stored record.
       const lines: RecallLine[] = await Promise.all(
         scored.map(async ({ trace }) => {

@@ -48,7 +48,7 @@ const DETAIL = 'metadata+text';
 const MAY_20 = Date.UTC(2023, 4, 20, 10, 0, 0);
 const MAY_30 = Date.UTC(2023, 4, 30, 10, 0, 0);
 /** A send's options naming the time its words were said. */
-const sentAt = (at: number): SessionSendOptions & { at?: number } => ({ at });
+const sentAt = (at: number): SessionSendOptions => ({ at });
 
 let serial = 0;
 let dir: string;

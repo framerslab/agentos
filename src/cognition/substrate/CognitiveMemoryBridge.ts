@@ -55,6 +55,12 @@ export interface CognitiveMemoryTurnScope {
   organizationId?: string;
   /** The high-level session's key within `user`, in a form distinct from any named user's key. @internal */
   sessionUserScopeId?: string;
+  /**
+   * The time the turn's words were said, in Unix milliseconds (`GMITurnInput.metadata.turnTime`): the recall scores,
+   * records its accesses and dates the block's lines from it, and a block asked for again for a smaller model hop keeps
+   * it. Unset, the recall runs now.
+   */
+  at?: number;
   /** Where a learning layer exists: the turn's scope ids, which take the place of the lists below. */
   learning?: CognitiveMemoryTurnLearning;
   /**
@@ -182,6 +188,11 @@ export interface CognitiveMemoryEncodeOptions {
    * @internal
    */
   soul?: SoulTurnMemory;
+  /**
+   * The time the content was said, in Unix milliseconds: the trace's `createdAt`, `provenance.sourceTimestamp` and first
+   * `lastAccessedAt`, through the manager's own `at`, on every manager, a souled agent's mind included. Unset, now.
+   */
+  at?: number;
 }
 
 
@@ -241,7 +252,7 @@ export class CognitiveMemoryBridge {
    */
   private readonly turns = new WeakMap<
     AssembledMemoryContext,
-    { query: string; scopes: Array<{ scope: MemoryScope; scopeId: string }>; skipReconsolidation: boolean }
+    { query: string; scopes: Array<{ scope: MemoryScope; scopeId: string }>; skipReconsolidation: boolean; at?: number }
   >();
 
   /**
@@ -523,12 +534,14 @@ export class CognitiveMemoryBridge {
       }
       // On a souled agent's mind, what the recall reads drifts only where the turn's answer says it may.
       const skipReconsolidation = this.isMindManager() && turn?.soulAnswer?.reconsolidation !== true;
+      // The turn's own time, when it names one: the recall's clock and the block's.
+      const at = turn?.at;
       // The manager's recall.budget.totalTokens, 6400 when unset: the whole block, its preamble included.
       const context = await this.cognitiveMemory.assembleForPrompt(
         query,
         recallBudgetTokens(this.recallConfig()),
         this.getPadState(),
-        { scopes, ...(skipReconsolidation ? { skipReconsolidation: true } : {}) },
+        { scopes, ...(skipReconsolidation ? { skipReconsolidation: true } : {}), ...(at !== undefined ? { at } : {}) },
       );
       // Changed in place: the manager renders this context again for a model hop by the object it returned.
       this.hideUserTag(context);
@@ -551,7 +564,7 @@ export class CognitiveMemoryBridge {
           ...(this.recallConfig()?.traceIds === true ? { includedMemoryIds: context.includedMemoryIds } : {}),
         });
       }
-      this.turns.set(context, { query, scopes, skipReconsolidation });
+      this.turns.set(context, { query, scopes, skipReconsolidation, ...(at !== undefined ? { at } : {}) });
       return context;
     } catch (error: unknown) {
       // The error's class name only: a manager's, a vector store's or a full-text error can quote the turn's words.
@@ -584,7 +597,7 @@ export class CognitiveMemoryBridge {
    * which is never changed. A hop whose budget holds it gets a copy whose capture names the hop; a hop whose budget is
    * smaller gets the block rendered again at `budget.effective`, through the manager's `reassembleForBudget` (no
    * retrieval, no embedding call), else, for a manager without that method, through `assembleForPrompt` again at that
-   * budget with the turn's query and scopes. A `reassembleForBudget` that rejects is not followed by a second recall. A budget whose inputs were not valid leaves the block as it is, with one
+   * budget with the turn's query, scopes and time. A `reassembleForBudget` that rejects is not followed by a second recall. A budget whose inputs were not valid leaves the block as it is, with one
    * `memory.recall.budget_clamped` line (`invalid`); a clamp writes one (`prompt_share`, `fixed_prompt` or `zero_remaining`), and a
    * budget of 0 also one `memory.recall.allocation_exhausted`.
    *
@@ -624,6 +637,7 @@ export class CognitiveMemoryBridge {
         next = await this.cognitiveMemory.assembleForPrompt(turn.query, budget.effective, this.getPadState(), {
           scopes: turn.scopes,
           ...(turn.skipReconsolidation ? { skipReconsolidation: true } : {}),
+          ...(turn.at !== undefined ? { at: turn.at } : {}),
         });
       }
       const shown = stamped(next, true);
@@ -683,6 +697,7 @@ export class CognitiveMemoryBridge {
         sourceType: options.sourceType,
         tags: options.tags ?? this.buildTags(options.role),
         ...(learning?.turnUserId ? { turnUserId: learning.turnUserId } : {}),
+        ...(options.at !== undefined ? { at: options.at } : {}),
       });
     try {
       if (!learning?.guard) {
@@ -736,6 +751,8 @@ export class CognitiveMemoryBridge {
    * for as long as its model call runs. On any other manager the view is not used, both sides are awaited as described
    * above, and this resolves to undefined.
    *
+   * Both sides are filed at the turn's own time (`turnInput.metadata.turnTime`) when it names one, and now otherwise.
+   *
    * @param turnInput - The turn's input payload.
    * @param responseText - The assistant's generated response text.
    * @param learning - Where a learning layer exists: both are filed under the turn's own user scope id, each through
@@ -751,7 +768,10 @@ export class CognitiveMemoryBridge {
   ): Promise<{ write: Promise<MemoryWriteRecord> } | undefined> {
     const inputText = this.stringifyTurnContent(turnInput.content);
     const userCtx = this.getUserContext();
-    const filing = learning ? { learning } : {};
+    // The time the turn's words were said, when it names one: both sides are filed at it.
+    const turnTime = turnInput.metadata?.turnTime;
+    const dated = turnTime !== undefined ? { at: turnTime } : {};
+    const filing = learning ? { learning, ...dated } : dated;
     const filesInput =
       inputText !== null &&
       (turnInput.type === GMIInteractionType.TEXT || turnInput.type === GMIInteractionType.MULTIMODAL_CONTENT);
@@ -760,12 +780,12 @@ export class CognitiveMemoryBridge {
       // Both are started here, in order, so the person's chain runs the message before the reply.
       const sides: Array<Promise<MemoryWriteEntry>> = [];
       if (filesInput) {
-        sides.push(this.fileThroughSoul(inputText, { type: 'episodic', sourceType: 'user_statement', role: 'user' }, soul));
+        sides.push(this.fileThroughSoul(inputText, { type: 'episodic', sourceType: 'user_statement', role: 'user', ...dated }, soul));
       }
       // A view whose session decides the reply files the reply the session keeps, which a hook may give a turn whose
       // model wrote nothing.
       if (responseText.trim() || soul.keptReply === true) {
-        sides.push(this.fileThroughSoul(responseText, { type: 'semantic', sourceType: 'agent_inference', role: 'assistant' }, soul));
+        sides.push(this.fileThroughSoul(responseText, { type: 'semantic', sourceType: 'agent_inference', role: 'assistant', ...dated }, soul));
       }
       return { write: memoryWriteRecordOf(sides) };
     }
@@ -835,6 +855,7 @@ export class CognitiveMemoryBridge {
         tags,
         filing: filing.filing,
         ...(filing.turnUserId ? { turnUserId: filing.turnUserId } : {}),
+        ...(options.at !== undefined ? { at: options.at } : {}),
       });
       kept = { text: filing.text, pad: filedPad };
       return trace;

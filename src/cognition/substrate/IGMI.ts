@@ -403,6 +403,16 @@ export interface GMITurnInput {
      */
     soulMemory?: SoulTurnMemory;
     /**
+     * The time this turn's words were said, in Unix milliseconds (a session's `send()` and `stream()` set it from
+     * their `at`). The GMI's cognitive memory recalls at it before the turn's first model call, dates the memory block's
+     * lines from it (a fallback hop's block too), and files the turn's two sides at it: their `createdAt`,
+     * `provenance.sourceTimestamp` and first `lastAccessedAt`. Unset, the turn runs now. The memory manager refuses a
+     * value that is not a whole number of milliseconds after the epoch and no more than a day after the wall clock; the
+     * turn's recall and filing then trace the failure and go on without memory. It is not
+     * {@link GMITurnInput.timestamp}, which the GMI does not read.
+     */
+    turnTime?: number;
+    /**
      * The launched team this turn's GMI sits in (`launch_agency`): the launch, the seat's role and the team's level.
      * The GMI hands each tool call of the turn a frozen copy in `sessionData.agencyLaunch`, where a launch from that
      * call reads its parent; a tool continuation that names none keeps the frame of the turn it continues.

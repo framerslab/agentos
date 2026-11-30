@@ -438,12 +438,8 @@ describe.each(runtimes)("a session's stream, on %s", (_name, runtime) => {
 
 /** The time a host files a past turn at: 20 May 2023, 10:00 UTC. */
 const SAID_AT = Date.UTC(2023, 4, 20, 10, 0, 0);
-/** A send's options, with the turn's time. */
-type SendWithAt = SessionSendOptions & { at?: number };
-/** A stream's options, with the turn's time. */
-type StreamWithAt = NonNullable<Parameters<AgentSession['stream']>[1]> & { at?: number };
-/** What a hook is told, with the turn's time. */
-type DatedContext = MemoryHookContext & { at?: number };
+/** A stream's options. */
+type StreamOptions = NonNullable<Parameters<AgentSession['stream']>[1]>;
 
 describe.each(runtimes)("a session turn's own time, on %s", (_name, runtime) => {
   it('a send that names a time tells both hooks that time; a send that names none tells them none', async () => {
@@ -451,7 +447,7 @@ describe.each(runtimes)("a session turn's own time, on %s", (_name, runtime) => 
     script('openai', k, { whole: true, replies: [reply.text('Noted.'), reply.text('Noted again.')] });
     const { provider, calls, observed } = recorder();
     const session = agent(stubbed(k, { ...runtime, name: 'Aria', memoryProvider: provider })).session('s1', { userId: 'ana' });
-    const dated: SendWithAt = { at: SAID_AT };
+    const dated: SessionSendOptions = { at: SAID_AT };
     await session.send('My canary is named LARK-7.', dated);
     await vi.waitFor(() => expect(observed()).toHaveLength(2));
     expect(calls.map((call) => call.hook)).toEqual(['getContext', 'observe', 'observe']);
@@ -463,7 +459,7 @@ describe.each(runtimes)("a session turn's own time, on %s", (_name, runtime) => 
     await session.send('It sings at dawn.');
     await vi.waitFor(() => expect(observed()).toHaveLength(2));
     for (const call of calls) {
-      expect((call.context as DatedContext).at).toBeUndefined();
+      expect(call.context?.at).toBeUndefined();
       expect(call.context).not.toHaveProperty('at');
     }
   });
@@ -472,17 +468,17 @@ describe.each(runtimes)("a session turn's own time, on %s", (_name, runtime) => 
     const k = key();
     script('openai', k, { whole: true, replies: [reply.text('Streamed.')] });
     const { provider, calls, observed } = recorder();
-    const dated: StreamWithAt = { at: SAID_AT };
+    const dated: StreamOptions = { at: SAID_AT };
     const result = agent(stubbed(k, { ...runtime, name: 'Aria', memoryProvider: provider })).session('s1', { userId: 'ana' }).stream('Hi.', dated);
     for await (const _part of result.textStream) { /* drain */ }
     expect(await result.text).toBe('Streamed.');
     await vi.waitFor(() => expect(observed()).toHaveLength(2));
     expect(calls.map((call) => call.hook)).toEqual(['getContext', 'observe', 'observe']);
-    for (const call of calls) expect((call.context as DatedContext).at).toBe(SAID_AT);
+    for (const call of calls) expect(call.context?.at).toBe(SAID_AT);
   });
 
   it('nothing else of the turn changes: a dated send makes the request an undated one makes, and both are observed alike', async () => {
-    const sent = async (options?: SendWithAt) => {
+    const sent = async (options?: SessionSendOptions) => {
       const k = key();
       const s = script('openai', k, { whole: true, replies: [reply.text('Noted.')] });
       const { provider, observed } = recorder({ contextText: 'RECALL-likes-tea' });
@@ -506,8 +502,8 @@ describe.each(runtimes)("a session turn's own time, on %s", (_name, runtime) => 
     const s = script('openai', k, { whole: true, replies: [reply.text('Never sent.'), reply.text('Never sent.')] });
     const { provider, calls } = recorder();
     const session = agent(stubbed(k, { ...runtime, memoryProvider: provider })).session('s1');
-    await expect(session.send('Hi.', { at: value } as unknown as SendWithAt)).rejects.toThrow(/`at`/);
-    expect(() => session.stream('Hi.', { at: value } as unknown as StreamWithAt)).toThrow(/`at`/);
+    await expect(session.send('Hi.', { at: value } as unknown as SessionSendOptions)).rejects.toThrow(/`at`/);
+    expect(() => session.stream('Hi.', { at: value } as unknown as StreamOptions)).toThrow(/`at`/);
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(calls).toEqual([]);
     expect(s.seen).toEqual([]);
