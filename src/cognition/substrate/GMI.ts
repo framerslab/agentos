@@ -3502,6 +3502,8 @@ export class GMI implements IGMI {
             ...(options?.toolCallGate ? { toolCallGate: options.toolCallGate } : {}),
             // the note of the turn the results continue, which the caller keeps: this GMI keeps none between calls
             ...(options?.applicationNote ? { applicationNote: options.applicationNote } : {}),
+            // and that turn's time, at which the continuation files its reply
+            ...(options?.turnTime !== undefined ? { turnTime: options.turnTime } : {}),
             ...(options?.preferredModelId || options?.preferredProviderId
               ? {
                   options: {

@@ -177,6 +177,12 @@ export interface GMIToolResultOptions {
    * Unset, they carry none.
    */
   applicationNote?: string;
+  /**
+   * The time the turn it continues was said (that turn's `GMITurnInput.metadata.turnTime`), in Unix milliseconds: the
+   * continuation's reply is filed at it, so one turn's memories carry one time. The GMI keeps no turn's time between
+   * calls; unset, the reply is filed now.
+   */
+  turnTime?: number;
 }
 
 /**
@@ -408,7 +414,9 @@ export interface GMITurnInput {
      * lines from it (a fallback hop's block too), and files the turn's two sides at it: their `createdAt`,
      * `provenance.sourceTimestamp` and first `lastAccessedAt`. Unset, the turn runs now. The memory manager refuses a
      * value that is not a whole number of milliseconds after the epoch and no more than a day after the wall clock; the
-     * turn's recall and filing then trace the failure and go on without memory. It is not
+     * turn's recall and filing then trace the failure and go on without memory. A tool continuation through
+     * `handleToolResult()` or `handleToolResults()` files its reply at the time its options name
+     * ({@link GMIToolResultOptions.turnTime}), since the GMI keeps no turn's time between calls. It is not
      * {@link GMITurnInput.timestamp}, which the GMI does not read.
      */
     turnTime?: number;

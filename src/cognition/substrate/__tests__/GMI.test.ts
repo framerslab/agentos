@@ -383,7 +383,7 @@ describe('GMI Core Functionality', () => {
   it("handleToolResults carries the continued turn's time into its continuation, and a continuation without one names none", async () => {
     const run = vi.spyOn(gmi, 'processTurnStream');
     const turnTime = Date.UTC(2023, 4, 20, 10, 0, 0);
-    const dated: GMIToolResultOptions & { turnTime?: number } = { turnTime };
+    const dated: GMIToolResultOptions = { turnTime };
 
     (gmi as any).state = GMIPrimeState.AWAITING_TOOL_RESULT;
     (gmi as any).reasoningTrace.turnId = 'tool-turn-dated';
