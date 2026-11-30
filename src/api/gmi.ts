@@ -470,6 +470,28 @@ function seatTurnOf(sendOpts: unknown): Pick<GmiTurnOptions, 'approvalGate' | 't
   };
 }
 
+/** The roles a GMI session's history carries; `transcriptToConversation` reads a row of any other role as a reply. */
+const RESEED_ROLES: ReadonlySet<unknown> = new Set(['user', 'assistant', 'tool']);
+
+/**
+ * Refuses a reseed snapshot that holds a row whose role a GMI session does not carry (a `system` row, which the type
+ * forbids but JavaScript can pass), naming the first such row's index and role, in the form of the history's own
+ * pairing check. Such a row would reach the model as the agent's own reply.
+ *
+ * @param snapshot - The rows the caller passed to `reseed()`.
+ * @throws {Error} `reseed rejected: ...` when a row's role is not `user`, `assistant` or `tool`.
+ */
+function refuseUncarriedRows(snapshot: readonly SessionTranscriptMessage[]): void {
+  for (let index = 0; index < snapshot.length; index += 1) {
+    const role = (snapshot[index] as { role?: unknown } | null | undefined)?.role;
+    if (!RESEED_ROLES.has(role)) {
+      throw new Error(
+        `reseed rejected: the message at index ${index} has role '${String(role)}'; a GMI session carries user, assistant and tool messages only`,
+      );
+    }
+  }
+}
+
 /** What a gmi() agent's options say about the loops its GMIs run, for the learning layer's manifest. */
 function hostLoopsOf(cognition: ResolvedCognition): Partial<Record<HostLoopName, LoopState>> {
   const off = (detail: string): LoopState => ({ live: false, detail });
@@ -1578,6 +1600,8 @@ export function gmi(opts: GmiOptions): GmiHandle {
         messages: (): SessionTranscriptMessage[] => history?.messages() ?? [],
         reseed: (snapshot: SessionTranscriptMessage[]) => {
           if (!history) throw new Error('reseed requires session history (history: false is set on this agent)');
+          // Checked before the store is touched: a refused snapshot leaves the history as it was.
+          refuseUncarriedRows(snapshot);
           history.reseed(snapshot);
           syncGmiHistory();
         },
