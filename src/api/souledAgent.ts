@@ -2188,6 +2188,9 @@ export async function souledAgent(opts: SouledAgentOptions): Promise<SouledAgent
       const subject = context ? turnSubjectOf(context) : undefined;
       // A forgotten subject is recalled nothing: neither their memory nor the operator's pages.
       if (subject && (await forgotten.isForgotten(subject))) return null;
+      // A turn that names its time recalls at it: each row's access is recorded then, and its age measured from it.
+      const at = context?.at;
+      const recallAt = at !== undefined ? { at } : {};
       let own: ScoredTrace[] = [];
       if (context && subject) {
         let scopeId: string | undefined;
@@ -2203,23 +2206,23 @@ export async function souledAgent(opts: SouledAgentOptions): Promise<SouledAgent
             // On a session turn the soul's mind recalls what it filed itself: the provider reads the rest of the key.
             // A one-shot call, which the mind does not serve, reads the key whole.
             const side = mindRecalls && context.call === 'session' ? { filedBy: 'soul' as const } : {};
-            own = await memory.recall(text, { scope: 'conversation', scopeId, limit: RECALL_LIMIT, ...side });
+            own = await memory.recall(text, { scope: 'conversation', scopeId, limit: RECALL_LIMIT, ...side, ...recallAt });
             // The older memory attributed to this user is theirs too: a third read, of each form of the agent's plain
             // scope, merged with the other two under the same budget. No other subject reads it.
             if (legacyOwnerKey !== undefined && scopeId === legacyOwnerKey) {
               for (const form of legacyForms) {
-                own.push(...(await memory.recall(text, { scope: LEGACY_SCOPE, scopeId: form, limit: RECALL_LIMIT })));
+                own.push(...(await memory.recall(text, { scope: LEGACY_SCOPE, scopeId: form, limit: RECALL_LIMIT, ...recallAt })));
               }
             }
           }
         }
       }
-      const shared = await memory.recall(text, { scope: 'conversation', scopeId: operatorKey, limit: RECALL_LIMIT });
+      const shared = await memory.recall(text, { scope: 'conversation', scopeId: operatorKey, limit: RECALL_LIMIT, ...recallAt });
       // Best match first across the two reads; a score that is not a number ranks last.
       const rank = (score: number): number => (Number.isFinite(score) ? score : 0);
       const scored = [...own, ...shared].sort((a, b) => rank(b.score) - rank(a.score));
       // Each row's age is measured from the turn's own time, when it names one.
-      const now = context?.at ?? Date.now();
+      const now = at ?? Date.now();
       // A recalled trace carries no metadata, so each one's speaker is read from its stored record.
       const lines: RecallLine[] = await Promise.all(
         scored.map(async ({ trace }) => {

@@ -506,6 +506,16 @@ export interface RecallOptions {
    * When omitted, recall preserves the current standalone behavior.
    */
   policy?: MemoryRetrievalPolicy;
+
+  /**
+   * The time the recall is made at, in Unix ms: the access it records on each trace it returns (`last_accessed` and
+   * the spaced-repetition state) is dated then. A souled agent's soul provider passes the time its turn named. An
+   * access before a trace's last access leaves that later time in place. Unset uses the time of the call.
+   *
+   * @throws TypeError or RangeError from `recall` for a value `CognitiveRetrievalOptions.at` refuses.
+   * @internal
+   */
+  at?: number;
 }
 
 // ---------------------------------------------------------------------------

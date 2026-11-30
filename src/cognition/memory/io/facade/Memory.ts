@@ -100,6 +100,7 @@ import { RetrievalFeedbackSignal } from '../../retrieval/feedback/RetrievalFeedb
 import type { RetrievalFeedback } from '../../retrieval/feedback/RetrievalFeedbackSignal.js';
 import { ConsolidationLoop } from '../../pipeline/consolidation/ConsolidationLoop.js';
 import { penalizeUnused, updateOnRetrieval } from '../../core/decay/DecayModel.js';
+import { eventTimeOf } from '../../core/eventTime.js';
 import {
   evaluateRetrievalConfidence,
   getCandidateLimit,
@@ -988,6 +989,8 @@ export class Memory {
     if (filedBy !== undefined && filedBy !== 'soul') {
       throw new TypeError("Memory.recall: filedBy reads the soul's side ('soul'), or is left unset to read every trace");
     }
+    // The time the recall records its accesses at: the caller's, else the clock's.
+    const at = eventTimeOf(options?.at, 'Memory.recall');
     await this._initPromise;
 
     const ftsQuery = buildNaturalLanguageFtsQuery(query);
@@ -1127,7 +1130,7 @@ export class Memory {
           const topRows = top
             .map(s => rowById.get(s.id))
             .filter((row): row is FtsJoinRow => row !== undefined);
-          const updatedRows = await this._applyRecallAccessUpdates(topRows);
+          const updatedRows = await this._applyRecallAccessUpdates(topRows, at);
           const rrfMap = new Map(top.map(s => [s.id, s.rrfScore]));
 
           const results = updatedRows.map((row) => ({
@@ -1181,7 +1184,7 @@ export class Memory {
       rows = await this._recallWithoutFts(query, filters, params, candidateLimit);
     }
 
-    const updatedRows = await this._applyRecallAccessUpdates(rows);
+    const updatedRows = await this._applyRecallAccessUpdates(rows, at);
 
     const results = updatedRows.map((row) => ({
       trace: this._buildTrace(row),
@@ -3674,12 +3677,13 @@ export class Memory {
 
   /**
    * Apply spaced-repetition access updates to recalled rows and persist the
-   * updated retrieval metadata back to SQLite.
+   * updated retrieval metadata back to SQLite: dated `at`, the time the recall
+   * named, else now. A row whose last access is later keeps it.
    */
-  private async _applyRecallAccessUpdates(rows: FtsJoinRow[]): Promise<FtsJoinRow[]> {
+  private async _applyRecallAccessUpdates(rows: FtsJoinRow[], at?: number): Promise<FtsJoinRow[]> {
     if (rows.length === 0) return rows;
 
-    const now = Date.now();
+    const now = at ?? Date.now();
 
     const brainId = this._brain.brainId;
     return this._brain.transaction(async (trx) => {
