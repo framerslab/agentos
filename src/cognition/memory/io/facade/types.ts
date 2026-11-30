@@ -386,8 +386,10 @@ export interface RememberOptions extends ExtractionCallOptions {
   id?: string;
 
   /**
-   * When the trace was first stored, in Unix ms. Restored corrections and moved legacy traces keep this time.
-   * Unset uses the time of the call.
+   * The trace's time, in Unix ms: when it was first stored, or when its words were said. Restored corrections and moved
+   * legacy traces keep their time, and a souled agent's soul provider files a turn that named its time (`at`) at it. A
+   * named time moves no stamp the facade gives a later trace, and a compile whose read began before it leaves the trace
+   * for a compile that begins after it. Unset uses the time of the call.
    *
    * @internal
    */

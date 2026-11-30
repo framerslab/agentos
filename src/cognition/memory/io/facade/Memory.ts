@@ -875,13 +875,16 @@ export class Memory {
     const fence = conversation ? coordinationOf(this._brain.coordinationToken) : undefined;
     // A trace filed again keeps the time it first had; the caller names it for the next compile to read by id.
     const given = options?.createdAt;
-    const now =
-      typeof given === 'number' && Number.isFinite(given)
-        ? Math.trunc(given)
-        : fence
-          ? Math.max(Date.now(), fence.compileReadAt + 1)
-          : Date.now();
-    if (fence && now > fence.lastConversationStamp) fence.lastConversationStamp = now;
+    const named = typeof given === 'number' && Number.isFinite(given);
+    const now = named
+      ? Math.trunc(given)
+      : fence
+        ? Math.max(Date.now(), fence.compileReadAt + 1)
+        : Date.now();
+    // Only a time this facade stamped moves the fence: a named time, even one ahead of the clock (a host whose clock
+    // runs ahead), never pushes the next trace this facade stamps past it. A compile reads no trace stamped after its
+    // read began, so a trace named ahead waits for a compile that begins after its time.
+    if (fence && !named && now > fence.lastConversationStamp) fence.lastConversationStamp = now;
     const tags = options?.tags ?? [];
     const entities = options?.entities ?? [];
     const importance = options?.importance ?? 1.0;
@@ -2532,13 +2535,16 @@ export class Memory {
 
   /**
    * Marks a compile read as begun and returns the time it reads below: the earliest write of any facade of this store
-   * in this process stamped and not yet stored, or no bound. Every trace stamped before that time is stored, and every
-   * trace stamped from now on is later than any the read returns. Writers in other processes are not ordered by it.
+   * in this process stamped and not yet stored, else the instant after the read began. Every trace stamped before that
+   * time is stored, and every trace stamped from now on is later than any the read returns. A trace whose writer named
+   * a time after the read began (`remember({ createdAt })` ahead of the clock) is left for a compile that begins after
+   * it, so the watermark never passes the time the next trace this facade stamps gets. Writers in other processes are
+   * not ordered by it.
    */
   private _beginCompileRead(): number {
     const fence = coordinationOf(this._brain.coordinationToken);
     fence.compileReadAt = Math.max(Date.now(), fence.compileReadAt, fence.lastConversationStamp);
-    let bound = Number.POSITIVE_INFINITY;
+    let bound = fence.compileReadAt + 1;
     for (const at of fence.unstored.keys()) if (at < bound) bound = at;
     return bound;
   }
@@ -2578,7 +2584,8 @@ export class Memory {
    *
    * A batch never ends inside a millisecond: when the limit would cut one, the traces of that millisecond wait for
    * the next batch, or, when the whole batch shares one, every trace of it is read. The read stops below any write
-   * of this facade still being stored, so the watermark never passes a trace that is stored after the read.
+   * of this facade still being stored, and at the time it began, so the watermark never passes a trace that is stored
+   * after the read, nor the time the next trace this facade stamps gets.
    *
    * @returns The reason the wiki's `beforeScopeCompile` skipped the scope for; undefined when it was not skipped.
    * @throws Whatever the hook, the compiler or the store throws; the watermark then stays where the last compiled
