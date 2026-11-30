@@ -175,9 +175,15 @@ export interface ICognitiveMemoryManager {
        * (an import, a migration, a replay) passes each turn's own time. The trace's `createdAt`,
        * `provenance.sourceTimestamp` and first `lastAccessedAt` take it, and the memory graph's node its
        * `createdAt`; `updatedAt` stays the wall clock, as does every other clock the write reads (working memory,
-       * the mechanisms, durability stamps). A value that is not a finite number is refused with a `TypeError` naming
-       * `at`, and a time at or before the epoch or after the last instant a `Date` holds (`8.64e15`) with a
-       * `RangeError` naming it, before anything is filed.
+       * the mechanisms, durability stamps). Consolidation's decay sweep and the mechanisms that age a trace (temporal
+       * gist, involuntary recall, feeling-of-knowing) compare the wall clock with the `createdAt` or `lastAccessedAt`
+       * this sets, so a trace filed at a past time is that old to them, and is pruned or gisted at their next run
+       * unless a recall with no `at` reaches it first. A store opened afresh over the Brain loads its 1,000 traces
+       * newest by `createdAt`, so after a restart a past-dated trace loads only while it is among them; a host filing
+       * past conversations calls `getStore().hydrateScope(scope, scopeId)` for the scopes it serves. A value that is
+       * not a finite number is refused with a `TypeError` naming `at`, and one that is not a whole number of
+       * milliseconds, is at or before the epoch, or lies more than a day after the wall clock with a `RangeError`
+       * naming it, before anything is filed.
        */
       at?: number;
     }
