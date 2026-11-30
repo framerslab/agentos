@@ -753,7 +753,7 @@ PromptEngine's `generic_completion` template, for a host that calls PromptEngine
 
 ### A host's note for one reply
 
-A host can add its own text to a reply's note with `applicationNote` on the request it hands `processRequest()`. The host's note comes first in the note: the frame line, the host's note, then `\n\n---\n\n` and the memory block and the other retrieved text, when the turn has them. A turn with a host note and no retrieved text sends the frame line and the host's note alone.
+A host can add its own text to a reply's note with `applicationNote` on the request it hands `processRequest()`, or on a session turn of the GMI runtime ([On a GMI session](#on-a-gmi-session) below). The host's note comes first in the note: the frame line, the host's note, then `\n\n---\n\n` and the memory block and the other retrieved text, when the turn has them. A turn with a host note and no retrieved text sends the frame line and the host's note alone.
 
 ```ts
 for await (const chunk of agentos.processRequest({
@@ -784,10 +784,28 @@ On `anthropic`, the newest user message of that turn's request holds:
 - **It is never stored.** The note never enters the system prompt, the conversation's stored history or the GMI's own history, so a later turn carries its own note and no earlier one.
 - **It is never cut to fit.** PromptEngine counts the host's note into the prompt's tokens with the person's message, as it is sent (with the frame line it opens with, the separator before the memory block or retrieved text after it while any is left, and, when the memory block and the other retrieved text are one text, the separator between them; the count drops each separator when the budget step removes what it stood before), and `validatePromptConfiguration()` counts it the same way, and never charges it to the memory block's share: the recall record's `budget.otherContextTokens` is the same with a note and without. A note that takes the prompt over the model's budget makes PromptEngine reduce the earlier history and the other retrieved text, as a long prompt does; the note itself is never summarised, truncated or dropped. A GMI turn's memory block is sized beside it: the note is one of the prompt's fixed parts, and the block is held to what they leave of the model's context ([Budget and the prompt share](#budget-and-the-prompt-share)). A prompt over the budget after those reductions goes out with the note whole, as one with long words from the person does: PromptEngine writes the `TOKEN_BUDGET_EXCEEDED_POST_OPT` warning and the GMI records it in its reasoning trace. A provider that refuses the request fails that model call before any output: the turn fails with the provider's error, or, on a GMI with a completion gateway, moves to its route's next hop, whose prompt is built again for that hop's model, and fails when no hop is left. AgentOS adds no check of its own before the call.
 - **A blank note sends nothing.** The note's leading and trailing whitespace is trimmed, and an empty or blank note sends the request a turn without the field sends.
-- **Where it does not go.** Agents the turn launches do not receive it: each `launch_agency` seat runs on a session of its own and reads what the model writes in its task. Nor do the runtime's side calls (the summaries of earlier history, of retrieved text and of documents, the sentiment tracker, metaprompts and self-reflection), or the tools the turn runs, whose session data carries no note. Sessions of `agent({ runtime: 'gmi' })` take no note: the field belongs to `AgentOSInput`, which `processRequest()` takes. Input guardrails do see it: `evaluateInput()` receives the whole request, this field included, as it receives the person's words, so a guardrail that forwards its input elsewhere forwards the note too. An `ollama` call that fails keeps its request body in the error's `details.requestPayload`, the note with it, as it keeps the person's words and the memory block, so a host that logs those details logs the note.
+- **Where it does not go.** Agents the turn launches do not receive it: each `launch_agency` seat runs on a session of its own and reads what the model writes in its task. Nor do the runtime's side calls (the summaries of earlier history, of retrieved text and of documents, the sentiment tracker, metaprompts and self-reflection), or the tools the turn runs, whose session data carries no note. On `processRequest()`, input guardrails do see it: `evaluateInput()` receives the whole request, this field included, as it receives the person's words, so a guardrail that forwards its input elsewhere forwards the note too. An `ollama` call that fails keeps its request body in the error's `details.requestPayload`, the note with it, as it keeps the person's words and the memory block, so a host that logs those details logs the note.
 - **A prompt engine of the host's own** receives the note as `PromptComponents.applicationNote`. PromptEngine's `openai_chat`, `anthropic_messages` and `generic_completion` templates send it; an engine that does not read the field sends no host note.
 
 A host that is handed an AgentOS module checks for the root export `APPLICATION_NOTE_INPUT_FIELD`, whose value is `'applicationNote'`, to learn whether that module carries the field.
+
+#### On a GMI session
+
+A session of the GMI runtime (`agent({ runtime: 'gmi' })`, `gmi()`, and `souledAgent()`, whose default runtime it is) takes the same note for one turn, on `send()` and on `stream()`:
+
+```ts
+const tess = agent({ runtime: 'gmi', provider: 'anthropic', instructions: 'You are Tess, a dry-witted friend.' });
+const session = tess.session('front-desk', { userId: 'user-42' });
+await session.send("Hey Tess! Slow afternoon at work so I'm bothering you.", {
+  applicationNote: 'The person is on a ten-minute break. Keep the reply short.',
+});
+```
+
+The rules above hold for it. The newest user message of every request of the turn (each step of its tool loop and each fallback hop) opens with the frame line and the note, then the memory block when the turn recalled one. The session's `messages()` and the traces the turn files hold the person's words without the note, and a later turn's request holds them the same way. It is never charged to the memory block's share and never cut, and a blank note sends nothing. A note larger than a fallback model's context is that provider's refusal, so size it for the smallest model the turn may reach.
+
+One rule differs from `processRequest()`. The session's input guards (`guards` with `stages: ['input']`) judge the person's words and leave the note alone, since it is the host's own text.
+
+The legacy runtime, `agent()`'s default, has no seat for the note. Its session's `send()` rejects and its `stream()` throws when `applicationNote` is set at all, a blank note included, before any memory hook or model call, with an error that names the option and `runtime: 'gmi'`.
 
 ### Upgrading from 0.21.x or earlier
 
