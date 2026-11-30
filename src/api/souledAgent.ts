@@ -2512,6 +2512,9 @@ export async function souledAgent(opts: SouledAgentOptions): Promise<SouledAgent
 
   /** The agent's own route, as its options give it. */
   const agentRoute: CallRoute = { provider: rest.provider, model: rest.model, apiKey: rest.apiKey, baseUrl: rest.baseUrl };
+  // The soul's own provider serves the agent in place of one the host passed, whose hooks are never called: one line
+  // says so. Nothing is refused, so options a host spreads into a souled agent still construct.
+  if (rest.memoryProvider !== undefined) soulLog.warn('soul.memory_provider_replaced', { option: 'memoryProvider' });
   const agentOptions: AgentOptions = {
     ...rest,
     ...(budget ? { budget } : {}),
