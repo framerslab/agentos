@@ -114,12 +114,15 @@ function timeAgo(timestampMs: number, now: number): string {
 /**
  * The UTC calendar date (YYYY-MM-DD) of a timestamp, or undefined when it has
  * none or lies outside the range a Date can hold (toISOString would throw).
+ * A year past 9999 keeps its whole date in ISO's expanded form
+ * (`+275760-09-13`): the part of the ISO string before its `T`.
  */
 function calendarDate(timestampMs: number): string | undefined {
   if (!Number.isFinite(timestampMs) || timestampMs <= 0) return undefined;
   const date = new Date(timestampMs);
   if (Number.isNaN(date.getTime())) return undefined;
-  return date.toISOString().slice(0, 10);
+  const iso = date.toISOString();
+  return iso.slice(0, iso.indexOf('T'));
 }
 
 /**
