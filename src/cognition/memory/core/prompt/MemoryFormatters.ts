@@ -21,8 +21,8 @@
  * under a week and `N days ago` from a week on; then `, YYYY-MM-DD` (for
  * example `26 days ago, 2026-10-13`; a year past 9999 in ISO's expanded form,
  * `+275760-09-13`). A stored time with no calendar date, at or before the
- * epoch or past the last instant a Date holds, shows its age alone. A trace
- * filed a minute or more after
+ * epoch or past the last instant a Date holds, shows its age alone, and one
+ * past that instant reads `just now`. A trace filed a minute or more after
  * `now` reads as ahead of it (`in 5d, 2023-05-30`). Counted in calendar days,
  * the age always agrees with the printed date.
  *
@@ -83,6 +83,8 @@ export function asShownInMemoryBlock<T extends MemoryTrace>(trace: T): T {
 
 const MINUTE_MS = 60_000;
 const DAY_MS = 86_400_000;
+/** The last instant a `Date` holds (+275760-09-13), in epoch ms. */
+const LATEST_DATE_MS = 8.64e15;
 
 /**
  * The age of a timestamp: `just now`, `Nm ago` and `Nh ago` under a day; from
@@ -91,11 +93,13 @@ const DAY_MS = 86_400_000;
  * can count days and the age agrees with the date printed beside it. A
  * timestamp a minute or more after `now` (a memory filed at a time after the
  * recall's own) reads the same way ahead: `in Nm`, `in Nh`, `in Nd`,
- * `in N days`.
+ * `in N days`. A timestamp past the last instant a `Date` holds has no date
+ * (a nanosecond epoch stored as milliseconds) and is told no age ahead: it
+ * reads `just now`.
  */
 function timeAgo(timestampMs: number, now: number): string {
   const elapsed = now - timestampMs;
-  if (elapsed <= -MINUTE_MS) {
+  if (elapsed <= -MINUTE_MS && timestampMs <= LATEST_DATE_MS) {
     const ahead = Math.floor(-elapsed / MINUTE_MS);
     if (ahead < 60) return `in ${ahead}m`;
     const hours = Math.floor(ahead / 60);
