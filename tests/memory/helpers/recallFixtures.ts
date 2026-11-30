@@ -56,6 +56,58 @@ export class FlatEmbedder extends WordHashEmbedder {
   }
 }
 
+/** The unit vector on axis 0: the question's vector, against which {@link vectorAtCosine} sets each memory's cosine. */
+export const QUESTION_VECTOR: readonly number[] = [1, ...new Array<number>(31).fill(0)];
+
+/** The vector {@link FixedVectorEmbedder} gives a text it holds none for: the unit vector on axis 31. */
+export const OTHER_TEXT_VECTOR: readonly number[] = [...new Array<number>(31).fill(0), 1];
+
+/**
+ * A unit vector of 32 values whose cosine to {@link QUESTION_VECTOR} is `cosine`: `cosine` on axis 0 and the rest on
+ * `axis` (1 to 30). Two memories on different axes are as far apart as their cosines to the question allow, and both
+ * are orthogonal to {@link OTHER_TEXT_VECTOR}.
+ */
+export function vectorAtCosine(cosine: number, axis = 1): number[] {
+  if (!(cosine >= -1 && cosine <= 1)) throw new RangeError(`vectorAtCosine: cosine ${cosine} is outside [-1, 1]`);
+  if (!Number.isInteger(axis) || axis < 1 || axis > 30) throw new RangeError(`vectorAtCosine: axis ${axis} is outside 1 to 30`);
+  const v = new Array<number>(32).fill(0);
+  v[0] = cosine;
+  v[axis] = Math.sqrt(1 - cosine * cosine);
+  return v;
+}
+
+/**
+ * Embeds each text it holds a vector for as that vector, so a test fixes the cosine between a question and each
+ * memory exactly (the word-hash embedder fixes no margin); any other text gets {@link OTHER_TEXT_VECTOR}. `empty` and
+ * `fail` break it on demand, as on the word-hash embedder.
+ */
+export class FixedVectorEmbedder extends WordHashEmbedder {
+  private readonly vectors = new Map<string, readonly number[]>();
+
+  /** @param vectors - Each text's vector, by its exact text. */
+  constructor(vectors: Record<string, readonly number[]> = {}) {
+    super();
+    for (const [text, vector] of Object.entries(vectors)) this.vectors.set(text, vector);
+  }
+
+  /** Gives `text` the vector `vector` from the next call on. */
+  set(text: string, vector: readonly number[]): this {
+    this.vectors.set(text, vector);
+    return this;
+  }
+
+  override async generateEmbeddings(input: { texts: string | string[] }) {
+    this.calls += 1;
+    if (this.fail) throw new Error('embedding provider down');
+    const texts = Array.isArray(input.texts) ? input.texts : [input.texts];
+    return {
+      embeddings: texts.map((text) => (this.empty ? [] : [...(this.vectors.get(text) ?? OTHER_TEXT_VECTOR)])),
+      model: 'fixed-vector',
+      usage: { promptTokens: 0, totalTokens: 0 },
+    };
+  }
+}
+
 export const NOOP_GRAPH = {
   recordMemory: async () => 'noop',
   findRelatedMemories: async () => [],

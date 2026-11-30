@@ -233,6 +233,34 @@ describe('an access after another writer changed the row the store holds the tra
     expect(await reload(filePath)).toMatchObject({ accessCount: 2, reinforcementInterval: 14_400_000, retrievalCount: 2 });
   });
 
+  it.each([true, false])(
+    'keeps the later last access the row holds when another store records one at an earlier time (a replay), with persistAccessState %s',
+    async (persistAccessState) => {
+      const filePath = brainFile();
+      const first = await Brain.openSqlite(filePath, { brainId: 'b' });
+      const second = await Brain.openSqlite(filePath, { brainId: 'b' });
+      const now = Date.now();
+      try {
+        const a = await storeOver(first, { persistAccessState });
+        await a.store(trace(now));
+        const b = await storeOver(second, { persistAccessState });
+        expect((await b.getByScope('user', 'ana')).map((held) => held.id)).toEqual(['t-vera']);
+        // Store a records an access at now + 3s; store b, holding the trace as stored, one at now + 2s.
+        expect(await a.recordAccess('t-vera', { at: now + 3000 })).not.toBeNull();
+        expect(await b.recordAccess('t-vera', { at: now + 2000 })).not.toBeNull();
+        const row = await second.get<{ last_accessed: number }>(
+          'SELECT last_accessed FROM memory_traces WHERE brain_id = ? AND id = ?',
+          ['b', 't-vera'],
+        );
+        expect(Number(row?.last_accessed)).toBe(now + 3000);
+      } finally {
+        await second.close();
+        await first.close();
+      }
+      expect((await reload(filePath, { persistAccessState })).lastAccessedAt).toBe(now + 3000);
+    },
+  );
+
   it('keeps the accesses the row holds beyond those of a trace the store restored from the vector store', async () => {
     const filePath = brainFile();
     const first = await Brain.openSqlite(filePath, { brainId: 'b' });

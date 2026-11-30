@@ -14,12 +14,17 @@
  * memory block: the prompt assembler passes no `maxChars`, and shows a trace
  * whole or leaves it out.
  *
- * Each line carries the trace's age and the UTC calendar date it was stored:
+ * Each line carries the trace's age and the UTC calendar date it was filed at
+ * (`createdAt`: the `at` its write was given, else the time it was stored):
  * `just now`, `Nm ago` and `Nh ago` under a day; from a day on, the number of
- * UTC calendar days between the stored date and the date of `now`, as `Nd ago`
+ * UTC calendar days between the filed date and the date of `now`, as `Nd ago`
  * under a week and `N days ago` from a week on; then `, YYYY-MM-DD` (for
- * example `26 days ago, 2026-10-13`). Counted in calendar days, the age
- * always agrees with the printed date.
+ * example `26 days ago, 2026-10-13`; a year past 9999 in ISO's expanded form,
+ * `+275760-09-13`). A stored time with no calendar date, at or before the
+ * epoch or past the last instant a Date holds, shows its age alone, and one
+ * past that instant reads `just now`. A trace filed a minute or more after
+ * `now` reads as ahead of it (`in 5d, 2023-05-30`). Counted in calendar days,
+ * the age always agrees with the printed date.
  *
  * @module agentos/memory/prompt/MemoryFormatters
  */
@@ -78,15 +83,31 @@ export function asShownInMemoryBlock<T extends MemoryTrace>(trace: T): T {
 
 const MINUTE_MS = 60_000;
 const DAY_MS = 86_400_000;
+/** The last instant a `Date` holds (+275760-09-13), in epoch ms. */
+const LATEST_DATE_MS = 8.64e15;
 
 /**
  * The age of a timestamp: `just now`, `Nm ago` and `Nh ago` under a day; from
  * a day on, the UTC calendar days between the timestamp's date and `now`'s
  * date, as `Nd ago` under a week and `N days ago` from a week on, so a model
- * can count days and the age agrees with the date printed beside it.
+ * can count days and the age agrees with the date printed beside it. A
+ * timestamp a minute or more after `now` (a memory filed at a time after the
+ * recall's own) reads the same way ahead: `in Nm`, `in Nh`, `in Nd`,
+ * `in N days`. A timestamp past the last instant a `Date` holds has no date
+ * (a nanosecond epoch stored as milliseconds) and is told no age ahead: it
+ * reads `just now`.
  */
 function timeAgo(timestampMs: number, now: number): string {
   const elapsed = now - timestampMs;
+  if (elapsed <= -MINUTE_MS && timestampMs <= LATEST_DATE_MS) {
+    const ahead = Math.floor(-elapsed / MINUTE_MS);
+    if (ahead < 60) return `in ${ahead}m`;
+    const hours = Math.floor(ahead / 60);
+    if (hours < 24) return `in ${hours}h`;
+    const days = Math.floor(timestampMs / DAY_MS) - Math.floor(now / DAY_MS);
+    if (days < 7) return `in ${days}d`;
+    return `in ${days} days`;
+  }
   const minutes = Math.floor(elapsed / MINUTE_MS);
   if (minutes < 1) return 'just now';
   if (minutes < 60) return `${minutes}m ago`;
@@ -100,12 +121,15 @@ function timeAgo(timestampMs: number, now: number): string {
 /**
  * The UTC calendar date (YYYY-MM-DD) of a timestamp, or undefined when it has
  * none or lies outside the range a Date can hold (toISOString would throw).
+ * A year past 9999 keeps its whole date in ISO's expanded form
+ * (`+275760-09-13`): the part of the ISO string before its `T`.
  */
 function calendarDate(timestampMs: number): string | undefined {
   if (!Number.isFinite(timestampMs) || timestampMs <= 0) return undefined;
   const date = new Date(timestampMs);
   if (Number.isNaN(date.getTime())) return undefined;
-  return date.toISOString().slice(0, 10);
+  const iso = date.toISOString();
+  return iso.slice(0, iso.indexOf('T'));
 }
 
 /**
@@ -122,7 +146,7 @@ export function formatMemoryAge(timestampMs: number, now: number): string {
   return date ? `${age}, ${date}` : age;
 }
 
-/** The age of a trace with the date it was stored beside it: `26 days ago, 2026-10-13`. */
+/** The age of a trace with the date it was filed at (`createdAt`) beside it: `26 days ago, 2026-10-13`. */
 function when(trace: FormatTrace, now: number): string {
   return formatMemoryAge(trace.createdAt, now);
 }

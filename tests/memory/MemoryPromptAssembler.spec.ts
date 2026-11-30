@@ -652,12 +652,36 @@ describe('MemoryPromptAssembler', () => {
         .toMatch(/^\(~\) 26 days ago, 2026-10-13: /);
     });
 
+    it('says how far ahead a stored time after the one ages are measured from lies, and "just now" within a minute', () => {
+      const now = Date.UTC(2026, 10, 8, 12, 0, 0);
+      const line = (aheadMs: number) =>
+        formatMemoryTrace(makeScoredTrace({ createdAt: now + aheadMs }), 'structured', { now });
+      expect(line(30_000)).toContain('(just now, 2026-11-08 |');
+      expect(line(5 * 60_000)).toContain('(in 5m, 2026-11-08 |');
+      expect(line(2 * 3_600_000)).toContain('(in 2h, 2026-11-08 |');
+      expect(line(13 * 3_600_000)).toContain('(in 13h, 2026-11-09 |');
+      expect(line(3 * DAY_MS)).toContain('(in 3d, 2026-11-11 |');
+      expect(line(10 * DAY_MS)).toContain('(in 10 days, 2026-11-18 |');
+      expect(formatMemoryTrace(makeScoredTrace({ createdAt: now + 10 * DAY_MS }), 'narrative', { now }))
+        .toMatch(/^in 10 days, 2026-11-18: /);
+    });
+
+    it('gives a stored time in an expanded year its whole date', () => {
+      const last = 8.64e15; // +275760-09-13T00:00:00.000Z, the last instant a Date holds
+      expect(formatMemoryTrace(makeScoredTrace({ createdAt: last }), 'structured', { now: last })).toContain('(just now, +275760-09-13 |');
+      expect(formatMemoryTrace(makeScoredTrace({ createdAt: Date.UTC(2026, 10, 8) }), 'structured', { now: Date.UTC(2026, 10, 8) }))
+        .toContain('(just now, 2026-11-08 |');
+    });
+
     it('leaves the date out, and still renders the block, for a stored time past the last instant a Date can hold', () => {
       const now = Date.UTC(2026, 10, 8, 12, 0, 0);
       // A nanosecond epoch: finite and positive, but above 8.64e15 ms, where toISOString throws.
       const trace = makeScoredTrace({ type: 'episodic', createdAt: now * 1_000_000 });
       expect(() => formatMemoryTrace(trace, 'structured', { now })).not.toThrow();
       expect(formatMemoryTrace(trace, 'structured', { now })).not.toMatch(/\d{4}-\d{2}-\d{2}/);
+      // Its age reads as it did before a memory could read as ahead of the turn: no age is told of a time with no date.
+      expect(formatMemoryTrace(trace, 'structured', { now })).toContain('(just now |');
+      expect(formatMemoryTrace(trace, 'narrative', { now })).toMatch(/^just now: /);
       const result = assembleMemoryContext({ totalTokenBudget: 1000, traits: {}, retrievedTraces: [trace] });
       expect(result.includedMemoryIds).toContain(trace.id);
     });

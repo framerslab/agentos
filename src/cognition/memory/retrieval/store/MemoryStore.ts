@@ -573,6 +573,13 @@ function accessedOnTopOf(
   return state;
 }
 
+/**
+ * The SET clause of an access's write to `memory_traces.last_accessed`, taking the time twice as parameters: the later
+ * of the row's value and that time, so an access recorded at an earlier time (a replay) never moves the row's last
+ * access back. A CASE, so SQLite and Postgres read it alike and a null column takes the time.
+ */
+const LATER_LAST_ACCESSED = 'last_accessed = CASE WHEN last_accessed IS NULL OR last_accessed < ? THEN ? ELSE last_accessed END';
+
 /** Gives a cached trace the access state of `from`: its strength, stability, counts and reinforcement schedule. */
 function takeAccessState(trace: MemoryTrace, from: MemoryTrace): void {
   trace.encodingStrength = from.encodingStrength;
@@ -2416,7 +2423,8 @@ export class MemoryStore {
     emptyQueryVector?: true;
   }> {
     this.beginOperation();
-    const now = Date.now();
+    // The call's clock (`options.at`, which the manager checks), for the scoring and the tip-of-the-tongue check.
+    const now = options.at ?? Date.now();
     const topK = options.topK ?? 20;
     const namespace = this.coordinationNamespace;
     const brain = this.brain;
@@ -2676,20 +2684,23 @@ export class MemoryStore {
    * Updates decay parameters via spaced repetition.
    *
    * @param options - `reconsolidate: false` leaves the trace's emotional context as it is: the access is counted and
-   *   its strength and stability update, and the reconsolidation mechanism is not run for it.
+   *   its strength and stability update, and the reconsolidation mechanism is not run for it. `at` is the time of the
+   *   access (Unix ms, default `Date.now()`): the strength update reads it, and `lastAccessedAt` becomes the later of
+   *   its value and `at`, so an access at an earlier time (a replay) never moves it back. `updatedAt` is the wall clock.
    */
-  async recordAccess(traceId: string, options?: { reconsolidate?: boolean }): Promise<RetrievalUpdateResult | null> {
+  async recordAccess(traceId: string, options?: { reconsolidate?: boolean; at?: number }): Promise<RetrievalUpdateResult | null> {
     this.beginOperation();
     const namespace = this.coordinationNamespace;
     const brain = this.brain;
     const reconsolidate = options?.reconsolidate !== false;
+    const at = options?.at;
     return withTraceOperation(
       namespace,
       traceId,
       'normal',
       async ({ blockedByDelete, isDeletePending }) => {
         if (blockedByDelete) return null;
-        return this.recordAccessWithTraceLock(traceId, isDeletePending, brain, reconsolidate);
+        return this.recordAccessWithTraceLock(traceId, isDeletePending, brain, reconsolidate, at);
       },
     );
   }
@@ -2699,13 +2710,15 @@ export class MemoryStore {
     isDeletePending: () => boolean,
     brain: import('./Brain.js').Brain | null,
     reconsolidate: boolean,
+    at: number | undefined,
   ): Promise<RetrievalUpdateResult | null> {
     const trace = this.traceCache.get(traceId);
     if (this.tombstonedTraceIds.has(traceId) || !trace?.isActive) return null;
 
     const now = Date.now();
     const before = decayStateOf(trace);
-    const update = updateOnRetrieval(trace, now);
+    // The access at the call's own time; the write that records it at the wall clock.
+    const update = updateOnRetrieval(trace, at ?? now);
 
     // Apply updates to cached trace
     trace.encodingStrength = update.encodingStrength;
@@ -2811,10 +2824,12 @@ export class MemoryStore {
     trace: MemoryTrace,
     before: PersistedDecayState,
   ): Promise<void> {
+    // `last_accessed` keeps the later of the row's value and the one written: an access recorded at an earlier time
+    // (a replay, through a store whose cache did not see another writer's later access) never moves it back.
     const writeColumns = () =>
       brain.run(
-        'UPDATE memory_traces SET last_accessed = ?, retrieval_count = ?, strength = ? WHERE brain_id = ? AND id = ? AND deleted = 0',
-        [trace.lastAccessedAt, trace.retrievalCount, trace.encodingStrength, brain.brainId, trace.id],
+        `UPDATE memory_traces SET ${LATER_LAST_ACCESSED}, retrieval_count = ?, strength = ? WHERE brain_id = ? AND id = ? AND deleted = 0`,
+        [trace.lastAccessedAt, trace.lastAccessedAt, trace.retrievalCount, trace.encodingStrength, brain.brainId, trace.id],
       );
     if (!this.persistsAccessState) {
       await writeColumns();
@@ -2842,15 +2857,15 @@ export class MemoryStore {
         written = accessedOnTopOf(trace, held, heldColumns, accesses);
       }
       const next = JSON.stringify(withPersistedDecayState(meta, decayStateOf(written)));
-      const columns = [written.lastAccessedAt, written.retrievalCount, written.encodingStrength];
+      const columns = [written.lastAccessedAt, written.lastAccessedAt, written.retrievalCount, written.encodingStrength];
       const result = row.metadata === null
         ? await brain.run(
-            `UPDATE memory_traces SET last_accessed = ?, retrieval_count = ?, strength = ?, metadata = ?
+            `UPDATE memory_traces SET ${LATER_LAST_ACCESSED}, retrieval_count = ?, strength = ?, metadata = ?
               WHERE brain_id = ? AND id = ? AND deleted = 0 AND metadata IS NULL`,
             [...columns, next, brain.brainId, trace.id],
           )
         : await brain.run(
-            `UPDATE memory_traces SET last_accessed = ?, retrieval_count = ?, strength = ?, metadata = ?
+            `UPDATE memory_traces SET ${LATER_LAST_ACCESSED}, retrieval_count = ?, strength = ?, metadata = ?
               WHERE brain_id = ? AND id = ? AND deleted = 0 AND metadata = ?`,
             [...columns, next, brain.brainId, trace.id, row.metadata],
           );

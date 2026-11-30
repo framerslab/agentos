@@ -289,6 +289,43 @@ Traces with high vector similarity (>0.6) but low strength (<0.3) or low confide
 
 ---
 
+## Filing and Recalling at a Given Time
+
+A host that files a past conversation (an import, a migration, a replay of stored chats) passes each turn's own time as `at`, in Unix milliseconds: on the options of `encode()`, and in the retrieval options (`CognitiveRetrievalOptions`) that `retrieve()` and `assembleForPrompt()` take. Unset, it is `Date.now()`, so a call without it files and recalls as before.
+
+```typescript
+// A statement made on 20 May 2023, filed today:
+await manager.encode('I moved to Lisbon last week.', mood, gmiMood, {
+  scope: 'user',
+  scopeId: userId,
+  at: Date.UTC(2023, 4, 20),
+});
+
+// The question, asked on 30 May 2023:
+const context = await manager.assembleForPrompt('Where do I live now?', 6400, mood, {
+  scopes: [{ scope: 'user', scopeId: userId }],
+  at: Date.UTC(2023, 4, 30),
+});
+// The statement's line reads `10 days ago, 2023-05-20`.
+```
+
+The manager reads two clocks:
+
+| Clock | What reads it |
+|---|---|
+| The call's time: `at`, else `Date.now()` | At a write: the trace's `createdAt`, `provenance.sourceTimestamp` and first `lastAccessedAt`, and the `createdAt` of its memory graph node. At a recall: the store's scoring (strength and recency, [Retrieval Priority Scoring](#retrieval-priority-scoring)) and its tip-of-the-tongue check; the dense leg's trust-policy check (`usableFor`, whose reverification window counts from `sourceTimestamp`); under `recall.retrieval: 'hybrid'`, the other legs' trust-policy check, the scores of what only they found and the time of a supplied candidate with no `createdAt`; the access the recall records on its five best traces; and the age of each line of the block ([Trace Lines](#trace-lines)), which a rendering again at a smaller budget (`reassembleForBudget()`) keeps. |
+| The wall clock: `Date.now()` | `updatedAt`, timings, coordination fences, durability stamps, working memory, prospective memory, the reranker's back-off, consolidation and the cognitive mechanisms. They record when the process wrote, not when the words were said. |
+
+Consolidation and the mechanisms that age a trace measure from the wall clock to the times `at` set. Consolidation's decay sweep (`runConsolidation()`, and its timer unless `consolidation.enabled` is `false`) reads each trace's strength at `Date.now()`, decayed from its `lastAccessedAt`; temporal gist, involuntary recall and the feeling-of-knowing's `~N days ago` compare `Date.now()` with `createdAt`. A trace filed at a past `at` is as old to them as that time. At the sweep's next run it is pruned when its strength has decayed below the pruning threshold, unless its emotional intensity is 0.3 or more or a recall with no `at` has refreshed its last access first; at gist's next cycle, with the cognitive mechanisms on, its content is rewritten once it is past gist's age threshold and retrieved fewer times than gist's `minRetrievalCount`.
+
+A store opened afresh over a Brain loads the Brain's 1,000 traces newest by `createdAt` at its first recall ([Loading and moving one scope](#loading-and-moving-one-scope)), and `at` sets `createdAt`, so after a restart a trace filed at a past `at` loads only while it is among them, though it was filed minutes before. A host that files past conversations into a Brain holding more than 1,000 traces calls `manager.getStore().hydrateScope(scope, scopeId)` for each scope it serves, which loads that scope's 1,000 newest by `createdAt`.
+
+An access at a time before a trace's last access, as when a replay asks an earlier question after a later one, leaves `lastAccessedAt` where it is, and the next reinforcement stays due an interval after it: a replay never moves a trace's clock back. The trace's strength at that time reads no decay (the elapsed time is clamped at 0), and the access still counts. The Brain's `last_accessed` column keeps the later time too, whichever store writes the access. A memory filed at a time after the recall's own reads as ahead of it: `in 5d, 2023-05-30`.
+
+An `at` that is not a finite number (`NaN`, `Infinity`, a string, `null`) is refused with a `TypeError` that names `at`. A `RangeError` that names it refuses a time that is not a whole number of milliseconds (float seconds times 1000: the Brain's time columns hold integers, and Postgres refuses a fraction there), one at or before the epoch, and one more than a day after the wall clock. Words are never said in the future; a day leaves room for a host whose clock runs ahead, and the bound refuses a time in microseconds passed as milliseconds, which a recall would otherwise set as its traces' last access, for the later-access rule to keep through every later access. Each is refused before anything is filed or recalled.
+
+---
+
 ## Working Memory (Baddeley's Model)
 
 Source: `src/cognition/memory/core/working/CognitiveWorkingMemory.ts`
@@ -661,7 +698,7 @@ The persistent-memory section is the exception. Its text is one document, not a 
 
 A trace's content is rendered whole. A trace that does not fit whole in what is left of its section is left out, and the traces after it are still tried, in order, while the section has room (see [Overflow: whole memories only](#overflow-whole-memories-only)). Graph associations follow the same rule. Lines of the other sections are whole or skipped too; only the persistent-memory text is cut to fit. An association that leads to a trace the block already holds, in Relevant Memories, Recent Experiences or the involuntary memory, is left out of Related Context, and the associations after it take its room: spreading activation leaves out only the top three retrieved traces, so a fourth can come back as an association of the first, and it then appears once, in its own section. In the second pass a trace section leaves out a trace that Related Context already shows through its association, so the trace still appears once and the room goes to the lines after it. As the second pass drops no line, a trace whose association was left out stays in the block. `assembleMemoryContext()` takes a graph association as `{ traceId, text }` (`MemoryGraphAssociation`) for this; a plain string line carries no id and is never left out for it. Persistent memory's text, when cut to fit, is never cut inside a surrogate pair, so an emoji is kept or dropped whole. Working memory keeps its leading slots when the whole list does not fit: its slots are sorted by activation, so the first slot that does not fit ends the section and no lower slot takes its place.
 
-Every line carries the trace's age and the UTC date it was stored (`createdAt`): `just now`, `Nm ago` and `Nh ago` under a day; from a day on, the number of UTC calendar days between the stored date and the turn's date, as `Nd ago` under a week and `N days ago` from a week on; then `, YYYY-MM-DD`. Counted in calendar days, the age always agrees with the date: a trace stored at 23:00 UTC on 2026-10-12 reads `27 days ago, 2026-10-12` at 00:30 UTC on 2026-11-08, though fewer than 27 whole 24-hour periods have passed. A trace stored 26 days before the turn reads:
+Every line carries the trace's age and the UTC date it was filed at (`createdAt`: the `at` its write was given, else the time it was stored; see [Filing and Recalling at a Given Time](#filing-and-recalling-at-a-given-time)): `just now`, `Nm ago` and `Nh ago` under a day; from a day on, the number of UTC calendar days between the filed date and the turn's date (the recall's `at`, else now), as `Nd ago` under a week and `N days ago` from a week on; then `, YYYY-MM-DD` (a year past 9999 in ISO's expanded form, `+275760-09-13`). A stored time with no calendar date, at or before the epoch (a supplied candidate's `createdAt` of 0) or past the last instant a `Date` holds, shows its age alone; one past that instant (a nanosecond epoch stored as milliseconds) reads `just now`. A trace filed a minute or more after the turn's time (a recall at an earlier `at`) reads the same way ahead: `in Nm`, `in Nh`, `in Nd`, `in N days`. Counted in calendar days, the age always agrees with the date: a trace stored at 23:00 UTC on 2026-10-12 reads `27 days ago, 2026-10-12` at 00:30 UTC on 2026-11-08, though fewer than 27 whole 24-hour periods have passed. A trace stored 26 days before the turn reads:
 
 ```
 - [episodic] user: which locker did we pick? ... (26 days ago, 2026-10-13 | moderate confidence | relevance: 0.62)
@@ -1502,6 +1539,7 @@ All source lives in `src/cognition/memory/`:
 | `core/types.ts` | [`MemoryTrace`](https://github.com/framerslab/agentos/blob/master/src/cognition/memory/core/types.ts), [`MemoryType`](https://github.com/framerslab/agentos/blob/master/src/cognition/memory/core/types.ts), [`MemoryScope`](https://github.com/framerslab/agentos/blob/master/src/cognition/memory/core/types.ts), [`ScoredMemoryTrace`](https://github.com/framerslab/agentos/blob/master/src/cognition/memory/core/types.ts) and the other shared types |
 | `core/config.ts` | [`CognitiveMemoryConfig`](https://github.com/framerslab/agentos/blob/master/src/cognition/memory/core/config.ts), [`EncodingConfig`](https://github.com/framerslab/agentos/blob/master/src/cognition/memory/core/config.ts), [`DecayConfig`](https://github.com/framerslab/agentos/blob/master/src/cognition/memory/core/config.ts), defaults |
 | `CognitiveMemoryManager.ts` | [`CognitiveMemoryManager`](https://github.com/framerslab/agentos/blob/master/src/cognition/memory/CognitiveMemoryManager.ts), [`ICognitiveMemoryManager`](https://github.com/framerslab/agentos/blob/master/src/cognition/memory/CognitiveMemoryManager.ts) |
+| `core/eventTime.ts` | `eventTimeOf`: the check of a call's `at` ([Filing and Recalling at a Given Time](#filing-and-recalling-at-a-given-time)) |
 | `core/encoding/EncodingModel.ts` | [`computeEncodingStrength`](https://github.com/framerslab/agentos/blob/master/src/cognition/memory/core/encoding/EncodingModel.ts), [`yerksDodson`](https://github.com/framerslab/agentos/blob/master/src/cognition/memory/core/encoding/EncodingModel.ts), [`buildEmotionalContext`](https://github.com/framerslab/agentos/blob/master/src/cognition/memory/core/encoding/EncodingModel.ts) |
 | `core/encoding/ContentFeatureDetector.ts` | [`createFeatureDetector`](https://github.com/framerslab/agentos/blob/master/src/cognition/memory/core/encoding/ContentFeatureDetector.ts), [`IContentFeatureDetector`](https://github.com/framerslab/agentos/blob/master/src/cognition/memory/core/encoding/ContentFeatureDetector.ts) |
 | `core/decay/DecayModel.ts` | [`computeCurrentStrength`](https://github.com/framerslab/agentos/blob/master/src/cognition/memory/core/decay/DecayModel.ts), [`updateOnRetrieval`](https://github.com/framerslab/agentos/blob/master/src/cognition/memory/core/decay/DecayModel.ts), [`computeInterference`](https://github.com/framerslab/agentos/blob/master/src/cognition/memory/core/decay/DecayModel.ts) |

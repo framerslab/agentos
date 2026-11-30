@@ -212,6 +212,11 @@ export interface MemoryAssemblerInput {
   observationNotes?: string[];
   /** Keep the rendered recall entries for the turn's opt-in receipt. @internal */
   captureRecallEntries?: boolean;
+  /**
+   * The time each line's age is measured from, in Unix milliseconds; unset is `Date.now()` at the call. The memory
+   * manager sets it to a recall's `at`, and a rendering again of the same input for a smaller budget keeps it.
+   */
+  now?: number;
   /** Persistent markdown memory (MEMORY.md contents). */
   persistentMemoryText?: string;
 
@@ -671,7 +676,7 @@ function assemble(input: MemoryAssemblerInput, secondPass: boolean): AssembledMe
 
   const budget = Number.isFinite(input.totalTokenBudget) ? Math.max(0, Math.floor(input.totalTokenBudget)) : 0;
   const style = selectFormattingStyle(input.traits);
-  const now = Date.now();
+  const now = input.now ?? Date.now();
 
   let totalTokens = 0;
 

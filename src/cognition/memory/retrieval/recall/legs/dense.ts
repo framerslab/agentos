@@ -60,7 +60,8 @@ export async function denseLeg(deps: DenseLegDeps, query: string, mood: PADState
   let ineligible = 0;
   if (options.usableFor !== undefined) {
     const required = Array.isArray(options.usableFor) ? options.usableFor : [options.usableFor];
-    const now = Date.now();
+    // At the call's clock (`options.at`), as the store scored.
+    const now = options.at ?? Date.now();
     const allowed = scored.filter((trace) => required.every((capability) => canUseFor(trace, capability, now)));
     ineligible = scored.length - allowed.length;
     scored.length = 0;
