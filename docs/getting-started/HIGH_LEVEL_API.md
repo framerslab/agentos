@@ -902,6 +902,14 @@ milliseconds of its opening, and `elapsedMs()`, the milliseconds since, on both
 runtimes. Every handle of an open session id has the same `startedAt`; the id's
 next opening after `close()` is a new session with a time of its own.
 
+With `runtime: 'gmi'`, `send()` and `stream()` also take `applicationNote`, the
+host's text for that reply alone. It goes in front of the person's words in every
+request of the turn and is kept nowhere: not in the system prompt, the session's
+history or the memory the turn files ([A host's note for one reply](../memory/COGNITIVE_MEMORY.md#a-hosts-note-for-one-reply)).
+The default runtime refuses it: `send()` rejects and `stream()` throws when it is
+set. A GMI session's `reseed()` takes `user`, `assistant` and `tool` messages and
+throws on a message of any other role, naming its index and role.
+
 ### Guards on an agent's calls
 
 `generate()`, `stream()` and a session's `send()` and `stream()` take `guards` per

@@ -470,6 +470,28 @@ function seatTurnOf(sendOpts: unknown): Pick<GmiTurnOptions, 'approvalGate' | 't
   };
 }
 
+/** The roles a GMI session's history carries; `transcriptToConversation` reads a row of any other role as a reply. */
+const RESEED_ROLES: ReadonlySet<unknown> = new Set(['user', 'assistant', 'tool']);
+
+/**
+ * Refuses a reseed snapshot that holds a row whose role a GMI session does not carry (a `system` row, which the type
+ * forbids but JavaScript can pass), naming the first such row's index and role, in the form of the history's own
+ * pairing check. Such a row would reach the model as the agent's own reply.
+ *
+ * @param snapshot - The rows the caller passed to `reseed()`.
+ * @throws {Error} `reseed rejected: ...` when a row's role is not `user`, `assistant` or `tool`.
+ */
+function refuseUncarriedRows(snapshot: readonly SessionTranscriptMessage[]): void {
+  for (let index = 0; index < snapshot.length; index += 1) {
+    const role = (snapshot[index] as { role?: unknown } | null | undefined)?.role;
+    if (!RESEED_ROLES.has(role)) {
+      throw new Error(
+        `reseed rejected: the message at index ${index} has role '${String(role)}'; a GMI session carries user, assistant and tool messages only`,
+      );
+    }
+  }
+}
+
 /** What a gmi() agent's options say about the loops its GMIs run, for the learning layer's manifest. */
 function hostLoopsOf(cognition: ResolvedCognition): Partial<Record<HostLoopName, LoopState>> {
   const off = (detail: string): LoopState => ({ live: false, detail });
@@ -1073,9 +1095,13 @@ export function gmi(opts: GmiOptions): GmiHandle {
         }
         if (turn.memoryContext) {
           // Recalled text is data in a user-role message right before the turn's own user message, never a system
-          // message, so the persona's hard limits stay the last system text.
+          // message, so the persona's hard limits stay the last system text. On a step after a tool round, a user
+          // message right after the tool's result is the host's note, sent as a message of its own: the recall stays
+          // before the turn's own message, where a turn with no note has it.
+          let from = messages.length - 1;
+          if (ctx.stepIndex > 0 && messages[from]?.role === 'user' && messages[from - 1]?.role === 'tool') from -= 1;
           let insertAt = messages.length;
-          for (let i = messages.length - 1; i >= 0; i -= 1) {
+          for (let i = from; i >= 0; i -= 1) {
             if (messages[i].role === 'user') {
               insertAt = i;
               break;
@@ -1555,23 +1581,31 @@ export function gmi(opts: GmiOptions): GmiHandle {
             ...(callerSignal ? { callerSignal } : {}),
             budget: turnBudget(sendOpts?.budget),
             ...(sendOpts?.guards ? { guards: sendOpts.guards } : {}),
+            // The host's note rides each request of the turn and is kept nowhere.
+            ...(sendOpts?.applicationNote !== undefined ? { applicationNote: sendOpts.applicationNote } : {}),
             ...seatTurnOf(sendOpts),
           });
         },
         // As in send(), the turn takes the caller's budget and the gate, tool names and hooks a seat puts on its calls.
-        stream: (input: MessageContent, streamOpts?: { abortSignal?: AbortSignal; budget?: SpendBudget | SpendBudgetOptions; guards?: GenerateTextOptions['guards'] }) => {
+        stream: (
+          input: MessageContent,
+          streamOpts?: { abortSignal?: AbortSignal; budget?: SpendBudget | SpendBudgetOptions; guards?: GenerateTextOptions['guards']; applicationNote?: string },
+        ) => {
           refuseGuards(streamOpts);
           return streamGmiTurn(deps('agent.session.stream', streamOpts), input, {
             abortSignal: turnSignal(streamOpts?.abortSignal),
             ...(streamOpts?.abortSignal ? { callerSignal: streamOpts.abortSignal } : {}),
             budget: turnBudget(streamOpts?.budget),
             ...(streamOpts?.guards ? { guards: streamOpts.guards } : {}),
+            ...(streamOpts?.applicationNote !== undefined ? { applicationNote: streamOpts.applicationNote } : {}),
             ...seatTurnOf(streamOpts),
           });
         },
         messages: (): SessionTranscriptMessage[] => history?.messages() ?? [],
         reseed: (snapshot: SessionTranscriptMessage[]) => {
           if (!history) throw new Error('reseed requires session history (history: false is set on this agent)');
+          // Checked before the store is touched: a refused snapshot leaves the history as it was.
+          refuseUncarriedRows(snapshot);
           history.reseed(snapshot);
           syncGmiHistory();
         },

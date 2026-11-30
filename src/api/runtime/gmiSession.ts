@@ -46,6 +46,7 @@ import { stepToTranscript, transcriptToConversation } from './gmiTranscript.js';
 import { observeWithoutWaiting } from './memoryObserveFailures.js';
 import { emptyMemoryWriteRecord, memoryWriteRecordOf, type MemoryShownItem, type MemoryWriteEntry, type MemoryWriteRecord } from './memoryWriteRecord.js';
 import { contentWithTurnText, judgeTurnInput } from './textGuardrails.js';
+import { hostApplicationNote } from './applicationNote.js';
 import type { SoulTurnMemory } from '../../cognition/substrate/soulTurnMemory.js';
 
 /** A signal's reason as an error, as streamText reports a stop: the reason itself when it is an Error. */
@@ -190,6 +191,12 @@ export interface GmiTurnOptions {
    * provider's recall and `observe` get. The report goes on the result as `guardReport`.
    */
   guards?: GenerateTextOptions['guards'];
+  /**
+   * The host's note for this turn (`SessionSendOptions.applicationNote`), put in the turn's `metadata.applicationNote`
+   * trimmed: the GMI sends it in the application note of each request of the turn, each step of its tool loop and each
+   * fallback hop, and keeps it nowhere. A blank note is not put there, so the turn sends what a turn without one sends.
+   */
+  applicationNote?: string;
 }
 
 /** What the GMI's hooks need to know about the turn about to run. */
@@ -671,6 +678,8 @@ export async function* runGmiTurn(
     const heldSoul = deps.mindFilesTurn && deps.soulMemory ? filingOnceKept(deps.soulMemory) : undefined;
     keepFilings = heldSoul?.keep;
     const turnSoul = heldSoul?.view ?? deps.soulMemory;
+    // The host's note as the GMI sends it: trimmed, and none when blank.
+    const applicationNote = hostApplicationNote(turn.applicationNote);
     const turnInput: GMITurnInput = {
       interactionId: `turn-${randomUUID()}`,
       userId: deps.userId,
@@ -705,6 +714,7 @@ export async function* runGmiTurn(
         ...(memoryScope ? { memoryScope } : {}),
         ...(turnSoul ? { soulMemory: turnSoul } : {}),
         ...(turn.launchFrame ? { agencyLaunch: turn.launchFrame } : {}),
+        ...(applicationNote ? { applicationNote } : {}),
         options: {
           ...(turn.options ?? {}),
           ...(turn.responseSchema ? { responseSchema: turn.responseSchema, schemaName: turn.schemaName ?? 'response' } : {}),
