@@ -244,8 +244,11 @@ export type MemoryPolicy =
  */
 export interface MemoryRetention {
   /**
-   * How long a subject's conversation traces are kept from the time they were stored, or until the subject's deletion
-   * by name.
+   * How long a subject's conversation traces are kept from each trace's own time, or until the subject's deletion by
+   * name. A trace's time is when it was stored, except for a turn that named the time its words were said (`at` on a
+   * session's `send()` or `stream()`): its traces count from that time, as a moved legacy trace counts from its own. A
+   * turn dated earlier than the period is deleted by the next sweep, `close()`'s included; a period never keeps a
+   * trace longer than it would from its storage.
    */
   traces: RetentionPeriod;
   /** The same for the sessions that named no user; unset, `traces` applies to them too. Operator pages are exempt. */

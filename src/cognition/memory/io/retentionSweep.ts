@@ -11,7 +11,10 @@ import type { SoulMind } from '../../../api/runtime/soulStore.js';
 import type { Memory } from './facade/Memory.js';
 import type { SubjectPages } from './forgetUserMemory.js';
 
-/** How long a subject's traces are kept: a number of days from the time each was stored, or until the subject's deletion. */
+/**
+ * How long a subject's traces are kept: a number of days from each trace's time (`created_at`: when it was stored, or
+ * the time its writer named, such as a session turn's `at`), or until the subject's deletion.
+ */
 export type RetentionPeriod = { days: number } | 'until-deletion';
 
 export interface RetentionSweepOptions {

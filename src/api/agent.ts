@@ -585,8 +585,8 @@ export interface SessionSendOptions<S extends ZodType | undefined = undefined> {
    *   access at a time before a memory's last access leaves that access where it is. The cognitive memory guide's
    *   "Filing and Recalling at a Given Time" names every clock it sets and every one it leaves on the wall clock.
    * - On every runtime the memory hooks are told it (`MemoryHookContext.at`). A `souledAgent()`'s own store files a
-   *   turn's rows at it and dates each recalled row from it, and a row dated at or before its key's last wiki compile is
-   *   read by the key's next compile.
+   *   turn's rows at it and dates each recalled row from it, a row dated at or before its key's last wiki compile is
+   *   read by the key's next compile, and a `retention` period counts from it.
    * - `runtime: 'legacy'` has no cognitive memory: the hooks' context is all it reaches.
    *
    * A value that is not a finite number, is not a whole number of milliseconds, is at or before the epoch, or lies more

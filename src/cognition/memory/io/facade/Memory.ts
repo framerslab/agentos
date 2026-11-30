@@ -1400,7 +1400,8 @@ export class Memory {
    * time a trace was stored), and a retention sweep the traces that expired. Like {@link deleteScope}, it first files
    * the brain's rows that hold `''` as their scope id while their metadata names one.
    *
-   * @param beforeMs - Exclusive upper bound on the time a trace was stored (Unix ms).
+   * @param beforeMs - Exclusive upper bound on a trace's time (Unix ms): `created_at`, the time it was stored, or the
+   *   time its writer named with `remember({ createdAt })`.
    * @throws TypeError when `scopeId` is empty.
    */
   async tracesStoredBefore(scope: string, scopeId: string, beforeMs: number): Promise<string[]> {
