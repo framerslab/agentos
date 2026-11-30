@@ -19,7 +19,8 @@
  * `just now`, `Nm ago` and `Nh ago` under a day; from a day on, the number of
  * UTC calendar days between the filed date and the date of `now`, as `Nd ago`
  * under a week and `N days ago` from a week on; then `, YYYY-MM-DD` (for
- * example `26 days ago, 2026-10-13`). A trace filed a minute or more after
+ * example `26 days ago, 2026-10-13`; a year past 9999 in ISO's expanded form,
+ * `+275760-09-13`). A trace filed a minute or more after
  * `now` reads as ahead of it (`in 5d, 2023-05-30`). Counted in calendar days,
  * the age always agrees with the printed date.
  *
