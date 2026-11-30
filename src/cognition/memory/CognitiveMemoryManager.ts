@@ -176,7 +176,8 @@ export interface ICognitiveMemoryManager {
        * `provenance.sourceTimestamp` and first `lastAccessedAt` take it, and the memory graph's node its
        * `createdAt`; `updatedAt` stays the wall clock, as does every other clock the write reads (working memory,
        * the mechanisms, durability stamps). A value that is not a finite number is refused with a `TypeError` naming
-       * `at`, before anything is filed.
+       * `at`, and a time at or before the epoch or after the last instant a `Date` holds (`8.64e15`) with a
+       * `RangeError` naming it, before anything is filed.
        */
       at?: number;
     }

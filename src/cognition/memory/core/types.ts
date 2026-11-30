@@ -495,7 +495,9 @@ export interface CognitiveRetrievalOptions {
    * the age of every line of the block (kept for a rendering again at a smaller budget). An access at a time before a
    * trace's last access leaves `lastAccessedAt` where it is, so a replay never moves a trace's clock back; its
    * strength at that time reads no decay. `updatedAt`, timings, working memory, prospective memory and the mechanisms
-   * stay on the wall clock. A value that is not a finite number is refused with a `TypeError` naming `at`.
+   * stay on the wall clock. A value that is not a finite number is refused with a `TypeError` naming `at`, and a time
+   * at or before the epoch or after the last instant a `Date` holds (`8.64e15`) with a `RangeError` naming it. A
+   * memory filed at a time after this one reads as ahead of it in the block (`in 5d, 2023-05-30`).
    */
   at?: number;
 }
