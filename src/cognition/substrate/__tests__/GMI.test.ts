@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { GMI } from '../GMI';
-import { IGMI, GMIBaseConfig, GMITurnInput, GMIInteractionType, GMIPrimeState, GMIMood, UserContext, TaskContext, GMIOutputChunkType, type StepFinishedChunkPayload } from '../IGMI';
+import { IGMI, GMIBaseConfig, GMITurnInput, GMIInteractionType, GMIPrimeState, GMIMood, UserContext, TaskContext, GMIOutputChunkType, type GMIToolResultOptions, type StepFinishedChunkPayload } from '../IGMI';
 import { IPersonaDefinition } from '../personas/IPersonaDefinition';
 import { IWorkingMemory } from '../memory/IWorkingMemory';
 import { IPromptEngine } from '../../../core/llm/IPromptEngine';
@@ -378,6 +378,23 @@ describe('GMI Core Functionality', () => {
     expect(output).toBeDefined();
     expect(output.isFinal).toBe(true);
     expect(output.responseText).toContain('Mock stream response.');
+  });
+
+  it("handleToolResults carries the continued turn's time into its continuation, and a continuation without one names none", async () => {
+    const run = vi.spyOn(gmi, 'processTurnStream');
+    const turnTime = Date.UTC(2023, 4, 20, 10, 0, 0);
+    const dated: GMIToolResultOptions & { turnTime?: number } = { turnTime };
+
+    (gmi as any).state = GMIPrimeState.AWAITING_TOOL_RESULT;
+    (gmi as any).reasoningTrace.turnId = 'tool-turn-dated';
+    await gmi.handleToolResults!([{ toolCallId: 'tool-call-dated', toolName: 'memory_add', output: { success: true } }], 'user-test', undefined, dated);
+    // The continuation's turn input carries the time, so the reply it files is dated as the turn it continues.
+    expect(run.mock.calls[0][0].metadata?.turnTime).toBe(turnTime);
+
+    (gmi as any).state = GMIPrimeState.AWAITING_TOOL_RESULT;
+    (gmi as any).reasoningTrace.turnId = 'tool-turn-undated';
+    await gmi.handleToolResult('tool-call-undated', 'memory_add', { type: 'success', result: { success: true } }, 'user-test');
+    expect(run.mock.calls[1][0].metadata).not.toHaveProperty('turnTime');
   });
 
   it('hydrates turn context so resumed continuations keep thread scope for later internal tool calls', async () => {

@@ -18,6 +18,7 @@ import * as path from 'node:path';
 import Database from 'better-sqlite3';
 import pino from 'pino';
 import { souledAgent, type SouledAgent, type SouledAgentOptions } from '../souledAgent';
+import type { SessionSendOptions } from '../agent';
 import { CognitiveMemoryManager } from '../../cognition/memory/CognitiveMemoryManager';
 import type { IMemoryArchive } from '../../cognition/memory/archive/IMemoryArchive';
 import { conversationScopeKey } from '../../cognition/memory/retrieval/store/conversationScopeKey';
@@ -236,6 +237,24 @@ describe.each(RUNTIMES)('with %s', (_name, runtime) => {
       expect(archivedAmong(herIds)).toEqual([]);
       expect(graphNodesAmong(herIds)).toEqual([]);
       expect(lines('memory.retention_swept')).toEqual([expect.objectContaining({ traces: 3 })]);
+    });
+  });
+
+  describe("a turn's own time on a souled agent with a retention period", () => {
+    it.each<[string, Record<string, unknown>]>([
+      ["the soul's mind files the turn (cognitive memory on)", {}],
+      ["the soul's provider files the turn (cognitive memory off)", { cognition: { memory: false } }],
+    ])('counts from the time the turn names: a turn said before the period is swept, one said within it is kept: %s', async (_filer, extra) => {
+      const a = await open(extra, [reply.text('A canary, lovely.'), reply.text('A ferret, noted.'), ...spare()]);
+      const session = a.session('s1', { userId: 'alice' });
+      // Said two days ago: past the one day her memory is kept, though stored now.
+      const saidBefore: SessionSendOptions = { at: Date.now() - 2 * DAY };
+      await writeOf(await session.send('My canary is named LARK-7.', saidBefore));
+      await writeOf(await session.send('Alice keeps a ferret named QUILL-9.'));
+      expect(rowsUnder(keyOf('alice'))).toHaveLength(4);
+
+      expect(await a.sweepRetention!()).toMatchObject({ traces: 2 });
+      expect(rowsUnder(keyOf('alice')).map((row) => row.content).sort()).toEqual(['A ferret, noted.', 'Alice keeps a ferret named QUILL-9.']);
     });
   });
 
