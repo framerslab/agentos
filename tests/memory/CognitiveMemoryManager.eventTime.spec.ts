@@ -105,7 +105,7 @@ describe.each(ENGINES)('a memory manager filing and recalling at a given time, o
 
   /** Files `text` as a memory of user `u1`, at `at` when it is given. */
   function file(mem: AgentCognitiveMemory, text: string, options: { at?: number; sourceType?: MemoryTrace['provenance']['sourceType'] } = {}): Promise<MemoryTrace> {
-    return mem.manager.encode(text, NEUTRAL, 'neutral', { scope: 'user', scopeId: 'u1', ...options } as never);
+    return mem.manager.encode(text, NEUTRAL, 'neutral', { scope: 'user', scopeId: 'u1', ...options });
   }
 
   /** The trace `id` as a store opened afresh over the same database reads it from its row. */
@@ -153,9 +153,9 @@ describe.each(ENGINES)('a memory manager filing and recalling at a given time, o
     ['dense', undefined],
     ['hybrid', { retrieval: 'hybrid' }],
   ] as const)('b, c: ranking reads the call’s clock, under %s', (retrieval, recall) => {
-    it('a recall at 30 May ranks the memory of 29 May before the one of 1 May filed after it, and so it does a year on by the wall clock', async () => {
+    it('a recall at 30 May ranks the memory of 29 May before the one of 1 May filed after it, with the same order and scores when the wall clock reads a year on', async () => {
       const first = await lockerPair(recall);
-      const now = await first.mem.manager.retrieve(QUESTION, NEUTRAL, { scopes: U1, at: MAY_30 } as never);
+      const now = await first.mem.manager.retrieve(QUESTION, NEUTRAL, { scopes: U1, at: MAY_30 });
       expect(now.retrieved.map((t) => t.content).slice(0, 2)).toEqual([LATE, EARLY]);
 
       // A second memory filed the same way, asked a year on by the wall clock: a retrieve records an access on its five
@@ -163,7 +163,7 @@ describe.each(ENGINES)('a memory manager filing and recalling at a given time, o
       vi.setSystemTime(WALL);
       const second = await lockerPair(recall);
       vi.setSystemTime(Date.now() + YEAR);
-      const later = await second.mem.manager.retrieve(QUESTION, NEUTRAL, { scopes: U1, at: MAY_30 } as never);
+      const later = await second.mem.manager.retrieve(QUESTION, NEUTRAL, { scopes: U1, at: MAY_30 });
       expect(later.retrieved.map((t) => t.content).slice(0, 2)).toEqual([LATE, EARLY]);
 
       if (retrieval === 'dense') {
@@ -184,11 +184,11 @@ describe.each(ENGINES)('a memory manager filing and recalling at a given time, o
   it('d: a replay at an earlier time leaves lastAccessedAt at the later access and dates the line from the call', async () => {
     const { mem, db } = await memory();
     const filed = await file(mem, FERRY, { at: MAY_20 });
-    await mem.manager.retrieve(QUESTION, NEUTRAL, { scopes: U1, at: MAY_30 } as never);
+    await mem.manager.retrieve(QUESTION, NEUTRAL, { scopes: U1, at: MAY_30 });
     expect(mem.manager.getStore().getTrace(filed.id)?.lastAccessedAt).toBe(MAY_30);
 
     vi.setSystemTime(WALL + DAY);
-    const block = await mem.manager.assembleForPrompt(QUESTION, 1600, NEUTRAL, { scopes: U1, at: MAY_25 } as never);
+    const block = await mem.manager.assembleForPrompt(QUESTION, 1600, NEUTRAL, { scopes: U1, at: MAY_25 });
     expect(lineOf(block.contextText, FERRY)).toContain('5d ago, 2023-05-20');
 
     const held = mem.manager.getStore().getTrace(filed.id)!;
@@ -202,7 +202,7 @@ describe.each(ENGINES)('a memory manager filing and recalling at a given time, o
     const { mem } = await memory();
     // An agent's inference asks to be verified again an hour after its source time.
     const filed = await file(mem, GUESS, { at: Date.UTC(2023, 4, 20, 10), sourceType: 'agent_inference' });
-    const within = await mem.manager.retrieve(QUESTION, NEUTRAL, { scopes: U1, usableFor: 'personalization', at: Date.UTC(2023, 4, 20, 10, 30) } as never);
+    const within = await mem.manager.retrieve(QUESTION, NEUTRAL, { scopes: U1, usableFor: 'personalization', at: Date.UTC(2023, 4, 20, 10, 30) });
     expect(within.retrieved.map((t) => t.id)).toContain(filed.id);
 
     const wall = await mem.manager.retrieve(QUESTION, NEUTRAL, { scopes: U1, usableFor: 'personalization' });
@@ -218,7 +218,7 @@ describe.each(ENGINES)('a memory manager filing and recalling at a given time, o
       return mem;
     }
     const unset = await (await planted()).manager.assembleForPrompt(QUESTION, 1600, NEUTRAL, { scopes: U1 });
-    const atWall = await (await planted()).manager.assembleForPrompt(QUESTION, 1600, NEUTRAL, { scopes: U1, at: Date.now() } as never);
+    const atWall = await (await planted()).manager.assembleForPrompt(QUESTION, 1600, NEUTRAL, { scopes: U1, at: Date.now() });
     for (const note of NOTES) expect(unset.contextText).toContain(note);
     expect(atWall.contextText).toBe(unset.contextText);
   });
@@ -227,9 +227,9 @@ describe.each(ENGINES)('a memory manager filing and recalling at a given time, o
     const { mem } = await memory();
     for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, '2023-05-20', null]) {
       for (const call of [
-        () => file(mem, FERRY, { at: bad as never }),
-        () => mem.manager.retrieve(QUESTION, NEUTRAL, { scopes: U1, at: bad } as never),
-        () => mem.manager.assembleForPrompt(QUESTION, 1600, NEUTRAL, { scopes: U1, at: bad } as never),
+        () => file(mem, FERRY, { at: bad as unknown as number }),
+        () => mem.manager.retrieve(QUESTION, NEUTRAL, { scopes: U1, at: bad as unknown as number }),
+        () => mem.manager.assembleForPrompt(QUESTION, 1600, NEUTRAL, { scopes: U1, at: bad as unknown as number }),
       ]) {
         const error = await rejectionOf(call());
         expect(error, `at: ${String(bad)}`).toBeInstanceOf(TypeError);
@@ -240,10 +240,36 @@ describe.each(ENGINES)('a memory manager filing and recalling at a given time, o
     expect((await mem.manager.retrieve(QUESTION, NEUTRAL, { scopes: U1 })).retrieved).toEqual([]);
   });
 
+  it('i: an `at` a memory line cannot date (at or before the epoch, or past the last instant a Date holds) is refused by all three calls, naming it', async () => {
+    const { mem } = await memory();
+    for (const bad of [0, -1, Date.UTC(1969, 6, 20), 8.64e15 + 1, 1e16]) {
+      for (const call of [
+        () => file(mem, FERRY, { at: bad }),
+        () => mem.manager.retrieve(QUESTION, NEUTRAL, { scopes: U1, at: bad }),
+        () => mem.manager.assembleForPrompt(QUESTION, 1600, NEUTRAL, { scopes: U1, at: bad }),
+      ]) {
+        const error = await rejectionOf(call());
+        expect(error, `at: ${bad}`).toBeInstanceOf(RangeError);
+        expect((error as Error).message).toContain('`at`');
+      }
+    }
+    expect((await mem.manager.retrieve(QUESTION, NEUTRAL, { scopes: U1 })).retrieved).toEqual([]);
+    // The bounds themselves are times a line dates.
+    const last = await file(mem, FERRY, { at: 8.64e15 });
+    expect(last.createdAt).toBe(8.64e15);
+  });
+
+  it('j: a recall at a time before a memory was filed says how far ahead the memory lies, never "just now"', async () => {
+    const { mem } = await memory();
+    await file(mem, FERRY, { at: MAY_30 });
+    const block = await mem.manager.assembleForPrompt(QUESTION, 1600, NEUTRAL, { scopes: U1, at: MAY_25 });
+    expect(lineOf(block.contextText, FERRY)).toContain('in 5d, 2023-05-30');
+  });
+
   it('h: a block rendered again for a smaller budget shows the ages of its first rendering', async () => {
     const { mem } = await memory();
     await file(mem, FERRY, { at: MAY_20 });
-    const first = await mem.manager.assembleForPrompt(QUESTION, 1600, NEUTRAL, { scopes: U1, at: MAY_30 } as never);
+    const first = await mem.manager.assembleForPrompt(QUESTION, 1600, NEUTRAL, { scopes: U1, at: MAY_30 });
     expect(lineOf(first.contextText, FERRY)).toContain('10 days ago, 2023-05-20');
 
     vi.setSystemTime(WALL + DAY);
