@@ -254,7 +254,9 @@ export class RecallPipeline {
   ): Promise<RecallRun> {
     const { options } = input;
     const store = this.deps.store();
-    const now = Date.now();
+    // The call's clock (`options.at`, which the manager checks): the legs' trust-policy check and the scores of what
+    // only the other legs found, as the dense leg's store reads it.
+    const now = options.at ?? Date.now();
     const topK = options.topK ?? c.topK;
     const fetch = topK * c.overFetch;
     const legQuery: LegQuery = {

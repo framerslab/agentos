@@ -14,9 +14,10 @@
  * memory block: the prompt assembler passes no `maxChars`, and shows a trace
  * whole or leaves it out.
  *
- * Each line carries the trace's age and the UTC calendar date it was stored:
+ * Each line carries the trace's age and the UTC calendar date it was filed at
+ * (`createdAt`: the `at` its write was given, else the time it was stored):
  * `just now`, `Nm ago` and `Nh ago` under a day; from a day on, the number of
- * UTC calendar days between the stored date and the date of `now`, as `Nd ago`
+ * UTC calendar days between the filed date and the date of `now`, as `Nd ago`
  * under a week and `N days ago` from a week on; then `, YYYY-MM-DD` (for
  * example `26 days ago, 2026-10-13`). Counted in calendar days, the age
  * always agrees with the printed date.
@@ -122,7 +123,7 @@ export function formatMemoryAge(timestampMs: number, now: number): string {
   return date ? `${age}, ${date}` : age;
 }
 
-/** The age of a trace with the date it was stored beside it: `26 days ago, 2026-10-13`. */
+/** The age of a trace with the date it was filed at (`createdAt`) beside it: `26 days ago, 2026-10-13`. */
 function when(trace: FormatTrace, now: number): string {
   return formatMemoryAge(trace.createdAt, now);
 }

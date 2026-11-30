@@ -487,6 +487,17 @@ export interface CognitiveRetrievalOptions {
    * accessed or focused in working memory.
    */
   supplied?: Array<{ id: string; text: string; scope: { scope: MemoryScope; scopeId: string }; score?: number; createdAt?: number }>;
+  /**
+   * When the question was asked, in Unix milliseconds; unset is `Date.now()`. A host that replays a past conversation
+   * passes each turn's own time. The recall reads it as its clock: the store's scoring (strength and recency) and its
+   * tip-of-the-tongue check, hybrid's legs and the time of a supplied candidate with no `createdAt`, the dense leg's
+   * trust-policy check (`usableFor`), the access it records on its five best traces, and, in `assembleForPrompt()`,
+   * the age of every line of the block (kept for a rendering again at a smaller budget). An access at a time before a
+   * trace's last access leaves `lastAccessedAt` where it is, so a replay never moves a trace's clock back; its
+   * strength at that time reads no decay. `updatedAt`, timings, working memory, prospective memory and the mechanisms
+   * stay on the wall clock. A value that is not a finite number is refused with a `TypeError` naming `at`.
+   */
+  at?: number;
 }
 
 export interface ScoredMemoryTrace extends MemoryTrace {
