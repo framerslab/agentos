@@ -22,9 +22,9 @@ import { globalLLMProviderHealth } from '../../core/safety/LLMProviderHealthRegi
 import { reply, script, systemTextOf } from './helpers/stubProviders';
 
 /** A session send's options. */
-type SendOptions = SessionSendOptions & { applicationNote?: string };
+type SendOptions = SessionSendOptions;
 /** A session stream's options. */
-type StreamOptions = NonNullable<Parameters<AgentSession['stream']>[1]> & { applicationNote?: string };
+type StreamOptions = NonNullable<Parameters<AgentSession['stream']>[1]>;
 
 /** The frame line the prompt engine opens the note with. */
 const FRAME = APPLICATION_NOTE_FRAME;

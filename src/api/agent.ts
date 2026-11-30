@@ -551,6 +551,19 @@ export interface SessionSendOptions<S extends ZodType | undefined = undefined> {
    * send). With `runtime: 'gmi'`, every completion call of the turn, metaprompts included.
    */
   budget?: SpendBudget | SpendBudgetOptions;
+  /**
+   * Text from the host for this reply only, with `runtime: 'gmi'`, on the contract `AgentOSInput.applicationNote` has on
+   * the full runtime. It rides the newest user message in the application note (`APPLICATION_NOTE_FRAME`), before the
+   * memory block, in each request the turn's own model calls send: every step of its tool loop and every fallback hop.
+   * It never enters the system prompt, the session's history, the memory block's share or the traces the turn files,
+   * and it is never cut to fit: a note larger than a fallback model's context is that provider's refusal, so size it
+   * for the smallest model the turn may reach. Leading and trailing whitespace is trimmed; a blank note sends nothing.
+   * Input guards (`guards` with `stages: ['input']`) judge the person's words and leave the note, the host's own text,
+   * alone, where `processRequest()`'s input guardrails receive the whole request. The default runtime
+   * (`runtime: 'legacy'`) has no seat for it: a send that sets it at all, a blank note included, rejects before the
+   * turn starts.
+   */
+  applicationNote?: string;
 }
 
 /**
@@ -618,10 +631,20 @@ export interface AgentSession {
    *   takes the agent's place for this stream, as {@link SessionSendOptions.budget} takes it for a send. `guards`
    *   are enforced on this stream, as on streamText(); a turn whose input a guard rewrote or replaced is not added to
    *   the history. With `runtime: 'gmi'`, only `stages: ['input']` is taken, as on a send: a rewritten turn is added
-   *   to the history as it was sent, and a replaced one is not added.
+   *   to the history as it was sent, and a replaced one is not added. `applicationNote` is the host's text for this
+   *   reply, as {@link SessionSendOptions.applicationNote} is for a send: with `runtime: 'gmi'` it rides each request
+   *   of the turn and is kept nowhere; the default runtime throws when it is set at all.
    * @returns A {@link StreamTextResult} with async iterables and awaitable aggregates.
    */
-  stream(input: MessageContent, opts?: { abortSignal?: AbortSignal; budget?: SpendBudget | SpendBudgetOptions; guards?: GenerateTextOptions['guards'] }): StreamTextResult;
+  stream(
+    input: MessageContent,
+    opts?: {
+      abortSignal?: AbortSignal;
+      budget?: SpendBudget | SpendBudgetOptions;
+      guards?: GenerateTextOptions['guards'];
+      applicationNote?: string;
+    },
+  ): StreamTextResult;
   /**
    * Returns a snapshot of the current conversation transcript for this
    * session in provider-replayable shape (assistant tool_calls, tool
@@ -906,6 +929,21 @@ export function loadSoulFromOption(
     if (err instanceof SoulLoadError) throw err;
     throw new SoulLoadError(source, err instanceof Error ? err.message : String(err), { cause: err });
   }
+}
+
+/**
+ * Refuses a host's note on a session turn of the default runtime, which has no seat for it: the turn would go out
+ * without the host's text. A note that is set at all is refused, a blank one included, before any memory hook or model
+ * call.
+ *
+ * @param callOpts - The send's or the stream's options.
+ * @throws {Error} When `applicationNote` is set.
+ */
+function refuseApplicationNote(callOpts: { applicationNote?: unknown } | undefined): void {
+  if (callOpts?.applicationNote === undefined) return;
+  throw new Error(
+    "agent(): the session option 'applicationNote' needs runtime: 'gmi'; this agent runs on runtime: 'legacy', which would send the turn without the note.",
+  );
 }
 
 /**
@@ -1474,6 +1512,8 @@ export function agent(opts: AgentOptions): Agent {
           input: MessageContent,
           sendOpts?: SessionSendOptions<ZodType>,
         ): Promise<GenerateTextResult | SessionSendStructuredResult<unknown>> {
+          // The host's note needs the GMI runtime; refused here, before the turn's memory hooks or any model call.
+          refuseApplicationNote(sendOpts);
           const textForMemory = typeof input === 'string' ? input : extractTextFromContent(input);
           // Who the turn serves, for its memory hooks and its tools.
           const turn = turnOf(textForMemory);
@@ -1647,7 +1687,12 @@ export function agent(opts: AgentOptions): Agent {
             : result;
         },
 
-        stream(input: MessageContent, streamOpts?: { abortSignal?: AbortSignal; budget?: SpendBudget | SpendBudgetOptions; guards?: GenerateTextOptions['guards'] }): StreamTextResult {
+        stream(
+          input: MessageContent,
+          streamOpts?: { abortSignal?: AbortSignal; budget?: SpendBudget | SpendBudgetOptions; guards?: GenerateTextOptions['guards']; applicationNote?: string },
+        ): StreamTextResult {
+          // As in send(): thrown when called, before the turn's memory hooks or any model call.
+          refuseApplicationNote(streamOpts);
           const textForMemory = typeof input === 'string' ? input : extractTextFromContent(input);
           const userMessage: Message = { role: 'user', content: input };
 

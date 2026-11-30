@@ -1555,17 +1555,23 @@ export function gmi(opts: GmiOptions): GmiHandle {
             ...(callerSignal ? { callerSignal } : {}),
             budget: turnBudget(sendOpts?.budget),
             ...(sendOpts?.guards ? { guards: sendOpts.guards } : {}),
+            // The host's note rides each request of the turn and is kept nowhere.
+            ...(sendOpts?.applicationNote !== undefined ? { applicationNote: sendOpts.applicationNote } : {}),
             ...seatTurnOf(sendOpts),
           });
         },
         // As in send(), the turn takes the caller's budget and the gate, tool names and hooks a seat puts on its calls.
-        stream: (input: MessageContent, streamOpts?: { abortSignal?: AbortSignal; budget?: SpendBudget | SpendBudgetOptions; guards?: GenerateTextOptions['guards'] }) => {
+        stream: (
+          input: MessageContent,
+          streamOpts?: { abortSignal?: AbortSignal; budget?: SpendBudget | SpendBudgetOptions; guards?: GenerateTextOptions['guards']; applicationNote?: string },
+        ) => {
           refuseGuards(streamOpts);
           return streamGmiTurn(deps('agent.session.stream', streamOpts), input, {
             abortSignal: turnSignal(streamOpts?.abortSignal),
             ...(streamOpts?.abortSignal ? { callerSignal: streamOpts.abortSignal } : {}),
             budget: turnBudget(streamOpts?.budget),
             ...(streamOpts?.guards ? { guards: streamOpts.guards } : {}),
+            ...(streamOpts?.applicationNote !== undefined ? { applicationNote: streamOpts.applicationNote } : {}),
             ...seatTurnOf(streamOpts),
           });
         },
