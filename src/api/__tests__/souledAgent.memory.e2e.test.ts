@@ -17,7 +17,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import pino from 'pino';
-import { agent, buildSystemPrompt, type AgentOptions } from '../agent';
+import { agent, buildSystemPrompt, type AgentMemoryProvider, type AgentOptions } from '../agent';
 import { souledAgent } from '../souledAgent';
 import { Memory } from '../../cognition/memory/io/facade/Memory';
 import { resetLoggerFactory, setLogger } from '../../core/logging/loggerFactory';
@@ -84,6 +84,22 @@ function logLines(): Array<Record<string, unknown>> {
 }
 /** The `memory.close_pending` lines among `lines`. */
 const closePending = (lines: Array<Record<string, unknown>>) => lines.filter((line) => line.event === 'memory.close_pending');
+/** The `soul.memory_provider_replaced` lines among `lines`. */
+const providerReplaced = (lines: Array<Record<string, unknown>>) => lines.filter((line) => line.event === 'soul.memory_provider_replaced');
+
+/** A host's memory provider of one kind, with the hooks it has: one with `getContext` alone, or with `observe` alone. */
+function hostProvider(kind: 'getContext' | 'observe-only'): { provider: AgentMemoryProvider; hooks: unknown[] } {
+  if (kind === 'getContext') {
+    const getContext = vi.fn(async () => ({ contextText: 'The host recalls that Aria likes green tea.' }));
+    return { provider: { getContext }, hooks: [getContext] };
+  }
+  const observe = vi.fn(async () => undefined);
+  return { provider: { observe }, hooks: [observe] };
+}
+/** Each kind of host provider on each runtime a souled agent runs on. */
+const HOST_PROVIDER_CASES = (['getContext', 'observe-only'] as const).flatMap((kind) =>
+  (['legacy', 'gmi'] as const).map((runtime) => [kind, runtime] as const),
+);
 
 /** The text of every system message one model call was sent. */
 const systemTexts = (call: ProviderScript['seen'][number]) =>
@@ -532,6 +548,55 @@ describe.each(RUNTIMES)('with %s', (_name, runtime) => {
       // Through the host's logger, not the console.
       expect(linesOf(warn).filter((line) => /workspace folder/.test(line))).toEqual([]);
     });
+
+    it.each(HOST_PROVIDER_CASES)(
+      "a soul with a workspace folder given a host's %s memoryProvider on runtime: '%s' writes one soul.memory_provider_replaced line at construction; the soul's own provider serves the turn and the host's hooks are never called",
+      async (kind, soulRuntime) => {
+        vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+        const log = logLines();
+        const k = key();
+        script('openai', k, {
+          whole: true,
+          replies: [reply.text('Lovely.'), reply.text('Jasmine tea.'), reply.text('Jasmine tea.'), reply.text('Jasmine tea.'), reply.text('Jasmine tea.')],
+        });
+        const host = hostProvider(kind);
+        const a = await souledAgent({ ...stubbed(k, { runtime: soulRuntime } as Partial<AgentOptions>), soul: dir, memoryProvider: host.provider } as never);
+        try {
+          expect(providerReplaced(log)).toEqual([expect.objectContaining({ option: 'memoryProvider' })]);
+          await a.session('s').send('My favourite tea is jasmine.');
+          // The soul's provider filed the turn in the soul's store.
+          await vi.waitFor(async () => expect((await a.memory!.recall('jasmine')).length).toBeGreaterThan(0));
+        } finally {
+          await a.close();
+        }
+        for (const hook of host.hooks) expect(hook).not.toHaveBeenCalled();
+        expect(providerReplaced(log)).toHaveLength(1);
+      },
+    );
+
+    it.each(HOST_PROVIDER_CASES)(
+      "an inline soul given a host's %s memoryProvider on runtime: '%s' keeps it: the host's provider runs and no soul.memory_provider_replaced line is written",
+      async (kind, soulRuntime) => {
+        vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+        const log = logLines();
+        const k = key();
+        script('openai', k, { whole: true, replies: [reply.text('Lovely.')] });
+        const host = hostProvider(kind);
+        const a = await souledAgent({
+          ...stubbed(k, { runtime: soulRuntime } as Partial<AgentOptions>),
+          soul: { content: '# Aria\nYou are Aria.' },
+          memoryProvider: host.provider,
+        } as never);
+        try {
+          await a.session('s').send('My favourite tea is jasmine.');
+          await vi.waitFor(() => expect(host.hooks[0]).toHaveBeenCalled());
+        } finally {
+          await a.close();
+        }
+        expect(providerReplaced(log)).toEqual([]);
+        expect(log.filter((line) => line.event === 'soul.inline_no_wiki')).toHaveLength(1);
+      },
+    );
 
     it('warns once when a soul is given beside systemBlocks, for agent(), the GMI path and souledAgent()', async () => {
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
