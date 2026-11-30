@@ -263,6 +263,40 @@ describe.each(METHODS)("a host's note on a GMI session's %s()", (method) => {
     expect(occurrences(JSON.stringify(after), NOTE_ONE)).toBe(1);
   });
 
+  it("with a memoryProvider and a tool round: the <memory_recall> message stays right before the turn's own message on both requests, and the note's own message after the tool's result comes last", async () => {
+    const k = key();
+    const s = script('openai', k, {
+      replies: [reply.tools([{ id: 'c1', name: 'lookup_desk', args: { q: 'desk' } }]), reply.text('Quiet day.')],
+    });
+    const execute = vi.fn(async () => ({ success: true, output: { desk: 'quiet' } }));
+    const getContext = vi.fn(async () => ({ contextText: 'likes green tea' }));
+    const a = agent(base(k, { tools: [lookupTool(execute)], memoryProvider: { getContext } }));
+    try {
+      expect(await turnOf(a.session('s'), method, WORDS_ONE, NOTE_ONE)).toBe('Quiet day.');
+    } finally {
+      await a.close();
+    }
+    expect(getContext).toHaveBeenCalledTimes(1);
+    expect(execute).toHaveBeenCalledTimes(1);
+    expect(s.seen).toHaveLength(2);
+    const [before, after] = s.seen.map((seen) => seen.messages);
+    const isRecall = (message: ChatMessage) =>
+      message.role === 'user' && typeof message.content === 'string' && message.content.startsWith('<memory_recall>');
+    // The first request: the recall is a user message of its own, right before the one that holds the note and the words.
+    expect(before.filter(isRecall)).toHaveLength(1);
+    const recallBefore = before.findIndex(isRecall);
+    expect(recallBefore).toBe(before.length - 2);
+    expect(textPartsOf(before[before.length - 1])).toEqual([`${FRAME}\n${NOTE_ONE}`, WORDS_ONE]);
+    // The request after the tool's result: the recall stays before the person's words, as on a turn with no note, and
+    // the note's own message follows the tool's result.
+    expect(after.filter(isRecall)).toHaveLength(1);
+    const recallAfter = after.findIndex(isRecall);
+    expect(after.slice(recallAfter).map((message) => message.role)).toEqual(['user', 'user', 'assistant', 'tool', 'user']);
+    expect(textPartsOf(after[recallAfter + 1])).toEqual([WORDS_ONE]);
+    expect(textPartsOf(after[after.length - 1])).toEqual([`${FRAME}\n${NOTE_ONE}`]);
+    expect(occurrences(JSON.stringify(after), NOTE_ONE)).toBe(1);
+  });
+
   it('through a session of souledAgent() with an inline soul on the GMI runtime', async () => {
     const k = key();
     const s = script('openai', k, { replies: [reply.text('Bother away.')] });
