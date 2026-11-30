@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 vi.mock('../../core/llm/providers/implementations/OpenAIProvider', async () => ({ OpenAIProvider: (await import('./helpers/stubProviders')).stubProviderClass('openai') }));
 import pino from 'pino';
 import { z } from 'zod';
-import { agent, type AgentMemoryProvider, type AgentOptions, type MemoryHookContext } from '../agent';
+import { agent, type AgentMemoryProvider, type AgentOptions, type AgentSession, type MemoryHookContext, type SessionSendOptions } from '../agent';
 import { resetLoggerFactory, setLogger } from '../../core/logging/loggerFactory';
 import { ObjectGenerationError } from '../generateObject';
 import { reply, script, type ProviderScript } from './helpers/stubProviders';
@@ -433,6 +433,84 @@ describe.each(runtimes)("a session's stream, on %s", (_name, runtime) => {
     for (const call of calls) {
       expect(call.context).toEqual({ sessionId: 's1', userId: 'ana', subject: { kind: 'user', id: 'ana' }, providerUserId: 'ana', agentId: 'aria', call: 'session' });
     }
+  });
+});
+
+/** The time a host files a past turn at: 20 May 2023, 10:00 UTC. */
+const SAID_AT = Date.UTC(2023, 4, 20, 10, 0, 0);
+/** A send's options, with the turn's time. */
+type SendWithAt = SessionSendOptions & { at?: number };
+/** A stream's options, with the turn's time. */
+type StreamWithAt = NonNullable<Parameters<AgentSession['stream']>[1]> & { at?: number };
+/** What a hook is told, with the turn's time. */
+type DatedContext = MemoryHookContext & { at?: number };
+
+describe.each(runtimes)("a session turn's own time, on %s", (_name, runtime) => {
+  it('a send that names a time tells both hooks that time; a send that names none tells them none', async () => {
+    const k = key();
+    script('openai', k, { whole: true, replies: [reply.text('Noted.'), reply.text('Noted again.')] });
+    const { provider, calls, observed } = recorder();
+    const session = agent(stubbed(k, { ...runtime, name: 'Aria', memoryProvider: provider })).session('s1', { userId: 'ana' });
+    const dated: SendWithAt = { at: SAID_AT };
+    await session.send('My canary is named LARK-7.', dated);
+    await vi.waitFor(() => expect(observed()).toHaveLength(2));
+    expect(calls.map((call) => call.hook)).toEqual(['getContext', 'observe', 'observe']);
+    for (const call of calls) {
+      expect(call.context).toEqual({ sessionId: 's1', userId: 'ana', subject: { kind: 'user', id: 'ana' }, providerUserId: 'ana', agentId: 'aria', call: 'session', at: SAID_AT });
+    }
+
+    calls.length = 0;
+    await session.send('It sings at dawn.');
+    await vi.waitFor(() => expect(observed()).toHaveLength(2));
+    for (const call of calls) {
+      expect((call.context as DatedContext).at).toBeUndefined();
+      expect(call.context).not.toHaveProperty('at');
+    }
+  });
+
+  it('a stream that names a time tells both hooks that time', async () => {
+    const k = key();
+    script('openai', k, { whole: true, replies: [reply.text('Streamed.')] });
+    const { provider, calls, observed } = recorder();
+    const dated: StreamWithAt = { at: SAID_AT };
+    const result = agent(stubbed(k, { ...runtime, name: 'Aria', memoryProvider: provider })).session('s1', { userId: 'ana' }).stream('Hi.', dated);
+    for await (const _part of result.textStream) { /* drain */ }
+    expect(await result.text).toBe('Streamed.');
+    await vi.waitFor(() => expect(observed()).toHaveLength(2));
+    expect(calls.map((call) => call.hook)).toEqual(['getContext', 'observe', 'observe']);
+    for (const call of calls) expect((call.context as DatedContext).at).toBe(SAID_AT);
+  });
+
+  it('nothing else of the turn changes: a dated send makes the request an undated one makes, and both are observed alike', async () => {
+    const sent = async (options?: SendWithAt) => {
+      const k = key();
+      const s = script('openai', k, { whole: true, replies: [reply.text('Noted.')] });
+      const { provider, observed } = recorder({ contextText: 'RECALL-likes-tea' });
+      const result = await agent(stubbed(k, { ...runtime, name: 'Aria', memoryProvider: provider })).session('s1', { userId: 'ana' }).send('My canary is named LARK-7.', options);
+      await vi.waitFor(() => expect(observed()).toHaveLength(2));
+      return { text: result.text, requests: s.seen.map((call) => call.messages), observed: observed().map((call) => [call.role, call.text]) };
+    };
+    const dated = await sent({ at: SAID_AT });
+    expect(dated.requests).toHaveLength(1);
+    expect(JSON.stringify(dated.requests)).toContain('RECALL-likes-tea');
+    expect(dated).toEqual(await sent());
+  });
+
+  it.each([
+    ['NaN', Number.NaN],
+    ['Infinity', Number.POSITIVE_INFINITY],
+    ['a string', '2023-05-20'],
+    ['a fraction of a millisecond', SAID_AT + 0.5],
+  ])('a time that is %s is refused before the turn starts, naming at: no hook and no model call', async (_what, value) => {
+    const k = key();
+    const s = script('openai', k, { whole: true, replies: [reply.text('Never sent.'), reply.text('Never sent.')] });
+    const { provider, calls } = recorder();
+    const session = agent(stubbed(k, { ...runtime, memoryProvider: provider })).session('s1');
+    await expect(session.send('Hi.', { at: value } as unknown as SendWithAt)).rejects.toThrow(/`at`/);
+    expect(() => session.stream('Hi.', { at: value } as unknown as StreamWithAt)).toThrow(/`at`/);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(calls).toEqual([]);
+    expect(s.seen).toEqual([]);
   });
 });
 

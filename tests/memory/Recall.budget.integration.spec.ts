@@ -225,6 +225,29 @@ describe('CognitiveMemoryBridge.contextForHop', () => {
     expect(hop?.tokensUsed).toBe(600);
   });
 
+  it("a turn's time reaches the manager's assembly, and the one a smaller hop asks for again", async () => {
+    const at = Date.UTC(2023, 4, 30, 10, 0, 0);
+    const calls: Array<{ budget: number; options: Record<string, unknown> }> = [];
+    const custom = {
+      getConfig: () => ({ agentId: 'memo', recall: EARLIER_DEFAULTS }),
+      assembleForPrompt: async (_query: string, budget: number, _mood: unknown, options: Record<string, unknown>) => {
+        calls.push({ budget, options });
+        const text = 'x'.repeat(Math.min(1000, budget) * 4);
+        return { contextText: text, tokensUsed: Math.min(1000, budget), allocation: ALLOCATION, includedMemoryIds: [] };
+      },
+    };
+    const bridge = bridgeOver(custom);
+    const first = (await bridge.assembleContext('the trail journal', { at }))!;
+    await bridge.contextForHop(first, effectiveRecallBudget({ totalTokens: 1600, contextTokens: 3_000, otherContextTokens: 0 }), 1);
+    expect(calls.map((c) => [c.budget, c.options.at])).toEqual([[1600, at], [600, at]]);
+
+    // A turn that names no time hands the manager no `at`.
+    calls.length = 0;
+    const undated = (await bridge.assembleContext('the trail journal'))!;
+    await bridge.contextForHop(undated, effectiveRecallBudget({ totalTokens: 1600, contextTokens: 3_000, otherContextTokens: 0 }), 1);
+    expect(calls.map((c) => [c.budget, 'at' in c.options])).toEqual([[1600, false], [600, false]]);
+  });
+
   it('a hop whose share holds the block takes it as assembled; an invalid input skips the clamp with one line; a remainder of 0 sends no block with one line', async () => {
     const mem = await memoryWith(EARLIER_DEFAULTS);
     try {

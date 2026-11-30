@@ -31,6 +31,7 @@ import pino from 'pino';
 import { z } from 'zod';
 import { createPostgresAdapter, resolveStorageAdapter, type StorageAdapter } from '@framers/sql-storage-adapter';
 import { souledAgent, type SouledAgent, type SouledAgentOptions } from '../souledAgent';
+import type { SessionSendOptions } from '../agent';
 import { ObjectGenerationError } from '../generateObject';
 import { brainOf } from '../../cognition/memory/io/facade/handedBrain';
 import type { Brain } from '../../cognition/memory/retrieval/store/Brain';
@@ -120,6 +121,8 @@ afterAll(async () => {
 const lines = (event: string) => events.filter((line) => line.event === event);
 
 const keyOf = (id: string) => conversationScopeKey('aria-1', { kind: 'user', id });
+/** A send's options naming the time its words were said. */
+const sentAt = (at: number): SessionSendOptions & { at?: number } => ({ at });
 
 let replyNo = 0;
 /** Replies to spare, each with words of its own: the store keeps one trace for a text a person's memory already holds. */
@@ -729,6 +732,50 @@ describe.each(RUNTIMES)('with %s', (_name, runtime) => {
 
       expect(merges()).toHaveLength(before + 1);
       expect(JSON.stringify(merges().at(-1)!.messages)).toContain('sings at dawn');
+    });
+
+    it.each<[string, Record<string, unknown>]>([
+      ["the soul's mind files the turn (cognitive memory on)", {}],
+      ["the soul's provider files the turn (cognitive memory off)", { cognition: { memory: false } }],
+    ])("a turn sent at a time its key's last compile read past files its rows at that time, and the next compile reads them: %s", async (_filer, extra) => {
+      const a = await open(extra);
+      const brain = storeBrain(a);
+      const key = keyOf('alice');
+      const session = a.session('s1', { userId: 'alice' });
+      await writeOf(await session.send('My canary is named LARK-7.'));
+      await a.memory!.compileWiki({ scopes: [key] });
+      const compiledAt = (await a.memory!.listScopes()).find((row) => row.scopeId === key)?.compiledAt;
+      expect(typeof compiledAt).toBe('number');
+      const watermark = compiledAt as number;
+      const createdAtOf = async (id: string): Promise<number> =>
+        Number((await brain.get<{ created_at: number | string }>('SELECT created_at FROM memory_traces WHERE brain_id = ? AND id = ?', [brain.brainId, id]))?.created_at);
+      const named = async (): Promise<string[]> => {
+        const row = await brain.get<{ rebuild_sources: string | null }>(
+          'SELECT rebuild_sources FROM memory_scopes WHERE brain_id = ? AND scope = ? AND scope_id = ?',
+          [brain.brainId, 'conversation', key],
+        );
+        return (JSON.parse(row?.rebuild_sources ?? '[]') as string[]).slice().sort();
+      };
+
+      // A turn sent at the watermark: both its rows are dated there, a time the compile read past, and are named for the
+      // key's next compile.
+      const dated = writtenIds(await writeOf(await session.send('My canary sings at dawn.', sentAt(watermark))));
+      expect(dated).toHaveLength(2);
+      for (const id of dated) expect(await createdAtOf(id)).toBe(watermark);
+      expect(await named()).toEqual([...dated].sort());
+
+      // A turn sent after the watermark is read by the next compile as it is: it names nothing.
+      const later = writtenIds(await writeOf(await session.send('My canary eats millet.', sentAt(watermark + 1))));
+      expect(later).toHaveLength(2);
+      for (const id of later) expect(await createdAtOf(id)).toBe(watermark + 1);
+      expect(await named()).toEqual([...dated].sort());
+
+      const before = merges().length;
+      await a.memory!.compileWiki({ scopes: [key] });
+      expect(merges()).toHaveLength(before + 1);
+      const merged = JSON.stringify(merges().at(-1)!.messages);
+      expect(merged).toContain('sings at dawn');
+      expect(merged).toContain('eats millet');
     });
 
     it('a session whose user id no memory key can be built from files nothing', async () => {

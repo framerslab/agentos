@@ -7,6 +7,7 @@ import { createPostgresAdapter } from '@framers/sql-storage-adapter';
 import type { MemoryRecallConfig } from '../../cognition/memory/core/config';
 import { conversationScopeKey } from '../../cognition/memory/retrieval/store/conversationScopeKey';
 import { globalLLMProviderHealth } from '../../core/safety/LLMProviderHealthRegistry';
+import type { SessionSendOptions } from '../agent';
 import type { Message } from '../generateText';
 import { gmi } from '../gmi';
 import type { MemoryRecallBlock } from '../runtime/memoryDataBlock';
@@ -43,6 +44,11 @@ const PAGE = 'Canary food stays in the blue tin.';
 const PAGE_ID = 'concepts/canary';
 const REPLY = 'I remember.';
 const DETAIL = 'metadata+text';
+/** The times a host files a past conversation at, each at 10:00 UTC. */
+const MAY_20 = Date.UTC(2023, 4, 20, 10, 0, 0);
+const MAY_30 = Date.UTC(2023, 4, 30, 10, 0, 0);
+/** A send's options naming the time its words were said. */
+const sentAt = (at: number): SessionSendOptions & { at?: number } => ({ at });
 
 let serial = 0;
 let dir: string;
@@ -464,6 +470,25 @@ describe.each(RUNTIMES)('with %s', (_name, runtime) => {
       expect(shown?.filter(({ source }) => source === 'memory').map(({ id }) => id)).toEqual(includedIds);
       expect(shown?.filter(({ source }) => source === 'provider').map(({ text }) => text).sort()).toEqual([PAGE, PROVIDER].sort());
       expectNoMemoryText(parts);
+    });
+
+    it("files the soul's provider rows at the time the turn names, and dates each recalled row from the question's time", async () => {
+      // Cognitive memory off: the soul's provider files the session's turns and recalls them.
+      const agent = await open(undefined, { cognition: { memory: false } });
+      const filing = await agent.session('filing', { userId: USER }).send(PROVIDER, sentAt(MAY_20));
+      const receipt = await filing.memoryWrite;
+      expect(receipt?.entries.map((entry) => entry.outcome)).toEqual(['written', 'written']);
+      const { traces } = await agent.exportUserMemory!(USER);
+      for (const entry of receipt!.entries) {
+        const traceId = entry.outcome === 'written' ? entry.traceId : undefined;
+        expect(traces.find(({ id }) => id === traceId)?.createdAt).toBe(new Date(MAY_20).toISOString());
+      }
+
+      await agent.session('reader', { userId: USER }).send(QUESTION, sentAt(MAY_30));
+      const items = readProviderBlock(blocksOfLastCall().provider).items;
+      const said = items.find(({ text }) => text === PROVIDER.replace(/ /g, '^'));
+      expect(said).toMatchObject({ speaker: 'user', when: '10 days ago, 2023-05-20' });
+      for (const item of items) expect(item.when).toBe('10 days ago, 2023-05-20');
     });
 
     it('leaves recall detail absent when the turn sends no memory block', async () => {
