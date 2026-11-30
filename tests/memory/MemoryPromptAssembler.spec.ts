@@ -666,6 +666,13 @@ describe('MemoryPromptAssembler', () => {
         .toMatch(/^in 10 days, 2026-11-18: /);
     });
 
+    it('gives a stored time in an expanded year its whole date', () => {
+      const last = 8.64e15; // +275760-09-13T00:00:00.000Z, the last instant a Date holds
+      expect(formatMemoryTrace(makeScoredTrace({ createdAt: last }), 'structured', { now: last })).toContain('(just now, +275760-09-13 |');
+      expect(formatMemoryTrace(makeScoredTrace({ createdAt: Date.UTC(2026, 10, 8) }), 'structured', { now: Date.UTC(2026, 10, 8) }))
+        .toContain('(just now, 2026-11-08 |');
+    });
+
     it('leaves the date out, and still renders the block, for a stored time past the last instant a Date can hold', () => {
       const now = Date.UTC(2026, 10, 8, 12, 0, 0);
       // A nanosecond epoch: finite and positive, but above 8.64e15 ms, where toISOString throws.

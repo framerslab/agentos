@@ -254,9 +254,11 @@ describe.each(ENGINES)('a memory manager filing and recalling at a given time, o
       }
     }
     expect((await mem.manager.retrieve(QUESTION, NEUTRAL, { scopes: U1 })).retrieved).toEqual([]);
-    // The bounds themselves are times a line dates.
+    // The bound itself is a time a line dates, with its whole date (an expanded year).
     const last = await file(mem, FERRY, { at: 8.64e15 });
     expect(last.createdAt).toBe(8.64e15);
+    const block = await mem.manager.assembleForPrompt(QUESTION, 1600, NEUTRAL, { scopes: U1, at: 8.64e15 });
+    expect(lineOf(block.contextText, FERRY)).toContain('just now, +275760-09-13');
   });
 
   it('j: a recall at a time before a memory was filed says how far ahead the memory lies, never "just now"', async () => {
