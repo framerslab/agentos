@@ -1095,9 +1095,13 @@ export function gmi(opts: GmiOptions): GmiHandle {
         }
         if (turn.memoryContext) {
           // Recalled text is data in a user-role message right before the turn's own user message, never a system
-          // message, so the persona's hard limits stay the last system text.
+          // message, so the persona's hard limits stay the last system text. On a step after a tool round, a user
+          // message right after the tool's result is the host's note, sent as a message of its own: the recall stays
+          // before the turn's own message, where a turn with no note has it.
+          let from = messages.length - 1;
+          if (ctx.stepIndex > 0 && messages[from]?.role === 'user' && messages[from - 1]?.role === 'tool') from -= 1;
           let insertAt = messages.length;
-          for (let i = messages.length - 1; i >= 0; i -= 1) {
+          for (let i = from; i >= 0; i -= 1) {
             if (messages[i].role === 'user') {
               insertAt = i;
               break;
