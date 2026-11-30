@@ -265,6 +265,12 @@ const REPLACE_READ_PAGE_ROW = `UPDATE memory_pages
 /** How many times a page write reads the row again when another writer changed it between the read and the write. */
 const PAGE_WRITE_ATTEMPTS = 5;
 
+/**
+ * How many times a write to a scope's `rebuild_sources` reads the list again when another writer changed it between
+ * the read and the write: every turn a writer files at a past time can add to it.
+ */
+const REBUILD_SOURCES_ATTEMPTS = 10;
+
 /** Reads named users without decoding scope ids. By default, reads both trace metadata and learning tables. @internal */
 export async function listNamedMemoryUsers(
   brain: Brain,
@@ -2384,6 +2390,11 @@ export class Memory {
    * Names traces of a conversation scope for its next compile to read by id, beside the traces after its watermark:
    * the traces a deleted page was built from that are still there, so the page is rebuilt from them. The ids are
    * added to the scope's registry row (`rebuild_sources`), each once; a scope with no registry row takes none.
+   *
+   * The list is written back only while it still holds what was read, and read again when another writer changed it
+   * meanwhile, in this process or another, so no writer's ids are lost.
+   *
+   * @throws Error when the list changed under each of ten writes.
    */
   async addRebuildSources(scopeId: string, traceIds: readonly string[]): Promise<void> {
     await this._initPromise;
@@ -2391,10 +2402,22 @@ export class Memory {
     if (ids.length === 0) return;
     const where = 'brain_id = ? AND scope = ? AND scope_id = ?';
     const key = [this._brain.brainId, CONVERSATION_SCOPE, scopeId];
-    const row = await this._brain.get<{ rebuild_sources: string | null }>(`SELECT rebuild_sources FROM memory_scopes WHERE ${where}`, key);
-    if (!row) return;
-    const listed = [...new Set([...rebuildSourceIds(row.rebuild_sources ?? null), ...ids])];
-    await this._brain.run(`UPDATE memory_scopes SET rebuild_sources = ? WHERE ${where}`, [JSON.stringify(listed), ...key]);
+    for (let attempt = 0; attempt < REBUILD_SOURCES_ATTEMPTS; attempt += 1) {
+      const row = await this._brain.get<{ rebuild_sources: string | null }>(`SELECT rebuild_sources FROM memory_scopes WHERE ${where}`, key);
+      if (!row) return;
+      const read = row.rebuild_sources ?? null;
+      const held = rebuildSourceIds(read);
+      if (read !== null && ids.every((id) => held.includes(id))) return;
+      const listed = [...new Set([...held, ...ids])];
+      const written = await this._brain.run(
+        read === null
+          ? `UPDATE memory_scopes SET rebuild_sources = ? WHERE ${where} AND rebuild_sources IS NULL`
+          : `UPDATE memory_scopes SET rebuild_sources = ? WHERE ${where} AND rebuild_sources = ?`,
+        read === null ? [JSON.stringify(listed), ...key] : [JSON.stringify(listed), ...key, read],
+      );
+      if (written.changes > 0) return;
+    }
+    throw new Error(`Memory.addRebuildSources: the scope's list changed under each of ${REBUILD_SOURCES_ATTEMPTS} writes`);
   }
 
   /** The live traces of one scope a registry row lists in `rebuild_sources`, a page's chunks left out. */
