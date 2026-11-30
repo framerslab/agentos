@@ -573,6 +573,13 @@ function accessedOnTopOf(
   return state;
 }
 
+/**
+ * The SET clause of an access's write to `memory_traces.last_accessed`, taking the time twice as parameters: the later
+ * of the row's value and that time, so an access recorded at an earlier time (a replay) never moves the row's last
+ * access back. A CASE, so SQLite and Postgres read it alike and a null column takes the time.
+ */
+const LATER_LAST_ACCESSED = 'last_accessed = CASE WHEN last_accessed IS NULL OR last_accessed < ? THEN ? ELSE last_accessed END';
+
 /** Gives a cached trace the access state of `from`: its strength, stability, counts and reinforcement schedule. */
 function takeAccessState(trace: MemoryTrace, from: MemoryTrace): void {
   trace.encodingStrength = from.encodingStrength;
@@ -2817,10 +2824,12 @@ export class MemoryStore {
     trace: MemoryTrace,
     before: PersistedDecayState,
   ): Promise<void> {
+    // `last_accessed` keeps the later of the row's value and the one written: an access recorded at an earlier time
+    // (a replay, through a store whose cache did not see another writer's later access) never moves it back.
     const writeColumns = () =>
       brain.run(
-        'UPDATE memory_traces SET last_accessed = ?, retrieval_count = ?, strength = ? WHERE brain_id = ? AND id = ? AND deleted = 0',
-        [trace.lastAccessedAt, trace.retrievalCount, trace.encodingStrength, brain.brainId, trace.id],
+        `UPDATE memory_traces SET ${LATER_LAST_ACCESSED}, retrieval_count = ?, strength = ? WHERE brain_id = ? AND id = ? AND deleted = 0`,
+        [trace.lastAccessedAt, trace.lastAccessedAt, trace.retrievalCount, trace.encodingStrength, brain.brainId, trace.id],
       );
     if (!this.persistsAccessState) {
       await writeColumns();
@@ -2848,15 +2857,15 @@ export class MemoryStore {
         written = accessedOnTopOf(trace, held, heldColumns, accesses);
       }
       const next = JSON.stringify(withPersistedDecayState(meta, decayStateOf(written)));
-      const columns = [written.lastAccessedAt, written.retrievalCount, written.encodingStrength];
+      const columns = [written.lastAccessedAt, written.lastAccessedAt, written.retrievalCount, written.encodingStrength];
       const result = row.metadata === null
         ? await brain.run(
-            `UPDATE memory_traces SET last_accessed = ?, retrieval_count = ?, strength = ?, metadata = ?
+            `UPDATE memory_traces SET ${LATER_LAST_ACCESSED}, retrieval_count = ?, strength = ?, metadata = ?
               WHERE brain_id = ? AND id = ? AND deleted = 0 AND metadata IS NULL`,
             [...columns, next, brain.brainId, trace.id],
           )
         : await brain.run(
-            `UPDATE memory_traces SET last_accessed = ?, retrieval_count = ?, strength = ?, metadata = ?
+            `UPDATE memory_traces SET ${LATER_LAST_ACCESSED}, retrieval_count = ?, strength = ?, metadata = ?
               WHERE brain_id = ? AND id = ? AND deleted = 0 AND metadata = ?`,
             [...columns, next, brain.brainId, trace.id, row.metadata],
           );
