@@ -195,6 +195,38 @@ describe.each(STORES)('conversation scopes on %s', (store) => {
     expect(recalled.map((result) => result.trace.content)).toEqual(['Zorblat is my cat']);
   });
 
+  it('keeps the later access of a trace when two recalls of it overlap, whichever is made first', async () => {
+    const { memory, brain } = await open(store);
+    const MAY_20 = Date.UTC(2023, 4, 20, 10, 0, 0);
+    const MAY_25 = Date.UTC(2023, 4, 25, 10, 0, 0);
+    const MAY_30 = Date.UTC(2023, 4, 30, 10, 0, 0);
+    const lastAccess = async (id: string): Promise<number> =>
+      Number(
+        (await brain.get<{ last_accessed: number | string | null }>('SELECT last_accessed FROM memory_traces WHERE brain_id = ? AND id = ?', [
+          brain.brainId,
+          id,
+        ]))?.last_accessed,
+      );
+    const cat = await memory.remember('Zorblat is my cat', { scope: 'conversation', scopeId: A, createdAt: MAY_20 });
+    const dog = await memory.remember('Zorblat is my dog', { scope: 'conversation', scopeId: B, createdAt: MAY_20 });
+
+    // The two recalls of a pair read their trace before either records its access. The one made at the earlier time
+    // never moves the trace's last access back, whether it is started first or second.
+    const laterFirst = await Promise.all([
+      memory.recall('Zorblat', { scope: 'conversation', scopeId: A, at: MAY_30 }),
+      memory.recall('Zorblat', { scope: 'conversation', scopeId: A, at: MAY_25 }),
+    ]);
+    const earlierFirst = await Promise.all([
+      memory.recall('Zorblat', { scope: 'conversation', scopeId: B, at: MAY_25 }),
+      memory.recall('Zorblat', { scope: 'conversation', scopeId: B, at: MAY_30 }),
+    ]);
+
+    for (const recalled of laterFirst) expect(recalled.map((result) => result.trace.id)).toEqual([cat.id]);
+    for (const recalled of earlierFirst) expect(recalled.map((result) => result.trace.id)).toEqual([dog.id]);
+    expect(await lastAccess(cat.id)).toBe(MAY_30);
+    expect(await lastAccess(dog.id)).toBe(MAY_30);
+  });
+
   it("deleteScope takes the scope's registry row and leaves the other scope whole", async () => {
     const { memory, brain } = await open(store);
     await memory.remember('Alice likes tea.', { scope: 'conversation', scopeId: A });
