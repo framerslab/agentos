@@ -161,6 +161,29 @@ describe('GeminiBatchTTS', () => {
     await expect(response).rejects.toMatchObject({ kind });
   });
 
+  // Browsers and Workers refuse a fetch whose `this` is another object ("Illegal invocation").
+  it.each(['the global fetch', 'an injected bare fetch'])('calls %s as a plain function', async (source) => {
+    let calls = 0;
+    function strictFetch(this: unknown): Promise<Response> {
+      calls += 1;
+      if (this !== undefined && this !== globalThis) {
+        return Promise.reject(new TypeError('Illegal invocation'));
+      }
+      return Promise.resolve(Response.json(audioResponse()));
+    }
+    vi.stubGlobal('fetch', strictFetch);
+    try {
+      const tts = source === 'the global fetch'
+        ? new GeminiBatchTTS({ apiKey: 'k' })
+        : new GeminiBatchTTS({ apiKey: 'k', fetchImpl: strictFetch as typeof fetch });
+
+      await expect(tts.synthesize('Speak.')).resolves.toMatchObject({ format: 'wav', durationMs: 1000 });
+      expect(calls).toBe(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('tries the next API key when the first runs out of quota', async () => {
     const fetchImpl = fakeFetch(audioResponse()).mockResolvedValueOnce(
       Response.json({ error: { status: 'RESOURCE_EXHAUSTED' } }, { status: 429 }),
