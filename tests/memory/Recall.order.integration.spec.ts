@@ -4,7 +4,8 @@
  * cuts it on similarity alone, with a neutral mood, so an old fact nearest the question is not cut behind newer, less
  * related lines. Under hybrid the setting orders the dense leg's list that fusion reads, and a reranker still has the
  * last word. A call's own `scoringWeights` reach the memory graph's re-score of the dense leg. A real manager under a
- * faked clock, with an embedder that fixes each text's cosine to the question exactly.
+ * faked clock, with an embedder that fixes each text's cosine to the question exactly. A listing of one type's memories
+ * (`AgentMemory.getTracesByType`) keeps the six-signal order whatever the order.
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -13,7 +14,8 @@ import type { PADState } from '../../src/cognition/memory/core/config';
 import type { MemoryTrace, ScoredMemoryTrace } from '../../src/cognition/memory/core/types';
 import { resetRecallLogOnce } from '../../src/cognition/memory/retrieval/recall/log';
 import { FixedVectorEmbedder, QUESTION_VECTOR, U1 } from './helpers/recallFixtures';
-import { memoryWith, rerankWith } from './helpers/recallMemory';
+import { memoryWith, plant, rerankWith } from './helpers/recallMemory';
+import { AgentMemory } from '../../src/cognition/memory/AgentMemory';
 
 const NEUTRAL: PADState = { valence: 0, arousal: 0, dominance: 0 };
 /** The faked wall clock at the start of each case: 10 November 2026, noon UTC. */
@@ -305,5 +307,36 @@ describe("d: the memory graph's re-score of the dense leg reads the call's weigh
     expect(byId(result.retrieved, linked).scoreBreakdown.graphActivationScore).toBeCloseTo(0.5, 10);
     expect(result.retrieved.map((trace) => trace.id)).toEqual([...seeds, linked, unlinked]);
     for (const trace of result.retrieved) expect(trace.retrievalScore, trace.content).toBeCloseTo(trace.scoreBreakdown.similarityScore, 10);
+  });
+});
+
+describe("e: a listing of one type's memories, AgentMemory.getTracesByType, keeps the six-signal order", () => {
+  /** Filed thirty days before NEWER and nearer the empty question the listing asks. */
+  const OLDER = 'Mara trusts the night ferry crew.';
+  const NEWER = 'Mara asked to be told before plans change.';
+  // The listing asks an empty question: it gets the question's vector, so each memory's cosine to it is fixed.
+  const embedder = () => new FixedVectorEmbedder({ '': QUESTION_VECTOR, [OLDER]: atCosine(0.3, 1), [NEWER]: atCosine(0.1, 2) });
+  const filedAt = (at: number) => ({ type: 'relational' as const, createdAt: at, updatedAt: at, lastAccessedAt: at });
+
+  /** The ids and scores `getTracesByType('relational')` lists, in its order, with the older memory filed on day 0. */
+  async function listing(recall: Record<string, unknown> | undefined) {
+    const mem = await memory(recall, embedder());
+    await plant(mem, 'older', OLDER, filedAt(WALL));
+    vi.setSystemTime(WALL + 30 * DAY);
+    await plant(mem, 'newer', NEWER, filedAt(WALL + 30 * DAY));
+    const listed = await AgentMemory.wrap(mem.manager as never).getTracesByType('relational');
+    return listed.map((trace) => [trace.id, trace.retrievalScore] as const);
+  }
+
+  it("under 'cognitive' the memory filed today leads the older one nearer the empty question", async () => {
+    const listed = await listing(undefined);
+    expect(listed.map(([id]) => id)).toEqual(['newer', 'older']);
+  });
+
+  it("under 'relevance' the listing is the one 'cognitive' gives, score for score", async () => {
+    const cognitive = await listing(undefined);
+    vi.setSystemTime(WALL);
+    const relevance = await listing({ order: 'relevance' });
+    expect(relevance).toEqual(cognitive);
   });
 });
