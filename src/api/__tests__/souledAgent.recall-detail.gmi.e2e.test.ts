@@ -522,6 +522,28 @@ describe.each(RUNTIMES)('with %s', (_name, runtime) => {
       expect(await lastAccess()).toBe(MAY_30);
     });
 
+    it("dates an operator's page from the time it was written, not from a past question's time", async () => {
+      // Cognitive memory off: the soul's provider files the session's turns and recalls them beside the operator's pages.
+      const agent = await open(undefined, { cognition: { memory: false } });
+      await (await agent.session('filing', { userId: USER }).send(PROVIDER, sentAt(MAY_20))).memoryWrite;
+      const page = await agent.memory!.remember(PAGE, {
+        type: 'semantic',
+        scope: 'conversation',
+        scopeId: conversationScopeKey(AGENT, { kind: 'operator' }),
+        tags: ['wiki', `page:${PAGE_ID}`],
+      });
+      const written = new Date(Number(page.createdAt)).toISOString().slice(0, 10);
+
+      await agent.session('reader', { userId: USER }).send(QUESTION, sentAt(MAY_30));
+      const items = readProviderBlock(blocksOfLastCall().provider).items;
+      expect(items.find(({ text }) => text === PROVIDER.replace(/ /g, '^'))).toMatchObject({ when: '10 days ago, 2023-05-20' });
+      // The page was written now: its age is how long ago that was, never a time after the question's.
+      const note = items.find(({ text }) => text === PAGE.replace(/ /g, '^'));
+      expect(note).toMatchObject({ speaker: 'note', page: PAGE_ID });
+      expect(note?.when).not.toMatch(/^in /);
+      expect(note?.when).toMatch(new RegExp(`^(just now|\\d+m ago), ${written}$`));
+    });
+
     it('leaves recall detail absent when the turn sends no memory block', async () => {
       const agent = await open({ capture: DETAIL, budget: { totalTokens: 0 } });
       const result = await agent.session('empty', { userId: USER }).send(QUESTION);

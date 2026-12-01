@@ -977,6 +977,49 @@ describe.each(STORES)('the compile per scope on %s', (store) => {
     expect(merged).toContain('Alice keeps a kestrel.');
     expect(merged).toContain('Alice likes tea.');
   });
+
+  it("a trace filed at a past time it names, while its write is still being made, holds back no other scope's compile", async () => {
+    const { memory } = await open(store);
+    const prompts = attachRows(memory);
+    await memory.remember('Bob plays cello.', { scope: 'conversation', scopeId: B });
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let entered!: () => void;
+    const embedding = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    // Alice's trace, dated in May 2023 (an import of an old conversation), waits in its embedding.
+    const facade = memory as unknown as { _embeddingBlobOf: (text: string) => Promise<unknown> };
+    const embed = facade._embeddingBlobOf.bind(memory);
+    facade._embeddingBlobOf = async (text: string) => {
+      if (text.includes('kestrel')) {
+        entered();
+        await gate;
+      }
+      return embed(text);
+    };
+    const dated = memory.remember('Alice keeps a kestrel.', {
+      scope: 'conversation',
+      scopeId: A,
+      createdAt: Date.UTC(2023, 4, 20, 10, 0, 0),
+    });
+    try {
+      await embedding;
+      // Bob's compile reads his trace, stored now, though Alice's write named an earlier time and is not stored yet.
+      const result = await memory.compileWiki({ scopes: [B] });
+      expect(result.tracesConsumed).toBe(1);
+      expect(prompts.join('\n')).toContain('Bob plays cello.');
+    } finally {
+      release();
+      await dated;
+    }
+
+    // Alice's key has never been compiled: its first compile reads her trace.
+    await memory.compileWiki({ scopes: [A] });
+    expect(prompts.join('\n')).toContain('Alice keeps a kestrel.');
+  });
 });
 
 /** The ids of the traces of a scope that are chunks of a wiki page. */

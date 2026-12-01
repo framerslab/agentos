@@ -778,6 +778,41 @@ describe.each(RUNTIMES)('with %s', (_name, runtime) => {
       expect(merged).toContain('eats millet');
     });
 
+    it("a turn sent with a time that says again what its key holds names no trace for the next compile, and the compiles read the words once", async () => {
+      // Cognitive memory off: the soul's provider files the turns.
+      const a = await open({ cognition: { memory: false } });
+      const brain = storeBrain(a);
+      const key = keyOf('alice');
+      const session = a.session('s1', { userId: 'alice' });
+      const named = async (): Promise<string[]> => {
+        const row = await brain.get<{ rebuild_sources: string | null }>(
+          'SELECT rebuild_sources FROM memory_scopes WHERE brain_id = ? AND scope = ? AND scope_id = ?',
+          [brain.brainId, 'conversation', key],
+        );
+        return (JSON.parse(row?.rebuild_sources ?? '[]') as string[]).slice().sort();
+      };
+      const before = merges().length;
+      const first = writtenIds(await writeOf(await session.send('Thanks!')));
+      expect(first).toHaveLength(2);
+      await a.memory!.compileWiki({ scopes: [key] });
+      const compiledAt = (await a.memory!.listScopes()).find((row) => row.scopeId === key)?.compiledAt;
+      expect(typeof compiledAt).toBe('number');
+
+      // The same words, sent at a time after the watermark: the store answers with the trace it holds, which the last
+      // compile read already. Nothing is named for the next compile.
+      const again = writtenIds(await writeOf(await session.send('Thanks!', sentAt((compiledAt as number) + 1))));
+      expect(again).toHaveLength(2);
+      expect(again).toContain(first[0]);
+      expect(await named()).toEqual([]);
+
+      await a.memory!.compileWiki({ scopes: [key] });
+      const read = merges()
+        .slice(before)
+        .map((call) => JSON.stringify(call.messages));
+      expect(read.length).toBeGreaterThanOrEqual(2);
+      expect(read.filter((prompt) => prompt.includes('Thanks!'))).toHaveLength(1);
+    });
+
     it.each<[string, Record<string, unknown>]>([
       ["the soul's mind files the turn (cognitive memory on)", {}],
       ["the soul's provider files the turn (cognitive memory off)", { cognition: { memory: false } }],
