@@ -883,8 +883,8 @@ export class Memory {
     const id = typeof options?.id === 'string' && (options.id !== '' || options.keepDuplicates)
       ? options.id
       : nextTraceId();
-    // A conversation trace is stamped after the last compile read of this facade, and counted as not yet stored until
-    // its row is in: a compile reads below it meanwhile, so no watermark moves past a trace a compile has not read.
+    // A conversation trace this facade times is stamped after the last compile read, and counted as not yet stored
+    // until its row is in: a compile reads below it meanwhile, so no watermark moves past a trace a compile has not read.
     const fence = conversation ? coordinationOf(this._brain.coordinationToken) : undefined;
     // A trace filed again keeps the time it first had; the caller names it for the next compile to read by id.
     const given = options?.createdAt;
@@ -906,7 +906,10 @@ export class Memory {
       buildInitialTraceMetadata({ ...(options?.metadata ?? {}) }, { contentHash, entities, scopeId }),
     );
 
-    const unstored = conversation ? this._holdUnstored(now) : undefined;
+    // Only a time this facade stamped is held as not yet stored: a named time can lie far below the clock (an import of
+    // an old conversation), and the hold is the store's, so it would stop every other scope's compile reading at it.
+    // The writer of a named time names the trace for its key's next compile instead.
+    const unstored = conversation && !named ? this._holdUnstored(now) : undefined;
     let newRow: NewTraceRow;
     try {
       // Generate embedding if embed function is available.
@@ -2566,8 +2569,8 @@ export class Memory {
   }
 
   /**
-   * Marks a compile read as begun and returns the time it reads below: the earliest write of any facade of this store
-   * in this process stamped and not yet stored, else the instant after the read began. Every trace stamped before that
+   * Marks a compile read as begun and returns the time it reads below: the earliest write any facade of this store
+   * in this process stamped itself and has not yet stored (a time a writer named is not counted), else the instant after the read began. Every trace stamped before that
    * time is stored, and every trace stamped from now on is later than any the read returns. A trace whose writer named
    * a time after the read began (`remember({ createdAt })` ahead of the clock) is left for a compile that begins after
    * it, so the watermark never passes the time the next trace this facade stamps gets. Writers in other processes are
@@ -2616,8 +2619,9 @@ export class Memory {
    *
    * A batch never ends inside a millisecond: when the limit would cut one, the traces of that millisecond wait for
    * the next batch, or, when the whole batch shares one, every trace of it is read. The read stops below any write
-   * of this facade still being stored, and at the time it began, so the watermark never passes a trace that is stored
-   * after the read, nor the time the next trace this facade stamps gets.
+   * this facade stamped and is still storing, and at the time it began, so the watermark never passes a trace it
+   * stamped that is stored after the read, nor the time the next trace this facade stamps gets. A trace whose writer
+   * named its time is not waited for: its writer names it for the next compile.
    *
    * @returns The reason the wiki's `beforeScopeCompile` skipped the scope for; undefined when it was not skipped.
    * @throws Whatever the hook, the compiler or the store throws; the watermark then stays where the last compiled
