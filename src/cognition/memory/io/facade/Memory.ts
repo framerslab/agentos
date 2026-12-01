@@ -272,6 +272,12 @@ const PAGE_WRITE_ATTEMPTS = 5;
  */
 const REBUILD_SOURCES_ATTEMPTS = 10;
 
+/**
+ * How many times a recall's access update reads a trace again when another recall recorded an access to it between
+ * the read and the write.
+ */
+const RECALL_ACCESS_ATTEMPTS = 10;
+
 /** Reads named users without decoding scope ids. By default, reads both trace metadata and learning tables. @internal */
 export async function listNamedMemoryUsers(
   brain: Brain,
@@ -3680,11 +3686,16 @@ export class Memory {
    * updated retrieval metadata back to the store: dated `at`, the time the
    * recall named, else now. A row whose last access is later keeps it.
    *
-   * Each update is written only while the row's stored last access is no
-   * later than the one this recall computed. A row that a recall overlapping
-   * this one reached at a later time, after this one read it, is read again
-   * inside the transaction and updated from what that recall stored, so two
-   * recalls of one trace made at once never move its last access back.
+   * Each update is written only while the row still holds the access state
+   * this recall read: its retrieval count and its last access (every recorded
+   * access raises the count). A row another recall recorded an access to after
+   * this one read it, in this process or another, is read again inside the
+   * transaction and this access is recorded on what that recall stored. So two
+   * recalls of one trace made at once each count once, the later access time is
+   * kept, and the decay state carries both. A row whose state changes under
+   * each of ten writes keeps what the other recalls stored, is returned with
+   * this access applied to the last read, and is counted in
+   * `memory.recall_access_unrecorded`.
    */
   private async _applyRecallAccessUpdates(rows: FtsJoinRow[], at?: number): Promise<FtsJoinRow[]> {
     if (rows.length === 0) return rows;
@@ -3692,8 +3703,9 @@ export class Memory {
     const now = at ?? Date.now();
 
     const brainId = this._brain.brainId;
-    return this._brain.transaction(async (trx) => {
-      /** Records the access on `row` as it was read; `written` is false when no stored row took the update. */
+    let unrecorded = 0;
+    const updated = await this._brain.transaction(async (trx) => {
+      /** Records the access on `row` as it was read; `written` is false when the stored row no longer holds that state. */
       const record = async (row: FtsJoinRow): Promise<{ written: boolean; row: FtsJoinRow }> => {
         const update = updateOnRetrieval(this._buildTrace(row), now);
         const metadata = JSON.stringify(
@@ -3704,10 +3716,13 @@ export class Memory {
             nextReinforcementAt: update.nextReinforcementAt,
           }),
         );
+        const lastAccessedAsRead =
+          row.last_accessed === null || row.last_accessed === undefined ? null : Number(row.last_accessed);
         const result = await trx.run(
           `UPDATE memory_traces
            SET strength = ?, last_accessed = ?, retrieval_count = ?, metadata = ?
-           WHERE brain_id = ? AND id = ? AND (last_accessed IS NULL OR last_accessed <= ?)`,
+           WHERE brain_id = ? AND id = ? AND retrieval_count = ?
+             AND ${lastAccessedAsRead === null ? 'last_accessed IS NULL' : 'last_accessed = ?'}`,
           [
             update.encodingStrength,
             update.lastAccessedAt,
@@ -3715,7 +3730,8 @@ export class Memory {
             metadata,
             brainId,
             row.id,
-            update.lastAccessedAt,
+            Number(row.retrieval_count),
+            ...(lastAccessedAsRead === null ? [] : [lastAccessedAsRead]),
           ],
         );
         return {
@@ -3733,27 +3749,33 @@ export class Memory {
       const results: FtsJoinRow[] = [];
       for (const row of rows) {
         let recorded = await record(row);
-        if (!recorded.written) {
-          // No stored row took the update: a recall that overlapped this one recorded a later access after this one
-          // read the row, or the row is gone. The access is recorded again, on the row as the store holds it now.
+        let gone = false;
+        for (let attempt = 1; !recorded.written && attempt < RECALL_ACCESS_ATTEMPTS; attempt += 1) {
+          // The stored row no longer holds what this recall read: another recall recorded an access to it meanwhile,
+          // or it is gone. The access is recorded again, on the row as the store holds it now.
           const stored = await trx.get<Pick<TraceRow, 'strength' | 'last_accessed' | 'retrieval_count' | 'metadata'>>(
             'SELECT strength, last_accessed, retrieval_count, metadata FROM memory_traces WHERE brain_id = ? AND id = ?',
             [brainId, row.id],
           );
-          if (stored) {
-            recorded = await record({
-              ...row,
-              strength: Number(stored.strength),
-              last_accessed: stored.last_accessed === null ? null : Number(stored.last_accessed),
-              retrieval_count: Number(stored.retrieval_count),
-              metadata: stored.metadata,
-            });
+          if (!stored) {
+            gone = true;
+            break;
           }
+          recorded = await record({
+            ...row,
+            strength: Number(stored.strength),
+            last_accessed: stored.last_accessed === null ? null : Number(stored.last_accessed),
+            retrieval_count: Number(stored.retrieval_count),
+            metadata: stored.metadata,
+          });
         }
+        if (!recorded.written && !gone) unrecorded += 1;
         results.push(recorded.row);
       }
       return results;
     });
+    if (unrecorded > 0) memoryLog.warn('memory.recall_access_unrecorded', { traces: unrecorded });
+    return updated;
   }
 
   /**

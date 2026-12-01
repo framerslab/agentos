@@ -155,6 +155,8 @@ export const AGENTOS_EVENTS = {
   'memory.export_unread': { store: { enum: ['recipients', 'tombstone ledger', 'tombstone copy', 'older traces', 'conversation traces', 'memory graph', 'archived originals', 'older compiled pages', 'compiled pages', 'learning store', 'legacy GMI store'] }, type: 'word', code: 'word' },
   // A store of a souled agent's mind left out of its index rows whose stored vector is not the size of its embedding model's, as after the host moved memory.embedding to a model of another size: the rows stay in the store, are recalled by their words (recall.retrieval 'hybrid') and never by meaning, and their text is not embedded again. Never an id or any text. Written once a load that left any out, with their count.
   'memory.vectors_unfit': { rows: 'int' },
+  // A recall could not record its access to traces that other recalls recorded accesses to under each of ten writes: those traces keep the accesses the other recalls stored, and the recall still returns them. Never an id or any text. Written once a recall that left any unrecorded, with their count.
+  'memory.recall_access_unrecorded': { traces: 'int' },
   // A gmi() agent with cognitive memory on was given a memoryProvider with getContext: cognitive memory supplies the turn's memory context, so getContext is not called (observe still runs). Not written for a souled agent, whose provider recalls beside its mind. Written once, when the agent is built.
   'memory.provider_context_skipped': {},
   // A GMI agent with cognitive memory on was explicitly configured to use a mechanism whose hook cannot act on this
