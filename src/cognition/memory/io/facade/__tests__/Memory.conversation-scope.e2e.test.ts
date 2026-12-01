@@ -195,39 +195,7 @@ describe.each(STORES)('conversation scopes on %s', (store) => {
     expect(recalled.map((result) => result.trace.content)).toEqual(['Zorblat is my cat']);
   });
 
-  it('keeps the later access of a trace when two recalls of it overlap, whichever is made first', async () => {
-    const { memory, brain } = await open(store);
-    const MAY_20 = Date.UTC(2023, 4, 20, 10, 0, 0);
-    const MAY_25 = Date.UTC(2023, 4, 25, 10, 0, 0);
-    const MAY_30 = Date.UTC(2023, 4, 30, 10, 0, 0);
-    const lastAccess = async (id: string): Promise<number> =>
-      Number(
-        (await brain.get<{ last_accessed: number | string | null }>('SELECT last_accessed FROM memory_traces WHERE brain_id = ? AND id = ?', [
-          brain.brainId,
-          id,
-        ]))?.last_accessed,
-      );
-    const cat = await memory.remember('Zorblat is my cat', { scope: 'conversation', scopeId: A, createdAt: MAY_20 });
-    const dog = await memory.remember('Zorblat is my dog', { scope: 'conversation', scopeId: B, createdAt: MAY_20 });
-
-    // The two recalls of a pair read their trace before either records its access. The one made at the earlier time
-    // never moves the trace's last access back, whether it is started first or second.
-    const laterFirst = await Promise.all([
-      memory.recall('Zorblat', { scope: 'conversation', scopeId: A, at: MAY_30 }),
-      memory.recall('Zorblat', { scope: 'conversation', scopeId: A, at: MAY_25 }),
-    ]);
-    const earlierFirst = await Promise.all([
-      memory.recall('Zorblat', { scope: 'conversation', scopeId: B, at: MAY_25 }),
-      memory.recall('Zorblat', { scope: 'conversation', scopeId: B, at: MAY_30 }),
-    ]);
-
-    for (const recalled of laterFirst) expect(recalled.map((result) => result.trace.id)).toEqual([cat.id]);
-    for (const recalled of earlierFirst) expect(recalled.map((result) => result.trace.id)).toEqual([dog.id]);
-    expect(await lastAccess(cat.id)).toBe(MAY_30);
-    expect(await lastAccess(dog.id)).toBe(MAY_30);
-  });
-
-  it('counts both of two recalls of one trace that overlap, whichever records first', async () => {
+  it('counts both of two recalls of one trace that overlap and keeps the later access, in each order they record', async () => {
     const { memory, brain } = await open(store);
     const MAY_20 = Date.UTC(2023, 4, 20, 10, 0, 0);
     const MAY_25 = Date.UTC(2023, 4, 25, 10, 0, 0);
@@ -247,54 +215,70 @@ describe.each(STORES)('conversation scopes on %s', (store) => {
     };
 
     /**
-     * Holds the next two transactions, the access updates of a pair of recalls, until both recalls have read their
-     * trace, then runs them one after the other: in the order they came (`'as-came'`), or the second first.
+     * Two recalls of `scopeId`'s trace, at 25 May and at 30 May, that both read the trace before either records its
+     * access; the one at `recordsFirst` records first, and the other only once that one has returned. The recall at
+     * 25 May is started first, and its access update (the brain's one transaction a recall opens) is held; the recall
+     * at 30 May is started once it is held, so it reads the row as filed, and its update is held in turn.
      */
-    const holdAccessUpdates = (order: 'as-came' | 'second-first') => {
+    const overlap = async (scopeId: string, recordsFirst: number) => {
       const transaction = brain.transaction.bind(brain);
-      let came = 0;
-      let bothCame!: () => void;
-      const both = new Promise<void>((resolve) => {
-        bothCame = resolve;
-      });
-      let firstRan!: () => void;
-      const ran = new Promise<void>((resolve) => {
-        firstRan = resolve;
-      });
-      const runsFirst = order === 'as-came' ? 0 : 1;
+      const releases: Array<() => void> = [];
+      const came = [false, false];
+      const arrived: Array<() => void> = [];
+      const arrivals = [0, 1].map(
+        (position) =>
+          new Promise<void>((resolve) => {
+            arrived[position] = resolve;
+          }),
+      );
       const held = async (fn: Parameters<Brain['transaction']>[0]): Promise<unknown> => {
-        const position = came++;
+        const position = releases.length;
         if (position > 1) return transaction(fn);
-        if (came === 2) bothCame();
-        await both;
-        if (position !== runsFirst) await ran;
-        try {
-          return await transaction(fn);
-        } finally {
-          if (position === runsFirst) firstRan();
-        }
+        const released = new Promise<void>((resolve) => {
+          releases.push(resolve);
+        });
+        came[position] = true;
+        arrived[position]();
+        await released;
+        return transaction(fn);
       };
-      return vi.spyOn(brain, 'transaction').mockImplementation(held as never);
+      const spy = vi.spyOn(brain, 'transaction').mockImplementation(held as never);
+      try {
+        // A recall that returns before its update is held fails here rather than leaving the test waiting.
+        const reached = async (recall: Promise<unknown>, position: number) =>
+          Promise.race([
+            arrivals[position],
+            recall.then(
+              () => {
+                if (!came[position]) throw new Error(`the recall in position ${position} recorded no access`);
+              },
+              (error: unknown) => {
+                if (!came[position]) throw error;
+              },
+            ),
+          ]);
+        const at25 = memory.recall('Zorblat', { scope: 'conversation', scopeId, at: MAY_25 });
+        await reached(at25, 0);
+        const at30 = memory.recall('Zorblat', { scope: 'conversation', scopeId, at: MAY_30 });
+        await reached(at30, 1);
+        const [first, second] = recordsFirst === MAY_25 ? [0, 1] : [1, 0];
+        const recalls = [at25, at30];
+        releases[first]();
+        await recalls[first];
+        releases[second]();
+        return await Promise.all(recalls);
+      } finally {
+        spy.mockRestore();
+        for (const release of releases) release();
+      }
     };
 
     const cat = await memory.remember('Zorblat is my cat', { scope: 'conversation', scopeId: A, createdAt: MAY_20 });
     const dog = await memory.remember('Zorblat is my dog', { scope: 'conversation', scopeId: B, createdAt: MAY_20 });
     const filed = await accessOf(cat.id);
 
-    // Both recalls of a pair read the trace before either records its access, and the two pairs record in opposite
-    // orders, so one pair records its recall at 25 May first and the other its recall at 30 May first.
-    for (const [scopeId, order] of [
-      [A, 'as-came'],
-      [B, 'second-first'],
-    ] as const) {
-      const held = holdAccessUpdates(order);
-      const recalled = await Promise.all([
-        memory.recall('Zorblat', { scope: 'conversation', scopeId, at: MAY_25 }),
-        memory.recall('Zorblat', { scope: 'conversation', scopeId, at: MAY_30 }),
-      ]);
-      held.mockRestore();
-      for (const results of recalled) expect(results.map((result) => result.trace.id)).toEqual([scopeId === A ? cat.id : dog.id]);
-    }
+    for (const results of await overlap(A, MAY_25)) expect(results.map((result) => result.trace.id)).toEqual([cat.id]);
+    for (const results of await overlap(B, MAY_30)) expect(results.map((result) => result.trace.id)).toEqual([dog.id]);
 
     // Each trace holds both accesses: the later time, two retrievals more than at filing, and the decay state of two.
     for (const id of [cat.id, dog.id]) {
