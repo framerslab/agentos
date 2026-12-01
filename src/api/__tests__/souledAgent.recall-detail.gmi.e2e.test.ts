@@ -5,8 +5,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { createPostgresAdapter } from '@framers/sql-storage-adapter';
 import type { MemoryRecallConfig } from '../../cognition/memory/core/config';
+import { brainOf } from '../../cognition/memory/io/facade/handedBrain';
 import { conversationScopeKey } from '../../cognition/memory/retrieval/store/conversationScopeKey';
 import { globalLLMProviderHealth } from '../../core/safety/LLMProviderHealthRegistry';
+import type { SessionSendOptions } from '../agent';
 import type { Message } from '../generateText';
 import { gmi } from '../gmi';
 import type { MemoryRecallBlock } from '../runtime/memoryDataBlock';
@@ -43,6 +45,12 @@ const PAGE = 'Canary food stays in the blue tin.';
 const PAGE_ID = 'concepts/canary';
 const REPLY = 'I remember.';
 const DETAIL = 'metadata+text';
+/** The times a host files a past conversation at, each at 10:00 UTC. */
+const MAY_20 = Date.UTC(2023, 4, 20, 10, 0, 0);
+const MAY_25 = Date.UTC(2023, 4, 25, 10, 0, 0);
+const MAY_30 = Date.UTC(2023, 4, 30, 10, 0, 0);
+/** A send's options naming the time its words were said. */
+const sentAt = (at: number): SessionSendOptions => ({ at });
 
 let serial = 0;
 let dir: string;
@@ -464,6 +472,76 @@ describe.each(RUNTIMES)('with %s', (_name, runtime) => {
       expect(shown?.filter(({ source }) => source === 'memory').map(({ id }) => id)).toEqual(includedIds);
       expect(shown?.filter(({ source }) => source === 'provider').map(({ text }) => text).sort()).toEqual([PAGE, PROVIDER].sort());
       expectNoMemoryText(parts);
+    });
+
+    it("files the soul's provider rows at the time the turn names, and dates each recalled row from the question's time", async () => {
+      // Cognitive memory off: the soul's provider files the session's turns and recalls them.
+      const agent = await open(undefined, { cognition: { memory: false } });
+      const filing = await agent.session('filing', { userId: USER }).send(PROVIDER, sentAt(MAY_20));
+      const receipt = await filing.memoryWrite;
+      expect(receipt?.entries.map((entry) => entry.outcome)).toEqual(['written', 'written']);
+      const { traces } = await agent.exportUserMemory!(USER);
+      for (const entry of receipt!.entries) {
+        const traceId = entry.outcome === 'written' ? entry.traceId : undefined;
+        expect(traces.find(({ id }) => id === traceId)?.createdAt).toBe(new Date(MAY_20).toISOString());
+      }
+
+      await agent.session('reader', { userId: USER }).send(QUESTION, sentAt(MAY_30));
+      const items = readProviderBlock(blocksOfLastCall().provider).items;
+      const said = items.find(({ text }) => text === PROVIDER.replace(/ /g, '^'));
+      expect(said).toMatchObject({ speaker: 'user', when: '10 days ago, 2023-05-20' });
+      for (const item of items) expect(item.when).toBe('10 days ago, 2023-05-20');
+    });
+
+    it("records the soul's provider recall of a row at the question's time, and an earlier question leaves it there", async () => {
+      // Cognitive memory off: the soul's provider files the session's turns and recalls them.
+      const agent = await open(undefined, { cognition: { memory: false } });
+      const filing = await agent.session('filing', { userId: USER }).send(PROVIDER, sentAt(MAY_20));
+      const receipt = await filing.memoryWrite;
+      const said = receipt?.entries.find((entry) => entry.role === 'user');
+      expect(said?.outcome).toBe('written');
+      const saidId = said?.outcome === 'written' ? said.traceId : '';
+      const brain = brainOf(agent.memory!);
+      const lastAccess = async (): Promise<number> =>
+        Number(
+          (await brain.get<{ last_accessed: number | string | null }>('SELECT last_accessed FROM memory_traces WHERE brain_id = ? AND id = ?', [
+            brain.brainId,
+            saidId,
+          ]))?.last_accessed,
+        );
+      const recalledSaid = (): boolean =>
+        readProviderBlock(blocksOfLastCall().provider).items.some(({ text }) => text === PROVIDER.replace(/ /g, '^'));
+
+      await agent.session('reader', { userId: USER }).send(QUESTION, sentAt(MAY_30));
+      expect(recalledSaid()).toBe(true);
+      expect(await lastAccess()).toBe(MAY_30);
+
+      // A question replayed five days earlier recalls the row again, and its last access never moves back.
+      await agent.session('replay', { userId: USER }).send(QUESTION, sentAt(MAY_25));
+      expect(recalledSaid()).toBe(true);
+      expect(await lastAccess()).toBe(MAY_30);
+    });
+
+    it("dates an operator's page from the time it was written, not from a past question's time", async () => {
+      // Cognitive memory off: the soul's provider files the session's turns and recalls them beside the operator's pages.
+      const agent = await open(undefined, { cognition: { memory: false } });
+      await (await agent.session('filing', { userId: USER }).send(PROVIDER, sentAt(MAY_20))).memoryWrite;
+      const page = await agent.memory!.remember(PAGE, {
+        type: 'semantic',
+        scope: 'conversation',
+        scopeId: conversationScopeKey(AGENT, { kind: 'operator' }),
+        tags: ['wiki', `page:${PAGE_ID}`],
+      });
+      const written = new Date(Number(page.createdAt)).toISOString().slice(0, 10);
+
+      await agent.session('reader', { userId: USER }).send(QUESTION, sentAt(MAY_30));
+      const items = readProviderBlock(blocksOfLastCall().provider).items;
+      expect(items.find(({ text }) => text === PROVIDER.replace(/ /g, '^'))).toMatchObject({ when: '10 days ago, 2023-05-20' });
+      // The page was written now: its age is how long ago that was, never a time after the question's.
+      const note = items.find(({ text }) => text === PAGE.replace(/ /g, '^'));
+      expect(note).toMatchObject({ speaker: 'note', page: PAGE_ID });
+      expect(note?.when).not.toMatch(/^in /);
+      expect(note?.when).toMatch(new RegExp(`^(just now|\\d+m ago), ${written}$`));
     });
 
     it('leaves recall detail absent when the turn sends no memory block', async () => {

@@ -100,6 +100,7 @@ import { RetrievalFeedbackSignal } from '../../retrieval/feedback/RetrievalFeedb
 import type { RetrievalFeedback } from '../../retrieval/feedback/RetrievalFeedbackSignal.js';
 import { ConsolidationLoop } from '../../pipeline/consolidation/ConsolidationLoop.js';
 import { penalizeUnused, updateOnRetrieval } from '../../core/decay/DecayModel.js';
+import { eventTimeOf } from '../../core/eventTime.js';
 import {
   evaluateRetrievalConfidence,
   getCandidateLimit,
@@ -264,6 +265,18 @@ const REPLACE_READ_PAGE_ROW = `UPDATE memory_pages
 
 /** How many times a page write reads the row again when another writer changed it between the read and the write. */
 const PAGE_WRITE_ATTEMPTS = 5;
+
+/**
+ * How many times a write to a scope's `rebuild_sources` reads the list again when another writer changed it between
+ * the read and the write: every turn a writer files at a past time can add to it.
+ */
+const REBUILD_SOURCES_ATTEMPTS = 10;
+
+/**
+ * How many times a recall's access update reads a trace again when another recall recorded an access to it between
+ * the read and the write.
+ */
+const RECALL_ACCESS_ATTEMPTS = 10;
 
 /** Reads named users without decoding scope ids. By default, reads both trace metadata and learning tables. @internal */
 export async function listNamedMemoryUsers(
@@ -870,18 +883,21 @@ export class Memory {
     const id = typeof options?.id === 'string' && (options.id !== '' || options.keepDuplicates)
       ? options.id
       : nextTraceId();
-    // A conversation trace is stamped after the last compile read of this facade, and counted as not yet stored until
-    // its row is in: a compile reads below it meanwhile, so no watermark moves past a trace a compile has not read.
+    // A conversation trace this facade times is stamped after the last compile read, and counted as not yet stored
+    // until its row is in: a compile reads below it meanwhile, so no watermark moves past a trace a compile has not read.
     const fence = conversation ? coordinationOf(this._brain.coordinationToken) : undefined;
     // A trace filed again keeps the time it first had; the caller names it for the next compile to read by id.
     const given = options?.createdAt;
-    const now =
-      typeof given === 'number' && Number.isFinite(given)
-        ? Math.trunc(given)
-        : fence
-          ? Math.max(Date.now(), fence.compileReadAt + 1)
-          : Date.now();
-    if (fence && now > fence.lastConversationStamp) fence.lastConversationStamp = now;
+    const named = typeof given === 'number' && Number.isFinite(given);
+    const now = named
+      ? Math.trunc(given)
+      : fence
+        ? Math.max(Date.now(), fence.compileReadAt + 1)
+        : Date.now();
+    // Only a time this facade stamped moves the fence: a named time, even one ahead of the clock (a host whose clock
+    // runs ahead), never pushes the next trace this facade stamps past it. A compile reads no trace stamped after its
+    // read began, so a trace named ahead waits for a compile that begins after its time.
+    if (fence && !named && now > fence.lastConversationStamp) fence.lastConversationStamp = now;
     const tags = options?.tags ?? [];
     const entities = options?.entities ?? [];
     const importance = options?.importance ?? 1.0;
@@ -890,7 +906,10 @@ export class Memory {
       buildInitialTraceMetadata({ ...(options?.metadata ?? {}) }, { contentHash, entities, scopeId }),
     );
 
-    const unstored = conversation ? this._holdUnstored(now) : undefined;
+    // Only a time this facade stamped is held as not yet stored: a named time can lie far below the clock (an import of
+    // an old conversation), and the hold is the store's, so it would stop every other scope's compile reading at it.
+    // The writer of a named time names the trace for its key's next compile instead.
+    const unstored = conversation && !named ? this._holdUnstored(now) : undefined;
     let newRow: NewTraceRow;
     try {
       // Generate embedding if embed function is available.
@@ -979,6 +998,8 @@ export class Memory {
     if (filedBy !== undefined && filedBy !== 'soul') {
       throw new TypeError("Memory.recall: filedBy reads the soul's side ('soul'), or is left unset to read every trace");
     }
+    // The time the recall records its accesses at: the caller's, else the clock's.
+    const at = eventTimeOf(options?.at, 'Memory.recall');
     await this._initPromise;
 
     const ftsQuery = buildNaturalLanguageFtsQuery(query);
@@ -1118,7 +1139,7 @@ export class Memory {
           const topRows = top
             .map(s => rowById.get(s.id))
             .filter((row): row is FtsJoinRow => row !== undefined);
-          const updatedRows = await this._applyRecallAccessUpdates(topRows);
+          const updatedRows = await this._applyRecallAccessUpdates(topRows, at);
           const rrfMap = new Map(top.map(s => [s.id, s.rrfScore]));
 
           const results = updatedRows.map((row) => ({
@@ -1172,7 +1193,7 @@ export class Memory {
       rows = await this._recallWithoutFts(query, filters, params, candidateLimit);
     }
 
-    const updatedRows = await this._applyRecallAccessUpdates(rows);
+    const updatedRows = await this._applyRecallAccessUpdates(rows, at);
 
     const results = updatedRows.map((row) => ({
       trace: this._buildTrace(row),
@@ -1400,7 +1421,8 @@ export class Memory {
    * time a trace was stored), and a retention sweep the traces that expired. Like {@link deleteScope}, it first files
    * the brain's rows that hold `''` as their scope id while their metadata names one.
    *
-   * @param beforeMs - Exclusive upper bound on the time a trace was stored (Unix ms).
+   * @param beforeMs - Exclusive upper bound on a trace's time (Unix ms): `created_at`, the time it was stored, or the
+   *   time its writer named with `remember({ createdAt })`.
    * @throws TypeError when `scopeId` is empty.
    */
   async tracesStoredBefore(scope: string, scopeId: string, beforeMs: number): Promise<string[]> {
@@ -2380,6 +2402,11 @@ export class Memory {
    * Names traces of a conversation scope for its next compile to read by id, beside the traces after its watermark:
    * the traces a deleted page was built from that are still there, so the page is rebuilt from them. The ids are
    * added to the scope's registry row (`rebuild_sources`), each once; a scope with no registry row takes none.
+   *
+   * The list is written back only while it still holds what was read, and read again when another writer changed it
+   * meanwhile, in this process or another, so no writer's ids are lost.
+   *
+   * @throws Error when the list changed under each of ten writes.
    */
   async addRebuildSources(scopeId: string, traceIds: readonly string[]): Promise<void> {
     await this._initPromise;
@@ -2387,10 +2414,22 @@ export class Memory {
     if (ids.length === 0) return;
     const where = 'brain_id = ? AND scope = ? AND scope_id = ?';
     const key = [this._brain.brainId, CONVERSATION_SCOPE, scopeId];
-    const row = await this._brain.get<{ rebuild_sources: string | null }>(`SELECT rebuild_sources FROM memory_scopes WHERE ${where}`, key);
-    if (!row) return;
-    const listed = [...new Set([...rebuildSourceIds(row.rebuild_sources ?? null), ...ids])];
-    await this._brain.run(`UPDATE memory_scopes SET rebuild_sources = ? WHERE ${where}`, [JSON.stringify(listed), ...key]);
+    for (let attempt = 0; attempt < REBUILD_SOURCES_ATTEMPTS; attempt += 1) {
+      const row = await this._brain.get<{ rebuild_sources: string | null }>(`SELECT rebuild_sources FROM memory_scopes WHERE ${where}`, key);
+      if (!row) return;
+      const read = row.rebuild_sources ?? null;
+      const held = rebuildSourceIds(read);
+      if (read !== null && ids.every((id) => held.includes(id))) return;
+      const listed = [...new Set([...held, ...ids])];
+      const written = await this._brain.run(
+        read === null
+          ? `UPDATE memory_scopes SET rebuild_sources = ? WHERE ${where} AND rebuild_sources IS NULL`
+          : `UPDATE memory_scopes SET rebuild_sources = ? WHERE ${where} AND rebuild_sources = ?`,
+        read === null ? [JSON.stringify(listed), ...key] : [JSON.stringify(listed), ...key, read],
+      );
+      if (written.changes > 0) return;
+    }
+    throw new Error(`Memory.addRebuildSources: the scope's list changed under each of ${REBUILD_SOURCES_ATTEMPTS} writes`);
   }
 
   /** The live traces of one scope a registry row lists in `rebuild_sources`, a page's chunks left out. */
@@ -2530,14 +2569,17 @@ export class Memory {
   }
 
   /**
-   * Marks a compile read as begun and returns the time it reads below: the earliest write of any facade of this store
-   * in this process stamped and not yet stored, or no bound. Every trace stamped before that time is stored, and every
-   * trace stamped from now on is later than any the read returns. Writers in other processes are not ordered by it.
+   * Marks a compile read as begun and returns the time it reads below: the earliest write any facade of this store
+   * in this process stamped itself and has not yet stored (a time a writer named is not counted), else the instant after the read began. Every trace stamped before that
+   * time is stored, and every trace stamped from now on is later than any the read returns. A trace whose writer named
+   * a time after the read began (`remember({ createdAt })` ahead of the clock) is left for a compile that begins after
+   * it, so the watermark never passes the time the next trace this facade stamps gets. Writers in other processes are
+   * not ordered by it.
    */
   private _beginCompileRead(): number {
     const fence = coordinationOf(this._brain.coordinationToken);
     fence.compileReadAt = Math.max(Date.now(), fence.compileReadAt, fence.lastConversationStamp);
-    let bound = Number.POSITIVE_INFINITY;
+    let bound = fence.compileReadAt + 1;
     for (const at of fence.unstored.keys()) if (at < bound) bound = at;
     return bound;
   }
@@ -2577,7 +2619,9 @@ export class Memory {
    *
    * A batch never ends inside a millisecond: when the limit would cut one, the traces of that millisecond wait for
    * the next batch, or, when the whole batch shares one, every trace of it is read. The read stops below any write
-   * of this facade still being stored, so the watermark never passes a trace that is stored after the read.
+   * this facade stamped and is still storing, and at the time it began, so the watermark never passes a trace it
+   * stamped that is stored after the read, nor the time the next trace this facade stamps gets. A trace whose writer
+   * named its time is not waited for: its writer names it for the next compile.
    *
    * @returns The reason the wiki's `beforeScopeCompile` skipped the scope for; undefined when it was not skipped.
    * @throws Whatever the hook, the compiler or the store throws; the watermark then stays where the last compiled
@@ -3643,17 +3687,30 @@ export class Memory {
 
   /**
    * Apply spaced-repetition access updates to recalled rows and persist the
-   * updated retrieval metadata back to SQLite.
+   * updated retrieval metadata back to the store: dated `at`, the time the
+   * recall named, else now. A row whose last access is later keeps it.
+   *
+   * Each update is written only while the row still holds the access state
+   * this recall read: its retrieval count and its last access (every recorded
+   * access raises the count). A row another recall recorded an access to after
+   * this one read it, in this process or another, is read again inside the
+   * transaction and this access is recorded on what that recall stored. So two
+   * recalls of one trace made at once each count once, the later access time is
+   * kept, and the decay state carries both. A row whose state changes under
+   * each of ten writes keeps what the other recalls stored, is returned with
+   * this access applied to the last read, and is counted in
+   * `memory.recall_access_unrecorded`.
    */
-  private async _applyRecallAccessUpdates(rows: FtsJoinRow[]): Promise<FtsJoinRow[]> {
+  private async _applyRecallAccessUpdates(rows: FtsJoinRow[], at?: number): Promise<FtsJoinRow[]> {
     if (rows.length === 0) return rows;
 
-    const now = Date.now();
+    const now = at ?? Date.now();
 
     const brainId = this._brain.brainId;
-    return this._brain.transaction(async (trx) => {
-      const results: FtsJoinRow[] = [];
-      for (const row of rows) {
+    let unrecorded = 0;
+    const updated = await this._brain.transaction(async (trx) => {
+      /** Records the access on `row` as it was read; `written` is false when the stored row no longer holds that state. */
+      const record = async (row: FtsJoinRow): Promise<{ written: boolean; row: FtsJoinRow }> => {
         const update = updateOnRetrieval(this._buildTrace(row), now);
         const metadata = JSON.stringify(
           withPersistedDecayState(parseTraceMetadata(row.metadata), {
@@ -3663,10 +3720,13 @@ export class Memory {
             nextReinforcementAt: update.nextReinforcementAt,
           }),
         );
-        await trx.run(
+        const lastAccessedAsRead =
+          row.last_accessed === null || row.last_accessed === undefined ? null : Number(row.last_accessed);
+        const result = await trx.run(
           `UPDATE memory_traces
            SET strength = ?, last_accessed = ?, retrieval_count = ?, metadata = ?
-           WHERE brain_id = ? AND id = ?`,
+           WHERE brain_id = ? AND id = ? AND retrieval_count = ?
+             AND ${lastAccessedAsRead === null ? 'last_accessed IS NULL' : 'last_accessed = ?'}`,
           [
             update.encodingStrength,
             update.lastAccessedAt,
@@ -3674,19 +3734,52 @@ export class Memory {
             metadata,
             brainId,
             row.id,
+            Number(row.retrieval_count),
+            ...(lastAccessedAsRead === null ? [] : [lastAccessedAsRead]),
           ],
         );
+        return {
+          written: result.changes > 0,
+          row: {
+            ...row,
+            strength: update.encodingStrength,
+            last_accessed: update.lastAccessedAt,
+            retrieval_count: update.retrievalCount,
+            metadata,
+          },
+        };
+      };
 
-        results.push({
-          ...row,
-          strength: update.encodingStrength,
-          last_accessed: update.lastAccessedAt,
-          retrieval_count: update.retrievalCount,
-          metadata,
-        });
+      const results: FtsJoinRow[] = [];
+      for (const row of rows) {
+        let recorded = await record(row);
+        let gone = false;
+        for (let attempt = 1; !recorded.written && attempt < RECALL_ACCESS_ATTEMPTS; attempt += 1) {
+          // The stored row no longer holds what this recall read: another recall recorded an access to it meanwhile,
+          // or it is gone. The access is recorded again, on the row as the store holds it now.
+          const stored = await trx.get<Pick<TraceRow, 'strength' | 'last_accessed' | 'retrieval_count' | 'metadata'>>(
+            'SELECT strength, last_accessed, retrieval_count, metadata FROM memory_traces WHERE brain_id = ? AND id = ?',
+            [brainId, row.id],
+          );
+          if (!stored) {
+            gone = true;
+            break;
+          }
+          recorded = await record({
+            ...row,
+            strength: Number(stored.strength),
+            last_accessed: stored.last_accessed === null ? null : Number(stored.last_accessed),
+            retrieval_count: Number(stored.retrieval_count),
+            metadata: stored.metadata,
+          });
+        }
+        if (!recorded.written && !gone) unrecorded += 1;
+        results.push(recorded.row);
       }
       return results;
     });
+    if (unrecorded > 0) memoryLog.warn('memory.recall_access_unrecorded', { traces: unrecorded });
+    return updated;
   }
 
   /**

@@ -244,8 +244,12 @@ export type MemoryPolicy =
  */
 export interface MemoryRetention {
   /**
-   * How long a subject's conversation traces are kept from the time they were stored, or until the subject's deletion
-   * by name.
+   * How long a subject's conversation traces are kept from each trace's own time, or until the subject's deletion by
+   * name. A trace's time is when it was stored, except for a turn that named the time its words were said (`at` on a
+   * session's `send()` or `stream()`): its traces count from that time, as a moved legacy trace counts from its own. A
+   * turn dated earlier than the period is deleted by the next sweep, `close()`'s included. A turn dated ahead of the
+   * wall clock (a host whose clock runs ahead; `at` allows a day at most) is kept up to that much longer than the
+   * period counted from its storage; no other trace is kept longer.
    */
   traces: RetentionPeriod;
   /** The same for the sessions that named no user; unset, `traces` applies to them too. Operator pages are exempt. */
@@ -616,14 +620,17 @@ const PAGE_TAG = 'page:';
 interface RecallLine {
   /** The trace id of a recalled message. A wiki note is identified by its page. */
   id?: string;
-  /** `[user, 26 days ago, 2026-10-14] `: who spoke it and when it was stored; ends with a space. Empty when dropped. */
+  /** `[user, 26 days ago, 2026-10-14] `: who spoke it and when it was said; ends with a space. Empty when dropped. */
   prefix: string;
   content: string;
   /** Who spoke it, or `note` for a chunk of a wiki page; undefined when no speaker was recorded. */
   speaker?: 'user' | 'assistant' | 'note';
   /** The page id of a chunk of a wiki page. */
   page?: string;
-  /** When it was stored, as its label shows it (`26 days ago, 2026-10-14`). */
+  /**
+   * When it was said, as its label shows it (`26 days ago, 2026-10-14`): the row's time, measured from the recalling
+   * turn's time.
+   */
   when: string;
 }
 
@@ -641,9 +648,11 @@ function speakerIn(metadata: string | undefined): Speaker | undefined {
 
 /**
  * The label a recalled trace's line opens with: who spoke it (`user` or `assistant`, as the observer recorded it, or
- * `note` and the page id for a chunk of a wiki page) and when it was stored, in the memory block's wording
- * (`26 days ago, 2026-10-14`). A trace with no speaker, such as one stored before speakers were recorded, has the date
- * alone.
+ * `note` and the page id for a chunk of a wiki page) and when it was said, in the memory block's wording
+ * (`26 days ago, 2026-10-14`), its age measured from `now`: the recalling turn's time for a said row, the clock for a
+ * note. A row's time is the time its turn named (`MemoryHookContext.at`), else the time it was stored; a note's is when
+ * its page was written. A trace with no speaker, such as one stored before
+ * speakers were recorded, has the date alone.
  */
 function recallPrefix(trace: { createdAt: number }, speaker: string | undefined, now: number): string {
   const when = formatMemoryAge(trace.createdAt, now);
@@ -2134,7 +2143,8 @@ export async function souledAgent(opts: SouledAgentOptions): Promise<SouledAgent
       }
       // The whole write, its policy and its screening with it, runs on the subject's chain, and close() waits for it.
       // The user's message and the reply alike go under the subject's key. Who spoke goes in the trace's metadata:
-      // outside its text and its tags, which full-text search reads.
+      // outside its text and its tags, which full-text search reads. A turn that names its time files at it.
+      const at = context.at;
       return onSubject(scopeId, () =>
         fileTurn(
           role,
@@ -2142,8 +2152,8 @@ export async function souledAgent(opts: SouledAgentOptions): Promise<SouledAgent
           context,
           subject,
           scopeId,
-          (filed) =>
-            memory.remember(filed, {
+          async (filed) => {
+            const trace = await memory.remember(filed, {
               type: 'episodic',
               scope: 'conversation',
               scopeId,
@@ -2152,7 +2162,21 @@ export async function souledAgent(opts: SouledAgentOptions): Promise<SouledAgent
                 subject: { kind: subject.kind, id: subject.id },
                 ...(subject.kind === 'user' ? { turnUserId: subject.id } : {}),
               },
-            }),
+              ...(at !== undefined ? { createdAt: at } : {}),
+            });
+            // A row dated at or before its key's compile watermark is named for the key's next compile, as the mind's
+            // are; one stored at the clock is stamped after the last compile read. A text the key held already is
+            // answered with its stored trace, which keeps the time it first had: a compile read that one, and it is
+            // not named again. The trace is stored: a failure here is the provider's, and leaves the row written.
+            if (at !== undefined && Number(trace.createdAt) === at) {
+              try {
+                await namedForNextCompile(scopeId, trace.id);
+              } catch (err) {
+                reportObserveFailure(provider, err);
+              }
+            }
+            return trace;
+          },
           async (trace) => {
             await memory.deleteTraces([trace.id]);
           },
@@ -2167,6 +2191,9 @@ export async function souledAgent(opts: SouledAgentOptions): Promise<SouledAgent
       const subject = context ? turnSubjectOf(context) : undefined;
       // A forgotten subject is recalled nothing: neither their memory nor the operator's pages.
       if (subject && (await forgotten.isForgotten(subject))) return null;
+      // A turn that names its time recalls at it: each row's access is recorded then, and its age measured from it.
+      const at = context?.at;
+      const recallAt = at !== undefined ? { at } : {};
       let own: ScoredTrace[] = [];
       if (context && subject) {
         let scopeId: string | undefined;
@@ -2182,28 +2209,32 @@ export async function souledAgent(opts: SouledAgentOptions): Promise<SouledAgent
             // On a session turn the soul's mind recalls what it filed itself: the provider reads the rest of the key.
             // A one-shot call, which the mind does not serve, reads the key whole.
             const side = mindRecalls && context.call === 'session' ? { filedBy: 'soul' as const } : {};
-            own = await memory.recall(text, { scope: 'conversation', scopeId, limit: RECALL_LIMIT, ...side });
+            own = await memory.recall(text, { scope: 'conversation', scopeId, limit: RECALL_LIMIT, ...side, ...recallAt });
             // The older memory attributed to this user is theirs too: a third read, of each form of the agent's plain
             // scope, merged with the other two under the same budget. No other subject reads it.
             if (legacyOwnerKey !== undefined && scopeId === legacyOwnerKey) {
               for (const form of legacyForms) {
-                own.push(...(await memory.recall(text, { scope: LEGACY_SCOPE, scopeId: form, limit: RECALL_LIMIT })));
+                own.push(...(await memory.recall(text, { scope: LEGACY_SCOPE, scopeId: form, limit: RECALL_LIMIT, ...recallAt })));
               }
             }
           }
         }
       }
-      const shared = await memory.recall(text, { scope: 'conversation', scopeId: operatorKey, limit: RECALL_LIMIT });
+      const shared = await memory.recall(text, { scope: 'conversation', scopeId: operatorKey, limit: RECALL_LIMIT, ...recallAt });
       // Best match first across the two reads; a score that is not a number ranks last.
       const rank = (score: number): number => (Number.isFinite(score) ? score : 0);
       const scored = [...own, ...shared].sort((a, b) => rank(b.score) - rank(a.score));
-      const now = Date.now();
+      // A said row's age is measured from the turn's own time, when it names one. A note (a chunk of a wiki page) dates
+      // from when its page was written, which a turn's time does not move: its age is measured from the clock.
+      const wallClock = Date.now();
+      const said = at ?? wallClock;
       // A recalled trace carries no metadata, so each one's speaker is read from its stored record.
       const lines: RecallLine[] = await Promise.all(
         scored.map(async ({ trace }) => {
           const page = wikiPageOf(trace);
           const speaker = page ? ('note' as const) : speakerIn((await memory.readTrace(trace.id))?.metadata);
           const label = page ? `note ${page}` : speaker;
+          const now = page ? wallClock : said;
           return {
             prefix: recallPrefix(trace, label, now),
             content: onOneLine(trace.content),

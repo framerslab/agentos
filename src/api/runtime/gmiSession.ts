@@ -197,6 +197,12 @@ export interface GmiTurnOptions {
    * fallback hop, and keeps it nowhere. A blank note is not put there, so the turn sends what a turn without one sends.
    */
   applicationNote?: string;
+  /**
+   * The time the turn's words were said (`SessionSendOptions.at`), checked by the session, put in the turn's
+   * `metadata.turnTime`: the GMI's cognitive memory files the turn's two sides and recalls at it. Unset, the turn runs
+   * now, and the metadata holds no `turnTime`.
+   */
+  at?: number;
 }
 
 /** What the GMI's hooks need to know about the turn about to run. */
@@ -715,6 +721,8 @@ export async function* runGmiTurn(
         ...(turnSoul ? { soulMemory: turnSoul } : {}),
         ...(turn.launchFrame ? { agencyLaunch: turn.launchFrame } : {}),
         ...(applicationNote ? { applicationNote } : {}),
+        // The turn's own time, which the GMI's cognitive memory files and recalls at.
+        ...(turn.at !== undefined ? { turnTime: turn.at } : {}),
         options: {
           ...(turn.options ?? {}),
           ...(turn.responseSchema ? { responseSchema: turn.responseSchema, schemaName: turn.schemaName ?? 'response' } : {}),

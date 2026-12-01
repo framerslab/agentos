@@ -118,10 +118,16 @@ Each trace the observer stores records who spoke it in the trace's metadata
 (`speaker: 'user'` or `speaker: 'assistant'`), outside its text and its tags, which
 the store's full-text search reads, so recall never matches a trace by who spoke it.
 The recall a souled agent adds to a turn sends each trace as one record of the
-`<memory_recall>` data block, with its speaker and the date it was stored:
+`<memory_recall>` data block, with its speaker and the date it was said:
 `{"speaker":"user","when":"26 days ago, 2026-10-14","text":"I^moved^to^Lisbon"}`.
+A trace is dated at the time its turn named with `at` on `send()` or `stream()`, else
+at the time it was stored, and its age is measured from the recalling turn's `at`,
+else now, which is also when its recall's access is recorded. A trace dated at or
+before its key's last wiki compile is read by the key's next compile, and one dated
+after a compile began waits for a compile that begins after its time.
 A chunk of a wiki page has the speaker `note` and its page id
-(`"speaker":"note","page":"concepts/notes"`), and a trace stored before speakers were
+(`"speaker":"note","page":"concepts/notes"`), and is dated when its page was written,
+its age measured from now whatever `at` the turn names; a trace stored before speakers were
 recorded carries the date alone. A trace's text is a JSON string with each run of
 whitespace, line breaks included, sent as `^`, so what someone said can never open a
 record of its own. The block keeps to the turn's memory token budget, whole traces

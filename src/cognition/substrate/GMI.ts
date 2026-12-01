@@ -1532,17 +1532,20 @@ export class GMI implements IGMI {
 
   /**
    * The session, conversation and organization a turn's memory recall runs
-   * for. A memory scope session the turn named stands in for its session, and
+   * for, and the time it runs at (`metadata.turnTime`, when the turn names
+   * one). A memory scope session the turn named stands in for its session, and
    * for its conversation unless the turn names a conversation.
    */
   private memoryTurnScope(turnInput: GMITurnInput): CognitiveMemoryTurnScope {
     const organizationId = this.getOrganizationIdForTurn(turnInput);
+    const turnTime = turnInput.metadata?.turnTime;
+    const at = turnTime !== undefined ? { at: turnTime } : {};
     const sessionId = this.turnMemoryScope?.sessionId;
     if (!sessionId) {
-      return { sessionId: turnInput.sessionId, conversationId: this.getConversationIdForTurn(turnInput), organizationId };
+      return { sessionId: turnInput.sessionId, conversationId: this.getConversationIdForTurn(turnInput), organizationId, ...at };
     }
     const namedConversation = typeof turnInput.metadata?.conversationId === 'string' ? turnInput.metadata.conversationId.trim() : '';
-    return { sessionId, conversationId: namedConversation || sessionId, organizationId, sessionUserScopeId: taggedScopeId(sessionId, '') };
+    return { sessionId, conversationId: namedConversation || sessionId, organizationId, sessionUserScopeId: taggedScopeId(sessionId, ''), ...at };
   }
 
   /**
@@ -3499,6 +3502,8 @@ export class GMI implements IGMI {
             ...(options?.toolCallGate ? { toolCallGate: options.toolCallGate } : {}),
             // the note of the turn the results continue, which the caller keeps: this GMI keeps none between calls
             ...(options?.applicationNote ? { applicationNote: options.applicationNote } : {}),
+            // and that turn's time, at which the continuation files its reply
+            ...(options?.turnTime !== undefined ? { turnTime: options.turnTime } : {}),
             ...(options?.preferredModelId || options?.preferredProviderId
               ? {
                   options: {
