@@ -5,6 +5,7 @@
  * @module agentos/cognition/memory/retrieval/recall/legs/dense
  */
 import type { MemoryGraphConfig, PADState } from '../../../core/config.js';
+import { DEFAULT_SCORING_WEIGHTS, type ScoringWeights } from '../../../core/decay/RetrievalPriorityScorer.js';
 import { canUseFor, type CognitiveRetrievalOptions, type PartiallyRetrievedTrace, type ScoredMemoryTrace } from '../../../core/types.js';
 import type { IMemoryGraph } from '../../graph/IMemoryGraph.js';
 import type { MemoryStore } from '../../store/MemoryStore.js';
@@ -27,22 +28,13 @@ export interface DenseLegResult extends LegResult<ScoredMemoryTrace> {
   storeTimings: { vectorSearchMs: number; scoringMs: number };
 }
 
-/** The weights of the score the graph's activation re-computes. */
-const ACTIVATION_WEIGHTS = {
-  strength: 0.25,
-  similarity: 0.35,
-  recency: 0.1,
-  emotionalCongruence: 0.15,
-  graphActivation: 0.1,
-  importance: 0.05,
-};
-
 /**
  * The dense leg: the store's vector query with its six-signal ranking; the trust-policy filter, which drops a trace
  * whose policy does not allow every `usableFor` capability (counted in `ineligible`); then, with a memory graph, the
- * spreading activation from the five best traces, which re-scores and re-sorts them, and the co-activation it records.
- * `ms` covers the query (its embedding, the vector search, the scoring), the filter and the activation, not the
- * co-activation write.
+ * spreading activation from the five best traces, which re-scores the traces it reaches on the weights the store
+ * ranked on (the call's `scoringWeights` over `DEFAULT_SCORING_WEIGHTS`, or the defaults when it passes none) and
+ * re-sorts them, and the co-activation it records. `ms` covers the query (its embedding, the vector search, the
+ * scoring), the filter and the activation, not the co-activation write.
  *
  * @param deps - The store and the manager's graph.
  * @param query - The text the store embeds: the turn's, or a hypothesis written from it.
@@ -71,6 +63,8 @@ export async function denseLeg(deps: DenseLegDeps, query: string, mood: PADState
 
   const { graph, graphConfig } = deps;
   if (graph && scored.length > 0) {
+    // The weights the store ranked on, so a re-scored trace is placed on the scale of the rest.
+    const w: ScoringWeights = options.scoringWeights ? { ...DEFAULT_SCORING_WEIGHTS, ...options.scoringWeights } : DEFAULT_SCORING_WEIGHTS;
     const graphStartedAt = performance.now();
     let rankedAt: number | undefined;
     try {
@@ -86,7 +80,6 @@ export async function denseLeg(deps: DenseLegDeps, query: string, mood: PADState
         const match = scored.find((s) => s.id === node.memoryId);
         if (match) {
           match.scoreBreakdown.graphActivationScore = node.activation;
-          const w = ACTIVATION_WEIGHTS;
           match.retrievalScore = Math.max(
             0,
             Math.min(

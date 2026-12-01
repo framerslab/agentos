@@ -4,7 +4,8 @@
  *
  * @module agentos/cognition/memory/retrieval/recall/pipeline
  */
-import type { ManagerRecallConfig, MemoryGraphConfig, PADState } from '../../core/config.js';
+import type { ManagerRecallConfig, MemoryGraphConfig, MemoryRecallConfig, PADState } from '../../core/config.js';
+import type { ScoringWeights } from '../../core/decay/RetrievalPriorityScorer.js';
 import type { CognitiveRetrievalOptions, MemoryTrace, PartiallyRetrievedTrace, ScoredMemoryTrace } from '../../core/types.js';
 import type { IMemoryGraph } from '../graph/IMemoryGraph.js';
 import { isQueryEmbeddingFailure, type MemoryStore } from '../store/MemoryStore.js';
@@ -26,7 +27,10 @@ export interface RecallPipelineDeps {
   store: () => MemoryStore;
   graph: () => IMemoryGraph | null;
   graphConfig: () => Partial<MemoryGraphConfig> | undefined;
-  /** The manager's recall settings (`retrieval`, `constants`, `rerank`); unset is `retrieval: 'dense'` with no rerank. */
+  /**
+   * The manager's recall settings (`retrieval`, `order`, `constants`, `rerank`); unset is `retrieval: 'dense'` in the
+   * cognitive order with no rerank.
+   */
   recall?: () => ManagerRecallConfig | undefined;
 }
 
@@ -75,12 +79,36 @@ function logSuppliedRejected(outOfScope: number, ineligible: number): void {
   if (outOfScope + ineligible > 0) recallLog.warn('memory.recall.supplied_rejected', { out_of_scope: outOfScope, ineligible });
 }
 
-/** The defined values of a manager's `recall.constants`, over the starting ones. */
+/** The weights the dense leg ranks and cuts on under `recall.order: 'relevance'`: similarity alone. */
+const RELEVANCE_WEIGHTS: Readonly<ScoringWeights> = Object.freeze({
+  strength: 0,
+  similarity: 1,
+  recency: 0,
+  emotionalCongruence: 0,
+  graphActivation: 0,
+  importance: 0,
+});
+
+/**
+ * The retrieval options the dense leg reads under `order`. Under `'relevance'` they are the call's with
+ * {@link RELEVANCE_WEIGHTS} as `scoringWeights` and `neutralMood: true`, each only where the call sets none of its own;
+ * otherwise they are the call's, as given.
+ */
+function denseOptionsFor(options: CognitiveRetrievalOptions, order: MemoryRecallConfig['order']): CognitiveRetrievalOptions {
+  if (order !== 'relevance') return options;
+  return {
+    ...options,
+    scoringWeights: options.scoringWeights ?? { ...RELEVANCE_WEIGHTS },
+    neutralMood: options.neutralMood ?? true,
+  };
+}
+
 /** False for a memory deleted while recall ran (this process's soft delete, or a tombstone). */
 function isLive(store: MemoryStore, id: string): boolean {
   return !store.isDeleted(id) && store.getTrace(id)?.isActive !== false;
 }
 
+/** The defined values of a manager's `recall.constants`, over the starting ones. */
 function constantsOf(settings: ManagerRecallConfig | undefined): RecallConstants {
   const c: RecallConstants = { ...RECALL_CONSTANTS };
   for (const [name, value] of Object.entries(settings?.constants ?? {})) {
@@ -105,6 +133,11 @@ function legEntry(leg: { leg: MemoryRecallCapture['legs'][number]['leg']; ran: b
  * memories ({@link dedupePool}) and cuts the pool at `topK`. A leg that fails under `'hybrid'` is absent for the turn
  * and the others go on. A leg that could not run writes one `memory.recall.leg_absent` line per process for its
  * reason.
+ *
+ * `recall.order` sets the order the dense leg ranks and cuts its candidates in, under either retrieval: `'cognitive'`
+ * (the default) on the call's options as given; `'relevance'` on similarity alone with a neutral mood, each only where
+ * the call sets no `scoringWeights` or `neutralMood` of its own. Under `'hybrid'` it orders the dense leg's list alone:
+ * the other legs, the fusion, the reserve and the scores of what only the other legs found are as under `'cognitive'`.
  *
  * With a `recall.rerank` that names a provider ({@link RecallReranker}), the best candidates are scored against the
  * turn's own text and reordered by the blend of the score each holds and its rerank score
@@ -194,7 +227,7 @@ export class RecallPipeline {
       { store: this.deps.store(), graph: this.deps.graph(), graphConfig: this.deps.graphConfig() },
       input.denseQuery,
       input.mood,
-      input.options,
+      denseOptionsFor(input.options, settings?.order),
     );
     if (!dense.ran && dense.reason) {
       const reason = dense.reason;
@@ -272,8 +305,10 @@ export class RecallPipeline {
     const lexical = this.lexicalIndex(store);
     const legsStarted = performance.now();
     const [dense, words, recent] = await Promise.all([
+      // The order sets the dense leg's list alone: the other legs, the fusion and the scores of what only they found read
+      // the call's options as given.
       denseLeg({ store, graph: this.deps.graph(), graphConfig: this.deps.graphConfig() }, input.denseQuery, input.mood, {
-        ...options,
+        ...denseOptionsFor(options, settings.order),
         topK: fetch,
       }).catch(
         (error: unknown): DenseLegResult => ({

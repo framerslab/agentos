@@ -45,9 +45,6 @@ import type { ChatMessage } from '../../core/llm/providers/IProvider';
 import { globalLLMProviderHealth } from '../../core/safety/LLMProviderHealthRegistry';
 import { reply, script, type ProviderScript } from './helpers/stubProviders';
 
-/** The recall setting with the order under test. */
-type OrderedRecall = MemoryRecallConfig & { order?: 'cognitive' | 'relevance' };
-
 const POSTGRES_URL = process.env.AGENTOS_TEST_POSTGRES_URL;
 
 let n = 0;
@@ -170,7 +167,7 @@ const LINES = PLACES.map((place) => `My friend is happy the new ${place} boat sa
  * records an access on its five best memories, and in a store that held the fact and little else that access would
  * make it as fresh as the lines. Returns the question's memory block as the provider received it.
  */
-async function askAfterRestart(db: OpenStore, recall: OrderedRecall | undefined): Promise<string> {
+async function askAfterRestart(db: OpenStore, recall: MemoryRecallConfig | undefined): Promise<string> {
   ids.next = 0;
   vi.setSystemTime(FILING_STARTS_AT);
   const k = key();
@@ -179,7 +176,7 @@ async function askAfterRestart(db: OpenStore, recall: OrderedRecall | undefined)
   const s = script('openai', k, { replies: [...LINES.map(() => reply.text('Noted.')), reply.text('Noted.'), reply.text('Upstairs.')] });
   script('openai', emb, { replies: [] });
   vi.stubEnv('OPENAI_API_KEY', emb);
-  const build = async (setting?: OrderedRecall) => {
+  const build = async (setting?: MemoryRecallConfig) => {
     const memory: MemoryConfig = { embedding: { provider: 'openai' }, store: await db.store(), ...(setting ? { recall: setting } : {}) };
     return agent({
       runtime: 'gmi',

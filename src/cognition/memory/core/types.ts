@@ -429,7 +429,10 @@ export interface CognitiveRetrievalOptions {
    */
   usableFor?: TrustCapability | TrustCapability[];
   timeRange?: { after?: number; before?: number };
-  /** If true, skip emotional congruence bias (useful for factual lookups). */
+  /**
+   * If true, skip emotional congruence bias (useful for factual lookups). Unset, a recall whose manager sets
+   * `recall.order: 'relevance'` reads it as true in its dense leg.
+   */
   neutralMood?: boolean;
   /**
    * If true, the traces this call reads are not reconsolidated: their emotional context stays as stored and no drift
@@ -469,7 +472,11 @@ export interface CognitiveRetrievalOptions {
    * keys fall back to {@link DEFAULT_SCORING_WEIGHTS}. Useful for
    * ablation studies (zero one weight at a time and measure
    * Δaccuracy) and for A/B testing alternate weight configurations
-   * without mutating global defaults.
+   * without mutating global defaults. The store's ranking and the
+   * memory graph's re-score of the traces its activation reaches both
+   * read them. Unset, a recall whose manager sets
+   * `recall.order: 'relevance'` ranks its dense leg on similarity
+   * alone; a call's own weights win over that order.
    */
   scoringWeights?: Partial<import('./decay/RetrievalPriorityScorer.js').ScoringWeights>;
   /**
