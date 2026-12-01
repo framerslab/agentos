@@ -126,7 +126,8 @@ else now, which is also when its recall's access is recorded. A trace dated at o
 before its key's last wiki compile is read by the key's next compile, and one dated
 after a compile began waits for a compile that begins after its time.
 A chunk of a wiki page has the speaker `note` and its page id
-(`"speaker":"note","page":"concepts/notes"`), and a trace stored before speakers were
+(`"speaker":"note","page":"concepts/notes"`), and is dated when its page was written,
+its age measured from now whatever `at` the turn names; a trace stored before speakers were
 recorded carries the date alone. A trace's text is a JSON string with each run of
 whitespace, line breaks included, sent as `^`, so what someone said can never open a
 record of its own. The block keeps to the turn's memory token budget, whole traces
