@@ -510,7 +510,8 @@ export interface RecallOptions {
   /**
    * The time the recall is made at, in Unix ms: the access it records on each trace it returns (`last_accessed` and
    * the spaced-repetition state) is dated then. A souled agent's soul provider passes the time its turn named. An
-   * access before a trace's last access leaves that later time in place. Unset uses the time of the call.
+   * access before a trace's last access leaves that later time in place, and so does one made at once with a recall at
+   * a later time. Unset uses the time of the call.
    *
    * @throws TypeError or RangeError from `recall` for a value `CognitiveRetrievalOptions.at` refuses.
    * @internal

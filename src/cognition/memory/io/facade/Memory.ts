@@ -3677,8 +3677,14 @@ export class Memory {
 
   /**
    * Apply spaced-repetition access updates to recalled rows and persist the
-   * updated retrieval metadata back to SQLite: dated `at`, the time the recall
-   * named, else now. A row whose last access is later keeps it.
+   * updated retrieval metadata back to the store: dated `at`, the time the
+   * recall named, else now. A row whose last access is later keeps it.
+   *
+   * Each update is written only while the row's stored last access is no
+   * later than the one this recall computed. A row that a recall overlapping
+   * this one reached at a later time, after this one read it, is read again
+   * inside the transaction and updated from what that recall stored, so two
+   * recalls of one trace made at once never move its last access back.
    */
   private async _applyRecallAccessUpdates(rows: FtsJoinRow[], at?: number): Promise<FtsJoinRow[]> {
     if (rows.length === 0) return rows;
@@ -3687,8 +3693,8 @@ export class Memory {
 
     const brainId = this._brain.brainId;
     return this._brain.transaction(async (trx) => {
-      const results: FtsJoinRow[] = [];
-      for (const row of rows) {
+      /** Records the access on `row` as it was read; `written` is false when no stored row took the update. */
+      const record = async (row: FtsJoinRow): Promise<{ written: boolean; row: FtsJoinRow }> => {
         const update = updateOnRetrieval(this._buildTrace(row), now);
         const metadata = JSON.stringify(
           withPersistedDecayState(parseTraceMetadata(row.metadata), {
@@ -3698,10 +3704,10 @@ export class Memory {
             nextReinforcementAt: update.nextReinforcementAt,
           }),
         );
-        await trx.run(
+        const result = await trx.run(
           `UPDATE memory_traces
            SET strength = ?, last_accessed = ?, retrieval_count = ?, metadata = ?
-           WHERE brain_id = ? AND id = ?`,
+           WHERE brain_id = ? AND id = ? AND (last_accessed IS NULL OR last_accessed <= ?)`,
           [
             update.encodingStrength,
             update.lastAccessedAt,
@@ -3709,16 +3715,42 @@ export class Memory {
             metadata,
             brainId,
             row.id,
+            update.lastAccessedAt,
           ],
         );
+        return {
+          written: result.changes > 0,
+          row: {
+            ...row,
+            strength: update.encodingStrength,
+            last_accessed: update.lastAccessedAt,
+            retrieval_count: update.retrievalCount,
+            metadata,
+          },
+        };
+      };
 
-        results.push({
-          ...row,
-          strength: update.encodingStrength,
-          last_accessed: update.lastAccessedAt,
-          retrieval_count: update.retrievalCount,
-          metadata,
-        });
+      const results: FtsJoinRow[] = [];
+      for (const row of rows) {
+        let recorded = await record(row);
+        if (!recorded.written) {
+          // No stored row took the update: a recall that overlapped this one recorded a later access after this one
+          // read the row, or the row is gone. The access is recorded again, on the row as the store holds it now.
+          const stored = await trx.get<Pick<TraceRow, 'strength' | 'last_accessed' | 'retrieval_count' | 'metadata'>>(
+            'SELECT strength, last_accessed, retrieval_count, metadata FROM memory_traces WHERE brain_id = ? AND id = ?',
+            [brainId, row.id],
+          );
+          if (stored) {
+            recorded = await record({
+              ...row,
+              strength: Number(stored.strength),
+              last_accessed: stored.last_accessed === null ? null : Number(stored.last_accessed),
+              retrieval_count: Number(stored.retrieval_count),
+              metadata: stored.metadata,
+            });
+          }
+        }
+        results.push(recorded.row);
       }
       return results;
     });
