@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { DEFAULT_RECALL_BUDGET_TOKENS } from '../../../cognition/memory/retrieval/recall/budget';
 import { RECALL_CONSTANTS } from '../../../cognition/memory/retrieval/recall/fuse';
 import { RERANK_DEFAULTS } from '../../../cognition/memory/retrieval/recall/rerank';
+import { DEFAULT_MEMORY_RETRIEVAL_POLICY } from '../../../cognition/rag/unified/policy';
 
 /** A docs page, by its path from the package root. */
 function doc(fromPackageRoot: string): string {
@@ -16,7 +17,46 @@ function lineOf(page: string, prefix: string): string {
   return lines[0];
 }
 
+/** The TSDoc comment just above `declaration` in `file`, its lines joined with spaces and the leading `*` dropped. */
+function docCommentBefore(file: string, declaration: string): string {
+  const text = doc(file);
+  const at = text.indexOf(declaration);
+  expect(at, `${file}: ${declaration}`).toBeGreaterThan(-1);
+  expect(text.indexOf(declaration, at + 1), `${file}: ${declaration} once`).toBe(-1);
+  const comment = text.slice(text.lastIndexOf('/**', at), text.lastIndexOf('*/', at));
+  return comment
+    .split('\n')
+    .map((line) => line.replace(/^\s*\/?\*+\s?/, '').trim())
+    .filter(Boolean)
+    .join(' ');
+}
+
 describe('memory recall docs', () => {
+  it("name `order` wherever the recall settings are listed, and say what a 'relevance' recall's score is", () => {
+    // MemoryConfig.recall is what agent() and gmi() users read on hover; recallOptions.ts refuses `order` on the
+    // default runtime with the other cognitive-only fields.
+    const hover = docCommentBefore('src/api/types.ts', 'recall?: MemoryRecallConfig;');
+    expect(hover).toContain("`order` sets the order the dense leg ranks and cuts its candidates in (default `'cognitive'`");
+    expect(hover).toContain('`capture`, `retrieval`, `order` or `rerank` are refused at construction');
+
+    // Under 'relevance' denseOptionsFor (pipeline.ts) sets similarity 1 and the other weights 0, so the score a
+    // retrieval policy's minScore reads is the cosine alone.
+    const minScore = `\`minScore\` (${DEFAULT_MEMORY_RETRIEVAL_POLICY.minScore} by default)`;
+    const order = docCommentBefore('src/cognition/memory/core/config.ts', "order?: 'cognitive' | 'relevance';");
+    const paragraph = lineOf('docs/memory/COGNITIVE_MEMORY.md', '**Order.**');
+    for (const text of [order, paragraph]) {
+      expect(text).toContain('carries its similarity to the question as its score');
+      expect(text).toContain(minScore);
+    }
+
+    // denseOptionsFor sets neutralMood: true under 'relevance' whenever the call sets none, its own weights or not.
+    const weights = docCommentBefore('src/cognition/memory/core/types.ts', 'scoringWeights?: Partial<');
+    expect(weights).toContain('still sets `neutralMood: true` unless the call sets `neutralMood` itself');
+
+    // AgentMemory.getTracesByType lists a type's memories for an empty question on the six-signal weights.
+    expect(paragraph).toContain('`AgentMemory.getTracesByType()` and `getRelationalMemories()`');
+  });
+
   it("say a gmi() agent builds its memory manager inside its first session's first turn and has no recallReady(), wherever recallReady() is the warm-up", () => {
     // gmi() and agent({ runtime: 'gmi' }) build the manager on first use (src/api/gmi.ts, memoryForSessions) and
     // expose no recallReady(): a server that builds an agent per request with rerank { kind: 'local' } loads the model

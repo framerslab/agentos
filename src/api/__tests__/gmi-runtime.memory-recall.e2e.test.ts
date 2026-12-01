@@ -1,5 +1,5 @@
 /**
- * `memory.recall` on agent({ runtime: 'gmi' }), its four settings together, over a durable store and across a restart:
+ * `memory.recall` on agent({ runtime: 'gmi' }), four of its settings together, over a durable store and across a restart:
  * one agent files what a user said and closes, and a second agent built on the same store answers a question. The
  * real provider manager, completion gateway, GMI, prompt engine, memory bridge, cognitive memory manager and Brain
  * run; only the provider class is stubbed (helpers/stubProviders.ts), and the OpenAI stub embeds with a deterministic
@@ -498,8 +498,8 @@ describe.each(ENGINES)("agent({ runtime: 'gmi' }) memory.recall over a durable s
   });
 });
 
-it('the public option holds the four fields and nothing else', () => {
+it('the public option holds the five fields and nothing else', () => {
   // Required<> makes a missing field a compile error, and the object literal an unknown one.
-  const recall: Required<MemoryRecallConfig> = { budget: { totalTokens: 1600 }, retrieval: 'dense', rerank: 'none', capture: 'metadata' };
-  expect(Object.keys(recall).sort()).toEqual(['budget', 'capture', 'rerank', 'retrieval']);
+  const recall: Required<MemoryRecallConfig> = { budget: { totalTokens: 1600 }, retrieval: 'dense', order: 'cognitive', rerank: 'none', capture: 'metadata' };
+  expect(Object.keys(recall).sort()).toEqual(['budget', 'capture', 'order', 'rerank', 'retrieval']);
 });

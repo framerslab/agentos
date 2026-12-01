@@ -55,6 +55,7 @@ import type {
 } from './extraction/policy.js';
 import type { ICognitiveMemoryManager } from './CognitiveMemoryManager.js';
 import { CognitiveMemoryManager } from './CognitiveMemoryManager.js';
+import { DEFAULT_SCORING_WEIGHTS } from './core/decay/RetrievalPriorityScorer.js';
 import type { ObservationNote } from './pipeline/observation/MemoryObserver.js';
 import type { ProspectiveMemoryItem } from './retrieval/prospective/ProspectiveMemoryManager.js';
 import { Memory as StandaloneMemory } from './io/facade/Memory.js';
@@ -585,6 +586,9 @@ export class AgentMemory {
   /**
    * Get all traces filtered by memory type.
    *
+   * Listed by the six-signal score (strength, recency and importance beside similarity to an empty question),
+   * whatever the manager's `recall.order`: the call passes the default scoring weights.
+   *
    * @param type - Memory type to filter by (episodic, semantic, procedural, prospective, relational)
    * @param opts - Optional limit and minimum strength filter
    * @throws When backed by standalone SQLite
@@ -602,6 +606,8 @@ export class AgentMemory {
       types: [type],
       topK: opts?.limit ?? 50,
       minConfidence: opts?.minStrength,
+      // A listing, not a question: keep the six-signal order under `recall.order: 'relevance'` too.
+      scoringWeights: { ...DEFAULT_SCORING_WEIGHTS },
     });
     return result.retrieved;
   }

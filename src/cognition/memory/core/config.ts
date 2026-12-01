@@ -508,7 +508,7 @@ export interface CognitiveMemoryConfig {
    * `gmiManagerConfig.cognitiveMemoryFactory` builds; `agent()` and `gmi()`
    * set it from `memory.recall`.
    *
-   * @default undefined (a 6400-token block, dense retrieval, no rerank, capture `'metadata'`, no ids in the reasoning trace)
+   * @default undefined (a 6400-token block, dense retrieval in the cognitive order, no rerank, capture `'metadata'`, no ids in the reasoning trace)
    */
   recall?: ManagerRecallConfig;
 }
@@ -557,6 +557,28 @@ export interface MemoryRecallConfig {
    * @default 'dense'
    */
   retrieval?: 'dense' | 'hybrid';
+  /**
+   * The order the dense leg ranks and cuts its candidates in. `'cognitive'`: the six-signal score, in which strength,
+   * recency and the current mood weigh beside similarity, so what was filed or recalled lately leads, and an old
+   * memory nearest the question can be cut from a recall's places behind newer, less related ones. `'relevance'`:
+   * similarity alone (`scoringWeights` of similarity 1 and the other five signals 0) with a neutral mood, each only
+   * where the call sets none of its own. A recall still records its accesses on its five best memories; under
+   * `'relevance'` they no longer order the next one. Under `'relevance'` a memory the dense leg found carries its
+   * similarity to the question as its score: its line's `relevance:` shows it, and under `retrieval: 'dense'` a
+   * retrieval `policy`'s `minScore` (0.28 by default) is compared with it, so a policy set for the six-signal score can
+   * suppress a recall (`diagnostics.suppressed: 'weak_hits'`) that `'cognitive'` returns.
+   *
+   * It applies to every recall the manager runs, a direct `retrieve()` included. `AgentMemory.getTracesByType()` and
+   * `getRelationalMemories()`, which list one type's memories for an empty question, keep the six-signal order.
+   *
+   * It sets the dense leg's list: the store's query and the memory graph's re-score. Under `retrieval: 'hybrid'` that is
+   * the list fusion reads; fusion, the memory-question reserve and a reranker order the pool as they do under
+   * `'cognitive'`, so with a reranker the final order is the reranker's blend, and an exact-words hit can still come
+   * first. A memory only the exact-words or recency leg found keeps its cognitive score.
+   *
+   * @default 'cognitive'
+   */
+  order?: 'cognitive' | 'relevance';
   /**
    * Reranks the recalled memories before they are shown. `'none'`: no
    * reranker. `{ kind: 'local' }`: a cross-encoder that runs in this
