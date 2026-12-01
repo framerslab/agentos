@@ -24,7 +24,7 @@
  * two writes of one page at once leave one page's chunks; and a SQLite export carries the pages and the registry,
  * which an import brings back and a replace import removes.
  */
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -225,6 +225,86 @@ describe.each(STORES)('conversation scopes on %s', (store) => {
     for (const recalled of earlierFirst) expect(recalled.map((result) => result.trace.id)).toEqual([dog.id]);
     expect(await lastAccess(cat.id)).toBe(MAY_30);
     expect(await lastAccess(dog.id)).toBe(MAY_30);
+  });
+
+  it('counts both of two recalls of one trace that overlap, whichever records first', async () => {
+    const { memory, brain } = await open(store);
+    const MAY_20 = Date.UTC(2023, 4, 20, 10, 0, 0);
+    const MAY_25 = Date.UTC(2023, 4, 25, 10, 0, 0);
+    const MAY_30 = Date.UTC(2023, 4, 30, 10, 0, 0);
+    interface DecayState {
+      accessCount: number;
+      reinforcementInterval: number;
+      nextReinforcementAt?: number;
+    }
+    const accessOf = async (id: string) => {
+      const row = await brain.get<{ last_accessed: number | string | null; retrieval_count: number | string; metadata: unknown }>(
+        'SELECT last_accessed, retrieval_count, metadata FROM memory_traces WHERE brain_id = ? AND id = ?',
+        [brain.brainId, id],
+      );
+      const metadata = (typeof row!.metadata === 'string' ? JSON.parse(row!.metadata) : row!.metadata) as { decay: DecayState };
+      return { lastAccessed: Number(row!.last_accessed), retrievals: Number(row!.retrieval_count), ...metadata.decay };
+    };
+
+    /**
+     * Holds the next two transactions, the access updates of a pair of recalls, until both recalls have read their
+     * trace, then runs them one after the other: in the order they came (`'as-came'`), or the second first.
+     */
+    const holdAccessUpdates = (order: 'as-came' | 'second-first') => {
+      const transaction = brain.transaction.bind(brain);
+      let came = 0;
+      let bothCame!: () => void;
+      const both = new Promise<void>((resolve) => {
+        bothCame = resolve;
+      });
+      let firstRan!: () => void;
+      const ran = new Promise<void>((resolve) => {
+        firstRan = resolve;
+      });
+      const runsFirst = order === 'as-came' ? 0 : 1;
+      const held = async (fn: Parameters<Brain['transaction']>[0]): Promise<unknown> => {
+        const position = came++;
+        if (position > 1) return transaction(fn);
+        if (came === 2) bothCame();
+        await both;
+        if (position !== runsFirst) await ran;
+        try {
+          return await transaction(fn);
+        } finally {
+          if (position === runsFirst) firstRan();
+        }
+      };
+      return vi.spyOn(brain, 'transaction').mockImplementation(held as never);
+    };
+
+    const cat = await memory.remember('Zorblat is my cat', { scope: 'conversation', scopeId: A, createdAt: MAY_20 });
+    const dog = await memory.remember('Zorblat is my dog', { scope: 'conversation', scopeId: B, createdAt: MAY_20 });
+    const filed = await accessOf(cat.id);
+
+    // Both recalls of a pair read the trace before either records its access, and the two pairs record in opposite
+    // orders, so one pair records its recall at 25 May first and the other its recall at 30 May first.
+    for (const [scopeId, order] of [
+      [A, 'as-came'],
+      [B, 'second-first'],
+    ] as const) {
+      const held = holdAccessUpdates(order);
+      const recalled = await Promise.all([
+        memory.recall('Zorblat', { scope: 'conversation', scopeId, at: MAY_25 }),
+        memory.recall('Zorblat', { scope: 'conversation', scopeId, at: MAY_30 }),
+      ]);
+      held.mockRestore();
+      for (const results of recalled) expect(results.map((result) => result.trace.id)).toEqual([scopeId === A ? cat.id : dog.id]);
+    }
+
+    // Each trace holds both accesses: the later time, two retrievals more than at filing, and the decay state of two.
+    for (const id of [cat.id, dog.id]) {
+      const access = await accessOf(id);
+      expect(access.lastAccessed).toBe(MAY_30);
+      expect(access.retrievals).toBe(filed.retrievals + 2);
+      expect(access.accessCount).toBe(filed.accessCount + 2);
+      expect(access.reinforcementInterval).toBe(filed.reinforcementInterval * 4);
+      expect(access.nextReinforcementAt).toBe(MAY_30 + filed.reinforcementInterval * 4);
+    }
   });
 
   it("deleteScope takes the scope's registry row and leaves the other scope whole", async () => {
