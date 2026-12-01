@@ -476,7 +476,8 @@ export interface CognitiveRetrievalOptions {
    * memory graph's re-score of the traces its activation reaches both
    * read them. Unset, a recall whose manager sets
    * `recall.order: 'relevance'` ranks its dense leg on similarity
-   * alone; a call's own weights win over that order.
+   * alone; a call's own weights win over that order, which still sets `neutralMood: true` unless the call sets
+   * `neutralMood` itself.
    */
   scoringWeights?: Partial<import('./decay/RetrievalPriorityScorer.js').ScoringWeights>;
   /**
