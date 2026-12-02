@@ -4,7 +4,7 @@ import type {
   SpeechVoice,
   TextToSpeechProvider,
 } from '../types.js';
-import { ApiKeyPool } from '../../../core/providers/ApiKeyPool.js';
+import { ApiKeyPool, keyPoolStrategyFromEnv } from '../../../core/providers/ApiKeyPool.js';
 import { isQuotaError } from '../../../core/providers/quotaErrors.js';
 
 /**
@@ -255,7 +255,7 @@ export class ElevenLabsTextToSpeechProvider implements TextToSpeechProvider {
    */
   constructor(private readonly config: ElevenLabsTextToSpeechProviderConfig) {
     this.fetchImpl = config.fetchImpl ?? fetch;
-    this.keyPool = new ApiKeyPool(config.apiKey);
+    this.keyPool = new ApiKeyPool(config.apiKey, keyPoolStrategyFromEnv('elevenlabs'));
   }
 
   /**

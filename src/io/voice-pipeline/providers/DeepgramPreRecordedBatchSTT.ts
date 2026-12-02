@@ -12,6 +12,8 @@
  * chain treats it as terminal rather than a provider failure.
  */
 
+import type { ApiKeyPool, ApiKeyPoolConfig } from '../../../core/providers/ApiKeyPool.js';
+import { createDeepgramKeyPool, fetchWithDeepgramKey } from './deepgramKeyPool.js';
 import type { IBatchSTT, BatchSTTConfig, BatchSTTResult } from '../types.js';
 import { EmptyTranscriptError } from './BatchSTTFallback.js';
 
@@ -31,6 +33,8 @@ interface DeepgramListenResponse {
 export interface DeepgramPreRecordedBatchSTTConfig {
   /** Deepgram API key. */
   apiKey: string;
+  /** Options for this provider's Deepgram key pool, or an existing pool to share. */
+  keyPool?: ApiKeyPoolConfig | ApiKeyPool;
   /** Model to use. @default 'nova-3' */
   model?: string;
   /** BCP-47 language hint. @default 'en' */
@@ -59,7 +63,7 @@ const DEFAULT_TIMEOUT_MS = 30_000;
 
 export class DeepgramPreRecordedBatchSTT implements IBatchSTT {
   readonly providerId = 'deepgram-prerecorded';
-  private readonly apiKey: string;
+  private readonly keyPool: ApiKeyPool;
   private readonly model: string;
   private readonly language: string;
   private readonly smartFormat: boolean;
@@ -69,7 +73,7 @@ export class DeepgramPreRecordedBatchSTT implements IBatchSTT {
   private readonly fetchImpl: FetchLike;
 
   constructor(config: DeepgramPreRecordedBatchSTTConfig) {
-    this.apiKey = config.apiKey;
+    this.keyPool = createDeepgramKeyPool(config.apiKey, config.keyPool);
     this.model = config.model ?? 'nova-3';
     this.language = config.language ?? 'en';
     this.smartFormat = config.smartFormat ?? true;
@@ -89,20 +93,19 @@ export class DeepgramPreRecordedBatchSTT implements IBatchSTT {
     if (this.mipOptOut) params.set('mip_opt_out', 'true');
     const url = `${this.baseUrl}?${params.toString()}`;
 
-    const res = await this.fetchImpl(url, {
-      method: 'POST',
-      headers: {
-        Authorization: `Token ${this.apiKey}`,
-        'Content-Type': mimeType,
-      },
-      body: audio as unknown as BodyInit,
-      signal: AbortSignal.timeout(this.timeoutMs),
-    });
-
-    if (!res.ok) {
-      const body = await res.text().catch(() => '');
-      throw new Error(`deepgram_http_${res.status}${body ? `: ${body.slice(0, 240)}` : ''}`);
-    }
+    const res = await fetchWithDeepgramKey(
+      this.keyPool,
+      (key) => this.fetchImpl(url, {
+        method: 'POST',
+        headers: {
+          Authorization: `Token ${key}`,
+          'Content-Type': mimeType,
+        },
+        body: audio as unknown as BodyInit,
+        signal: AbortSignal.timeout(this.timeoutMs),
+      }),
+      (status, body) => `deepgram_http_${status}${body ? `: ${body.slice(0, 240)}` : ''}`,
+    );
 
     const data = (await res.json()) as DeepgramListenResponse;
     const transcript = (data.results?.channels?.[0]?.alternatives?.[0]?.transcript ?? '').trim();

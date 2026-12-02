@@ -2,6 +2,7 @@ import { EventEmitter, once } from 'node:events';
 import { createServer, type IncomingMessage } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { SpeechRuntime } from '../../speech/SpeechRuntime.js';
 import { getKeyPool, resetAllPools } from '../../../core/providers/ApiKeyPoolRegistry.js';
 import { createVoiceProvidersFromEnv } from '../env-constructor.js';
 import { DeepgramAuraBatchTTS } from '../providers/DeepgramAuraBatchTTS.js';
@@ -40,7 +41,7 @@ describe('Deepgram key pools', () => {
       const key = request.headers.authorization ?? '';
       requests.push(key);
       request.resume();
-      const refusal = refusals.get(key);
+      const refusal = !request.url?.startsWith('/v1/projects') && refusals.get(key);
       if (refusal) {
         response.writeHead(refusal.status, { 'Content-Type': 'application/json' });
         response.end(refusal.body);
@@ -101,6 +102,16 @@ describe('Deepgram key pools', () => {
     expect(requests).toEqual([FIRST, SECOND, SECOND]);
   });
 
+  it.each([
+    [403, { err_code: 'INVALID_AUTH', err_msg: 'Invalid credentials.' }],
+    [429, { err_code: 'Too Many Requests' }],
+  ])('hops to the next batch TTS key after HTTP %i', async (status, body) => {
+    refusals.set(FIRST, { status, body: JSON.stringify(body) });
+    const tts = new DeepgramAuraBatchTTS({ apiKey: KEYS, baseUrl: httpUrl });
+    await tts.synthesize('One');
+    expect(requests).toEqual([FIRST, SECOND]);
+  });
+
   it('opens streaming TTS on the next key after an upgrade returns 401', async () => {
     refusals.set(FIRST, { status: 401 });
     const tts = new DeepgramAuraStreamingTTS({ apiKey: KEYS, baseUrl: `${wsUrl}/speak` });
@@ -125,7 +136,9 @@ describe('Deepgram key pools', () => {
 
   it('shares the registry pool across the factory TTS and STT providers', async () => {
     vi.stubEnv('DEEPGRAM_API_KEY', KEYS);
-    const { stt, tts } = createVoiceProvidersFromEnv();
+    const { stt, tts } = createVoiceProvidersFromEnv({
+      env: { DEEPGRAM_API_KEY: KEYS, AGENTOS_KEY_POOL_STRATEGY_DEEPGRAM: 'ordered' },
+    });
     getKeyPool('DEEPGRAM_API_KEY').markFailed('dg-test-1', 'auth');
     const fetchImpl = globalThis.fetch;
     vi.stubGlobal('fetch', (_url: string, options: RequestInit) =>
@@ -134,6 +147,55 @@ describe('Deepgram key pools', () => {
     expect(await tts.providers[0].healthCheck()).toMatchObject({ ok: true });
     expect(await stt.providers[0].healthCheck()).toMatchObject({ ok: true });
     expect(requests).toEqual([SECOND, SECOND]);
+  });
+
+  it('shares a speech runtime failure with the voice factory using the same explicit environment', async () => {
+    vi.stubEnv('DEEPGRAM_API_KEY', 'dg-test-other');
+    const env = { DEEPGRAM_API_KEY: KEYS, AGENTOS_KEY_POOL_STRATEGY_DEEPGRAM: 'ordered' };
+    const fetchImpl = globalThis.fetch;
+    vi.stubGlobal('fetch', (url: string, options: RequestInit) =>
+      fetchImpl(String(url).replace('https://api.deepgram.com/v1', httpUrl), options)
+    );
+    refusals.set(FIRST, { status: 402 });
+    const runtime = new SpeechRuntime({ env });
+    const { tts } = createVoiceProvidersFromEnv({ env });
+    await expect(runtime.getSTT()?.transcribe({ data: Buffer.from([1, 2]), mimeType: 'audio/wav' }))
+      .resolves.toMatchObject({ text: 'hello' });
+    expect(await tts.providers[0].healthCheck()).toMatchObject({ ok: true });
+    expect(requests).toEqual([FIRST, SECOND, SECOND]);
+  });
+
+  it('re-admits a billing-failed key after an authenticated request to /v1/projects', async () => {
+    const probes: Array<{ url: string; method?: string }> = [];
+    const fetchImpl = globalThis.fetch;
+    vi.stubGlobal('fetch', (input: string, options: RequestInit) => {
+      if (input.endsWith('/projects')) {
+        probes.push({ url: input, method: options.method });
+        return fetchImpl(`${httpUrl}/projects`, options);
+      }
+      return fetchImpl(input, options);
+    });
+    refusals.set(FIRST, { status: 402 });
+    const tts = new DeepgramAuraBatchTTS({
+      apiKey: KEYS,
+      baseUrl: httpUrl,
+      keyPool: { strategy: 'ordered', recheckMs: 60_000 },
+    });
+    await tts.synthesize('One');
+    expect(requests).toEqual([FIRST, SECOND]);
+    refusals.set(SECOND, { status: 429 });
+    await expect(tts.synthesize('Two')).rejects.toMatchObject({ code: 'ALL_KEYS_FAILED' });
+    refusals.clear();
+
+    const now = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now + 60_000);
+    try {
+      await tts.synthesize('Three');
+    } finally {
+      clock.mockRestore();
+    }
+    expect(probes).toEqual([{ url: 'https://api.deepgram.com/v1/projects', method: undefined }]);
+    expect(requests).toEqual([FIRST, SECOND, SECOND, FIRST, FIRST]);
   });
 
   it('reports an exhausted pool and lets the TTS chain use its next provider', async () => {

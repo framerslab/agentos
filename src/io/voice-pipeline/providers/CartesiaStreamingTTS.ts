@@ -26,7 +26,7 @@ import type {
   StreamingTTSConfig,
   StreamingTTSSession,
 } from '../types.js';
-import { ApiKeyPool } from '../../../core/providers/ApiKeyPool.js';
+import { ApiKeyPool, keyPoolStrategyFromEnv } from '../../../core/providers/ApiKeyPool.js';
 import {
   defaultCapabilities,
   type HealthyProvider,
@@ -225,7 +225,7 @@ export class CartesiaStreamingTTS implements IStreamingTTS, HealthyProvider {
   private readonly wsUrl: string;
 
   constructor(config: CartesiaStreamingTTSConfig) {
-    this.keyPool = new ApiKeyPool(config.apiKey);
+    this.keyPool = new ApiKeyPool(config.apiKey, keyPoolStrategyFromEnv('cartesia'));
     this.voiceId = config.voiceId;
     this.model = config.model ?? CARTESIA_DEFAULT_MODEL;
     this.sampleRate = config.sampleRate ?? 16000;

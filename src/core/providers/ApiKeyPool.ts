@@ -106,19 +106,22 @@ const ignoredStrategyLogged = new Set<string>();
  * The pool strategy the environment asks for when a provider's config names
  * none: `AGENTOS_KEY_POOL_STRATEGY_<PROVIDER>` (ANTHROPIC, OPENAI, GEMINI,
  * OPENROUTER, REQUESTY, and GROQ, MISTRAL, TOGETHER, XAI, LITELLM and MINIMAX,
- * which send through an OpenAIProvider) for one provider, else `AGENTOS_KEY_POOL_STRATEGY` for
+ * which send through an OpenAIProvider, and DEEPGRAM, ELEVENLABS and CARTESIA)
+ * for one provider, else `AGENTOS_KEY_POOL_STRATEGY` for
  * every provider; `ordered` prefers the earliest usable key (a cost order:
  * credited keys first, the paid key last), `round-robin` spreads load. A
  * variable that names neither strategy is skipped, so a typo in a provider's
  * own variable leaves the shared one in force, and logged once per value as
  * `key_pool.strategy_ignored`, naming the variable and not what it holds.
  */
-export function keyPoolStrategyFromEnv(providerId?: string): Pick<ApiKeyPoolConfig, 'strategy'> {
-  if (typeof process === 'undefined') return {};
+export function keyPoolStrategyFromEnv(
+  providerId?: string,
+  env: Record<string, string | undefined> = globalThis.process?.env ?? {},
+): Pick<ApiKeyPoolConfig, 'strategy'> {
   const own = providerId ? `AGENTOS_KEY_POOL_STRATEGY_${providerId.replace(/[^a-z0-9]+/gi, '_').toUpperCase()}` : undefined;
   for (const variable of [own, 'AGENTOS_KEY_POOL_STRATEGY']) {
     if (!variable) continue;
-    const value = process.env[variable];
+    const value = env[variable];
     if (!value) continue;
     if (value === 'ordered' || value === 'round-robin') return { strategy: value };
     const logged = `${variable}=${value}`;
@@ -275,9 +278,6 @@ export class ApiKeyPool {
     if (this.entries.length === 0) return '';
     if (this.entries.length === 1) return this.entries[0].key;
 
-    const now = Date.now();
-    this.scheduleDueRechecks(now);
-
     const key = this.nextUsable();
     if (key) return key;
 
@@ -292,8 +292,9 @@ export class ApiKeyPool {
   }
 
   /** Draws a usable key, skipping credentials already tried for the current request. */
-  protected nextUsable(excluded?: ReadonlySet<string>): string {
+  nextUsable(excluded?: ReadonlySet<string>): string {
     const now = Date.now();
+    this.scheduleDueRechecks(now);
     if (this.strategy === 'ordered') {
       for (const entry of this.entries) {
         if (!excluded?.has(entry.key) && this.isUsable(entry, now)) return entry.key;
@@ -323,10 +324,12 @@ export class ApiKeyPool {
    * breaker for another window, and without waiting for the probe of another
    * key that hangs. The caller's `signal` ends the wait at once; the draw
    * then answers `''`, and the provider reports the abort. The providers
-   * draw their first key of a request through it.
+   * draw their first key of a request through it. With `usableOnly`, the
+   * draw also skips keys whose quota cooldown has yet to end.
    */
-  async nextAfterProbes(signal?: AbortSignal): Promise<string> {
-    let key = this.next();
+  async nextAfterProbes(signal?: AbortSignal, options?: { usableOnly?: boolean }): Promise<string> {
+    const draw = () => options?.usableOnly ? this.nextUsable() : this.next();
+    let key = draw();
     // Each round waits for one probe to settle. A settled probe leaves the map and one that failed pushed its key's
     // recheck out, so the rounds end within one per key; the bound is a guard.
     for (let round = 0; key === '' && this.inFlightProbes.size > 0 && round <= this.entries.length; round++) {
@@ -348,7 +351,7 @@ export class ApiKeyPool {
       } else {
         await oneSettled;
       }
-      key = this.next();
+      key = draw();
     }
     return key;
   }

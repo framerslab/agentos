@@ -27,6 +27,7 @@ import {
   type OpenAIRealtimeTranscriptionSTTConfig,
 } from './providers/OpenAIRealtimeTranscriptionSTT.js';
 import { ElevenLabsStreamingTTS } from './providers/ElevenLabsStreamingTTS.js';
+import { deepgramKeyPoolFromEnv } from './providers/deepgramKeyPool.js';
 import { DeepgramAuraStreamingTTS } from './providers/DeepgramAuraStreamingTTS.js';
 import { OpenAIRealtimeTTS } from './providers/OpenAIRealtimeTTS.js';
 import { CartesiaStreamingTTS } from './providers/CartesiaStreamingTTS.js';
@@ -133,7 +134,11 @@ function sttProvidersFromEnv(
   const elevenLabsKey = env['ELEVENLABS_API_KEY'];
   const openaiKey = env['OPENAI_API_KEY'];
   if (deepgramKey) {
-    providers.push(new DeepgramStreamingSTT({ apiKey: deepgramKey, priority: 10 }));
+    providers.push(new DeepgramStreamingSTT({
+      apiKey: deepgramKey,
+      keyPool: deepgramKeyPoolFromEnv(env),
+      priority: 10,
+    }));
   }
   if (elevenLabsKey) {
     providers.push(new ElevenLabsStreamingSTT({ apiKey: elevenLabsKey, priority: 20 }));
@@ -198,7 +203,11 @@ export function createVoiceProvidersFromEnv(
   const ttsProviders: Array<IStreamingTTS & HealthyProvider> = [];
   if (deepgramKey) {
     ttsProviders.push(
-      new DeepgramAuraStreamingTTS({ apiKey: deepgramKey, priority: prefersDeepgram ? 5 : 15 })
+      new DeepgramAuraStreamingTTS({
+        apiKey: deepgramKey,
+        keyPool: deepgramKeyPoolFromEnv(env),
+        priority: prefersDeepgram ? 5 : 15,
+      })
     );
   }
   if (elevenLabsKey) {

@@ -78,7 +78,7 @@ import type {
 } from '../types.js';
 import { SegmentSynthesisQueue } from './SegmentSynthesisQueue.js';
 import type { TextSegment } from '../ttsTextBoundaries.js';
-import { ApiKeyPool } from '../../../core/providers/ApiKeyPool.js';
+import { ApiKeyPool, keyPoolStrategyFromEnv } from '../../../core/providers/ApiKeyPool.js';
 import {
   defaultCapabilities,
   type HealthyProvider,
@@ -633,7 +633,7 @@ export class ElevenLabsStreamingTTS implements IStreamingTTS, HealthyProvider {
   >;
 
   constructor(private readonly config: ElevenLabsStreamingTTSConfig) {
-    this.keyPool = new ApiKeyPool(config.apiKey);
+    this.keyPool = new ApiKeyPool(config.apiKey, keyPoolStrategyFromEnv('elevenlabs'));
     this.priority = config.priority ?? 10;
     this.capabilities = defaultCapabilities({
       languages: ['*'],

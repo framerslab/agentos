@@ -41,7 +41,14 @@
 
 import { EventEmitter } from 'node:events';
 import WebSocket from 'ws';
-import { ApiKeyPool } from '../../../core/providers/ApiKeyPool.js';
+import type { ApiKeyPool, ApiKeyPoolConfig } from '../../../core/providers/ApiKeyPool.js';
+import {
+  createDeepgramKeyPool,
+  deepgramHealthProbe,
+  drawDeepgramKey,
+  readDeepgramUpgradeRefusal,
+  withDeepgramKey,
+} from './deepgramKeyPool.js';
 import type {
   IStreamingSTT,
   StreamingSTTSession,
@@ -71,15 +78,6 @@ export type VoiceHealthProbe = (
   apiKey: string
 ) => Promise<{ ok: boolean; status: number; latencyMs: number }>;
 
-async function defaultDeepgramProbe(apiKey: string) {
-  const start = Date.now();
-  const res = await fetch('https://api.deepgram.com/v1/projects', {
-    headers: { Authorization: `Token ${apiKey}` },
-    signal: AbortSignal.timeout(1000),
-  });
-  return { ok: res.ok, status: res.status, latencyMs: Date.now() - start };
-}
-
 // ---------------------------------------------------------------------------
 // Configuration
 // ---------------------------------------------------------------------------
@@ -90,6 +88,8 @@ async function defaultDeepgramProbe(apiKey: string) {
 export interface DeepgramStreamingSTTConfig {
   /** Deepgram API key, sent only in the upgrade Authorization header. */
   apiKey: string;
+  /** Options for this provider's Deepgram key pool, or an existing pool to share. */
+  keyPool?: ApiKeyPoolConfig | ApiKeyPool;
 
   /**
    * Base WebSocket URL for Deepgram's streaming API.
@@ -419,13 +419,7 @@ class DeepgramStreamingSTTSession extends EventEmitter implements StreamingSTTSe
         return;
       }
       socket.on('unexpected-response', (_request, response) => {
-        let body = '';
-        response.on('data', (chunk: Buffer) => {
-          body = (body + chunk.toString('utf-8')).slice(0, 300);
-        });
-        response.on('end', () => {
-          fail(new Error(`deepgram stt ws rejected: HTTP ${response.statusCode}${body ? ` - ${body}` : ''}`));
-        });
+        readDeepgramUpgradeRefusal(response, 'deepgram stt ws rejected', fail);
       });
       socket.on('open', () => {
         if (settled || this.closed) return;
@@ -694,7 +688,7 @@ export class DeepgramStreamingSTT implements IStreamingSTT, HealthyProvider {
   private readonly healthProbe: VoiceHealthProbe;
 
   constructor(private readonly config: DeepgramStreamingSTTConfig) {
-    this.keyPool = new ApiKeyPool(config.apiKey);
+    this.keyPool = createDeepgramKeyPool(config.apiKey, config.keyPool);
     this.priority = config.priority ?? 10;
     this.capabilities = defaultCapabilities({
       languages: ['*'],
@@ -703,16 +697,15 @@ export class DeepgramStreamingSTT implements IStreamingSTT, HealthyProvider {
       latencyClass: 'realtime',
       ...(config.capabilities ?? {}),
     });
-    this.healthProbe = config.healthProbe ?? defaultDeepgramProbe;
+    this.healthProbe = config.healthProbe ?? deepgramHealthProbe;
   }
 
   async healthCheck(): Promise<HealthCheckResult> {
     if (!this.keyPool.hasKeys) {
       return { ok: false, error: { class: 'auth', message: 'no api key available' } };
     }
-    const key = this.keyPool.next();
     try {
-      const res = await this.healthProbe(key);
+      const res = await this.healthProbe(await drawDeepgramKey(this.keyPool));
       if (res.ok) return { ok: true, latencyMs: res.latencyMs };
       const classified = VoicePipelineError.classifyError(
         new Error(`HTTP ${res.status}`),
@@ -737,7 +730,7 @@ export class DeepgramStreamingSTT implements IStreamingSTT, HealthyProvider {
 
   /**
    * Create a new streaming STT session connected to Deepgram.
-   * Each socket gets a fresh key from the round-robin pool. With
+   * Each opening draws a key from the pool and can hop on a key-specific refusal. With
    * `config.connectionHooks.audioCeiling`, the session moves to a new,
    * separately authorized socket of the same vendor before a socket's funded
    * ceiling; without it the session is the single socket's own.
@@ -746,15 +739,15 @@ export class DeepgramStreamingSTT implements IStreamingSTT, HealthyProvider {
    * @throws {RangeError} For an invalid `inputSampleRate` or `usageIntervalMs`, or a language that is not a tag.
    */
   async startSession(config?: StreamingSTTConfig): Promise<StreamingSTTSession> {
-    const open = async (): Promise<DeepgramStreamingSTTSession> => {
-      const session = new DeepgramStreamingSTTSession({ ...this.config, apiKey: this.keyPool.next() }, config ?? {});
+    const open = () => withDeepgramKey(this.keyPool, async (apiKey) => {
+      const session = new DeepgramStreamingSTTSession({ ...this.config, apiKey }, config ?? {});
       await session.connect();
       if (!session.isOpen) {
         session.close();
         throw new Error('deepgram closed before adoption');
       }
       return session;
-    };
+    });
     return config?.connectionHooks?.audioCeiling ? RollingSTTSession.start(open) : open();
   }
 }

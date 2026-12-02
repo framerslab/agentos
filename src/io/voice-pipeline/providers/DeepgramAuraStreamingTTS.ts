@@ -112,7 +112,14 @@ import type {
 } from '../types.js';
 import { SegmentSynthesisQueue } from './SegmentSynthesisQueue.js';
 import type { TextSegment } from '../ttsTextBoundaries.js';
-import { ApiKeyPool } from '../../../core/providers/ApiKeyPool.js';
+import type { ApiKeyPool, ApiKeyPoolConfig } from '../../../core/providers/ApiKeyPool.js';
+import {
+  createDeepgramKeyPool,
+  deepgramHealthProbe,
+  drawDeepgramKey,
+  readDeepgramUpgradeRefusal,
+  withDeepgramKey,
+} from './deepgramKeyPool.js';
 import {
   defaultCapabilities,
   type HealthyProvider,
@@ -134,19 +141,12 @@ const FLUSH_LIMIT = 20;
 /** Deepgram's window for the `Flush` limit, 60 seconds, with one second for the clocks on either side. */
 const FLUSH_WINDOW_MS = 61_000;
 
-async function defaultDeepgramTtsProbe(apiKey: string) {
-  const start = Date.now();
-  const res = await fetch('https://api.deepgram.com/v1/auth/token', {
-    headers: { Authorization: `Token ${apiKey}` },
-    signal: AbortSignal.timeout(1000),
-  });
-  return { ok: res.ok, status: res.status, latencyMs: Date.now() - start };
-}
-
 /** Configuration for the {@link DeepgramAuraStreamingTTS} provider. */
 export interface DeepgramAuraStreamingTTSConfig {
   /** Deepgram API key. */
   apiKey: string;
+  /** Options for this provider's Deepgram key pool, or an existing pool to share. */
+  keyPool?: ApiKeyPoolConfig | ApiKeyPool;
   /** Base WS URL. @default 'wss://api.deepgram.com/v1/speak' */
   baseUrl?: string;
   /**
@@ -370,13 +370,7 @@ class DeepgramAuraStreamingTTSSession extends EventEmitter implements StreamingT
 
       // The server refused the upgrade (4xx/5xx). Read the response body: Deepgram names the offending parameter in it.
       ws.on('unexpected-response', (_req, res) => {
-        let body = '';
-        res.on('data', (d: Buffer) => {
-          body += d.toString('utf-8');
-        });
-        res.on('end', () => {
-          giveUp(new Error(`deepgram aura ws rejected: HTTP ${res.statusCode}${body ? `: ${body.slice(0, 300)}` : ''}`));
-        });
+        readDeepgramUpgradeRefusal(res, 'deepgram aura ws rejected', giveUp);
       });
 
       ws.on('open', () => {
@@ -875,7 +869,7 @@ export class DeepgramAuraStreamingTTS implements IStreamingTTS, HealthyProvider 
   private readonly healthProbe: NonNullable<DeepgramAuraStreamingTTSConfig['healthProbe']>;
 
   constructor(private readonly config: DeepgramAuraStreamingTTSConfig) {
-    this.keyPool = new ApiKeyPool(config.apiKey);
+    this.keyPool = createDeepgramKeyPool(config.apiKey, config.keyPool);
     this.priority = config.priority ?? 5;
     this.capabilities = defaultCapabilities({
       languages: ['*'],
@@ -884,16 +878,15 @@ export class DeepgramAuraStreamingTTS implements IStreamingTTS, HealthyProvider 
       latencyClass: 'realtime',
       ...(config.capabilities ?? {}),
     });
-    this.healthProbe = config.healthProbe ?? defaultDeepgramTtsProbe;
+    this.healthProbe = config.healthProbe ?? deepgramHealthProbe;
   }
 
   async healthCheck(): Promise<HealthCheckResult> {
     if (!this.keyPool.hasKeys) {
       return { ok: false, error: { class: 'auth', message: 'no api key available' } };
     }
-    const key = this.keyPool.next();
     try {
-      const res = await this.healthProbe(key);
+      const res = await this.healthProbe(await drawDeepgramKey(this.keyPool));
       if (res.ok) return { ok: true, latencyMs: res.latencyMs };
       const classified = VoicePipelineError.classifyError(new Error(`HTTP ${res.status}`), {
         kind: 'tts',
@@ -914,9 +907,10 @@ export class DeepgramAuraStreamingTTS implements IStreamingTTS, HealthyProvider 
   }
 
   async startSession(config?: StreamingTTSConfig): Promise<StreamingTTSSession> {
-    const resolvedConfig = { ...this.config, apiKey: this.keyPool.next() };
-    const session = new DeepgramAuraStreamingTTSSession(resolvedConfig, config ?? {});
-    await session.connect();
-    return session;
+    return withDeepgramKey(this.keyPool, async (apiKey) => {
+      const session = new DeepgramAuraStreamingTTSSession({ ...this.config, apiKey }, config ?? {});
+      await session.connect();
+      return session;
+    });
   }
 }

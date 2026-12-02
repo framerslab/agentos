@@ -9,14 +9,18 @@
  * buffers are concatenated. MP3 is frame-based, so naive concatenation of
  * per-chunk MP3 byte streams plays back as one continuous clip.
  *
- * Mirrors {@link OpenAIBatchTTS}: global `fetch`, `ApiKeyPool` rotation with
- * quota failover, a bounded per-request `AbortSignal.timeout`, and an
- * injectable health probe for tests.
+ * Uses global `fetch`, a key pool with credential failover, a bounded
+ * per-request `AbortSignal.timeout`, and an injectable health probe.
  */
 
 import type { IBatchTTS, BatchTTSConfig, BatchTTSResult } from '../types.js';
-import { ApiKeyPool } from '../../../core/providers/ApiKeyPool.js';
-import { isQuotaError } from '../../../core/providers/quotaErrors.js';
+import type { ApiKeyPool, ApiKeyPoolConfig } from '../../../core/providers/ApiKeyPool.js';
+import {
+  createDeepgramKeyPool,
+  deepgramHealthProbe,
+  drawDeepgramKey,
+  fetchWithDeepgramKey,
+} from './deepgramKeyPool.js';
 import {
   defaultCapabilities,
   type HealthyProvider,
@@ -50,6 +54,8 @@ const DEFAULT_PCM_SAMPLE_RATE = 24_000;
 export interface DeepgramAuraBatchTTSConfig {
   /** Deepgram API key. */
   apiKey: string;
+  /** Options for this provider's Deepgram key pool, or an existing pool to share. */
+  keyPool?: ApiKeyPoolConfig | ApiKeyPool;
   /** Default Aura voice model. @default 'aura-2-thalia-en' */
   voice?: string;
   /** Base URL for the Deepgram API. @default 'https://api.deepgram.com/v1' */
@@ -101,15 +107,6 @@ export function chunkForAura(text: string, max = MAX_CHARS): string[] {
   return chunks;
 }
 
-async function defaultDeepgramProbe(apiKey: string) {
-  const start = Date.now();
-  const res = await fetch('https://api.deepgram.com/v1/auth/token', {
-    headers: { Authorization: `Token ${apiKey}` },
-    signal: AbortSignal.timeout(1000),
-  });
-  return { ok: res.ok, status: res.status, latencyMs: Date.now() - start };
-}
-
 /**
  * One-shot TTS provider backed by the Deepgram Aura `/v1/speak` endpoint.
  * Accepts complete text and returns a finished audio buffer.
@@ -125,12 +122,12 @@ export class DeepgramAuraBatchTTS implements IBatchTTS, HealthyProvider {
   private readonly healthProbe: NonNullable<DeepgramAuraBatchTTSConfig['healthProbe']>;
 
   constructor(config: DeepgramAuraBatchTTSConfig) {
-    this.keyPool = new ApiKeyPool(config.apiKey);
+    this.keyPool = createDeepgramKeyPool(config.apiKey, config.keyPool);
     this.voice = config.voice ?? DEFAULT_VOICE;
     this.baseUrl = config.baseUrl ?? BASE_URL;
     this.mipOptOut = config.mipOptOut === true;
     this.priority = config.priority ?? 70;
-    this.healthProbe = config.healthProbe ?? defaultDeepgramProbe;
+    this.healthProbe = config.healthProbe ?? deepgramHealthProbe;
     this.capabilities = defaultCapabilities({
       languages: ['*'],
       streaming: false,
@@ -144,9 +141,8 @@ export class DeepgramAuraBatchTTS implements IBatchTTS, HealthyProvider {
     if (!this.keyPool.hasKeys) {
       return { ok: false, error: { class: 'auth', message: 'no api key available' } };
     }
-    const key = this.keyPool.next();
     try {
-      const res = await this.healthProbe(key);
+      const res = await this.healthProbe(await drawDeepgramKey(this.keyPool));
       if (res.ok) return { ok: true, latencyMs: res.latencyMs };
       const classified = VoicePipelineError.classifyError(new Error(`HTTP ${res.status}`), {
         kind: 'tts',
@@ -233,23 +229,9 @@ export class DeepgramAuraBatchTTS implements IBatchTTS, HealthyProvider {
         signal: AbortSignal.timeout(SYNTHESIZE_TIMEOUT_MS),
       });
 
-    const key = this.keyPool.next();
-    let res = await doFetch(key);
-
-    if (!res.ok && this.keyPool.size > 1) {
-      const errBody = await res.text().catch(() => '');
-      if (isQuotaError(res.status, errBody)) {
-        this.keyPool.markExhausted(key);
-        res = await doFetch(this.keyPool.next());
-      } else {
-        throw new Error(`Deepgram Aura TTS failed: ${res.status} ${errBody.slice(0, 200)}`);
-      }
-    }
-
-    if (!res.ok) {
-      const detail = await res.text().catch(() => '');
-      throw new Error(`Deepgram Aura TTS failed: ${res.status} ${detail.slice(0, 200)}`);
-    }
+    const res = await fetchWithDeepgramKey(this.keyPool, doFetch, (status, body) =>
+      `Deepgram Aura TTS failed: ${status} ${body.slice(0, 200)}`
+    );
 
     return Buffer.from(await res.arrayBuffer());
   }
