@@ -126,10 +126,11 @@ order and uses the first one found:
 7. `MISTRAL_API_KEY` → Mistral
 8. `XAI_API_KEY` → xAI
 9. `REQUESTY_API_KEY` → Requesty
-10. `OPPER_API_KEY` → Opper
-11. `which claude` → Claude Code CLI (PATH detection — no API key, uses Max subscription)
-12. `which gemini` → Gemini CLI (PATH detection — no API key, uses Google account)
-13. `OLLAMA_BASE_URL` → Ollama
+10. `MINIMAX_API_KEY` → MiniMax (text)
+11. `OPPER_API_KEY` → Opper
+12. `which claude` → Claude Code CLI (PATH detection — no API key, uses Max subscription)
+13. `which gemini` → Gemini CLI (PATH detection — no API key, uses Google account)
+14. `OLLAMA_BASE_URL` → Ollama
 
 An `OLLAMA_BASE_URL` that is empty or whitespace alone is unset, as the call reads it, so detection passes over Ollama.
 
@@ -637,6 +638,12 @@ const myAgent = agent({
 `provider: 'opper'` without a model uses `gpt-4o`. Keys are created at
 [platform.opper.ai](https://platform.opper.ai), and the models are listed at
 [opper.ai/models](https://opper.ai/models).
+
+A `vendor/model` id goes to Opper when the call names Opper, with
+`provider: 'opper'` or as `opper:anthropic/claude-sonnet-4-6`. Without a
+provider, a prefix that is a provider id agentos knows names that provider,
+as it does for an OpenRouter or Requesty id, so `anthropic/claude-sonnet-4-6`
+alone goes to Anthropic.
 
 ### LiteLLM
 
