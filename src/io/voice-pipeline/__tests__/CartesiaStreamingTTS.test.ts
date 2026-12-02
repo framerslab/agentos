@@ -6,13 +6,19 @@
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
+interface RefusedUpgrade {
+  status: number;
+  unfinishedBody?: Buffer;
+}
+
 vi.mock('ws', () => {
   const { EventEmitter: EE } = require('node:events');
   class MockWebSocket extends EE {
     static OPEN = 1;
     static CLOSED = 3;
     static keys: string[] = [];
-    static refusals = new Map<string, number>();
+    static refusals = new Map<string, RefusedUpgrade>();
+    static closedKeys: string[] = [];
     readyState = 1;
     url: string;
     send = vi.fn();
@@ -22,17 +28,25 @@ vi.mock('ws', () => {
       super();
       this.url = url;
       const key = new URL(url).searchParams.get('api_key') ?? '';
+      this.close.mockImplementation(() => {
+        MockWebSocket.closedKeys.push(key);
+      });
       MockWebSocket.keys.push(key);
       process.nextTick(() => {
-        const status = MockWebSocket.refusals.get(key);
-        if (status === undefined) {
+        const refusal = MockWebSocket.refusals.get(key);
+        if (!refusal) {
           this.emit('open');
           return;
         }
         const response = new EE();
-        response.statusCode = status;
-        if (this.emit('unexpected-response', {}, response)) response.emit('end');
-        else this.emit('error', new Error(`Unexpected server response: ${status}`));
+        response.statusCode = refusal.status;
+        if (!this.emit('unexpected-response', {}, response)) {
+          this.emit('error', new Error(`Unexpected server response: ${refusal.status}`));
+        } else if (refusal.unfinishedBody) {
+          response.emit('data', refusal.unfinishedBody);
+        } else {
+          response.emit('end');
+        }
       });
     }
   }
@@ -43,18 +57,24 @@ import MockedWs from 'ws';
 import { CartesiaStreamingTTS } from '../providers/CartesiaStreamingTTS.js';
 import { CARTESIA_VERSION } from '../providers/CartesiaBatchTTS.js';
 
-const mock = MockedWs as unknown as { keys: string[]; refusals: Map<string, number> };
+const mock = MockedWs as unknown as {
+  keys: string[];
+  refusals: Map<string, RefusedUpgrade>;
+  closedKeys: string[];
+};
 
 describe('CartesiaStreamingTTS', () => {
   let tts: CartesiaStreamingTTS;
 
   beforeEach(() => {
     mock.keys.length = 0;
+    mock.closedKeys.length = 0;
     mock.refusals.clear();
     tts = new CartesiaStreamingTTS({ apiKey: 'sk_car_x', voiceId: 'v1' });
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     vi.unstubAllGlobals();
   });
 
@@ -86,7 +106,7 @@ describe('CartesiaStreamingTTS', () => {
     });
     (await provider.startSession()).close();
     (await provider.startSession()).close();
-    mock.refusals.set('cartesia-test-1', 401);
+    mock.refusals.set('cartesia-test-1', { status: 401 });
 
     (await provider.startSession()).close();
     (await provider.startSession()).close();
@@ -97,13 +117,38 @@ describe('CartesiaStreamingTTS', () => {
     ]);
   });
 
+  it.each([
+    { limit: 'deadline', unfinishedBody: Buffer.from('unauthorized'), waitMs: 1_000 },
+    { limit: 'byte cap', unfinishedBody: Buffer.alloc(8_193, 'a'), waitMs: 0 },
+  ])('retries a refused upgrade when its unfinished body reaches the $limit', async ({
+    unfinishedBody, waitMs,
+  }) => {
+    vi.useFakeTimers();
+    const provider = new CartesiaStreamingTTS({
+      apiKey: 'cartesia-test-1,cartesia-test-2',
+      keyPool: { strategy: 'ordered' },
+      voiceId: 'v1',
+    });
+    mock.refusals.set('cartesia-test-1', { status: 401, unfinishedBody });
+
+    const opening = provider.startSession();
+    void opening.catch(() => undefined);
+    // Deliver the refusal before advancing the body-read clock.
+    await new Promise<void>((resolve) => process.nextTick(resolve));
+    await vi.advanceTimersByTimeAsync(waitMs);
+
+    expect(mock.closedKeys).toEqual(['cartesia-test-1']);
+    expect(mock.keys).toEqual(['cartesia-test-1', 'cartesia-test-2']);
+    (await opening).close();
+  });
+
   it('rejects a service refusal without rotating the key', async () => {
     const provider = new CartesiaStreamingTTS({
       apiKey: 'cartesia-test-1,cartesia-test-2',
       keyPool: { strategy: 'ordered' },
       voiceId: 'v1',
     });
-    mock.refusals.set('cartesia-test-1', 503);
+    mock.refusals.set('cartesia-test-1', { status: 503 });
 
     await expect(provider.startSession()).rejects.toThrow(/503/);
     mock.refusals.clear();
