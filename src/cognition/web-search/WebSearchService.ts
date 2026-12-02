@@ -18,10 +18,39 @@ import { createLogger } from '../../core/logging/loggerFactory';
 /** The most of a rejection's message a log line carries. */
 const MAX_ERROR_CHARS = 200;
 
+/** An error's name: letters and digits, as `SyntaxError` or `TimeoutError`. */
+const ERROR_NAME = /^[A-Za-z][A-Za-z0-9]{0,39}$/;
+/** A system or runtime error code: capitals, digits and underscores, as `ECONNRESET` or `UND_ERR_CONNECT_TIMEOUT`. */
+const ERROR_CODE = /^[A-Z][A-Z0-9_]{1,39}$/;
+
+/** `value` when it is a string `pattern` matches, else undefined. */
+function matching(value: unknown, pattern: RegExp): string | undefined {
+  return typeof value === 'string' && pattern.test(value) ? value : undefined;
+}
+
 /**
- * A rejection's message for a log line: an Error's message, else the reason as a string, else a fixed word when
- * neither can be read. The answer's body a provider puts after its status (`Tavily search failed (401): <body>`) is
- * dropped, the query as given is written as `[query]`, and the text is cut at {@link MAX_ERROR_CHARS}.
+ * A rejection's kind, for a message that names no status: the error's name, and its code or its cause's code where one
+ * is set (`TypeError (ECONNRESET)`). The message itself is left out, since it can quote an answer's body: a JSON parse
+ * error does. A reason that is not an object is written as `non-error rejection`.
+ */
+function rejectionKind(reason: unknown): string {
+  if (typeof reason !== 'object' || reason === null) return 'non-error rejection';
+  try {
+    const { name, code, cause } = reason as { name?: unknown; code?: unknown; cause?: unknown };
+    const causeCode = typeof cause === 'object' && cause !== null ? (cause as { code?: unknown }).code : undefined;
+    const kind = matching(name, ERROR_NAME) ?? 'Error';
+    const errorCode = matching(code, ERROR_CODE) ?? matching(causeCode, ERROR_CODE);
+    return errorCode ? `${kind} (${errorCode})` : kind;
+  } catch {
+    return 'unprintable rejection';
+  }
+}
+
+/**
+ * A rejection's message for a log line. A message that names an HTTP status (`Tavily search failed (401): <body>`) is
+ * kept up to the status, so the answer's body is dropped; the query as given is written as `[query]`, and the text is
+ * cut at {@link MAX_ERROR_CHARS}. A message that names no status is replaced by the error's kind ({@link rejectionKind}),
+ * and a reason that cannot be read by a fixed word.
  */
 function describeRejection(reason: unknown, query: string): string {
   let text: string;
@@ -31,7 +60,8 @@ function describeRejection(reason: unknown, query: string): string {
     return 'unprintable rejection';
   }
   const status = /\(\d{3}\)/.exec(text);
-  if (status) text = text.slice(0, status.index + status[0].length);
+  if (!status) return rejectionKind(reason);
+  text = text.slice(0, status.index + status[0].length);
   if (query.trim() !== '') text = text.split(query).join('[query]');
   return text.length > MAX_ERROR_CHARS ? `${text.slice(0, MAX_ERROR_CHARS)}...` : text;
 }
