@@ -83,4 +83,50 @@ describe('WebSearchService with a provider that rejects', () => {
     expect(logger.warn).toHaveBeenCalledTimes(1);
     expect(JSON.stringify(logger.warn.mock.calls[0])).toContain('brave');
   });
+
+  it('logs an error whose message cannot be read', async () => {
+    const logger = recordingLogger();
+    const unreadable = new Error('placeholder');
+    Object.defineProperty(unreadable, 'message', {
+      get() {
+        throw new Error('no message');
+      },
+    });
+    const service = new WebSearchService({ logger });
+    service.registerProvider(provider('brave', () => Promise.reject(unreadable)));
+    service.registerProvider(
+      provider('serper', async () => [{ url: 'https://example.com/a', title: 'A', snippet: 'about a' }]),
+    );
+
+    const results = await service.search('weather today', { rerank: false });
+
+    expect(results.map((r) => r.url)).toEqual(['https://example.com/a']);
+    expect(logger.warn).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(logger.warn.mock.calls[0])).toContain('brave');
+  });
+
+  it('drops the answer body a provider error carries and the query an error repeats', async () => {
+    const logger = recordingLogger();
+    const service = new WebSearchService({ logger });
+    service.registerProvider(
+      provider('serper', () =>
+        Promise.reject(new Error(`Serper search failed (400): {"error":"bad query: weather today","key":"${KEY}"}`)),
+      ),
+    );
+    service.registerProvider(provider('brave', () => Promise.reject(new Error('no answer for weather today'))));
+    service.registerProvider(
+      provider('tavily', async () => [{ url: 'https://example.com/a', title: 'A', snippet: 'about a' }]),
+    );
+
+    const results = await service.search('weather today', { rerank: false });
+
+    expect(results.map((r) => r.url)).toEqual(['https://example.com/a']);
+    expect(logger.warn).toHaveBeenCalledTimes(2);
+    const lines = JSON.stringify(logger.warn.mock.calls);
+    expect(lines).toContain('serper');
+    expect(lines).toContain('400');
+    expect(lines).toContain('brave');
+    expect(lines).not.toContain(KEY);
+    expect(lines).not.toContain('weather today');
+  });
 });
