@@ -89,8 +89,10 @@ class DeepgramRequestError extends Error {
     readonly status: number,
     body: string,
     readonly retryAfter?: string | null,
+    readonly cause?: Error,
   ) {
     super(message);
+    this.name = 'DeepgramRequestError';
     this.kind = classifyKeyFailure(status, body, 'deepgram');
   }
 }
@@ -109,20 +111,25 @@ export function readDeepgramUpgradeRefusal(
     chunks.push(part);
     size += part.length;
   });
-  const refuse = (body: string): void => {
+  let settled = false;
+  const refuse = (cause?: Error): void => {
+    if (settled) return;
+    settled = true;
+    const body = Buffer.concat(chunks, size).toString('utf8');
     reject(new DeepgramRequestError(
       `${label}: HTTP ${response.statusCode}${body ? `: ${body.slice(0, 300)}` : ''}`,
       response.statusCode ?? 0,
       body,
       response.headers?.['retry-after'],
+      cause,
     ));
   };
-  // The HTTP status and headers still apply when the response body is cut short.
-  response.on('error', () => refuse(''));
-  response.on('end', () => refuse(Buffer.concat(chunks, size).toString('utf8')));
+  // The status, headers and any bytes already received still apply when the body is cut short.
+  response.on('error', refuse);
+  response.on('end', () => refuse());
 }
 
-/** Run a batch request or initial WebSocket opening, trying each usable key at most once. */
+/** Run a batch request or WebSocket opening, trying each usable key at most once. */
 export async function withDeepgramKey<T>(pool: ApiKeyPool, send: (key: string) => Promise<T>): Promise<T> {
   let key = await drawDeepgramKey(pool);
   if (pool.size < 2) return send(key);

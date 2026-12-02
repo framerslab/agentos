@@ -295,6 +295,7 @@ class DeepgramAuraStreamingTTSSession extends EventEmitter implements StreamingT
 
   constructor(
     private readonly config: DeepgramAuraStreamingTTSConfig,
+    private readonly keyPool: ApiKeyPool,
     sessionConfig: StreamingTTSConfig
   ) {
     super();
@@ -318,9 +319,9 @@ class DeepgramAuraStreamingTTSSession extends EventEmitter implements StreamingT
     });
   }
 
-  /** Opens the session's first socket; a socket that fails to open rejects (see {@link open}). */
+  /** Opens the session's first socket through the same pool as its reconnects. */
   async connect(): Promise<void> {
-    await this.open();
+    await this.socket();
   }
 
   /**
@@ -337,7 +338,8 @@ class DeepgramAuraStreamingTTSSession extends EventEmitter implements StreamingT
    * seconds. A socket given up is closed and no longer the session's, so
    * nothing it reports later changes anything.
    */
-  private open(): Promise<WebSocket> {
+  private open(apiKey: string): Promise<WebSocket> {
+    if (this.closed) return Promise.reject(new Error('deepgram aura session closed'));
     const wsBase = this.config.baseUrl ?? 'wss://api.deepgram.com/v1/speak';
     const params = new URLSearchParams({ model: this.voice, encoding: this.encoding });
     // linear16 (raw PCM) requires an explicit sample_rate; container formats infer it.
@@ -350,7 +352,7 @@ class DeepgramAuraStreamingTTSSession extends EventEmitter implements StreamingT
       /** The error the socket reported once open; the close that follows names it. */
       let failure: Error | undefined;
       const ws = new WebSocket(url, {
-        headers: { Authorization: `Token ${this.config.apiKey}` },
+        headers: { Authorization: `Token ${apiKey}` },
       });
       this.ws = ws;
       this.ready = false;
@@ -607,7 +609,7 @@ class DeepgramAuraStreamingTTSSession extends EventEmitter implements StreamingT
   /** The open socket: the current one, the one opening, or a fresh one. */
   private socket(): Promise<WebSocket> {
     if (this.isOpen()) return Promise.resolve(this.ws!);
-    this.opening ??= this.open().finally(() => {
+    this.opening ??= withDeepgramKey(this.keyPool, (apiKey) => this.open(apiKey)).finally(() => {
       this.opening = undefined;
     });
     return this.opening;
@@ -907,10 +909,8 @@ export class DeepgramAuraStreamingTTS implements IStreamingTTS, HealthyProvider 
   }
 
   async startSession(config?: StreamingTTSConfig): Promise<StreamingTTSSession> {
-    return withDeepgramKey(this.keyPool, async (apiKey) => {
-      const session = new DeepgramAuraStreamingTTSSession({ ...this.config, apiKey }, config ?? {});
-      await session.connect();
-      return session;
-    });
+    const session = new DeepgramAuraStreamingTTSSession(this.config, this.keyPool, config ?? {});
+    await session.connect();
+    return session;
   }
 }
