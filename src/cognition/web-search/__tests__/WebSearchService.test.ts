@@ -51,4 +51,36 @@ describe('WebSearchService with a provider that rejects', () => {
     expect(everything).not.toContain(KEY);
     expect(everything).not.toContain('weather today');
   });
+
+  it('still returns the other provider\'s result when the logger throws', async () => {
+    const logger = recordingLogger();
+    logger.warn.mockImplementation(() => {
+      throw new Error('log sink down');
+    });
+    const service = new WebSearchService({ logger });
+    service.registerProvider(provider('tavily', () => Promise.reject(new Error('Tavily search failed (429)'))));
+    service.registerProvider(
+      provider('serper', async () => [{ url: 'https://example.com/a', title: 'A', snippet: 'about a' }]),
+    );
+
+    const results = await service.search('weather today', { rerank: false });
+
+    expect(results.map((r) => r.url)).toEqual(['https://example.com/a']);
+    expect(logger.warn).toHaveBeenCalledTimes(1);
+  });
+
+  it('logs a rejection whose reason cannot be turned into a string, and keeps the other result', async () => {
+    const logger = recordingLogger();
+    const service = new WebSearchService({ logger });
+    service.registerProvider(provider('brave', () => Promise.reject(Object.create(null))));
+    service.registerProvider(
+      provider('serper', async () => [{ url: 'https://example.com/a', title: 'A', snippet: 'about a' }]),
+    );
+
+    const results = await service.search('weather today', { rerank: false });
+
+    expect(results.map((r) => r.url)).toEqual(['https://example.com/a']);
+    expect(logger.warn).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(logger.warn.mock.calls[0])).toContain('brave');
+  });
 });
