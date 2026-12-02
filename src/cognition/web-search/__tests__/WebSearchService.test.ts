@@ -1,0 +1,51 @@
+/**
+ * @file WebSearchService.test.ts
+ * A provider whose search rejects (a refused key, a spent plan, a timeout) is left out of the fused results, and the
+ * service writes one warn line naming it and its error, so an outage is seen; the other providers' results still come
+ * back, and nothing from the request, the key least of all, reaches the line.
+ */
+import { describe, expect, it, vi } from 'vitest';
+import { WebSearchService } from '../WebSearchService';
+import type { IWebSearchProvider, WebSearchResult } from '../types';
+import type { ILogger } from '../../../core/logging/ILogger';
+
+const KEY = 'sk-test-secret-0001';
+
+/** A provider holding a key, whose search answers with `answer`. */
+function provider(providerId: string, answer: () => Promise<WebSearchResult[]>): IWebSearchProvider & { apiKey: string } {
+  return { providerId, weight: 1, apiKey: KEY, isAvailable: () => true, search: vi.fn(answer) };
+}
+
+function recordingLogger(): ILogger & { [K in 'info' | 'warn' | 'error' | 'debug']: ReturnType<typeof vi.fn> } {
+  return { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() };
+}
+
+describe('WebSearchService with a provider that rejects', () => {
+  it('returns the other provider\'s result and writes one warn line naming the failed provider, never the key', async () => {
+    const logger = recordingLogger();
+    const service = new WebSearchService({ logger });
+    service.registerProvider(provider('tavily', () => Promise.reject(new Error('Tavily search failed (401)'))));
+    service.registerProvider(
+      provider('serper', async () => [{ url: 'https://example.com/a', title: 'A', snippet: 'about a' }]),
+    );
+
+    const results = await service.search(`weather today ${KEY}`, { rerank: false });
+
+    expect(results.map((r) => r.url)).toEqual(['https://example.com/a']);
+    expect(results[0].providerSources).toEqual(['serper']);
+
+    expect(logger.warn).toHaveBeenCalledTimes(1);
+    const line = JSON.stringify(logger.warn.mock.calls[0]);
+    expect(line).toContain('tavily');
+    expect(line).toContain('401');
+
+    const everything = JSON.stringify([
+      logger.info.mock.calls,
+      logger.warn.mock.calls,
+      logger.error.mock.calls,
+      logger.debug.mock.calls,
+    ]);
+    expect(everything).not.toContain(KEY);
+    expect(everything).not.toContain('weather today');
+  });
+});
