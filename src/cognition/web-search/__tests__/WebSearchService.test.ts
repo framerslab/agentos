@@ -129,4 +129,32 @@ describe('WebSearchService with a provider that rejects', () => {
     expect(lines).not.toContain(KEY);
     expect(lines).not.toContain('weather today');
   });
+
+  it('logs only the kind of an error that names no status, never the body its message quotes', async () => {
+    const logger = recordingLogger();
+    const service = new WebSearchService({ logger });
+    // A malformed answer body read with `res.json()`: the runtime's parse error quotes the body, here a key.
+    service.registerProvider(
+      provider('serper', () => Promise.reject(new SyntaxError(`Unexpected token 's', "${KEY}" is not valid JSON`))),
+    );
+    // A network failure: `fetch` throws `fetch failed` with the socket's code on its cause.
+    service.registerProvider(
+      provider('brave', () => Promise.reject(Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNRESET' } }))),
+    );
+    service.registerProvider(
+      provider('tavily', async () => [{ url: 'https://example.com/a', title: 'A', snippet: 'about a' }]),
+    );
+
+    const results = await service.search('weather today', { rerank: false });
+
+    expect(results.map((r) => r.url)).toEqual(['https://example.com/a']);
+    expect(logger.warn).toHaveBeenCalledTimes(2);
+    const lines = JSON.stringify(logger.warn.mock.calls);
+    expect(lines).toContain('serper');
+    expect(lines).toContain('SyntaxError');
+    expect(lines).toContain('brave');
+    expect(lines).toContain('ECONNRESET');
+    expect(lines).not.toContain(KEY);
+    expect(lines).not.toContain('sk-test');
+  });
 });
