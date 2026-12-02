@@ -9,8 +9,8 @@ importers:
   .:
     dependencies:
       '@framers/sql-storage-adapter':
-        specifier: ^0.9.8
-        version: 0.9.8(better-sqlite3@13.0.3)
+        specifier: ^0.9.9
+        version: 0.9.9(better-sqlite3@13.0.3)
       '@livekit/rtc-node':
         specifier: ^1.1.0
         version: 1.1.0
@@ -1428,8 +1428,8 @@ packages:
   '@framers/agentos-skills@0.10.4':
     resolution: {integrity: sha512-ZFlO+ijBVZBmTQwPDZUUeFlpAGlYlfJBnQhJ3OIH85IkzqC20AO4YQmf1AhZb+LjcH2lDf6wIlzexzx2dUkelw==}
 
-  '@framers/sql-storage-adapter@0.9.8':
-    resolution: {integrity: sha512-n+v10QgeA886PZFahPKMFdYSTkCI+jw/QHNwLfgnDRQhfYqhQt/gUljtzdZg6sQLu9dlE6Tpeaxnq0KwV72nqA==}
+  '@framers/sql-storage-adapter@0.9.9':
+    resolution: {integrity: sha512-FbW9wnK74Sqr1Lcf8lX0CCxXD3sndL70LrxLCneRJ9hgXh2/Y38Rl8LcZCTvH3QqEAR7S0Nr4LZl/KXCI59jUQ==}
     peerDependencies:
       '@aws-sdk/client-s3': ^3.0.0
       '@capacitor-community/sqlite': ^6.0.0 || ^7.0.0 || ^8.0.0
@@ -8693,7 +8693,7 @@ snapshots:
     dependencies:
       '@framers/agentos': 'link:'
       '@framers/agentos-ext-public-sources': 0.3.0(@framers/agentos@)
-      '@framers/sql-storage-adapter': 0.9.8(better-sqlite3@13.0.3)
+      '@framers/sql-storage-adapter': 0.9.9(better-sqlite3@13.0.3)
     transitivePeerDependencies:
       - '@aws-sdk/client-s3'
       - '@capacitor-community/sqlite'
@@ -9602,7 +9602,7 @@ snapshots:
   '@framers/agentos-skills@0.10.4':
     optional: true
 
-  '@framers/sql-storage-adapter@0.9.8(better-sqlite3@13.0.3)':
+  '@framers/sql-storage-adapter@0.9.9(better-sqlite3@13.0.3)':
     dependencies:
       '@types/sql.js': 1.4.11
       pg: 8.23.1
