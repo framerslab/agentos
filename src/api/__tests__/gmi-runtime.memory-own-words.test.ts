@@ -41,7 +41,7 @@ const REPLY = "I'm reasoning about this: 1. **What I know**: the user likes gree
 const OWN_WORDS = `You said: ${REPLY}`;
 
 /** The facts heading of a dense block. */
-const FACTS_HEADER = "## Relevant Memories (facts — use as background truth, don't announce)";
+const FACTS_HEADER = '## Relevant Memories (facts — use as background; answer when they ask)';
 /** The section for past exchanges of a dense block. */
 const EPISODIC_HEADER = '## Recent Experiences';
 /** The one recall section of a hybrid block, in the facts heading's place. */
@@ -197,10 +197,11 @@ describe("agent({ runtime: 'gmi' }): the assistant's own earlier reply in the me
       // The earlier version's reply: the assistant's own words among the past exchanges, never a fact.
       expect(linesWith(sectionLines(block, EPISODIC_HEADER), OWN_WORDS), where).toHaveLength(1);
       expect(linesWith(sectionLines(block, FACTS_HEADER), REPLY), where).toEqual([]);
-      // The host's fact: under the facts heading, the line it had before, with no prefix.
+      // The host's fact: under the facts heading, its age and date and then its text, with no prefix and no speaker.
       const facts = linesWith(sectionLines(block, FACTS_HEADER), FACT);
       expect(facts, where).toHaveLength(1);
-      expect(facts[0].startsWith(`- [semantic] ${FACT} (`), where).toBe(true);
+      expect(facts[0], where).toMatch(/^- \([^()]*, \d{4}-\d{2}-\d{2}\) /);
+      expect(facts[0].endsWith(`) ${FACT}`), where).toBe(true);
       expect(linesWith(sectionLines(block, EPISODIC_HEADER), FACT), where).toEqual([]);
     } finally {
       await a.close();
@@ -230,10 +231,11 @@ describe("agent({ runtime: 'gmi' }): the assistant's own earlier reply in the me
 
       const block = memoryBlockOf(s, 1);
       const where = `the block:\n${block}`;
-      // Under the facts heading, the line it had before, with no prefix; nowhere as the assistant's own words.
+      // Under the facts heading, its age and date and then its text, with no prefix; nowhere as the assistant's own words.
       const facts = linesWith(sectionLines(block, FACTS_HEADER), INFERENCE);
       expect(facts, where).toHaveLength(1);
-      expect(facts[0].startsWith(`- [semantic] ${INFERENCE} (`), where).toBe(true);
+      expect(facts[0], where).toMatch(/^- \([^()]*, \d{4}-\d{2}-\d{2}\) /);
+      expect(facts[0].endsWith(`) ${INFERENCE}`), where).toBe(true);
       expect(linesWith(block.split('\n'), INFERENCE).filter((line) => line.includes('You said:')), where).toEqual([]);
     } finally {
       await a.close();

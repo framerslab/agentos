@@ -113,7 +113,7 @@ function makeScoredTrace(overrides: Partial<ScoredMemoryTrace> = {}): ScoredMemo
 }
 
 describe('the recall section with reserved lines', () => {
-  const RECALL_HEADER = "## Relevant Memories (facts and past events, most relevant first — use as background, don't announce)";
+  const RECALL_HEADER = '## Relevant Memories (facts and past events, most relevant first — for context; answer when they ask)';
   const CHARS = 60;
   const line = (id: string, chars: number) => makeScoredTrace({ id, content: wordsText(chars) });
   const ONLY_RECALL = { workingMemory: 0, recall: 1, prospectiveAlerts: 0, graphAssociations: 0, observationNotes: 0, persistentMemory: 0 };

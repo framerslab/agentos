@@ -18,7 +18,7 @@ import { memoryWith, plant, rerankWith } from './helpers/recallMemory';
 
 const NEUTRAL: PADState = { valence: 0, arousal: 0, dominance: 0 };
 const QUESTION = 'What is the bike shed code?';
-const RECALL_HEADER = "## Relevant Memories (facts and past events, most relevant first — use as background, don't announce)";
+const RECALL_HEADER = '## Relevant Memories (facts and past events, most relevant first — for context; answer when they ask)';
 const T0 = Date.UTC(2026, 10, 1);
 
 /** The times of the `i`th planted trace, the same in every fixture, so two fixtures render the same lines. */
