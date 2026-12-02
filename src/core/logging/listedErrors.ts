@@ -61,7 +61,7 @@ export const LISTED_ERROR_TYPES: ReadonlySet<string> = closedList([
   'ReaderRouterUnknownPresetError', 'RecallOptionError', 'ReferenceHttpError', 'RequestyProviderError',
   'SandboxError', 'ScannedDocumentError', 'SealedSecretError', 'SegmentationModeNotSupportedError',
   'SegmentationProviderError', 'SkillExportRefusedError', 'SoulLoadError', 'SpendMeterUnavailableError',
-  'StepExpiredError', 'StreamError', 'StructuredOutputError', 'StructuredReplyConfigError',
+  'SpeechRequestError', 'StepExpiredError', 'StreamError', 'StructuredOutputError', 'StructuredReplyConfigError',
   'SttConnectionAuthorizationError', 'ToolTimeoutError', 'TraceMovedError', 'TranscriptReadError',
   'TranslationProviderError', 'UnpricedModelError', 'UnreadableAudioError', 'UnsupportedAudioFormatError',
   'UnsupportedIngestStrategyError', 'UnsupportedMemoryBackendError', 'UnsupportedReadStrategyError',

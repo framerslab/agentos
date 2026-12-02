@@ -3,9 +3,9 @@ import { ApiKeyPool, keyPoolStrategyFromEnv, type ApiKeyPoolConfig, type ProbeRe
 import { getKeyPool } from '../../../core/providers/ApiKeyPoolRegistry.js';
 import { classifyKeyFailure, retryAfterMs, statusOfKinds, type KeyFailureKind } from '../../../core/providers/quotaErrors.js';
 import { ProviderError } from '../../../core/llm/providers/errors/ProviderError.js';
+import { readUpgradeRefusal } from './speechKeyPool.js';
 
 const PROJECTS_URL = 'https://api.deepgram.com/v1/projects';
-const MAX_UPGRADE_BODY_BYTES = 8_192;
 const startedPools = new WeakSet<ApiKeyPool>();
 
 function fetchProjects(key: string, timeoutMs: number) {
@@ -103,30 +103,15 @@ export function readDeepgramUpgradeRefusal(
   label: string,
   reject: (error: Error) => void,
 ): void {
-  const chunks: Buffer[] = [];
-  let size = 0;
-  response.on('data', (chunk: Buffer) => {
-    if (size >= MAX_UPGRADE_BODY_BYTES) return;
-    const part = chunk.subarray(0, MAX_UPGRADE_BODY_BYTES - size);
-    chunks.push(part);
-    size += part.length;
-  });
-  let settled = false;
-  const refuse = (cause?: Error): void => {
-    if (settled) return;
-    settled = true;
-    const body = Buffer.concat(chunks, size).toString('utf8');
+  readUpgradeRefusal(response, (status, body, retryAfter, cause) => {
     reject(new DeepgramRequestError(
-      `${label}: HTTP ${response.statusCode}${body ? `: ${body.slice(0, 300)}` : ''}`,
-      response.statusCode ?? 0,
+      `${label}: HTTP ${status}${body ? `: ${body.slice(0, 300)}` : ''}`,
+      status,
       body,
-      response.headers?.['retry-after'],
+      retryAfter,
       cause,
     ));
-  };
-  // The status, headers and any bytes already received still apply when the body is cut short.
-  response.on('error', refuse);
-  response.on('end', () => refuse());
+  });
 }
 
 /** Run a batch request or WebSocket opening, trying each usable key at most once. */
