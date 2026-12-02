@@ -15,6 +15,8 @@
  * @see {@link resolveModelOption} for model resolution with `TaskType = 'embedding'`.
  */
 import { resolveModelOption, resolveProvider } from './model.js';
+import { openAIEndpointKeyPool, type OpenAIKeyPool } from '../core/providers/OpenAIKeyPool.js';
+import { getKeyPoolDefaults } from './keyPoolDefaults.js';
 import type { AttemptOutcome } from '../core/llm/providers/IProvider.js';
 import { GeminiProvider } from '../core/llm/providers/implementations/GeminiProvider.js';
 import { MISTRAL_DEFAULT_BASE_URL } from '../core/llm/providers/implementations/MistralProvider.js';
@@ -160,8 +162,8 @@ export interface EmbedTextOptions {
   maxAttempts?: number;
 
   /**
-   * Called after each request this call sent to an OpenAI-compatible endpoint, one a batch: its number (1), its
-   * HTTP status or null when none came, and whether it succeeded. Gemini's and Ollama's requests are not reported.
+   * Called once per batch sent to an OpenAI-compatible endpoint, with attempt 1 and the last send's
+   * HTTP status or null when none came. Gemini's and Ollama's requests are not reported.
    */
   onAttempt?: (outcome: AttemptOutcome) => void;
 }
@@ -279,6 +281,7 @@ interface OllamaEmbedResponse {
  * @param dimensionsField - The body field `dimensions` is sent in: `dimensions`, OpenAI's, unless the endpoint
  *   documents another ({@link DIMENSIONS_FIELDS}).
  * @param operationHeaders - The call's operation id header ({@link reservationHeader}), or `{}` for none.
+ * @param keyPool - The credential pool for the OpenAI route, when selected.
  * @returns Parsed {@link OpenAIEmbeddingResponse}.
  * @throws {Error} On non-2xx HTTP status or network failure, with base URL
  *   credentials and the API key masked out of the message; the signal's
@@ -294,6 +297,7 @@ async function callOpenAIEmbedding(
   onAttempt?: (outcome: AttemptOutcome) => void,
   dimensionsField = 'dimensions',
   operationHeaders: Record<string, string> = {},
+  keyPool?: OpenAIKeyPool,
 ): Promise<OpenAIEmbeddingResponse> {
   // Construct the request body, omitting the output size when not specified
   // to avoid confusing models that don't support it.
@@ -304,39 +308,44 @@ async function callOpenAIEmbedding(
 
   const url = `${baseUrl.replace(/\/+$/, '')}/embeddings`;
 
-  let response: Response;
-  try {
-    response = await fetch(url, {
-      method: 'POST',
-      headers: {
-        ...operationHeaders,
-        'Content-Type': 'application/json',
-        'Authorization': `Bearer ${apiKey}`,
-      },
-      body: JSON.stringify(body),
-      ...(abortSignal ? { signal: abortSignal } : {}),
-    });
-  } catch (error) {
-    // The request got no answer, so it is reported as sent with no status.
-    reportAttempt(onAttempt, null, false);
-    // An abort is the caller's own: its reason, not a masked network error.
-    if (abortSignal?.aborted) throw abortSignal.reason;
-    throw embeddingFetchError(error, 'Embedding', baseUrl, [apiKey]);
-  }
+  const serializedBody = JSON.stringify(body);
+  const send = async (key: string): Promise<Response> => {
+    abortSignal?.throwIfAborted();
+    try {
+      return await fetch(url, {
+        method: 'POST',
+        headers: {
+          ...operationHeaders,
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${key}`,
+        },
+        body: serializedBody,
+        ...(abortSignal ? { signal: abortSignal } : {}),
+      });
+    } catch (error) {
+      // The request got no answer, so it is reported as sent with no status.
+      reportAttempt(onAttempt, null, false);
+      if (abortSignal?.aborted) throw abortSignal.reason;
+      throw embeddingFetchError(error, 'Embedding', baseUrl, [key]);
+    }
+  };
+  const pooled = keyPool ? await keyPool.fetch(send) : undefined;
+  const response = pooled?.response ?? await send(apiKey);
   reportAttempt(onAttempt, response.status, response.ok);
 
   if (!response.ok) {
-    const text = await response.text().catch(() => '(no body)');
+    const text = await (pooled?.readErrorText() ?? response.text()).catch(() => '(no body)');
+    const key = pooled?.key ?? apiKey;
     // A server can echo the key or the URL it was called with.
-    throw new Error(`Embedding request failed (${response.status}): ${redactUrlSecrets(text, baseUrl, [apiKey])}`);
+    throw new Error(`Embedding request failed (${response.status}): ${redactUrlSecrets(text, baseUrl, [key])}`);
   }
 
   return response.json() as Promise<OpenAIEmbeddingResponse>;
 }
 
 /**
- * Tells the caller's `onAttempt` of one embedding request it sent. A batch is sent once, so its request is attempt
- * 1; a callback that throws never ends the call.
+ * Reports one embedding batch as attempt 1, using the result of its last send.
+ * A callback that throws never ends the call.
  *
  * @param onAttempt - The caller's report, when given.
  * @param status - The HTTP status the request answered, or null when no answer came.
@@ -811,6 +820,11 @@ export async function embedText(opts: EmbedTextOptions): Promise<EmbedTextResult
             throw new Error(`No API key available for embedding provider "${resolved.providerId}".`);
           }
 
+          const keyPool = resolved.providerId === 'openai'
+            ? openAIEndpointKeyPool(resolved.apiKey, 'openai-embeddings', baseUrl, {
+                strategy: getKeyPoolDefaults()?.strategy,
+              })
+            : undefined;
           const maxInputs = opts.maxInputsPerRequest ?? 2048;
           if (!Number.isInteger(maxInputs) || maxInputs < 1 || maxInputs > 2048) {
             throw new RangeError('maxInputsPerRequest must be an integer from 1 to 2048.');
@@ -863,6 +877,7 @@ export async function embedText(opts: EmbedTextOptions): Promise<EmbedTextResult
                   held.onAttempt,
                   DIMENSIONS_FIELDS.get(resolved.providerId),
                   operationHeaders,
+                  keyPool,
                 ),
               );
 

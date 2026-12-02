@@ -64,7 +64,7 @@ import { LAUNCH_AGENCY_TOOL_NAME, MIN_LAUNCH_TOKENS, resolveLaunchLimits, type A
 import { createGmiLaunchTool } from './runtime/agencyLaunch/gmiLaunchTool.js';
 import { resolveCognition, type ResolvedCognition } from './runtime/gmiCognition.js';
 import { agentStableIdOf, personaFromAgentOptions, stablePersonaIdOf } from './runtime/gmiPersona.js';
-import { memoryHookContextOf, namedSessionUser } from './runtime/memorySubject.js';
+import { memoryHookContextOf, namedSessionUser, sessionTurnTimeOf } from './runtime/memorySubject.js';
 import { warnSoulBesideSystemBlocks, withOneSoulWarning } from './runtime/soulLoadWarning.js';
 import { soulLog } from '../cognition/substrate/personas/soulLog.js';
 import { soulAgentIdOf } from '../cognition/substrate/personas/SoulLoader.js';
@@ -95,6 +95,7 @@ import {
   adoptLearningMemory,
   createLearningLayer,
   learningAgentHasLearners,
+  learningUserIds,
   releaseLearningMemory,
   releaseLearningStore,
 } from '../cognition/learning/LearningLayer.js';
@@ -340,6 +341,10 @@ function gatewayFor(opts: AgentOptions): CompletionGateway {
   return {
     stream: base.stream,
     schemaInstruction: base.schemaInstruction,
+    schemaPayload: base.schemaPayload,
+    toolsSentWithSchema: base.toolsSentWithSchema,
+    responseFormatReplacedWithSchema: base.responseFormatReplacedWithSchema,
+    requestWrittenByProvider: base.requestWrittenByProvider,
     resolve: (route, after, failure) =>
       base.resolve(
         {
@@ -463,6 +468,28 @@ function seatTurnOf(sendOpts: unknown): Pick<GmiTurnOptions, 'approvalGate' | 't
       ? { launchFrame: { launchId: frame.launchId, role: frame.role, depth: frame.depth } }
       : {}),
   };
+}
+
+/** The roles a GMI session's history carries; `transcriptToConversation` reads a row of any other role as a reply. */
+const RESEED_ROLES: ReadonlySet<unknown> = new Set(['user', 'assistant', 'tool']);
+
+/**
+ * Refuses a reseed snapshot that holds a row whose role a GMI session does not carry (a `system` row, which the type
+ * forbids but JavaScript can pass), naming the first such row's index and role, in the form of the history's own
+ * pairing check. Such a row would reach the model as the agent's own reply.
+ *
+ * @param snapshot - The rows the caller passed to `reseed()`.
+ * @throws {Error} `reseed rejected: ...` when a row's role is not `user`, `assistant` or `tool`.
+ */
+function refuseUncarriedRows(snapshot: readonly SessionTranscriptMessage[]): void {
+  for (let index = 0; index < snapshot.length; index += 1) {
+    const role = (snapshot[index] as { role?: unknown } | null | undefined)?.role;
+    if (!RESEED_ROLES.has(role)) {
+      throw new Error(
+        `reseed rejected: the message at index ${index} has role '${String(role)}'; a GMI session carries user, assistant and tool messages only`,
+      );
+    }
+  }
 }
 
 /** What a gmi() agent's options say about the loops its GMIs run, for the learning layer's manifest. */
@@ -691,6 +718,9 @@ export function gmi(opts: GmiOptions): GmiHandle {
           : {}),
       })
     : undefined;
+  if (layer) {
+    soulStore?.attachLearningUserScan?.(() => learningUserIds(layer, learningConfig?.namespace ?? ''));
+  }
   /**
    * The key the agent's learners are filed under when `learning.agentKey` is unset (the layer lets that one win):
    * `learning.learnerKey`; else the soul's id, unless the learning store holds learner rows under the slug of the
@@ -1017,6 +1047,11 @@ export function gmi(opts: GmiOptions): GmiHandle {
           return gateway.stream(resolution, messages, options, responseSchema, schemaName, schemaInPrompt, onLateUsage);
         },
         schemaInstruction: gateway.schemaInstruction,
+        schemaPayload: gateway.schemaPayload,
+        toolsSentWithSchema: gateway.toolsSentWithSchema,
+        responseFormatReplacedWithSchema: gateway.responseFormatReplacedWithSchema,
+        // stream() hands the request to the gateway's own stream() unchanged, so the gateway's answer stands.
+        requestWrittenByProvider: gateway.requestWrittenByProvider,
       },
       maxToolLoopIterations: steps,
       defaultLlmProviderId: persona.defaultProviderId,
@@ -1048,7 +1083,9 @@ export function gmi(opts: GmiOptions): GmiHandle {
         // The tools the call offers: none on a structured send's calls, and on
         // a seat's turn only the tools its tool names allow.
         const names = turn.toolNames;
-        const offered = turn.structured ? [] : names ? tools.filter((tool) => names.has(tool.name)) : tools;
+        const offered = turn.structured || ctx.schemaRepairPrompt !== undefined
+          ? []
+          : names ? tools.filter((tool) => names.has(tool.name)) : tools;
         // A call that offers no tool gets no chain-of-thought instruction, as
         // agent() sends none with a structured send's calls; every call that
         // offers tools gets it first in its system prompt.
@@ -1058,9 +1095,13 @@ export function gmi(opts: GmiOptions): GmiHandle {
         }
         if (turn.memoryContext) {
           // Recalled text is data in a user-role message right before the turn's own user message, never a system
-          // message, so the persona's hard limits stay the last system text.
+          // message, so the persona's hard limits stay the last system text. On a step after a tool round, a user
+          // message right after the tool's result is the host's note, sent as a message of its own: the recall stays
+          // before the turn's own message, where a turn with no note has it.
+          let from = messages.length - 1;
+          if (ctx.stepIndex > 0 && messages[from]?.role === 'user' && messages[from - 1]?.role === 'tool') from -= 1;
           let insertAt = messages.length;
-          for (let i = messages.length - 1; i >= 0; i -= 1) {
+          for (let i = from; i >= 0; i -= 1) {
             if (messages[i].role === 'user') {
               insertAt = i;
               break;
@@ -1089,7 +1130,7 @@ export function gmi(opts: GmiOptions): GmiHandle {
               model: ctx.modelId,
               provider: ctx.providerId,
               step: ctx.stepIndex,
-              prompt: turn.prompt,
+              prompt: ctx.schemaRepairPrompt ?? turn.prompt,
             })), turn.abortSignal);
             if (modified?.messages) {
               messages = modified.messages as unknown as ChatMessage[];
@@ -1100,17 +1141,7 @@ export function gmi(opts: GmiOptions): GmiHandle {
             if (!turn.abortSignal?.aborted) console.warn('[agentos] onBeforeGeneration hook error:', hookError);
           }
         }
-        // The provider's items count as shown only when this call's messages, after the host's hook, still hold the
-        // block as it was rendered: a hook can drop or rewrite it, a fallback hop's call included. The session keeps
-        // each step's serving call's answer for the turn's `memoryShown`.
-        if (turn.onProviderMemoryShown) {
-          const block = turn.memoryContext;
-          turn.onProviderMemoryShown(block !== undefined && messages.some(({ content }) =>
-            typeof content === 'string'
-              ? content.includes(block)
-              : Array.isArray(content) && content.some((part) => 'text' in part && typeof part.text === 'string' && part.text.includes(block)),
-          ));
-        }
+        turn.onRecallPrompt?.(messages);
         return changed ? messages : undefined;
       },
     };
@@ -1240,20 +1271,20 @@ export function gmi(opts: GmiOptions): GmiHandle {
       callerSignal?.throwIfAborted();
       // A turn the caller's signal stopped rejects with its reason, as a session's send does, and a failure that came
       // before the stop keeps its own error: sendGmiTurn decides when the turn's failure is recorded.
-      const { result, first } = await generateGmiTurn(
+      const result = await generateGmiTurn(
         oneShotDeps('agent.generate', extra),
         prompt,
         { options, ...callTurn(extra) },
         opts.responseSchema,
         opts.controls?.maxValidationRetries ?? 1,
       );
-      // A signal that aborted once the turn had ended rejects the call too, and no source is retrieved for it.
-      callerSignal?.throwIfAborted();
+      // A turn that reached its commit point is complete: a signal that aborts after it leaves the call to finish, its
+      // sources checked. A stop before that point rejected above.
       // As agent().generate() does: the answer checked against the sources retrieved for the input as it was sent (the
       // text an input guard rewrote it to); a call whose input a guard replaced made no request, and is not checked.
-      const decision = inputDecisionOf(first.guardReport);
+      const decision = inputDecisionOf(result.guardReport);
       if (opts.verifyCitations && decision !== 'replaced') {
-        const sent = decision === 'sanitized' ? first.transcriptDelta?.find((message) => message.role === 'user')?.content : prompt;
+        const sent = decision === 'sanitized' ? result.transcriptDelta?.find((message) => message.role === 'user')?.content : prompt;
         const userText = typeof sent === 'string' ? sent : sent ? extractTextFromContent(sent as MessageContent) : '';
         result.grounding = await runCitationVerification(result.text, userText, opts.verifyCitations);
       }
@@ -1412,8 +1443,9 @@ export function gmi(opts: GmiOptions): GmiHandle {
       // A souled agent sends it only when its host opts in (sendUserIdToProvider), a seat's turn included, and so does
       // the seat of a team such an agent's turn launched.
       const withheldUser = (soulStore !== undefined && !soulStore.sendUserIdToProvider) || seat?.withholdUserId === true;
-      const deps = (source: 'agent.session.send' | 'agent.session.stream', sendOpts?: unknown): GmiSessionDeps => {
-        const memoryHook = memoryHookContextOf({ sessionId, namedUser: hookUser, agentId: agentStableId, call: 'session' });
+      const deps = (source: 'agent.session.send' | 'agent.session.stream', sendOpts?: unknown, at?: number): GmiSessionDeps => {
+        // The hooks, the soul's view of the turn and its tools' subject see the time the turn names, when it names one.
+        const memoryHook = memoryHookContextOf({ sessionId, namedUser: hookUser, agentId: agentStableId, call: 'session', at });
         // A souled agent's view of its memory rules for the turn, by the context its hooks share; a seat's turn has none.
         const soulMemory = soulStore && !seat ? soulStore.forTurn(memoryHook) : undefined;
         return {
@@ -1457,8 +1489,7 @@ export function gmi(opts: GmiOptions): GmiHandle {
         };
       };
 
-      // A turn runs under the session's stop and the caller's own signal, when it
-      // passes one: either ends the turn, and only close() ends the session.
+      // Either signal can stop the turn until it commits. Only close() ends the session.
       const turnSignal = (callerSignal: AbortSignal | undefined): AbortSignal =>
         callerSignal ? AbortSignal.any([stopTurns.signal, callerSignal]) : stopTurns.signal;
 
@@ -1474,7 +1505,7 @@ export function gmi(opts: GmiOptions): GmiHandle {
         return seat && agentBudget ? bothBudgets(budget, agentBudget) : budget;
       };
 
-      /** Stops the running turn and shuts the session's GMI down, once; it ends no memory (see close()). */
+      /** Requests a stop, waits for the turn and shuts the session's GMI down once. */
       const shutdown = (): Promise<void> =>
         (closing ??= (async () => {
           if (sessions.get(sessionId) === entry) sessions.delete(sessionId);
@@ -1525,6 +1556,8 @@ export function gmi(opts: GmiOptions): GmiHandle {
         elapsedMs: (): number => Math.max(0, Date.now() - startedAt),
         send: async (input: MessageContent, sendOpts?: SessionSendOptions<GmiTurnOptions['responseSchema']>) => {
           refuseGuards(sendOpts);
+          // The time the turn's words were said; a time it refuses starts no turn.
+          const at = sessionTurnTimeOf(sendOpts, 'send');
           const callerSignal = sendOpts?.abortSignal;
           // A send whose signal has already aborted starts no turn.
           callerSignal?.throwIfAborted();
@@ -1541,32 +1574,46 @@ export function gmi(opts: GmiOptions): GmiHandle {
           // agent()'s send does, and a failure that came before the stop keeps
           // its own error (sendGmiTurn decides when the turn's failure is
           // recorded); a turn that close() alone ended keeps the GMI's error.
-          return sendGmiTurn(deps('agent.session.send', sendOpts), input, {
+          return sendGmiTurn(deps('agent.session.send', sendOpts, at), input, {
             options,
             responseSchema: sendOpts?.responseSchema,
             schemaName: sendOpts?.schemaName,
+            maxValidationRetries: sendOpts?.maxValidationRetries,
             blockLabel: sendOpts?.blockLabel,
             abortSignal: turnSignal(callerSignal),
             ...(callerSignal ? { callerSignal } : {}),
             budget: turnBudget(sendOpts?.budget),
             ...(sendOpts?.guards ? { guards: sendOpts.guards } : {}),
+            // The host's note rides each request of the turn and is kept nowhere.
+            ...(sendOpts?.applicationNote !== undefined ? { applicationNote: sendOpts.applicationNote } : {}),
+            // The turn's memory files and recalls at its time.
+            ...(at !== undefined ? { at } : {}),
             ...seatTurnOf(sendOpts),
           });
         },
         // As in send(), the turn takes the caller's budget and the gate, tool names and hooks a seat puts on its calls.
-        stream: (input: MessageContent, streamOpts?: { abortSignal?: AbortSignal; budget?: SpendBudget | SpendBudgetOptions; guards?: GenerateTextOptions['guards'] }) => {
+        stream: (
+          input: MessageContent,
+          streamOpts?: { abortSignal?: AbortSignal; budget?: SpendBudget | SpendBudgetOptions; guards?: GenerateTextOptions['guards']; applicationNote?: string; at?: number },
+        ) => {
           refuseGuards(streamOpts);
-          return streamGmiTurn(deps('agent.session.stream', streamOpts), input, {
+          // Thrown when called, as a refused guard is.
+          const at = sessionTurnTimeOf(streamOpts, 'stream');
+          return streamGmiTurn(deps('agent.session.stream', streamOpts, at), input, {
             abortSignal: turnSignal(streamOpts?.abortSignal),
             ...(streamOpts?.abortSignal ? { callerSignal: streamOpts.abortSignal } : {}),
             budget: turnBudget(streamOpts?.budget),
             ...(streamOpts?.guards ? { guards: streamOpts.guards } : {}),
+            ...(streamOpts?.applicationNote !== undefined ? { applicationNote: streamOpts.applicationNote } : {}),
+            ...(at !== undefined ? { at } : {}),
             ...seatTurnOf(streamOpts),
           });
         },
         messages: (): SessionTranscriptMessage[] => history?.messages() ?? [],
         reseed: (snapshot: SessionTranscriptMessage[]) => {
           if (!history) throw new Error('reseed requires session history (history: false is set on this agent)');
+          // Checked before the store is touched: a refused snapshot leaves the history as it was.
+          refuseUncarriedRows(snapshot);
           history.reseed(snapshot);
           syncGmiHistory();
         },
@@ -1581,11 +1628,9 @@ export function gmi(opts: GmiOptions): GmiHandle {
           history?.reseed([]);
           syncGmiHistory();
         },
-        // A turn still running is stopped: its model call is aborted, its caller
-        // gets the abort error, and the steps it finished stay in this session's
-        // history, marked partial. Once it has ended, the session's GMI is shut
-        // down. The next agent.session(id) builds a new session, which starts
-        // empty. With memory.store, close() also records in the store that the
+        // An uncommitted turn ends on the stop and keeps its finished steps as partial. A committed turn finishes
+        // its after-turn work. Once the turn has ended, the session's GMI is shut down. The next agent.session(id)
+        // builds a new session, which starts empty. With memory.store, close() also records in the store that the
         // id's generation ended, and rejects when the store does not record it.
         close: async (): Promise<void> => {
           if (!end) return shutdown();

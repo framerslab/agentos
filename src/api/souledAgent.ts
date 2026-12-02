@@ -53,6 +53,8 @@ import {
   type ForgetMemoryReport,
   type ForgetUserMemoryOptions,
   type PartOutcome,
+  type ReapplyTombstonesOptions,
+  type TombstoneReplayResult,
 } from '../cognition/memory/io/forgetUserMemory.js';
 import type { ForgetReport } from '../cognition/learning/types.js';
 import { openForgottenCopy } from '../cognition/memory/suppression/forgottenCopy.js';
@@ -242,8 +244,12 @@ export type MemoryPolicy =
  */
 export interface MemoryRetention {
   /**
-   * How long a subject's conversation traces are kept from the time they were stored, or until the subject's deletion
-   * by name.
+   * How long a subject's conversation traces are kept from each trace's own time, or until the subject's deletion by
+   * name. A trace's time is when it was stored, except for a turn that named the time its words were said (`at` on a
+   * session's `send()` or `stream()`): its traces count from that time, as a moved legacy trace counts from its own. A
+   * turn dated earlier than the period is deleted by the next sweep, `close()`'s included. A turn dated ahead of the
+   * wall clock (a host whose clock runs ahead; `at` allows a day at most) is kept up to that much longer than the
+   * period counted from its storage; no other trace is kept longer.
    */
   traces: RetentionPeriod;
   /** The same for the sessions that named no user; unset, `traces` applies to them too. Operator pages are exempt. */
@@ -614,14 +620,17 @@ const PAGE_TAG = 'page:';
 interface RecallLine {
   /** The trace id of a recalled message. A wiki note is identified by its page. */
   id?: string;
-  /** `[user, 26 days ago, 2026-10-14] `: who spoke it and when it was stored; ends with a space. Empty when dropped. */
+  /** `[user, 26 days ago, 2026-10-14] `: who spoke it and when it was said; ends with a space. Empty when dropped. */
   prefix: string;
   content: string;
   /** Who spoke it, or `note` for a chunk of a wiki page; undefined when no speaker was recorded. */
   speaker?: 'user' | 'assistant' | 'note';
   /** The page id of a chunk of a wiki page. */
   page?: string;
-  /** When it was stored, as its label shows it (`26 days ago, 2026-10-14`). */
+  /**
+   * When it was said, as its label shows it (`26 days ago, 2026-10-14`): the row's time, measured from the recalling
+   * turn's time.
+   */
   when: string;
 }
 
@@ -639,9 +648,11 @@ function speakerIn(metadata: string | undefined): Speaker | undefined {
 
 /**
  * The label a recalled trace's line opens with: who spoke it (`user` or `assistant`, as the observer recorded it, or
- * `note` and the page id for a chunk of a wiki page) and when it was stored, in the memory block's wording
- * (`26 days ago, 2026-10-14`). A trace with no speaker, such as one stored before speakers were recorded, has the date
- * alone.
+ * `note` and the page id for a chunk of a wiki page) and when it was said, in the memory block's wording
+ * (`26 days ago, 2026-10-14`), its age measured from `now`: the recalling turn's time for a said row, the clock for a
+ * note. A row's time is the time its turn named (`MemoryHookContext.at`), else the time it was stored; a note's is when
+ * its page was written. A trace with no speaker, such as one stored before
+ * speakers were recorded, has the date alone.
  */
 function recallPrefix(trace: { createdAt: number }, speaker: string | undefined, now: number): string {
   const when = formatMemoryAge(trace.createdAt, now);
@@ -903,7 +914,8 @@ export interface SouledAgentOptions extends AgentOptions {
    * Whether a session turn on `runtime: 'gmi'` sends the end user's id to the model provider: the `userId` the session
    * was opened with, in the provider's end-user field (OpenAI's `user` or `safety_identifier`), as the name the user's
    * messages are sent under (which OpenAI's Chat Completions API receives) and as a tag of the cognitive memory a turn
-   * files (which the memory block shows the model), a seat's session included. Default
+   * files (a memory block's lines showed a trace's tags to the model through 0.21.7 and carry none now; a memory
+   * manager of a host's own may still show them), a seat's session included. Default
    * `false`: no turn of the agent sends one, and a team a session launches seats its sessions as the session's user and
    * sends none either. Set it only where the session's `userId` is an opaque or hashed id, never an email address: the
    * provider receives it. Tools, the user context and the memory hooks get the user id either way. The legacy runtime
@@ -965,9 +977,10 @@ export type SouledAgent = Agent & {
    * deletes again whatever the store holds of a forgotten user or session. For a restore runbook, and for a schedule
    * when several processes share one store on PostgreSQL.
    *
-   * @returns One report a subject deleted again; none on a store that holds nothing of a forgotten subject.
+   * @returns One report per subject deleted again. If the learning store could not be scanned, the result also carries
+   *   `diagnostics.learningStoreScan`.
    */
-  applyTombstones?(): Promise<ForgetMemoryReport[]>;
+  applyTombstones?(): Promise<TombstoneReplayResult>;
   /**
    * Deletes for good what the agent's `retention` no longer keeps: each subject's traces older than its period, and
    * the pages compiled from them (whole, or rebuilt from the traces that are left with `pages: 'rebuild'`). `close()`
@@ -1691,13 +1704,11 @@ export async function souledAgent(opts: SouledAgentOptions): Promise<SouledAgent
   /** The store's own Brain, which the soul's mind files into and reads on the GMI runtime with cognitive memory on. */
   const soulBrain = brainOf(memory);
   /**
-   * The archive the soul's mind keeps the originals of its traces in, on the soul's Brain, as each manager it builds
-   * there does: its tables are made once at the open, so a deletion with no manager open in this process drops a
-   * person's originals without building one, which would need the embedding provider. Undefined with cognitive memory
-   * off.
+   * The archive on the soul's Brain is available for exports and deletion on either runtime. With no manager live, deletion
+   * drops originals by trace id without building a manager or calling its embedding provider.
    */
-  const mindArchive = mindRecalls ? new SqlStorageMemoryArchive(soulBrain.adapter, soulBrain.features, soulBrain.brainId) : undefined;
-  if (mindArchive) await closingOnThrow(() => mindArchive.initialize());
+  const mindArchive = new SqlStorageMemoryArchive(soulBrain.adapter, soulBrain.features, soulBrain.brainId);
+  await closingOnThrow(() => mindArchive.initialize());
   /** The managers of the soul's mind open in this process: the ones `gmi()` built on {@link soulBrain}, until it shuts each down. */
   const mindManagers = new Set<ICognitiveMemoryManager>();
   /** When `close()` began: the turns and the writes it waits for, the mind's among them, share one deadline from here. */
@@ -2133,7 +2144,8 @@ export async function souledAgent(opts: SouledAgentOptions): Promise<SouledAgent
       }
       // The whole write, its policy and its screening with it, runs on the subject's chain, and close() waits for it.
       // The user's message and the reply alike go under the subject's key. Who spoke goes in the trace's metadata:
-      // outside its text and its tags, which full-text search reads.
+      // outside its text and its tags, which full-text search reads. A turn that names its time files at it.
+      const at = context.at;
       return onSubject(scopeId, () =>
         fileTurn(
           role,
@@ -2141,8 +2153,8 @@ export async function souledAgent(opts: SouledAgentOptions): Promise<SouledAgent
           context,
           subject,
           scopeId,
-          (filed) =>
-            memory.remember(filed, {
+          async (filed) => {
+            const trace = await memory.remember(filed, {
               type: 'episodic',
               scope: 'conversation',
               scopeId,
@@ -2151,7 +2163,21 @@ export async function souledAgent(opts: SouledAgentOptions): Promise<SouledAgent
                 subject: { kind: subject.kind, id: subject.id },
                 ...(subject.kind === 'user' ? { turnUserId: subject.id } : {}),
               },
-            }),
+              ...(at !== undefined ? { createdAt: at } : {}),
+            });
+            // A row dated at or before its key's compile watermark is named for the key's next compile, as the mind's
+            // are; one stored at the clock is stamped after the last compile read. A text the key held already is
+            // answered with its stored trace, which keeps the time it first had: a compile read that one, and it is
+            // not named again. The trace is stored: a failure here is the provider's, and leaves the row written.
+            if (at !== undefined && Number(trace.createdAt) === at) {
+              try {
+                await namedForNextCompile(scopeId, trace.id);
+              } catch (err) {
+                reportObserveFailure(provider, err);
+              }
+            }
+            return trace;
+          },
           async (trace) => {
             await memory.deleteTraces([trace.id]);
           },
@@ -2166,6 +2192,9 @@ export async function souledAgent(opts: SouledAgentOptions): Promise<SouledAgent
       const subject = context ? turnSubjectOf(context) : undefined;
       // A forgotten subject is recalled nothing: neither their memory nor the operator's pages.
       if (subject && (await forgotten.isForgotten(subject))) return null;
+      // A turn that names its time recalls at it: each row's access is recorded then, and its age measured from it.
+      const at = context?.at;
+      const recallAt = at !== undefined ? { at } : {};
       let own: ScoredTrace[] = [];
       if (context && subject) {
         let scopeId: string | undefined;
@@ -2181,28 +2210,32 @@ export async function souledAgent(opts: SouledAgentOptions): Promise<SouledAgent
             // On a session turn the soul's mind recalls what it filed itself: the provider reads the rest of the key.
             // A one-shot call, which the mind does not serve, reads the key whole.
             const side = mindRecalls && context.call === 'session' ? { filedBy: 'soul' as const } : {};
-            own = await memory.recall(text, { scope: 'conversation', scopeId, limit: RECALL_LIMIT, ...side });
+            own = await memory.recall(text, { scope: 'conversation', scopeId, limit: RECALL_LIMIT, ...side, ...recallAt });
             // The older memory attributed to this user is theirs too: a third read, of each form of the agent's plain
             // scope, merged with the other two under the same budget. No other subject reads it.
             if (legacyOwnerKey !== undefined && scopeId === legacyOwnerKey) {
               for (const form of legacyForms) {
-                own.push(...(await memory.recall(text, { scope: LEGACY_SCOPE, scopeId: form, limit: RECALL_LIMIT })));
+                own.push(...(await memory.recall(text, { scope: LEGACY_SCOPE, scopeId: form, limit: RECALL_LIMIT, ...recallAt })));
               }
             }
           }
         }
       }
-      const shared = await memory.recall(text, { scope: 'conversation', scopeId: operatorKey, limit: RECALL_LIMIT });
+      const shared = await memory.recall(text, { scope: 'conversation', scopeId: operatorKey, limit: RECALL_LIMIT, ...recallAt });
       // Best match first across the two reads; a score that is not a number ranks last.
       const rank = (score: number): number => (Number.isFinite(score) ? score : 0);
       const scored = [...own, ...shared].sort((a, b) => rank(b.score) - rank(a.score));
-      const now = Date.now();
+      // A said row's age is measured from the turn's own time, when it names one. A note (a chunk of a wiki page) dates
+      // from when its page was written, which a turn's time does not move: its age is measured from the clock.
+      const wallClock = Date.now();
+      const said = at ?? wallClock;
       // A recalled trace carries no metadata, so each one's speaker is read from its stored record.
       const lines: RecallLine[] = await Promise.all(
         scored.map(async ({ trace }) => {
           const page = wikiPageOf(trace);
           const speaker = page ? ('note' as const) : speakerIn((await memory.readTrace(trace.id))?.metadata);
           const label = page ? `note ${page}` : speaker;
+          const now = page ? wallClock : said;
           return {
             prefix: recallPrefix(trace, label, now),
             content: onOneLine(trace.content),
@@ -2511,6 +2544,9 @@ export async function souledAgent(opts: SouledAgentOptions): Promise<SouledAgent
 
   /** The agent's own route, as its options give it. */
   const agentRoute: CallRoute = { provider: rest.provider, model: rest.model, apiKey: rest.apiKey, baseUrl: rest.baseUrl };
+  // The soul's own provider serves the agent in place of one the host passed, whose hooks are never called: one line
+  // says so. Nothing is refused, so options a host spreads into a souled agent still construct.
+  if (rest.memoryProvider !== undefined) soulLog.warn('soul.memory_provider_replaced', { option: 'memoryProvider' });
   const agentOptions: AgentOptions = {
     ...rest,
     ...(budget ? { budget } : {}),
@@ -2540,6 +2576,7 @@ export async function souledAgent(opts: SouledAgentOptions): Promise<SouledAgent
   }
   // A learning layer gmi() builds from these options writes and reads the store's ledger.
   shareForgottenLedger(agentOptions, forgotten);
+  const learningReplay: Pick<ReapplyTombstonesOptions, 'listLearningUsers'> = {};
   if (runtime === 'gmi') {
     // The GMI runtime reads the soul's store by the same options object, cognitive memory on or off: each session
     // turn's view of the memory rules, whether the end user's id goes to the model provider, and the Brain its
@@ -2554,6 +2591,9 @@ export async function souledAgent(opts: SouledAgentOptions): Promise<SouledAgent
         attach: (connection) => {
           legacyGmi.connection = connection;
         },
+      },
+      attachLearningUserScan: (listUsers) => {
+        learningReplay.listLearningUsers = listUsers;
       },
       mechanisms: soulMechanismsOf(mind?.mechanisms),
       memoryBuilt: (manager) => {
@@ -2793,26 +2833,17 @@ export async function souledAgent(opts: SouledAgentOptions): Promise<SouledAgent
     },
   });
   /**
-   * The mind side of the agent on the GMI runtime, cognitive memory on or off: a deletion empties the open sessions
-   * of its subject through it, and with cognitive memory on deletes the subject's rows through it, with what the
-   * managers open in this process keep of each, or with none open each trace's archived original. It waits for a
-   * session's running turn as long as close() waits for its turns and writes.
+   * Deletes through live managers or through the archive when none is live. On the GMI runtime it also empties
+   * open sessions, waiting for a running turn as long as close() waits for turns and writes.
    */
-  const soulMind =
-    runtime === 'gmi'
-      ? createSoulMind({
-          managers: () => mindManagers,
-          ...(mindArchive
-            ? {
-                archive: {
-                  originals: mindArchive,
-                  traceIdsOf: (scopeId: string) => memory.tracesStoredBefore('conversation', scopeId, Number.MAX_SAFE_INTEGER),
-                },
-              }
-            : {}),
-          deadlineMs: waitMs,
-        })
-      : undefined;
+  const soulMind = createSoulMind({
+    managers: () => mindManagers,
+    archive: {
+      originals: mindArchive,
+      traceIdsOf: (scopeId) => memory.tracesStoredBefore('conversation', scopeId, Number.MAX_SAFE_INTEGER),
+    },
+    deadlineMs: waitMs,
+  });
   /**
    * What a deletion of one subject does to the sessions this handle holds open for the subject, as an entry of the
    * report's stores and as the deletion's `sessions` part. The legacy runtime keeps a session's history in this
@@ -2826,7 +2857,7 @@ export async function souledAgent(opts: SouledAgentOptions): Promise<SouledAgent
     const open = sessionsBySubject.get(key) ?? new Set<AgentSession>();
     const store = 'session history in this process';
     const both = (part: PartOutcome) => ({ entry: { store, ...part }, part });
-    if (soulMind) {
+    if (runtime === 'gmi') {
       try {
         const { evicted, running } = await soulMind.evictSessions([...open]);
         if (running === 0) return both({ reached: true, deleted: evicted });
@@ -2850,8 +2881,7 @@ export async function souledAgent(opts: SouledAgentOptions): Promise<SouledAgent
   };
   /**
    * The parts of one subject's deletion that are this agent's: the wait for the subject's pending writes, its chain,
-   * what the agent reached beside the store, the open sessions and, with cognitive memory on, the mind the rows are
-   * deleted through.
+   * what the agent reached beside the store, the open sessions, and the mind or archive the rows are deleted through.
    */
   const deletionPartsOf = (
     subject: SuppressionSubject,
@@ -2869,7 +2899,7 @@ export async function souledAgent(opts: SouledAgentOptions): Promise<SouledAgent
       sessions: async () => (await historyOf()).part,
       extraStores: async () => [...extra.stores, (await historyOf()).entry],
       alsoIncomplete: extra.incomplete,
-      ...(soulMind && mindRecalls ? { mind: soulMind } : {}),
+      mind: soulMind,
     };
   };
   /**
@@ -3111,10 +3141,9 @@ export async function souledAgent(opts: SouledAgentOptions): Promise<SouledAgent
       }));
   }
   /**
-   * Brings the ledger up to date from its copy and deletes again whatever the store holds of a forgotten subject. A
-   * passed GMI store's forgotten users and deleted traces are reached again as well.
+   * Brings the ledger up to date from its copy and retries deletion across the soul, passed GMI and learning stores.
    */
-  const applyTombstones = async (): Promise<ForgetMemoryReport[]> => {
+  const applyTombstones = async (): Promise<TombstoneReplayResult> => {
     /** The subjects deleted again, in the order of their reports. */
     const reapplied: SuppressionSubject[] = [];
     const reports = await reapplyTombstones({
@@ -3124,6 +3153,7 @@ export async function souledAgent(opts: SouledAgentOptions): Promise<SouledAgent
       agentId,
       legacyUnattributed,
       ...(legacyGmi.store ? { legacyGmiStore: legacyGmi.store } : {}),
+      ...learningReplay,
       forSubject: async (subject) => {
         reapplied.push(subject);
         return subjectDeletionOf(subject);
@@ -3137,9 +3167,8 @@ export async function souledAgent(opts: SouledAgentOptions): Promise<SouledAgent
       changing: (key) => {
         correctionCounts.set(key, (correctionCounts.get(key) ?? 0) + 1);
       },
-      // With cognitive memory on, through the mind first, which takes each trace with what it keeps of it, and out of
-      // the working memory of the person's open sessions.
-      ...(soulMind && mindRecalls ? { mind: soulMind, sessionsOf: (scopeId: string) => sessionsBySubject.get(scopeId) ?? [] } : {}),
+      mind: soulMind,
+      sessionsOf: (scopeId) => sessionsBySubject.get(scopeId) ?? [],
     });
     // A subject the store holds nothing more of no longer counts toward the retention requirement.
     reports.forEach((report, at) => {
@@ -3163,9 +3192,8 @@ export async function souledAgent(opts: SouledAgentOptions): Promise<SouledAgent
       retention,
       daysFor: (scopeId) => policyDays.get(scopeId),
       onChain: (scopeId, work) => (closing ? work() : onSubject(scopeId, work)),
-      // With cognitive memory on, the expired traces go through the mind first, with what it keeps of each, and leave
-      // the working memory of their person's open sessions.
-      ...(soulMind && mindRecalls ? { mind: soulMind, sessionsOf: (scopeId: string) => sessionsBySubject.get(scopeId) ?? [] } : {}),
+      mind: soulMind,
+      sessionsOf: (scopeId) => sessionsBySubject.get(scopeId) ?? [],
     });
   };
   built.sweepRetention = () => awaitedOnClose(sweep());
@@ -3214,7 +3242,7 @@ export async function souledAgent(opts: SouledAgentOptions): Promise<SouledAgent
         recipients: listRecipients,
         retention: { period: retention?.traces ?? 'none', ...(days !== undefined ? { policyDays: days } : {}) },
         profilingOf: sentimentOf,
-        ...(mindArchive ? { archive: mindArchive } : {}),
+        archive: mindArchive,
         ...(liveGraph ? { liveGraph } : {}),
         ...(exportLearned ? { learner: () => exportLearned.call(built.learning, userId) } : {}),
         ...(legacyGmi.store ? { legacyGmiStore: legacyGmi.store } : {}),
@@ -3261,11 +3289,8 @@ export async function souledAgent(opts: SouledAgentOptions): Promise<SouledAgent
               if (changing) countChange();
             }),
           ),
-        // With cognitive memory on, the named traces go through the mind first, with what it keeps of each, and leave
-        // the working memory of the person's open sessions.
-        ...(soulMind && mindRecalls
-          ? { mind: soulMind, sessions: () => sessionsBySubject.get(conversationScopeKey(agentId, subject)) ?? [] }
-          : {}),
+        mind: soulMind,
+        sessions: () => sessionsBySubject.get(conversationScopeKey(agentId, subject)) ?? [],
       }),
     );
   };

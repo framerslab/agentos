@@ -26,6 +26,11 @@ import type {
 } from './core/types.js';
 import { DEFAULT_TRUST_POLICY_BY_SOURCE } from './core/types.js';
 import type { CognitiveMemoryConfig, ManagerRecallConfig, PADState, HexacoTraits } from './core/config.js';
+import type {
+  ExtractionCallOptions,
+  ExtractionObservationOptions,
+  ExtractionRole,
+} from './extraction/policy.js';
 import {
   DEFAULT_ENCODING_CONFIG,
   DEFAULT_DECAY_CONFIG,
@@ -38,6 +43,7 @@ import {
   type IContentFeatureDetector,
 } from './core/encoding/ContentFeatureDetector.js';
 import { computeCurrentStrength } from './core/decay/DecayModel.js';
+import { eventTimeOf } from './core/eventTime.js';
 import { MemoryStore, mindFilingRefusal } from './retrieval/store/MemoryStore.js';
 import {
   MEMORY_RECALL_CAPTURE_VERSION,
@@ -126,12 +132,23 @@ export interface MemoryDeletion {
 export interface ICognitiveMemoryManager {
   initialize(config: CognitiveMemoryConfig): Promise<void>;
 
-  /** Encode a new input into a memory trace. Called after each user message. */
+  /**
+   * Encode a new input into a memory trace. Called after each user message.
+   *
+   * The `ExtractionCallOptions` fields of `options` (`inputKind`, `turnId`, `role`,
+   * `subjectId`, `extraction`) are reserved for the conversational extraction pipeline
+   * and have no effect in this release: the manager does not read them, and
+   * `extraction: false` does not keep the input from a configured model callback.
+   *
+   * `sourceType` defaults to `user_statement`. A trace with that sourceType whose first tag is `user` is the form a
+   * GMI files a person's message in, and the memory block shows its line as the person's words, starting `They said: `;
+   * a host filing a fact of its own names another first tag or another sourceType.
+   */
   encode(
     input: string,
     mood: PADState,
     gmiMood: string,
-    options?: {
+    options?: ExtractionCallOptions & {
       type?: MemoryType;
       scope?: MemoryScope;
       scopeId?: string;
@@ -157,6 +174,22 @@ export interface ICognitiveMemoryManager {
        * `applyReconsolidation` reads at retrieval time.
        */
       perspectiveSource?: { eventId: string; eventHash: string };
+      /**
+       * When the input was said, in Unix milliseconds; unset is `Date.now()`. A host that files a past conversation
+       * (an import, a migration, a replay) passes each turn's own time. The trace's `createdAt`,
+       * `provenance.sourceTimestamp` and first `lastAccessedAt` take it, and the memory graph's node its
+       * `createdAt`; `updatedAt` stays the wall clock, as does every other clock the write reads (working memory,
+       * the mechanisms, durability stamps). Consolidation's decay sweep and the mechanisms that age a trace (temporal
+       * gist, involuntary recall, feeling-of-knowing) compare the wall clock with the `createdAt` or `lastAccessedAt`
+       * this sets, so a trace filed at a past time is that old to them, and is pruned or gisted at their next run
+       * unless a recall with no `at` reaches it first. A store opened afresh over the Brain loads its 1,000 traces
+       * newest by `createdAt`, so after a restart a past-dated trace loads only while it is among them; a host filing
+       * past conversations calls `getStore().hydrateScope(scope, scopeId)` for the scopes it serves. A value that is
+       * not a finite number is refused with a `TypeError` naming `at`, and one that is not a whole number of
+       * milliseconds, is at or before the epoch, or lies more than a day after the wall clock with a `RangeError`
+       * naming it, before anything is filed.
+       */
+      at?: number;
     }
   ): Promise<MemoryTrace>;
 
@@ -185,12 +218,19 @@ export interface ICognitiveMemoryManager {
    */
   reassembleForBudget?(context: AssembledMemoryContext, tokenBudget: number): Promise<AssembledMemoryContext>;
 
-  /** Feed a message to the observer (Batch 2). Returns notes if threshold reached. */
+  /**
+   * Feed a message to the observer (Batch 2). Returns notes if threshold reached.
+   *
+   * The `ExtractionObservationOptions` fields of `options` (`inputKind`, `turnId`,
+   * `subjectId`, `extraction`, `scope`, `scopeId`) are reserved for the conversational
+   * extraction pipeline and have no effect in this release: the manager does not read
+   * them, and `extraction: false` does not keep the message out of the observer's buffer.
+   */
   observe?(
-    role: 'user' | 'assistant' | 'system' | 'tool',
+    role: ExtractionRole,
     content: string,
     mood?: PADState,
-    options?: { contentSentiment?: number }
+    options?: ExtractionObservationOptions & { contentSentiment?: number }
   ): Promise<ObservationNote[] | null>;
 
   /** Check prospective memory triggers (Batch 2). */
@@ -798,6 +838,8 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
     options: EncodeOptions = {}
   ): Promise<MemoryTrace> {
     this.ensureInitialized();
+    // The time the input was said: the trace's own times read it, `updatedAt` the wall clock.
+    const at = eventTimeOf(options.at, 'CognitiveMemoryManager.encode');
 
     // A manager of a souled agent's mind refuses here what its store would refuse, before the text reaches the feature
     // detector, the mechanisms or the embedding model.
@@ -807,6 +849,7 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
     }
 
     const now = Date.now();
+    const filedAt = at ?? now;
     const encodingConfig = { ...DEFAULT_ENCODING_CONFIG, ...this.config.encoding };
 
     // Detect content features
@@ -836,7 +879,7 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
       tags: options.tags ?? [],
       provenance: {
         sourceType: resolvedSourceType,
-        sourceTimestamp: now,
+        sourceTimestamp: filedAt,
         confidence: 0.8,
         verificationCount: 0,
       },
@@ -849,11 +892,11 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
       encodingStrength: encoding.initialStrength,
       stability: encoding.stability,
       retrievalCount: 0,
-      lastAccessedAt: now,
+      lastAccessedAt: filedAt,
       accessCount: 0,
       reinforcementInterval: 3_600_000,
       associatedTraceIds: [],
-      createdAt: now,
+      createdAt: filedAt,
       updatedAt: now,
       isActive: true,
     };
@@ -956,6 +999,8 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
     options: CognitiveRetrievalOptions = {}
   ): Promise<CognitiveRetrievalResult> {
     this.ensureInitialized();
+    // The call's own time: the recall scores, checks trust policies and records its accesses at it.
+    const at = eventTimeOf(options.at, 'CognitiveMemoryManager.retrieve');
 
     const startTime = Date.now();
     // The recall capture's report (dense ranks, rerank scores and record, the dense leg's time) is built only when the
@@ -1099,8 +1144,12 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
     }
 
     // Record access for retrieved memories (spaced repetition). A recall that skips reconsolidation still counts
-    // the access, and leaves the emotional context of what it read.
-    const accessOptions = options.skipReconsolidation === true ? { reconsolidate: false } : undefined;
+    // the access, and leaves the emotional context of what it read. An access at the call's own time leaves a later
+    // access where it is (a replay never moves a trace's clock back).
+    const accessOptions =
+      options.skipReconsolidation === true || at !== undefined
+        ? { ...(options.skipReconsolidation === true ? { reconsolidate: false } : {}), ...(at !== undefined ? { at } : {}) }
+        : undefined;
     for (const trace of scored.filter((t) => !suppliedIds.has(t.id)).slice(0, 5)) {
       await this.store.recordAccess(trace.id, accessOptions);
       await workingMemory.focus(trace.id, trace.retrievalScore);
@@ -1164,6 +1213,8 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
     options: CognitiveRetrievalOptions = {}
   ): Promise<AssembledMemoryContext> {
     this.ensureInitialized();
+    // The call's own time: the recall reads it, and the block's lines are dated from it.
+    const at = eventTimeOf(options.at, 'CognitiveMemoryManager.assembleForPrompt');
     // Under `recall.capture: 'off'` the assembly takes no timings and builds no capture.
     const captureMode = this.recallCaptureMode();
     const capturing = captureMode !== 'off';
@@ -1303,6 +1354,11 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
       prospectiveAlerts,
       graphContext,
       observationNotes: [], // Filled externally by the GMI turn loop
+      captureRecallEntries: textTraces !== undefined,
+      // Kept with the input, so a rendering again for a smaller budget dates its lines as this one does.
+      ...(at !== undefined ? { now: at } : {}),
+      // Kept too, so a rendering again names a line's speaker as this one does.
+      ...(options.person ? { person: { ...options.person } } : {}),
     };
 
     const context = assembleMemoryContext(input);
@@ -1489,13 +1545,16 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
    * @param role - Message role (user, assistant, system, tool)
    * @param content - Message text content
    * @param mood - Optional PAD emotional state at observation time
+   * @param options - `contentSentiment` is passed to the traces reflection encodes. The
+   *   `ExtractionObservationOptions` fields are reserved for the conversational extraction
+   *   pipeline and have no effect in this release.
    * @returns Observation notes if threshold was reached, null otherwise
    */
   async observe(
-    role: 'user' | 'assistant' | 'system' | 'tool',
+    role: ExtractionRole,
     content: string,
     mood?: PADState,
-    options?: { contentSentiment?: number }
+    options?: ExtractionObservationOptions & { contentSentiment?: number }
   ): Promise<ObservationNote[] | null> {
     if (!this.observer) return null;
 

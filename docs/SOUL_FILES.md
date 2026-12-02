@@ -118,10 +118,16 @@ Each trace the observer stores records who spoke it in the trace's metadata
 (`speaker: 'user'` or `speaker: 'assistant'`), outside its text and its tags, which
 the store's full-text search reads, so recall never matches a trace by who spoke it.
 The recall a souled agent adds to a turn sends each trace as one record of the
-`<memory_recall>` data block, with its speaker and the date it was stored:
+`<memory_recall>` data block, with its speaker and the date it was said:
 `{"speaker":"user","when":"26 days ago, 2026-10-14","text":"I^moved^to^Lisbon"}`.
+A trace is dated at the time its turn named with `at` on `send()` or `stream()`, else
+at the time it was stored, and its age is measured from the recalling turn's `at`,
+else now, which is also when its recall's access is recorded. A trace dated at or
+before its key's last wiki compile is read by the key's next compile, and one dated
+after a compile began waits for a compile that begins after its time.
 A chunk of a wiki page has the speaker `note` and its page id
-(`"speaker":"note","page":"concepts/notes"`), and a trace stored before speakers were
+(`"speaker":"note","page":"concepts/notes"`), and is dated when its page was written,
+its age measured from now whatever `at` the turn names; a trace stored before speakers were
 recorded carries the date alone. A trace's text is a JSON string with each run of
 whitespace, line breaks included, sent as `^`, so what someone said can never open a
 record of its own. The block keeps to the turn's memory token budget, whole traces
@@ -405,6 +411,7 @@ The exceptions:
 - `systemBlocks` replace the prompt the agent assembles, so an agent given a soul and `systemBlocks` has none of the soul's prose, style or memory index in its prompt; the build says so in one `console.warn` line. The hard limits still close the prompt, as one more block after yours with no cache breakpoint of its own. A souled agent in that state still records its turns into the wiki.
 - A named tool map (an object, not an array) is passed through as given, without `read_memory_page`.
 - An inline soul (`{ content }`) has no workspace folder: `souledAgent()` builds a plain agent on the same runtime (`gmi()` by default, `agent()` on `runtime: 'legacy'`) with no wiki memory, no `read_memory_page` tool and no compile, and says so in one `soul.inline_no_wiki` log line.
+- A `memoryProvider` passed to `souledAgent()` beside a soul with a workspace folder is not used. The soul's own provider, over the wiki's store, recalls and files for the agent on both runtimes, the passed provider's hooks are never called, and construction writes one `soul.memory_provider_replaced` log line with `option: 'memoryProvider'`. An inline soul's plain agent keeps the provider you pass.
 - One-shot `generate()` and `stream()` on a GMI run the light profile, so they use the memory provider's recall, the wiki store's on a souled agent, even when sessions run with cognitive memory on. On a souled agent a one-shot call names no user: nothing is filed for it and it recalls the operator's pages alone, unless `sharedMemory` runs it as one user.
 - A seat session on a souled agent runs without cognitive memory. A seat of a launched team uses neither memory hook (no recall from the provider, nothing stored with it) and is refused the memory tools, `read_memory_page` among them.
 - `souledAgent()`'s `memoryPolicy`, `screen` and `sharedMemory` act on the wiki's store, which a souled agent with cognitive memory on files into and recalls from on both paths, so they hold on both. They stay refused, with a `TypeError` and nothing opened, where `souledAgent()` builds a plain agent on the GMI runtime with cognitive memory on: an inline soul, and an optional soul that did not load. That agent's GMI files and recalls in a store of its own that none of them reaches.

@@ -390,9 +390,14 @@ request. See [Cost Optimization](../safety/COST_OPTIMIZATION.md) for the full gu
 
 ### OpenAI
 
-```bash
-export OPENAI_API_KEY=sk-...
+Every OpenAI client in AgentOS accepts a comma-separated `OPENAI_API_KEY`. This includes Chat Completions, Responses, vision, translation, embeddings, images, speech synthesis, and transcription, including Realtime.
+
+```dotenv
+OPENAI_API_KEY=<credited key>,<paid key>
+AGENTOS_KEY_POOL_STRATEGY_OPENAI=ordered
 ```
+
+`ordered` selects the first usable key. Put credited keys first and the paid key last. A key failure moves the request to the next usable key. See [all OpenAI clients and key rotation](../KEY_ROTATION.md#openai-keys-in-cost-order).
 
 | Model | Context | Vision | Tool Calling | Price (input / cached input / output, USD per 1M tokens) | Notes |
 |-------|---------|--------|-------------|------|-------|

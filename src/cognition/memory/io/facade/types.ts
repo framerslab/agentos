@@ -11,6 +11,8 @@
 import type { MemoryRetrievalPolicy } from '../../../rag/unified/policy.js';
 import type { PathNameProblem } from '../../../../core/utils/pathName.js';
 import type { ForgottenLedger, ForgottenLedgerOptions } from '../../suppression/ForgottenLedger.js';
+import type { MemorySourceType } from '../../core/types.js';
+import type { ExtractionCallOptions, ExtractionSetting } from '../../extraction/policy.js';
 
 // ---------------------------------------------------------------------------
 // Embedding configuration
@@ -201,6 +203,15 @@ export interface IngestionConfig {
  */
 export interface MemoryConfig {
   /**
+   * Reserved for the conversational extraction pipeline. It has no effect in
+   * this release: `remember()` stores the text it is given, literally,
+   * whatever value this holds.
+   *
+   * @internal
+   */
+  extraction?: ExtractionSetting;
+
+  /**
    * Persistence backend for memory traces.
    *
    * The Phase 1 facade currently implements the SQLite path at runtime.
@@ -313,8 +324,20 @@ export interface MemoryConfig {
 
 /**
  * Options for storing a new memory trace via `Memory.remember()`.
+ *
+ * The inherited `ExtractionCallOptions` fields (`inputKind`, `turnId`, `role`,
+ * `subjectId`, `extraction`) are reserved for the conversational extraction
+ * pipeline and have no effect in this release: `remember()` does not read them.
  */
-export interface RememberOptions {
+export interface RememberOptions extends ExtractionCallOptions {
+  /**
+   * Reserved for the conversational extraction pipeline. It has no effect in
+   * this release: `remember()` does not read it.
+   *
+   * @internal
+   */
+  sourceType?: MemorySourceType;
+
   /**
    * Tulving memory type.
    * @example 'episodic' | 'semantic' | 'procedural' | 'prospective'
@@ -363,8 +386,12 @@ export interface RememberOptions {
   id?: string;
 
   /**
-   * When the trace was first stored, in Unix ms. Restored corrections and moved legacy traces keep this time.
-   * Unset uses the time of the call.
+   * The trace's time, in Unix ms: when it was first stored, or when its words were said. Restored corrections and moved
+   * legacy traces keep their time, and a souled agent's soul provider files a turn that named its time (`at`) at it. A
+   * named time moves no stamp the facade gives a later trace, and a compile whose read began before it leaves the trace
+   * for a compile that begins after it. A compile does not wait for a trace of a named time while it is being stored,
+   * so its writer names it for the key's next compile (`addRebuildSources`) when the key's watermark is at or past its
+   * time. Unset uses the time of the call.
    *
    * @internal
    */
@@ -481,6 +508,17 @@ export interface RecallOptions {
    * When omitted, recall preserves the current standalone behavior.
    */
   policy?: MemoryRetrievalPolicy;
+
+  /**
+   * The time the recall is made at, in Unix ms: the access it records on each trace it returns (`last_accessed` and
+   * the spaced-repetition state) is dated then. A souled agent's soul provider passes the time its turn named. An
+   * access before a trace's last access leaves that later time in place, and so does one made at once with a recall at
+   * a later time; two recalls of one trace made at once each count. Unset uses the time of the call.
+   *
+   * @throws TypeError or RangeError from `recall` for a value `CognitiveRetrievalOptions.at` refuses.
+   * @internal
+   */
+  at?: number;
 }
 
 // ---------------------------------------------------------------------------

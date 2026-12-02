@@ -18,6 +18,7 @@ import { setGlobalLlmObserver, type LlmUsageEvent } from '../observers';
 import { globalLLMProviderHealth } from '../../core/safety/LLMProviderHealthRegistry';
 import { GMIErrorCode } from '../../core/utils/errors';
 import { clearProviderPriority, setProviderPriority } from '../runtime/provider-priority';
+import type { SessionTranscriptMessage } from '../sessionTranscript';
 
 let n = 0;
 const key = () => `k-session-${++n}`;
@@ -544,6 +545,41 @@ describe("agent({ runtime: 'gmi' }) sessions", () => {
     session.clear();
     await session.send('what is the code word?');
     expect(JSON.stringify(s.seen[1].messages)).not.toContain('heron');
+  });
+
+  it("reseed() refuses a row whose role the session does not carry, naming its index and role, and the history stays as it was", async () => {
+    const k = key(); const s = script('openai', k, { replies: [reply.text('One.'), reply.text('Two.')] });
+    const session = agent(base(k)).session('s');
+    await session.send('first');
+    const before = session.messages();
+    expect(() => session.reseed([{ role: 'system', content: 'x' } as never, { role: 'user', content: 'hi' }])).toThrow(
+      /^reseed rejected: .*\bindex 0\b.*'system'/,
+    );
+    expect(session.messages()).toEqual(before);
+    await session.send('second');
+    // The refused row reaches the model in no form: not as the agent's own reply, not as any message.
+    const sent = s.seen[1].messages.filter((m) => m.role !== 'system');
+    expect(sent.map((m) => [m.role, m.content])).toEqual([['user', 'first'], ['assistant', 'One.'], ['user', 'second']]);
+    expect(s.seen[1].messages.some((m) => m.content === 'x')).toBe(false);
+  });
+
+  it('reseed() takes user, assistant and paired tool rows, and the next request carries them', async () => {
+    const k = key(); const s = script('openai', k, { replies: [reply.text('Glad to help.')] });
+    const session = agent(base(k, { tools: [lookupTool(async () => ({ success: true, output: { found: 'x' } }))] })).session('s');
+    const snapshot: SessionTranscriptMessage[] = [
+      { role: 'user', content: 'find x' },
+      { role: 'assistant', content: 'Let me check.', tool_calls: [{ id: 'c1', type: 'function', function: { name: 'lookup', arguments: '{"q":"x"}' } }] },
+      { role: 'tool', tool_call_id: 'c1', content: '{"found":"x"}' },
+      { role: 'assistant', content: 'Found x.' },
+    ];
+    session.reseed(snapshot);
+    expect(session.messages()).toEqual(snapshot);
+    await session.send('thanks');
+    const sent = s.seen[0].messages.filter((m) => m.role !== 'system');
+    expect(sent.map((m) => m.role)).toEqual(['user', 'assistant', 'tool', 'assistant', 'user']);
+    expect(sent[1].tool_calls?.[0]?.id).toBe('c1');
+    expect(sent[2].tool_call_id).toBe('c1');
+    expect(sent.map((m) => m.content)).toEqual(['find x', 'Let me check.', '{"found":"x"}', 'Found x.', 'thanks']);
   });
 
   it('two concurrent sends on one session run one after the other', async () => {

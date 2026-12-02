@@ -43,6 +43,17 @@ const wakeWord = runtime.resolver.resolveWakeWord(); // null if none configured
 
 ---
 
+## OpenAI key lists
+
+Every OpenAI client in AgentOS accepts a comma-separated `OPENAI_API_KEY`. The speech clients are OpenAI TTS, OpenAI batch TTS, OpenAI Realtime TTS, OpenAI Whisper and its chunked adapter, OpenAI Whisper batch STT, and OpenAI Realtime transcription.
+
+```dotenv
+OPENAI_API_KEY=<credited key>,<paid key>
+AGENTOS_KEY_POOL_STRATEGY_OPENAI=ordered
+```
+
+`ordered` selects the first usable key. Put credited keys first and the paid key last. On a key failure, the client marks that key and retries the same request with the next usable key. Realtime clients open a new connection if the key is refused during the upgrade or session setup. See [all OpenAI clients and key rotation](../KEY_ROTATION.md#openai-keys-in-cost-order).
+
 ## Configuration via `agent.config.json`
 
 Add a `speech` section to your agent configuration to control provider preference order and fallback behavior:

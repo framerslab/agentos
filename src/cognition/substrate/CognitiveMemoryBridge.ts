@@ -18,6 +18,7 @@ import { recallBudgetTokens, type EffectiveRecallBudget } from '../memory/retrie
 import { recallLog } from '../memory/retrieval/recall/log.js';
 import type {
   AssembledMemoryContext,
+  MemoryBlockPerson,
   MemoryScope,
   MemorySourceType,
   MemoryTrace,
@@ -55,6 +56,12 @@ export interface CognitiveMemoryTurnScope {
   organizationId?: string;
   /** The high-level session's key within `user`, in a form distinct from any named user's key. @internal */
   sessionUserScopeId?: string;
+  /**
+   * The time the turn's words were said, in Unix milliseconds (`GMITurnInput.metadata.turnTime`): the recall scores,
+   * records its accesses and dates the block's lines from it, and a block asked for again for a smaller model hop keeps
+   * it. Unset, the recall runs now.
+   */
+  at?: number;
   /** Where a learning layer exists: the turn's scope ids, which take the place of the lists below. */
   learning?: CognitiveMemoryTurnLearning;
   /**
@@ -125,6 +132,8 @@ export function captureForHop(capture: MemoryRecallCapture, budget: EffectiveRec
       effective: budget.effective,
       ...(budget.clampReason ? { clampReason: budget.clampReason } : {}),
       ...(budget.promptShareTokens !== undefined ? { promptShareTokens: budget.promptShareTokens, otherContextTokens: budget.otherContextTokens } : {}),
+      ...(budget.fixedPromptTokens !== undefined ? { fixedPromptTokens: budget.fixedPromptTokens } : {}),
+      ...(budget.blockTokenRate !== undefined ? { blockTokenRate: budget.blockTokenRate } : {}),
       hop,
       ...(reassembled ? { reassembled: true } : {}),
     },
@@ -180,13 +189,22 @@ export interface CognitiveMemoryEncodeOptions {
    * @internal
    */
   soul?: SoulTurnMemory;
+  /**
+   * The time the content was said, in Unix milliseconds: the trace's `createdAt`, `provenance.sourceTimestamp` and first
+   * `lastAccessedAt`, through the manager's own `at`, on every manager, a souled agent's mind included. Unset, now.
+   */
+  at?: number;
 }
 
 
 /**
- * `text`, a memory block, with `tag` left out of each tag list its structured lines show (`| tags: a, b, c)`). A turn
- * that sends the model no user id shows the user's id among no recalled trace's tags, a trace an earlier turn or an
- * earlier release tagged with it included. A list that held `tag` alone goes with it; the stored traces are unchanged.
+ * `text`, a memory block, with `tag` left out of each tag list its lines show (`| tags: a, b, c)`). A turn that sends
+ * the model no user id shows the user's id among no recalled trace's tags, a trace an earlier turn or an earlier
+ * release tagged with it included. A list that held `tag` alone goes with it; the stored traces are unchanged.
+ *
+ * The block the library's own assembler renders has no such list: its structured line carried up to three tags
+ * through 0.21.7 and carries none now, so this returns that block as it is. A block from a memory manager of a host's
+ * own may still show tags this way, and this keeps the id out of it.
  *
  * @internal
  */
@@ -234,12 +252,12 @@ function withoutListItem(list: string, tag: string): string {
  */
 export class CognitiveMemoryBridge {
   /**
-   * The query, the scopes and whether reconsolidation was skipped for each context {@link assembleContext} returned,
-   * so a hop can ask again as the turn asked.
+   * The query, the scopes, whether reconsolidation was skipped, the turn's time and its person for each context
+   * {@link assembleContext} returned, so a hop can ask again as the turn asked.
    */
   private readonly turns = new WeakMap<
     AssembledMemoryContext,
-    { query: string; scopes: Array<{ scope: MemoryScope; scopeId: string }>; skipReconsolidation: boolean }
+    { query: string; scopes: Array<{ scope: MemoryScope; scopeId: string }>; skipReconsolidation: boolean; at?: number; person?: MemoryBlockPerson }
   >();
 
   /**
@@ -303,9 +321,11 @@ export class CognitiveMemoryBridge {
    *
    * Tags include the message role, active persona ID, current user ID (none on
    * a turn that sends the model no user id), and the task domain. Falsy or
-   * whitespace-only values are filtered out. The
+   * whitespace-only values are filtered out. The role is the first tag. The
    * memory block reads the role tag 'assistant' on a trace with sourceType
-   * 'agent_inference' as the agent's own earlier reply.
+   * 'agent_inference' as the agent's own earlier reply, and the role tag
+   * 'user', the first tag, on a trace with sourceType 'user_statement' as
+   * what the person said.
    *
    * @param role - The conversational role producing the content.
    * @returns A unique array of non-empty tag strings.
@@ -315,7 +335,8 @@ export class CognitiveMemoryBridge {
     const tags = [
       role,
       this.getPersonaId(),
-      // The memory block shows a trace's tags to the model: a turn that sends it no user id tags nothing with one.
+      // A memory block's lines showed a trace's tags to the model through 0.21.7, and a memory manager of a host's own
+      // may still show them: a turn that sends the model no user id tags nothing with one.
       this.withholdsUserId() ? undefined : userCtx?.userId,
       (userCtx as any)?.domain,
     ].filter((value): value is string => typeof value === 'string' && value.trim().length > 0);
@@ -489,7 +510,7 @@ export class CognitiveMemoryBridge {
    * Assembles a cognitive memory context suitable for injection into the LLM prompt.
    *
    * Queries the memory store for relevant traces, assembles them into a text
-   * block within the manager's `recall.budget.totalTokens` (1600 tokens when
+   * block within the manager's `recall.budget.totalTokens` (6400 tokens when
    * unset, the preamble included), and returns the assembled context.
    * Retrieval is limited to the scopes returned by
    * {@link CognitiveMemoryBridge.buildRetrievalScopes}, so a memory backend
@@ -521,15 +542,24 @@ export class CognitiveMemoryBridge {
       }
       // On a souled agent's mind, what the recall reads drifts only where the turn's answer says it may.
       const skipReconsolidation = this.isMindManager() && turn?.soulAnswer?.reconsolidation !== true;
-      // The manager's recall.budget.totalTokens, 1600 when unset: the whole block, its preamble included.
+      // The turn's own time, when it names one: the recall's clock and the block's.
+      const at = turn?.at;
+      // Whose turn it is, so a line of what a person said reads `They said: ` only on that person's turn.
+      const person = this.blockPersonOf(turn);
+      // The manager's recall.budget.totalTokens, 6400 when unset: the whole block, its preamble included.
       const context = await this.cognitiveMemory.assembleForPrompt(
         query,
         recallBudgetTokens(this.recallConfig()),
         this.getPadState(),
-        { scopes, ...(skipReconsolidation ? { skipReconsolidation: true } : {}) },
+        {
+          scopes,
+          ...(skipReconsolidation ? { skipReconsolidation: true } : {}),
+          ...(at !== undefined ? { at } : {}),
+          ...(person ? { person } : {}),
+        },
       );
       // Changed in place: the manager renders this context again for a model hop by the object it returned.
-      context.contextText = this.withUserTagHidden(context.contextText);
+      this.hideUserTag(context);
       if (context.contextText.trim()) {
         // Counts, the retrieval, the reranker and the absent legs; the ids only on the host's ask, the text never.
         // With the capture off, the counts come from the assembler's line report, one entry a trace.
@@ -549,7 +579,7 @@ export class CognitiveMemoryBridge {
           ...(this.recallConfig()?.traceIds === true ? { includedMemoryIds: context.includedMemoryIds } : {}),
         });
       }
-      this.turns.set(context, { query, scopes, skipReconsolidation });
+      this.turns.set(context, { query, scopes, skipReconsolidation, ...(at !== undefined ? { at } : {}), ...(person ? { person } : {}) });
       return context;
     } catch (error: unknown) {
       // The error's class name only: a manager's, a vector store's or a full-text error can quote the turn's words.
@@ -558,14 +588,36 @@ export class CognitiveMemoryBridge {
     }
   }
 
-  /** A memory block as the turn may show it: with no tag that names the user, on a turn that sends the model no user id. */
-  private withUserTagHidden(text: string): string {
-    if (!this.withholdsUserId()) return text;
-    const userId = this.getUserContext()?.userId;
-    return typeof userId === 'string' && userId.trim() ? withoutShownTag(text, userId) : text;
+  /**
+   * Whose turn a block is for, where a learning layer names it: on a turn with no learner the session's scope is
+   * shared by every such turn of the session, so only the turn's own second user (`turnUserId`) is named as the
+   * speaker of a line, and an anonymous turn names no one; a learner's turn reads the learner's own scope. Undefined
+   * with no layer, and on a souled agent's mind, whose traces carry their speaker (`filing.speaker`).
+   */
+  private blockPersonOf(turn?: CognitiveMemoryTurnScope): MemoryBlockPerson | undefined {
+    const learning = turn?.learning;
+    if (!learning || this.isMindManager()) return undefined;
+    return {
+      sharedScope: learning.scopes.learner === 'none',
+      ...(learning.turnUserId ? { turnUserId: learning.turnUserId } : {}),
+    };
   }
 
-  /** The configured budget of the memory block: the manager's `recall.budget.totalTokens`, 1600 when unset. */
+  /** Hide the user's tag from both the delivered block and its recorded entry formatting. */
+  private hideUserTag(context: AssembledMemoryContext): void {
+    if (!this.withholdsUserId()) return;
+    const userId = this.getUserContext()?.userId;
+    if (typeof userId !== 'string' || !userId.trim()) return;
+    context.contextText = withoutShownTag(context.contextText, userId);
+    if (context.renderedRecallSections) {
+      context.renderedRecallSections = context.renderedRecallSections.map(({ header, entries }) => ({
+        header,
+        entries: entries.map((entry) => ({ ...entry, text: withoutShownTag(entry.text, userId) })),
+      }));
+    }
+  }
+
+  /** The configured budget of the memory block: the manager's `recall.budget.totalTokens`, 6400 when unset. */
   public budgetTokens(): number {
     return recallBudgetTokens(this.recallConfig());
   }
@@ -575,8 +627,8 @@ export class CognitiveMemoryBridge {
    * which is never changed. A hop whose budget holds it gets a copy whose capture names the hop; a hop whose budget is
    * smaller gets the block rendered again at `budget.effective`, through the manager's `reassembleForBudget` (no
    * retrieval, no embedding call), else, for a manager without that method, through `assembleForPrompt` again at that
-   * budget with the turn's query and scopes. A `reassembleForBudget` that rejects is not followed by a second recall. A budget whose inputs were not valid leaves the block as it is, with one
-   * `memory.recall.budget_clamped` line (`invalid`); a clamp writes one (`prompt_share` or `zero_remaining`), and a
+   * budget with the turn's query, scopes and time. A `reassembleForBudget` that rejects is not followed by a second recall. A budget whose inputs were not valid leaves the block as it is, with one
+   * `memory.recall.budget_clamped` line (`invalid`); a clamp writes one (`prompt_share`, `fixed_prompt` or `zero_remaining`), and a
    * budget of 0 also one `memory.recall.allocation_exhausted`.
    *
    * @param context - The turn's first rendering.
@@ -615,9 +667,13 @@ export class CognitiveMemoryBridge {
         next = await this.cognitiveMemory.assembleForPrompt(turn.query, budget.effective, this.getPadState(), {
           scopes: turn.scopes,
           ...(turn.skipReconsolidation ? { skipReconsolidation: true } : {}),
+          ...(turn.at !== undefined ? { at: turn.at } : {}),
+          ...(turn.person ? { person: turn.person } : {}),
         });
       }
-      return stamped({ ...next, contextText: this.withUserTagHidden(next.contextText) }, true);
+      const shown = stamped(next, true);
+      this.hideUserTag(shown);
+      return shown;
     } catch (error: unknown) {
       this.addTraceEntry('WARNING', 'Cognitive memory re-render for a model hop failed.', { errorName: errorNameOf(error) });
       return null;
@@ -672,6 +728,7 @@ export class CognitiveMemoryBridge {
         sourceType: options.sourceType,
         tags: options.tags ?? this.buildTags(options.role),
         ...(learning?.turnUserId ? { turnUserId: learning.turnUserId } : {}),
+        ...(options.at !== undefined ? { at: options.at } : {}),
       });
     try {
       if (!learning?.guard) {
@@ -709,7 +766,13 @@ export class CognitiveMemoryBridge {
    * Syncs a full turn's input and output into cognitive memory.
    *
    * - User input (TEXT or MULTIMODAL_CONTENT) is encoded as an episodic
-   *   memory with sourceType 'user_statement'.
+   *   memory with sourceType 'user_statement', under the tags
+   *   {@link CognitiveMemoryBridge.buildTags} gives the role 'user'. A later
+   *   turn's memory block starts the text of its line "They said: ", read
+   *   from the sourceType and the 'user' tag, the first of them, on a turn of
+   *   the person who said it: a turn with no learner reads its session's
+   *   scope, which other people's turns share, so there the line is labelled
+   *   only on the turn of the second user it was filed for.
    * - The assistant's response text is encoded as a semantic memory with
    *   sourceType 'agent_inference', under the tags
    *   {@link CognitiveMemoryBridge.buildTags} gives the role 'assistant'. A
@@ -724,6 +787,8 @@ export class CognitiveMemoryBridge {
    * text, and never rejects. The turn does not wait for it, since the person's write chain can be held by a compile
    * for as long as its model call runs. On any other manager the view is not used, both sides are awaited as described
    * above, and this resolves to undefined.
+   *
+   * Both sides are filed at the turn's own time (`turnInput.metadata.turnTime`) when it names one, and now otherwise.
    *
    * @param turnInput - The turn's input payload.
    * @param responseText - The assistant's generated response text.
@@ -740,7 +805,10 @@ export class CognitiveMemoryBridge {
   ): Promise<{ write: Promise<MemoryWriteRecord> } | undefined> {
     const inputText = this.stringifyTurnContent(turnInput.content);
     const userCtx = this.getUserContext();
-    const filing = learning ? { learning } : {};
+    // The time the turn's words were said, when it names one: both sides are filed at it.
+    const turnTime = turnInput.metadata?.turnTime;
+    const dated = turnTime !== undefined ? { at: turnTime } : {};
+    const filing = learning ? { learning, ...dated } : dated;
     const filesInput =
       inputText !== null &&
       (turnInput.type === GMIInteractionType.TEXT || turnInput.type === GMIInteractionType.MULTIMODAL_CONTENT);
@@ -749,12 +817,12 @@ export class CognitiveMemoryBridge {
       // Both are started here, in order, so the person's chain runs the message before the reply.
       const sides: Array<Promise<MemoryWriteEntry>> = [];
       if (filesInput) {
-        sides.push(this.fileThroughSoul(inputText, { type: 'episodic', sourceType: 'user_statement', role: 'user' }, soul));
+        sides.push(this.fileThroughSoul(inputText, { type: 'episodic', sourceType: 'user_statement', role: 'user', ...dated }, soul));
       }
       // A view whose session decides the reply files the reply the session keeps, which a hook may give a turn whose
       // model wrote nothing.
       if (responseText.trim() || soul.keptReply === true) {
-        sides.push(this.fileThroughSoul(responseText, { type: 'semantic', sourceType: 'agent_inference', role: 'assistant' }, soul));
+        sides.push(this.fileThroughSoul(responseText, { type: 'semantic', sourceType: 'agent_inference', role: 'assistant', ...dated }, soul));
       }
       return { write: memoryWriteRecordOf(sides) };
     }
@@ -824,6 +892,7 @@ export class CognitiveMemoryBridge {
         tags,
         filing: filing.filing,
         ...(filing.turnUserId ? { turnUserId: filing.turnUserId } : {}),
+        ...(options.at !== undefined ? { at: options.at } : {}),
       });
       kept = { text: filing.text, pad: filedPad };
       return trace;

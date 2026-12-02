@@ -24,7 +24,7 @@
  * two writes of one page at once leave one page's chunks; and a SQLite export carries the pages and the registry,
  * which an import brings back and a replace import removes.
  */
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -193,6 +193,102 @@ describe.each(STORES)('conversation scopes on %s', (store) => {
     const recalled = await memory.recall('Zorblat', { scope: 'conversation', scopeId: A });
 
     expect(recalled.map((result) => result.trace.content)).toEqual(['Zorblat is my cat']);
+  });
+
+  it('counts both of two recalls of one trace that overlap and keeps the later access, in each order they record', async () => {
+    const { memory, brain } = await open(store);
+    const MAY_20 = Date.UTC(2023, 4, 20, 10, 0, 0);
+    const MAY_25 = Date.UTC(2023, 4, 25, 10, 0, 0);
+    const MAY_30 = Date.UTC(2023, 4, 30, 10, 0, 0);
+    interface DecayState {
+      accessCount: number;
+      reinforcementInterval: number;
+      nextReinforcementAt?: number;
+    }
+    const accessOf = async (id: string) => {
+      const row = await brain.get<{ last_accessed: number | string | null; retrieval_count: number | string; metadata: unknown }>(
+        'SELECT last_accessed, retrieval_count, metadata FROM memory_traces WHERE brain_id = ? AND id = ?',
+        [brain.brainId, id],
+      );
+      const metadata = (typeof row!.metadata === 'string' ? JSON.parse(row!.metadata) : row!.metadata) as { decay: DecayState };
+      return { lastAccessed: Number(row!.last_accessed), retrievals: Number(row!.retrieval_count), ...metadata.decay };
+    };
+
+    /**
+     * Two recalls of `scopeId`'s trace, at 25 May and at 30 May, that both read the trace before either records its
+     * access; the one at `recordsFirst` records first, and the other only once that one has returned. The recall at
+     * 25 May is started first, and its access update (the brain's one transaction a recall opens) is held; the recall
+     * at 30 May is started once it is held, so it reads the row as filed, and its update is held in turn.
+     */
+    const overlap = async (scopeId: string, recordsFirst: number) => {
+      const transaction = brain.transaction.bind(brain);
+      const releases: Array<() => void> = [];
+      const came = [false, false];
+      const arrived: Array<() => void> = [];
+      const arrivals = [0, 1].map(
+        (position) =>
+          new Promise<void>((resolve) => {
+            arrived[position] = resolve;
+          }),
+      );
+      const held = async (fn: Parameters<Brain['transaction']>[0]): Promise<unknown> => {
+        const position = releases.length;
+        if (position > 1) return transaction(fn);
+        const released = new Promise<void>((resolve) => {
+          releases.push(resolve);
+        });
+        came[position] = true;
+        arrived[position]();
+        await released;
+        return transaction(fn);
+      };
+      const spy = vi.spyOn(brain, 'transaction').mockImplementation(held as never);
+      try {
+        // A recall that returns before its update is held fails here rather than leaving the test waiting.
+        const reached = async (recall: Promise<unknown>, position: number) =>
+          Promise.race([
+            arrivals[position],
+            recall.then(
+              () => {
+                if (!came[position]) throw new Error(`the recall in position ${position} recorded no access`);
+              },
+              (error: unknown) => {
+                if (!came[position]) throw error;
+              },
+            ),
+          ]);
+        const at25 = memory.recall('Zorblat', { scope: 'conversation', scopeId, at: MAY_25 });
+        await reached(at25, 0);
+        const at30 = memory.recall('Zorblat', { scope: 'conversation', scopeId, at: MAY_30 });
+        await reached(at30, 1);
+        const [first, second] = recordsFirst === MAY_25 ? [0, 1] : [1, 0];
+        const recalls = [at25, at30];
+        releases[first]();
+        await recalls[first];
+        releases[second]();
+        return await Promise.all(recalls);
+      } finally {
+        spy.mockRestore();
+        for (const release of releases) release();
+      }
+    };
+
+    const cat = await memory.remember('Zorblat is my cat', { scope: 'conversation', scopeId: A, createdAt: MAY_20 });
+    const dog = await memory.remember('Zorblat is my dog', { scope: 'conversation', scopeId: B, createdAt: MAY_20 });
+    const filed = await accessOf(cat.id);
+
+    for (const results of await overlap(A, MAY_25)) expect(results.map((result) => result.trace.id)).toEqual([cat.id]);
+    for (const results of await overlap(B, MAY_30)) expect(results.map((result) => result.trace.id)).toEqual([dog.id]);
+
+    // Each trace holds both accesses: the later time, two retrievals more than at filing, and the decay state of two.
+    for (const id of [cat.id, dog.id]) {
+      const access = await accessOf(id);
+      expect(access.lastAccessed).toBe(MAY_30);
+      expect(access.retrievals).toBe(filed.retrievals + 2);
+      expect(access.accessCount).toBe(filed.accessCount + 2);
+      expect(access.reinforcementInterval).toBe(filed.reinforcementInterval * 4);
+      expect(access.nextReinforcementAt).toBe(MAY_30 + filed.reinforcementInterval * 4);
+    }
   });
 
   it("deleteScope takes the scope's registry row and leaves the other scope whole", async () => {
@@ -621,6 +717,26 @@ describe.each(STORES)('the compile per scope on %s', (store) => {
     expect(compiledAt.get(B)).toBe(b1.createdAt);
   });
 
+  it("keeps every id that writers at once name for a scope's next compile", async () => {
+    const { memory, brain } = await open(store);
+    await memory.remember('Alice likes tea.', { scope: 'conversation', scopeId: A });
+    const listed = async (): Promise<string[]> => {
+      const row = await brain.get<{ rebuild_sources: string | null }>(
+        'SELECT rebuild_sources FROM memory_scopes WHERE brain_id = ? AND scope = ? AND scope_id = ?',
+        [brain.brainId, 'conversation', A],
+      );
+      return (JSON.parse(row?.rebuild_sources ?? '[]') as string[]).slice().sort();
+    };
+
+    // Three writers at once: none loses an id another added.
+    await Promise.all(['mt-one', 'mt-two', 'mt-three'].map((id) => memory.addRebuildSources(A, [id])));
+    expect(await listed()).toEqual(['mt-one', 'mt-three', 'mt-two']);
+
+    // Once more, onto a list that holds ids already: each id once.
+    await Promise.all(['mt-two', 'mt-four'].map((id) => memory.addRebuildSources(A, [id])));
+    expect(await listed()).toEqual(['mt-four', 'mt-one', 'mt-three', 'mt-two']);
+  });
+
   it('two compiles at once send the traces of a scope to the model once', async () => {
     const { memory } = await open(store);
     let release!: () => void;
@@ -860,6 +976,49 @@ describe.each(STORES)('the compile per scope on %s', (store) => {
     const merged = prompts.join('\n');
     expect(merged).toContain('Alice keeps a kestrel.');
     expect(merged).toContain('Alice likes tea.');
+  });
+
+  it("a trace filed at a past time it names, while its write is still being made, holds back no other scope's compile", async () => {
+    const { memory } = await open(store);
+    const prompts = attachRows(memory);
+    await memory.remember('Bob plays cello.', { scope: 'conversation', scopeId: B });
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let entered!: () => void;
+    const embedding = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    // Alice's trace, dated in May 2023 (an import of an old conversation), waits in its embedding.
+    const facade = memory as unknown as { _embeddingBlobOf: (text: string) => Promise<unknown> };
+    const embed = facade._embeddingBlobOf.bind(memory);
+    facade._embeddingBlobOf = async (text: string) => {
+      if (text.includes('kestrel')) {
+        entered();
+        await gate;
+      }
+      return embed(text);
+    };
+    const dated = memory.remember('Alice keeps a kestrel.', {
+      scope: 'conversation',
+      scopeId: A,
+      createdAt: Date.UTC(2023, 4, 20, 10, 0, 0),
+    });
+    try {
+      await embedding;
+      // Bob's compile reads his trace, stored now, though Alice's write named an earlier time and is not stored yet.
+      const result = await memory.compileWiki({ scopes: [B] });
+      expect(result.tracesConsumed).toBe(1);
+      expect(prompts.join('\n')).toContain('Bob plays cello.');
+    } finally {
+      release();
+      await dated;
+    }
+
+    // Alice's key has never been compiled: its first compile reads her trace.
+    await memory.compileWiki({ scopes: [A] });
+    expect(prompts.join('\n')).toContain('Alice keeps a kestrel.');
   });
 });
 

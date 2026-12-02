@@ -40,7 +40,16 @@
  * agent's own earlier reply: a GMI files each reply so. The block shows it as
  * a past exchange in the agent's words, never as a fact: as an episodic trace
  * whose content starts `You said: `, in Recent Experiences (in a hybrid block,
- * the one recall section), and the same way as the involuntary memory.
+ * the one recall section), and the same way as the involuntary memory. The
+ * line of what the person said (sourceType `user_statement` whose first tag
+ * is the role `user`) starts its text `They said: ` when the words are the
+ * person's of the turn the block is for (`MemoryAssemblerInput.person`); no
+ * other line carries a speaker.
+ *
+ * The preamble says how to use each kind of memory, and when to answer from
+ * memory: when the person asks about something they told the agent or that
+ * happened between them. Neither it nor a section header forbids listing or
+ * naming a memory.
  *
  * @module agentos/memory/prompt/MemoryPromptAssembler
  */
@@ -49,6 +58,7 @@ import type {
   MemoryBudgetAllocation,
   AssembledLineOutcome,
   AssembledMemoryContext,
+  MemoryBlockPerson,
   MemoryTrace,
   ScoredMemoryTrace,
 } from '../types.js';
@@ -59,6 +69,7 @@ import {
   formatMemoryTrace,
   memoryTraceLineLength,
   sliceWholeCodePoints,
+  type FormatMemoryTraceOptions,
   type FormattingStyle,
 } from './MemoryFormatters.js';
 
@@ -108,9 +119,17 @@ function selectFormattingStyle(traits: HexacoTraits): FormattingStyle {
  * each memory type differently in its response.
  *
  * This preamble is critical for memory-aware behavior. Without it,
- * LLMs treat all memory sections as flat context and may announce
- * facts, list memories, or state relationships explicitly — all of
- * which feel unnatural.
+ * LLMs treat all memory sections as flat context.
+ *
+ * It holds one rule on answering from memory, written as a condition: when
+ * the person asks about something they told the agent or that happened
+ * between them, answer from the memories, the newest when two disagree, and
+ * say you do not remember only when nothing there answers. On every other
+ * turn the memories shape the reply. Through 0.21.7 the preamble said "Don't
+ * announce" and "Never list" instead, words that also covered a turn in which
+ * the person asks for what they told the agent. With the rule the preamble is
+ * no longer than it was: 188 tokens of four characters in the structured
+ * style, 189 in the narrative, 193 in the emotional.
  *
  * Personality variants add style-specific guidance:
  * - Structured (high conscientiousness): logical, organized references
@@ -133,12 +152,12 @@ function buildMemoryPreamble(traits: HexacoTraits): string {
   return `## How To Use Your Memories
 
 - **Working Memory**: Reference directly — this is your active context.
-- **Semantic Recall** (facts): Background truth. Don't announce — let it shape responses naturally.
-- **Episodic Memories** (experiences): Weave in naturally. Never list.
+- **Semantic Recall** (facts) and **Episodic Memories** (experiences): Let them shape replies naturally.
+- **When they ask** about something they told you or that happened between you, answer from these memories, the newest when two disagree. Say you do not remember only when nothing here answers.
 - **Prospective Alerts** (reminders): Act on these. Bring up naturally.
-- **Relational Signals** (trust/bonds): Modulate TONE, not words. Never state explicitly.
-- **Graph Associations** (connected memories): Use for richer context and connection depth.
-- **Partial Memories** (feeling-of-knowing): Express uncertainty naturally — "I feel like we talked about..."
+- **Relational Signals** (trust/bonds): Modulate TONE, not words.
+- **Graph Associations**: Use for depth.
+- **Partial Memories**: Express uncertainty naturally.
 ${styleGuidance}`;
 }
 
@@ -176,7 +195,9 @@ export interface MemoryAssemblerInput {
   /**
    * Scored semantic/episodic traces from retrieval. Episodic traces are shown in Recent Experiences, the others in
    * Relevant Memories; a trace with sourceType `agent_inference` and the tag `assistant` (the agent's own reply) is
-   * shown as an episodic one whose content starts `You said: `.
+   * shown as an episodic one whose content starts `You said: `, and the line of a trace with sourceType
+   * `user_statement` whose first tag is `user` (what the person said) starts its text `They said: ` when the words
+   * are the person's of this turn ({@link MemoryAssemblerInput.person}).
    */
   retrievedTraces?: ScoredMemoryTrace[];
   /**
@@ -210,6 +231,20 @@ export interface MemoryAssemblerInput {
   graphContext?: (string | MemoryGraphAssociation)[];
   /** Observation notes (Batch 2). */
   observationNotes?: string[];
+  /** Keep the rendered recall entries for the turn's opt-in receipt. @internal */
+  captureRecallEntries?: boolean;
+  /**
+   * The time each line's age is measured from, in Unix milliseconds; unset is `Date.now()` at the call. The memory
+   * manager sets it to a recall's `at`, and a rendering again of the same input for a smaller budget keeps it.
+   */
+  now?: number;
+  /**
+   * Whose turn the block is for ({@link MemoryBlockPerson}): a person's line starts `They said: ` only when its words
+   * are this turn's person's. The memory manager sets it from a recall's `person`, and a rendering again of the same
+   * input for a smaller budget keeps it. Unset: a trace filed for a second user (`turnUserId`) carries no label, and
+   * what the person said otherwise does.
+   */
+  person?: MemoryBlockPerson;
   /** Persistent markdown memory (MEMORY.md contents). */
   persistentMemoryText?: string;
 
@@ -253,22 +288,34 @@ export const MEMORY_BUDGET_SPILL_ORDER: readonly Exclude<keyof MemoryBudgetAlloc
   'observationNotes',
 ];
 
+/**
+ * The heading of each section. Code and hosts find the block and its sections by the names (`## Relevant Memories`,
+ * `## Recent Experiences`), which never change; the words in parentheses are guidance to the model. Through 0.21.7 the
+ * recall headings read "don't announce" and "never list"; they say to answer from the memories when the person asks
+ * instead, each at the length it had, so a block's budget arithmetic is what it was.
+ */
 const HEADERS: Record<SectionKey, string> = {
   persistentMemory: '## Persistent Memory\n',
   workingMemory: '## Active Context (in focus — reference directly)',
-  semanticRecall: "## Relevant Memories (facts — use as background truth, don't announce)",
-  recentEpisodic: '## Recent Experiences (events — weave in naturally, never list)',
+  semanticRecall: '## Relevant Memories (facts — use as background; answer when they ask)',
+  recentEpisodic: '## Recent Experiences (events — weave in; answer when they ask)',
   prospectiveAlerts: '## Reminders (act on these — bring up naturally)',
   graphAssociations: '## Related Context (connected memories — use for depth)',
   observationNotes: '## Observations',
 };
 
 /** The header of the one recall section a hybrid block shows in place of Relevant Memories and Recent Experiences. */
-const RECALL_HEADER = "## Relevant Memories (facts and past events, most relevant first — use as background, don't announce)";
+const RECALL_HEADER = '## Relevant Memories (facts and past events, most relevant first — for context; answer when they ask)';
 
 const PERSISTENT_TRUNCATED_MARKER = '\n<!-- truncated -->';
 const INVOLUNTARY_HEADER = '## Something This Reminds Me Of';
 const INVOLUNTARY_PREFIX = '[spontaneous memory] ';
+const MEMORY_BLOCK_HEADERS = new Set([
+  ...Object.values(HEADERS).map((header) => header.trimEnd()),
+  RECALL_HEADER,
+  INVOLUNTARY_HEADER,
+  '## How To Use Your Memories',
+]);
 
 /**
  * Sections are joined with a blank line; each section is charged for the two
@@ -368,6 +415,94 @@ function sectionText(section: Section): string {
 }
 
 /**
+ * Finds the original trace IDs with an unambiguous, unchanged entry in the sent memory sections.
+ *
+ * A block that reaches the model whole, on lines of its own, shows every entry it rendered, two identical entries
+ * included. The rest of the text is read line by line: under a memory section's header, a complete rendered entry of
+ * that section is matched first, longest first, so a rule or a heading inside a multiline entry is never read as the
+ * end of its section. Read that way, an entry counts when it is its section's only rendering of that text and the text
+ * was sent once.
+ *
+ * @internal
+ */
+export function shownRecallTraceIds(context: AssembledMemoryContext, textParts: readonly string[]): Set<string> {
+  const block = context.contextText.trim();
+  const rendered = context.renderedRecallSections;
+  // Managers with a custom assembler can still report IDs when their entire block survives.
+  if (!rendered) {
+    return block && textParts.some((text) => text.includes(block))
+      ? new Set(context.shownTexts?.map(({ id }) => id))
+      : new Set();
+  }
+
+  // The block sent whole, wherever it sits: the application note's opening line and the person's words, or other
+  // retrieved context after a horizontal rule, can stand around it.
+  let intactBlocks = 0;
+  const rest = textParts.map((text) => {
+    if (!block) return text;
+    let kept = '';
+    let from = 0;
+    let at = text.indexOf(block);
+    while (at >= 0) {
+      const end = at + block.length;
+      if ((at === 0 || text[at - 1] === '\n') && (end === text.length || text[end] === '\n')) {
+        intactBlocks += 1;
+        kept += `${text.slice(from, at)}\n`;
+        from = end;
+        at = text.indexOf(block, end);
+      } else {
+        at = text.indexOf(block, at + 1);
+      }
+    }
+    return kept + text.slice(from);
+  });
+
+  const entryTexts = new Map(rendered.map(({ header, entries }) => [
+    header,
+    [...new Set(entries.map(({ text }) => text).filter(Boolean))].sort((a, b) => b.length - a.length),
+  ]));
+  const sent = new Map<string, Map<string, number>>();
+  for (const text of rest) {
+    let header: string | undefined;
+    for (let start = 0; start < text.length;) {
+      const texts = header === undefined ? undefined : entryTexts.get(header);
+      const entry = texts?.find((candidate) =>
+        text.startsWith(candidate, start) && (start + candidate.length === text.length || text[start + candidate.length] === '\n'),
+      );
+      if (entry !== undefined) {
+        const counts = sent.get(header!) ?? new Map<string, number>();
+        counts.set(entry, (counts.get(entry) ?? 0) + 1);
+        sent.set(header!, counts);
+        start += entry.length + 1;
+        continue;
+      }
+      const newline = text.indexOf('\n', start);
+      const end = newline < 0 ? text.length : newline;
+      const line = text.slice(start, end);
+      if (MEMORY_BLOCK_HEADERS.has(line)) header = line;
+      // The application note can carry retrieved context after the memory block, separated by a horizontal rule.
+      else if (line === '---' && start >= 2 && text.startsWith('\n\n', start - 2) && text.startsWith('\n\n', end)) header = undefined;
+      start = end + 1;
+    }
+  }
+
+  const shown = new Set<string>();
+  for (const { header, entries } of rendered) {
+    const originals = new Map<string, number>();
+    for (const { text } of entries) originals.set(text, (originals.get(text) ?? 0) + 1);
+    const counts = sent.get(header);
+    for (const { id, text } of entries) {
+      if (id === undefined) continue;
+      // Outside the whole block: a copy a hook added, or the entry itself when the block was changed.
+      const copies = counts?.get(text) ?? 0;
+      const unambiguous = intactBlocks === 1 ? copies === 0 : intactBlocks === 0 && originals.get(text) === 1 && copies === 1;
+      if (unambiguous) shown.add(id);
+    }
+  }
+  return shown;
+}
+
+/**
  * Spends up to `budgetTokens` on `section`, counting what it already shows, in rank order, and keeps every line it
  * shows. A candidate it does not show is added whole when it fits what is left; one that does not fit is cut to fit
  * when it has a cut form (persistent memory's text alone), and otherwise skipped for the later ones, or ends the
@@ -455,16 +590,19 @@ interface InvoluntarySection {
   id: string;
 }
 
+/** What every trace line of one block is rendered with: the time ages are measured from and the turn's person. */
+type LineOptions = Pick<FormatMemoryTraceOptions, 'now' | 'person'>;
+
 /** The involuntary-recall section for `trace` within `budgetTokens`, its line whole, or null when the whole line does not fit. */
 function renderInvoluntary(
   trace: MemoryTrace,
   style: FormattingStyle,
-  now: number,
+  lineOptions: LineOptions,
   budgetTokens: number,
 ): InvoluntarySection | null {
   const roomChars = budgetTokens * 4 - INVOLUNTARY_OVERHEAD_CHARS;
-  if (roomChars <= 0 || memoryTraceLineLength(trace, style, { now }) > roomChars) return null;
-  const line = formatMemoryTrace(trace, style, { now });
+  if (roomChars <= 0 || memoryTraceLineLength(trace, style, lineOptions) > roomChars) return null;
+  const line = formatMemoryTrace(trace, style, lineOptions);
   const text = `${INVOLUNTARY_HEADER}\n${INVOLUNTARY_PREFIX}${line}`;
   return { text, tokens: Math.ceil((SECTION_SEPARATOR_CHARS + text.length) / 4), id: trace.id };
 }
@@ -531,7 +669,10 @@ function renderInvoluntary(
  * starts `You said: `: in Recent Experiences, or in a hybrid block's one
  * recall section, and reported under the section that shows it. The
  * involuntary memory is shown the same way. Every other trace is shown as it
- * is, an `agent_inference` trace without the tag among them.
+ * is, an `agent_inference` trace without the tag among them; the line of what
+ * the person said (sourceType `user_statement` whose first tag is `user`)
+ * starts its text `They said: `, in its own section, when the words are the
+ * person's of this turn (`input.person`).
  */
 export function assembleMemoryContext(input: MemoryAssemblerInput): AssembledMemoryContext {
   return assemble(input, true);
@@ -575,7 +716,8 @@ function assemble(input: MemoryAssemblerInput, secondPass: boolean): AssembledMe
 
   const budget = Number.isFinite(input.totalTokenBudget) ? Math.max(0, Math.floor(input.totalTokenBudget)) : 0;
   const style = selectFormattingStyle(input.traits);
-  const now = Date.now();
+  const now = input.now ?? Date.now();
+  const lineOptions: LineOptions = { now, ...(input.person ? { person: input.person } : {}) };
 
   let totalTokens = 0;
 
@@ -613,7 +755,7 @@ function assemble(input: MemoryAssemblerInput, secondPass: boolean): AssembledMe
     involuntaryTrace = picked ? asShownInMemoryBlock(picked) : null;
     if (involuntaryTrace) {
       involuntaryOffered = Math.floor(afterPreamble * INVOLUNTARY_MAX_SHARE);
-      involuntary = renderInvoluntary(involuntaryTrace, style, now, involuntaryOffered);
+      involuntary = renderInvoluntary(involuntaryTrace, style, lineOptions, involuntaryOffered);
     }
   }
   const available = afterPreamble - (involuntary?.tokens ?? 0);
@@ -632,7 +774,7 @@ function assemble(input: MemoryAssemblerInput, secondPass: boolean): AssembledMe
     traces.length === 0
       ? 0
       : traces.reduce(
-          (n, trace) => n + 1 + memoryTraceLineLength(trace, style, { now }),
+          (n, trace) => n + 1 + memoryTraceLineLength(trace, style, lineOptions),
           SECTION_SEPARATOR_CHARS + header.length,
         );
 
@@ -667,8 +809,8 @@ function assemble(input: MemoryAssemblerInput, secondPass: boolean): AssembledMe
   /** A retrieved trace's line in `style`, shown whole or not at all. */
   const traceLine = (trace: ScoredMemoryTrace): Candidate => ({
     id: trace.id,
-    length: memoryTraceLineLength(trace, style, { now }),
-    whole: () => formatMemoryTrace(trace, style, { now }),
+    length: memoryTraceLineLength(trace, style, lineOptions),
+    whole: () => formatMemoryTrace(trace, style, lineOptions),
   });
   const sections: Record<SectionKey, Section> = {
     persistentMemory: createSection(HEADERS.persistentMemory, pmText ? [persistentLine(pmText)] : []),
@@ -741,7 +883,7 @@ function assemble(input: MemoryAssemblerInput, secondPass: boolean): AssembledMe
       !shownIds(sections.graphAssociations).includes(involuntaryTrace.id)
     ) {
       involuntaryOffered = Math.max(involuntaryOffered, spare);
-      involuntary = renderInvoluntary(involuntaryTrace, style, now, spare);
+      involuntary = renderInvoluntary(involuntaryTrace, style, lineOptions, spare);
     }
   }
 
@@ -758,6 +900,20 @@ function assemble(input: MemoryAssemblerInput, secondPass: boolean): AssembledMe
     blocks.push(involuntary.text);
     totalTokens += involuntary.tokens;
     includedIds.push(involuntary.id);
+  }
+
+  const renderedRecallSections: AssembledMemoryContext['renderedRecallSections'] = input.captureRecallEntries
+    ? MEMORY_LINE_SECTIONS.flatMap((key) => {
+        const { header, shown, candidates } = sections[key];
+        const entries = shown.flatMap((line, index) => line ? [{ id: candidates[index].id, text: line.text }] : []);
+        return entries.length > 0 ? [{ header, entries }] : [];
+      })
+    : undefined;
+  if (renderedRecallSections && involuntary) {
+    renderedRecallSections.push({
+      header: INVOLUNTARY_HEADER,
+      entries: [{ id: involuntary.id, text: involuntary.text.slice(INVOLUNTARY_HEADER.length + 1) }],
+    });
   }
 
   // --- What became of each line that shows a memory ---
@@ -789,7 +945,7 @@ function assemble(input: MemoryAssemblerInput, secondPass: boolean): AssembledMe
     }
   }
   if (involuntaryTrace && !reported.has(involuntaryTrace.id)) {
-    const tokens = lineTokens(INVOLUNTARY_PREFIX.length + memoryTraceLineLength(involuntaryTrace, style, { now }));
+    const tokens = lineTokens(INVOLUNTARY_PREFIX.length + memoryTraceLineLength(involuntaryTrace, style, lineOptions));
     lineOutcomes.push(
       involuntary
         ? { id: involuntaryTrace.id, section: 'involuntary', outcome: 'included', tokens }
@@ -810,5 +966,6 @@ function assemble(input: MemoryAssemblerInput, secondPass: boolean): AssembledMe
     allocation: pooled ? { ...effective, recall: effective.semanticRecall, semanticRecall: 0, recentEpisodic: 0 } : effective,
     includedMemoryIds: includedIds,
     lineOutcomes,
+    ...(renderedRecallSections ? { renderedRecallSections } : {}),
   };
 }

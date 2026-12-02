@@ -7,11 +7,19 @@
 import type { ManagerRecallConfig } from '../../core/config.js';
 import { recallLog } from './log.js';
 
-/** The memory block's budget, in tokens, when no `recall.budget.totalTokens` is set: what the GMI's memory bridge asked for before the setting existed. */
-export const DEFAULT_RECALL_BUDGET_TOKENS = 1600;
+/**
+ * The memory block's budget, in tokens, when no `recall.budget.totalTokens` is set. A model whose retrieved-context
+ * share ({@link PROMPT_CONTEXT_SHARE} of its context) holds less is sent a smaller block ({@link effectiveRecallBudget}):
+ * the whole 6,400 reaches a model of 32,000 tokens of context or more, on a turn with no other retrieved context whose
+ * fixed parts leave 6,400 tokens of that context: the system prompt, the current turn's messages, the note's frame line
+ * and the host's note, the tool schemas the request carries, the turn's response schema as its instruction or its
+ * payload, a response format the turn forwards, and the request's passthrough parameters.
+ */
+export const DEFAULT_RECALL_BUDGET_TOKENS = 6400;
 
 const CAPTURE_MODES: readonly unknown[] = ['off', 'metadata', 'metadata+stream', 'metadata+text'];
 const RETRIEVAL_MODES: readonly unknown[] = ['dense', 'hybrid'];
+const ORDERS: readonly unknown[] = ['cognitive', 'relevance'];
 /** The hybrid recall's constants that count candidates, so must be whole numbers from 1 to {@link MAX_RECALL_COUNT}. */
 const COUNT_CONSTANTS: readonly string[] = ['topK', 'recentTopK', 'overFetch'];
 /** The names of the hybrid recall's constants (`RECALL_CONSTANTS`). */
@@ -24,8 +32,8 @@ export type RecallOptionRejection = 'conflict' | 'unsupported_provider' | 'unsup
 
 /**
  * A recall setting refused at construction. `option` is the field under `memory.recall` (`budget.totalTokens`,
- * `budget`, `capture`, `retrieval`, `rerank` and its fields such as `rerank.revision`, a manager's `constants`), or
- * `recall` for the setting itself.
+ * `budget`, `capture`, `retrieval`, `order`, `rerank` and its fields such as `rerank.revision`, a manager's
+ * `constants`), or `recall` for the setting itself.
  */
 export class RecallOptionError extends Error {
   constructor(
@@ -125,7 +133,7 @@ function assertRerankSetting(rerank: unknown, where: string): void {
 
 /**
  * Checks a recall setting's values: the setting and its `budget` objects, `budget.totalTokens` an integer of at least
- * 0, `capture` one of its four modes, `retrieval` `'dense'` or `'hybrid'`, `rerank` `'none'` or a `local` or `llm`
+ * 0, `capture` one of its four modes, `retrieval` `'dense'` or `'hybrid'`, `order` `'cognitive'` or `'relevance'`, `rerank` `'none'` or a `local` or `llm`
  * setting with its fields (a non-blank `model`; `local`'s `revision`, a whole commit id in lower case; `llm`'s `invoke`;
  * `timeoutMs` and `maxCandidates` positive integers, `timeoutMs` at most 2,147,483,647), and a manager's `constants` an object of the hybrid recall's constants by name,
  * each a finite number of at least 0, `topK`, `recentTopK` and `overFetch` integers from 1 to 1,000, and
@@ -140,7 +148,7 @@ export function assertRecallConfig(recall: ManagerRecallConfig | null | undefine
   if (recall == null) return;
   // A JavaScript caller's `recall: 'off'` or `budget: 2400` would otherwise read as unset and build on the defaults.
   if (!isSettingsObject(recall)) {
-    rejectRecallOption('recall', 'invalid_value', `${where}: memory.recall must be an object ({ budget?, capture?, retrieval?, rerank? }).`);
+    rejectRecallOption('recall', 'invalid_value', `${where}: memory.recall must be an object ({ budget?, capture?, retrieval?, order?, rerank? }).`);
   }
   const budget: unknown = recall.budget;
   if (budget != null && !isSettingsObject(budget)) {
@@ -155,6 +163,9 @@ export function assertRecallConfig(recall: ManagerRecallConfig | null | undefine
   }
   if (recall.retrieval != null && !RETRIEVAL_MODES.includes(recall.retrieval)) {
     rejectRecallOption('retrieval', 'invalid_value', `${where}: memory.recall.retrieval must be 'dense' or 'hybrid'.`);
+  }
+  if (recall.order != null && !ORDERS.includes(recall.order)) {
+    rejectRecallOption('order', 'invalid_value', `${where}: memory.recall.order must be 'cognitive' or 'relevance'.`);
   }
   assertRerankSetting(recall.rerank, where);
   const memoryQuestion: unknown = recall.memoryQuestion;
@@ -204,18 +215,35 @@ export function recallBudgetTokens(recall: ManagerRecallConfig | null | undefine
  */
 export const PROMPT_CONTEXT_SHARE = 0.2;
 
-/** The memory block's budget on one model: what was asked for, what the model's share leaves, and why they differ. */
+/**
+ * The memory block's budget on one model: what was asked for, what the model's share and the prompt's fixed parts
+ * leave, and why they differ.
+ */
 export interface EffectiveRecallBudget {
   /** The configured budget (`recall.budget.totalTokens`). */
   requested: number;
   /** The budget the block is rendered in on this model: never above `requested`, never below 0. */
   effective: number;
-  /** Set when `effective` is below `requested`: `zero_remaining` when nothing is left, `prompt_share` otherwise. */
-  clampReason?: 'prompt_share' | 'zero_remaining';
+  /**
+   * Set when `effective` is below `requested`: `zero_remaining` when nothing is left; otherwise `fixed_prompt` when
+   * what the prompt's fixed parts leave of the model's context is the smaller bound, and `prompt_share` when what is
+   * left of the share is.
+   */
+  clampReason?: 'prompt_share' | 'fixed_prompt' | 'zero_remaining';
   /** The model's retrieved-context share, in tokens. */
   promptShareTokens?: number;
   /** The turn's other retrieved context, in tokens, which the share holds first. */
   otherContextTokens?: number;
+  /**
+   * The parts of the request that are never reduced, in tokens, when the caller counted them: the prompt's fixed parts
+   * and what the request carries beside the prompt (the reservation).
+   */
+  fixedPromptTokens?: number;
+  /**
+   * How many tokens the prompt engine counts for one of the block's own on this model, when that is more than 1: what
+   * the fixed parts leave is divided by it, so the block fits there by the engine's count too.
+   */
+  blockTokenRate?: number;
   /**
    * An input was not a finite number of at least 0 (the context size: above 0), so the clamp was skipped and
    * `effective` is `requested`.
@@ -224,24 +252,69 @@ export interface EffectiveRecallBudget {
 }
 
 /**
- * The memory block's budget on one model: the smaller of the configured budget and what is left of the model's
+ * The memory block's budget on one model: the smallest of the configured budget, what is left of the model's
  * retrieved-context share ({@link PROMPT_CONTEXT_SHARE} of `contextTokens`, floored) after the turn's RAG and
- * long-term-memory text. Never below 0.
+ * long-term-memory text, and, when `fixedPromptTokens` is given, what the prompt's fixed parts leave of the model's
+ * context (`contextTokens - fixedPromptTokens`, divided by `blockTokenRate` when that is above 1, floored). Never
+ * below 0.
+ *
+ * The fixed parts are the ones no step of the prompt's budget reduces: the system prompt, the current turn's messages,
+ * the note's frame line and the host's note, and what the request carries beside the prompt, which the prompt is built
+ * with as its reservation (`PromptComponents.reservedTokens`): the tool schemas, where the request carries them, the
+ * turn's response schema as its instruction or its payload, a forwarded response format and the request's passthrough
+ * parameters (`customModelParams`). The memory block is never reduced either, so without this bound a block that fits
+ * the share can still take the request past the model's context.
+ *
+ * The block's budget is in the assembler's tokens (four characters each) and the fixed parts are in the prompt
+ * engine's, which on some model ids counts fewer characters a token: 3.8 for PromptEngine on an id containing
+ * `gpt-4`, so 1,000 of the block's tokens read 1,053 there. `blockTokenRate` is that ratio (1.053). Dividing what the
+ * fixed parts leave by it gives a budget whose block the engine counts within what is left. A rate of 1 or less
+ * changes nothing: the block is never given more than what is left.
  *
  * @param i.totalTokens - The configured budget.
  * @param i.contextTokens - The model's context size as PromptEngine budgets it (`optimalContextTokens`, else `maxContextTokens`).
  * @param i.otherContextTokens - The tokens of the turn's other retrieved context.
+ * @param i.fixedPromptTokens - The tokens of the request's fixed parts, the reservation among them, as the prompt
+ *   engine counts them. Unset, the context bound is not applied.
+ * @param i.blockTokenRate - The prompt engine's count of one of the block's tokens on this model. Unset, not a finite
+ *   number, or at most 1, it is taken as 1.
  * @returns The budget, with `invalid` set when an input was not a finite number in range.
  */
-export function effectiveRecallBudget(i: { totalTokens: number; contextTokens: number; otherContextTokens: number }): EffectiveRecallBudget {
+export function effectiveRecallBudget(i: {
+  totalTokens: number;
+  contextTokens: number;
+  otherContextTokens: number;
+  fixedPromptTokens?: number;
+  blockTokenRate?: number;
+}): EffectiveRecallBudget {
   const inRange = (n: number): boolean => typeof n === 'number' && Number.isFinite(n) && n >= 0;
-  if (!inRange(i.totalTokens) || !inRange(i.otherContextTokens) || !inRange(i.contextTokens) || i.contextTokens === 0) {
+  const fixedPromptTokens = i.fixedPromptTokens ?? undefined;
+  if (
+    !inRange(i.totalTokens) ||
+    !inRange(i.otherContextTokens) ||
+    !inRange(i.contextTokens) ||
+    i.contextTokens === 0 ||
+    (fixedPromptTokens !== undefined && !inRange(fixedPromptTokens))
+  ) {
     return { requested: i.totalTokens, effective: i.totalTokens, invalid: true };
   }
   const promptShareTokens = Math.floor(PROMPT_CONTEXT_SHARE * i.contextTokens);
-  const effective = Math.max(0, Math.min(i.totalTokens, promptShareTokens - i.otherContextTokens));
-  const budget: EffectiveRecallBudget = { requested: i.totalTokens, effective, promptShareTokens, otherContextTokens: i.otherContextTokens };
-  if (effective < i.totalTokens) budget.clampReason = effective === 0 ? 'zero_remaining' : 'prompt_share';
+  const shareLeft = promptShareTokens - i.otherContextTokens;
+  const rate = i.blockTokenRate;
+  const blockTokenRate = typeof rate === 'number' && Number.isFinite(rate) && rate > 1 ? rate : 1;
+  const contextLeft = fixedPromptTokens === undefined ? Number.POSITIVE_INFINITY : Math.floor((i.contextTokens - fixedPromptTokens) / blockTokenRate);
+  const effective = Math.max(0, Math.min(i.totalTokens, shareLeft, contextLeft));
+  const budget: EffectiveRecallBudget = {
+    requested: i.totalTokens,
+    effective,
+    promptShareTokens,
+    otherContextTokens: i.otherContextTokens,
+    ...(fixedPromptTokens !== undefined ? { fixedPromptTokens } : {}),
+    ...(fixedPromptTokens !== undefined && blockTokenRate > 1 ? { blockTokenRate } : {}),
+  };
+  if (effective < i.totalTokens) {
+    budget.clampReason = effective === 0 ? 'zero_remaining' : contextLeft < shareLeft ? 'fixed_prompt' : 'prompt_share';
+  }
   return budget;
 }
 

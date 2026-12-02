@@ -429,7 +429,10 @@ export interface CognitiveRetrievalOptions {
    */
   usableFor?: TrustCapability | TrustCapability[];
   timeRange?: { after?: number; before?: number };
-  /** If true, skip emotional congruence bias (useful for factual lookups). */
+  /**
+   * If true, skip emotional congruence bias (useful for factual lookups). Unset, a recall whose manager sets
+   * `recall.order: 'relevance'` reads it as true in its dense leg.
+   */
   neutralMood?: boolean;
   /**
    * If true, the traces this call reads are not reconsolidated: their emotional context stays as stored and no drift
@@ -469,7 +472,12 @@ export interface CognitiveRetrievalOptions {
    * keys fall back to {@link DEFAULT_SCORING_WEIGHTS}. Useful for
    * ablation studies (zero one weight at a time and measure
    * Δaccuracy) and for A/B testing alternate weight configurations
-   * without mutating global defaults.
+   * without mutating global defaults. The store's ranking and the
+   * memory graph's re-score of the traces its activation reaches both
+   * read them. Unset, a recall whose manager sets
+   * `recall.order: 'relevance'` ranks its dense leg on similarity
+   * alone; a call's own weights win over that order, which still sets `neutralMood: true` unless the call sets
+   * `neutralMood` itself.
    */
   scoringWeights?: Partial<import('./decay/RetrievalPriorityScorer.js').ScoringWeights>;
   /**
@@ -487,6 +495,44 @@ export interface CognitiveRetrievalOptions {
    * accessed or focused in working memory.
    */
   supplied?: Array<{ id: string; text: string; scope: { scope: MemoryScope; scopeId: string }; score?: number; createdAt?: number }>;
+  /**
+   * When the question was asked, in Unix milliseconds; unset is `Date.now()`. A host that replays a past conversation
+   * passes each turn's own time. The recall reads it as its clock: the store's scoring (strength and recency) and its
+   * tip-of-the-tongue check, hybrid's legs and the time of a supplied candidate with no `createdAt`, the dense leg's
+   * trust-policy check (`usableFor`), the access it records on its five best traces, and, in `assembleForPrompt()`,
+   * the age of every line of the block (kept for a rendering again at a smaller budget). An access at a time before a
+   * trace's last access leaves `lastAccessedAt` where it is, so a replay never moves a trace's clock back; its
+   * strength at that time reads no decay. `updatedAt`, timings, working memory, prospective memory and the mechanisms
+   * stay on the wall clock. A value that is not a finite number is refused with a `TypeError` naming `at`, and one
+   * that is not a whole number of milliseconds, is at or before the epoch, or lies more than a day after the wall
+   * clock with a `RangeError` naming it: a recall at a far-future time would set its traces' last access there, for
+   * good. A memory filed at a time after this one reads as ahead of it in the block (`in 5d, 2023-05-30`).
+   */
+  at?: number;
+  /**
+   * Whose turn the block of `assembleForPrompt()` is for, which decides the lines that may say `They said: `
+   * ({@link MemoryBlockPerson}); kept for a rendering again at a smaller budget. A GMI's memory bridge sets it on every
+   * turn of a learning layer. `retrieve()` does not read it. Unset: a trace filed for a second user (`turnUserId`)
+   * carries no label, and what the person said otherwise does.
+   */
+  person?: MemoryBlockPerson;
+}
+
+/**
+ * Whose turn a memory block is rendered for. A line of what a person said (sourceType `user_statement`, first tag
+ * `user`) starts `They said: ` only when the words are this turn's person's: a trace filed for a second user
+ * (`MemoryTrace.turnUserId`) only when `turnUserId` names that user, and, where `sharedScope` is true, a trace with
+ * no second user on no turn.
+ */
+export interface MemoryBlockPerson {
+  /**
+   * True when the turn reads a user scope that more than one person's turns file under: a learning layer's turn with
+   * no learner, which files and reads under its session's form. An anonymous turn there, and the session's own user's
+   * turn once its learner is off, file their words with no second user, so such words are labelled on no turn.
+   */
+  sharedScope: boolean;
+  /** The turn's own user where the turn names one apart from the scope's learner: the learning layer's `turnUserId`. */
+  turnUserId?: string;
 }
 
 export interface ScoredMemoryTrace extends MemoryTrace {
@@ -699,6 +745,8 @@ export interface AssembledMemoryContext {
   capture?: import('../retrieval/recall/capture.js').MemoryRecallCapture;
   /** Candidate text and attribution for the block's renderings, available with `recall.capture: 'metadata+text'`. */
   shownTexts?: Array<{ id: string; text: string; speaker?: 'user' | 'assistant'; createdAt: number }>;
+  /** The exact rendered entries and their sections, available with `recall.capture: 'metadata+text'`. @internal */
+  renderedRecallSections?: Array<{ header: string; entries: Array<{ id?: string; text: string }> }>;
 }
 
 // ---------------------------------------------------------------------------

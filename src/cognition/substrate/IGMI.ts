@@ -177,6 +177,12 @@ export interface GMIToolResultOptions {
    * Unset, they carry none.
    */
   applicationNote?: string;
+  /**
+   * The time the turn it continues was said (that turn's `GMITurnInput.metadata.turnTime`), in Unix milliseconds: the
+   * continuation's reply is filed at it, so one turn's memories carry one time. The GMI keeps no turn's time between
+   * calls; unset, the reply is filed now.
+   */
+  turnTime?: number;
 }
 
 /**
@@ -252,6 +258,8 @@ export interface GMIModelCallContext {
   hop: number;
   providerId: string;
   modelId: string;
+  /** The validation feedback that prompted this model step, on a schema repair. @internal */
+  schemaRepairPrompt?: string;
   /** The attempt's prompt, system messages included. A copy: return the messages to send instead. */
   messages: ChatMessage[];
 }
@@ -384,6 +392,13 @@ export interface GMITurnInput {
      * their own session id, which is no user's. A learning layer reads such a turn's user as `null`.
      */
     noTurnUser?: boolean;
+    /** Checks a completed reply after the host's generation hook, before the turn commits. @internal */
+    onTurnReply?: (canRepair: boolean) =>
+      | { kind: 'accepted'; text: string }
+      | { kind: 'repair'; text: string; prompt: string }
+      | { kind: 'rejected' };
+    /** Called at the GMI's commit point, before after-turn work starts. @internal */
+    onTurnCommitted?: () => void;
     /**
      * A souled agent's view of its memory rules for this turn (`souledAgent()` on the GMI runtime): the GMI asks for the
      * turn's answer once, before it scores the user's message for sentiment, and skips the analysis when the answer
@@ -393,6 +408,18 @@ export interface GMITurnInput {
      * @internal
      */
     soulMemory?: SoulTurnMemory;
+    /**
+     * The time this turn's words were said, in Unix milliseconds (a session's `send()` and `stream()` set it from
+     * their `at`). The GMI's cognitive memory recalls at it before the turn's first model call, dates the memory block's
+     * lines from it (a fallback hop's block too), and files the turn's two sides at it: their `createdAt`,
+     * `provenance.sourceTimestamp` and first `lastAccessedAt`. Unset, the turn runs now. The memory manager refuses a
+     * value that is not a whole number of milliseconds after the epoch and no more than a day after the wall clock; the
+     * turn's recall and filing then trace the failure and go on without memory. A tool continuation through
+     * `handleToolResult()` or `handleToolResults()` files its reply at the time its options name
+     * ({@link GMIToolResultOptions.turnTime}), since the GMI keeps no turn's time between calls. It is not
+     * {@link GMITurnInput.timestamp}, which the GMI does not read.
+     */
+    turnTime?: number;
     /**
      * The launched team this turn's GMI sits in (`launch_agency`): the launch, the seat's role and the team's level.
      * The GMI hands each tool call of the turn a frozen copy in `sessionData.agencyLaunch`, where a launch from that

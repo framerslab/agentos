@@ -12,6 +12,7 @@ import type { FallbackProviderEntry, FallbackSignal } from './generateText.js';
 import type { CognitionConfig, CognitionProfile } from './runtime/gmiCognition.js';
 import type { StorageAdapter } from '@framers/sql-storage-adapter';
 import type { MemoryRecallConfig } from '../cognition/memory/core/config.js';
+import type { ExtractionSetting } from '../cognition/memory/extraction/policy.js';
 
 export type { MemoryRecallConfig };
 
@@ -75,6 +76,15 @@ export type AgencyStrategy =
  * enable defaults, or supply this object for explicit control.
  */
 export interface MemoryConfig {
+  /**
+   * Reserved for the conversational extraction pipeline. It has no effect in
+   * this release: the agent's memory is built and behaves the same whatever
+   * value it holds.
+   *
+   * @internal
+   */
+  extraction?: ExtractionSetting;
+
   /** When `true` in a multi-agent context, all agents share the same memory store. */
   shared?: boolean;
   /** Which memory subsystems to activate. */
@@ -140,15 +150,17 @@ export interface MemoryConfig {
   persistAccessState?: boolean;
   /**
    * Recall settings for cognitive memory on the GMI path (`gmi()`, `agent({ runtime: 'gmi' })`):
-   * `budget.totalTokens` sizes the memory block (default 1600, preamble included), `capture` sets what a turn
-   * records about its recall (default `'metadata'`), and `retrieval` sets how a turn finds its memories (default
+   * `budget.totalTokens` sizes the memory block (default 6400, preamble included), `capture` sets what a turn
+   * records about its recall (default `'metadata'`), `retrieval` sets how a turn finds its memories (default
    * `'dense'`, by meaning; `'hybrid'` adds the turn's exact words and recency, fused into one Relevant Memories
-   * section), and `rerank` reranks the recalled memories (default `'none'`; `{ kind: 'local' }` scores with a
+   * section), `order` sets the order the dense leg ranks and cuts its candidates in (default `'cognitive'`, the
+   * six-signal score; `'relevance'` ranks on similarity alone with a neutral mood), and `rerank` reranks the
+   * recalled memories (default `'none'`; `{ kind: 'local' }` scores with a
    * cross-encoder in the process, `{ kind: 'llm' }` with the host's own model call, which receives the candidates;
    * no remote reranking service is offered for memories). On the GMI path `memoryProviderOptions.tokenBudget` does
    * not size the block. On the default runtime, and on the GMI path with memory off, only `budget.totalTokens` is
    * read: it is the `tokenBudget` handed to `memoryProvider.getContext` when `memoryProviderOptions.tokenBudget` is
-   * unset; two different values, `capture`, `retrieval` or `rerank` are refused at construction.
+   * unset; two different values, `capture`, `retrieval`, `order` or `rerank` are refused at construction.
    */
   recall?: MemoryRecallConfig;
 }
@@ -753,9 +765,9 @@ export interface ResourceControls {
    * Defaults to `1` (one extra attempt = two total calls). Set to `0` to
    * disable retries entirely.
    * Also used by `agent().generate()` with `responseSchema`, on both runtimes.
-   * On the legacy runtime a session's `send()` takes its own
-   * `maxValidationRetries`, defaulting to 0; on the GMI runtime a schema send
-   * has no repair turn.
+   * A session's `send()` takes its own `maxValidationRetries` on both
+   * runtimes, defaulting to 0. On the GMI runtime the repairs of `generate()`
+   * and of a schema send are further steps of the call's one turn.
    */
   maxValidationRetries?: number;
   /**

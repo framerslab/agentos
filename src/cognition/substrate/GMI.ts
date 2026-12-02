@@ -55,11 +55,13 @@ import { IRetrievalAugmentor, RagRetrievalOptions, RagDocumentInput, RagIngestio
 
 import { ChatMessage, IProvider, MessageContentPart, ModelCompletionOptions, ModelCompletionResponse, ModelUsage, ThinkingBlock } from '../../core/llm/providers/IProvider';
 import { resolveCacheCapabilities } from '../../core/llm/providers/model-cache-capabilities';
+import { customModelParamsAsSent } from '../../core/llm/providers/openrouter-only-params';
 import type { ZodType } from 'zod';
 import type { CompletionAttempt, CompletionOutcome, CompletionResolution, CompletionRoute } from '../../api/runtime/completionGateway.js';
 import { checkStructuredReply, resolveStructuredReply, STRUCTURED_REPLY_REFUSED_ISSUE, structuredRepairMessage, StructuredReplyConfigError, type StructuredReplyOutput } from '../../api/runtime/structuredReply.js';
 import type { AgencyLaunchFrame } from '../../api/runtime/agencyLaunch/types';
 import { hostApplicationNote } from '../../api/runtime/applicationNote.js';
+import { recallTextParts } from '../../api/runtime/memoryDataBlock.js';
 
 import { AIModelProviderManager } from '../../core/llm/providers/AIModelProviderManager';
 import { IUtilityAI, SummarizationOptions } from '../nlp/ai_utilities/IUtilityAI';
@@ -71,6 +73,7 @@ import { ConversationMessage, MessageRole } from '../../core/conversation/Conver
 import { GMIError, GMIErrorCode, createGMIErrorFromError } from '../../core/utils/errors.js';
 import type { ICognitiveMemoryManager } from '../memory/CognitiveMemoryManager.js';
 import type { AssembledMemoryContext } from '../memory/core/types.js';
+import { shownRecallTraceIds } from '../memory/core/prompt/MemoryPromptAssembler.js';
 import type { MemoryShownItem } from '../../api/runtime/memoryWriteRecord.js';
 import type { MemoryRecallCapture } from '../memory/retrieval/recall/capture.js';
 import { effectiveRecallBudget, estimateMemoryTokens } from '../memory/retrieval/recall/budget.js';
@@ -91,6 +94,12 @@ import { SOUL_TURN_NOTHING, type SoulTurnAnswer, type SoulTurnMemory } from './s
 
 const DEFAULT_MAX_CONVERSATION_HISTORY_TURNS = 20;
 const DEFAULT_SELF_REFLECTION_INTERVAL_TURNS = 5;
+/**
+ * A text of 1,000 of the memory assembler's tokens (4,000 characters). The prompt engine's count of it, over 1,000, is
+ * how many tokens the engine counts for one of a memory block's own on a model: 1.053 for PromptEngine on a model id it
+ * counts at 3.8 characters a token.
+ */
+const BLOCK_TOKEN_RATE_PROBE = 'm'.repeat(4_000);
 /** How long a turn waits for its learner session's preparation before it goes on without it, in milliseconds. */
 const LEARNING_PREPARE_BUDGET_MS = 2_000;
 /** The turn's sentiment log: one `gmi.sentiment_late` line for an analysis the post-turn check drops. */
@@ -109,6 +118,22 @@ const FORWARDED_COMPLETION_OPTION_KEYS = [
 ] as const;
 
 /** The forwarded completion options `source` sets; unset keys are left out so a later layer can fill them. */
+/**
+ * A request option as JSON, for its token count.
+ *
+ * @param value - The option.
+ * @returns Its JSON; '' when it is unset, or JSON cannot write it (a cycle, a BigInt): the provider that sends it
+ *   decides what becomes of it, and it is counted as nothing.
+ */
+function jsonOrEmpty(value: unknown): string {
+  if (value === undefined || value === null) return '';
+  try {
+    return JSON.stringify(value) ?? '';
+  } catch {
+    return '';
+  }
+}
+
 function pickCompletionOptions(source: Record<string, unknown> | undefined): Partial<ModelCompletionOptions> {
   const picked: Record<string, unknown> = {};
   if (!source) return picked;
@@ -448,7 +473,7 @@ export class GMI implements IGMI {
    * stops each one and a promise that resolves once its work is done.
    * shutdown() stops them and waits for them.
    */
-  private readonly runningTurns = new Map<number, { stop: AbortController; ended: Promise<void> }>();
+  private readonly runningTurns = new Map<number, { requestStop: () => void; ended: Promise<void> }>();
 
   /** The shutdown that is running, if any; a shutdown() call made meanwhile waits for it. */
   private shutdownInProgress: Promise<void> | undefined;
@@ -481,7 +506,8 @@ export class GMI implements IGMI {
 
   /**
    * True while the turn may send no request the user's id (`metadata.withholdUserId`): the memory the turn files is
-   * not tagged with it, since the memory block shows a trace's tags to the model. Set when a user turn starts.
+   * not tagged with it. A memory block's lines showed a trace's tags to the model through 0.21.7, and a memory manager
+   * of a host's own may still show them. Set when a user turn starts.
    */
   private turnWithholdsUserId = false;
 
@@ -1082,6 +1108,234 @@ export class GMI implements IGMI {
    * Adds an entry to the GMI's reasoning trace.
    * @private
    */
+  /**
+   * The response schema's instruction a hop's prompt is sent with: the gateway's, where the hop's payload does not
+   * carry the turn's schema and the system prompt does not already hold its instruction.
+   *
+   * @param resolution - The hop, when a completion gateway resolved one.
+   * @param responseSchema - The turn's response schema, when it has one.
+   * @param schemaName - The schema's name.
+   * @param schemaInPrompt - Whether the system prompt already holds the schema's instruction.
+   * @returns The instruction; undefined when the hop's prompt takes none.
+   * @throws Whatever the gateway's lowering of the schema throws.
+   */
+  private schemaInstructionFor(
+    resolution: CompletionResolution | null,
+    responseSchema: ZodType | undefined,
+    schemaName: string | undefined,
+    schemaInPrompt: boolean,
+  ): string | undefined {
+    const gateway = this.config.completionGateway;
+    if (!gateway || !resolution || !responseSchema || schemaInPrompt) return undefined;
+    return gateway.schemaInstruction?.(resolution, responseSchema, schemaName);
+  }
+
+  /**
+   * The provider payload a hop's request carries the turn's response schema in: the gateway's, where the hop's
+   * provider and model take the schema as a request parameter. It is sent whether or not the system prompt holds the
+   * schema's instruction too.
+   *
+   * @param resolution - The hop, when a completion gateway resolved one.
+   * @param responseSchema - The turn's response schema, when it has one.
+   * @param schemaName - The schema's name.
+   * @returns The payload; undefined when the hop's request carries the schema in none.
+   * @throws Whatever the gateway's lowering of the schema throws.
+   */
+  private schemaPayloadFor(
+    resolution: CompletionResolution | null,
+    responseSchema: ZodType | undefined,
+    schemaName: string | undefined,
+  ): Record<string, unknown> | undefined {
+    const gateway = this.config.completionGateway;
+    if (!gateway || !resolution || !responseSchema) return undefined;
+    return gateway.schemaPayload?.(resolution, responseSchema, schemaName);
+  }
+
+  /**
+   * Whether a hop's request carries the turn's tool schemas. A request without a response schema does. One with a
+   * response schema does where the gateway says so (`toolsSentWithSchema`), or has no such method: the gateway of
+   * `createCompletionGateway` sends a response-schema request without tools and says so, and a gateway written before
+   * the method may send both. A GMI without a gateway sends the provider the turn's options as they are.
+   *
+   * @param resolution - The hop, when a completion gateway resolved one.
+   * @param responseSchema - The turn's response schema, when it has one.
+   * @returns Whether the tool schemas travel with the hop's request. A gateway whose answer throws counts as sending them.
+   */
+  private toolsSentOn(resolution: CompletionResolution | null, responseSchema: ZodType | undefined): boolean {
+    const gateway = this.config.completionGateway;
+    if (!gateway || !resolution || !responseSchema) return true;
+    try {
+      // A gateway without the method answers undefined, which counts as sending them.
+      return gateway.toolsSentWithSchema?.(resolution) !== false;
+    } catch {
+      return true;
+    }
+  }
+
+  /**
+   * Whether a hop's request is sent the turn's response schema in place of the response format the turn forwards
+   * (`responseFormat`). A request without a response schema is sent the format as given. One with a response schema
+   * is sent the schema in its place where the gateway says so (`responseFormatReplacedWithSchema`): the gateway of
+   * `createCompletionGateway` does and says so, and a gateway without the method, or one that answers false, may pass
+   * the turn's options through to its provider as they are, format included. A GMI without a gateway sends the
+   * provider the turn's options as they are.
+   *
+   * @param resolution - The hop, when a completion gateway resolved one.
+   * @param responseSchema - The turn's response schema, when it has one.
+   * @returns Whether the forwarded format is left out of the hop's request. A gateway whose answer throws counts as
+   *   sending it.
+   */
+  private formatReplacedOn(resolution: CompletionResolution | null, responseSchema: ZodType | undefined): boolean {
+    const gateway = this.config.completionGateway;
+    if (!gateway || !resolution || !responseSchema) return false;
+    try {
+      // A gateway without the method answers undefined, which counts as sending the format.
+      return gateway.responseFormatReplacedWithSchema?.(resolution) === true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Whether a hop's request is written by the built-in provider its `providerId` names, so that what the provider
+   * leaves out of its request is left out of the count: a GMI without a gateway, or a turn the gateway resolved no hop
+   * for, calls the provider directly; a gateway says so (`requestWrittenByProvider`), as the gateway of
+   * `createCompletionGateway` does. A gateway without the method, or one that answers false, may write the request its
+   * own way, whatever provider its hop names.
+   *
+   * @param resolution - The hop, when a completion gateway resolved one.
+   * @returns Whether the provider writes the request. A gateway whose answer throws counts as writing it its own way.
+   */
+  private requestWrittenByProviderOn(resolution: CompletionResolution | null): boolean {
+    const gateway = this.config.completionGateway;
+    if (!gateway || !resolution) return true;
+    try {
+      // A gateway without the method answers undefined: its serializer is not known.
+      return gateway.requestWrittenByProvider?.(resolution) === true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * The tokens of what a hop's request carries beside the prompt the engine builds, or has written into that prompt
+   * after it is built, so the engine's budget step cannot count them: the tool schemas the request offers, as the
+   * engine's estimate of their JSON, and the turn's response schema as the hop carries it: its instruction when the
+   * hop's prompt carries the schema (a system message written in after the build), and its payload, as the engine's
+   * estimate of its JSON, when the hop's request carries the schema as a parameter. The response format the turn
+   * forwards (`responseFormat`, a JSON schema it carries included) is sent as given and counted the same way, except
+   * where the gateway sends the lowered response schema in its place ({@link formatReplacedOn}). So are the passthrough parameters (`customModelParams`): where a built-in
+   * provider writes the request ({@link requestWrittenByProviderOn}), as that provider sends them
+   * ({@link customModelParamsAsSent}), without the keys it strips (Gemini's fields on an OpenAI hop, OpenAI's
+   * `response_format` on a Gemini or Anthropic hop); a provider that writes them over its request's top-level fields,
+   * last, sends their `tools` in place of the tool schemas and their `response_format` in place of the response format
+   * or the schema's payload, and what they replace is not counted beside them; Gemini and Anthropic strip
+   * `response_format` and still send the schema's payload, so it is counted there. Where the gateway writes the
+   * request its own way, they are counted whole, beside what they could replace. The GMI passes
+   * the count to the prompt build (`PromptComponents.reservedTokens`), which holds the
+   * prompt to the model's context less it, and adds it to the prompt's fixed parts for the memory block's budget
+   * ({@link fixedPromptPartsOf}).
+   *
+   * @param providerId - The built-in provider that writes the hop's request, which decides what of the passthrough
+   *   parameters is sent; undefined where the request's writer is not known ({@link requestWrittenByProviderOn}), and
+   *   they are counted whole, replacing nothing.
+   * @param modelId - The hop's model.
+   * @param tools - The tool schemas the hop's request carries ({@link toolsSentOn}); none when it carries none.
+   * @param schemaInstruction - The response schema's instruction the hop's prompt is sent with, when it has one.
+   * @param schemaPayload - The provider payload the hop's request carries the response schema in, when it has one.
+   * @param responseFormat - The response format the turn forwards, where the hop's request is sent it as given (no
+   *   response schema the gateway sends in its place, {@link formatReplacedOn}).
+   * @param passthrough - The passthrough parameters (`customModelParams`) the hop's request is given.
+   * @returns The count, 0 when the request carries none of them; undefined when the engine has no
+   *   `estimateTokenCount`, or its count failed or was not a finite number of at least 0 (one reasoning-trace
+   *   warning), so the prompt is built with nothing reserved.
+   */
+  private async reservedTokensOf(
+    providerId: string | undefined,
+    modelId: string,
+    tools: ModelCompletionOptions['tools'],
+    schemaInstruction: string | undefined,
+    schemaPayload: Record<string, unknown> | undefined,
+    responseFormat: ModelCompletionOptions['responseFormat'] | undefined,
+    passthrough: ModelCompletionOptions['customModelParams'] | undefined,
+  ): Promise<number | undefined> {
+    const given = passthrough && typeof passthrough === 'object' ? (passthrough as Record<string, unknown>) : undefined;
+    const asSent = providerId === undefined ? { params: given, atRoot: false } : customModelParamsAsSent(providerId, given);
+    const sentPassthrough = asSent.params && Object.keys(asSent.params).length > 0 ? asSent.params : undefined;
+    const passthroughJson = jsonOrEmpty(sentPassthrough);
+    const passthroughSets = (key: string): boolean =>
+      asSent.atRoot && passthroughJson !== '' && sentPassthrough?.[key] !== undefined;
+    // What the passthrough parameters the provider writes over its request set replaces the option of the same wire
+    // name, so it is counted once, with them.
+    const sentTools = passthroughSets('tools') ? undefined : tools;
+    const hasTools = Array.isArray(sentTools) && sentTools.length > 0;
+    const sentPayload = passthroughSets('response_format') ? undefined : schemaPayload;
+    const formatJson = passthroughSets('response_format') ? '' : jsonOrEmpty(responseFormat);
+    if (!hasTools && !schemaInstruction && !sentPayload && !formatJson && !passthroughJson) return 0;
+    const engine = this.promptEngine;
+    if (typeof engine.estimateTokenCount !== 'function') return undefined;
+    try {
+      const toolSchemaTokens = hasTools ? await engine.estimateTokenCount(JSON.stringify(sentTools), modelId) : 0;
+      const schemaInstructionTokens = schemaInstruction ? await engine.estimateTokenCount(schemaInstruction, modelId) : 0;
+      // The payload is sent beside the prompt, as the tool schemas are, and is counted as they are.
+      const schemaPayloadTokens = sentPayload ? await engine.estimateTokenCount(JSON.stringify(sentPayload), modelId) : 0;
+      const formatTokens = formatJson ? await engine.estimateTokenCount(formatJson, modelId) : 0;
+      const passthroughTokens = passthroughJson ? await engine.estimateTokenCount(passthroughJson, modelId) : 0;
+      const reserved = toolSchemaTokens + schemaInstructionTokens + schemaPayloadTokens + formatTokens + passthroughTokens;
+      if (typeof reserved === 'number' && Number.isFinite(reserved) && reserved >= 0) return reserved;
+      this.addTraceEntry(ReasoningEntryType.WARNING, 'What the request carries beside its prompt was not counted as a number; the prompt is built with nothing reserved for it, and a memory block is sized by the prompt share alone.');
+    } catch (error: unknown) {
+      this.addTraceEntry(ReasoningEntryType.WARNING, 'Counting what the request carries beside its prompt failed; the prompt is built with nothing reserved for it, and a memory block is sized by the prompt share alone.', {
+        errorName: error instanceof Error ? error.name : typeof error,
+      });
+    }
+    return undefined;
+  }
+
+  /**
+   * The parts of a hop's request that nothing reduces to fit the model, counted for the memory block's budget
+   * ({@link effectiveRecallBudget}): the prompt's fixed parts as the prompt engine counts them
+   * (`estimateFixedPromptTokens`: the system prompts, the current turn's messages, the note's frame line and the
+   * host's note), and what the request carries beside the prompt ({@link reservedTokensOf}: the tool schemas, the
+   * turn's response schema as its instruction or its payload, a forwarded response format and the passthrough
+   * parameters). With them, how many tokens the engine counts for one
+   * of the block's own on this model: the block is rendered in the assembler's tokens, which the engine can count as
+   * more.
+   *
+   * @param components - The turn's prompt components, without the hop's memory block and with no `reservedTokens`.
+   * @param modelTargetInfo - The hop's model.
+   * @param executionContext - The turn's prompt execution context.
+   * @param reservedTokens - What the hop's request carries beside the prompt ({@link reservedTokensOf}); undefined
+   *   when that count failed.
+   * @returns The count and the rate; undefined when the engine has no `estimateFixedPromptTokens`, when
+   *   `reservedTokens` is undefined, or when the engine's count failed or was not a finite number of at least 0 (one
+   *   reasoning-trace warning), so the block is sized by the prompt share alone.
+   */
+  private async fixedPromptPartsOf(
+    components: PromptComponents,
+    modelTargetInfo: ModelTargetInfo,
+    executionContext: PromptExecutionContext,
+    reservedTokens: number | undefined,
+  ): Promise<{ fixedPromptTokens: number; blockTokenRate: number } | undefined> {
+    const engine = this.promptEngine;
+    if (typeof engine.estimateFixedPromptTokens !== 'function' || reservedTokens === undefined) return undefined;
+    try {
+      const modelId = modelTargetInfo.modelId;
+      const promptTokens = await engine.estimateFixedPromptTokens(components, modelTargetInfo, executionContext);
+      const fixedPromptTokens = promptTokens + reservedTokens;
+      const blockTokenRate = (await engine.estimateTokenCount(BLOCK_TOKEN_RATE_PROBE, modelId)) / estimateMemoryTokens(BLOCK_TOKEN_RATE_PROBE);
+      if (typeof fixedPromptTokens === 'number' && Number.isFinite(fixedPromptTokens) && fixedPromptTokens >= 0) {
+        return { fixedPromptTokens, blockTokenRate };
+      }
+      this.addTraceEntry(ReasoningEntryType.WARNING, "The prompt's fixed parts were not counted as a number; the memory block is sized by the prompt share alone.");
+    } catch (error: unknown) {
+      this.addTraceEntry(ReasoningEntryType.WARNING, "Counting the prompt's fixed parts failed; the memory block is sized by the prompt share alone.", {
+        errorName: error instanceof Error ? error.name : typeof error,
+      });
+    }
+    return undefined;
+  }
+
   private addTraceEntry(type: ReasoningEntryType, message: string, details?: Record<string, any>, timestamp?: Date): void {
     while (this.reasoningTrace.entries.length >= this.traceLimits.maxEntries) {
       this.reasoningTrace.entries.shift();
@@ -1279,17 +1533,20 @@ export class GMI implements IGMI {
 
   /**
    * The session, conversation and organization a turn's memory recall runs
-   * for. A memory scope session the turn named stands in for its session, and
+   * for, and the time it runs at (`metadata.turnTime`, when the turn names
+   * one). A memory scope session the turn named stands in for its session, and
    * for its conversation unless the turn names a conversation.
    */
   private memoryTurnScope(turnInput: GMITurnInput): CognitiveMemoryTurnScope {
     const organizationId = this.getOrganizationIdForTurn(turnInput);
+    const turnTime = turnInput.metadata?.turnTime;
+    const at = turnTime !== undefined ? { at: turnTime } : {};
     const sessionId = this.turnMemoryScope?.sessionId;
     if (!sessionId) {
-      return { sessionId: turnInput.sessionId, conversationId: this.getConversationIdForTurn(turnInput), organizationId };
+      return { sessionId: turnInput.sessionId, conversationId: this.getConversationIdForTurn(turnInput), organizationId, ...at };
     }
     const namedConversation = typeof turnInput.metadata?.conversationId === 'string' ? turnInput.metadata.conversationId.trim() : '';
-    return { sessionId, conversationId: namedConversation || sessionId, organizationId, sessionUserScopeId: taggedScopeId(sessionId, '') };
+    return { sessionId, conversationId: namedConversation || sessionId, organizationId, sessionUserScopeId: taggedScopeId(sessionId, ''), ...at };
   }
 
   /**
@@ -1793,17 +2050,18 @@ export class GMI implements IGMI {
     // The history the turn's requests left out: the report of the serving request that left the most messages out.
     let turnHistoryOmitted: PromptHistoryOmission | undefined;
 
-    // The turn's stop. The caller's abort signal (a session's close()) and this
-    // GMI's shutdown() both abort it; the model call in progress then ends with
-    // the provider's abort chunk (the gateway's, on a turn through a gateway).
+    // A caller's abort, session close or GMI shutdown can stop the turn until it commits.
     const callerSignal = asAbortSignal(turnInput.metadata?.options?.abortSignal);
     const stop = new AbortController();
-    const forwardAbort = (): void => stop.abort();
+    let committed = false;
+    const requestStop = (): void => {
+      if (!committed) stop.abort();
+    };
     if (callerSignal?.aborted) stop.abort();
-    else callerSignal?.addEventListener('abort', forwardAbort, { once: true });
+    else callerSignal?.addEventListener('abort', requestStop, { once: true });
     let endTurn!: () => void;
     this.runningTurns.set(turnNumber, {
-      stop,
+      requestStop,
       ended: new Promise<void>((resolve) => {
         endTurn = resolve;
       }),
@@ -1824,14 +2082,14 @@ export class GMI implements IGMI {
     const settleSentiment = async (postTurn: boolean): Promise<void> => {
       if (!sentimentWork || sentimentDone() || sentimentAbandoned) return;
       const remaining = Math.max(0, SENTIMENT_SETTLE_BUDGET_MS - (Date.now() - sentimentStartedAt));
-      // An abort or a shutdown during either wait ends it at once.
-      if (remaining > 0 && !stop.signal.aborted) await settlesWithin(sentimentWork, remaining, stop.signal);
-      if (postTurn && !sentimentDone() && sentimentCommitted && !stop.signal.aborted) {
+      const signal = postTurn ? undefined : stop.signal;
+      if (remaining > 0 && !signal?.aborted) await settlesWithin(sentimentWork, remaining, signal);
+      if (postTurn && !sentimentDone() && sentimentCommitted) {
         // The reply came in time and its writes have begun: finish them (store writes and event detection, no model
         // call), at most the shutdown bound, so the check consumes the turn's own events and nothing is half written.
         // A history write that outlasts the bound lands after the drop below, and the tracker takes it back.
         const bound = shutdownTimeoutOrDefault(this.config?.shutdownTimeoutMs);
-        if (await settlesWithin(sentimentWork, bound, stop.signal)) return;
+        if (await settlesWithin(sentimentWork, bound)) return;
       }
       if (postTurn && !sentimentDone()) {
         sentimentAbandoned = true;
@@ -1935,7 +2193,7 @@ export class GMI implements IGMI {
           let markApplied: () => void = () => {};
           const applied = new Promise<void>((resolve) => { markApplied = resolve; });
           const analysis = this.sentimentTracker.analyzeTurnSentiment(
-            turnId, userInputText, () => !sentimentAbandoned && !stop.signal.aborted && ownsState(),
+            turnId, userInputText, () => !sentimentAbandoned && (committed || !stop.signal.aborted) && ownsState(),
             () => { sentimentCommitted = true; },
             () => { sentimentApplied = true; markApplied(); },
           ).finally(() => { sentimentSettled = true; });
@@ -1979,6 +2237,9 @@ export class GMI implements IGMI {
       // -------------------------------------------------------------------
       let safetyBreak = 0;
       const maxToolLoopIterations = this.config.maxToolLoopIterations ?? 5;
+      const checkTurnReply = turnInput.metadata?.onTurnReply;
+      let replyCheck: ReturnType<NonNullable<typeof checkTurnReply>> | undefined;
+      let schemaRepairPrompt: string | undefined;
       // Prompt-cache diagnostics run through the turn's steps as they run through
       // generateText's: the first step compares against the message the turn (or
       // the persona) names, each later step against the previous step's response.
@@ -2001,7 +2262,7 @@ export class GMI implements IGMI {
       }
       let structuredAttempts = 0;
       let structuredResult: StructuredReplyOutput | undefined;
-      main_processing_loop: while (safetyBreak < maxToolLoopIterations) {
+      main_processing_loop: while (safetyBreak < maxToolLoopIterations || schemaRepairPrompt !== undefined) {
         safetyBreak++;
         let augmentedContextFromRAG = "";
         const injectedLongTermMemoryContext =
@@ -2198,12 +2459,13 @@ export class GMI implements IGMI {
             : 'all';
         const capabilityDiscoveryResult = turnInput.metadata?.capabilityDiscovery?.result;
 
-        let toolsForLLM = await this.toolOrchestrator.listAvailableTools({
+        let toolsForLLM = schemaRepairPrompt !== undefined ? [] : await this.toolOrchestrator.listAvailableTools({
           personaId: this.activePersona.id,
           personaCapabilities: this.activePersona.allowedCapabilities || [],
           userContext: this.currentUserContext,
         });
         if (
+          schemaRepairPrompt === undefined &&
           plannedToolSelectionMode === 'discovered' &&
           capabilityDiscoveryResult &&
           typeof this.toolOrchestrator.listDiscoveredTools === 'function'
@@ -2351,22 +2613,60 @@ export class GMI implements IGMI {
                 capabilities: resolution.capabilities,
                 promptFormatType: this.determinePromptFormat(),
                 toolSupport: { supported: resolution.capabilities.includes('tool_use'), format: resolution.toolFormat },
+                requestWrittenByProvider: this.requestWrittenByProviderOn(resolution),
               }
-            : await this.legacyModelTargetInfo(modelIdToUse, providerIdForModel);
+            : { ...(await this.legacyModelTargetInfo(modelIdToUse, providerIdForModel)), requestWrittenByProvider: true };
 
-          // The memory block for this hop's model: the turn's first rendering where the model's share of the prompt
-          // holds it, else the block rendered again at what the share leaves after the RAG and long-term-memory text
-          // (no second recall). Later calls of the turn (tool continuations) assembled nothing and send no block.
+          // The memory block for this hop's model: the turn's first rendering where the model holds it, else the block
+          // rendered again (no second recall) at the smaller of what the model's share of the prompt leaves after the
+          // RAG and long-term-memory text and what the prompt's fixed parts leave of the model's context. Later calls of
+          // the turn (tool continuations) assembled nothing and send no block.
           let hopMemoryContext: AssembledMemoryContext | null = assembledMemoryContext;
           let hopCapture: MemoryRecallCapture | undefined = assembledMemoryContext?.capture;
+          // What this hop's request carries beside the prompt PromptEngine builds, which PromptEngine cannot count: the
+          // tool schemas, where the request carries them, and the turn's response schema. The response schema's
+          // instruction, where this hop's prompt carries the schema, is sent as a system message after the prompt is
+          // built. A lowering that throws here throws again below, where the instruction is written into the prompt.
+          let hopSchemaInstruction: string | undefined;
+          try {
+            hopSchemaInstruction = this.schemaInstructionFor(resolution, responseSchema, schemaName, schemaInPrompt);
+          } catch {
+            hopSchemaInstruction = undefined;
+          }
+          // The schema's payload, where this hop's request carries the schema as a parameter, is sent beside the
+          // prompt, as the tool schemas are. A lowering that throws here throws again in the gateway, where the
+          // payload is built for the request.
+          let hopSchemaPayload: Record<string, unknown> | undefined;
+          try {
+            hopSchemaPayload = this.schemaPayloadFor(resolution, responseSchema, schemaName);
+          } catch {
+            hopSchemaPayload = undefined;
+          }
+          // Counted on every request of the turn, a tool continuation's and a fallback hop's included: the prompt is
+          // built with these tokens taken off its budget, so the earlier history and the other retrieved context are
+          // kept only where the request has room for them, and the memory block is sized beside them.
+          // The options as this hop is sent them: a fallback entry's replace the turn's. A response schema the gateway
+          // lowers replaces the forwarded response format where the gateway says so.
+          const hopOptions = resolution ? { ...llmOptions, ...resolution.optionOverrides } : llmOptions;
+          const hopReservedTokens = await this.reservedTokensOf(
+            modelTargetInfo.requestWrittenByProvider === true ? modelTargetInfo.providerId : undefined,
+            modelTargetInfo.modelId,
+            this.toolsSentOn(resolution, responseSchema) ? llmOptions.tools : undefined,
+            hopSchemaInstruction,
+            hopSchemaPayload,
+            this.formatReplacedOn(resolution, responseSchema) ? undefined : hopOptions.responseFormat,
+            hopOptions.customModelParams,
+          );
           const ragTokens = estimateMemoryTokens(augmentedContextFromRAG);
           const longTermMemoryTokens = estimateMemoryTokens(injectedLongTermMemoryContext);
           if (assembledMemoryContext && this.memoryBridge) {
             const hop = resolution?.hop ?? 0;
+            const fixedParts = await this.fixedPromptPartsOf(promptComponents, modelTargetInfo, promptExecContext, hopReservedTokens);
             const hopBudget = effectiveRecallBudget({
               totalTokens: this.memoryBridge.budgetTokens(),
               contextTokens: modelTargetInfo.optimalContextTokens || modelTargetInfo.maxContextTokens,
               otherContextTokens: ragTokens + longTermMemoryTokens,
+              ...(fixedParts ?? {}),
             });
             hopMemoryContext = await this.memoryBridge.contextForHop(assembledMemoryContext, hopBudget, hop);
             hopCapture = hopMemoryContext
@@ -2378,10 +2678,7 @@ export class GMI implements IGMI {
           const hopMemoryText = hopMemoryContext?.contextText;
           // Asked per hop: a fallback hop to another provider or model rebuilds the prompt for its own target, and
           // with the options the gateway sends that hop (a fallback entry's own `cache` replaces the turn's there).
-          const systemCacheMarker = systemCacheMarkerFor(
-            modelTargetInfo,
-            resolution ? { ...llmOptions, ...resolution.optionOverrides } : llmOptions,
-          );
+          const systemCacheMarker = systemCacheMarkerFor(modelTargetInfo, hopOptions);
           const hopComponents: PromptComponents = {
             ...promptComponents,
             ...(systemCacheMarker ? { systemCacheMarker } : {}),
@@ -2391,6 +2688,7 @@ export class GMI implements IGMI {
                 : { retrievedContext: [hopMemoryText, promptComponents.retrievedContext].filter(Boolean).join("\n\n---\n\n") }
               : {}),
             ...(hopMemoryContext ? { assembledMemoryContext: hopMemoryContext } : {}),
+            ...(hopReservedTokens ? { reservedTokens: hopReservedTokens } : {}),
           };
 
           const promptEngineResult: PromptEngineResult = await this.promptEngine.constructPrompt(
@@ -2455,7 +2753,7 @@ export class GMI implements IGMI {
           let promptForHook: ChatMessage[] = promptMessages;
           let attemptSchemaInPrompt = schemaInPrompt;
           if (gateway && resolution && responseSchema && !schemaInPrompt) {
-            const instruction = gateway.schemaInstruction?.(resolution, responseSchema, schemaName);
+            const instruction = hopSchemaInstruction ?? gateway.schemaInstruction?.(resolution, responseSchema, schemaName);
             if (instruction) {
               promptForHook = withSystemMessage(promptMessages, instruction);
               attemptSchemaInPrompt = true;
@@ -2488,6 +2786,7 @@ export class GMI implements IGMI {
                 hop: resolution?.hop ?? 0,
                 providerId: modelTargetInfo.providerId,
                 modelId: modelTargetInfo.modelId,
+                ...(schemaRepairPrompt !== undefined ? { schemaRepairPrompt } : {}),
                 messages: [...promptForHook],
               });
               if (Array.isArray(replaced)) {
@@ -2553,17 +2852,13 @@ export class GMI implements IGMI {
           if (assembledMemoryContext?.shownTexts) {
             // A fallback can re-render the block or leave it out. A host hook can also remove it.
             turnMemoryShown = undefined;
-            const block = hopMemoryText?.trim();
-            if (hopCapture && block && sendMessages.some(({ content }) =>
-              typeof content === 'string'
-                ? content.includes(block)
-                : Array.isArray(content) && content.some((part) => 'text' in part && typeof part.text === 'string' && part.text.includes(block)),
-            )) {
-              const texts = new Map(hopMemoryContext?.shownTexts?.map((entry) => [entry.id, entry]));
+            if (hopCapture && hopMemoryContext?.shownTexts) {
+              const sent = shownRecallTraceIds(hopMemoryContext, recallTextParts(sendMessages));
+              const texts = new Map(hopMemoryContext.shownTexts.map((entry) => [entry.id, entry]));
               const shown: MemoryShownItem[] = [];
               for (const { id, outcome } of hopCapture.candidates) {
                 const entry = texts.get(id);
-                if (outcome !== 'included' || !entry) continue;
+                if (outcome !== 'included' || !entry || !sent.has(id)) continue;
                 const date = new Date(entry.createdAt);
                 shown.push({
                   source: 'memory',
@@ -2628,7 +2923,7 @@ export class GMI implements IGMI {
               // refusal, and they are neither requested nor run, as generateText() and streamText() drop them.
               if (chunk.isFinal && typeof choice?.refusal === 'string') stepRefusal = choice.refusal;
 
-              if (stepRefusal === undefined && choice?.message?.tool_calls && choice.message.tool_calls.length > 0) {
+              if (schemaRepairPrompt === undefined && stepRefusal === undefined && choice?.message?.tool_calls && choice.message.tool_calls.length > 0) {
                 currentIterationToolCallRequests = choice.message.tool_calls.map((tc: any) => ({ // tc is from IProvider.ChatMessage.tool_calls
                     id: tc.id || `toolcall-${uuidv4()}`, // Ensure ID
                     name: tc.function.name,
@@ -2857,10 +3152,9 @@ export class GMI implements IGMI {
             : undefined,
           ...(currentIterationThinkingBlocks.length > 0 && { thinkingBlocks: currentIterationThinkingBlocks }),
         };
-        this.conversationHistoryManager.push(assistantMessage);
-        turnMessages.push(assistantMessage);
-
         if (currentIterationToolCallRequests.length > 0) {
+          this.conversationHistoryManager.push(assistantMessage);
+          turnMessages.push(assistantMessage);
           // The first tool round reads the turn's user context: the sentiment analysis settles first, within its budget.
           if (!firstToolSentimentRead) {
             firstToolSentimentRead = true;
@@ -2966,25 +3260,44 @@ export class GMI implements IGMI {
             yield this.createOutputChunk(turnInput.interactionId, GMIOutputChunkType.TOOL_RESULT, toolResultPayload);
           }
           if (toolRoundFailure) throw toolRoundFailure.error;
-          // A turn that stopped during this round ends as a stopped turn: its next model call ends with the stop's
-          // abort. When this round is the turn's last step no model call follows, so the round ends it with that error.
-          if (stop.signal.aborted && safetyBreak >= maxToolLoopIterations) {
-            throw new GMIError(
-              "Turn aborted: it was stopped during its last step's tool calls.",
-              GMIErrorCode.LLM_PROVIDER_ERROR,
-              { turnId },
-            );
-          }
           if (ownsState()) this.state = GMIPrimeState.PROCESSING;
-          continue main_processing_loop;
+          if (!checkTurnReply || safetyBreak < maxToolLoopIterations) continue main_processing_loop;
+        }
+
+        // A repair continues this turn. Its messages are prompt context only, and the history budget protects them
+        // along with the original question and tool results. Only the accepted answer goes to after-turn work.
+        if (checkTurnReply && !stop.signal.aborted) {
+          replyCheck = checkTurnReply(true);
+          if (replyCheck.kind === 'rejected') break main_processing_loop;
+          if (replyCheck.kind === 'repair') {
+            if (currentIterationToolCallRequests.length === 0) {
+              turnMessages.push({ ...assistantMessage, content: replyCheck.text || null });
+            }
+            schemaRepairPrompt = replyCheck.prompt;
+            turnMessages.push({ role: 'user', content: schemaRepairPrompt });
+            aggregatedResponseText = '';
+            continue main_processing_loop;
+          }
+          aggregatedResponseText = replyCheck.text;
+          if (currentIterationToolCallRequests.length === 0) assistantMessage.content = replyCheck.text || null;
+        }
+        if (currentIterationToolCallRequests.length === 0) {
+          this.conversationHistoryManager.push(assistantMessage);
+          turnMessages.push(assistantMessage);
         }
         break main_processing_loop; // Break if no tool calls
       }
 
-      // The last step can yield to a hook that stops the turn. A souled agent's view already gates its own filing.
-      if (stop.signal.aborted && this.memoryBridge && !this.memoryBridge.usesSoul(turnSoul)) {
-        throw new GMIError('Turn aborted before filing in cognitive memory.', GMIErrorCode.LLM_PROVIDER_ERROR, { turnId });
+      // Commit before the first after-turn operation, including on a GMI without cognitive memory.
+      if (stop.signal.aborted) {
+        throw new GMIError('Turn aborted before it committed.', GMIErrorCode.LLM_PROVIDER_ERROR, { turnId });
       }
+      if (safetyBreak === 0) replyCheck = checkTurnReply?.(false);
+      if (replyCheck?.kind === 'rejected') {
+        return { isFinal: true, responseText: null, usage: aggregatedUsage };
+      }
+      committed = true;
+      turnInput.metadata?.onTurnCommitted?.();
       // The exchange is filed under the turn's memory scope session, when it named one, and, with a learning layer's
       // scope ids, under the turn's own through its guard. On a souled agent's mind it is filed through the turn's view
       // of the soul, and the turn does not wait for it: the output carries the record of the write.
@@ -3068,7 +3381,7 @@ export class GMI implements IGMI {
       // The turn's work is done: shutdown() stops waiting for it, and the
       // caller's signal no longer reaches it.
       this.runningTurns.delete(turnNumber);
-      callerSignal?.removeEventListener('abort', forwardAbort);
+      callerSignal?.removeEventListener('abort', requestStop);
       endTurn();
       // A newer turn may already own the lifecycle state (this generator was
       // drained after a failure, once the next turn had started), or shutdown()
@@ -3190,6 +3503,8 @@ export class GMI implements IGMI {
             ...(options?.toolCallGate ? { toolCallGate: options.toolCallGate } : {}),
             // the note of the turn the results continue, which the caller keeps: this GMI keeps none between calls
             ...(options?.applicationNote ? { applicationNote: options.applicationNote } : {}),
+            // and that turn's time, at which the continuation files its reply
+            ...(options?.turnTime !== undefined ? { turnTime: options.turnTime } : {}),
             ...(options?.preferredModelId || options?.preferredProviderId
               ? {
                   options: {
@@ -3538,9 +3853,8 @@ export class GMI implements IGMI {
   }
 
   /**
-   * Shuts the GMI down. It stops the turns still running (each ends with the
-   * abort error) and waits for them at most `shutdownTimeoutMs`, gives
-   * metaprompt work in flight a bounded window to finish, then closes the
+   * Shuts the GMI down. It stops uncommitted turns, waits for running turns at most `shutdownTimeoutMs`,
+   * gives metaprompt work in flight a bounded window to finish, then closes the
    * cognitive and working memory. It owns the lifecycle state from the start,
    * so a turn that ends later leaves the state SHUTDOWN.
    *
@@ -3570,7 +3884,7 @@ export class GMI implements IGMI {
     this.stateOwnerTurn = 0;
     this.addTraceEntry(ReasoningEntryType.LIFECYCLE, "GMI shutting down.");
     try {
-      // Stop the turns still running, and give them the shutdown bound to end
+      // Stop uncommitted turns, and give running turns the shutdown bound to end
       // before the memories they write to are closed.
       await this.stopRunningTurns();
       // Give metaprompt work still in flight a bounded window to store its
@@ -3596,18 +3910,17 @@ export class GMI implements IGMI {
   }
 
   /**
-   * Aborts every running turn, so its model call ends with the provider's
-   * abort chunk, and waits for the turns to end, at most the shutdown bound
+   * Stops uncommitted turns and waits for running turns to end, at most the shutdown bound
    * (`GMIBaseConfig.shutdownTimeoutMs`). A turn whose consumer stops reading its
    * stream does not end; shutdown goes on without it.
    */
   private async stopRunningTurns(): Promise<void> {
     if (this.runningTurns.size === 0) return;
     const turns = Array.from(this.runningTurns.values());
-    for (const turn of turns) turn.stop.abort();
+    for (const turn of turns) turn.requestStop();
     const bound = shutdownTimeoutOrDefault(this.config?.shutdownTimeoutMs);
     if (await settlesWithin(Promise.all(turns.map((turn) => turn.ended)), bound)) return;
-    const message = `${this.runningTurns.size} stopped turn(s) still running after ${bound} ms; closing the memories anyway.`;
+    const message = `${this.runningTurns.size} turn(s) still running after ${bound} ms; closing the memories anyway.`;
     this.addTraceEntry(ReasoningEntryType.WARNING, message);
     console.warn(`GMI (ID: ${this.gmiId}): ${message}`);
   }

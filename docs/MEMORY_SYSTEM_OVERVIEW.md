@@ -463,7 +463,7 @@ score = 0.35 · similarity            (vector similarity)
       + 0.05 · importance            (provenance confidence, scaled to 0.5–1)
 ```
 
-The weights are `DEFAULT_SCORING_WEIGHTS` ([`RetrievalPriorityScorer.ts`](https://github.com/framerslab/agentos/blob/master/src/cognition/memory/core/decay/RetrievalPriorityScorer.ts)). A recall's `scoringWeights` replaces them for that call; the spreading-activation re-score uses the defaults. Personality does not change them.
+The weights are `DEFAULT_SCORING_WEIGHTS` ([`RetrievalPriorityScorer.ts`](https://github.com/framerslab/agentos/blob/master/src/cognition/memory/core/decay/RetrievalPriorityScorer.ts)). A recall's `scoringWeights` replaces them for that call, in the store's ranking and in the spreading-activation re-score, and a manager's `recall.order: 'relevance'` ranks the dense leg on similarity alone where the call passes no weights of its own ([Recall](./memory/COGNITIVE_MEMORY.md#recall)). Personality does not change them.
 
 ---
 

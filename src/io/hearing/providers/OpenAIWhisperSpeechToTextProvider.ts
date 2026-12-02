@@ -6,7 +6,7 @@ import type {
   SpeechTranscriptionResult,
   SpeechTranscriptionSegment,
 } from '../../speech/types.js';
-import { ApiKeyPool } from '../../../core/providers/ApiKeyPool.js';
+import { openAIEndpointKeyPool, type OpenAIKeyPool, type OpenAIKeyPoolOptions } from '../../../core/providers/OpenAIKeyPool.js';
 
 /**
  * Configuration for the {@link OpenAIWhisperSpeechToTextProvider}.
@@ -17,9 +17,11 @@ import { ApiKeyPool } from '../../../core/providers/ApiKeyPool.js';
 export interface OpenAIWhisperSpeechToTextProviderConfig {
   /**
    * OpenAI API key used for authentication.
-   * Sent as `Authorization: Bearer <apiKey>` in the request header.
+   * A single key or a comma-separated list.
    */
   apiKey: string;
+  /** Selection strategy for a comma-separated key list. */
+  keyPool?: OpenAIKeyPoolOptions;
 
   /**
    * Base URL for the OpenAI API. Override for proxies, Azure OpenAI, or
@@ -264,11 +266,18 @@ export class OpenAIWhisperSpeechToTextProvider implements SpeechToTextProvider {
    * });
    * ```
    */
-  private readonly keyPool: ApiKeyPool;
+  private readonly keyPool: OpenAIKeyPool;
 
   constructor(private readonly config: OpenAIWhisperSpeechToTextProviderConfig) {
     this.fetchImpl = config.fetchImpl ?? fetch;
-    this.keyPool = new ApiKeyPool(config.apiKey);
+    // Shared by instances on the same keys and endpoint: analyzeVideo() builds a provider for each
+    // call, and a key refused on one call is not sent first again on the next.
+    this.keyPool = openAIEndpointKeyPool(
+      config.apiKey,
+      this.id,
+      config.baseUrl ?? 'https://api.openai.com/v1',
+      config.keyPool
+    );
   }
 
   /**
@@ -339,20 +348,18 @@ export class OpenAIWhisperSpeechToTextProvider implements SpeechToTextProvider {
       form.append('temperature', String(options.temperature));
     }
 
-    const response = await this.fetchImpl(
-      `${this.config.baseUrl ?? 'https://api.openai.com/v1'}/audio/transcriptions`,
-      {
+    const url = `${this.config.baseUrl ?? 'https://api.openai.com/v1'}/audio/transcriptions`;
+    const { response, readErrorText } = await this.keyPool.fetch((key) =>
+      this.fetchImpl(url, {
         method: 'POST',
-        headers: {
-          Authorization: `Bearer ${this.keyPool.next()}`,
-          // Content-Type is NOT set — FormData sets it automatically with boundary
-        },
+        headers: { Authorization: `Bearer ${key}` },
+        // FormData supplies the multipart boundary.
         body: form,
-      }
+      })
     );
 
     if (!response.ok) {
-      const message = await response.text();
+      const message = await readErrorText();
       throw new Error(`OpenAI Whisper transcription failed (${response.status}): ${message}`);
     }
 
