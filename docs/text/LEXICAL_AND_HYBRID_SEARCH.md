@@ -198,6 +198,17 @@ fuseRanked([notes, call], { idOf: (item) => item.id, weights: [1, 0.8], groupOf:
 
 `WebSearchService` records each provider's ranks from 0 and weighs each provider by its `weight`, so a provider's first result adds `weight / 60`.
 
+`new WebSearchService(config)` takes these options, each optional:
+
+| Option | What it does |
+|---|---|
+| `reranker`, `rerankChain` | A `RerankerService` and the stages it runs over the fused results, unless a search passes `rerank: false` ([Reranking](./RERANKING.md#where-a-reranker-plugs-in)). |
+| `dedupThreshold` | The cosine `semanticDedup` merges at; 0.85 by default. |
+| `maxResults` | How many fused results a search returns; 12 by default, and a search's own `maxResults` wins. |
+| `logger` | An `ILogger` for one warn line per provider whose search rejects; the library's logger, `createLogger('WebSearchService')`, by default. |
+
+A search runs every available provider at once and leaves out each one whose search rejects (a refused key, a spent plan, a throttle, a timeout), so the others' results still come back. For each one it writes a `web_search.provider_failed` warn line with the provider's `providerId`, the error's message as `error`, and `answered` and `providers`, the counts of providers that answered and that were asked. The service adds nothing from the request to the line: not the query, not a key. The bundled providers' errors name the HTTP status and the start of the answer's body (`Tavily search failed (401): ...`), or that every key is out of rotation.
+
 ## Other lexical search in the package
 
 - [`LibraryIndex`](../features/LIBRARY_INDEX.md) searches the sources of a library over a vector store, lexical, dense or hybrid, inside a tenant and access groups.

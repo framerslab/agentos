@@ -12,12 +12,15 @@ import type {
 } from './types';
 import { normalizeUrl, computeWeightedRRF } from './fusion';
 import { semanticDedup } from './dedup';
+import type { ILogger } from '../../core/logging/ILogger';
+import { createLogger } from '../../core/logging/loggerFactory';
 
 export class WebSearchService {
   private providers: IWebSearchProvider[] = [];
   private readonly config: Required<
     Pick<WebSearchConfig, 'dedupThreshold' | 'maxResults'>
   > & WebSearchConfig;
+  private readonly logger: ILogger;
 
   constructor(config?: WebSearchConfig) {
     this.config = {
@@ -25,6 +28,7 @@ export class WebSearchService {
       maxResults: config?.maxResults ?? 12,
       ...config,
     };
+    this.logger = config?.logger ?? createLogger('WebSearchService');
   }
 
   /** Register a search provider. */
@@ -59,6 +63,20 @@ export class WebSearchService {
     const settled = await Promise.allSettled(
       available.map((p) => p.search(query))
     );
+
+    // ── A provider whose search rejected is left out, with one line naming it and its error (never the query) ──
+    const answered = settled.filter((outcome) => outcome.status === 'fulfilled').length;
+    for (let i = 0; i < available.length; i++) {
+      const outcome = settled[i];
+      if (outcome.status === 'fulfilled') continue;
+      const reason: unknown = outcome.reason;
+      this.logger.warn('web_search.provider_failed', {
+        providerId: available[i].providerId,
+        error: reason instanceof Error ? reason.message : String(reason),
+        answered,
+        providers: available.length,
+      });
+    }
 
     // ── Collect as RRF candidates ──
     const allCandidates: RRFCandidate[] = [];
