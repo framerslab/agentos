@@ -70,6 +70,15 @@ const OPENAI_BILLING_CODES = new Set([
   'organization_usage_limit_exceeded',
 ]);
 
+/** Credential codes in Deepgram's 403 envelope. Model access uses INSUFFICIENT_PERMISSIONS. */
+const DEEPGRAM_AUTH_CODES = new Set([
+  'invalid_auth',
+  'invalid_api_key',
+  'api_key_invalid',
+  'api_key_revoked',
+  'api_key_expired',
+]);
+
 interface ErrorEnvelope {
   type?: string;
   code?: string;
@@ -158,10 +167,10 @@ export function classifyKeyFailure(status: number, body: string, provider?: 'dee
     case 403:
       if (provider === 'deepgram') {
         const deepgramCode = envelope?.deepgramCode || code;
-        const deepgramMessage = envelope?.deepgramMessage || message;
+        const deepgramMessage = (envelope?.deepgramMessage || message).trim();
         if (/\bmodels?\b/.test(deepgramMessage)) return null;
-        if (deepgramCode === 'invalid_auth' || deepgramCode === 'api_key_invalid' ||
-            /^(?:invalid credentials\b|(?:the )?api key (?:is )?(?:invalid|revoked|expired)\b|(?:invalid|revoked|expired) api key\b)/.test(deepgramMessage)) {
+        if (DEEPGRAM_AUTH_CODES.has(deepgramCode) ||
+            /^(?:invalid credentials\b|(?:the )?(?:provided )?api key (?:is )?(?:invalid|revoked|expired)\b|(?:invalid|revoked|expired) api key\b)/.test(deepgramMessage)) {
           return 'auth';
         }
       }

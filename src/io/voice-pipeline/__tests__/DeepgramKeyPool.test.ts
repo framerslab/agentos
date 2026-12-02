@@ -104,6 +104,7 @@ describe('Deepgram key pools', () => {
 
   it.each([
     [403, { err_code: 'INVALID_AUTH', err_msg: 'Invalid credentials.' }],
+    [403, { err_code: 'INVALID_API_KEY' }],
     [429, { err_code: 'Too Many Requests' }],
   ])('hops to the next batch TTS key after HTTP %i', async (status, body) => {
     refusals.set(FIRST, { status, body: JSON.stringify(body) });

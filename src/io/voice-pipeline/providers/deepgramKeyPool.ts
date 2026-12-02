@@ -82,13 +82,16 @@ export async function drawDeepgramKey(pool: ApiKeyPool): Promise<string> {
 
 /** An HTTP refusal of a Deepgram request or WebSocket upgrade. */
 class DeepgramRequestError extends Error {
+  readonly kind: KeyFailureKind | null;
+
   constructor(
     message: string,
     readonly status: number,
-    readonly body: string,
+    body: string,
     readonly retryAfter?: string | null,
   ) {
     super(message);
+    this.kind = classifyKeyFailure(status, body, 'deepgram');
   }
 }
 
@@ -132,10 +135,8 @@ export async function withDeepgramKey<T>(pool: ApiKeyPool, send: (key: string) =
       pool.markSuccess(key, at);
       return result;
     } catch (error) {
-      if (!(error instanceof DeepgramRequestError)) throw error;
-      const kind = classifyKeyFailure(error.status, error.body, 'deepgram');
-      if (!kind) throw error;
-      pool.markFailed(key, kind, {
+      if (!(error instanceof DeepgramRequestError) || !error.kind) throw error;
+      pool.markFailed(key, error.kind, {
         at,
         status: error.status,
         retryAfterMs: retryAfterMs(error.retryAfter) ?? undefined,
