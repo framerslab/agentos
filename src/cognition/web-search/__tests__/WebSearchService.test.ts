@@ -157,4 +157,36 @@ describe('WebSearchService with a provider that rejects', () => {
     expect(lines).not.toContain(KEY);
     expect(lines).not.toContain('sk-test');
   });
+
+  it('takes a status only from the error\'s own field or the providers\' "<name> search failed (<status>)" form', async () => {
+    const logger = recordingLogger();
+    const service = new WebSearchService({ logger });
+    // A malformed body holding a key and a parenthesised number: the parse error quotes both, and neither is a status.
+    service.registerProvider(
+      provider('serper', () =>
+        Promise.reject(new SyntaxError(`Unexpected token 'k', "${KEY}(400)" is not valid JSON`)),
+      ),
+    );
+    // An HTTP client's error that carries its status as a field.
+    service.registerProvider(
+      provider('brave', () => Promise.reject(Object.assign(new Error(`upstream refused ${KEY}`), { status: 503 }))),
+    );
+    service.registerProvider(
+      provider('tavily', async () => [{ url: 'https://example.com/a', title: 'A', snippet: 'about a' }]),
+    );
+
+    const results = await service.search('weather today', { rerank: false });
+
+    expect(results.map((r) => r.url)).toEqual(['https://example.com/a']);
+    expect(logger.warn).toHaveBeenCalledTimes(2);
+    const byProvider = Object.fromEntries(
+      logger.warn.mock.calls.map(([, meta]) => [meta?.providerId as string, meta as Record<string, unknown>]),
+    );
+    expect(byProvider.serper).toMatchObject({ error: 'SyntaxError' });
+    expect(byProvider.serper).not.toHaveProperty('status');
+    expect(byProvider.brave).toMatchObject({ error: 'Error', status: 503 });
+    const lines = JSON.stringify(logger.warn.mock.calls);
+    expect(lines).not.toContain('sk-test');
+    expect(lines).not.toContain('upstream refused');
+  });
 });
