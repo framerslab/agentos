@@ -126,6 +126,19 @@ Preferred providers receive priorities 50, 51, 52, … (lower number = higher pr
 | `bark` | Bark | — | Yes | No | local, tts _(unavailable — not yet integrated)_ |
 | `styletts2` | StyleTTS2 | — | Yes | No | local, tts _(unavailable — not yet integrated)_ |
 
+#### Deepgram key rotation
+
+Set `DEEPGRAM_API_KEY` to a comma-separated list for both transcription and synthesis. Set `AGENTOS_KEY_POOL_STRATEGY_DEEPGRAM=ordered` to prefer the first usable key.
+
+```bash
+export DEEPGRAM_API_KEY="dg-test-1,dg-test-2"
+export AGENTOS_KEY_POOL_STRATEGY_DEEPGRAM=ordered
+```
+
+The voice factory and `SpeechRuntime` share key standing across their Deepgram providers. Batch requests and refused WebSocket upgrades can move to another usable key after an auth, billing, or throttle response. If the pool is exhausted, the speech chain can try its next provider.
+
+When constructing a Deepgram provider directly, pass the list as `apiKey`. Its optional `keyPool` config accepts `strategy`, or a `store` and `id` to keep the keys' standing across restarts. See [API key rotation](../KEY_ROTATION.md) for strategy precedence and rechecks.
+
 A Deepgram request takes part in its [Model Improvement Program](https://developers.deepgram.com/docs/the-deepgram-model-improvement-partnership-program) unless it carries `mip_opt_out=true`; Deepgram keeps an opted-out request's data "only for the duration necessary to process the request". `DeepgramAuraBatchTTS` and `DeepgramAuraStreamingTTS` send it on every request when constructed with `mipOptOut: true`, and on one request or session whose `providerOptions.mip_opt_out` is `true`; both default to off, like the Deepgram speech-to-text providers. [Voice pipeline](./VOICE_PIPELINE.md) gives the details.
 
 ### VAD

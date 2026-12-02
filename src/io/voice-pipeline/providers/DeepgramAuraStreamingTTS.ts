@@ -112,7 +112,14 @@ import type {
 } from '../types.js';
 import { SegmentSynthesisQueue } from './SegmentSynthesisQueue.js';
 import type { TextSegment } from '../ttsTextBoundaries.js';
-import { ApiKeyPool } from '../../../core/providers/ApiKeyPool.js';
+import type { ApiKeyPool, ApiKeyPoolConfig } from '../../../core/providers/ApiKeyPool.js';
+import {
+  createDeepgramKeyPool,
+  deepgramHealthProbe,
+  drawDeepgramKey,
+  readDeepgramUpgradeRefusal,
+  withReadyDeepgramKey,
+} from './deepgramKeyPool.js';
 import {
   defaultCapabilities,
   type HealthyProvider,
@@ -134,19 +141,12 @@ const FLUSH_LIMIT = 20;
 /** Deepgram's window for the `Flush` limit, 60 seconds, with one second for the clocks on either side. */
 const FLUSH_WINDOW_MS = 61_000;
 
-async function defaultDeepgramTtsProbe(apiKey: string) {
-  const start = Date.now();
-  const res = await fetch('https://api.deepgram.com/v1/auth/token', {
-    headers: { Authorization: `Token ${apiKey}` },
-    signal: AbortSignal.timeout(1000),
-  });
-  return { ok: res.ok, status: res.status, latencyMs: Date.now() - start };
-}
-
 /** Configuration for the {@link DeepgramAuraStreamingTTS} provider. */
 export interface DeepgramAuraStreamingTTSConfig {
   /** Deepgram API key. */
   apiKey: string;
+  /** Options for this provider's Deepgram key pool, or an existing pool to share. */
+  keyPool?: ApiKeyPoolConfig | ApiKeyPool;
   /** Base WS URL. @default 'wss://api.deepgram.com/v1/speak' */
   baseUrl?: string;
   /**
@@ -295,6 +295,7 @@ class DeepgramAuraStreamingTTSSession extends EventEmitter implements StreamingT
 
   constructor(
     private readonly config: DeepgramAuraStreamingTTSConfig,
+    private readonly keyPool: ApiKeyPool,
     sessionConfig: StreamingTTSConfig
   ) {
     super();
@@ -318,9 +319,10 @@ class DeepgramAuraStreamingTTSSession extends EventEmitter implements StreamingT
     });
   }
 
-  /** Opens the session's first socket; a socket that fails to open rejects (see {@link open}). */
+  /** Opens the session's first socket through the same pool as its reconnects. */
   async connect(): Promise<void> {
-    await this.open();
+    await this.keyPool.ready();
+    await this.socket();
   }
 
   /**
@@ -337,7 +339,8 @@ class DeepgramAuraStreamingTTSSession extends EventEmitter implements StreamingT
    * seconds. A socket given up is closed and no longer the session's, so
    * nothing it reports later changes anything.
    */
-  private open(): Promise<WebSocket> {
+  private open(apiKey: string): Promise<WebSocket> {
+    if (this.closed) return Promise.reject(new Error('deepgram aura session closed'));
     const wsBase = this.config.baseUrl ?? 'wss://api.deepgram.com/v1/speak';
     const params = new URLSearchParams({ model: this.voice, encoding: this.encoding });
     // linear16 (raw PCM) requires an explicit sample_rate; container formats infer it.
@@ -350,7 +353,7 @@ class DeepgramAuraStreamingTTSSession extends EventEmitter implements StreamingT
       /** The error the socket reported once open; the close that follows names it. */
       let failure: Error | undefined;
       const ws = new WebSocket(url, {
-        headers: { Authorization: `Token ${this.config.apiKey}` },
+        headers: { Authorization: `Token ${apiKey}` },
       });
       this.ws = ws;
       this.ready = false;
@@ -370,13 +373,7 @@ class DeepgramAuraStreamingTTSSession extends EventEmitter implements StreamingT
 
       // The server refused the upgrade (4xx/5xx). Read the response body: Deepgram names the offending parameter in it.
       ws.on('unexpected-response', (_req, res) => {
-        let body = '';
-        res.on('data', (d: Buffer) => {
-          body += d.toString('utf-8');
-        });
-        res.on('end', () => {
-          giveUp(new Error(`deepgram aura ws rejected: HTTP ${res.statusCode}${body ? `: ${body.slice(0, 300)}` : ''}`));
-        });
+        readDeepgramUpgradeRefusal(res, 'deepgram aura ws rejected', giveUp);
       });
 
       ws.on('open', () => {
@@ -613,7 +610,7 @@ class DeepgramAuraStreamingTTSSession extends EventEmitter implements StreamingT
   /** The open socket: the current one, the one opening, or a fresh one. */
   private socket(): Promise<WebSocket> {
     if (this.isOpen()) return Promise.resolve(this.ws!);
-    this.opening ??= this.open().finally(() => {
+    this.opening ??= withReadyDeepgramKey(this.keyPool, (apiKey) => this.open(apiKey)).finally(() => {
       this.opening = undefined;
     });
     return this.opening;
@@ -875,7 +872,8 @@ export class DeepgramAuraStreamingTTS implements IStreamingTTS, HealthyProvider 
   private readonly healthProbe: NonNullable<DeepgramAuraStreamingTTSConfig['healthProbe']>;
 
   constructor(private readonly config: DeepgramAuraStreamingTTSConfig) {
-    this.keyPool = new ApiKeyPool(config.apiKey);
+    const target = { baseUrl: config.baseUrl, endpoint: 'speak' as const };
+    this.keyPool = createDeepgramKeyPool(config.apiKey, config.keyPool, target);
     this.priority = config.priority ?? 5;
     this.capabilities = defaultCapabilities({
       languages: ['*'],
@@ -884,16 +882,15 @@ export class DeepgramAuraStreamingTTS implements IStreamingTTS, HealthyProvider 
       latencyClass: 'realtime',
       ...(config.capabilities ?? {}),
     });
-    this.healthProbe = config.healthProbe ?? defaultDeepgramTtsProbe;
+    this.healthProbe = config.healthProbe ?? ((key) => deepgramHealthProbe(key, target));
   }
 
   async healthCheck(): Promise<HealthCheckResult> {
     if (!this.keyPool.hasKeys) {
       return { ok: false, error: { class: 'auth', message: 'no api key available' } };
     }
-    const key = this.keyPool.next();
     try {
-      const res = await this.healthProbe(key);
+      const res = await this.healthProbe(await drawDeepgramKey(this.keyPool));
       if (res.ok) return { ok: true, latencyMs: res.latencyMs };
       const classified = VoicePipelineError.classifyError(new Error(`HTTP ${res.status}`), {
         kind: 'tts',
@@ -914,8 +911,7 @@ export class DeepgramAuraStreamingTTS implements IStreamingTTS, HealthyProvider 
   }
 
   async startSession(config?: StreamingTTSConfig): Promise<StreamingTTSSession> {
-    const resolvedConfig = { ...this.config, apiKey: this.keyPool.next() };
-    const session = new DeepgramAuraStreamingTTSSession(resolvedConfig, config ?? {});
+    const session = new DeepgramAuraStreamingTTSSession(this.config, this.keyPool, config ?? {});
     await session.connect();
     return session;
   }

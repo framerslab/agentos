@@ -28,14 +28,10 @@ vi.mock('ws', () => {
       const behavior = MockWebSocket.nextBehavior;
       process.nextTick(() => {
         if (behavior === 'reject-400') {
-          const res = {
-            statusCode: 400,
-            on(event: string, cb: (arg?: unknown) => void) {
-              if (event === 'data') cb(Buffer.from('{"err_code":"BAD_REQUEST"}'));
-              if (event === 'end') cb();
-            },
-          };
+          const res = Object.assign(new EE(), { statusCode: 400 });
           this.emit('unexpected-response', {}, res);
+          res.emit('data', Buffer.from('{"err_code":"BAD_REQUEST"}'));
+          res.emit('end');
           return;
         }
         this.emit('open');

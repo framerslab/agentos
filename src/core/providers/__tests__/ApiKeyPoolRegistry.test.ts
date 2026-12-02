@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 
 // The registry and the pool write through the library's `key-pool` logger; the spy records every line.
 const { warn } = vi.hoisted(() => ({ warn: vi.fn() }));
@@ -7,6 +7,7 @@ vi.mock('../../logging/index.js', async (importOriginal) => {
   return { ...actual, createLogger: () => ({ debug: vi.fn(), info: vi.fn(), warn, error: vi.fn() }) };
 });
 
+import type { ApiKeyPool } from '../ApiKeyPool.js';
 import { getKeyPool, resetAllPools } from '../ApiKeyPoolRegistry.js';
 
 describe('ApiKeyPoolRegistry', () => {
@@ -14,6 +15,44 @@ describe('ApiKeyPoolRegistry', () => {
     resetAllPools();
     vi.unstubAllEnvs();
     warn.mockClear();
+  });
+
+  afterEach(() => {
+    resetAllPools();
+    vi.unstubAllGlobals();
+  });
+
+  it('replaces a collected pool while preserving standing for live pools', () => {
+    const refs = new Map<ApiKeyPool, { collect(): void }>();
+    vi.stubGlobal('WeakRef', class {
+      private value: ApiKeyPool | undefined;
+      constructor(pool: ApiKeyPool) {
+        this.value = pool;
+        refs.set(pool, this);
+      }
+      deref() {
+        return this.value;
+      }
+      collect() {
+        this.value = undefined;
+      }
+    });
+    const oldKeys = 'dg-test-1,dg-test-2';
+    const liveKeys = 'dg-test-3,dg-test-4';
+    const envVar = 'DEEPGRAM_API_KEY';
+    const old = getKeyPool(envVar, undefined, oldKeys);
+    const live = getKeyPool(envVar, undefined, liveKeys);
+    old.markFailed('dg-test-1', 'auth');
+    live.markFailed('dg-test-3', 'auth');
+
+    // Simulate reclamation without depending on when the runtime collects garbage.
+    refs.get(old)?.collect();
+    const replacement = getKeyPool(envVar, undefined, oldKeys);
+
+    expect(replacement).not.toBe(old);
+    expect(replacement.usable()).toBe(2);
+    expect(getKeyPool(envVar, undefined, liveKeys)).toBe(live);
+    expect(live.usable()).toBe(1);
   });
 
   it('creates a pool from an env var', () => {
