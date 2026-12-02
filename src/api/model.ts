@@ -65,6 +65,7 @@ const ENV_KEY_MAP: Record<string, string> = {
   anthropic: 'ANTHROPIC_API_KEY',
   openrouter: 'OPENROUTER_API_KEY',
   requesty: 'REQUESTY_API_KEY',
+  opper: 'OPPER_API_KEY',
   gemini: 'GEMINI_API_KEY',
   groq: 'GROQ_API_KEY',
   together: 'TOGETHER_API_KEY',
@@ -86,6 +87,7 @@ const ENV_URL_MAP: Record<string, string> = {
   anthropic: 'ANTHROPIC_BASE_URL',
   openrouter: 'OPENROUTER_BASE_URL',
   requesty: 'REQUESTY_BASE_URL',
+  opper: 'OPPER_BASE_URL',
   stability: 'STABILITY_BASE_URL',
   replicate: 'REPLICATE_BASE_URL',
   fal: 'FAL_BASE_URL',
@@ -736,6 +738,10 @@ const NON_CHAT_MODEL_MARKER = /embed|image|dall-e|imagen|tts|whisper|transcri|au
  * gets MiniMax's own authentication error, as on api.minimax.cn; checked
  * 2026-10-26), so it stays a root and a configuration that sends to it keeps
  * working.
+ * Opper's root is https://api.opper.ai/v3/compat, where agentos sends an Opper
+ * call with no base URL (OPPER_DEFAULT_BASE_URL in OpperProvider.ts) and under
+ * which Opper's API reference serves its OpenAI-compatible chat, embeddings
+ * and models routes (https://api.opper.ai/v3/openapi.yaml, read 2026-12-02).
  */
 const PROVIDER_API_ROOTS: Record<string, readonly string[]> = {
   openai: [
@@ -744,6 +750,7 @@ const PROVIDER_API_ROOTS: Record<string, readonly string[]> = {
   ],
   minimax: ['https://api.minimax.io/v1', 'https://api.minimax.cn/v1', 'https://api.minimaxi.com/v1'],
   anthropic: ['https://api.anthropic.com'],
+  opper: ['https://api.opper.ai/v3/compat'],
 };
 
 /**

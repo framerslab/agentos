@@ -1,7 +1,7 @@
 /**
  * @fileoverview `store` is OpenAI's field. The providers that send through the
  * OpenAI transport to their own OpenAI-compatible endpoint (Groq, xAI,
- * Together, Mistral, LiteLLM, MiniMax) leave it out of the request body, as
+ * Together, Mistral, LiteLLM, MiniMax, Opper) leave it out of the request body, as
  * every other non-OpenAI provider does, so a call that sets `store` reaches an
  * endpoint that rejects fields outside its schema.
  *
@@ -33,6 +33,7 @@ import { GroqProvider } from '../implementations/GroqProvider';
 import { LiteLLMProvider } from '../implementations/LiteLLMProvider';
 import { MiniMaxProvider } from '../implementations/MiniMaxProvider';
 import { MistralProvider } from '../implementations/MistralProvider';
+import { OpperProvider } from '../implementations/OpperProvider';
 import { TogetherProvider } from '../implementations/TogetherProvider';
 import { XAIProvider } from '../implementations/XAIProvider';
 
@@ -185,6 +186,7 @@ const GATEWAYS: Gateway[] = [
   { name: 'mistral', model: 'mistral-large-latest', make: () => new MistralProvider() },
   { name: 'litellm', model: 'gpt-4o-mini', make: () => new LiteLLMProvider() },
   { name: 'minimax', model: 'MiniMax-M3', make: () => new MiniMaxProvider() },
+  { name: 'opper', model: 'gpt-4o-mini', make: () => new OpperProvider() },
 ];
 
 async function gateway(g: Gateway, root = g.name): Promise<IProvider> {

@@ -124,9 +124,10 @@ When no provider is explicitly configured, AgentOS probes in this order:
 8. xai             → XAI_API_KEY
 9. requesty        → REQUESTY_API_KEY
 10. minimax         → MINIMAX_API_KEY (text)
-11. claude-code-cli → `which claude` (PATH detection)
-12. gemini-cli     → `which gemini` (PATH detection)
-13. ollama         → OLLAMA_BASE_URL
+11. opper           → OPPER_API_KEY
+12. claude-code-cli → `which claude` (PATH detection)
+13. gemini-cli     → `which gemini` (PATH detection)
+14. ollama         → OLLAMA_BASE_URL
 ```
 
 API-key providers take priority (explicitly configured). CLI providers come next (subscription-grade models). Ollama is last (local/free). For an image, MiniMax comes after the other image providers.

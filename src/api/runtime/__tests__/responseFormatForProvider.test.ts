@@ -111,6 +111,14 @@ describe('buildResponseFormatForProvider', () => {
     ).toEqual({ type: 'json_object' });
   });
 
+  it('opper -> json_object for any schema (JSON mode, the schema is not sent)', () => {
+    for (const schema of [plainSchema, recordSchema]) {
+      expect(
+        buildResponseFormatForProvider(inputs('opper', 'claude-sonnet-4-6', schema)),
+      ).toEqual({ type: 'json_object' });
+    }
+  });
+
   // OpenRouter sends a Claude model's strict json_schema on to Anthropic's JSON
   // output format, which refuses a request whose schemas hold more than 16
   // parameters that use a type array or `anyOf` (HTTP 400, "Schemas contains

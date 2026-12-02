@@ -89,6 +89,10 @@ export const PROVIDER_DEFAULTS: Record<string, ProviderDefaults> = {
     text: 'openai/gpt-4o',
     cheap: 'openai/gpt-4o-mini',
   },
+  opper: {
+    text: 'gpt-4o',
+    cheap: 'gpt-4o-mini',
+  },
   gemini: {
     text: 'gemini-2.5-flash',
     // gemini-2.0-flash returns HTTP 404 "no longer available" (probed
@@ -195,6 +199,9 @@ const AUTO_DETECT_ORDER: AutoDetectProbe[] = [
   // and Ollama, as the documented order puts API keys first. For images it
   // keeps its place after the other image providers, at the end of the list.
   { envKey: 'MINIMAX_API_KEY', provider: 'minimax', tasks: ['text'] },
+  // Opper comes last among the API keys, so a setup that has any other key
+  // keeps the provider it detects today.
+  { envKey: 'OPPER_API_KEY', provider: 'opper' },
   { binaryName: 'claude', provider: 'claude-code-cli' },
   { binaryName: 'gemini', provider: 'gemini-cli' },
   { envKey: 'OLLAMA_BASE_URL', provider: 'ollama' },
@@ -264,7 +271,7 @@ const PROBE_BY_PROVIDER: Record<string, AutoDetectProbe> = Object.fromEntries(
  * PATH, or `undefined` when no recognisable runtime is present.
  *
  * Default priority: openrouter → openai → anthropic → gemini → groq → together → mistral → xai → requesty →
- * minimax (text only) → claude-code-cli → gemini-cli → ollama → the image providers, minimax last among them.
+ * minimax (text only) → opper → claude-code-cli → gemini-cli → ollama → the image providers, minimax last among them.
  *
  * The order can be overridden process-wide via `setProviderPriority(['anthropic', 'openai', ...])`.
  * When a custom list is installed, only the providers in that list are

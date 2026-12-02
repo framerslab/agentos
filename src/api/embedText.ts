@@ -23,6 +23,7 @@ import { MISTRAL_DEFAULT_BASE_URL } from '../core/llm/providers/implementations/
 import { OPENAI_DEFAULT_BASE_URL } from '../core/llm/providers/implementations/OpenAIProvider.js';
 import { OPENROUTER_DEFAULT_BASE_URL } from '../core/llm/providers/implementations/OpenRouterProvider.js';
 import { REQUESTY_DEFAULT_BASE_URL } from '../core/llm/providers/implementations/RequestyProvider.js';
+import { OPPER_DEFAULT_BASE_URL } from '../core/llm/providers/implementations/OpperProvider.js';
 import { GeminiProviderError } from '../core/llm/providers/errors/GeminiProviderError.js';
 import { getDefaultProvider } from './runtime/global-default.js';
 import { GEMINI_DEFAULT_EMBEDDING_MODEL, PROVIDER_DEFAULTS } from './runtime/provider-defaults.js';
@@ -69,7 +70,7 @@ export interface EmbedTextOptions {
    * Provider name. When supplied without `model`, the default embedding model
    * for the provider is resolved automatically from the built-in defaults.
    *
-   * Embeds on `openai`, `openrouter`, `mistral` and `requesty` (each at its own
+   * Embeds on `openai`, `openrouter`, `mistral`, `requesty` and `opper` (each at its own
    * OpenAI-compatible embeddings endpoint), `gemini` and `ollama`. Another
    * provider agentos knows has no embeddings it can send to (Anthropic, Groq,
    * Together AI, xAI, MiniMax, the image providers and the CLIs), and a call
@@ -474,12 +475,15 @@ function reservationHeader(name: string | undefined, hold: CallHold): Record<str
  *   https://docs.mistral.ai/api/endpoint/embeddings
  * - Requesty, `POST https://router.requesty.ai/v1/embeddings`:
  *   https://docs.requesty.ai/api-reference/endpoint/embeddings-create
+ * - Opper, `POST https://api.opper.ai/v3/compat/embeddings` (operation
+ *   `createEmbeddings`, read 2026-11-05): https://api.opper.ai/v3/openapi.yaml
  */
 const EMBEDDINGS_BASE_URLS: ReadonlyMap<string, string> = new Map([
   ['openai', OPENAI_DEFAULT_BASE_URL],
   ['openrouter', OPENROUTER_DEFAULT_BASE_URL],
   ['mistral', MISTRAL_DEFAULT_BASE_URL],
   ['requesty', REQUESTY_DEFAULT_BASE_URL],
+  ['opper', OPPER_DEFAULT_BASE_URL],
 ]);
 
 /**
@@ -487,7 +491,7 @@ const EMBEDDINGS_BASE_URLS: ReadonlyMap<string, string> = new Map([
  * size from, for a provider whose field is not OpenAI's `dimensions`.
  * Mistral's embeddings schema has `output_dimension` and no `dimensions`
  * (https://docs.mistral.ai/api/endpoint/embeddings, read 2026-10-25).
- * OpenRouter and Requesty document `dimensions`.
+ * OpenRouter, Requesty and Opper document `dimensions`.
  */
 const DIMENSIONS_FIELDS: ReadonlyMap<string, string> = new Map([['mistral', 'output_dimension']]);
 

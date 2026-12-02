@@ -311,7 +311,7 @@ export interface ModelCompletionOptions {
    * when using either API, set store: false."
    * (https://developers.openai.com/api/docs/guides/migrate-to-responses).
    * Other providers ignore it, those built on the OpenAI provider (Groq, xAI,
-   * Together, Mistral, LiteLLM, MiniMax) included: they leave it out of the
+   * Together, Mistral, LiteLLM, MiniMax, Opper) included: they leave it out of the
    * request to their own endpoint, which can refuse a field outside its
    * schema (Mistral answers "Extra inputs are not permitted"). A `store` key
    * in `customModelParams` replaces it, as the passthrough does for every

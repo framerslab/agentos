@@ -105,7 +105,7 @@ const ignoredStrategyLogged = new Set<string>();
 /**
  * The pool strategy the environment asks for when a provider's config names
  * none: `AGENTOS_KEY_POOL_STRATEGY_<PROVIDER>` (ANTHROPIC, OPENAI, GEMINI,
- * OPENROUTER, REQUESTY, and GROQ, MISTRAL, TOGETHER, XAI, LITELLM and MINIMAX,
+ * OPENROUTER, REQUESTY, and GROQ, MISTRAL, TOGETHER, XAI, LITELLM, OPPER and MINIMAX,
  * which send through an OpenAIProvider, and DEEPGRAM, ELEVENLABS and CARTESIA)
  * for one provider, else `AGENTOS_KEY_POOL_STRATEGY` for
  * every provider; `ordered` prefers the earliest usable key (a cost order:
