@@ -4,7 +4,7 @@ import type {
   SpeechVoice,
   TextToSpeechProvider,
 } from '../types.js';
-import { ApiKeyPool } from '../../../core/providers/ApiKeyPool.js';
+import { ApiKeyPool, keyPoolStrategyFromEnv, type ApiKeyPoolConfig } from '../../../core/providers/ApiKeyPool.js';
 import { isQuotaError } from '../../../core/providers/quotaErrors.js';
 
 /**
@@ -19,6 +19,8 @@ export interface ElevenLabsTextToSpeechProviderConfig {
    * Sent as the `xi-api-key` header value (not Bearer-style auth).
    */
   apiKey: string;
+  /** Pool strategy options. When omitted, the pool reads the process environment. */
+  keyPool?: Pick<ApiKeyPoolConfig, 'strategy'>;
 
   /**
    * Base URL for the ElevenLabs API. Override for proxies or self-hosted instances.
@@ -255,7 +257,7 @@ export class ElevenLabsTextToSpeechProvider implements TextToSpeechProvider {
    */
   constructor(private readonly config: ElevenLabsTextToSpeechProviderConfig) {
     this.fetchImpl = config.fetchImpl ?? fetch;
-    this.keyPool = new ApiKeyPool(config.apiKey);
+    this.keyPool = new ApiKeyPool(config.apiKey, config.keyPool ?? keyPoolStrategyFromEnv('elevenlabs'));
   }
 
   /**

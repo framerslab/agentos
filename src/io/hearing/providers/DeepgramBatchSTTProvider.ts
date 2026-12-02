@@ -5,7 +5,8 @@ import type {
   SpeechTranscriptionResult,
   SpeechTranscriptionSegment,
 } from '../../speech/types.js';
-import { ApiKeyPool } from '../../../core/providers/ApiKeyPool.js';
+import type { ApiKeyPool, ApiKeyPoolConfig } from '../../../core/providers/ApiKeyPool.js';
+import { createDeepgramKeyPool, fetchWithDeepgramKey } from '../../voice-pipeline/providers/deepgramKeyPool.js';
 
 /**
  * Configuration for the {@link DeepgramBatchSTTProvider}.
@@ -18,6 +19,8 @@ export interface DeepgramBatchSTTProviderConfig {
    * Sent as `Authorization: Token <apiKey>` in the request header.
    */
   apiKey: string;
+  /** Options for this provider's Deepgram key pool, or an existing pool to share. */
+  keyPool?: ApiKeyPoolConfig | ApiKeyPool;
 
   /**
    * Deepgram model to use for transcription. `nova-3` is Deepgram's
@@ -220,7 +223,7 @@ export class DeepgramBatchSTTProvider implements SpeechToTextProvider {
 
   constructor(private readonly config: DeepgramBatchSTTProviderConfig) {
     this.fetchImpl = config.fetchImpl ?? fetch;
-    this.keyPool = new ApiKeyPool(config.apiKey);
+    this.keyPool = createDeepgramKeyPool(config.apiKey, config.keyPool, { fetchImpl: config.fetchImpl });
   }
 
   /**
@@ -284,21 +287,18 @@ export class DeepgramBatchSTTProvider implements SpeechToTextProvider {
     // Deepgram supports wav, mp3, ogg, flac, webm, and many other formats.
     const contentType = audio.mimeType ?? 'audio/wav';
 
-    const response = await this.fetchImpl(url, {
-      method: 'POST',
-      headers: {
-        Authorization: `Token ${this.keyPool.next()}`,
-        'Content-Type': contentType,
-      },
-      // Cast needed because SpeechAudioInput.data is typed as Buffer but
-      // fetch expects BodyInit (Blob | ArrayBuffer | string | etc.)
-      body: audio.data as any,
-    });
-
-    if (!response.ok) {
-      const message = await response.text();
-      throw new Error(`Deepgram transcription failed (${response.status}): ${message}`);
-    }
+    const response = await fetchWithDeepgramKey(
+      this.keyPool,
+      (key) => this.fetchImpl(url, {
+        method: 'POST',
+        headers: {
+          Authorization: `Token ${key}`,
+          'Content-Type': contentType,
+        },
+        body: audio.data as unknown as BodyInit,
+      }),
+      (status, body) => `Deepgram transcription failed (${status}): ${body}`,
+    );
 
     const payload = (await response.json()) as DeepgramResponse;
 

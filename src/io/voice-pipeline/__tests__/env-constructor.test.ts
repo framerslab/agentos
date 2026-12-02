@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest';
 import type { IncomingMessage } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import {
@@ -24,6 +24,41 @@ describe('createVoiceProvidersFromEnv', () => {
     expect(tts.providers.map((p) => p.providerId)).toContain(
       'elevenlabs-streaming'
     );
+  });
+
+  it('draws ordered ElevenLabs and Cartesia keys from the supplied environment', async () => {
+    vi.stubEnv('AGENTOS_KEY_POOL_STRATEGY_ELEVENLABS', 'round-robin');
+    vi.stubEnv('AGENTOS_KEY_POOL_STRATEGY_CARTESIA', 'round-robin');
+    const keys: Array<string | null> = [];
+    vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => {
+      const headers = new Headers(init.headers);
+      keys.push(headers.get('xi-api-key') ?? headers.get('authorization'));
+      return new Response(null, { status: 200 });
+    });
+    try {
+      const { stt, tts } = createVoiceProvidersFromEnv({
+        env: {
+          ELEVENLABS_API_KEY: 'el-test-1,el-test-2',
+          CARTESIA_API_KEY: 'cartesia-test-1,cartesia-test-2',
+          CARTESIA_VOICE_ID: 'cartesia-test-voice',
+          AGENTOS_KEY_POOL_STRATEGY_ELEVENLABS: 'ordered',
+          AGENTOS_KEY_POOL_STRATEGY_CARTESIA: 'ordered',
+        },
+      });
+      for (const provider of [...stt.providers, ...tts.providers]) {
+        for (let draw = 0; draw < 3; draw++) {
+          expect(await provider.healthCheck()).toMatchObject({ ok: true });
+        }
+      }
+      expect(keys).toEqual([
+        'el-test-1', 'el-test-1', 'el-test-1',
+        'el-test-1', 'el-test-1', 'el-test-1',
+        'Bearer cartesia-test-1', 'Bearer cartesia-test-1', 'Bearer cartesia-test-1',
+      ]);
+    } finally {
+      vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
+    }
   });
 
   it('prefers Deepgram for STT when both keys present', () => {

@@ -5,7 +5,7 @@
  *
  * `isQuotaError()` is the broad test the TTS, STT and web-search providers
  * use to rotate a key: quota and billing answers alike. `classifyKeyFailure()`
- * is the finer test the LLM providers use with {@link ApiKeyPool.markFailed}:
+ * is the finer test the LLM and Deepgram providers use with {@link ApiKeyPool.markFailed}:
  * it names the kind of failure (quota, auth, billing) by the HTTP status first
  * and by the parsed error envelope second, never by a search of the raw body,
  * so a request that was itself invalid never takes a working key out of
@@ -70,10 +70,22 @@ const OPENAI_BILLING_CODES = new Set([
   'organization_usage_limit_exceeded',
 ]);
 
+/** Credential codes in Deepgram's 403 envelope. Model access uses INSUFFICIENT_PERMISSIONS. */
+const DEEPGRAM_AUTH_CODES = new Set([
+  'invalid_auth',
+  'invalid_api_key',
+  'api_key_invalid',
+  'api_key_revoked',
+  'api_key_expired',
+]);
+
 interface ErrorEnvelope {
   type?: string;
   code?: string;
   message?: string;
+  /** Deepgram's top-level `err_code` and `err_msg`. */
+  deepgramCode?: string;
+  deepgramMessage?: string;
   /** Google's `error.status` (INVALID_ARGUMENT, RESOURCE_EXHAUSTED, ...). */
   status?: string;
   /** The `reason` of each entry of Google's `error.details` (API_KEY_INVALID, ...). */
@@ -100,7 +112,10 @@ function envelopeOf(body: string): ErrorEnvelope | null {
       .filter((reason) => reason.length > 0);
     const detailsObject = inner.details && typeof inner.details === 'object' && !Array.isArray(inner.details) ? (inner.details as Record<string, unknown>) : null;
     const errorCode = detailsObject ? lower(detailsObject.error_code) : '';
-    return { type: lower(inner.type), code: lower(inner.code), message: lower(inner.message), status: lower(inner.status), reasons, errorCode };
+    return {
+      type: lower(inner.type), code: lower(inner.code), message: lower(inner.message), status: lower(inner.status),
+      reasons, errorCode, deepgramCode: lower(outer.err_code), deepgramMessage: lower(outer.err_msg),
+    };
   } catch {
     return null;
   }
@@ -132,9 +147,16 @@ function envelopeOf(body: string): ErrorEnvelope | null {
  *   reason `API_KEY_INVALID`, or the message "API key not valid", which the
  *   Gemini API answers with HTTP 400, read 17 Oct 2026); every other 400 is
  *   null.
+ * - Deepgram uses `err_code` and `err_msg` for key-specific refusals and
+ *   reports a 429 as a throttle. A 403 for model access leaves the key usable.
  * - A body that is not JSON classifies by status alone.
  */
-export function classifyKeyFailure(status: number, body: string): KeyFailureKind | null {
+export function classifyKeyFailure(status: number, body: string, provider?: 'deepgram'): KeyFailureKind | null {
+  if (status === 401) return 'auth';
+  if (status === 402) return 'billing';
+  if (status === 456) return 'quota';
+  if (provider === 'deepgram' && status === 429) return 'quota';
+
   const envelope = envelopeOf(body);
   const type = envelope?.type ?? '';
   const code = envelope?.code ?? '';
@@ -142,20 +164,23 @@ export function classifyKeyFailure(status: number, body: string): KeyFailureKind
   const reasons = envelope?.reasons ?? [];
   const errorCode = envelope?.errorCode ?? '';
   switch (status) {
-    case 401:
-      return 'auth';
     case 403:
+      if (provider === 'deepgram') {
+        const deepgramCode = envelope?.deepgramCode || code;
+        const deepgramMessage = (envelope?.deepgramMessage || message).trim();
+        if (/\bmodels?\b/.test(deepgramMessage)) return null;
+        if (DEEPGRAM_AUTH_CODES.has(deepgramCode) ||
+            /^(?:invalid credentials\b|(?:the )?(?:provided )?api key (?:is )?(?:invalid|revoked|expired)\b|(?:invalid|revoked|expired) api key\b)/.test(deepgramMessage)) {
+          return 'auth';
+        }
+      }
       // A permission_error or insufficient_permissions names a resource the
       // key may not use (a model, a feature), not a revoked key: left alone.
       return type === 'authentication_error' || code === 'invalid_api_key' || message.startsWith('invalid authorization token') ? 'auth' : null;
-    case 402:
-      return 'billing';
     case 429:
       return type === 'insufficient_quota' || code === 'insufficient_quota' || OPENAI_BILLING_CODES.has(code) || errorCode === ENFORCED_SPEND_LIMIT
         ? 'billing'
         : 'quota';
-    case 456:
-      return 'quota';
     case 400:
       if (type === 'invalid_request_error' && (message.startsWith(CREDIT_BALANCE_PREFIX) || message.startsWith(SPEND_LIMIT_PREFIX))) return 'billing';
       if (reasons.includes('api_key_invalid') || message.startsWith('api key not valid')) return 'auth';

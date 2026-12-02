@@ -4,8 +4,8 @@ import type {
   SpeechVoice,
   TextToSpeechProvider,
 } from '../types.js';
-import { ApiKeyPool } from '../../../core/providers/ApiKeyPool.js';
-import { isQuotaError } from '../../../core/providers/quotaErrors.js';
+import type { ApiKeyPool, ApiKeyPoolConfig } from '../../../core/providers/ApiKeyPool.js';
+import { createDeepgramKeyPool, fetchWithDeepgramKey } from '../../voice-pipeline/providers/deepgramKeyPool.js';
 
 /**
  * Configuration for the {@link DeepgramTextToSpeechProvider}.
@@ -15,6 +15,8 @@ import { isQuotaError } from '../../../core/providers/quotaErrors.js';
 export interface DeepgramTextToSpeechProviderConfig {
   /** Deepgram API key. Sent as `Authorization: Token <apiKey>`. */
   apiKey: string;
+  /** Options for this provider's Deepgram key pool, or an existing pool to share. */
+  keyPool?: ApiKeyPoolConfig | ApiKeyPool;
   /**
    * Base URL for the Deepgram API.
    * @default 'https://api.deepgram.com/v1'
@@ -130,7 +132,7 @@ export class DeepgramTextToSpeechProvider implements TextToSpeechProvider {
 
   constructor(private readonly config: DeepgramTextToSpeechProviderConfig) {
     this.fetchImpl = config.fetchImpl ?? fetch;
-    this.keyPool = new ApiKeyPool(config.apiKey);
+    this.keyPool = createDeepgramKeyPool(config.apiKey, config.keyPool, { baseUrl: config.baseUrl, fetchImpl: config.fetchImpl });
   }
 
   getProviderName(): string {
@@ -172,23 +174,9 @@ export class DeepgramTextToSpeechProvider implements TextToSpeechProvider {
         body: JSON.stringify({ text }),
       });
 
-    const key = this.keyPool.next();
-    let response = await doFetch(key);
-
-    if (!response.ok && this.keyPool.size > 1) {
-      const errBody = await response.text().catch(() => '');
-      if (isQuotaError(response.status, errBody)) {
-        this.keyPool.markExhausted(key);
-        response = await doFetch(this.keyPool.next());
-      } else {
-        throw new Error(`Deepgram Aura synthesis failed (${response.status}): ${errBody}`);
-      }
-    }
-
-    if (!response.ok) {
-      const message = await response.text().catch(() => '');
-      throw new Error(`Deepgram Aura synthesis failed (${response.status}): ${message}`);
-    }
+    const response = await fetchWithDeepgramKey(this.keyPool, doFetch, (status, body) =>
+      `Deepgram Aura synthesis failed (${status}): ${body}`
+    );
 
     return Buffer.from(await response.arrayBuffer());
   }

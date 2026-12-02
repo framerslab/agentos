@@ -26,7 +26,7 @@ import type {
   StreamingTTSConfig,
   StreamingTTSSession,
 } from '../types.js';
-import { ApiKeyPool } from '../../../core/providers/ApiKeyPool.js';
+import { ApiKeyPool, keyPoolStrategyFromEnv, type ApiKeyPoolConfig } from '../../../core/providers/ApiKeyPool.js';
 import {
   defaultCapabilities,
   type HealthyProvider,
@@ -35,11 +35,14 @@ import {
 } from '../HealthyProvider.js';
 import { VoicePipelineError } from '../VoicePipelineError.js';
 import { CARTESIA_DEFAULT_MODEL, CARTESIA_VERSION } from './CartesiaBatchTTS.js';
+import { drawSpeechKey, readUpgradeRefusal, SpeechRequestError } from './speechKeyPool.js';
 
 /** Configuration for the Cartesia streaming TTS provider. */
 export interface CartesiaStreamingTTSConfig {
   /** Cartesia API key (`sk_car_…`). */
   apiKey: string;
+  /** Pool strategy options. When omitted, the pool reads the process environment. */
+  keyPool?: Pick<ApiKeyPoolConfig, 'strategy'>;
   /** Default voice id. Cartesia voices are ids; there is no vendor default. */
   voiceId: string;
   /** Model identifier. @default 'sonic-3.6-2026-08-27' */
@@ -95,14 +98,33 @@ class CartesiaStreamingTTSSession extends EventEmitter implements StreamingTTSSe
     return new Promise((resolve, reject) => {
       const ws = new WebSocket(this.opts.url);
       this.ws = ws;
-      ws.on('open', () => resolve());
+      let settled = false;
+      let opened = false;
+      const fail = (error: Error): void => {
+        if (settled) return;
+        settled = true;
+        this.ws = null;
+        ws.close();
+        reject(error);
+      };
+      ws.on('open', () => {
+        if (settled) return;
+        settled = true;
+        opened = true;
+        resolve();
+      });
+      ws.on('unexpected-response', (_req, response) => {
+        readUpgradeRefusal(response, (status, body, retryAfter, cause) => {
+          fail(new SpeechRequestError(`Cartesia upgrade rejected: HTTP ${status}`, status, body, retryAfter, cause));
+        });
+      });
       ws.on('error', (err: Error) => {
-        if (this.closed) return;
-        this.emit('error', err);
-        reject(err);
+        if (!settled) fail(err);
+        else if (opened && !this.closed) this.emit('error', err);
       });
       ws.on('close', () => {
-        if (!this.closed) this.emit('close');
+        if (!settled) fail(new Error('Cartesia socket closed before the upgrade completed'));
+        else if (opened && !this.closed) this.emit('close');
       });
       ws.on('message', (raw: unknown) => this.onMessage(raw));
     });
@@ -225,7 +247,7 @@ export class CartesiaStreamingTTS implements IStreamingTTS, HealthyProvider {
   private readonly wsUrl: string;
 
   constructor(config: CartesiaStreamingTTSConfig) {
-    this.keyPool = new ApiKeyPool(config.apiKey);
+    this.keyPool = new ApiKeyPool(config.apiKey, config.keyPool ?? keyPoolStrategyFromEnv('cartesia'));
     this.voiceId = config.voiceId;
     this.model = config.model ?? CARTESIA_DEFAULT_MODEL;
     this.sampleRate = config.sampleRate ?? 16000;
@@ -246,23 +268,20 @@ export class CartesiaStreamingTTS implements IStreamingTTS, HealthyProvider {
     }
     const start = Date.now();
     try {
-      const res = await fetch('https://api.cartesia.ai/voices?limit=1', {
-        headers: {
-          Authorization: `Bearer ${this.keyPool.next()}`,
-          'Cartesia-Version': CARTESIA_VERSION,
-        },
-        signal: AbortSignal.timeout(1000),
+      await this.withKey(async (key) => {
+        const res = await fetch('https://api.cartesia.ai/voices?limit=1', {
+          headers: {
+            Authorization: `Bearer ${key}`,
+            'Cartesia-Version': CARTESIA_VERSION,
+          },
+          signal: AbortSignal.timeout(1000),
+        });
+        if (!res.ok) {
+          const body = await res.text().catch(() => '');
+          throw new SpeechRequestError(`HTTP ${res.status}`, res.status, body, res.headers.get('retry-after'));
+        }
       });
-      if (res.ok) return { ok: true, latencyMs: Date.now() - start };
-      const classified = VoicePipelineError.classifyError(
-        new Error(`HTTP ${res.status}`),
-        { kind: 'tts', provider: this.providerId }
-      );
-      return {
-        ok: false,
-        latencyMs: Date.now() - start,
-        error: { class: classified.errorClass, message: `HTTP ${res.status}` },
-      };
+      return { ok: true, latencyMs: Date.now() - start };
     } catch (err) {
       const classified = VoicePipelineError.classifyError(err, {
         kind: 'tts',
@@ -270,28 +289,45 @@ export class CartesiaStreamingTTS implements IStreamingTTS, HealthyProvider {
       });
       return {
         ok: false,
+        latencyMs: Date.now() - start,
         error: { class: classified.errorClass, message: classified.message },
       };
     }
   }
 
   async startSession(config?: StreamingTTSConfig): Promise<StreamingTTSSession> {
-    const key = this.keyPool.next();
-    // Browser-style query auth keeps the handshake header-free (the ws
-    // package would support headers, but query auth matches the documented
-    // access_token/api_key surface and simplifies test doubles).
-    const url =
-      `${this.wsUrl}?cartesia_version=${encodeURIComponent(CARTESIA_VERSION)}` +
-      `&api_key=${encodeURIComponent(key)}`;
-    const format: 'pcm' | 'mp3' = config?.format === 'mp3' ? 'mp3' : 'pcm';
-    const session = new CartesiaStreamingTTSSession({
-      url,
-      voiceId: config?.voice ?? this.voiceId,
-      model: this.model,
-      sampleRate: config?.sampleRate ?? this.sampleRate,
-      format,
+    return this.withKey(async (key) => {
+      // Cartesia supports browser-style query auth on the upgrade.
+      const url =
+        `${this.wsUrl}?cartesia_version=${encodeURIComponent(CARTESIA_VERSION)}` +
+        `&api_key=${encodeURIComponent(key)}`;
+      const session = new CartesiaStreamingTTSSession({
+        url,
+        voiceId: config?.voice ?? this.voiceId,
+        model: this.model,
+        sampleRate: config?.sampleRate ?? this.sampleRate,
+        format: config?.format === 'mp3' ? 'mp3' : 'pcm',
+      });
+      await session.connect();
+      return session;
     });
-    await session.connect();
-    return session;
+  }
+
+  private async withKey<T>(send: (key: string) => Promise<T>): Promise<T> {
+    let key = drawSpeechKey(this.keyPool);
+    const tried = new Set<string>();
+    for (;;) {
+      tried.add(key);
+      const at = Date.now();
+      try {
+        const result = await send(key);
+        if (this.keyPool.size > 1) this.keyPool.markSuccess(key, at);
+        return result;
+      } catch (error) {
+        if (!(error instanceof SpeechRequestError) || !error.markFailed(this.keyPool, key, at)) throw error;
+        key = this.keyPool.nextUsable(tried);
+        if (!key) throw error;
+      }
+    }
   }
 }
