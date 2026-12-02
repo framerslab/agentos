@@ -689,6 +689,42 @@ describe("agent({ runtime: 'gmi' }) memory block in the model request", () => {
     }
   });
 
+  it('a person who asks for a list of what they told the agent: the whole request holds the rule on answering from memory once, forbids listing or naming a memory nowhere, and shows who said each line', async () => {
+    const TOLD = ['My sister Ana lives in Porto.', 'I keep two canaries, Lark and Finch.', 'My bike is a green three-speed.'];
+    const ANSWER_RULE = 'answer from these memories, the newest when two disagree. Say you do not remember only when nothing here answers.';
+    const k = key(); const emb = key();
+    const s = script('openai', k, { replies: [...TOLD.map(() => reply.text('Noted.')), reply.text('Ana, the canaries and the bike.')] });
+    script('openai', emb, { replies: [] });
+    vi.stubEnv('OPENAI_API_KEY', emb);
+    const a = withMemory(k);
+    try {
+      const session = a.session('s');
+      for (const told of TOLD) await session.send(told);
+      session.clear();
+      await session.send('Can you list everything I have told you about my sister, my canaries and my bike?');
+
+      // Every message of the request, the system text and the block together.
+      const request = requestTextOf(s, TOLD.length);
+      expect(request.split(ANSWER_RULE), `the rule on answering from memory, once in the request:\n${request}`).toHaveLength(2);
+      expect(request).not.toMatch(/never list/i);
+      expect(request).not.toMatch(/don.t announce/i);
+
+      // What they told the agent is there to answer from: each statement on a line that says they said it, with its
+      // age and date in front, and the agent's own replies as its words.
+      const experiences = sectionLines(memoryBlockOf(s, TOLD.length), EPISODIC_HEADER);
+      for (const told of TOLD) {
+        const lines = experiences.filter((line) => line.endsWith(told));
+        expect(lines, `${told}\nin:\n${experiences.join('\n')}`).toHaveLength(1);
+        expect(lines[0]).toMatch(/^- \(just now, \d{4}-\d{2}-\d{2}\) They said: /);
+      }
+      expect(experiences.some((line) => /^- \(just now, \d{4}-\d{2}-\d{2}\) You said: Noted\.$/.test(line)), experiences.join('\n')).toBe(true);
+      // No line carries a type tag, a confidence label, a relevance figure or tags.
+      for (const line of experiences) expect(line).not.toMatch(/\[episodic\]|confidence|relevance: |tags: /);
+    } finally {
+      await a.close();
+    }
+  });
+
   it('an age of a day or more counts UTC calendar days, so it agrees with the date beside it across a UTC midnight', async () => {
     vi.useFakeTimers({ toFake: ['Date'], shouldAdvanceTime: true });
     const turnAt = Date.UTC(2026, 10, 8, 0, 30, 0); // 2026-11-08 00:30 UTC
