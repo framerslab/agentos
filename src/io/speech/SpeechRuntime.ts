@@ -12,6 +12,7 @@ import { SpeechSession } from './SpeechSession.js';
 import { AssemblyAISTTProvider } from '../hearing/providers/AssemblyAISTTProvider.js';
 import { AzureSpeechSTTProvider } from '../hearing/providers/AzureSpeechSTTProvider.js';
 import { BuiltInAdaptiveVadProvider } from '../hearing/providers/BuiltInAdaptiveVadProvider.js';
+import { keyPoolStrategyFromEnv } from '../../core/providers/ApiKeyPool.js';
 import { deepgramKeyPoolFromEnv } from '../voice-pipeline/providers/deepgramKeyPool.js';
 import { DeepgramBatchSTTProvider } from '../hearing/providers/DeepgramBatchSTTProvider.js';
 import { AzureSpeechTTSProvider } from './providers/AzureSpeechTTSProvider.js';
@@ -99,6 +100,7 @@ export class SpeechRuntime {
       if (elevenLabsApiKey) {
         const tts = new ElevenLabsTextToSpeechProvider({
           apiKey: elevenLabsApiKey,
+          keyPool: keyPoolStrategyFromEnv('elevenlabs', env),
           model: env['ELEVENLABS_TTS_MODEL'] ?? 'eleven_multilingual_v2',
           voiceId: env['ELEVENLABS_VOICE_ID'],
         });

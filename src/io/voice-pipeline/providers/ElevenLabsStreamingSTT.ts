@@ -33,7 +33,7 @@ import type {
   TranscriptEvent,
   TranscriptWord,
 } from '../types.js';
-import { ApiKeyPool, keyPoolStrategyFromEnv } from '../../../core/providers/ApiKeyPool.js';
+import { ApiKeyPool, keyPoolStrategyFromEnv, type ApiKeyPoolConfig } from '../../../core/providers/ApiKeyPool.js';
 import {
   defaultCapabilities,
   type HealthyProvider,
@@ -61,6 +61,8 @@ async function defaultElevenLabsProbe(apiKey: string) {
 export interface ElevenLabsStreamingSTTConfig {
   /** ElevenLabs API key. */
   apiKey: string;
+  /** Pool strategy options. When omitted, the pool reads the process environment. */
+  keyPool?: Pick<ApiKeyPoolConfig, 'strategy'>;
 
   /**
    * Base URL for the ElevenLabs API.
@@ -387,7 +389,7 @@ export class ElevenLabsStreamingSTT implements IStreamingSTT, HealthyProvider {
   >;
 
   constructor(private readonly config: ElevenLabsStreamingSTTConfig) {
-    this.keyPool = new ApiKeyPool(config.apiKey, keyPoolStrategyFromEnv('elevenlabs'));
+    this.keyPool = new ApiKeyPool(config.apiKey, config.keyPool ?? keyPoolStrategyFromEnv('elevenlabs'));
     this.priority = config.priority ?? 20;
     this.capabilities = defaultCapabilities({
       languages: ['*'],

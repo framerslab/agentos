@@ -41,6 +41,7 @@ import { CircuitBreaker } from './CircuitBreaker.js';
 import { VoiceMetricsReporter } from './VoiceMetricsReporter.js';
 import type { IStreamingSTT, IStreamingTTS } from './types.js';
 import type { HealthyProvider } from './HealthyProvider.js';
+import { keyPoolStrategyFromEnv } from '../../core/providers/ApiKeyPool.js';
 import { openAITranscriptionPricing } from '../../core/llm/providers/implementations/openaiPricing.js';
 import { DEEPGRAM_STREAMING_ADDONS, deepgramStreamingPricing } from './providers/deepgramPricing.js';
 import { parseSttEntry } from './sttEntries.js';
@@ -141,7 +142,11 @@ function sttProvidersFromEnv(
     }));
   }
   if (elevenLabsKey) {
-    providers.push(new ElevenLabsStreamingSTT({ apiKey: elevenLabsKey, priority: 20 }));
+    providers.push(new ElevenLabsStreamingSTT({
+      apiKey: elevenLabsKey,
+      keyPool: keyPoolStrategyFromEnv('elevenlabs', env),
+      priority: 20,
+    }));
   }
   if (openaiKey) {
     providers.push(
@@ -212,7 +217,11 @@ export function createVoiceProvidersFromEnv(
   }
   if (elevenLabsKey) {
     ttsProviders.push(
-      new ElevenLabsStreamingTTS({ apiKey: elevenLabsKey, priority: 10 })
+      new ElevenLabsStreamingTTS({
+        apiKey: elevenLabsKey,
+        keyPool: keyPoolStrategyFromEnv('elevenlabs', env),
+        priority: 10,
+      })
     );
   }
   if (openaiKey) {
@@ -231,6 +240,7 @@ export function createVoiceProvidersFromEnv(
     ttsProviders.push(
       new CartesiaStreamingTTS({
         apiKey: cartesiaKey,
+        keyPool: keyPoolStrategyFromEnv('cartesia', env),
         voiceId: cartesiaVoiceId,
         priority: config.ttsPreference === 'cartesia' ? 4 : 12,
       })

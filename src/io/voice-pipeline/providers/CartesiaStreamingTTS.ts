@@ -26,7 +26,7 @@ import type {
   StreamingTTSConfig,
   StreamingTTSSession,
 } from '../types.js';
-import { ApiKeyPool, keyPoolStrategyFromEnv } from '../../../core/providers/ApiKeyPool.js';
+import { ApiKeyPool, keyPoolStrategyFromEnv, type ApiKeyPoolConfig } from '../../../core/providers/ApiKeyPool.js';
 import {
   defaultCapabilities,
   type HealthyProvider,
@@ -40,6 +40,8 @@ import { CARTESIA_DEFAULT_MODEL, CARTESIA_VERSION } from './CartesiaBatchTTS.js'
 export interface CartesiaStreamingTTSConfig {
   /** Cartesia API key (`sk_car_…`). */
   apiKey: string;
+  /** Pool strategy options. When omitted, the pool reads the process environment. */
+  keyPool?: Pick<ApiKeyPoolConfig, 'strategy'>;
   /** Default voice id. Cartesia voices are ids; there is no vendor default. */
   voiceId: string;
   /** Model identifier. @default 'sonic-3.6-2026-08-27' */
@@ -225,7 +227,7 @@ export class CartesiaStreamingTTS implements IStreamingTTS, HealthyProvider {
   private readonly wsUrl: string;
 
   constructor(config: CartesiaStreamingTTSConfig) {
-    this.keyPool = new ApiKeyPool(config.apiKey, keyPoolStrategyFromEnv('cartesia'));
+    this.keyPool = new ApiKeyPool(config.apiKey, config.keyPool ?? keyPoolStrategyFromEnv('cartesia'));
     this.voiceId = config.voiceId;
     this.model = config.model ?? CARTESIA_DEFAULT_MODEL;
     this.sampleRate = config.sampleRate ?? 16000;
