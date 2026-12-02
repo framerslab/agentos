@@ -86,6 +86,7 @@ import {
   type ProviderCapabilities,
 } from '../HealthyProvider.js';
 import { VoicePipelineError } from '../VoicePipelineError.js';
+import { drawSpeechKey, readUpgradeRefusal, SpeechRequestError } from './speechKeyPool.js';
 
 /** How long a socket has to open before the open is given up. */
 const CONNECT_TIMEOUT_MS = 8_000;
@@ -213,6 +214,7 @@ class ElevenLabsStreamingTTSSession extends EventEmitter implements StreamingTTS
 
   constructor(
     private readonly config: ElevenLabsStreamingTTSConfig,
+    private readonly keyPool: ApiKeyPool,
     private readonly sessionConfig: StreamingTTSConfig
   ) {
     super();
@@ -263,6 +265,7 @@ class ElevenLabsStreamingTTSSession extends EventEmitter implements StreamingTTS
       let settled = false;
       /** The error the socket reported after it opened; the close that follows it names it. */
       let failure: Error | undefined;
+      const at = Date.now();
       const ws = new WebSocket(url, {
         headers: {
           'xi-api-key': this.config.apiKey,
@@ -288,6 +291,16 @@ class ElevenLabsStreamingTTSSession extends EventEmitter implements StreamingTTS
         reject(error);
       };
 
+      ws.on('unexpected-response', (_req, response) => {
+        readUpgradeRefusal(response, (status, body, retryAfter, cause) => {
+          if (settled) return;
+          const error = new SpeechRequestError(`ElevenLabs upgrade rejected: HTTP ${status}`, status, body, retryAfter, cause);
+          error.markFailed(this.keyPool, this.config.apiKey, at);
+          giveUp(error);
+          ws.close();
+        });
+      });
+
       ws.on('open', () => {
         if (settled) return;
         settled = true;
@@ -298,6 +311,7 @@ class ElevenLabsStreamingTTSSession extends EventEmitter implements StreamingTTS
           reject(new Error('elevenlabs socket superseded'));
           return;
         }
+        if (this.keyPool.size > 1) this.keyPool.markSuccess(this.config.apiKey, at);
         resolve(ws);
       });
 
@@ -651,9 +665,8 @@ export class ElevenLabsStreamingTTS implements IStreamingTTS, HealthyProvider {
     if (!this.keyPool.hasKeys) {
       return { ok: false, error: { class: 'auth', message: 'no api key available' } };
     }
-    const key = this.keyPool.next();
     try {
-      const res = await this.healthProbe(key);
+      const res = await this.healthProbe(drawSpeechKey(this.keyPool));
       if (res.ok) return { ok: true, latencyMs: res.latencyMs };
       const classified = VoicePipelineError.classifyError(
         new Error(`HTTP ${res.status}`),
@@ -679,11 +692,11 @@ export class ElevenLabsStreamingTTS implements IStreamingTTS, HealthyProvider {
   /**
    * Create a new streaming TTS session connected to ElevenLabs.
    * The session opens a WebSocket and is ready to receive text tokens.
-   * Each session gets a fresh key from the round-robin pool.
+   * Each session draws a usable key from the configured pool.
    */
   async startSession(config?: StreamingTTSConfig): Promise<StreamingTTSSession> {
-    const resolvedConfig = { ...this.config, apiKey: this.keyPool.next() };
-    const session = new ElevenLabsStreamingTTSSession(resolvedConfig, config ?? {});
+    const resolvedConfig = { ...this.config, apiKey: drawSpeechKey(this.keyPool) };
+    const session = new ElevenLabsStreamingTTSSession(resolvedConfig, this.keyPool, config ?? {});
     await session.connect();
     return session;
   }

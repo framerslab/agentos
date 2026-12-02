@@ -41,6 +41,7 @@ import {
   type ProviderCapabilities,
 } from '../HealthyProvider.js';
 import { VoicePipelineError } from '../VoicePipelineError.js';
+import { drawSpeechKey, SpeechRequestError } from './speechKeyPool.js';
 
 async function defaultElevenLabsProbe(apiKey: string) {
   const start = Date.now();
@@ -132,6 +133,7 @@ class ElevenLabsChunkedSTTSession extends EventEmitter implements StreamingSTTSe
 
   constructor(
     private readonly config: ElevenLabsStreamingSTTConfig,
+    private readonly keyPool: ApiKeyPool,
     private readonly sessionConfig: StreamingSTTConfig
   ) {
     super();
@@ -270,6 +272,7 @@ class ElevenLabsChunkedSTTSession extends EventEmitter implements StreamingSTTSe
 
       const body = Buffer.concat(parts);
 
+      const at = Date.now();
       const response = await fetch(`${baseUrl}/speech-to-text`, {
         method: 'POST',
         headers: {
@@ -280,10 +283,18 @@ class ElevenLabsChunkedSTTSession extends EventEmitter implements StreamingSTTSe
       });
 
       if (!response.ok) {
-        const errText = await response.text();
-        this.emit('error', new Error(`ElevenLabs STT failed (${response.status}): ${errText}`));
+        const errText = await response.text().catch(() => '');
+        const error = new SpeechRequestError(
+          `ElevenLabs STT failed (${response.status}): ${errText}`,
+          response.status,
+          errText,
+          response.headers.get('retry-after'),
+        );
+        error.markFailed(this.keyPool, this.config.apiKey, at);
+        this.emit('error', error);
         return;
       }
+      if (this.keyPool.size > 1) this.keyPool.markSuccess(this.config.apiKey, at);
 
       const data = (await response.json()) as ELTranscriptMessage;
 
@@ -405,9 +416,8 @@ export class ElevenLabsStreamingSTT implements IStreamingSTT, HealthyProvider {
     if (!this.keyPool.hasKeys) {
       return { ok: false, error: { class: 'auth', message: 'no api key available' } };
     }
-    const key = this.keyPool.next();
     try {
-      const res = await this.healthProbe(key);
+      const res = await this.healthProbe(drawSpeechKey(this.keyPool));
       if (res.ok) return { ok: true, latencyMs: res.latencyMs };
       const classified = VoicePipelineError.classifyError(
         new Error(`HTTP ${res.status}`),
@@ -433,10 +443,10 @@ export class ElevenLabsStreamingSTT implements IStreamingSTT, HealthyProvider {
   /**
    * Create a new STT session. Uses chunked REST calls to ElevenLabs'
    * batch STT endpoint for near-realtime transcription.
-   * Each session gets a fresh key from the round-robin pool.
+   * Each session draws a usable key from the configured pool.
    */
   async startSession(config?: StreamingSTTConfig): Promise<StreamingSTTSession> {
-    const resolvedConfig = { ...this.config, apiKey: this.keyPool.next() };
-    return new ElevenLabsChunkedSTTSession(resolvedConfig, config ?? {});
+    const resolvedConfig = { ...this.config, apiKey: drawSpeechKey(this.keyPool) };
+    return new ElevenLabsChunkedSTTSession(resolvedConfig, this.keyPool, config ?? {});
   }
 }
