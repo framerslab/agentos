@@ -109,16 +109,17 @@ export function readDeepgramUpgradeRefusal(
     chunks.push(part);
     size += part.length;
   });
-  response.on('error', reject);
-  response.on('end', () => {
-    const body = Buffer.concat(chunks, size).toString('utf8');
+  const refuse = (body: string): void => {
     reject(new DeepgramRequestError(
       `${label}: HTTP ${response.statusCode}${body ? `: ${body.slice(0, 300)}` : ''}`,
       response.statusCode ?? 0,
       body,
       response.headers?.['retry-after'],
     ));
-  });
+  };
+  // The HTTP status and headers still apply when the response body is cut short.
+  response.on('error', () => refuse(''));
+  response.on('end', () => refuse(Buffer.concat(chunks, size).toString('utf8')));
 }
 
 /** Run a batch request or initial WebSocket opening, trying each usable key at most once. */
