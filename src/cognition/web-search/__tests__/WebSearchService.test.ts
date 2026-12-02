@@ -16,8 +16,11 @@ function provider(providerId: string, answer: () => Promise<WebSearchResult[]>):
   return { providerId, weight: 1, apiKey: KEY, isAvailable: () => true, search: vi.fn(answer) };
 }
 
-function recordingLogger(): ILogger & { [K in 'info' | 'warn' | 'error' | 'debug']: ReturnType<typeof vi.fn> } {
-  return { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() };
+type LogFn = (message: string, meta?: Record<string, any>) => void;
+
+/** A logger that records every call. */
+function recordingLogger() {
+  return { info: vi.fn<LogFn>(), warn: vi.fn<LogFn>(), error: vi.fn<LogFn>(), debug: vi.fn<LogFn>() } satisfies ILogger;
 }
 
 describe('WebSearchService with a provider that rejects', () => {
