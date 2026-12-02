@@ -18,6 +18,7 @@ import { streamObject } from '../../streamObject.js';
 import { streamText, type StreamPart } from '../../streamText.js';
 import { agent } from '../../agent.js';
 import { globalLLMProviderHealth } from '../../../core/safety/LLMProviderHealthRegistry.js';
+import { SelfEvaluateTool } from '../../../cognition/emergent/SelfEvaluateTool.js';
 
 type Json = Record<string, any>;
 type Reply = () => Response;
@@ -65,6 +66,22 @@ function toolTurn(model: string, name: string, input: Json): Reply {
       messageStart(model, { input_tokens: 10 }),
       { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'toolu_1', name, input: {} } },
       { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: JSON.stringify(input) } },
+      { type: 'content_block_stop', index: 0 },
+      { type: 'message_delta', delta: { stop_reason: 'tool_use', stop_sequence: null }, usage: { output_tokens: 5 } },
+      { type: 'message_stop' },
+    ]);
+}
+
+/**
+ * A forced tool call to `name` whose input arrives as the `partialJson` chunks, as written: the joined chunks need not
+ * be what JSON.stringify of the parsed input gives (spacing, a key written twice).
+ */
+function rawToolTurn(model: string, name: string, partialJson: string[]): Reply {
+  return () =>
+    sse([
+      messageStart(model, { input_tokens: 10 }),
+      { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'toolu_1', name, input: {} } },
+      ...partialJson.map((chunk) => ({ type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: chunk } })),
       { type: 'content_block_stop', index: 0 },
       { type: 'message_delta', delta: { stop_reason: 'tool_use', stop_sequence: null }, usage: { output_tokens: 5 } },
       { type: 'message_stop' },
@@ -449,6 +466,61 @@ describe('Anthropic catalog and pricing through the public API', () => {
 
     // $0.004 input + $0.02 cache reads + $0.01 output.
     expect(result.usage.costUSD).toBeCloseTo(0.034, 6);
+  });
+
+  it('generateObject sums inclusiveInputTokens over its attempts: input_tokens plus the cache writes and reads of each Claude reply', async () => {
+    // Claude's input_tokens leaves the cached prompt out. A host pricing calls
+    // by inclusiveInputTokens, with promptTokens as its fallback, priced each
+    // cached structured call on its 4- or 8-token uncached tail.
+    route({
+      'claude-sonnet-5-5': [
+        textTurn('claude-sonnet-5-5', 'not json', {
+          input_tokens: 4,
+          cache_creation_input_tokens: 2000,
+          cache_read_input_tokens: 0,
+        }),
+        textTurn('claude-sonnet-5-5', '{"answer":"ok"}', {
+          input_tokens: 8,
+          cache_creation_input_tokens: 30,
+          cache_read_input_tokens: 2000,
+        }),
+      ],
+    });
+
+    const result = await generateObject({
+      model: 'anthropic:claude-sonnet-5-5',
+      schema: z.object({ answer: z.string() }),
+      prompt: 'Answer with ok.',
+      fallbackProviders: [],
+    });
+
+    expect(result.object).toEqual({ answer: 'ok' });
+    expect(postedBodies()).toHaveLength(2);
+    expect(result.usage.promptTokens).toBe(12);
+    expect(result.usage.cacheCreationTokens).toBe(2030);
+    expect(result.usage.cacheReadTokens).toBe(2000);
+    expect(result.usage.inclusiveInputTokens).toBe(4 + 2000 + 0 + 8 + 30 + 2000);
+  });
+
+  it('generateObject reports inclusiveInputTokens equal to promptTokens over two attempts when the Claude replies carry no cache fields', async () => {
+    route({
+      'claude-sonnet-5-5': [
+        textTurn('claude-sonnet-5-5', 'not json', { input_tokens: 10 }),
+        textTurn('claude-sonnet-5-5', '{"answer":"ok"}', { input_tokens: 15 }),
+      ],
+    });
+
+    const result = await generateObject({
+      model: 'anthropic:claude-sonnet-5-5',
+      schema: z.object({ answer: z.string() }),
+      prompt: 'Answer with ok.',
+      fallbackProviders: [],
+    });
+
+    expect(result.object).toEqual({ answer: 'ok' });
+    expect(postedBodies()).toHaveLength(2);
+    expect(result.usage.promptTokens).toBe(25);
+    expect(result.usage.inclusiveInputTokens).toBe(result.usage.promptTokens);
   });
 });
 
@@ -1135,6 +1207,186 @@ describe('Claude Haiku 5.5 through the public API', () => {
   });
 });
 
+describe('the Anthropic default models through the public API', () => {
+  // A call that names the provider and no model takes Claude Sonnet 5.5, and the cheap default is Claude Haiku 5.5.
+  // Sonnet 5.5 answers temperature, top_p, top_k, a thinking budget, `thinking: disabled` and a forced tool_choice with
+  // a 400; Claude Sonnet 4.6, the default before it, took every one of them. Each case fails on the old default: the
+  // stub has no reply for `claude-sonnet-4-6` or `claude-haiku-4-5-20251001`.
+  it('generateText with no model sends Claude Sonnet 5.5 a request it accepts', async () => {
+    route({ 'claude-sonnet-5-5': [textTurn('claude-sonnet-5-5', 'Hello.')] });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const { tools, execute } = weatherTools();
+    try {
+      const result = await generateText({
+        provider: 'anthropic',
+        prompt: 'Say hello.',
+        temperature: 0.2,
+        topP: 0.9,
+        customModelParams: { top_k: 40 },
+        tools,
+        toolChoice: 'auto',
+        fallbackProviders: [],
+      });
+
+      expect(result.text).toBe('Hello.');
+      expect(result.provider).toBe('anthropic');
+      const bodies = postedBodies();
+      expect(bodies).toHaveLength(1);
+      const [body] = bodies;
+      expect(body.model).toBe('claude-sonnet-5-5');
+      expect(body).not.toHaveProperty('temperature');
+      expect(body).not.toHaveProperty('top_p');
+      expect(body).not.toHaveProperty('top_k');
+      // No thinking field: the model thinks adaptively, with no budget and no `disabled`.
+      expect(body).not.toHaveProperty('thinking');
+      expect(body.tool_choice).toEqual({ type: 'auto' });
+      expect(body.max_tokens).toBeGreaterThan(0);
+      expect(execute).not.toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('generateText with no model and a required tool choice sends Claude Sonnet 5 the forced tool_choice, never auto', async () => {
+    // Claude Sonnet 5.5 refuses a forced tool_choice, and the provider would send it `auto`, under which the call can
+    // succeed with no tool run. A call that names no model and forces a tool goes to Claude Sonnet 5, which takes it.
+    route({ 'claude-sonnet-5': [textTurn('claude-sonnet-5', 'Checking.'), textTurn('claude-sonnet-5', 'Checking.')] });
+    const { tools } = weatherTools();
+
+    await generateText({ provider: 'anthropic', prompt: 'Weather in Paris?', tools, toolChoice: 'required', fallbackProviders: [] });
+    await generateText({
+      provider: 'anthropic',
+      prompt: 'Weather in Paris?',
+      tools,
+      toolChoice: { type: 'function', function: { name: 'get_weather' } },
+      fallbackProviders: [],
+    });
+
+    const [required, named] = postedBodies();
+    expect(required.model).toBe('claude-sonnet-5');
+    expect(required.tool_choice).toEqual({ type: 'any' });
+    expect(named.model).toBe('claude-sonnet-5');
+    expect(named.tool_choice).toEqual({ type: 'tool', name: 'get_weather' });
+  });
+
+  it('sends a legacy thinking budget passed to the default as adaptive thinking, and leaves it alone on Claude Sonnet 4.6', async () => {
+    // Claude Sonnet 5.5 answers `thinking: { type: 'enabled', budget_tokens }` with a 400; its migration guide replaces
+    // the budget with adaptive thinking and an effort level. Claude Sonnet 4.6 takes the manual form.
+    route({
+      'claude-sonnet-5-5': [textTurn('claude-sonnet-5-5', 'One.')],
+      'claude-sonnet-4-6': [textTurn('claude-sonnet-4-6', 'Two.')],
+    });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const legacy = { thinking: { type: 'enabled', budget_tokens: 2048 } };
+    try {
+      await generateText({ provider: 'anthropic', prompt: 'x', maxTokens: 4000, customModelParams: legacy, fallbackProviders: [] });
+      await generateText({
+        provider: 'anthropic',
+        model: 'claude-sonnet-4-6',
+        prompt: 'x',
+        maxTokens: 4000,
+        customModelParams: legacy,
+        fallbackProviders: [],
+      });
+
+      const [onDefault, onSonnet46] = postedBodies();
+      expect(onDefault.model).toBe('claude-sonnet-5-5');
+      expect(onDefault.thinking).toEqual({ type: 'adaptive' });
+      expect(onSonnet46.model).toBe('claude-sonnet-4-6');
+      expect(onSonnet46.thinking).toEqual({ type: 'enabled', budget_tokens: 2048 });
+      const budgetWarnings = warn.mock.calls.filter(([message]) => String(message).includes('takes no thinking budget'));
+      expect(budgetWarnings).toHaveLength(1);
+      expect(String(budgetWarnings[0][0])).toContain('claude-sonnet-5-5');
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('streamText with no model streams from Claude Sonnet 5.5, with no temperature on the request', async () => {
+    route({ 'claude-sonnet-5-5': [textTurn('claude-sonnet-5-5', 'Hi.')] });
+
+    const { textStream } = streamText({ provider: 'anthropic', prompt: 'Say hi.', temperature: 0.3, fallbackProviders: [] });
+    let text = '';
+    for await (const chunk of textStream) text += chunk;
+
+    expect(text).toBe('Hi.');
+    const [body] = postedBodies();
+    expect(body.model).toBe('claude-sonnet-5-5');
+    expect(body).not.toHaveProperty('temperature');
+  });
+
+  it('turns thinking off on the default with between_tools, and sends a thinking budget as adaptive thinking', async () => {
+    route({ 'claude-sonnet-5-5': [textTurn('claude-sonnet-5-5', 'One.'), textTurn('claude-sonnet-5-5', 'Two.')] });
+
+    await generateText({ provider: 'anthropic', prompt: 'x', thinking: false, maxTokens: 300, fallbackProviders: [] });
+    await generateText({ provider: 'anthropic', prompt: 'x', thinking: { budgetTokens: 2000 }, maxTokens: 4000, fallbackProviders: [] });
+
+    const [off, on] = postedBodies();
+    expect(off.model).toBe('claude-sonnet-5-5');
+    expect(off.thinking).toEqual({ type: 'between_tools' });
+    expect(off.max_tokens).toBe(300);
+    expect(on.model).toBe('claude-sonnet-5-5');
+    expect(on.thinking?.type).toBe('adaptive');
+    expect(on.thinking).not.toHaveProperty('budget_tokens');
+  });
+
+  it('generateObject with a record schema and no model sends Claude Sonnet 5.5 no forced tool, and parses its JSON reply', async () => {
+    // Claude Sonnet 4.6 took a record schema as a forced tool call. The JSON output format does not carry a record and
+    // Sonnet 5.5 refuses a forced tool_choice, so the schema rides the prompt.
+    route({ 'claude-sonnet-5-5': [textTurn('claude-sonnet-5-5', '{"scores":{"a":1}}')] });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const result = await generateObject({
+        provider: 'anthropic',
+        schema: z.object({ scores: z.record(z.string(), z.number()) }),
+        schemaName: 'scores',
+        prompt: 'Score a.',
+        fallbackProviders: [],
+      });
+
+      expect(result.object).toEqual({ scores: { a: 1 } });
+      const bodies = postedBodies();
+      expect(bodies).toHaveLength(1);
+      expect(bodies[0].model).toBe('claude-sonnet-5-5');
+      expect(['any', 'tool']).not.toContain(bodies[0].tool_choice?.type);
+      expect(bodies[0].tools).toBeUndefined();
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('the self-evaluation judge on the cheap default sends Claude Haiku 5.5 its 200-token call with thinking off', async () => {
+    // The judge reads PROVIDER_DEFAULTS.anthropic.cheap and caps its answer at 200 tokens. Haiku 5.5 thinks unless told
+    // not to, and its thinking counts against max_tokens, so the call turns thinking off; it refuses temperature too.
+    const savedOpenAiKey = process.env.OPENAI_API_KEY;
+    // Auto-detection reads an OpenAI key ahead of Anthropic's.
+    delete process.env.OPENAI_API_KEY;
+    route({ 'claude-haiku-5-5': [textTurn('claude-haiku-5-5', '{"relevance":0.9,"clarity":0.8,"accuracy":1,"helpfulness":0.7}')] });
+    try {
+      const tool = new SelfEvaluateTool({
+        config: { autoAdjust: false, adjustableParams: [], maxEvaluationsPerSession: 5 },
+      });
+
+      const result = await tool.execute(
+        { action: 'evaluate', response: 'The capital of France is Paris.', query: 'What is the capital of France?' },
+        { gmiId: 'wire-gmi', personaId: 'wire-persona', userContext: { userId: 'wire-user' }, correlationId: 'wire-default' } as never,
+      );
+
+      expect(result.success).toBe(true);
+      expect((result.output as Json).scores).toEqual({ relevance: 0.9, clarity: 0.8, accuracy: 1, helpfulness: 0.7 });
+      const bodies = postedBodies();
+      expect(bodies).toHaveLength(1);
+      expect(bodies[0].model).toBe('claude-haiku-5-5');
+      expect(bodies[0].max_tokens).toBe(200);
+      expect(bodies[0].thinking).toEqual({ type: 'disabled' });
+      expect(bodies[0]).not.toHaveProperty('temperature');
+    } finally {
+      if (savedOpenAiKey === undefined) delete process.env.OPENAI_API_KEY;
+      else process.env.OPENAI_API_KEY = savedOpenAiKey;
+    }
+  });
+});
+
 describe('structured calls carry thinking and effort to the wire', () => {
   it('generateObject on Sonnet 5.5 with thinking off sends between_tools at the given effort', async () => {
     route({ 'claude-sonnet-5-5': [textTurn('claude-sonnet-5-5', '{"answer":"ok"}')] });
@@ -1214,5 +1466,127 @@ describe('the Anthropic rescue leg of buildFallbackChain on the wire', () => {
       if (saved.gemini === undefined) delete process.env.GEMINI_API_KEY;
       else process.env.GEMINI_API_KEY = saved.gemini;
     }
+  });
+});
+
+describe('a key the model writes twice in a structured reply', () => {
+  // A schema with a record field goes to Claude Sonnet 4.6 as the non-strict forced tool (the JSON output format does
+  // not carry a record), so the reply is the tool call's streamed input.
+  const clipSchema = z.object({
+    items: z.array(z.object({ id: z.string(), frames: z.array(z.number()).optional() })),
+    scores: z.record(z.string(), z.number()).optional(),
+  });
+  const TOP_LEVEL_DUPLICATE = ['{"items":[{"id":"a"},', '{"id":"b"}],"items":[{"id":"c"}]}'];
+  const NESTED_DUPLICATE = ['{"items":[{"id":"a","frames":[1],', '"frames":[2]}]}'];
+
+  it('generateObject refuses a forced tool reply that repeats a top-level key: the error carries the raw input and no object is returned', async () => {
+    route({ 'claude-sonnet-4-6': [rawToolTurn('claude-sonnet-4-6', 'clip', TOP_LEVEL_DUPLICATE)] });
+
+    const error = await rejectionOf(
+      generateObject({
+        model: 'anthropic:claude-sonnet-4-6',
+        schema: clipSchema,
+        schemaName: 'clip',
+        prompt: 'List the items.',
+        maxRetries: 0,
+        fallbackProviders: [],
+      }),
+    );
+
+    expect(error).toBeInstanceOf(ObjectGenerationError);
+    expect((error as ObjectGenerationError).rawText).toBe(TOP_LEVEL_DUPLICATE.join(''));
+    expect((error as ObjectGenerationError).message).toContain('Duplicate key "items" in the object at <root>');
+    const bodies = postedBodies();
+    expect(bodies).toHaveLength(1);
+    expect(bodies[0].tool_choice).toEqual({ type: 'tool', name: 'clip' });
+  });
+
+  it('generateObject refuses a forced tool reply that repeats a key inside a nested object, naming where', async () => {
+    route({ 'claude-sonnet-4-6': [rawToolTurn('claude-sonnet-4-6', 'clip', NESTED_DUPLICATE)] });
+
+    const error = await rejectionOf(
+      generateObject({
+        model: 'anthropic:claude-sonnet-4-6',
+        schema: clipSchema,
+        schemaName: 'clip',
+        prompt: 'List the items.',
+        maxRetries: 0,
+        fallbackProviders: [],
+      }),
+    );
+
+    expect(error).toBeInstanceOf(ObjectGenerationError);
+    expect((error as ObjectGenerationError).rawText).toBe(NESTED_DUPLICATE.join(''));
+    expect((error as ObjectGenerationError).message).toContain('Duplicate key "frames" in the object at items[0]');
+  });
+
+  it('generateObject asks again after a repeated key, naming it, and returns the next reply\'s object', async () => {
+    route({
+      'claude-sonnet-4-6': [
+        rawToolTurn('claude-sonnet-4-6', 'clip', TOP_LEVEL_DUPLICATE),
+        rawToolTurn('claude-sonnet-4-6', 'clip', ['{"items":[{"id":"a"},{"id":"b"},{"id":"c"}]}']),
+      ],
+    });
+
+    const result = await generateObject({
+      model: 'anthropic:claude-sonnet-4-6',
+      schema: clipSchema,
+      schemaName: 'clip',
+      prompt: 'List the items.',
+      fallbackProviders: [],
+    });
+
+    expect(result.object.items.map((item) => item.id)).toEqual(['a', 'b', 'c']);
+    const bodies = postedBodies();
+    expect(bodies).toHaveLength(2);
+    expect(JSON.stringify(bodies[1].messages)).toContain('Duplicate key');
+  });
+
+  it('generateObject returns a clean forced tool reply\'s object, and its text is the joined input byte for byte', async () => {
+    const written = ['{ "items": [ {"id": "a"},', '\n  {"id": "b", "frames": [1, 2]} ],', ' "scores": {"a": 1} }'];
+    route({ 'claude-sonnet-4-6': [rawToolTurn('claude-sonnet-4-6', 'clip', written)] });
+
+    const result = await generateObject({
+      model: 'anthropic:claude-sonnet-4-6',
+      schema: clipSchema,
+      schemaName: 'clip',
+      prompt: 'List the items.',
+      fallbackProviders: [],
+    });
+
+    expect(result.object).toEqual({ items: [{ id: 'a' }, { id: 'b', frames: [1, 2] }], scores: { a: 1 } });
+    expect(result.text).toBe(written.join(''));
+    expect(result.finishReason).toBe('stop');
+  });
+
+  it('generateObject on the JSON output format keeps the text answer as written', async () => {
+    const written = '{ "answer": "ok" }';
+    route({ 'claude-sonnet-5-5': [textTurn('claude-sonnet-5-5', written)] });
+
+    const result = await generateObject({
+      model: 'anthropic:claude-sonnet-5-5',
+      schema: z.object({ answer: z.string() }),
+      prompt: 'Answer with ok.',
+      fallbackProviders: [],
+    });
+
+    expect(result.object).toEqual({ answer: 'ok' });
+    expect(result.text).toBe(written);
+    expect(postedBodies()[0].output_config.format.type).toBe('json_schema');
+  });
+
+  it('a GMI session send refuses a forced tool reply that repeats a key: the error carries the raw input, and the session keeps nothing of the turn', async () => {
+    route({ 'claude-sonnet-4-6': [rawToolTurn('claude-sonnet-4-6', 'clip', TOP_LEVEL_DUPLICATE)] });
+    const session = agent({ runtime: 'gmi', provider: 'anthropic', model: 'claude-sonnet-4-6', memory: false, fallbackProviders: [] }).session(
+      'forced-duplicate',
+    );
+
+    const error = await rejectionOf(session.send('List the items.', { responseSchema: clipSchema, schemaName: 'clip' }));
+
+    expect(error).toBeInstanceOf(ObjectGenerationError);
+    expect((error as ObjectGenerationError).rawText).toBe(TOP_LEVEL_DUPLICATE.join(''));
+    expect((error as ObjectGenerationError).message).toContain('Duplicate key "items" in the object at <root>');
+    expect(postedBodies()).toHaveLength(1);
+    expect(session.messages()).toEqual([]);
   });
 });

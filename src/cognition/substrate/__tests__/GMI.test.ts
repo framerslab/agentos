@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { GMI } from '../GMI';
-import { IGMI, GMIBaseConfig, GMITurnInput, GMIInteractionType, GMIPrimeState, GMIMood, UserContext, TaskContext, GMIOutputChunkType } from '../IGMI';
+import { IGMI, GMIBaseConfig, GMITurnInput, GMIInteractionType, GMIPrimeState, GMIMood, UserContext, TaskContext, GMIOutputChunkType, type GMIToolResultOptions, type StepFinishedChunkPayload } from '../IGMI';
 import { IPersonaDefinition } from '../personas/IPersonaDefinition';
 import { IWorkingMemory } from '../memory/IWorkingMemory';
 import { IPromptEngine } from '../../../core/llm/IPromptEngine';
@@ -380,6 +380,23 @@ describe('GMI Core Functionality', () => {
     expect(output.responseText).toContain('Mock stream response.');
   });
 
+  it("handleToolResults carries the continued turn's time into its continuation, and a continuation without one names none", async () => {
+    const run = vi.spyOn(gmi, 'processTurnStream');
+    const turnTime = Date.UTC(2023, 4, 20, 10, 0, 0);
+    const dated: GMIToolResultOptions = { turnTime };
+
+    (gmi as any).state = GMIPrimeState.AWAITING_TOOL_RESULT;
+    (gmi as any).reasoningTrace.turnId = 'tool-turn-dated';
+    await gmi.handleToolResults!([{ toolCallId: 'tool-call-dated', toolName: 'memory_add', output: { success: true } }], 'user-test', undefined, dated);
+    // The continuation's turn input carries the time, so the reply it files is dated as the turn it continues.
+    expect(run.mock.calls[0][0].metadata?.turnTime).toBe(turnTime);
+
+    (gmi as any).state = GMIPrimeState.AWAITING_TOOL_RESULT;
+    (gmi as any).reasoningTrace.turnId = 'tool-turn-undated';
+    await gmi.handleToolResult('tool-call-undated', 'memory_add', { type: 'success', result: { success: true } }, 'user-test');
+    expect(run.mock.calls[1][0].metadata).not.toHaveProperty('turnTime');
+  });
+
   it('hydrates turn context so resumed continuations keep thread scope for later internal tool calls', async () => {
     (gmi as any).state = GMIPrimeState.AWAITING_TOOL_RESULT;
     (gmi as any).reasoningTrace.turnId = 'tool-turn-thread-context';
@@ -526,6 +543,58 @@ describe('GMI turn-summary ingestion with a StatisticalUtilityAI', () => {
     expect(ingest).toHaveBeenCalledTimes(1);
     return (ingest.mock.calls[0][0] as { content: string }).content;
   }
+
+  it.each([false, true])('gates after-turn work without cognitive memory (stopped: %s)', async (stopped) => {
+    vi.clearAllMocks();
+    const turnGmi = new GMI('turn-without-cognitive-memory');
+    const stop = new AbortController();
+    await turnGmi.initialize({
+      ...mockPersona,
+      memoryConfig: {
+        enabled: true,
+        ragConfig: { enabled: true, ingestionTriggers: { onTurnSummary: true } },
+      },
+      metaPrompts: [{
+        id: 'gmi_self_trait_adjustment',
+        description: 'Reflect on the exchange',
+        promptTemplate: 'Reflect: {{evidence}}',
+        trigger: { type: 'turn_interval', intervalTurns: 1 },
+        modelId: 'mock-model',
+      }],
+    }, mockBaseConfig);
+
+    try {
+      const stream = turnGmi.processTurnStream({
+        interactionId: 'turn-commit',
+        userId: 'user-test',
+        type: GMIInteractionType.TEXT,
+        content: userInput,
+        metadata: { options: { abortSignal: stop.signal } },
+      });
+      let stepText: string | undefined;
+      let next = await stream.next();
+      while (!next.done) {
+        if (next.value.type === GMIOutputChunkType.STEP_FINISHED) {
+          stepText = (next.value.content as StepFinishedChunkPayload).text;
+          if (stopped) stop.abort();
+        }
+        next = await stream.next();
+      }
+      expect(stepText).toBeTruthy();
+      expect({
+        ingestions: vi.mocked(mockRetrievalAugmentor.ingestDocuments).mock.calls.length,
+        reflectionChecks: turnGmi.getReasoningTrace().entries.filter(({ type }) => type === 'SELF_REFLECTION_TRIGGERED').length,
+      }).toEqual(stopped ? { ingestions: 0, reflectionChecks: 0 } : { ingestions: 1, reflectionChecks: 1 });
+      if (stopped) {
+        expect(next.value.error).toMatchObject({ message: expect.stringMatching(/abort/i) });
+      } else {
+        expect(next.value.error).toBeUndefined();
+        expect(next.value.responseText).toBe(stepText);
+      }
+    } finally {
+      await turnGmi.shutdown();
+    }
+  });
 
   it("summarizes a turn with the persona's extractive method", async () => {
     // 'short', the length a persona that names none asks for, is the first two sentences of "User: ...\n\nAssistant: ...".

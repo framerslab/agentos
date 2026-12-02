@@ -9,6 +9,7 @@
  * - {@link AgentSessionVoiceAdapter} — AgentOS session → voice pipeline adapter
  * - {@link OpenAIBatchTTS} — OpenAI batch (one-shot) TTS
  * - {@link ElevenLabsBatchTTS} — ElevenLabs batch (one-shot) TTS
+ * - {@link GeminiBatchTTS} — Gemini batch (one-shot) TTS
  * - {@link BatchTTSFallback} — Priority-ordered multi-provider TTS fallback
  */
 
@@ -64,6 +65,13 @@ export { AgentSessionVoiceAdapter } from './AgentSessionVoiceAdapter.js';
 export { OpenAIBatchTTS, type OpenAIBatchTTSConfig } from './OpenAIBatchTTS.js';
 export { ElevenLabsBatchTTS, type ElevenLabsBatchTTSConfig } from './ElevenLabsBatchTTS.js';
 export {
+  GeminiBatchTTS,
+  GeminiTtsError,
+  geminiStyle,
+  geminiTranscript,
+  type GeminiBatchTTSConfig,
+} from './GeminiBatchTTS.js';
+export {
   DeepgramAuraBatchTTS,
   type DeepgramAuraBatchTTSConfig,
   chunkForAura,
@@ -100,7 +108,11 @@ export {
   OpenAIWhisperBatchSTT,
   type OpenAIWhisperBatchSTTConfig,
 } from './OpenAIWhisperBatchSTT.js';
-export { OpenAIRealtimeTTS, type OpenAIRealtimeTTSConfig } from './OpenAIRealtimeTTS.js';
+export {
+  OpenAIRealtimeTTS,
+  type OpenAIRealtimeTTSConfig,
+  type OpenAIRealtimeReplyTranscript,
+} from './OpenAIRealtimeTTS.js';
 export {
   StreamingSTTChain,
   type StreamingSTTChainOptions,

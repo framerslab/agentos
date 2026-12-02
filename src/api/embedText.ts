@@ -15,6 +15,8 @@
  * @see {@link resolveModelOption} for model resolution with `TaskType = 'embedding'`.
  */
 import { resolveModelOption, resolveProvider } from './model.js';
+import { openAIEndpointKeyPool, type OpenAIKeyPool } from '../core/providers/OpenAIKeyPool.js';
+import { getKeyPoolDefaults } from './keyPoolDefaults.js';
 import type { AttemptOutcome } from '../core/llm/providers/IProvider.js';
 import { GeminiProvider } from '../core/llm/providers/implementations/GeminiProvider.js';
 import { MISTRAL_DEFAULT_BASE_URL } from '../core/llm/providers/implementations/MistralProvider.js';
@@ -29,10 +31,13 @@ import { attachGenAiAttributes, attachUsageAttributes, toTurnMetricUsage } from 
 import { recordAgentOSUsage, type AgentOSUsageLedgerOptions } from './runtime/usageLedger.js';
 import { recordAgentOSTurnMetrics, withAgentOSSpan } from '../safety/evaluation/observability/otel.js';
 import { redactUrlSecrets } from '../core/llm/providers/url-secrets.js';
+import { operationIdHeaderNamed, resolveOperationIdHeader } from '../core/llm/providers/implementations/operation-id.js';
 import {
   asSpendBudget,
-  assertCallWithinBudget,
   costOfUsageUSD,
+  holdCall,
+  holdsInMeter,
+  type CallHold,
   type SpendBudget,
   type SpendBudgetOptions,
 } from './runtime/spendBudget.js';
@@ -140,7 +145,8 @@ export interface EmbedTextOptions {
   /**
    * A spend budget for this call and, when the same {@link SpendBudget} instance is passed to several calls, for all of
    * them: the request is checked against what is left before it is sent, its input priced at the model's row, and
-   * its cost recorded after it.
+   * its cost recorded after it. On a budget with a spend meter, every request the call sends (each batch, and each
+   * retry Gemini makes) carries the id its reservation is under in the header `AGENTOS_OPERATION_ID_HEADER` names.
    */
   budget?: SpendBudget | SpendBudgetOptions;
 
@@ -157,8 +163,8 @@ export interface EmbedTextOptions {
   maxAttempts?: number;
 
   /**
-   * Called after each request this call sent to an OpenAI-compatible endpoint, one a batch: its number (1), its
-   * HTTP status or null when none came, and whether it succeeded. Gemini's and Ollama's requests are not reported.
+   * Called once per batch sent to an OpenAI-compatible endpoint, with attempt 1 and the last send's
+   * HTTP status or null when none came. Gemini's and Ollama's requests are not reported.
    */
   onAttempt?: (outcome: AttemptOutcome) => void;
 }
@@ -275,6 +281,8 @@ interface OllamaEmbedResponse {
  *   answered, or null when no answer came (a network failure, or the caller's abort once the request had begun).
  * @param dimensionsField - The body field `dimensions` is sent in: `dimensions`, OpenAI's, unless the endpoint
  *   documents another ({@link DIMENSIONS_FIELDS}).
+ * @param operationHeaders - The call's operation id header ({@link reservationHeader}), or `{}` for none.
+ * @param keyPool - The credential pool for the OpenAI route, when selected.
  * @returns Parsed {@link OpenAIEmbeddingResponse}.
  * @throws {Error} On non-2xx HTTP status or network failure, with base URL
  *   credentials and the API key masked out of the message; the signal's
@@ -289,6 +297,8 @@ async function callOpenAIEmbedding(
   abortSignal?: AbortSignal,
   onAttempt?: (outcome: AttemptOutcome) => void,
   dimensionsField = 'dimensions',
+  operationHeaders: Record<string, string> = {},
+  keyPool?: OpenAIKeyPool,
 ): Promise<OpenAIEmbeddingResponse> {
   // Construct the request body, omitting the output size when not specified
   // to avoid confusing models that don't support it.
@@ -299,38 +309,44 @@ async function callOpenAIEmbedding(
 
   const url = `${baseUrl.replace(/\/+$/, '')}/embeddings`;
 
-  let response: Response;
-  try {
-    response = await fetch(url, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': `Bearer ${apiKey}`,
-      },
-      body: JSON.stringify(body),
-      ...(abortSignal ? { signal: abortSignal } : {}),
-    });
-  } catch (error) {
-    // The request got no answer, so it is reported as sent with no status.
-    reportAttempt(onAttempt, null, false);
-    // An abort is the caller's own: its reason, not a masked network error.
-    if (abortSignal?.aborted) throw abortSignal.reason;
-    throw embeddingFetchError(error, 'Embedding', baseUrl, [apiKey]);
-  }
+  const serializedBody = JSON.stringify(body);
+  const send = async (key: string): Promise<Response> => {
+    abortSignal?.throwIfAborted();
+    try {
+      return await fetch(url, {
+        method: 'POST',
+        headers: {
+          ...operationHeaders,
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${key}`,
+        },
+        body: serializedBody,
+        ...(abortSignal ? { signal: abortSignal } : {}),
+      });
+    } catch (error) {
+      // The request got no answer, so it is reported as sent with no status.
+      reportAttempt(onAttempt, null, false);
+      if (abortSignal?.aborted) throw abortSignal.reason;
+      throw embeddingFetchError(error, 'Embedding', baseUrl, [key]);
+    }
+  };
+  const pooled = keyPool ? await keyPool.fetch(send) : undefined;
+  const response = pooled?.response ?? await send(apiKey);
   reportAttempt(onAttempt, response.status, response.ok);
 
   if (!response.ok) {
-    const text = await response.text().catch(() => '(no body)');
+    const text = await (pooled?.readErrorText() ?? response.text()).catch(() => '(no body)');
+    const key = pooled?.key ?? apiKey;
     // A server can echo the key or the URL it was called with.
-    throw new Error(`Embedding request failed (${response.status}): ${redactUrlSecrets(text, baseUrl, [apiKey])}`);
+    throw new Error(`Embedding request failed (${response.status}): ${redactUrlSecrets(text, baseUrl, [key])}`);
   }
 
   return response.json() as Promise<OpenAIEmbeddingResponse>;
 }
 
 /**
- * Tells the caller's `onAttempt` of one embedding request it sent. A batch is sent once, so its request is attempt
- * 1; a callback that throws never ends the call.
+ * Reports one embedding batch as attempt 1, using the result of its last send.
+ * A callback that throws never ends the call.
  *
  * @param onAttempt - The caller's report, when given.
  * @param status - The HTTP status the request answered, or null when no answer came.
@@ -385,6 +401,7 @@ function embeddingFetchError(
  * @param modelId - The Ollama model name (e.g. `nomic-embed-text`).
  * @param input - Array of strings to embed.
  * @param abortSignal - The caller's signal, which cancels the request in flight.
+ * @param operationHeaders - The call's operation id header ({@link reservationHeader}), or `{}` for none.
  * @returns Parsed {@link OllamaEmbedResponse}.
  * @throws {Error} On non-2xx HTTP status or network failure, with base URL
  *   credentials masked out of the message; the signal's reason once it has
@@ -395,6 +412,7 @@ async function callOllamaEmbed(
   modelId: string,
   input: string[],
   abortSignal?: AbortSignal,
+  operationHeaders: Record<string, string> = {},
 ): Promise<OllamaEmbedResponse> {
   const url = `${baseUrl.replace(/\/+$/, '')}/api/embed`;
 
@@ -402,7 +420,7 @@ async function callOllamaEmbed(
   try {
     response = await fetch(url, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { ...operationHeaders, 'Content-Type': 'application/json' },
       body: JSON.stringify({ model: modelId, input }),
       ...(abortSignal ? { signal: abortSignal } : {}),
     });
@@ -418,6 +436,22 @@ async function callOllamaEmbed(
   }
 
   return response.json() as Promise<OllamaEmbedResponse>;
+}
+
+/**
+ * The operation id header embedText's own requests carry: the id the call's reservation is under, in the header
+ * `name` names (`AGENTOS_OPERATION_ID_HEADER`), so a server in front of the provider records the call under the id
+ * the spend meter holds it by. None when no header is named or nothing is reserved (no budget, or a budget without a
+ * meter): with no reservation there is nothing for a `resolveExpired` to match. Every request of the call, each batch
+ * and each retry, carries the same id.
+ *
+ * @param name The header's name, as {@link resolveOperationIdHeader} gave it, or undefined for none.
+ * @param hold The call's hold in its budget.
+ * @returns The header, or `{}` for none.
+ */
+function reservationHeader(name: string | undefined, hold: CallHold): Record<string, string> {
+  const id = hold.providerOptions.operationId;
+  return id ? operationIdHeaderNamed(name, id) : {};
 }
 
 // ---------------------------------------------------------------------------
@@ -634,6 +668,8 @@ export async function embedText(opts: EmbedTextOptions): Promise<EmbedTextResult
   let metricModelId: string | undefined;
   let metricUsage: { promptTokens: number; totalTokens: number; costUSD?: number } | undefined;
   const budget = asSpendBudget(opts.budget);
+  // The request's hold in the budget, once it is checked: on a budget with a meter, its reservation.
+  let hold: CallHold | undefined;
 
   try {
     return await withAgentOSSpan(
@@ -671,18 +707,41 @@ export async function embedText(opts: EmbedTextOptions): Promise<EmbedTextResult
         // Normalise input to an array for uniform handling downstream
         const inputArray = Array.isArray(opts.input) ? opts.input : [opts.input];
         span?.setAttribute('agentos.api.embed_input_count', inputArray.length);
+        // The header the reservation's id goes in, read before anything is reserved: a name the providers refuse
+        // (not an HTTP header name, or one a request sets itself) rejects with a RangeError, and nothing is held or sent.
+        const operationHeader = budget && holdsInMeter(budget) ? resolveOperationIdHeader(undefined) : undefined;
         // Checked once for the whole request, whichever branch below sends it:
-        // its input's assumed tokens at the model's input rate.
-        if (budget) assertCallWithinBudget(budget, resolved, inputArray.join('').length, 0, 'embed_text');
+        // its input's assumed tokens at the model's input rate. A budget with
+        // a meter reserves the bound of its input and settles it at the end.
+        const held = await holdCall(budget, {
+          what: 'embed_text',
+          route: resolved,
+          messages: inputArray,
+          maxTokens: 0,
+          promptChars: inputArray.join('').length,
+          embedding: true,
+          onAttempt: opts.onAttempt,
+          abortSignal: opts.abortSignal,
+        });
+        hold = held;
+        const operationHeaders = reservationHeader(operationHeader, held);
 
         let embeddings: number[][];
         let reportedModel: string;
         let usage: { promptTokens: number; totalTokens: number; costUSD?: number };
+        // Tokens charged for the batches whose answer reported no prompt tokens: the bound of their inputs.
+        let unreportedTokens = 0;
+        // What the hold prices the answers at: the tokens they counted and the bound of those they did not. A host's
+        // price row reprices the tokens and passes over `costUSD`.
+        const billedUsage = () => ({ ...usage, promptTokens: usage.promptTokens + unreportedTokens });
 
         if (resolved.providerId === 'ollama') {
           // Ollama uses its own /api/embed endpoint format
           const baseUrl = resolved.baseUrl ?? 'http://localhost:11434';
-          const result = await callOllamaEmbed(baseUrl, resolved.modelId, inputArray, opts.abortSignal);
+          // The hold renews its reservation's lease while the request runs.
+          const result = await held.during(() =>
+            callOllamaEmbed(baseUrl, resolved.modelId, inputArray, opts.abortSignal, operationHeaders),
+          );
 
           embeddings = result.embeddings;
           reportedModel = result.model;
@@ -694,18 +753,28 @@ export async function embedText(opts: EmbedTextOptions): Promise<EmbedTextResult
           // texts per call). A gateway or Google's OpenAI-compatible base URL
           // takes the OpenAI-compatible branch below instead.
           if (!resolved.apiKey) {
+            // Nothing was sent: a reservation held for the request is freed.
+            await held.settle({ kind: 'unsent' });
             throw new Error('No API key available for embedding provider "gemini".');
           }
           const gemini = new GeminiProvider();
           await gemini.initialize({
             apiKey: resolved.apiKey,
             ...(resolved.baseUrl ? { baseURL: resolved.baseUrl } : {}),
+            // The name read before the reservation, so a variable changed since moves no header.
+            ...(operationHeader ? { operationIdHeader: operationHeader } : {}),
           });
-          const result = await gemini
-            .generateEmbeddings(resolved.modelId, inputArray, {
-              ...(opts.dimensions ? { dimensions: opts.dimensions } : {}),
-              ...(opts.abortSignal ? { abortSignal: opts.abortSignal } : {}),
-            })
+          // The hold renews its reservation's lease while the batches run.
+          const result = await held
+            .during(() =>
+              gemini.generateEmbeddings(resolved.modelId, inputArray, {
+                ...(opts.dimensions ? { dimensions: opts.dimensions } : {}),
+                ...(opts.abortSignal ? { abortSignal: opts.abortSignal } : {}),
+                // The reservation's id, which GeminiProvider sends in the header named above on every batch and retry;
+                // none without a reservation or a named header.
+                ...(operationHeader && held.providerOptions.operationId ? { operationId: held.providerOptions.operationId } : {}),
+              }),
+            )
             .catch((error: unknown) => {
               // A batch that fails after earlier ones succeeded still leaves
               // those billed; record their usage before the error propagates.
@@ -716,6 +785,10 @@ export async function embedText(opts: EmbedTextOptions): Promise<EmbedTextResult
                   totalTokens: partial.total_tokens,
                   ...(partial.costUSD !== undefined ? { costUSD: partial.costUSD } : {}),
                 };
+                // A model that counts no tokens (gemini-embedding-001) was billed for what its report leaves out: a
+                // report of a total alone settles the whole reservation. Told to the hold before the charge, which a
+                // guard's `onCapReached` function can throw from.
+                held.billedSoFar(partial.prompt_tokens > 0 ? metricUsage : { totalTokens: partial.total_tokens });
                 budget?.record(partial.costUSD, partial.total_tokens, 'embed_text');
               }
               throw error;
@@ -738,6 +811,8 @@ export async function embedText(opts: EmbedTextOptions): Promise<EmbedTextResult
           // its own, so its key goes only to a base URL the caller set.
           const baseUrl = resolved.baseUrl ?? EMBEDDINGS_BASE_URLS.get(resolved.providerId);
           if (baseUrl === undefined) {
+            // Nothing was sent: a reservation held for the request is freed.
+            await held.settle({ kind: 'unsent' });
             throw new Error(
               `No embeddings endpoint is known for provider "${resolved.providerId}"; pass baseUrl, the ` +
                 `OpenAI-compatible endpoint its key is for, or embed with ${embeddingProviderList()}.`,
@@ -745,9 +820,15 @@ export async function embedText(opts: EmbedTextOptions): Promise<EmbedTextResult
           }
 
           if (!resolved.apiKey) {
+            await held.settle({ kind: 'unsent' });
             throw new Error(`No API key available for embedding provider "${resolved.providerId}".`);
           }
 
+          const keyPool = resolved.providerId === 'openai'
+            ? openAIEndpointKeyPool(resolved.apiKey, 'openai-embeddings', baseUrl, {
+                strategy: getKeyPoolDefaults()?.strategy,
+              })
+            : undefined;
           const maxInputs = opts.maxInputsPerRequest ?? 2048;
           if (!Number.isInteger(maxInputs) || maxInputs < 1 || maxInputs > 2048) {
             throw new RangeError('maxInputsPerRequest must be an integer from 1 to 2048.');
@@ -766,12 +847,16 @@ export async function embedText(opts: EmbedTextOptions): Promise<EmbedTextResult
             return bytes;
           });
           let offset = 0;
-          // Tokens charged for the batches whose answer reported no prompt tokens: the bound of their inputs.
-          let unreportedTokens = 0;
+          // Between batches nothing is in flight: a stop there settles the hold at what the batches so far were billed.
+          const stopIfAborted = async (): Promise<void> => {
+            if (!opts.abortSignal?.aborted) return;
+            await held.settle({ kind: 'unsent' });
+            opts.abortSignal.throwIfAborted();
+          };
           try {
             // Preserve the provider's handling of an empty input array.
             do {
-              opts.abortSignal?.throwIfAborted();
+              await stopIfAborted();
               const batch: string[] = [];
               let bytes = 0;
               while (offset < inputArray.length && batch.length < maxInputs) {
@@ -782,15 +867,22 @@ export async function embedText(opts: EmbedTextOptions): Promise<EmbedTextResult
                 bytes += inputBytes;
                 offset++;
               }
-              const result = await callOpenAIEmbedding(
-                baseUrl,
-                resolved.apiKey,
-                resolved.modelId,
-                batch,
-                opts.dimensions,
-                opts.abortSignal,
-                opts.onAttempt,
-                DIMENSIONS_FIELDS.get(resolved.providerId),
+              // The hold renews its reservation's lease while the batch's request runs.
+              const endpoint = baseUrl;
+              const apiKey = resolved.apiKey;
+              const result = await held.during(() =>
+                callOpenAIEmbedding(
+                  endpoint,
+                  apiKey,
+                  resolved.modelId,
+                  batch,
+                  opts.dimensions,
+                  opts.abortSignal,
+                  held.onAttempt,
+                  DIMENSIONS_FIELDS.get(resolved.providerId),
+                  operationHeaders,
+                  keyPool,
+                ),
               );
 
               // Each response's indices start at zero for its own batch.
@@ -820,7 +912,9 @@ export async function embedText(opts: EmbedTextOptions): Promise<EmbedTextResult
               );
               if (costUSD !== undefined) usage.costUSD = costUSD;
               metricUsage = usage;
-              opts.abortSignal?.throwIfAborted();
+              // The batches so far answered and were billed this.
+              held.billedSoFar(billedUsage());
+              await stopIfAborted();
             } while (offset < inputArray.length);
           } catch (error) {
             // Earlier successful batches remain billed if a later one fails.
@@ -831,6 +925,11 @@ export async function embedText(opts: EmbedTextOptions): Promise<EmbedTextResult
         }
 
         metricUsage = usage;
+        // An answer that counts no tokens for its input says nothing of its bill: the call takes its whole reservation.
+        const counted = inputArray.length === 0 || billedUsage().promptTokens > 0;
+        // Settled before the charge, which a guard's `onCapReached` function can throw from: the hold is consumed at
+        // the call's usage whatever the charge does, as SpendBudget.record's settle is.
+        await held.settle({ kind: 'completed', usage: counted ? billedUsage() : undefined });
         budget?.record(usage.costUSD, usage.totalTokens, 'embed_text');
         span?.setAttribute('agentos.api.embed_dimensions', embeddings[0]?.length ?? 0);
         attachUsageAttributes(span, {
@@ -864,6 +963,8 @@ export async function embedText(opts: EmbedTextOptions): Promise<EmbedTextResult
     );
   } catch (error) {
     metricStatus = 'error';
+    // A held request that failed settles by how it failed: a settled hold is left as it is.
+    await hold?.settle({ kind: 'failed', error, afterOutput: false });
     // The caller's signal ended the call: it rejects with the signal's reason,
     // whatever the request failed with (a body read the abort cut off, a
     // provider's own abort error).

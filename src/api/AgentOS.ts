@@ -113,7 +113,7 @@ import {
 import { GMIError, GMIErrorCode } from '../core/utils/errors.js';
 import { uuidv4 } from '../core/utils/uuid.js';
 import { ILogger } from '../core/logging/ILogger';
-import { createLogger } from '../core/logging/loggerFactory';
+import { createLogger, moduleLogger } from '../core/logging/loggerFactory';
 import {
   configureAgentOSObservability,
   type AgentOSObservabilityConfig,
@@ -129,8 +129,9 @@ import {
   type RequiredGuardrailReport,
   type RequiredGuardrailSpec,
 } from '../safety/guardrails/requiredGuardrails';
-import { SpendMeterUnavailableError, type ISpendMeter, type SpendDenyReason } from '../safety/runtime/SpendMeter';
+import { SpendMeterUnavailableError, type ISpendMeter, type SpendDenyReason, type SpendSettleRequest } from '../safety/runtime/SpendMeter';
 import {
+  isRefusedStructuredReply,
   recheckStructuredReply,
   resolveStructuredReply,
   resolveStructuredReplySpec,
@@ -140,6 +141,7 @@ import {
   type StructuredReplySpec,
 } from './runtime/structuredReply';
 import type { EmergentConfig } from '../cognition/emergent/types.js';
+import type { ForgeTrace } from '../cognition/emergent/ForgeTrace.js';
 // SelfImprovementToolDeps reserved for emergent capability integration
 import { GuardrailAction } from '../safety/guardrails/IGuardrailService';
 import {
@@ -479,6 +481,9 @@ export interface AgentOSSpendMeterConfig {
   unitsOf?(input: AgentOSInput): number;
 }
 
+/** Writes the one `runtime.defaults` event a runtime's initialization ends with. */
+const runtimeDefaultsLog = moduleLogger('AgentOS', 'library');
+
 /** The error code a refused reservation answers with. */
 const SPEND_DENIAL_CODE: Record<SpendDenyReason, GMIErrorCode> = {
   allowance_exhausted: GMIErrorCode.ALLOWANCE_EXHAUSTED,
@@ -521,6 +526,7 @@ export interface AgentOSConfig {
    * A persisted per-account allowance. With one set, every `processRequest` needs an `operationId` and reserves its
    * units before any provider is called: a refusal or a meter that cannot answer ends the request with an error chunk
    * and no model call. The turn settles the reservation when it ends; a reply an output guardrail blocks is refunded.
+   * The request's stream ends after that settle or refund has answered, so the meter read after it counts the turn.
    */
   spendMeter?: AgentOSSpendMeterConfig;
   /** The schemas a request's `structuredReply.schemaRef` is looked up in. A `Map<string, ZodType | JsonSchemaObject>` is one. */
@@ -805,6 +811,15 @@ export interface AgentOSConfig {
   emergentConfig?: Partial<EmergentConfig>;
 
   /**
+   * Receives every forge's trace when `emergent` is on: once a forge, after its outcome is final, whatever the
+   * outcome. On the full runtime it is the one carrier of a trace, since the runtime's stream carries no tool result.
+   * The promise it returns is awaited up to 1,000 ms; its synchronous work runs to its end before that bound starts,
+   * and no timer cuts it short. A throw or rejection is caught and never changes the forge's result. The model reads
+   * no trace, and AgentOS stores none.
+   */
+  onForgeTrace?: (trace: ForgeTrace) => void | Promise<void>;
+
+  /**
    * Optional observability config for tracing, metrics, and log correlation.
    * Default: disabled (opt-in).
    */
@@ -940,6 +955,8 @@ export class AgentOS implements IAgentOS {
 
   private subscriptionService?: ISubscriptionService;
   private prisma!: PrismaClient;
+  /** Where `AgentOS.create()` took the persistence setting from; unset on a direct `initialize()`. */
+  private persistenceFrom?: 'host' | 'environment' | 'default';
 
   /**
    * Constructs an `AgentOS` instance. The instance is not operational until
@@ -953,17 +970,31 @@ export class AgentOS implements IAgentOS {
    *
    * The factory uses {@link createAgentOSConfig} under the hood, which reads
    * from the standard environment (`DATABASE_URL`, provider API keys, etc.)
-   * and wires up sane defaults for every sub-system. Any fields passed in
-   * `overrides` are deep-merged onto the generated config so callers can
-   * tweak observability, memoryTools, etc. without rebuilding the whole
-   * config object themselves. Provenance is an extension pack
+   * and wires up sane defaults for every sub-system. Overrides replace
+   * generated fields one level deep. When the host's `orchestratorConfig`
+   * omits `enableConversationalPersistence`, that field keeps the generated
+   * value from `ENABLE_PERSISTENCE` (`true` when unset). An explicit host
+   * value wins. Other nested objects are not deep-merged. Provenance is an extension pack
    * (`createProvenancePack()` in `extensionManifest`), not a config key.
+   *
+   * A persona that names no provider or model runs on the default provider
+   * entry and its default model (`gmiManagerConfig.defaultGMIBaseConfigDefaults`).
+   * When `overrides.modelProviderManagerConfig` replaces the providers the
+   * environment configures, that default is taken from the providers given,
+   * unless the host writes a `defaultGMIBaseConfigDefaults` of its own, which
+   * is kept even when it names the pair the factory took from the environment.
+   * A `gmiManagerConfig` spread from a `createAgentOSConfig()` result carries
+   * the factory's pair, so it takes the default from the providers given too,
+   * unless the host has set another provider or model on that pair.
    *
    * For fine-grained control, fall back to `new AgentOS()` +
    * `initialize(yourConfig)`.
    *
-   * @param overrides - Optional partial `AgentOSConfig` whose fields are
-   *   shallow-merged onto the auto-generated config. Pass `tools` /
+   * @param overrides - Optional partial `AgentOSConfig`. Overrides replace
+   *   generated fields one level deep. When the host's `orchestratorConfig`
+   *   omits `enableConversationalPersistence`, that field keeps the generated
+   *   value from `ENABLE_PERSISTENCE` (`true` when unset). An explicit host
+   *   value wins. Other nested objects are not deep-merged. Pass `tools` /
    *   `externalTools` here to register them at construction time. Pass
    *   `observability`, `memoryTools`, etc. to opt into subsystems without
    *   touching the rest of the defaults.
@@ -990,11 +1021,34 @@ export class AgentOS implements IAgentOS {
   ): Promise<AgentOS> {
     // Lazy-import to avoid a circular dependency between AgentOS.ts and
     // core/config/AgentOSConfig.ts (which transitively pulls AgentOS types).
-    const { createAgentOSConfig } = await import('../core/config/AgentOSConfig.js');
+    const { createAgentOSConfig, gmiModelDefaultsFor, isFactoryGmiModelDefaults } = await import('../core/config/AgentOSConfig.js');
     const { tools, externalTools, ...configOverrides } = overrides;
     const baseConfig = await createAgentOSConfig({ tools, externalTools } as Parameters<typeof createAgentOSConfig>[0]);
     const mergedConfig = { ...baseConfig, ...configOverrides } as AgentOSConfig;
+    // The one field merged a level deeper: a host orchestrator config without a persistence setting keeps the
+    // factory's, which reads ENABLE_PERSISTENCE.
+    mergedConfig.orchestratorConfig = {
+      ...mergedConfig.orchestratorConfig,
+      enableConversationalPersistence: configOverrides.orchestratorConfig?.enableConversationalPersistence
+        ?? baseConfig.orchestratorConfig.enableConversationalPersistence,
+    };
+    // The factory's GMI default names the default provider of the environment's providers. With providers of the
+    // host's own, a GMI default left as the factory set it (the host's gmiManagerConfig absent, or spread from a
+    // factory-built config) would name a provider the runtime may not have, so it is taken from the providers given.
+    // A pair the host writes is kept, even one equal to the factory's, and so is one it sets on the factory's object.
+    const givenProviders = configOverrides.modelProviderManagerConfig?.providers;
+    const mergedDefaults = mergedConfig.gmiManagerConfig?.defaultGMIBaseConfigDefaults;
+    if (Array.isArray(givenProviders) && mergedDefaults && isFactoryGmiModelDefaults(mergedDefaults)) {
+      mergedConfig.gmiManagerConfig = {
+        ...mergedConfig.gmiManagerConfig,
+        defaultGMIBaseConfigDefaults: { ...mergedDefaults, ...gmiModelDefaultsFor(givenProviders) },
+      };
+    }
     const instance = new AgentOS(logger);
+    // A null field is left out, as the value merge above reads it.
+    instance.persistenceFrom = configOverrides.orchestratorConfig?.enableConversationalPersistence != null
+      ? 'host'
+      : process.env.ENABLE_PERSISTENCE ? 'environment' : 'default';
     await instance.initialize(mergedConfig);
     return instance;
   }
@@ -1239,19 +1293,24 @@ export class AgentOS implements IAgentOS {
 
       // Initialize Tool Orchestrator
       const toolRegistry = this.extensionManager.getRegistry<ITool>(EXTENSION_KIND_TOOL);
+      // The runtime registers no built-in tool: the date tool joins only through the host's `tools`.
       this.toolExecutor = new ToolExecutor(
         this.authService,
         this.subscriptionService,
-        toolRegistry
+        toolRegistry,
+        { builtInTools: false },
       );
       this.toolOrchestrator = new ToolOrchestrator();
+      // The emergent judge's provider: the default provider when each review request is sent. The request and the
+      // provider its trace names both read it through this one function.
+      const judgeProvider = () => this.modelProviderManager.getDefaultProvider();
       // Build emergent options from config when emergent: true.
       const emergentOptions = this.config.emergent
         ? {
             enabled: true,
             config: this.config.emergentConfig,
             generateText: async (model: string, prompt: string): Promise<string> => {
-              const provider = this.modelProviderManager.getDefaultProvider();
+              const provider = judgeProvider();
               if (!provider) {
                 throw new Error('No LLM provider available for the emergent judge.');
               }
@@ -1283,6 +1342,10 @@ export class AgentOS implements IAgentOS {
                     getToolOrchestrator: () => this.toolOrchestrator,
                   })
                 : undefined,
+            onForgeTrace: this.config.onForgeTrace,
+            // Read by the judge as each review request is sent, with no await before generateText above reads the
+            // provider, so each verdict names the provider its request went to.
+            judgeProviderId: () => judgeProvider()?.providerId,
           }
         : undefined;
       const initialConfigTools = adaptTools(this.config.tools);
@@ -1440,6 +1503,13 @@ export class AgentOS implements IAgentOS {
     }
 
     this.initialized = true;
+    runtimeDefaultsLog.info('runtime.defaults', {
+      promptProfile: this.config.orchestratorConfig.promptProfileConfig == null ? 'none' : 'host',
+      persistence: this.conversationalPersistenceOn() ? 'on' : 'off',
+      persistenceFrom: this.persistenceFrom
+        ?? (this.config.orchestratorConfig.enableConversationalPersistence != null ? 'host' : 'default'),
+      dateTool: this.toolExecutor.getTool('getCurrentDateTime') ? 'on' : 'off',
+    });
     this.logger.info('AgentOS initialization complete');
   }
 
@@ -1651,6 +1721,14 @@ export class AgentOS implements IAgentOS {
   }
 
   /**
+   * Whether conversational persistence is on, read as the orchestrator reads it: on unless the orchestrator config
+   * sets `enableConversationalPersistence: false`, so an omitted field means on.
+   */
+  private conversationalPersistenceOn(): boolean {
+    return this.config.orchestratorConfig?.enableConversationalPersistence ?? true;
+  }
+
+  /**
    * With conversational persistence on, the orchestrator stores the model's reply before the output guards run. When
    * a guard replaced or rewrote it, the stored message is made to hold what the person saw, so the history never
    * carries a reply the guards refused. A reply blocked with no replacement is emptied, with the reason recorded.
@@ -1659,7 +1737,7 @@ export class AgentOS implements IAgentOS {
     const rewritten = verdict.action === GuardrailAction.SANITIZE || verdict.action === GuardrailAction.BLOCK;
     // a verdict on a streamed delta judged no whole reply, and the orchestrator stores the reply only once the turn
     // ends: that case is left to hold mode, where nothing streams before the final verdict
-    if (!rewritten || verdict.originalText === null || !this.config.orchestratorConfig?.enableConversationalPersistence || !this.conversationManager) return;
+    if (!rewritten || verdict.originalText === null || !this.conversationalPersistenceOn() || !this.conversationManager) return;
     try {
       const context = await this.conversationManager.getConversation(conversationKey);
       if (!context) return;
@@ -1899,6 +1977,10 @@ export class AgentOS implements IAgentOS {
     const namespace = option === true ? undefined : (option as { namespace?: unknown }).namespace;
     if (namespace !== undefined && namespace !== null) {
       refuse("learning.namespace is read by gmi() only; the runtime takes each turn's resolved organizationId.");
+    }
+    const learnerKey = option === true ? undefined : (option as { learnerKey?: unknown }).learnerKey;
+    if (learnerKey !== undefined && learnerKey !== null) {
+      refuse("learning.learnerKey is read by gmi() only; the runtime keys learners by the registered persona's id.");
     }
     try {
       resolveLearningConfig(option === true ? {} : option, 'custom');
@@ -2196,6 +2278,9 @@ export class AgentOS implements IAgentOS {
     // operation id or a meter that cannot answer ends the request here with an error chunk and no model call.
     const metering = this.config.spendMeter;
     let meteredOperationId: string | undefined;
+    // the attempt reserve() answered: every settle of this request names it, so none reaches a later reservation of
+    // the operation, such as the caller's retry of a reply an output guardrail blocked while its turn still runs
+    let meteredAttempt: number | undefined;
     if (metering) {
       const refuse = (code: GMIErrorCode, message: string, details: Record<string, unknown>): AgentOSErrorChunk => ({
         type: AgentOSResponseChunkType.ERROR,
@@ -2228,6 +2313,7 @@ export class AgentOS implements IAgentOS {
           return;
         }
         meteredOperationId = operationId;
+        meteredAttempt = reservation.attempt;
       } catch (meterError) {
         this.logger.error('The spend meter could not reserve; the request was not run', {
           error: meterError instanceof Error ? meterError.message : String(meterError),
@@ -2259,8 +2345,12 @@ export class AgentOS implements IAgentOS {
         languageNegotiation,
       } as any;
       const toolCallGate = createToolCallGate(guardrailServices, guardrailContext);
-      streamIdToListen = toolCallGate
-        ? await this.agentOSOrchestrator.orchestrateTurn(turnInput, { toolCallGate })
+      const spendAttempt = meteredOperationId ? meteredAttempt : undefined;
+      streamIdToListen = toolCallGate || spendAttempt !== undefined
+        ? await this.agentOSOrchestrator.orchestrateTurn(turnInput, {
+            ...(toolCallGate ? { toolCallGate } : {}),
+            ...(spendAttempt !== undefined ? { spendAttempt } : {}),
+          })
         : await this.agentOSOrchestrator.orchestrateTurn(turnInput);
       await this.streamingManager.registerClient(streamIdToListen, bridge);
       this.logger.debug?.('Bridge registered', { bridgeId: bridge.id, streamId: streamIdToListen });
@@ -2305,11 +2395,12 @@ export class AgentOS implements IAgentOS {
         let chunk: AgentOSResponse = guarded;
         if (meteredOperationId && isOutputGuardrailBlock(chunk)) replacedByGuardrail = true;
         // A structured turn's final chunk, after the output guardrails: a sanitizer that rewrote the text may have
-        // broken the shape the model matched, so the text is checked again as it stands.
+        // broken the shape the model matched, so the text is checked again as it stands. A refused reply is not: the
+        // model wrote no reply, so it stays refused whatever text the sanitizer left.
         if (structuredSpec && chunk.type === AgentOSResponseChunkType.FINAL_RESPONSE) {
           const finalChunk = chunk as AgentOSFinalResponseChunk;
           const sanitized = Array.isArray(finalChunk.metadata?.guardrail?.output) && finalChunk.metadata.guardrail.output.some((e: { action?: unknown }) => String(e?.action).toLowerCase() === 'sanitize');
-          if (finalChunk.structured && sanitized) {
+          if (finalChunk.structured && sanitized && !isRefusedStructuredReply(finalChunk.structured)) {
             const rechecked = recheckStructuredReply(finalChunk.finalResponseText, finalChunk.structured, structuredSpec);
             if (!rechecked.meta.valid && structuredSpec.onExhausted === 'error') {
               yield {
@@ -2337,11 +2428,16 @@ export class AgentOS implements IAgentOS {
           break;
         }
         if (chunk.isFinal && chunk.type !== AgentOSResponseChunkType.ERROR) {
-          // If a non-error chunk is final, the primary interaction part might be done.
-          // The stream itself might remain open for a short while for cleanup or late messages.
-          // The bridge's consume() will end when notifyStreamClosed is called.
+          // The reply is complete; wait for the turn's settlement below before this generator ends.
           break;
         }
+      }
+      // A final chunk or host-tool request can end this loop before the orchestrator closes the stream: the caller's
+      // stream ends once the turn has settled, so the meter counts the turn when the caller reads it. A reply an output
+      // guardrail blocked is refunded in finally instead, and its stream ends there while the turn goes on inside the
+      // runtime. A caller that stops reading early skips this point; its turn still settles in the background.
+      if (meteredOperationId && !replacedByGuardrail) {
+        await this.agentOSOrchestrator.waitForTurnCompletion(streamIdToListen);
       }
     } catch (error: unknown) {
       const serviceError = AgentOSServiceError.wrap(
@@ -2373,7 +2469,16 @@ export class AgentOS implements IAgentOS {
       if (meteredOperationId && metering) {
         const outcome = !streamIdToListen ? 'released' : replacedByGuardrail ? 'replaced' : null;
         if (outcome) {
-          await metering.meter.settle({ operationId: meteredOperationId, outcome }).catch((settleError: unknown) => {
+          const request: SpendSettleRequest = { operationId: meteredOperationId, outcome, ...(meteredAttempt === undefined ? {} : { attempt: meteredAttempt }) };
+          await (async () => {
+            const settled = await metering.meter.settle(request);
+            // The refund runs beside the turn's own settle. On a store with concurrent writers that settle can count
+            // the turn after the refund read it reserved, so the refund finds it consumed and moves nothing; refunded
+            // again, the consumed turn is given back.
+            if (outcome === 'replaced' && settled?.status === 'already_settled' && settled.state === 'consumed') {
+              await metering.meter.settle(request);
+            }
+          })().catch((settleError: unknown) => {
             this.logger.warn('The spend meter could not settle; its reconciler will', {
               outcome,
               error: settleError instanceof Error ? settleError.message : String(settleError),

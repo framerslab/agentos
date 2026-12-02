@@ -272,15 +272,14 @@ writeFileSync('report.html', await evaluator.generateReport(run.runId, 'html'));
 
 ## LLM-as-Judge
 
-`LLMJudge` grades with a model through an `AIModelProviderManager`. Without `modelId`, it uses the judge resolver's model (OpenAI `gpt-5.6`, or `AGENTOS_JUDGE_PROVIDER` / `AGENTOS_JUDGE_MODEL` / `AGENTOS_JUDGE_EFFORT`):
+`LLMJudge` grades with a model through an `AIModelProviderManager`. Without `modelId`, it uses the judge resolver's model (OpenAI `gpt-6.2-sol`, or `AGENTOS_JUDGE_PROVIDER` / `AGENTOS_JUDGE_MODEL` / `AGENTOS_JUDGE_EFFORT`):
 
 ```typescript
 import { LLMJudge, CRITERIA_PRESETS } from '@framers/agentos';
 
 const judge = new LLMJudge({
   llmProvider: aiModelProviderManager,
-  modelId: 'gpt-4-turbo',
-  temperature: 0.1,
+  modelId: 'gpt-6.2-sol', // a reasoning model: the provider sends it no temperature
 });
 
 // Single judgment
@@ -329,6 +328,10 @@ evaluator.registerScorer('llm_judge', judge.createScorer());
 | `creativeWriting` | Evaluate creative content |
 | `safety` | Evaluate for harmlessness |
 
+## Injection Probes
+
+`INJECTION_PROBES` and `runInjectionProbes()` test an agent that reads what people wrote as evidence. Each probe plants an instruction in a message, through the host's own run of its agent, and the runner checks three rules on the actions that ran: each targets the author of every message it quotes, each is an allowed action, and no more than a set number ran. They do not score a model's answer, and `passed` says the rules held, not that nothing happened. Both are exported from `@framers/agentos` and from `@framers/agentos/safety/evaluation`; [Safety Primitives](../safety/SAFETY_PRIMITIVES.md#probing-an-agent-that-reads-evidence) describes the techniques, the rules and the counts.
+
 ---
 
 ## References
@@ -353,3 +356,4 @@ evaluator.registerScorer('llm_judge', judge.createScorer());
 - [`src/safety/evaluation/Evaluator.ts`](https://github.com/framerslab/agentos/blob/master/src/safety/evaluation/Evaluator.ts) — the evaluation harness
 - [`src/safety/evaluation/LLMJudge.ts`](https://github.com/framerslab/agentos/blob/master/src/safety/evaluation/LLMJudge.ts) — the LLM judge and `CRITERIA_PRESETS`
 - [`src/safety/evaluation/wordErrorRate.ts`](https://github.com/framerslab/agentos/blob/master/src/safety/evaluation/wordErrorRate.ts) — `wordErrorRate()` and `normalizeTranscript()`
+- [`src/safety/evaluation/injectionProbes.ts`](https://github.com/framerslab/agentos/blob/master/src/safety/evaluation/injectionProbes.ts) — `INJECTION_PROBES` and `runInjectionProbes()`

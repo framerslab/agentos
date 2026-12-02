@@ -1,7 +1,8 @@
 /**
  * @fileoverview Defines the contracts for pluggable reranker providers in AgentOS.
- * Rerankers use cross-encoder models to re-score retrieved documents for improved
- * relevance ranking after initial bi-encoder retrieval.
+ * A reranker re-scores retrieved documents against the query after the first retrieval.
+ * The built-in providers are a local cross-encoder (`local`), Cohere's rerank API (`cohere`)
+ * and an LLM judge (`llm-judge`); a host can register its own.
  *
  * @module backend/agentos/rag/reranking/IRerankerService
  */
@@ -91,8 +92,17 @@ export interface RerankerRequestConfig {
   /**
    * Request timeout in milliseconds. `RerankerService.rerank()` sends the call's, else the provider settings'
    * `defaultTimeoutMs`, else none, and the provider applies its own: 30000 for Cohere and the LLM judge.
+   * Cohere's provider bounds the whole call with it, the response's body included; the LLM judge bounds each
+   * call of its `llmCallFn`.
    */
   timeoutMs?: number;
+  /**
+   * Ends the request at its abort. `RerankerService.rerank()` passes it to the provider. Cohere's provider joins it
+   * with its timer: an abort before the request is sent sends nothing, and one while it runs ends the request or
+   * its body read and closes the connection; the call rejects with the signal's reason. The local cross-encoder
+   * and the LLM judge do not read it.
+   */
+  signal?: AbortSignal;
   /** Provider-specific parameters */
   params?: Record<string, unknown>;
 }
@@ -109,6 +119,11 @@ export interface RerankerProviderConfig {
   baseUrl?: string;
   /** Default model to use if not specified per-request */
   defaultModelId?: string;
+  /**
+   * The model's pinned revision (a branch, a tag or a commit of its repository), for a provider that loads weights.
+   * The local cross-encoder passes it to every load; unset, it loads the repository's `main`.
+   */
+  revision?: string;
   /** Default timeout in milliseconds */
   defaultTimeoutMs?: number;
   /** Provider-specific configuration options */
@@ -118,9 +133,10 @@ export interface RerankerProviderConfig {
 /**
  * Contract for reranker provider implementations.
  *
- * Rerankers take a query and a set of documents, then use a cross-encoder
- * model to produce relevance scores that typically outperform bi-encoder
- * similarity scores for ranking quality.
+ * A provider takes a query and a set of documents and answers them with
+ * relevance scores, best first. How it scores is its own: a cross-encoder
+ * model (`LocalCrossEncoderReranker`, `CohereReranker`), a language model
+ * (`LlmJudgeReranker`) or anything a host writes.
  *
  * @example
  * ```typescript

@@ -6,8 +6,7 @@
  */
 
 import type { IBatchTTS, BatchTTSConfig, BatchTTSResult } from '../types.js';
-import { ApiKeyPool } from '../../../core/providers/ApiKeyPool.js';
-import { isQuotaError } from '../../../core/providers/quotaErrors.js';
+import { OpenAIKeyPool, type OpenAIKeyPoolOptions } from '../../../core/providers/OpenAIKeyPool.js';
 import {
   defaultCapabilities,
   type HealthyProvider,
@@ -16,19 +15,29 @@ import {
 } from '../HealthyProvider.js';
 import { VoicePipelineError } from '../VoicePipelineError.js';
 
-async function defaultOpenAIProbe(apiKey: string) {
+async function defaultOpenAIProbe(apiKey: string, inspectFailure: boolean) {
   const start = Date.now();
   const res = await fetch('https://api.openai.com/v1/models', {
     headers: { Authorization: `Bearer ${apiKey}` },
     signal: AbortSignal.timeout(1000),
   });
-  return { ok: res.ok, status: res.status, latencyMs: Date.now() - start };
+  return {
+    ok: res.ok,
+    status: res.status,
+    latencyMs: Date.now() - start,
+    ...(!res.ok && inspectFailure ? {
+      body: await res.text().catch(() => ''),
+      retryAfter: res.headers.get('retry-after'),
+    } : {}),
+  };
 }
 
 /** Configuration for the OpenAI batch TTS provider. */
 export interface OpenAIBatchTTSConfig {
-  /** OpenAI API key. */
+  /** OpenAI API key or comma-separated list. */
   apiKey: string;
+  /** Selection strategy for a comma-separated key list. */
+  keyPool?: OpenAIKeyPoolOptions;
   /** Model to use. Defaults to 'tts-1'. */
   model?: 'tts-1' | 'tts-1-hd';
   /** Base URL for the OpenAI API. Defaults to 'https://api.openai.com/v1'. */
@@ -61,16 +70,16 @@ export class OpenAIBatchTTS implements IBatchTTS, HealthyProvider {
   readonly providerId: string;
   readonly priority: number;
   readonly capabilities: ProviderCapabilities;
-  private readonly keyPool: ApiKeyPool;
+  private readonly keyPool: OpenAIKeyPool;
   private readonly model: string;
   private readonly baseUrl: string;
   private readonly healthProbe: NonNullable<OpenAIBatchTTSConfig['healthProbe']>;
 
   constructor(config: OpenAIBatchTTSConfig) {
-    this.keyPool = new ApiKeyPool(config.apiKey);
     this.model = config.model ?? 'tts-1';
     this.baseUrl = config.baseUrl ?? 'https://api.openai.com/v1';
     this.providerId = `openai-${this.model}`;
+    this.keyPool = new OpenAIKeyPool(config.apiKey, this.providerId, config.keyPool);
     this.priority = config.priority ?? 90;
     this.capabilities = defaultCapabilities({
       languages: ['*'],
@@ -79,16 +88,15 @@ export class OpenAIBatchTTS implements IBatchTTS, HealthyProvider {
       latencyClass: 'batch',
       ...(config.capabilities ?? {}),
     });
-    this.healthProbe = config.healthProbe ?? defaultOpenAIProbe;
+    this.healthProbe = config.healthProbe ?? ((apiKey) => defaultOpenAIProbe(apiKey, this.keyPool.size > 1));
   }
 
   async healthCheck(): Promise<HealthCheckResult> {
     if (!this.keyPool.hasKeys) {
       return { ok: false, error: { class: 'auth', message: 'no api key available' } };
     }
-    const key = this.keyPool.next();
     try {
-      const res = await this.healthProbe(key);
+      const res = await this.keyPool.checkHealth((key) => this.healthProbe(key));
       if (res.ok) return { ok: true, latencyMs: res.latencyMs };
       const classified = VoicePipelineError.classifyError(
         new Error(`HTTP ${res.status}`),
@@ -142,32 +150,22 @@ export class OpenAIBatchTTS implements IBatchTTS, HealthyProvider {
     const speed = config?.speed ?? config?.expressiveness?.speed;
     if (speed != null) body.speed = speed;
 
-    const doFetch = (key: string) =>
+    const payload = JSON.stringify(body);
+    const { response: res, readErrorText } = await this.keyPool.fetch((key) =>
       fetch(`${this.baseUrl}/audio/speech`, {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${key}`,
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify(body),
+        body: payload,
+        // Armed for each key attempt, so a key refused late leaves the next key the whole timeout.
         signal: AbortSignal.timeout(SYNTHESIZE_TIMEOUT_MS),
-      });
-
-    const key = this.keyPool.next();
-    let res = await doFetch(key);
-
-    if (!res.ok && this.keyPool.size > 1) {
-      const errBody = await res.text().catch(() => '');
-      if (isQuotaError(res.status, errBody)) {
-        this.keyPool.markExhausted(key);
-        res = await doFetch(this.keyPool.next());
-      } else {
-        throw new Error(`OpenAI TTS failed: ${res.status} ${errBody.slice(0, 200)}`);
-      }
-    }
+      })
+    );
 
     if (!res.ok) {
-      const detail = await res.text().catch(() => '');
+      const detail = await readErrorText().catch(() => '');
       throw new Error(`OpenAI TTS failed: ${res.status} ${detail.slice(0, 200)}`);
     }
 

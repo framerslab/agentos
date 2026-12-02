@@ -33,6 +33,7 @@ import {
   ProviderEmbeddingResponse,
   CacheDiagnostics,
 } from '../IProvider';
+import { requestedModel } from '../responseModel';
 import { stripParamsForAnthropic } from '../openrouter-only-params';
 import { AnthropicProviderError } from '../errors/AnthropicProviderError';
 import { ApiKeyPool, keyPoolStrategyFromEnv, type ApiKeyPoolConfig, type ProbeResult } from '../../../providers/ApiKeyPool.js';
@@ -44,7 +45,7 @@ import {
   type KeyProbeAnswer,
   type KeyProbeOptions,
 } from '../../../providers/keyProbe.js';
-import { resolveThinkingOff, resolveThinkingPayload } from '../model-thinking.js';
+import { modelRefusesThinkingBudget, resolveThinkingOff, resolveThinkingPayload } from '../model-thinking.js';
 import { modelSupportsForcedToolChoice } from '../model-forced-tool-choice.js';
 import {
   anthropicJsonOutputSchema,
@@ -64,15 +65,28 @@ import {
   type AnthropicUsageForCost,
 } from './anthropicCatalog.js';
 import { resolveAnthropicEffort } from '../model-effort.js';
-import { computeRetryBackoffMs, resolveAttemptCount, waitForRetry } from './retry-backoff.js';
+import { computeRetryBackoffMs, resolveAttemptCount, waitForRetry, type AttemptTally } from './retry-backoff.js';
 import { operationIdHeaderNamed, operationIdHeaders, resolveOperationIdHeader } from './operation-id.js';
 import { recordCacheUsage } from './cacheLeakDetector.js';
 import { resolveCacheCapabilities } from '../model-cache-capabilities.js';
 import { redactUrlSecrets } from '../url-secrets';
 import { createContentSafeConsole } from '../../../logging/contentSafeConsole.js';
+import { moduleLogger } from '../../../logging/loggerFactory.js';
+import { safePath, safeWord } from '../../../logging/events.js';
+import { isSchemaGrammarTooLarge, rememberSchemaFormatRefusal, schemaFormatRefused } from '../schema-format-refusals.js';
+import { SCHEMA_INSTRUCTION_LEAD } from '../../../../api/runtime/structuredReply.js';
 
 /** This module's fixed diagnostic origin; no runtime name enters telemetry. */
 const console = createContentSafeConsole('anthropic_provider');
+/** Typed lines through the host's logger when it set one. */
+const log = moduleLogger('llm', 'anthropic_provider');
+
+/**
+ * Characters a token is taken to hold when a stream's output count has to be estimated: an abort before
+ * `message_delta`, the only event that carries Anthropic's output count, leaves the characters streamed so far.
+ * The library's ratio wherever it counts tokens from characters (`tokensOfChars` in the spend budget).
+ */
+const ESTIMATED_CHARS_PER_TOKEN = 4;
 
 // Re-export so callers that already reach for Anthropic model-capability
 // predicates (modelSupportsTemperature lives here too) find this one next to
@@ -263,6 +277,14 @@ interface AnthropicContentBlock {
   id?: string;
   name?: string;
   input?: Record<string, unknown>;
+  /**
+   * The tool_use input as the stream delivered it, its `input_json_delta`
+   * chunks joined: set by {@link AnthropicProvider.accumulateMessagesStream}
+   * on every call whose input arrived, never sent or received on the wire.
+   * The forced schema tool's call answers with it, and so does a call the
+   * request forced by name ({@link AnthropicProvider.mapResponseToCompletion}).
+   */
+  rawInput?: string;
   /** Present when type === 'tool_result'. */
   tool_use_id?: string;
   content?: string | Array<{ type: string; text?: string }>;
@@ -487,6 +509,47 @@ function schemaPromptText(schema: unknown): string {
   return `Answer with JSON only, matching this schema: ${JSON.stringify(schema)}`;
 }
 
+/** The structured-output marker a request carries, when it carries one. */
+function schemaMarkerOf(
+  options: ModelCompletionOptions,
+): { name: string; input_schema: Record<string, unknown> } | undefined {
+  const sf = options.responseFormat as
+    | { _agentosUseToolForStructuredOutput?: boolean; tool?: { name: string; input_schema: Record<string, unknown> } }
+    | undefined;
+  return sf?._agentosUseToolForStructuredOutput && sf.tool ? sf.tool : undefined;
+}
+
+/**
+ * Whether a system prompt states a schema already in generateObject's words
+ * (`buildSchemaInstructionText`), so the prompt route of a request the JSON
+ * output format refused adds no second copy of a large schema.
+ */
+function systemStatesSchema(system: unknown): boolean {
+  if (typeof system === 'string') return system.includes(SCHEMA_INSTRUCTION_LEAD);
+  if (!Array.isArray(system)) return false;
+  return system.some(
+    (block) =>
+      block !== null &&
+      typeof block === 'object' &&
+      typeof (block as { text?: unknown }).text === 'string' &&
+      ((block as { text: string }).text).includes(SCHEMA_INSTRUCTION_LEAD),
+  );
+}
+
+/**
+ * What a JSON output format refusal is remembered by, beside the model: the
+ * schema as the format is sent it (the wire copy, which the vendor compiles,
+ * so two schemas that differ only in a constraint the copy leaves out share
+ * one key), and the strict tools the request carried beside it, which the
+ * vendor counts toward the same grammar. The same schema without those tools
+ * is a different request, and still goes on the format.
+ */
+function refusalSchemaKey(inputSchema: unknown, tools: unknown): unknown {
+  const schema = anthropicJsonOutputSchema(inputSchema);
+  const strictTools = strictToolInputSchemas(tools);
+  return strictTools.length > 0 ? { schema, strictTools } : schema;
+}
+
 /**
  * Appends the prompt-only route's schema block to a system prompt the caller's
  * passthrough set (`customModelParams.system`): a string gets the block joined
@@ -525,6 +588,18 @@ function forcedSchemaToolName(payload: object, options: ModelCompletionOptions):
   if (schemaRouteOfPayload.get(payload) !== 'forced_tool') return undefined;
   const name = (options.responseFormat as { tool?: { name?: unknown } } | undefined)?.tool?.name;
   return typeof name === 'string' && name ? name : undefined;
+}
+
+/**
+ * The tool a built payload forces by name (`tool_choice: { type: 'tool', name }`,
+ * a caller's `toolChoice: { type: 'function', function: { name } }`), read after
+ * the forced-choice clamp, so a choice the clamp sent as `auto` names none. Such a
+ * call's input is the caller's answer, so its arguments are the input as the model
+ * wrote it ({@link AnthropicProvider.mapResponseToCompletion}).
+ */
+function forcedToolChoiceName(payload: Record<string, unknown>): string | undefined {
+  const choice = payload.tool_choice as { type?: unknown; name?: unknown } | undefined;
+  return choice?.type === 'tool' && typeof choice.name === 'string' && choice.name ? choice.name : undefined;
 }
 
 /** True when the payload turns thinking on (`adaptive` or `enabled`); the off shapes (`disabled`, `between_tools`) do not. */
@@ -797,19 +872,39 @@ export class AnthropicProvider implements IProvider {
     // Escape hatch: single-shot JSON transport for SSE-hostile proxies.
     // On both transports the caller's signal aborts the request in flight and
     // stops its retries.
+    //
+    // A request whose schema the JSON output format refuses as too large
+    // (HTTP 400, "The compiled grammar is too large") is built once more, and
+    // the builder, which now finds the refusal remembered, sends the schema in
+    // the system prompt instead (schemaGrammarRefusedBy).
+    // The re-send is part of the call: it gets only what is left of the
+    // call's attempt count, and none when the refused request used it all.
     if (this.config.streamCompletions === false) {
+      const attempts = resolveAttemptCount(options.maxAttempts, this.config.maxRetries!);
+      const send = async (payload: Record<string, unknown>, maxAttempts: number | undefined, tally?: AttemptTally): Promise<ModelCompletionResponse> => {
+        const structuredOutputName = forcedSchemaToolName(payload, options);
+        const apiResponse = await this.makeApiRequest<AnthropicMessagesResponse>(
+          '/v1/messages',
+          'POST',
+          payload,
+          options.requestTimeout,
+          options.abortSignal,
+          maxAttempts,
+          options.operationId,
+          tally,
+        );
+        this.recordCacheLeakSample(modelId, payload, apiResponse, options.cache === false);
+        return withSchemaRoute(this.mapResponseToCompletion(apiResponse, structuredOutputName, modelId, forcedToolChoiceName(payload)), payload);
+      };
       const payload = this.buildRequestPayload(modelId, messages, options, false);
-      const structuredOutputName = forcedSchemaToolName(payload, options);
-      const apiResponse = await this.makeApiRequest<AnthropicMessagesResponse>(
-        '/v1/messages',
-        'POST',
-        payload,
-        options.requestTimeout,
-        options.abortSignal,
-        options.maxAttempts,
-      );
-      this.recordCacheLeakSample(modelId, payload, apiResponse, options.cache === false);
-      return withSchemaRoute(this.mapResponseToCompletion(apiResponse, structuredOutputName, modelId), payload);
+      const tally: AttemptTally = { sent: 0 };
+      try {
+        return await send(payload, options.maxAttempts, tally);
+      } catch (error: unknown) {
+        const remaining = attempts - tally.sent;
+        if (!this.schemaGrammarRefusedBy(payload, options, error) || remaining < 1) throw error;
+        return send(this.buildRequestPayload(modelId, messages, options, false), remaining);
+      }
     }
 
     // Default: ride the SSE path so parseSseStream's idle watchdog bounds
@@ -819,17 +914,67 @@ export class AnthropicProvider implements IProvider {
     // streamed deltas keep flowing on a healthy call, so a quiet gap of
     // streamIdleTimeoutMs means the connection is dead — fail fast and
     // let the caller (or the retry loop below) recover in seconds.
+    const attempts = resolveAttemptCount(options.maxAttempts, Math.max(1, this.config.maxRetries ?? 1));
+    const send = async (payload: Record<string, unknown>, maxAttempts: number | undefined, tally?: AttemptTally): Promise<ModelCompletionResponse> => {
+      const structuredOutputName = forcedSchemaToolName(payload, options);
+      const apiResponse = await this.streamMessagesToResponse(
+        payload,
+        options.requestTimeout,
+        options.abortSignal,
+        structuredOutputName,
+        maxAttempts,
+        options.operationId,
+        tally,
+      );
+      this.recordCacheLeakSample(modelId, payload, apiResponse, options.cache === false);
+      return withSchemaRoute(this.mapResponseToCompletion(apiResponse, structuredOutputName, modelId, forcedToolChoiceName(payload)), payload);
+    };
     const payload = this.buildRequestPayload(modelId, messages, options, true);
-    const structuredOutputName = forcedSchemaToolName(payload, options);
-    const apiResponse = await this.streamMessagesToResponse(
-      payload,
-      options.requestTimeout,
-      options.abortSignal,
-      structuredOutputName,
-      options.maxAttempts,
-    );
-    this.recordCacheLeakSample(modelId, payload, apiResponse, options.cache === false);
-    return withSchemaRoute(this.mapResponseToCompletion(apiResponse, structuredOutputName, modelId), payload);
+    const tally: AttemptTally = { sent: 0 };
+    try {
+      return await send(payload, options.maxAttempts, tally);
+    } catch (error: unknown) {
+      const remaining = attempts - tally.sent;
+      if (!this.schemaGrammarRefusedBy(payload, options, error) || remaining < 1) throw error;
+      return send(this.buildRequestPayload(modelId, messages, options, true), remaining);
+    }
+  }
+
+  /**
+   * Whether `error` is the JSON output format's refusal of the schema `payload`
+   * sent on that format, as too large for its grammar (HTTP 400, "The compiled
+   * grammar is too large ..."). When it is, the refusal is remembered for the
+   * process by the model on the wire and the schema (schema-format-refusals),
+   * so the caller's rebuild of the request, and every later request with that
+   * schema on that model, takes the prompt route: no `output_config.format`,
+   * no schema tool, the schema in the system prompt. One log line names the
+   * model, the schema's name and the reason; nothing of the prompt or the key.
+   * Any other error, a request on another route and an aborted call answer
+   * `false`, and the error goes to the caller as before. The refusal is
+   * remembered and logged even when the call has no attempt left to re-send
+   * it, so the next call takes the prompt route.
+   * @private
+   */
+  private schemaGrammarRefusedBy(
+    payload: Record<string, unknown>,
+    options: ModelCompletionOptions,
+    error: unknown,
+  ): boolean {
+    if (options.abortSignal?.aborted) return false;
+    if (!(error instanceof AnthropicProviderError)) return false;
+    if (schemaRouteOfPayload.get(payload) !== 'json_schema') return false;
+    if (!isSchemaGrammarTooLarge(error.httpStatus, error.message)) return false;
+    const marker = schemaMarkerOf(options);
+    const wireModel = typeof payload.model === 'string' ? payload.model : '';
+    if (!marker || !wireModel) return false;
+    rememberSchemaFormatRefusal('anthropic', wireModel, refusalSchemaKey(marker.input_schema, payload.tools));
+    log.warn('llm.schema_format_refused', {
+      provider: 'anthropic',
+      model: safePath(wireModel),
+      schema: safeWord(marker.name),
+      reason: 'grammar_too_large',
+    });
+    return true;
   }
 
   /**
@@ -895,6 +1040,10 @@ export class AnthropicProvider implements IProvider {
    *   the schema as that tool ({@link accumulateMessagesStream}).
    * @param maxAttempts The call's attempt count, a first and its retries
    *   together; key hops are not counted.
+   * @param operationId The call's own operation id, sent in the operation id
+   *   header in place of one this request makes.
+   * @param tally Filled in with the attempts sent, so a re-send on another
+   *   route gets only what is left of the call's count.
    * @throws {AnthropicProviderError} `REQUEST_ABORTED` when the caller's signal
    *   ends the request.
    * @throws {RangeError} When `maxAttempts` is not a whole number of 1 or more,
@@ -907,6 +1056,8 @@ export class AnthropicProvider implements IProvider {
     abortSignal?: AbortSignal,
     schemaToolName?: string,
     maxAttempts?: number,
+    operationId?: string,
+    tally?: AttemptTally,
   ): Promise<AnthropicMessagesResponse> {
     let lastError: AnthropicProviderError = new AnthropicProviderError(
       'Streaming completion failed after all retries.',
@@ -914,8 +1065,9 @@ export class AnthropicProvider implements IProvider {
     );
 
     const attempts = resolveAttemptCount(maxAttempts, Math.max(1, this.config.maxRetries ?? 1));
-    // One operation id for the whole call: every attempt and key hop below sends this same value.
-    const operationHeaders = operationIdHeaders(this.config.operationIdHeader);
+    // One operation id for the whole call, the call's own when it names one: every attempt and key hop below sends
+    // this same value.
+    const operationHeaders = operationIdHeaders(this.config.operationIdHeader, operationId);
     // Key hops this request has made: a key-scoped failure hops to the next
     // usable key at once without spending a transient attempt, at most once
     // per key of the pool.
@@ -924,6 +1076,8 @@ export class AnthropicProvider implements IProvider {
       if (abortSignal?.aborted) {
         throw new AnthropicProviderError('Request aborted by caller.', 'REQUEST_ABORTED');
       }
+      // A key hop re-sends within the same attempt, so the count stays.
+      if (tally) tally.sent = attempt + 1;
       const attemptInfo: { apiKey?: string; startedAt?: number } = {};
       try {
         const stream = await this.makeStreamRequest(
@@ -1197,7 +1351,11 @@ export class AnthropicProvider implements IProvider {
               'STREAM_INCOMPLETE',
             );
           }
-          return { type: 'tool_use', id: block.id, name: block.name, input };
+          // The input as the model wrote it rides beside the parse: the forced
+          // schema tool's text and a call forced by name take it, since a
+          // re-serialisation of the parsed input would drop every value but
+          // the last of a key the model repeated.
+          return { type: 'tool_use', id: block.id, name: block.name, input, ...(block.argsJson ? { rawInput: block.argsJson } : {}) };
         }
         if (block.type === 'thinking') {
           return { type: 'thinking', thinking: block.thinking ?? '', signature: block.signature ?? '' };
@@ -1274,13 +1432,31 @@ export class AnthropicProvider implements IProvider {
       yield* this.streamRequest(modelId, options, payload);
       return;
     }
-    const schemaToolName = forcedSchemaToolName(payload, options);
     // A schema request: every chunk names the route the payload took, and one
     // whose schema rode the prompt says `schemaInPayload: false` (as
     // OpenRouter's json_object retry does), so a gateway lifts the answer from
     // where this request put it, or lifts nothing.
-    for await (const chunk of this.streamRequest(modelId, options, payload, schemaToolName)) {
-      yield withSchemaRoute(chunk, payload);
+    //
+    // The JSON output format's refusal of a schema too large for its grammar
+    // is an HTTP 400 on the connection, before any chunk: the request is built
+    // once more and goes on the prompt route (schemaGrammarRefusedBy). An
+    // error after a chunk has reached the caller is never re-sent.
+    // The stream sends one request, so the re-send needs a second attempt:
+    // a call that names `maxAttempts: 1` gets none.
+    let yielded = false;
+    try {
+      for await (const chunk of this.streamRequest(modelId, options, payload, forcedSchemaToolName(payload, options))) {
+        yielded = true;
+        yield withSchemaRoute(chunk, payload);
+      }
+      return;
+    } catch (error: unknown) {
+      const attempts = resolveAttemptCount(options.maxAttempts, Math.max(1, this.config.maxRetries ?? 1));
+      if (yielded || !this.schemaGrammarRefusedBy(payload, options, error) || attempts < 2) throw error;
+    }
+    const retry = this.buildRequestPayload(modelId, messages, options, true);
+    for await (const chunk of this.streamRequest(modelId, options, retry, forcedSchemaToolName(retry, options))) {
+      yield withSchemaRoute(chunk, retry);
     }
   }
 
@@ -1296,10 +1472,13 @@ export class AnthropicProvider implements IProvider {
     payload: Record<string, unknown>,
     schemaToolName?: string,
   ): AsyncGenerator<ModelCompletionResponse, void, undefined> {
+    // The model the request names on the wire, which each chunk names: a passthrough `model`
+    // (customModelParams.model) replaces the given id in the payload.
+    const sentModelId = typeof payload.model === 'string' && payload.model ? payload.model : modelId;
     // Handle pre-aborted signals
     const abortSignal = options.abortSignal;
     if (abortSignal?.aborted) {
-      yield this.buildAbortChunk(modelId);
+      yield this.buildAbortChunk(sentModelId);
       return;
     }
 
@@ -1307,8 +1486,8 @@ export class AnthropicProvider implements IProvider {
     // caller, moves to the next usable key; after content has streamed an
     // error surfaces as before and the key stays marked for the next request.
     const streamAttempt: { apiKey?: string; startedAt?: number } = {};
-    // One operation id for the stream's request: a key hop below sends the same value.
-    const operationHeaders = operationIdHeaders(this.config.operationIdHeader);
+    // One operation id for the stream's request, the call's own when it names one: a key hop below sends the same value.
+    const operationHeaders = operationIdHeaders(this.config.operationIdHeader, options.operationId);
     let keyHops = 0;
     let stream: ReadableStream<Uint8Array> | undefined;
     while (stream === undefined) {
@@ -1327,7 +1506,7 @@ export class AnthropicProvider implements IProvider {
         // An abort before the first event, while the draw waited on the probes or the connection was opening,
         // ends the stream with the abort chunk, as an abort before the request does.
         if (abortSignal?.aborted) {
-          yield this.buildAbortChunk(modelId);
+          yield this.buildAbortChunk(sentModelId);
           return;
         }
         if (error instanceof AnthropicProviderError) {
@@ -1368,6 +1547,30 @@ export class AnthropicProvider implements IProvider {
      * final chunk so the agent loop can replay them verbatim.
      */
     const thinkingAccum: Map<number, ThinkingBlock> = new Map();
+    /** Whether message_start arrived: from then on the request has been read and its input counted. */
+    let messageStarted = false;
+    /** The output tokens message_start reported (Anthropic's running count at the start, usually 1). */
+    let startOutputTokens = 0;
+    /** The characters of text, tool input and thinking streamed so far: what an abort before message_delta reports. */
+    let streamedOutputChars = 0;
+    /** Whether the final chunk, which carries the provider's own counts, has been yielded. */
+    let finalUsageReported = false;
+    // An abort after message_start ends the stream with what the call used: the input and cache counts message_start
+    // gave, and an estimate of the output streamed so far, since Anthropic reports the output count only on
+    // message_delta. Once the final chunk has reported the counts, the abort chunk reports nothing, so none counts twice.
+    const abortChunk = (): ModelCompletionResponse =>
+      this.buildAbortChunk(
+        sentModelId,
+        messageStarted && !finalUsageReported
+          ? this.partialStreamUsage(modelId, {
+              inputTokens,
+              outputTokens: Math.max(startOutputTokens, Math.ceil(streamedOutputChars / ESTIMATED_CHARS_PER_TOKEN)),
+              cacheCreationTokens,
+              cacheReadTokens,
+              cacheCreationSplit,
+            })
+          : undefined,
+      );
 
     const abortHandler = () => { /* consumer checks abortSignal each iteration */ };
     abortSignal?.addEventListener('abort', abortHandler, { once: true });
@@ -1375,7 +1578,7 @@ export class AnthropicProvider implements IProvider {
     try {
       for await (const rawEvent of this.parseSseStream(stream)) {
         if (abortSignal?.aborted) {
-          yield this.buildAbortChunk(modelId);
+          yield abortChunk();
           break;
         }
 
@@ -1394,6 +1597,8 @@ export class AnthropicProvider implements IProvider {
         switch (event.type) {
           case 'message_start': {
             responseId = event.message.id;
+            messageStarted = true;
+            startOutputTokens = event.message.usage?.output_tokens ?? 0;
             inputTokens = event.message.usage?.input_tokens ?? 0;
             // input_tokens excludes cached tokens — capture the cache
             // counts so the final chunk's usage prices them (the
@@ -1438,12 +1643,13 @@ export class AnthropicProvider implements IProvider {
               // Incremental text content
               const textDelta = event.delta.text;
               accumulatedContent += textDelta;
+              streamedOutputChars += textDelta.length;
 
               yield {
                 id: responseId,
                 object: 'chat.completion.chunk',
                 created: Math.floor(Date.now() / 1000),
-                modelId,
+                ...requestedModel(sentModelId),
                 choices: [{
                   index: 0,
                   message: { role: 'assistant', content: textDelta },
@@ -1453,6 +1659,7 @@ export class AnthropicProvider implements IProvider {
               };
             } else if (event.delta.type === 'input_json_delta' && event.delta.partial_json) {
               // Incremental tool argument JSON fragment
+              streamedOutputChars += event.delta.partial_json.length;
               const accum = toolCallAccum.get(event.index);
               if (accum) {
                 accum.argsJson += event.delta.partial_json;
@@ -1461,7 +1668,7 @@ export class AnthropicProvider implements IProvider {
                   id: responseId,
                   object: 'chat.completion.chunk',
                   created: Math.floor(Date.now() / 1000),
-                  modelId,
+                  ...requestedModel(sentModelId),
                   choices: [{
                     index: 0,
                     message: { role: 'assistant', content: null },
@@ -1482,7 +1689,8 @@ export class AnthropicProvider implements IProvider {
               event.delta.type === 'thinking_delta' &&
               typeof event.delta.thinking === 'string'
             ) {
-              // Internal reasoning — accumulated, not surfaced as a text delta.
+              // Internal reasoning — accumulated, not surfaced as a text delta. It is billed as output.
+              streamedOutputChars += event.delta.thinking.length;
               const accum = thinkingAccum.get(event.index);
               if (accum && accum.type === 'thinking') {
                 accum.thinking += event.delta.thinking;
@@ -1584,11 +1792,12 @@ export class AnthropicProvider implements IProvider {
               throw this.refusalError(modelId, event.delta.stop_details, accumulatedContent, usage);
             }
 
+            finalUsageReported = true;
             yield {
               id: responseId,
               object: 'chat.completion.chunk',
               created: Math.floor(Date.now() / 1000),
-              modelId,
+              ...requestedModel(sentModelId),
               choices: [{
                 index: 0,
                 message: {
@@ -1623,7 +1832,7 @@ export class AnthropicProvider implements IProvider {
               id: responseId,
               object: 'chat.completion.chunk',
               created: Math.floor(Date.now() / 1000),
-              modelId,
+              ...requestedModel(sentModelId),
               choices: [],
               error: {
                 message: event.error.message,
@@ -1649,7 +1858,7 @@ export class AnthropicProvider implements IProvider {
       // The caller's signal rides on the fetch, so an abort mid-stream ends the body's read at once: the stream
       // ends with the abort chunk, not an error chunk.
       if (abortSignal?.aborted) {
-        yield this.buildAbortChunk(modelId);
+        yield abortChunk();
         return;
       }
       const message = streamError instanceof Error ? streamError.message : 'Anthropic stream processing error';
@@ -1658,7 +1867,7 @@ export class AnthropicProvider implements IProvider {
         id: responseId,
         object: 'chat.completion.chunk',
         created: Math.floor(Date.now() / 1000),
-        modelId,
+        ...requestedModel(sentModelId),
         choices: [],
         isFinal: true,
         error: { message, type: 'STREAM_PROCESSING_ERROR' },
@@ -2074,10 +2283,7 @@ export class AnthropicProvider implements IProvider {
     // Every completion and stream chunk of a schema request names the route it
     // took (`schemaRoute`), so a completion gateway lifts the answer from where
     // this request put it, not from where the marker's builder expected it.
-    const sf = options.responseFormat as
-      | { _agentosUseToolForStructuredOutput?: boolean; tool?: { name: string; input_schema: Record<string, unknown> } }
-      | undefined;
-    const schemaMarker = sf?._agentosUseToolForStructuredOutput && sf.tool ? sf.tool : undefined;
+    const schemaMarker = schemaMarkerOf(options);
 
     // Pass through any custom model params — minus OpenRouter's routing
     // controls and Gemini's request fields, which only those vendors' bodies
@@ -2112,13 +2318,41 @@ export class AnthropicProvider implements IProvider {
     // the schema route, the forced-choice clamp and the warnings follow it.
     const wireModelId = typeof payload.model === 'string' && payload.model ? payload.model : modelId;
 
+    // A passthrough `thinking` in the manual form, `{ type: 'enabled',
+    // budget_tokens }`, is answered with a 400 by every model after Claude
+    // Sonnet 4.6, the provider's default models (Claude Sonnet 5.5 and Claude
+    // Haiku 5.5) among them; their migration guides replace it with
+    // `{ type: 'adaptive' }` and an effort level (see modelRefusesThinkingBudget).
+    // It goes out as adaptive thinking, which keeps thinking on as the budget
+    // asked; the budget itself has no field on these models, and one warning
+    // names `options.effort` as the depth control. A model that takes the
+    // manual form, Claude Sonnet 4.6 included, gets it as passed.
+    {
+      const passed = payload.thinking as { type?: unknown; display?: unknown } | undefined;
+      if (options.customModelParams && passed?.type === 'enabled' && modelRefusesThinkingBudget(wireModelId)) {
+        payload.thinking = {
+          type: 'adaptive',
+          ...(typeof passed.display === 'string' ? { display: passed.display } : {}),
+        };
+        warnOnce(
+          `passthrough-thinking-budget:${wireModelId}`,
+          `[agentos] AnthropicProvider: ${wireModelId} takes no thinking budget; customModelParams.thinking ` +
+            `{ type: 'enabled', budget_tokens } sent as { type: 'adaptive' }. Set options.effort to control its depth.`,
+        );
+      }
+    }
+
     // A passthrough can also carry the sampling fields the typed options
     // withhold above. The model on the wire answers them with 400, so they go
     // here too: `temperature` and `top_p` on every model that rejects
-    // `temperature`, and `top_k` on Claude Haiku 5.5, whose migration guide
-    // says to remove all three.
+    // `temperature`, and `top_k` on Claude Sonnet 5.5 and Claude Haiku 5.5,
+    // whose migration guides say to remove all three
+    // (platform.claude.com/docs/en/models/sonnet-5-5/migration-guide and
+    // .../haiku-5-5/migration-guide, read 2026-11-18). Both are the
+    // provider's default models, so a call that names no model and passes a
+    // `top_k` Claude Sonnet 4.6 accepted is not refused.
     if (options.customModelParams && !modelSupportsTemperature(wireModelId)) {
-      const sampling = /^claude-haiku-5-5\b/i.test(wireModelId)
+      const sampling = /^claude-(sonnet|haiku)-5-5\b/i.test(wireModelId)
         ? ['temperature', 'top_p', 'top_k']
         : ['temperature', 'top_p'];
       const dropped = sampling.filter((key) => Object.prototype.hasOwnProperty.call(payload, key));
@@ -2178,6 +2412,20 @@ export class AnthropicProvider implements IProvider {
       // Why the request takes the prompt route, when the payload rather than
       // the model and the schema sent it there.
       let promptOnlyReason: string | undefined;
+      // The JSON output format refused this schema on this model earlier in
+      // the process as too large for its grammar (see schema-format-refusals
+      // and the re-send in generateCompletion): the request goes straight to
+      // the prompt, with no schema tool, rather than paying the refusal again.
+      // The refusal wrote its own log line, so this route warns no more.
+      // A passthrough `output_config.format` goes too (the rest of
+      // output_config stays), or the refused format would be sent again.
+      const grammarRefused =
+        schemaRoute === 'json_schema' &&
+        schemaFormatRefused('anthropic', wireModelId, refusalSchemaKey(schemaMarker.input_schema, payload.tools));
+      if (grammarRefused) {
+        schemaRoute = 'none';
+        dropOutputConfigFormat(payload);
+      }
       if (messagesEnableCitations(payload.messages)) {
         // Citations and the JSON output format answer 400 together, so a
         // passthrough format goes (the rest of output_config stays), and the
@@ -2247,7 +2495,12 @@ export class AnthropicProvider implements IProvider {
               'or more union-typed or optional properties than it takes, a strict tool beside it counted), and the model ' +
               'refuses a forced tool choice');
         const text = schemaPromptText(schemaMarker.input_schema);
-        if (customSystemOverride) {
+        // A request the format refused whose system prompt states the schema
+        // already (generateObject's) gets no second copy: a schema too large
+        // for the format would only add its tokens again.
+        if (grammarRefused && systemStatesSchema(payload.system)) {
+          // nothing to add
+        } else if (customSystemOverride) {
           appendSchemaSystemBlock(payload, text);
         } else {
           // The provider's own system blocks take the schema block, so the
@@ -2258,11 +2511,13 @@ export class AnthropicProvider implements IProvider {
             ? systemBlocks
             : systemBlocks.map((b) => b.text).join('\n\n');
         }
-        warnOnce(
-          `structured-output-prompt-only:${wireModelId}:${reason}`,
-          `[agentos] AnthropicProvider: structured output for '${schemaMarker.name}' on model ${wireModelId} rides the ` +
-            `prompt alone: ${reason}. The schema was added to the system prompt; the caller's schema validates the answer.`,
-        );
+        if (!grammarRefused) {
+          warnOnce(
+            `structured-output-prompt-only:${wireModelId}:${reason}`,
+            `[agentos] AnthropicProvider: structured output for '${schemaMarker.name}' on model ${wireModelId} rides the ` +
+              `prompt alone: ${reason}. The schema was added to the system prompt; the caller's schema validates the answer.`,
+          );
+        }
       }
       if (
         schemaRoute !== 'forced_tool' &&
@@ -2917,6 +3172,10 @@ export class AnthropicProvider implements IProvider {
    *   whose input becomes the message content.
    * @param requestedModelId - The model the request named. Prices the call
    *   when the response carries no model echo.
+   * @param forcedToolName - The tool the request forced by name
+   *   ({@link forcedToolChoiceName}): its call's arguments are the input as the
+   *   stream delivered it, so a key the model repeated reaches the caller's
+   *   parse. Every other call's arguments are its parsed input written out.
    * @returns {ModelCompletionResponse} Normalized completion response.
    * @throws {AnthropicProviderError} With code `content_filter` when the model
    *   refused (`stop_reason: 'refusal'`), whether or not it wrote any output
@@ -2927,6 +3186,7 @@ export class AnthropicProvider implements IProvider {
     apiResponse: AnthropicMessagesResponse,
     structuredOutputName?: string,
     requestedModelId?: string,
+    forcedToolName?: string,
   ): ModelCompletionResponse {
     const pricedModelId = apiResponse.model || requestedModelId || '';
 
@@ -2964,8 +3224,8 @@ export class AnthropicProvider implements IProvider {
     }
 
     // Schema-driven structured output: when the request forced the schema
-    // tool, the matching tool_use block is the answer. Its input becomes the
-    // message's JSON text, which keeps result.text uniform with OpenAI's
+    // tool, the matching tool_use block is the answer. Its input, as the model
+    // wrote it, becomes the message's JSON text, which keeps result.text uniform with OpenAI's
     // json_schema response for callers that read result.text directly, and
     // the block leaves the tool calls: a tool loop (generateText's) would
     // otherwise run it as a tool it does not have and ask the model again.
@@ -2990,10 +3250,20 @@ export class AnthropicProvider implements IProvider {
       const input = schemaToolBlock.input;
       const noInput =
         input !== null && typeof input === 'object' && !Array.isArray(input) && Object.keys(input).length === 0;
-      fullText = stoppedAtLimit && noInput ? '' : JSON.stringify(input);
+      // The text is the input as the model wrote it when the stream delivered
+      // it (rawInput), so a key the model repeated reaches the caller's parse,
+      // which refuses it; JSON.stringify of the parsed input would keep only
+      // the key's last value and pass. A single-shot response carries the
+      // input already parsed.
+      fullText = stoppedAtLimit && noInput ? '' : schemaToolBlock.rawInput ?? JSON.stringify(input);
     }
 
-    // Collect the other tool_use blocks and convert to OpenAI-style tool_calls
+    // Collect the other tool_use blocks and convert to OpenAI-style tool_calls.
+    // A call the request forced by name is the caller's answer (a schema sent
+    // as a tool and forced, as StructuredOutputManager's function_calling does):
+    // its arguments are the input as the model wrote it, so a key it repeated
+    // reaches the caller's parse, which JSON.stringify of the parsed input
+    // would hide. A single-shot response carries the input already parsed.
     const toolCalls = apiResponse.content
       .filter(block => block.type === 'tool_use' && block !== schemaToolBlock)
       .map(block => ({
@@ -3001,7 +3271,10 @@ export class AnthropicProvider implements IProvider {
         type: 'function' as const,
         function: {
           name: block.name!,
-          arguments: JSON.stringify(block.input ?? {}),
+          arguments:
+            forcedToolName !== undefined && block.name === forcedToolName && block.rawInput
+              ? block.rawInput
+              : JSON.stringify(block.input ?? {}),
         },
       }));
 
@@ -3151,18 +3424,57 @@ export class AnthropicProvider implements IProvider {
    * Builds an abort chunk for early stream termination.
    *
    * @param {string} modelId - The model ID for the response.
+   * @param {ModelUsage} [usage] - What the aborted request used, when it had started: see {@link partialStreamUsage}.
    * @returns {ModelCompletionResponse} A terminal chunk with abort error.
    * @private
    */
-  private buildAbortChunk(modelId: string): ModelCompletionResponse {
+  private buildAbortChunk(modelId: string, usage?: ModelUsage): ModelCompletionResponse {
     return {
       id: `anthropic-abort-${Date.now()}`,
       object: 'chat.completion.chunk',
       created: Math.floor(Date.now() / 1000),
-      modelId,
+      ...requestedModel(modelId),
       choices: [],
       error: { message: 'Stream aborted by caller', type: 'abort' },
+      ...(usage !== undefined && { usage }),
       isFinal: true,
+    };
+  }
+
+  /**
+   * The usage of a stream the caller aborted after message_start and before message_delta: the input and cache counts
+   * message_start reported, and an output count estimated from the characters streamed, marked
+   * {@link ModelUsage.completionTokensEstimated}. Priced like the final chunk's usage.
+   *
+   * @private
+   */
+  private partialStreamUsage(
+    modelId: string,
+    counts: {
+      inputTokens: number;
+      outputTokens: number;
+      cacheCreationTokens: number | undefined;
+      cacheReadTokens: number | undefined;
+      cacheCreationSplit: AnthropicCacheCreationBreakdown | null | undefined;
+    },
+  ): ModelUsage {
+    const { inputTokens, outputTokens, cacheCreationTokens, cacheReadTokens, cacheCreationSplit } = counts;
+    return {
+      promptTokens: inputTokens,
+      completionTokens: outputTokens,
+      totalTokens: inputTokens + outputTokens,
+      costUSD: estimateAnthropicCostUSD(modelId, {
+        input_tokens: inputTokens,
+        output_tokens: outputTokens,
+        cache_read_input_tokens: cacheReadTokens,
+        cache_creation_input_tokens: cacheCreationTokens,
+        cache_creation: cacheCreationSplit,
+      }),
+      ...(cacheCreationTokens !== undefined && { cacheCreationInputTokens: cacheCreationTokens }),
+      ...oneHourCacheWrites(cacheCreationSplit),
+      ...(cacheReadTokens !== undefined && { cacheReadInputTokens: cacheReadTokens }),
+      inclusiveInputTokens: inputTokens + (cacheReadTokens ?? 0) + (cacheCreationTokens ?? 0),
+      completionTokensEstimated: true,
     };
   }
 
@@ -3260,6 +3572,10 @@ export class AnthropicProvider implements IProvider {
    *   is sent.
    * @param {number} [maxAttempts] - The call's attempt count, a first and its retries together, over
    *   `config.maxRetries`; key hops are not counted, and no backoff is waited after the last attempt.
+   * @param {string} [operationId] - The call's own operation id, sent in the operation id header in place of one
+   *   this request makes.
+   * @param {AttemptTally} [tally] - Filled in with the attempts sent, so a re-send on another route gets only what
+   *   is left of the call's count.
    * @returns {Promise<T>} Parsed JSON response.
    * @throws {AnthropicProviderError} On authentication, validation, rate-limit, or network errors;
    *   `REQUEST_ABORTED` when the caller's signal ends the request.
@@ -3274,11 +3590,14 @@ export class AnthropicProvider implements IProvider {
     requestTimeoutOverride?: number,
     abortSignal?: AbortSignal,
     maxAttempts?: number,
+    operationId?: string,
+    tally?: AttemptTally,
   ): Promise<T> {
     const url = `${this.config.baseURL}${endpoint}`;
     const attempts = resolveAttemptCount(maxAttempts, this.config.maxRetries!);
-    // One operation id for the whole call: every attempt and key hop below sends this same value.
-    const operationHeaders = operationIdHeaders(this.config.operationIdHeader);
+    // One operation id for the whole call, the call's own when it names one: every attempt and key hop below sends
+    // this same value.
+    const operationHeaders = operationIdHeaders(this.config.operationIdHeader, operationId);
 
     // Per-call request-timeout override. Large-output callers (e.g. codegen
     // structured-output that emits long TSX) pass a longer requestTimeout so
@@ -3310,6 +3629,8 @@ export class AnthropicProvider implements IProvider {
       }
       if (apiKey === '') throw this.allKeysFailedError();
       const attemptStartedAt = Date.now();
+      // A key hop re-sends within the same attempt, so the count stays.
+      if (tally) tally.sent = attempt + 1;
       const headers = this.buildHeaders(apiKey);
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), effRequestTimeout);

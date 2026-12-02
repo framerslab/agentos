@@ -58,6 +58,9 @@ import {
 import { fillScopeIds } from './migrations/v2-to-v3.js';
 import { encodePlainScopeId, onBrainRefiled, refileBrainScopeIds, type RefiledTrace } from './scopeIdForm.js';
 import { copyKey } from '../graph/knowledge/memoryCopies.js';
+import { memoryLog } from '../../log.js';
+import { parseConversationScopeKey } from './conversationScopeKey.js';
+import { MIND_FILER, filedByMindCondition } from './mindFiled.js';
 
 // ---------------------------------------------------------------------------
 // Embedding guard (CR4)
@@ -135,6 +138,30 @@ export interface MemoryStoreConfig {
    * the interval 0 through `getByScope()` or one hour through `query()`.
    */
   persistAccessState?: boolean;
+  /**
+   * The Brain rows this store loads, reads and files. `'all'`: every row. `'mind'`: only the rows a souled agent's
+   * mind filed, whose metadata holds `filedBy: 'mind'` ({@link MemoryTrace.filing}): no load ({@link hydrateScope},
+   * the whole-brain hydration, {@link loadTracesForRecall}) and no recall leg's read of the Brain takes another row,
+   * and {@link store} refuses a trace that is not a `conversation` trace with a filing, filed under the conversation
+   * key of the filing's subject ({@link mindFilingRefusal}); no read of its vector index takes another writer's
+   * document. Such a store also leaves out
+   * of its index a stored vector whose size is not its embedding model's (`embeddingDimension`, else the size the
+   * embedding manager reports), with one `memory.vectors_unfit` line a load: the row stays in the Brain and is read by
+   * its words, and its text is never embedded again.
+   *
+   * @default 'all'
+   * @internal
+   */
+  rows?: 'all' | 'mind';
+  /**
+   * When the store loads its Brain's rows into its cache and index. `'brain'`: the brain's newest 1,000 rows at the
+   * first read, and a scope's when a caller loads it ({@link hydrateScope}). `'scopes'`: a scope's alone, when a caller
+   * loads it, and the rows a recall leg reads by their words or their age.
+   *
+   * @default 'brain'
+   * @internal
+   */
+  hydration?: 'brain' | 'scopes';
 }
 
 /** The reinforcement interval a trace loads with when none was persisted: one hour. */
@@ -235,8 +262,133 @@ function traceToMetadata(trace: MemoryTrace, accessState: boolean): Record<strin
     entities: trace.entities.join(','),
     // With no Brain the index is the trace's only record, so `deleteScope` with `turnUserId` reads the user here.
     ...(trace.turnUserId ? { turnUserId: trace.turnUserId } : {}),
+    // A mind-filed trace's filing, as a JSON string for the reason the policy is one; read back with the trace.
+    ...(isMindFiling(trace.filing) ? { filingJson: JSON.stringify(filingMetadataOf(trace)) } : {}),
   };
 }
+
+/** Whether a row's metadata holds a trust policy ({@link MemoryTrace.policy}) of the shape `store()` writes. */
+function isTrustPolicy(value: unknown): value is NonNullable<MemoryTrace['policy']> {
+  if (!isJsonObject(value)) return false;
+  return (
+    typeof value.usableForAuthorization === 'boolean' &&
+    typeof value.usableForPersonalization === 'boolean' &&
+    typeof value.usableForFactClaim === 'boolean'
+  );
+}
+
+/** Whether two trust policies allow the same uses. */
+function sameTrustPolicy(a: MemoryTrace['policy'], b: MemoryTrace['policy']): boolean {
+  if (!a || !b) return a === b;
+  return (
+    a.usableForAuthorization === b.usableForAuthorization &&
+    a.usableForPersonalization === b.usableForPersonalization &&
+    a.usableForFactClaim === b.usableForFactClaim &&
+    a.requiresReverificationAfterMs === b.requiresReverificationAfterMs
+  );
+}
+
+/** Whether a row's metadata holds a provenance ({@link MemoryTrace.provenance}) of the shape `store()` writes. */
+function isStoredProvenance(value: unknown): value is MemoryTrace['provenance'] {
+  if (!isJsonObject(value)) return false;
+  return typeof value.sourceType === 'string' && typeof value.sourceTimestamp === 'number' && typeof value.confidence === 'number';
+}
+
+/**
+ * Whether two provenances record the same statement: the fields a `store()` writes. A verification a process records
+ * after it (`lastVerifiedAt`, `contradictedBy`) is not compared.
+ */
+function sameStatement(a: MemoryTrace['provenance'], b: MemoryTrace['provenance']): boolean {
+  return (
+    a.sourceType === b.sourceType &&
+    a.sourceId === b.sourceId &&
+    a.sourceTimestamp === b.sourceTimestamp &&
+    a.confidence === b.confidence &&
+    (a.verificationCount ?? 0) === (b.verificationCount ?? 0)
+  );
+}
+
+/** The trust policy and provenance a Brain row's metadata holds, each where it has the shape `store()` writes. */
+interface RowStatement {
+  policy?: NonNullable<MemoryTrace['policy']>;
+  provenance?: MemoryTrace['provenance'];
+}
+
+function rowStatementOf(row: Pick<MemoryTraceRow, 'metadata'>): RowStatement {
+  const { policy, provenance } = parseTraceMetadata(row.metadata);
+  return {
+    policy: isTrustPolicy(policy) ? policy : undefined,
+    provenance: isStoredProvenance(provenance) ? provenance : undefined,
+  };
+}
+
+/**
+ * Whether a row names another trust policy or another statement than `trace` holds, so the trace was stored again
+ * after `trace` was. A row that differs only in `lastVerifiedAt` or `contradictedBy` does not: those are what a
+ * process records after its own store, and `persistTraceMetadata` writes them to the vector store, not the row.
+ */
+function rowRestatesTrace(row: RowStatement, trace: MemoryTrace): boolean {
+  return Boolean(
+    (row.policy && !sameTrustPolicy(row.policy, trace.policy)) ||
+      (row.provenance && !sameStatement(row.provenance, trace.provenance)),
+  );
+}
+
+/** The columns of a row a recall leg selects by or returns: its words, its type and its creation time. */
+interface RowFields {
+  content: string;
+  type: string;
+  createdAt: number;
+}
+
+/** What a row held for a trace when a store last wrote or read it: its words, type, creation time, policy and statement, copied. */
+interface SeenRow extends RowStatement, RowFields {}
+
+function rowFieldsOf(row: Pick<MemoryTraceRow, 'content' | 'type' | 'created_at'>): RowFields {
+  return { content: row.content, type: row.type, createdAt: row.created_at };
+}
+
+/** Whether two rows hold the same words, type and creation time. */
+function sameRowFields(a: RowFields, b: RowFields): boolean {
+  return a.content === b.content && a.type === b.type && a.createdAt === b.createdAt;
+}
+
+function seenRowOf(fields: RowFields, statement: RowStatement): SeenRow {
+  return {
+    content: fields.content,
+    type: fields.type,
+    createdAt: fields.createdAt,
+    ...(statement.policy ? { policy: { ...statement.policy } } : {}),
+    ...(statement.provenance ? { provenance: { ...statement.provenance } } : {}),
+  };
+}
+
+/** Whether two rows hold the same words, type, creation time, policy and statement. */
+function sameSeenRow(a: SeenRow, b: SeenRow): boolean {
+  return (
+    sameRowFields(a, b) &&
+    (a.policy && b.policy ? sameTrustPolicy(a.policy, b.policy) : !a.policy && !b.policy) &&
+    (a.provenance && b.provenance ? sameStatement(a.provenance, b.provenance) : !a.provenance && !b.provenance)
+  );
+}
+
+/**
+ * The order a hydration reads a Brain's traces in: newest first, and traces filed in the same millisecond by id in
+ * character-code order, so every load of the same rows, on either engine, files them into the index in one order. On
+ * PostgreSQL the id compares under the `C` collation: the database's default collates by language, which puts `a`
+ * before `B`, where SQLite's binary comparison and a JavaScript sort put `B` first.
+ */
+function hydrationOrder(brain: import('./Brain.js').Brain): string {
+  return brain.features.dialect.name === 'postgres'
+    ? 'ORDER BY created_at DESC, id COLLATE "C" ASC'
+    : 'ORDER BY created_at DESC, id ASC';
+}
+
+/** The live row of one trace, read again where a write may have run since the first read. */
+const LIVE_TRACE_ROW_SQL = `SELECT id, type, scope, content, embedding, strength, created_at,
+        last_accessed, retrieval_count, tags, emotions, metadata, deleted, scope_id
+   FROM memory_traces
+  WHERE brain_id = ? AND id = ? AND deleted = 0`;
 
 /** Parse a JSON string and return `undefined` on any failure. */
 function safeParseJson<T>(raw: string): T | undefined {
@@ -250,6 +402,69 @@ function safeParseJson<T>(raw: string): T | undefined {
 /** Whether a parsed JSON value is an object whose keys a merge can keep. */
 function isJsonObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** Whether a value is a filing of the shape {@link MemoryTrace.filing} names. */
+function isMindFiling(value: unknown): value is NonNullable<MemoryTrace['filing']> {
+  if (!isJsonObject(value)) return false;
+  const { filedBy, speaker, subject } = value;
+  return (
+    filedBy === MIND_FILER &&
+    (speaker === 'user' || speaker === 'assistant') &&
+    isJsonObject(subject) &&
+    (subject.kind === 'user' || subject.kind === 'session') &&
+    typeof subject.id === 'string' &&
+    subject.id !== ''
+  );
+}
+
+/**
+ * The filing a Brain row's metadata names in its top-level `filedBy`, `speaker` and `subject` keys; undefined for a
+ * row that names none, or names one of another shape.
+ */
+function filingInMetadata(meta: Record<string, unknown>): MemoryTrace['filing'] {
+  const candidate = { filedBy: meta.filedBy, speaker: meta.speaker, subject: meta.subject };
+  if (!isMindFiling(candidate)) return undefined;
+  return { filedBy: candidate.filedBy, speaker: candidate.speaker, subject: { kind: candidate.subject.kind, id: candidate.subject.id } };
+}
+
+/** The top-level metadata keys a Brain row of a trace with a filing holds; none for a trace without one. */
+function filingMetadataOf(trace: MemoryTrace): Record<string, unknown> {
+  const filing = trace.filing;
+  if (!isMindFiling(filing)) return {};
+  return { filedBy: filing.filedBy, speaker: filing.speaker, subject: { kind: filing.subject.kind, id: filing.subject.id } };
+}
+
+/** Whether a Brain row is one a souled agent's mind filed: its metadata holds `filedBy: 'mind'`. */
+function isMindRow(row: Pick<MemoryTraceRow, 'metadata'>): boolean {
+  return parseTraceMetadata(row.metadata).filedBy === MIND_FILER;
+}
+
+/**
+ * Why a store of a souled agent's mind ({@link MemoryStoreConfig.rows} `'mind'`) refuses a trace, or undefined when it
+ * files it. It files a trace under scope `'conversation'` with a filing ({@link MemoryTrace.filing}) whose scope id is
+ * the conversation key of the filing's subject (`conversationScopeKey`), so nothing a person said is filed under a key
+ * another person's turn reads, or under one that is no person's.
+ *
+ * @internal
+ */
+export function mindFilingRefusal(scope: unknown, scopeId: unknown, filing: unknown): string | undefined {
+  if (scope !== 'conversation' || !isMindFiling(filing)) {
+    return (
+      "a souled agent's mind files a trace under scope 'conversation' with a filing " +
+      "(filedBy 'mind', a speaker and a subject) alone"
+    );
+  }
+  const subject = typeof scopeId === 'string' ? parseConversationScopeKey(scopeId)?.subject : undefined;
+  if (
+    !subject ||
+    subject.kind === 'operator' ||
+    subject.kind !== filing.subject.kind ||
+    subject.id !== filing.subject.id
+  ) {
+    return "a souled agent's mind files a trace under the conversation key of its filing's subject alone";
+  }
+  return undefined;
 }
 
 /**
@@ -358,6 +573,13 @@ function accessedOnTopOf(
   return state;
 }
 
+/**
+ * The SET clause of an access's write to `memory_traces.last_accessed`, taking the time twice as parameters: the later
+ * of the row's value and that time, so an access recorded at an earlier time (a replay) never moves the row's last
+ * access back. A CASE, so SQLite and Postgres read it alike and a null column takes the time.
+ */
+const LATER_LAST_ACCESSED = 'last_accessed = CASE WHEN last_accessed IS NULL OR last_accessed < ? THEN ? ELSE last_accessed END';
+
 /** Gives a cached trace the access state of `from`: its strength, stability, counts and reinforcement schedule. */
 function takeAccessState(trace: MemoryTrace, from: MemoryTrace): void {
   trace.encodingStrength = from.encodingStrength;
@@ -416,7 +638,16 @@ function metadataToTracePartial(metadata: Record<string, any>, accessState: bool
     entities:
       typeof metadata.entities === 'string' ? metadata.entities.split(',').filter(Boolean) : [],
     ...(typeof metadata.turnUserId === 'string' && metadata.turnUserId ? { turnUserId: metadata.turnUserId } : {}),
+    ...filingOfDocument(metadata.filingJson),
   };
+}
+
+/** The filing a vector document's `filingJson` holds, as a part of a trace; none when it holds none. */
+function filingOfDocument(filingJson: unknown): Pick<MemoryTrace, 'filing'> {
+  if (typeof filingJson !== 'string') return {};
+  const parsed = safeParseJson<unknown>(filingJson);
+  const filing = isJsonObject(parsed) ? filingInMetadata(parsed) : undefined;
+  return filing ? { filing } : {};
 }
 
 /** A row of the Brain's durable `memory_traces` table. */
@@ -1012,6 +1243,20 @@ async function indexStoredTrace(
   await syncTraceFullTextIndex(brain, trace);
 }
 
+/** What a store tells its listeners: a trace it now serves, or one it no longer serves. */
+export type MemoryStoreTraceEvent = { kind: 'filed'; trace: MemoryTrace } | { kind: 'removed'; traceId: string };
+
+/** The errors a `MemoryStore.query` embedding call threw, as thrown: the same objects, so their identity is kept. */
+const queryEmbeddingFailures = new WeakSet<object>();
+
+/**
+ * Whether `error` was thrown by the embedding call of a {@link MemoryStore.query}: the embedder failed, not the store.
+ * The error is the embedder's own object, rethrown unchanged.
+ */
+export function isQueryEmbeddingFailure(error: unknown): boolean {
+  return typeof error === 'object' && error !== null && queryEmbeddingFailures.has(error);
+}
+
 export class MemoryStore {
   /** Max traces hydrated from the Brain per instance (most-recent first); bounds the per-request load. */
   private static readonly HYDRATION_LIMIT = 1000;
@@ -1057,6 +1302,14 @@ export class MemoryStore {
    * after a measurement that failed.
    */
   private measuredVectorSize: Promise<number | undefined> | undefined;
+  /**
+   * What each trace's row held when this store last wrote or read it, by the trace object it cached. A row that
+   * still holds it was not written since: the cached trace, with what this process changed on it (a verification,
+   * a gist of its words), stands.
+   */
+  private readonly rowSeen = new WeakMap<MemoryTrace, SeenRow>();
+  /** The callers told when this store files or stops serving a trace ({@link addTraceListener}). */
+  private readonly traceListeners = new Set<(event: MemoryStoreTraceEvent) => void>();
 
   constructor(config: MemoryStoreConfig) {
     this.config = config;
@@ -1086,6 +1339,59 @@ export class MemoryStore {
   /** Whether access state is kept across restarts ({@link MemoryStoreConfig.persistAccessState}). */
   private get persistsAccessState(): boolean {
     return this.config.persistAccessState !== false;
+  }
+
+  /** Whether this store loads, reads and files the rows a souled agent's mind filed alone ({@link MemoryStoreConfig.rows}). */
+  private get mindRowsOnly(): boolean {
+    return this.config.rows === 'mind';
+  }
+
+  /**
+   * The condition a read of this store's Brain rows adds, with its bindings: with `rows: 'mind'`, that the row's
+   * metadata names the mind as its filer (`filedBy: 'mind'`), written with the dialect's JSON read so it runs on SQLite
+   * and PostgreSQL; none for a store of every row or with no Brain. A recall leg that reads the Brain adds it to its
+   * query.
+   *
+   * @param metadataColumn - The metadata column as the read names it (`metadata`, `mt.metadata`).
+   * @internal
+   */
+  rowsCondition(metadataColumn: string): { sql: string; params: unknown[] } | undefined {
+    const brain = this.brain;
+    if (!this.mindRowsOnly || !brain) return undefined;
+    // Only a row whose metadata text holds the key is read as JSON, so another writer's row whose metadata is not JSON
+    // fails no read of the rows beside it.
+    return filedByMindCondition(brain.features.dialect, metadataColumn);
+  }
+
+  /**
+   * Whether this store reads a document of its vector index: with `rows: 'mind'`, one whose Brain row names the mind as
+   * its filer, or, with no row to read, whose trace or document holds a filing. A store of every row reads each one.
+   * An index another store on the Brain writes to holds that store's documents beside this one's.
+   */
+  private readsDocument(
+    row: Pick<MemoryTraceRow, 'metadata'> | undefined,
+    cached: MemoryTrace | undefined,
+    metadata: Record<string, unknown> | undefined,
+  ): boolean {
+    if (!this.mindRowsOnly) return true;
+    if (row) return isMindRow(row);
+    return isMindFiling(cached?.filing ?? filingOfDocument(metadata?.filingJson).filing);
+  }
+
+  /**
+   * The size a stored vector has to have to load into this store's index: with `rows: 'mind'`, the configured
+   * `embeddingDimension`, else the embedding model's as its manager reports it or one probe embedding measures it; none
+   * for a store of every row, or while the size cannot be told, and every vector loads then.
+   */
+  private async loadableVectorSize(): Promise<number | undefined> {
+    if (!this.mindRowsOnly) return undefined;
+    const configured = this.config.embeddingDimension;
+    if (isVectorSize(configured)) return configured;
+    this.measuredVectorSize ??= this.measureVectorSize();
+    const measuring = this.measuredVectorSize;
+    const measured = await measuring;
+    if (measured === undefined && this.measuredVectorSize === measuring) this.measuredVectorSize = undefined;
+    return measured;
   }
 
   /**
@@ -1145,7 +1451,48 @@ export class MemoryStore {
       unregisterCoordinationTarget(this.coordinationRegistration);
       this.coordinationRegistration = null;
     }
+    this.traceListeners.clear();
     this.disposed = true;
+  }
+
+  /**
+   * Calls `listener` whenever this store files an active trace in its cache (a store, a revival, a hydration, a read
+   * that loads it, a move to another scope id by {@link refileScope} or a Brain's re-file, which files it again under
+   * the new id, a {@link persistTraceMetadata} of a trace a caller changed) or stops serving one (a soft delete, a delete, a delete in a sibling store on the same backing
+   * resource). A listener that throws is ignored.
+   *
+   * @returns The call that removes the listener.
+   */
+  addTraceListener(listener: (event: MemoryStoreTraceEvent) => void): () => void {
+    this.traceListeners.add(listener);
+    return () => {
+      this.traceListeners.delete(listener);
+    };
+  }
+
+  private notify(event: MemoryStoreTraceEvent): void {
+    for (const listener of this.traceListeners) {
+      try {
+        listener(event);
+      } catch {
+        // A listener never breaks a write.
+      }
+    }
+  }
+
+  /** Files `trace` in the cache and tells the listeners whether the store now serves it. */
+  private cacheTrace(trace: MemoryTrace): void {
+    this.traceCache.set(trace.id, trace);
+    this.notifyServing(trace);
+  }
+
+  /** Tells the listeners whether the store serves `trace` as its cache now holds it. */
+  private notifyServing(trace: MemoryTrace): void {
+    this.notify(
+      trace.isActive && !this.tombstonedTraceIds.has(trace.id)
+        ? { kind: 'filed', trace }
+        : { kind: 'removed', traceId: trace.id },
+    );
   }
 
   private assertNotDisposed(): void {
@@ -1171,6 +1518,7 @@ export class MemoryStore {
       trace.isActive = false;
       trace.updatedAt = Date.now();
     }
+    this.notify({ kind: 'removed', traceId });
   }
 
   private async evictDeletedLocally(
@@ -1204,7 +1552,7 @@ export class MemoryStore {
     const trace = this.traceCache.get(traceId);
     if (trace?.isActive) return;
     this.embeddingCache.delete(traceId);
-    if (trace) this.traceCache.set(traceId, withoutWords(trace));
+    if (trace) this.cacheTrace(withoutWords(trace));
   }
 
   private async reviveLocally(
@@ -1213,11 +1561,19 @@ export class MemoryStore {
     source: boolean,
   ): Promise<boolean> {
     this.brainAttachmentLocked = true;
+    // A store of the mind's rows never takes another writer's trace into its cache: a revival of one clears the
+    // tombstone a sibling's delete left here, and files nothing.
+    if (!source && this.mindRowsOnly && !isMindFiling(trace.filing)) {
+      this.tombstonedTraceIds.delete(trace.id);
+      this.authoritativeTombstoneIds.delete(trace.id);
+      return true;
+    }
     if (source) {
       const cached = this.traceCache.get(trace.id);
       if (cached) cached.isActive = true;
       this.tombstonedTraceIds.delete(trace.id);
       this.authoritativeTombstoneIds.delete(trace.id);
+      if (cached) this.notify({ kind: 'filed', trace: cached });
       return true;
     }
 
@@ -1244,11 +1600,11 @@ export class MemoryStore {
       };
       const synced = syncedDecayStates.get(trace);
       if (synced) syncedDecayStates.set(revivedTrace, synced);
-      this.traceCache.set(trace.id, revivedTrace);
-      this.embeddingCache.set(trace.id, [...embedding]);
-      this.registerScope(trace.scope, trace.scopeId);
       this.tombstonedTraceIds.delete(trace.id);
       this.authoritativeTombstoneIds.delete(trace.id);
+      this.cacheTrace(revivedTrace);
+      this.embeddingCache.set(trace.id, [...embedding]);
+      this.registerScope(trace.scope, trace.scopeId);
       return true;
     } catch {
       // Keep the sibling tombstone when its vector index cannot be revived.
@@ -1407,6 +1763,210 @@ export class MemoryStore {
   }
 
   /**
+   * Scores traces the vector query did not return, for a recall pool that holds them beside the ones it did: the
+   * six-signal composite the query ranks by, with similarity and graph activation 0, under this store's decay
+   * settings. It is the trace's `retrievalScore`, so a candidate found by its words or its age alone carries its
+   * strength, recency, mood congruence and importance, never a rank-fusion score. Returned in the order
+   * given; nothing is recorded, written or embedded.
+   *
+   * @param traces - The traces, as the store loaded them.
+   * @param currentMood - The current mood, for the mood-congruence signal.
+   * @param options - The turn's `neutralMood` and `scoringWeights`, and its clock (`now`, default `Date.now()`).
+   */
+  scoreForRecall(
+    traces: readonly MemoryTrace[],
+    currentMood: PADState,
+    options: Pick<CognitiveRetrievalOptions, 'neutralMood' | 'scoringWeights'> & { now?: number } = {},
+  ): ScoredMemoryTrace[] {
+    if (traces.length === 0) return [];
+    const context: ScoringContext = {
+      currentMood,
+      now: options.now ?? Date.now(),
+      neutralMood: options.neutralMood,
+      decayConfig: this.decay,
+      weights: options.scoringWeights ? { ...DEFAULT_SCORING_WEIGHTS, ...options.scoringWeights } : undefined,
+    };
+    const byId = new Map(
+      scoreAndRankTraces(
+        traces.map((trace) => ({ trace, vectorSimilarity: 0, graphActivation: 0 })),
+        context,
+      ).map((scored) => [scored.id, scored]),
+    );
+    return traces.flatMap((trace) => {
+      const scored = byId.get(trace.id);
+      return scored ? [scored] : [];
+    });
+  }
+
+  /**
+   * The traces with these ids, for a recall leg that found them outside the vector index (the Brain's full-text index,
+   * its newest rows). Without a Brain they come from the cache. With one, every id is checked against its row first,
+   * as a vector query checks its hits: a trace whose row is gone or deleted, by this process or another, is left out
+   * (and fenced in every store on the Brain), and a cached trace whose row a move filed under another scope id is left
+   * out until this store follows the move.
+   *
+   * A cached trace whose row holds what this store last wrote or read for it is answered from the cache, with what
+   * this process changed on it since (a verification `persistTraceMetadata` kept beside the row, a gist of its
+   * words). A row written since with another trust policy or statement (source, time, confidence, verification
+   * count) gives the cached trace its policy (none, when the row holds none) and provenance; a row written since with other words, type or creation
+   * time (stored again, or edited by `memory_update`) is returned as the row holds it, those and its trust together,
+   * for this call only, and the cached copy keeps what it held. Such a row is read again inside the trace's turn before it is used, so a
+   * `store()` of this process that wrote a newer row after the first read keeps what it wrote.
+   *
+   * A live row with a usable embedding is filed in the cache and the vector index as the store's hydration files
+   * one; a row without one is returned for this call only and not cached, since the store holds no vector for it,
+   * and is read again when a delete or a move ran after the first read (a `store()` of the same id that ran first
+   * answers with the trace it filed). A trace that is inactive, tombstoned or delete-pending is left out, and so is
+   * one a delete reached while this call waited on a later id.
+   *
+   * Never throws: when the Brain cannot be read, no trace is returned and `unread` counts the ids.
+   *
+   * @param traceIds - The ids, in any order; repeats are read once.
+   * @returns The traces found, by id, and how many ids a failed read left out.
+   */
+  async loadTracesForRecall(traceIds: readonly string[]): Promise<{ traces: Map<string, MemoryTrace>; unread: number }> {
+    this.beginOperation();
+    const namespace = this.coordinationNamespace;
+    const brain = this.brain;
+    const ids = [...new Set(traceIds)];
+    const traces = new Map<string, MemoryTrace>();
+    const served = (id: string): MemoryTrace | undefined => {
+      if (this.tombstonedTraceIds.has(id) || isTraceDeletePending(namespace, id) || hasDeletedTrace(namespace, id)) {
+        return undefined;
+      }
+      const trace = this.traceCache.get(id);
+      return trace?.isActive ? trace : undefined;
+    };
+    if (!brain) {
+      for (const id of ids) {
+        const trace = served(id);
+        if (trace) traces.set(id, trace);
+      }
+      return { traces, unread: 0 };
+    }
+    if (ids.length === 0) return { traces, unread: 0 };
+
+    const epochs = hydrationEpochs(namespace);
+    // The rows decide, as they do for a vector query's hits: a delete or a move another process made reaches no cache.
+    const durable = await this.reconcileDurableTraceStates(ids, namespace, brain);
+    if (!durable.ok) return { traces, unread: ids.length };
+    const uncached: MemoryTraceRow[] = [];
+    let unread = 0;
+    const mindOnly = this.mindRowsOnly;
+    for (const id of ids) {
+      const row = durable.rows.get(id);
+      if (!row || Number(row.deleted ?? 0) !== 0) continue;
+      // A store of the mind's rows reads no other row.
+      if (mindOnly && !isMindRow(row)) continue;
+      const cached = served(id);
+      if (cached) {
+        if (rowFiledElsewhere(row, cached.scope, cached.scopeId)) continue;
+        // A row that holds what this store last wrote or read for the trace was not written since: the cached trace,
+        // with what this process changed on it, stands. A row written since with another policy or statement is the
+        // trace's now, so neither a confidence nor a verification of the earlier copy carries over.
+        if (!this.rowChangedSince(cached, row)) {
+          traces.set(id, cached);
+          continue;
+        }
+        // The row was read outside the trace's turn, so a store() of this process may have written a newer row and
+        // filed its trace since. Inside the turn, behind any store() in flight, the row is read again and the trace
+        // the cache holds then takes what that row holds.
+        try {
+          await withTraceOperation(namespace, id, 'normal', async ({ blockedByDelete }) => {
+            if (blockedByDelete) return;
+            const current = await brain.get<MemoryTraceRow>(LIVE_TRACE_ROW_SQL, [brain.brainId, id]);
+            const trace = served(id);
+            if (!current || !trace || rowFiledElsewhere(current, trace.scope, trace.scopeId)) return;
+            if (mindOnly && !isMindRow(current)) return;
+            if (!this.rowChangedSince(trace, current)) {
+              traces.set(id, trace);
+              return;
+            }
+            if (!sameRowFields(rowFieldsOf(current), this.rowSeen.get(trace) ?? trace)) {
+              // Written again with other words, type or creation time (stored again, or edited by `memory_update`):
+              // the row's fields and its trust go together, for this call only, so the gate reads what the leg's query
+              // selected. The cached copy and its vector hold what this store wrote or read, with the trust it came with.
+              traces.set(id, this.rowToTrace(current));
+              return;
+            }
+            const statement = rowStatementOf(current);
+            // A row stored again without a policy holds none: the trace is read as a load of the row reads it.
+            if (statement.policy) trace.policy = { ...statement.policy };
+            else delete trace.policy;
+            if (statement.provenance) trace.provenance = { ...statement.provenance };
+            this.rowSeen.set(trace, seenRowOf(rowFieldsOf(current), statement));
+            traces.set(id, trace);
+          });
+        } catch {
+          unread += 1;
+        }
+        continue;
+      }
+      if (!this.traceCache.has(id) && !this.tombstonedTraceIds.has(id)) uncached.push(row);
+    }
+    const withVector = uncached.filter((row) => {
+      const embedding = blobToEmbedding(row.embedding);
+      return embedding != null && isUsableEmbedding(embedding);
+    });
+    try {
+      await this.hydrateRows(withVector, brain, namespace, epochs);
+    } catch {
+      // A row that did not file is read below as one with no vector.
+    }
+    for (const row of uncached) {
+      const filed = served(row.id);
+      if (filed) {
+        traces.set(row.id, filed);
+        continue;
+      }
+      if (this.traceCache.has(row.id)) continue;
+      try {
+        await withTraceOperation(namespace, row.id, 'normal', async ({ blockedByDelete }) => {
+          if (blockedByDelete || this.tombstonedTraceIds.has(row.id) || hasDeletedTrace(namespace, row.id)) return;
+          // A store() of this id that held the turn before this one has filed its own trace and row: that is the trace.
+          const stored = served(row.id);
+          if (stored) {
+            traces.set(row.id, stored);
+            return;
+          }
+          // A delete or a move may have run since the read: the row is read again, as hydration reads one.
+          let current: MemoryTraceRow | null = row;
+          const now = hydrationEpochs(namespace);
+          if (now.deletes !== epochs.deletes || now.refiles !== epochs.refiles) {
+            current = await brain.get<MemoryTraceRow>(LIVE_TRACE_ROW_SQL, [brain.brainId, row.id]);
+          }
+          if (current && (!mindOnly || isMindRow(current))) traces.set(row.id, this.rowToTrace(current));
+        });
+      } catch {
+        unread += 1;
+      }
+    }
+    // A delete that ran while this call waited on a later id: a trace it took is not returned, whether this call read
+    // it as the cache's or as its row.
+    for (const id of [...traces.keys()]) {
+      if (this.tombstonedTraceIds.has(id) || isTraceDeletePending(namespace, id) || hasDeletedTrace(namespace, id)) {
+        traces.delete(id);
+      }
+    }
+    return { traces, unread };
+  }
+
+  /**
+   * Whether a trace's row was written since this store last wrote or read it: its words, type, creation time, trust
+   * policy or statement differ from what the store saw. What this process changed on the cached trace alone (a
+   * verification it persisted, a gist of its words) does not count. A trace this store never saw a row for is
+   * compared as it is, a policy the row no longer holds included.
+   */
+  private rowChangedSince(trace: MemoryTrace, row: MemoryTraceRow): boolean {
+    const now = seenRowOf(rowFieldsOf(row), rowStatementOf(row));
+    const seen = this.rowSeen.get(trace);
+    if (seen) return !sameSeenRow(seen, now);
+    // A trace filed here from another store's write (a sibling's revival): its row held what it holds now, so a row
+    // that names another policy or statement, other fields, or no policy where the trace has one was written since.
+    return rowRestatesTrace(now, trace) || !sameRowFields(now, trace) || (!now.policy && Boolean(trace.policy));
+  }
+
+  /**
    * Hydrate the in-memory vector store + scope registry from the attached
    * Brain on first use. The Brain is the durable backing store, but the vector
    * index is per-instance and starts cold — without this, a host that opens a
@@ -1416,7 +1976,8 @@ export class MemoryStore {
    * best-effort: a SQL/schema error must never break the query path.
    */
   private ensureHydratedFromBrain(): Promise<void> {
-    if (!this.brain) return Promise.resolve();
+    // `hydration: 'scopes'`: a scope loads when a caller asks for it, and the brain's newest rows never do.
+    if (!this.brain || this.config.hydration === 'scopes') return Promise.resolve();
     // Single-flight, not a boolean latch. The old flag was set before the
     // first await, so a second query arriving while the first was still
     // loading rows skipped this guard, searched a still-empty index, and
@@ -1444,14 +2005,16 @@ export class MemoryStore {
       // keep the SQL read + vector upserts bounded for very long-lived scopes.
       // A process-level facade cache (so hydration runs once, not per request)
       // is the follow-up optimisation; the cap keeps the un-cached path safe.
+      // `scope_id` too: a row whose metadata names no scope id loads under the column's (`rowToTrace`).
+      const filed = this.rowsCondition('metadata');
       const rows = await brain.all<MemoryTraceRow>(
         `SELECT id, type, scope, content, embedding, strength, created_at,
-                last_accessed, retrieval_count, tags, emotions, metadata
+                last_accessed, retrieval_count, tags, emotions, metadata, scope_id
            FROM memory_traces
-          WHERE brain_id = ? AND deleted = 0
-          ORDER BY created_at DESC
+          WHERE brain_id = ? AND deleted = 0${filed ? ` AND ${filed.sql}` : ''}
+          ${hydrationOrder(brain)}
           LIMIT ?`,
-        [brain.brainId, MemoryStore.HYDRATION_LIMIT],
+        [brain.brainId, ...(filed?.params ?? []), MemoryStore.HYDRATION_LIMIT],
       );
       await this.hydrateRows(rows, brain, namespace, epochs);
     } catch {
@@ -1474,6 +2037,10 @@ export class MemoryStore {
     epochs: HydrationEpochs,
   ): Promise<number> {
     let loaded = 0;
+    // A store of the mind's rows loads a vector of its embedding model's size alone; the others are counted.
+    // No wait for any other store, so a load of every row runs as it did.
+    const vectorSize = rows.length > 0 && this.mindRowsOnly ? await this.loadableVectorSize() : undefined;
+    let unfit = 0;
     for (const bulkRow of rows) {
       const traceId = bulkRow.id;
       await withTraceOperation(
@@ -1497,7 +2064,7 @@ export class MemoryStore {
           if (current.deletes !== epochs.deletes || current.refiles !== epochs.refiles) {
             const fresh = await brain.get<MemoryTraceRow>(
               `SELECT id, type, scope, content, embedding, strength, created_at,
-                      last_accessed, retrieval_count, tags, emotions, metadata
+                      last_accessed, retrieval_count, tags, emotions, metadata, scope_id
                  FROM memory_traces
                 WHERE brain_id = ? AND id = ? AND deleted = 0`,
               [brain.brainId, traceId],
@@ -1505,11 +2072,17 @@ export class MemoryStore {
             if (!fresh) return;
             row = fresh;
           }
+          if (this.mindRowsOnly && !isMindRow(row)) return;
 
           const embedding = blobToEmbedding(row.embedding);
           // Legacy rows persisted without embeddings become recallable once
           // they are mentioned and stored again.
           if (embedding == null || !isUsableEmbedding(embedding)) return;
+          // A vector another embedding model made: its row is read by its words, and its text is not embedded again.
+          if (vectorSize !== undefined && embedding.length !== vectorSize) {
+            unfit += 1;
+            return;
+          }
           const trace = this.rowToTrace(row);
           const collection = collectionName(
             this.config.collectionPrefix,
@@ -1549,13 +2122,14 @@ export class MemoryStore {
             return;
           }
 
-          this.traceCache.set(trace.id, trace);
+          this.cacheTrace(trace);
           this.embeddingCache.set(trace.id, embedding);
           this.registerScope(trace.scope, trace.scopeId);
           loaded += 1;
         },
       );
     }
+    if (unfit > 0) memoryLog.warn('memory.vectors_unfit', { rows: unfit });
     return loaded;
   }
 
@@ -1581,7 +2155,8 @@ export class MemoryStore {
       id: row.id,
       type: row.type as MemoryType,
       scope: row.scope as MemoryScope,
-      scopeId: typeof meta.scopeId === 'string' ? meta.scopeId : '',
+      // The metadata's copy, else the `scope_id` column, for a row whose metadata names none.
+      scopeId: typeof meta.scopeId === 'string' ? meta.scopeId : typeof row.scope_id === 'string' ? row.scope_id : '',
       content: row.content,
       entities: Array.isArray(meta.entities) ? (meta.entities as string[]) : [],
       tags,
@@ -1608,8 +2183,12 @@ export class MemoryStore {
       importance: typeof meta.importance === 'number' ? meta.importance : undefined,
       structuredData: meta.structuredData,
       ...(typeof meta.turnUserId === 'string' && meta.turnUserId ? { turnUserId: meta.turnUserId } : {}),
+      ...(isTrustPolicy(meta.policy) ? { policy: meta.policy } : {}),
     } as MemoryTrace;
+    const filing = filingInMetadata(meta);
+    if (filing) trace.filing = filing;
     syncedDecayStates.set(trace, decay);
+    this.rowSeen.set(trace, seenRowOf(rowFieldsOf(row), rowStatementOf(row)));
     return trace;
   }
 
@@ -1623,6 +2202,10 @@ export class MemoryStore {
    */
   async store(trace: MemoryTrace): Promise<void> {
     this.beginOperation();
+    // A store of the mind's rows files the mind's conversation traces alone, each under its subject's key, so nothing
+    // a person said is filed in a scope another person's turn reads.
+    const refused = this.mindRowsOnly ? mindFilingRefusal(trace.scope, trace.scopeId, trace.filing) : undefined;
+    if (refused) throw new Error(`MemoryStore.store: ${refused}`);
     const namespace = this.coordinationNamespace;
     const brain = this.brain;
     await withTraceOperation(
@@ -1738,6 +2321,10 @@ export class MemoryStore {
           associatedTraceIds: trace.associatedTraceIds,
           structuredData: trace.structuredData,
           turnUserId: trace.turnUserId,
+          // The trust policy, so a store that loads the row (a hydration, a recall leg's by-id read) still gates it.
+          policy: trace.policy,
+          // Who filed it, who spoke and whose it is, on a trace a souled agent's mind filed.
+          ...filingMetadataOf(trace),
         };
         const insertParams = [
           brain.brainId,
@@ -1780,6 +2367,13 @@ export class MemoryStore {
       // next open: by the exact check in Brain on SQLite, by the fill of a
       // null `_tsv` on Postgres.
       await indexStoredTrace(brain, trace, revived);
+      this.rowSeen.set(
+        trace,
+        seenRowOf(trace, {
+          policy: isTrustPolicy(trace.policy) ? trace.policy : undefined,
+          provenance: isStoredProvenance(trace.provenance) ? trace.provenance : undefined,
+        }),
+      );
     }
 
     trace.isActive = true;
@@ -1796,7 +2390,7 @@ export class MemoryStore {
     }
 
     // Cache trace and its embedding (avoids re-generation on recordAccess)
-    this.traceCache.set(trace.id, trace);
+    this.cacheTrace(trace);
     this.embeddingCache.set(trace.id, embedding);
     this.registerScope(trace.scope, trace.scopeId);
     return embedding;
@@ -1825,9 +2419,12 @@ export class MemoryStore {
       vectorSearchMs: number;
       scoringMs: number;
     };
+    /** The embedding manager returned no usable vector for the query: nothing was searched. */
+    emptyQueryVector?: true;
   }> {
     this.beginOperation();
-    const now = Date.now();
+    // The call's clock (`options.at`, which the manager checks), for the scoring and the tip-of-the-tongue check.
+    const now = options.at ?? Date.now();
     const topK = options.topK ?? 20;
     const namespace = this.coordinationNamespace;
     const brain = this.brain;
@@ -1843,10 +2440,17 @@ export class MemoryStore {
       return { scored: [], partial: [], timings: { vectorSearchMs: 0, scoringMs: 0 } };
     }
 
-    // Generate query embedding
-    const embeddingResponse = await this.config.embeddingManager.generateEmbeddings({
-      texts: queryText,
-    });
+    // Generate query embedding. An error the embedder throws is rethrown as it is, marked so that a caller can tell
+    // the embedder failed ({@link isQueryEmbeddingFailure}).
+    let embeddingResponse: Awaited<ReturnType<IEmbeddingManager['generateEmbeddings']>>;
+    try {
+      embeddingResponse = await this.config.embeddingManager.generateEmbeddings({
+        texts: queryText,
+      });
+    } catch (error) {
+      if (typeof error === 'object' && error !== null) queryEmbeddingFailures.add(error);
+      throw error;
+    }
     const queryEmbedding = embeddingResponse.embeddings[0];
     if (!isUsableEmbedding(queryEmbedding)) {
       // CR4: the embedding manager failed to embed the query (returned []).
@@ -1857,7 +2461,7 @@ export class MemoryStore {
         'MemoryStore.query: embedding manager returned an empty query vector; ' +
           'returning no results rather than issuing a corrupt similarity search.',
       );
-      return { scored: [], partial: [], timings: { vectorSearchMs: 0, scoringMs: 0 } };
+      return { scored: [], partial: [], timings: { vectorSearchMs: 0, scoringMs: 0 }, emptyQueryVector: true };
     }
 
     // Build metadata filter
@@ -1977,6 +2581,8 @@ export class MemoryStore {
             if (!cached) staleDocuments.push(result.id);
             continue;
           }
+          // Nor is another writer's, to a store of the mind's rows: the document stays in the index it shares.
+          if (!this.readsDocument(row, cached, result.metadata as Record<string, unknown> | undefined)) continue;
 
           const trace: MemoryTrace =
             cached ??
@@ -2002,7 +2608,7 @@ export class MemoryStore {
 
           if (!cached) {
             syncedDecayStates.set(trace, decayStateOf(trace));
-            this.traceCache.set(trace.id, trace);
+            this.cacheTrace(trace);
           }
           if (trace.scope && trace.scopeId) {
             this.registerScope(trace.scope, trace.scopeId);
@@ -2076,18 +2682,25 @@ export class MemoryStore {
   /**
    * Record that a memory was accessed (retrieved).
    * Updates decay parameters via spaced repetition.
+   *
+   * @param options - `reconsolidate: false` leaves the trace's emotional context as it is: the access is counted and
+   *   its strength and stability update, and the reconsolidation mechanism is not run for it. `at` is the time of the
+   *   access (Unix ms, default `Date.now()`): the strength update reads it, and `lastAccessedAt` becomes the later of
+   *   its value and `at`, so an access at an earlier time (a replay) never moves it back. `updatedAt` is the wall clock.
    */
-  async recordAccess(traceId: string): Promise<RetrievalUpdateResult | null> {
+  async recordAccess(traceId: string, options?: { reconsolidate?: boolean; at?: number }): Promise<RetrievalUpdateResult | null> {
     this.beginOperation();
     const namespace = this.coordinationNamespace;
     const brain = this.brain;
+    const reconsolidate = options?.reconsolidate !== false;
+    const at = options?.at;
     return withTraceOperation(
       namespace,
       traceId,
       'normal',
       async ({ blockedByDelete, isDeletePending }) => {
         if (blockedByDelete) return null;
-        return this.recordAccessWithTraceLock(traceId, isDeletePending, brain);
+        return this.recordAccessWithTraceLock(traceId, isDeletePending, brain, reconsolidate, at);
       },
     );
   }
@@ -2096,13 +2709,16 @@ export class MemoryStore {
     traceId: string,
     isDeletePending: () => boolean,
     brain: import('./Brain.js').Brain | null,
+    reconsolidate: boolean,
+    at: number | undefined,
   ): Promise<RetrievalUpdateResult | null> {
     const trace = this.traceCache.get(traceId);
     if (this.tombstonedTraceIds.has(traceId) || !trace?.isActive) return null;
 
     const now = Date.now();
     const before = decayStateOf(trace);
-    const update = updateOnRetrieval(trace, now);
+    // The access at the call's own time; the write that records it at the wall clock.
+    const update = updateOnRetrieval(trace, at ?? now);
 
     // Apply updates to cached trace
     trace.encodingStrength = update.encodingStrength;
@@ -2114,8 +2730,8 @@ export class MemoryStore {
     trace.nextReinforcementAt = update.nextReinforcementAt;
     trace.updatedAt = now;
 
-    // Cognitive mechanisms: reconsolidation drift on access
-    if (this.mechanismsEngine && this.config.moodProvider) {
+    // Cognitive mechanisms: reconsolidation drift on access, unless the caller's recall skips it
+    if (reconsolidate && this.mechanismsEngine && this.config.moodProvider) {
       const mood = this.config.moodProvider();
       this.mechanismsEngine.onAccess(trace, mood);
     }
@@ -2208,10 +2824,12 @@ export class MemoryStore {
     trace: MemoryTrace,
     before: PersistedDecayState,
   ): Promise<void> {
+    // `last_accessed` keeps the later of the row's value and the one written: an access recorded at an earlier time
+    // (a replay, through a store whose cache did not see another writer's later access) never moves it back.
     const writeColumns = () =>
       brain.run(
-        'UPDATE memory_traces SET last_accessed = ?, retrieval_count = ?, strength = ? WHERE brain_id = ? AND id = ? AND deleted = 0',
-        [trace.lastAccessedAt, trace.retrievalCount, trace.encodingStrength, brain.brainId, trace.id],
+        `UPDATE memory_traces SET ${LATER_LAST_ACCESSED}, retrieval_count = ?, strength = ? WHERE brain_id = ? AND id = ? AND deleted = 0`,
+        [trace.lastAccessedAt, trace.lastAccessedAt, trace.retrievalCount, trace.encodingStrength, brain.brainId, trace.id],
       );
     if (!this.persistsAccessState) {
       await writeColumns();
@@ -2239,15 +2857,15 @@ export class MemoryStore {
         written = accessedOnTopOf(trace, held, heldColumns, accesses);
       }
       const next = JSON.stringify(withPersistedDecayState(meta, decayStateOf(written)));
-      const columns = [written.lastAccessedAt, written.retrievalCount, written.encodingStrength];
+      const columns = [written.lastAccessedAt, written.lastAccessedAt, written.retrievalCount, written.encodingStrength];
       const result = row.metadata === null
         ? await brain.run(
-            `UPDATE memory_traces SET last_accessed = ?, retrieval_count = ?, strength = ?, metadata = ?
+            `UPDATE memory_traces SET ${LATER_LAST_ACCESSED}, retrieval_count = ?, strength = ?, metadata = ?
               WHERE brain_id = ? AND id = ? AND deleted = 0 AND metadata IS NULL`,
             [...columns, next, brain.brainId, trace.id],
           )
         : await brain.run(
-            `UPDATE memory_traces SET last_accessed = ?, retrieval_count = ?, strength = ?, metadata = ?
+            `UPDATE memory_traces SET ${LATER_LAST_ACCESSED}, retrieval_count = ?, strength = ?, metadata = ?
               WHERE brain_id = ? AND id = ? AND deleted = 0 AND metadata = ?`,
             [...columns, next, brain.brainId, trace.id, row.metadata],
           );
@@ -2347,6 +2965,8 @@ export class MemoryStore {
             if (!cached) staleDocuments.push(doc.id);
             continue;
           }
+          // Nor is another writer's, to a store of the mind's rows: the document stays in the index it shares.
+          if (!this.readsDocument(row, cached, doc.metadata as Record<string, unknown> | undefined)) continue;
           if (cached) {
             // A document left behind in a collection its trace moved out of lists the trace under its own scope only.
             if (cached.isActive && !filedElsewhere(cached, scope, scopeId)) {
@@ -2357,7 +2977,7 @@ export class MemoryStore {
             const trace: MemoryTrace = { ...this.traceFromVectorDocument(doc), scope, scopeId };
             if (!trace.isActive) continue;
             syncedDecayStates.set(trace, decayStateOf(trace));
-            this.traceCache.set(trace.id, trace);
+            this.cacheTrace(trace);
             results.push(trace);
           }
         }
@@ -2411,14 +3031,15 @@ export class MemoryStore {
   ): Promise<number> {
     const namespace = this.coordinationNamespace;
     const epochs = hydrationEpochs(namespace);
+    const filed = this.rowsCondition('metadata');
     const rows = await brain.all<MemoryTraceRow>(
       `SELECT id, type, scope, content, embedding, strength, created_at,
-              last_accessed, retrieval_count, tags, emotions, metadata
+              last_accessed, retrieval_count, tags, emotions, metadata, scope_id
          FROM memory_traces
-        WHERE brain_id = ? AND scope = ? AND scope_id = ? AND deleted = 0
-        ORDER BY created_at DESC
+        WHERE brain_id = ? AND scope = ? AND scope_id = ? AND deleted = 0${filed ? ` AND ${filed.sql}` : ''}
+        ${hydrationOrder(brain)}
         LIMIT ?`,
-      [brain.brainId, scope, scopeId, limit],
+      [brain.brainId, scope, scopeId, ...(filed?.params ?? []), limit],
     );
     return this.hydrateRows(rows, brain, namespace, epochs);
   }
@@ -2618,6 +3239,8 @@ export class MemoryStore {
     held.updatedAt = Date.now();
     if (embedding) this.embeddingCache.set(moved.id, embedding);
     if (held.isActive) this.registerScope(scope, moved.to);
+    // The copy moved in place: a listener files it again under the new id.
+    this.notifyServing(held);
     if (live) await this.followGraphCopy(trace, embedding);
     return true;
   }
@@ -2746,6 +3369,8 @@ export class MemoryStore {
       held.updatedAt = Date.now();
       if (embedding) this.embeddingCache.set(traceId, embedding);
       if (held.isActive) this.registerScope(scope, toScopeId);
+      // The copy moved in place: a listener files it again under the new id.
+      this.notifyServing(held);
     }
 
     // The copy follows its trace where the graph holds one; a trace with no copy gets none.
@@ -2956,6 +3581,8 @@ export class MemoryStore {
       if (isDeletePending() || !trace.isActive) {
         await this.config.vectorStore.delete(collection, [traceId]);
       }
+      // A caller may have changed what an index of the trace holds (its tags) before persisting it.
+      if (!isDeletePending()) this.notifyServing(trace);
     } catch {
       // Best-effort persistence — the in-memory mutation already
       // happened, so a vector-store failure should not kill the caller.
@@ -3000,7 +3627,7 @@ export class MemoryStore {
       try {
         const row = await brain.get<MemoryTraceRow>(
           `SELECT id, type, scope, content, embedding, strength, created_at,
-                  last_accessed, retrieval_count, tags, emotions, metadata, deleted
+                  last_accessed, retrieval_count, tags, emotions, metadata, deleted, scope_id
              FROM memory_traces
             WHERE brain_id = ? AND id = ?`,
           [brain.brainId, traceId],
@@ -3010,7 +3637,7 @@ export class MemoryStore {
           // A tombstoned row is loaded solely to name the collection for
           // (re-)eviction — never recached, so it cannot re-enter recall.
           if (row.deleted !== 1) {
-            this.traceCache.set(trace.id, trace);
+            this.cacheTrace(trace);
             const embedding = blobToEmbedding(row.embedding);
             if (embedding && isUsableEmbedding(embedding)) {
               this.embeddingCache.set(trace.id, embedding);
@@ -3447,7 +4074,7 @@ export class MemoryStore {
       const isActive = trace.isActive && !this.tombstonedTraceIds.has(document.id);
       const filed: MemoryTrace = { ...trace, scope, scopeId, isActive };
       syncedDecayStates.set(filed, decayStateOf(filed));
-      this.traceCache.set(document.id, filed);
+      this.cacheTrace(filed);
     }
     return { traceIds, staleIds, read: documents.length, nextCursor };
   }

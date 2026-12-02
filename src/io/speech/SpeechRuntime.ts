@@ -12,6 +12,8 @@ import { SpeechSession } from './SpeechSession.js';
 import { AssemblyAISTTProvider } from '../hearing/providers/AssemblyAISTTProvider.js';
 import { AzureSpeechSTTProvider } from '../hearing/providers/AzureSpeechSTTProvider.js';
 import { BuiltInAdaptiveVadProvider } from '../hearing/providers/BuiltInAdaptiveVadProvider.js';
+import { keyPoolStrategyFromEnv } from '../../core/providers/ApiKeyPool.js';
+import { deepgramKeyPoolFromEnv } from '../voice-pipeline/providers/deepgramKeyPool.js';
 import { DeepgramBatchSTTProvider } from '../hearing/providers/DeepgramBatchSTTProvider.js';
 import { AzureSpeechTTSProvider } from './providers/AzureSpeechTTSProvider.js';
 import { DeepgramTextToSpeechProvider } from './providers/DeepgramTextToSpeechProvider.js';
@@ -98,6 +100,7 @@ export class SpeechRuntime {
       if (elevenLabsApiKey) {
         const tts = new ElevenLabsTextToSpeechProvider({
           apiKey: elevenLabsApiKey,
+          keyPool: keyPoolStrategyFromEnv('elevenlabs', env),
           model: env['ELEVENLABS_TTS_MODEL'] ?? 'eleven_multilingual_v2',
           voiceId: env['ELEVENLABS_VOICE_ID'],
         });
@@ -110,11 +113,12 @@ export class SpeechRuntime {
       // no preferred provider those stay the defaults.
       const deepgramApiKey = env['DEEPGRAM_API_KEY'];
       if (deepgramApiKey) {
-        const stt = new DeepgramBatchSTTProvider({ apiKey: deepgramApiKey });
+        const keyPool = deepgramKeyPoolFromEnv(env);
+        const stt = new DeepgramBatchSTTProvider({ apiKey: deepgramApiKey, keyPool });
         this.registry.registerSttProvider(stt);
         this.registerProviderInResolver(stt, 'stt');
 
-        const tts = new DeepgramTextToSpeechProvider({ apiKey: deepgramApiKey });
+        const tts = new DeepgramTextToSpeechProvider({ apiKey: deepgramApiKey, keyPool });
         this.registry.registerTtsProvider(tts);
         this.registerProviderInResolver(tts, 'tts');
       }

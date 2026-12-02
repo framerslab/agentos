@@ -7,6 +7,7 @@
  */
 import type { ZodError, ZodType } from 'zod';
 import { SchemaChecks, type SchemaCheck } from '../../core/utils/schemaChecks.js';
+import { findDuplicateJsonKey } from '../../core/utils/jsonDuplicateKeys.js';
 import { lowerZodToJsonSchema } from '../../orchestration/compiler/SchemaLowering.js';
 
 // ---------------------------------------------------------------------------
@@ -52,6 +53,15 @@ export interface StructuredOutputMeta {
 export interface StructuredReplyOutput {
   value: unknown;
   meta: StructuredOutputMeta;
+}
+
+/** The issue a refused structured reply carries: the GMI writes it, and {@link isRefusedStructuredReply} reads it. */
+export const STRUCTURED_REPLY_REFUSED_ISSUE = 'The model refused the request instead of writing the reply.';
+
+/** Whether the output carries the runtime's refusal result rather than a schema validation failure. */
+export function isRefusedStructuredReply(output: StructuredReplyOutput): boolean {
+  return output.value === null && !output.meta.valid
+    && output.meta.issues?.includes(STRUCTURED_REPLY_REFUSED_ISSUE) === true;
 }
 
 /** Where a `schemaRef` is looked up. A `Map<string, ZodType | JsonSchemaObject>` is one. */
@@ -164,10 +174,12 @@ export function resolveStructuredReply(spec: StructuredReplySpec | undefined | n
 }
 
 function checkWithZod(value: unknown, schema: ZodType): StructuredCheck {
-  let parsed = schema.safeParse(value);
+  // A strict json_schema hop makes every optional property nullable, so the model writes `null` for one it leaves out.
+  const candidate = dropNullsForOptionalFields(value, schema);
+  let parsed = schema.safeParse(candidate);
   if (!parsed.success) {
-    const repaired = repairStringEncodedContainers(value, parsed.error);
-    if (repaired.repaired) parsed = schema.safeParse(repaired.value);
+    const repaired = repairStringEncodedContainers(candidate, parsed.error);
+    if (repaired.repaired) parsed = schema.safeParse(dropNullsForOptionalFields(repaired.value, schema));
   }
   if (parsed.success) return { ok: true, value: parsed.data };
   return { ok: false, issues: summarizeZodErrors(parsed.error).split('\n'), value };
@@ -240,34 +252,68 @@ export function buildSchemaInstructionText(
  * This handles the common case where models wrap JSON in code blocks
  * despite being told not to.
  *
+ * An object that repeats a key is refused: `JSON.parse` would keep only the
+ * key's last value, and the reply would lose the others without a sign.
+ *
  * @param text - The raw text to parse.
  * @returns The parsed value.
- * @throws {SyntaxError} When no valid JSON can be extracted.
+ * @throws {SyntaxError} When no valid JSON can be extracted, or when the JSON
+ *   found holds an object that repeats a key.
  */
 export function extractJson(text: string): unknown {
   const trimmed = text.trim();
 
   // Fast path: direct JSON parse
+  let direct: { value: unknown } | undefined;
   try {
-    return JSON.parse(trimmed);
+    direct = { value: JSON.parse(trimmed) };
   } catch {
     // Fall through to code fence extraction
   }
+  if (direct) return withDistinctKeys(trimmed, direct.value);
 
   // Try extracting from markdown code fences (```json ... ``` or ``` ... ```)
   const fenceMatch = trimmed.match(/```(?:json)?\s*\n?([\s\S]*?)\n?\s*```/);
   if (fenceMatch?.[1]) {
-    return JSON.parse(fenceMatch[1].trim());
+    const fenced = fenceMatch[1].trim();
+    return withDistinctKeys(fenced, JSON.parse(fenced));
   }
 
   // Last resort: find the first { and last } to extract a JSON object
   const firstBrace = trimmed.indexOf('{');
   const lastBrace = trimmed.lastIndexOf('}');
   if (firstBrace !== -1 && lastBrace > firstBrace) {
-    return JSON.parse(trimmed.slice(firstBrace, lastBrace + 1));
+    const braced = trimmed.slice(firstBrace, lastBrace + 1);
+    return withDistinctKeys(braced, JSON.parse(braced));
   }
 
   throw new SyntaxError(`No valid JSON found in LLM response: ${trimmed.slice(0, 200)}`);
+}
+
+/**
+ * Parses JSON text as {@link extractJson} does, refusing an object that
+ * repeats a key. For a reply whose text is the JSON itself (a forced schema
+ * tool's input, the JSON output format's answer).
+ *
+ * @throws {SyntaxError} When the text is not JSON, or holds an object that repeats a key.
+ */
+export function parseJsonWithDistinctKeys(text: string): unknown {
+  return withDistinctKeys(text, JSON.parse(text));
+}
+
+/**
+ * Returns `value`, the parse of `json`, unless an object of `json` repeats a key.
+ *
+ * @throws {SyntaxError} Naming the repeated key and the object that holds it.
+ */
+export function withDistinctKeys(json: string, value: unknown): unknown {
+  const duplicate = findDuplicateJsonKey(json);
+  if (duplicate) {
+    throw new SyntaxError(
+      `Duplicate key "${duplicate.key}" in the object at ${duplicate.path}: each key may appear once in an object, and JSON keeps only its last value.`,
+    );
+  }
+  return value;
 }
 
 /**
@@ -284,8 +330,9 @@ export function extractJson(text: string): unknown {
  * Driven strictly by the validation issues: for each `invalid_type` issue
  * expecting a container whose actual value is a string that syntactically
  * starts like that container, `JSON.parse` the string in place on a clone.
- * One pass, no recursion; anything that does not parse is left untouched so
- * the caller's normal retry/feedback path still applies.
+ * One pass, no recursion; anything that does not parse, or that holds an
+ * object repeating a key, is left untouched so the caller's normal
+ * retry/feedback path still applies.
  *
  * @param value - The extracted-but-invalid candidate value.
  * @param error - The Zod error from the failed validation.
@@ -337,6 +384,9 @@ export function repairStringEncodedContainers(
     } catch {
       continue;
     }
+    // An encoded container that repeats a key would keep only the key's last
+    // value: it stays a string, and the reply fails validation as it stands.
+    if (findDuplicateJsonKey(trimmed)) continue;
     if (path.length === 0) {
       // The root itself was string-encoded.
       root = inner;
@@ -428,6 +478,152 @@ export function repairEnumCasing(
     }
   }
   return { value: root, repaired: true };
+}
+
+/** Deepest schema nesting {@link dropNullsForOptionalFields} walks; a deeper value is left as it is. */
+const MAX_NULL_DROP_DEPTH = 64;
+
+/** A Zod schema's definition: `_zod.def` in Zod 4, `_def` otherwise. */
+function zodDefinition(schema: unknown): Record<string, unknown> | undefined {
+  const node = schema as { _zod?: { def?: Record<string, unknown> }; _def?: Record<string, unknown> } | null | undefined;
+  return node?._zod?.def ?? node?._def;
+}
+
+/** `schema.safeParse(value).success`, false when the parse throws (an async refinement, say). */
+function parsesAs(schema: ZodType, value: unknown): boolean {
+  try {
+    return schema.safeParse(value).success;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Removes every `null` the schema would refuse where it takes the property's absence: a property whose schema is
+ * optional (`.optional()`, `.default()`, `.prefault()`) and does not accept `null`. Returns the value itself when
+ * nothing is removed, else a copy with the removals; the input is never changed.
+ *
+ * OpenAI's strict structured outputs (and OpenRouter's, which forwards them) take no optional property: every property
+ * of every object must be required. `makeStrictJsonSchema` makes each optional property nullable to fit, so a model
+ * writes `null` for a property the caller's schema leaves out, and the caller's schema refuses that `null`
+ * (`expected string, received null`). Read before the schema checks a reply, on every path whose payload the strict
+ * builder can make: generateObject (its primary and each fallback leg), `session.send` on both runtimes and the GMI's
+ * structured turn over the completion gateway. A `null` the schema accepts (a `.nullable()` property, optional or not)
+ * stays, as does every key the schema does not name.
+ *
+ * Walks objects, arrays, tuples, records, intersections and the wrappers that read the same JSON value as their inner
+ * schema. For a union, a value one member takes as it stands is left alone; otherwise the first member that takes the
+ * value with its nulls removed decides.
+ *
+ * @param value - The parsed reply.
+ * @param schema - The caller's Zod schema.
+ * @returns The reply with those nulls removed.
+ */
+export function dropNullsForOptionalFields(value: unknown, schema: ZodType): unknown {
+  return dropNullsAt(value, schema, 0);
+}
+
+function dropNullsAt(value: unknown, schema: ZodType, depth: number): unknown {
+  if (value === null || typeof value !== 'object' || depth > MAX_NULL_DROP_DEPTH) return value;
+  const def = zodDefinition(schema);
+  if (!def) return value;
+  const next = depth + 1;
+  switch (def.type) {
+    case 'optional':
+    case 'nullable':
+    case 'default':
+    case 'prefault':
+    case 'readonly':
+    case 'catch':
+    case 'nonoptional':
+      return dropNullsAt(value, def.innerType as ZodType, next);
+    case 'pipe':
+      // The reply is checked against the pipe's input schema first.
+      return dropNullsAt(value, def.in as ZodType, next);
+    case 'lazy':
+      return typeof def.getter === 'function' ? dropNullsAt(value, (def.getter as () => ZodType)(), next) : value;
+    case 'object': {
+      const shape = def.shape as Record<string, ZodType> | undefined;
+      if (Array.isArray(value) || !shape || typeof shape !== 'object') return value;
+      const source = value as Record<string, unknown>;
+      let out: Record<string, unknown> | undefined;
+      for (const key of Object.keys(source)) {
+        if (!Object.prototype.hasOwnProperty.call(shape, key)) continue;
+        const field = shape[key];
+        const current = source[key];
+        if (current === null) {
+          if (parsesAs(field, undefined) && !parsesAs(field, null)) {
+            out ??= { ...source };
+            delete out[key];
+          }
+          continue;
+        }
+        const cleaned = dropNullsAt(current, field, next);
+        if (cleaned !== current) {
+          out ??= { ...source };
+          setOwn(out, key, cleaned);
+        }
+      }
+      return out ?? value;
+    }
+    case 'array': {
+      if (!Array.isArray(value)) return value;
+      return mapChanged(value, (item) => dropNullsAt(item, def.element as ZodType, next));
+    }
+    case 'tuple': {
+      if (!Array.isArray(value)) return value;
+      const items = (def.items as ZodType[] | undefined) ?? [];
+      const rest = def.rest as ZodType | undefined;
+      return mapChanged(value, (item, i) => {
+        const member = i < items.length ? items[i] : rest;
+        return member ? dropNullsAt(item, member, next) : item;
+      });
+    }
+    case 'record': {
+      if (Array.isArray(value)) return value;
+      const source = value as Record<string, unknown>;
+      let out: Record<string, unknown> | undefined;
+      for (const key of Object.keys(source)) {
+        const cleaned = dropNullsAt(source[key], def.valueType as ZodType, next);
+        if (cleaned !== source[key]) {
+          out ??= { ...source };
+          setOwn(out, key, cleaned);
+        }
+      }
+      return out ?? value;
+    }
+    case 'intersection':
+      return dropNullsAt(dropNullsAt(value, def.left as ZodType, next), def.right as ZodType, next);
+    case 'union': {
+      const options = (def.options as ZodType[] | undefined) ?? [];
+      if (options.some((option) => parsesAs(option, value))) return value;
+      for (const option of options) {
+        const cleaned = dropNullsAt(value, option, next);
+        if (cleaned !== value && parsesAs(option, cleaned)) return cleaned;
+      }
+      return value;
+    }
+    default:
+      return value;
+  }
+}
+
+/** Sets an own data property, so a `__proto__` key from `JSON.parse` stays a key and never reaches the prototype. */
+function setOwn(target: Record<string, unknown>, key: string, value: unknown): void {
+  Object.defineProperty(target, key, { value, enumerable: true, writable: true, configurable: true });
+}
+
+/** The array itself when `map` returns every item unchanged, else a copy with the changed items. */
+function mapChanged(items: unknown[], map: (item: unknown, index: number) => unknown): unknown[] {
+  let out: unknown[] | undefined;
+  items.forEach((item, i) => {
+    const mapped = map(item, i);
+    if (mapped !== item) {
+      out ??= [...items];
+      out[i] = mapped;
+    }
+  });
+  return out ?? items;
 }
 
 export const MAX_FEEDBACK_BAD_RESPONSE_CHARS = 500;

@@ -65,7 +65,8 @@
  */
 
 import { compileStrategy, isAgent } from './runtime/strategies/index.js';
-import { maskedMessageOf, noSeatAnswered, seatMetadataOf } from './runtime/strategies/shared.js';
+import { noSeatAnswered, seatMetadataOf } from './runtime/strategies/shared.js';
+import { callAgencyCallback } from './runtime/agencyLog.js';
 import { validatePoolOptions, hasPoolSurface } from './runtime/pool/validate.js';
 import { createSeatingState, seatRoster, type SeatingState, type SeatedRoster } from './runtime/pool/seating.js';
 import { guardPerCallOptions } from './runtime/pool/guard.js';
@@ -107,6 +108,7 @@ import {
   type ApprovalSlot,
 } from './runtime/approval-gate.js';
 import { createBufferedAsyncReplay } from './runtime/streamBuffer';
+import { parseJsonWithDistinctKeys } from './runtime/structuredReply.js';
 import {
   createAgencyProvenanceRecorder,
   type AgencyProvenanceRecorder,
@@ -278,34 +280,25 @@ export function agency(opts: AgencyOptions): AgencyInstance {
   const mask = createErrorMask(secretsHolder);
   // The list holds what the config writes, the defaults and the provider
   // variables from construction, before any seating: the agency's own
-  // `agentStart` fires before the first call is seated, and a callback that
-  // throws a configured key there is written to the host's logger masked.
+  // `agentStart` fires before the first call is seated, and the mask holds
+  // those values from then on.
   if (pooled) secretsHolder.list = collectCallSecrets(opts, []);
   /** A masked stand-in that never writes `error`: for an error someone else owns, a HITL handler's. */
   const maskedCopy = (error: unknown): unknown => (pooled ? maskedCopyOf(error, secretsHolder.list) : error);
   const toError = (error: unknown): Error => (error instanceof Error ? error : new Error(String(error)));
   /**
    * Runs one of this agency's own callbacks: a callback that throws, or an
-   * async one whose promise rejects, is written to the host's logger, masked,
-   * and never fails the call or leaves a rejection unhandled.
+   * async one whose promise rejects, is written to the host's logger as
+   * `agency.callback_failed`, with its name and the error's listed type and
+   * code, never its message, and never fails the call or leaves a rejection
+   * unhandled.
    */
-  const fire = (name: string, call: () => unknown): void => {
-    const threw = (err: unknown): void => {
-      agencyLogger.warn(`${name} callback threw`, { event: 'agency_callback_threw', callback: name, error: maskedMessageOf(err, mask) });
-    };
-    try {
-      const returned = call();
-      if ((typeof returned === 'object' || typeof returned === 'function') && returned !== null && typeof (returned as PromiseLike<unknown>).then === 'function') {
-        Promise.resolve(returned).then(undefined, threw);
-      }
-    } catch (err) {
-      threw(err);
-    }
-  };
+  const fire = callAgencyCallback;
   // Every callback runs through `fire`, whichever part of a run fires it:
   // this agency, its strategy, a gate or a HITL check. One that throws is
-  // written to the host's logger with its message through the call's mask,
-  // and never fails the call or changes what it returns. The guard reads the
+  // written to the host's logger as `agency.callback_failed`, with its name
+  // and the error's listed type and code, never its message, and never fails
+  // the call or changes what it returns. The guard reads the
   // host's `on` object at each event and never at construction, so a callback
   // set, replaced or deleted there after construction is the one that runs,
   // and a getter there that throws fails no construction. Wrapped before the trail's
@@ -1878,7 +1871,7 @@ function extractFirstJsonObject(text: string): unknown {
       depth--;
       if (depth === 0) {
         try {
-          return JSON.parse(text.slice(start, i + 1));
+          return parseJsonWithDistinctKeys(text.slice(start, i + 1));
         } catch {
           return undefined;
         }
@@ -1898,6 +1891,11 @@ function extractFirstJsonObject(text: string): unknown {
  * 2. JSON in a code fence — `\`\`\`json ... \`\`\`` wrapped blocks.
  * 3. JSON object embedded in prose — the first `{ ... }` block is extracted.
  *
+ * JSON in which an object repeats a key does not parse, whichever pattern
+ * found it: `JSON.parse` keeps only the key's last value, so the reply would
+ * lose the others without a sign, and `generate()` repeats the run as for any
+ * reply that does not match.
+ *
  * @param text - The raw result text from the strategy execution.
  * @param schema - The Zod schema (typed as `unknown` to avoid a hard zod dep).
  * @returns The parsed and validated object, or `undefined` when no pattern
@@ -1909,7 +1907,7 @@ function parseStructuredOutput(text: string, schema: unknown): unknown {
 
   /* Attempt 1: direct JSON parse of the entire text (happy path). */
   try {
-    const raw = JSON.parse(text);
+    const raw = parseJsonWithDistinctKeys(text);
     return zodSchema.parse(raw);
   } catch {
     /* Fall through to extraction heuristics. */
@@ -1919,7 +1917,7 @@ function parseStructuredOutput(text: string, schema: unknown): unknown {
   const fenceMatch = text.match(/```(?:json)?\s*\n?([\s\S]*?)\n?\s*```/);
   if (fenceMatch?.[1]) {
     try {
-      const raw = JSON.parse(fenceMatch[1].trim());
+      const raw = parseJsonWithDistinctKeys(fenceMatch[1].trim());
       return zodSchema.parse(raw);
     } catch {
       /* Fall through to brace matching. */
@@ -2116,13 +2114,11 @@ export async function runPostApprovalGuardrails(
   const payload = `Tool: ${toolName}\nArguments: ${JSON.stringify(args, null, 2)}`;
 
   // A notification never changes the decision: a callback that throws is
-  // logged, and a block is returned whatever the callback did.
+  // written as `agency.callback_failed`, never its message (a callback can
+  // throw back the arguments it was shown), and a block is returned whatever
+  // the callback did.
   const notify = (event: GuardrailEvent): void => {
-    try {
-      callbacks?.guardrailResult?.(event);
-    } catch (err) {
-      console.warn(`[Guardrail] guardrailResult callback threw for tool "${toolName}":`, err);
-    }
+    callAgencyCallback('guardrailResult', () => callbacks?.guardrailResult?.(event));
   };
 
   for (const guardId of guardrailIds) {

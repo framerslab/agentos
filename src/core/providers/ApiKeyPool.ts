@@ -106,19 +106,22 @@ const ignoredStrategyLogged = new Set<string>();
  * The pool strategy the environment asks for when a provider's config names
  * none: `AGENTOS_KEY_POOL_STRATEGY_<PROVIDER>` (ANTHROPIC, OPENAI, GEMINI,
  * OPENROUTER, REQUESTY, and GROQ, MISTRAL, TOGETHER, XAI, LITELLM, OPPER and MINIMAX,
- * which send through an OpenAIProvider) for one provider, else `AGENTOS_KEY_POOL_STRATEGY` for
+ * which send through an OpenAIProvider, and DEEPGRAM, ELEVENLABS and CARTESIA)
+ * for one provider, else `AGENTOS_KEY_POOL_STRATEGY` for
  * every provider; `ordered` prefers the earliest usable key (a cost order:
  * credited keys first, the paid key last), `round-robin` spreads load. A
  * variable that names neither strategy is skipped, so a typo in a provider's
  * own variable leaves the shared one in force, and logged once per value as
  * `key_pool.strategy_ignored`, naming the variable and not what it holds.
  */
-export function keyPoolStrategyFromEnv(providerId?: string): Pick<ApiKeyPoolConfig, 'strategy'> {
-  if (typeof process === 'undefined') return {};
+export function keyPoolStrategyFromEnv(
+  providerId?: string,
+  env: Record<string, string | undefined> = globalThis.process?.env ?? {},
+): Pick<ApiKeyPoolConfig, 'strategy'> {
   const own = providerId ? `AGENTOS_KEY_POOL_STRATEGY_${providerId.replace(/[^a-z0-9]+/gi, '_').toUpperCase()}` : undefined;
   for (const variable of [own, 'AGENTOS_KEY_POOL_STRATEGY']) {
     if (!variable) continue;
-    const value = process.env[variable];
+    const value = env[variable];
     if (!value) continue;
     if (value === 'ordered' || value === 'round-robin') return { strategy: value };
     const logged = `${variable}=${value}`;
@@ -275,24 +278,8 @@ export class ApiKeyPool {
     if (this.entries.length === 0) return '';
     if (this.entries.length === 1) return this.entries[0].key;
 
-    const now = Date.now();
-    this.scheduleDueRechecks(now);
-
-    if (this.strategy === 'ordered') {
-      for (const entry of this.entries) {
-        if (this.isUsable(entry, now)) return entry.key;
-      }
-    } else {
-      const totalSlots = this.weightedSlots.length;
-      for (let i = 0; i < totalSlots; i++) {
-        const slotIdx = (this.slotIndex + i) % totalSlots;
-        const entry = this.entries[this.weightedSlots[slotIdx]];
-        if (this.isUsable(entry, now)) {
-          this.slotIndex = (slotIdx + 1) % totalSlots;
-          return entry.key;
-        }
-      }
-    }
+    const key = this.nextUsable();
+    if (key) return key;
 
     // None usable. A resting key is merely throttled: the one whose rest ends
     // soonest goes out (the first version's behaviour), never a failed key (a
@@ -302,6 +289,28 @@ export class ApiKeyPool {
     if (resting.length === 0) return '';
     resting.sort((a, b) => (a.state.until ?? 0) - (b.state.until ?? 0));
     return resting[0].key;
+  }
+
+  /** Draws a usable key, skipping credentials already tried for the current request. */
+  nextUsable(excluded?: ReadonlySet<string>): string {
+    const now = Date.now();
+    this.scheduleDueRechecks(now);
+    if (this.strategy === 'ordered') {
+      for (const entry of this.entries) {
+        if (!excluded?.has(entry.key) && this.isUsable(entry, now)) return entry.key;
+      }
+    } else {
+      const totalSlots = this.weightedSlots.length;
+      for (let i = 0; i < totalSlots; i++) {
+        const slotIdx = (this.slotIndex + i) % totalSlots;
+        const entry = this.entries[this.weightedSlots[slotIdx]];
+        if (!excluded?.has(entry.key) && this.isUsable(entry, now)) {
+          this.slotIndex = (slotIdx + 1) % totalSlots;
+          return entry.key;
+        }
+      }
+    }
+    return '';
   }
 
   /**
@@ -315,10 +324,12 @@ export class ApiKeyPool {
    * breaker for another window, and without waiting for the probe of another
    * key that hangs. The caller's `signal` ends the wait at once; the draw
    * then answers `''`, and the provider reports the abort. The providers
-   * draw their first key of a request through it.
+   * draw their first key of a request through it. With `usableOnly`, the
+   * draw also skips keys whose quota cooldown has yet to end.
    */
-  async nextAfterProbes(signal?: AbortSignal): Promise<string> {
-    let key = this.next();
+  async nextAfterProbes(signal?: AbortSignal, options?: { usableOnly?: boolean }): Promise<string> {
+    const draw = () => options?.usableOnly ? this.nextUsable() : this.next();
+    let key = draw();
     // Each round waits for one probe to settle. A settled probe leaves the map and one that failed pushed its key's
     // recheck out, so the rounds end within one per key; the bound is a guard.
     for (let round = 0; key === '' && this.inFlightProbes.size > 0 && round <= this.entries.length; round++) {
@@ -340,7 +351,7 @@ export class ApiKeyPool {
       } else {
         await oneSettled;
       }
-      key = this.next();
+      key = draw();
     }
     return key;
   }
@@ -547,7 +558,7 @@ export class ApiKeyPool {
     return Math.min(this.recheckMs * 2 ** doublings, this.maxRecheckMs);
   }
 
-  private kindsSeen(): KeyFailureKind[] {
+  protected kindsSeen(): KeyFailureKind[] {
     const kinds = new Set<KeyFailureKind>();
     for (const entry of this.entries) if (entry.state.kind) kinds.add(entry.state.kind);
     return Array.from(kinds);
@@ -811,7 +822,12 @@ export class ApiKeyPool {
       if (now - last < this.cooldownMs) return;
     }
     this.lastLogged.set(throttleKey, now);
-    const fields: Record<string, unknown> = { poolId: this.id || undefined, label: entry?.state.label, keyStatus: entry?.state.status };
+    const fields: Record<string, unknown> = {
+      poolId: this.id || undefined,
+      fingerprint: entry?.state.fingerprint,
+      label: entry && entry.key.length > 4 ? entry.state.label : undefined,
+      keyStatus: entry?.state.status,
+    };
     for (const [k, v] of Object.entries(meta)) if (v !== undefined) fields[k] = v;
     this.logger()[level](event, fields);
   }

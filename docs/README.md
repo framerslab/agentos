@@ -48,9 +48,12 @@
 
 - [**Guardrails System**](./safety/GUARDRAILS_USAGE.md) — Two-phase guardrail dispatch, the six built-in packs (PII redaction, ML classifiers, topicality, code safety, grounding guard, content policy rewriter), and the folder-level file permissions that Wunderland adds on top of AgentOS
 - [**Safety Primitives**](./safety/SAFETY_PRIMITIVES.md) — Circuit breakers, cost guards, stuck detection, and tool execution guards
+- [**Your Duties as the Controller**](./safety/MEMORY_HOST_DUTIES.md) — What the library does with per-user memory and what your product must do itself: deletion, backups, retention, consent, notices
 
 #### Memory & Storage
 
+- [**Soul Files & the Markdown Memory Wiki**](./SOUL_FILES.md): a character's identity in Markdown files, and the `memory/` wiki kept per user
+- [**A Character That Remembers Each User: Which Call to Use**](./SOUL_ENTRY_POINTS.md): what `souledAgent()`, `gmi({ soul })` and `agent({ soul })` each store about a user, where and for how long, and which call exports, corrects and deletes it
 - [**Cognitive Memory**](./memory/COGNITIVE_MEMORY.md) — Personality-modulated memory with Ebbinghaus decay, Baddeley's working memory, spreading activation, HEXACO-driven encoding, and the consolidation loop
 - [**RAG Memory Configuration**](./memory/RAG_MEMORY_CONFIGURATION.md) — Vector storage and retrieval setup
 - [**SQL Storage Quickstart**](./getting-started/SQL_STORAGE_QUICKSTART.md) — Database integration guide

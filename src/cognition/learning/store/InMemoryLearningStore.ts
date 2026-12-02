@@ -271,6 +271,13 @@ class MemoryTx implements LearningStoreTx {
       .map(copySession);
   }
 
+  async agentHasLearners(namespace: string, agentKey: string): Promise<boolean> {
+    const t = this.open();
+    for (const row of t.sessions.values()) if (row.namespace === namespace && row.agentKey === agentKey) return true;
+    for (const head of t.heads.values()) if (head.namespace === namespace && head.agentKey === agentKey && head.userId !== null) return true;
+    return false;
+  }
+
   async isForgotten(hash: string): Promise<boolean> {
     return this.open().forgotten.has(hash);
   }
@@ -363,6 +370,28 @@ export class InMemoryLearningStore extends TransactionalLearningStore {
 
   sessionRowsIn(namespace: string, agentKey: string, sessionId: string): Promise<SessionRow[]> {
     return this.transaction((tx) => tx.sessionRowsIn!(namespace, agentKey, sessionId));
+  }
+
+  agentHasLearners(namespace: string, agentKey: string): Promise<boolean> {
+    return this.transaction((tx) => tx.agentHasLearners!(namespace, agentKey));
+  }
+
+  /** Reads the namespace's named users while holding the store's transaction queue. */
+  listUserIds(namespace: string): Promise<string[]> {
+    return this.transaction(async () => {
+      const { ledger, heads, traits, freezes, sessions, docs } = this.tables;
+      const users = new Set<string>();
+      const userTables = [ledger, heads, traits, freezes, sessions, ...DOC_TABLES.map((table) => docs[table])];
+      for (const table of userTables) {
+        for (const row of table.values()) {
+          if (row.namespace === namespace && row.userId) users.add(row.userId);
+        }
+      }
+      for (const row of ledger.values()) {
+        if (row.namespace === namespace && row.turnUserId) users.add(row.turnUserId);
+      }
+      return [...users];
+    });
   }
 
   /** Releases nothing: the rows stay with the store until the process ends. */

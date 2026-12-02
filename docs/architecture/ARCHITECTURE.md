@@ -659,7 +659,7 @@ Located in `cognition/memory/mechanisms/`; seven of the eight are scaled by a HE
 ### GMI Integration
 
 1. **Before prompt construction**: `CognitiveMemoryBridge.assembleContext()` calls the manager's `assembleForPrompt()`, which retrieves and formats memory within a token budget
-2. **After the turn**: `CognitiveMemoryBridge.syncForTurn()` encodes the user's input as an episodic trace (`user_statement`) and the reply as a semantic trace (`agent_inference`), each with personality-modulated strength
+2. **After the turn**: `CognitiveMemoryBridge.syncForTurn()` encodes the user's input as an episodic trace (`user_statement`) and the reply as a semantic trace (`agent_inference`, tagged `assistant`), each with personality-modulated strength; a later turn of the same person shows the input as a line whose text starts `They said: ` (on a learning layer's turn with no learner, whose session scope other people's turns share, only the turn of the user it was filed for), and the reply as the assistant's own earlier words, a line whose content starts `You said: `, never as a fact ([Trace Lines](../memory/COGNITIVE_MEMORY.md#trace-lines))
 3. **Before each encode**: the bridge passes the text to the manager's `observe()`, which feeds the [`MemoryObserver`](https://github.com/framerslab/agentos/blob/master/src/cognition/memory/pipeline/observation/MemoryObserver.ts) buffer when an observer is configured
 
 For full details, see [Cognitive Memory](../memory/COGNITIVE_MEMORY.md) (theory + mechanism implementation reference) and the [Memory System Overview](../MEMORY_SYSTEM_OVERVIEW.md) (composition, archive, vendor comparison).
@@ -731,12 +731,12 @@ Seven [`IVectorStore`](https://github.com/framerslab/agentos/blob/master/src/cor
 
 ### Reranking
 
-Pluggable providers in `cognition/rag/reranking/providers/`:
-- **Cohere API** ([`CohereReranker`](https://github.com/framerslab/agentos/blob/master/src/cognition/rag/reranking/providers/CohereReranker.ts)) -- Cloud-hosted cross-encoder
-- **Transformers.js** ([`LocalCrossEncoderReranker`](https://github.com/framerslab/agentos/blob/master/src/cognition/rag/reranking/providers/LocalCrossEncoderReranker.ts)) -- Local cross-encoder model (no API calls)
-- **LLM judge** ([`LlmJudgeReranker`](https://github.com/framerslab/agentos/blob/master/src/cognition/rag/reranking/providers/LlmJudgeReranker.ts)) -- A model scores each passage
+[`RerankerService`](https://github.com/framerslab/agentos/blob/master/src/cognition/rag/reranking/RerankerService.ts) calls the provider a request names. Three ship in `cognition/rag/reranking/providers/`, and a host can register its own:
+- **`local`** ([`LocalCrossEncoderReranker`](https://github.com/framerslab/agentos/blob/master/src/cognition/rag/reranking/providers/LocalCrossEncoderReranker.ts)) -- a cross-encoder run in process through Transformers.js; scoring sends nothing over the network
+- **`cohere`** ([`CohereReranker`](https://github.com/framerslab/agentos/blob/master/src/cognition/rag/reranking/providers/CohereReranker.ts)) -- Cohere's rerank API, which receives the query and the passages
+- **`llm-judge`** ([`LlmJudgeReranker`](https://github.com/framerslab/agentos/blob/master/src/cognition/rag/reranking/providers/LlmJudgeReranker.ts)) -- a language model, called through your `llmCallFn`, scores the passages and orders the best
 
-For configuration details, see [RAG Memory Configuration](../memory/RAG_MEMORY_CONFIGURATION.md) and [HyDE Retrieval](../memory/HYDE_RETRIEVAL.md).
+[Reranking](../text/RERANKING.md) compares them and documents each provider's settings. For the retrieval pipeline, see [RAG Memory Configuration](../memory/RAG_MEMORY_CONFIGURATION.md) and [HyDE Retrieval](../memory/HYDE_RETRIEVAL.md).
 
 ---
 

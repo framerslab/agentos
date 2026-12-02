@@ -6,7 +6,7 @@
  */
 
 import { ModelCompletionOptions } from '../../../core/llm/providers/IProvider';
-import { PromptEngineConfig } from '../../../core/llm/IPromptEngine';
+import { PromptEngineConfig, type SystemPromptStability } from '../../../core/llm/IPromptEngine';
 // Assuming ITool is in a subdirectory 'interfaces' under 'tools'
 // The provided file structure is backend/agentos/core/tools/ITool.ts
 // So the path should be ../../core/tools/ITool.ts if IPersonaDefinition.ts is in cognitive_substrate/personas
@@ -266,11 +266,10 @@ export interface SentimentTrackingConfig {
     enabled: boolean;
 
     /**
-     * The `method` the tracker passes to the GMI's utility class with each turn. The utility class decides how a
-     * turn is scored: `LLMUtilityAI` makes a provider call for each turn (and a repair call when its reply does not
-     * parse) and `StatisticalUtilityAI` scores with a word lexicon and makes none, whatever this names. A `HybridUtilityAI` that holds both sends `'llm'` to its
-     * LLM-backed class and `'lexicon_based'` or `'trained_classifier'` to its statistical class.
-     * @default 'lexicon_based'
+     * Unset, the utility class chooses its normal method: LLMUtilityAI asks the model;
+     * StatisticalUtilityAI and HybridUtilityAI use a lexicon. Explicit `lexicon_based`
+     * uses a statistical lexicon on every class, with no sentiment model call.
+     * Other methods keep the utility class's existing routing.
      */
     method?: 'lexicon_based' | 'llm' | 'trained_classifier';
 
@@ -408,9 +407,15 @@ export interface IPersonaDefinition {
    * Supports:
    *  - Raw string
    *  - Templated object { template, variables[] }
-   *  - Ordered array of prompt fragments with priority for deterministic merging.
+   *  - Ordered array of prompt fragments with priority for deterministic merging. A fragment's `stability` says how
+   *    long its text stays the same (`persona` when unset); the GMI sends the leading fixed fragments as a cached
+   *    first block on Anthropic-family models, so a fragment that changes every turn is labelled `turn`.
    */
-  baseSystemPrompt: string | { template: string; variables?: string[] } | Array<{ content: string; priority?: number }>;
+  baseSystemPrompt: string | { template: string; variables?: string[] } | Array<{
+    content: string;
+    priority?: number;
+    stability?: SystemPromptStability;
+  }>;
 
   /**
    * The lines the persona's body cannot override: rendered as the last block of every system prompt, under a fixed
@@ -460,7 +465,11 @@ export interface IPersonaDefinition {
 
   /** Memory subsystem tuning (retention horizons, summarization cadence, pinning rules). */
   memoryConfig?: PersonaMemoryConfig;
-  /** Cognitive memory system per-persona overrides (encoding, decay, working memory capacity, etc.). */
+  /**
+   * Cognitive memory system per-persona overrides (encoding, decay, working memory capacity, etc.).
+   * `createAgentCognitiveMemory` passes every field but `featureDetectionStrategy` to the manager it builds; a host
+   * that builds its manager from the persona passes them the same way.
+   */
   cognitiveMemoryConfig?: import('../../memory/core/config.js').CognitiveMemoryPersonaConfig;
   /** Conversation context override strategy (message importance heuristics, summarization triggers). */
   conversationContextConfig?: PersonaConversationContextConfig;

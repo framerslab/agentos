@@ -6,7 +6,7 @@
  */
 
 import type { IBatchTTS, BatchTTSConfig, BatchTTSResult } from '../types.js';
-import { ApiKeyPool } from '../../../core/providers/ApiKeyPool.js';
+import { ApiKeyPool, keyPoolStrategyFromEnv } from '../../../core/providers/ApiKeyPool.js';
 import { isQuotaError } from '../../../core/providers/quotaErrors.js';
 import {
   defaultCapabilities,
@@ -82,7 +82,7 @@ export class ElevenLabsBatchTTS implements IBatchTTS, HealthyProvider {
   private readonly healthProbe: NonNullable<ElevenLabsBatchTTSConfig['healthProbe']>;
 
   constructor(config: ElevenLabsBatchTTSConfig) {
-    this.keyPool = new ApiKeyPool(config.apiKey);
+    this.keyPool = new ApiKeyPool(config.apiKey, keyPoolStrategyFromEnv('elevenlabs'));
     this.defaultVoiceId = config.voiceId ?? 'EXAVITQu4vr4xnSDxMaL';
     this.model = config.model ?? 'eleven_multilingual_v2';
     this.baseUrl = config.baseUrl ?? 'https://api.elevenlabs.io/v1';

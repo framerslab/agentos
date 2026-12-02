@@ -34,24 +34,28 @@ vi.mock('ws', () => {
      * Reset to 'open' in afterEach.
      */
     static nextBehavior: 'open' | 'reject-400' = 'open';
+    static refusedKeys = new Set<string>();
     readyState = 1;
     send = vi.fn();
     close = vi.fn();
     url: string;
-    constructor(url?: string) {
+    constructor(url?: string, options?: { headers?: { Authorization?: string } }) {
       super();
       this.url = String(url ?? '');
       const behavior = MockWebSocket.nextBehavior;
       process.nextTick(() => {
-        if (behavior === 'reject-400') {
-          const res = {
-            statusCode: 400,
-            on(event: string, cb: (arg?: unknown) => void) {
-              if (event === 'data') cb(Buffer.from('{"err_code":"UNSUPPORTED_AUDIO_FORMAT"}'));
-              if (event === 'end') cb();
-            },
-          };
+        if (MockWebSocket.refusedKeys.has(options?.headers?.Authorization ?? '')) {
+          const res = new EE();
+          res.statusCode = 401;
           this.emit('unexpected-response', {}, res);
+          res.emit('end');
+          return;
+        }
+        if (behavior === 'reject-400') {
+          const res = Object.assign(new EE(), { statusCode: 400 });
+          this.emit('unexpected-response', {}, res);
+          res.emit('data', Buffer.from('{"err_code":"UNSUPPORTED_AUDIO_FORMAT"}'));
+          res.emit('end');
           return;
         }
         this.emit('open');
@@ -61,6 +65,7 @@ vi.mock('ws', () => {
   return { default: MockWebSocket, WebSocket: MockWebSocket };
 });
 
+import { ApiKeyPool } from '../../../core/providers/ApiKeyPool.js';
 import { DeepgramAuraStreamingTTS } from '../providers/DeepgramAuraStreamingTTS.js';
 import { StreamingTTSChain } from '../providers/StreamingTTSChain.js';
 import { VoicePipelineOrchestrator } from '../VoicePipelineOrchestrator.js';
@@ -70,7 +75,10 @@ import { PlayedTextTracker } from '../ttsTextBoundaries.js';
 // mock class for both the default and named bindings.
 import MockedWs from 'ws';
 
-const MockCtl = MockedWs as unknown as { nextBehavior: 'open' | 'reject-400' };
+const MockCtl = MockedWs as unknown as {
+  nextBehavior: 'open' | 'reject-400';
+  refusedKeys: Set<string>;
+};
 
 /** The mock socket a session holds. */
 interface MockSocket {
@@ -157,6 +165,25 @@ describe('DeepgramAuraStreamingTTS', () => {
     expect(url).toContain('encoding=linear16');
     expect(url).toContain('sample_rate=24000');
     expect(url).not.toContain('encoding=mp3');
+  });
+
+  it('leaves the Model Improvement Program opt-out off by default', async () => {
+    const session = await tts.startSession();
+    const params = new URL(socketOf(session).url).searchParams;
+    expect(params.has('mip_opt_out')).toBe(false);
+  });
+
+  it('sends mip_opt_out when the provider or a single session opts out', async () => {
+    const optedOut = new DeepgramAuraStreamingTTS({ apiKey: 'dg-key', mipOptOut: true });
+    const providerSession = await optedOut.startSession();
+    expect(new URL(socketOf(providerSession).url).searchParams.get('mip_opt_out')).toBe('true');
+
+    const sessionOnly = await tts.startSession({ providerOptions: { mip_opt_out: true } });
+    expect(new URL(socketOf(sessionOnly).url).searchParams.get('mip_opt_out')).toBe('true');
+
+    // A session's `false` does not undo the provider's opt-out.
+    const notUndone = await optedOut.startSession({ providerOptions: { mip_opt_out: false } });
+    expect(new URL(socketOf(notUndone).url).searchParams.get('mip_opt_out')).toBe('true');
   });
 
   it('WAV-wraps binary chunks for compressed-format callers so per-chunk decodeAudioData works', async () => {
@@ -973,6 +1000,45 @@ describe('DeepgramAuraStreamingTTS', () => {
     expect(closes).not.toHaveBeenCalled();
     session.close();
     expect(closes).toHaveBeenCalledOnce();
+  });
+
+  it.each([false, true])('rotates on reconnect (primary already failed: %s)', async (alreadyFailed) => {
+    const pool = new ApiKeyPool('dg-test-1,dg-test-2', { strategy: 'ordered' });
+    const provider = new DeepgramAuraStreamingTTS({ apiKey: 'dg-test-1,dg-test-2', keyPool: pool });
+    const session = await provider.startSession({ format: 'pcm' });
+    const ws = socketOf(session);
+    const warnings = vi.fn();
+    session.on('warning', warnings);
+    MockCtl.refusedKeys.add('Token dg-test-1');
+    if (alreadyFailed) pool.markFailed('dg-test-1', 'auth');
+
+    try {
+      // A key going out of rotation leaves the already open socket usable.
+      session.pushTokens('First. ');
+      const first = session.flush();
+      expect(sent(ws)).toEqual([{ type: 'Speak', text: 'First.' }, { type: 'Flush' }]);
+      control(ws, { type: 'Flushed', sequence_id: 0 });
+      await first;
+      ws.emit('close', 1000);
+
+      session.pushTokens('Again. ');
+      expect(socketOf(session)).toBeTruthy();
+      expect(socketOf(session)).not.toBe(ws);
+      const second = session.flush();
+      await vi.waitFor(() => {
+        const fresh = socketOf(session);
+        expect(fresh).toBeTruthy();
+        expect(fresh).not.toBe(ws);
+        expect(sent(fresh)).toEqual([{ type: 'Speak', text: 'Again.' }, { type: 'Flush' }]);
+      });
+      control(socketOf(session), { type: 'Flushed', sequence_id: 0 });
+      await second;
+      expect(warnings).not.toHaveBeenCalled();
+      expect(pool.usable()).toBe(1);
+    } finally {
+      MockCtl.refusedKeys.clear();
+      session.close();
+    }
   });
 
   it('reports a socket that fails to reopen for the next reply as a warning, ends that reply unplayed with its flush_complete, and opens one again for the reply after it', async () => {

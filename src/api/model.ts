@@ -13,6 +13,11 @@ import { keyPoolConfigFor, keyPoolDefaultsVersion } from './keyPoolDefaults.js';
 import { AIModelProviderManager } from '../core/llm/providers/AIModelProviderManager.js';
 import { baseUrlCredentials } from '../core/llm/providers/url-secrets.js';
 import { PROVIDER_DEFAULTS, autoDetectProvider } from './runtime/provider-defaults.js';
+import {
+  ANTHROPIC_FORCED_TOOL_SONNET,
+  modelSupportsForcedToolChoice,
+  toolChoiceForcesTool,
+} from '../core/llm/providers/model-forced-tool-choice.js';
 import { getDefaultProvider } from './runtime/global-default.js';
 import { createContentSafeConsole } from '../core/logging/contentSafeConsole.js';
 
@@ -289,7 +294,10 @@ function refuseMisdirectedCredentials(opts: ModelOption, task: TaskType): void {
  * Reads API keys and base URLs from well-known environment variables
  * (e.g. `OPENAI_API_KEY`, `OLLAMA_BASE_URL`) and merges caller-supplied
  * `overrides`.  Applies the Anthropic → OpenRouter fallback when
- * `ANTHROPIC_API_KEY` is absent but `OPENROUTER_API_KEY` is set.
+ * `ANTHROPIC_API_KEY` is absent but `OPENROUTER_API_KEY` is set; that
+ * resolution carries the key and base URL a call that names OpenRouter
+ * resolves: a global default's that names OpenRouter, else
+ * `OPENROUTER_API_KEY` and `OPENROUTER_BASE_URL`.
  *
  * @param providerId - Provider identifier (e.g. `"openai"`, `"anthropic"`, `"ollama"`).
  * @param modelId - Model identifier within the provider.
@@ -309,6 +317,52 @@ function refuseMisdirectedCredentials(opts: ModelOption, task: TaskType): void {
  * @throws {Error} When no credentials can be resolved for the given provider.
  */
 export function resolveProvider(
+  providerId: string,
+  modelId: string,
+  overrides?: { apiKey?: string; baseUrl?: string; strict?: boolean; quiet?: boolean }
+): ResolvedProvider {
+  return resolveProviderCredentials(providerId, modelId, overrides);
+}
+
+/**
+ * The provider and model {@link resolveProvider} sends a call to, without its
+ * credentials: an Anthropic call with no Anthropic key or base URL and
+ * `OPENROUTER_API_KEY` set is `openrouter` and `anthropic/<model>`, any other
+ * call its own provider and model. It resolves quietly (no notice that a
+ * request goes to OpenRouter), since it sends nothing. The fallback walkers
+ * name, breaker-read and capability-check a leg by it.
+ *
+ * @param providerId - Provider identifier, as `resolveModelOption` returns it.
+ * @param modelId - Model identifier within the provider.
+ * @param overrides - The call's own key and base URL, and `strict` for a seat.
+ * @returns The provider and model the call is sent to.
+ * @throws {Error} When no credentials can be resolved, as `resolveProvider` throws.
+ */
+export function resolveProviderRoute(
+  providerId: string,
+  modelId: string,
+  overrides?: { apiKey?: string; baseUrl?: string; strict?: boolean }
+): { providerId: string; modelId: string } {
+  const resolved = resolveProviderCredentials(providerId, modelId, { ...overrides, quiet: true });
+  return { providerId: resolved.providerId, modelId: resolved.modelId };
+}
+
+/**
+ * An Anthropic model id as OpenRouter lists it, after the `anthropic/` vendor
+ * prefix: without the `-YYYYMMDD` release date Anthropic's dated ids carry,
+ * and with the version dotted. OpenRouter's model list
+ * (https://openrouter.ai/api/v1/models, read 2026-11-19) names the Claude
+ * models `anthropic/claude-sonnet-5.5`, `anthropic/claude-haiku-5.5`,
+ * `anthropic/claude-haiku-4.5`, `anthropic/claude-opus-4.1` and
+ * `anthropic/claude-opus-5`, so `claude-sonnet-5-5` is sent as
+ * `claude-sonnet-5.5` and `claude-haiku-4-5-20251001` as `claude-haiku-4.5`.
+ * An id with no minor version (`claude-opus-5`) or already dotted is kept.
+ */
+function openRouterAnthropicSlug(modelId: string): string {
+  return modelId.replace(/-\d{8}$/, '').replace(/-(\d+)-(\d)(?=-|$)/, '-$1.$2');
+}
+
+function resolveProviderCredentials(
   providerId: string,
   modelId: string,
   overrides?: { apiKey?: string; baseUrl?: string; strict?: boolean; quiet?: boolean }
@@ -350,10 +404,8 @@ export function resolveProvider(
   if (providerId === 'anthropic' && !apiKey && !baseUrl && !overrides?.strict) {
     const orKey = process.env['OPENROUTER_API_KEY'];
     if (orKey) {
-      // Anthropic's native API takes dated model IDs (e.g. "claude-haiku-4-5-20251001").
-      // OpenRouter exposes Anthropic models under dateless slugs (e.g. "anthropic/claude-haiku-4-5").
-      // Strip a trailing -YYYYMMDD release-date suffix when remapping so the OR call resolves.
-      const orModelId = modelId.replace(/-\d{8}$/, '');
+      // Sent under the slug OpenRouter lists for the model (see openRouterAnthropicSlug).
+      const orModelId = openRouterAnthropicSlug(modelId);
       // A lookup that sends no request sends none to OpenRouter.
       if (!overrides?.quiet) {
         console.warn(
@@ -361,7 +413,22 @@ export function resolveProvider(
           `(routed as "anthropic/${orModelId}"). Set ANTHROPIC_API_KEY for direct access.`
         );
       }
-      return { providerId: 'openrouter', modelId: `anthropic/${orModelId}`, apiKey: orKey, poolId: 'openrouter:OPENROUTER_API_KEY' };
+      // Sent with the key and base URL a call that names OpenRouter is sent
+      // with: a global default that names OpenRouter lends its key and base
+      // URL, else OPENROUTER_API_KEY and OPENROUTER_BASE_URL, so the default's
+      // gateway is not bypassed and the environment's key never goes to a
+      // gateway configured with another. An empty key in the default is none,
+      // and with no base URL set the call goes to OpenRouter's own endpoint.
+      const orDefault = def?.provider === 'openrouter' ? def : undefined;
+      const orDefaultKey = orDefault?.apiKey ? orDefault.apiKey : undefined;
+      const orBaseUrl = resolveBaseUrl('openrouter', undefined, orDefault?.baseUrl);
+      return {
+        providerId: 'openrouter',
+        modelId: `anthropic/${orModelId}`,
+        apiKey: orDefaultKey ?? orKey,
+        ...(orBaseUrl ? { baseUrl: orBaseUrl } : {}),
+        ...(orDefaultKey ? {} : { poolId: 'openrouter:OPENROUTER_API_KEY' }),
+      };
     }
     throw new Error(`No API key for anthropic. Set ANTHROPIC_API_KEY or OPENROUTER_API_KEY.`);
   }
@@ -481,6 +548,47 @@ export interface ModelOption {
 }
 
 /**
+ * The model a text call that names Anthropic and no model takes when its
+ * `toolChoice` forces a tool and the default model refuses a forced choice.
+ *
+ * Claude Sonnet 5.5, the default, answers `tool_choice` `any` or `tool` with
+ * a 400, and AnthropicProvider sends such a choice to it as `auto`, under
+ * which the model may answer with no tool run. Claude Sonnet 4.6, the default
+ * before it, took the forced choice. Claude Sonnet 5 takes it: the Sonnet 5.5
+ * migration guide says "Every earlier model on this page accepts a
+ * `tool_choice` of type `any` or `tool`" and shows a forced call to
+ * `claude-sonnet-5`
+ * (https://platform.claude.com/docs/en/models/sonnet-5-5/migration-guide#forced-tool-use).
+ * It is Active, with retirement not sooner than June 30, 2027
+ * (https://platform.claude.com/docs/en/about-claude/model-deprecations), and
+ * costs what Claude Sonnet 5.5 does, $2 input and $10 output per million
+ * tokens (https://platform.claude.com/docs/en/models/overview); all read
+ * 2026-11-19. Of the latest four models only Claude Haiku 5.5 takes a forced
+ * choice (https://platform.claude.com/docs/en/models/haiku-5-5/migration-guide),
+ * a smaller model than the text default stands for. A caller that names a
+ * model keeps it.
+ */
+const ANTHROPIC_FORCED_TOOL_MODEL = ANTHROPIC_FORCED_TOOL_SONNET;
+
+/**
+ * The provider's default model for `task`, or {@link ANTHROPIC_FORCED_TOOL_MODEL}
+ * for an Anthropic text call that forces a tool the default would not force.
+ */
+function providerDefaultModel(providerId: string, task: TaskType, opts: ModelOption): string | undefined {
+  const modelId = PROVIDER_DEFAULTS[providerId]?.[task];
+  if (
+    providerId === 'anthropic' &&
+    task === 'text' &&
+    modelId &&
+    !modelSupportsForcedToolChoice(modelId) &&
+    toolChoiceForcesTool((opts as { toolChoice?: unknown }).toolChoice)
+  ) {
+    return ANTHROPIC_FORCED_TOOL_MODEL;
+  }
+  return modelId;
+}
+
+/**
  * Resolves a `{ providerId, modelId }` pair from flexible caller-supplied options.
  *
  * Resolution priority:
@@ -493,6 +601,10 @@ export interface ModelOption {
  *    in {@link PROVIDER_DEFAULTS}.
  * 3. **Neither** — auto-detect the first provider with a set API key/URL env
  *    var and use its default model for the requested `task`.
+ *
+ * In 2 and 3, a text call to Anthropic whose `toolChoice` forces a tool takes
+ * {@link ANTHROPIC_FORCED_TOOL_MODEL} when the default model refuses a forced
+ * tool choice, so the tool stays required.
  *
  * @param opts - Caller options containing optional `provider` and/or `model`.
  * @param task - Task type used to select the correct default model. Defaults to `"text"`.
@@ -562,7 +674,7 @@ export function resolveModelOption(opts: ModelOption, task: TaskType = 'text'): 
         `Unknown provider "${opts.provider}". Known providers: ${Object.keys(PROVIDER_DEFAULTS).join(', ')}.`
       );
     }
-    const modelId = defaults[task];
+    const modelId = providerDefaultModel(opts.provider, task, opts);
     if (!modelId) {
       throw new Error(
         `Provider "${opts.provider}" has no default ${task} model. Specify model explicitly.`
@@ -574,8 +686,7 @@ export function resolveModelOption(opts: ModelOption, task: TaskType = 'text'): 
   // 3. Neither — auto-detect provider from environment
   const detected = autoDetectProvider(task);
   if (detected) {
-    const defaults = PROVIDER_DEFAULTS[detected];
-    const modelId = defaults?.[task];
+    const modelId = providerDefaultModel(detected, task, opts);
     if (modelId) return { providerId: detected, modelId };
   }
 

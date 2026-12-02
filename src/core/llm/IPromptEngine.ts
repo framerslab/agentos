@@ -111,14 +111,35 @@ export interface PromptExecutionContext {
 }
 
 /**
+ * How long a system entry's text stays the same: for the life of the persona (`persona`), for the conversation
+ * (`conversation`), or for one turn (`turn`). An entry with no label is read as `turn`. The chat template can send
+ * the leading run of `persona` and `conversation` entries as its own first system message, so a provider's prompt
+ * cache can keep it (see `PromptComponents.systemCacheMarker`).
+ */
+export type SystemPromptStability = 'persona' | 'conversation' | 'turn';
+
+/**
  * Core components that form the foundation of any prompt construction.
  * These are gathered from various sources (GMI state, user input, RAG) and then
  * augmented with dynamically selected contextual elements.
  * @interface PromptComponents
  */
 export interface PromptComponents {
-  /** System-level prompts with optional priority ordering. Higher priority usually means placed earlier or given more weight. */
-  systemPrompts?: Array<{ content: string; priority?: number; source?: string }>;
+  /**
+   * System-level prompts, sent in ascending `priority` order (entries of equal priority keep the order given).
+   * `stability` says how long an entry's text stays the same; an entry without one is a `turn` entry.
+   */
+  systemPrompts?: Array<{ content: string; priority?: number; source?: string; stability?: SystemPromptStability }>;
+  /**
+   * Asks the chat template to send the leading run of fixed system entries (`persona` or `conversation`, none of
+   * them blank) apart from the rest, for a target in the Anthropic family: on the `anthropic` provider as a text
+   * part that carries a cache marker (`ttl: '1h'` gives it a one-hour lifetime), followed by the rest as a plain
+   * system string; on OpenRouter with an `anthropic/` model as two system strings, which that provider marks.
+   * The text and its order are unchanged: the system messages joined with a blank line are the single string sent
+   * without this field. Unset, or on any other target, the system text is that single string. The GMI sets it per
+   * model hop.
+   */
+  systemCacheMarker?: { ttl?: '5m' | '1h' };
   /** Conversation history messages, typically an array of `Message` objects. */
   conversationHistory?: Message[]; // Using Message type (aliased ConversationMessage)
   /**
@@ -149,7 +170,36 @@ export interface PromptComponents {
   retrievedContext?:
     | string
     | Array<{ source: string; content: string; relevance?: number; type?: string }>;
-  /** Assembled cognitive memory context (personality-affected, token-budgeted). Merged with retrievedContext by the prompt template. */
+  /**
+   * The turn's cognitive memory block, set by the GMI: the text of the rendering the serving model's budget allows.
+   * PromptEngine counts it into the prompt's tokens and never summarises or truncates it; when the prompt must be
+   * reduced, only `retrievedContext` is. After the budget step it is placed before `retrievedContext`, joined to it
+   * with `\n\n---\n\n` (as the first entry, with `source: 'cognitive_memory'`, when `retrievedContext` is a list).
+   * The GMI sets it only on an engine whose `acceptsMemoryContextText` is true; on any other it joins the block in
+   * front of `retrievedContext`.
+   */
+  memoryContextText?: string;
+  /**
+   * The host's note for this reply (`AgentOSInput.applicationNote`), set by the GMI on each request of the turn. The
+   * templates send it first in the application note of the newest user message, before the memory block and the other
+   * retrieved context, joined to them with `\n\n---\n\n`. PromptEngine counts it into the prompt's tokens with the
+   * user's message, never into the retrieved context's share, and never summarises, truncates or drops it. An engine
+   * that does not read it sends no host note.
+   */
+  applicationNote?: string;
+  /**
+   * The tokens of what the request carries beside this prompt, or has written into it after it is built, so the
+   * engine cannot count them: tool schemas sent as a request parameter, a response schema's payload, other request
+   * parameters, a system message the caller adds to the built prompt. PromptEngine holds the prompt to the model's
+   * budget less this figure: it reduces the earlier history and `retrievedContext` to fit what is left, and writes
+   * the `TOKEN_BUDGET_EXCEEDED_POST_OPT` warning when the parts it never reduces are over it. The shares of the
+   * budget (history, retrieved context) stay shares of the model's whole budget. `estimateFixedPromptTokens` counts
+   * it, as a part nothing reduces. Unset, not a finite number, or not above 0, nothing is reserved. The GMI sets it
+   * per model hop, in the engine's own estimate (`estimateTokenCount`); an engine that does not read it reserves
+   * nothing.
+   */
+  reservedTokens?: number;
+  /** Assembled cognitive memory context (personality-affected, token-budgeted). Not read by PromptEngine: the GMI passes its text as `memoryContextText`. */
   assembledMemoryContext?: import('../../cognition/memory/core/types.js').AssembledMemoryContext;
   /** Task-specific data or parameters that need to be included in the prompt. */
   taskSpecificData?: Record<string, unknown>;
@@ -167,6 +217,14 @@ export interface ModelTargetInfo {
   modelId: string;
   /** Identifier of the provider hosting the model (e.g., "openai", "ollama"). */
   providerId: string;
+  /**
+   * True when the request is written by the built-in provider `providerId` names, so what that provider leaves out of
+   * its request is not counted: the provider is called directly (a GMI without a completion gateway), or through a
+   * gateway that says so (`CompletionGateway.requestWrittenByProvider`, which the gateway of `createCompletionGateway`
+   * answers true). Absent or false, the engine counts what the request may carry: an assistant message's tool calls
+   * whole, Gemini's `thoughtSignature` included, on every provider.
+   */
+  requestWrittenByProvider?: boolean;
   /** Maximum context length in tokens supported by the model. */
   maxContextTokens: number;
   /**
@@ -231,6 +289,22 @@ export type FormattedPrompt =
     };
 
 /**
+ * The conversation history a prompt left out to fit its token budget: the
+ * oldest messages before the turn being answered, dropped with no summary in
+ * their place. The caller's history still holds them.
+ */
+export interface PromptHistoryOmission {
+  /** How many history messages the prompt left out. */
+  messages: number;
+  /**
+   * Their tokens as the prompt engine's budget counts them (the content, any
+   * thinking the model would receive, and five tokens a message), an estimate
+   * rather than the provider's count.
+   */
+  tokens: number;
+}
+
+/**
  * Comprehensive result object returned by prompt construction, containing
  * the formatted prompt, metadata, issues encountered, and optimization information.
  * @interface PromptEngineResult
@@ -265,6 +339,12 @@ export interface PromptEngineResult {
     summarizedComponents?: string[]; // List of component names that were summarized
     removedComponents?: string[]; // List of components entirely removed
     addedContextualElementIds?: string[]; // IDs of contextual elements incorporated
+    /**
+     * The history messages the prompt left out with no summary in their place,
+     * when it left any out; a history the utility AI summarized is listed in
+     * `summarizedComponents` instead.
+     */
+    historyOmitted?: PromptHistoryOmission;
   };
   /** Performance metrics and metadata related to the prompt construction process. */
   metadata: {
@@ -275,6 +355,17 @@ export interface PromptEngineResult {
     totalSystemPromptsApplied: number;
     historyMessagesIncluded: number;
     ragContextTokensUsed?: number; // Tokens from retrievedContext
+    /**
+     * PromptEngine's own counts, by its token estimate: the memory block (`memoryContextText`, never reduced) and the
+     * other retrieved context (`retrievedContext`) before and after the budget step.
+     */
+    contextTokens?: { memory: number; otherBefore: number; otherAfter: number };
+    /**
+     * How the chat template divided the system entries: how many lead the prompt as fixed entries (`fixedEntries`),
+     * how many follow (`restEntries`), and whether the fixed part went out as a text part with a cache marker
+     * (`marked`). Set for the `openai_chat` template only.
+     */
+    systemSplit?: { fixedEntries: number; restEntries: number; marked: boolean };
     [key: string]: unknown; // For other arbitrary metadata
   };
   /** An optional cache key if the result was retrieved from or stored in a cache. */
@@ -480,6 +571,14 @@ export interface IPromptEngineUtilityAI {
  */
 export interface IPromptEngine {
   /**
+   * True when the engine reads `PromptComponents.memoryContextText`, as PromptEngine does. The GMI hands the memory
+   * block to such an engine on its own, and to an engine without this flag joined in front of `retrievedContext`
+   * with `\n\n---\n\n`, as it did before the field existed, so an engine that reads only `retrievedContext` still
+   * sends the block.
+   */
+  readonly acceptsMemoryContextText?: boolean;
+
+  /**
    * Initializes the PromptEngine with its configuration and an optional utility AI service.
    * This method must be called successfully before any prompt construction.
    *
@@ -531,6 +630,33 @@ export interface IPromptEngine {
     executionContext?: Readonly<PromptExecutionContext>,
     templateName?: string
   ): Promise<PromptEngineResult>;
+
+  /**
+   * Estimates the tokens of the parts of a prompt that the engine never reduces to fit a model's budget, counted as
+   * the engine counts them when it builds the prompt. For PromptEngine these are the system prompts, `userInput`, the
+   * current turn's messages, the tools, the application note beside a memory block (its frame line, and the host's
+   * note when the turn has one), the labels a list of retrieved context puts on the memory entry, and the components'
+   * `reservedTokens`; the memory block, the other retrieved context and the history before the turn are left out.
+   *
+   * The GMI holds a turn's memory block to what this figure and what the hop's request carries beside the prompt
+   * (the tool schemas it sends, a response schema's instruction or payload, a forwarded response format and the
+   * passthrough parameters) leave of the model's context, since the block is never reduced either. It calls the
+   * method with components that carry no `reservedTokens` and adds that count itself, then passes the count as
+   * `reservedTokens` when the prompt is built. It reads the engine's count of a block's token through
+   * `estimateTokenCount`, so the block fits there by this engine's count. An engine without the method gets no such
+   * bound: its block is sized by the model's retrieved-context share alone.
+   *
+   * @async
+   * @param {Readonly<PromptComponents>} components - The prompt's components, as `constructPrompt` takes them.
+   * @param {Readonly<ModelTargetInfo>} modelTargetInfo - The model the prompt is built for.
+   * @param {Readonly<PromptExecutionContext>} [executionContext] - The turn's execution context.
+   * @returns {Promise<number>} The tokens of the fixed parts: a finite number of at least 0.
+   */
+  estimateFixedPromptTokens?(
+    components: Readonly<PromptComponents>,
+    modelTargetInfo: Readonly<ModelTargetInfo>,
+    executionContext?: Readonly<PromptExecutionContext>
+  ): Promise<number>;
 
   /**
    * Evaluates whether a given set of `ContextualPromptElementCriteria` is satisfied by the current

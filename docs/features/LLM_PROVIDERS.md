@@ -54,21 +54,21 @@ AgentOS abstracts LLM access behind a unified [`IProvider`](https://github.com/f
 | Provider | Env Var | Default Model | Streaming | Tool Calling | Vision | Embedding | Default model's price (input / output, USD per 1M tokens) |
 |----------|---------|---------------|-----------|--------------|--------|-----------|-----------|
 | **OpenAI** | `OPENAI_API_KEY` | `gpt-4o` | Yes | Yes | Yes | Yes | $2.50 / $10.00 |
-| **Anthropic** | `ANTHROPIC_API_KEY` | `claude-sonnet-4-6` | Yes | Yes | Yes | No | $3.00 / $15.00 |
+| **Anthropic** | `ANTHROPIC_API_KEY` | `claude-sonnet-5-5` | Yes | Yes | Yes | No | $2.00 / $10.00 |
 | **Gemini** | `GEMINI_API_KEY` | `gemini-2.5-flash` | Yes | Yes | Yes | Yes | $0.30 / $2.50 |
 | **Groq** | `GROQ_API_KEY` | `llama-3.3-70b-versatile` | Yes | Yes | No | No | Enterprise contracts only |
 | **Together** | `TOGETHER_API_KEY` | `meta-llama/Llama-3.3-70B-Instruct-Turbo` | Yes | Yes | No | No | $1.04 / $1.04 |
 | **Mistral** | `MISTRAL_API_KEY` | `mistral-large-latest` | Yes | Yes | No | Yes | $0.50 / $1.50 |
 | **xAI** | `XAI_API_KEY` | `grok-2` | Yes | Yes | Yes | No | Not on xAI's model list |
-| **OpenRouter** | `OPENROUTER_API_KEY` | `openai/gpt-4o` | Yes | Yes | Yes* | Yes* | $2.50 / $10.00 |
+| **OpenRouter** | `OPENROUTER_API_KEY` | `openai/gpt-4o-mini` | Yes | Yes | Yes* | Yes* | $0.15 / $0.60 |
 | **Requesty** | `REQUESTY_API_KEY` | `openai/gpt-4o` | Yes | Yes | Yes* | Yes* | $2.50 / $10.00 |
 | **Opper** | `OPPER_API_KEY` | `gpt-4o` | Yes | Yes | Yes* | Yes* | $2.50 / $10.00 |
 | **LiteLLM** | _(none read; pass `apiKey`)_ | _(none; pass `model`)_ | Yes | Yes* | Yes* | Yes* | Your proxy's upstream prices |
 | **Ollama** | `OLLAMA_BASE_URL` | `llama3.2` | Yes | Partial | Model-dep. | Yes | Free |
-| **Claude Code CLI** | _(PATH detection)_ | `claude-sonnet-4-6` | Yes | Yes | Yes | No | Free* |
+| **Claude Code CLI** | _(PATH detection)_ | `claude-sonnet-5-5` | Yes | Yes | Yes | No | Free* |
 | **Gemini CLI** | _(PATH detection)_ | `gemini-3.5-flash` | Yes | Partial** | Yes | No | Free* |
 
-Prices are the vendors' list prices, read on 2026-10-12; [Prices and Cost Reporting](#prices-and-cost-reporting) links each source.
+Prices are the vendors' list prices, read on 2026-10-12 (OpenRouter's on 2026-11-11); [Prices and Cost Reporting](#prices-and-cost-reporting) links each source.
 
 *CLI providers use your existing subscription — $0 per token.
 **Gemini CLI tool calling uses XML prompt-based parsing (less reliable than native API tool calling).
@@ -104,7 +104,7 @@ import { agent } from '@framers/agentos';
 
 const myAgent = agent({
   provider: 'anthropic',
-  model: 'claude-sonnet-4-5-20250929',
+  model: 'claude-sonnet-5-5',
 });
 ```
 
@@ -190,7 +190,7 @@ import { agent } from '@framers/agentos';
 
 const writer = agent({
   provider: 'anthropic',
-  model: 'claude-sonnet-4-5-20250929',
+  model: 'claude-sonnet-5-5',
   apiKey: process.env.ANTHROPIC_API_KEY, // optional override
 });
 ```
@@ -249,7 +249,7 @@ the turn holds for it too. The other keys, such as `max_tokens` or
 ```
 Primary provider (e.g., Anthropic)
   ↓ fails with a retryable error
-OpenAI gpt-5.6-sol               (if OPENAI_API_KEY is set)
+OpenAI gpt-6.2-sol               (if OPENAI_API_KEY is set)
   ↓ fails
 OpenRouter openai/gpt-5.6-sol    (if OPENROUTER_API_KEY is set)
   ↓ fails
@@ -260,8 +260,10 @@ Error returned to caller
 
 The auto-built chain ([`buildFallbackChain()`](https://github.com/framerslab/agentos/blob/master/src/api/generateText.ts))
 takes these legs in this order, each when its key is set, and leaves out the
-primary's own provider: OpenAI `gpt-5.6-sol`, Anthropic `claude-sonnet-5-5`
-(effort `low`, 1024 tokens of output headroom), OpenRouter
+primary's own provider: OpenAI `gpt-6.2-sol`, Anthropic `claude-sonnet-5-5`
+(effort `low`, 1024 tokens of output headroom; `claude-sonnet-5` for a call
+whose `toolChoice` forces a tool, `'required'` or a named function, since
+Sonnet 5.5 refuses a forced `tool_choice` and would be sent `auto`), OpenRouter
 `openai/gpt-5.6-sol`, and Gemini `gemini-3.1-pro-preview` (effort `low`, 1024
 tokens of output headroom). Every leg runs with prompt caching off
 (`cache: false`). Ollama is not in the auto-built chain; list it in
@@ -277,10 +279,10 @@ import { agent } from '@framers/agentos';
 
 const myAgent = agent({
   provider: 'anthropic',
-  model: 'claude-sonnet-4-5-20250929',
+  model: 'claude-sonnet-5-5',
   // Ordered fallback chain — each entry can override the model.
   fallbackProviders: [
-    { provider: 'openrouter', model: 'anthropic/claude-sonnet-4-5-20250929' },
+    { provider: 'openrouter', model: 'anthropic/claude-sonnet-5.5' },
     { provider: 'ollama',     model: 'llama3.2' },
   ],
   onFallback: (err, next) => {
@@ -319,21 +321,21 @@ Every provider reports each call's token usage. Whether the result also carries 
 
 Prices for a host: `openAIModelPricing(modelId)` and `anthropicModelPricing(modelId)`, exported from `@framers/agentos/safety/runtime` and from the package root with the types `OpenAIModelPrice` and `AnthropicModelPrice`, give a spend guard a call's list price in USD per 1K tokens before the call is made, without loading a provider: `{ input, output, cachedInput? }` for OpenAI, `cachedInput` being the cached-input rate [OpenAI's pricing page](https://developers.openai.com/api/docs/pricing) lists for the model (absent where it lists none, for the pro models, or no longer lists the model; such a model's cache reads are billed at `input`), and `{ input, output, cacheRead, cacheWrite, cacheWriteOneHour, longContext? }` for Claude, `cacheWrite` and `cacheWriteOneHour` being the 5-minute and 1-hour prompt-cache writes at 1.25x and 2x the input rate. `modelPricing(providerId, modelId)` reads both tables, and a table a host registers for any other provider with `registerModelPricing()`, in one shape in USD per million tokens with every tier a request can reach; `estimateMaxCallCostUSD()` bounds a call's cost with it ([Pricing a call before it is sent](../safety/SAFETY_PRIMITIVES.md#pricing-a-call-before-it-is-sent)). `anthropicModelPricing` resolves an exact catalog id, a dated snapshot of a bare id (`claude-sonnet-5-5-20261001`) and the bare alias of a dated row (`claude-opus-4-5`), and answers `undefined` for any other id (`claude-opus-4`, `claude-sonnet-4`, `claude`), never a prefix guess; a retired snapshot (`claude-opus-4-20250514`) prices by its exact id alone. `longContext` is present on a model priced by prompt length (Claude Haiku 5.5: `{ fromTokens: 100000, input, output, cacheRead, cacheWrite, cacheWriteOneHour }`) and names the prompt size above which its long `input`, `output` and `cacheRead` rates apply; `estimateAnthropicCostUSD` bills a response whose prompt, cached tokens included, is over that size at the same long rates.
 
-The list prices of the default text models, in USD per 1M tokens, as each vendor's page gave them on 2026-10-12. Each vendor's other models cost more or less; the linked pages list them.
+The list prices of the default text models, in USD per 1M tokens, as each vendor's page gave them on 2026-10-12 (OpenRouter's on 2026-11-11, Anthropic's on 2026-11-18). Each vendor's other models cost more or less; the linked pages list them.
 
 | Provider | Default text model | Input | Output | Source |
 |----------|--------------------|-------|--------|--------|
 | Ollama | `llama3.2` | 0 | 0 | Runs on your machine |
-| Claude Code CLI | `claude-sonnet-4-6` | 0 | 0 | Uses your existing subscription |
+| Claude Code CLI | `claude-sonnet-5-5` | 0 | 0 | Uses your existing subscription |
 | Gemini CLI | `gemini-3.5-flash` | 0 | 0 | Uses your existing subscription |
+| OpenRouter | `openai/gpt-4o-mini` | $0.15 | $0.60 | [OpenRouter: GPT-4o-mini](https://openrouter.ai/openai/gpt-4o-mini) |
 | Gemini | `gemini-2.5-flash` | $0.30 ($1.00 for audio) | $2.50, thinking included | [Gemini API pricing](https://ai.google.dev/gemini-api/docs/pricing) |
 | Mistral | `mistral-large-latest` (Mistral Large 3) | $0.50 | $1.50 | [Mistral Large 3](https://docs.mistral.ai/models/mistral-large-3-25-12) |
 | Together | `meta-llama/Llama-3.3-70B-Instruct-Turbo` | $1.04 | $1.04 | [Together AI pricing](https://www.together.ai/pricing) |
+| Anthropic | `claude-sonnet-5-5` | $2.00 | $10.00 | [Anthropic pricing](https://platform.claude.com/docs/en/about-claude/pricing) |
 | OpenAI | `gpt-4o` | $2.50 | $10.00 | [OpenAI pricing](https://developers.openai.com/api/docs/pricing) |
-| OpenRouter | `openai/gpt-4o` | $2.50 | $10.00 | [OpenRouter: GPT-4o](https://openrouter.ai/openai/gpt-4o) |
 | Requesty | `openai/gpt-4o` | $2.50 | $10.00 | [Requesty model list](https://router.requesty.ai/v1/models) |
 | Opper | `gpt-4o` | $2.50 | $10.00 | [Opper: GPT-4o](https://opper.ai/openai/gpt-4o) (read 2026-11-05) |
-| Anthropic | `claude-sonnet-4-6` | $3.00 | $15.00 | [Anthropic pricing](https://platform.claude.com/docs/en/about-claude/pricing) |
 | Groq | `llama-3.3-70b-versatile` | On request | On request | [Groq models](https://console.groq.com/docs/models): enterprise contracts only ([Groq](#groq)) |
 | xAI | `grok-2` | Not listed | Not listed | [xAI models](https://docs.x.ai/developers/models) ([xAI](#xai-grok)) |
 | LiteLLM | none; pass `model` | Your proxy's upstream | Your proxy's upstream | |
@@ -392,22 +394,53 @@ request. See [Cost Optimization](../safety/COST_OPTIMIZATION.md) for the full gu
 
 ### OpenAI
 
-```bash
-export OPENAI_API_KEY=sk-...
+Every OpenAI client in AgentOS accepts a comma-separated `OPENAI_API_KEY`. This includes Chat Completions, Responses, vision, translation, embeddings, images, speech synthesis, and transcription, including Realtime.
+
+```dotenv
+OPENAI_API_KEY=<credited key>,<paid key>
+AGENTOS_KEY_POOL_STRATEGY_OPENAI=ordered
 ```
 
-| Model | Context | Vision | Tool Calling | Notes |
-|-------|---------|--------|-------------|-------|
-| `gpt-6-astra` | 1.05M | Yes | Yes | Most capable GPT ($10/$50 per MTok) |
-| `gpt-6-sol` | 1.05M | Yes | Yes | GPT-6 at $2/$10 per MTok |
-| `gpt-6-luna` | 1.05M | Yes | Yes | Cheapest GPT-6 ($0.10/$0.50 per MTok) |
-| `gpt-5.6-sol` | 1.05M | Yes | Yes | GPT-5.6 flagship ($4/$20 per MTok) |
-| `gpt-4o` | 128K | Yes | Yes | Accepts `temperature` |
-| `gpt-4o-mini` | 128K | Yes | Yes | Fast, cheap |
-| `gpt-image-2.5-flare` | n/a | n/a | n/a | Image generation only: the `generateImage()` default |
-| `gpt-image-2.5-sunburst` | n/a | n/a | n/a | Image editing: the `editImage()`, `variateImage()` and `transferStyle()` default |
+`ordered` selects the first usable key. Put credited keys first and the paid key last. A key failure moves the request to the next usable key. See [all OpenAI clients and key rotation](../KEY_ROTATION.md#openai-keys-in-cost-order).
 
-The GPT-5, GPT-6 and o-series models reject `temperature` and `top_p` and require `max_completion_tokens`; the provider handles both. Streamed and non-streamed calls follow one routing rule. The provider sends a call to the Responses API when it goes to a Responses-only model (the `-pro` models, the codex models, `gpt-5.6-cyber` and the deep-research models), when it is a GPT-6 call carrying function tools, or when it is a GPT-5 call carrying function tools and an `effort`; everything else goes to Chat Completions. OpenAI serves GPT-6 tool calls only through Responses (Chat Completions accepts them from Sol and Luna only with `reasoning_effort: "none"`). On the Responses path, `responseFormat` travels as `text.format`, images in user turns and tool results travel as `input_image`, and a streamed call reports its usage on the final chunk. A message part Responses cannot carry, such as audio, fails a call that has no Chat Completions route with `RESPONSES_UNMAPPABLE_CONTENT`. OpenAI retires `o1`, `o1-pro`, `o3-mini` and `o4-mini` on 2026-10-23, and `o3` and `o3-pro` on 2026-12-11.
+| Model | Context | Vision | Tool Calling | Price (input / cached input / output, USD per 1M tokens) | Notes |
+|-------|---------|--------|-------------|------|-------|
+| `gpt-6.2-astra` | 1.05M | Yes | Yes | $8.00 / $0.40 / $40.00 | OpenAI's most capable model; always reasons |
+| `gpt-6.2-sol` | 1.05M | Yes | Yes | $2.00 / $0.10 / $10.00 | The current Sol; always reasons. The judge default and the fallback chain's OpenAI leg |
+| `gpt-6.1-terra` | 1.05M | Yes | Yes | $1.00 / $0.05 / $5.00 | |
+| `gpt-6-luna` | 1.05M | Yes | Yes | $0.10 / $0.01 / $0.50 | The cheapest current model, for small, high-volume jobs |
+| `gpt-6-astra` | 1.05M | Yes | Yes | $10.00 / $1.00 / $50.00 | The previous Astra; `gpt-6.2-astra` costs a fifth less |
+| `gpt-6-sol` | 1.05M | Yes | Yes | $2.00 / $0.20 / $10.00 | |
+| `gpt-6.1-sol` | 1.05M | Yes | Yes | $2.00 / $0.10 / $10.00 | |
+| `gpt-5.6-sol` | 1.05M | Yes | Yes | $4.00 / $0.40 / $20.00 | A promotional rate until 2026-11-30; `gpt-6.2-sol` costs half |
+| `gpt-4o` | 128K | Yes | Yes | $2.50 / $1.25 / $10.00 | The `provider: 'openai'` default. Takes `temperature` and has no reasoning step. Deprecated: its snapshots end 2027-01-14 |
+| `gpt-4o-mini` | 128K | Yes | Yes | $0.15 / $0.075 / $0.60 | The cheap default. Deprecated: its snapshot ends 2027-01-14 |
+| `gpt-4.1` | 1M | Yes | Yes | $2.00 / $0.50 / $8.00 | Deprecated: its snapshot ends 2027-01-14 |
+| `gpt-4.1-mini` | 1M | Yes | Yes | $0.40 / $0.10 / $1.60 | Deprecated: its snapshot ends 2027-01-14 |
+| `gpt-image-2.5-flare` | n/a | n/a | n/a | n/a | Image generation only: the `generateImage()` default |
+| `gpt-image-2.5-sunburst` | n/a | n/a | n/a | n/a | Image editing: the `editImage()`, `variateImage()` and `transferStyle()` default |
+
+Prices are OpenAI's standard tier for a prompt of 272,000 input tokens or fewer ([pricing](https://developers.openai.com/api/docs/pricing), read 2026-11-17). Over 272,000 prompt tokens a call to a 1.05M-context model bills its whole input at twice these rates and its output at one and a half times. From GPT-5.6 on, a prompt-cache write bills at 1.25 times the input rate for the default 30-minute lifetime and 2.5 times for the 12-hour one. The GPT-5, GPT-6 and o-series models bill their reasoning tokens as output, so a call moved from `gpt-4o` to one of them can cost more than the rates suggest.
+
+| Ends on | Models | Model to use instead |
+|---------|--------|---------------------|
+| Shut down 2026-02-17 | `chatgpt-4o-latest` | `gpt-6.2-sol` |
+| Shut down 2026-08-10 | `gpt-5.3-chat-latest` | `gpt-6.2-sol` |
+| Shut down 2026-10-23 | `o1`, `gpt-4`, `gpt-4-turbo`, `gpt-4o-2024-05-13` | `gpt-6.2-sol` |
+| Shut down 2026-10-23 | `o1-pro` | `gpt-6.2-astra` |
+| Shut down 2026-10-23 | `o3-mini`, `o4-mini`, `gpt-4.1-nano`, `gpt-3.5-turbo` | `gpt-6-luna` |
+| 2026-12-11 | `gpt-5`, `o3` | `gpt-6.2-sol` |
+| 2026-12-11 | `gpt-5-mini`, `gpt-5-nano` | `gpt-6-luna` |
+| 2026-12-11 | `gpt-5-pro`, `o3-pro` | `gpt-6.2-astra` |
+| 2027-01-14 | the dated snapshots of `gpt-4o` and `gpt-4.1` | `gpt-6.2-sol` |
+| 2027-01-14 | the dated snapshots of `gpt-4o-mini` and `gpt-4.1-mini` | `gpt-6-luna` |
+| 2027-04-01 | `gpt-5.1` | `gpt-6.2-sol` |
+
+The days are from OpenAI's [deprecations page](https://developers.openai.com/api/docs/deprecations), read 2026-11-17, and the model to use instead is the current model that does the job for the least money (the page names `gpt-5.6-sol` for the shut-down chat models; its successor `gpt-6.2-sol` costs half). On OpenAI's own endpoint the provider refuses a call to a shut-down model before it sends anything, with an `OpenAIProviderError` whose code is `MODEL_RETIRED` (HTTP status 404 and OpenAI code `model_not_found`, as OpenAI's own answer carries) and whose message names that model, and leaves shut-down models out of `listAvailableModels()`. A model whose day is still to come is served until that day. `openAIModelShutdown(model)` returns a model's row (`state` `shut-down` or `scheduled`, `shutdownOn`, `replacement`, `source`), `OPENAI_MODEL_SHUTDOWNS` holds every row, and both are exported from `@framers/agentos`. The check reads the model the request names, so a `customModelParams.model` override is checked, routed and shaped as that model. A gateway set as `baseURL` keeps its own catalog, so a call through it is sent as written.
+
+The GPT-5, GPT-6 and o-series models reject `temperature` and `top_p` and require `max_completion_tokens`; the provider handles both. `gpt-6.2-sol`, `gpt-6.2-astra` and `gpt-6-luna` also refuse `stop` and any `presencePenalty` or `frequencyPenalty` but 0 on Chat Completions (HTTP 400, probed 2026-11-17), so the provider sends no GPT-6 model either and a call answers in full; a dropped stop sequence writes a debug line (`llm.option_ignored`, reason `stop_sequences`). On the Responses API an `effort` of `max` reaches `gpt-6.2-sol` and `gpt-6.2-astra` as `max` (Chat Completions takes `xhigh` at most), a cap under 16 output tokens is sent as 16 (the least `max_output_tokens` Responses takes), and `promptCacheRetention` `'24h'` or `'30m'` reaches both models and `gpt-6-luna` (`'in_memory'` is dropped: they refuse it). Streamed and non-streamed calls follow one routing rule. The provider sends a call to the Responses API when it goes to a Responses-only model (the `-pro` models, the codex models, `gpt-5.6-cyber` and the deep-research models) or when it is a GPT-5 or GPT-6 call carrying function tools, in `tools` or in a `customModelParams.tools` override, with or without an `effort`; everything else goes to Chat Completions. Chat Completions refuses function tools for these models unless `reasoning_effort` is `"none"`, and a call that names no effort runs at the model's default: `gpt-5.6-sol`, whose default is `medium` ([model page](https://developers.openai.com/api/docs/models/gpt-5.6-sol)), answers a tool call there with no `reasoning_effort` key with HTTP 400 "Function tools with reasoning_effort are not supported for gpt-5.6-sol in /v1/chat/completions. To use function tools, use /v1/responses or set reasoning_effort to 'none'." `gpt-5.5` defaults to `medium` too ([model page](https://developers.openai.com/api/docs/models/gpt-5.5)). Every GPT-5 model page (one per id at `https://developers.openai.com/api/docs/models/{id}`, listed on [Models](https://developers.openai.com/api/docs/models)) lists `v1/responses` as supported (read 2026-11-21), and the provider never sends `"none"` in its place. A fallback leg to a GPT-5 model carries no effort unless it pins one, so its tool calls take this route too. The route follows the model id on OpenAI's endpoint and on a `baseURL` alike, since a proxy in front of OpenAI meets the same refusal on Chat Completions, so a gateway that serves these models by their OpenAI ids must also serve `/responses`. On the Responses path, `responseFormat` travels as `text.format`, images in user turns and tool results travel as `input_image`, PDF `file` parts in user turns travel as `input_file` with their `file_id`, `filename` and `file_data` ([file inputs](https://developers.openai.com/api/docs/guides/pdf-files)), a `customModelParams.messages` override is what `input` is built from (the body carries no `messages` key), and a streamed call reports its usage on the final chunk. Responses takes no `stop`, no presence or frequency penalty and no message `name` (an input message is `content`, `role`, `phase` and `type`: [create a response](https://developers.openai.com/api/reference/resources/responses/methods/create)), so a call routed there that sets them, as options or as the `customModelParams` keys `stop`, `presence_penalty` and `frequency_penalty`, is answered without them and writes a debug line (`llm.option_ignored`, reason `stop_sequences`, `penalties` or `message_name`). The body that reference lists has no `seed`, `n`, `logit_bias` or `logprobs` either: those `customModelParams` keys are left off a Responses body too (reason `chat_only_param`). A chat output limit in `customModelParams` (`max_completion_tokens`, `max_tokens`) goes as `max_output_tokens`, and one under 16 goes as 16, which a call's [spend bound](../safety/COST_OPTIMIZATION.md#a-spend-budget-for-a-run-of-calls) counts. A `customModelParams.messages` override with an entry that is not a message object is refused with `RESPONSES_UNMAPPABLE_CONTENT`. A call that leaves `store` out goes there with `store: false` ([OpenAI response storage](../getting-started/HIGH_LEVEL_API.md#openai-response-storage)). A result marked `failed` throws `RESPONSES_FAILED`, whatever text it holds, with the usage it reported in `details.usage`. A streamed one throws only while no text, refusal or tool call has gone out: a stream that fails after one went out ends with a final chunk that carries the error (`error.type` `response_failed`) and that usage instead, so the partial answer stays with the caller. A non-streamed one whose error code is retryable (`server_error`, `rate_limit_exceeded`, `vector_store_timeout`) comes with a 200 and is sent again while the call has attempts left, as a 5xx is, and the provider reports that attempt as the success its status was; the usage it reported, priced as its own request, is added to the result the call returns, or to the error it ends with in `details.usage` (an answer with no output items among them, whose `INVALID_RESPONSE` carries its body with `usage` in the provider's form), so two requests each below the long-context threshold are never priced as one above it. One marked `failed` with `rate_limit_exceeded` rests its pooled key as a 429 does, and the retry goes out with the key the pool draws next: a usable one, or, when every key rests, the one whose rest ends soonest ([Key rotation](../KEY_ROTATION.md)). A message part Responses cannot carry, such as audio, fails a call that has no Chat Completions route (a Responses-only model, a GPT-5 or GPT-6 tool call) with `RESPONSES_UNMAPPABLE_CONTENT`, before anything is sent. OpenAI shut down `o1`, `o1-pro`, `o3-mini` and `o4-mini` on 2026-10-23 and ends `o3` and `o3-pro` on 2026-12-11 (the table above).
+
+When the model refuses a request, OpenAI's response carries a refusal message ([refusals](https://developers.openai.com/api/docs/guides/structured-outputs#refusals-with-structured-outputs)). On Chat Completions it is `message.refusal`, which the guide's example shows beside `finish_reason: "stop"`, and a stream sends it as `delta.refusal` ([chunk reference](https://developers.openai.com/api/reference/resources/chat/subresources/completions/streaming-events)). On the Responses API it is a message content part of type `refusal`, which the guide's example shows in a `completed` response, and a stream sends it in `response.refusal.delta` events ([streaming events](https://developers.openai.com/api/reference/resources/responses/streaming-events)). The provider keeps the message on both paths, streamed or not, in the choice's `refusal` field, beside the finish reason OpenAI gave (`stop` for a whole refusal). The field is set only when the model refused, so it is what tells a refusal from an empty answer. A Responses `refusal` part with an empty message is a refusal too, its `refusal` the empty string. So is a Chat Completions `refusal` field holding the empty string, whole or streamed; an empty one beside text or tool calls holds no refusal, and the answer is that text or those calls. When the answer also holds function calls, the choice keeps the finish reason `tool_calls` beside the message, and `generateText`, `streamText` and a GMI turn end the call on the refusal without running them. A Chat Completions stream that ends inside a refusal message, an empty one included, before a chunk that finishes the answer ends with an error chunk (`stream_truncated`), as a Responses stream cut before its terminal event does. A refusal the output cap cut off (`finish_reason: "length"`, or an `incomplete` response for `max_output_tokens`) keeps finish reason `length`, and `refusal` holds the piece that came: the guide's examples check for an incomplete response before they look for a refusal ([structured outputs](https://developers.openai.com/api/docs/guides/structured-outputs)). A streamed answer sends each piece in a chunk's `refusalDelta`, never in `responseTextDelta`, and the chunk that reports the finish reason holds the whole message. On a Responses stream the terminal response decides whether the answer holds a refusal and what it says, as the same response read whole does; the refusal deltas decide only when the terminal response carries no output. `generateText` returns the message in `refusal`, beside `finishReason: 'stop'` and an empty `text`. A refusal the cap cut off is a cut answer there: `finishReason: 'length'`, the piece that came in `refusal` and an empty `text`. `streamText` sends no text part for it, and its `finishReason` and `refusal` promises resolve to `'stop'` (or `'length'`) and the message. A refusal is returned as a result: the call does not throw, and nothing is sent to a fallback provider. An answer the model did not refuse has no `refusal` field. A Responses stream that fails after a piece of a refusal message went out ends with a final chunk that carries the error, as one that fails after text does. The providers built on the OpenAI provider (Groq, xAI, Together, Mistral, LiteLLM, MiniMax) keep a refusal message their endpoint sends in the same way.
 
 `usage.costUSD` prices the input as the [prompt-caching guide](https://developers.openai.com/api/docs/guides/prompt-caching) does: `cached_tokens` at the model's cached-input rate (gpt-6-sol $0.20 against $2 input per MTok), and on GPT-5.6 and later `cache_write_tokens` at 1.25x input for the 30-minute lifetime and 2.5x for the 12-hour one, by the Responses API's `cache_write_tokens_details` split (a usage without the split is priced as 30-minute writes, the lifetime a request with no cache setting writes with); the rest of `prompt_tokens` at the input rate. Over 272,000 prompt tokens on a model with long-context pricing, every input rate doubles. The 12-hour count reaches the usage as `cacheCreationExtendedInputTokens`.
 
@@ -422,20 +455,21 @@ export ANTHROPIC_API_KEY=sk-ant-...
 | Model | Context | Vision | Tool Calling | Notes |
 |-------|---------|--------|-------------|-------|
 | `claude-opus-5-5` | 1M | Yes | Yes | Recommended starting model ($4/$20 per MTok) |
-| `claude-fable-5-1` | 1M | Yes | Yes | Most capable ($10/$50 per MTok) |
+| `claude-fable-5-2` | 1M | Yes | Yes | Most capable ($8/$40 per MTok) |
+| `claude-fable-5-1` | 1M | Yes | Yes | Previous Fable ($10/$50 per MTok) |
 | `claude-sonnet-5-5` | 1M | Yes | Yes | Current Sonnet ($2/$10 per MTok) |
 | `claude-sonnet-5` | 1M | Yes | Yes | Near-Opus coding and agentic work ($2/$10 per MTok) |
 | `claude-opus-5` | 1M | Yes | Yes | Previous Opus ($5/$25 per MTok) |
-| `claude-sonnet-4-6` | 1M | Yes | Yes | Best value |
+| `claude-sonnet-4-6` | 1M | Yes | Yes | Previous Sonnet ($3/$15 per MTok) |
 | `claude-haiku-5-5` | 1M | Yes | Yes | Current Haiku ($0.10/$0.50 per MTok up to a 100K-token prompt) |
 | `claude-haiku-4-5-20251001` | 200K | Yes | Yes | Previous Haiku ($1/$5 per MTok) |
 | `claude-opus-4-5-20251101` | 200K | Yes | Yes | Legacy Opus, 64K output ($5/$25 per MTok) |
 
-Reasoning-default models (`claude-opus-5-5`, `claude-fable-5-1`, `claude-sonnet-5-5`, `claude-opus-5`, `claude-fable-5`, `claude-sonnet-5`, `claude-opus-4-8`, `claude-opus-4-7`) reject `temperature` and `top_p` with HTTP 400; the provider drops both automatically for these models and sends adaptive thinking when a thinking budget is requested. `claude-haiku-5-5` rejects any non-default `temperature`, `top_p` or `top_k` too, so the provider drops `temperature` and `top_p` for it as well; it thinks adaptively by default, so a thinking budget sends no `thinking` block there. The same fields passed through `customModelParams` are dropped too (`top_k` as well on Claude Haiku 5.5, whose migration guide says to remove it), with a one-time warning. A `customModelParams.model` replaces the model on the wire, and the provider shapes the request (sampling, thinking, effort, `max_tokens` and caching) for that model rather than the one given. Claude Opus 5.5, Claude Sonnet 5.5, Claude Mythos 5.1 and the Fable models also reject a forced `tool_choice`, so the provider sends `auto` for them; a schema request on these models takes the native JSON output format (`output_config.format`, see Tool Calling Support below) when the schema fits the format's limits, and the provider's own schema block in the system prompt when it does not. The provider sends a forced `tool_choice` to every other Claude model, so a schema the format cannot carry goes to it as a forced tool call (Claude Haiku 5.5 among them, probed on 2026-10-19). Anthropic retired `claude-opus-4-20250514` and `claude-sonnet-4-20250514` on 2026-06-15 (the API answers 404 for both; the catalog keeps them as `deprecated`); a schema request on those two ids takes the forced tool.
+Reasoning-default models (`claude-opus-5-5`, `claude-fable-5-2`, `claude-fable-5-1`, `claude-sonnet-5-5`, `claude-opus-5`, `claude-fable-5`, `claude-sonnet-5`, `claude-opus-4-8`, `claude-opus-4-7`) reject `temperature` and `top_p` with HTTP 400; the provider drops both automatically for these models and sends adaptive thinking when a thinking budget is requested. `claude-haiku-5-5` rejects any non-default `temperature`, `top_p` or `top_k` too, so the provider drops `temperature` and `top_p` for it as well; it thinks adaptively by default, so a thinking budget sends no `thinking` block there. The same fields passed through `customModelParams` are dropped too (`top_k` as well on Claude Sonnet 5.5 and Claude Haiku 5.5, whose migration guides say to remove it), with a one-time warning. A `customModelParams.thinking` in the manual form, `{ type: 'enabled', budget_tokens }`, is sent as `{ type: 'adaptive' }` to the models after Claude Sonnet 4.6 (Opus 4.7 and later, Sonnet 5 and later, Haiku 5.5, Fable and Mythos), which answer the manual form with HTTP 400, with a one-time warning; `effort` sets how much they think. Claude Sonnet 4.6 and older models get it as passed. A `customModelParams.model` replaces the model on the wire, and the provider shapes the request (sampling, thinking, effort, `max_tokens` and caching) for that model rather than the one given. Claude Opus 5.5, Claude Sonnet 5.5, Claude Mythos 5.1 and the Fable models also reject a forced `tool_choice`, so the provider sends `auto` for them. A text call that names Anthropic and no model and forces a tool (`toolChoice: 'required'` or a named function) runs on `claude-sonnet-5` instead of the default `claude-sonnet-5-5`, so the tool stays required: Claude Sonnet 5 takes a forced choice and costs the same ([Sonnet 5.5 migration guide](https://platform.claude.com/docs/en/models/sonnet-5-5/migration-guide#forced-tool-use)). The one exception is a call that also turns thinking on (a thinking budget, which goes out as adaptive thinking): Anthropic refuses thinking together with a forced `tool_choice`, so the provider sends `auto` with a one-time warning, and the model may answer without calling the tool. Leave thinking off on a call whose tool must run. A call that names one of these models keeps it, and gets `auto`. a schema request on these models takes the native JSON output format (`output_config.format`, see Tool Calling Support below) when the schema fits the format's limits, and the provider's own schema block in the system prompt when it does not. The provider sends a forced `tool_choice` to every other Claude model when thinking is off, so a schema the format cannot carry goes to it as a forced tool call (Claude Haiku 5.5 among them, probed on 2026-10-19); with thinking on, Anthropic refuses a forced `tool_choice`, so that schema goes in the system prompt instead. Anthropic retired `claude-opus-4-20250514` and `claude-sonnet-4-20250514` on 2026-06-15 (the API answers 404 for both; the catalog keeps them as `deprecated`); a schema request on those two ids takes the forced tool.
 
 Opus 5 and later, Sonnet 5 and later, Haiku 5.5, Fable and Mythos think by default. Pass `thinking: false` to turn thinking off: the provider sends `{ type: 'between_tools' }` on `claude-sonnet-5-5` and `{ type: 'disabled' }` on `claude-opus-5`, `claude-sonnet-5` and `claude-haiku-5-5`, and lowers `effort` to `high` on Sonnet 5.5, Opus 5 and Haiku 5.5, which turn thinking off only at that level or below; an `effort` passed through `customModelParams.output_config` is lowered the same way, and the rest of that `output_config` is sent as given. `claude-opus-5-5`, the Fable models and Mythos always think; `thinking: false` sends nothing there and logs a warning once. Older models think only when asked, so `thinking: false` leaves the field out. `effort` follows each model's ladder: `claude-opus-4-5` takes `low`, `medium` and `high`, `claude-opus-4-6` and `claude-sonnet-4-6` add `max`, and later models (`claude-haiku-5-5` among them) take all five levels; a level a model does not take is sent as `high`. `claude-haiku-4-5` takes no `effort`, so the provider leaves it out there. `generateObject` and `streamObject` take the same `thinking` and `effort` options and forward them unchanged; a structured call on a model that thinks by default needs `thinking: false` or room in `maxTokens` for the thinking.
 
-`usage.costUSD` prices cache reads at 0.1x the input price, except Claude Opus 5.5 and Claude Sonnet 5.5 (0.05x) and Claude Fable 5.1 (0.025x), and cache writes at 1.25x for the 5-minute TTL and 2x for the 1-hour TTL, read from the response's `cache_creation` split; a response without the split is priced as 5-minute writes, the TTL a `cache_control` without `ttl` writes with. The 1-hour count reaches the call's usage as `cacheCreationExtendedInputTokens` (`cacheCreationExtendedTokens` on a `generateText()` or `streamText()` result), so a spend budget that prices the tokens itself (a model the catalog lacks, priced at a host's row) prices the two TTLs apart.
+`usage.costUSD` prices cache reads at 0.1x the input price, except Claude Opus 5.5 and Claude Sonnet 5.5 (0.05x) and Claude Fable 5.2 and 5.1 (0.025x), and cache writes at 1.25x for the 5-minute TTL and 2x for the 1-hour TTL, read from the response's `cache_creation` split; a response without the split is priced as 5-minute writes, the TTL a `cache_control` without `ttl` writes with. The 1-hour count reaches the call's usage as `cacheCreationExtendedInputTokens` (`cacheCreationExtendedTokens` on a `generateText()` or `streamText()` result), so a spend budget that prices the tokens itself (a model the catalog lacks, priced at a host's row) prices the two TTLs apart.
 
 A call on the anthropic provider is sent to `ANTHROPIC_BASE_URL` when it is set (`https://api.anthropic.com` form, without `/v1`, as Anthropic's own SDKs read it), after the call's own `baseUrl` and the global default's, as `OPENAI_BASE_URL` routes the openai provider. A value with surrounding whitespace is read trimmed, trailing slashes are dropped before `/v1/messages` is appended, and an empty or whitespace-only value is unset.
 
@@ -532,15 +566,33 @@ import { agent } from '@framers/agentos';
 
 const myAgent = agent({
   provider: 'openrouter',
-  model: 'anthropic/claude-sonnet-4-5-20250929',
+  model: 'anthropic/claude-sonnet-5.5',
 });
 ```
 
 Popular OpenRouter models:
 - `openai/gpt-4o`
-- `anthropic/claude-sonnet-4-5-20250929`
+- `anthropic/claude-sonnet-5.5`
 - `google/gemini-2.5-flash`
 - `meta-llama/llama-3.3-70b-instruct`
+
+`provider: 'openrouter'` without a model uses `openai/gpt-4o-mini`, and so does
+a persona that names no model on an `AgentOS` runtime whose default provider is
+OpenRouter, unless the runtime's `gmiManagerConfig.defaultGMIBaseConfigDefaults`
+names another model. Name the model for a stronger one.
+
+`effort` reaches the OpenAI reasoning models on OpenRouter (`openai/o*`,
+`openai/gpt-5*`, `openai/gpt-6*`, and their `~openai/` aliases) as
+`reasoning: { effort }`, streamed or not, tool calls included. Each of the
+five levels goes as given: OpenRouter maps a level the model does not take to
+the nearest one it does
+([Reasoning Tokens](https://openrouter.ai/docs/guides/best-practices/reasoning-tokens)).
+Other models get no `reasoning` field from `effort`; on Anthropic models
+OpenRouter would turn it into a thinking budget sized from `max_tokens`. A
+`reasoning` object or a `reasoning_effort` passed through `customModelParams`
+takes the place of the one `effort` sets, for any model (OpenRouter refuses
+`reasoning_effort` beside a different `reasoning.effort`), and a
+`customModelParams.model` is the model that decides.
 
 ### Requesty
 
@@ -556,7 +608,7 @@ import { agent } from '@framers/agentos';
 
 const myAgent = agent({
   provider: 'requesty',
-  model: 'anthropic/claude-sonnet-4-5-20250929',
+  model: 'anthropic/claude-sonnet-5-5',
 });
 ```
 
@@ -598,7 +650,7 @@ import { generateText } from '@framers/agentos';
 
 const { text } = await generateText({
   provider: 'litellm',
-  model: 'anthropic/claude-sonnet-4-6',     // a model name your proxy serves
+  model: 'anthropic/claude-sonnet-5-5',     // a model name your proxy serves
   apiKey: process.env.LITELLM_API_KEY,      // the proxy's master or virtual key
   baseUrl: 'http://localhost:4000/v1',      // the default when omitted
   prompt: 'Hello',
@@ -653,7 +705,7 @@ import { agent } from '@framers/agentos';
 
 const myAgent = agent({
   provider: 'anthropic',
-  model: 'claude-sonnet-4-5-20250929',
+  model: 'claude-sonnet-5-5',
   apiKey: process.env.ANTHROPIC_API_KEY,        // optional override
   baseUrl: undefined,                           // optional custom base URL
 });
@@ -695,12 +747,14 @@ await anthropic.initialize({
 });
 ```
 
-- The provider makes the id, a UUID, once before a call's first attempt. Every retry of that call sends the same value: a retry after a 429, a 5xx or a network failure, an Anthropic stream that ended before its last event, and a hop to another key of the pool.
-- The next call gets a new id. So does a request sent again with a changed body: the request `generateObject` sends again with a raised token budget after a truncated answer, and OpenRouter's schema request sent again without its schema.
-- Streamed calls, embeddings (OpenAI, OpenRouter), the key probe's requests and OpenRouter's health check carry the header too; each probe request has an id of its own.
+- The provider makes the id, a UUID, once before a call's first attempt, unless the call names its own in the `operationId` option. Every retry of that call sends the same value: a retry after a 429, a 5xx or a network failure, an Anthropic stream that ended before its last event, and a hop to another key of the pool.
+- The next call gets a new id. So does a request sent again with a changed body: the request `generateObject` sends again with a raised token budget after a truncated answer, and OpenRouter's schema request sent again without its schema, which keeps a call's own `operationId` when it names one.
+- On a `SpendBudget` with a spend meter, the generation helpers and a launched team's seats pass each provider call the operation id its reservation is under, so the header carries the id the meter holds the call by ([Cost Optimization](../safety/COST_OPTIMIZATION.md#a-spend-budget-for-a-run-of-calls)). `embedText()` sends its requests itself and puts that id on each of them, in the header `AGENTOS_OPERATION_ID_HEADER` names.
+- Streamed calls, embeddings (OpenAI, OpenRouter), the key probe's requests and OpenRouter's health check carry the header too; each probe request has an id of its own. An embeddings call that names an `operationId` sends it in place of the id the provider makes.
+- `GeminiProvider` sends the header on embeddings only, and only when the call names an `operationId`, which it sends on every batch and retry, under its `operationIdHeader` or else the name `AGENTOS_OPERATION_ID_HEADER` gives. Its completions send none.
 - `operationIdHeader` in the provider's config names the header; when it is unset the provider reads `AGENTOS_OPERATION_ID_HEADER` at each call. A blank value counts as unset. With neither, no header is sent.
 - On OpenAI, the id replaces a `customHeaders` entry of the same name in any case (`X-Operation-Id` for `x-operation-id`), so each request carries one value. The other custom headers are sent as before.
-- A name that is not an HTTP header name, or one the provider sets itself (`Authorization`, `x-api-key`, `Content-Type`, `anthropic-version`, `anthropic-beta`, `OpenAI-Organization`, `HTTP-Referer`, `X-Title`, `User-Agent`), is refused with a `RangeError` before anything is sent: by the provider's `initialize()`, by each call, and by `probeApiKey()` and so `probeProviderKey()`. A key probe answers for the key; a refused name is the host's error, so the probe rejects rather than answering `unknown`.
+- A name that is not an HTTP header name, or one the provider sets itself (`Authorization`, `x-api-key`, `x-goog-api-key`, `Content-Type`, `anthropic-version`, `anthropic-beta`, `OpenAI-Organization`, `HTTP-Referer`, `X-Title`, `User-Agent`), is refused with a `RangeError` before anything is sent: by the provider's `initialize()`, by each call, and by `probeApiKey()` and so `probeProviderKey()`. A key probe answers for the key; a refused name is the host's error, so the probe rejects rather than answering `unknown`.
 
 ---
 
@@ -763,7 +817,70 @@ provider-side format carries no schema: on a provider whose entry is "None",
 on an Anthropic model whose schema neither the JSON output format nor a forced
 tool carries (a record schema on a model that refuses a forced tool choice), and
 in JSON-object mode. Each fallback provider is checked for its
-own format. `streamObject()` sends no provider-side format on any provider: its
+own format, and so is the provider a call is sent to: a session send that
+`agent({ router })` moves to another provider or model is sent the format of
+the provider and model it goes to, and the schema in its system prompt when
+that format carries none, so a send moved from Anthropic to an OpenRouter
+model goes out with OpenRouter's `json_schema` or JSON-object format rather
+than an Anthropic payload OpenRouter does not forward. A call on Anthropic
+with no Anthropic key or base URL goes to OpenRouter, whether the caller names
+Anthropic, a router picks it or a fallback leg names it, and is sent
+OpenRouter's format there, with the key and base URL a call that names
+OpenRouter is sent with (a `setDefaultProvider()` default that names
+OpenRouter, else `OPENROUTER_API_KEY` and `OPENROUTER_BASE_URL`). A fallback entry whose model id carries
+another provider's prefix (`{ provider: 'anthropic', model:
+'openrouter:anthropic/claude-sonnet-4.5' }`) is sent the format of the provider
+the prefix names, and `onFallback`, the `llm.fallback_fired` line (its
+`fallbackProvider` and `fallbackModel`) and the leg's hop in
+`result.fallback.hops` name that provider and the model id after the prefix
+(`openrouter`, `anthropic/claude-sonnet-4.5`). An Anthropic entry the
+credential layer sends to OpenRouter (`{ provider: 'anthropic', model:
+'claude-sonnet-4-5' }` with no Anthropic key or base URL and
+`OPENROUTER_API_KEY` set) is sent under the slug OpenRouter's model list
+gives it, the version dotted and any `-YYYYMMDD` release date dropped
+(`claude-sonnet-5-5` as `anthropic/claude-sonnet-5.5`,
+`claude-haiku-4-5-20251001` as `anthropic/claude-haiku-4.5`), and is named
+that way, `openrouter` and `anthropic/claude-sonnet-4.5`, in both
+`generateText()` and `streamText()`:
+in `onFallback`, the `llm.fallback_fired`, `llm.fallback_succeeded` and
+`llm.fallback_failed_after_output` lines and the hops; its breaker read is
+OpenRouter's, its capability check judges `anthropic/claude-sonnet-4.5`, and
+an `llm.fallback_skipped` line names the provider and model
+(`fallbackProvider`, `fallbackModel`) the entry would have been sent as. An
+excluded model (`routerParams.excludedModelIds`: a bare id, a
+`provider:model` id, or a `provider/model` id whose prefix is a provider
+agentos knows, read as that provider's model) skips every entry that names it
+as written, as the model resolves (the provider's default for an entry with no
+model, the id after a `provider:` or `provider/` prefix) or as it is sent; on
+a gateway that names models `vendor/model` (OpenRouter, Requesty) the sent id
+is also read after the vendor, and every id also without a `-YYYYMMDD` release
+date and with a Claude version written in dashes, so an exclusion names a model
+by either spelling: `claude-sonnet-5.5` (OpenRouter's) skips
+`{ provider: 'anthropic', model: 'claude-sonnet-5-5' }` sent to Anthropic's own
+API, and `claude-sonnet-5-5` skips `{ provider: 'openrouter', model:
+'anthropic/claude-sonnet-5.5' }`. So `claude-sonnet-4-6` and `anthropic:claude-sonnet-4-6` skip
+`{ provider: 'openrouter', model: 'anthropic/claude-sonnet-4-6' }`, `gpt-4o-mini`
+skips `{ provider: 'openrouter' }` (sent as `openai/gpt-4o-mini`),
+`anthropic/claude-sonnet-4-6` skips an Anthropic entry whether it is sent to
+Anthropic or rerouted to OpenRouter, and `claude-haiku-4-5` skips
+`claude-haiku-4-5-20251001` either way, while
+`openrouter:anthropic/claude-sonnet-4-5` names OpenRouter's slug only and
+does not skip an entry sent to Anthropic's own API. This holds in
+`generateText()`, `streamText()` and the completion gateway, which all send a
+fallback entry with its own `apiKey` and `baseUrl` when it has them (else the
+environment's) and judge it on the route those give. An entry with its own key
+or base URL whose model prefix names another provider (`provider: 'anthropic'`,
+`model: 'openrouter:anthropic/claude-sonnet-4-5'`) is refused in all three, so
+its credentials never go to the provider the prefix names, and the walk moves
+to the next entry.
+When a leg's own walk serves on a later entry, the outer
+`llm.fallback_succeeded` and `llm.fallback_failed_after_output` lines name the
+provider that served, in both walkers. The completion gateway's
+`onHopSkipped` report names the entry as written (`provider`, `model`) and the
+provider and model it would have been sent to (`sentAsProvider`,
+`sentAsModel`), the names its `onFallback` and `onHopFailure` reports use. A send that goes to the agent's own provider and
+model keeps the agent's format. `streamObject()`
+sends no provider-side format on any provider: its
 schema travels in the system prompt only. All three validate the reply against
 the caller's Zod schema, and `send()` throws an `ObjectGenerationError` when the
 reply is not matching JSON.
@@ -786,12 +903,22 @@ property limits count a direct caller's `strict: true` tools with the format's
 schema. A forced tool call whose input is the schema, sent without `strict` and
 with `tool_choice` forced on it, carries a schema the format cannot carry (a
 record, say) on every model that accepts a forced tool choice, Claude Sonnet
-4.6 (the provider's default text model), Opus 4.5 to 4.8, Opus 5, Sonnet 4.5,
+4.6, Opus 4.5 to 4.8, Opus 5, Sonnet 4.5,
 Sonnet 5, Haiku 4.5 and Haiku 5.5 among them. It carries every schema on Claude
 Opus 4 and Claude Sonnet 4 (the May 2025 ids, retired on 2026-06-15), which have
 no JSON output format. The call's input is the answer: it becomes the message's
 JSON text and leaves `tool_calls`, so `generateText()`'s tool loop never runs it
-as a tool. A passthrough `customModelParams.tools` array replaces the schema
+as a tool. On a streamed call the text is the input as the model wrote it
+(the streamed input deltas joined), so a key the model repeated reaches
+`generateObject()`'s parse, which refuses it and asks again. A single-shot call
+(`streamCompletions: false`) receives the input already parsed by the API, which
+has kept only a repeated key's last value, and its text is that input written
+out with `JSON.stringify`. A call to the tool a request forces by name (a
+caller's `toolChoice: { type: 'function', function: { name } }`, as
+`StructuredOutputManager`'s `function_calling` strategy sends) keeps its
+arguments as the stream delivered them, for the same reason; every other call's
+arguments are its parsed input written out.
+A passthrough `customModelParams.tools` array replaces the schema
 tool, so it must hold a tool of the schema's name for the forced choice to go
 out; without one the schema rides the prompt. A passthrough `tool_choice` keeps
 precedence too: one under which the model need not call the schema tool
@@ -805,7 +932,23 @@ When neither route carries the schema (such a schema on Claude Opus 5.5, Sonnet
 on the forced-tool route turns thinking on, which a forced tool choice cannot
 ride beside, the provider puts the schema into the system prompt itself as one
 block after the caller's ("Answer with JSON only, matching this schema: ...")
-and warns once per model and reason. The schema tool is never sent clamped to
+and warns once per model and reason. The format also refuses a schema whose
+compiled grammar is too large, a limit no count of the schema predicts (HTTP
+400, "The compiled grammar is too large, which would cause performance issues.
+Simplify your tool schemas or reduce the number of strict tools."): a schema
+with many nested objects, arrays and enums can be refused inside the 16
+union-typed and 24 optional properties. The provider then sends the same
+request once more on the prompt route, with no `output_config.format` (a
+passthrough one included) and no schema tool, and the rest unchanged; a system
+prompt that states the schema already (generateObject's) gets no second copy.
+The re-send is part of the call's `maxAttempts`: a call whose refused request
+used every attempt (`maxAttempts: 1`) ends with the refusal. It remembers the
+refusal for the process, keyed by the model on the wire and a hash of the
+schema with any strict tools sent beside it, so later requests with that schema
+on that model take the prompt route at once, and it
+writes one `llm.schema_format_refused` line (the provider, the model, the
+schema's name and the reason `grammar_too_large`; nothing of the prompt or the
+key). Any other 400 reaches the caller as before. The schema tool is never sent clamped to
 `auto`, and thinking moves only the forced-tool route: a request on the format
 route keeps the format with thinking on. A request that enables citations
 leaves the format, which the API refuses beside citations, for the forced tool,
@@ -834,10 +977,10 @@ The Tool Choice column is what the provider does with the `toolChoice` option
 
 | Provider | Structured Output | Tool Choice |
 |----------|-------------------|-------------|
-| OpenAI | `json_schema` with `strict: true` when the schema fits OpenAI's strict rules, otherwise JSON-object mode | Sent as `tool_choice` |
+| OpenAI | `json_schema` with `strict: true` when the schema fits OpenAI's strict rules, otherwise JSON-object mode. Strict mode takes no optional property, so every property is required and each optional one accepts `null`. Before validation the reply readers drop a `null` only where the caller's schema takes the field's absence and refuses `null`; a `.nullable()` field keeps it | Sent as `tool_choice` |
 | Anthropic | The native JSON output format (`output_config.format`) on every model that has it and whose schema fits its limits; a non-strict forced tool call whose input is the schema for a schema the format cannot carry on a model that accepts a forced choice, and for every schema on Claude Opus 4 and Sonnet 4; the provider's own schema block in the system prompt when neither carries the schema, and on the forced-tool route when the request turns thinking on, a passthrough `tools` drops the schema tool, or a passthrough `tool_choice` of `auto`, `none` or another tool's name lets the model skip it (the format route keeps the format with thinking on) | `'required'` is sent as `any` and a named function as `tool`; `'none'` is sent as `auto`. A model that rejects a forced choice gets `auto` |
 | Gemini | `responseSchema` with JSON output | Not sent; the API default applies |
-| OpenRouter | Strict `json_schema` when the schema fits, otherwise JSON-object mode. When OpenRouter finds no endpoint that serves the strict schema (HTTP 404, "No endpoints found"), the request is sent once more in JSON-object mode with the schema written into its system prompt, unless the system prompt states a schema already | Sent as `tool_choice`; the routed model decides |
+| OpenRouter | Strict `json_schema` when the schema fits, otherwise JSON-object mode. On a Claude model (`anthropic/...`), whose strict schema OpenRouter sends on to Anthropic's JSON output format, a strict schema over Anthropic's limits (16 union-typed parameters, each nullable property among them, and 24 optional ones) is sent in JSON-object mode, since Anthropic refuses it with an HTTP 400. When OpenRouter finds no endpoint that serves the strict schema (HTTP 404, "No endpoints found"), the request is sent once more in JSON-object mode with the schema written into its system prompt, unless the system prompt states a schema already. The same holds when a Claude model's endpoint refuses the strict schema as too large for Anthropic's grammar (HTTP 400, streamed or not, "Provider returned error" with Anthropic's "The compiled grammar is too large" in `metadata.raw`); that refusal is remembered for the process by model and schema, so later requests go in JSON-object mode at once, and it writes one `llm.schema_format_refused` line | Sent as `tool_choice`; the routed model decides |
 | Requesty | None | Sent as `tool_choice`; the routed model decides |
 | Opper | JSON-object mode | Sent as `tool_choice`; the routed model decides |
 | Groq, Together, Mistral, xAI, LiteLLM | None | Sent as `tool_choice`; the vendor decides which values it accepts |

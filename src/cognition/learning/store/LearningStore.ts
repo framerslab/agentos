@@ -180,6 +180,12 @@ export interface LearningStoreTx {
    * host's own store written against an earlier release still opens; `forgetUser` names those scopes unreached on it.
    */
   sessionRowsIn?(namespace: string, agentKey: string, sessionId: string): Promise<SessionRow[]>;
+  /**
+   * Whether the store holds a learner row for an agent key in a namespace: a session row, or the ledger head of a
+   * learner's chain. Optional: `gmi()` asks it to keep learners under the key they were first filed under, and a
+   * store without it is taken to hold none.
+   */
+  agentHasLearners?(namespace: string, agentKey: string): Promise<boolean>;
 
   isForgotten(hash: string): Promise<boolean>;
   /** Idempotent. */
@@ -203,6 +209,11 @@ export interface LearningStoreTx {
 export interface LearningStore extends LearningStoreTx {
   /** `sql` for a store over a storage adapter; `memory` for one that ends with the process. */
   readonly kind: 'sql' | 'memory';
+  /**
+   * Reads the distinct user ids named by learning rows in one namespace, including the user of a ledger turn.
+   * Optional for custom stores. Tombstone replay reports when this scan is unavailable.
+   */
+  listUserIds?(namespace: string): Promise<readonly string[]>;
   /**
    * Runs `fn` in one transaction: every write it makes through `tx` commits together, or none does when it throws.
    * `fn` makes every call through `tx`, never through the store: a call on the store runs outside the transaction,

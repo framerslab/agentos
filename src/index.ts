@@ -18,6 +18,8 @@ export type {
   ToolExecutionContext,
   JSONSchemaObject,
 } from './core/tools/ITool';
+export { createCurrentDateTimeTool } from './core/tools/builtins/currentDateTime.js';
+export { DEFAULT_PROMPT_PROFILE_CONFIG } from './api/structured/prompting/PromptProfileRouter.js';
 export * from './core/llm/IPromptEngine';
 export * from './core/config/ToolOrchestratorConfig';
 export * from './core/tools/permissions/IToolPermissionManager';
@@ -78,7 +80,7 @@ export type { IPersonaLoader, PersonaLoaderConfig } from './cognition/substrate/
 export { PersonaLoader } from './cognition/substrate/personas/PersonaLoader';
 export type { FileSystemPersonaLoaderConfig } from './cognition/substrate/personas/PersonaLoader';
 export { InMemoryPersonaLoader, assertInlinePersonaDefinitions, INLINE_PERSONA_LOADER_CONFIG } from './cognition/substrate/personas/InMemoryPersonaLoader';
-export { normalizePersonaDefinition } from './cognition/substrate/personas/personaNormalization';
+export { clonePersonaDefinition, normalizePersonaDefinition } from './cognition/substrate/personas/personaNormalization';
 export * from './cognition/substrate/persona_overlays/PersonaOverlayTypes';
 export { PersonaOverlayManager } from './cognition/substrate/persona_overlays/PersonaOverlayManager';
 // Guardrails
@@ -125,6 +127,7 @@ export * from './cognition/skills';
 // Multilingual exports
 export * from './cognition/nlp/language/interfaces';
 export * from './cognition/nlp/language/LanguageService';
+export * from './cognition/nlp/language/TranscriptTranslator';
 // NLP AI Utilities (classification, sentiment, similarity, keyword extraction, etc.)
 export * from './cognition/nlp/ai_utilities/IUtilityAI';
 export * from './cognition/nlp/ai_utilities/LLMUtilityAI';
@@ -159,11 +162,14 @@ export { isPublicAddress } from './cognition/memory';
 // Memory Wiki — markdown-first long-term memory for soul-file agents
 export {
   WikiMemoryStore,
+  UserWikiStore,
   WikiCompiler,
   ensureMemoryDir,
   parsePage,
   serializePage,
   renderCatalog,
+  pageOriginOf,
+  operatorIndexText,
   extractWikiLinks,
   WIKI_PAGE_TYPES,
   isWikiPageType,
@@ -174,6 +180,7 @@ export {
 } from './cognition/substrate/memory/wiki/index.js';
 export type {
   WikiPage,
+  WikiPageOrigin,
   WikiPageType,
   WikiPageIdProblem,
   MetaIndex,
@@ -181,6 +188,9 @@ export type {
   CompileResult as WikiCompileResult,
   MemoryIndexPort,
   WikiMemoryStoreOptions,
+  UserWikiStoreOptions,
+  UserWikiPagesPort,
+  WikiPageStorePort,
   WikiCompilerOptions,
   WikiCompilerStorePort,
 } from './cognition/substrate/memory/wiki/index.js';
@@ -190,7 +200,30 @@ export type {
   AttachMemoryWikiResult,
   WikiAttachableMemory,
 } from './cognition/memory/io/attachMemoryWiki.js';
-export { ReadMemoryPageTool } from './cognition/memory/io/tools/ReadMemoryPageTool.js';
+export { ReadMemoryPageTool, memoryAskerOf } from './cognition/memory/io/tools/ReadMemoryPageTool.js';
+export type {
+  ReadMemoryPageAsker,
+  ReadMemoryPageListing,
+  ReadMemoryPagePort,
+} from './cognition/memory/io/tools/ReadMemoryPageTool.js';
+// The forgotten-user ledger: who a store was told to forget, kept as hashes, with a copy outside the store
+export { ForgottenLedger, ForgottenLedgerError, openForgottenCopy, guardMemoryProvider } from './cognition/memory/suppression/index.js';
+export type { ForgottenLedgerOptions, SuppressionSubject, TombstoneKey } from './cognition/memory/suppression/index.js';
+// One person's memory deleted for good, with a report of every store reached and not reached
+export { forgetUserMemory, reapplyTombstones } from './cognition/memory/io/forgetUserMemory.js';
+export { sweepRetention } from './cognition/memory/io/retentionSweep.js';
+export type { RetentionPeriod, RetentionSweepOptions } from './cognition/memory/io/retentionSweep.js';
+// One person's memory exported as JSON, and corrected with a trace later compiles keep
+export { exportSubjectMemory, correctSubjectMemory } from './cognition/memory/io/userMemoryExport.js';
+export type { UserMemoryExport } from './cognition/memory/io/userMemoryExport.js';
+export type {
+  ForgetMemoryReport,
+  ForgetUserMemoryOptions,
+  LegacyDeletion,
+  ReapplyTombstonesOptions,
+  SubjectPages,
+  TombstoneReplayResult,
+} from './cognition/memory/io/forgetUserMemory.js';
 // Query Router (classification, retrieval dispatch, grounded answer generation)
 export {
   QueryClassifier,
@@ -257,6 +290,7 @@ export {
   buildFallbackChain,
   buildPolicyAwareFallbackChain,
 } from './api/generateText.js';
+export { GuardrailStopError } from './api/errors.js';
 export { CONTEXT_WINDOW_EXCEEDED_CODE } from './core/llm/providers/errors/errorCodes.js';
 export { ContextWindowExceededError } from './core/llm/providers/errors/ContextWindowExceededError.js';
 export { checkContextFit, type ContextFit, type ContextFitRequest } from './api/runtime/contextWindowFit.js';
@@ -273,6 +307,9 @@ export type {
   ToolCallHookInfo,
   TokenUsage,
   SystemContentBlock,
+  TextGuardrailOptions,
+  TextGuardrailReport,
+  TextGuardrailVerdict,
 } from './api/generateText.js';
 export type {
   AttemptOutcome,
@@ -295,7 +332,9 @@ export type {
 export { GatewayProviderManager } from './api/runtime/gatewayProviderManager.js';
 export { agent } from './api/agent.js';
 export { souledAgent } from './api/souledAgent.js';
-export type { SouledAgentOptions, SouledAgent } from './api/souledAgent.js';
+export type { SouledAgentOptions, SouledAgent, MemoryPolicy, MemoryRetention } from './api/souledAgent.js';
+export type { MemoryRecipient } from './api/runtime/memoryRecipients.js';
+export type { MemoryShownItem, MemoryWriteEntry, MemoryWriteRecord } from './api/runtime/memoryWriteRecord.js';
 export type {
   Agent,
   AgentLearning,
@@ -303,9 +342,11 @@ export type {
   AgentSessionOptions,
   AgentOptions,
   AgentMemoryProvider,
+  MemoryHookContext,
   SessionSendOptions,
   SessionSendStructuredResult,
 } from './api/agent.js';
+export type { MemoryRecallItem } from './api/runtime/memoryDataBlock.js';
 export { gmi, createGmi } from './api/gmi.js';
 export type { GmiOptions, GmiHandle } from './api/gmi.js';
 export { resolveCognition } from './api/runtime/gmiCognition.js';
@@ -384,6 +425,16 @@ export type {
 // The trait map a learner context carries (`LearnerContext.authoredTraits`) and a learner session answers
 // (`currentTraits()`).
 export type { HexacoTraitValues } from './cognition/substrate/personas/hexaco.js';
+// The directive line each trait renders, for a host that shows it beside the trait's control (an agent builder's
+// slider): the lines `agent()` sends in its personality section.
+export { renderPersonalityDirectives } from './cognition/substrate/personas/personalityPrompt.js';
+export type {
+  PersonalityDirective,
+  PersonalityRegister,
+  PersonalityRenderOptions,
+  TraitBand,
+} from './cognition/substrate/personas/personalityPrompt.js';
+export type { HexacoTraitKey } from './cognition/substrate/personas/hexaco.js';
 export { createAgentCognitiveMemory } from './api/runtime/agentCognitiveMemory.js';
 export type { AgentCognitiveMemory, AgentCognitiveMemoryOptions } from './api/runtime/agentCognitiveMemory.js';
 export type { MemoryProviderHookOptions } from './api/runtime/memoryProviderHooks.js';

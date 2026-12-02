@@ -28,8 +28,12 @@ export interface RunEmulatedToolLoopOptions {
    */
   currentTools?: () => ITool[];
   messages: EmulatedLoopMessage[];
-  /** Buffered model call. Returns the full assistant text + usage. */
-  callModel: (messages: EmulatedLoopMessage[]) => Promise<{ text: string; usage?: { totalTokens?: number } }>;
+  /**
+   * Buffered model call. Returns the full assistant text + usage, the
+   * provider's finish reason, and the model's refusal message when the reply
+   * holds one.
+   */
+  callModel: (messages: EmulatedLoopMessage[]) => Promise<{ text: string; usage?: { totalTokens?: number }; finishReason?: string | null; refusal?: string }>;
   maxRoundtrips: number;
   /** Execution context passed to each tool.execute(). */
   toolContext?: ToolExecutionContext;
@@ -39,6 +43,13 @@ export interface RunEmulatedToolLoopOptions {
    * refuse a failover that would run the call again.
    */
   onToolExecute?: (toolName: string) => void;
+  /**
+   * Asked about each parsed call before `onBeforeToolExecution`, with the
+   * arguments the model sent. An answer other than null refuses the call: no
+   * hook is called, the tool does not run and the model reads `error`, with
+   * the guard's `reasonCode` when it gave one.
+   */
+  judgeToolCall?: (call: { name: string; args: Record<string, unknown>; step: number; index: number; registered: boolean }) => Promise<{ error: string; result: { reasonCode?: string } } | null>;
   /**
    * Called before each parsed call runs, on `{ name, args, id: '', step }`.
    * The returned `args` replace the call's; `null` skips the tool. A hook
@@ -76,6 +87,17 @@ export interface EmulatedToolLoopResult {
   text: string;
   toolCalls: EmulatedToolCallRecord[];
   finishReason: 'stop' | 'tool-calls';
+  /**
+   * Set when the output cap cut off the reply that ended the loop (the
+   * provider's finish reason `length`), a refused one included. `finishReason`
+   * is `stop` then, and the caller reports the cut.
+   */
+  cut?: true;
+  /**
+   * The model's refusal message when the reply that ended the loop held one
+   * (an empty one included), or the piece of it the output cap cut off.
+   */
+  refusal?: string;
   totalTokens: number;
 }
 
@@ -83,7 +105,10 @@ export interface EmulatedToolLoopResult {
  * Buffered prompt-based tool loop. Renders the tool system block, then on each
  * roundtrip calls the model (buffered), parses <tool_call> blocks, executes the
  * matched tools, appends <tool_response> blocks, and repeats until the model
- * replies with no tool calls or maxRoundtrips is hit.
+ * replies with no tool calls or maxRoundtrips is hit. A reply that holds the
+ * model's refusal message ends the loop with the message in `refusal`, and the
+ * tool calls beside it, if any, are not run. A reply the output cap cut off
+ * and that calls no tool ends it with `cut` set.
  */
 export async function runEmulatedToolLoop(
   opts: RunEmulatedToolLoopOptions
@@ -108,12 +133,17 @@ export async function runEmulatedToolLoop(
         messages[0] = { role: 'system', content: renderToolSystemBlock(current) };
       }
     }
-    const { text, usage } = await opts.callModel(messages);
+    const { text, usage, finishReason: modelFinish, refusal: modelRefusal } = await opts.callModel(messages);
     totalTokens += usage?.totalTokens ?? 0;
     const { calls, cleanedText, parseErrors } = parseToolCalls(text);
+    const cut = modelFinish === 'length' ? { cut: true as const } : {};
 
+    // The model declined: the loop ends on its refusal, and no call it wrote beside it runs.
+    if (modelRefusal !== undefined) {
+      return { text: cleanedText, toolCalls, finishReason: 'stop', ...cut, refusal: modelRefusal, totalTokens };
+    }
     if (calls.length === 0 && parseErrors.length === 0) {
-      return { text: cleanedText, toolCalls, finishReason: 'stop', totalTokens };
+      return { text: cleanedText, toolCalls, finishReason: 'stop', ...cut, totalTokens };
     }
 
     messages.push({ role: 'assistant', content: text });
@@ -124,8 +154,16 @@ export async function runEmulatedToolLoop(
     }
     // Execute all calls in the turn (batch / parallel within the turn).
     const results = await Promise.all(
-      calls.map(async (call) => {
+      calls.map(async (call, index) => {
         const tool = toolMap.get(call.name);
+        // Guards judge the call before anything else sees it, an unknown tool's call included.
+        if (opts.judgeToolCall) {
+          const refusal = await opts.judgeToolCall({ name: call.name, args: call.arguments, step, index, registered: tool !== undefined });
+          if (refusal) {
+            toolCalls.push({ name: call.name, args: call.arguments, error: refusal.error });
+            return formatToolResponse(call.name, { success: false, error: refusal.result.reasonCode ? `${refusal.error} Code: ${refusal.result.reasonCode}.` : refusal.error });
+          }
+        }
         if (!tool) {
           return formatToolResponse(call.name, { success: false, error: `unknown tool "${call.name}"` });
         }

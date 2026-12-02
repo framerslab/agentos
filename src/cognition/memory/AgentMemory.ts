@@ -48,8 +48,14 @@ import type {
   TrustCapability,
 } from './core/types.js';
 import type { PADState, CognitiveMemoryConfig } from './core/config.js';
+import type {
+  ExtractionCallOptions,
+  ExtractionObservationOptions,
+  ExtractionRole,
+} from './extraction/policy.js';
 import type { ICognitiveMemoryManager } from './CognitiveMemoryManager.js';
 import { CognitiveMemoryManager } from './CognitiveMemoryManager.js';
+import { DEFAULT_SCORING_WEIGHTS } from './core/decay/RetrievalPriorityScorer.js';
 import type { ObservationNote } from './pipeline/observation/MemoryObserver.js';
 import type { ProspectiveMemoryItem } from './retrieval/prospective/ProspectiveMemoryManager.js';
 import { Memory as StandaloneMemory } from './io/facade/Memory.js';
@@ -205,13 +211,22 @@ export class AgentMemory {
   /**
    * Store information in long-term memory.
    *
+   * The `ExtractionCallOptions` fields of `options` (`inputKind`, `turnId`, `role`,
+   * `subjectId`, `extraction`) are reserved for the conversational extraction pipeline
+   * and have no effect in this release: this method does not forward them.
+   *
+   * `sourceType` defaults to `user_statement`. A trace whose sourceType is `user_statement` and whose first tag is
+   * `user` is the form a GMI files a person's message in, and a memory block shows its line as the person's words,
+   * starting `They said: ` (see `formatMemoryTrace`). A fact of the host's own put under the tag `user` names another
+   * first tag, or another `sourceType`, so its line carries no speaker.
+   *
    * @example
    * await memory.remember("User prefers dark mode");
    * await memory.remember("Deploy by Friday", { type: 'prospective', tags: ['deadline'] });
    */
   async remember(
     content: string,
-    options?: {
+    options?: ExtractionCallOptions & {
       type?: MemoryType;
       scope?: MemoryScope;
       scopeId?: string;
@@ -304,14 +319,18 @@ export class AgentMemory {
    * Feed a conversation turn to the observational memory system.
    * The Observer creates dense notes when the token threshold is reached.
    *
+   * The `ExtractionObservationOptions` fields of `options` (`inputKind`, `turnId`,
+   * `subjectId`, `extraction`, `scope`, `scopeId`) are reserved for the conversational
+   * extraction pipeline and have no effect in this release: this method does not forward them.
+   *
    * @example
    * await memory.observe('user', "Can you help me debug this?");
    * await memory.observe('assistant', "Sure! The issue is in your useEffect...");
    */
   async observe(
-    role: 'user' | 'assistant' | 'system' | 'tool',
+    role: ExtractionRole,
     content: string,
-    options?: { currentMood?: PADState; contentSentiment?: number },
+    options?: ExtractionObservationOptions & { currentMood?: PADState; contentSentiment?: number },
   ): Promise<ObservationNote[] | null> {
     this.ensureReady();
     if (!this.manager) {
@@ -572,6 +591,9 @@ export class AgentMemory {
   /**
    * Get all traces filtered by memory type.
    *
+   * Listed by the six-signal score (strength, recency and importance beside similarity to an empty question),
+   * whatever the manager's `recall.order`: the call passes the default scoring weights.
+   *
    * @param type - Memory type to filter by (episodic, semantic, procedural, prospective, relational)
    * @param opts - Optional limit and minimum strength filter
    * @throws When backed by standalone SQLite
@@ -589,6 +611,8 @@ export class AgentMemory {
       types: [type],
       topK: opts?.limit ?? 50,
       minConfidence: opts?.minStrength,
+      // A listing, not a question: keep the six-signal order under `recall.order: 'relevance'` too.
+      scoringWeights: { ...DEFAULT_SCORING_WEIGHTS },
     });
     return result.retrieved;
   }
@@ -1017,6 +1041,7 @@ export class AgentMemory {
         user: health.tracesPerScope.user ?? 0,
         persona: health.tracesPerScope.persona ?? 0,
         organization: health.tracesPerScope.organization ?? 0,
+        conversation: health.tracesPerScope.conversation ?? 0,
       },
     };
   }

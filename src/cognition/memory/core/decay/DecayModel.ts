@@ -64,9 +64,15 @@ export interface RetrievalUpdateResult {
  * Stability growth also accounts for:
  * - Diminishing returns on repeated retrievals (logarithmic saturation)
  * - Emotional intensity bonus (emotional memories consolidate faster)
+ *
+ * `lastAccessedAt` becomes the later of its value and `now`, and the next
+ * reinforcement is due an interval after it: an access at a time before
+ * the trace's last access (a replay of a past conversation) never moves
+ * its clock back, and its strength at that time reads no decay.
  */
 export function updateOnRetrieval(trace: MemoryTrace, now: number): RetrievalUpdateResult {
   const currentStrength = computeCurrentStrength(trace, now);
+  const lastAccessedAt = Number.isFinite(trace.lastAccessedAt) && trace.lastAccessedAt > now ? trace.lastAccessedAt : now;
 
   // Desirable difficulty: weaker current strength → more stability growth
   const difficultyBonus = Math.max(0.1, 1 - currentStrength);
@@ -88,10 +94,10 @@ export function updateOnRetrieval(trace: MemoryTrace, now: number): RetrievalUpd
     encodingStrength: newStrength,
     stability: newStability,
     retrievalCount: trace.retrievalCount + 1,
-    lastAccessedAt: now,
+    lastAccessedAt,
     accessCount: trace.accessCount + 1,
     reinforcementInterval: newInterval,
-    nextReinforcementAt: now + newInterval,
+    nextReinforcementAt: lastAccessedAt + newInterval,
   };
 }
 

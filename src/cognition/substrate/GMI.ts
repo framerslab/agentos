@@ -50,14 +50,18 @@ import { applyTraitOverlay, droppedTraitPatchWarning, PERSONALITY_PROMPT_PRIORIT
 import type { GuardedMemoryWrite, ILearnerSession, ToolLearningContext, TurnScopes } from '../learning/types.js';
 import { explicitTurnUserOf, isTurnScopes, toolLearningContextFor } from '../learning/toolContext.js';
 import { IWorkingMemory } from './memory/IWorkingMemory';
-import { IPromptEngine, PromptExecutionContext, PromptComponents, PromptEngineResult, ModelTargetInfo } from '../../core/llm/IPromptEngine';
+import { IPromptEngine, PromptExecutionContext, PromptComponents, PromptEngineResult, ModelTargetInfo, type PromptHistoryOmission } from '../../core/llm/IPromptEngine';
 import { IRetrievalAugmentor, RagRetrievalOptions, RagDocumentInput, RagIngestionOptions, RagMemoryCategory } from '../rag/IRetrievalAugmentor';
 
-import { ChatMessage, ModelCompletionOptions, ModelCompletionResponse, ModelUsage, ThinkingBlock } from '../../core/llm/providers/IProvider';
+import { ChatMessage, IProvider, MessageContentPart, ModelCompletionOptions, ModelCompletionResponse, ModelUsage, ThinkingBlock } from '../../core/llm/providers/IProvider';
+import { resolveCacheCapabilities } from '../../core/llm/providers/model-cache-capabilities';
+import { customModelParamsAsSent } from '../../core/llm/providers/openrouter-only-params';
 import type { ZodType } from 'zod';
 import type { CompletionAttempt, CompletionOutcome, CompletionResolution, CompletionRoute } from '../../api/runtime/completionGateway.js';
-import { checkStructuredReply, resolveStructuredReply, structuredRepairMessage, StructuredReplyConfigError, type StructuredReplyOutput } from '../../api/runtime/structuredReply.js';
+import { checkStructuredReply, resolveStructuredReply, STRUCTURED_REPLY_REFUSED_ISSUE, structuredRepairMessage, StructuredReplyConfigError, type StructuredReplyOutput } from '../../api/runtime/structuredReply.js';
 import type { AgencyLaunchFrame } from '../../api/runtime/agencyLaunch/types';
+import { hostApplicationNote } from '../../api/runtime/applicationNote.js';
+import { recallTextParts } from '../../api/runtime/memoryDataBlock.js';
 
 import { AIModelProviderManager } from '../../core/llm/providers/AIModelProviderManager';
 import { IUtilityAI, SummarizationOptions } from '../nlp/ai_utilities/IUtilityAI';
@@ -65,23 +69,46 @@ import { IUtilityAI, SummarizationOptions } from '../nlp/ai_utilities/IUtilityAI
 import { IToolOrchestrator } from '../../core/tools/IToolOrchestrator';
 
 import { ToolExecutionRequestDetails } from '../../core/tools/ToolExecutor';
-import { ConversationMessage } from '../../core/conversation/ConversationMessage';
+import { ConversationMessage, MessageRole } from '../../core/conversation/ConversationMessage';
 import { GMIError, GMIErrorCode, createGMIErrorFromError } from '../../core/utils/errors.js';
 import type { ICognitiveMemoryManager } from '../memory/CognitiveMemoryManager.js';
 import type { AssembledMemoryContext } from '../memory/core/types.js';
+import { shownRecallTraceIds } from '../memory/core/prompt/MemoryPromptAssembler.js';
+import type { MemoryShownItem } from '../../api/runtime/memoryWriteRecord.js';
+import type { MemoryRecallCapture } from '../memory/retrieval/recall/capture.js';
+import { effectiveRecallBudget, estimateMemoryTokens } from '../memory/retrieval/recall/budget.js';
 import { ConversationHistoryManager } from './ConversationHistoryManager';
-import { CognitiveMemoryBridge, type CognitiveMemoryTurnLearning, type CognitiveMemoryTurnScope } from './CognitiveMemoryBridge';
+import { scopeIdOf, taggedScopeId } from '../learning/scopes.js';
+import { CognitiveMemoryBridge, captureWithoutBlock, type CognitiveMemoryTurnLearning, type CognitiveMemoryTurnScope } from './CognitiveMemoryBridge';
 import { SentimentTracker } from './SentimentTracker';
 import { MetapromptExecutor } from './MetapromptExecutor';
 import { feedbackTraceMessage, type NormalizedUserFeedback } from './userFeedback';
 import { resolveReasoningTraceLimits, type ReasoningTraceLimits } from './reasoningTraceLimits';
 import { settlesWithin, shutdownTimeoutOrDefault } from './shutdownBound';
+import { FORGE_TRACE_HOOK_BOUND_MS } from '../emergent/ForgeTrace.js';
 import { turnContentText } from './turnContent';
+import { moduleLogger } from '../../core/logging/loggerFactory';
+import { errorFields } from '../../core/logging/events.js';
+import { memoryLog } from '../memory/log.js';
+import { SOUL_TURN_NOTHING, type SoulTurnAnswer, type SoulTurnMemory } from './soulTurnMemory';
 
 const DEFAULT_MAX_CONVERSATION_HISTORY_TURNS = 20;
 const DEFAULT_SELF_REFLECTION_INTERVAL_TURNS = 5;
+/**
+ * A text of 1,000 of the memory assembler's tokens (4,000 characters). The prompt engine's count of it, over 1,000, is
+ * how many tokens the engine counts for one of a memory block's own on a model: 1.053 for PromptEngine on a model id it
+ * counts at 3.8 characters a token.
+ */
+const BLOCK_TOKEN_RATE_PROBE = 'm'.repeat(4_000);
 /** How long a turn waits for its learner session's preparation before it goes on without it, in milliseconds. */
 const LEARNING_PREPARE_BUDGET_MS = 2_000;
+/** The turn's sentiment log: one `gmi.sentiment_late` line for an analysis the post-turn check drops. */
+const sentimentTurnLog = moduleLogger('GMI', 'library');
+/**
+ * How long, from the start of a turn's sentiment analysis, its first tool round and its post-turn metaprompt check
+ * together wait for it, in milliseconds. It bounds the wait, not the analysis.
+ */
+const SENTIMENT_SETTLE_BUDGET_MS = 2_000;
 
 /** The completion options a persona's defaults and a turn's `metadata.options` may set. */
 const FORWARDED_COMPLETION_OPTION_KEYS = [
@@ -91,6 +118,22 @@ const FORWARDED_COMPLETION_OPTION_KEYS = [
 ] as const;
 
 /** The forwarded completion options `source` sets; unset keys are left out so a later layer can fill them. */
+/**
+ * A request option as JSON, for its token count.
+ *
+ * @param value - The option.
+ * @returns Its JSON; '' when it is unset, or JSON cannot write it (a cycle, a BigInt): the provider that sends it
+ *   decides what becomes of it, and it is counted as nothing.
+ */
+function jsonOrEmpty(value: unknown): string {
+  if (value === undefined || value === null) return '';
+  try {
+    return JSON.stringify(value) ?? '';
+  } catch {
+    return '';
+  }
+}
+
 function pickCompletionOptions(source: Record<string, unknown> | undefined): Partial<ModelCompletionOptions> {
   const picked: Record<string, unknown> = {};
   if (!source) return picked;
@@ -117,6 +160,94 @@ function withSystemMessage(messages: ChatMessage[], text: string): ChatMessage[]
   let at = 0;
   while (at < messages.length && messages[at].role === 'system') at += 1;
   return [...messages.slice(0, at), { role: 'system', content: text }, ...messages.slice(at)];
+}
+
+/**
+ * The cache marker a model hop asks the prompt engine to put on the fixed system entries, or undefined for none.
+ * Only an Anthropic-family target gets one (the `anthropic` provider, or OpenRouter with an `anthropic/` model), and
+ * only when the call leaves prompt caching on: not with `cache: false`, not when `customModelParams` overrides
+ * `system`, `messages`, `tools` or `cache_control` (the host then owns those regions), not with
+ * `AGENTOS_ANTHROPIC_AUTO_CACHE` set to `0` or `false`, and not for a model without prompt caching. A nonempty
+ * `customModelParams.model` is the model checked, as the provider sends it.
+ *
+ * @param target - The hop's model and provider.
+ * @param options - The completion options the hop is sent with: the turn's, under a fallback entry's own overrides.
+ * @returns `{ ttl: '1h' }` with `cache: { ttl: '1h' }`, `{}` for the default lifetime, or undefined.
+ */
+function systemCacheMarkerFor(
+  target: Readonly<ModelTargetInfo>,
+  options: ModelCompletionOptions,
+): PromptComponents['systemCacheMarker'] {
+  const family = target.providerId === 'anthropic'
+    || (target.providerId === 'openrouter' && typeof target.modelId === 'string' && target.modelId.startsWith('anthropic/'));
+  // Every other provider returns here, before anything reads the environment: a GMI hop in a runtime with no
+  // `process` global must not throw.
+  if (!family) return undefined;
+  const custom = options.customModelParams;
+  const override = custom !== undefined && custom !== null && ['system', 'messages', 'tools', 'cache_control'].some((key) =>
+    Object.prototype.hasOwnProperty.call(custom, key),
+  );
+  const autoCache = typeof process !== 'undefined' ? process.env?.AGENTOS_ANTHROPIC_AUTO_CACHE : undefined;
+  const disabled = autoCache === '0' || autoCache === 'false';
+  const customModel = custom?.model;
+  const modelId = typeof customModel === 'string' && customModel.length > 0 ? customModel : target.modelId;
+  if (options.cache === false || override || disabled || !resolveCacheCapabilities(modelId).supportsPromptCaching) return undefined;
+  return typeof options.cache === 'object' && options.cache.ttl === '1h' ? { ttl: '1h' } : {};
+}
+
+/** How many `cache_control` markers `value` holds, at any depth. */
+function countCacheMarkers(value: unknown): number {
+  if (!value || typeof value !== 'object') return 0;
+  return Object.entries(value).reduce(
+    (count, [key, nested]) => count + (key === 'cache_control' ? 1 : countCacheMarkers(nested)),
+    0,
+  );
+}
+
+/** The cache marker on a content part, or undefined when the part carries none. */
+function cacheMarkerOf(part: MessageContentPart | undefined): unknown {
+  return part && 'cache_control' in part ? part.cache_control : undefined;
+}
+
+/** Whether `value` holds, at any depth, a `cache_control` marker whose lifetime `test` accepts. */
+function holdsMarkerWith(value: unknown, test: (ttl: unknown) => boolean): boolean {
+  if (!value || typeof value !== 'object') return false;
+  return Object.entries(value).some(([key, nested]) =>
+    key === 'cache_control'
+      ? typeof nested === 'object' && nested !== null && test((nested as { ttl?: unknown }).ttl)
+      : holdsMarkerWith(nested, test),
+  );
+}
+
+/**
+ * Whether the GMI's own marker, on the part `isOwn` picks, breaks Anthropic's lifetime order with a marker of the
+ * hook's. Anthropic reads the markers in this order: the system messages' parts in message order (the provider sends
+ * every system message as the request's `system`), then the other messages' parts; and it refuses a request with a
+ * one-hour marker after a shorter one. So a five-minute own marker breaks it when a one-hour marker comes after it,
+ * and a one-hour own marker when a shorter marker comes before it.
+ */
+function breaksLifetimeOrder(
+  messages: readonly ChatMessage[],
+  isOwn: (part: MessageContentPart) => boolean,
+  ownLastsAnHour: boolean,
+): boolean {
+  const ordered = [...messages.filter((message) => message.role === 'system'), ...messages.filter((message) => message.role !== 'system')];
+  let afterOwn = false;
+  let shorterBefore = false;
+  for (const message of ordered) {
+    if (!Array.isArray(message.content)) continue;
+    for (const part of message.content) {
+      if (isOwn(part)) {
+        if (ownLastsAnHour && shorterBefore) return true;
+        afterOwn = true;
+      } else if (afterOwn) {
+        if (!ownLastsAnHour && holdsMarkerWith(part, (ttl) => ttl === '1h')) return true;
+      } else if (holdsMarkerWith(part, (ttl) => ttl !== '1h')) {
+        shorterBefore = true;
+      }
+    }
+  }
+  return false;
 }
 
 /** `value` when it is an abort signal: an object that takes abort listeners. */
@@ -199,6 +330,39 @@ function memoryScopeOf(turnInput: GMITurnInput): TurnMemoryScope | undefined {
   return { ...(userId ? { userId } : {}), ...(sessionId ? { sessionId } : {}) };
 }
 
+/** The souled agent's view of its memory rules a turn carries in `metadata.soulMemory`; undefined when it carries none. */
+function soulMemoryOf(turnInput: GMITurnInput): SoulTurnMemory | undefined {
+  const soul: unknown = turnInput.metadata?.soulMemory;
+  return soul !== null && typeof soul === 'object' && typeof (soul as SoulTurnMemory).begin === 'function'
+    ? (soul as SoulTurnMemory)
+    : undefined;
+}
+
+/**
+ * The host's note a turn carries in `metadata.applicationNote` (`AgentOSInput.applicationNote` for a user turn,
+ * `GMIToolResultOptions.applicationNote` for a continuation), trimmed; undefined when it carries none or a blank one.
+ */
+function applicationNoteOf(turnInput: GMITurnInput): string | undefined {
+  return hostApplicationNote(turnInput.metadata?.applicationNote);
+}
+
+/**
+ * The model that asked for a tool call: the model the step's final chunk names, as answered. When its adapter marks
+ * that id as the request's (`modelIdSource: 'requested'`), the id it names, as requested: the adapter writes the model
+ * its request named, which a request option such as `customModelParams.model` can set apart from the model the step
+ * asked for. When the chunk names no model, the model the step asked for, as requested.
+ */
+function callerModelOf(
+  providerId: string,
+  requestedModelId: string,
+  finalChunk: Pick<ModelCompletionResponse, 'modelId' | 'modelIdSource'> | undefined,
+): NonNullable<ToolExecutionRequestDetails['callerModel']> {
+  if (!finalChunk?.modelId) return { providerId, modelId: requestedModelId, modelSource: 'requested' };
+  return finalChunk.modelIdSource === 'requested'
+    ? { providerId, modelId: finalChunk.modelId, modelSource: 'requested' }
+    : { providerId, modelId: finalChunk.modelId, modelSource: 'answered' };
+}
+
 /** The tool-call gate a turn names in `metadata.toolCallGate`; undefined when it names none. */
 function toolCallGateOf(turnInput: GMITurnInput): GMIToolCallGate | undefined {
   const gate = turnInput.metadata?.toolCallGate;
@@ -252,6 +416,13 @@ function addUsage(total: CostAggregator, usage: ModelUsage): void {
   total.completionTokens += usage.completionTokens || 0;
   total.totalTokens = total.promptTokens + total.completionTokens;
   if (usage.costUSD) total.totalCostUSD = (total.totalCostUSD || 0) + usage.costUSD;
+  // The cache counts only where the provider reported them, so an unreported count stays absent.
+  if (usage.cacheReadInputTokens !== undefined) total.cacheReadTokens = (total.cacheReadTokens ?? 0) + usage.cacheReadInputTokens;
+  if (usage.cacheCreationInputTokens !== undefined) total.cacheCreationTokens = (total.cacheCreationTokens ?? 0) + usage.cacheCreationInputTokens;
+  if (usage.cacheCreationExtendedInputTokens !== undefined) {
+    total.cacheCreationExtendedTokens = (total.cacheCreationExtendedTokens ?? 0) + usage.cacheCreationExtendedInputTokens;
+  }
+  if (usage.inclusiveInputTokens !== undefined) total.inclusiveInputTokens = (total.inclusiveInputTokens ?? 0) + usage.inclusiveInputTokens;
 }
 
 /**
@@ -302,7 +473,7 @@ export class GMI implements IGMI {
    * stops each one and a promise that resolves once its work is done.
    * shutdown() stops them and waits for them.
    */
-  private readonly runningTurns = new Map<number, { stop: AbortController; ended: Promise<void> }>();
+  private readonly runningTurns = new Map<number, { requestStop: () => void; ended: Promise<void> }>();
 
   /** The shutdown that is running, if any; a shutdown() call made meanwhile waits for it. */
   private shutdownInProgress: Promise<void> | undefined;
@@ -332,6 +503,21 @@ export class GMI implements IGMI {
    * a tool continuation keeps the scope of the turn it continues.
    */
   private turnMemoryScope: TurnMemoryScope | undefined;
+
+  /**
+   * True while the turn may send no request the user's id (`metadata.withholdUserId`): the memory the turn files is
+   * not tagged with it. A memory block's lines showed a trace's tags to the model through 0.21.7, and a memory manager
+   * of a host's own may still show them. Set when a user turn starts.
+   */
+  private turnWithholdsUserId = false;
+
+  /**
+   * A souled agent's view of its memory rules for the turn (`metadata.soulMemory`), and the answer it gave, asked once
+   * a turn before the user's message is scored for sentiment. Set when a user turn starts; a tool continuation keeps
+   * the view and the answer of the turn it continues.
+   */
+  private turnSoulMemory: SoulTurnMemory | undefined;
+  private turnSoulAnswer: SoulTurnAnswer | undefined;
 
   /**
    * The gate the turn's tool round asks before each call runs, when the turn
@@ -461,6 +647,7 @@ export class GMI implements IGMI {
         () => this.getCurrentPrimaryPersonaId(),
         () => this.gmiId,
         (type, message, details) => this.addTraceEntry(type as ReasoningEntryType, message, details),
+        () => this.turnWithholdsUserId,
       );
     } else {
       this.memoryBridge = null;
@@ -487,7 +674,28 @@ export class GMI implements IGMI {
       },
       (type, message, details) => this.addTraceEntry(type as ReasoningEntryType, message, details),
       () => this.gmiId,
+      // The history holds the turn. A turn's own analysis also stops once shutdown or a newer turn takes the
+      // lifecycle state (see processTurnStream).
+      (turnId) => this.turnInputs.has(turnId),
     );
+
+    // Bind the imprint to the turn that queued the work. The metaprompt may finish during a later turn.
+    const imprintForQueuedWork = () => {
+      const soul = this.turnSoulMemory;
+      const bridge = this.memoryBridge;
+      if (!bridge || !bridge.usesSoul(soul)) return undefined;
+      return async (content: string, tags: string[]): Promise<void> => {
+        // A metaprompt reads the conversation as it stands when it runs. Once a newer turn has begun, that can hold the
+        // newer turn's words, which the queuing turn's view does not answer for: the imprint is not filed.
+        if (this.turnSoulMemory !== soul) {
+          this.addTraceEntry(ReasoningEntryType.DEBUG, 'A metaprompt imprint was not filed: a newer turn began before it was written.');
+          return;
+        }
+        // Filing waits on the person's write chain, which may be held by a compile.
+        void bridge.encode(content, { type: 'semantic', sourceType: 'agent_inference', role: 'assistant', tags, soul })
+          .catch(() => undefined);
+      };
+    };
 
     // Initialize metaprompt executor
     this.metapromptExecutor = new MetapromptExecutor({
@@ -496,12 +704,8 @@ export class GMI implements IGMI {
       utilityAI: this.utilityAI,
       getPersona: () => this.activePersona,
       addTraceEntry: (type, message, details) => this.addTraceEntry(type as ReasoningEntryType, message, details),
-      getModelAndProvider: (preferredModel, preferredProvider) => this.getModelAndProviderForLLMCall(
-        preferredModel,
-        preferredProvider,
-        this.activePersona.defaultModelId || this.config.defaultLlmModelId,
-        this.activePersona.defaultProviderId || this.config.defaultLlmProviderId,
-      ),
+      getModelAndProvider: (preferredModel, preferredProvider) =>
+        this.getModelAndProviderForLLMCall(preferredModel, preferredProvider),
       onMoodUpdate: (mood) => {
         this.currentGmiMood = mood;
         this.workingMemory.set('currentGmiMood', this.currentGmiMood);
@@ -514,21 +718,7 @@ export class GMI implements IGMI {
         Object.assign(this.currentTaskContext, updates);
         this.workingMemory.set('currentTaskContext', this.currentTaskContext);
       },
-      onMemoryImprint: async (content, tags) => {
-        // With a learning layer's scope ids, an imprint is filed with the last prepared turn's; before any, nowhere.
-        const learning = this.memoryLearningOfLastTurn();
-        if (learning === null) {
-          this.addTraceEntry(ReasoningEntryType.DEBUG, 'A metaprompt imprint was not filed: no turn of this session has scope ids yet.');
-          return;
-        }
-        await this.memoryBridge?.encode(content, {
-          type: 'semantic',
-          sourceType: 'agent_inference',
-          role: 'system',
-          tags,
-          ...(learning ? { learning } : {}),
-        });
-      },
+      onMemoryImprint: async (content, tags) => imprintForQueuedWork()?.(content, tags),
       getPendingEvents: () => this.sentimentTracker.pendingEvents,
       getEventHistory: () => this.sentimentTracker.events,
       getConversationHistory: () => this.conversationHistoryManager.history,
@@ -539,7 +729,7 @@ export class GMI implements IGMI {
       setState: (state) => { this.state = state; },
       getState: () => this.state,
       getGmiId: () => this.gmiId,
-    });
+    }, imprintForQueuedWork);
 
     const reflectionMetaPrompt = this.activePersona.metaPrompts?.find(mp => mp.id === 'gmi_self_trait_adjustment');
     this.metapromptExecutor.selfReflectionIntervalTurns = reflectionMetaPrompt?.trigger?.type === 'turn_interval' && typeof reflectionMetaPrompt.trigger.intervalTurns === 'number'
@@ -741,7 +931,7 @@ export class GMI implements IGMI {
   }
 
   /**
-   * The memory learning that feedback or a metaprompt's imprint is filed with between turns: `undefined` on a
+   * The memory learning that feedback is filed with between turns: `undefined` on a
    * GMI whose learner session gives no scope ids, neither through `scopesFor` nor in the last turn's preparation (the
    * bridge files as before); otherwise the last prepared turn's, and `null` (not filed) before any turn was prepared,
    * or for feedback from another user than that turn's.
@@ -797,10 +987,7 @@ export class GMI implements IGMI {
     const threadIds = this.turnMemoryScope?.sessionId
       ? [...new Set([memoryTurn.conversationId, memoryTurn.sessionId].filter((id): id is string => typeof id === 'string' && id.trim() !== ''))]
       : undefined;
-    const modelId =
-      this.modelSelectionFor(turnInput).modelId ||
-      this.activePersona.defaultModelId ||
-      this.config.defaultLlmModelId;
+    const modelId = this.resolveModelSelection(this.modelSelectionFor(turnInput)).modelId;
     const answer = await answerWithin(
       Promise.resolve().then(() =>
         session.prepareTurn({
@@ -921,6 +1108,234 @@ export class GMI implements IGMI {
    * Adds an entry to the GMI's reasoning trace.
    * @private
    */
+  /**
+   * The response schema's instruction a hop's prompt is sent with: the gateway's, where the hop's payload does not
+   * carry the turn's schema and the system prompt does not already hold its instruction.
+   *
+   * @param resolution - The hop, when a completion gateway resolved one.
+   * @param responseSchema - The turn's response schema, when it has one.
+   * @param schemaName - The schema's name.
+   * @param schemaInPrompt - Whether the system prompt already holds the schema's instruction.
+   * @returns The instruction; undefined when the hop's prompt takes none.
+   * @throws Whatever the gateway's lowering of the schema throws.
+   */
+  private schemaInstructionFor(
+    resolution: CompletionResolution | null,
+    responseSchema: ZodType | undefined,
+    schemaName: string | undefined,
+    schemaInPrompt: boolean,
+  ): string | undefined {
+    const gateway = this.config.completionGateway;
+    if (!gateway || !resolution || !responseSchema || schemaInPrompt) return undefined;
+    return gateway.schemaInstruction?.(resolution, responseSchema, schemaName);
+  }
+
+  /**
+   * The provider payload a hop's request carries the turn's response schema in: the gateway's, where the hop's
+   * provider and model take the schema as a request parameter. It is sent whether or not the system prompt holds the
+   * schema's instruction too.
+   *
+   * @param resolution - The hop, when a completion gateway resolved one.
+   * @param responseSchema - The turn's response schema, when it has one.
+   * @param schemaName - The schema's name.
+   * @returns The payload; undefined when the hop's request carries the schema in none.
+   * @throws Whatever the gateway's lowering of the schema throws.
+   */
+  private schemaPayloadFor(
+    resolution: CompletionResolution | null,
+    responseSchema: ZodType | undefined,
+    schemaName: string | undefined,
+  ): Record<string, unknown> | undefined {
+    const gateway = this.config.completionGateway;
+    if (!gateway || !resolution || !responseSchema) return undefined;
+    return gateway.schemaPayload?.(resolution, responseSchema, schemaName);
+  }
+
+  /**
+   * Whether a hop's request carries the turn's tool schemas. A request without a response schema does. One with a
+   * response schema does where the gateway says so (`toolsSentWithSchema`), or has no such method: the gateway of
+   * `createCompletionGateway` sends a response-schema request without tools and says so, and a gateway written before
+   * the method may send both. A GMI without a gateway sends the provider the turn's options as they are.
+   *
+   * @param resolution - The hop, when a completion gateway resolved one.
+   * @param responseSchema - The turn's response schema, when it has one.
+   * @returns Whether the tool schemas travel with the hop's request. A gateway whose answer throws counts as sending them.
+   */
+  private toolsSentOn(resolution: CompletionResolution | null, responseSchema: ZodType | undefined): boolean {
+    const gateway = this.config.completionGateway;
+    if (!gateway || !resolution || !responseSchema) return true;
+    try {
+      // A gateway without the method answers undefined, which counts as sending them.
+      return gateway.toolsSentWithSchema?.(resolution) !== false;
+    } catch {
+      return true;
+    }
+  }
+
+  /**
+   * Whether a hop's request is sent the turn's response schema in place of the response format the turn forwards
+   * (`responseFormat`). A request without a response schema is sent the format as given. One with a response schema
+   * is sent the schema in its place where the gateway says so (`responseFormatReplacedWithSchema`): the gateway of
+   * `createCompletionGateway` does and says so, and a gateway without the method, or one that answers false, may pass
+   * the turn's options through to its provider as they are, format included. A GMI without a gateway sends the
+   * provider the turn's options as they are.
+   *
+   * @param resolution - The hop, when a completion gateway resolved one.
+   * @param responseSchema - The turn's response schema, when it has one.
+   * @returns Whether the forwarded format is left out of the hop's request. A gateway whose answer throws counts as
+   *   sending it.
+   */
+  private formatReplacedOn(resolution: CompletionResolution | null, responseSchema: ZodType | undefined): boolean {
+    const gateway = this.config.completionGateway;
+    if (!gateway || !resolution || !responseSchema) return false;
+    try {
+      // A gateway without the method answers undefined, which counts as sending the format.
+      return gateway.responseFormatReplacedWithSchema?.(resolution) === true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Whether a hop's request is written by the built-in provider its `providerId` names, so that what the provider
+   * leaves out of its request is left out of the count: a GMI without a gateway, or a turn the gateway resolved no hop
+   * for, calls the provider directly; a gateway says so (`requestWrittenByProvider`), as the gateway of
+   * `createCompletionGateway` does. A gateway without the method, or one that answers false, may write the request its
+   * own way, whatever provider its hop names.
+   *
+   * @param resolution - The hop, when a completion gateway resolved one.
+   * @returns Whether the provider writes the request. A gateway whose answer throws counts as writing it its own way.
+   */
+  private requestWrittenByProviderOn(resolution: CompletionResolution | null): boolean {
+    const gateway = this.config.completionGateway;
+    if (!gateway || !resolution) return true;
+    try {
+      // A gateway without the method answers undefined: its serializer is not known.
+      return gateway.requestWrittenByProvider?.(resolution) === true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * The tokens of what a hop's request carries beside the prompt the engine builds, or has written into that prompt
+   * after it is built, so the engine's budget step cannot count them: the tool schemas the request offers, as the
+   * engine's estimate of their JSON, and the turn's response schema as the hop carries it: its instruction when the
+   * hop's prompt carries the schema (a system message written in after the build), and its payload, as the engine's
+   * estimate of its JSON, when the hop's request carries the schema as a parameter. The response format the turn
+   * forwards (`responseFormat`, a JSON schema it carries included) is sent as given and counted the same way, except
+   * where the gateway sends the lowered response schema in its place ({@link formatReplacedOn}). So are the passthrough parameters (`customModelParams`): where a built-in
+   * provider writes the request ({@link requestWrittenByProviderOn}), as that provider sends them
+   * ({@link customModelParamsAsSent}), without the keys it strips (Gemini's fields on an OpenAI hop, OpenAI's
+   * `response_format` on a Gemini or Anthropic hop); a provider that writes them over its request's top-level fields,
+   * last, sends their `tools` in place of the tool schemas and their `response_format` in place of the response format
+   * or the schema's payload, and what they replace is not counted beside them; Gemini and Anthropic strip
+   * `response_format` and still send the schema's payload, so it is counted there. Where the gateway writes the
+   * request its own way, they are counted whole, beside what they could replace. The GMI passes
+   * the count to the prompt build (`PromptComponents.reservedTokens`), which holds the
+   * prompt to the model's context less it, and adds it to the prompt's fixed parts for the memory block's budget
+   * ({@link fixedPromptPartsOf}).
+   *
+   * @param providerId - The built-in provider that writes the hop's request, which decides what of the passthrough
+   *   parameters is sent; undefined where the request's writer is not known ({@link requestWrittenByProviderOn}), and
+   *   they are counted whole, replacing nothing.
+   * @param modelId - The hop's model.
+   * @param tools - The tool schemas the hop's request carries ({@link toolsSentOn}); none when it carries none.
+   * @param schemaInstruction - The response schema's instruction the hop's prompt is sent with, when it has one.
+   * @param schemaPayload - The provider payload the hop's request carries the response schema in, when it has one.
+   * @param responseFormat - The response format the turn forwards, where the hop's request is sent it as given (no
+   *   response schema the gateway sends in its place, {@link formatReplacedOn}).
+   * @param passthrough - The passthrough parameters (`customModelParams`) the hop's request is given.
+   * @returns The count, 0 when the request carries none of them; undefined when the engine has no
+   *   `estimateTokenCount`, or its count failed or was not a finite number of at least 0 (one reasoning-trace
+   *   warning), so the prompt is built with nothing reserved.
+   */
+  private async reservedTokensOf(
+    providerId: string | undefined,
+    modelId: string,
+    tools: ModelCompletionOptions['tools'],
+    schemaInstruction: string | undefined,
+    schemaPayload: Record<string, unknown> | undefined,
+    responseFormat: ModelCompletionOptions['responseFormat'] | undefined,
+    passthrough: ModelCompletionOptions['customModelParams'] | undefined,
+  ): Promise<number | undefined> {
+    const given = passthrough && typeof passthrough === 'object' ? (passthrough as Record<string, unknown>) : undefined;
+    const asSent = providerId === undefined ? { params: given, atRoot: false } : customModelParamsAsSent(providerId, given);
+    const sentPassthrough = asSent.params && Object.keys(asSent.params).length > 0 ? asSent.params : undefined;
+    const passthroughJson = jsonOrEmpty(sentPassthrough);
+    const passthroughSets = (key: string): boolean =>
+      asSent.atRoot && passthroughJson !== '' && sentPassthrough?.[key] !== undefined;
+    // What the passthrough parameters the provider writes over its request set replaces the option of the same wire
+    // name, so it is counted once, with them.
+    const sentTools = passthroughSets('tools') ? undefined : tools;
+    const hasTools = Array.isArray(sentTools) && sentTools.length > 0;
+    const sentPayload = passthroughSets('response_format') ? undefined : schemaPayload;
+    const formatJson = passthroughSets('response_format') ? '' : jsonOrEmpty(responseFormat);
+    if (!hasTools && !schemaInstruction && !sentPayload && !formatJson && !passthroughJson) return 0;
+    const engine = this.promptEngine;
+    if (typeof engine.estimateTokenCount !== 'function') return undefined;
+    try {
+      const toolSchemaTokens = hasTools ? await engine.estimateTokenCount(JSON.stringify(sentTools), modelId) : 0;
+      const schemaInstructionTokens = schemaInstruction ? await engine.estimateTokenCount(schemaInstruction, modelId) : 0;
+      // The payload is sent beside the prompt, as the tool schemas are, and is counted as they are.
+      const schemaPayloadTokens = sentPayload ? await engine.estimateTokenCount(JSON.stringify(sentPayload), modelId) : 0;
+      const formatTokens = formatJson ? await engine.estimateTokenCount(formatJson, modelId) : 0;
+      const passthroughTokens = passthroughJson ? await engine.estimateTokenCount(passthroughJson, modelId) : 0;
+      const reserved = toolSchemaTokens + schemaInstructionTokens + schemaPayloadTokens + formatTokens + passthroughTokens;
+      if (typeof reserved === 'number' && Number.isFinite(reserved) && reserved >= 0) return reserved;
+      this.addTraceEntry(ReasoningEntryType.WARNING, 'What the request carries beside its prompt was not counted as a number; the prompt is built with nothing reserved for it, and a memory block is sized by the prompt share alone.');
+    } catch (error: unknown) {
+      this.addTraceEntry(ReasoningEntryType.WARNING, 'Counting what the request carries beside its prompt failed; the prompt is built with nothing reserved for it, and a memory block is sized by the prompt share alone.', {
+        errorName: error instanceof Error ? error.name : typeof error,
+      });
+    }
+    return undefined;
+  }
+
+  /**
+   * The parts of a hop's request that nothing reduces to fit the model, counted for the memory block's budget
+   * ({@link effectiveRecallBudget}): the prompt's fixed parts as the prompt engine counts them
+   * (`estimateFixedPromptTokens`: the system prompts, the current turn's messages, the note's frame line and the
+   * host's note), and what the request carries beside the prompt ({@link reservedTokensOf}: the tool schemas, the
+   * turn's response schema as its instruction or its payload, a forwarded response format and the passthrough
+   * parameters). With them, how many tokens the engine counts for one
+   * of the block's own on this model: the block is rendered in the assembler's tokens, which the engine can count as
+   * more.
+   *
+   * @param components - The turn's prompt components, without the hop's memory block and with no `reservedTokens`.
+   * @param modelTargetInfo - The hop's model.
+   * @param executionContext - The turn's prompt execution context.
+   * @param reservedTokens - What the hop's request carries beside the prompt ({@link reservedTokensOf}); undefined
+   *   when that count failed.
+   * @returns The count and the rate; undefined when the engine has no `estimateFixedPromptTokens`, when
+   *   `reservedTokens` is undefined, or when the engine's count failed or was not a finite number of at least 0 (one
+   *   reasoning-trace warning), so the block is sized by the prompt share alone.
+   */
+  private async fixedPromptPartsOf(
+    components: PromptComponents,
+    modelTargetInfo: ModelTargetInfo,
+    executionContext: PromptExecutionContext,
+    reservedTokens: number | undefined,
+  ): Promise<{ fixedPromptTokens: number; blockTokenRate: number } | undefined> {
+    const engine = this.promptEngine;
+    if (typeof engine.estimateFixedPromptTokens !== 'function' || reservedTokens === undefined) return undefined;
+    try {
+      const modelId = modelTargetInfo.modelId;
+      const promptTokens = await engine.estimateFixedPromptTokens(components, modelTargetInfo, executionContext);
+      const fixedPromptTokens = promptTokens + reservedTokens;
+      const blockTokenRate = (await engine.estimateTokenCount(BLOCK_TOKEN_RATE_PROBE, modelId)) / estimateMemoryTokens(BLOCK_TOKEN_RATE_PROBE);
+      if (typeof fixedPromptTokens === 'number' && Number.isFinite(fixedPromptTokens) && fixedPromptTokens >= 0) {
+        return { fixedPromptTokens, blockTokenRate };
+      }
+      this.addTraceEntry(ReasoningEntryType.WARNING, "The prompt's fixed parts were not counted as a number; the memory block is sized by the prompt share alone.");
+    } catch (error: unknown) {
+      this.addTraceEntry(ReasoningEntryType.WARNING, "Counting the prompt's fixed parts failed; the memory block is sized by the prompt share alone.", {
+        errorName: error instanceof Error ? error.name : typeof error,
+      });
+    }
+    return undefined;
+  }
+
   private addTraceEntry(type: ReasoningEntryType, message: string, details?: Record<string, any>, timestamp?: Date): void {
     while (this.reasoningTrace.entries.length >= this.traceLimits.maxEntries) {
       this.reasoningTrace.entries.shift();
@@ -1074,6 +1489,18 @@ export class GMI implements IGMI {
   }
 
   /**
+   * Tells the tool orchestrator of a call the turn's tool-call gate refused, when it records such calls (a refused
+   * forge_tool call gets its forge trace there). Never throws: the refusal stands whatever the orchestrator does.
+   */
+  private async recordRefusedToolCall(requestDetails: ToolExecutionRequestDetails, refusal: GMIToolCallRefusal): Promise<void> {
+    try {
+      await this.toolOrchestrator.recordRefusedToolCall?.(requestDetails, refusal);
+    } catch {
+      // The model reads the refusal either way.
+    }
+  }
+
+  /**
    * Asks the turn's tool-call gate about every call of one model step, in
    * order, before any of them runs: each question names the step's calls and
    * the sources the turn retrieved, so the gate can judge the calls together
@@ -1094,28 +1521,32 @@ export class GMI implements IGMI {
   }
 
   /**
-   * The user context as cognitive memory reads it: the turn's memory scope user
-   * in place of the turn's user when the turn named one, so memory files and
-   * recalls under that id while tools and prompts keep the turn's user.
+   * The user key cognitive memory uses. A high-level session gives it a named user or a key in the session form.
+   * Tools and prompts keep the turn's own user context.
    */
   private memoryUserContext(): UserContext {
-    const userId = this.turnMemoryScope?.userId;
-    return userId ? { ...this.currentUserContext, userId } : this.currentUserContext;
+    const { userId, sessionId } = this.turnMemoryScope ?? {};
+    if (userId) return { ...this.currentUserContext, userId: scopeIdOf(userId) };
+    if (sessionId) return { ...this.currentUserContext, userId: taggedScopeId(sessionId, '') };
+    return this.currentUserContext;
   }
 
   /**
    * The session, conversation and organization a turn's memory recall runs
-   * for. A memory scope session the turn named stands in for its session, and
+   * for, and the time it runs at (`metadata.turnTime`, when the turn names
+   * one). A memory scope session the turn named stands in for its session, and
    * for its conversation unless the turn names a conversation.
    */
   private memoryTurnScope(turnInput: GMITurnInput): CognitiveMemoryTurnScope {
     const organizationId = this.getOrganizationIdForTurn(turnInput);
+    const turnTime = turnInput.metadata?.turnTime;
+    const at = turnTime !== undefined ? { at: turnTime } : {};
     const sessionId = this.turnMemoryScope?.sessionId;
     if (!sessionId) {
-      return { sessionId: turnInput.sessionId, conversationId: this.getConversationIdForTurn(turnInput), organizationId };
+      return { sessionId: turnInput.sessionId, conversationId: this.getConversationIdForTurn(turnInput), organizationId, ...at };
     }
     const namedConversation = typeof turnInput.metadata?.conversationId === 'string' ? turnInput.metadata.conversationId.trim() : '';
-    return { sessionId, conversationId: namedConversation || sessionId, organizationId };
+    return { sessionId, conversationId: namedConversation || sessionId, organizationId, sessionUserScopeId: taggedScopeId(sessionId, ''), ...at };
   }
 
   /**
@@ -1245,6 +1676,46 @@ export class GMI implements IGMI {
   }
 
   /**
+   * Drops what the GMI holds of the person its session serves, for a deletion of that person: the conversation
+   * history with what the GMI recorded about its turns (as {@link GMI.clearHistory}), its reasoning trace, the input
+   * and the retrieved sources it kept of its last turn, the working-memory slots of its cognitive memory, the
+   * sentiment tracker's history and events (`gmi_sentiment_history` leaves working memory), `currentSentiment` on the
+   * user context, and the memory imprints its metaprompts wrote to working memory. A metaprompt queued or running
+   * applies nothing of its results. The GMI's mood, its task context and what a metaprompt set on the user context
+   * (`skillLevel`) stay, and the traces a store holds are not the GMI's to delete. A runtime calls it between turns:
+   * a turn that starts while it runs waits for it, and a turn already running goes on with what it has read. A GMI
+   * that is shut down, or was never initialized, drops what it holds in this process and writes nothing to working
+   * memory.
+   *
+   * @throws What working memory throws when a delete or a write fails; the history, the trace, the last turn's input
+   *   and sources and the slots are dropped by then, and no metaprompt applies its results.
+   */
+  public forgetPerson(): Promise<void> {
+    // Before anything else, so a metaprompt that answers meanwhile applies nothing.
+    this.metapromptExecutor?.discardRuns();
+    this.clearHistory();
+    // What the trace kept of those turns: an entry's message can quote the person (a provider's error does).
+    this.reasoningTrace.entries.length = 0;
+    this.lastTurnInput = undefined;
+    this.turnRagSources = undefined;
+    this.cognitiveMemory?.getWorkingMemory().clearSlots();
+    // After the scrub clearHistory() started, so the tracker's delete is the last write of the two.
+    const forgetting = this.historyForgetting.then(async () => {
+      if (!this.isInitialized) return;
+      await this.sentimentTracker.clearHistory();
+      if ('currentSentiment' in this.currentUserContext) {
+        const { currentSentiment: _dropped, ...context } = this.currentUserContext;
+        this.currentUserContext = context;
+        await this.workingMemory.set('currentUserContext', this.currentUserContext);
+      }
+      await this.metapromptExecutor.forgetImprints();
+    });
+    // A turn that starts meanwhile waits for it, as it waits for a cleared history's scrub.
+    this.historyForgetting = forgetting.catch(() => undefined);
+    return forgetting;
+  }
+
+  /**
    * Sets the turn a tool continuation goes on with: the ids its continuation runs under and the sources its tool
    * calls and reply are judged with. A blank session or conversation id leaves the GMI's as it is; a blank
    * organization means the turn has none, and clears the GMI's. `ragSources` replaces the sources the GMI keeps for
@@ -1269,6 +1740,9 @@ export class GMI implements IGMI {
         // the GMI's last turn was another conversation's: nothing it kept for that turn belongs to this one
         this.turnResolution = undefined;
         this.turnMemoryScope = undefined;
+        this.turnWithholdsUserId = false;
+        this.turnSoulMemory = undefined;
+        this.turnSoulAnswer = undefined;
         this.turnToolCallGate = undefined;
         this.turnModelSelection = {};
         this.turnLearning = undefined;
@@ -1344,13 +1818,21 @@ export class GMI implements IGMI {
     historyAtTurnStart: readonly ChatMessage[];
     currentUserMessage: ChatMessage | undefined;
     turnMessages: readonly ChatMessage[];
+    withholdUserId?: boolean;
   }): { conversationHistory: ConversationMessage[]; userInput: string | null; currentTurnMessageCount: number } {
     const { durableHistory, historyAtTurnStart, currentUserMessage, turnMessages } = turn;
+    // A turn that may send no request the user's id sends no user message under a name, which would carry it.
+    const unnamed = (message: ConversationMessage): ConversationMessage => {
+      if (!turn.withholdUserId || message.role !== MessageRole.USER || message.name === undefined) return message;
+      const rest: ConversationMessage = { ...message };
+      delete rest.name;
+      return rest;
+    };
     const toConversationMessage = (message: ChatMessage): ConversationMessage =>
-      this.conversationHistoryManager.convertToConversationMessage(message);
+      unnamed(this.conversationHistoryManager.convertToConversationMessage(message));
 
     const historyBeforeTurn =
-      durableHistory ??
+      durableHistory?.map(unnamed) ??
       historyAtTurnStart
         .filter((message) => message !== currentUserMessage)
         .map(toConversationMessage);
@@ -1453,6 +1935,30 @@ export class GMI implements IGMI {
     };
   }
 
+  /**
+   * The answer a souled agent's view gives for a turn, asked once; undefined for a turn that carries no view. A view
+   * whose ask throws or rejects allows nothing, and one `memory.hook_failed` line says so. A turn stopped while it
+   * waits (a session's close(), the caller's signal, shutdown()) stops waiting at once and is allowed nothing.
+   */
+  private async soulAnswerOf(soul: SoulTurnMemory | undefined, stop: AbortSignal): Promise<SoulTurnAnswer | undefined> {
+    if (!soul) return undefined;
+    if (stop.aborted) return { ...SOUL_TURN_NOTHING };
+    // Set at once: a promise's executor runs when the promise is made.
+    let onStop!: () => void;
+    const stopped = new Promise<SoulTurnAnswer>((resolve) => {
+      onStop = () => resolve({ ...SOUL_TURN_NOTHING });
+      stop.addEventListener('abort', onStop, { once: true });
+    });
+    try {
+      return await Promise.race([soul.begin(this.cognitiveMemory, stop), stopped]);
+    } catch (error) {
+      memoryLog.warn('memory.hook_failed', { hook: 'soulMemory', ...errorFields(error) });
+      return { ...SOUL_TURN_NOTHING };
+    } finally {
+      stop.removeEventListener('abort', onStop);
+    }
+  }
+
   /** @inheritdoc */
 
   public async *processTurnStream(turnInput: GMITurnInput): AsyncGenerator<GMIOutputChunk, GMIOutput, undefined> {
@@ -1471,6 +1977,9 @@ export class GMI implements IGMI {
     if (turnInput.metadata?.isToolContinuation !== true) {
       this.turnResolution = undefined;
       this.turnMemoryScope = memoryScopeOf(turnInput);
+      this.turnWithholdsUserId = turnInput.metadata?.withholdUserId === true;
+      this.turnSoulMemory = soulMemoryOf(turnInput);
+      this.turnSoulAnswer = undefined;
       this.turnLearning = undefined;
       this.turnToolCallGate = toolCallGateOf(turnInput);
       this.turnModelSelection = modelSelectionOf(turnInput);
@@ -1494,6 +2003,16 @@ export class GMI implements IGMI {
     const toolCallGate = toolCallGateOf(turnInput) ?? this.turnToolCallGate;
     // The launched team this turn's tool calls sit in, likewise: a continuation that names none sits in its turn's.
     const launchFrame = launchFrameOf(turnInput) ?? this.turnLaunchFrame;
+    // The souled agent's view of the turn, read before any wait: a newer turn of this GMI sets its own.
+    const turnSoul = this.turnSoulMemory;
+    // Whether this call may send no request the user's id: its own input's word, or, on a continuation, the turn's.
+    const withholdsUserId =
+      turnInput.metadata?.withholdUserId === true ||
+      (turnInput.metadata?.isToolContinuation === true && this.turnWithholdsUserId);
+    // The host's note every request of this call sends (each step of its tool loop and each hop), read from its own
+    // input alone: a user turn's from AgentOSInput, a continuation's from the options its results came with. The GMI
+    // keeps no note between calls, since one GMI serves every conversation of its session.
+    const applicationNote = applicationNoteOf(turnInput);
     // A continuation retrieves nothing of its own: the gate is asked about its calls with the sources the turn it
     // continues retrieved.
     const continuedTurnSources = turnInput.metadata?.isToolContinuation === true ? this.turnRagSources : undefined;
@@ -1524,22 +2043,61 @@ export class GMI implements IGMI {
     const aggregatedUiCommands: UICommand[] = [];
     const aggregatedUsage: CostAggregator = { totalTokens: 0, promptTokens: 0, completionTokens: 0, breakdown: [] };
       let lastErrorForOutput: GMIOutput['error'] = undefined;
+    // The recall capture of the turn's memory assembly, for the turn's output: the error output carries it too, so a
+    // turn that fails after its memory was assembled still reports what that assembly recalled.
+    let turnMemoryRecall: MemoryRecallCapture | undefined;
+    let turnMemoryShown: MemoryShownItem[] | undefined;
+    // The history the turn's requests left out: the report of the serving request that left the most messages out.
+    let turnHistoryOmitted: PromptHistoryOmission | undefined;
 
-    // The turn's stop. The caller's abort signal (a session's close()) and this
-    // GMI's shutdown() both abort it; the model call in progress then ends with
-    // the provider's abort chunk (the gateway's, on a turn through a gateway).
+    // A caller's abort, session close or GMI shutdown can stop the turn until it commits.
     const callerSignal = asAbortSignal(turnInput.metadata?.options?.abortSignal);
     const stop = new AbortController();
-    const forwardAbort = (): void => stop.abort();
+    let committed = false;
+    const requestStop = (): void => {
+      if (!committed) stop.abort();
+    };
     if (callerSignal?.aborted) stop.abort();
-    else callerSignal?.addEventListener('abort', forwardAbort, { once: true });
+    else callerSignal?.addEventListener('abort', requestStop, { once: true });
     let endTurn!: () => void;
     this.runningTurns.set(turnNumber, {
-      stop,
+      requestStop,
       ended: new Promise<void>((resolve) => {
         endTurn = resolve;
       }),
     });
+
+    // The turn's sentiment analysis runs beside its first model call. Its readers, the first tool round and the
+    // post-turn metaprompt check, wait for it within one budget counted from its start; an analysis the post-turn
+    // check drops, or one the turn leaves behind when it ends, writes nothing more.
+    let sentimentWork: Promise<void> | undefined;
+    let sentimentStartedAt = 0;
+    let sentimentSettled = false;
+    let sentimentAbandoned = false;
+    let sentimentCommitted = false;
+    let sentimentApplied = false;
+    let firstToolSentimentRead = false;
+    // The readers wait until the result is applied; a scrub the tracker runs again after a forget may go on after it.
+    const sentimentDone = (): boolean => sentimentSettled || sentimentApplied;
+    const settleSentiment = async (postTurn: boolean): Promise<void> => {
+      if (!sentimentWork || sentimentDone() || sentimentAbandoned) return;
+      const remaining = Math.max(0, SENTIMENT_SETTLE_BUDGET_MS - (Date.now() - sentimentStartedAt));
+      const signal = postTurn ? undefined : stop.signal;
+      if (remaining > 0 && !signal?.aborted) await settlesWithin(sentimentWork, remaining, signal);
+      if (postTurn && !sentimentDone() && sentimentCommitted) {
+        // The reply came in time and its writes have begun: finish them (store writes and event detection, no model
+        // call), at most the shutdown bound, so the check consumes the turn's own events and nothing is half written.
+        // A history write that outlasts the bound lands after the drop below, and the tracker takes it back.
+        const bound = shutdownTimeoutOrDefault(this.config?.shutdownTimeoutMs);
+        if (await settlesWithin(sentimentWork, bound)) return;
+      }
+      if (postTurn && !sentimentDone()) {
+        sentimentAbandoned = true;
+        sentimentTurnLog.warn('gmi.sentiment_late', {
+          waitedMs: Math.max(0, Math.round(Date.now() - sentimentStartedAt)),
+        });
+      }
+    };
 
     try {
       // A history replaced or cleared just before this turn has finished dropping
@@ -1598,10 +2156,10 @@ export class GMI implements IGMI {
           this.turnInputs.delete(oldest);
         }
       }
+      // The turn as text, for the recall and retrieval queries: an image part is `[image]`, so no image data or URL is
+      // sent to be embedded.
       const currentTurnText = currentUserMessage?.content
-        ? (typeof currentUserMessage.content === 'string'
-            ? currentUserMessage.content
-            : JSON.stringify(currentUserMessage.content))
+        ? turnContentText(currentUserMessage.content as GMITurnInput['content'])
         : '';
       const durableHistoryForPrompt =
         Array.isArray(turnInput.metadata?.conversationHistoryForPrompt) && turnInput.metadata?.conversationHistoryForPrompt.length > 0
@@ -1609,8 +2167,19 @@ export class GMI implements IGMI {
           : null;
       const turnMessages: ChatMessage[] = [];
 
+      // A souled agent's answer for the turn, asked once before anything reads the person: a turn it allows no
+      // sentiment (a minor, a person who objects to profiling, a failed policy hook, a forgotten person) is not scored.
+      // A continuation keeps the answer of the turn it continues.
+      const continuesTurn = turnInput.metadata?.isToolContinuation === true;
+      const soulAnswer = continuesTurn ? this.turnSoulAnswer : await this.soulAnswerOf(turnSoul, stop.signal);
+      if (!continuesTurn && ownsState()) this.turnSoulAnswer = soulAnswer;
+      // A turn stopped while it waited for its answer starts nothing more: no learning, recall or prompt.
+      if (!continuesTurn && turnSoul && stop.signal.aborted) {
+        throw new GMIError('Turn aborted: it was stopped while it waited for its memory rules.', GMIErrorCode.LLM_PROVIDER_ERROR, { turnId });
+      }
+
       // Analyze sentiment of user input only when sentiment tracking is enabled
-      if (this.activePersona.sentimentTracking?.enabled) {
+      if (this.activePersona.sentimentTracking?.enabled && soulAnswer?.sentiment !== false) {
         const lastMsg = this.conversationHistoryManager.history.length > 0
           ? this.conversationHistoryManager.history[this.conversationHistoryManager.history.length - 1]
           : null;
@@ -1618,7 +2187,17 @@ export class GMI implements IGMI {
           const userInputText = typeof lastMsg.content === 'string'
             ? lastMsg.content
             : JSON.stringify(lastMsg.content);
-          await this.sentimentTracker.analyzeTurnSentiment(turnId, userInputText);
+          sentimentStartedAt = Date.now();
+          // The result applies while the turn owns the lifecycle state: a newer turn, or shutdown, takes it, and the
+          // reasoning trace then records another turn's entries.
+          let markApplied: () => void = () => {};
+          const applied = new Promise<void>((resolve) => { markApplied = resolve; });
+          const analysis = this.sentimentTracker.analyzeTurnSentiment(
+            turnId, userInputText, () => !sentimentAbandoned && (committed || !stop.signal.aborted) && ownsState(),
+            () => { sentimentCommitted = true; },
+            () => { sentimentApplied = true; markApplied(); },
+          ).finally(() => { sentimentSettled = true; });
+          sentimentWork = Promise.race([analysis, applied]);
         }
       }
 
@@ -1658,6 +2237,9 @@ export class GMI implements IGMI {
       // -------------------------------------------------------------------
       let safetyBreak = 0;
       const maxToolLoopIterations = this.config.maxToolLoopIterations ?? 5;
+      const checkTurnReply = turnInput.metadata?.onTurnReply;
+      let replyCheck: ReturnType<NonNullable<typeof checkTurnReply>> | undefined;
+      let schemaRepairPrompt: string | undefined;
       // Prompt-cache diagnostics run through the turn's steps as they run through
       // generateText's: the first step compares against the message the turn (or
       // the persona) names, each later step against the previous step's response.
@@ -1680,7 +2262,7 @@ export class GMI implements IGMI {
       }
       let structuredAttempts = 0;
       let structuredResult: StructuredReplyOutput | undefined;
-      main_processing_loop: while (safetyBreak < maxToolLoopIterations) {
+      main_processing_loop: while (safetyBreak < maxToolLoopIterations || schemaRepairPrompt !== undefined) {
         safetyBreak++;
         let augmentedContextFromRAG = "";
         const injectedLongTermMemoryContext =
@@ -1730,28 +2312,59 @@ export class GMI implements IGMI {
           }
         }
 
-        if (isUserInitiatedTurn && currentTurnText) {
+        // On a souled agent's mind the turn recalls only when its rules' answer allows it: an answer that keeps no
+        // memory, a failed policy hook and a forgotten person read nothing, and no recall query is embedded.
+        const soulAllowsRecall = !this.memoryBridge?.usesSoul(turnSoul) || soulAnswer?.recall === true;
+        if (isUserInitiatedTurn && currentTurnText && soulAllowsRecall) {
           // Recall is limited to this turn's user, session and conversation scopes; with a learning layer's scope ids, to
           // the turn's own.
+          // On a souled agent's mind, to the person's key that the turn's view of the soul names, and with no drift of
+          // what it reads unless the view's answer allows it.
           assembledMemoryContext = await this.memoryBridge?.assembleContext(currentTurnText, {
             ...this.memoryTurnScope(turnInput),
             ...(turnLearning.memory ? { learning: turnLearning.memory } : {}),
+            ...(turnSoul ? { soul: turnSoul } : {}),
+            ...(soulAnswer ? { soulAnswer } : {}),
           }) ?? null;
+          const capture = assembledMemoryContext?.capture;
+          if (capture) {
+            turnMemoryRecall = capture;
+            // Only on the host's ask: the capture names memories by id, and existing stream consumers expect no such chunk.
+            if (this.memoryBridge?.captureMode() === 'metadata+stream') {
+              yield this.createOutputChunk(
+                turnInput.interactionId,
+                GMIOutputChunkType.MEMORY_SOURCES_AVAILABLE,
+                { memorySources: capture },
+              );
+            }
+          }
         }
 
         const promptExecContext = this.buildPromptExecutionContext();
-        const baseSystemPrompts = Array.isArray(this.activePersona.baseSystemPrompt)
-            ? this.activePersona.baseSystemPrompt
-            : typeof this.activePersona.baseSystemPrompt === 'object' && 'template' in this.activePersona.baseSystemPrompt
-                ? [{ content: this.activePersona.baseSystemPrompt.template, priority: 1}]
-                : typeof this.activePersona.baseSystemPrompt === 'string'
-                    ? [{ content: this.activePersona.baseSystemPrompt, priority: 1}]
+        // Each entry says how long its text stays the same, so that the leading fixed entries can go out as a cached
+        // first block (see systemCacheMarkerFor): the persona's base prompt is fixed unless a list entry says
+        // otherwise, the GMI's own personality section is fixed and a learner's holds for the conversation. What a turn
+        // adds below (summary, prompt profile, discovery and skill context, a structured reply's instruction) is a turn
+        // entry; the hard limits are fixed.
+        const base = this.activePersona.baseSystemPrompt;
+        const baseSystemPrompts: NonNullable<PromptComponents['systemPrompts']> = Array.isArray(base)
+            ? base.map((entry) => ({ ...entry, stability: entry.stability ?? ('persona' as const) }))
+            : typeof base === 'object' && 'template' in base
+                ? [{ content: base.template, priority: 1, stability: 'persona' as const }]
+                : typeof base === 'string'
+                    ? [{ content: base, priority: 1, stability: 'persona' as const }]
                     : [];
 
         // The personality section sorts after a string or template base prompt (priority 2 after priority 1); the
         // entries of a list keep their own priorities. With no learner session and no persona traits passed there is
         // none, and the prompt is the one sent before.
-        const systemPrompts = [...baseSystemPrompts, ...turnLearning.systemPrompts];
+        const systemPrompts: NonNullable<PromptComponents['systemPrompts']> = [
+          ...baseSystemPrompts,
+          ...turnLearning.systemPrompts.map((entry) => ({
+            ...entry,
+            stability: entry.source === 'gmi:personality' ? ('persona' as const) : ('conversation' as const),
+          })),
+        ];
         const rollingSummaryText = typeof turnInput.metadata?.rollingSummary?.text === 'string'
           ? turnInput.metadata.rollingSummary.text.trim()
           : '';
@@ -1759,6 +2372,7 @@ export class GMI implements IGMI {
           systemPrompts.push({
             content: `Rolling Memory Summary (compressed)\n${rollingSummaryText}`,
             priority: 50,
+            stability: 'turn',
           });
         }
         const promptProfileInstructions = typeof turnInput.metadata?.promptProfile?.systemInstructions === 'string'
@@ -1768,6 +2382,7 @@ export class GMI implements IGMI {
           systemPrompts.push({
             content: promptProfileInstructions,
             priority: 60,
+            stability: 'turn',
           });
         }
         const discoveryPromptContext =
@@ -1778,6 +2393,7 @@ export class GMI implements IGMI {
           systemPrompts.push({
             content: `Capability Discovery Context\n${discoveryPromptContext}`,
             priority: 55,
+            stability: 'turn',
           });
         }
         const skillPromptContext =
@@ -1788,15 +2404,16 @@ export class GMI implements IGMI {
           systemPrompts.push({
             content: skillPromptContext,
             priority: 57,
+            stability: 'turn',
           });
         }
         if (structuredReply) {
-          systemPrompts.push({ content: structuredReply.instruction, priority: 900 });
+          systemPrompts.push({ content: structuredReply.instruction, priority: 900, stability: 'turn' });
         }
         // the persona's hard limits close the system prompt, after everything the turn added above
         const hardLimits = hardLimitsBlock(this.activePersona.hardLimits);
         if (hardLimits) {
-          systemPrompts.push({ content: hardLimits, priority: HARD_LIMITS_PRIORITY });
+          systemPrompts.push({ content: hardLimits, priority: HARD_LIMITS_PRIORITY, stability: 'persona' });
         }
 
         const promptConversation = this.buildPromptConversation({
@@ -1804,6 +2421,7 @@ export class GMI implements IGMI {
           historyAtTurnStart,
           currentUserMessage,
           turnMessages,
+          withholdUserId: withholdsUserId,
         });
 
         const promptComponents: PromptComponents = {
@@ -1811,22 +2429,21 @@ export class GMI implements IGMI {
           conversationHistory: promptConversation.conversationHistory,
           currentTurnMessageCount: promptConversation.currentTurnMessageCount,
           userInput: promptConversation.userInput,
-          retrievedContext: [
-            assembledMemoryContext?.contextText,
-            augmentedContextFromRAG,
-            injectedLongTermMemoryContext,
-          ].filter(Boolean).join("\n\n---\n\n"),
-          assembledMemoryContext: assembledMemoryContext ?? undefined,
+          // The RAG text and the long-term-memory text. The memory block goes to PromptEngine on its own, per model hop
+          // (`memoryContextText`), so that a reduction of the prompt never cuts or summarises it.
+          retrievedContext: [augmentedContextFromRAG, injectedLongTermMemoryContext].filter(Boolean).join("\n\n---\n\n"),
+          // The host's note: PromptEngine sends it first in the application note, never reduces it and never charges it
+          // to the memory block's share. It is never written to the history.
+          ...(applicationNote ? { applicationNote } : {}),
           // tools: this.activePersona.embeddedTools, // If ITool[] and PromptComponents.tools takes ITool[]
         };
 
         const gateway = this.config.completionGateway;
         // The turn's model and provider (AgentOSInput.options.preferredModelId and preferredProviderId) over the
         // persona's and the config's default: a host that picks a model of another provider names that provider with
-        // it. A tool continuation that names neither calls those of the turn it continues.
-        const modelIdToUse = streamSelection.modelId || this.activePersona.defaultModelId || this.config.defaultLlmModelId;
-        const providerIdForModel =
-          streamSelection.providerId || this.activePersona.defaultProviderId || this.config.defaultLlmProviderId;
+        // it, and a provider named without a model runs on its own default model. A tool continuation that names
+        // neither calls those of the turn it continues.
+        const { modelId: modelIdToUse, providerId: providerIdForModel } = this.resolveModelSelection(streamSelection);
 
         if (!modelIdToUse) {
             throw new GMIError("Could not determine modelId for LLM call.", GMIErrorCode.CONFIGURATION_ERROR, { turnId });
@@ -1842,12 +2459,13 @@ export class GMI implements IGMI {
             : 'all';
         const capabilityDiscoveryResult = turnInput.metadata?.capabilityDiscovery?.result;
 
-        let toolsForLLM = await this.toolOrchestrator.listAvailableTools({
+        let toolsForLLM = schemaRepairPrompt !== undefined ? [] : await this.toolOrchestrator.listAvailableTools({
           personaId: this.activePersona.id,
           personaCapabilities: this.activePersona.allowedCapabilities || [],
           userContext: this.currentUserContext,
         });
         if (
+          schemaRepairPrompt === undefined &&
           plannedToolSelectionMode === 'discovered' &&
           capabilityDiscoveryResult &&
           typeof this.toolOrchestrator.listDiscoveredTools === 'function'
@@ -1872,9 +2490,11 @@ export class GMI implements IGMI {
         const personaOptions = (this.activePersona.defaultModelCompletionOptions ?? {}) as Record<string, unknown>;
         // The provider's end-user field: the host's choice when the turn names one
         // (null sends none), else the turn's user.
-        const providerUserId = turnInput.metadata && 'providerUserId' in turnInput.metadata
-          ? turnInput.metadata.providerUserId
-          : this.currentUserContext.userId;
+        const providerUserId = withholdsUserId
+          ? null
+          : turnInput.metadata && 'providerUserId' in turnInput.metadata
+            ? turnInput.metadata.providerUserId
+            : this.currentUserContext.userId;
         const llmOptions: ModelCompletionOptions = {
           ...pickCompletionOptions(personaOptions),
           ...pickCompletionOptions(turnOptions),
@@ -1965,6 +2585,8 @@ export class GMI implements IGMI {
         let currentIterationThinkingBlocks: ThinkingBlock[] = [];
         let stepUsage: ModelUsage | undefined;
         let stepFinishReason: string | null = null;
+        // The step's refusal message (OpenAI's `refusal` field, an empty message included).
+        let stepRefusal: string | undefined;
         let stepFinalChunk: ModelCompletionResponse | undefined;
         let stepStructuredOutput: unknown;
         // Whether the answering attempt's provider payload carried the response schema (the gateway says).
@@ -1973,6 +2595,8 @@ export class GMI implements IGMI {
         // The route the gateway's Anthropic hop took, read with it once the stream has ended.
         let stepSchemaRoute = undefined as CompletionAttempt['schemaRoute'];
         let modelTargetInfo!: ModelTargetInfo;
+        // The history the attempt's prompt left out, set with each hop's prompt; the serving hop's is the step's.
+        let stepHistoryOmitted: PromptHistoryOmission | undefined;
 
         // One attempt per hop. A failure before any output moves to the next
         // hop and rebuilds the prompt for that hop's model; after output
@@ -1989,14 +2613,122 @@ export class GMI implements IGMI {
                 capabilities: resolution.capabilities,
                 promptFormatType: this.determinePromptFormat(),
                 toolSupport: { supported: resolution.capabilities.includes('tool_use'), format: resolution.toolFormat },
+                requestWrittenByProvider: this.requestWrittenByProviderOn(resolution),
               }
-            : await this.legacyModelTargetInfo(modelIdToUse, providerIdForModel);
+            : { ...(await this.legacyModelTargetInfo(modelIdToUse, providerIdForModel)), requestWrittenByProvider: true };
+
+          // The memory block for this hop's model: the turn's first rendering where the model holds it, else the block
+          // rendered again (no second recall) at the smaller of what the model's share of the prompt leaves after the
+          // RAG and long-term-memory text and what the prompt's fixed parts leave of the model's context. Later calls of
+          // the turn (tool continuations) assembled nothing and send no block.
+          let hopMemoryContext: AssembledMemoryContext | null = assembledMemoryContext;
+          let hopCapture: MemoryRecallCapture | undefined = assembledMemoryContext?.capture;
+          // What this hop's request carries beside the prompt PromptEngine builds, which PromptEngine cannot count: the
+          // tool schemas, where the request carries them, and the turn's response schema. The response schema's
+          // instruction, where this hop's prompt carries the schema, is sent as a system message after the prompt is
+          // built. A lowering that throws here throws again below, where the instruction is written into the prompt.
+          let hopSchemaInstruction: string | undefined;
+          try {
+            hopSchemaInstruction = this.schemaInstructionFor(resolution, responseSchema, schemaName, schemaInPrompt);
+          } catch {
+            hopSchemaInstruction = undefined;
+          }
+          // The schema's payload, where this hop's request carries the schema as a parameter, is sent beside the
+          // prompt, as the tool schemas are. A lowering that throws here throws again in the gateway, where the
+          // payload is built for the request.
+          let hopSchemaPayload: Record<string, unknown> | undefined;
+          try {
+            hopSchemaPayload = this.schemaPayloadFor(resolution, responseSchema, schemaName);
+          } catch {
+            hopSchemaPayload = undefined;
+          }
+          // Counted on every request of the turn, a tool continuation's and a fallback hop's included: the prompt is
+          // built with these tokens taken off its budget, so the earlier history and the other retrieved context are
+          // kept only where the request has room for them, and the memory block is sized beside them.
+          // The options as this hop is sent them: a fallback entry's replace the turn's. A response schema the gateway
+          // lowers replaces the forwarded response format where the gateway says so.
+          const hopOptions = resolution ? { ...llmOptions, ...resolution.optionOverrides } : llmOptions;
+          const hopReservedTokens = await this.reservedTokensOf(
+            modelTargetInfo.requestWrittenByProvider === true ? modelTargetInfo.providerId : undefined,
+            modelTargetInfo.modelId,
+            this.toolsSentOn(resolution, responseSchema) ? llmOptions.tools : undefined,
+            hopSchemaInstruction,
+            hopSchemaPayload,
+            this.formatReplacedOn(resolution, responseSchema) ? undefined : hopOptions.responseFormat,
+            hopOptions.customModelParams,
+          );
+          const ragTokens = estimateMemoryTokens(augmentedContextFromRAG);
+          const longTermMemoryTokens = estimateMemoryTokens(injectedLongTermMemoryContext);
+          if (assembledMemoryContext && this.memoryBridge) {
+            const hop = resolution?.hop ?? 0;
+            const fixedParts = await this.fixedPromptPartsOf(promptComponents, modelTargetInfo, promptExecContext, hopReservedTokens);
+            const hopBudget = effectiveRecallBudget({
+              totalTokens: this.memoryBridge.budgetTokens(),
+              contextTokens: modelTargetInfo.optimalContextTokens || modelTargetInfo.maxContextTokens,
+              otherContextTokens: ragTokens + longTermMemoryTokens,
+              ...(fixedParts ?? {}),
+            });
+            hopMemoryContext = await this.memoryBridge.contextForHop(assembledMemoryContext, hopBudget, hop);
+            hopCapture = hopMemoryContext
+              ? hopMemoryContext.capture
+              : assembledMemoryContext.capture && captureWithoutBlock(assembledMemoryContext.capture, hopBudget, hop);
+          }
+          // An engine that reads `memoryContextText` takes the block on its own; any other (a host's own IPromptEngine)
+          // takes it joined in front of the other retrieved context, as before the field existed, so it is still sent.
+          const hopMemoryText = hopMemoryContext?.contextText;
+          // Asked per hop: a fallback hop to another provider or model rebuilds the prompt for its own target, and
+          // with the options the gateway sends that hop (a fallback entry's own `cache` replaces the turn's there).
+          const systemCacheMarker = systemCacheMarkerFor(modelTargetInfo, hopOptions);
+          const hopComponents: PromptComponents = {
+            ...promptComponents,
+            ...(systemCacheMarker ? { systemCacheMarker } : {}),
+            ...(hopMemoryText
+              ? this.promptEngine.acceptsMemoryContextText === true
+                ? { memoryContextText: hopMemoryText }
+                : { retrievedContext: [hopMemoryText, promptComponents.retrievedContext].filter(Boolean).join("\n\n---\n\n") }
+              : {}),
+            ...(hopMemoryContext ? { assembledMemoryContext: hopMemoryContext } : {}),
+            ...(hopReservedTokens ? { reservedTokens: hopReservedTokens } : {}),
+          };
 
           const promptEngineResult: PromptEngineResult = await this.promptEngine.constructPrompt(
-            promptComponents, modelTargetInfo, promptExecContext
+            hopComponents, modelTargetInfo, promptExecContext
           );
+          if (hopCapture) {
+            // What reached this hop's model: PromptEngine's own count of the block, and of the other context after it
+            // reduced the prompt (the block is never reduced), with the reduction named.
+            const counts = promptEngineResult.metadata?.contextTokens;
+            const details = promptEngineResult.modificationDetails;
+            const cutBy = details?.summarizedComponents?.includes('retrievedContext')
+              ? ('prompt_engine_summarize' as const)
+              : details?.truncatedComponents?.includes('retrievedContext') || details?.removedComponents?.includes('retrievedContext')
+                ? ('prompt_engine_truncate' as const)
+                : undefined;
+            const issueCodes = (promptEngineResult.issues ?? [])
+              .map((issue) => issue.code)
+              .filter((code) => code === 'RAG_SUMMARIZATION_FAILED' || code === 'TOKEN_BUDGET_EXCEEDED_POST_OPT');
+            // A fresh object for each hop (contextForHop copies), so the turn's first rendering is never written.
+            turnMemoryRecall = {
+              ...hopCapture,
+              delivery: {
+                memoryBlockTokens: counts?.memory ?? 0,
+                ...(ragTokens + longTermMemoryTokens > 0
+                  ? { otherContext: { ragTokens, longTermMemoryTokens, deliveredTokens: counts?.otherAfter ?? 0, ...(cutBy ? { cutBy } : {}) } }
+                  : {}),
+                ...(issueCodes.length > 0 ? { issueCodes } : {}),
+              },
+            };
+          }
 
           promptEngineResult.issues?.forEach(issue => this.addTraceEntry(ReasoningEntryType.WARNING, `Prompt Engine Issue: ${issue.message}`, issue as any));
+          stepHistoryOmitted = promptEngineResult.modificationDetails?.historyOmitted;
+          if (stepHistoryOmitted) {
+            this.addTraceEntry(
+              ReasoningEntryType.PROMPT_CONSTRUCTION_DETAIL,
+              `The prompt for model ${modelTargetInfo.modelId} leaves out the ${stepHistoryOmitted.messages} oldest history message(s), about ${stepHistoryOmitted.tokens} tokens, to fit the history budget.`,
+              { historyOmitted: { ...stepHistoryOmitted } },
+            );
+          }
           // A failed template leaves the prompt empty, and every provider takes
           // a non-empty ChatMessage[]; fail the turn rather than send nothing.
           const promptMessages = promptEngineResult.prompt;
@@ -2021,12 +2753,27 @@ export class GMI implements IGMI {
           let promptForHook: ChatMessage[] = promptMessages;
           let attemptSchemaInPrompt = schemaInPrompt;
           if (gateway && resolution && responseSchema && !schemaInPrompt) {
-            const instruction = gateway.schemaInstruction?.(resolution, responseSchema, schemaName);
+            const instruction = hopSchemaInstruction ?? gateway.schemaInstruction?.(resolution, responseSchema, schemaName);
             if (instruction) {
               promptForHook = withSystemMessage(promptMessages, instruction);
               attemptSchemaInPrompt = true;
             }
           }
+
+          // The text part of the fixed first system block that carries this GMI's cache marker, when the prompt has
+          // one, with the marker as the GMI set it. The hook gets a copy of the message list, not of the messages, so
+          // a hook that keeps the block keeps this very part, and the GMI can tell its own marker from the host's
+          // after the hook: the marker is the GMI's while the part carries the same marker object, unchanged. A
+          // marker the hook sets on the part, or changes in place, is the host's, except that in a request Anthropic
+          // would refuse, a marker equal to the GMI's on a part with the fixed text counts as the GMI's (below).
+          const firstSystemContent = promptForHook.find((message) => message.role === 'system')?.content;
+          const markedSystemPart = promptEngineResult.metadata?.systemSplit?.marked === true && Array.isArray(firstSystemContent)
+            ? firstSystemContent.find((part) => 'cache_control' in part && part.cache_control !== undefined)
+            : undefined;
+          const ownMarker = cacheMarkerOf(markedSystemPart);
+          const ownMarkerText = JSON.stringify(ownMarker);
+          const carriesOwnMarker = (part: MessageContentPart): boolean =>
+            part === markedSystemPart && cacheMarkerOf(part) === ownMarker && JSON.stringify(cacheMarkerOf(part)) === ownMarkerText;
 
           // The host's hook sees each attempt's prompt, a fallback hop's rebuilt one
           // included, and may replace it for that attempt; the history is untouched.
@@ -2039,17 +2786,89 @@ export class GMI implements IGMI {
                 hop: resolution?.hop ?? 0,
                 providerId: modelTargetInfo.providerId,
                 modelId: modelTargetInfo.modelId,
+                ...(schemaRepairPrompt !== undefined ? { schemaRepairPrompt } : {}),
                 messages: [...promptForHook],
               });
               if (Array.isArray(replaced)) {
                 if (replaced.length > 0) {
                   sendMessages = replaced;
+                  // The record's counts are of the prompt PromptEngine built: say the host's hook replaced it.
+                  if (hopCapture && turnMemoryRecall?.delivery) {
+                    turnMemoryRecall = { ...turnMemoryRecall, delivery: { ...turnMemoryRecall.delivery, promptReplacedByHook: true } };
+                  }
                 } else {
                   this.addTraceEntry(ReasoningEntryType.WARNING, 'beforeModelCall returned no messages; the built prompt is sent.');
                 }
               }
             } catch (hookError) {
               this.addTraceEntry(ReasoningEntryType.WARNING, `beforeModelCall hook failed: ${hookError instanceof Error ? hookError.message : String(hookError)}`);
+            }
+          }
+          // Anthropic takes at most four cache markers a request, and no one-hour marker after a shorter one. When the
+          // hook's messages keep the GMI's own marker (the hook kept the fixed block and its marker) and carry more
+          // than four, or put the GMI's marker out of lifetime order with one of the hook's (a one-hour marker after
+          // the GMI's five-minute one, or a shorter marker before the GMI's one-hour one), the GMI removes its own and
+          // leaves the host's markers as they are. It adds no marker to messages the hook built itself.
+          const keepsOwnByIdentity = markedSystemPart !== undefined
+            && sendMessages.some((message) => Array.isArray(message.content) && message.content.some(carriesOwnMarker));
+          // A hook that copies the parts (structuredClone, or a map that spreads each part) returns another object for
+          // the GMI's part, with the same text and an equal marker. Only where the request would otherwise be refused,
+          // the GMI also takes as its own the first system part whose text is the fixed text and whose marker equals
+          // its own by value.
+          const fixedText = markedSystemPart && 'text' in markedSystemPart ? markedSystemPart.text : undefined;
+          const copiedOwnPart = keepsOwnByIdentity || fixedText === undefined
+            ? undefined
+            : sendMessages
+              .filter((message) => message.role === 'system' && Array.isArray(message.content))
+              .flatMap((message) => message.content as MessageContentPart[])
+              .find((part) => part.type === 'text' && 'text' in part && part.text === fixedText
+                && cacheMarkerOf(part) !== undefined && JSON.stringify(cacheMarkerOf(part)) === ownMarkerText);
+          const isOwnMarker = keepsOwnByIdentity ? carriesOwnMarker : (part: MessageContentPart): boolean => part === copiedOwnPart;
+          const keepsOwnMarker = keepsOwnByIdentity || copiedOwnPart !== undefined;
+          const ownLastsAnHour = (ownMarker as { ttl?: unknown } | undefined)?.ttl === '1h';
+          const overMarkerCap = keepsOwnMarker && countCacheMarkers(sendMessages) > 4;
+          const outOfLifetimeOrder = keepsOwnMarker && !overMarkerCap
+            && breaksLifetimeOrder(sendMessages, isOwnMarker, ownLastsAnHour);
+          if (overMarkerCap || outOfLifetimeOrder) {
+            sendMessages = sendMessages.map((message) => !Array.isArray(message.content) ? message : ({
+              ...message,
+              content: message.content.map((part) => {
+                if (!isOwnMarker(part)) return part;
+                const unmarked: Record<string, unknown> = { ...part };
+                delete unmarked.cache_control;
+                return unmarked as typeof part;
+              }),
+            }));
+            this.addTraceEntry(
+              ReasoningEntryType.WARNING,
+              overMarkerCap
+                ? 'Dropped the GMI system cache marker because the hook supplied more than four markers.'
+                : ownLastsAnHour
+                  ? 'Dropped the GMI system cache marker because the hook put a shorter-lived marker before it.'
+                  : 'Dropped the GMI system cache marker because the hook put a one-hour marker after it.',
+            );
+          }
+
+          if (assembledMemoryContext?.shownTexts) {
+            // A fallback can re-render the block or leave it out. A host hook can also remove it.
+            turnMemoryShown = undefined;
+            if (hopCapture && hopMemoryContext?.shownTexts) {
+              const sent = shownRecallTraceIds(hopMemoryContext, recallTextParts(sendMessages));
+              const texts = new Map(hopMemoryContext.shownTexts.map((entry) => [entry.id, entry]));
+              const shown: MemoryShownItem[] = [];
+              for (const { id, outcome } of hopCapture.candidates) {
+                const entry = texts.get(id);
+                if (outcome !== 'included' || !entry || !sent.has(id)) continue;
+                const date = new Date(entry.createdAt);
+                shown.push({
+                  source: 'memory',
+                  id,
+                  text: entry.text,
+                  ...(entry.speaker ? { speaker: entry.speaker } : {}),
+                  ...(Number.isFinite(date.getTime()) ? { at: date.toISOString() } : {}),
+                });
+              }
+              if (shown.length > 0) turnMemoryShown = shown;
             }
           }
 
@@ -2100,7 +2919,11 @@ export class GMI implements IGMI {
               const structured = (chunk as { structuredOutput?: unknown }).structuredOutput;
               if (structured !== undefined) stepStructuredOutput = structured;
 
-              if (choice?.message?.tool_calls && choice.message.tool_calls.length > 0) {
+              // An answer that holds the model's refusal ends the turn on it: OpenAI may send tool calls beside the
+              // refusal, and they are neither requested nor run, as generateText() and streamText() drop them.
+              if (chunk.isFinal && typeof choice?.refusal === 'string') stepRefusal = choice.refusal;
+
+              if (schemaRepairPrompt === undefined && stepRefusal === undefined && choice?.message?.tool_calls && choice.message.tool_calls.length > 0) {
                 currentIterationToolCallRequests = choice.message.tool_calls.map((tc: any) => ({ // tc is from IProvider.ChatMessage.tool_calls
                     id: tc.id || `toolcall-${uuidv4()}`, // Ensure ID
                     name: tc.function.name,
@@ -2135,7 +2958,8 @@ export class GMI implements IGMI {
               }
 
               if (chunk.isFinal && choice?.finishReason) {
-                stepFinishReason = choice.finishReason;
+                // The calls' own reason no longer holds once they are dropped: the turn stopped on the model's answer.
+                stepFinishReason = stepRefusal !== undefined && choice.finishReason === 'tool_calls' ? 'stop' : choice.finishReason;
                 this.addTraceEntry(ReasoningEntryType.LLM_CALL_COMPLETE, `LLM stream part finished. Reason: ${choice.finishReason}`, { usage: chunk.usage });
               }
               if (chunk.isFinal) stepFinalChunk = chunk;
@@ -2200,6 +3024,7 @@ export class GMI implements IGMI {
               currentIterationThinkingBlocks = [];
               stepUsage = undefined;
               stepFinishReason = null;
+              stepRefusal = undefined;
               stepFinalChunk = undefined;
               stepStructuredOutput = undefined;
               stepSchemaRoute = undefined;
@@ -2217,6 +3042,10 @@ export class GMI implements IGMI {
 
         // The step's usage, counted once.
         if (stepUsage) addUsage(aggregatedUsage, stepUsage);
+        // The serving request's cut counts toward the turn's report; a failed hop's prompt does not.
+        if (stepHistoryOmitted && (!turnHistoryOmitted || stepHistoryOmitted.messages > turnHistoryOmitted.messages)) {
+          turnHistoryOmitted = { ...stepHistoryOmitted };
+        }
 
         // The next step's diagnostics compare against this step's response.
         if (stepCacheDiagnostics) {
@@ -2238,6 +3067,10 @@ export class GMI implements IGMI {
           ...(stepFinalChunk?.id ? { providerMessageId: stepFinalChunk.id } : {}),
           ...(stepFinalChunk?.cacheDiagnostics !== undefined ? { cacheDiagnostics: stepFinalChunk.cacheDiagnostics } : {}),
           ...(stepStructuredOutput !== undefined ? { structuredOutput: stepStructuredOutput } : {}),
+          // A refused step's text and lifted value are no answer: a host that parses them (a session's structured
+          // send) reads the flag first. The flag and the message come from one value, so they never disagree. The
+          // message stays on this payload only, out of the turn's output and its structured value and error.
+          ...(stepRefusal !== undefined ? { refused: true as const, refusal: stepRefusal } : {}),
           ...(currentIterationThinkingBlocks.length > 0 ? { thinkingBlocks: [...currentIterationThinkingBlocks] } : {}),
         };
         yield this.createOutputChunk(turnInput.interactionId, GMIOutputChunkType.STEP_FINISHED, stepPayload, {
@@ -2251,7 +3084,6 @@ export class GMI implements IGMI {
         if (structuredReply && currentIterationToolCallRequests.length === 0) {
           structuredAttempts += 1;
           const lifted = stepStructuredOutput !== undefined;
-          const check = lifted ? structuredReply.checkValue(stepStructuredOutput) : checkStructuredReply(currentIterationTextResponse, structuredReply);
           // 'forced_tool' when the gateway lifted a forced schema tool call; a JSON text answer the gateway lifted
           // from an Anthropic hop on the JSON output format is 'provider_schema', as any payload that carried the
           // schema; a hop that sent it in the prompt alone reports 'prompt_only'. The route is the one the hop's
@@ -2263,30 +3095,47 @@ export class GMI implements IGMI {
               : gateway && stepSchemaInPayload !== false
                 ? 'provider_schema'
                 : 'prompt_only';
-          if (check.ok) {
-            structuredResult = { value: check.value, meta: { schemaName: structuredReply.name, valid: true, attempts: structuredAttempts, enforcement, stage: 'model' } };
-            if (lifted && !currentIterationTextResponse) {
-              // the forced tool call carried the reply: its text is the value, so the final response holds it too
-              currentIterationTextResponse = JSON.stringify(check.value);
-              aggregatedResponseText += currentIterationTextResponse;
-            }
-          } else {
-            const canRetry = structuredAttempts <= structuredReply.maxRetries && safetyBreak < maxToolLoopIterations;
-            if (canRetry) {
-              this.addTraceEntry(ReasoningEntryType.WARNING, `The reply did not match the schema "${structuredReply.name}" (attempt ${structuredAttempts}); asking again.`, { issues: check.issues });
-              turnMessages.push({ role: 'assistant', content: currentIterationTextResponse || null });
-              turnMessages.push({ role: 'user', content: structuredRepairMessage(check.issues, structuredReply, currentIterationTextResponse) });
-              aggregatedResponseText = '';
-              continue main_processing_loop;
-            }
+          if (stepRefusal !== undefined) {
+            // A refusal is the model's answer, not JSON to repair: the turn ends on it with no repair request, as
+            // generateObject() ends. Its message stays out of this structured error and value: the turn's output
+            // guards have not judged it. The step payload keeps it for session callers, as generateText does.
             if (structuredReply.onExhausted === 'error') {
               throw new GMIError(
-                `The reply did not match the schema "${structuredReply.name}" after ${structuredAttempts} attempt(s).`,
+                `The model refused the request instead of writing the reply "${structuredReply.name}".`,
                 GMIErrorCode.STRUCTURED_OUTPUT_INVALID,
-                { schemaName: structuredReply.name, attempts: structuredAttempts, issues: check.issues },
+                { schemaName: structuredReply.name, attempts: structuredAttempts, refused: true },
               );
             }
-            structuredResult = { value: check.value ?? null, meta: { schemaName: structuredReply.name, valid: false, attempts: structuredAttempts, enforcement, stage: 'model', issues: check.issues } };
+            structuredResult = { value: null, meta: { schemaName: structuredReply.name, valid: false, attempts: structuredAttempts, enforcement, stage: 'model', issues: [STRUCTURED_REPLY_REFUSED_ISSUE] } };
+          } else {
+            // The schema's check runs on a step the model answered, never on a refusal: a check that throws (a refinement
+            // that throws, an async one under safeParse) would end the turn on its own error in place of the refusal.
+            const check = lifted ? structuredReply.checkValue(stepStructuredOutput) : checkStructuredReply(currentIterationTextResponse, structuredReply);
+            if (check.ok) {
+              structuredResult = { value: check.value, meta: { schemaName: structuredReply.name, valid: true, attempts: structuredAttempts, enforcement, stage: 'model' } };
+              if (lifted && !currentIterationTextResponse) {
+                // the forced tool call carried the reply: its text is the value, so the final response holds it too
+                currentIterationTextResponse = JSON.stringify(check.value);
+                aggregatedResponseText += currentIterationTextResponse;
+              }
+            } else {
+              const canRetry = structuredAttempts <= structuredReply.maxRetries && safetyBreak < maxToolLoopIterations;
+              if (canRetry) {
+                this.addTraceEntry(ReasoningEntryType.WARNING, `The reply did not match the schema "${structuredReply.name}" (attempt ${structuredAttempts}); asking again.`, { issues: check.issues });
+                turnMessages.push({ role: 'assistant', content: currentIterationTextResponse || null });
+                turnMessages.push({ role: 'user', content: structuredRepairMessage(check.issues, structuredReply, currentIterationTextResponse) });
+                aggregatedResponseText = '';
+                continue main_processing_loop;
+              }
+              if (structuredReply.onExhausted === 'error') {
+                throw new GMIError(
+                  `The reply did not match the schema "${structuredReply.name}" after ${structuredAttempts} attempt(s).`,
+                  GMIErrorCode.STRUCTURED_OUTPUT_INVALID,
+                  { schemaName: structuredReply.name, attempts: structuredAttempts, issues: check.issues },
+                );
+              }
+              structuredResult = { value: check.value ?? null, meta: { schemaName: structuredReply.name, valid: false, attempts: structuredAttempts, enforcement, stage: 'model', issues: check.issues } };
+            }
           }
         }
 
@@ -2303,40 +3152,53 @@ export class GMI implements IGMI {
             : undefined,
           ...(currentIterationThinkingBlocks.length > 0 && { thinkingBlocks: currentIterationThinkingBlocks }),
         };
-        this.conversationHistoryManager.push(assistantMessage);
-        turnMessages.push(assistantMessage);
-
         if (currentIterationToolCallRequests.length > 0) {
+          this.conversationHistoryManager.push(assistantMessage);
+          turnMessages.push(assistantMessage);
+          // The first tool round reads the turn's user context: the sentiment analysis settles first, within its budget.
+          if (!firstToolSentimentRead) {
+            firstToolSentimentRead = true;
+            await settleSentiment(false);
+          }
           if (ownsState()) this.state = GMIPrimeState.AWAITING_TOOL_RESULT;
           const toolExecutionResults: ToolCallResult[] = [];
           // The call awaiting its result; cleared once processToolCall returns.
           let callInFlight: ToolCallRequest | undefined;
           let toolRoundFailure: { error: unknown } | undefined;
+          // Each call's refusal by the turn's tool-call gate, or null, by the call's position in the step.
+          let refusals: Array<GMIToolCallRefusal | null> = [];
+          const requestDetailsFor = (toolCallReq: ToolCallRequest): ToolExecutionRequestDetails => ({
+            toolCallRequest: toolCallReq,
+            gmiId: this.gmiId, personaId: this.activePersona.id,
+            personaCapabilities: this.activePersona.allowedCapabilities || [],
+            userContext: this.currentUserContext, correlationId: turnId,
+            sessionData: this.buildToolSessionData(turnInput, turnLearning, launchFrame),
+            // The turn's stop: a call whose checks or approval finish after the turn stopped is refused before it
+            // runs (STEP_ABORTED), and the tool receives it as its context's signal; a composed tool hands it to
+            // each step, so it stops between steps. A call already running is never cut.
+            signal: stop.signal,
+            // The gate the turn asks before each call, beside the turn's sources: a team the call launches has its
+            // seats' calls asked it too.
+            ...(toolCallGate ? { callerTurn: { toolCallGate: withTurnSources(toolCallGate, lastRagSources ?? continuedTurnSources) } } : {}),
+            // The model that asked for the call: the step's provider, and the model its final chunk names, labelled
+            // requested when its adapter marks the id as the request's, or the model the step asked for, labelled
+            // requested, when the chunk names none. Tools read it; it is never sent to a model.
+            callerModel: callerModelOf(modelTargetInfo.providerId, modelTargetInfo.modelId, stepFinalChunk),
+          });
           try {
             // The gate is asked about every call of the step before any of them runs, as the stream's chunk for the
             // step holds them all.
-            const refusals = toolCallGate
+            refusals = toolCallGate
               ? await this.askToolCallGateForStep(toolCallGate, currentIterationToolCallRequests, lastRagSources ?? continuedTurnSources)
               : [];
             for (const [callIndex, toolCallReq] of currentIterationToolCallRequests.entries()) {
-              const requestDetails: ToolExecutionRequestDetails = {
-                toolCallRequest: toolCallReq,
-                gmiId: this.gmiId, personaId: this.activePersona.id,
-                personaCapabilities: this.activePersona.allowedCapabilities || [],
-                userContext: this.currentUserContext, correlationId: turnId,
-                sessionData: this.buildToolSessionData(turnInput, turnLearning, launchFrame),
-                // The turn's stop: a call whose checks or approval finish after the turn stopped is refused before it
-                // runs (STEP_ABORTED), and the tool receives it as its context's signal; a composed tool hands it to
-                // each step, so it stops between steps. A call already running is never cut.
-                signal: stop.signal,
-                // The gate the turn asks before each call, beside the turn's sources: a team the call launches has its
-                // seats' calls asked it too.
-                ...(toolCallGate ? { callerTurn: { toolCallGate: withTurnSources(toolCallGate, lastRagSources ?? continuedTurnSources) } } : {}),
-              };
+              const requestDetails = requestDetailsFor(toolCallReq);
               this.addTraceEntry(ReasoningEntryType.TOOL_EXECUTION_START, `Orchestrating tool: ${toolCallReq.name}`, { reqId: toolCallReq.id });
               callInFlight = toolCallReq;
-              // A call the gate refused is recorded as a refused result the model reads; the tool is not called.
+              // A call the gate refused is recorded as a refused result the model reads; the tool is not called. The
+              // orchestrator is told of it, so a refused forge_tool call has its forge trace.
               const refusal = refusals[callIndex] ?? null;
+              if (refusal) await this.recordRefusedToolCall(requestDetails, refusal);
               const result = refusal
                 ? refusedToolCallResult(toolCallReq, refusal)
                 : await this.toolOrchestrator.processToolCall(requestDetails);
@@ -2360,6 +3222,22 @@ export class GMI implements IGMI {
             }
           } catch (error) {
             toolRoundFailure = { error };
+            // A call the gate refused that the round never reached (a call before it failed under fail_closed, or the
+            // turn stopped) is told to the orchestrator here, so a refused forge_tool call has its forge trace all the
+            // same. A call the round reached was told as it was reached. The skipped calls are told at once and waited
+            // for together, up to one hook bound for the round, so a stalled trace hook delays the failure by one bound
+            // in all; a delivery still running at the bound goes on in the background.
+            const skippedRefusals: Array<Promise<void>> = [];
+            for (let callIndex = toolExecutionResults.length; callIndex < currentIterationToolCallRequests.length; callIndex += 1) {
+              const refusal = refusals[callIndex] ?? null;
+              const toolCallReq = currentIterationToolCallRequests[callIndex];
+              if (refusal && toolCallReq !== callInFlight) {
+                skippedRefusals.push(this.recordRefusedToolCall(requestDetailsFor(toolCallReq), refusal));
+              }
+            }
+            if (skippedRefusals.length > 0) {
+              await settlesWithin(Promise.all(skippedRefusals), FORGE_TRACE_HOOK_BOUND_MS);
+            }
             toolExecutionResults.push(...this.resultsForUnfinishedToolCalls(
               currentIterationToolCallRequests,
               toolExecutionResults.length,
@@ -2382,29 +3260,55 @@ export class GMI implements IGMI {
             yield this.createOutputChunk(turnInput.interactionId, GMIOutputChunkType.TOOL_RESULT, toolResultPayload);
           }
           if (toolRoundFailure) throw toolRoundFailure.error;
-          // A turn that stopped during this round ends as a stopped turn: its next model call ends with the stop's
-          // abort. When this round is the turn's last step no model call follows, so the round ends it with that error.
-          if (stop.signal.aborted && safetyBreak >= maxToolLoopIterations) {
-            throw new GMIError(
-              "Turn aborted: it was stopped during its last step's tool calls.",
-              GMIErrorCode.LLM_PROVIDER_ERROR,
-              { turnId },
-            );
-          }
           if (ownsState()) this.state = GMIPrimeState.PROCESSING;
-          continue main_processing_loop;
+          if (!checkTurnReply || safetyBreak < maxToolLoopIterations) continue main_processing_loop;
+        }
+
+        // A repair continues this turn. Its messages are prompt context only, and the history budget protects them
+        // along with the original question and tool results. Only the accepted answer goes to after-turn work.
+        if (checkTurnReply && !stop.signal.aborted) {
+          replyCheck = checkTurnReply(true);
+          if (replyCheck.kind === 'rejected') break main_processing_loop;
+          if (replyCheck.kind === 'repair') {
+            if (currentIterationToolCallRequests.length === 0) {
+              turnMessages.push({ ...assistantMessage, content: replyCheck.text || null });
+            }
+            schemaRepairPrompt = replyCheck.prompt;
+            turnMessages.push({ role: 'user', content: schemaRepairPrompt });
+            aggregatedResponseText = '';
+            continue main_processing_loop;
+          }
+          aggregatedResponseText = replyCheck.text;
+          if (currentIterationToolCallRequests.length === 0) assistantMessage.content = replyCheck.text || null;
+        }
+        if (currentIterationToolCallRequests.length === 0) {
+          this.conversationHistoryManager.push(assistantMessage);
+          turnMessages.push(assistantMessage);
         }
         break main_processing_loop; // Break if no tool calls
       }
 
+      // Commit before the first after-turn operation, including on a GMI without cognitive memory.
+      if (stop.signal.aborted) {
+        throw new GMIError('Turn aborted before it committed.', GMIErrorCode.LLM_PROVIDER_ERROR, { turnId });
+      }
+      if (safetyBreak === 0) replyCheck = checkTurnReply?.(false);
+      if (replyCheck?.kind === 'rejected') {
+        return { isFinal: true, responseText: null, usage: aggregatedUsage };
+      }
+      committed = true;
+      turnInput.metadata?.onTurnCommitted?.();
       // The exchange is filed under the turn's memory scope session, when it named one, and, with a learning layer's
-      // scope ids, under the turn's own through its guard.
+      // scope ids, under the turn's own through its guard. On a souled agent's mind it is filed through the turn's view
+      // of the soul, and the turn does not wait for it: the output carries the record of the write.
       const memorySessionId = this.turnMemoryScope?.sessionId;
-      await this.memoryBridge?.syncForTurn(
-        memorySessionId ? { ...turnInput, sessionId: memorySessionId } : turnInput,
+      const synced = await this.memoryBridge?.syncForTurn(
+        memorySessionId ? { ...turnInput, sessionId: taggedScopeId(memorySessionId, '') } : turnInput,
         aggregatedResponseText,
         turnLearning.memory,
+        turnSoul,
       );
+      const memoryWrite = synced?.write;
 
       await this.performPostTurnIngestion(
         this.stringifyTurnContent(turnInput.content) ?? '',
@@ -2418,6 +3322,9 @@ export class GMI implements IGMI {
         turnInput.metadata?.isToolContinuation !== true &&
         (turnInput.type === GMIInteractionType.TEXT ||
           turnInput.type === GMIInteractionType.MULTIMODAL_CONTENT);
+      // The check reads the events the turn's sentiment analysis raised: it waits for the rest of the budget, and an
+      // analysis that has not answered by then is dropped.
+      await settleSentiment(true);
       await this.metapromptExecutor.checkAndTriggerMetaprompts(turnId, { countTurn: isUserTurn });
 
       // Prepare the final GMIOutput for the generator's return value
@@ -2431,7 +3338,11 @@ export class GMI implements IGMI {
         // a continuation retrieves nothing of its own: its reply carries the sources of the turn it continues, which
         // its calls are judged with too
         ragSources: lastRagSources ?? continuedTurnSources,
+        ...(turnMemoryRecall ? { memoryRecall: turnMemoryRecall } : {}),
+        ...(turnMemoryShown ? { memoryShown: turnMemoryShown } : {}),
+        ...(turnHistoryOmitted ? { historyOmitted: turnHistoryOmitted } : {}),
         ...(structuredResult ? { structuredOutput: structuredResult } : {}),
+        ...(memoryWrite ? { memoryWrite } : {}),
       };
       return finalTurnOutput; // Return the aggregated output
 
@@ -2444,6 +3355,9 @@ export class GMI implements IGMI {
         { turnId },
         `Error in GMI turn '${turnId}'.`,
       );
+      // A failed turn takes no sentiment result: the host may start its next turn while this stream waits at the
+      // error chunk below, before the finally runs.
+      if (!sentimentSettled) sentimentAbandoned = true;
       if (ownsState()) this.state = GMIPrimeState.ERRORED;
       lastErrorForOutput = { code: gmiError.code, message: gmiError.message, details: gmiError.details };
       this.addTraceEntry(ReasoningEntryType.ERROR, `GMI processing error: ${gmiError.message}`, gmiError.toPlainObject());
@@ -2456,12 +3370,18 @@ export class GMI implements IGMI {
         responseText: null,
         error: lastErrorForOutput,
         usage: aggregatedUsage, // Could be partial
+        ...(turnMemoryRecall ? { memoryRecall: turnMemoryRecall } : {}),
+        // What the hop last tried was sent, as its recall record above reports it.
+        ...(turnMemoryShown ? { memoryShown: turnMemoryShown } : {}),
+        ...(turnHistoryOmitted ? { historyOmitted: turnHistoryOmitted } : {}),
       };
     } finally {
+      // An analysis the turn did not wait for applies nothing once the turn ends.
+      if (!sentimentSettled) sentimentAbandoned = true;
       // The turn's work is done: shutdown() stops waiting for it, and the
       // caller's signal no longer reaches it.
       this.runningTurns.delete(turnNumber);
-      callerSignal?.removeEventListener('abort', forwardAbort);
+      callerSignal?.removeEventListener('abort', requestStop);
       endTurn();
       // A newer turn may already own the lifecycle state (this generator was
       // drained after a failure, once the next turn had started), or shutdown()
@@ -2581,6 +3501,10 @@ export class GMI implements IGMI {
               ? { organizationId: this.reasoningTrace.organizationId }
               : {}),
             ...(options?.toolCallGate ? { toolCallGate: options.toolCallGate } : {}),
+            // the note of the turn the results continue, which the caller keeps: this GMI keeps none between calls
+            ...(options?.applicationNote ? { applicationNote: options.applicationNote } : {}),
+            // and that turn's time, at which the continuation files its reply
+            ...(options?.turnTime !== undefined ? { turnTime: options.turnTime } : {}),
             ...(options?.preferredModelId || options?.preferredProviderId
               ? {
                   options: {
@@ -2672,8 +3596,10 @@ export class GMI implements IGMI {
           desiredLength: ingestionProcessingConfig?.summarization?.targetLength || 'short',
           // The persona's 'extractive' is the statistical class's extractive method.
           method: configuredMethod === 'extractive' ? 'extractive_sentence_rank' : configuredMethod || 'abstractive_llm',
-          modelId: ingestionProcessingConfig?.summarization?.modelId || this.activePersona.defaultModelId || this.config.defaultLlmModelId,
-          providerId: ingestionProcessingConfig?.summarization?.providerId || this.activePersona.defaultProviderId || this.config.defaultLlmProviderId,
+          ...this.resolveModelSelection({
+            modelId: ingestionProcessingConfig?.summarization?.modelId,
+            providerId: ingestionProcessingConfig?.summarization?.providerId,
+          }),
         };
         this.addTraceEntry(ReasoningEntryType.RAG_INGESTION_DETAIL, "Summarizing turn for RAG ingestion.", { textLength: textToSummarize.length, options: summarizationOptions });
         try {
@@ -2724,25 +3650,82 @@ export class GMI implements IGMI {
   }
 
   /**
-   * Helper to determine model and provider for internal LLM calls.
+   * The model and the provider a call runs on, from three levels, most specific first: `selection` (what the turn or
+   * the call names), the persona's `defaultModelId` / `defaultProviderId`, and the GMI config's
+   * `defaultLlmModelId` / `defaultLlmProviderId`. Each comes from the first level that names it, except that a
+   * provider named at a more specific level than the model runs on its own `defaultModelId`: a persona that names
+   * `minimax` and no model is never sent the runtime's default model of another provider. A model whose own level
+   * names the same provider is kept, so a turn that repeats the persona's provider keeps the persona's model. When no level names a
+   * model, the named provider's default model is used, else the default provider with its default model. A provider
+   * that is not served here, or serves no default model, keeps the model of the less specific level.
+   *
+   * @param selection - The model and the provider the turn or the call names, if any.
+   * @returns The model and the provider; either is undefined when no level and no provider supplies it.
+   */
+  private resolveModelSelection(selection: TurnModelSelection = {}): TurnModelSelection {
+    const levels: TurnModelSelection[] = [
+      selection,
+      { modelId: this.activePersona.defaultModelId, providerId: this.activePersona.defaultProviderId },
+      { modelId: this.config.defaultLlmModelId, providerId: this.config.defaultLlmProviderId },
+    ];
+    const modelLevel = levels.findIndex((level) => Boolean(level.modelId));
+    const providerLevel = levels.findIndex((level) => Boolean(level.providerId));
+    const modelId = modelLevel >= 0 ? levels[modelLevel].modelId : undefined;
+    const providerId = providerLevel >= 0 ? levels[providerLevel].providerId : undefined;
+
+    // A model whose own level names the same provider, in any letter case, belongs to it and is kept.
+    const modelBelongsToProvider =
+      modelLevel >= 0 && levels[modelLevel].providerId?.toLowerCase() === providerId?.toLowerCase();
+    if (providerId && !modelBelongsToProvider && (modelLevel < 0 || providerLevel < modelLevel)) {
+      const providerDefault = this.servedProvider(providerId)?.defaultModelId;
+      return { modelId: providerDefault || modelId, providerId };
+    }
+    if (!modelId && !providerId) {
+      const defaultProvider = this.defaultServedProvider();
+      if (defaultProvider?.defaultModelId) {
+        return { modelId: defaultProvider.defaultModelId, providerId: defaultProvider.providerId };
+      }
+    }
+    return { modelId, providerId };
+  }
+
+  /** The provider `providerId` names when the manager serves it; undefined otherwise or before the manager is ready. */
+  private servedProvider(providerId: string): IProvider | undefined {
+    try {
+      return typeof this.llmProviderManager?.getProvider === 'function'
+        ? this.llmProviderManager.getProvider(providerId)
+        : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** The manager's default provider; undefined when it has none or is not ready. */
+  private defaultServedProvider(): IProvider | undefined {
+    try {
+      return typeof this.llmProviderManager?.getDefaultProvider === 'function'
+        ? this.llmProviderManager.getDefaultProvider()
+        : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * The model and the provider an internal LLM call runs on: {@link resolveModelSelection} over the call's preferred
+   * pair, then the provider inferred from the model when no level names one, and the provider prefix dropped from
+   * the model id.
    * @private
    */
   private getModelAndProviderForLLMCall(
     preferredModelId?: string, preferredProviderId?: string,
-    systemDefaultModelId?: string, systemDefaultProviderId?: string
   ): { modelId: string; providerId: string } {
-    let modelId = preferredModelId || this.activePersona.defaultModelId || systemDefaultModelId;
-    let providerId = preferredProviderId || this.activePersona.defaultProviderId || systemDefaultProviderId;
+    const resolved = this.resolveModelSelection({ modelId: preferredModelId, providerId: preferredProviderId });
+    let modelId = resolved.modelId;
+    let providerId = resolved.providerId;
 
     if (!modelId) {
-      const defaultProvider = this.llmProviderManager.getDefaultProvider();
-      modelId = defaultProvider?.defaultModelId;
-      if (!providerId && modelId) { // If modelId found from default provider, use that providerId
-          providerId = defaultProvider?.providerId;
-      }
-      if (!modelId) { // Still no modelId after all fallbacks
-        throw new GMIError("Cannot determine modelId for LLM call: No preferred, persona default, system default, or provider default found.", GMIErrorCode.CONFIGURATION_ERROR);
-      }
+      throw new GMIError("Cannot determine modelId for LLM call: No preferred, persona default, system default, or provider default found.", GMIErrorCode.CONFIGURATION_ERROR);
     }
 
     if (!providerId && modelId.includes('/')) {
@@ -2870,9 +3853,8 @@ export class GMI implements IGMI {
   }
 
   /**
-   * Shuts the GMI down. It stops the turns still running (each ends with the
-   * abort error) and waits for them at most `shutdownTimeoutMs`, gives
-   * metaprompt work in flight a bounded window to finish, then closes the
+   * Shuts the GMI down. It stops uncommitted turns, waits for running turns at most `shutdownTimeoutMs`,
+   * gives metaprompt work in flight a bounded window to finish, then closes the
    * cognitive and working memory. It owns the lifecycle state from the start,
    * so a turn that ends later leaves the state SHUTDOWN.
    *
@@ -2902,7 +3884,7 @@ export class GMI implements IGMI {
     this.stateOwnerTurn = 0;
     this.addTraceEntry(ReasoningEntryType.LIFECYCLE, "GMI shutting down.");
     try {
-      // Stop the turns still running, and give them the shutdown bound to end
+      // Stop uncommitted turns, and give running turns the shutdown bound to end
       // before the memories they write to are closed.
       await this.stopRunningTurns();
       // Give metaprompt work still in flight a bounded window to store its
@@ -2928,18 +3910,17 @@ export class GMI implements IGMI {
   }
 
   /**
-   * Aborts every running turn, so its model call ends with the provider's
-   * abort chunk, and waits for the turns to end, at most the shutdown bound
+   * Stops uncommitted turns and waits for running turns to end, at most the shutdown bound
    * (`GMIBaseConfig.shutdownTimeoutMs`). A turn whose consumer stops reading its
    * stream does not end; shutdown goes on without it.
    */
   private async stopRunningTurns(): Promise<void> {
     if (this.runningTurns.size === 0) return;
     const turns = Array.from(this.runningTurns.values());
-    for (const turn of turns) turn.stop.abort();
+    for (const turn of turns) turn.requestStop();
     const bound = shutdownTimeoutOrDefault(this.config?.shutdownTimeoutMs);
     if (await settlesWithin(Promise.all(turns.map((turn) => turn.ended)), bound)) return;
-    const message = `${this.runningTurns.size} stopped turn(s) still running after ${bound} ms; closing the memories anyway.`;
+    const message = `${this.runningTurns.size} turn(s) still running after ${bound} ms; closing the memories anyway.`;
     this.addTraceEntry(ReasoningEntryType.WARNING, message);
     console.warn(`GMI (ID: ${this.gmiId}): ${message}`);
   }

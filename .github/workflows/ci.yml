@@ -1,20 +1,35 @@
 name: CI
 
+# A pull request, a dispatched run and the daily release run the whole suite. A push to master
+# runs the quick checks alone (lint, the type check and the tests the push affects), since the
+# release workflow (release.yml) runs this whole file on master's commit, through workflow_call
+# with release: true, before it publishes, and only on a day with a change to release.
 on:
   push:
     branches: [master, main]
   pull_request:
     branches: [master, main]
   # A dispatched run can read any secret a step references, and the ref it runs on can carry
-  # changes nobody has read yet, so no step that runs on workflow_dispatch may reference a
-  # repository secret.
+  # changes nobody has read yet, so no step that runs on a dispatch of this workflow may reference
+  # a repository secret. The release's call passes the Codecov token, and release.yml runs on
+  # master only.
   workflow_dispatch: {}
+  workflow_call:
+    inputs:
+      release:
+        description: The daily release's run on master, which sends the coverage the badge reads
+        type: boolean
+        default: false
+    secrets:
+      CODECOV_TOKEN:
+        required: false
 
 # A newer push to a pull request cancels the run of the commit it replaces. Every
 # other run keys a group of its own, its run id, so it never waits behind another run
-# and nothing cancels it: each push to master, whose run the release workflow follows,
-# and a dispatched run. A re-run keys its own group too, so re-running an older
-# commit's run never cancels the newest one.
+# and nothing cancels it: each push to master, a dispatched run and the release's call
+# (whose run id is the release run's; release.yml's own group is named release). A
+# re-run keys its own group too, so re-running an older commit's run never cancels
+# the newest one.
 concurrency:
   group: ci-${{ github.event_name == 'pull_request' && github.run_attempt == '1' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == '1' }}
@@ -26,6 +41,7 @@ permissions:
 jobs:
   test:
     name: Test & Lint
+    if: github.event_name != 'push' || github.ref != 'refs/heads/master'
     runs-on: ubuntu-latest
 
     # Postgres service container for the Brain.openPostgres integration tests
@@ -44,6 +60,10 @@ jobs:
 
     env:
       AGENTOS_TEST_POSTGRES_URL: postgresql://postgres:ci_test_password@localhost:5432/postgres
+      # The local memory reranker's real-model test (tests/memory/Recall.rerank.local.integration.spec.ts) must run
+      # in this job: with this set, it fails when the pinned revision's files are not where the step below lays them
+      # out, so a dropped step never passes as a skip. No other job sets it, and there the suite is skipped.
+      AGENTOS_TEST_RERANK_MODEL: required
 
     steps:
       - uses: actions/checkout@v5
@@ -74,6 +94,11 @@ jobs:
       # repository of their own, with stand-ins for gh and npm.
       - name: The release's tag cleanup after a transparency-log conflict
         run: node --test .github/scripts/drop-unpublished-release-tag.test.mjs
+
+      # The daily release's gate decides from git alone whether master holds a change to release;
+      # its tests run it on repositories of their own.
+      - name: The daily release's gate
+        run: node --test .github/scripts/release-gate.test.mjs
 
       - name: Install PNPM
         uses: pnpm/action-setup@v6
@@ -237,7 +262,7 @@ jobs:
       - name: The text processing and search examples run from the built package
         run: |
           set -euo pipefail
-          for example in text-processing-pipeline text-search-bm25 text-hybrid-search text-statistics; do
+          for example in text-processing-pipeline text-search-bm25 text-hybrid-search text-statistics rerank-llm-judge; do
             echo "::group::examples/$example.mjs"
             node "examples/$example.mjs"
             echo "::endgroup::"
@@ -331,10 +356,83 @@ jobs:
           fi
           echo "AGENTOS_TEST_MOONSHINE_DIR=$PWD/$dir" >> "$GITHUB_ENV"
 
+      # The local cross-encoder reranker's real-model test
+      # (src/cognition/rag/reranking/__tests__/LocalCrossEncoderReranker.model.test.ts) scores with
+      # cross-encoder/ms-marco-MiniLM-L-6-v2's tokenizer and two of its ONNX files, laid out as a
+      # Transformers.js cache (<dir>/<model id>/<file>) and fetched once from the repository at a pinned
+      # revision. Each file is checked against the sha256 pinned here, and the cache key ends in a digest
+      # of the pins, so a copy cached under other pins is never restored. A file that differs fails the
+      # job with its actual sha256; to move to another revision, change the revision and the sums together.
+      - name: Pin the cross-encoder test model's checksums
+        id: cross-encoder-sums
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/cross-encoder-test-model.sha256" <<'SUMS'
+          380e02c93f431831be65d99a4e7e5f67c133985bf2e77d9d4eba46847190bacc  cross-encoder/ms-marco-MiniLM-L-6-v2/config.json
+          d241a60d5e8f04cc1b2b3e9ef7a4921b27bf526d9f6050ab90f9267a1f9e5c66  cross-encoder/ms-marco-MiniLM-L-6-v2/tokenizer.json
+          a5c2e5a7b1a29a0702cd28c08a399b5ecc110c263009d17f7e3b415f25905fd8  cross-encoder/ms-marco-MiniLM-L-6-v2/tokenizer_config.json
+          5d3e70fd0c9ff14b9b5169a51e957b7a9c74897afd0a35ce4bd318150c1d4d4a  cross-encoder/ms-marco-MiniLM-L-6-v2/onnx/model.onnx
+          c80a8b34256ea453093d612e3ac48d3d965a0c0a48c7906709af8b8e28461bf9  cross-encoder/ms-marco-MiniLM-L-6-v2/onnx/model_quint8_avx2.onnx
+          SUMS
+          echo "digest=$(sha256sum "$RUNNER_TEMP/cross-encoder-test-model.sha256" | cut -c1-12)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache the cross-encoder test model
+        uses: actions/cache@v5
+        with:
+          path: .cache/cross-encoder
+          key: cross-encoder-test-ms-marco-MiniLM-L6-v2-233902d2-${{ steps.cross-encoder-sums.outputs.digest }}
+
+      - name: Fetch the cross-encoder test model
+        run: |
+          set -euo pipefail
+          dir=.cache/cross-encoder
+          sums="$RUNNER_TEMP/cross-encoder-test-model.sha256"
+          model=cross-encoder/ms-marco-MiniLM-L-6-v2
+          # The repository moved to the id without the hyphen; the old id, which the provider loads by, redirects there.
+          base=https://huggingface.co/cross-encoder/ms-marco-MiniLM-L6-v2/resolve/233902d25c440f23af6f7d6e94d2946bac0bee0a
+          mkdir -p "$dir/$model/onnx"
+          for f in config.json tokenizer.json tokenizer_config.json onnx/model.onnx onnx/model_quint8_avx2.onnx; do
+            [ -s "$dir/$model/$f" ] || curl -fsSL --retry 3 -o "$dir/$model/$f" "$base/$f"
+          done
+          # A file that differs from its pin is deleted, so the next run fetches it again, and the job fails.
+          if ! (cd "$dir" && sha256sum --check --strict "$sums"); then
+            while read -r sum file; do
+              if ! echo "$sum  $dir/$file" | sha256sum --check --status; then
+                echo "::error::$dir/$file has sha256 $(sha256sum "$dir/$file" | cut -d' ' -f1), not the pinned $sum; deleted, so the next run fetches it again"
+                rm -f -- "$dir/$file"
+              fi
+            done < "$sums"
+            exit 1
+          fi
+          echo "AGENTOS_TEST_CROSS_ENCODER_CACHE=$PWD/$dir" >> "$GITHUB_ENV"
+
+      # The local memory reranker loads its model at a pinned revision, and Transformers.js reads a pinned
+      # revision's files from <cache>/<model id>/<revision>/<file> (the bare <model id>/<file> path is for "main").
+      # The files fetched and checked above are that revision's, so they are copied into that layout, under the
+      # repository's current id, for tests/memory/Recall.rerank.local.integration.spec.ts, which loads them with
+      # downloads off.
+      - name: Lay the cross-encoder test model out as its pinned revision
+        run: |
+          set -euo pipefail
+          src=.cache/cross-encoder/cross-encoder/ms-marco-MiniLM-L-6-v2
+          dir=.cache/rerank
+          dst=$dir/cross-encoder/ms-marco-MiniLM-L6-v2/233902d25c440f23af6f7d6e94d2946bac0bee0a
+          rm -rf "$dir"
+          mkdir -p "$dst/onnx"
+          for f in config.json tokenizer.json tokenizer_config.json onnx/model_quint8_avx2.onnx; do
+            cp "$src/$f" "$dst/$f"
+          done
+          echo "AGENTOS_TEST_RERANK_CACHE=$PWD/$dir" >> "$GITHUB_ENV"
+
       # The whole suite with coverage on. A run under the thresholds in vitest.config.ts
       # fails here. The totals print at the end of the step; coverage/ holds
-      # coverage-summary.json (the totals and each file's figures) and lcov.info.
+      # coverage-summary.json (the totals and each file's figures) and lcov.info. The forge
+      # trace's measurement (the fixed forge set's trace sizes and the hook's added latency)
+      # prints on one FORGE_TRACE_MEASURE line and is written to report.json in the
+      # directory named here.
       - name: Test with coverage
+        env:
+          FORGE_TRACE_REPORT_DIR: ${{ runner.temp }}/forge-trace-report
         run: pnpm run test:coverage
 
       # The logging surface as an application installs it: the packed candidate in an empty project, imported through
@@ -345,6 +443,14 @@ jobs:
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         timeout-minutes: 10
         run: node --test scripts/logging-kit-package.test.mjs
+
+      # The moderation surface as an application installs it: the packed candidate in an empty project, imported through
+      # the package's public entry points, compiled against the installed declarations under NodeNext and run
+      # (scripts/fixtures/moderation-consumer.ts). moderation-published.yml runs the same fixture against a release.
+      - name: The moderation entry points run from the packed package
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 10
+        run: node --test scripts/moderation-package.test.mjs
 
       # Each file's figures, for a run that Codecov does not keep. A re-run of the job
       # replaces the artifact an earlier attempt kept.
@@ -360,25 +466,111 @@ jobs:
           retention-days: 14
           overwrite: true
 
+      # The forge trace's measurement of this run: one small file, report.json. A re-run
+      # of the job replaces the artifact an earlier attempt kept.
+      - name: Keep the forge trace measurement
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: forge-trace-measure
+          path: ${{ runner.temp }}/forge-trace-report
+          if-no-files-found: ignore
+          retention-days: 14
+          overwrite: true
+
       # Codecov keeps master's figure, which the coverage badge in the README reads,
       # and compares a pull request opened from a branch of this repository with its
-      # base. A pull request from a fork gets no token and uploads nothing, and a
-      # dispatched run reads no secret (see the note on workflow_dispatch above). It runs
-      # after a test step that failed too, so a push whose coverage fell under the
-      # thresholds still sends its lower figure and the badge shows it. On a push to
-      # master a failed upload fails the job, so the badge never goes stale unnoticed; on
-      # any other push and on a pull request it is reported in the step's log.
+      # base. master's figure comes from the daily release's run of this suite, the one
+      # run of the whole suite on master. A pull request from a fork gets no token and
+      # uploads nothing, and a dispatch of this workflow reads no secret (see the note on
+      # workflow_dispatch above). It runs after a test step that failed too, so a commit
+      # whose coverage fell under the thresholds still sends its lower figure and the
+      # badge shows it. In the release's run a failed upload fails the job, so the badge
+      # never goes stale unnoticed; on a pull request it is reported in the step's log.
       - name: Upload coverage to Codecov
-        if: ${{ !cancelled() && hashFiles('coverage/lcov.info') != '' && (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) }}
+        if: ${{ !cancelled() && hashFiles('coverage/lcov.info') != '' && ((inputs.release && github.ref == 'refs/heads/master') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) }}
         uses: codecov/codecov-action@v5
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
           files: ./coverage/lcov.info
           disable_search: true
-          fail_ci_if_error: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
+          fail_ci_if_error: ${{ inputs.release == true && github.ref == 'refs/heads/master' }}
+
+  # A push to master: lint, the type check and the tests the push affects, against a
+  # build, since some tests read dist/. vitest's --changed runs the test files that
+  # import a file the push changed, and every test when a file vitest.config.ts's
+  # forceRerunTriggers names (package.json, the vitest config, the global setup and the
+  # knowledge corpus script) changed. The Moonshine model test skips here, as it does
+  # without its folder; the daily release's run of the whole suite runs it before it
+  # publishes. A push to another branch runs the whole suite, as before.
+  quick:
+    name: Quick checks
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+
+    # The Postgres suites fail in CI without their database rather than skip, so an affected
+    # one runs against the same service Test & Lint starts.
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_PASSWORD: ci_test_password
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    env:
+      AGENTOS_TEST_POSTGRES_URL: postgresql://postgres:ci_test_password@localhost:5432/postgres
+
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+
+      - name: Install PNPM
+        uses: pnpm/action-setup@v6
+        with:
+          version: 10
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build
+        run: pnpm run build
+
+      - name: Lint
+        run: pnpm run lint
+
+      - name: Type check
+        run: pnpm run typecheck
+
+      # The push's first commit is the one after `before`; a push that created the branch
+      # or rewrote it has no usable `before`, so it compares with the previous commit.
+      - name: The tests the push affects
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          base="$BEFORE"
+          if [ -z "$base" ] || ! git cat-file -e "$base^{commit}" 2>/dev/null; then
+            base="$(git rev-parse HEAD~1)"
+          fi
+          echo "Tests affected by the changes since $base"
+          pnpm exec vitest run --changed "$base" --passWithNoTests
 
   browser:
     name: Browser tests
+    if: github.event_name != 'push' || github.ref != 'refs/heads/master'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -407,6 +599,7 @@ jobs:
   # failure-gating too (44-red burn-down completed 2026-07-20).
   batch1-tests:
     name: Batch-1 gated tests
+    if: github.event_name != 'push' || github.ref != 'refs/heads/master'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -443,11 +636,61 @@ jobs:
           src/cognition/emergent/__tests__/adapt-personality.test.ts
           src/cognition/rag/__tests__/neo4j-graphrag-export.test.ts
 
+  # Scores the tag suggestion module on the fixture texts under tests/fixtures/tags and reports each figure; a part the
+  # module does not hold reads "missing". The hard checks (quotes found, nothing refused proposed, no asked tag in an
+  # answer, the browser entry's import graph, the model input's bytes) fail this job; the scores carry no threshold.
+  tags:
+    name: Tag suggestions (fixtures and scores)
+    if: github.event_name != 'push' || github.ref != 'refs/heads/master'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+
+      - name: Install PNPM
+        uses: pnpm/action-setup@v6
+        with:
+          version: 10
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build
+        run: pnpm run build
+
+      - name: Score the fixtures
+        env:
+          TAGS_REPORT_DIR: ${{ runner.temp }}/tags-report
+        run: >-
+          pnpm exec vitest run
+          src/cognition/library/__tests__/tags.fixtures.test.ts
+          src/cognition/library/__tests__/tags.scoring.test.ts
+
+      - name: Write the scores to the run's summary
+        if: always()
+        run: node scripts/tags/summary.mjs "$RUNNER_TEMP/tags-report/report.json" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep the report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tags-report-${{ github.event.pull_request.head.sha || github.sha }}
+          path: ${{ runner.temp }}/tags-report
+          if-no-files-found: error
+          retention-days: 30
+
   # Exercises the release configuration without tagging or publishing: the
   # commit analyser and the release-notes generator read the commits since
   # the last release tag, fed the way the Release workflow feeds them.
   release-dry-run:
     name: Release dry run
+    if: github.event_name != 'push' || github.ref != 'refs/heads/master'
     runs-on: ubuntu-latest
     permissions:
       contents: read

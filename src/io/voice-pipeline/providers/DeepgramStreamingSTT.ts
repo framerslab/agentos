@@ -41,7 +41,14 @@
 
 import { EventEmitter } from 'node:events';
 import WebSocket from 'ws';
-import { ApiKeyPool } from '../../../core/providers/ApiKeyPool.js';
+import type { ApiKeyPool, ApiKeyPoolConfig } from '../../../core/providers/ApiKeyPool.js';
+import {
+  createDeepgramKeyPool,
+  deepgramHealthProbe,
+  drawDeepgramKey,
+  readDeepgramUpgradeRefusal,
+  withDeepgramKey,
+} from './deepgramKeyPool.js';
 import type {
   IStreamingSTT,
   StreamingSTTSession,
@@ -71,15 +78,6 @@ export type VoiceHealthProbe = (
   apiKey: string
 ) => Promise<{ ok: boolean; status: number; latencyMs: number }>;
 
-async function defaultDeepgramProbe(apiKey: string) {
-  const start = Date.now();
-  const res = await fetch('https://api.deepgram.com/v1/projects', {
-    headers: { Authorization: `Token ${apiKey}` },
-    signal: AbortSignal.timeout(1000),
-  });
-  return { ok: res.ok, status: res.status, latencyMs: Date.now() - start };
-}
-
 // ---------------------------------------------------------------------------
 // Configuration
 // ---------------------------------------------------------------------------
@@ -90,6 +88,8 @@ async function defaultDeepgramProbe(apiKey: string) {
 export interface DeepgramStreamingSTTConfig {
   /** Deepgram API key, sent only in the upgrade Authorization header. */
   apiKey: string;
+  /** Options for this provider's Deepgram key pool, or an existing pool to share. */
+  keyPool?: ApiKeyPoolConfig | ApiKeyPool;
 
   /**
    * Base WebSocket URL for Deepgram's streaming API.
@@ -258,7 +258,7 @@ class DeepgramStreamingSTTSession extends EventEmitter implements StreamingSTTSe
   private openItemSpeechEnded = false;
   private usageTimer: ReturnType<typeof setInterval> | undefined;
   private keepAliveTimer: ReturnType<typeof setTimeout> | undefined;
-  /** Whether `flush()` sent `CloseStream`: the stream is ending, so no `KeepAlive` follows. */
+  /** Whether `flush()` sent `CloseStream`: the stream is ending, so no audio and no `KeepAlive` follow. */
   private draining = false;
 
   /** Wire seconds sent on this socket so far. */
@@ -280,6 +280,14 @@ class DeepgramStreamingSTTSession extends EventEmitter implements StreamingSTTSe
   /** The socket is open and takes audio. */
   get isOpen(): boolean {
     return !this.closed && this.ws?.readyState === WebSocket.OPEN;
+  }
+
+  /**
+   * Whether `flush()` sent `CloseStream`: the stream has ended, audio pushed from then on is dropped, and the socket's
+   * close is the end the flush asked for.
+   */
+  get inputEnded(): boolean {
+    return this.draining;
   }
 
   constructor(
@@ -411,13 +419,7 @@ class DeepgramStreamingSTTSession extends EventEmitter implements StreamingSTTSe
         return;
       }
       socket.on('unexpected-response', (_request, response) => {
-        let body = '';
-        response.on('data', (chunk: Buffer) => {
-          body = (body + chunk.toString('utf-8')).slice(0, 300);
-        });
-        response.on('end', () => {
-          fail(new Error(`deepgram stt ws rejected: HTTP ${response.statusCode}${body ? ` - ${body}` : ''}`));
-        });
+        readDeepgramUpgradeRefusal(response, 'deepgram stt ws rejected', fail);
       });
       socket.on('open', () => {
         if (settled || this.closed) return;
@@ -445,13 +447,14 @@ class DeepgramStreamingSTTSession extends EventEmitter implements StreamingSTTSe
 
   /**
    * Converts a live or replayed frame to 16 kHz PCM16 and sends it, counting
-   * the samples sent.
+   * the samples sent. A frame pushed after `flush()` sent `CloseStream` is
+   * dropped: no audio goes out after the close frame.
    *
    * @throws {RangeError} For a frame whose rate differs from `inputSampleRate`, or that is not a positive whole
    *   number, or a sample that is not finite; nothing of the frame is sent or counted.
    */
   pushAudio(frame: AudioFrame): void {
-    if (this.closed || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    if (this.closed || this.draining || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
     if (this.config.inputSampleRate !== undefined && frame.sampleRate !== this.config.inputSampleRate) {
       throw new RangeError('unexpected input sample rate');
     }
@@ -488,10 +491,10 @@ class DeepgramStreamingSTTSession extends EventEmitter implements StreamingSTTSe
   /** Requests final results; the existing 200 ms drain bound is preserved. */
   async flush(): Promise<void> {
     if (this.closed || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
-    // The stream ends here: a frame pushed during the drain arms no KeepAlive.
+    this.ws.send(JSON.stringify({ type: 'CloseStream' }));
+    // The stream ends here, once the close frame went out: a send that throws ends nothing.
     this.draining = true;
     this.clearKeepAlive();
-    this.ws.send(JSON.stringify({ type: 'CloseStream' }));
     await new Promise<void>((resolve) => setTimeout(resolve, 200));
   }
 
@@ -521,8 +524,7 @@ class DeepgramStreamingSTTSession extends EventEmitter implements StreamingSTTSe
    * Rescheduled by every frame actually sent (`pushAudio`) and by each
    * `KeepAlive` itself, so the frame goes out only while audio pauses; a
    * session that has ended, a socket that is no longer open, or a stream
-   * `flush` ended with `CloseStream` arms nothing, even when audio still
-   * arrives during the drain.
+   * `flush` ended with `CloseStream` arms nothing.
    */
   private scheduleKeepAlive(): void {
     this.clearKeepAlive();
@@ -686,7 +688,8 @@ export class DeepgramStreamingSTT implements IStreamingSTT, HealthyProvider {
   private readonly healthProbe: VoiceHealthProbe;
 
   constructor(private readonly config: DeepgramStreamingSTTConfig) {
-    this.keyPool = new ApiKeyPool(config.apiKey);
+    const target = { baseUrl: config.baseUrl, endpoint: 'listen' as const };
+    this.keyPool = createDeepgramKeyPool(config.apiKey, config.keyPool, target);
     this.priority = config.priority ?? 10;
     this.capabilities = defaultCapabilities({
       languages: ['*'],
@@ -695,16 +698,15 @@ export class DeepgramStreamingSTT implements IStreamingSTT, HealthyProvider {
       latencyClass: 'realtime',
       ...(config.capabilities ?? {}),
     });
-    this.healthProbe = config.healthProbe ?? defaultDeepgramProbe;
+    this.healthProbe = config.healthProbe ?? ((key) => deepgramHealthProbe(key, target));
   }
 
   async healthCheck(): Promise<HealthCheckResult> {
     if (!this.keyPool.hasKeys) {
       return { ok: false, error: { class: 'auth', message: 'no api key available' } };
     }
-    const key = this.keyPool.next();
     try {
-      const res = await this.healthProbe(key);
+      const res = await this.healthProbe(await drawDeepgramKey(this.keyPool));
       if (res.ok) return { ok: true, latencyMs: res.latencyMs };
       const classified = VoicePipelineError.classifyError(
         new Error(`HTTP ${res.status}`),
@@ -729,7 +731,7 @@ export class DeepgramStreamingSTT implements IStreamingSTT, HealthyProvider {
 
   /**
    * Create a new streaming STT session connected to Deepgram.
-   * Each socket gets a fresh key from the round-robin pool. With
+   * Each opening draws a key from the pool and can hop on a key-specific refusal. With
    * `config.connectionHooks.audioCeiling`, the session moves to a new,
    * separately authorized socket of the same vendor before a socket's funded
    * ceiling; without it the session is the single socket's own.
@@ -738,15 +740,15 @@ export class DeepgramStreamingSTT implements IStreamingSTT, HealthyProvider {
    * @throws {RangeError} For an invalid `inputSampleRate` or `usageIntervalMs`, or a language that is not a tag.
    */
   async startSession(config?: StreamingSTTConfig): Promise<StreamingSTTSession> {
-    const open = async (): Promise<DeepgramStreamingSTTSession> => {
-      const session = new DeepgramStreamingSTTSession({ ...this.config, apiKey: this.keyPool.next() }, config ?? {});
+    const open = () => withDeepgramKey(this.keyPool, async (apiKey) => {
+      const session = new DeepgramStreamingSTTSession({ ...this.config, apiKey }, config ?? {});
       await session.connect();
       if (!session.isOpen) {
         session.close();
         throw new Error('deepgram closed before adoption');
       }
       return session;
-    };
+    });
     return config?.connectionHooks?.audioCeiling ? RollingSTTSession.start(open) : open();
   }
 }

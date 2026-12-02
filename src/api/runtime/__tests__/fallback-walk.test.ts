@@ -51,7 +51,7 @@ describe('resolveFallbackChain', () => {
       `${LLAMA}(standing)`,
       `${MAGNUM}(standing)`,
       `${HERMES}(refill)`,
-      'gpt-5.6-sol',
+      'gpt-6.2-sol',
       'openai/gpt-5.6-sol',
       'gemini-3.1-pro-preview',
     ]);
@@ -79,10 +79,10 @@ describe('resolveFallbackChain', () => {
 
   it('drops a policy-default suffix entry naming the failed first model, keeps a caller entry naming it', () => {
     const chain = resolveFallbackChain(
-      [{ provider: 'openai', model: 'gpt-5.6-sol' }, ...buildPolicyAwareFallbackChain('mature')],
-      { primary: { provider: 'openai', model: 'gpt-5.6-sol' } },
+      [{ provider: 'openai', model: 'gpt-6.2-sol' }, ...buildPolicyAwareFallbackChain('mature')],
+      { primary: { provider: 'openai', model: 'gpt-6.2-sol' } },
     );
-    const openai = chain.filter((e) => e.provider === 'openai' && e.model === 'gpt-5.6-sol');
+    const openai = chain.filter((e) => e.provider === 'openai' && e.model === 'gpt-6.2-sol');
     expect(openai).toHaveLength(1);
     expect(openai[0]!.origin).toBeUndefined();
   });
@@ -99,7 +99,7 @@ describe('resolveFallbackChain', () => {
       expect(models).toContain(LLAMA);
       expect(models).not.toContain(MAGNUM);
       expect(models).not.toContain(HERMES);
-      expect(models).toContain('gpt-5.6-sol');
+      expect(models).toContain('gpt-6.2-sol');
       expect(skipped).toEqual([`${MAGNUM}:missing_capability`, `${HERMES}:missing_capability`]);
     }
   });
@@ -134,8 +134,8 @@ describe('resolveFallbackChain', () => {
         { provider: 'openrouter', model: `openrouter:${MAGNUM}` },
         { provider: 'openrouter', model: MAGNUM },
         { provider: 'openrouter', model: `openrouter:${HERMES}` },
-        // Sent as `gpt-5.6-sol` (the prefix repeats the provider): only the
-        // written form matches this exclusion.
+        // Sent as `gpt-5.6-sol` (the prefix repeats the provider): the
+        // exclusion matches it as written and after its known `openai/` prefix.
         { provider: 'openai', model: 'openai/gpt-5.6-sol' },
         { provider: 'openrouter', model: LLAMA },
       ],

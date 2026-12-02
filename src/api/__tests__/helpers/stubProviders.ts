@@ -37,6 +37,15 @@ export interface ProviderScript {
    * own words.
    */
   embedded: string[];
+  /**
+   * Fails an embedding request when any of its texts matches: the provider throws, as an embedding endpoint that is
+   * down does. Unset, every request is embedded.
+   */
+  failEmbedding?: (text: string) => boolean;
+  /** Runs before an embedding request is answered, so a test can hold it open. */
+  beforeEmbedding?: (texts: string[]) => Promise<void> | void;
+  /** How many values each embedding holds, as an embedding model of another size answers. Default 1536. */
+  dimension?: number;
   /** How many requests ended because the caller aborted them: held ones (see `reply.hold`) and ones aborted before they started. */
   aborts: number;
   /**
@@ -293,9 +302,13 @@ export function stubProviderClass(providerId: string) {
       if (providerId === 'anthropic') throw Object.assign(new Error('embeddings not supported'), { code: 'EMBEDDINGS_NOT_SUPPORTED' });
       this.script!.embedCalls += 1;
       this.script!.embedded.push(...texts);
+      const beforeEmbedding = this.script!.beforeEmbedding;
+      if (beforeEmbedding) await beforeEmbedding(texts);
+      const fail = this.script!.failEmbedding;
+      if (fail && texts.some(fail)) throw new Error('embedding provider down');
       return {
         object: 'list',
-        data: texts.map((t, index) => ({ object: 'embedding', embedding: hashEmbed(t), index })),
+        data: texts.map((t, index) => ({ object: 'embedding', embedding: hashEmbed(t, this.script!.dimension), index })),
         model: modelId,
         usage: { prompt_tokens: 0, total_tokens: 0 },
       };
@@ -307,4 +320,23 @@ export function stubProviderClass(providerId: string) {
 
     async shutdown(): Promise<void> {}
   };
+}
+
+/**
+ * Every system message's text, in message order and, within a message, in text-part order, joined with a blank
+ * line. A request's system text can arrive as one string, as several system messages, or as text parts (the fixed
+ * part of a GMI prompt carries a cache marker on Anthropic-family models); this reads all of them as one text.
+ */
+export function systemTextOf(messages: readonly Pick<ChatMessage, 'role' | 'content'>[]): string {
+  return messages
+    .filter((message) => message.role === 'system')
+    .map((message) => {
+      if (typeof message.content === 'string') return message.content;
+      if (!Array.isArray(message.content)) return '';
+      return message.content
+        .filter((part) => part.type === 'text')
+        .map((part) => ('text' in part && typeof part.text === 'string' ? part.text : ''))
+        .join('\n\n');
+    })
+    .join('\n\n');
 }

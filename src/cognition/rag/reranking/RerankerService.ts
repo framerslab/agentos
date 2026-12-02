@@ -1,6 +1,6 @@
 /**
- * @fileoverview Provider-agnostic reranker service that orchestrates cross-encoder
- * reranking operations. Supports multiple backend providers (local models, cloud APIs).
+ * @fileoverview Provider-agnostic reranker service. It holds the registered providers (the
+ * local cross-encoder, Cohere's API, the LLM judge, or a host's own) and calls the one a request names.
  *
  * @module backend/agentos/rag/reranking/RerankerService
  */
@@ -30,9 +30,10 @@ export interface RerankerServiceOptions {
 /**
  * Provider-agnostic reranker service.
  *
- * Orchestrates cross-encoder reranking across multiple providers (local models,
- * cloud APIs) with a unified interface. Handles provider selection, request
- * routing, and result mapping back to RAG chunk format.
+ * Calls the provider a request names (`providerId`), else `defaultProviderId`, through
+ * one interface, whatever the provider runs: a local cross-encoder, a remote API or an
+ * LLM judge. Handles provider selection, request routing, and result mapping back to
+ * RAG chunk format.
  *
  * @example
  * ```typescript
@@ -40,18 +41,21 @@ export interface RerankerServiceOptions {
  *   config: {
  *     providers: [
  *       { providerId: 'local', defaultModelId: 'cross-encoder/ms-marco-MiniLM-L-6-v2' },
- *       { providerId: 'cohere', apiKey: process.env.COHERE_API_KEY }
+ *       { providerId: 'cohere', apiKey: process.env.COHERE_API_KEY },
+ *       { providerId: 'llm-judge' }
  *     ],
  *     defaultProviderId: 'local'
  *   }
  * });
  *
- * // Register provider implementations
+ * // Register provider implementations: the config entries create none.
  * service.registerProvider(new LocalCrossEncoderReranker(...));
  * service.registerProvider(new CohereReranker(...));
+ * service.registerProvider(new LlmJudgeReranker({ llmCallFn: myLlmCall }));
  *
- * // Rerank chunks
- * const reranked = await service.rerankChunks(query, chunks, { providerId: 'local' });
+ * // Rerank chunks with the default provider, or name one per request
+ * const reranked = await service.rerankChunks(query, chunks);
+ * const judged = await service.rerankChunks(query, chunks, { providerId: 'llm-judge', topN: 5 });
  * ```
  */
 export class RerankerService {
@@ -153,6 +157,8 @@ export class RerankerService {
       maxDocuments: config?.maxDocuments ?? 100,
       // Unset when neither the call nor the provider's settings name one, so the provider's own default applies.
       timeoutMs: config?.timeoutMs ?? providerConfig?.defaultTimeoutMs,
+      // The caller's abort reaches the provider; one that reads it (Cohere's) ends its request there.
+      signal: config?.signal,
       params: config?.params,
     };
 
@@ -185,9 +191,14 @@ export class RerankerService {
 
       return result;
     } catch (error) {
-      this.logger?.error(`RerankerService: Reranking failed with provider '${providerId}'`, {
-        error: error instanceof Error ? error.message : String(error),
-      });
+      // A stop by the caller's own signal is not a provider failure; a timeout that fired first has another reason.
+      if (fullConfig.signal?.aborted && error === fullConfig.signal.reason) {
+        this.logger?.debug?.(`RerankerService: Reranking with provider '${providerId}' stopped by the caller's signal`);
+      } else {
+        this.logger?.error(`RerankerService: Reranking failed with provider '${providerId}'`, {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
       throw error;
     }
   }
@@ -202,6 +213,10 @@ export class RerankerService {
    * @param chunks - Retrieved chunks to rerank
    * @param config - Request configuration
    * @returns Reranked chunks sorted by relevance
+   * @throws The provider's error, after logging it to the service's logger when the service has one, as
+   * `rerank()` does; also an error of its own, which it does not log: no provider named and no default, a
+   * provider not registered, or a result id that is not among the chunks. A caller that wants its order on a
+   * failure catches the error, records it and returns `chunks`; `rerankChain()` does this for each stage.
    */
   public async rerankChunks(
     query: string,
@@ -255,7 +270,9 @@ export class RerankerService {
   /**
    * Run chunks through a multi-stage reranker pipeline.
    * Each stage's output feeds into the next, narrowing the result set.
-   * Unavailable providers are silently skipped.
+   * A stage whose provider is not registered or not available is skipped. A stage whose provider throws
+   * (a local model that fails to load included) is skipped with a warning to the logger, and the chunks keep
+   * the order and scores they had; it never throws for a stage's failure.
    *
    * @param query - The search query.
    * @param chunks - Input chunks to rerank.

@@ -13,13 +13,16 @@
  * set resolves them on its first call; a build that fails is not kept, and the
  * next call builds again.
  *
- * With `memory.store` (which needs the learning option and `learning.agentKey`)
+ * With `memory.store` (which needs the learning option and a key for its brain,
+ * `learning.agentKey` or the soul's id)
  * the agent's memory and its learning store share one Brain's adapter, opened on
  * first use, and the Brain keeps each session id's generation, so an id that
  * session.close() ended stays ended across a restart.
  */
 import { randomUUID } from 'node:crypto';
 import type { Agent, AgentLearning, AgentOptions, AgentSession, AgentSessionOptions, SessionSendOptions } from './agent.js';
+// agent.ts imports this module back; each side calls the other only inside functions.
+import { loadSoulFromOption } from './agent.js';
 import { extractTextFromContent, resolveChainOfThought, type GenerateTextOptions, type GenerateTextResult, type Message, type MessageContent, type TokenUsage } from './generateText.js';
 import type { StreamTextResult } from './streamText.js';
 import { GMI } from '../cognition/substrate/GMI.js';
@@ -30,6 +33,7 @@ import { StatisticalUtilityAI } from '../cognition/nlp/ai_utilities/StatisticalU
 import { PromptEngine } from '../core/llm/PromptEngine.js';
 import type { PromptEngineConfig } from '../core/llm/IPromptEngine.js';
 import type { ChatMessage } from '../core/llm/providers/IProvider.js';
+import type { IEmbeddingManager } from '../core/embeddings/IEmbeddingManager.js';
 import { ToolPermissionManager } from '../core/tools/permissions/ToolPermissionManager.js';
 import { ToolExecutor } from '../core/tools/ToolExecutor.js';
 import { ToolOrchestrator } from '../core/tools/ToolOrchestrator.js';
@@ -39,25 +43,45 @@ import { ExtensionRegistry } from '../extensions/ExtensionRegistry.js';
 import { EXTENSION_KIND_TOOL } from '../extensions/types.js';
 import { APPROVAL_GRANTED, askApprovalGate, composeReceivedGate, type ApprovalGateFn } from './runtime/approval-gate.js';
 import { runCitationVerification } from './runtime/citationVerification.js';
-import { createCompletionGateway, type CompletionAttempt, type CompletionGateway } from './runtime/completionGateway.js';
+import { createCompletionGateway, type CompletionGateway } from './runtime/completionGateway.js';
 import { GatewayProviderManager } from './runtime/gatewayProviderManager.js';
-import { asSpendBudget, assertCallWithinBudget, bothBudgets, outputEstimateTokens, promptCharsOf, type SpendBudget, type SpendBudgetOptions } from './runtime/spendBudget.js';
+import {
+  asSpendBudget,
+  assertCallWithinBudget,
+  bothBudgets,
+  holdsInMeter,
+  outputEstimateTokens,
+  promptCharsOf,
+  type HelperCall,
+  type SpendBudget,
+  type SpendBudgetOptions,
+} from './runtime/spendBudget.js';
+import { heldAttempt, refusedAttempt } from './runtime/heldAttempt.js';
+import { lowerZodToJsonSchema } from '../orchestration/compiler/SchemaLowering.js';
 import { adaptTools } from './runtime/toolAdapter.js';
 import { withMembers } from './runtime/withMembers.js';
 import { LAUNCH_AGENCY_TOOL_NAME, MIN_LAUNCH_TOKENS, resolveLaunchLimits, type AgencyLaunchFrame, type CallerTurnContext, type ToolCallHook } from './runtime/agencyLaunch/types.js';
 import { createGmiLaunchTool } from './runtime/agencyLaunch/gmiLaunchTool.js';
 import { resolveCognition, type ResolvedCognition } from './runtime/gmiCognition.js';
-import { personaFromAgentOptions, stablePersonaIdOf } from './runtime/gmiPersona.js';
+import { agentStableIdOf, personaFromAgentOptions, stablePersonaIdOf } from './runtime/gmiPersona.js';
+import { memoryHookContextOf, namedSessionUser, sessionTurnTimeOf } from './runtime/memorySubject.js';
+import { warnSoulBesideSystemBlocks, withOneSoulWarning } from './runtime/soulLoadWarning.js';
+import { soulLog } from '../cognition/substrate/personas/soulLog.js';
+import { soulAgentIdOf } from '../cognition/substrate/personas/SoulLoader.js';
 import { modelNamesAnotherProvider } from './runtime/credentialOwner.js';
 import {
   assertEmbeddingConfig,
   assertMemoryStore,
   createAgentCognitiveMemory,
+  embeddingBuiltFor,
   openAgentMemoryBrain,
   type AgentCognitiveMemory,
   type AgentMemoryBrain,
 } from './runtime/agentCognitiveMemory.js';
-import { sendGmiTurn, streamGmiTurn, TurnLock, type GmiForTurn, type GmiSessionDeps, type GmiTurnContext, type GmiTurnOptions } from './runtime/gmiSession.js';
+import { generateGmiTurn, sendGmiTurn, streamGmiTurn, TurnLock, untilStopped, type GmiForTurn, type GmiSessionDeps, type GmiTurnContext, type GmiTurnOptions } from './runtime/gmiSession.js';
+import { resolveRecallOptions } from './runtime/recallOptions.js';
+import { assertTurnInputGuards, inputDecisionOf } from './runtime/textGuardrails.js';
+import { recallLog } from '../cognition/memory/retrieval/recall/log.js';
 import { endSessionGeneration, readSessionGeneration, sessionGenerationKey, type SessionGeneration } from './runtime/sessionGenerations.js';
 import { transcriptToConversation } from './runtime/gmiTranscript.js';
 import { SessionHistoryBuffer, SESSION_HISTORY_DEFAULTS } from './sessionHistory.js';
@@ -67,7 +91,14 @@ import type { AgentOSUsageAggregate, AgentOSUsageLedgerOptions } from './runtime
 import { exportAgentConfig, exportAgentConfigJSON } from './agentExportCore.js';
 import { getDeferredCapabilities, isMeaningfullyConfigured } from './runtime/lightweightAgentDiagnostics.js';
 import { resolveTurnMode } from '../cognition/learning/config.js';
-import { adoptLearningMemory, createLearningLayer, releaseLearningMemory, releaseLearningStore } from '../cognition/learning/LearningLayer.js';
+import {
+  adoptLearningMemory,
+  createLearningLayer,
+  learningAgentHasLearners,
+  learningUserIds,
+  releaseLearningMemory,
+  releaseLearningStore,
+} from '../cognition/learning/LearningLayer.js';
 import { deferLearnerSession } from '../cognition/learning/LearnerSession.js';
 import { InMemoryLearningStore } from '../cognition/learning/store/InMemoryLearningStore.js';
 import type { LearningStore } from '../cognition/learning/store/LearningStore.js';
@@ -82,6 +113,12 @@ import type {
   LoopState,
 } from '../cognition/learning/types.js';
 import type { ICognitiveMemoryManager } from '../cognition/memory/CognitiveMemoryManager.js';
+import { sharedForgottenLedgerOf } from '../cognition/memory/suppression/learnerTombstones.js';
+import { registerSessionEvictor, registerSessionTraceDropper, sharedSoulStoreOf, type SessionEviction } from './runtime/soulStore.js';
+import { memoryLog } from '../cognition/memory/log.js';
+import { errorFields } from '../core/logging/events.js';
+import { settlesWithin } from '../cognition/substrate/shutdownBound.js';
+import { routeObserverOf } from './runtime/routeObserver.js';
 import { normalizeHexacoTraits } from '../cognition/substrate/personas/hexaco.js';
 
 /** The options of {@link gmi}: the options of `agent()`. */
@@ -93,12 +130,12 @@ export type GmiHandle = Agent;
 const UNSUPPORTED_ON_GMI = ['voice', 'avatar', 'channels'] as const;
 /**
  * Per-call overrides generate() and stream() accept on the GMI path: the completion options, the route,
- * the step limit, the ledger, the call's stop, budget and usage account, and the tool-approval gate `agency()` passes
- * with every call to a member.
+ * the step limit, the ledger, the call's stop, budget and usage account, the tool-approval gate `agency()` passes
+ * with every call to a member, and `guards` with `stages: ['input']`.
  */
-const ALLOWED_CALL_OVERRIDES = new Set(['temperature', 'maxTokens', 'topP', 'responseFormat', 'model', 'provider', 'maxSteps', 'usageLedger', '__approvalGate', 'abortSignal', 'budget', 'accountIdOf']);
-/** Per-call overrides that pick the route, the step limit, the ledger, the stop, the budget, the usage account or the gate rather than a completion option. */
-const ROUTE_OVERRIDES = new Set(['model', 'provider', 'maxSteps', 'usageLedger', '__approvalGate', 'abortSignal', 'budget', 'accountIdOf']);
+const ALLOWED_CALL_OVERRIDES = new Set(['temperature', 'maxTokens', 'topP', 'responseFormat', 'model', 'provider', 'maxSteps', 'usageLedger', '__approvalGate', 'abortSignal', 'budget', 'accountIdOf', 'guards']);
+/** Per-call overrides that pick the route, the step limit, the ledger, the stop, the budget, the usage account, the gate or the input guards rather than a completion option. */
+const ROUTE_OVERRIDES = new Set(['model', 'provider', 'maxSteps', 'usageLedger', '__approvalGate', 'abortSignal', 'budget', 'accountIdOf', 'guards']);
 /** `agent()`'s step limit. */
 const DEFAULT_MAX_STEPS = 5;
 
@@ -118,12 +155,14 @@ const GMI_PROMPT_ENGINE_CONFIG: PromptEngineConfig = {
  * rejection builds again, so one transient failure does not fail every later
  * call.
  */
-function retryingOnce<T>(build: () => Promise<T>): { get(): Promise<T>; peek(): Promise<T> | undefined } {
+function retryingOnce<T, Args extends unknown[] = []>(
+  build: (...args: Args) => Promise<T>,
+): { get(...args: Args): Promise<T>; peek(): Promise<T> | undefined } {
   let pending: Promise<T> | undefined;
   return {
-    get() {
+    get(...args) {
       if (!pending) {
-        const attempt = build();
+        const attempt = build(...args);
         pending = attempt;
         attempt.catch(() => {
           if (pending === attempt) pending = undefined;
@@ -134,6 +173,17 @@ function retryingOnce<T>(build: () => Promise<T>): { get(): Promise<T>; peek(): 
     peek: () => pending,
   };
 }
+
+/** The deletion manager needs a vector-store dimension even when it only removes stored material. */
+const LEGACY_DELETION_EMBEDDER: IEmbeddingManager = {
+  initialize: async () => undefined,
+  generateEmbeddings: async () => {
+    throw new Error('The legacy deletion manager only removes traces.');
+  },
+  getEmbeddingModelInfo: async () => undefined,
+  getEmbeddingDimension: async () => 1,
+  checkHealth: async () => ({ isHealthy: false }),
+};
 
 /**
  * `messages` with `text` first in the system prompt: before the first system
@@ -218,12 +268,15 @@ function hookTools(
       // Once the turn has stopped, no hook runs: the orchestrator refuses the call.
       if (signal?.aborted) break;
       try {
-        const hookResult = await run({ name: req.name, args, id: req.id, step: step.index });
+        // The turn's stop ends the wait for a hook, so a hook that never answers does not hold the session.
+        const hookResult = await untilStopped(Promise.resolve(run({ name: req.name, args, id: req.id, step: step.index })), signal);
         if (hookResult === null) {
           return { toolCallId: req.id, toolName: req.name, output: { skipped: true }, isError: true, errorDetails: { message: 'Skipped by onBeforeToolExecution hook' } };
         }
         args = hookResult.args;
       } catch (hookError) {
+        // Stopped while the hook ran: no other hook runs, and the orchestrator refuses the call.
+        if (signal?.aborted) break;
         console.warn('[agentos] onBeforeToolExecution hook error:', hookError);
       }
     }
@@ -238,6 +291,7 @@ function hookTools(
       ...(gate ? { approvalGate: gate } : {}),
       ...(turn.budget ? { budget: turn.budget } : {}),
       ...(turn.providerUserId !== undefined ? { providerUserId: turn.providerUserId } : {}),
+      ...(turn.withholdUserId ? { withholdUserId: true as const } : {}),
       ...(turn.toolNames ? { toolNames: turn.toolNames } : {}),
       toolHooks: hooks,
       dispatch: processToolCall,
@@ -287,6 +341,10 @@ function gatewayFor(opts: AgentOptions): CompletionGateway {
   return {
     stream: base.stream,
     schemaInstruction: base.schemaInstruction,
+    schemaPayload: base.schemaPayload,
+    toolsSentWithSchema: base.toolsSentWithSchema,
+    responseFormatReplacedWithSchema: base.responseFormatReplacedWithSchema,
+    requestWrittenByProvider: base.requestWrittenByProvider,
     resolve: (route, after, failure) =>
       base.resolve(
         {
@@ -309,20 +367,6 @@ function gatewayFor(opts: AgentOptions): CompletionGateway {
 function mergeLedger(...parts: Array<AgentOSUsageLedgerOptions | undefined>): AgentOSUsageLedgerOptions | undefined {
   const merged: AgentOSUsageLedgerOptions = Object.assign({}, ...parts.filter(Boolean));
   return Object.keys(merged).length > 0 ? merged : undefined;
-}
-
-/**
- * An attempt the turn's budget refused: it sends no request and fails its hop with no retry, so the GMI ends the
- * turn (`LLM_PROVIDER_ERROR`, the budget's message) without trying a fallback hop.
- */
-function refusedAttempt(refusal: unknown): CompletionAttempt {
-  const error = refusal instanceof Error ? refusal : new Error(String(refusal));
-  return {
-    async *[Symbol.asyncIterator]() {
-      // Nothing is sent.
-    },
-    outcome: Promise.resolve({ kind: 'hopFailed' as const, error, retryable: false }),
-  };
 }
 
 async function recordedUsage(ledger: AgentOSUsageLedgerOptions | undefined, sessionId?: string): Promise<AgentOSUsageAggregate> {
@@ -363,8 +407,11 @@ interface GenerationEnd {
 
 /** The session options gmi() reads beside the public ones: `__seat`, set only by a seat (sessionSeat(), launch_agency). */
 interface SeatSessionOptions extends AgentSessionOptions {
-  /** The session's memory is scoped to itself and it has no learner. */
-  __seat?: { memoryScope: 'session'; learner: 'none' };
+  /**
+   * The session's memory is scoped to itself and it has no learner. `withholdUserId`: the turn that launched the seat
+   * sent its provider no end-user id, so the seat's turns send none either.
+   */
+  __seat?: { memoryScope: 'session'; learner: 'none'; withholdUserId?: true };
 }
 
 /** The keys a seat puts on its session's sends (sessionSeat.ts), beside the public ones. */
@@ -423,10 +470,32 @@ function seatTurnOf(sendOpts: unknown): Pick<GmiTurnOptions, 'approvalGate' | 't
   };
 }
 
+/** The roles a GMI session's history carries; `transcriptToConversation` reads a row of any other role as a reply. */
+const RESEED_ROLES: ReadonlySet<unknown> = new Set(['user', 'assistant', 'tool']);
+
+/**
+ * Refuses a reseed snapshot that holds a row whose role a GMI session does not carry (a `system` row, which the type
+ * forbids but JavaScript can pass), naming the first such row's index and role, in the form of the history's own
+ * pairing check. Such a row would reach the model as the agent's own reply.
+ *
+ * @param snapshot - The rows the caller passed to `reseed()`.
+ * @throws {Error} `reseed rejected: ...` when a row's role is not `user`, `assistant` or `tool`.
+ */
+function refuseUncarriedRows(snapshot: readonly SessionTranscriptMessage[]): void {
+  for (let index = 0; index < snapshot.length; index += 1) {
+    const role = (snapshot[index] as { role?: unknown } | null | undefined)?.role;
+    if (!RESEED_ROLES.has(role)) {
+      throw new Error(
+        `reseed rejected: the message at index ${index} has role '${String(role)}'; a GMI session carries user, assistant and tool messages only`,
+      );
+    }
+  }
+}
+
 /** What a gmi() agent's options say about the loops its GMIs run, for the learning layer's manifest. */
 function hostLoopsOf(cognition: ResolvedCognition): Partial<Record<HostLoopName, LoopState>> {
   const off = (detail: string): LoopState => ({ live: false, detail });
-  const memory = cognition.memory !== false;
+  const memory = Boolean(cognition.memory);
   const store = cognition.memory ? cognition.memory.store : undefined;
   // An empty preset list expands to no metaprompt, so none runs.
   const metaprompts = cognition.metaprompts === 'all' || (Array.isArray(cognition.metaprompts) && cognition.metaprompts.length > 0);
@@ -456,35 +525,42 @@ function hostLoopsOf(cognition: ResolvedCognition): Partial<Record<HostLoopName,
  * agent with none, everything its layer serves, since such an agent has no durable store and its store is its own.
  * Each member is `async`, so a key it lacks rejects the call rather than throwing at it.
  *
+ * @param agent - The agent's key, resolved at each call as the agent's sessions resolve their learners' key, and its
+ *   namespace.
  * @param beforeForget - Runs before `forgetUser`: with `memory.store`, it hands the layer the agent's memory.
  * @param running - Holds each call until it settles: `agent.close()` lets the calls already running finish before it
  *   closes the memory and the Brain they run on.
  */
 function learningHostCalls(
   layer: LearningLayerHandle,
-  agent: { agentKey: string | undefined; namespace: string },
+  agent: { agentKey: () => Promise<string | undefined>; namespace: string },
   beforeForget?: () => Promise<void>,
   running?: Set<Promise<unknown>>,
 ): AgentLearning {
-  const learnerOf = (userId: string, call: string): LearnerKey => {
-    if (!agent.agentKey) {
+  const learnerOf = async (userId: string, call: string): Promise<LearnerKey> => {
+    const agentKey = await agent.agentKey();
+    if (!agentKey) {
       throw new Error(`gmi(): agent.learning.${call} names a learner, and this agent has no stable key: set learning.agentKey or give the agent a name.`);
     }
-    return { namespace: agent.namespace, agentKey: agent.agentKey, userId };
+    return { namespace: agent.namespace, agentKey, userId };
   };
-  const scopeOf = (target: { userId?: string } | undefined, call: string): FreezeScope =>
-    target?.userId !== undefined ? { learner: learnerOf(target.userId, call) } : agent.agentKey ? { agentKey: agent.agentKey } : { scope: 'all' };
+  const scopeOf = async (target: { userId?: string } | undefined, call: string): Promise<FreezeScope> => {
+    if (target?.userId !== undefined) return { learner: await learnerOf(target.userId, call) };
+    const agentKey = await agent.agentKey();
+    return agentKey ? { agentKey } : { scope: 'all' };
+  };
   const calls: AgentLearning = {
     manifest: () => layer.manifest(),
-    freeze: async (target, by) => layer.freeze(scopeOf(target, 'freeze'), by),
-    unfreeze: async (target) => layer.unfreeze(scopeOf(target, 'unfreeze')),
-    suspend: async (target, by) => layer.suspend(scopeOf(target, 'suspend'), by),
-    unsuspend: async (target) => layer.unsuspend(scopeOf(target, 'unsuspend')),
+    freeze: async (target, by) => layer.freeze(await scopeOf(target, 'freeze'), by),
+    unfreeze: async (target) => layer.unfreeze(await scopeOf(target, 'unfreeze')),
+    suspend: async (target, by) => layer.suspend(await scopeOf(target, 'suspend'), by),
+    unsuspend: async (target) => layer.unsuspend(await scopeOf(target, 'unsuspend')),
     operatorSet: async ({ userId, traits, by, note }) =>
-      layer.operatorSet({ learner: learnerOf(userId, 'operatorSet'), traits, by, ...(note !== undefined ? { note } : {}) }),
+      layer.operatorSet({ learner: await learnerOf(userId, 'operatorSet'), traits, by, ...(note !== undefined ? { note } : {}) }),
     revert: async (ledgerId, by) => layer.revert(ledgerId, by),
-    exportLearnedState: async (userId) => layer.exportLearnedState(learnerOf(userId, 'exportLearnedState')),
-    importLearnedState: async (doc, target) => layer.importLearnedState(doc, target ? learnerOf(target.userId, 'importLearnedState') : undefined),
+    exportLearnedState: async (userId) => layer.exportLearnedState(await learnerOf(userId, 'exportLearnedState')),
+    importLearnedState: async (doc, target) =>
+      layer.importLearnedState(doc, target ? await learnerOf(target.userId, 'importLearnedState') : undefined),
     forgetUser: async (userId) => {
       await beforeForget?.();
       return layer.forgetUser(userId, { namespace: agent.namespace });
@@ -536,39 +612,98 @@ export function gmi(opts: GmiOptions): GmiHandle {
   if (deferred.length > 0) {
     console.warn(`[AgentOS] gmi() accepted config it does not enforce yet: ${deferred.join(', ')}.`);
   }
+  warnSoulBesideSystemBlocks(opts);
+  // Loaded once, at build: a soul that fails to load throws here unless it is optional.
+  const soul = opts.soul ? loadSoulFromOption(opts.soul) : null;
+  // gmi() refuses the voice and avatar options, so a front matter that sets them is named and left out.
+  for (const field of ['voice', 'avatar'] as const) {
+    if (soul?.frontmatter[field]) soulLog.warn('soul.field_ignored', { field });
+  }
   const cognition = resolveCognition(opts);
+  const agentRecall = typeof opts.memory === 'object' && opts.memory !== null ? opts.memory.recall : undefined;
+  // Cognitive memory runs when the resolved memory config is set (an object); every check below reads it that way.
+  const cognitiveMemoryOn = Boolean(cognition.memory);
+  // memory.recall: with cognitive memory on it goes to the memory manager (through the persona and
+  // createAgentCognitiveMemory); with memory off its budget is the memory provider's tokenBudget, as on the default
+  // runtime. Checked before anything is built.
+  const resolvedRecall = resolveRecallOptions({
+    recall: cognition.memory ? cognition.memory.recall : agentRecall,
+    cognitiveMemory: cognitiveMemoryOn,
+    providerTokenBudget: opts.memoryProviderOptions?.tokenBudget,
+    providerContext: Boolean(opts.memoryProvider?.getContext),
+    where: 'gmi()',
+  });
+  for (const option of resolvedRecall.ignored) recallLog.warn('memory.recall.option_ignored', { option });
+  // A `cognition.memory` of its own replaces the agent's `memory` option for cognitive memory, its `recall` included:
+  // a `memory.recall` set beside it is applied nowhere, and says so.
+  if (cognition.memory && cognition.memory !== opts.memory && agentRecall != null) {
+    recallLog.warn('memory.recall.option_ignored', { option: 'memory_recall' });
+  }
   // generate() and stream() run the light profile, under the agent's own learning option.
   const lightCognition = resolveCognition({ cognition: 'light', learning: opts.learning });
   const learningConfig = typeof opts.learning === 'object' && opts.learning !== null ? opts.learning : undefined;
-  /** The agent's key: `learning.agentKey`, else a named agent's persona id; none for an unnamed agent with no key. */
-  const agentKey = learningConfig?.agentKey?.trim() || stablePersonaIdOf(opts);
+  /** The soul's one stable id; undefined with no soul, or a soul that gives none on an agent with no name. */
+  const soulId = soul ? soulAgentIdOf(soul.frontmatter, opts.name) : undefined;
+  // The agent's stable id, which the memory hooks are told: its soul's id, else a named agent's id.
+  const agentStableId = agentStableIdOf(opts, soul);
+  /** The key of the brain behind memory.store: `learning.agentKey`, else the soul's id. */
+  const brainKey = learningConfig?.agentKey?.trim() || soulId;
   const memoryStore = cognition.memory ? cognition.memory.store : undefined;
-  // A durable store needs the learning flag and the agent's key, which names its brain and its learners.
-  if (memoryStore !== undefined) assertMemoryStore(memoryStore, cognition.learning !== undefined, learningConfig?.agentKey);
+  // A durable store needs the learning flag and a key that names its brain: learning.agentKey, or the soul's id.
+  if (memoryStore !== undefined) assertMemoryStore(memoryStore, cognition.learning !== undefined, brainKey, soul !== null);
   if (cognition.learning && learningConfig?.store?.kind === 'sql' && !learningConfig.agentKey?.trim()) {
     throw new Error(
       "gmi(): a SQL learning.store needs learning.agentKey, the stable id of the agent's learners; two agents on one store would otherwise be one agent to the learning layer.",
     );
   }
-  /**
-   * The Brain behind `memory.store`, which holds the agent's memory and its learning store. A file's Brain is one per
-   * memory generation: `agent.close()` closes it, and the next use opens the file again. A host's adapter keeps one
-   * Brain for the agent's life, never closed.
-   */
-  const openStoreBrain = () => retryingOnce<AgentMemoryBrain>(() => openAgentMemoryBrain(memoryStore!, learningConfig!.agentKey!.trim()));
-  let storeBrain = memoryStore ? openStoreBrain() : undefined;
-  /** The host calls of `agent.learning` still running: `agent.close()` lets them finish before it closes what they use. */
-  const runningHostCalls = new Set<Promise<unknown>>();
-  /** The in-process learning store of a `memory.store` whose adapter has no transactions: one for the agent's life. */
-  let inProcessStore: InMemoryLearningStore | undefined;
   // One learning layer for the agent, only when its `learning` option is on. With it off nothing below builds or
   // passes anything of the layer, and the agent runs as it did before the layer existed.
+  // A souled agent hands the ledger of its memory store to the layer by the options object it was built from.
+  const forgotten = sharedForgottenLedgerOf(opts);
+  // And its store, read once: each session turn's view of the soul's memory rules, whether the end user's id goes to
+  // the model provider, and the Brain its cognitive memory files into.
+  const soulStore = sharedSoulStoreOf(opts);
+  /**
+   * The soul's store, when this agent's cognitive memory is the soul's mind: a souled agent's own Brain, with cognitive
+   * memory on. Its manager files and reads there the rows it marks as the mind's, under each person's key, and loads a
+   * person's rows as their session's first turn begins; the soul's store is the soul's to close. Undefined for every
+   * other agent, which keeps its cognitive memory as before.
+   */
+  const soulBrain = cognitiveMemoryOn ? soulStore?.brain : undefined;
+  const legacyStore = memoryStore && soulBrain ? soulStore?.legacyGmiStore : undefined;
+  /**
+   * The Brain behind `memory.store` supplies the learning store. A plain GMI also uses it for its sessions and opens
+   * a new file handle after close. With a soul's Brain, the passed store is held until the souled agent closes.
+   */
+  const openStoreBrain = () => retryingOnce<AgentMemoryBrain>(() =>
+    (legacyStore?.open ?? openAgentMemoryBrain)(memoryStore!, brainKey!),
+  );
+  let storeBrain = memoryStore ? openStoreBrain() : undefined;
+  /** The host calls still running: close lets them finish before closing what they use. */
+  const runningHostCalls = new Set<Promise<unknown>>();
+  /** The learning store of a passed adapter without transactions: one for the agent's life. */
+  let inProcessStore: InMemoryLearningStore | undefined;
+  if (cognition.memory && cognition.mechanisms) {
+    // Involuntary recall needs a prompt assembler input the manager never supplies, and schema encoding needs centroids.
+    const inactive = ['involuntaryRecall', 'schemaEncoding'] as const;
+    const requiresConsolidation = ['temporalGist', 'sourceConfidenceDecay', 'emotionRegulation', 'personaDrift'] as const;
+    const unavailable = cognition.memory.consolidation?.enabled === true ? inactive : [...inactive, ...requiresConsolidation];
+    for (const mechanism of unavailable) {
+      if (cognition.mechanisms[mechanism]?.enabled === true) {
+        memoryLog.warn('memory.mechanism_inactive', { mechanism });
+      }
+    }
+  }
+  // And who hears where the agent sends text: each model attempt as the gateway resolved it, and the embedding its
+  // cognitive memory was built with.
+  const routeObserver = routeObserverOf(opts);
   const layer: LearningLayerHandle | undefined = cognition.learning
     ? createLearningLayer({
         ...(learningConfig ?? {}),
         profile: cognition.profile,
         surface: 'gmi',
         hostLoops: hostLoopsOf(cognition),
+        ...(forgotten ? { forgotten } : {}),
         // With memory.store, the learning store runs on the adapter of its Brain, opened on first use; a store passed
         // as learning.store wins.
         ...(memoryStore
@@ -583,12 +718,37 @@ export function gmi(opts: GmiOptions): GmiHandle {
           : {}),
       })
     : undefined;
-  /** The traits the agent was given, as the layer and a GMI's own render read them. */
-  const authoredTraits = normalizeHexacoTraits(opts.personality);
-  if (cognition.memory) assertEmbeddingConfig(cognition.memory);
-  if (cognition.memory && opts.memoryProvider?.getContext) {
-    console.warn('[agentos] gmi(): cognitive memory supplies the memory context; memoryProvider.getContext is skipped (observe still runs).');
+  if (layer) {
+    soulStore?.attachLearningUserScan?.(() => learningUserIds(layer, learningConfig?.namespace ?? ''));
   }
+  /**
+   * The key the agent's learners are filed under when `learning.agentKey` is unset (the layer lets that one win):
+   * `learning.learnerKey`; else the soul's id, unless the learning store holds learner rows under the slug of the
+   * agent's name and none under the soul's id, which keeps the slug and says so once; else the slug of the name, or
+   * none for an agent with no name. Resolved at first use, since the store opens then. A store that does not open
+   * rejects the lookup rather than reading as holding no learners, so the next open asks again.
+   */
+  const learnersKey = retryingOnce<string>(async () => {
+    const chosen = learningConfig?.learnerKey?.trim();
+    if (chosen) return chosen;
+    const oldSlug = stablePersonaIdOf(opts);
+    if (!soulId) return oldSlug ?? '';
+    if (!layer || !oldSlug || oldSlug === soulId) return soulId;
+    const namespace = learningConfig?.namespace ?? '';
+    const [underSlug, underSoulId] = await Promise.all([
+      learningAgentHasLearners(layer, namespace, oldSlug),
+      learningAgentHasLearners(layer, namespace, soulId),
+    ]);
+    if (!underSlug || underSoulId) return soulId;
+    soulLog.warn('soul.id_fallback', { reason: 'old_slug_learner' });
+    return oldSlug;
+  });
+  /** The traits the agent was given, by option or by its soul, as the layer and a GMI's own render read them. */
+  const authoredTraits = normalizeHexacoTraits(opts.personality ?? soul?.frontmatter.hexaco);
+  const hasTraits = Object.keys(authoredTraits).length > 0;
+  if (cognition.memory) assertEmbeddingConfig(cognition.memory);
+  // The soul's mind recalls beside its provider, so only another agent's provider context is skipped.
+  if (cognition.memory && opts.memoryProvider?.getContext && !soulBrain) memoryLog.warn('memory.provider_context_skipped', {});
   const ledger = mergeLedger((opts.observability?.usageLedger as AgentOSUsageLedgerOptions | undefined) ?? opts.usageLedger);
   // `agencies`: every bound is checked here, `launch` on or off.
   const launchLimits = opts.agencies ? resolveLaunchLimits(opts.agencies) : undefined;
@@ -636,8 +796,11 @@ export function gmi(opts: GmiOptions): GmiHandle {
 
   const shared = retryingOnce<Shared>(async () => {
     // Throws, as generateText throws, when no provider or model resolves.
-    const persona = personaFromAgentOptions(opts, cognition, tools);
-    const lightPersona = personaFromAgentOptions(opts, lightCognition, tools);
+    // Both personas take the soul loaded at build.
+    const [persona, lightPersona] = withOneSoulWarning(() => [
+      personaFromAgentOptions(opts, cognition, tools, soul),
+      personaFromAgentOptions(opts, lightCognition, tools, soul),
+    ] as const);
     const promptEngine = new PromptEngine();
     await promptEngine.initialize(GMI_PROMPT_ENGINE_CONFIG);
     const utilityAI = new StatisticalUtilityAI(`gmi-utility-${persona.id}`);
@@ -659,16 +822,46 @@ export function gmi(opts: GmiOptions): GmiHandle {
    * `close()` hands back the build it kept, if any; a build asked for after
    * that fails, so nothing builds a memory that no one will close.
    */
-  const memoryForSessions = (brain: typeof storeBrain) => {
+  const buildMemory = (brain: typeof storeBrain, use: 'sessions' | 'legacy' = 'sessions') => {
     let closed = false;
-    const build = retryingOnce<AgentCognitiveMemory | undefined>(async () => {
+    const build = retryingOnce<AgentCognitiveMemory | undefined, [withoutEmbeddings?: true]>(async (withoutEmbeddings) => {
       if (!cognition.memory) return undefined;
       if (closed) throw new Error('gmi(): the agent was closed; agent.session() opens a new session.');
       const { persona } = await shared.get();
+      // The passed store's deletion manager needs no session hydration or consolidation.
+      if (use === 'legacy') {
+        const opened = await brain!.get();
+        return createAgentCognitiveMemory({
+          persona,
+          memory: cognition.memory,
+          brain: opened.brain,
+          hydration: 'scopes',
+          ...(withoutEmbeddings ? { embeddingManager: LEGACY_DELETION_EMBEDDER } : {}),
+        });
+      }
+      // Reads the environment for the embedding provider when memory.embedding names none.
+      if (soulBrain) {
+        // The soul's mind: on the soul's own Brain, the mind's rows alone, each person's loaded as their session's first
+        // turn begins, under the mechanisms the soul gives it. A passed memory.store holds none of it.
+        const builtMemory = await createAgentCognitiveMemory({
+          persona,
+          memory: cognition.memory,
+          mechanisms: soulStore!.mechanisms,
+          brain: soulBrain,
+          rows: 'mind',
+          hydration: 'scopes',
+        });
+        const embedder = embeddingBuiltFor(builtMemory);
+        if (embedder) routeObserver?.embedding(embedder);
+        soulStore!.memoryBuilt(builtMemory.manager);
+        return builtMemory;
+      }
       // With memory.store, the memory files into this generation's Brain; a store that does not open fails the build.
       const opened = brain ? await brain.get() : undefined;
-      // Reads the environment for the embedding provider when memory.embedding names none.
-      return createAgentCognitiveMemory({ persona, memory: cognition.memory, mechanisms: cognition.mechanisms, ...(opened ? { brain: opened.brain } : {}) });
+      const builtMemory = await createAgentCognitiveMemory({ persona, memory: cognition.memory, mechanisms: cognition.mechanisms, ...(opened ? { brain: opened.brain } : {}) });
+      const embedder = embeddingBuiltFor(builtMemory);
+      if (embedder) routeObserver?.embedding(embedder);
+      return builtMemory;
     });
     return {
       get: build.get,
@@ -680,18 +873,39 @@ export function gmi(opts: GmiOptions): GmiHandle {
   };
   // The memory of the sessions open now. agent.close() closes it once they
   // have finished, and the sessions opened after that share a new one.
-  let memory = memoryForSessions(storeBrain);
-  /**
-   * With `memory.store`, hands the layer the memory the agent's sessions file into, built for the call when no session
-   * has built it, so `forgetUser` reaches the store whether or not a session is open. A memory that does not build
-   * fails the call, before the tombstone: a deletion that could not reach the store's traces is never reported done.
-   */
-  const memoryForForget = memoryStore
+  let memory = buildMemory(soulBrain ? undefined : storeBrain);
+  let memoryForForget = memoryStore && !soulBrain
     ? async (): Promise<void> => {
         const built = await memory.get();
         if (built && layer) await adoptLearningMemory(layer, built.manager);
       }
     : undefined;
+  if (legacyStore && storeBrain) {
+    const passedBrain = storeBrain;
+    const legacyMemory = buildMemory(passedBrain, 'legacy');
+    legacyStore.attach({
+      open: passedBrain.get,
+      async deleteTraces(ids, options) {
+        const built = await legacyMemory.get(options?.withoutEmbeddings);
+        return built!.manager.deleteTraces(ids);
+      },
+      async close() {
+        const built = await legacyMemory.close()?.catch(() => undefined);
+        try {
+          await built?.close();
+        } finally {
+          if (layer && built) releaseLearningMemory(layer, built.manager);
+          if (layer) releaseLearningStore(layer);
+          const opened = await passedBrain.peek()?.catch(() => undefined);
+          await opened?.close();
+        }
+      },
+    });
+    memoryForForget = async () => {
+      const built = await legacyMemory.get();
+      if (built && layer) await adoptLearningMemory(layer, built.manager);
+    };
+  }
 
   /**
    * A learner session for one session or one call of the agent; `undefined` when learning is off. `sessionId` is the
@@ -721,9 +935,12 @@ export function gmi(opts: GmiOptions): GmiHandle {
       ...(noLearner ? { noLearnerReason: 'workflow_seat' as const } : {}),
       ...(manager ? { memory: manager } : {}),
     };
-    // A named agent's persona id is stable; an agent without a name is named by `learning.agentKey` alone.
-    const learnerKey = userId === undefined || noLearner ? null : { namespace: '', agentKey: opts.name?.trim() ? personaId : '', userId };
-    const open = (): Promise<ILearnerSession> => active.forLearner(learnerKey, context);
+    // The learners' key: see `learnersKey`. It is read inside the open, so a store that cannot answer yet fails the open
+    // as any other open fails, and the turn asks again.
+    const open = async (): Promise<ILearnerSession> => {
+      const learnerKey = userId === undefined || noLearner ? null : { namespace: '', agentKey: await learnersKey.get(), userId };
+      return active.forLearner(learnerKey, context);
+    };
     try {
       return await open();
     } catch (error) {
@@ -766,9 +983,13 @@ export function gmi(opts: GmiOptions): GmiHandle {
       // another's memories. `GMI.shutdown()` shuts down the memory it was given;
       // on the view that does nothing, and `agent.close()` closes the manager.
       ...(mem ? { cognitiveMemory: mem.manager.forSession() } : {}),
-      // With learning on: the learner session, which prepares the personality section each turn, and the agent's
-      // traits, which the GMI renders itself when that session does not answer.
-      ...(layer ? { ...(learner ? { learning: learner } : {}), personaTraits: { authored: authoredTraits } } : {}),
+      // The agent's traits, which the GMI renders itself: with learning on, on a turn its learner session does not
+      // prepare; with learning off, on every turn, since the base prompt then holds no personality section.
+      ...(layer
+        ? { ...(learner ? { learning: learner } : {}), personaTraits: { authored: authoredTraits } }
+        : hasTraits
+          ? { personaTraits: { authored: authoredTraits } }
+          : {}),
       // The usage a provider reports for a call after the call was stopped goes
       // to the turn that made the call, which meters and counts it.
       completionGateway: {
@@ -778,26 +999,65 @@ export function gmi(opts: GmiOptions): GmiHandle {
           // stopped (a session's close() or the caller's signal during a tool round) is not checked: the gateway sends
           // nothing and ends it with the stop, and the budget hears of no refusal for a call that would not be sent.
           const budget = turn.budget;
+          const onLateUsage = turn.onLateUsage;
+          // The provider and model the attempt goes to, told as it is sent; an attempt of a stopped turn sends nothing.
+          const sending = (): void => {
+            if (!options.abortSignal?.aborted) {
+              routeObserver?.attempt({ providerId: resolution.providerId, modelId: resolution.modelId, hop: resolution.hop });
+            }
+          };
           if (budget && !options.abortSignal?.aborted) {
             // The options the gateway sends for this hop: a fallback hop's overrides raise maxTokens by its headroom
             // (fallbackHopOverrides in generateText.ts), so the estimate counts that cap. A structured request goes
             // without the tool definitions, so they are not counted.
             const sent = { ...options, ...resolution.optionOverrides };
+            const tools = responseSchema ? undefined : sent.tools;
+            if (holdsInMeter(budget)) {
+              // A budget with a spend meter holds the attempt from before its request until it ends. Its bound counts
+              // what a structured request sends in place of the tools: the schema, as the payload carries it or as the
+              // instructions the gateway adds to the system prompt.
+              const instruction = responseSchema && !schemaInPrompt ? gateway.schemaInstruction?.(resolution, responseSchema, schemaName) : undefined;
+              const call: HelperCall = {
+                what: 'gmi.step',
+                route: { providerId: resolution.providerId, modelId: resolution.modelId },
+                messages: instruction ? [...messages, { role: 'system', content: instruction }] : messages,
+                tools,
+                maxTokens: sent.maxTokens,
+                options: responseSchema ? { ...sent, responseFormat: lowerZodToJsonSchema(responseSchema) } : sent,
+                onAttempt: options.onAttempt,
+                abortSignal: options.abortSignal,
+              };
+              return heldAttempt(
+                budget,
+                call,
+                (held, onLate) => {
+                  sending();
+                  return gateway.stream(resolution, messages, { ...options, ...held }, responseSchema, schemaName, schemaInPrompt, onLate);
+                },
+                onLateUsage,
+              );
+            }
             try {
-              assertCallWithinBudget(budget, resolution, promptCharsOf(messages, undefined, responseSchema ? undefined : sent.tools), sent.maxTokens, 'gmi.step');
+              assertCallWithinBudget(budget, resolution, promptCharsOf(messages, undefined, tools), sent.maxTokens, 'gmi.step');
             } catch (refusal) {
               return refusedAttempt(refusal);
             }
           }
-          return gateway.stream(resolution, messages, options, responseSchema, schemaName, schemaInPrompt, turn.onLateUsage);
+          sending();
+          return gateway.stream(resolution, messages, options, responseSchema, schemaName, schemaInPrompt, onLateUsage);
         },
         schemaInstruction: gateway.schemaInstruction,
+        schemaPayload: gateway.schemaPayload,
+        toolsSentWithSchema: gateway.toolsSentWithSchema,
+        responseFormatReplacedWithSchema: gateway.responseFormatReplacedWithSchema,
+        // stream() hands the request to the gateway's own stream() unchanged, so the gateway's answer stands.
+        requestWrittenByProvider: gateway.requestWrittenByProvider,
       },
       maxToolLoopIterations: steps,
       defaultLlmProviderId: persona.defaultProviderId,
       defaultLlmModelId: persona.defaultModelId,
-      // Every model call: the memoryProvider block after the leading system
-      // messages (where the legacy path puts it), then onBeforeGeneration.
+      // Every model call: the memoryProvider's recall as a data block before the turn's user message, then
+      // onBeforeGeneration.
       beforeModelCall: async (ctx) => {
         step.index = ctx.stepIndex;
         turn.onModelCall?.({ providerId: ctx.providerId, modelId: ctx.modelId });
@@ -816,10 +1076,16 @@ export function gmi(opts: GmiOptions): GmiHandle {
           });
           changed = true;
         }
+        if (turn.schemaInstruction) {
+          messages = withLeadingSystemText(messages, turn.schemaInstruction);
+          changed = true;
+        }
         // The tools the call offers: none on a structured send's calls, and on
         // a seat's turn only the tools its tool names allow.
         const names = turn.toolNames;
-        const offered = turn.structured ? [] : names ? tools.filter((tool) => names.has(tool.name)) : tools;
+        const offered = turn.structured || ctx.schemaRepairPrompt !== undefined
+          ? []
+          : names ? tools.filter((tool) => names.has(tool.name)) : tools;
         // A call that offers no tool gets no chain-of-thought instruction, as
         // agent() sends none with a structured send's calls; every call that
         // offers tools gets it first in its system prompt.
@@ -828,32 +1094,54 @@ export function gmi(opts: GmiOptions): GmiHandle {
           changed = true;
         }
         if (turn.memoryContext) {
-          let insertAt = 0;
-          while (insertAt < messages.length && messages[insertAt].role === 'system') insertAt += 1;
-          messages = [...messages.slice(0, insertAt), { role: 'system', content: turn.memoryContext }, ...messages.slice(insertAt)];
+          // Recalled text is data in a user-role message right before the turn's own user message, never a system
+          // message, so the persona's hard limits stay the last system text. On a step after a tool round, a user
+          // message right after the tool's result is the host's note, sent as a message of its own: the recall stays
+          // before the turn's own message, where a turn with no note has it.
+          let from = messages.length - 1;
+          if (ctx.stepIndex > 0 && messages[from]?.role === 'user' && messages[from - 1]?.role === 'tool') from -= 1;
+          let insertAt = messages.length;
+          for (let i = from; i >= 0; i -= 1) {
+            if (messages[i].role === 'user') {
+              insertAt = i;
+              break;
+            }
+          }
+          messages = [...messages.slice(0, insertAt), { role: 'user', content: turn.memoryContext }, ...messages.slice(insertAt)];
           changed = true;
         }
         if (opts.onBeforeGeneration) {
           try {
-            const modified = await opts.onBeforeGeneration({
+            // A stop of the turn (the caller's signal, the session's close()) ends the wait for the hook, so a hook that
+            // never answers does not hold the session: the call goes on with the messages as they were, under the
+            // aborted signal, and the turn ends as a turn stopped during a request does.
+            const modified = await untilStopped(Promise.resolve(opts.onBeforeGeneration({
               messages: messages as unknown as Message[],
               // With learning on, the base prompt holds no personality section: the system text in `messages` holds
               // the turn's section after it.
-              system: typeof persona.baseSystemPrompt === 'string' ? persona.baseSystemPrompt : undefined,
+              // One string either way: `systemBlocks` with turn blocks after a breakpoint make a list of entries, whose
+              // text joined with a blank line is the base prompt, the recall line included.
+              system: typeof persona.baseSystemPrompt === 'string'
+                ? persona.baseSystemPrompt
+                : Array.isArray(persona.baseSystemPrompt)
+                  ? persona.baseSystemPrompt.map((entry) => entry.content).join('\n\n')
+                  : undefined,
               tools: offered,
               model: ctx.modelId,
               provider: ctx.providerId,
               step: ctx.stepIndex,
-              prompt: turn.prompt,
-            });
+              prompt: ctx.schemaRepairPrompt ?? turn.prompt,
+            })), turn.abortSignal);
             if (modified?.messages) {
               messages = modified.messages as unknown as ChatMessage[];
               changed = true;
             }
           } catch (hookError) {
-            console.warn('[agentos] onBeforeGeneration hook error:', hookError);
+            // A stop is not the hook's error.
+            if (!turn.abortSignal?.aborted) console.warn('[agentos] onBeforeGeneration hook error:', hookError);
           }
         }
+        turn.onRecallPrompt?.(messages);
         return changed ? messages : undefined;
       },
     };
@@ -905,12 +1193,21 @@ export function gmi(opts: GmiOptions): GmiHandle {
   const unrecordedEnds = new Map<string, GenerationEnd>();
   const agentTally = createEmptyUsageAggregate();
 
+  /**
+   * A call's `guards` with a stage other than `'input'`, or with no `stages`, throws before any turn starts: the input
+   * stage is the only one the GMI path enforces.
+   */
+  function refuseGuards(callOpts: { guards?: unknown } | undefined): void {
+    assertTurnInputGuards(callOpts?.guards);
+  }
+
   /** The per-call overrides as completion options; throws naming an override the GMI path does not take. */
   function overridesOf(extra?: Partial<GenerateTextOptions>): Record<string, unknown> {
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(extra ?? {})) {
       if (v === undefined) continue;
       if (!ALLOWED_CALL_OVERRIDES.has(k)) throw new Error(`gmi(): the per-call option '${k}' is not supported on the GMI path.`);
+      if (k === 'guards') refuseGuards(extra);
       if (!ROUTE_OVERRIDES.has(k)) out[k] = v;
     }
     return out;
@@ -923,6 +1220,9 @@ export function gmi(opts: GmiOptions): GmiHandle {
       opts,
       userId: callId,
       useMemoryProviderContext: true,
+      providerTokenBudget: resolvedRecall.providerTokenBudget,
+      // A one-shot call is its own session and its own memory subject.
+      memoryHook: memoryHookContextOf({ sessionId: callId, agentId: agentStableId, call: 'one-shot' }),
       history: null,
       ledger: mergeLedger(ledger, extra?.usageLedger, { source: extra?.usageLedger?.source ?? source }),
       onUsage: (u) => accumulateUsage(agentTally, u),
@@ -935,7 +1235,7 @@ export function gmi(opts: GmiOptions): GmiHandle {
           extra?.provider ??
           (extra?.model && opts.provider && modelNamesAnotherProvider(opts.provider, extra.model) ? undefined : opts.provider);
         const persona = extra && (extra.model || extra.provider)
-          ? personaFromAgentOptions({ ...opts, model: extra.model ?? opts.model, provider: callProvider }, lightCognition, tools)
+          ? personaFromAgentOptions({ ...opts, model: extra.model ?? opts.model, provider: callProvider }, lightCognition, tools, soul)
           : s.lightPersona;
         // A call has no user of its own, so no learner; with learning on its GMI sends the personality section.
         const learner = await learnerSessionFor(callId, persona.id, undefined);
@@ -950,8 +1250,8 @@ export function gmi(opts: GmiOptions): GmiHandle {
     };
   }
 
-  /** What a generate() or stream() call hands its turn: its stop, its budget (a new one from settings) or the agent's, its usage account and its gate. */
-  const callTurn = (extra?: Partial<GenerateTextOptions>): Pick<GmiTurnOptions, 'abortSignal' | 'callerSignal' | 'budget' | 'accountIdOf' | 'approvalGate'> => {
+  /** What a generate() or stream() call hands its turn: its stop, its budget (a new one from settings) or the agent's, its usage account, its gate and its input guards. */
+  const callTurn = (extra?: Partial<GenerateTextOptions>): Pick<GmiTurnOptions, 'abortSignal' | 'callerSignal' | 'budget' | 'accountIdOf' | 'approvalGate' | 'guards'> => {
     const budget = asSpendBudget(extra?.budget) ?? agentBudget;
     return {
       // The call's signal is its only stop, and the caller's own.
@@ -959,6 +1259,7 @@ export function gmi(opts: GmiOptions): GmiHandle {
       ...(budget ? { budget } : {}),
       ...(extra?.accountIdOf ? { accountIdOf: extra.accountIdOf } : {}),
       ...(extra?.__approvalGate ? { approvalGate: extra.__approvalGate } : {}),
+      ...(extra?.guards ? { guards: extra.guards } : {}),
     };
   };
 
@@ -970,12 +1271,21 @@ export function gmi(opts: GmiOptions): GmiHandle {
       callerSignal?.throwIfAborted();
       // A turn the caller's signal stopped rejects with its reason, as a session's send does, and a failure that came
       // before the stop keeps its own error: sendGmiTurn decides when the turn's failure is recorded.
-      const result = await sendGmiTurn(oneShotDeps('agent.generate', extra), prompt, { options, ...callTurn(extra) });
-      // A signal that aborted once the turn had ended rejects the call too, and no source is retrieved for it.
-      callerSignal?.throwIfAborted();
-      // As agent().generate() does: the answer checked against the sources retrieved for the input.
-      if (opts.verifyCitations) {
-        const userText = typeof prompt === 'string' ? prompt : extractTextFromContent(prompt);
+      const result = await generateGmiTurn(
+        oneShotDeps('agent.generate', extra),
+        prompt,
+        { options, ...callTurn(extra) },
+        opts.responseSchema,
+        opts.controls?.maxValidationRetries ?? 1,
+      );
+      // A turn that reached its commit point is complete: a signal that aborts after it leaves the call to finish, its
+      // sources checked. A stop before that point rejected above.
+      // As agent().generate() does: the answer checked against the sources retrieved for the input as it was sent (the
+      // text an input guard rewrote it to); a call whose input a guard replaced made no request, and is not checked.
+      const decision = inputDecisionOf(result.guardReport);
+      if (opts.verifyCitations && decision !== 'replaced') {
+        const sent = decision === 'sanitized' ? result.transcriptDelta?.find((message) => message.role === 'user')?.content : prompt;
+        const userText = typeof sent === 'string' ? sent : sent ? extractTextFromContent(sent as MessageContent) : '';
         result.grounding = await runCitationVerification(result.text, userText, opts.verifyCitations);
       }
       return result;
@@ -995,11 +1305,16 @@ export function gmi(opts: GmiOptions): GmiHandle {
       if (existing) {
         // A seat runs in a session of its own: one the agent serves already is never the seat's to run in or close.
         if (seat) throw new TypeError(`gmi(): session '${sessionId}' is open; a seat opens a session of its own`);
-        if (sessionOptions?.userId !== undefined && sessionOptions.userId !== existing.userId) {
+        // An anonymous id names no user, so it never asks for another one.
+        const asked = namedSessionUser(sessionOptions?.userId, 'gmi', learningConfig?.anonymousUserIds);
+        if (asked !== undefined && asked !== existing.userId) {
           throw new Error(`gmi(): session '${sessionId}' already runs as user '${existing.userId}'; close it to open it for another user.`);
         }
         return existing.session;
       }
+      // The user the session's memory serves: the user id the caller named, unless it is an anonymous id, which names
+      // no user. A seat names none: its memory is a scope of its own.
+      const hookUser = seat ? undefined : namedSessionUser(sessionOptions?.userId, 'gmi', learningConfig?.anonymousUserIds);
       // Each session's memory scope is its own unless the caller names the user:
       // sessions are often different people, and one person's facts must not
       // reach another's replies. With memory.store a session id's memory
@@ -1015,7 +1330,9 @@ export function gmi(opts: GmiOptions): GmiHandle {
       // new id.
       // A seat session's memory scope is its own, new at each opening: it recalls nothing of the user it runs as.
       const namespace = learningConfig?.namespace ?? '';
-      const generationKey = memoryStore && !seat ? sessionGenerationKey(sessionId, namespace) : undefined;
+      // The soul's mind files under the person's key, so an id opened again files and recalls under it too: no
+      // generation is read for it.
+      const generationKey = memoryStore && !seat && !soulBrain ? sessionGenerationKey(sessionId, namespace) : undefined;
       // An end of this id that an earlier session's close() asked for and the store has not recorded: recorded first.
       const endBefore = generationKey ? unrecordedEnds.get(generationKey) : undefined;
       const generation = generationKey
@@ -1041,43 +1358,52 @@ export function gmi(opts: GmiOptions): GmiHandle {
       if (cognition.memory && !seat && !generation) openedSessionIds.add(sessionId);
       /** The id the session's memory files and recalls under: its generation's, read from the store, or the one above. */
       const memoryScopeIdOf = async (): Promise<string> => (generation ? (await generation.get()).memoryScopeId : inProcessScopeId!);
-      const userId = sessionOptions?.userId ?? sessionId;
+      // The user the turns run as: the named user, else the session id. A seat runs as the user id it was given.
+      const userId = seat ? (sessionOptions?.userId ?? sessionId) : (hookUser ?? sessionId);
       const history = opts.history === false ? null : new SessionHistoryBuffer({ ...SESSION_HISTORY_DEFAULTS, ...(opts.history ?? {}) });
       // A tally the agent's own earlier session of this id left is kept: a seat session adds to it and leaves it at close.
       const ownsTally = !sessionTallies.has(sessionId);
       if (ownsTally) sessionTallies.set(sessionId, createEmptyUsageAggregate(sessionId));
       const tally = sessionTallies.get(sessionId)!;
       const lock = new TurnLock();
+      // When this session entry opened: every handle of the open id is this one object, and the id's next opening
+      // after close() is a new entry with a time of its own.
+      const startedAt = Date.now();
       let closing: Promise<void> | undefined;
       // Every turn of the session runs under this signal; close() aborts it.
       const stopTurns = new AbortController();
       // The memory the agent's sessions shared when this one opened.
-      const sessionMemory = memory;
+      // A seat of a souled agent has conversation history but no cognitive memory.
+      const sessionMemory = seat && soulStore ? undefined : memory;
 
       // The session's learner session, when learning is on: one for this agent.session() entry, built with its
       // first turn and ended by close(). A session that keeps no history builds a GMI per turn, and each gets it.
-      // It is told the session's memory scope id and its memory, which the build of its first turn builds anyway.
+      // It is told the session's memory scope id and its memory, which the build of its first turn builds anyway; the
+      // soul's mind is not the layer's to hydrate or delete from, so it is told none.
       const learner = retryingOnce<ILearnerSession | undefined>(async () => {
         const { persona } = await shared.get();
         const memoryScopeId = await memoryScopeIdOf();
-        const manager = (await sessionMemory.get())?.manager;
+        const manager = soulBrain ? undefined : (await sessionMemory?.get())?.manager;
         return learnerSessionFor(memoryScopeId, persona.id, sessionOptions?.userId, { noLearner: seat?.learner === 'none', ...(manager ? { manager } : {}) });
       });
       const buildSessionGmi = async (gmiId: string): Promise<BuiltGmi> => {
         const { persona } = await shared.get();
-        return buildGmi(gmiId, persona, await sessionMemory.get(), maxSteps, undefined, await learner.get());
+        return buildGmi(gmiId, persona, await sessionMemory?.get(), maxSteps, undefined, await learner.get());
       };
       // The session's own GMI, when it keeps history; a GMI per turn otherwise.
       const own = retryingOnce(async () => buildSessionGmi(`gmi-${await memoryScopeIdOf()}`));
       let ownBuilt: BuiltGmi | undefined;
 
-      // Cognitive memory files the replies under the memory scope's session and
-      // the user's messages under its user: the session's own scope, a new one
-      // for an id opened again after close(). A seat session's user is its own
-      // scope too, so nothing it is told is filed under the user it runs as.
-      const turnMemoryScope = (memoryScopeId: string): { sessionId: string; userId: string } => ({
+      /**
+       * A deletion of the session's person has emptied its messages and has not yet reached its GMI: the turn that
+       * takes the GMI next has it forget them first.
+       */
+      let forgetOwed = false;
+      // The bridge uses the session's own form for its replies and for every turn without a named memory user,
+      // including a seat. A session id may equal another person's user id.
+      const turnMemoryScope = (memoryScopeId: string): NonNullable<GmiForTurn['memoryScope']> => ({
         sessionId: memoryScopeId,
-        userId: seat?.memoryScope === 'session' ? memoryScopeId : (sessionOptions?.userId ?? memoryScopeId),
+        ...(!seat && hookUser ? { userId: hookUser } : {}),
       });
 
       // A send made after close() fails; one made before it runs, and close() waits for it. The turn's memory scope
@@ -1087,6 +1413,14 @@ export function gmi(opts: GmiOptions): GmiHandle {
         const memoryScope = turnMemoryScope(await memoryScopeIdOf());
         if (!history) return { ...forOneTurn(await buildSessionGmi(`gmi-${memoryScope.sessionId}-${randomUUID()}`)), memoryScope };
         ownBuilt = await own.get();
+        if (forgetOwed) {
+          // A deletion of the session's person came while another turn held the lock: this turn, queued behind that
+          // one, takes the lock before the deletion's own pass does, and runs on a GMI that has forgotten them. A
+          // forgetting that fails ends the turn, and the next one tries again.
+          ownBuilt.prepare({ prompt: undefined, memoryContext: undefined });
+          await ownBuilt.gmi.forgetPerson?.();
+          forgetOwed = false;
+        }
         return { ...ownBuilt, memoryScope };
       };
 
@@ -1104,40 +1438,58 @@ export function gmi(opts: GmiOptions): GmiHandle {
           .catch((error: unknown) => console.warn('[agentos] gmi(): could not clear the session GMI history:', error));
       };
 
-      const deps = (source: 'agent.session.send' | 'agent.session.stream', sendOpts?: unknown): GmiSessionDeps => ({
-        // Tools, the user context and the reasoning trace see the id the caller
-        // opened and the user id (that session id unless the caller named one).
-        sessionId,
-        opts,
-        userId,
-        // The turn's memory scope comes with its GMI (gmiFor), once the session has read it.
-        // Only a user id the caller passed reaches the provider's end-user field.
-        providerUserId: sessionOptions?.userId,
-        history,
-        lock,
-        // A seat session records under its ledger's own source when it names one (a temporary seat's is launch_agency).
-        ledger: mergeLedger(ledger, { sessionId, source: seat ? (ledger?.source ?? source) : source }),
-        // A seat session's turn takes no context from the memory provider and files nothing with it.
-        useMemoryProviderContext: !cognition.memory && !seat,
-        observeMemoryProvider: !seat,
-        gmiFor: gmiFor(closing !== undefined),
-        onUsage: (u) => {
-          accumulateUsage(tally, u);
-          accumulateUsage(agentTally, u);
-          // A seat's record of its calls, which a send's result does not carry when its turn fails.
-          const toSeat = (sendOpts as SeatSendKeys | undefined)?.__onUsage;
-          if (typeof toSeat === 'function') {
-            try {
-              toSeat({ ...u });
-            } catch (error) {
-              console.warn("[agentos] gmi(): a seat's usage hand-off failed:", error);
+      // The user id the caller passed, which the provider's end-user field may carry; never an anonymous one.
+      const namedUser = seat ? sessionOptions?.userId : hookUser;
+      // A souled agent sends it only when its host opts in (sendUserIdToProvider), a seat's turn included, and so does
+      // the seat of a team such an agent's turn launched.
+      const withheldUser = (soulStore !== undefined && !soulStore.sendUserIdToProvider) || seat?.withholdUserId === true;
+      const deps = (source: 'agent.session.send' | 'agent.session.stream', sendOpts?: unknown, at?: number): GmiSessionDeps => {
+        // The hooks, the soul's view of the turn and its tools' subject see the time the turn names, when it names one.
+        const memoryHook = memoryHookContextOf({ sessionId, namedUser: hookUser, agentId: agentStableId, call: 'session', at });
+        // A souled agent's view of its memory rules for the turn, by the context its hooks share; a seat's turn has none.
+        const soulMemory = soulStore && !seat ? soulStore.forTurn(memoryHook) : undefined;
+        return {
+          // Tools, the user context and the reasoning trace see the id the caller
+          // opened and the user id (that session id unless the caller named one).
+          sessionId,
+          opts,
+          userId,
+          // The turn's memory scope comes with its GMI (gmiFor), once the session has read it.
+          // The named user: tools and a team the turn launches run as it; withheld, no request carries it.
+          providerUserId: namedUser,
+          ...(withheldUser ? { withholdUserId: true } : {}),
+          ...(soulMemory ? { soulMemory } : {}),
+          history,
+          lock,
+          // A seat session records under its ledger's own source when it names one (a temporary seat's is launch_agency).
+          ledger: mergeLedger(ledger, { sessionId, source: seat ? (ledger?.source ?? source) : source }),
+          // A seat session's turn takes no context from the memory provider and files nothing with it. The soul's
+          // provider recalls beside the soul's mind, and the mind files the turn, once: the provider does not.
+          useMemoryProviderContext: (!cognition.memory || soulBrain !== undefined) && !seat,
+          providerTokenBudget: resolvedRecall.providerTokenBudget,
+          captureMemoryText: resolvedRecall.managerRecall?.capture === 'metadata+text',
+          observeMemoryProvider: !seat,
+          ...(soulBrain && !seat ? { mindFilesTurn: true } : {}),
+          // Who the turn's memory hooks are told it serves.
+          memoryHook,
+          gmiFor: gmiFor(closing !== undefined),
+          onUsage: (u) => {
+            accumulateUsage(tally, u);
+            accumulateUsage(agentTally, u);
+            // A seat's record of its calls, which a send's result does not carry when its turn fails.
+            const toSeat = (sendOpts as SeatSendKeys | undefined)?.__onUsage;
+            if (typeof toSeat === 'function') {
+              try {
+                toSeat({ ...u });
+              } catch (error) {
+                console.warn("[agentos] gmi(): a seat's usage hand-off failed:", error);
+              }
             }
-          }
-        },
-      });
+          },
+        };
+      };
 
-      // A turn runs under the session's stop and the caller's own signal, when it
-      // passes one: either ends the turn, and only close() ends the session.
+      // Either signal can stop the turn until it commits. Only close() ends the session.
       const turnSignal = (callerSignal: AbortSignal | undefined): AbortSignal =>
         callerSignal ? AbortSignal.any([stopTurns.signal, callerSignal]) : stopTurns.signal;
 
@@ -1153,7 +1505,7 @@ export function gmi(opts: GmiOptions): GmiHandle {
         return seat && agentBudget ? bothBudgets(budget, agentBudget) : budget;
       };
 
-      /** Stops the running turn and shuts the session's GMI down, once; it ends no memory (see close()). */
+      /** Requests a stop, waits for the turn and shuts the session's GMI down once. */
       const shutdown = (): Promise<void> =>
         (closing ??= (async () => {
           if (sessions.get(sessionId) === entry) sessions.delete(sessionId);
@@ -1200,7 +1552,12 @@ export function gmi(opts: GmiOptions): GmiHandle {
 
       const session = {
         id: sessionId,
+        startedAt,
+        elapsedMs: (): number => Math.max(0, Date.now() - startedAt),
         send: async (input: MessageContent, sendOpts?: SessionSendOptions<GmiTurnOptions['responseSchema']>) => {
+          refuseGuards(sendOpts);
+          // The time the turn's words were said; a time it refuses starts no turn.
+          const at = sessionTurnTimeOf(sendOpts, 'send');
           const callerSignal = sendOpts?.abortSignal;
           // A send whose signal has already aborted starts no turn.
           callerSignal?.throwIfAborted();
@@ -1217,28 +1574,46 @@ export function gmi(opts: GmiOptions): GmiHandle {
           // agent()'s send does, and a failure that came before the stop keeps
           // its own error (sendGmiTurn decides when the turn's failure is
           // recorded); a turn that close() alone ended keeps the GMI's error.
-          return sendGmiTurn(deps('agent.session.send', sendOpts), input, {
+          return sendGmiTurn(deps('agent.session.send', sendOpts, at), input, {
             options,
             responseSchema: sendOpts?.responseSchema,
             schemaName: sendOpts?.schemaName,
+            maxValidationRetries: sendOpts?.maxValidationRetries,
             blockLabel: sendOpts?.blockLabel,
             abortSignal: turnSignal(callerSignal),
             ...(callerSignal ? { callerSignal } : {}),
             budget: turnBudget(sendOpts?.budget),
+            ...(sendOpts?.guards ? { guards: sendOpts.guards } : {}),
+            // The host's note rides each request of the turn and is kept nowhere.
+            ...(sendOpts?.applicationNote !== undefined ? { applicationNote: sendOpts.applicationNote } : {}),
+            // The turn's memory files and recalls at its time.
+            ...(at !== undefined ? { at } : {}),
             ...seatTurnOf(sendOpts),
           });
         },
         // As in send(), the turn takes the caller's budget and the gate, tool names and hooks a seat puts on its calls.
-        stream: (input: MessageContent, streamOpts?: { abortSignal?: AbortSignal; budget?: SpendBudget | SpendBudgetOptions }) =>
-          streamGmiTurn(deps('agent.session.stream', streamOpts), input, {
+        stream: (
+          input: MessageContent,
+          streamOpts?: { abortSignal?: AbortSignal; budget?: SpendBudget | SpendBudgetOptions; guards?: GenerateTextOptions['guards']; applicationNote?: string; at?: number },
+        ) => {
+          refuseGuards(streamOpts);
+          // Thrown when called, as a refused guard is.
+          const at = sessionTurnTimeOf(streamOpts, 'stream');
+          return streamGmiTurn(deps('agent.session.stream', streamOpts, at), input, {
             abortSignal: turnSignal(streamOpts?.abortSignal),
             ...(streamOpts?.abortSignal ? { callerSignal: streamOpts.abortSignal } : {}),
             budget: turnBudget(streamOpts?.budget),
+            ...(streamOpts?.guards ? { guards: streamOpts.guards } : {}),
+            ...(streamOpts?.applicationNote !== undefined ? { applicationNote: streamOpts.applicationNote } : {}),
+            ...(at !== undefined ? { at } : {}),
             ...seatTurnOf(streamOpts),
-          }),
+          });
+        },
         messages: (): SessionTranscriptMessage[] => history?.messages() ?? [],
         reseed: (snapshot: SessionTranscriptMessage[]) => {
           if (!history) throw new Error('reseed requires session history (history: false is set on this agent)');
+          // Checked before the store is touched: a refused snapshot leaves the history as it was.
+          refuseUncarriedRows(snapshot);
           history.reseed(snapshot);
           syncGmiHistory();
         },
@@ -1253,11 +1628,9 @@ export function gmi(opts: GmiOptions): GmiHandle {
           history?.reseed([]);
           syncGmiHistory();
         },
-        // A turn still running is stopped: its model call is aborted, its caller
-        // gets the abort error, and the steps it finished stay in this session's
-        // history, marked partial. Once it has ended, the session's GMI is shut
-        // down. The next agent.session(id) builds a new session, which starts
-        // empty. With memory.store, close() also records in the store that the
+        // An uncommitted turn ends on the stop and keeps its finished steps as partial. A committed turn finishes
+        // its after-turn work. Once the turn has ended, the session's GMI is shut down. The next agent.session(id)
+        // builds a new session, which starts empty. With memory.store, close() also records in the store that the
         // id's generation ended, and rejects when the store does not record it.
         close: async (): Promise<void> => {
           if (!end) return shutdown();
@@ -1272,6 +1645,57 @@ export function gmi(opts: GmiOptions): GmiHandle {
           if (ended.status === 'rejected') throw ended.reason;
         },
       } as unknown as AgentSession;
+      if (soulStore && history) {
+        // A souled agent's deletion of the session's person empties the session through this. The messages go at once,
+        // so a turn running now writes nothing more into them. Under the session's lock, once no turn runs, they go
+        // again (a turn that was waiting for the lock ran meanwhile, on a GMI that forgot the person as it began: see
+        // `forgetOwed`) and the session's GMI forgets the person. The wait
+        // for the lock ends at the deadline: the session is then emptied when the lock comes, and a failure there has
+        // no report left to go in. A deletion called from a hook or a tool of the session's own turn does not wait: that
+        // turn ends only once the call returns. A session that keeps no history builds a GMI for each turn and holds
+        // nothing between its turns: it registers none.
+        registerSessionEvictor(session, async (deadlineMs): Promise<SessionEviction> => {
+          history.reseed([]);
+          forgetOwed = true;
+          const emptied = lock.acquire().then(async (release) => {
+            try {
+              if (history.messages().length > 0) history.reseed([]);
+              const built = await own.peek()?.catch(() => undefined);
+              // The last turn's prompt and recalled memory, which the GMI's hooks read, until a next turn sets its own.
+              built?.prepare({ prompt: undefined, memoryContext: undefined });
+              await built?.gmi.forgetPerson?.();
+              forgetOwed = false;
+            } finally {
+              release();
+            }
+          });
+          if (!lock.heldByCaller() && (await settlesWithin(emptied, deadlineMs))) return 'evicted';
+          void emptied.catch((error: unknown) => memoryLog.warn('memory.session_evict_failed', errorFields(error)));
+          return 'running';
+        });
+        // A correction or a retention sweep of the person's traces drops them from the session's working memory, at
+        // once: a slot holds a trace's id and no words, and the trace's row is gone, so no turn recalls it again. A
+        // turn running now may have ranked one of them before the delete and focus it as its recall ends: they go
+        // again under the session's lock, once no turn runs. That second drop is not waited for, so a correction
+        // called from a hook or a tool of the session's own turn does not wait for the turn that waits for it.
+        registerSessionTraceDropper(session, async (traceIds) => {
+          const drop = async (): Promise<void> => {
+            const built = await own.peek()?.catch(() => undefined);
+            built?.gmi.getCognitiveMemoryManager?.()?.getWorkingMemory().dropTraces(traceIds);
+          };
+          await drop();
+          void lock
+            .acquire()
+            .then(async (release) => {
+              try {
+                await drop();
+              } finally {
+                release();
+              }
+            })
+            .catch((error: unknown) => memoryLog.warn('memory.session_evict_failed', errorFields(error)));
+        });
+      }
       const entry: SessionEntry = { session, userId, shutdown };
       sessions.set(sessionId, entry);
       return session;
@@ -1302,8 +1726,8 @@ export function gmi(opts: GmiOptions): GmiHandle {
       const closingMemory = memory;
       const closingBrain = storeBrain;
       // A file's Brain is one per memory generation; a host's adapter keeps its Brain.
-      if (memoryStore && 'path' in memoryStore) storeBrain = openStoreBrain();
-      memory = memoryForSessions(storeBrain);
+      if (!legacyStore && memoryStore && 'path' in memoryStore) storeBrain = openStoreBrain();
+      memory = buildMemory(soulBrain ? undefined : storeBrain);
       // Together with the memory, so a session opened while this closes the others is recorded in the new one.
       openedSessionIds.clear();
       // Each session closes without ending its id's memory, which a restart keeps too.
@@ -1314,11 +1738,15 @@ export function gmi(opts: GmiOptions): GmiHandle {
       // holds before they close; one that fails keeps its own error.
       await Promise.allSettled([...runningHostCalls]);
       const mem = await closingMemory.close()?.catch(() => undefined);
+      // The soul's mind stores the turns its sessions finished before it shuts down, within the soul's close deadline:
+      // a write still running would otherwise fail on a manager that is shut.
+      if (mem && soulBrain) await soulStore!.drainWrites();
       try {
         await mem?.close();
       } finally {
         // The layer reaches the closed memory no more: a deletion asks the memory open now.
-        if (mem && layer) releaseLearningMemory(layer, mem.manager);
+        if (mem && layer && !soulBrain) releaseLearningMemory(layer, mem.manager);
+        if (mem && soulBrain) soulStore!.memoryClosed(mem.manager);
       }
       if (closingBrain && closingBrain !== storeBrain) {
         // The learning store ran on this Brain: its next use opens it on the next generation's.
@@ -1343,7 +1771,12 @@ export function gmi(opts: GmiOptions): GmiHandle {
     // With learning on: the layer as the agent's host reads it and the operator's calls, with the agent's key and
     // namespace filled in. agent.close() ends every session's learner session as it closes the session, without ending
     // the session id's memory, and leaves the layer open, because the agent serves sessions opened after close().
-    ...(layer ? { learning: learningHostCalls(layer, { agentKey, namespace: learningConfig?.namespace ?? '' }, memoryForForget, runningHostCalls) } : {}),
+    ...(layer ? { learning: learningHostCalls(
+          layer,
+          { agentKey: async () => learningConfig?.agentKey?.trim() || (await learnersKey.get()) || undefined, namespace: learningConfig?.namespace ?? '' },
+          memoryForForget,
+          runningHostCalls,
+        ) } : {}),
   };
   Object.defineProperty(handle, '__config', { value: opts, enumerable: false, configurable: true });
   // The mark sessionSeat() and agencies.members read: this handle is a gmi() agent.

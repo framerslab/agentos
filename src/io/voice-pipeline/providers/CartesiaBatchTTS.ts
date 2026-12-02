@@ -25,7 +25,7 @@
  */
 
 import type { IBatchTTS, BatchTTSConfig, BatchTTSResult } from '../types.js';
-import { ApiKeyPool } from '../../../core/providers/ApiKeyPool.js';
+import { ApiKeyPool, keyPoolStrategyFromEnv } from '../../../core/providers/ApiKeyPool.js';
 import { isQuotaError } from '../../../core/providers/quotaErrors.js';
 import {
   defaultCapabilities,
@@ -111,7 +111,7 @@ export class CartesiaBatchTTS implements IBatchTTS, HealthyProvider {
   private readonly healthProbe: NonNullable<CartesiaBatchTTSConfig['healthProbe']>;
 
   constructor(config: CartesiaBatchTTSConfig) {
-    this.keyPool = new ApiKeyPool(config.apiKey);
+    this.keyPool = new ApiKeyPool(config.apiKey, keyPoolStrategyFromEnv('cartesia'));
     this.voiceId = config.voiceId;
     this.model = config.model ?? CARTESIA_DEFAULT_MODEL;
     this.pcmSampleRate = config.pcmSampleRate ?? 16000;

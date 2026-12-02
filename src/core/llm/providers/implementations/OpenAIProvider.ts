@@ -33,6 +33,7 @@ import {
   ProviderEmbeddingResponse,
   AttemptOutcome,
 } from '../IProvider';
+import { responseModel } from '../responseModel';
 import { stripParamsForOpenAI } from '../openrouter-only-params';
 import { resolveOpenAiCacheRetentionParams, resolvePromptCacheKey } from '../openai-cache-params';
 import { OpenAIProviderError } from '../errors/OpenAIProviderError';
@@ -48,7 +49,7 @@ import {
 } from '../../../providers/keyProbe.js';
 import { toOpenAiResponseFormat, toOpenAiResponsesTextFormat } from './openai-response-format-guard';
 import { clampMaxOutputTokens } from '../model-output-limits.js';
-import { mapEffortToOpenAiReasoningEffort, mapEffortToOpenAiReasoningEffortForModel, mapEffortToOpenAiResponsesEffort } from '../model-effort.js';
+import { mapEffortToOpenAiReasoningEffortForModel, mapEffortToOpenAiResponsesEffort } from '../model-effort.js';
 import { computeRetryBackoffMs, waitForRetry } from './retry-backoff.js';
 import { operationIdHeaderNamed, operationIdHeaders, resolveOperationIdHeader, setOperationIdHeaders } from './operation-id.js';
 import { redactUrlSecrets } from '../url-secrets.js';
@@ -61,9 +62,17 @@ import {
   openAIModelPricing,
   openAiHasLongContextPricing,
 } from './openaiPricing.js';
-import { isOpenAIReasoningModel, openAiReasoningContextWindow } from './openaiModelFamilies.js';
+import {
+  OPENAI_RESPONSES_MIN_OUTPUT_TOKENS,
+  isOpenAIReasoningModel,
+  isOpenAIResponsesOnlyModel,
+  openAiReasoningContextWindow,
+  openAiRequiresResponsesApi,
+  requestHasFunctionTools,
+} from './openaiModelFamilies.js';
+import { retiredOpenAIModel, retiredOpenAIModelMessage } from './openaiRetirements.js';
 import { moduleLogger } from '../../../logging/loggerFactory.js';
-import { errorFields } from '../../../logging/events.js';
+import { listedErrorFields } from '../../../logging/events.js';
 import { AttemptBudgetExhaustedError, CountingAttemptBudget } from '../../../../safety/runtime/ModelAttemptBudget.js';
 
 /** This module's events, under its fixed diagnostic origin; no runtime name enters telemetry. */
@@ -71,15 +80,25 @@ const log = moduleLogger('llm', 'openai_provider');
 
 // The model-family predicates and the long-context tier live in openaiModelFamilies.ts and openaiPricing.ts, which
 // import nothing of this provider, so `@framers/agentos/safety/runtime` can price a call at its long-context rates
-// without loading the provider. Re-exported here so every import that reached them through this module keeps working.
+// without loading the provider. The rule for which calls go to the Responses API lives there too, so the spend budget
+// can count the output cap such a call sends. Re-exported here so every import that reached them through this module
+// keeps working.
 export {
   OPENAI_LONG_CONTEXT_INPUT_MULTIPLIER,
   OPENAI_LONG_CONTEXT_OUTPUT_MULTIPLIER,
   OPENAI_LONG_CONTEXT_THRESHOLD_TOKENS,
   isOpenAIReasoningModel,
+  isOpenAIResponsesOnlyModel,
   openAiHasLongContextPricing,
   openAiReasoningContextWindow,
+  openAiRequiresResponsesApi,
 };
+export {
+  OPENAI_MODEL_SHUTDOWNS,
+  openAIModelShutdown,
+  retiredOpenAIModel,
+  type OpenAIModelShutdown,
+} from './openaiRetirements.js';
 
 // Assuming a fetch-like interface is available globally or polyfilled (e.g., node-fetch)
 // For Node.js, ensure 'node-fetch' is a dependency or use Node's built-in fetch from v18+.
@@ -124,6 +143,8 @@ namespace OpenAIAPITypes {
   export interface ChatMessage {
     role: string;
     content: string | null;
+    /** The model's refusal message, when it declined the request (the content then holds no answer). */
+    refusal?: string | null;
     reasoning_content?: string;
     tool_calls?: ToolCall[];
   }
@@ -150,6 +171,8 @@ namespace OpenAIAPITypes {
   export interface StreamDelta {
     role?: string;
     content?: string | null;
+    /** A piece of the model's refusal message. */
+    refusal?: string | null;
     reasoning_content?: string;
     tool_calls?: ToolCallDelta[];
   }
@@ -192,6 +215,8 @@ namespace OpenAIAPITypes {
   }
   export interface APIErrorResponse {
     error?: { message?: string; type?: string; code?: string };
+    /** The tokens an error body reports for the request it refused, when the server reports any. */
+    usage?: unknown;
   }
 
   // --- /v1/responses (Responses API) — narrow read surface --------------
@@ -218,8 +243,10 @@ namespace OpenAIAPITypes {
     input_tokens_details?: CacheTokenDetails;
   }
   export interface ResponsesOutputContentPart {
-    type: string; // 'output_text' | …
+    type: string; // 'output_text' | 'refusal' | …
     text?: string;
+    /** On a `refusal` part: the model's refusal message. */
+    refusal?: string;
   }
   export interface ResponsesOutputItem {
     type: string; // 'message' | 'function_call' | 'reasoning' | …
@@ -264,8 +291,10 @@ namespace OpenAIAPITypes {
     item?: ResponsesOutputItem;
     /** Item id on the delta and done events. */
     item_id?: string;
-    /** output_text.delta and function_call_arguments.delta. */
+    /** output_text.delta, refusal.delta and function_call_arguments.delta. */
     delta?: string;
+    /** refusal.done: the complete refusal message. */
+    refusal?: string;
     /** function_call_arguments.done: the complete argument text. */
     arguments?: string;
     /** The `error` event. */
@@ -280,6 +309,24 @@ namespace OpenAIAPITypes {
  * embeddings under it too.
  */
 export const OPENAI_DEFAULT_BASE_URL = 'https://api.openai.com/v1';
+
+/**
+ * Chat Completions body keys the Responses API has no parameter for, each with the reason its `llm.option_ignored`
+ * line carries. The body the reference lists
+ * (https://developers.openai.com/api/reference/resources/responses/methods/create, read 2026-11-21) holds none of
+ * them. `customModelParams` is shared with the chat path, so a caller's chat key can reach the Responses builder,
+ * which leaves these off the body: the call is answered without them instead of refused for a key Responses does not
+ * take.
+ */
+const RESPONSES_UNSUPPORTED_CHAT_PARAMS = [
+  ['stop', 'stop_sequences'],
+  ['presence_penalty', 'penalties'],
+  ['frequency_penalty', 'penalties'],
+  ['seed', 'chat_only_param'],
+  ['n', 'chat_only_param'],
+  ['logit_bias', 'chat_only_param'],
+  ['logprobs', 'chat_only_param'],
+] as const;
 
 /**
  * Configuration specific to the OpenAIProvider.
@@ -451,26 +498,6 @@ export function modelRequiresMaxCompletionTokens(modelId: string): boolean {
 }
 
 /**
- * Whether OpenAI serves `modelId` only through the Responses API. OpenAI lists
- * the `-pro` tiers, the codex models, `gpt-5.6-cyber` and the deep-research
- * models as Responses-only; on /v1/chat/completions they fail (gpt-5.3-codex
- * answers 404). OpenAIProvider sends every call to these ids to /v1/responses
- * (see {@link openAiRequiresResponsesApi}).
- *
- * Only OpenAI's own families (`gpt-`, the o-series, `codex-`) qualify. Groq,
- * xAI, Together and Mistral delegate to this class with their own model ids,
- * and an id such as `grok-4-pro` on one of those endpoints is served by its
- * Chat Completions route.
- *
- * @param modelId Provider-side model identifier.
- * @returns `true` when the model has no Chat Completions endpoint.
- */
-export function isOpenAIResponsesOnlyModel(modelId: string): boolean {
-  return /^(gpt-|o\d|codex-)/i.test(modelId)
-    && /-pro(-\d{4}-\d{2}-\d{2})?$|codex|^gpt-5\.6-cyber|deep-research/i.test(modelId);
-}
-
-/**
  * The model a billing probe sends its completion to when none is configured: the first GPT chat model the catalog
  * lists, else its first o-series model with a price, skipping the Responses-only models
  * ({@link isOpenAIResponsesOnlyModel}), which have no Chat Completions route, the completions-only `instruct` models,
@@ -482,35 +509,6 @@ export function isOpenAIResponsesOnlyModel(modelId: string): boolean {
 function probeModelFromCatalog(ids: readonly string[]): string | undefined {
   const callable = ids.filter((id) => !isOpenAIResponsesOnlyModel(id) && !/embedding|realtime|audio|tts|transcribe|image|search|instruct/.test(id));
   return callable.find((id) => /^gpt-/.test(id)) ?? callable.find((id) => /^o\d/.test(id) && openAIModelPricing(id) !== undefined);
-}
-
-/**
- * Whether a call to `modelId` can be served only by `/v1/responses`:
- *
- *   - any call to a Responses-only model ({@link isOpenAIResponsesOnlyModel});
- *   - a GPT-6 call carrying function tools. Chat Completions does not serve
- *     it: `gpt-6-astra` rejects tool calls there with or without a
- *     `reasoning_effort` (probed 2026-09-10 and 2026-09-30), the `gpt-6.1-sol` model page lists
- *     tool calling on Responses only, and the `gpt-6-sol` / `gpt-6-luna`
- *     pages allow chat tool calls only with `reasoning_effort: 'none'`. A
- *     2026-09-30 probe of a GPT-6 tool call with no `reasoning_effort` on
- *     /v1/chat/completions returned HTTP 400.
- *
- * {@link shouldRouteToOpenAiResponsesApi} applies this rule to streamed and
- * non-streamed calls alike.
- *
- * @param modelId Provider-side model identifier.
- * @param options The request's tools.
- * @returns `true` when the call has no Chat Completions route.
- */
-export function openAiRequiresResponsesApi(
-  modelId: string,
-  options: Pick<ModelCompletionOptions, 'tools'>,
-): boolean {
-  return (
-    isOpenAIResponsesOnlyModel(modelId) ||
-    (/^gpt-6/i.test(modelId) && requestHasFunctionTools(options.tools))
-  );
 }
 
 /**
@@ -544,15 +542,35 @@ export function openAiReasoningCapabilities(modelId: string): string[] {
  * for GPT-5, GPT-5 mini, o3 and o4-mini in
  * https://github.com/danny-avila/LibreChat/discussions/11689 and for a GPT-5.1
  * mini model in https://docs.nectain.com/docs/nectainium/admin_guide/2/2.14/2.14.3/.
- * GPT-6 is left out: OpenAI's GPT-6 guide
- * (https://developers.openai.com/api/docs/guides/latest-model) lists
- * temperature, top_p, top_logprobs and logprobs as unsupported and names no
- * penalty, and no rejection is on record.
+ * GPT-6 does as well: on 2026-11-17 `gpt-6.2-sol`, `gpt-6.2-astra` and
+ * `gpt-6-luna` answered a Chat Completions call with `presence_penalty` or
+ * `frequency_penalty` 0.5 with HTTP 400 "Unsupported parameter:
+ * 'presence_penalty' is not supported with this model." (only 0 passed), and
+ * `gpt-6-luna` at `reasoning_effort: 'none'` answered HTTP 500 to them. No
+ * reference page names the penalties for these models, so the provider sends
+ * the GPT-6 family neither.
  *
  * @param modelId Provider-side model identifier (e.g. `'o3'`, `'gpt-5.5'`).
  */
 function openAiRejectsPenalties(modelId: string): boolean {
-  return /^(o\d|gpt-5)/i.test(modelId);
+  return /^(o\d|gpt-5|gpt-6)/i.test(modelId);
+}
+
+/**
+ * Whether OpenAI rejects `stop` on Chat Completions for `modelId`. The GPT-6
+ * family does: on 2026-11-17 `gpt-6.2-sol`, `gpt-6.2-astra` and `gpt-6-luna`
+ * (at every effort, `none` included) answered a call with `stop` with HTTP 400
+ * "Unsupported parameter: 'stop' is not supported with this model."; the
+ * Chat Completions reference names o3 and o4-mini as refusing it too
+ * (https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create).
+ * The provider drops the caller's stop sequences for these models, so the
+ * call is answered in full instead of refused. The Responses API has no
+ * `stop` parameter, and its builder never sends one.
+ *
+ * @param modelId Provider-side model identifier (e.g. `'gpt-6.2-sol'`).
+ */
+export function openAiRejectsStop(modelId: string): boolean {
+  return /^gpt-6/i.test(modelId);
 }
 
 /**
@@ -573,27 +591,23 @@ function openAiRejectsPenalties(modelId: string): boolean {
  * `reasoning_effort` also returns 400, so every GPT-6 tool call goes to
  * `/v1/responses` ({@link openAiRequiresResponsesApi}).
  *
- * {@link shouldRouteToOpenAiResponsesApi} sends a GPT-5 tool call that
- * carries an effort to `/v1/responses`, which keeps both the effort and the
- * tools. A call whose message content Responses cannot carry stays on
- * chat/completions, where the chat builder drops `reasoning_effort` so the
- * call succeeds at the model's default depth. The o-series (o1/o3/o4) accepts
- * `reasoning_effort` with tools on chat/completions, so it stays outside this
- * predicate; widen it if a future o-series model enforces the same rule.
+ * Dropping `reasoning_effort` does not make such a call succeed: the model
+ * applies its default effort when the call names none, and on 2026-11-18
+ * `gpt-5.6-sol` (default `medium`) answered tool calls on chat/completions
+ * that held no `reasoning_effort` key with the same HTTP 400. So every GPT-5
+ * and GPT-6 tool call goes to `/v1/responses`, with or without an effort
+ * ({@link openAiRequiresResponsesApi}), and a call whose message content
+ * Responses cannot carry is refused before sending
+ * (`RESPONSES_UNMAPPABLE_CONTENT`). The chat builder still leaves the effort
+ * out of a tool call to these families, for a subclass that builds a chat
+ * body itself. The o-series (o1/o3/o4) accepts `reasoning_effort` with tools
+ * on chat/completions, so it stays outside this predicate; widen it if a
+ * future o-series model enforces the same rule.
  *
  * @param modelId Provider-side model identifier (e.g. `'gpt-5.5'`, `'gpt-6-astra'`).
  */
 export function openAiRejectsReasoningEffortWithTools(modelId: string): boolean {
   return /^gpt-(5|6)/i.test(modelId);
-}
-
-/**
- * Whether the request carries function tools (present + non-empty). Used to
- * decide whether the {@link openAiRejectsReasoningEffortWithTools} guard
- * applies — reasoning_effort is only incompatible WITH tools.
- */
-function requestHasFunctionTools(tools: unknown): boolean {
-  return Array.isArray(tools) ? tools.length > 0 : tools != null;
 }
 
 /** Whether one content part is a plain text block the Responses mapper can carry. */
@@ -619,10 +633,11 @@ function isTextPart(part: unknown): part is { type: 'text'; text: string } {
  * non-text part) because the mapper still cannot represent it — flattening
  * those would silently discard the payload.
  *
- * This is the SINGLE source of truth shared by
- * {@link shouldRouteToOpenAiResponsesApi} (which refuses to route what the
- * mapper cannot carry) and the mapper itself, so the two cannot drift into the
- * state that caused the silent-empty-system-prompt hazard this guard replaced.
+ * This is the SINGLE source of truth shared by the Responses builder's
+ * refusal (`RESPONSES_UNMAPPABLE_CONTENT`, through
+ * {@link isResponsesMappableMessage}) and the mapper itself, so the two cannot
+ * drift into the state that caused the silent-empty-system-prompt hazard this
+ * guard replaced.
  */
 export function isResponsesMappableContent(content: ChatMessage['content']): boolean {
   if (content == null || typeof content === 'string') return true;
@@ -664,13 +679,39 @@ function isImageUrlPart(
 }
 
 /**
+ * Whether one content part is a Chat Completions `file` part (a PDF, by
+ * `file_id` or by `file_data` with its `filename`), which `/v1/responses`
+ * takes as `input_file` with the same fields
+ * (https://developers.openai.com/api/docs/guides/pdf-files, read 2026-11-21).
+ */
+function isFilePart(
+  part: unknown,
+): part is { type: 'file'; file: { file_id?: string; file_data?: string; filename?: string } } {
+  if (part == null || typeof part !== 'object') return false;
+  const p = part as { type?: unknown; file?: unknown };
+  if (p.type !== 'file' || p.file == null || typeof p.file !== 'object') return false;
+  const file = p.file as { file_id?: unknown; file_data?: unknown };
+  return typeof file.file_id === 'string' || typeof file.file_data === 'string';
+}
+
+/** The `input_file` form of a Chat Completions `file` part: its `file_id`, `filename` and `file_data`, as given. */
+function toResponsesInputFile(part: { file: { file_id?: string; file_data?: string; filename?: string } }): Record<string, unknown> {
+  const out: Record<string, unknown> = { type: 'input_file' };
+  for (const key of ['file_id', 'filename', 'file_data'] as const) {
+    if (typeof part.file[key] === 'string') out[key] = part.file[key];
+  }
+  return out;
+}
+
+/**
  * Whether the `/v1/responses` builder can carry message `m` without losing
  * content. Text-only content ({@link isResponsesMappableContent}) maps on
  * every role. User and tool messages may also carry image parts: a user turn
  * sends them as `input_image`, and a tool result becomes a
  * `function_call_output` whose output is an `input_text` / `input_image`
- * array (the form OpenAI's function-calling reference gives for it). Any other
- * part, such as audio, a file or an Anthropic `tool_result` block, has no
+ * array (the form OpenAI's function-calling reference gives for it). A user
+ * turn may also carry PDF `file` parts, which travel as `input_file`. Any
+ * other part, such as audio or an Anthropic `tool_result` block, has no
  * mapping.
  *
  * @param m A request message.
@@ -681,16 +722,17 @@ export function isResponsesMappableMessage(m: ChatMessage): boolean {
   return (
     (m.role === 'user' || m.role === 'tool') &&
     Array.isArray(m.content) &&
-    m.content.every((part) => isTextPart(part) || isImageUrlPart(part))
+    m.content.every((part) => isTextPart(part) || isImageUrlPart(part) || (m.role === 'user' && isFilePart(part)))
   );
 }
 
 /**
  * The `/v1/responses` form of a user or tool message's content. Text-only
  * content stays the flattened string {@link flattenResponsesTextContent}
- * builds; content with images becomes `input_text` and `input_image` parts.
- * Every image carries a `detail`, `'auto'` (the API's default) when the source
- * part set none. Callers gate on {@link isResponsesMappableMessage} first.
+ * builds; content with images or files becomes `input_text`, `input_image`
+ * and `input_file` parts. Every image carries a `detail`, `'auto'` (the API's
+ * default) when the source part set none. Callers gate on
+ * {@link isResponsesMappableMessage} first.
  */
 function toResponsesInputContent(
   content: ChatMessage['content'],
@@ -698,56 +740,76 @@ function toResponsesInputContent(
   if (!Array.isArray(content) || isResponsesMappableContent(content)) {
     return flattenResponsesTextContent(content);
   }
-  return content.map((part) =>
-    isImageUrlPart(part)
-      ? { type: 'input_image', image_url: part.image_url.url, detail: part.image_url.detail ?? 'auto' }
-      : { type: 'input_text', text: isTextPart(part) ? part.text : '' },
-  );
+  return content.map((part) => {
+    if (isImageUrlPart(part)) {
+      return { type: 'input_image', image_url: part.image_url.url, detail: part.image_url.detail ?? 'auto' };
+    }
+    if (isFilePart(part)) return toResponsesInputFile(part);
+    return { type: 'input_text', text: isTextPart(part) ? part.text : '' };
+  });
+}
+
+/**
+ * The `/v1/responses` form of a user message's content. A user turn of two or
+ * more text parts keeps them apart, as `input_text` parts: they are separate
+ * texts (a note from the application before the person's own words), and
+ * joined with a newline the words would read as the note's next line. Any
+ * other content takes {@link toResponsesInputContent}'s form.
+ */
+function toResponsesUserContent(
+  content: ChatMessage['content'],
+): string | Array<Record<string, unknown>> {
+  if (Array.isArray(content) && content.length > 1 && content.every(isTextPart)) {
+    return content.map((part) => ({ type: 'input_text', text: (part as { text: string }).text }));
+  }
+  return toResponsesInputContent(content);
 }
 
 /**
  * Whether a call goes to `/v1/responses` instead of `/v1/chat/completions`.
- * Streamed and non-streamed calls follow this one rule.
+ * Streamed and non-streamed calls follow this one rule: every call
+ * {@link openAiRequiresResponsesApi} names, which is any call to a
+ * Responses-only model and any GPT-5 or GPT-6 call carrying function tools,
+ * with or without an effort. Chat Completions refuses function tools for these
+ * families unless `reasoning_effort` is `'none'` ("Function tools with
+ * reasoning_effort are not supported ... use /v1/responses"), and a call that
+ * names no effort runs at the model's default. Responses keeps the tools and
+ * the effort, and a `responseFormat` travels as `text.format`.
  *
- *   - Every call {@link openAiRequiresResponsesApi} names: Responses-only
- *     models and GPT-6 tool calls.
- *   - A GPT-5 or GPT-6 call that carries function tools and an effort, when
- *     every message maps ({@link isResponsesMappableMessage}). Chat
- *     Completions rejects `reasoning_effort` alongside function tools for
- *     these families ("Function tools with reasoning_effort are not supported
- *     ... Please use /v1/responses instead"); Responses keeps both, and a
- *     `responseFormat` travels as `text.format`.
+ * The tools are the call's `tools` and a `customModelParams.tools` override
+ * alike: the override becomes the body's `tools`, as `customModelParams.model`
+ * becomes its model, so function tools that arrive there make the call a tool
+ * call too.
  *
- * Content gating goes through {@link isResponsesMappableMessage}, which
- * accepts Anthropic-style cache-marked system blocks (`systemBlocks` reach the
- * provider as an all-text content array) and flattens them without loss. A
- * GPT-5 tool call whose content does not map stays on chat/completions, where
- * the chat builder drops the effort (see
- * {@link openAiRejectsReasoningEffortWithTools}).
+ * The messages do not change the route. The Responses builder carries
+ * Anthropic-style cache-marked system blocks (`systemBlocks` reach the
+ * provider as an all-text content array) and images on user and tool turns
+ * ({@link isResponsesMappableMessage}); a message it cannot carry, such as
+ * audio, fails the call with `RESPONSES_UNMAPPABLE_CONTENT` before anything is
+ * sent, since Chat Completions would refuse the tool call as well.
  *
  * @param modelId Provider-side model identifier.
- * @param messages The request messages.
- * @param options The request's tools, effort and response format.
+ * @param _messages The request messages; they do not change the route.
+ * @param options The request's tools, effort, response format and `customModelParams`.
  * @returns `true` when the call goes to `/v1/responses`.
  */
 export function shouldRouteToOpenAiResponsesApi(
   modelId: string,
-  messages: ChatMessage[],
-  options: Pick<ModelCompletionOptions, 'tools' | 'effort' | 'responseFormat'>,
+  _messages: ChatMessage[],
+  options: Pick<ModelCompletionOptions, 'tools' | 'effort' | 'responseFormat' | 'customModelParams'>,
 ): boolean {
-  if (openAiRequiresResponsesApi(modelId, options)) return true;
-  return (
-    openAiRejectsReasoningEffortWithTools(modelId) &&
-    requestHasFunctionTools(options.tools) &&
-    mapEffortToOpenAiReasoningEffort(options.effort) !== undefined &&
-    messages.every(isResponsesMappableMessage)
-  );
+  const passedTools = options.customModelParams?.tools as ModelCompletionOptions['tools'];
+  return openAiRequiresResponsesApi(modelId, options) || openAiRequiresResponsesApi(modelId, { tools: passedTools });
 }
 
-/** Assistant text, function calls and item count read from a `/v1/responses` `output` array. */
+/** Assistant text, refusal, function calls and item count read from a `/v1/responses` `output` array. */
 interface ResponsesOutputSummary {
   /** Concatenated `output_text` of every message item. */
   text: string;
+  /** Concatenated `refusal` parts of every message item: the model's refusal message, or '' when it sent none. */
+  refusal: string;
+  /** Whether any message item holds a `refusal` part, one with an empty message included. */
+  refused: boolean;
   /** Function calls in output order. */
   toolCalls: Array<{ id: string; type: 'function'; function: { name: string; arguments: string } }>;
   /** Number of output items of any type, reasoning included. */
@@ -756,20 +818,27 @@ interface ResponsesOutputSummary {
 
 /**
  * Reads a `/v1/responses` `output` array: assistant text from the
- * `output_text` parts of message items and tool calls from `function_call`
- * items (`call_id` becomes the call id). Reasoning and other item types count
- * toward `itemCount` only.
+ * `output_text` parts of message items, the refusal message from their
+ * `refusal` parts, and tool calls from `function_call` items (`call_id`
+ * becomes the call id). Reasoning and other item types count toward
+ * `itemCount` only.
  */
 function summarizeResponsesOutput(
   output: ReadonlyArray<OpenAIAPITypes.ResponsesOutputItem> | undefined,
 ): ResponsesOutputSummary {
   const items = output ?? [];
   let text = '';
+  let refusal = '';
+  let refused = false;
   const toolCalls: ResponsesOutputSummary['toolCalls'] = [];
   for (const item of items) {
     if (item.type === 'message') {
       for (const part of item.content ?? []) {
         if (part.type === 'output_text' && typeof part.text === 'string') text += part.text;
+        else if (part.type === 'refusal' && typeof part.refusal === 'string') {
+          refusal += part.refusal;
+          refused = true;
+        }
       }
     } else if (item.type === 'function_call') {
       toolCalls.push({
@@ -779,7 +848,54 @@ function summarizeResponsesOutput(
       });
     }
   }
-  return { text, toolCalls, itemCount: items.length };
+  return { text, refusal, refused, toolCalls, itemCount: items.length };
+}
+
+/**
+ * The finish reason and refusal fields of a choice whose answer may hold the
+ * model's refusal message. The finish reason is always the one given: `stop`
+ * beside a whole refusal message (Chat Completions) or for a `completed`
+ * response (Responses), `length` or `content_filter` for a message the
+ * answer's end cut off, `tool_calls` when function calls came beside it. A
+ * refusal is carried in `refusal` alone, so a caller tells a declined request
+ * from an empty answer by that field: the whole message, or the piece that
+ * came when the answer was cut. Without one, no `refusal` field is set.
+ *
+ * `present` says whether the answer holds a refusal, an empty message
+ * included: a Responses `refusal` content part whatever its message, a Chat
+ * Completions refusal as {@link chatRefused} reads it. An empty message is
+ * then kept as `''`, so the field is there exactly when the model refused.
+ */
+function withRefusal(
+  finishReason: string | null,
+  refusal: string | null | undefined,
+  present: boolean,
+): Pick<ModelCompletionChoice, 'finishReason' | 'refusal'> {
+  if (!present) return { finishReason };
+  return { finishReason, refusal: typeof refusal === 'string' ? refusal : '' };
+}
+
+/**
+ * Whether a Chat Completions answer holds a refusal: a `refusal` string, the
+ * message possibly empty. An empty refusal field beside the answer's text or
+ * tool calls holds no refusal: the answer is that text or those calls.
+ *
+ * @param refusal - The message's `refusal` field, or `''` once a stream sent one.
+ * @param seen - Whether the answer carried a `refusal` string at all.
+ * @param answered - Whether the answer carried text or a tool call.
+ */
+function chatRefused(refusal: string, seen: boolean, answered: boolean): boolean {
+  return seen && (refusal.length > 0 || !answered);
+}
+
+/** The refusal a Chat Completions stream has sent so far, and whether it sent text or a tool call beside it. */
+interface ChatStreamRefusal {
+  /** The refusal pieces, joined. */
+  text: string;
+  /** Whether a delta carried a `refusal` string, an empty one included. */
+  seen: boolean;
+  /** Whether a delta carried text or a tool call. */
+  answered: boolean;
 }
 
 /**
@@ -799,23 +915,75 @@ function responsesErrorStatus(code: string | null | undefined): number | undefin
   return typeof code === 'string' ? RESPONSES_RETRYABLE_ERROR_STATUS[code] : undefined;
 }
 
+/** The HTTP-equivalent status of a `/v1/responses` body marked `failed` with a retryable error code; else undefined. */
+function retryableFailedResponseStatus(body: unknown): number | undefined {
+  const response = body as Partial<OpenAIAPITypes.ResponsesResponse> | null | undefined;
+  return response?.status === 'failed' ? responsesErrorStatus(response.error?.code) : undefined;
+}
+
+/**
+ * The error a `/v1/responses` result marked `failed` throws, streamed or not,
+ * as a failed HTTP request does: the status of a retryable error code and the
+ * billed usage in `details.usage`, so callers can fail over and meter the
+ * attempt. Output the result holds is not an answer.
+ */
+function responsesFailedError(
+  response: OpenAIAPITypes.ResponsesResponse | undefined,
+  usage: ModelUsage | undefined,
+): OpenAIProviderError {
+  return new OpenAIProviderError(
+    response?.error?.message ?? 'OpenAI /responses reported the response as failed',
+    'RESPONSES_FAILED',
+    response?.error?.code ?? undefined,
+    'response_failed',
+    responsesErrorStatus(response?.error?.code),
+    { error: response?.error, ...(usage ? { usage } : {}) },
+  );
+}
+
+/**
+ * Two usage reports, each already priced as the request it reports, summed field by field: a count holds a number
+ * where either report has a finite one. The cost is the sum only when both reports carry one, since a cost known for
+ * one request alone is not the pair's. Either report may be absent.
+ */
+function sumModelUsage(a: ModelUsage | undefined, b: ModelUsage | undefined): ModelUsage | undefined {
+  if (!a || !b) return a ?? b;
+  const left = a as unknown as Record<string, unknown>;
+  const right = b as unknown as Record<string, unknown>;
+  const finite = (value: unknown): number | undefined =>
+    typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+  const sum: Record<string, number> = {};
+  for (const key of new Set([...Object.keys(left), ...Object.keys(right)])) {
+    const x = finite(left[key]);
+    const y = finite(right[key]);
+    if (x !== undefined || y !== undefined) sum[key] = (x ?? 0) + (y ?? 0);
+  }
+  if (finite(a.costUSD) === undefined || finite(b.costUSD) === undefined) delete sum.costUSD;
+  return sum as unknown as ModelUsage;
+}
+
+/**
+ * The usage of the `/v1/responses` results marked failed that a call sent again, each priced as the request it was,
+ * keyed by the result the call returned. The mapper adds it to that result's own, so the requests are never priced as
+ * one: a pair that each fell below OpenAI's long-context threshold is not billed at the long-context rate.
+ */
+const retriedResponsesUsage = new WeakMap<object, ModelUsage>();
+
 /**
  * The chat-style finish reason of a `/v1/responses` result, shared by the
  * streamed and non-streamed mappings. An incomplete response reports why it
  * stopped, as Chat Completions does, even when it holds a function call (the
- * call may be cut off): `length` when the output budget ran out and
- * `content_filter` when a filter stopped it. Otherwise `tool_calls` when the
- * turn called tools, else `stop`.
+ * call may be cut off): `content_filter` when a filter stopped it, and `length`
+ * otherwise, the output budget's or any reason this does not know or none,
+ * since `stop` would present the part as the whole. Otherwise `tool_calls` when
+ * the turn called tools, else `stop`.
  */
 function responsesFinishReason(
   status: string | undefined,
   incompleteReason: string | undefined,
   hasToolCalls: boolean,
 ): string {
-  if (status === 'incomplete') {
-    if (incompleteReason === 'max_output_tokens' || incompleteReason === 'max_tokens') return 'length';
-    if (incompleteReason === 'content_filter') return 'content_filter';
-  }
+  if (status === 'incomplete') return incompleteReason === 'content_filter' ? 'content_filter' : 'length';
   return hasToolCalls ? 'tool_calls' : 'stop';
 }
 
@@ -886,6 +1054,19 @@ function reconcileStreamedCall(
   if (!changed) return undefined;
   if (fn.name !== undefined || fn.arguments_delta !== undefined) delta.function = fn;
   return delta;
+}
+
+/**
+ * The model a completion request names: `customModelParams.model` when it is a non-blank string, since the payload
+ * builders apply `customModelParams` last and it replaces `model` in the body, else `modelId`. The shutdown check, the
+ * endpoint choice and every model-specific payload rule read this one value, so they judge the model that is sent.
+ *
+ * @param modelId The model id the caller passed.
+ * @param options The call's options.
+ */
+function effectiveOpenAiModelId(modelId: string, options: Pick<ModelCompletionOptions, 'customModelParams'> | undefined): string {
+  const override = options?.customModelParams?.model;
+  return typeof override === 'string' && override.trim() !== '' ? override : modelId;
 }
 
 export class OpenAIProvider implements IProvider {
@@ -966,7 +1147,7 @@ export class OpenAIProvider implements IProvider {
       log.debug('llm.provider_ready', { provider: 'openai', count: this.availableModelsCache.size });
     } catch (error: unknown) {
       this.isInitialized = false;
-      log.error('llm.provider_start_failed', { provider: 'openai', ...errorFields(error) });
+      log.error('llm.provider_start_failed', { provider: 'openai', ...listedErrorFields(error) });
       if (error instanceof OpenAIProviderError) {
         throw error; // Re-throw if already an OpenAIProviderError
       }
@@ -993,6 +1174,7 @@ export class OpenAIProvider implements IProvider {
     );
 
     this.availableModelsCache.clear();
+    const native = this.isNativeOpenAiEndpoint();
     response.data.forEach((apiModel: OpenAIAPITypes.ModelAPIObject) => {
       // Basic filtering for generally usable models, can be expanded.
       // The o-series ids neither start with `gpt-` nor contain `embedding`,
@@ -1004,6 +1186,8 @@ export class OpenAIProvider implements IProvider {
       const admitOSeries = /^o\d/.test(apiModel.id)
         && !isOpenAIResponsesOnlyModel(apiModel.id)
         && this.resolvePricing(apiModel.id) !== undefined;
+      // A model OpenAI has shut down is never offered: a call to it is refused (refuseRetiredModel).
+      if (native && retiredOpenAIModel(apiModel.id)) return;
       if (apiModel.id.startsWith('gpt-') || admitOSeries || apiModel.id.includes('embedding')) {
         const modelInfo = this.mapApiToModelInfo(apiModel);
         this.availableModelsCache.set(modelInfo.modelId, modelInfo);
@@ -1246,16 +1430,18 @@ export class OpenAIProvider implements IProvider {
 
   /** @inheritdoc */
   public async generateCompletion(
-    modelId: string,
+    requestedModelId: string,
     messages: ChatMessage[],
     options: ModelCompletionOptions
   ): Promise<ModelCompletionResponse> {
     this.ensureInitialized();
+    // The model the request body will name: the shutdown check, the endpoint and the payload rules all read it.
+    const modelId = effectiveOpenAiModelId(requestedModelId, options);
+    this.refuseRetiredModel(modelId);
     const apiKey = await this.getApiKey(options.apiKeyOverride, options.abortSignal);
 
-    // Responses-only models, GPT-6 tool calls and GPT-5/6 tool calls that
-    // carry an effort go to /v1/responses; every other call takes the chat
-    // path. generateCompletionStream applies the same rule. On both paths the
+    // Responses-only models and GPT-5/6 tool calls go to /v1/responses;
+    // every other call takes the chat path. generateCompletionStream applies the same rule. On both paths the
     // caller's signal aborts the request in flight and stops its retries.
     if (shouldRouteToOpenAiResponsesApi(modelId, messages, options)) {
       const responsesBody = this.buildResponsesPayload(modelId, messages, options);
@@ -1267,7 +1453,7 @@ export class OpenAIProvider implements IProvider {
         false,
         options.requestTimeout,
         options.abortSignal,
-        { max: options.maxAttempts, onAttempt: options.onAttempt },
+        { max: options.maxAttempts, onAttempt: options.onAttempt, operationId: options.operationId },
         this.keySourceOf(options.apiKeyOverride),
       );
       return this.mapResponsesToCompletionResponse(responsesApiResponse, modelId);
@@ -1283,7 +1469,7 @@ export class OpenAIProvider implements IProvider {
       false,
       options.requestTimeout,
       options.abortSignal,
-      { max: options.maxAttempts, onAttempt: options.onAttempt },
+      { max: options.maxAttempts, onAttempt: options.onAttempt, operationId: options.operationId },
       this.keySourceOf(options.apiKeyOverride),
     );
 
@@ -1292,11 +1478,13 @@ export class OpenAIProvider implements IProvider {
 
   /** @inheritdoc */
   public async *generateCompletionStream(
-    modelId: string,
+    requestedModelId: string,
     messages: ChatMessage[],
     options: ModelCompletionOptions
   ): AsyncGenerator<ModelCompletionResponse, void, undefined> {
     this.ensureInitialized();
+    // The model the request body will name, as in generateCompletion.
+    const modelId = effectiveOpenAiModelId(requestedModelId, options);
     const abortSignal = options.abortSignal;
     // Checked before any network work, so an aborted call never reaches the
     // OAuth token fetch or the POST.
@@ -1304,6 +1492,7 @@ export class OpenAIProvider implements IProvider {
       yield this.abortedStreamChunk(modelId, 'Stream aborted prior to first chunk');
       return;
     }
+    this.refuseRetiredModel(modelId);
     let apiKey: string;
     try {
       apiKey = await this.getApiKey(options.apiKeyOverride, abortSignal);
@@ -1334,7 +1523,7 @@ export class OpenAIProvider implements IProvider {
         true,
         options.requestTimeout,
         abortSignal,
-        { max: options.maxAttempts, onAttempt: options.onAttempt },
+        { max: options.maxAttempts, onAttempt: options.onAttempt, operationId: options.operationId },
         this.keySourceOf(options.apiKeyOverride),
       );
     } catch (error: unknown) {
@@ -1354,15 +1543,39 @@ export class OpenAIProvider implements IProvider {
   }
 
   /**
-   * The terminal chunk a stream yields when the caller's signal aborts it.
+   * Refuses a call to a model OpenAI has shut down ({@link retiredOpenAIModel}) before a key is drawn or anything is
+   * sent, with the error OpenAI's own answer would carry (HTTP 404, `model_not_found`) and a message that names the
+   * model to use instead. Only a call to OpenAI's own endpoint is refused: a gateway or another vendor this class
+   * serves (Groq, xAI, Together, Mistral, an Azure or LiteLLM proxy) keeps its own catalog and retirement dates.
+   *
+   * @throws {OpenAIProviderError} `MODEL_RETIRED` when `modelId` is shut down.
    * @private
    */
-  private abortedStreamChunk(modelId: string, message: string): ModelCompletionResponse {
+  private refuseRetiredModel(modelId: string): void {
+    if (!this.isNativeOpenAiEndpoint()) return;
+    const row = retiredOpenAIModel(modelId);
+    if (!row) return;
+    throw new OpenAIProviderError(
+      retiredOpenAIModelMessage(modelId, row),
+      'MODEL_RETIRED',
+      'model_not_found',
+      'invalid_request_error',
+      404,
+      { replacement: row.replacement, ...(row.shutdownOn ? { shutdownOn: row.shutdownOn } : {}) },
+    );
+  }
+
+  /**
+   * The terminal chunk a stream yields when the caller's signal aborts it: it names the model an event of the stream
+   * named, or, when none has, the model the request named, marked as the request's.
+   * @private
+   */
+  private abortedStreamChunk(modelId: string, message: string, answeredModel?: string): ModelCompletionResponse {
     return {
       id: `openai-abort-${Date.now()}`,
       object: 'chat.completion.chunk',
       created: Math.floor(Date.now() / 1000),
-      modelId,
+      ...responseModel(answeredModel, modelId),
       choices: [],
       error: { message, type: 'abort' },
       isFinal: true,
@@ -1372,7 +1585,8 @@ export class OpenAIProvider implements IProvider {
   /**
    * Maps a `/v1/chat/completions` SSE stream onto
    * {@link ModelCompletionResponse} chunks, accumulating streamed tool calls
-   * by index. A caller abort ends the stream with the abort chunk.
+   * by index and the streamed refusal message. A caller abort ends the stream
+   * with the abort chunk.
    * @private
    */
   private async *mapChatStream(
@@ -1381,24 +1595,48 @@ export class OpenAIProvider implements IProvider {
     abortSignal: AbortSignal | undefined,
   ): AsyncGenerator<ModelCompletionResponse, void, undefined> {
     const accumulatedToolCalls: Map<number, { id?: string; type?: 'function'; function?: { name?: string; arguments?: string; } }> = new Map();
+    const accumulatedRefusal: ChatStreamRefusal = { text: '', seen: false, answered: false };
+    // Whether a chunk reported the answer's finish reason.
+    let finished = false;
+    // The model a chunk named, kept once one names it, for the abort and cut-off chunks this stream ends with.
+    let answeredModel: string | undefined;
 
     for await (const data of this.parseSseStream(stream, abortSignal)) {
       if (abortSignal?.aborted) break;
       // OpenAI ends the stream with [DONE]; the finish and usage chunks come before it.
-      if (data === '[DONE]') return;
+      if (data === '[DONE]') break;
       let mapped: ModelCompletionResponse;
       try {
         const apiChunk = JSON.parse(data) as OpenAIAPITypes.ChatCompletionStreamResponse;
-        mapped = this.mapApiToStreamChunkResponse(apiChunk, accumulatedToolCalls);
+        mapped = this.mapApiToStreamChunkResponse(apiChunk, accumulatedToolCalls, accumulatedRefusal);
       } catch {
         log.warn('llm.stream_invalid', { provider: 'openai', bytes: new TextEncoder().encode(data).byteLength, reason: 'json' });
         continue;
+      }
+      if (mapped.choices[0]?.finishReason) finished = true;
+      if (typeof mapped.modelId === 'string' && mapped.modelId !== '' && mapped.modelIdSource !== 'requested') {
+        answeredModel = mapped.modelId;
       }
       yield mapped;
     }
 
     if (abortSignal?.aborted) {
-      yield this.abortedStreamChunk(modelId, 'Stream aborted by caller');
+      yield this.abortedStreamChunk(modelId, 'Stream aborted by caller', answeredModel);
+      return;
+    }
+    // A refusal message whose answer never finished was cut off, an empty one
+    // included: it is not a refusal the caller can rely on, so the stream ends
+    // on an error.
+    if (!finished && chatRefused(accumulatedRefusal.text, accumulatedRefusal.seen, accumulatedRefusal.answered)) {
+      yield {
+        id: `openai-truncated-${Date.now()}`,
+        object: 'chat.completion.chunk',
+        created: Math.floor(Date.now() / 1000),
+        ...responseModel(answeredModel, modelId),
+        choices: [],
+        error: { message: 'OpenAI chat stream ended before the refused answer finished', type: 'stream_truncated' },
+        isFinal: true,
+      };
     }
   }
 
@@ -1407,6 +1645,11 @@ export class OpenAIProvider implements IProvider {
    * chunks the chat stream produces.
    *
    *   - `response.output_text.delta` yields a text chunk.
+   *   - `response.refusal.delta` yields a chunk carrying the piece of the
+   *     model's refusal message in `refusalDelta`; the final chunk of a
+   *     refused answer holds the whole message in `refusal`, beside the
+   *     finish reason the response gave (`stop`, or `length` for an
+   *     `incomplete` one).
    *   - A `function_call` item yields a tool-call delta with its id and name
    *     (`response.output_item.added`), then its argument fragments
    *     (`response.function_call_arguments.delta`). Tool-call indexes are
@@ -1414,15 +1657,18 @@ export class OpenAIProvider implements IProvider {
    *     leaves no gap.
    *   - The item's final form (`response.function_call_arguments.done`,
    *     `response.output_item.done`) and the terminal response are
-   *     authoritative. Text, a call id or name, or an argument suffix that the
-   *     deltas did not carry goes out as one more delta, exactly once, before
-   *     the final chunk. A consumer that rebuilds the turn from deltas
+   *     authoritative. Text, refusal text, a call id or name, or an argument
+   *     suffix that the deltas did not carry goes out as one more delta,
+   *     exactly once, before the final chunk. A consumer that rebuilds the turn from deltas
    *     (StreamingReconstructor) and one that reads the final chunk
    *     (streamText, GMI) therefore see the same text and calls, including
-   *     when a proxy strips the delta events.
+   *     when a proxy strips the delta events. Whether the answer holds a
+   *     refusal, and its message, is read from the terminal output as the
+   *     same body read whole reads it; the refusal deltas decide only when the
+   *     terminal response carries no output.
    *   - `response.completed` and `response.incomplete` yield exactly one final
    *     chunk with the finish reason, tool calls and usage.
-   *   - Before any text or tool call has gone out, `response.failed`, an
+   *   - Before any text, refusal or tool call has gone out, `response.failed`, an
    *     `error` event, and a body that ends or fails to read before a terminal
    *     event throw an {@link OpenAIProviderError}, as a failed HTTP request
    *     does: the status of a retryable error code
@@ -1433,8 +1679,8 @@ export class OpenAIProvider implements IProvider {
    *     chunk carrying an error instead, so the partial answer stays with the
    *     caller.
    *
-   * Reasoning summaries, content-part events and refusals carry nothing this
-   * mapping surfaces and are skipped.
+   * Reasoning summaries, content-part events and `response.refusal.done` carry
+   * nothing this mapping surfaces and are skipped.
    * @private
    */
   private async *mapResponsesStream(
@@ -1444,13 +1690,17 @@ export class OpenAIProvider implements IProvider {
   ): AsyncGenerator<ModelCompletionResponse, void, undefined> {
     let responseId = `openai-resp-${Date.now()}`;
     let created = Math.floor(Date.now() / 1000);
-    let responseModel = modelId;
+    // The model an event named, kept once one names it: a later event that names none leaves it as it is.
+    let answeredModel: string | undefined;
     let emittedText = '';
+    let emittedRefusal = '';
+    // Whether a refusal delta came, an empty one included.
+    let refusalSeen = false;
     const calls: StreamedResponsesCall[] = [];
     const callByOutputIndex = new Map<number, StreamedResponsesCall>();
     const callByItemId = new Map<string, StreamedResponsesCall>();
-    // Whether any text or tool call has gone out to the caller.
-    const deliveredOutput = (): boolean => emittedText.length > 0 || calls.length > 0;
+    // Whether any text, refusal or tool call has gone out to the caller.
+    const deliveredOutput = (): boolean => emittedText.length > 0 || emittedRefusal.length > 0 || calls.length > 0;
     // A read that failed mid-body (a dropped connection) ends the event loop
     // like a body cut off before its terminal event.
     const reading: { failure?: OpenAIProviderError } = {};
@@ -1459,13 +1709,14 @@ export class OpenAIProvider implements IProvider {
       if (!response) return;
       if (typeof response.id === 'string' && response.id) responseId = response.id;
       if (typeof response.created_at === 'number') created = response.created_at;
-      if (typeof response.model === 'string' && response.model) responseModel = response.model;
+      if (typeof response.model === 'string' && response.model) answeredModel = response.model;
     };
     const chunk = (fields: Partial<ModelCompletionResponse>): ModelCompletionResponse => ({
       id: responseId,
       object: 'chat.completion.chunk',
       created,
-      modelId: responseModel,
+      // The model an event named, or, while none has, the model the request named, marked as the request's.
+      ...responseModel(answeredModel, modelId),
       choices: [{ index: 0, message: { role: 'assistant', content: null }, finishReason: null }],
       ...fields,
     });
@@ -1516,6 +1767,14 @@ export class OpenAIProvider implements IProvider {
           if (typeof event.delta === 'string' && event.delta) {
             emittedText += event.delta;
             yield textChunk(event.delta);
+          }
+          break;
+
+        case 'response.refusal.delta':
+          if (typeof event.delta === 'string') refusalSeen = true;
+          if (typeof event.delta === 'string' && event.delta) {
+            emittedRefusal += event.delta;
+            yield chunk({ refusalDelta: event.delta });
           }
           break;
 
@@ -1584,12 +1843,28 @@ export class OpenAIProvider implements IProvider {
             if (corrections.length > 0) correction.toolCallsDeltas = corrections;
             yield correction;
           }
+          // The refusal message too: what the refusal deltas left out goes out once, before the final chunk.
+          if (summary.refusal && summary.refusal !== emittedRefusal && summary.refusal.startsWith(emittedRefusal)) {
+            const missingRefusal = summary.refusal.slice(emittedRefusal.length);
+            emittedRefusal = summary.refusal;
+            yield chunk({ refusalDelta: missingRefusal });
+          }
+          // The terminal output decides whether the answer holds a refusal and what it says, as it does for the same
+          // body read whole; the deltas decide only when the terminal response carries no output at all.
+          const terminalOutput = summary.itemCount > 0;
+          if (terminalOutput && summary.refusal !== emittedRefusal) {
+            // The refusal message is text of the answer: the terminal output and the deltas disagree on it.
+            log.warn('llm.output_mismatch', { provider: 'openai', reason: 'text' });
+          }
+          const refusal = terminalOutput ? summary.refusal : emittedRefusal;
+          // A refusal part with an empty message is a refusal too.
+          const refused = terminalOutput ? summary.refused : refusalSeen;
 
           const usage = response?.usage
             ? this.mapResponsesUsage(response.usage, response.model ?? modelId)
             : undefined;
           const status = response?.status ?? (event.type === 'response.incomplete' ? 'incomplete' : 'completed');
-          if (summary.itemCount === 0 && emittedText.length === 0 && calls.length === 0) {
+          if (summary.itemCount === 0 && emittedText.length === 0 && !refused && calls.length === 0) {
             // Nothing streamed and nothing in the output: the malformed body
             // the non-streamed mapping throws INVALID_RESPONSE for.
             yield chunk({
@@ -1616,7 +1891,7 @@ export class OpenAIProvider implements IProvider {
             response?.incomplete_details?.reason,
             toolCalls.length > 0,
           );
-          if (emittedText.length === 0 && toolCalls.length === 0) {
+          if (emittedText.length === 0 && toolCalls.length === 0 && !refused) {
             this.warnReasoningOnlyOutput(response ?? { id: responseId, status });
           }
           yield chunk({
@@ -1628,7 +1903,7 @@ export class OpenAIProvider implements IProvider {
                 content: null,
                 tool_calls: toolCalls.length > 0 ? toolCalls : undefined,
               },
-              finishReason,
+              ...withRefusal(finishReason, refusal, refused),
               logprobs: null,
             }],
             usage,
@@ -1642,16 +1917,7 @@ export class OpenAIProvider implements IProvider {
           noteResponse(response);
           const message = response?.error?.message ?? 'OpenAI /responses reported the response as failed';
           const usage = response?.usage ? this.mapResponsesUsage(response.usage, response.model ?? modelId) : undefined;
-          if (!deliveredOutput()) {
-            throw new OpenAIProviderError(
-              message,
-              'RESPONSES_FAILED',
-              response?.error?.code ?? undefined,
-              'response_failed',
-              responsesErrorStatus(response?.error?.code),
-              { error: response?.error, ...(usage ? { usage } : {}) },
-            );
-          }
+          if (!deliveredOutput()) throw responsesFailedError(response, usage);
           yield chunk({
             choices: [],
             error: {
@@ -1690,13 +1956,13 @@ export class OpenAIProvider implements IProvider {
         }
 
         default:
-          // Reasoning summaries, content parts, output_text.done, refusals.
+          // Reasoning summaries, content parts, output_text.done, refusal.done (the terminal output holds the refusal).
           break;
       }
     }
 
     if (abortSignal?.aborted) {
-      yield this.abortedStreamChunk(modelId, 'Stream aborted by caller');
+      yield this.abortedStreamChunk(modelId, 'Stream aborted by caller', answeredModel);
       return;
     }
     const endMessage = reading.failure
@@ -1759,7 +2025,8 @@ export class OpenAIProvider implements IProvider {
       false,
       undefined,
       options?.abortSignal,
-      undefined,
+      // The call's own operation id, when it names one, in place of the id this request makes.
+      options?.operationId ? { operationId: options.operationId } : undefined,
       this.keySourceOf(options?.apiKeyOverride),
     );
 
@@ -1776,7 +2043,7 @@ export class OpenAIProvider implements IProvider {
       try {
         await this.refreshAvailableModels();
       } catch (error) {
-        log.warn('llm.models_failed', { provider: 'openai', ...errorFields(error) });
+        log.warn('llm.models_failed', { provider: 'openai', ...listedErrorFields(error) });
       }
     }
 
@@ -1797,7 +2064,7 @@ export class OpenAIProvider implements IProvider {
         try {
             await this.refreshAvailableModels();
         } catch (error) {
-            log.warn('llm.models_failed', { provider: 'openai', ...errorFields(error) });
+            log.warn('llm.models_failed', { provider: 'openai', ...listedErrorFields(error) });
         }
     }
     return this.availableModelsCache.get(modelId);
@@ -1888,10 +2155,11 @@ export class OpenAIProvider implements IProvider {
       // them at their xhigh ceiling. customModelParams (below) can still
       // override.
       // GPT-5 and GPT-6 reject `reasoning_effort` with function tools on
-      // chat/completions. shouldRouteToOpenAiResponsesApi sends those calls to
-      // /v1/responses; one that still arrives here (its content cannot go to
-      // Responses) drops the effort, so the model reasons at its default
-      // depth and the tool call succeeds.
+      // chat/completions. shouldRouteToOpenAiResponsesApi sends every such
+      // tool call to /v1/responses; a subclass that builds a chat body for
+      // one itself gets no effort here. Leaving the effort out does not make
+      // OpenAI accept the call (the model applies its default effort); only
+      // Responses or an explicit `none` does.
       const reasoningEffort = mapEffortToOpenAiReasoningEffortForModel(options.effort, modelId);
       const dropEffortForTools =
         requestHasFunctionTools(options.tools) &&
@@ -1921,8 +2189,19 @@ export class OpenAIProvider implements IProvider {
       if (options.presencePenalty !== undefined) payload.presence_penalty = options.presencePenalty;
       if (options.frequencyPenalty !== undefined) payload.frequency_penalty = options.frequencyPenalty;
     }
-    if (options.stopSequences !== undefined) payload.stop = options.stopSequences;
+    if (options.stopSequences !== undefined) {
+      if (!openAiRejectsStop(modelId)) {
+        payload.stop = options.stopSequences;
+      } else {
+        // The GPT-6 family refuses `stop` with HTTP 400; the call is answered in full instead.
+        log.debug('llm.option_ignored', { provider: 'openai', reason: 'stop_sequences' });
+      }
+    }
     if (options.userId !== undefined) payload.user = options.userId;
+    // Chat completions are stored by default for new accounts; the call's
+    // `store` goes out as given, and a call without it sends no key, as before.
+    // https://developers.openai.com/api/docs/guides/migrate-to-responses
+    if (typeof options.store === 'boolean') payload.store = options.store;
     if (options.tools !== undefined) payload.tools = options.tools;
     if (options.toolChoice !== undefined) payload.tool_choice = options.toolChoice;
     // Coerce to an OpenAI-valid response_format, or drop it. agentos builds a
@@ -2014,14 +2293,17 @@ export class OpenAIProvider implements IProvider {
   /**
    * Build a `/v1/responses` request body for a call
    * {@link shouldRouteToOpenAiResponsesApi} sends there: a Responses-only
-   * model, a GPT-6 tool call, or a GPT-5/GPT-6 tool call that carries an
-   * effort.
+   * model, or a GPT-5 or GPT-6 tool call with or without an effort.
    *
    *   - System, assistant and text-only turns carry flattened text
    *     ({@link flattenResponsesTextContent}), so cache-marked `systemBlocks`
-   *     arrive joined instead of empty. A user turn with images carries
-   *     `input_text` / `input_image` parts, and a tool result with images
-   *     becomes a `function_call_output` whose output is that part array.
+   *     arrive joined instead of empty. A user turn with images or PDF files
+   *     carries `input_text` / `input_image` / `input_file` parts, and a tool
+   *     result with images becomes a `function_call_output` whose output is
+   *     that part array.
+   *   - A `customModelParams.messages` override, which replaces `messages`
+   *     on the chat path, is what `input` is built from; the body carries no
+   *     `messages` key.
    *   - `tools`, `reasoning` and `text.format` appear only when the call has
    *     function tools, an effort the model maps, or an OpenAI-shaped
    *     `responseFormat`. `stream: true` marks a streamed call; Responses has
@@ -2029,14 +2311,25 @@ export class OpenAIProvider implements IProvider {
    *     event.
    *   - A chat-style `reasoning_effort` in `customModelParams` moves to
    *     `reasoning.effort`, because Responses rejects the top-level key.
+   *   - A chat output limit in `customModelParams` (`max_completion_tokens`,
+   *     `max_tokens`) goes as `max_output_tokens`, and a limit under 16 from
+   *     any source goes as 16, the least Responses takes.
+   *   - The chat keys Responses has no parameter for
+   *     ({@link RESPONSES_UNSUPPORTED_CHAT_PARAMS}) are left off the body when
+   *     `customModelParams` sets them, with an `llm.option_ignored` debug line.
+   *   - `store` is the call's `store` option, and `false` when the call sets
+   *     none, since Responses stores a response by default.
    *
    * Live-probed 2026-07-08; block-content path live-probed 2026-09-12.
    *
    * @throws {OpenAIProviderError} `RESPONSES_UNMAPPABLE_CONTENT` when a
-   *   message carries a part Responses cannot represent (audio, a file, an
-   *   Anthropic `tool_result` block). Only a call with no Chat Completions
-   *   route reaches here with such content; the error is not retryable, like
-   *   the 400 or 404 Chat Completions would return for it.
+   *   message carries a part Responses cannot represent (audio, a file
+   *   outside a user turn, an Anthropic `tool_result` block), or when a
+   *   `customModelParams.messages` override holds an entry that is not a
+   *   message object. Only a call
+   *   with no Chat Completions route (a Responses-only model, a GPT-5 or
+   *   GPT-6 tool call) reaches here with such content; the error is not
+   *   retryable, like the 400 or 404 Chat Completions would return for it.
    * @private
    */
   private buildResponsesPayload(
@@ -2045,7 +2338,27 @@ export class OpenAIProvider implements IProvider {
     options: ModelCompletionOptions,
     stream: boolean = false,
   ): Record<string, unknown> {
-    const unmappable = messages.find((m) => !isResponsesMappableMessage(m));
+    // Strip OpenRouter routing controls, Gemini request fields and Anthropic's output_config; see openrouter-only-params.
+    // The /responses body rejects unknown top-level fields just like
+    // /chat/completions.
+    const passthrough = stripParamsForOpenAI(options.customModelParams);
+    // A `customModelParams.messages` override replaces the chat body's
+    // `messages`. Responses has no `messages` key and refuses one, so the
+    // override is what `input` is built from here.
+    const passedMessages = passthrough?.messages;
+    const overrideMessages = Array.isArray(passedMessages) ? (passedMessages as ChatMessage[]) : undefined;
+    // The override is the caller's own data: an entry that is no message object cannot be mapped, and is refused
+    // here as unmappable content instead of failing inside the mapper.
+    if (Array.isArray(passedMessages) && passedMessages.some((m: unknown) => m === null || typeof m !== 'object')) {
+      throw new OpenAIProviderError(
+        `OpenAI serves ${modelId} for this call only on /v1/responses, and its customModelParams.messages ` +
+          `holds an entry that is not a message object`,
+        'RESPONSES_UNMAPPABLE_CONTENT',
+      );
+    }
+    const sourceMessages = overrideMessages ?? messages;
+
+    const unmappable = sourceMessages.find((m) => !isResponsesMappableMessage(m));
     if (unmappable) {
       const partTypes = Array.isArray(unmappable.content)
         ? Array.from(new Set(unmappable.content.map((part) => String((part as { type?: unknown })?.type))))
@@ -2058,14 +2371,14 @@ export class OpenAIProvider implements IProvider {
     }
 
     const input: Array<Record<string, unknown>> = [];
-    for (const m of messages) {
+    for (const m of sourceMessages) {
       if (m.role === 'tool') {
         // Tool result → function_call_output paired by call_id.
         input.push({ type: 'function_call_output', call_id: m.tool_call_id, output: toResponsesInputContent(m.content) });
         continue;
       }
       if (m.role === 'user') {
-        input.push({ role: 'user', content: toResponsesInputContent(m.content) });
+        input.push({ role: 'user', content: toResponsesUserContent(m.content) });
         continue;
       }
       const text = flattenResponsesTextContent(m.content);
@@ -2088,7 +2401,13 @@ export class OpenAIProvider implements IProvider {
       input.push({ role: m.role, content: text });
     }
 
-    const payload: Record<string, unknown> = { model: modelId, input, store: false };
+    // Responses are stored by default; a call that does not set `store` keeps
+    // sending `store: false`.
+    const payload: Record<string, unknown> = {
+      model: modelId,
+      input,
+      store: typeof options.store === 'boolean' ? options.store : false,
+    };
     // A Responses-only model can be called without tools, and a
     // `reasoning: {}` or `tools: undefined` key has no meaning on the wire.
     if (requestHasFunctionTools(options.tools)) payload.tools = this.toResponsesTools(options.tools);
@@ -2101,25 +2420,46 @@ export class OpenAIProvider implements IProvider {
       payload.tool_choice = this.toResponsesToolChoice(options.toolChoice);
     }
     if (options.maxTokens !== undefined) {
-      payload.max_output_tokens = clampMaxOutputTokens(modelId, options.maxTokens) ?? options.maxTokens;
+      // Responses refuses a `max_output_tokens` under 16 with HTTP 400 ("Expected a value >= 16"; the reference lists
+      // `minimum: 16`), so a smaller cap is sent as 16.
+      const cap = clampMaxOutputTokens(modelId, options.maxTokens) ?? options.maxTokens;
+      payload.max_output_tokens = Math.max(cap, OPENAI_RESPONSES_MIN_OUTPUT_TOKENS);
     }
     if (options.userId !== undefined) payload.safety_identifier = options.userId;
     // presence/frequency penalties + stop are intentionally OMITTED — reasoning
     // models don't meaningfully use them and the orchestrator sets none;
     // temperature/top_p omitted (reasoning models reject them). See spec §D3.
+    // Responses takes no `stop`, no penalty and no message `name` (an input
+    // message is { content, role, phase, type }:
+    // https://developers.openai.com/api/reference/resources/responses/methods/create).
+    // A call that sets them is answered without them, and a debug line says so,
+    // as the chat path does when GPT-6 refuses `stop`.
+    if (options.stopSequences !== undefined) {
+      log.debug('llm.option_ignored', { provider: 'openai', reason: 'stop_sequences' });
+    }
+    if (options.presencePenalty !== undefined || options.frequencyPenalty !== undefined) {
+      log.debug('llm.option_ignored', { provider: 'openai', reason: 'penalties' });
+    }
+    if (sourceMessages.some((m) => m.role !== 'tool' && typeof m.name === 'string' && m.name.length > 0)) {
+      log.debug('llm.option_ignored', { provider: 'openai', reason: 'message_name' });
+    }
 
     // Typed prompt-cache / service-tier policy — same helper as the Chat
     // builder; customModelParams below keeps last-write precedence.
     this.applyCacheAndTierParams(payload, modelId, options);
 
-    {
-      // Strip OpenRouter routing controls, Gemini request fields and Anthropic's output_config; see openrouter-only-params.
-      // The /responses body rejects unknown top-level fields just like
-      // /chat/completions.
-      const passthrough = stripParamsForOpenAI(options.customModelParams);
-      if (passthrough) {
-        Object.assign(payload, passthrough);
-      }
+    if (passthrough) {
+      Object.assign(payload, passthrough);
+    }
+    if (overrideMessages) delete payload.messages;
+    // Chat keys Responses has no parameter for (`stop`, the penalties, `seed`,
+    // `n`, `logit_bias`, `logprobs`) come back with the merge above when
+    // customModelParams sets them. They are left off the body, each with the
+    // debug line a dropped option writes.
+    for (const [key, reason] of RESPONSES_UNSUPPORTED_CHAT_PARAMS) {
+      if (!(key in payload)) continue;
+      delete payload[key];
+      log.debug('llm.option_ignored', { provider: 'openai', reason });
     }
 
     // customModelParams is shared with the chat path, whose effort key is the
@@ -2147,6 +2487,11 @@ export class OpenAIProvider implements IProvider {
       if (typeof limit === 'number' && passedOutputLimit === undefined) {
         payload.max_output_tokens = limit;
       }
+    }
+    // The least `max_output_tokens` Responses takes holds for a limit that
+    // customModelParams set too, under a chat name or its own.
+    if (typeof payload.max_output_tokens === 'number' && payload.max_output_tokens < OPENAI_RESPONSES_MIN_OUTPUT_TOKENS) {
+      payload.max_output_tokens = OPENAI_RESPONSES_MIN_OUTPUT_TOKENS;
     }
     // Chat-only stream settings have no Responses counterpart.
     delete payload.stream_options;
@@ -2257,7 +2602,15 @@ export class OpenAIProvider implements IProvider {
     apiResponse: OpenAIAPITypes.ResponsesResponse,
     modelId: string
   ): ModelCompletionResponse {
-    const { text: assistantText, toolCalls, itemCount } = summarizeResponsesOutput(apiResponse.output);
+    // Its own usage, priced as its request, and that of the failed results the call sent before it, priced as theirs.
+    const usage = sumModelUsage(
+      retriedResponsesUsage.get(apiResponse),
+      apiResponse.usage ? this.mapResponsesUsage(apiResponse.usage, apiResponse.model ?? modelId) : undefined,
+    );
+    if (apiResponse.status === 'failed') {
+      throw responsesFailedError(apiResponse, usage);
+    }
+    const { text: assistantText, refusal, refused, toolCalls, itemCount } = summarizeResponsesOutput(apiResponse.output);
     const finishReason = responsesFinishReason(
       apiResponse.status,
       apiResponse.incomplete_details?.reason,
@@ -2276,17 +2629,21 @@ export class OpenAIProvider implements IProvider {
       // ABOVE the finishReason computation — so it threw before the code that
       // already knew how to express it could run, hard-erroring entire builds
       // over one budget-capped turn.
+      //
+      // The body goes in `details` with `usage` in the provider's form, its own
+      // and that of the failed results sent before it, so a caller meters the
+      // billed requests as it meters any other error's `details.usage`.
       throw new OpenAIProviderError(
         `OpenAI /responses returned no usable output (status: ${apiResponse.status ?? 'unknown'})`,
         'INVALID_RESPONSE',
         undefined,
         undefined,
         undefined,
-        apiResponse as unknown as Record<string, unknown>
+        { ...(apiResponse as unknown as Record<string, unknown>), ...(usage ? { usage } : {}) }
       );
     }
 
-    if (assistantText.length === 0 && toolCalls.length === 0) {
+    if (assistantText.length === 0 && toolCalls.length === 0 && !refused) {
       this.warnReasoningOnlyOutput(apiResponse);
     }
 
@@ -2294,7 +2651,7 @@ export class OpenAIProvider implements IProvider {
       id: apiResponse.id,
       object: 'chat.completion',
       created: apiResponse.created_at ?? Math.floor(Date.now() / 1000),
-      modelId: apiResponse.model ?? modelId,
+      ...responseModel(apiResponse.model, modelId),
       ...(typeof apiResponse.service_tier === 'string' ? { serviceTier: apiResponse.service_tier } : {}),
       choices: [{
         index: 0,
@@ -2303,12 +2660,10 @@ export class OpenAIProvider implements IProvider {
           content: assistantText.length > 0 ? assistantText : null,
           tool_calls: toolCalls.length > 0 ? toolCalls : undefined,
         },
-        finishReason,
+        ...withRefusal(finishReason, refusal, refused),
         logprobs: null,
       }],
-      usage: apiResponse.usage
-        ? this.mapResponsesUsage(apiResponse.usage, apiResponse.model ?? modelId)
-        : undefined,
+      usage,
     };
   }
 
@@ -2375,7 +2730,17 @@ export class OpenAIProvider implements IProvider {
             ? { reasoningText: c.message.reasoning_content } : {}),
           tool_calls: c.message.tool_calls,
         },
-        finishReason: c.finish_reason,
+        // An explicit refusal comes with an ordinary stop and no content; its message, an empty one included, is kept
+        // in `refusal`.
+        ...withRefusal(
+          c.finish_reason,
+          c.message.refusal,
+          chatRefused(
+            c.message.refusal ?? '',
+            typeof c.message.refusal === 'string',
+            (typeof c.message.content === 'string' && c.message.content.length > 0) || (c.message.tool_calls?.length ?? 0) > 0,
+          ),
+        ),
         logprobs: c.logprobs,
       })),
       usage: apiResponse.usage ? this.calculateUsage(apiResponse.usage, apiResponse.model) : undefined,
@@ -2386,15 +2751,21 @@ export class OpenAIProvider implements IProvider {
 
     /**
      * Maps an OpenAI API stream chunk to a ModelCompletionResponse chunk.
-     * Handles accumulation of tool calls.
+     * Handles accumulation of tool calls, and of the refusal message the
+     * model streams as `delta.refusal` pieces: each piece goes out as
+     * `refusalDelta`, and the chunk that carries the finish reason holds the
+     * whole message in `refusal`, beside that reason (`stop`, or `length`
+     * for a message the output cap cut off).
      * @private
      */
     private mapApiToStreamChunkResponse(
         apiChunk: OpenAIAPITypes.ChatCompletionStreamResponse,
-        accumulatedToolCalls: Map<number, { id?: string; type?: 'function'; function?: { name?: string; arguments?: string; } }>
+        accumulatedToolCalls: Map<number, { id?: string; type?: 'function'; function?: { name?: string; arguments?: string; } }>,
+        accumulatedRefusal: ChatStreamRefusal = { text: '', seen: false, answered: false },
     ): ModelCompletionResponse {
         const choice = apiChunk.choices?.[0];
         let responseTextDelta: string | undefined;
+        let refusalDelta: string | undefined;
         let toolCallsDeltas: ModelCompletionResponse['toolCallsDeltas'];
         let finalUsage: ModelUsage | undefined;
 
@@ -2434,7 +2805,19 @@ export class OpenAIProvider implements IProvider {
 
         if (choice?.delta?.content) {
             responseTextDelta = choice.delta.content;
+            accumulatedRefusal.answered = true;
         }
+
+        // A refusal string, an empty one included, says the answer is a refusal; its pieces go out as they come.
+        if (typeof choice?.delta?.refusal === 'string') {
+            accumulatedRefusal.seen = true;
+            if (choice.delta.refusal) {
+                refusalDelta = choice.delta.refusal;
+                accumulatedRefusal.text += refusalDelta;
+            }
+        }
+
+        if (choice?.delta?.tool_calls?.length) accumulatedRefusal.answered = true;
 
         if (choice?.delta?.tool_calls) {
             toolCallsDeltas = [];
@@ -2489,7 +2872,14 @@ export class OpenAIProvider implements IProvider {
                     }
                 })).filter(tc => tc.id && tc.function.name) : undefined, // Only include if valid
             },
-            finishReason: choice.finish_reason || null,
+            // The chunk that ends a refused answer holds the whole refusal message beside its finish reason.
+            ...(isFinal
+              ? withRefusal(
+                  choice.finish_reason || null,
+                  accumulatedRefusal.text,
+                  chatRefused(accumulatedRefusal.text, accumulatedRefusal.seen, accumulatedRefusal.answered),
+                )
+              : { finishReason: choice.finish_reason || null }),
             logprobs: choice.logprobs,
         };
 
@@ -2501,6 +2891,7 @@ export class OpenAIProvider implements IProvider {
             modelId: apiChunk.model,
             choices: [responseChoice],
             responseTextDelta,
+            ...(refusalDelta !== undefined ? { refusalDelta } : {}),
             ...(this.providerId === 'minimax' && choice.delta.reasoning_content !== undefined
               ? { reasoningTextDelta: choice.delta.reasoning_content } : {}),
             toolCallsDeltas,
@@ -2655,7 +3046,8 @@ export class OpenAIProvider implements IProvider {
    * @param [attempts] - The call's attempt count (`max`, the configured `maxRetries` when left out) and its
    *   report (`onAttempt`, called once for each attempt sent, with the answer of its last send). A
    *   {@link CountingAttemptBudget} authorizes each attempt before it is sent, so one past the count is refused
-   *   first; a key hop re-sends inside its attempt and is not counted.
+   *   first; a key hop re-sends inside its attempt and is not counted. `operationId`, the call's own id, goes in
+   *   the operation id header in place of one this request makes.
    * @returns {Promise<T | ReadableStream<Uint8Array>>} The API response or stream.
    * @throws {OpenAIProviderError} If the request fails after retries or for non-retryable errors;
    *   `REQUEST_ABORTED` when the caller's signal ends it.
@@ -2670,7 +3062,7 @@ export class OpenAIProvider implements IProvider {
     expectStream?: false,
     requestTimeoutOverride?: number,
     abortSignal?: AbortSignal,
-    attempts?: { max?: number; onAttempt?: (outcome: AttemptOutcome) => void },
+    attempts?: { max?: number; onAttempt?: (outcome: AttemptOutcome) => void; operationId?: string },
     keySource?: 'pool' | 'override' | 'oauth',
   ): Promise<T>;
   private async makeApiRequest(
@@ -2681,7 +3073,7 @@ export class OpenAIProvider implements IProvider {
     expectStream: true,
     requestTimeoutOverride?: number,
     abortSignal?: AbortSignal,
-    attempts?: { max?: number; onAttempt?: (outcome: AttemptOutcome) => void },
+    attempts?: { max?: number; onAttempt?: (outcome: AttemptOutcome) => void; operationId?: string },
     keySource?: 'pool' | 'override' | 'oauth',
   ): Promise<ReadableStream<Uint8Array>>;
   private async makeApiRequest<T = unknown>(
@@ -2692,7 +3084,7 @@ export class OpenAIProvider implements IProvider {
     expectStream: boolean = false,
     requestTimeoutOverride?: number,
     abortSignal?: AbortSignal,
-    attempts?: { max?: number; onAttempt?: (outcome: AttemptOutcome) => void },
+    attempts?: { max?: number; onAttempt?: (outcome: AttemptOutcome) => void; operationId?: string },
     keySource?: 'pool' | 'override' | 'oauth',
   ): Promise<T | ReadableStream<Uint8Array>> {
     const url = `${this.config.baseURL}${endpoint}`;
@@ -2715,9 +3107,10 @@ export class OpenAIProvider implements IProvider {
     if (this.config.organizationId) {
       headers['OpenAI-Organization'] = this.config.organizationId;
     }
-    // One operation id for the whole call: every attempt and key hop below sends this same value. It replaces a
-    // customHeaders entry of the same name in another case, which fetch would join with it into one field.
-    setOperationIdHeaders(headers, operationIdHeaders(this.config.operationIdHeader));
+    // One operation id for the whole call, the call's own when it names one: every attempt and key hop below sends
+    // this same value. It replaces a customHeaders entry of the same name in another case, which fetch would join with
+    // it into one field.
+    setOperationIdHeaders(headers, operationIdHeaders(this.config.operationIdHeader, attempts?.operationId));
 
     let lastError: Error = new OpenAIProviderError('Request failed after all retries.', 'MAX_RETRIES_REACHED');
 
@@ -2727,20 +3120,26 @@ export class OpenAIProvider implements IProvider {
     const allowed = attempts?.max ?? this.config.maxRetries!;
     if (!Number.isInteger(allowed) || allowed < 1) throw new RangeError('maxAttempts is a whole number, 1 or more');
     const budget = new CountingAttemptBudget({ maxAttempts: allowed, perAttempt: {} });
-    // Each attempt sent is reported once, with the status of its last send's answer, or with none when no answer came.
+    // Each attempt sent is reported once, with the status of its last send's answer, or with none when no answer came,
+    // and an error status with the tokens its body reported, which a later attempt's error would otherwise replace.
     let reported = -1;
-    const report = (attempt: number, status: number | null, ok: boolean): void => {
+    const report = (attempt: number, status: number | null, ok: boolean, usage?: unknown): void => {
       if (attempt === reported) return;
       reported = attempt;
       try {
-        attempts?.onAttempt?.({ attempt: attempt + 1, status, ok });
+        attempts?.onAttempt?.({ attempt: attempt + 1, status, ok, ...(usage !== undefined && usage !== null ? { usage } : {}) });
       } catch {
         // a caller's callback never ends the request
       }
     };
+    // The tokens of the /v1/responses results marked failed that were sent again: billed, and reported by no later
+    // answer, so they are added to the result the call returns or to the error it ends with.
+    const requestModel = typeof body?.model === 'string' ? body.model : '';
+    let retriedUsage: ModelUsage | undefined;
+    const ending = (error: Error): Error => this.withRetriedUsage(error, retriedUsage, requestModel);
     for (let attempt = 0; ; attempt++) {
       if (abortSignal?.aborted) {
-        throw new OpenAIProviderError('Request aborted by caller.', 'REQUEST_ABORTED');
+        throw ending(new OpenAIProviderError('Request aborted by caller.', 'REQUEST_ABORTED'));
       }
       try {
         await budget.authorize({ purpose: attempt === 0 ? 'initial' : 'retry' });
@@ -2799,7 +3198,7 @@ export class OpenAIProvider implements IProvider {
             if (kind !== 'quota') {
               // Every send of this attempt answered: the attempt is reported with its last answer, not as one that
               // got none (the catch below reports only an attempt not reported yet).
-              report(attempt, response.status, false);
+              report(attempt, response.status, false, keyErrorData?.usage);
               throw this.allKeysFailedError(keyErrorData?.error?.message, response.status, keyErrorData?.error?.type, keyErrorData?.error?.code ?? undefined);
             }
             break;
@@ -2807,7 +3206,7 @@ export class OpenAIProvider implements IProvider {
           if (++keyHops >= this.keyPool.size) break;
           const nextKey = this.keyPool.next();
           if (nextKey === '') {
-            report(attempt, response.status, false);
+            report(attempt, response.status, false, keyErrorData?.usage);
             throw this.allKeysFailedError();
           }
           currentKey = nextKey;
@@ -2817,10 +3216,13 @@ export class OpenAIProvider implements IProvider {
           response = await fetch(url, { ...requestOptions, headers: { ...headers } });
         }
         clearTimeout(timeoutId);
-        report(attempt, response.status, response.ok);
+        if (response.ok) report(attempt, response.status, true);
 
         if (!response.ok) {
           const errorData: OpenAIAPITypes.APIErrorResponse = keyErrorData ?? (await response.json().catch(() => ({})));
+          // Reported once its body is read, so the attempt carries the tokens the body says it billed; a body that
+          // parsed to null is still reported with its status.
+          report(attempt, response.status, false, (errorData as OpenAIAPITypes.APIErrorResponse | null)?.usage);
           const errorMessage = errorData.error?.message || `HTTP error ${response.status}: ${response.statusText}`;
           const errorType = errorData.error?.type;
           const errorCode = errorData.error?.code;
@@ -2858,14 +3260,50 @@ export class OpenAIProvider implements IProvider {
           throw lastError; // If not explicitly handled for retry, throw
         }
 
-        if (fromPool && this.keyPool?.has(currentKey)) this.keyPool.markSuccess(currentKey, attemptStartedAt);
         if (expectStream) {
+          if (fromPool && this.keyPool?.has(currentKey)) this.keyPool.markSuccess(currentKey, attemptStartedAt);
           if (!response.body) {
             throw new OpenAIProviderError('Expected a stream response but body was null.', 'STREAM_BODY_NULL');
           }
           return response.body;
         }
-        return (await response.json()) as T;
+        const answer = (await response.json()) as T;
+        // A /v1/responses result marked `failed` with a retryable error code (`server_error`, `rate_limit_exceeded`,
+        // `vector_store_timeout`) comes with a 200: it is sent again while the call has attempts left, as a 5xx is. The
+        // last one is returned, and the mapper throws its RESPONSES_FAILED. Its usage, priced as the request it was, is
+        // added to what the call returns or ends with (`retriedUsage`).
+        const failedStatus = endpoint === '/responses' ? retryableFailedResponseStatus(answer) : undefined;
+        const pooled = fromPool && this.keyPool?.has(currentKey) === true;
+        // A result throttled in its body is the key's 429: the key rests as a 429 rests it, and is never marked a
+        // success. Any other answer marks its key a success once its body has been read.
+        if (pooled && failedStatus === 429) {
+          if (this.keyPool!.size > 1) {
+            const kind = classifyKeyFailure(429, JSON.stringify(answer)) ?? 'quota';
+            this.keyPool!.markFailed(currentKey, kind, { status: 429, at: attemptStartedAt });
+          }
+        } else if (pooled) {
+          this.keyPool!.markSuccess(currentKey, attemptStartedAt);
+        }
+        if (failedStatus !== undefined && !last) {
+          const failed = answer as OpenAIAPITypes.ResponsesResponse;
+          if (failed.usage) retriedUsage = sumModelUsage(retriedUsage, this.mapResponsesUsage(failed.usage, failed.model ?? requestModel));
+          lastError = responsesFailedError(failed, undefined);
+          // The retry of a throttled result goes out with the key the pool draws next: a usable one, or, when every
+          // key is resting, the one whose rest ends soonest, the key just rested among them.
+          if (pooled && failedStatus === 429 && this.keyPool!.size > 1) {
+            const nextKey = this.keyPool!.next();
+            if (nextKey !== '') {
+              currentKey = nextKey;
+              headers['Authorization'] = `Bearer ${currentKey}`;
+            }
+          }
+          const waitMs = computeRetryBackoffMs(attempt);
+          log.warn('llm.retry', { provider: 'openai', status: failedStatus, attempt: attempt + 1, waitMs });
+          await waitForRetry(waitMs, abortSignal);
+          continue;
+        }
+        if (retriedUsage && answer && typeof answer === 'object') retriedResponsesUsage.set(answer, retriedUsage);
+        return answer;
 
       } catch (error: unknown) {
         clearTimeout(timeoutId);
@@ -2874,10 +3312,10 @@ export class OpenAIProvider implements IProvider {
         if (sent) report(attempt, null, false);
         // A caller abort ends the request here; it is not a timeout to retry.
         if (abortSignal?.aborted) {
-          throw new OpenAIProviderError('Request aborted by caller.', 'REQUEST_ABORTED');
+          throw ending(new OpenAIProviderError('Request aborted by caller.', 'REQUEST_ABORTED'));
         }
         if (error instanceof OpenAIProviderError) { // If already our custom error, re-throw if not retryable
-             if (error.code === 'API_CLIENT_ERROR' || error.code === 'ALL_KEYS_FAILED') throw error;
+             if (error.code === 'API_CLIENT_ERROR' || error.code === 'ALL_KEYS_FAILED') throw ending(error);
              lastError = error;
         } else if (error instanceof Error && error.name === 'AbortError') {
           lastError = new OpenAIProviderError(`Request timed out after ${effectiveTimeout}ms.`, 'REQUEST_TIMEOUT', undefined, undefined, undefined, error);
@@ -2904,16 +3342,58 @@ export class OpenAIProvider implements IProvider {
     }
     // For network errors, replace the cryptic cause chain with a clean message
     if (lastError instanceof OpenAIProviderError && lastError.code === 'NETWORK_ERROR') {
-      throw new OpenAIProviderError(
+      throw ending(new OpenAIProviderError(
         redactUrlSecrets(
           `Network error: unable to reach ${this.config.baseURL}. Check your internet connection.`,
           this.config.baseURL,
           [apiKey],
         ),
         'NETWORK_ERROR',
-      );
+      ));
     }
-    throw lastError; // Throw the last encountered error after all retries
+    throw ending(lastError); // Throw the last encountered error after all retries
+  }
+
+  /**
+   * `error` with the usage of the `/v1/responses` results marked failed that the call sent again (`retried`, each
+   * priced as the request it was) added to the usage it reports in `details.usage`, in the provider's form, so a
+   * caller meters them as it meters the error's own: an error body's own usage is priced alone and added. Its other
+   * details are kept (a cause that is not a plain object goes under `cause`). Without such usage, or for an error that
+   * is not this provider's, `error` itself.
+   * @private
+   */
+  private withRetriedUsage(error: Error, retried: ModelUsage | undefined, model: string): Error {
+    if (!retried || !(error instanceof OpenAIProviderError)) return error;
+    const details = error.details;
+    const plain = details !== null && typeof details === 'object' && !(details instanceof Error) && !Array.isArray(details);
+    const own = plain ? this.usageOfErrorBody((details as { usage?: unknown }).usage, model) : undefined;
+    const usage = sumModelUsage(retried, own);
+    const withUsage = new OpenAIProviderError(
+      error.message,
+      error.code,
+      error.openaiErrorCode,
+      error.openaiErrorType,
+      error.httpStatus,
+      plain ? { ...(details as Record<string, unknown>), usage } : details === undefined ? { usage } : { cause: details, usage },
+    );
+    withUsage.stack = error.stack;
+    return withUsage;
+  }
+
+  /**
+   * An error body's usage priced as its request: the Responses spelling (`input_tokens`), the Chat Completions one
+   * (`prompt_tokens`), or the provider's form as it is; undefined for anything else.
+   * @private
+   */
+  private usageOfErrorBody(usage: unknown, model: string): ModelUsage | undefined {
+    if (!usage || typeof usage !== 'object') return undefined;
+    const wire = usage as Record<string, unknown>;
+    const counted = (...keys: string[]): boolean => keys.some((key) => typeof wire[key] === 'number');
+    if (counted('input_tokens', 'output_tokens')) return this.mapResponsesUsage(usage as OpenAIAPITypes.ResponsesUsage, model);
+    if (counted('prompt_tokens', 'completion_tokens')) {
+      return this.calculateUsage(usage as { prompt_tokens: number; completion_tokens: number; total_tokens: number }, model);
+    }
+    return counted('promptTokens', 'completionTokens', 'totalTokens') ? (usage as ModelUsage) : undefined;
   }
 
   /**
@@ -3009,13 +3489,13 @@ export class OpenAIProvider implements IProvider {
         // A read that fails because the caller aborted is the abort, not a stream error.
         if (abortSignal?.aborted) return;
         const message = error instanceof Error ? error.message : 'Stream parsing error';
-        log.error('llm.stream_failed', { provider: 'openai', ...errorFields(error) });
+        log.error('llm.stream_failed', { provider: 'openai', ...listedErrorFields(error) });
         throw new OpenAIProviderError(message, 'STREAM_PARSING_ERROR', undefined, undefined, undefined, error);
     } finally {
       abortSignal?.removeEventListener('abort', cancelOnAbort);
       // Ensure stream is closed if `break` or `return` is called within the generator
       if (!reader.closed) {
-          await reader.cancel().catch(err => log.warn('llm.stream_cancel_failed', { provider: 'openai', ...errorFields(err) }));
+          await reader.cancel().catch(err => log.warn('llm.stream_cancel_failed', { provider: 'openai', ...listedErrorFields(err) }));
       }
       // console.log("OpenAIProvider: SSE Stream parsing finished.");
     }

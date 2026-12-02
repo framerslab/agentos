@@ -525,7 +525,7 @@ All under [`src/cognition/memory/io/tools/`](https://github.com/framerslab/agent
 ## Import and Export
 
 
-> The Memory I/O subsystem exports to four formats and imports from six. The SQLite and JSON exports carry the whole brain: JSON holds traces, graph rows, documents, chunks, images, conversations, and messages. Markdown and Obsidian exports carry the active traces only. Trace deduplication is on by default on import.
+> The Memory I/O subsystem exports to four formats and imports from six. The SQLite and JSON exports carry the whole brain: JSON holds traces, graph rows, documents, chunks, images, conversations, messages, the registry of conversation scopes and each subject's wiki pages. Markdown and Obsidian exports carry the active traces only. Trace deduplication is on by default on import.
 
 
 ### Overview
@@ -542,7 +542,7 @@ All operations are available via the `Memory` facade API.
 
 ### SQLite (One Brain, Every Table)
 
-The highest-fidelity export. Writes the brain's own rows of every portable table into a new SQLite file: traces with their embeddings, the knowledge graph, documents and chunks, conversations and messages, the consolidation log and the rest. It runs from a SQLite or a Postgres brain alike. A database can hold several brains, and the file holds this brain's rows only.
+The highest-fidelity export. Writes the brain's own rows of every portable table into a new SQLite file: traces with their embeddings, the knowledge graph, documents and chunks, conversations and messages, the consolidation log and the rest, with the registry of conversation scopes (`memory_scopes`), each subject's wiki pages (`memory_pages`) and the owner of each agent's older memory (`memory_legacy_owner`, see [Memory storage](memory/MEMORY_STORAGE.md)). It runs from a SQLite or a Postgres brain alike. A database can hold several brains, and the file holds this brain's rows only.
 
 ```ts
 await mem.export('./backup.sqlite', { format: 'sqlite' });
@@ -555,7 +555,7 @@ await mem.export('./backup.sqlite', { format: 'sqlite' });
 
 ### JSON (Programmatic)
 
-A single structured JSON document containing the full portable brain payload. Designed for programmatic consumption, browser-safe transfer, and cross-runtime restore.
+A single structured JSON document containing the full portable brain payload, with the registry of conversation scopes (`scopes`, each with its compile watermark) and each subject's wiki pages (`pages`, each listing its chunks among `traces`). Designed for programmatic consumption, browser-safe transfer, and cross-runtime restore. Its rows are read from one consistent view of the database, as the SQLite export's are, so a page rewritten while the export reads comes out with its chunks or not at all. Its import brings the scopes and the pages back by the rules of the SQLite import ([Memory storage](memory/MEMORY_STORAGE.md#export-and-backup)).
 
 ```ts
 await mem.export('./memories.json', { format: 'json' });
@@ -685,7 +685,7 @@ User prefers TypeScript over Python
 
 ### SQLite
 
-Merges one brain's SQLite file into the current brain. The importer reads the rows of the one brain the file holds: a file whose rows carry several brain ids imports nothing, and `errors` names the ids. A SQLite export holds one brain, so export each brain and import its file. A file older than the `brain_id` column holds one brain, and every row of it is read. A source trace is not inserted when a trace of the same scope and scope id in the brain has the same `content` or carries the content's SHA-256 as its `import_hash` or `content_hash`: its tags are unioned into that trace, which keeps the newer `created_at`, and the row counts as skipped. Once the import has committed, the importer rebuilds the brain's full-text index, once, when it inserted a trace or a merge changed a trace's tags (on Postgres, the `_tsv` column of the brain's own rows), so `memory_search` finds the imported traces, and a trace by a merged tag. Knowledge nodes are matched by label and type, edges by source, target and type. A trace's episodic copy comes in with its trace alone: the copy of a source trace merged into a trace the brain holds, or written under another id because its id names another trace, is not imported, nor are the edges that name it. A trace's memory-graph node (`type` `memory_graph`, whose id is its trace's) comes in with its trace alone and under that id: the node of a source trace merged into a trace of another id, written under a new id or not written, or of a trace the brain does not hold, is skipped, and so are the edges that name it; a node the brain holds under that id is its duplicate. So no node the import writes stands for a trace the brain does not hold, and an export imported into the brain it came from adds no memory-graph node.
+Merges one brain's SQLite file into the current brain. The importer reads the rows of the one brain the file holds: a file whose rows carry several brain ids, the rows of its scope registry and its wiki pages among them, imports nothing, and `errors` names the ids. A file that holds `memory_scopes` or `memory_pages` and whose rows of either cannot be read imports nothing, and `errors` says which table. A SQLite export holds one brain, so export each brain and import its file. A file older than the `brain_id` column holds one brain, and every row of it is read. A source trace is not inserted when a trace of the same scope and scope id in the brain has the same `content` or carries the content's SHA-256 as its `import_hash` or `content_hash`: its tags are unioned into that trace, which keeps the newer `created_at`, and the row counts as skipped. A chunk of a wiki page (a trace tagged `wiki`) is never that trace: a message of the same text comes in as a trace of its own, so the page's next rewrite, which deletes its chunks, leaves it. Once the import has committed, the importer rebuilds the brain's full-text index, once, when it inserted a trace or a merge changed a trace's tags (on Postgres, the `_tsv` column of the brain's own rows), so `memory_search` finds the imported traces, and a trace by a merged tag. Knowledge nodes are matched by label and type, edges by source, target and type. A trace's episodic copy comes in with its trace alone: the copy of a source trace merged into a trace the brain holds, or written under another id because its id names another trace, is not imported, nor are the edges that name it. A trace's memory-graph node (`type` `memory_graph`, whose id is its trace's) comes in with its trace alone and under that id: the node of a source trace merged into a trace of another id, written under a new id or not written, or of a trace the brain does not hold, is skipped, and so are the edges that name it; a node the brain holds under that id is its duplicate. So no node the import writes stands for a trace the brain does not hold, and an export imported into the brain it came from adds no memory-graph node.
 
 ```ts
 const result = await mem.importFrom('./backup.sqlite', { format: 'sqlite' });
@@ -760,6 +760,46 @@ content,type,tags
 
 A row's scope id is its `metadata` cell's `scopeId`, else its `scope_id` cell, which is then written into the metadata too. The `metadata` cell is read before the duplicate check: a cell that is not valid JSON, or whose JSON is not an object (an array or `null`, say), makes the row an error, listed in `errors` and not imported, even when a trace of the same scope already holds the row's text.
 
+
+### One person's memory
+
+`await agent.exportUserMemory(userId)` on a `souledAgent()` returns that person's conversation traces (id, time, speaker, text, tags) and compiled pages (id, summary, updated, sources, body) as one JSON object. It reads the person's own scope alone: operator pages, other people's memory and a `gmi()` session's history are not in it. A person the store has forgotten gets an export that holds nothing of them: no `policyDays`, and `profiling.sentiment` `'off'`. The export reads after the memory writes of the person's turns already sent, so a turn whose `send()` resolved before the call is in it.
+
+The same object holds:
+
+| Field | What it holds |
+|---|---|
+| `provided.messages` | The person's own messages (id, time, text), oldest first; none of the agent's replies, and no message a host filed under the person's key for another user (`turnUserId`), which `traces` and `held.traces` list. |
+| `held.traces` | Each trace with its speaker, text, tags, entities, `filedBy` (`'soul'` for a trace the souled agent's own memory filed, `'mind'` for one its GMI filed), emotional context (valence, arousal, dominance, intensity, mood: zeros and `neutral` where none was stored, and for a trace the GMI stored neutral, which is every one unless you set `emotionalStamp: 'mood'`, zeros and `neutral` with an arousal of 0.5, the middle of its 0 to 1 scale), `encodingStrength`, `stability`, `retrievalCount` and `lastAccessedAt`. |
+| `held.graphLinks` | The memory graph's links whose two ends are both the person's traces (`from`, `to`, `type`, `weight`). A link to another person's trace is left out. |
+| `held.pages` | The person's compiled pages, as `pages`. |
+| `held.learner` | The person's learned state, when the agent runs a learning layer. |
+| `held.legacyGmiStore` | With a passed GMI `memory.store` attached on `runtime: 'gmi'`: the person's live traces there (id, time, speaker where the trace's tags name one, text), the rows a deletion removes. Their own messages among them are in `provided.messages` too. |
+| `held.archivedOriginals`, `held.typedFacts`, `held.restoreCopies` | The verbatim originals an archive keeps of the person's traces, the typed facts extracted from them (none: a souled agent extracts none), and the corrections whose text a second copy keeps, each with its `text` when the store holds no trace of it (a restore took it and filing it again has not succeeded yet). |
+| `recipients` | `agent.recipients()`: the agent's own configured and recorded routes for a person's text, agent-wide. Destinations your tools, hooks, guards or reranker callbacks call are yours to add to your own recipient notice. |
+| `retention` | The agent's period for the person's traces (`'none'` without `retention`), and `policyDays`, the shortest `retentionDays` your `memoryPolicy` answered for the person in this process. |
+| `profiling` | `sentiment`: whether the person's messages are scored for sentiment (on `runtime: 'gmi'` with sentiment on, as your policy's latest answer for the person leaves it); `moodStamps`: how many held traces carry an emotional context other than a neutral one; a trace stored with no emotional context, or with the neutral state above, is not counted. |
+| `unread` | Each store the export could not read (`store`, and `reason` with the error's kind and never its text). That store's part of the export is left empty, never half filled, one `memory.export_unread` line names the store, and the rest of the export is still returned. A tombstone ledger that cannot be read (`tombstone ledger`) leaves every part of the person empty, with no `policyDays` and `profiling.sentiment` `'off'`: the export cannot tell whether they were forgotten. A tombstone copy whose kept corrections cannot be read (`tombstone copy`) leaves `held.restoreCopies` empty and the rest filled. |
+
+`await agent.correctUserMemory(userId, { traceIds, text })` deletes each page built from a named trace and has the next compile rebuild it from the traces that are left, files `text` as a trace tagged `correction` (when the person's memory already holds `text` word for word, that trace is the correction: it is tagged `correction` and kept, even when it is one of the named traces), deletes the named traces for good, and writes the vector index again and empties the store's write-ahead log, so neither file keeps the deleted words. With no `text` (`{ traceIds }`) it does the same and files nothing: the named memories are deleted with no replacement. Before any named trace is deleted, the corrected text is kept in the tombstones' second copy under the id of its trace, and each named trace is recorded as deleted in both copies of the ledger: every open and every `applyTombstones()` deletes a recorded trace a restore of the store brought back, with each page built from it, and files a kept correction a restore took away, under its id and time. A write to the copy that fails rejects the call before any named trace is recorded or deleted; the pages built from them may be deleted by then, and the next compile builds them again. The named traces go last: a call that fails partway is finished by the same call made again, which owns a trace it recorded as deleted while the trace's row sits under the person's key, and by the next open or `applyTombstones()`. An index rewrite or a checkpoint that fails does not fail the call; one `memory.erasure_unfinished` line says so, and the next deletion, sweep or `applyTombstones()` runs it. It rejects, and changes nothing, when any id is not one of that person's live traces; the rejection gives a count and no id, and one `memory.write_refused` line (`reason: 'foreign_trace'`) says so. A `text` that is passed and is not a non-empty string rejects with a `TypeError`.
+
+On `runtime: 'gmi'` with cognitive memory on, the named traces go through the agent's mind first, whichever side filed them: each trace's graph records go while its row still names them, the mind then deletes the rows with what it keeps of each (its cached copy, its vector, its graph node and its archived original), the store's own delete reaches the rest, and the traces leave the working memory of the person's open sessions, whose slots hold a trace's id and no words. The slots go again once a turn of the session that was running has ended, since its recall can focus a trace it ranked before the delete. A delete in the mind that fails rejects the call; the same call made again, the next open or `applyTombstones()` finishes it, and the re-application at each open deletes a recorded trace through the mind too and drops it from the person's open sessions. Once the mind has deleted every named row, a failure of the store's own delete does not fail the call: what the store still owes those traces is its indexes, which the call writes again. The correction itself carries no mark of the mind: it is a trace of the soul's own memory, which the provider recalls.
+
+The call resolves with `deleted` (the traces), `pagesDeleted`, `recipients` (the list `agent.recipients()` returns, read before anything is changed; the call sends those recipients nothing) and, for a correction, `correctionTraceId`, the id of the correction's trace. A deletion with no `text` has no `correctionTraceId`.
+
+A session turn of the person that was running when the call changed their memory does not file its reply, which can restate what the turn recalled before the change: the turn's `memoryWrite` names the reply `skipped` with `reason: 'corrected'`, and one `memory.write_refused` line (`reason: 'corrected'`) says so. What the person said in that turn is filed. The agent counts the call once every named id has passed the ownership check and again when its change has settled, so a turn that began while the call was deleting keeps its reply out, a call that then fails partway keeps such a reply out too, and a call it rejected whole does not.
+
+```ts
+const doc = await agent.exportUserMemory('user-42');
+const wrong = doc.traces.find((trace) => trace.text.includes('LARK-7'))!;
+await agent.correctUserMemory('user-42', { traceIds: [wrong.id], text: 'My canary is WREN-9.' });
+
+// With no text, the trace is deleted and nothing is filed in its place.
+const stale = doc.traces.find((trace) => trace.text.includes('KITE-4'))!;
+await agent.correctUserMemory('user-42', { traceIds: [stale.id] });
+```
+
+Outside a souled agent, `exportSubjectMemory()` and `correctSubjectMemory()` (in `userMemoryExport.ts`) take the store, its page stores and the subject.
 
 ### SHA-256 Deduplication
 
@@ -870,3 +910,4 @@ All under [`src/cognition/memory/io/`](https://github.com/framerslab/agentos/tre
 | `SqliteImporter.ts` | Merge of one brain's SQLite file, with dedup + tag union |
 | `ChatGptImporter.ts` | ChatGPT `conversations.json` parser |
 | `CsvImporter.ts` | CSV import with required `content` column |
+| `userMemoryExport.ts` | One person's memory as JSON, and a correction of it |

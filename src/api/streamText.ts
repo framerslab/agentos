@@ -51,8 +51,9 @@ import {
 } from './generateText.js';
 import { ContextWindowExceededError } from '../core/llm/providers/errors/ContextWindowExceededError.js';
 import { checkContextFit } from './runtime/contextWindowFit.js';
-import { asSpendBudget, assertCallWithinBudget, costOfUsageUSD, promptCharsOf } from './runtime/spendBudget.js';
+import { asSpendBudget, costOfUsageUSD, holdCall, withReservation, type HelperCall } from './runtime/spendBudget.js';
 import { isCallerStop, markHookStop } from './runtime/callerStop.js';
+import { guardedStreamText, refusalGuardEnd, type TextGuardrailReport } from './runtime/textGuardrails.js';
 import type { CacheDiagnostics } from '../core/llm/providers/IProvider.js';
 import { toProviderReplayMessage } from './sessionTranscript.js';
 import type { ModelRouteParams } from '../core/llm/routing/IModelRouter.js';
@@ -62,7 +63,7 @@ import { StreamingReconstructor } from '../core/llm/streaming/StreamingReconstru
 import { globalLLMProviderHealth } from '../core/safety/LLMProviderHealthRegistry.js';
 import { recordAgentOSTurnMetrics, startAgentOSSpan } from '../safety/evaluation/observability/otel.js';
 import { moduleLogger } from '../core/logging/loggerFactory.js';
-import { errorFields, providerName } from '../core/logging/events.js';
+import { listedErrorFields, providerName, safePath } from '../core/logging/events.js';
 import { isCallMask } from './runtime/pool/redact.js';
 import { createContentSafeConsole } from '../core/logging/contentSafeConsole.js';
 
@@ -121,6 +122,7 @@ function addTokenUsage(target: TokenUsage, add: TokenUsage): void {
   if (add.inclusiveInputTokens !== undefined) {
     target.inclusiveInputTokens = (target.inclusiveInputTokens ?? 0) + add.inclusiveInputTokens;
   }
+  if (add.completionTokensEstimated) target.completionTokensEstimated = true;
 }
 
 /**
@@ -278,6 +280,51 @@ export interface StreamTextResult {
    */
   fallback?: Promise<FallbackSignal | undefined>;
   /**
+   * With `guards`: resolves when the stream ends to what each stage's guards answered. After a stop it is the report
+   * the error part carries. Unset on a call without `guards`.
+   */
+  guardReport?: Promise<TextGuardrailReport | undefined>;
+  /**
+   * On a `gmi()` or `agent({ runtime: 'gmi' })` session's `stream()` with
+   * cognitive memory: the recall capture of the turn's memory assembly, as
+   * `GenerateTextResult.memoryRecall` carries it on `send()`. Resolves when the
+   * stream ends, also when the turn fails after its memory assembly (the
+   * record is that assembly's), to `undefined` when the turn assembled no
+   * memory block or `memory.recall.capture` is `'off'`. Unset on
+   * `streamText()` and on the default runtime.
+   */
+  memoryRecall?: Promise<import('../cognition/memory/retrieval/recall/capture.js').MemoryRecallCapture | undefined>;
+  /**
+   * On a GMI session's `stream()` with `memory.recall.capture: 'metadata+text'`,
+   * the memories shown to the model, as `GenerateTextResult.memoryShown`
+   * reports them on `send()`. Resolves when the stream ends, with an empty
+   * list when no recalled items were shown.
+   */
+  memoryShown?: Promise<import('./runtime/memoryWriteRecord.js').MemoryShownItem[]>;
+  /**
+   * On a `gmi()` or `agent({ runtime: 'gmi' })` session's `stream()`: the
+   * conversation history the turn's requests left out to fit the prompt
+   * engine's history budget, as `GenerateTextResult.historyOmitted` reports it
+   * on `send()`. Resolves when the stream ends, to `undefined` when every
+   * request carried the whole history or the turn ended before the GMI
+   * returned its output. Unset on `streamText()` and on the default runtime.
+   */
+  historyOmitted?: Promise<import('../core/llm/IPromptEngine.js').PromptHistoryOmission | undefined>;
+  /**
+   * On a session's `stream()` of an agent whose memory provider observes its
+   * turns: the record of the turn's memory writes, as
+   * `GenerateTextResult.memoryWrite` carries it on `send()`. It settles after
+   * the stream has ended and its writes have, and never rejects. A stream
+   * that ended in an error or that its `abortSignal` stopped, and one whose
+   * input a guard replaced, or rewrote on the default runtime, is not filed:
+   * its record has no entry. On `runtime: 'gmi'` a rewritten turn is filed
+   * with the rewritten text. On the default
+   * runtime a stream runs once it is read, so the record of a stream nobody
+   * reads does not settle. Unset on `streamText()`, on a one-shot `stream()`,
+   * and on an agent with no observing memory provider.
+   */
+  memoryWrite?: Promise<import('./runtime/memoryWriteRecord.js').MemoryWriteRecord>;
+  /**
    * Resolves to the reason the FINAL model step stopped emitting, on the
    * same cadence as {@link usage} (when the stream completes):
    *
@@ -290,6 +337,11 @@ export interface StreamTextResult {
    *   final text (maxSteps exhaustion).
    * - `'error'` — the stream emitted an `error` part.
    *
+   * An answer the model refused keeps the reason it reports here (`'stop'`,
+   * or `'length'` when the output cap cut the refusal message off);
+   * {@link refusal} resolves to the message, and the text stream carried
+   * none of it.
+   *
    * Historically the streaming surface discarded the provider's reason
    * and fabricated `'stop'`; the provider layer always had it (final
    * chunk `choices[0].finishReason`; Anthropic maps `max_tokens` →
@@ -297,10 +349,22 @@ export interface StreamTextResult {
    * early abandonment too, so awaiting it after a partial consume does
    * not hang. On a stream the consumer abandoned it does not say why the
    * stream ended: it reports the latest step that finished. The
-   * prompt-shim tool-emulation path reports `'stop'` (its internal calls
-   * do not thread per-step reasons).
+   * prompt-shim tool-emulation path reports `'length'` when the output cap
+   * cut off the reply that ended it, and `'stop'` otherwise (its internal
+   * calls do not thread any other per-step reason).
    */
   finishReason: Promise<StreamFinishReason>;
+  /**
+   * The model's refusal message when the final step declined the request
+   * with one (OpenAI's refusal): resolves with {@link finishReason}, to the
+   * whole message (possibly the empty string) when that is `'stop'`, to the
+   * piece that came when the output cap cut the message off (`'length'`),
+   * and to `undefined` when the model did not refuse or the stream ended on
+   * an error. The message never goes out as a `text` part. Read this promise
+   * to tell a refusal from an empty answer. Set by `streamText()`; other
+   * surfaces that return this shape may leave it unset.
+   */
+  refusal?: Promise<string | undefined>;
   /**
    * Cache-diagnostics verdict of the FINAL step (Anthropic beta; see
    * {@link GenerateTextOptions.cacheDiagnostics}). Resolves when the stream
@@ -325,20 +389,24 @@ function buildHelperToolExecutionContext(
   runId: string,
   stepIndex: number,
   correlationId?: string,
+  callerUser?: GenerateTextOptions['_callerUser'],
 ): ToolExecutionContext {
   return {
     gmiId: `${source}:${runId}`,
     personaId: `${source}:persona`,
     userContext: {
-      userId: 'system',
+      // The session's user when an agent made the call; a direct call has none, and tools read `system` as no user.
+      userId: callerUser?.userId ?? 'system',
+      ...(callerUser ? { memorySubject: callerUser.subject } : {}),
       source,
     },
     correlationId: correlationId ?? `${source}:tool:${stepIndex + 1}:${randomUUID()}`,
     sessionData: {
-      sessionId: `${source}:${runId}`,
+      sessionId: callerUser?.sessionId ?? `${source}:${runId}`,
       source,
       stepIndex,
     },
+    ...(callerUser?.providerUserId !== undefined ? { callerTurn: { providerUserId: callerUser.providerUserId } } : {}),
   };
 }
 
@@ -373,6 +441,8 @@ function formatPlanForPrompt(plan: Plan): string {
  * ```
  */
 export function streamText(opts: GenerateTextOptions): StreamTextResult {
+  // A call with guards runs its input and output stages once, around every leg (runtime/textGuardrails).
+  if (opts.guards && !opts.__guardRun) return guardedStreamText(opts, streamText);
   // One budget instance for the whole stream: every options object built from
   // `opts` below (a fallback hop) carries it, so each hop is charged to the
   // same budget.
@@ -426,9 +496,23 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
   // path plus the generator's finally (belt-and-suspenders for early
   // abandonment); Promise semantics make later settles no-ops, so the
   // most specific settle wins.
+  // The finish reason the stream settled on, the first settle's (the usage
+  // event and the root span report it).
+  let settledFinishReason: StreamFinishReason | undefined;
   const finishReasonPromise = new Promise<StreamFinishReason>((r) => {
-    resolveFinishReason = r;
+    resolveFinishReason = (reason) => {
+      settledFinishReason ??= reason;
+      r(reason);
+    };
   });
+  // The refusal message of the step (or fallback leg) that ended the stream,
+  // set before the finish reason settles: a whole one (finish reason 'stop')
+  // or the piece the output cap cut off ('length'). Set only when the model
+  // refused, so it is also the call's "was refused" flag. The refusal
+  // promise follows the finish reason, so every terminal path settles both;
+  // a stream that ended on an error has none.
+  let finalRefusal: string | undefined;
+  const refusalPromise = finishReasonPromise.then((reason) => (reason === 'error' ? undefined : finalRefusal));
   // The failover trail, settled at every terminal and in the generator's
   // finally (first settle wins): who answered, and every hop tried.
   let resolveFallback: (v: FallbackSignal | undefined) => void;
@@ -737,7 +821,7 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
       // thinking fields (see toProviderReplayMessage).
       if (opts.messages)
         for (const m of opts.messages) messages.push(toProviderReplayMessage(m));
-      if (opts.prompt) messages.push({ role: 'user', content: opts.prompt });
+      if (opts.prompt || (opts.prompt === '' && opts.__emptyPrompt)) messages.push({ role: 'user', content: opts.prompt });
 
       rootSpan?.setAttribute('agentos.api.tool_count', tools.length);
 
@@ -828,6 +912,8 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
             ...(opts.customModelParams !== undefined ? { customModelParams: opts.customModelParams } : {}),
             // The planning call's usage report counts into `usage` too.
             ...(opts.__onUsageReport ? { onUsageReport: opts.__onUsageReport } : {}),
+            // The planning request carries the caller's messages, so it takes the call's `store` too.
+            ...(typeof opts.store === 'boolean' ? { store: opts.store } : {}),
           },
           usage,
           budget ? { budget, providerId: resolved.providerId, what: 'stream_text.plan' } : undefined,
@@ -871,6 +957,15 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
           onBeforeToolExecution: opts.onBeforeToolExecution,
           hookErrors: opts.hookErrors,
           approvalGate: opts.__approvalGate,
+          // The guards of the call judge each parsed call before the hook.
+          // A caller's abort while the guards were judging ends the round before any tool runs.
+          judgeToolCall: opts.__guardRun
+            ? async (call) => {
+                const refusal = await opts.__guardRun!.judgeToolCall(call);
+                opts.abortSignal?.throwIfAborted();
+                return refusal;
+              }
+            : undefined,
           // A seat's mask reaches the shim's tool errors too, and a successful
           // output passes the listed values alone.
           maskToolError: opts.__maskError ? maskToolText : undefined,
@@ -889,10 +984,10 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
               shimSendChecked = true;
               assertFitsContextWindow({ messages: msgs });
             }
-            if (budget) assertCallWithinBudget(budget, resolved, promptCharsOf(msgs), opts.maxTokens, 'stream_text.shim');
+            const shimCall: HelperCall = { what: 'stream_text.shim', route: resolved, messages: msgs, maxTokens: opts.maxTokens, options: opts, onAttempt: opts.onAttempt, abortSignal: opts.abortSignal };
             // provider is guaranteed non-undefined by the `if (!provider) throw`
             // guard above; the closure just loses TS's flow-narrowing.
-            const r = await provider!.generateCompletion(resolved.modelId, msgs as any, {
+            const r = await withReservation(budget, shimCall, (held) => provider!.generateCompletion(resolved.modelId, msgs as any, {
               temperature: opts.temperature,
               maxTokens: opts.maxTokens,
               // Forward per-call requestTimeout on the shim path too so the
@@ -902,7 +997,7 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
               ...(opts.abortSignal ? { abortSignal: opts.abortSignal } : {}),
               // The call's attempt count and its report, as on the stream path below.
               ...(opts.maxAttempts !== undefined ? { maxAttempts: opts.maxAttempts } : {}),
-              ...(opts.onAttempt ? { onAttempt: opts.onAttempt } : {}),
+              ...held,
               ...(opts.topP !== undefined ? { topP: opts.topP } : {}),
               ...(opts.frequencyPenalty !== undefined ? { frequencyPenalty: opts.frequencyPenalty } : {}),
               ...(opts.presencePenalty !== undefined ? { presencePenalty: opts.presencePenalty } : {}),
@@ -927,12 +1022,14 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
               : {}),
             ...(opts.promptCacheRetention !== undefined ? { promptCacheRetention: opts.promptCacheRetention } : {}),
             ...(opts.serviceTier !== undefined ? { serviceTier: opts.serviceTier } : {}),
+            // OpenAI's `store`; other providers ignore it.
+            ...(typeof opts.store === 'boolean' ? { store: opts.store } : {}),
               // Forward provider-specific top-level payload params (e.g.
               // OpenRouter provider-routing preferences) on the shim path too.
               ...(opts.customModelParams !== undefined
                 ? { customModelParams: opts.customModelParams }
                 : {}),
-            } as any);
+            } as any));
             budget?.record(costOfUsageUSD(resolved.providerId, resolved.modelId, r.usage), r.usage?.totalTokens ?? 0, 'stream_text.shim');
             // Aggregate the COMPLETE normalized usage from every shim
             // roundtrip (spec batch-1 review fold) as each call returns, so
@@ -964,9 +1061,14 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
             // its usage is counted above, and the stream stops here.
             opts.abortSignal?.throwIfAborted();
             const cc = r.choices?.[0]?.message?.content;
+            const answer = r.choices?.[0];
             return {
               text: typeof cc === 'string' ? cc : ((cc as any)?.text ?? ''),
               usage: { totalTokens: r.usage?.totalTokens ?? 0 },
+              // The provider's finish reason: the loop ends on the output cap as the native loop does.
+              ...(answer?.finishReason ? { finishReason: answer.finishReason } : {}),
+              // The model's refusal message, a whole one or the piece the cap cut off: the loop ends on it.
+              ...(typeof answer?.refusal === 'string' ? { refusal: answer.refusal } : {}),
             };
           },
         });
@@ -974,6 +1076,18 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
         // signal's reason, once the round has run, instead of settling it.
         opts.abortSignal?.throwIfAborted();
         finalText = loopResult.text;
+        // A loop whose last reply the output cap cut off, a refused one
+        // included, settles the stream on `length`: the finish reason follows
+        // lastStepFinishReason where the stream ends. The refusal message of
+        // a reply that held one goes with it.
+        if (loopResult.cut) lastStepFinishReason = 'length';
+        // A refused reply ends the stream on the model's answer: a stop, or
+        // `length` when the cap cut it. A native tool step before the shim
+        // took over left its own reason here, which no longer holds.
+        if (loopResult.refusal !== undefined) {
+          finalRefusal = loopResult.refusal;
+          lastStepFinishReason = loopResult.cut ? 'length' : 'stop';
+        }
         const shimToolCalls: ToolCallRecord[] = loopResult.toolCalls.map((c) => ({
           name: c.name,
           args: c.args,
@@ -987,6 +1101,18 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
         resolveText!(finalText);
         resolveUsage!(usage); resolveResponseModel!(lastResponseModelId); resolveServiceTier!(lastServiceTier);
         resolveToolCalls!(shimToolCalls);
+        // A refusal settles the stream here, before the generator's finally,
+        // so the finally reads it as a finished stream: the output guards
+        // judge the message there, and the span and the usage event say how
+        // the call ended. The tool calls of a native step before the shim do
+        // not make it a 'tool-calls' ending.
+        // The root span names that ending too; a block by the guards turns it
+        // into 'error' in the finally.
+        if (loopResult.refusal !== undefined) {
+          const refusalFinish = normalizeStreamFinishReason(lastStepFinishReason);
+          resolveFinishReason!(refusalFinish);
+          rootSpan?.setAttribute('agentos.api.finish_reason', refusalFinish);
+        }
         settleFallback(true);
       }
       if (tools.length > 0 && toolMode === 'prompt') {
@@ -1027,7 +1153,18 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
         // A leg's first send is checked against its model's window; later
         // steps are not checked again.
         if (step === 0) assertFitsContextWindow({ messages: effectiveMessages, tools: toolSchemas });
-        if (budget) assertCallWithinBudget(budget, resolved, promptCharsOf(effectiveMessages, undefined, toolSchemas), opts.maxTokens, 'stream_text');
+        // Checked against the budget before it is sent; a budget with a meter reserves the stream and settles it
+        // when it ends, fails or is left.
+        const streamHold = await holdCall(budget, {
+          what: 'stream_text',
+          route: resolved,
+          messages: effectiveMessages,
+          tools: toolSchemas,
+          maxTokens: opts.maxTokens,
+          options: opts,
+          onAttempt: opts.onAttempt,
+          abortSignal: opts.abortSignal,
+        });
 
         const stepSpan = startAgentOSSpan('agentos.api.stream_text.step', {
           attributes: {
@@ -1037,7 +1174,7 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
             'agentos.api.tool_count': tools.length,
           },
         });
-        const stream = provider.generateCompletionStream(
+        const stream = streamHold.stream(provider.generateCompletionStream(
           resolved.modelId,
           effectiveMessages as any,
           {
@@ -1054,7 +1191,7 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
             ...(opts.abortSignal ? { abortSignal: opts.abortSignal } : {}),
             // The most requests the stream's call sends and the report of each, so a caller can settle the attempts it paid for.
             ...(opts.maxAttempts !== undefined ? { maxAttempts: opts.maxAttempts } : {}),
-            ...(opts.onAttempt ? { onAttempt: opts.onAttempt } : {}),
+            ...streamHold.providerOptions,
             // Mirror generateText: forward the sampling controls so a
             // streaming caller's topP / frequency / presence penalties
             // actually reach the provider instead of being silently
@@ -1084,6 +1221,8 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
               : {}),
             ...(opts.promptCacheRetention !== undefined ? { promptCacheRetention: opts.promptCacheRetention } : {}),
             ...(opts.serviceTier !== undefined ? { serviceTier: opts.serviceTier } : {}),
+            // OpenAI's `store`; other providers ignore it.
+            ...(typeof opts.store === 'boolean' ? { store: opts.store } : {}),
             // Cache-diagnostics opt-in (Anthropic beta): thread the previous
             // request's message id — the caller's seed on step 1, the prior
             // step's id after — so the verdict names any prefix divergence.
@@ -1097,16 +1236,33 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
               ? { customModelParams: opts.customModelParams }
               : {}),
           } as any
-        );
+        ));
 
         const reconstructor = new StreamingReconstructor();
         let stepReasoningText = '';
+        // The model's refusal message for this step: its streamed pieces, or
+        // the whole message a chunk that ends the answer carries.
+        let stepRefusal = '';
+        // Whether a chunk that ends the answer reported a refusal message (an
+        // empty one included). Pieces alone do not make the step a refusal:
+        // an answer that never finished is no refusal the caller can rely on.
+        let stepRefused = false;
+        // The finish reason of the chunk that carried the whole message: a
+        // message the output cap cut off ends the step on that reason instead.
+        let stepRefusalReason: string | null = null;
         stepTextSoFar = '';
 
         try {
           for await (const chunk of stream) {
             if (resolved.providerId === 'minimax' && chunk.reasoningTextDelta) {
               stepReasoningText += chunk.reasoningTextDelta;
+            }
+            if (chunk.refusalDelta) stepRefusal += chunk.refusalDelta;
+            const chunkRefusal = chunk.choices?.[0]?.refusal;
+            if (typeof chunkRefusal === 'string') {
+              stepRefusal = chunkRefusal;
+              stepRefused = true;
+              stepRefusalReason = chunk.choices?.[0]?.finishReason ?? null;
             }
             // Capture the provider-reported identity from EVERY chunk (not
             // only the usage-final one) so an error or abandonment after a
@@ -1176,6 +1332,8 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
               if (typeof chunkInclusiveIn === 'number') {
                 usage.inclusiveInputTokens = (usage.inclusiveInputTokens ?? 0) + chunkInclusiveIn;
               }
+              // A stream the caller aborted before the provider's output count reports an estimate, marked so.
+              if (chunk.usage.completionTokensEstimated === true) usage.completionTokensEstimated = true;
               attachUsageAttributes(stepSpan, {
                 promptTokens: chunk.usage.promptTokens,
                 completionTokens: chunk.usage.completionTokens,
@@ -1335,7 +1493,22 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
         // The step's text is settled; finalText reports it from here on.
         stepTextSoFar = '';
 
+        // A step that holds the model's refusal message ends the stream on it.
+        // OpenAI may send function calls beside the refusal: they are not run.
+        if (stepRefused && streamedToolCalls && streamedToolCalls.length > 0) streamedToolCalls = [];
+
         if (!streamedToolCalls || streamedToolCalls.length === 0) {
+          // A refused step ends on the reason its answer always reported: a
+          // stop, or, for a message the output cap or a content filter cut
+          // off, the reason the provider gave with it, the piece that came
+          // kept. The chunk that carried the message decides it: the OpenAI
+          // chat stream's last final chunk is its usage-only chunk, which
+          // names no reason, and the reason of calls that came beside the
+          // message and were dropped no longer holds.
+          if (stepRefused) {
+            lastStepFinishReason = stepRefusalReason === 'length' || stepRefusalReason === 'content_filter' ? stepRefusalReason : 'stop';
+            finalRefusal = stepRefusal;
+          }
           const stepFinish = normalizeStreamFinishReason(lastStepFinishReason);
           rootSpan?.setAttribute('agentos.api.finish_reason', stepFinish);
           rootSpan?.setAttribute('agentos.api.tool_calls', allToolCalls.length);
@@ -1351,7 +1524,10 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
               ...(lastServiceTier !== undefined ? { responseServiceTier: lastServiceTier } : {}),
             });
           }
-          resolveText!(finalText);
+          // A refused step with no text of its own resolves the text empty,
+          // as generateText() returns it: finalText may hold what an earlier
+          // tool step wrote, which is not the answer the model declined to give.
+          resolveText!(stepRefused && !effectiveStepText ? '' : finalText);
           resolveUsage!(usage); resolveResponseModel!(lastResponseModelId); resolveServiceTier!(lastServiceTier);
           resolveToolCalls!(allToolCalls);
           resolveFinishReason!(stepFinish);
@@ -1372,7 +1548,7 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
             : {}),
         } as any);
 
-        for (const toolCall of streamedToolCalls) {
+        for (const [callIndex, toolCall] of streamedToolCalls.entries()) {
           const fnName = toolCall.function?.name ?? '';
           const rawArgs = toolCall.function?.arguments ?? '{}';
           const toolCallId = toolCall.id ?? '';
@@ -1401,6 +1577,22 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
             } as any);
             allToolCalls.push(toolCallRecord);
             continue;
+          }
+          // --- guards: judged before any hook, on the arguments the model sent, and before a reader sees the call ---
+          if (opts.__guardRun) {
+            const refusal = await opts.__guardRun.judgeToolCall({ name: fnName, args: parsedArgs, step, index: callIndex, registered: toolMap.has(fnName) });
+            // a caller's abort while the guards were judging: no hook and no tool runs
+            opts.abortSignal?.throwIfAborted();
+            // a refused call is not shown as a call: its result says it was refused, as a call with bad arguments is shown by its result alone
+            if (refusal) {
+              toolCallRecord.error = refusal.error;
+              const resultPart: StreamPart = { type: 'tool-result', toolName: fnName, result: refusal.result };
+              parts.push(resultPart);
+              yield resultPart;
+              messages.push({ role: 'tool', tool_call_id: toolCallId, content: JSON.stringify(refusal.result) } as any);
+              allToolCalls.push(toolCallRecord);
+              continue;
+            }
           }
           const requestPart: StreamPart = { type: 'tool-call', toolName: fnName, args: parsedArgs };
           parts.push(requestPart);
@@ -1496,6 +1688,7 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
                 helperToolRunId,
                 step,
                 toolCallId || undefined,
+                opts._callerUser,
               ),
             );
             // One masked output serves the record, the tool-result part and
@@ -1652,8 +1845,15 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
       const chainEntries = opts.fallbackProviders === undefined
         ? buildPolicyAwareFallbackChain(walkTier, recordedProviderId)
         : opts.fallbackProviders;
-      const logLegSkip = (entry: FallbackProviderEntry, reason: FallbackSkipReason): void =>
-        fallbackLogger.warn('llm.fallback_skipped', { api: 'streamText', primaryProvider: providerName(recordedProviderId), fallbackProvider: providerName(entry.provider), reason: skipReason(reason) });
+      // A seat's legs resolve strictly: no Anthropic to OpenRouter reroute.
+      const strictLegs = opts.__strictCredentials === true;
+      // The skip line names the provider and model the entry would be sent
+      // as, as the circuit-open and fired lines do, so one entry is one
+      // provider.
+      const logLegSkip = (entry: FallbackProviderEntry, reason: FallbackSkipReason): void => {
+        const skippedAs = fallbackEntrySentAs(entry, { strict: strictLegs });
+        fallbackLogger.warn('llm.fallback_skipped', { api: 'streamText', primaryProvider: providerName(recordedProviderId), fallbackProvider: providerName(skippedAs.provider), ...(skippedAs.model !== undefined ? { fallbackModel: safePath(skippedAs.model) } : {}), reason: skipReason(reason) });
+      };
       // A stream that already handed text or tool activity to the consumer
       // is not restarted on another provider (a refusal after text
       // included): the consumer would receive the partial answer followed by
@@ -1674,6 +1874,7 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
               requiredCapabilities: explicitRequiredCapabilities(opts),
               excludedModelIds: opts.routerParams?.excludedModelIds,
               onSkip: logLegSkip,
+              strictCredentials: strictLegs,
             });
       // This attempt's own failure updates the walk: a refusal is recorded,
       // and a standing leg that failed on availability is owed a refill.
@@ -1719,7 +1920,13 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
           // (providerHealthKey), which the call below reads before it sends;
           // a failure of another key skips none of them.
           // A blank fb.baseUrl skips only this read: the call below drops it and reads its breaker before it sends.
-          const legProvider = fallbackEntrySentAs(fb).provider;
+          // The provider and model the leg is sent as: the breaker read, the
+          // fired line, the callback and the leg's hop name them, not the
+          // provider the entry says. An Anthropic entry with no Anthropic key
+          // or base URL is sent to OpenRouter by the credential layer, and is
+          // OpenRouter's here.
+          const legSentAs = fallbackEntrySentAs(fb, { strict: strictLegs });
+          const legProvider = legSentAs.provider;
           const legOnSharedCredentials =
             fb.apiKey === undefined && fb.baseUrl === undefined && opts.__strictCredentials !== true;
           if (legOnSharedCredentials && globalLLMProviderHealth.isOpen(legProvider)) {
@@ -1736,9 +1943,9 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
           // The run this leg reports as the one that answered, once it ended.
           let legAnswer: { provider: string; model: string } | undefined;
           try {
-            fallbackLogger.warn('llm.fallback_fired', { api: 'streamText', primaryProvider: providerName(recordedProviderId), fallbackProvider: providerName(fb.provider), attempt, ...errorFields(lastFallbackError) });
+            fallbackLogger.warn('llm.fallback_fired', { api: 'streamText', primaryProvider: providerName(recordedProviderId), fallbackProvider: providerName(legProvider), ...(legSentAs.model !== undefined ? { fallbackModel: safePath(legSentAs.model) } : {}), attempt, ...listedErrorFields(lastFallbackError) });
             // A seat's callback is handed the error through the seat's mask, as it would leave the seat.
-            opts.onFallback?.(opts.__maskError ? (opts.__maskError(lastFallbackError) as Error) : lastFallbackError, fb.provider);
+            opts.onFallback?.(opts.__maskError ? (opts.__maskError(lastFallbackError) as Error) : lastFallbackError, legProvider);
             const fallbackResult = streamText({
               ...opts,
               provider: fb.provider,
@@ -1809,10 +2016,10 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
               // joins this stream's; a leg whose output reached the consumer
               // is the run that answered, served or not.
               const legSignal = await fallbackResult.fallback;
-              hopsTried.push(...(legSignal?.hops ?? [{ provider: fb.provider, model: fb.model, ok: false }]));
+              hopsTried.push(...(legSignal?.hops ?? [{ provider: legProvider, model: legSentAs.model, ok: false }]));
               legAnswer = {
-                provider: legSignal?.finalProvider || fb.provider,
-                model: legSignal?.finalModel || (await fallbackResult.model) || (fb.model ?? ''),
+                provider: legSignal?.finalProvider || legProvider,
+                model: legSignal?.finalModel || (await fallbackResult.model) || (legSentAs.model ?? ''),
               };
               if (legDelivered) answeredBy = legAnswer;
             }
@@ -1850,6 +2057,8 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
             // The recursive leg computed its own reason; the stream was
             // drained above, so the promise is already settled.
             fallbackFinishReason = await fallbackResult.finishReason;
+            // A leg that ended on a refusal, or on a refusal the cap cut off, hands its refusal message on.
+            finalRefusal = await fallbackResult.refusal;
             if (opts.cacheDiagnostics) {
               // Adopt the leg's verdict + thread key. Resolving with the
               // child promises locks ours to follow them; the outer
@@ -1860,18 +2069,21 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
             // The leg answered, a leg that served with no part included.
             answeredBy = legAnswer ?? answeredBy;
 
+            // Named by the provider that served, as generateText names it: a
+            // leg whose own walk served on a later entry names that entry's.
+            const servedBy = legAnswer?.provider || legProvider;
             if (fallbackFinishReason === 'error') {
               outcome = 'failed-after-output';
-              fallbackLogger.error('llm.fallback_failed_after_output', { api: 'streamText', primaryProvider: providerName(recordedProviderId), fallbackProvider: providerName(fb.provider), attempt });
+              fallbackLogger.error('llm.fallback_failed_after_output', { api: 'streamText', primaryProvider: providerName(recordedProviderId), fallbackProvider: providerName(servedBy), attempt });
             } else {
               outcome = 'served';
-              fallbackLogger.info('llm.fallback_succeeded', { api: 'streamText', primaryProvider: providerName(recordedProviderId), fallbackProvider: providerName(fb.provider), attempt });
+              fallbackLogger.info('llm.fallback_succeeded', { api: 'streamText', primaryProvider: providerName(recordedProviderId), fallbackProvider: providerName(servedBy), attempt });
             }
             break;
           } catch (fbErr: any) {
             lastFallbackError = fbErr instanceof Error ? fbErr : new Error(String(fbErr));
             // A leg that failed before its stream was read has no trail of its own.
-            if (!legAnswer) hopsTried.push({ provider: fb.provider, model: fb.model, ok: false });
+            if (!legAnswer) hopsTried.push({ provider: legProvider, model: legSentAs.model, ok: false });
             if (legDelivered) {
               // Output already reached the consumer: this error ends the
               // stream and nothing is replayed.
@@ -1913,7 +2125,7 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
           const walkSignal = opts.abortSignal;
           const walkStoppedBy = walkSignal?.aborted ? abortReasonError(walkSignal) : undefined;
           if (!walkStoppedBy) {
-            fallbackLogger.error('llm.fallback_exhausted', { api: 'streamText', primaryProvider: providerName(recordedProviderId), attempts: attempt, ...errorFields(lastFallbackError) });
+            fallbackLogger.error('llm.fallback_exhausted', { api: 'streamText', primaryProvider: providerName(recordedProviderId), attempts: attempt, ...listedErrorFields(lastFallbackError) });
           }
           metricStatus = 'error';
           // No leg answered: the trail names this attempt's provider.
@@ -1945,6 +2157,9 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
         resolveFinishReason!('error');
       }
     } finally {
+      // Whether a terminal settled the stream before this block: an early
+      // abandonment settles it below.
+      const settledAtTerminal = settledFinishReason !== undefined;
       // Belt-and-suspenders for the routing Promises: if the stream
       // errored before routing completed (e.g. resolveProvider option
       // threw), settle the Promises with whatever recorded ids exist
@@ -1984,11 +2199,25 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
         opts.cacheDiagnostics && sawFinalProviderChunk ? lastProviderMessageId : null,
       );
       rootSpan?.setAttribute('agentos.api.tool_calls', allToolCalls.length);
-      if (metricStatus === 'error') {
+      // With guards set, the output guards judge the model's refusal message
+      // before the caller reads it, and a block ends the call on an error. The
+      // verdict is the one the guards' wrapper delivers, judged once, so the
+      // span and the usage event say how the call ended.
+      const guardEnd =
+        settledAtTerminal && metricStatus !== 'error'
+          ? await refusalGuardEnd(opts.__guardRun, finalRefusal, opts.abortSignal)
+          : undefined;
+      const endedOnError = metricStatus === 'error' || guardEnd !== undefined;
+      // Whether the model refused: the answer that ended the stream held a refusal message, and nothing ended the call
+      // on an error but the guards' block of that message.
+      const refused = finalRefusal !== undefined && metricStatus !== 'error' && guardEnd !== 'aborted';
+      if (endedOnError) {
         rootSpan?.setAttribute('agentos.api.finish_reason', 'error');
-      } else if (allToolCalls.length > 0 && !finalText) {
+      } else if (settledFinishReason === 'tool-calls') {
         rootSpan?.setAttribute('agentos.api.finish_reason', 'tool-calls');
       }
+      if (refused) rootSpan?.setAttribute('agentos.api.refused', true);
+      if (guardEnd === 'blocked') rootSpan?.setAttribute('agentos.api.guard_blocked', true);
       attachUsageAttributes(rootSpan, usage);
       if (recordedProviderId && recordedModelId) {
         attachGenAiAttributes(rootSpan, {
@@ -2038,6 +2267,8 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
       //   usage (tokens metered before a later failure) — suppressing those
       //   left real spend unmetered; zero-usage failures stay silent.
       const accruedBillableUsage = hasBillableUsage(usage);
+      // The caller's signal ended the call: its event says so, and says when an output count in it is an estimate.
+      const endedByAbort = (metricStatus === 'error' || guardEnd === 'aborted') && opts.abortSignal?.aborted === true;
       if (fallbackLegRan && attemptUsage && hasBillableUsage(attemptUsage)) {
         fireLlmUsageObserver({
           provider: recordedProviderId ?? '',
@@ -2046,6 +2277,7 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
           source: opts.source,
           ...(opts.__fallbackDepth ? { fallbackDepth: opts.__fallbackDepth } : {}),
           finishReason: 'error',
+          ...(attemptUsage.completionTokensEstimated ? { usageEstimated: true } : {}),
           surface: 'streamText',
           durationMs: Date.now() - startedAt,
         }, usageAccount);
@@ -2058,12 +2290,14 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
           usage,
           source: opts.source,
           ...(opts.__fallbackDepth ? { fallbackDepth: opts.__fallbackDepth } : {}),
+          // The reason the stream settled on, as the caller reads it, and whether the model refused.
           finishReason:
-            metricStatus === 'error'
+            endedOnError
               ? 'error'
-              : allToolCalls.length > 0 && !finalText
-                ? 'tool-calls'
-                : normalizeStreamFinishReason(lastStepFinishReason),
+              : settledFinishReason ?? normalizeStreamFinishReason(lastStepFinishReason),
+          ...(refused ? { refused: true as const } : {}),
+          ...(endedByAbort ? { aborted: true } : {}),
+          ...(usage.completionTokensEstimated ? { usageEstimated: true } : {}),
           surface: 'streamText',
           durationMs: Date.now() - startedAt,
           ...(firstPartAt !== undefined ? { ttfbMs: firstPartAt - startedAt } : {}),
@@ -2129,6 +2363,7 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
     model: modelPromise,
     fallback: fallbackPromise,
     finishReason: finishReasonPromise,
+    refusal: refusalPromise,
     cacheDiagnostics: cacheDiagnosticsPromise,
     providerMessageId: providerMessageIdPromise,
   };

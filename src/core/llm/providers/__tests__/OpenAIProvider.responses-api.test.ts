@@ -133,14 +133,26 @@ describe('shouldRouteToOpenAiResponsesApi', () => {
     }
   });
 
-  it('does NOT route without tools, without effort, or on non-gpt-5 reasoning/chat models', () => {
+  it('routes every GPT-5 tool call, with or without an effort, and no GPT-5 call without tools', () => {
+    // gpt-5.6-sol answers a function-tool call on /v1/chat/completions that carries no
+    // reasoning_effort with HTTP 400 ("To use function tools, use /v1/responses or set
+    // reasoning_effort to 'none'"): its default effort is not none.
+    for (const model of ['gpt-5.6-sol', 'gpt-5.6', 'gpt-5.5', 'gpt-5.4-mini', 'gpt-5-mini', 'gpt-5']) {
+      expect(shouldRouteToOpenAiResponsesApi(model, userMsgs, { tools: toolsOpt })).toBe(true);
+      expect(shouldRouteToOpenAiResponsesApi(model, cacheMarkedSystem, { tools: toolsOpt })).toBe(true);
+      expect(shouldRouteToOpenAiResponsesApi(model, userMsgs, { tools: toolsOpt, effort: 'low' })).toBe(true);
+      expect(shouldRouteToOpenAiResponsesApi(model, userMsgs, { effort: 'high' })).toBe(false);
+      expect(shouldRouteToOpenAiResponsesApi(model, userMsgs, { tools: [] })).toBe(false);
+    }
+  });
+
+  it('does NOT route without tools, or on non-gpt-5 reasoning/chat models', () => {
     expect(shouldRouteToOpenAiResponsesApi('gpt-5.5', userMsgs, { effort: 'xhigh' })).toBe(false); // no tools
-    expect(shouldRouteToOpenAiResponsesApi('gpt-5.5', userMsgs, { tools: toolsOpt })).toBe(false); // no effort
     expect(shouldRouteToOpenAiResponsesApi('o3', userMsgs, { tools: toolsOpt, effort: 'high' })).toBe(false); // o-series ok on chat
     expect(shouldRouteToOpenAiResponsesApi('gpt-4o', userMsgs, { tools: toolsOpt, effort: 'high' })).toBe(false); // legacy
   });
 
-  it('keeps a GPT-5 tool call off Responses when a part has no Responses form (audio, tool_result)', () => {
+  it('routes a GPT-5 tool call to Responses even when a part has no Responses form (audio, tool_result): the builder refuses it', () => {
     const audio: ChatMessage[] = [
       { role: 'user', content: [{ type: 'text', text: 'hi' }, { type: 'input_audio', input_audio: { data: 'AAAA', format: 'wav' } }] },
     ];
@@ -149,7 +161,10 @@ describe('shouldRouteToOpenAiResponsesApi', () => {
     ];
     for (const messages of [audio, toolResultBlock]) {
       expect(isResponsesMappableMessage(messages[0])).toBe(false);
-      expect(shouldRouteToOpenAiResponsesApi('gpt-5.5', messages, { tools: toolsOpt, effort: 'xhigh' })).toBe(false);
+      // Chat Completions refuses a GPT-5 function-tool call too, so the call is refused before
+      // sending (RESPONSES_UNMAPPABLE_CONTENT) instead of sent to a route that answers 400.
+      expect(shouldRouteToOpenAiResponsesApi('gpt-5.5', messages, { tools: toolsOpt, effort: 'xhigh' })).toBe(true);
+      expect(shouldRouteToOpenAiResponsesApi('gpt-5.6-sol', messages, { tools: toolsOpt })).toBe(true);
     }
   });
 
@@ -207,6 +222,21 @@ describe('OpenAIProvider.buildResponsesPayload', () => {
     expect(p).not.toHaveProperty('reasoning_effort');
   });
 
+  it('sends an output cap under 16 as 16, the least max_output_tokens Responses takes', () => {
+    // The reference lists `minimum: 16`, and a gpt-6.2-sol call with 8 answered HTTP 400 "Expected a value >= 16, but
+    // got 8 instead." (2026-11-17). A GPT-6 tool call always goes to Responses, so a caller's small cap reached it as is.
+    expect(build('gpt-6.2-sol', userMsgs, { tools: toolsOpt, maxTokens: 8 }).max_output_tokens).toBe(16);
+    expect(build('gpt-6.2-sol', userMsgs, { tools: toolsOpt, maxTokens: 16 }).max_output_tokens).toBe(16);
+    expect(build('gpt-6.2-sol', userMsgs, { tools: toolsOpt, maxTokens: 300 }).max_output_tokens).toBe(300);
+  });
+
+  it('sends gpt-6.2-sol and gpt-6.2-astra the real max effort on Responses', () => {
+    for (const model of ['gpt-6.2-sol', 'gpt-6.2-astra']) {
+      expect(build(model, userMsgs, { tools: toolsOpt, effort: 'max' }).reasoning).toEqual({ effort: 'max' });
+      expect(build(model, userMsgs, { tools: toolsOpt, effort: 'xhigh' }).reasoning).toEqual({ effort: 'xhigh' });
+    }
+  });
+
   it('carries cache-marked system blocks into input as non-empty joined text', () => {
     const p = build('gpt-6-astra', cacheMarkedSystem, { tools: toolsOpt, effort: 'xhigh' });
     const input = p.input as Array<Record<string, unknown>>;
@@ -233,6 +263,31 @@ describe('OpenAIProvider.buildResponsesPayload', () => {
     expect(input).toEqual([
       { role: 'user', content: 'do it' },
       { type: 'function_call_output', call_id: 'call_1', output: 'pong' },
+    ]);
+  });
+
+  // A user turn of several text parts is several texts (a note from the application before the person's own words):
+  // joined with a newline, the words would read as the note's next line.
+  it('keeps the text parts of a user turn apart, as input_text parts', () => {
+    const convo: ChatMessage[] = [
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: 'A note from the application.\n- The bar opens at five.' },
+          { type: 'text', text: 'Hey! Slow afternoon at work.' },
+        ],
+      },
+    ];
+    const input = build('gpt-6-astra', convo, { tools: toolsOpt, effort: 'xhigh' })
+      .input as Array<Record<string, unknown>>;
+    expect(input).toEqual([
+      {
+        role: 'user',
+        content: [
+          { type: 'input_text', text: 'A note from the application.\n- The bar opens at five.' },
+          { type: 'input_text', text: 'Hey! Slow afternoon at work.' },
+        ],
+      },
     ]);
   });
 
@@ -323,6 +378,37 @@ describe('OpenAIProvider.mapResponsesToCompletionResponse', () => {
       output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'x' }] }],
     }) as any;
     expect(cfRes.choices[0].finishReason).toBe('content_filter');
+  });
+
+  it('maps an incomplete response with no reason it knows to length, never stop, even when it holds a tool call', () => {
+    const partial = [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'partial' }] }];
+    for (const incomplete_details of [undefined, null, {}, { reason: 'something_new' }]) {
+      const res = map({ id: 'r', model: 'gpt-5.5', status: 'incomplete', incomplete_details, output: partial }) as any;
+      expect(res.choices[0].finishReason).toBe('length');
+    }
+    const called = map({
+      id: 'r', model: 'gpt-5.5', status: 'incomplete',
+      output: [{ type: 'function_call', call_id: 'c1', name: 'ping', arguments: '{"x"' }],
+    }) as any;
+    expect(called.choices[0].finishReason).toBe('length');
+  });
+
+  it('throws RESPONSES_FAILED for a response marked failed, as its stream does, whatever text it holds', () => {
+    const failed = { id: 'r', model: 'gpt-5.5', status: 'failed', output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'partial' }] }] };
+    const thrownBy = (response: unknown): unknown => {
+      try {
+        return map(response);
+      } catch (error) {
+        return error;
+      }
+    };
+    expect(
+      thrownBy({ ...failed, error: { code: 'server_error', message: 'boom' }, usage: { input_tokens: 10, output_tokens: 3, total_tokens: 13 } }),
+    ).toMatchObject({ code: 'RESPONSES_FAILED', openaiErrorCode: 'server_error', httpStatus: 500, details: { usage: { promptTokens: 10, completionTokens: 3 } } });
+    const refused = thrownBy({ ...failed, error: { code: 'invalid_prompt', message: 'no' } }) as { code?: string; httpStatus?: number };
+    expect(refused.code).toBe('RESPONSES_FAILED');
+    expect(refused.httpStatus).toBeUndefined();
+    expect(thrownBy({ ...failed, output: [] })).toMatchObject({ code: 'RESPONSES_FAILED' });
   });
 
   it('THROWS only on a GENUINELY empty output array (Codex-Medium-2 — must fall back, not empty-succeed)', () => {
@@ -416,9 +502,24 @@ describe('OpenAIProvider.generateCompletion routing (endpoint selection)', () =>
     expect((body as Record<string, unknown>).input).toBeDefined();
   });
 
-  it('gpt-5.5 + tools + NO effort → stays on /chat/completions', async () => {
-    makeApiRequest.mockResolvedValue({ id: 'r', object: 'chat.completion', created: 1, model: 'gpt-5.5', choices: [{ index: 0, message: { role: 'assistant', content: 'x' }, finish_reason: 'stop' }] });
+  it('gpt-5.5 + tools + NO effort → POSTs /responses with no reasoning', async () => {
+    // Chat Completions refuses a GPT-5 function-tool call unless reasoning_effort is 'none';
+    // a call with no effort runs at the model's default (medium on gpt-5.5) and is answered 400.
+    makeApiRequest.mockResolvedValue({
+      id: 'r', model: 'gpt-5.5', status: 'completed',
+      output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'ok' }] }],
+      usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
+    });
     await provider.generateCompletion('gpt-5.5', userMsgs, { tools: toolsOpt } as ModelCompletionOptions);
+    const [endpoint, , , body] = makeApiRequest.mock.calls[0];
+    expect(endpoint).toBe('/responses');
+    expect(body as Record<string, unknown>).not.toHaveProperty('reasoning');
+    expect(body as Record<string, unknown>).not.toHaveProperty('reasoning_effort');
+  });
+
+  it('gpt-5.5 + effort + NO tools → stays on /chat/completions', async () => {
+    makeApiRequest.mockResolvedValue({ id: 'r', object: 'chat.completion', created: 1, model: 'gpt-5.5', choices: [{ index: 0, message: { role: 'assistant', content: 'x' }, finish_reason: 'stop' }] });
+    await provider.generateCompletion('gpt-5.5', userMsgs, { effort: 'high' } as ModelCompletionOptions);
     expect(makeApiRequest.mock.calls[0][0]).toBe('/chat/completions');
   });
 

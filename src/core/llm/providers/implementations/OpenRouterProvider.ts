@@ -20,6 +20,7 @@ import {
   ProviderEmbeddingResponse,
   ModelCompletionChoice,
 } from '../IProvider';
+import { responseModel } from '../responseModel';
 import { OpenRouterProviderError } from '../errors/OpenRouterProviderError';
 import { ApiKeyPool, keyPoolStrategyFromEnv, type ApiKeyPoolConfig, type ProbeResult } from '../../../providers/ApiKeyPool.js';
 import { classifyKeyFailure, retryAfterMs, statusOfKinds, type KeyFailureKind } from '../../../providers/quotaErrors.js';
@@ -33,12 +34,15 @@ import {
 } from '../../../providers/keyProbe.js';
 import { createGMIErrorFromError, GMIErrorCode } from '../../../utils/errors.js'; // Corrected import path
 import { clampMaxOutputTokens } from '../model-output-limits.js';
+import { isEffortLevel, type EffortLevel } from '../model-effort.js';
+import { isOpenAIReasoningModel } from './openaiModelFamilies.js';
 import { CONTEXT_WINDOW_EXCEEDED_CODE } from '../errors/errorCodes.js';
 import { stripGeminiOnlyParams } from '../openrouter-only-params';
 import { baseUrlCredentials, redactUrlSecrets } from '../url-secrets.js';
 import { buildSchemaInstructionText, SCHEMA_INSTRUCTION_LEAD } from '../../../../api/runtime/structuredReply.js';
 import { moduleLogger } from '../../../logging/loggerFactory.js';
-import { errorFields } from '../../../logging/events.js';
+import { listedErrorFields, safePath, safeWord } from '../../../logging/events.js';
+import { isSchemaGrammarTooLarge, rememberSchemaFormatRefusal, schemaFormatRefused } from '../schema-format-refusals.js';
 import { cheapestPricedChatModel } from './billing-probe-model.js';
 import { resolveAttemptCount, waitForRetry, type AttemptTally } from './retry-backoff.js';
 import { operationIdHeaderNamed, operationIdHeaders, resolveOperationIdHeader } from './operation-id.js';
@@ -203,6 +207,54 @@ export function defaultOpenRouterProviderPrefs(
   }
   if (sort) return { sort };
   return undefined;
+}
+
+/**
+ * The `reasoning.effort` to send to OpenRouter for `options.effort`, or
+ * undefined to leave the field out.
+ *
+ * OpenRouter takes reasoning depth in a unified `reasoning` object on Chat
+ * Completions, `reasoning: { effort }`, whose values (`max`, `xhigh`,
+ * `high`, `medium`, `low`, `minimal`, `none`) include every agentos level,
+ * and maps a level the model does not support to the nearest one it does
+ * (https://openrouter.ai/docs/guides/best-practices/reasoning-tokens), so the
+ * level passes through unchanged. It is sent for the OpenAI reasoning slugs
+ * (`openai/o*`, `openai/gpt-5*`, `openai/gpt-6*`, and their `~openai/`
+ * aliases), the family OpenRouter documents for effort and the one
+ * `OpenAIProvider` sends `reasoning_effort` for. Other slugs keep
+ * their request unchanged: on Anthropic slugs OpenRouter turns
+ * `reasoning.effort` into a thinking budget derived from `max_tokens`, which
+ * a short call cannot hold. A caller's own `customModelParams.reasoning`
+ * replaces this value.
+ *
+ * @param modelId OpenRouter model slug (e.g. `'openai/gpt-6.2-astra'`).
+ * @param effort Caller-supplied `options.effort`.
+ */
+export function openRouterReasoningEffort(modelId: string, effort: unknown): EffortLevel | undefined {
+  if (!isEffortLevel(effort)) return undefined;
+  const match = /^~?openai\/(.+)$/i.exec(modelId);
+  return match && isOpenAIReasoningModel(match[1]) ? effort : undefined;
+}
+
+/**
+ * The `reasoning` request field for {@link openRouterReasoningEffort}, or an
+ * empty object. Decided on the model the request carries: a string
+ * `customModelParams.model` replaces `modelId` on the wire, so it decides.
+ * Nothing is added when the caller passes `customModelParams.reasoning`
+ * (which replaces it anyway) or `customModelParams.reasoning_effort`:
+ * OpenRouter's chat reference says that shorthand "Cannot be used
+ * simultaneously with reasoning.effort if they differ"
+ * (https://openrouter.ai/docs/api/api-reference/chat/create-a-chat-completion).
+ */
+function reasoningField(
+  modelId: string,
+  effort: unknown,
+  customModelParams: Record<string, unknown> | undefined,
+): { reasoning?: { effort: EffortLevel } } {
+  if (customModelParams?.reasoning !== undefined || customModelParams?.reasoning_effort !== undefined) return {};
+  const wireModel = typeof customModelParams?.model === 'string' ? customModelParams.model : modelId;
+  const level = openRouterReasoningEffort(wireModel, effort);
+  return level ? { reasoning: { effort: level } } : {};
 }
 
 /**
@@ -473,7 +525,7 @@ export class OpenRouterProvider implements IProvider {
           { providerId: this.providerId },
           `OpenRouterProvider failed to initialize: ${error instanceof Error ? error.message : String(error)}`
         );
-      log.error('llm.provider_start_failed', { provider: 'openrouter', ...errorFields(initError) });
+      log.error('llm.provider_start_failed', { provider: 'openrouter', ...listedErrorFields(initError) });
       throw initError;
     }
   }
@@ -788,12 +840,17 @@ export class OpenRouterProvider implements IProvider {
       // usage chunk on streams). Placed before the customModelParams spread
       // so callers can override it.
       usage: { include: true },
+      // Reasoning depth for OpenAI reasoning slugs (see
+      // openRouterReasoningEffort). Before the customModelParams spread so a
+      // caller's own `reasoning` object replaces it.
+      ...reasoningField(modelId, options.effort, options.customModelParams),
       // Gemini's request fields never apply here (a Gemini call that fell
       // over to OpenRouter still carries them); routing controls stay.
       ...(stripGeminiOnlyParams(options.customModelParams) || {}),
     };
     this.applyDefaultProviderPrefs(payload);
     this.applySchemaRoutingPrefs(payload, options);
+    this.applyRememberedSchemaRefusal(payload);
     this.applyAnthropicSlugCacheToPayload(modelId, payload, options);
 
     // The call's count bounds the schema request and its json_object retry together.
@@ -811,10 +868,11 @@ export class OpenRouterProvider implements IProvider {
         options.abortSignal,
         options.maxAttempts,
         tally,
+        options.operationId,
       );
     } catch (error: unknown) {
       const remaining = attempts - tally.sent;
-      const degraded = remaining > 0 && this.degradeSchemaPayloadOnNoEndpoints(payload, error);
+      const degraded = this.degradeSchemaPayloadOnRefusal(payload, error, remaining > 0);
       if (!degraded) throw error;
       apiResponseData = await this.makeApiRequest<OpenRouterChatCompletionAPIResponse>(
         '/chat/completions',
@@ -824,6 +882,8 @@ export class OpenRouterProvider implements IProvider {
         false,
         options.abortSignal,
         remaining,
+        undefined,
+        options.operationId,
       );
     }
     this.throwOnInBodyError(apiResponseData, modelId);
@@ -868,43 +928,101 @@ export class OpenRouterProvider implements IProvider {
   }
 
   /**
-   * One-shot degrade for schema-enforced calls: when OpenRouter reports
-   * that no endpoint can serve the request (404 "No endpoints found …" —
-   * typically because no host for the model supports `response_format`
-   * with `require_parameters` routing), swap the payload down to loose
-   * `json_object` mode and drop the routing restriction so the call still
-   * completes. The schema leaves the payload, so the retried request states
-   * it in its system prompt, in generateObject's words
-   * (`buildSchemaInstructionText` over the payload's schema and name), after
-   * the leading system messages; a request whose system prompt states a
-   * schema already (generateObject's, a structured reply's) gets no second
-   * copy. Caller-side Zod validation remains the correctness backstop,
-   * exactly as before schema enforcement existed.
+   * One-shot degrade for schema-enforced calls, on either of two refusals of
+   * the strict `json_schema`:
    *
+   * - OpenRouter reports that no endpoint can serve the request (404 "No
+   *   endpoints found …", typically because no host for the model supports
+   *   `response_format` with `require_parameters` routing).
+   * - A Claude model's endpoint, which forwards the strict schema to
+   *   Anthropic's JSON output format, refuses it as too large for its
+   *   grammar (400 "The compiled grammar is too large …", in the message or
+   *   in the upstream body OpenRouter wraps as `metadata.raw`). That refusal
+   *   is remembered for the process by the model and the schema
+   *   (schema-format-refusals), so later requests go in JSON-object mode at
+   *   once ({@link applyRememberedSchemaRefusal}), and it writes one
+   *   `llm.schema_format_refused` line in place of `llm.format_fallback`.
+   *
+   * The payload is swapped down to loose `json_object` mode and the routing
+   * restriction dropped so the call still completes
+   * ({@link sendSchemaInJsonObjectMode}). Caller-side Zod validation remains
+   * the correctness backstop, exactly as before schema enforcement existed.
+   *
+   * @param resend Whether the call has an attempt left for the re-send. A
+   *   grammar refusal is remembered and logged either way.
    * @returns true when the payload was degraded and the caller should
-   *          retry once; false when the error is unrelated.
+   *          retry once; false when the error is unrelated or no attempt is
+   *          left.
    */
-  private degradeSchemaPayloadOnNoEndpoints(
+  private degradeSchemaPayloadOnRefusal(
     payload: Record<string, unknown>,
     error: unknown,
+    resend: boolean,
   ): boolean {
     const rf = payload.response_format as { type?: string; json_schema?: { name?: unknown; schema?: unknown } } | undefined;
     if (rf?.type !== 'json_schema') return false;
     if (!(error instanceof OpenRouterProviderError)) return false;
     const noEndpoints =
       error.httpStatus === 404 && /no endpoints/i.test(error.message);
-    if (!noEndpoints) return false;
+    const upstream = (error.details as { responseData?: unknown } | undefined)?.responseData;
+    const grammarTooLarge = isSchemaGrammarTooLarge(
+      error.httpStatus,
+      error.message,
+      typeof upstream === 'string' ? upstream : JSON.stringify(upstream ?? ''),
+    );
+    if (!noEndpoints && !grammarTooLarge) return false;
 
-    log.warn('llm.format_fallback', { provider: 'openrouter', reason: 'json_schema' });
+    if (grammarTooLarge) {
+      const model = typeof payload.model === 'string' ? payload.model : '';
+      if (model) rememberSchemaFormatRefusal('openrouter', model, rf.json_schema?.schema);
+      log.warn('llm.schema_format_refused', {
+        provider: 'openrouter',
+        model: safePath(model),
+        schema: safeWord(rf.json_schema?.name),
+        reason: 'grammar_too_large',
+      });
+    }
+    if (!resend) return false;
+    if (!grammarTooLarge) log.warn('llm.format_fallback', { provider: 'openrouter', reason: 'json_schema' });
+    this.sendSchemaInJsonObjectMode(payload);
+    return true;
+  }
+
+  /**
+   * Sends a request whose strict `json_schema` a Claude model refused earlier
+   * in the process as too large for Anthropic's grammar in JSON-object mode
+   * from the start ({@link degradeSchemaPayloadOnRefusal}).
+   *
+   * @returns true when the payload was moved to JSON-object mode.
+   */
+  private applyRememberedSchemaRefusal(payload: Record<string, unknown>): boolean {
+    const rf = payload.response_format as { type?: string; json_schema?: { schema?: unknown } } | undefined;
+    if (rf?.type !== 'json_schema' || typeof payload.model !== 'string') return false;
+    if (!schemaFormatRefused('openrouter', payload.model, rf.json_schema?.schema)) return false;
+    this.sendSchemaInJsonObjectMode(payload);
+    return true;
+  }
+
+  /**
+   * Moves a strict `json_schema` payload to loose `json_object` mode. The
+   * schema leaves the payload, so the request states it in its system prompt,
+   * in generateObject's words (`buildSchemaInstructionText` over the
+   * payload's schema and name), after the leading system messages; a request
+   * whose system prompt states a schema already (generateObject's, a
+   * structured reply's) gets no second copy. The `require_parameters`
+   * routing restriction goes with the schema.
+   */
+  private sendSchemaInJsonObjectMode(payload: Record<string, unknown>): void {
+    const rf = payload.response_format as { type?: string; json_schema?: { name?: unknown; schema?: unknown } } | undefined;
     payload.response_format = { type: 'json_object' };
-    const schema = rf.json_schema?.schema;
+    const schema = rf?.json_schema?.schema;
     const messages = payload.messages as Array<Partial<ChatMessage>> | undefined;
     if (schema && typeof schema === 'object' && Array.isArray(messages)) {
       const statesSchema = messages.some(
         (message) => message.role === 'system' && textOfContent(message.content).includes(SCHEMA_INSTRUCTION_LEAD),
       );
       if (!statesSchema) {
-        const name = typeof rf.json_schema?.name === 'string' ? rf.json_schema.name : undefined;
+        const name = typeof rf?.json_schema?.name === 'string' ? rf.json_schema.name : undefined;
         let at = 0;
         while (at < messages.length && messages[at].role === 'system') at += 1;
         payload.messages = [
@@ -919,7 +1037,6 @@ export class OpenRouterProvider implements IProvider {
       delete provider.require_parameters;
       if (Object.keys(provider).length === 0) delete payload.provider;
     }
-    return true;
   }
 
   public async *generateCompletionStream(
@@ -967,12 +1084,18 @@ export class OpenRouterProvider implements IProvider {
       // usage chunk on streams). Placed before the customModelParams spread
       // so callers can override it.
       usage: { include: true },
+      // Reasoning depth for OpenAI reasoning slugs (see
+      // openRouterReasoningEffort). Before the customModelParams spread so a
+      // caller's own `reasoning` object replaces it.
+      ...reasoningField(modelId, options.effort, options.customModelParams),
       // Gemini's request fields never apply here (a Gemini call that fell
       // over to OpenRouter still carries them); routing controls stay.
       ...(stripGeminiOnlyParams(options.customModelParams) || {}),
     };
     this.applyDefaultProviderPrefs(payload);
     this.applySchemaRoutingPrefs(payload, options);
+    // A schema a Claude model refused earlier in the process goes in JSON-object mode at once; the chunks say so.
+    const rememberedRefusal = this.applyRememberedSchemaRefusal(payload);
     this.applyAnthropicSlugCacheToPayload(modelId, payload, options);
 
     const abortSignal = options.abortSignal;
@@ -997,7 +1120,7 @@ export class OpenRouterProvider implements IProvider {
     let stream: NodeJS.ReadableStream;
     // True once the request goes again without its schema payload (the
     // json_object retry below); the answer's chunks then say so.
-    let schemaLeftPayload = false;
+    let schemaLeftPayload = rememberedRefusal;
     try {
       // The call's count bounds the schema request and its json_object retry together.
       const attempts = resolveAttemptCount(options.maxAttempts, OpenRouterProvider.MAX_REQUEST_ATTEMPTS);
@@ -1013,10 +1136,11 @@ export class OpenRouterProvider implements IProvider {
           abortSignal,
           options.maxAttempts,
           tally,
+          options.operationId,
         );
       } catch (error: unknown) {
         const remaining = attempts - tally.sent;
-        const degraded = !abortSignal?.aborted && remaining > 0 && this.degradeSchemaPayloadOnNoEndpoints(payload, error);
+        const degraded = !abortSignal?.aborted && this.degradeSchemaPayloadOnRefusal(payload, error, remaining > 0);
         if (!degraded) throw error;
         schemaLeftPayload = true;
         stream = await this.makeApiRequest<NodeJS.ReadableStream>(
@@ -1027,6 +1151,8 @@ export class OpenRouterProvider implements IProvider {
           true,
           abortSignal,
           remaining,
+          undefined,
+          options.operationId,
         );
       }
     } catch (error: unknown) {
@@ -1204,7 +1330,7 @@ export class OpenRouterProvider implements IProvider {
               id: apiChunk.id ?? `openrouter-error-${Date.now()}`,
               object: 'chat.completion.chunk',
               created: apiChunk.created ?? Math.floor(Date.now() / 1000),
-              modelId: apiChunk.model || modelId,
+              ...responseModel(apiChunk.model, modelId),
               choices: [],
               isFinal: true,
               ...(errUsage ? { usage: errUsage } : {}),
@@ -1344,6 +1470,10 @@ export class OpenRouterProvider implements IProvider {
       payload,
       false,
       options?.abortSignal,
+      undefined,
+      undefined,
+      // The call's own operation id, when it names one, in place of the id this request makes.
+      options?.operationId,
     );
 
     return {
@@ -1367,7 +1497,7 @@ export class OpenRouterProvider implements IProvider {
       try {
         await this.refreshAvailableModels();
       } catch (refreshError) {
-        log.warn('llm.models_failed', { provider: 'openrouter', ...errorFields(refreshError) });
+        log.warn('llm.models_failed', { provider: 'openrouter', ...listedErrorFields(refreshError) });
       }
     }
     const models = Array.from(this.availableModelsCache.values());
@@ -1399,7 +1529,7 @@ export class OpenRouterProvider implements IProvider {
         await this.refreshAvailableModels(signal);
       } catch (error) {
         if (signal?.aborted) throw aborted();
-        log.warn('llm.models_failed', { provider: 'openrouter', ...errorFields(error) });
+        log.warn('llm.models_failed', { provider: 'openrouter', ...listedErrorFields(error) });
       }
     }
     return this.availableModelsCache.get(modelId);
@@ -1463,7 +1593,7 @@ export class OpenRouterProvider implements IProvider {
       id: apiResponse.id,
       object: apiResponse.object,
       created: apiResponse.created,
-      modelId: apiResponse.model || requestedModelId,
+      ...responseModel(apiResponse.model, requestedModelId),
       // Serving-host attribution (Groq vs DeepInfra etc.) — load-bearing for
       // latency telemetry since provider routing prefs (customModelParams
       // `provider.sort`) change which host serves the same model.
@@ -1499,7 +1629,7 @@ export class OpenRouterProvider implements IProvider {
           id: apiChunk.id,
           object: apiChunk.object,
           created: apiChunk.created,
-          modelId: apiChunk.model || requestedModelId,
+          ...responseModel(apiChunk.model, requestedModelId),
           ...(apiChunk.provider ? { servingProvider: apiChunk.provider } : {}),
           choices: [],
           isFinal: true,
@@ -1510,7 +1640,7 @@ export class OpenRouterProvider implements IProvider {
       if (!choice) {
         return {
           id: apiChunk.id, object: apiChunk.object, created: apiChunk.created,
-          modelId: apiChunk.model || requestedModelId, choices: [], isFinal: true,
+          ...responseModel(apiChunk.model, requestedModelId), choices: [], isFinal: true,
           error: { message: "Stream chunk contained no choices.", type: "invalid_response" }
         };
       }
@@ -1603,7 +1733,7 @@ export class OpenRouterProvider implements IProvider {
         id: apiChunk.id,
         object: apiChunk.object,
         created: apiChunk.created,
-        modelId: apiChunk.model || requestedModelId,
+        ...responseModel(apiChunk.model, requestedModelId),
         ...(apiChunk.provider ? { servingProvider: apiChunk.provider } : {}),
         choices: finalChoices,
         // The finish chunk can carry the last text or tool-argument fragment,
@@ -1651,7 +1781,9 @@ export class OpenRouterProvider implements IProvider {
    * refuses (`operationIdHeader`). Every attempt and key hop of the request
    * sends the same operation id. `tally` is filled with the attempts this
    * request sent, so a caller that sends it again without its schema spends
-   * only what is left of the call's count.
+   * only what is left of the call's count. `operationId`, the call's own id,
+   * goes in the operation id header in place of one this request makes; the
+   * request sent again without its schema keeps it.
    */
   private async makeApiRequest<T = unknown>(
     endpoint: string,
@@ -1662,11 +1794,13 @@ export class OpenRouterProvider implements IProvider {
     signal?: AbortSignal,
     maxAttempts?: number,
     tally?: AttemptTally,
+    operationId?: string,
   ): Promise<T> {
     let lastError: OpenRouterProviderError | null = null;
     const attempts = resolveAttemptCount(maxAttempts, OpenRouterProvider.MAX_REQUEST_ATTEMPTS);
-    // One operation id for the whole call: every attempt and key hop below sends this same value.
-    const operationHeaders = operationIdHeaders(this.config.operationIdHeader);
+    // One operation id for the whole call, the call's own when it names one: every attempt and key hop below sends
+    // this same value.
+    const operationHeaders = operationIdHeaders(this.config.operationIdHeader, operationId);
 
     // Key hops this request has made: a key-scoped failure moves to the next
     // usable key at once (at most one hop per key) without spending a
@@ -2179,7 +2313,7 @@ export class OpenRouterProvider implements IProvider {
       // A stream error can be an AxiosError holding the request config, so
       // only its description is logged and kept.
       const description = this.describeError(error);
-      log.error('llm.stream_failed', { provider: 'openrouter', ...errorFields(error) });
+      log.error('llm.stream_failed', { provider: 'openrouter', ...listedErrorFields(error) });
       if (error instanceof OpenRouterProviderError) throw error;
       throw new OpenRouterProviderError(message, 'STREAM_PARSING_ERROR', undefined, undefined, description);
     } finally {

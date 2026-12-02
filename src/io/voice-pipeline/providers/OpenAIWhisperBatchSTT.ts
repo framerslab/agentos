@@ -13,6 +13,7 @@
  */
 
 import type { IBatchSTT, BatchSTTConfig, BatchSTTResult } from '../types.js';
+import { OpenAIKeyPool, type OpenAIKeyPoolOptions } from '../../../core/providers/OpenAIKeyPool.js';
 import { EmptyTranscriptError } from './BatchSTTFallback.js';
 
 /** Injectable fetch for tests; defaults to the global. */
@@ -38,6 +39,8 @@ function takesLanguageList(model: string): boolean {
 export interface OpenAIWhisperBatchSTTConfig {
   /** OpenAI API key. */
   apiKey: string;
+  /** Selection strategy for a comma-separated key list. */
+  keyPool?: OpenAIKeyPoolOptions;
   /** Model to use. @default 'gpt-transcribe' */
   model?: string;
   /** BCP-47 language hint. @default 'en' */
@@ -55,7 +58,7 @@ const DEFAULT_TIMEOUT_MS = 60_000;
 
 export class OpenAIWhisperBatchSTT implements IBatchSTT {
   readonly providerId = 'openai-whisper';
-  private readonly apiKey: string;
+  private readonly keyPool: OpenAIKeyPool;
   private readonly model: string;
   private readonly language: string;
   private readonly baseUrl: string;
@@ -63,7 +66,7 @@ export class OpenAIWhisperBatchSTT implements IBatchSTT {
   private readonly fetchImpl: FetchLike;
 
   constructor(config: OpenAIWhisperBatchSTTConfig) {
-    this.apiKey = config.apiKey;
+    this.keyPool = new OpenAIKeyPool(config.apiKey, this.providerId, config.keyPool);
     this.model = config.model ?? DEFAULT_MODEL;
     this.language = config.language ?? 'en';
     this.baseUrl = config.baseUrl ?? DEFAULT_BASE_URL;
@@ -93,15 +96,18 @@ export class OpenAIWhisperBatchSTT implements IBatchSTT {
     // which carries the duration.
     form.append('response_format', model.startsWith('gpt-') ? 'json' : 'verbose_json');
 
-    const res = await this.fetchImpl(this.baseUrl, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${this.apiKey}` },
-      body: form as unknown as BodyInit,
-      signal: AbortSignal.timeout(this.timeoutMs),
-    });
+    const { response: res, readErrorText } = await this.keyPool.fetch((key) =>
+      this.fetchImpl(this.baseUrl, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${key}` },
+        body: form as unknown as BodyInit,
+        // Armed for each key attempt, so a key refused late leaves the next key the whole timeout.
+        signal: AbortSignal.timeout(this.timeoutMs),
+      })
+    );
 
     if (!res.ok) {
-      const body = await res.text().catch(() => '');
+      const body = await readErrorText().catch(() => '');
       throw new Error(`whisper_http_${res.status}${body ? `: ${body.slice(0, 240)}` : ''}`);
     }
 

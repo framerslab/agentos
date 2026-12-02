@@ -761,6 +761,46 @@ describe('VoicePipelineOrchestrator', () => {
     expect(failedCloses.map((event) => event.reason)).toEqual(['provider_failure']);
   });
 
+  it('takes the close of a host-made session that reports its flush ended the stream as the end of input, though a frame followed the flush', async () => {
+    let ended = false;
+    Object.defineProperty(sttSession, 'inputEnded', { get: () => ended });
+    const session = await startSession();
+    const sessionErrors: Array<VoiceSessionEventMap['session_error']> = [];
+    const closes: Array<VoiceSessionEventMap['close']> = [];
+    session.on('session_error', (event) => sessionErrors.push(event));
+    session.on('close', (event) => closes.push(event));
+    orchestrator.on('error', () => undefined);
+
+    await sttSession.flush();
+    ended = true;
+    transport.emit('audio', makeFrame()); // a frame the client had in flight when it stopped
+    await vi.advanceTimersByTimeAsync(0);
+    sttSession.emit('close');
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(orchestrator.state).toBe('listening');
+    expect(sessionErrors).toEqual([]);
+    expect(closes).toEqual([]);
+    expect(transport.sendControl).not.toHaveBeenCalledWith({ type: 'session_ended', reason: 'provider_failure' });
+  });
+
+  it('still ends the session on a close after a frame when the session reports that its flush left the stream open', async () => {
+    Object.defineProperty(sttSession, 'inputEnded', { value: false });
+    const session = await startSession();
+    const closes: Array<VoiceSessionEventMap['close']> = [];
+    session.on('close', (event) => closes.push(event));
+    orchestrator.on('error', () => undefined);
+
+    await sttSession.flush();
+    transport.emit('audio', makeFrame());
+    await vi.advanceTimersByTimeAsync(0);
+    sttSession.emit('close');
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(orchestrator.state).toBe('closed');
+    expect(closes.map((event) => event.reason)).toEqual(['provider_failure']);
+  });
+
   it("takes the close of the user's STT provider in use after the host flushed the chain as the end of input: no next provider opens and the session goes on", async () => {
     const first = createMockSTTSession();
     const second = createMockSTTSession();
@@ -1734,6 +1774,35 @@ describe('VoicePipelineOrchestrator', () => {
     }
     await vi.advanceTimersByTimeAsync(0);
   }
+
+  /**
+   * The STT session names the item of each speech start and end, as `OpenAIRealtimeTranscriptionSTT` does, and the
+   * orchestrator hands it to the detector: a final that arrives after its own speech end stopped waiting answers no
+   * later speech end, so the turn waits for the second utterance's final and keeps both clauses (#390).
+   */
+  it("should hand the detector the item of each speech edge, so a delayed final answers only its own utterance's end", async () => {
+    const { detector, turns } = await startWithDetector('It is booked.');
+    const edges = vi.spyOn(detector, 'pushVadEvent');
+    sttSession.emit('speech_start', { itemId: 'item_A' });
+    sttSession.emit('speech_end', { itemId: 'item_A' });
+    await vi.advanceTimersByTimeAsync(300);
+    sttSession.emit('speech_start', { itemId: 'item_B' });
+    // item_A's speech end has waited past the 1500 ms silence timeout when item_B's speech ends.
+    await vi.advanceTimersByTimeAsync(1_400);
+    sttSession.emit('speech_end', { itemId: 'item_B' });
+    sttSession.emit('transcript', { text: 'Book a table for two.', confidence: 0.9, words: [], isFinal: true, itemId: 'item_A' });
+    await vi.advanceTimersByTimeAsync(100);
+    sttSession.emit('transcript', { text: 'At seven tonight.', confidence: 0.9, words: [], isFinal: true, itemId: 'item_B' });
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(turns()).toEqual(['Book a table for two. At seven tonight.']);
+    expect(edges.mock.calls.map(([event]) => [event.type, event.source, event.itemId])).toEqual([
+      ['speech_start', 'stt', 'item_A'],
+      ['speech_end', 'stt', 'item_A'],
+      ['speech_start', 'stt', 'item_B'],
+      ['speech_end', 'stt', 'item_B'],
+    ]);
+  });
 
   it('should drop an item-keyed backchannel said while the agent speaks, whatever its trailing punctuation', async () => {
     const { detector, backchannels, turns } = await startWithDetector('It is booked.');

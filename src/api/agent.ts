@@ -4,9 +4,10 @@
  *
  * Wraps {@link generateText} and {@link streamText} with per-session conversation
  * history, optional HEXACO-inspired personality shaping, and a named-agent system
- * prompt builder.  Guardrail identifiers are accepted and stored in config but
- * are not actively enforced in this lightweight layer — use the full AgentOS
- * runtime (`AgentOSOrchestrator`) or `agency()` for guardrail enforcement.
+ * prompt builder. Guardrail identifiers are accepted and stored in config and
+ * are not enforced here or by `agency()`. To enforce guards on a call, pass
+ * `guards` to `generate()`, `stream()` or a session's `send()` and `stream()`;
+ * the full AgentOS runtime enforces its own.
  *
  * With `runtime: 'gmi'` the agent is built by {@link gmi} instead: every session
  * is served by a Generalized Mind Instance (docs/GMI.md, "GMIs from agent()").
@@ -22,24 +23,30 @@ import {
   type GenerationHookResult,
   type Message,
   type MessageContent,
+  type SystemContentBlock,
   type ToolCallHookInfo,
 } from './generateText.js';
 import { buildResponseFormatForProvider } from './runtime/responseFormatForProvider.js';
-import { buildSchemaInstructionText, extractJson } from './runtime/structuredReply.js';
+import { buildSchemaInstructionText } from './runtime/structuredReply.js';
+import { validateAgentReply, validationRepairPrompt } from './runtime/agentResponseValidation.js';
 import { createLogger } from '../core/logging/loggerFactory.js';
 import { resolveModelOption } from './model.js';
 import { credentialsGoWith, modelNamesAnotherProvider } from './runtime/credentialOwner.js';
 import { lowerZodToJsonSchema } from '../orchestration/compiler/SchemaLowering.js';
-import { ObjectGenerationError } from './generateObject.js';
 import { streamText, type StreamTextResult } from './streamText.js';
+import { inputDecisionOf, type TextGuardrailReport } from './runtime/textGuardrails.js';
+import { GuardrailAction } from '../safety/guardrails/IGuardrailService.js';
 import type { SeatInternals } from './runtime/pool/seating.js';
 import { isCallMask } from './runtime/pool/redact.js';
 import { maskStreamMembers } from './runtime/pool/maskedOutput.js';
 import type { HostLLMPolicy } from './runtime/hostPolicy.js';
 import type { IModelRouter } from '../core/llm/routing/IModelRouter.js';
 import type { SkillEntry } from '../cognition/skills/types.js';
-import { loadSoulSync, parseSoul } from '../cognition/substrate/personas/SoulLoader.js';
+import { loadSoulSync, parseSoul, SoulLoadError, type LoadedSoul } from '../cognition/substrate/personas/SoulLoader.js';
 import { renderPersonalitySection } from '../cognition/substrate/personas/personalityPrompt.js';
+import { hardLimitsBlock } from '../cognition/substrate/personas/hardLimits.js';
+import { withHardLimitsLast } from './runtime/hardLimitsSystem.js';
+import { withMemoryRecallLine } from './runtime/memoryDataBlock.js';
 import type { ForgetReport, ImportReport, LearnedStateDocument, LearningConfig, LedgerEntry, LoopManifest } from '../cognition/learning/types.js';
 import type { HexacoTraitValues } from '../cognition/substrate/personas/hexaco.js';
 import type { AgencyLaunchOptions } from './runtime/agencyLaunch/types.js';
@@ -61,7 +68,14 @@ import {
   type AgentExportConfig,
   type ExportAgentConfigOptions,
 } from './agentExportCore.js';
-import { applyMemoryProvider, type MemoryProviderHookOptions } from './runtime/memoryProviderHooks.js';
+import { applyMemoryProvider, sentTurnText, type MemoryProviderHookOptions, type MemoryTurn } from './runtime/memoryProviderHooks.js';
+import { memoryHookContextOf, namedSessionUser, sessionTurnTimeOf } from './runtime/memorySubject.js';
+import { resolveRecallOptions } from './runtime/recallOptions.js';
+import { recallLog } from '../cognition/memory/retrieval/recall/log.js';
+import { observeWithoutWaiting } from './runtime/memoryObserveFailures.js';
+import { emptyMemoryWriteRecord, memoryWriteRecordOf, type MemoryWriteEntry, type MemoryWriteRecord } from './runtime/memoryWriteRecord.js';
+import type { MemoryRecallItem } from './runtime/memoryDataBlock.js';
+import { warnSoulBesideSystemBlocks, warnSoulLoadFailed } from './runtime/soulLoadWarning.js';
 import { asSpendBudget, type SpendBudget, type SpendBudgetOptions } from './runtime/spendBudget.js';
 import type { LlmUsageAccountResolver } from './observers.js';
 import {
@@ -74,14 +88,41 @@ import type { SessionTranscriptMessage } from './sessionTranscript.js';
 import type { CognitionConfig, CognitionProfile } from './runtime/gmiCognition.js';
 // gmi.ts imports this module back (through gmiPersona.ts); each side calls the other only inside functions.
 import { gmi } from './gmi.js';
+import { agentStableIdOf } from './runtime/gmiPersona.js';
 import type { VoiceSessionFactory, StartVoiceSession, ManagedVoiceSession } from '../io/voice-platform/VoiceSessionFactory.js';
 import type { VoiceAgent } from '../io/voice-platform/contracts/index.js';
+
+/** Who a memory hook serves: filled by the runtime on every call of `getContext` and `observe`. */
+export interface MemoryHookContext {
+  /** The session the caller opened; for a one-shot `generate()` or `stream()`, the call's own id. */
+  readonly sessionId: string;
+  /** The session's user: `AgentSessionOptions.userId`, else `sessionId`. Never `'system'` or another anonymous id. */
+  readonly userId: string;
+  /**
+   * The subject memory is keyed by: `{ kind: 'user', id: userId }` when the session named a user, else
+   * `{ kind: 'session', id: sessionId }`. Two kinds, two keys: a user and a session of the same name never share memory.
+   */
+  readonly subject: { kind: 'user' | 'session'; id: string };
+  /** The user id the caller passed; undefined when none was passed. */
+  readonly providerUserId?: string;
+  /** The agent's stable id: its soul's id, else a named agent's id; undefined when the agent has none. */
+  readonly agentId?: string;
+  /** `'session'` for a session turn, `'one-shot'` for `generate()` and `stream()`. */
+  readonly call: 'session' | 'one-shot';
+  /**
+   * The time the turn's words were said, in Unix milliseconds: the `at` its `send()` or `stream()` named
+   * ({@link SessionSendOptions.at}). Undefined when the turn named none, and on `generate()` and `stream()`; the turn's
+   * time is then now. A provider that files a turn's words stamps them with it, and one that recalls measures each
+   * memory's age from it, as the soul store's provider does.
+   */
+  readonly at?: number;
+}
 
 /**
  * Provider hook interface consumed by `agent()` for memory integration.
  *
- * When provided on the agent config, `getContext` is called before each
- * LLM generation to inject retrieved memory into the system prompt, and
+ * When provided on the agent config, `getContext` is called once per turn,
+ * before its first model call, to retrieve memory for the turn, and
  * `observe` is called after each turn to encode the exchange for future
  * recall. Both hooks are optional — implementations may choose to provide
  * read-only or write-only memory behavior.
@@ -92,33 +133,49 @@ import type { VoiceAgent } from '../io/voice-platform/contracts/index.js';
  */
 export interface AgentMemoryProvider {
   /**
-   * Retrieve a memory context block to prepend to the system prompt.
+   * Retrieve the memory recalled for a turn. It is called once per turn.
    *
    * @param text - The user input for the current turn.
-   * @param opts - Retrieval options. `tokenBudget` caps the memory block size.
-   * @returns An object whose `contextText` (when present) is injected as a
-   *   system message before the LLM call. Returning `null` or an object
-   *   without `contextText` skips injection.
+   * @param opts - Retrieval options. `tokenBudget` caps the memory block size;
+   *   `context` says which session, user and agent the turn serves.
+   * @returns The recall, which is sent to the model as a block of data in a
+   *   user-role message before the turn's message, not as instructions.
+   *   `items` is the recalled entries as records; a provider that returns
+   *   `contextText` alone has that text sent as one record. Returning `null`,
+   *   or neither, skips the block.
    */
   getContext?: (
     text: string,
-    opts?: { tokenBudget?: number },
-  ) => Promise<{ contextText?: string } | null>;
+    opts?: { tokenBudget?: number; context?: MemoryHookContext },
+  ) => Promise<{ contextText?: string; items?: MemoryRecallItem[] } | null>;
 
   /**
    * Record an observation of a turn exchange.
    *
-   * Invoked twice per turn (`role: 'user'` with the input, then
-   * `role: 'assistant'` with the reply) as fire-and-forget. Rejections
-   * are swallowed so memory-backend errors do not break generation.
+   * Invoked once per side of a turn that was answered (`role: 'user'` with
+   * the input, then `role: 'assistant'` with the reply) as fire-and-forget:
+   * the turn never waits for it, and a throw or a rejection never changes the
+   * turn's result. A failure is logged as a `memory.hook_failed` event on the
+   * provider's first failure and then at its 10th, 100th, 1000th and so on.
+   *
+   * A session turn's result carries what each call for a side with text
+   * answered as `memoryWrite` ({@link MemoryWriteRecord}): the entry a call
+   * resolves with, a `failed` entry with the error's class name for a call
+   * that throws or rejects, and no entry for a call that resolves with
+   * nothing.
    *
    * @param role - Whether the content came from the user or assistant.
    * @param text - Plain text content of the turn.
+   * @param context - Which session, user and agent the turn serves.
+   * @returns Nothing, or what became of the write: `written` with the id of
+   *   the stored trace, `skipped` with the reason, or `failed` with an error's
+   *   class name. Never the text.
    */
   observe?: (
     role: 'user' | 'assistant',
     text: string,
-  ) => Promise<void>;
+    context?: MemoryHookContext,
+  ) => Promise<void | MemoryWriteEntry>;
 }
 
 /**
@@ -166,7 +223,8 @@ export interface AgentOptions extends BaseAgentConfig {
    * Callback invoked when a fallback provider is about to be tried.
    *
    * @param error - The error that triggered the fallback.
-   * @param fallbackProvider - The provider identifier being tried next.
+   * @param fallbackProvider - The provider the next leg is sent to, as
+   *   {@link GenerateTextOptions.onFallback} names it.
    */
   onFallback?: (error: Error, fallbackProvider: string) => void;
   /** Model router for intelligent provider selection per-call. */
@@ -243,9 +301,9 @@ export interface AgentOptions extends BaseAgentConfig {
    */
   responseSchema?: import('zod').ZodType;
   /**
-   * Pre-generation hook, called before each LLM step. On the GMI path with `learning` on, its `system` is the
-   * persona's base prompt, which holds no personality section; the system text in `messages` holds the section after
-   * the base prompt.
+   * Pre-generation hook, called before each LLM step. On the GMI path with `learning` on, or with traits (the
+   * `personality` option or a soul's `hexaco`), its `system` is the persona's base prompt, which holds no personality
+   * section; the system text in `messages` holds the section after the base prompt.
    */
   onBeforeGeneration?: (context: GenerationHookContext) => Promise<GenerationHookContext | void>;
   /** Post-generation hook, called after each LLM step. */
@@ -256,18 +314,22 @@ export interface AgentOptions extends BaseAgentConfig {
    * Optional memory provider. When provided, memory auto-wires on all four
    * agent call paths (see {@link AgentMemoryProvider} for hook contract).
    *
-   * - `getContext` runs before each LLM call; result prepended as a system
-   *   message.
-   * - `observe` runs as fire-and-forget after each LLM call, except schema
-   *   calls, which observe only the accepted exchange after validation.
+   * - `getContext` runs once per turn; its recall goes into every model call
+   *   of the turn as a data block in a user-role message before the turn's
+   *   own, with one static line of the system prompt that explains it.
+   * - `observe` runs as fire-and-forget once per side of an answered turn,
+   *   after the result the caller receives: a schema call observes only the
+   *   accepted exchange, and a stream that ends in an error is not observed.
    */
   memoryProvider?: AgentMemoryProvider;
   /**
    * Optional tunables for the automatic {@link memoryProvider} hooks.
    * `timeoutMs` bounds each `getContext` call before the turn ships without
    * memory (default `MEMORY_TIMEOUT_MS`, 5000); `tokenBudget` is forwarded to
-   * `getContext` as the recall ceiling (default `DEFAULT_MEMORY_TOKEN_BUDGET`,
-   * 2000). Both fall back to the historical module constants when omitted.
+   * `getContext` as the ceiling of the recalled text (default
+   * `DEFAULT_MEMORY_TOKEN_BUDGET`, 2000). The block the recall is sent in adds
+   * its tags, a note, each record's keys and the escapes of `<`, `>` and `&`
+   * beyond that ceiling. Both fall back to the module constants when omitted.
    */
   memoryProviderOptions?: MemoryProviderHookOptions;
   /**
@@ -277,8 +339,12 @@ export interface AgentOptions extends BaseAgentConfig {
   skills?: SkillEntry[];
   /**
    * Structured system prompt blocks with cache breakpoints.
-   * When provided, takes precedence over the assembled string from
-   * `instructions`, `name`, `personality`, and `skills`.
+   * When provided, they replace the assembled prompt whole: the soul's SOUL.md
+   * prose, STYLE.md and memory index are not added, and neither are
+   * `instructions`, `name`, `personality` and `skills`. The `soul` is still
+   * loaded at build: its hard limits close the prompt as one more block after
+   * yours, and a soul that fails to load throws `SoulLoadError` unless it is
+   * given as `{ path, optional: true }`.
    * Use this for prompt caching support with Anthropic.
    */
   systemBlocks?: import('./generateText.js').SystemContentBlock[];
@@ -308,7 +374,7 @@ export interface AgentOptions extends BaseAgentConfig {
    */
   history?: false | Partial<SessionHistoryConfig>;
   /**
-   * Per-agent identity loaded from a SOUL.md workspace (the OpenClaw / aaronjmars-soul.md
+   * Per-agent identity loaded from a SOUL.md workspace (the OpenClaw / soul.md
    * convention). Three forms are accepted:
    *
    * - **Workspace path** — points at a directory containing SOUL.md and optional
@@ -328,17 +394,26 @@ export interface AgentOptions extends BaseAgentConfig {
    *   agent({ provider: 'anthropic', soul: { content: SOUL_MARKDOWN_STRING } });
    *   ```
    *
-   * Loading semantics: at agent boot the runtime reads SOUL.md, parses YAML
-   * frontmatter into an `IPersonaDefinition` (HEXACO traits, voice, mood,
-   * hardLimits), and injects the markdown body as the FIRST system message —
-   * before `instructions`, `chainOfThought`, `personality`, or `skills`. STYLE.md
-   * is appended as a second system message when present.
+   * Loading semantics: when the agent is built without `systemBlocks` (which
+   * replace the assembled prompt, the soul's prose with it), `agent()` reads
+   * the soul and joins its prose into one system prompt, first the SOUL.md body, then a
+   * `## Style` section from STYLE.md, then the `memory/index.md` catalog, before
+   * `instructions`, `name`, `personality` and `skills`. The front matter applies
+   * too: the hard limits close the system prompt as a block of their own, after
+   * `systemBlocks` as well; the `hexaco` scores render as the trait paragraph when
+   * `personality` is unset; and the soul's `name` is the name line when `name` is
+   * unset. Mood, voice, avatar and reasoning-trace limits have no renderer on this
+   * runtime; `runtime: 'gmi'` applies mood and the trace limits through its
+   * persona. A soul that fails to load, or whose
+   * front matter has a field of the wrong type, throws `SoulLoadError` when the
+   * agent is built. `optional: true` on the object forms runs the agent without
+   * it and writes one `soul.load_failed` log line.
    *
    * @see `loadSoul` in `@framers/agentos/cognition/substrate/personas/SoulLoader`
    * for the loader implementation and full SOUL.md format spec.
-   * @see https://github.com/aaronjmars/soul.md for the cross-framework convention.
+   * @see https://github.com/aeonfun/soul.md for the cross-framework convention.
    */
-  soul?: string | { content: string } | { path: string };
+  soul?: string | { content: string; optional?: boolean } | { path: string; optional?: boolean };
   /**
    * Which engine serves this agent. `'legacy'` (the default) calls the model through
    * generateText and streamText; `'gmi'` serves every session with a Generalized Mind
@@ -407,6 +482,11 @@ export interface AgentLearning {
    * Deletes every learned row and memory trace of a user in the agent's namespace that the layer reaches. With
    * `memory.store`, the agent's memory is opened for the call when no session holds it, so the deletion reaches the
    * store after `agent.close()` too.
+   *
+   * On a `souledAgent()` whose soul loaded from a workspace folder, the call runs the agent's whole deletion, as
+   * `agent.forgetUser(userId)` does, and resolves to that deletion's report with `userId`, `namespace` and
+   * `plainFormLeft` beside its fields, and the layer's own entries with their counts table by table. Once that agent
+   * is closed, the call rejects and deletes nothing, as `agent.forgetUser` does: open the agent again.
    */
   forgetUser?(userId: string): Promise<ForgetReport>;
 }
@@ -426,7 +506,8 @@ export interface SessionSendOptions<S extends ZodType | undefined = undefined> {
    * schema (a provider with none, a record schema on an Anthropic model
    * that refuses a forced tool choice, JSON-object mode) gets the schema
    * in its system prompt, in the words `generateObject` uses; each
-   * fallback provider is checked for its own payload.
+   * fallback provider, and the provider and model the agent's model router
+   * picks when it moves the send, is checked for its own payload.
    *
    * The agent's tools are left out of a schema request, and with them the
    * chain-of-thought instruction; `runtime: 'legacy'` (the default) warns
@@ -439,7 +520,7 @@ export interface SessionSendOptions<S extends ZodType | undefined = undefined> {
    * Sanitized to /[a-zA-Z0-9_]/ and truncated to 64 chars.
    */
   schemaName?: string;
-  /** Extra schema-validation attempts on the default runtime. Defaults to 0. */
+  /** Extra attempts to repair an invalid schema reply on either runtime. Defaults to 0. */
   maxValidationRetries?: number;
   /**
    * Telemetry + eviction-boundary label for this send's transcript block.
@@ -459,6 +540,11 @@ export interface SessionSendOptions<S extends ZodType | undefined = undefined> {
   cache?: GenerateTextOptions['cache'];
   maxTokens?: number;
   /**
+   * Guards enforced on this send, as on generateText(). With `runtime: 'gmi'`, only `stages: ['input']` is taken: the
+   * send's input is judged before any model call, and `guards` with any other stage, or with no `stages`, throws.
+   */
+  guards?: GenerateTextOptions['guards'];
+  /**
    * Ends this send when it aborts: the provider request in flight is cancelled, no further step, retry or fallback
    * hop starts, and the send rejects with the signal's reason. The session stays open. With the default runtime
    * nothing of the send is added to the session's history; with `runtime: 'gmi'` the turn ends as `close()` ends
@@ -472,6 +558,43 @@ export interface SessionSendOptions<S extends ZodType | undefined = undefined> {
    * send). With `runtime: 'gmi'`, every completion call of the turn, metaprompts included.
    */
   budget?: SpendBudget | SpendBudgetOptions;
+  /**
+   * Text from the host for this reply only, with `runtime: 'gmi'`, on the contract `AgentOSInput.applicationNote` has on
+   * the full runtime. It rides the newest user message in the application note (`APPLICATION_NOTE_FRAME`) in each
+   * request the turn's own model calls send: every step of its tool loop and every fallback hop. On the turn's first
+   * request it comes before the memory block and the person's words; a request after a tool's result carries it alone,
+   * as a user message of its own after that result. A `memoryProvider`'s `<memory_recall>` message stays a user message
+   * of its own, right before the turn's own message on each request.
+   * It never enters the system prompt, the session's history, the memory block's share or the traces the turn files,
+   * and it is never cut to fit: a note larger than a fallback model's context is that provider's refusal, so size it
+   * for the smallest model the turn may reach. Leading and trailing whitespace is trimmed; a blank note sends nothing.
+   * Input guards (`guards` with `stages: ['input']`) judge the person's words and leave the note, the host's own text,
+   * alone, where `processRequest()`'s input guardrails receive the whole request. The default runtime
+   * (`runtime: 'legacy'`) has no seat for it: a send that sets it at all, a blank note included, rejects before the
+   * turn starts.
+   */
+  applicationNote?: string;
+  /**
+   * The time this turn's words were said, in Unix milliseconds; unset is now. A host that files a past conversation
+   * (an import, a migration, a replay of stored chats) sends each turn at its own time, and a question at its own, so
+   * what the agent remembers is dated as it happened rather than by the day the host runs.
+   *
+   * - With `runtime: 'gmi'` and cognitive memory on, the turn files its two sides (the person's words and the reply)
+   *   at this time, as their `createdAt`, `provenance.sourceTimestamp` and first `lastAccessedAt`, and its recall
+   *   scores, records its accesses and dates the memory block's lines from it, a fallback hop's block included. An
+   *   access at a time before a memory's last access leaves that access where it is. The cognitive memory guide's
+   *   "Filing and Recalling at a Given Time" names every clock it sets and every one it leaves on the wall clock.
+   * - On every runtime the memory hooks are told it (`MemoryHookContext.at`). A `souledAgent()`'s own store files a
+   *   turn's rows at it, recalls at it (each recalled row is dated from it and its access recorded then), a row dated
+   *   at or before its key's last wiki compile is read by the key's next compile, and a `retention` period counts from
+   *   it, so a turn dated ahead of the wall clock is kept up to that much longer. A row dated after a compile began
+   *   waits for a compile that begins after its time, and moves no stamp the store gives a later turn.
+   * - `runtime: 'legacy'` has no cognitive memory: the hooks' context is all it reaches.
+   *
+   * A value that is not a finite number, is not a whole number of milliseconds, is at or before the epoch, or lies more
+   * than a day after the wall clock is refused before the turn starts, with an error that names `at`.
+   */
+  at?: number;
 }
 
 /**
@@ -490,6 +613,13 @@ export interface SessionSendStructuredResult<T> extends GenerateTextResult {
 export interface AgentSession {
   /** Stable session identifier supplied to or auto-generated by `Agent.session()`. */
   readonly id: string;
+  /**
+   * When the session opened, in epoch milliseconds. Every handle of an open session id has the same time; the id's
+   * next opening after {@link AgentSession.close} starts a new session with a time of its own.
+   */
+  readonly startedAt: number;
+  /** The milliseconds since {@link AgentSession.startedAt}. */
+  elapsedMs(): number;
   /**
    * Sends a user message and returns the complete assistant reply.
    * Appends the send's lossless transcript delta to the session history
@@ -529,10 +659,26 @@ export interface AgentSession {
    * @param input - User message as text string or MessageContent array.
    * @param opts - `abortSignal` ends this stream when it aborts, as {@link SessionSendOptions.abortSignal} ends a
    *   send: the provider's stream stops and the stream ends with an `error` part. The session stays open. `budget`
-   *   takes the agent's place for this stream, as {@link SessionSendOptions.budget} takes it for a send.
+   *   takes the agent's place for this stream, as {@link SessionSendOptions.budget} takes it for a send. `guards`
+   *   are enforced on this stream, as on streamText(); a turn whose input a guard rewrote or replaced is not added to
+   *   the history. With `runtime: 'gmi'`, only `stages: ['input']` is taken, as on a send: a rewritten turn is added
+   *   to the history as it was sent, and a replaced one is not added. `applicationNote` is the host's text for this
+   *   reply, as {@link SessionSendOptions.applicationNote} is for a send: with `runtime: 'gmi'` it rides each request
+   *   of the turn and is kept nowhere; the default runtime throws when it is set at all. `at` is the time this turn's
+   *   words were said, as {@link SessionSendOptions.at} is for a send; a time it refuses throws when `stream()` is
+   *   called.
    * @returns A {@link StreamTextResult} with async iterables and awaitable aggregates.
    */
-  stream(input: MessageContent, opts?: { abortSignal?: AbortSignal; budget?: SpendBudget | SpendBudgetOptions }): StreamTextResult;
+  stream(
+    input: MessageContent,
+    opts?: {
+      abortSignal?: AbortSignal;
+      budget?: SpendBudget | SpendBudgetOptions;
+      guards?: GenerateTextOptions['guards'];
+      applicationNote?: string;
+      at?: number;
+    },
+  ): StreamTextResult;
   /**
    * Returns a snapshot of the current conversation transcript for this
    * session in provider-replayable shape (assistant tool_calls, tool
@@ -578,13 +724,19 @@ export interface AgentSession {
  */
 export interface AgentSessionOptions {
   /**
-   * The user the session serves. With `runtime: 'gmi'` it scopes the session's
-   * cognitive memory: sessions opened with the same user id recall each other's
-   * facts, and a session opened without one has a scope of its own, its session
-   * id. The GMI also sends it with each model request as the end user's id
-   * (OpenAI's `user` or `safety_identifier`), so pass an opaque or hashed id,
-   * not an email address; a session opened without one sends none. Asking for an
-   * open session with another user id throws. The legacy runtime ignores it.
+   * The user the session serves. On both runtimes it is who the memory hooks
+   * and the tools are told the turn is for: sessions opened with the same user
+   * id share that user's memory, and a session opened without one is a subject
+   * of its own, its session id. An anonymous id (`system`, `anonymous`, `guest`
+   * and the like, and any id `learning.anonymousUserIds` lists) counts as none,
+   * and opening an open session with one returns it. With `runtime: 'gmi'` it
+   * also scopes the session's cognitive memory, and the GMI sends it with each
+   * model request as the end user's id (OpenAI's `user` or
+   * `safety_identifier`), so pass an opaque or hashed id, not an email address;
+   * a session opened without one, or with an anonymous id, sends none, and the
+   * default runtime sends none. Asking for an open session with another user id
+   * throws on both runtimes. One session is one user: for
+   * a conversation several people share, pass one id for the group.
    */
   userId?: string;
 }
@@ -667,29 +819,47 @@ async function loadRecordedAgentOSUsage(
   return getRecordedAgentOSUsage(options);
 }
 
-export function buildSystemPrompt(opts: AgentOptions): string | undefined {
+/**
+ * The system prompt `agent()` assembles from its options: the soul's prose, `instructions`, the name line, the
+ * personality text and skills. An option set in code wins over the soul's file: the name line is `name`, else the
+ * soul's `name`; the personality text renders `personality`, else the soul's `hexaco`. The soul's hard limits are not
+ * part of it: `agent()` closes the prompt with them (`withHardLimitsLast`).
+ *
+ * @param opts - The agent's options.
+ * @param soul - The soul the caller loaded from `opts.soul`; `null` for none. Not passed, `opts.soul` is loaded here.
+ * @param parts - `personality: false` renders no personality text, for a GMI that renders its own.
+ * @throws {SoulLoadError} When the soul is loaded here, fails to load and is not optional.
+ */
+export function buildSystemPrompt(
+  opts: AgentOptions,
+  soul?: LoadedSoul | null,
+  parts?: { personality?: false },
+): string | undefined {
   const sections: string[] = [];
 
   // SOUL.md content first — the agent's identity comes before everything else.
   // See `loadSoul` in cognition/substrate/personas/SoulLoader.
-  if (opts.soul) {
-    const loaded = loadSoulFromOption(opts.soul);
-    if (loaded?.soulContent) {
+  // The soul the caller loaded; a caller that passes none has it loaded here.
+  const loaded = soul === undefined ? (opts.soul ? loadSoulFromOption(opts.soul) : null) : soul;
+  if (loaded) {
+    if (loaded.soulContent) {
       sections.push(loaded.soulContent);
     }
-    if (loaded?.styleContent) {
+    if (loaded.styleContent) {
       sections.push(`## Style\n\n${loaded.styleContent}`);
     }
     // The memory wiki's index.md catalog. The agent reads it to know what it
     // remembers, then pulls full pages via the read_memory_page tool. Skip the
     // empty catalog (a bare "# Memory Index") so agents with no memory yet keep
     // a clean prompt.
-    if (loaded?.wikiIndex?.trim() && loaded.wikiIndex.trim() !== '# Memory Index') {
+    // The loader leaves out the end marker of text migrated from a legacy MEMORY.md, the wiki's own bookkeeping.
+    const wikiIndex = loaded.wikiIndex ?? '';
+    if (wikiIndex && wikiIndex !== '# Memory Index') {
       sections.push(
         '## Long-Term Memory (index)\n\n' +
           'You maintain a memory wiki. This is its index. ' +
           'Use the `read_memory_page` tool to open any page by id.\n\n' +
-          loaded.wikiIndex.trim(),
+          wikiIndex,
       );
     }
   }
@@ -698,12 +868,15 @@ export function buildSystemPrompt(opts: AgentOptions): string | undefined {
     sections.push(opts.instructions.trim());
   }
 
-  if (opts.name?.trim()) {
-    sections.push(`Assistant name: ${opts.name.trim()}.`);
+  // An option set in code wins over the soul's file for the name and the traits.
+  const name = opts.name?.trim() || loaded?.frontmatter.name?.trim();
+  if (name) {
+    sections.push(`Assistant name: ${name}.`);
   }
 
-  if (opts.personality) {
-    const desc = renderPersonalitySection(opts.personality);
+  const traits = parts?.personality === false ? undefined : (opts.personality ?? loaded?.frontmatter.hexaco);
+  if (traits) {
+    const desc = renderPersonalitySection(traits);
     if (desc) {
       sections.push(desc);
     }
@@ -764,33 +937,47 @@ function maskStreamResult(result: StreamTextResult, mask: (error: unknown) => un
 }
 
 /**
- * Resolve an `AgentOptions.soul` value (string path | { content } | { path })
- * into a `LoadedSoul`. Returns null on failure so the agent can still boot
- * (the soul is additive, not load-blocking).
+ * Loads an `AgentOptions.soul` value (a path, `{ content }` or `{ path }`).
+ *
+ * @returns The loaded soul; `null` only for a soul given `optional: true` that failed to load, after one
+ *   `soul.load_failed` line (once per `withOneSoulWarning` scope).
+ * @throws {SoulLoadError} When the soul fails to load and is not optional: a missing or unread SOUL.md, a front matter
+ *   field of the wrong type, or a value that is none of the three forms.
  */
 export function loadSoulFromOption(
   soul: NonNullable<AgentOptions['soul']>,
-): import('../cognition/substrate/personas/SoulLoader.js').LoadedSoul | null {
+): LoadedSoul | null {
+  const given = soul as unknown;
+  const asObject = typeof given === 'object' && given !== null ? (given as { content?: unknown; path?: unknown; optional?: unknown }) : undefined;
+  const source = typeof given === 'string' ? given : typeof asObject?.path === 'string' ? asObject.path : 'inline soul';
   try {
-    if (typeof soul === 'string') {
-      return loadSoulSync({ source: soul });
-    }
-    if ('content' in soul) {
-      return parseSoul(soul.content);
-    }
-    if ('path' in soul) {
-      return loadSoulSync({ source: soul.path });
-    }
-    return null;
+    if (typeof given === 'string') return loadSoulSync({ source: given });
+    if (typeof asObject?.content === 'string') return parseSoul(asObject.content);
+    if (typeof asObject?.path === 'string') return loadSoulSync({ source: asObject.path });
+    throw new SoulLoadError(source, 'the soul option must be a path, { content } or { path }');
   } catch (err) {
-    // Non-fatal: missing soul file logs once and the agent boots without it.
-    if (process.env.NODE_ENV !== 'production') {
-      console.warn(
-        `[@framers/agentos] Failed to load soul: ${(err as Error).message}. Agent will boot without SOUL.md identity.`,
-      );
+    if (asObject?.optional === true) {
+      warnSoulLoadFailed(source, err);
+      return null;
     }
-    return null;
+    if (err instanceof SoulLoadError) throw err;
+    throw new SoulLoadError(source, err instanceof Error ? err.message : String(err), { cause: err });
   }
+}
+
+/**
+ * Refuses a host's note on a session turn of the default runtime, which has no seat for it: the turn would go out
+ * without the host's text. A note that is set at all is refused, a blank one included, before any memory hook or model
+ * call.
+ *
+ * @param callOpts - The send's or the stream's options.
+ * @throws {Error} When `applicationNote` is set.
+ */
+function refuseApplicationNote(callOpts: { applicationNote?: unknown } | undefined): void {
+  if (callOpts?.applicationNote === undefined) return;
+  throw new Error(
+    "agent(): the session option 'applicationNote' needs runtime: 'gmi'; this agent runs on runtime: 'legacy', which would send the turn without the note.",
+  );
 }
 
 /**
@@ -807,27 +994,138 @@ function pickSendGenerationOverrides(
   if (sendOpts.cacheDiagnostics !== undefined) out.cacheDiagnostics = sendOpts.cacheDiagnostics;
   if (sendOpts.cache !== undefined) out.cache = sendOpts.cache;
   if (sendOpts.maxTokens !== undefined) out.maxTokens = sendOpts.maxTokens;
+  if (sendOpts.guards !== undefined) out.guards = sendOpts.guards;
   if (sendOpts.abortSignal !== undefined) out.abortSignal = sendOpts.abortSignal;
   // Settings become one budget here, so a send's validation retries are charged to the same one.
   if (sendOpts.budget !== undefined) out.budget = asSpendBudget(sendOpts.budget);
   return out;
 }
 
-/** Observe a validated exchange without letting memory failures reject it. */
+/**
+ * Whether an enforced guard rewrote or replaced the call's input: the turn as the caller gave it is then not what was
+ * sent, and neither the session's history nor its memory provider keeps it.
+ */
+function guardTookInput(report: TextGuardrailReport | undefined): boolean {
+  if (report?.mode !== 'enforce') return false;
+  // what the input stage did, when the report says: a sanitizer that returned the text unchanged took nothing
+  const decided = inputDecisionOf(report);
+  if (decided !== undefined) return decided !== 'passed';
+  return report.input.some((e) => e.action === GuardrailAction.SANITIZE || e.action === GuardrailAction.BLOCK);
+}
+
+/** Whether an enforced guard replaced the call's input: no request was made and the reply is the guard's fixed text. */
+function guardReplacedInput(report: TextGuardrailReport | undefined): boolean {
+  if (report?.mode !== 'enforce') return false;
+  const decided = inputDecisionOf(report);
+  if (decided !== undefined) return decided === 'replaced' || decided === 'stopped';
+  return report.input.some((e) => e.action === GuardrailAction.BLOCK);
+}
+
+/**
+ * With `guards`, the options with a hook that keeps the turn's text as the call's first request sent it, and a reader
+ * of it: a guard may have rewritten the turn, and a check after the call reads that text, never the original. A call
+ * that made no request (a guard replaced its turn) leaves it unset.
+ */
+function keepSentTurn(options: Partial<GenerateTextOptions>): { options: Partial<GenerateTextOptions>; sent: () => string | undefined } {
+  if (options.guards === undefined) return { options, sent: () => undefined };
+  let sent: string | undefined;
+  const next = options.onBeforeGeneration;
+  return {
+    options: {
+      ...options,
+      onBeforeGeneration: async (ctx: GenerationHookContext) => {
+        if (sent === undefined) sent = sentTurnText(ctx);
+        return next ? next(ctx) : undefined;
+      },
+    },
+    sent: () => sent,
+  };
+}
+
+/**
+ * What citation verification retrieves with: the turn as the caller gave it, or as it was sent when a guard rewrote
+ * it. Undefined when a guard replaced it: no request was made and the reply is the guard's fixed text.
+ */
+function verificationQuery(userText: string, tookInput: boolean, sent: (() => string | undefined) | undefined): string | undefined {
+  return tookInput ? sent?.() : userText;
+}
+
+/**
+ * Observe a validated exchange without waiting for the provider. A failure to
+ * record it never rejects the exchange, and is logged sparsely
+ * (`observeWithoutWaiting`).
+ *
+ * @returns The exchange's write record, which settles once the provider has
+ *   answered for each side and never rejects; undefined when the provider
+ *   observes nothing.
+ */
 function observeValidatedExchange(
   provider: AgentMemoryProvider | undefined,
-  userText: string,
+  turn: MemoryTurn,
   replyText: string,
-): void {
-  if (!provider?.observe) return;
-  for (const [role, text] of [['user', userText], ['assistant', replyText]] as const) {
+): Promise<MemoryWriteRecord> | undefined {
+  if (!provider?.observe) return undefined;
+  const sides: Array<Promise<MemoryWriteEntry | undefined>> = [];
+  for (const [role, text] of [['user', turn.userText], ['assistant', replyText]] as const) {
     if (role === 'assistant' && !text) continue;
-    try {
-      void provider.observe(role, text).catch(() => { /* fire-and-forget */ });
-    } catch {
-      // A synchronous observation failure is also non-fatal.
-    }
+    const side = observeWithoutWaiting(provider, role, text, turn.context);
+    // A message with no text (an image alone) is observed as before and has no entry: the record names the sides that
+    // had text.
+    if (text) sides.push(side);
   }
+  return memoryWriteRecordOf(sides);
+}
+
+/**
+ * The write record of a turn that was answered and not observed (an input guard rewrote or replaced it): no entry.
+ * Undefined when the provider observes nothing, as {@link observeValidatedExchange} answers.
+ */
+function unobservedExchange(provider: AgentMemoryProvider | undefined): Promise<MemoryWriteRecord> | undefined {
+  return provider?.observe ? Promise.resolve(emptyMemoryWriteRecord()) : undefined;
+}
+
+/** The caller a call's tools run for, from the turn's memory context. */
+function callerUserOf(context: MemoryHookContext): NonNullable<GenerateTextOptions['_callerUser']> {
+  return {
+    userId: context.userId,
+    sessionId: context.sessionId,
+    subject: context.subject,
+    ...(context.providerUserId !== undefined ? { providerUserId: context.providerUserId } : {}),
+  };
+}
+
+/**
+ * Observes a stream's exchange once its text has settled, unless the stream ended in an error. The `text` of the
+ * returned result settles after the observation has started, so a caller that awaits it finds the turn handed over.
+ *
+ * @param receipt - True for a session's stream: the returned result then carries `memoryWrite`, which settles after
+ *   the stream has ended and its writes have, with no entry for a stream that was not observed, and never rejects.
+ */
+function observeStreamWhenDone(
+  result: StreamTextResult,
+  provider: AgentMemoryProvider | undefined,
+  turn: MemoryTurn,
+  receipt = false,
+): StreamTextResult {
+  if (!provider?.observe) return result;
+  let settleWrite!: (record: MemoryWriteRecord | Promise<MemoryWriteRecord>) => void;
+  const memoryWrite = new Promise<MemoryWriteRecord>((resolve) => {
+    settleWrite = resolve;
+  });
+  const text = Promise.all([result.text, result.finishReason, result.guardReport]).then(
+    ([replyText, finishReason, report]) => {
+      const observed = finishReason !== 'error' && !guardTookInput(report) ? observeValidatedExchange(provider, turn, replyText) : undefined;
+      settleWrite(observed ?? emptyMemoryWriteRecord());
+      return replyText;
+    },
+    (error: unknown) => {
+      // A stream whose text never settled was not observed.
+      settleWrite(emptyMemoryWriteRecord());
+      throw error;
+    },
+  );
+  void text.catch(() => undefined);
+  return { ...result, text, ...(receipt ? { memoryWrite } : {}) };
 }
 
 /** Generate a reply with optional JSON validation and bounded repair turns. */
@@ -837,39 +1135,33 @@ async function generateWithValidation(
   maxRetries: number,
   extract: boolean,
   onResult: (result: GenerateTextResult) => void,
-  memory: { provider?: AgentMemoryProvider; userText: string; options?: MemoryProviderHookOptions },
-): Promise<{ result: GenerateTextResult; object: unknown; retried: boolean }> {
+  memory: { provider?: AgentMemoryProvider; turn: MemoryTurn; options?: MemoryProviderHookOptions },
+): Promise<{ result: GenerateTextResult; object: unknown; retried: boolean; tookInput: boolean; memoryWrite?: Promise<MemoryWriteRecord> }> {
   if (schema && (!Number.isInteger(maxRetries) || maxRetries < 0)) {
     throw new RangeError('maxValidationRetries must be a non-negative integer');
   }
-  // Schema attempts retain recall and caller hooks, but only an accepted
-  // result may write to memory. Bind recall to preserve provider instances.
-  const attemptMemory = schema && memory.provider
-    ? { getContext: memory.provider.getContext?.bind(memory.provider) }
-    : memory.provider;
-  let request = applyMemoryProvider(options, attemptMemory, memory.userText, memory.options) as GenerateTextOptions;
+  // One recall for the call, which every attempt sends; only the result the caller receives is observed.
+  let request = applyMemoryProvider(options, memory.provider, memory.turn, memory.options) as GenerateTextOptions;
+  // Whether an enforced guard rewrote or replaced the user's turn on any attempt: a retry's own input stage judges
+  // only its correction turn, so what the first attempt's guards did to the turn holds for the whole call.
+  let tookInput = false;
   for (let attempt = 0; ; attempt++) {
     const result = await generateText(request);
     onResult(result);
-    if (!schema) return { result, object: undefined, retried: false };
-
-    let failure: ObjectGenerationError;
-    try {
-      const parsed = extract ? extractJson(result.text) : JSON.parse(result.text);
-      const safe = schema.safeParse(parsed);
-      if (safe.success) {
-        observeValidatedExchange(memory.provider, memory.userText, result.text);
-        return { result, object: safe.data, retried: attempt > 0 };
-      }
-      failure = new ObjectGenerationError('Response failed Zod validation', result.text, safe.error);
-    } catch (err) {
-      failure = new ObjectGenerationError(
-        `Response is not valid JSON (${err instanceof Error ? err.message : String(err)})`,
-        result.text,
-      );
+    tookInput = tookInput || guardTookInput(result.guardReport);
+    if (!schema) {
+      // The call's one observation: the user's text, and the reply the caller receives. A turn whose input a guard
+      // rewrote or replaced is not observed.
+      const memoryWrite = tookInput ? unobservedExchange(memory.provider) : observeValidatedExchange(memory.provider, memory.turn, result.text);
+      return { result, object: undefined, retried: false, tookInput, memoryWrite };
     }
-    if (attempt >= maxRetries) throw failure;
-    const feedback = failure.validationErrors?.message ?? failure.message;
+    const validation = validateAgentReply(result, schema, extract);
+    if (validation.ok) {
+      const memoryWrite = tookInput ? unobservedExchange(memory.provider) : observeValidatedExchange(memory.provider, memory.turn, result.text);
+      return { result, object: validation.value, retried: attempt > 0, tookInput, memoryWrite };
+    }
+    // The model's refusal ends the call. A guard replacement made no request, so a repair would lack the user's turn.
+    if (result.refusal !== undefined || attempt >= maxRetries || guardReplacedInput(result.guardReport)) throw validation.error;
     const priorMessages = request.messages ?? [];
     const repairMessages: Message[] = result.transcriptDelta
       ? [
@@ -890,7 +1182,7 @@ async function generateWithValidation(
       _transcriptIncludeTrailingCallerMessages: 0,
       messages: [
         ...repairMessages,
-        { role: 'user', content: `Your reply did not match the schema: ${feedback}. Reply again with JSON that matches it.` },
+        { role: 'user', content: validationRepairPrompt(validation.error) },
       ],
     };
   }
@@ -937,7 +1229,43 @@ export function agent(opts: AgentOptions): Agent {
   if (opts.agencies?.launch === true) {
     throw new Error("agent(): agencies.launch runs on the GMI path; set runtime: 'gmi' or use gmi().");
   }
+  // memory.recall on the default runtime: its budget is the memory provider's tokenBudget when that is unset; two
+  // different budgets, and capture, which needs the cognitive assembler, are refused; a budget no provider reads is
+  // reported in one line.
+  const recallSetting = typeof opts.memory === 'object' && opts.memory !== null ? opts.memory.recall : undefined;
+  const resolvedRecall = resolveRecallOptions({
+    recall: recallSetting,
+    cognitiveMemory: false,
+    providerTokenBudget: opts.memoryProviderOptions?.tokenBudget,
+    providerContext: Boolean(opts.memoryProvider?.getContext),
+    where: 'agent()',
+  });
+  for (const option of resolvedRecall.ignored) recallLog.warn('memory.recall.option_ignored', { option });
+  const providerBudget = resolvedRecall.providerTokenBudget;
+  const memoryProviderOptions: MemoryProviderHookOptions | undefined =
+    providerBudget === undefined ? opts.memoryProviderOptions : { ...opts.memoryProviderOptions, tokenBudget: providerBudget };
+  // The GMI path warns in gmi(), so an agent on it warns once.
+  warnSoulBesideSystemBlocks(opts);
+  // Loaded once, at build: a soul that fails to load throws here unless it is optional.
+  const loadedSoul = opts.soul ? loadSoulFromOption(opts.soul) : null;
+  const hardLimits = loadedSoul?.frontmatter.hardLimits;
+  // The static line that explains the recall block, for an agent whose provider recalls; before the limits.
+  const explainsRecall = Boolean(opts.memoryProvider?.getContext);
+  const withRecallLine = (system: string | SystemContentBlock[] | undefined) => (explainsRecall ? withMemoryRecallLine(system) : system);
+  // The soul's hard limits close the system prompt, after systemBlocks too.
+  const agentSystem = withHardLimitsLast(withRecallLine(opts.systemBlocks ?? buildSystemPrompt(opts, loadedSoul)), hardLimits);
+  // A string prompt carries no mark, so the block's text goes beside it for generateText's split.
+  const hardLimitsText = hardLimitsBlock(hardLimits) ?? undefined;
+  // The agent's stable id, which the memory hooks are told: its soul's id, else a named agent's id.
+  const agentId = agentStableIdOf(opts, loadedSoul);
   const sessionBuffers = new Map<string, SessionHistoryBuffer | null>();
+  // The user each open session was opened with, `undefined` for none: one session is one user.
+  const sessionUsers = new Map<string, string | undefined>();
+  // Each open session's opening and when it opened, in epoch milliseconds: every handle of an open id reads the same
+  // one, and a handle's close() ends only its own opening (with `history: false` every opening's buffer is null).
+  const sessionOpenings = new Map<string, { readonly startedAt: number }>();
+  // The ids the agent's learning config adds to the built-in anonymous ids: none of them names a session's user.
+  const agentAnonymousUserIds = typeof opts.learning === 'object' && opts.learning !== null ? opts.learning.anonymousUserIds : undefined;
   // In-memory usage tally per session and per agent. Populated synchronously
   // after every generate/send/stream call so `agent.usage()` and
   // `session.usage()` work even when the persisted ledger is disabled (the
@@ -982,7 +1310,8 @@ export function agent(opts: AgentOptions): Agent {
   const baseOpts: Partial<GenerateTextOptions> = {
     provider: opts.provider,
     model: opts.model,
-    system: opts.systemBlocks ?? buildSystemPrompt(opts),
+    system: agentSystem,
+    ...(hardLimitsText ? { _hardLimitsText: hardLimitsText } : {}),
     tools: opts.tools,
     maxSteps: opts.maxSteps ?? 5,
     // Per-call completion-token cap applied to every generate /
@@ -1056,7 +1385,9 @@ export function agent(opts: AgentOptions): Agent {
    * own, and that provider's from the environment otherwise.
    */
   const callOptions = (extra: Partial<GenerateTextOptions> | undefined): Partial<GenerateTextOptions> => {
-    let merged = { ...baseOpts, ...extra };
+    // A call's own system prompt replaces the agent's, and the hard limits close it too.
+    // A call that sets `system`, even to undefined, still closes with the limits.
+    let merged = { ...baseOpts, ...extra, ...(extra && 'system' in extra ? { system: withHardLimitsLast(withRecallLine(extra.system), hardLimits) } : {}) };
     if (!extra || (extra.provider === undefined && extra.model === undefined)) return merged;
     if (
       extra.provider === undefined &&
@@ -1078,6 +1409,11 @@ export function agent(opts: AgentOptions): Agent {
     ): Promise<GenerateTextResult> {
       try {
         const userText = typeof prompt === 'string' ? prompt : extractTextFromContent(prompt);
+        // A one-shot call is its own session and its own memory subject.
+        const turn: MemoryTurn = {
+          userText,
+          context: memoryHookContextOf({ sessionId: `generate-${crypto.randomUUID()}`, agentId, call: 'one-shot' }),
+        };
         const genOpts: Partial<GenerateTextOptions> = {
           ...callOptions(extra),
           // Settings become one budget here, so the call's validation retries are charged to the same one.
@@ -1085,6 +1421,8 @@ export function agent(opts: AgentOptions): Agent {
           usageLedger: mergeUsageLedgerOptions(baseOpts.usageLedger, extra?.usageLedger, {
             source: extra?.usageLedger?.source ?? 'agent.generate',
           }),
+          // The call's tools run for its own id.
+          _callerUser: callerUserOf(turn.context),
         };
         if (typeof prompt === 'string') {
           genOpts.prompt = prompt;
@@ -1094,19 +1432,22 @@ export function agent(opts: AgentOptions): Agent {
         if (opts.responseSchema) {
           genOpts._schemaInstruction = buildSchemaInstructionText(lowerZodToJsonSchema(opts.responseSchema), 'response');
         }
-        const { result, object } = await generateWithValidation(
-          genOpts as GenerateTextOptions,
+        // Verification after the call retrieves with the turn as it was sent.
+        const sentTurn = opts.verifyCitations ? keepSentTurn(genOpts) : undefined;
+        const { result, object, tookInput } = await generateWithValidation(
+          (sentTurn?.options ?? genOpts) as GenerateTextOptions,
           opts.responseSchema,
           opts.controls?.maxValidationRetries ?? 1,
           true,
           (attempt) => accumulateUsage(agentUsageTally, attempt.usage),
-          { provider: opts.memoryProvider, userText, options: opts.memoryProviderOptions },
+          { provider: opts.memoryProvider, turn, options: memoryProviderOptions },
         );
         if (opts.responseSchema) result.parsed = object;
-        if (opts.verifyCitations) {
+        const query = opts.verifyCitations ? verificationQuery(userText, tookInput, sentTurn?.sent) : undefined;
+        if (opts.verifyCitations && query !== undefined) {
           result.grounding = await runCitationVerification(
             result.text,
-            userText,
+            query,
             opts.verifyCitations,
           );
         }
@@ -1122,23 +1463,30 @@ export function agent(opts: AgentOptions): Agent {
 
     stream(prompt: MessageContent, extra?: Partial<GenerateTextOptions>): StreamTextResult {
       const userText = typeof prompt === 'string' ? prompt : extractTextFromContent(prompt);
+      // A one-shot call is its own session and its own memory subject.
+      const turn: MemoryTurn = {
+        userText,
+        context: memoryHookContextOf({ sessionId: `stream-${crypto.randomUUID()}`, agentId, call: 'one-shot' }),
+      };
       const streamOpts: Partial<GenerateTextOptions> = applyMemoryProvider(
         {
           ...callOptions(extra),
           usageLedger: mergeUsageLedgerOptions(baseOpts.usageLedger, extra?.usageLedger, {
             source: extra?.usageLedger?.source ?? 'agent.stream',
           }),
+          // The call's tools run for its own id.
+          _callerUser: callerUserOf(turn.context),
         },
         opts.memoryProvider,
-        userText,
-        opts.memoryProviderOptions,
+        turn,
+        memoryProviderOptions,
       );
       if (typeof prompt === 'string') {
         streamOpts.prompt = prompt;
       } else {
         streamOpts.messages = [...(streamOpts.messages ?? []), { role: 'user', content: prompt }];
       }
-      const result = streamText(streamOpts as GenerateTextOptions);
+      const result = observeStreamWhenDone(streamText(streamOpts as GenerateTextOptions), opts.memoryProvider, turn);
       void result.usage
         .then((usage) => accumulateUsage(agentUsageTally, usage))
         .catch(() => { /* stream errored; usage tally unchanged */ });
@@ -1147,9 +1495,16 @@ export function agent(opts: AgentOptions): Agent {
       return maskError ? maskStreamResult(result, maskError) : result;
     },
 
-    session(id?: string): AgentSession {
+    session(id?: string, options?: AgentSessionOptions): AgentSession {
       const sessionId = id ?? crypto.randomUUID();
-      if (!sessionBuffers.has(sessionId)) {
+      const namedUser = namedSessionUser(options?.userId, 'plain', agentAnonymousUserIds);
+      if (sessionBuffers.has(sessionId)) {
+        // One session is one user: an open session is opened again only for the user it runs as.
+        const current = sessionUsers.get(sessionId) ?? sessionId;
+        if (namedUser !== undefined && namedUser !== current) {
+          throw new Error(`agent(): session '${sessionId}' already runs as user '${current}'; close it to open it for another user.`);
+        }
+      } else {
         // History is independent of the memory subsystem: every
         // session keeps a lossless transcript unless the agent opts out via
         // `history: false`. Bounded by default — unbounded growth was the
@@ -1159,21 +1514,45 @@ export function agent(opts: AgentOptions): Agent {
             ? null
             : { ...SESSION_HISTORY_DEFAULTS, ...(opts.history ?? {}) };
         sessionBuffers.set(sessionId, historyCfg ? new SessionHistoryBuffer(historyCfg) : null);
+        sessionUsers.set(sessionId, namedUser);
+        sessionOpenings.set(sessionId, { startedAt: Date.now() });
       }
       if (!sessionUsageTallies.has(sessionId)) {
         sessionUsageTallies.set(sessionId, createEmptyUsageAggregate(sessionId));
       }
       const historyBuffer = sessionBuffers.get(sessionId)!;
       const sessionUsageTally = sessionUsageTallies.get(sessionId)!;
+      // The opening this handle belongs to, read once: the handle keeps its time after its session is closed.
+      const opening = sessionOpenings.get(sessionId)!;
+      const startedAt = opening.startedAt;
+      // The user this handle runs as, read once: the handle keeps it after its session is closed and the id is opened
+      // again for another user, and after agent.close().
+      const handleUser = sessionUsers.get(sessionId);
+      // A turn as the memory hooks see it: its text, the handle's user, else the session, and the time the turn names.
+      const turnOf = (userText: string, at: number | undefined): MemoryTurn => ({
+        userText,
+        context: memoryHookContextOf({ sessionId, namedUser: handleUser, agentId, call: 'session', at }),
+      });
 
       const session = {
         id: sessionId,
+        startedAt,
+
+        elapsedMs(): number {
+          return Math.max(0, Date.now() - startedAt);
+        },
 
         async send(
           input: MessageContent,
           sendOpts?: SessionSendOptions<ZodType>,
         ): Promise<GenerateTextResult | SessionSendStructuredResult<unknown>> {
+          // The host's note needs the GMI runtime; refused here, before the turn's memory hooks or any model call.
+          refuseApplicationNote(sendOpts);
+          // The turn's time, checked as the note is: a time it refuses starts no turn.
+          const at = sessionTurnTimeOf(sendOpts, 'send');
           const textForMemory = typeof input === 'string' ? input : extractTextFromContent(input);
+          // Who the turn serves, for its memory hooks and its tools.
+          const turn = turnOf(textForMemory, at);
           const userMessage: Message = { role: 'user', content: input };
           // History epoch at entry: a reseed() during this send makes the
           // append below a stale no-op (the caller still gets its result).
@@ -1220,10 +1599,11 @@ export function agent(opts: AgentOptions): Agent {
               schemaName,
             });
             // Per-leg rebuild (same contract as generateObject): a fallback
-            // hop onto a foreign provider gets a payload shaped for THAT
-            // provider instead of this primary-shaped one, which the leg
-            // provider's guard would silently drop — leaving the leg with
-            // zero provider-side enforcement.
+            // hop onto a foreign provider, and a call the agent's model router
+            // moves to another provider or model, gets a payload shaped for
+            // THAT provider and model instead of this primary-shaped one,
+            // which the other provider's guard would silently drop — leaving
+            // the call with zero provider-side enforcement.
             responseFormatBuilder = (legProviderId, legModelId) =>
               buildResponseFormatForProvider({
                 providerId: legProviderId,
@@ -1288,41 +1668,50 @@ export function agent(opts: AgentOptions): Agent {
               ? { _responseFormatBuilder: responseFormatBuilder }
               : {}),
             ...(schemaInstruction ? { _schemaInstruction: schemaInstruction } : {}),
+            // The turn's tools run for the session's user.
+            _callerUser: callerUserOf(turn.context),
           };
 
-          const { result, object, retried } = await generateWithValidation(
-            generationOptions,
+          let firstAttempt: GenerateTextResult | undefined;
+          // Verification after the call retrieves with the turn as it was sent.
+          const sentTurn = opts.verifyCitations ? keepSentTurn(generationOptions) : undefined;
+          const { result, object, retried, tookInput, memoryWrite } = await generateWithValidation(
+            (sentTurn?.options ?? generationOptions) as GenerateTextOptions,
             sendOpts?.responseSchema,
             sendOpts?.maxValidationRetries ?? 0,
             false,
             (attempt) => {
+              firstAttempt ??= attempt;
               accumulateUsage(sessionUsageTally, attempt.usage);
               accumulateUsage(agentUsageTally, attempt.usage);
             },
-            { provider: opts.memoryProvider, userText: textForMemory, options: opts.memoryProviderOptions },
+            { provider: opts.memoryProvider, turn, options: memoryProviderOptions },
           );
+          // The turn's write record, which settles when its memory writes do: the turn does not wait for them.
+          if (memoryWrite) result.memoryWrite = memoryWrite;
           if (retried) {
+            // the user turn as the first attempt sent it: a guard may have rewritten it, or replaced the turn outright
+            const sent = firstAttempt?.transcriptDelta?.find((m) => (m as { role?: string }).role === 'user');
             result.transcriptDelta = [
-              userMessage as unknown as SessionTranscriptMessage,
+              ...(firstAttempt?.transcriptDelta && !sent ? [] : [(sent ?? userMessage) as unknown as SessionTranscriptMessage]),
               { role: 'assistant', content: result.text },
             ];
           }
-          if (opts.verifyCitations) {
-            result.grounding = await runCitationVerification(result.text, textForMemory, opts.verifyCitations);
+          const query = opts.verifyCitations ? verificationQuery(textForMemory, tookInput, sentTurn?.sent) : undefined;
+          if (opts.verifyCitations && query !== undefined) {
+            result.grounding = await runCitationVerification(result.text, query, opts.verifyCitations);
           }
 
           if (historyBuffer) {
             // Lossless delta when the call carried one; minimal user/assistant
             // pair otherwise (legacy generateText wrappers and test doubles
             // predating transcriptDelta keep the pre-0.10 history shape).
-            historyBuffer.appendSendDelta(
-              result.transcriptDelta ?? [
-                userMessage as unknown as SessionTranscriptMessage,
-                { role: 'assistant', content: result.text },
-              ],
-              sendOpts?.blockLabel,
-              epochAtStart,
-            );
+            const delta = result.transcriptDelta ?? [
+              userMessage as unknown as SessionTranscriptMessage,
+              { role: 'assistant', content: result.text },
+            ];
+            // An input a guard replaced made no request and leaves an empty delta: nothing of the turn is kept.
+            if (delta.length > 0) historyBuffer.appendSendDelta(delta, sendOpts?.blockLabel, epochAtStart);
           }
 
           // Backwards-compat: when no schema, return plain GenerateTextResult.
@@ -1334,36 +1723,52 @@ export function agent(opts: AgentOptions): Agent {
             : result;
         },
 
-        stream(input: MessageContent, streamOpts?: { abortSignal?: AbortSignal; budget?: SpendBudget | SpendBudgetOptions }): StreamTextResult {
+        stream(
+          input: MessageContent,
+          streamOpts?: { abortSignal?: AbortSignal; budget?: SpendBudget | SpendBudgetOptions; guards?: GenerateTextOptions['guards']; applicationNote?: string; at?: number },
+        ): StreamTextResult {
+          // As in send(): thrown when called, before the turn's memory hooks or any model call.
+          refuseApplicationNote(streamOpts);
+          const at = sessionTurnTimeOf(streamOpts, 'stream');
           const textForMemory = typeof input === 'string' ? input : extractTextFromContent(input);
           const userMessage: Message = { role: 'user', content: input };
 
+          const turn = turnOf(textForMemory, at);
+          const streamBase: Partial<GenerateTextOptions> = {
+            ...baseOpts,
+            messages: historyBuffer
+              ? [...(historyBuffer.messages() as unknown as Message[]), userMessage]
+              : [userMessage],
+            usageLedger: mergeUsageLedgerOptions(baseOpts.usageLedger, {
+              sessionId,
+              source: 'agent.session.stream',
+            }),
+            // The caller's signal ends the stream; a stream that ends in an
+            // error is added to no history (below).
+            ...(streamOpts?.abortSignal ? { abortSignal: streamOpts.abortSignal } : {}),
+            // A stream's own budget takes the agent's place; without one the agent's applies.
+            ...(streamOpts?.budget !== undefined ? { budget: streamOpts.budget } : {}),
+            ...(streamOpts?.guards ? { guards: streamOpts.guards } : {}),
+            // The turn's tools run for the session's user.
+            _callerUser: callerUserOf(turn.context),
+          };
+          // Verification after the stream retrieves with the turn as it was sent.
+          const sentTurn = opts.verifyCitations ? keepSentTurn(streamBase) : undefined;
           const wrappedOpts = applyMemoryProvider(
-            {
-              ...baseOpts,
-              messages: historyBuffer
-                ? [...(historyBuffer.messages() as unknown as Message[]), userMessage]
-                : [userMessage],
-              usageLedger: mergeUsageLedgerOptions(baseOpts.usageLedger, {
-                sessionId,
-                source: 'agent.session.stream',
-              }),
-              // The caller's signal ends the stream; a stream that ends in an
-              // error is added to no history (below).
-              ...(streamOpts?.abortSignal ? { abortSignal: streamOpts.abortSignal } : {}),
-              // A stream's own budget takes the agent's place; without one the agent's applies.
-              ...(streamOpts?.budget !== undefined ? { budget: streamOpts.budget } : {}),
-            },
+            sentTurn?.options ?? streamBase,
             opts.memoryProvider,
-            textForMemory,
-            opts.memoryProviderOptions,
+            turn,
+            memoryProviderOptions,
           );
 
-          const result = streamText(wrappedOpts as GenerateTextOptions);
+          const result = observeStreamWhenDone(streamText(wrappedOpts as GenerateTextOptions), opts.memoryProvider, turn, true);
           if (opts.verifyCitations) {
             const verification = opts.verifyCitations;
-            result.grounding = result.text.then(
-              (text) => runCitationVerification(text, textForMemory, verification),
+            result.grounding = Promise.all([result.text, result.guardReport]).then(
+              ([text, report]) => {
+                const query = verificationQuery(textForMemory, guardTookInput(report), sentTurn?.sent);
+                return query === undefined ? undefined : runCitationVerification(text, query, verification);
+              },
               () => undefined,
             );
           }
@@ -1374,21 +1779,23 @@ export function agent(opts: AgentOptions): Agent {
             })
             .catch(() => { /* stream errored; usage tally unchanged */ });
 
-          // Capture text for history when done. Memory observe runs inside
-          // applyMemoryProvider's onAfterGeneration wrapper so it's not
-          // re-fired here.
+          // Capture text for history when done. Memory observe has started by
+          // the time `result.text` settles (`observeStreamWhenDone`).
           if (historyBuffer) {
             // Streaming has no lossless delta yet (v1 limitation, documented):
             // append the minimal user/assistant text pair, epoch-guarded so a
             // reseed during the stream discards the stale append.
             const epochAtStreamStart = historyBuffer.epoch();
-            const recorded = Promise.all([result.text, result.finishReason]).then(([replyText, finishReason]) => {
+            const recorded = Promise.all([result.text, result.finishReason, result.guardReport]).then(([replyText, finishReason, report]) => {
               // A stream that ended in an error (a refusal, a dropped
               // connection) is left out, as send() leaves out a call that
               // throws. An empty reply is not recorded as a turn: Anthropic
               // rejects a request whose history has an empty assistant
               // message.
               if (finishReason === 'error') return;
+              // The pair below is built from the input as it was given. A turn whose input a guard rewrote or
+              // replaced is left out, as a turn that ended in an error is: the history never holds what a guard took out.
+              if (guardTookInput(report)) return;
               historyBuffer.appendSendDelta(
                 [
                   { role: 'user', content: input } as SessionTranscriptMessage,
@@ -1456,7 +1863,11 @@ export function agent(opts: AgentOptions): Agent {
           // append; the next session(id) builds a new buffer. The usage tally
           // stays, as agent.close() keeps it, so agent.usage(id) still counts.
           historyBuffer?.reseed([]);
-          if (sessionBuffers.get(sessionId) === historyBuffer) sessionBuffers.delete(sessionId);
+          if (sessionOpenings.get(sessionId) === opening) {
+            sessionBuffers.delete(sessionId);
+            sessionUsers.delete(sessionId);
+            sessionOpenings.delete(sessionId);
+          }
         },
       };
       // The send() implementation returns a union (GenerateTextResult |
@@ -1486,6 +1897,8 @@ export function agent(opts: AgentOptions): Agent {
 
     async close() {
       sessionBuffers.clear();
+      sessionUsers.clear();
+      sessionOpenings.clear();
     },
 
     /**

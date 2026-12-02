@@ -454,8 +454,8 @@ export interface QueryRouterConfig {
    * Embedding provider name. Without one, the router takes the provider of
    * the first provider key set, as for the classifier, except MiniMax: it
    * publishes no embedding model, so a MiniMax key alone leaves embeddings on
-   * `openai`. A provider other than OpenAI that has a key variable of its own
-   * embeds with that key alone (see `embeddingApiKey`).
+   * `openai`. Each provider embeds with a key of its own vendor alone, or
+   * none (see `embeddingApiKey`).
    * @default 'openai'
    */
   embeddingProvider?: string;
@@ -580,8 +580,11 @@ export interface QueryRouterConfig {
    * takes that provider's own key variable (`MINIMAX_API_KEY` for
    * `minimax`), and none when it is unset, so `generateText` resolves the
    * provider's credentials and no other vendor's key reaches it. An OpenAI
-   * one prefers `OPENAI_API_KEY` and falls back to `OPENROUTER_API_KEY` with
-   * the OpenRouter compatibility base URL.
+   * one takes `OPENAI_API_KEY`, else `OPENROUTER_API_KEY` with the OpenRouter
+   * compatibility base URL, else no key: another vendor's key never reaches
+   * OpenAI. One that names no provider gets no key from the router, and
+   * `generateText` reads the key of the provider it detects. An empty value
+   * counts as omitted.
    */
   apiKey?: string;
 
@@ -599,14 +602,18 @@ export interface QueryRouterConfig {
   /**
    * Optional API key override for embeddings only.
    *
-   * When omitted, embeddings fall back to `apiKey` when they use the
-   * classifier's or the generator's provider, and never take it for another
-   * vendor's. Without that, an embedding provider other than OpenAI that has
-   * a key variable of its own takes that key (`GEMINI_API_KEY` for `gemini`,
-   * `MINIMAX_API_KEY` for `minimax`), or none when it is unset, so another
-   * vendor's key never reaches it; an OpenAI one, or one without a key
-   * variable such as Ollama, takes the first provider key set,
-   * `OPENAI_API_KEY` first and `OPENROUTER_API_KEY` last.
+   * An embedding call carries only a key of the vendor it goes to. When
+   * omitted, embeddings fall back to `apiKey` only when the embedding
+   * provider is named and is the classifier's or the generator's provider,
+   * and never take it for another vendor's. Without that, an OpenAI
+   * embedding provider takes `OPENAI_API_KEY`, else `OPENROUTER_API_KEY`
+   * (with the OpenRouter compatibility URL), else no key, and vector
+   * retrieval stays off (`disabled-no-key`): `ANTHROPIC_API_KEY` or another
+   * vendor's key is never sent to OpenAI. An embedding provider other than
+   * OpenAI that has a key variable of its own takes that key
+   * (`GEMINI_API_KEY` for `gemini`, `MINIMAX_API_KEY` for `minimax`), or none
+   * when it is unset. A provider without a key variable, such as Ollama,
+   * takes no key and embeds without one when it has a base URL.
    * This is useful when generation uses an OpenAI-compatible endpoint like
    * OpenRouter but embeddings should stay on a direct OpenAI key.
    */
@@ -851,7 +858,7 @@ function resolveDefaultEmbeddingProvider(): string {
 /** Provider → cheap model mapping for classifier/T0-T1 generation. */
 const CHEAP_MODELS: Record<string, string> = {
   openai: 'gpt-4o-mini',
-  anthropic: 'claude-haiku-4-5-20251001',
+  anthropic: 'claude-haiku-5-5',
   openrouter: 'openai/gpt-4o-mini',
   // gemini-2.0-flash and gemini-2.0-flash-lite are retired (probed 2026-09-29).
   gemini: 'gemini-2.5-flash-lite',
@@ -861,14 +868,14 @@ const CHEAP_MODELS: Record<string, string> = {
   xai: 'grok-2-mini',
   ollama: 'llama3.2',
   minimax: 'MiniMax-M3.1-Flash',
-  'claude-code-cli': 'claude-haiku-4-5-20251001',
+  'claude-code-cli': 'claude-haiku-5-5',
   'gemini-cli': 'gemini-2.5-flash-lite',
 };
 
 /** Provider → strong model mapping for T2/T3 deep generation. */
 const STRONG_MODELS: Record<string, string> = {
   openai: 'gpt-4o',
-  anthropic: 'claude-sonnet-4-6',
+  anthropic: 'claude-sonnet-5-5',
   openrouter: 'openai/gpt-4o',
   gemini: 'gemini-2.5-flash',
   groq: 'llama-3.3-70b-versatile',
@@ -878,7 +885,7 @@ const STRONG_MODELS: Record<string, string> = {
   ollama: 'llama3.2',
   // MiniMax's default text model, as in PROVIDER_DEFAULTS and the mission planner.
   minimax: 'MiniMax-M3.1-Flash',
-  'claude-code-cli': 'claude-sonnet-4-6',
+  'claude-code-cli': 'claude-sonnet-5-5',
   'gemini-cli': 'gemini-3.5-flash',
 };
 

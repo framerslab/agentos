@@ -1,13 +1,22 @@
 /**
  * @fileoverview LLM-as-Judge Reranker — two-phase hybrid reranking using LLM calls.
  *
- * Phase 1: Batch pointwise scoring with a cheap model (gpt-4o-mini, haiku).
- *          Groups documents into batches of 10, asks LLM to score 0-10.
- * Phase 2: Listwise final ranking with a synthesis model.
- *          Takes the `pointwiseTopK` best-scored documents from phase 1, asks LLM to rank them by relevance.
+ * Phase 1: Batch pointwise scoring: one `llmCallFn` call per batch of `batchSize` (10) documents,
+ *          with `scoringModel` as the `model` argument, asks the model to score each 0-10.
+ * Phase 2: Listwise final ranking: one `llmCallFn` call with `rankingModel` as the `model` argument
+ *          takes the `pointwiseTopK` best-scored documents from phase 1 and asks the model to rank them.
+ *
+ * The reranker names no model and calls no provider itself: `llmCallFn` decides which model and provider
+ * answer, and receives `undefined` as `model` when `scoringModel` or `rankingModel` is not set. The request's
+ * `modelId` and `params` are not read. Each call sends the query and the first 200 characters of each document.
  *
  * The answer holds every scored document: the ones the ranking names, in its order, then the rest by their phase 1
  * score, cut to the request's `topN` when it sets one.
+ *
+ * A failed call never fails the rerank: a scoring call that fails or does not parse scores its batch 0, and a ranking
+ * call that fails leaves the order to the scores. The diagnostics count both (`providerMetrics.scoringFailures`,
+ * the documents whose score was put in for one the model did not give, and `providerMetrics.listwiseFailed`), so a
+ * caller that must not act on such an answer can tell.
  *
  * Cognitive science: Combines absolute judgment (pointwise) with comparative
  * judgment (listwise) — mirrors how human expert reviewers evaluate documents.
@@ -92,26 +101,35 @@ export class LlmJudgeReranker implements IRerankerProvider {
    * Scores the first `maxPointwiseDocuments` documents, ranks the `pointwiseTopK` best of them, and answers every
    * scored document: the ones the ranking names, in its order (an id it repeats once, an id it was not given passed
    * over), then the rest by score, the input order breaking a tie. When the ranking call fails, runs past the
-   * timeout or does not answer a JSON array, the scores order them all. With `topN` the answer is cut to that many.
-   * `relevanceScore` is `1 - i / n` for the answer's `i`-th document (from 0) of `n`.
+   * timeout, does not answer a JSON array or names none of the documents it was given, the scores order them all. With `topN` the answer is cut to that many.
+   * `relevanceScore` is `1 - i / n` for the answer's `i`-th document (from 0) of `n`. The diagnostics name this
+   * provider (`llm-judge`), `rankingModel` (else `''`) and the documents it scored, and in `providerMetrics` what was
+   * put in for an answer the model did not give: `scoringFailures`, the documents scored 0 because their batch's
+   * call failed, ran past the timeout or did not answer a JSON array, or because their own entry was missing or not
+   * a number; and `listwiseFailed`, true when the ranking call failed or named none of the documents it was given, so
+   * the scores ordered the answer.
    */
   async rerank(input: RerankerInput, config: RerankerRequestConfig): Promise<RerankerOutput> {
+    const startedAt = Date.now();
     const timeoutMs = config.timeoutMs ?? this.timeoutMs;
     const documents = input.documents.slice(0, this.maxPointwiseDocuments);
 
     // Phase 1: batch pointwise scoring, best score first (the sort is stable, so a tie keeps the input order).
-    const scored = await this.batchPointwiseScore(input.query, documents, timeoutMs);
+    const { scored, scoringFailures } = await this.batchPointwiseScore(input.query, documents, timeoutMs);
     scored.sort((a, b) => b.score - a.score);
     const candidates = scored.slice(0, this.pointwiseTopK);
 
     // Phase 2: listwise ranking of the best-scored candidates.
     let ranked: ScoredDocument[] = [];
+    let listwiseFailed = false;
     if (candidates.length > 0) {
       try {
         ranked = await this.listwiseRank(input.query, candidates, timeoutMs);
       } catch {
         ranked = [];
       }
+      // A ranking that failed, or that named none of the candidates (`[]`, or ids it was not given), ordered nothing.
+      listwiseFailed = ranked.length === 0;
     }
 
     const placed = new Set(ranked);
@@ -126,6 +144,14 @@ export class LlmJudgeReranker implements IRerankerProvider {
         originalScore: doc.originalScore,
         metadata: doc.metadata,
       })),
+      // The ranking model ordered the answer; without one llmCallFn picked a model the judge cannot name.
+      diagnostics: {
+        modelId: this.rankingModel ?? '',
+        providerId: this.providerId,
+        latencyMs: Date.now() - startedAt,
+        documentsProcessed: documents.length,
+        providerMetrics: { scoringFailures, listwiseFailed },
+      },
     };
   }
 
@@ -142,18 +168,22 @@ export class LlmJudgeReranker implements IRerankerProvider {
     }
   }
 
-  /** Phase 1: Score documents in batches. A batch whose call fails or does not parse scores 0. */
+  /**
+   * Phase 1: Score documents in batches. A batch whose call fails or does not parse scores 0, and so does a document
+   * whose entry in the answer is missing or not a number; `scoringFailures` counts the documents scored that way.
+   */
   private async batchPointwiseScore(
     query: string,
     documents: RerankerInput['documents'],
     timeoutMs: number,
-  ): Promise<ScoredDocument[]> {
+  ): Promise<{ scored: ScoredDocument[]; scoringFailures: number }> {
     const batches: RerankerInput['documents'][] = [];
     for (let i = 0; i < documents.length; i += this.batchSize) {
       batches.push(documents.slice(i, i + this.batchSize));
     }
 
     const results: ScoredDocument[] = [];
+    let scoringFailures = 0;
 
     for (const batch of batches) {
       const docList = batch
@@ -168,16 +198,19 @@ export class LlmJudgeReranker implements IRerankerProvider {
 
         for (let i = 0; i < batch.length; i++) {
           const score = scores[i];
-          results.push({ ...batch[i], score: typeof score === 'number' && Number.isFinite(score) ? score : 0 });
+          const given = typeof score === 'number' && Number.isFinite(score);
+          if (!given) scoringFailures += 1;
+          results.push({ ...batch[i], score: given ? score : 0 });
         }
       } catch {
+        scoringFailures += batch.length;
         for (const doc of batch) {
           results.push({ ...doc, score: 0 });
         }
       }
     }
 
-    return results;
+    return { scored: results, scoringFailures };
   }
 
   /**

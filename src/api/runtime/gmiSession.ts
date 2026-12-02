@@ -5,13 +5,15 @@
  * The session store is the source of truth: before every turn the GMI's history
  * is replaced with the store's messages, and as the turn runs each finished
  * model step is written to the store through a turn writer; a turn that fails
- * after some steps keeps them, marked partial. One turn runs at a time per
- * session. Each model call of a turn is metered with the provider and model
+ * after some steps keeps them, marked partial. A schema rejection discards
+ * the turn. One turn runs at a time per session. Each model call is metered with the provider and model
  * that served it: a usage ledger row and a usage event for the process-wide
  * observer, as `generateText` and `streamText` meter a call.
  */
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import type { ZodType } from 'zod';
+import type { ChatMessage } from '../../core/llm/providers/IProvider.js';
 import {
   GMIInteractionType,
   GMIOutputChunkType,
@@ -22,14 +24,18 @@ import {
   type ToolCallRequest,
   type ToolResultChunkPayload,
 } from '../../cognition/substrate/IGMI.js';
-import { addModelUsage, extractTextFromContent, type GenerateTextResult, type MessageContent, type TokenUsage } from '../generateText.js';
+import { addModelUsage, extractTextFromContent, type GenerateTextOptions, type GenerateTextResult, type MessageContent, type TokenUsage } from '../generateText.js';
 import { normalizeStreamFinishReason, type StreamTextResult } from '../streamText.js';
 import { ObjectGenerationError } from '../generateObject.js';
+import { lowerZodToJsonSchema } from '../../orchestration/compiler/SchemaLowering.js';
+import { buildSchemaInstructionText, dropNullsForOptionalFields, parseJsonWithDistinctKeys } from './structuredReply.js';
+import { validateAgentReply, validationRepairPrompt } from './agentResponseValidation.js';
 import { fireLlmUsageObserver, type LlmUsageAccountResolver, type LlmUsageAccountSource, type LlmUsageEvent } from '../observers.js';
 import type { SessionHistoryBuffer, SessionTurnWriter } from '../sessionHistory.js';
 import type { SessionTranscriptMessage } from '../sessionTranscript.js';
-import type { AgentMemoryProvider, AgentOptions } from '../agent.js';
-import { DEFAULT_MEMORY_TOKEN_BUDGET, MEMORY_TIMEOUT_MS } from './memoryProviderHooks.js';
+import type { AgentMemoryProvider, AgentOptions, MemoryHookContext } from '../agent.js';
+import { recallForTurn } from './memoryProviderHooks.js';
+import { memoryItemsOf, renderMemoryRecallBlock, shownMemoryRecallItems, type MemoryRecallItem } from './memoryDataBlock.js';
 import type { AgentOSUsageLedgerOptions } from './usageLedger.js';
 import type { LateAttemptUsage } from './completionGateway.js';
 import { costOfUsageUSD, type SpendBudget } from './spendBudget.js';
@@ -37,12 +43,64 @@ import type { ApprovalGateFn } from './approval-gate.js';
 import type { AgencyLaunchFrame, ToolCallHook } from './agencyLaunch/types.js';
 import { GmiTurnFolder, streamFromGmiTurn } from './gmiResults.js';
 import { stepToTranscript, transcriptToConversation } from './gmiTranscript.js';
+import { observeWithoutWaiting } from './memoryObserveFailures.js';
+import { emptyMemoryWriteRecord, memoryWriteRecordOf, type MemoryShownItem, type MemoryWriteEntry, type MemoryWriteRecord } from './memoryWriteRecord.js';
+import { contentWithTurnText, judgeTurnInput } from './textGuardrails.js';
+import { hostApplicationNote } from './applicationNote.js';
+import type { SoulTurnMemory } from '../../cognition/substrate/soulTurnMemory.js';
 
 /** A signal's reason as an error, as streamText reports a stop: the reason itself when it is an Error. */
 function abortReasonError(signal: AbortSignal): Error {
   const reason: unknown = signal.reason;
   return reason instanceof Error ? reason : new Error(String(reason));
 }
+
+/**
+ * `work`'s value, or a rejection with the signal's reason once `signal` aborts first: a turn that its session's
+ * `close()` or its caller's signal stops while its memory provider recalls, or while a host's hook runs, ends then, and
+ * the recall or the hook finishes on its own, its answer unread.
+ */
+export function untilStopped<T>(work: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+  if (!signal) return work;
+  if (signal.aborted) {
+    // The work is still observed: a hook that stopped its own turn and then failed is not the turn's error, and its
+    // rejection must not go unhandled.
+    work.catch(() => undefined);
+    return Promise.reject(abortReasonError(signal));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = (): void => reject(abortReasonError(signal));
+    signal.addEventListener('abort', onAbort, { once: true });
+    work.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (error: unknown) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
+/**
+ * `source`'s chunks, then `keep` called with its return value once it ends. A consumer that stops early stops
+ * `source` too (`yield*` hands `return()` and `throw()` on), and `keep` is not called.
+ */
+async function* withReturn<T, R>(source: AsyncGenerator<T, R, undefined>, keep: (value: R) => void): AsyncGenerator<T, void, undefined> {
+  keep(yield* source);
+}
+
+/** One turn driven in an async context: its lock, whether it holds the lock now, and the turn it runs inside. */
+interface TurnScope {
+  lock: TurnLock;
+  holding: boolean;
+  outer: TurnScope | undefined;
+}
+
+/** The turns whose code runs in the current async context: a hook or a tool of a turn reads its own. */
+const turnScopes = new AsyncLocalStorage<TurnScope>();
 
 /** Serialises turns: `acquire()` resolves with a release function once every earlier holder released. */
 export class TurnLock {
@@ -57,6 +115,28 @@ export class TurnLock {
     this.tail = previous.then(() => held);
     return previous.then(() => release);
   }
+
+  /**
+   * Whether the code calling it runs inside a turn that holds this lock now (a hook or a tool of that turn, or a turn
+   * that turn started): a wait for the lock from there waits for a turn that is waiting for the caller.
+   */
+  heldByCaller(): boolean {
+    for (let scope = turnScopes.getStore(); scope; scope = scope.outer) {
+      if (scope.lock === this && scope.holding) return true;
+    }
+    return false;
+  }
+}
+
+/** Runs `drive`, the code that drives one turn on `lock`, so the turn's own code can tell that it holds the lock. */
+function drivingTurnOn<T>(lock: TurnLock, drive: () => T): T {
+  return turnScopes.run({ lock, holding: false, outer: turnScopes.getStore() }, drive);
+}
+
+/** Checks the completed answer before the turn commits. A returned error can be repaired. */
+interface GmiReplyValidation {
+  maxRetries: number;
+  check(folder: GmiTurnFolder): ObjectGenerationError | undefined;
 }
 
 /** What one turn asks for beyond its input. */
@@ -66,6 +146,12 @@ export interface GmiTurnOptions {
   /** Structured output: the gateway lowers it for each hop and suppresses tools. */
   responseSchema?: ZodType;
   schemaName?: string;
+  /** How many repairs a structured send can request. Defaults to zero. */
+  maxValidationRetries?: number;
+  /** The prompt instruction for an agent-level schema, whose JSON is extracted after generation. */
+  schemaInstruction?: string;
+  /** The schema check and retry count for this turn. */
+  validation?: GmiReplyValidation;
   /** Label of the turn's block in the session store. */
   blockLabel?: string;
   /** Stops the turn: the model call in progress is aborted, and the turn ends with the abort error. */
@@ -74,8 +160,8 @@ export interface GmiTurnOptions {
    * The caller's own signal among the turn's stops (`abortSignal` also carries a session's close()): a stream whose
    * caller's signal has already aborted starts no turn and ends at once with an error part that carries the signal's
    * reason, a send the signal stops rejects with that reason and a stream ends with it in its error part (on both, a
-   * failure that came before the stop keeps its own error), and a turn whose signal aborts after its last request
-   * (while a hook runs) ends with the reason too.
+   * failure that came before the stop keeps its own error). The turn can be stopped until the GMI commits to its
+   * after-turn work, including while the final generation hook runs.
    */
   callerSignal?: AbortSignal;
   /**
@@ -98,24 +184,44 @@ export interface GmiTurnOptions {
    */
   launchFrame?: AgencyLaunchFrame;
   /**
-   * Checks the reply of a turn that ended without error, before the session
-   * keeps it. A throw keeps nothing of the turn (no history, no
-   * `memoryProvider.observe`) and is the turn's error: a structured send whose
-   * answer does not parse adds nothing, as `agent()`'s send adds nothing.
+   * Guards whose input stage judges the turn's input once the turn holds the session's lock, before its GMI is built
+   * or any model call is made; `stages` must be `['input']` (the caller checks it, {@link judgeTurnInput} again). A
+   * stop rejects the turn with the `GuardrailStopError` and nothing is sent, kept or filed; a replacement is the
+   * turn's reply, with no model call and no history; a rewritten text is what the model, the history, the memory
+   * provider's recall and `observe` get. The report goes on the result as `guardReport`.
    */
-  acceptReply?: () => void;
+  guards?: GenerateTextOptions['guards'];
+  /**
+   * The host's note for this turn (`SessionSendOptions.applicationNote`), put in the turn's `metadata.applicationNote`
+   * trimmed: the GMI sends it in the application note of each request of the turn, each step of its tool loop and each
+   * fallback hop, and keeps it nowhere. A blank note is not put there, so the turn sends what a turn without one sends.
+   */
+  applicationNote?: string;
+  /**
+   * The time the turn's words were said (`SessionSendOptions.at`), checked by the session, put in the turn's
+   * `metadata.turnTime`: the GMI's cognitive memory files the turn's two sides and recalls at it. Unset, the turn runs
+   * now, and the metadata holds no `turnTime`.
+   */
+  at?: number;
 }
 
 /** What the GMI's hooks need to know about the turn about to run. */
 export interface GmiTurnContext {
   /** The turn's text input, for `onBeforeGeneration`'s `prompt` (undefined for multimodal input). */
   prompt: string | undefined;
-  /** The `memoryProvider.getContext` block for this turn, inserted as a system message on every model call. */
+  /**
+   * The `memoryProvider.getContext` recall for this turn, rendered as a data block: inserted as a user-role message
+   * before the turn's user message on every model call.
+   */
   memoryContext: string | undefined;
+  /** The messages of each model attempt after the host's hook, for the provider recall receipt. */
+  onRecallPrompt?: (messages: readonly ChatMessage[]) => void;
   /** Called before every model call of the turn with the provider and model its hop was routed to. */
   onModelCall?: (route: { providerId: string; modelId: string }) => void;
   /** True for a structured send: its model calls go without tools. */
   structured?: boolean;
+  /** The prompt instruction for the agent's response schema. */
+  schemaInstruction?: string;
   /**
    * Receives the usage a provider reports for one of the turn's model calls
    * after the turn stopped it (the completion gateway's `onLateUsage`); it
@@ -132,6 +238,8 @@ export interface GmiTurnContext {
   toolHooks?: readonly ToolCallHook[];
   /** The explicit user id the session named; undefined when it named none. */
   providerUserId?: string;
+  /** The turn sends no end-user id to its provider ({@link GmiSessionDeps.withholdUserId}). */
+  withholdUserId?: boolean;
   /** The turn's stop ({@link GmiTurnOptions.abortSignal}): every tool call of the turn carries it. */
   abortSignal?: AbortSignal;
 }
@@ -147,7 +255,7 @@ export interface GmiForTurn {
    * The ids the turn's cognitive memory files and recalls under, when the session learns them only as it serves the
    * turn (a gmi() session id's generation, which `memory.store` holds); in place of {@link GmiSessionDeps.memoryScope}.
    */
-  memoryScope?: { userId: string; sessionId: string };
+  memoryScope?: { userId?: string; sessionId: string };
 }
 
 /** What a session hands the turn runner. */
@@ -164,17 +272,50 @@ export interface GmiSessionDeps {
    * id opened again after close() keeps its id for tools, and its memory gets
    * a scope of its own. Unset, memory uses `userId` and `sessionId`.
    */
-  memoryScope?: { userId: string; sessionId: string };
+  memoryScope?: { userId?: string; sessionId: string };
   /**
    * The end-user id the turn's model calls send to the provider (OpenAI's `user`
    * / `safety_identifier`): a user id the caller passed, never a session or call
-   * id. Unset, they send none, as agent() sends none.
+   * id. Unset, they send none, as agent() sends none; with {@link withholdUserId}
+   * they send none either, and tools still learn it.
    */
   providerUserId?: string;
+  /**
+   * True when no request of the turn carries {@link providerUserId}: neither the provider's end-user field nor the name
+   * a user message is sent under (`GMITurnInput.metadata.withholdUserId`). Tools still learn the user, with the rule. A
+   * souled agent sets it unless its host opts in, and so does the seat of a team such an agent's turn launched.
+   */
+  withholdUserId?: boolean;
+  /**
+   * A souled agent's view of its memory rules for this turn (`GMITurnInput.metadata.soulMemory`): the key the
+   * person's memory is kept under and the turn's answer, which the GMI asks for once before it reads the person.
+   * Unset on every other agent and on a seat's turn.
+   */
+  soulMemory?: SoulTurnMemory;
   /** False when cognitive memory supplies the memory context, and on a seat session: `memoryProvider.getContext` is then skipped. */
   useMemoryProviderContext: boolean;
+  /**
+   * The `tokenBudget` handed to `memoryProvider.getContext`: `memory.recall.budget.totalTokens` on an agent whose
+   * cognitive memory is off, when `memoryProviderOptions.tokenBudget` is unset. Undefined keeps
+   * `memoryProviderOptions.tokenBudget`, else `DEFAULT_MEMORY_TOKEN_BUDGET`.
+   */
+  providerTokenBudget?: number;
+  /** True for a GMI session with the host's `'metadata+text'` capture level. */
+  captureMemoryText?: boolean;
   /** False on a seat session: the turn calls no `memoryProvider.observe`, which would file a team turn's text in the agent's long-term store. Default true. */
   observeMemoryProvider?: boolean;
+  /**
+   * True on a session turn of a souled agent whose cognitive memory is the soul's mind: the GMI files the turn, once,
+   * through the turn's view of the soul ({@link soulMemory}), so the turn calls no `memoryProvider.observe`; the
+   * turn's write record is the one the GMI's output carries, or `no_subject` for each side with text when the turn has
+   * no view. The filings wait until the session keeps the turn, so a turn it does not keep (a reply it refuses, a stop
+   * before the commit point, a failure) files neither side, as such a turn is not observed, and the reply is filed
+   * as the session keeps it (an `onAfterGeneration` hook's replacement), as an observed reply is. The turn's tools are
+   * still told its memory subject, which {@link observeMemoryProvider} `false` would take from them.
+   */
+  mindFilesTurn?: boolean;
+  /** Who the turn's memory hooks are told it serves. */
+  memoryHook: MemoryHookContext;
   /** The session store, or null when the turn keeps no history. */
   history: SessionHistoryBuffer | null;
   /** Usage ledger options for this turn's events (session id and source included). */
@@ -187,46 +328,95 @@ export interface GmiSessionDeps {
   lock: TurnLock;
 }
 
-/** `memoryProvider.getContext` for the turn, within its timeout; undefined when there is none or it fails. */
-async function memoryProviderContext(opts: AgentOptions, userText: string): Promise<string | undefined> {
-  const provider = opts.memoryProvider;
-  if (!provider?.getContext) return undefined;
-  const timeoutMs = opts.memoryProviderOptions?.timeoutMs ?? MEMORY_TIMEOUT_MS;
-  const tokenBudget = opts.memoryProviderOptions?.tokenBudget ?? DEFAULT_MEMORY_TOKEN_BUDGET;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  let timedOut = false;
-  try {
-    const result = await Promise.race([
-      provider.getContext(userText, { tokenBudget }),
-      new Promise<null>((resolve) => {
-        timer = setTimeout(() => {
-          timedOut = true;
-          resolve(null);
-        }, timeoutMs);
-      }),
-    ]);
-    if (timedOut) console.warn(`[agentos] memoryProvider.getContext exceeded ${timeoutMs}ms; continuing without memory context.`);
-    return result?.contextText || undefined;
-  } catch (error) {
-    console.warn('[agentos] memoryProvider.getContext failed; continuing without memory context.', error);
-    return undefined;
-  } finally {
-    if (timer) clearTimeout(timer);
-  }
-}
-
 /**
  * `memoryProvider.observe` for one side of a finished turn. It is called on the
  * provider, as `agent()` calls it, because a provider built from a class reads
  * `this`; and it is never the turn's error: the turn has been answered and
- * stored, and a memory store that fails to record it does not undo that.
+ * stored, and a memory store that fails to record it does not undo that. The
+ * failure is logged sparsely (`observeWithoutWaiting`).
+ *
+ * @returns What became of the side's write, once the provider answers; the promise never rejects.
  */
-function observeTurn(provider: AgentMemoryProvider, role: 'user' | 'assistant', text: string): void {
-  try {
-    void Promise.resolve(provider.observe?.(role, text)).catch(() => undefined);
-  } catch (observeError) {
-    console.warn('[agentos] memoryProvider.observe failed:', observeError);
-  }
+function observeTurn(provider: AgentMemoryProvider, role: 'user' | 'assistant', text: string, context: MemoryHookContext): Promise<MemoryWriteEntry | undefined> {
+  return observeWithoutWaiting(provider, role, text, context);
+}
+
+/**
+ * Whether a turn's result carries `memoryWrite`: a session turn (not a one-shot call, not a seat's) of an agent whose
+ * memory provider observes its turns.
+ */
+function carriesWriteRecord(deps: GmiSessionDeps): boolean {
+  if (deps.memoryHook.call !== 'session') return false;
+  return deps.mindFilesTurn === true || (deps.observeMemoryProvider !== false && Boolean(deps.opts.memoryProvider?.observe));
+}
+
+/** The record of a turn the soul's mind could file under no key: `no_subject` for each side that had text. */
+function noSubjectRecord(userText: string, reply: string): Promise<MemoryWriteRecord> {
+  const sides: MemoryWriteEntry[] = [];
+  if (userText) sides.push({ role: 'user', outcome: 'skipped', reason: 'no_subject' });
+  if (reply) sides.push({ role: 'assistant', outcome: 'skipped', reason: 'no_subject' });
+  return Promise.resolve({ entries: sides });
+}
+
+/**
+ * The entry of a side of a turn its session did not keep: its filing was stopped before it reached the soul's gate,
+ * so it is `failed` under the name of an abort. No result carries it: such a turn has no write record.
+ */
+const notKeptEntry = (role: 'user' | 'assistant'): MemoryWriteEntry => ({ role, outcome: 'failed', errorName: 'AbortError' });
+
+/**
+ * The entry of a reply the session keeps empty (an `onAfterGeneration` hook replaced it with ''): nothing of it is
+ * filed. The turn's record leaves it out ({@link withoutReplyEntry}), as it has no entry for an empty reply.
+ */
+const emptiedReplyEntry: MemoryWriteEntry = { role: 'assistant', outcome: 'skipped', reason: 'screened' };
+
+/** The session's verdict on a turn the soul's mind files: not kept, or kept with its reply as the GMI wrote it and as the session keeps it. */
+type FilingVerdict = { kept: false } | { kept: true; gmiReply: string; reply: string };
+
+/**
+ * A souled turn's view as its GMI gets it on a turn the soul's mind files ({@link GmiSessionDeps.mindFilesTurn}):
+ * `view`, with its filings held until the session says whether it keeps the turn. The GMI starts the turn's filings
+ * as it ends the turn, which is before the session has checked the reply (a structured send whose answer does not
+ * parse is refused then). A turn the session keeps
+ * files through `view`, the filings reaching it in the order the GMI started them; a turn it does not keep files
+ * neither side, and `view` is never asked ({@link notKeptEntry}). The turn's reply is filed as the session keeps it:
+ * the GMI hands its memory the reply as it wrote it, and an `onAfterGeneration` hook may have replaced it since; a
+ * reply the session keeps empty files nothing ({@link emptiedReplyEntry}).
+ *
+ * @param view - The turn's view of the soul, as the souled agent built it.
+ * @returns The view to hand the GMI, and `keep`, which the turn calls once with the session's verdict; later calls
+ *   change nothing.
+ */
+function filingOnceKept(view: SoulTurnMemory): { view: SoulTurnMemory; keep: (verdict: FilingVerdict) => void } {
+  let keep!: (verdict: FilingVerdict) => void;
+  const verdict = new Promise<FilingVerdict>((resolve) => {
+    keep = resolve;
+  });
+  // The turn's reply is the first side the GMI files as the agent's with the text it wrote: an imprint is another.
+  let replyFiled = false;
+  return {
+    view: {
+      ...(view.scope ? { scope: view.scope } : {}),
+      keptReply: true,
+      begin: (manager, stop) => view.begin(manager, stop),
+      file: async (role, content, write, undo) => {
+        const said = await verdict;
+        if (!said.kept) return notKeptEntry(role);
+        if (role === 'assistant' && !replyFiled && content === said.gmiReply) {
+          replyFiled = true;
+          return said.reply ? view.file(role, said.reply, write, undo) : emptiedReplyEntry;
+        }
+        return view.file(role, content, write, undo);
+      },
+    },
+    keep,
+  };
+}
+
+/** The write record of a kept turn whose reply the session keeps empty: no entry for the reply, as an empty reply has none. */
+async function withoutReplyEntry(record: Promise<MemoryWriteRecord>): Promise<MemoryWriteRecord> {
+  const written = await record;
+  return { ...written, entries: written.entries.filter((entry) => entry.role !== 'assistant') };
 }
 
 /**
@@ -294,24 +484,41 @@ function meterCall(ledger: AgentOSUsageLedgerOptions | undefined, surface: GmiTu
     );
 }
 
-/** `onAfterGeneration` for one finished step: a returned text replaces the step's text in the result and in the store. */
-async function afterGeneration(opts: AgentOptions, folder: GmiTurnFolder, step: StepFinishedChunkPayload, calls: ToolCallRequest[]): Promise<void> {
+/**
+ * `onAfterGeneration` for one finished step: a returned text replaces the step's text in the result and in the store.
+ * A stop of the turn (`stop`: the caller's signal or the session's `close()`) ends the wait for the hook, so a hook that
+ * never answers does not hold the session; the turn then ends with the stop's reason, after its loop.
+ */
+async function afterGeneration(
+  opts: AgentOptions,
+  folder: GmiTurnFolder,
+  step: StepFinishedChunkPayload,
+  calls: ToolCallRequest[],
+  stop: AbortSignal | undefined,
+): Promise<void> {
   if (!opts.onAfterGeneration) return;
   const usage: TokenUsage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
   addModelUsage(usage, step.usage);
   try {
-    const modified = await opts.onAfterGeneration({
-      text: folder.stepText(step),
-      toolCalls: calls.map((call) => ({ name: call.name, args: call.arguments })),
-      usage,
-      step: step.stepIndex,
-      ...(step.cacheDiagnostics !== undefined ? { cacheDiagnostics: step.cacheDiagnostics as GenerateTextResult['cacheDiagnostics'] } : {}),
-    });
+    const modified = await untilStopped(
+      Promise.resolve(
+        opts.onAfterGeneration({
+          text: folder.stepText(step),
+          toolCalls: calls.map((call) => ({ name: call.name, args: call.arguments })),
+          usage,
+          step: step.stepIndex,
+          ...(step.cacheDiagnostics !== undefined ? { cacheDiagnostics: step.cacheDiagnostics as GenerateTextResult['cacheDiagnostics'] } : {}),
+        }),
+      ),
+      stop,
+    );
     // A schema answer stays the JSON the schema validated.
     if (modified && typeof modified.text === 'string' && step.structuredOutput === undefined) {
       folder.overrideStepText(step.stepIndex, modified.text);
     }
   } catch (hookError) {
+    // A stop is not the hook's error: the turn ends with it after its loop.
+    if (stop?.aborted) return;
     console.warn('[agentos] onAfterGeneration hook error:', hookError);
   }
 }
@@ -332,19 +539,30 @@ async function afterGeneration(opts: AgentOptions, folder: GmiTurnFolder, step: 
  */
 export async function* runGmiTurn(
   deps: GmiSessionDeps,
-  input: MessageContent,
+  given: MessageContent,
   turn: GmiTurnOptions,
   folder: GmiTurnFolder,
   surface: GmiTurnSurface = 'generateText',
 ): AsyncGenerator<GMIOutputChunk, SessionTranscriptMessage[], undefined> {
   const release = await deps.lock.acquire();
+  // The turn's driver marked its context (drivingTurnOn): from here to the release, the turn holds the lock.
+  const scope = turnScopes.getStore();
+  const holds = scope?.lock === deps.lock ? scope : undefined;
+  if (holds) holds.holding = true;
   const recorded: SessionTranscriptMessage[] = [];
   let writer: SessionTurnWriter | undefined;
   let ended = false;
   let releaseGmi: (() => Promise<void>) | undefined;
+  // On a turn the soul's mind files: tells the filings its GMI started whether the session kept the turn, and its reply.
+  let keepFilings: ((verdict: FilingVerdict) => void) | undefined;
   // The turn's usage ledger writes, awaited before the turn ends.
   const ledgerWrites: Array<Promise<void>> = [];
-  const userMessage: SessionTranscriptMessage = { role: 'user', content: input };
+  const validation = turn.validation;
+  let repairsLeft = validation?.maxRetries ?? 0;
+  let validationFailure: { error: unknown } | undefined;
+  // The input as the turn sends it: the caller's, or the text an input guard rewrote it to.
+  let input = given;
+  let userMessage: SessionTranscriptMessage = { role: 'user', content: input };
   // False until a step is kept with the turn's user message in front of it.
   let userMessageKept = false;
   let pending: { step: StepFinishedChunkPayload; calls: ToolCallRequest[]; results: ToolResultChunkPayload[] } | undefined;
@@ -372,7 +590,32 @@ export async function* runGmiTurn(
   try {
     // What the turn starts from, read together before any wait.
     const epochAtStart = deps.history?.epoch();
-    const priorMessages = deps.history ? deps.history.messages() : [];
+    const priorMessages = deps.history?.messages() ?? [];
+
+    if (turn.guards) {
+      // A turn stopped while it waited for the lock ends here: its input reaches no guard.
+      turn.abortSignal?.throwIfAborted();
+      // The input stage, before the GMI is built and before any model call. A stop of the turn meanwhile ends it there,
+      // so a guard that never answers holds neither the session's lock nor its close().
+      const judged = await untilStopped(judgeTurnInput(turn.guards, input), turn.abortSignal);
+      folder.guarded(judged.report);
+      // A stop while the guards judged (the caller's signal, a session's close()) ends the turn before anything else.
+      turn.abortSignal?.throwIfAborted();
+      if (judged.kind === 'stopped') throw judged.error;
+      if (judged.kind === 'replaced') {
+        // No model call and no history: the replacement is the reply, and nothing of the turn is kept or observed.
+        folder.guarded(judged.report, judged.text);
+        ended = true;
+        const invalid = validation?.check(folder);
+        if (invalid) throw invalid;
+        yield { type: GMIOutputChunkType.TEXT_DELTA, content: judged.text, interactionId: `turn-${randomUUID()}`, timestamp: new Date() };
+        return recorded;
+      }
+      if (judged.text !== undefined) {
+        input = contentWithTurnText(input, judged.text);
+        userMessage = { role: 'user', content: input };
+      }
+    }
     const userText = typeof input === 'string' ? input : extractTextFromContent(input);
 
     const served = await deps.gmiFor();
@@ -380,7 +623,21 @@ export async function* runGmiTurn(
     const gmi = served.gmi;
     const memoryScope = served.memoryScope ?? deps.memoryScope;
     gmi.replaceHistory?.(transcriptToConversation(priorMessages));
-    const memoryContext = deps.useMemoryProviderContext ? await memoryProviderContext(deps.opts, userText) : undefined;
+    // One recall for the turn, within its timeout; a failure or a timeout is a memory.hook_failed line. A stop of the
+    // turn meanwhile ends it there.
+    const recallProvider = deps.opts.memoryProvider;
+    let recalled: Awaited<ReturnType<typeof recallForTurn>> = null;
+    if (deps.useMemoryProviderContext && recallProvider) {
+      recalled = await untilStopped(recallForTurn(recallProvider, { userText, context: deps.memoryHook }, {
+        ...deps.opts.memoryProviderOptions,
+        ...(deps.providerTokenBudget !== undefined ? { tokenBudget: deps.providerTokenBudget } : {}),
+      }), turn.abortSignal);
+    }
+    const items = memoryItemsOf(recalled);
+    const memoryContext = items.length > 0 ? renderMemoryRecallBlock(items) : undefined;
+    // A fallback hop replaces the failed hop's items. Each finished step keeps the items its serving hop was sent.
+    let providerShownInStep: MemoryRecallItem[] = [];
+    const providerShownInTurn = new Set<MemoryRecallItem>();
     // When the model call in progress started: the turn's start, the end of the
     // tool round before it, or the failure of the attempt it replaces.
     let callStartedAt = Date.now();
@@ -389,13 +646,18 @@ export async function* runGmiTurn(
     served.prepare?.({
       prompt: typeof input === 'string' ? input : undefined,
       memoryContext,
+      ...(deps.captureMemoryText && memoryContext
+        ? { onRecallPrompt: (messages: readonly ChatMessage[]) => { providerShownInStep = shownMemoryRecallItems(items, messages); } }
+        : {}),
       onModelCall: ({ providerId, modelId }) => folder.route(providerId, modelId),
       structured: turn.responseSchema !== undefined,
+      schemaInstruction: turn.schemaInstruction,
       budget: turn.budget,
       approvalGate: turn.approvalGate,
       toolNames: turn.toolNames,
       toolHooks: turn.toolHooks,
       providerUserId: deps.providerUserId,
+      ...(deps.withholdUserId ? { withholdUserId: true } : {}),
       abortSignal: turn.abortSignal,
       // The bill a provider reports for a call this turn stopped (close() during
       // the call) arrives after the turn has ended: it is metered, counted and
@@ -418,17 +680,49 @@ export async function* runGmiTurn(
     });
     writer = deps.history?.beginTurn(turn.blockLabel, epochAtStart);
 
+    // The mind's filings of the turn wait for the session to keep it, so a reply the session refuses files neither side.
+    const heldSoul = deps.mindFilesTurn && deps.soulMemory ? filingOnceKept(deps.soulMemory) : undefined;
+    keepFilings = heldSoul?.keep;
+    const turnSoul = heldSoul?.view ?? deps.soulMemory;
+    // The host's note as the GMI sends it: trimmed, and none when blank.
+    const applicationNote = hostApplicationNote(turn.applicationNote);
     const turnInput: GMITurnInput = {
       interactionId: `turn-${randomUUID()}`,
       userId: deps.userId,
       sessionId: deps.sessionId,
+      // The turn's tools are told the subject its memory is keyed by; a seat session is told none.
+      ...(deps.observeMemoryProvider === false ? {} : { userContextOverride: { memorySubject: deps.memoryHook.subject } }),
       type: typeof input === 'string' ? GMIInteractionType.TEXT : GMIInteractionType.MULTIMODAL_CONTENT,
       content: input as GMITurnInput['content'],
       metadata: {
-        providerUserId: deps.providerUserId ?? null,
+        onTurnCommitted: () => folder.markCommitted(),
+        onTurnReply: validation ? (canRepair) => {
+          try {
+            const invalid = validation.check(folder);
+            if (!invalid) return { kind: 'accepted', text: folder.replyText() };
+            if (!canRepair || repairsLeft === 0) throw invalid;
+            repairsLeft -= 1;
+            const last = folder.steps.at(-1);
+            const text = last ? folder.stepText(last) : folder.text();
+            if (pending?.calls.length) flush();
+            pending = undefined;
+            folder.startRepair();
+            return { kind: 'repair', text, prompt: validationRepairPrompt(invalid) };
+          } catch (error) {
+            validationFailure = { error };
+            folder.fail(error);
+            return { kind: 'rejected' };
+          }
+        } : undefined,
+        providerUserId: deps.withholdUserId ? null : (deps.providerUserId ?? null),
+        ...(deps.withholdUserId ? { withholdUserId: true } : {}),
         ...(deps.providerUserId === undefined ? { noTurnUser: true } : {}),
         ...(memoryScope ? { memoryScope } : {}),
+        ...(turnSoul ? { soulMemory: turnSoul } : {}),
         ...(turn.launchFrame ? { agencyLaunch: turn.launchFrame } : {}),
+        ...(applicationNote ? { applicationNote } : {}),
+        // The turn's own time, which the GMI's cognitive memory files and recalls at.
+        ...(turn.at !== undefined ? { turnTime: turn.at } : {}),
         options: {
           ...(turn.options ?? {}),
           ...(turn.responseSchema ? { responseSchema: turn.responseSchema, schemaName: turn.schemaName ?? 'response' } : {}),
@@ -438,16 +732,34 @@ export async function* runGmiTurn(
     };
 
     let stepCalls: ToolCallRequest[] = [];
-    for await (const chunk of gmi.processTurnStream(turnInput)) {
+    // The GMI's output, the generator's return value, carries the turn's recall capture to the result.
+    for await (const chunk of withReturn(gmi.processTurnStream(turnInput), (output) => {
+      if (!output || (providerShownInTurn.size === 0 && providerShownInStep.length === 0)) {
+        folder.finish(output);
+        return;
+      }
+      for (const item of providerShownInStep) providerShownInTurn.add(item);
+      const providerItems = items.filter((item) => providerShownInTurn.has(item)).map<MemoryShownItem>(({ id, text, speaker, page, when }) => ({
+        source: 'provider',
+        text,
+        ...(id ? { id } : {}),
+        ...(speaker ? { speaker } : {}),
+        ...(page ? { page } : {}),
+        ...(when ? { at: when } : {}),
+      }));
+      folder.finish({ ...output, memoryShown: [...(output.memoryShown ?? []), ...providerItems] });
+    })) {
       folder.push(chunk);
       switch (chunk.type) {
         case GMIOutputChunkType.TOOL_CALL_REQUEST:
           stepCalls.push(...((chunk.content as ToolCallRequest[]) ?? []));
           break;
         case GMIOutputChunkType.STEP_FINISHED: {
+          for (const item of providerShownInStep) providerShownInTurn.add(item);
+          providerShownInStep = [];
           flush();
           const step = chunk.content as StepFinishedChunkPayload;
-          await afterGeneration(deps.opts, folder, step, stepCalls);
+          await afterGeneration(deps.opts, folder, step, stepCalls, turn.abortSignal);
           pending = { step, calls: stepCalls, results: [] };
           stepCalls = [];
           ledgerWrites.push(
@@ -493,45 +805,50 @@ export async function* runGmiTurn(
       }
       yield chunk;
     }
+    if (validationFailure) throw validationFailure.error;
     flush();
     ended = true;
-    // The caller's signal aborted after the turn's last request (while a hook ran): the turn ends with its reason, as
-    // generateText's check after each step's hook ends a call, and keeps its finished steps marked partial, as a turn
-    // stopped during a request does.
-    if (!folder.error()) turn.callerSignal?.throwIfAborted();
+    // The GMI already decided whether the turn stopped before it committed to after-turn work.
     if (folder.error()) {
       writer?.abort({ partial: true });
     } else {
-      try {
-        turn.acceptReply?.();
-      } catch (refusal) {
-        // A refused reply leaves nothing of the turn behind.
-        writer?.abort();
-        throw refusal;
-      }
       writer?.commit();
-      const memoryProvider = deps.observeMemoryProvider === false ? undefined : deps.opts.memoryProvider;
-      if (memoryProvider?.observe) {
-        observeTurn(memoryProvider, 'user', userText);
+      const memoryProvider = deps.observeMemoryProvider === false || deps.mindFilesTurn ? undefined : deps.opts.memoryProvider;
+      if (deps.mindFilesTurn) {
+        // The session keeps the turn: the filings the soul's mind started as its GMI ended it go on from here, with the
+        // reply as the session keeps it, and the turn does not wait for them either.
         const reply = folder.text();
-        if (reply) observeTurn(memoryProvider, 'assistant', reply);
+        keepFilings?.({ kept: true, gmiReply: folder.gmiReply(), reply });
+        const mindWrite = folder.mindWrite();
+        if (mindWrite) folder.wrote(reply ? mindWrite : withoutReplyEntry(mindWrite));
+        else folder.wrote(deps.soulMemory ? Promise.resolve(emptyMemoryWriteRecord()) : noSubjectRecord(userText, reply));
+      } else if (memoryProvider?.observe) {
+        // The turn does not wait for its writes: their record is a promise the turn's result carries.
+        const user = observeTurn(memoryProvider, 'user', userText, deps.memoryHook);
+        // A message with no text (an image alone) is observed as before and has no entry of its own.
+        const sides = userText ? [user] : [];
+        const reply = folder.text();
+        if (reply) sides.push(observeTurn(memoryProvider, 'assistant', reply, deps.memoryHook));
+        folder.wrote(memoryWriteRecordOf(sides));
       }
     }
     return recorded;
   } catch (error) {
     folder.fail(error);
-    flush();
+    if (!validationFailure) flush();
     ended = true;
-    writer?.abort({ partial: true });
+    writer?.abort({ partial: validationFailure === undefined });
     throw error;
   } finally {
+    // A turn that did not reach the line that keeps it files nothing of itself.
+    keepFilings?.({ kept: false });
     try {
       // A turn its consumer stopped reading keeps the steps that finished, marked partial.
       if (!ended) {
         flush();
         writer?.abort({ partial: true });
       }
-      const usage = folder.usage();
+      const usage = folder.totalUsage();
       if (usage.totalTokens > 0 || usage.promptTokens > 0 || usage.completionTokens > 0) deps.onUsage(usage);
       // The ledger holds the turn before the turn ends, as it holds a call before
       // generateText returns: with the ledger enabled, usage() reads it alone, and
@@ -540,6 +857,7 @@ export async function* runGmiTurn(
     } finally {
       // Whatever the lines above threw, the next turn gets the lock.
       if (releaseGmi) void releaseGmi().catch(() => undefined);
+      if (holds) holds.holding = false;
       release();
     }
   }
@@ -550,22 +868,29 @@ export async function* runGmiTurn(
  * turn whose last step stopped at the output limit (finish reason `length`) was cut off and rejects whatever its JSON,
  * with an error that says so and the raw text attached, since the session path does not escalate the budget as
  * generateObject does: JSON that does not parse, and JSON that parses, which a cut can leave too (an answer the limit
- * stops just after its closing brace parses whole). When the JSON parses and does not match the schema, the error
- * carries the issues.
+ * stops just after its closing brace parses whole). JSON in which an object repeats a key is refused as JSON that does
+ * not parse, its raw text attached. When the JSON parses and does not match the schema, the error carries the issues.
+ * A turn the model refused (a step marked `refused`) rejects before any parse, whatever JSON its text or a lifted
+ * value holds: a refusal is the model's answer, not an object. Any refused step counts, and the error's `refusal` is
+ * the latest refused step's message (possibly the empty string).
  *
+ * @param cutOff - Whether the last step reached its output limit. The folder can report a lifted answer as stopped.
  * @param maxTokens - The turn's `maxTokens`, named in the cut-off's message when the turn set one.
  */
-function parseStructured(folder: GmiTurnFolder, schema: ZodType, maxTokens?: number): unknown {
-  // The last step's own stop reason, not the folder's: the folder reports 'stop' for any step whose answer a
-  // gateway lifted, and the turn's gateway is the host's to choose.
-  const cutOff = normalizeStreamFinishReason(folder.steps.at(-1)?.finishReason ?? null) === 'length';
+function parseStructured(folder: GmiTurnFolder, schema: ZodType, cutOff: boolean, maxTokens?: number): unknown {
+  // Any refused step, not the last only: a provider may send whole tool calls before the chunk that refuses.
+  const refused = [...folder.steps].reverse().find((step) => step.refused === true);
+  if (refused) {
+    throw new ObjectGenerationError('session.send: the model refused the request instead of writing the object', folder.text(), undefined, refused.refusal);
+  }
   const limit = typeof maxTokens === 'number' ? `maxTokens (${maxTokens})` : 'maxTokens';
   const structured = folder.structuredOutput();
   let raw: unknown = structured;
   if (structured === undefined || typeof structured === 'string') {
     const source = typeof structured === 'string' ? structured : folder.text();
     try {
-      raw = JSON.parse(source);
+      // A key the model wrote twice would keep only its last value in a plain parse: refused as JSON that does not parse.
+      raw = parseJsonWithDistinctKeys(source);
     } catch (err) {
       if (cutOff) {
         throw new ObjectGenerationError(
@@ -579,7 +904,8 @@ function parseStructured(folder: GmiTurnFolder, schema: ZodType, maxTokens?: num
       );
     }
   }
-  const safe = schema.safeParse(raw);
+  // A strict json_schema payload makes every optional property nullable: a `null` there means absent.
+  const safe = schema.safeParse(dropNullsForOptionalFields(raw, schema));
   if (cutOff) {
     throw new ObjectGenerationError(
       safe.success
@@ -603,9 +929,8 @@ function parseStructured(folder: GmiTurnFolder, schema: ZodType, maxTokens?: num
  * the caller's signal stopped (`turn.callerSignal` had aborted when the turn's
  * failure was recorded) rejects with the signal's reason; a failure that came
  * first keeps its own error, whatever the signal does after it. A structured
- * answer is parsed before the session keeps the turn, so one that does not
- * parse or validate rejects with `ObjectGenerationError` and leaves nothing in
- * the history.
+ * answer is parsed and repaired before the turn commits. Exhausted validation
+ * rejects with `ObjectGenerationError` and discards the turn.
  */
 export async function sendGmiTurn(
   deps: GmiSessionDeps,
@@ -618,31 +943,44 @@ export async function sendGmiTurn(
   let stopped = false;
   const folder = new GmiTurnFolder({
     cacheDiagnostics: Boolean(turn.options?.cacheDiagnostics),
-    onFailure: () => {
-      if (callerSignal?.aborted) stopped = true;
+    onFailure: (committed) => {
+      if (!committed && callerSignal?.aborted) stopped = true;
     },
   });
   const schema = turn.responseSchema;
+  const maxRetries = schema ? turn.maxValidationRetries ?? 0 : turn.validation?.maxRetries;
+  if (maxRetries !== undefined && (!Number.isInteger(maxRetries) || maxRetries < 0)) {
+    throw new RangeError('maxValidationRetries must be a non-negative integer');
+  }
   let object: unknown;
   const checked: GmiTurnOptions = schema
     ? {
         ...turn,
-        acceptReply: () => {
-          const maxTokens = turn.options?.maxTokens;
-          object = parseStructured(folder, schema, typeof maxTokens === 'number' ? maxTokens : undefined);
+        validation: {
+          maxRetries: maxRetries ?? 0,
+          check: (reply) => {
+            const maxTokens = turn.options?.maxTokens;
+            const cutOff = normalizeStreamFinishReason(reply.steps.at(-1)?.finishReason ?? null) === 'length';
+            try {
+              object = parseStructured(reply, schema, cutOff, typeof maxTokens === 'number' ? maxTokens : undefined);
+              return undefined;
+            } catch (error) {
+              if (!(error instanceof ObjectGenerationError) || cutOff || error.refusal !== undefined) throw error;
+              return error;
+            }
+          },
         },
       }
     : turn;
   const run = runGmiTurn(deps, input, checked, folder);
   let recorded: SessionTranscriptMessage[] = [];
   try {
-    for (;;) {
-      const next = await run.next();
-      if (next.done) {
-        recorded = next.value;
-        break;
+    recorded = await drivingTurnOn(deps.lock, async () => {
+      for (;;) {
+        const next = await run.next();
+        if (next.done) return next.value;
       }
-    }
+    });
   } catch (error) {
     if (stopped && callerSignal) throw callerSignal.reason;
     throw error;
@@ -650,8 +988,44 @@ export async function sendGmiTurn(
   const error = folder.toError();
   if (error) throw stopped && callerSignal ? callerSignal.reason : error;
   const result = folder.toGenerateTextResult(recorded);
+  // A session turn's write record, which settles when its memory writes do.
+  if (carriesWriteRecord(deps)) result.memoryWrite = folder.written();
   if (!schema) return result;
   return { ...result, object };
+}
+
+/** Run a one-shot GMI generation, validating and repairing its reply within that turn. */
+export async function generateGmiTurn(
+  deps: GmiSessionDeps,
+  input: MessageContent,
+  turn: GmiTurnOptions,
+  schema: ZodType | undefined,
+  maxRetries: number,
+): Promise<GenerateTextResult> {
+  if (!schema) return sendGmiTurn(deps, input, turn);
+  // Every request of the call states the schema in its system prompt, as agent().generate() does on the legacy
+  // runtime. A payload format the call passes (`responseFormat`) is the caller's own: its schema need not be the agent's.
+  const schemaInstruction = buildSchemaInstructionText(lowerZodToJsonSchema(schema), 'response');
+  let parsed: unknown;
+  const result = await sendGmiTurn(deps, input, {
+    ...turn,
+    schemaInstruction,
+    validation: {
+      maxRetries,
+      check: (folder) => {
+        const refusal = folder.refusal();
+        const checked = validateAgentReply({ text: folder.replyText(), refusal }, schema, true);
+        if (!checked.ok) {
+          if (refusal !== undefined) throw checked.error;
+          return checked.error;
+        }
+        parsed = checked.value;
+        return undefined;
+      },
+    },
+  });
+  result.parsed = parsed;
+  return result;
 }
 
 /**
@@ -665,10 +1039,13 @@ export function streamGmiTurn(deps: GmiSessionDeps, input: MessageContent, turn:
   // A stream whose caller's signal has already aborted starts no turn, as streamText ends before anything is set up:
   // no lock, GMI, memory context, hook or budget check, and one error part that carries the signal's reason.
   const callerSignal = turn.callerSignal;
+  const guarded = turn.guards !== undefined;
+  const observed = carriesWriteRecord(deps);
+  const captureMemoryText = deps.captureMemoryText;
   if (callerSignal?.aborted) {
     const reason = abortReasonError(callerSignal);
     const refused: AsyncIterable<GMIOutputChunk> = { [Symbol.asyncIterator]: () => ({ next: () => Promise.reject(reason) }) };
-    return streamFromGmiTurn(refused);
+    return streamFromGmiTurn(refused, { guarded, observed, captureMemoryText });
   }
   // Whether the caller's signal had aborted when the turn's failure was recorded: then the stop ended the turn, and its
   // error part carries the signal's reason. A failure that came first (a provider's error, a budget's refusal) keeps
@@ -676,8 +1053,8 @@ export function streamGmiTurn(deps: GmiSessionDeps, input: MessageContent, turn:
   let stoppedBy: Error | undefined;
   const folder = new GmiTurnFolder({
     cacheDiagnostics: Boolean(turn.options?.cacheDiagnostics),
-    onFailure: () => {
-      if (callerSignal?.aborted) stoppedBy = abortReasonError(callerSignal);
+    onFailure: (committed) => {
+      if (!committed && callerSignal?.aborted) stoppedBy = abortReasonError(callerSignal);
     },
   });
   // The turn stops when the caller's signal aborts (a session's close()) or when
@@ -698,5 +1075,6 @@ export function streamGmiTurn(deps: GmiSessionDeps, input: MessageContent, turn:
   // runGmiTurn pushes every chunk into `folder` (with the onAfterGeneration replacements); the stream reads that folder.
   // A turn the caller's signal stopped ends with the signal's reason in its error part, as streamText reports it,
   // whatever error the GMI made of the abort.
-  return streamFromGmiTurn(chunks, { folder, stop: () => stop.abort(), stoppedBy: () => stoppedBy });
+  // The stream reads the turn from here on, so the turn's own code runs in this context.
+  return drivingTurnOn(deps.lock, () => streamFromGmiTurn(chunks, { folder, stop: () => stop.abort(), stoppedBy: () => stoppedBy, guarded, observed, captureMemoryText }));
 }

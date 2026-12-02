@@ -166,7 +166,7 @@ let response;
 try {
   response = await provider.generateCompletion(modelId, messages, { tools, maxTokens: 1024 });
 } catch (error) {
-  // A provider's refusal before any output frees the reservation. A timeout or a broken stream settles nothing yet.
+  // A provider's own 4xx refusal before any output frees the reservation. A timeout, a 5xx or a broken stream settles nothing yet.
   if (refusedBeforeOutput(error)) await budget.record(undefined, 0, 'proxy.call', { operationId, outcome: 'released' });
   throw error;
 }
@@ -179,7 +179,21 @@ The budget's own caps are checked first, at the call's largest cost, and then th
 
 A budget with a `parent`, or a call held to two budgets, reserves in every meter above it, once for each meter and account, and settles in each. A meter's refusal goes to every budget that names that meter and account, each deciding by its own `onLimitReached`. When the call is refused, or a meter cannot answer, what the others hold is freed. One operation id holds one reservation in a meter, so a call that two accounts would hold on one meter is refused.
 
-The generation helpers make the synchronous check and hold nothing in a meter, so `generateText()`, `streamText()`, `generateObject()`, `embedText()`, `agent()` and `gmi()` refuse a call on a budget with a meter, with `CostCapExceededError`, before the provider is called; under `'warn'` the call runs and the meter does not count it. `accountId` without a `meter` holds nothing and stays on `budget.options` for the host to read; with or without one, it names the account on the call's [usage events](../observability/OBSERVABILITY.md#the-usage-observer). A `meter` without an `accountId` throws `RangeError`.
+The generation helpers make these two calls themselves. On a budget with a meter, `generateText()`, `streamText()`, `generateObject()`, `embedText()`, `agent()`, `gmi()` and a launched team's seats reserve each provider call's largest cost before the provider is called, under an operation id of the call's own that covers the provider's retries of it, and settle the reservation when the call ends, by how it ended ([Settlement](./SAFETY_PRIMITIVES.md#settlement)). The provider sends that id in its operation id header when one is named (`AGENTOS_OPERATION_ID_HEADER`, or the provider's `operationIdHeader`), on every attempt of the call; `embedText()` sends its own requests and puts the id on each of them, as the paragraph after the table says. So a proxy's record of the call and the meter's reservation carry one id, which a `resolveExpired` can match:
+
+| How the call ended | The reservation |
+|---|---|
+| It answered | Consumed at what its usage cost, the rest freed; at its whole reservation when it reported no usage, or a usage that names only a total and no cost |
+| It answered after an earlier attempt of it that may have been billed: one that got no answer, or one that answered and was sent again | Held and counted until a `reconcile()` with `resolveExpired` decides it from evidence: its usage counts its last request alone |
+| It was never sent: its signal fired while the reservation was made or before its stream was read, the provider failed before building its request (`PROVIDER_NOT_INITIALIZED`, `INIT_FAILED_MISSING_API_KEY`, `API_KEY_MISSING`), or it was refused before its request was built | Freed |
+| The provider itself refused it before any output: a 4xx on every attempt it reported (a bad request, a refused key or model, a rate limit), a 408 aside | Freed, or consumed at what an error that reports its bill says it cost |
+| Its request went out and no usage came back: a timeout, a 5xx (a gateway or the provider can answer one after the model ran), a dropped connection, a stream stopped or left after it was sent | Held and counted until a `reconcile()` with `resolveExpired` decides it from evidence; usage the provider reports after the stop settles it at that |
+
+One operation holds one reservation, the bound of one request: when the provider retried a call after an attempt that may have been billed and both attempts were billed, a reconcile settles the call at most at that one reservation, so the bill of the other attempt is not counted. A call where that matters sets `maxAttempts: 1`, so the provider sends it once.
+
+`embedText()` reserves once for its whole request, whatever the number of batches, at the model's input rate, and a request that fails after earlier batches answered settles at what those batches were billed. Every request it sends for the call carries that reservation's id in the header `AGENTOS_OPERATION_ID_HEADER` names, a name read once before the reservation is made, so a change to the variable during the call moves no header: each batch to an OpenAI-compatible endpoint (OpenAI, OpenRouter, Mistral, Requesty or a base URL you set), the request to Ollama's `/api/embed`, and each batch and retry of Gemini's `batchEmbedContents`. A name the providers refuse rejects with a `RangeError` before anything is reserved or sent. With the variable unset, or with no reservation (no budget, or a budget without a meter), its requests carry no header. A batch whose answer omits its token count is charged at the bound of its inputs, and a request whose answers count no tokens at all takes its whole reservation. While a call's request runs, its hold renews the reservation's lease in every meter (`heartbeat()`) at a third of the shortest lease the meters gave it, so a reconcile never asks `resolveExpired` about a call still running; the renewals stop when the call settles or is held for a reconcile, and when a stream's reader has held one chunk for a whole lease.
+
+The bound counts what the request sends, `customModelParams` included, since the provider spreads those fields onto its request after its own: their text is counted as input; a structured-output format among them (`response_format`, `output_config`) counts as `responseFormat` does, as one more tool definition; an output cap among them (`max_tokens`, `max_completion_tokens`, `max_output_tokens`) counts beside `maxTokens`, the larger of the two bounding the output, and a cap under 16 counts as 16 on a call the OpenAI provider sends to the Responses API, which takes no smaller `max_output_tokens`, so the provider sends 16 ([LLM providers](../features/LLM_PROVIDERS.md)); and on Gemini a `generationConfig` replaces the one the provider builds, so its `maxOutputTokens` is the call's cap and its `candidateCount` the number of completions, while a `generation_config` goes beside the provider's, whose cap still counts. A call that names no output cap, one whose fields send a cap that is not a number zero or more, one whose fields name a model of their own (`model`, `models`) or draw in what the request does not carry (a stored prompt, conversation or `cachedContent`), a Gemini call whose generation config asks for output other than text (a `responseModalities` naming anything but text, or a `speechConfig`), which the bound would price at the text rate, or one `estimateMaxCallCostUSD()` cannot bound otherwise, is refused with `UnpricedModelError` before it is sent. A meter that cannot answer refuses the call with `SpendMeterUnavailableError` before it is sent; the helpers count that against no provider's health and try no fallback for it. A settle the meter cannot answer is logged, and the reservation stays held, its lease no longer renewed, until a reconcile settles it, while the call's answer or error goes on as it would. Under `'warn'` a call the meter refused runs, and the meter does not count it. `accountId` without a `meter` holds nothing and stays on `budget.options` for the host to read; with or without one, it names the account on the call's [usage events](../observability/OBSERVABILITY.md#the-usage-observer). A `meter` without an `accountId` throws `RangeError`.
 
 **`maxTotalTokens`** caps the prompt and completion tokens the budget counts. A call is refused with `CostCapExceededError` when the tokens counted so far plus its estimate (its prompt and its `maxTokens` of output, counted as above) would pass the cap. The guard has no cap type for tokens, so that error's `capType` is `session` and its message names the token cap and the token counts. After the call the tokens the provider reported are counted; a count reported as `NaN` counts as none. Each `SpendBudget` instance keeps its own count, so budgets that share a guard and a `budgetId` share their dollars but not their tokens. It is separate from `controls.maxTotalTokens`, which `agent()` applies as each call's `maxTokens` when the agent sets none.
 
@@ -267,7 +281,7 @@ The [spend meter](./SAFETY_PRIMITIVES.md#spend-meter) is the other limit that ou
 
 ## Choose a cheaper model
 
-A provider named without a model uses that provider's default text model (`gpt-4o` for OpenAI, `claude-sonnet-4-6` for Anthropic; [the full table](../features/LLM_PROVIDERS.md#provider-matrix)). Name the model to choose a cheaper one:
+A provider named without a model uses that provider's default text model (`gpt-4o` for OpenAI, `claude-sonnet-5-5` for Anthropic; [the full table](../features/LLM_PROVIDERS.md#provider-matrix)). Name the model to choose a cheaper one:
 
 ```typescript
 const assistant = agent({ provider: 'openai', model: 'gpt-4o-mini' });
@@ -276,22 +290,24 @@ const assistant = agent({ provider: 'openai', model: 'gpt-4o-mini' });
 const hard = await assistant.generate('Work through this proof.', { model: 'gpt-4o' });
 ```
 
-To choose per request in code, pass a `router`. `generateText()`, `streamText()` and `agent()` call its `selectModel()` at the start of a call with the task hint, required capabilities and `routerParams`, and use the provider and model it returns. A router that returns `null` or throws leaves the configured model in place. [`IModelRouter`](https://github.com/framerslab/agentos/blob/master/src/core/llm/routing/IModelRouter.ts) is the interface, and [`ModelRouter`](https://github.com/framerslab/agentos/blob/master/src/core/llm/routing/ModelRouter.ts) is a rule-based implementation.
+To choose per request in code, pass a `router`. `generateText()`, `streamText()` and `agent()` call its `selectModel()` at the start of a call with the task hint, required capabilities and `routerParams`, and use the provider and model it returns. A router that returns `null` or throws leaves the configured model in place. A structured session send the router moves to another provider or model is sent the structured-output format of the router's pick, as a fallback provider is ([Tool Calling Support](../features/LLM_PROVIDERS.md#tool-calling-support)). [`IModelRouter`](https://github.com/framerslab/agentos/blob/master/src/core/llm/routing/IModelRouter.ts) is the interface, and [`ModelRouter`](https://github.com/framerslab/agentos/blob/master/src/core/llm/routing/ModelRouter.ts) is a rule-based implementation.
 
 Two providers cost nothing per token: the [CLI providers](../getting-started/CLI_PROVIDERS.md) run on a Claude or Google subscription, and Ollama runs models on your own hardware.
 
 ## Know what a fallback costs
 
-When a call fails with a retryable error, the fallback chain retries it on another provider. The chain AgentOS builds from the environment uses flagship models: `gpt-5.6-sol` on OpenAI and OpenRouter, `claude-sonnet-5-5` on Anthropic and `gemini-3.1-pro-preview` on Gemini ([Fallback Behavior](../features/LLM_PROVIDERS.md#fallback-behavior)). A primary on a small model can therefore fail over to a model that costs many times more per token. Set the chain yourself to keep fallbacks in the same price class, or pass an empty array to turn fallback off:
+When a call fails with a retryable error, the fallback chain retries it on another provider. The chain AgentOS builds from the environment uses flagship models: `gpt-6.2-sol` on OpenAI, `openai/gpt-5.6-sol` on OpenRouter, `claude-sonnet-5-5` on Anthropic and `gemini-3.1-pro-preview` on Gemini ([Fallback Behavior](../features/LLM_PROVIDERS.md#fallback-behavior)). A primary on a small model can therefore fail over to a model that costs many times more per token. Set the chain yourself to keep fallbacks in the same price class, or pass an empty array to turn fallback off:
 
 ```typescript
 const assistant = agent({
   provider: 'openai',
   model: 'gpt-4o-mini',
-  fallbackProviders: [{ provider: 'anthropic', model: 'claude-haiku-4-5-20251001' }],
+  fallbackProviders: [{ provider: 'anthropic', model: 'claude-haiku-5-5' }],
   onFallback: (error, provider) => console.warn(`fell back to ${provider}: ${error.message}`),
 });
 ```
+
+An entry whose model id carries a provider prefix goes to that provider, and a structured call is sent that provider's format there: `{ provider: 'anthropic', model: 'openrouter:anthropic/claude-sonnet-4.5' }` is an OpenRouter call at OpenRouter's price ([Tool Calling Support](../features/LLM_PROVIDERS.md#tool-calling-support)).
 
 ## Send fewer tokens
 

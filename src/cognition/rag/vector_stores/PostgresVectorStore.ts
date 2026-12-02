@@ -7,6 +7,8 @@
  *
  * - Dense vector search via pgvector `<=>` (cosine), `<->` (L2), `<#>` (inner product)
  * - Full-text search via tsvector + GIN indexes, fused with the dense search or on its own (`lexicalSearch`)
+ * - A grouped lexical search over a caller's item lists (`lexicalGroupSearch`): a match that is an item's across
+ *   its passages, a count, an explicit rank, a page by a key and a one-edit match drawn from the stored words
  * - Hybrid search combining both with RRF fusion in a single SQL query
  * - JSONB metadata filtering with GIN indexes, array fields included
  * - Connection pooling via pg.Pool, or a pool the caller owns
@@ -39,8 +41,28 @@ import type {
   MetadataFieldCondition,
   MetadataScalarValue,
   MetadataValue,
+  LexicalGroupKey,
+  LexicalGroupRow,
+  LexicalGroupSearchOptions,
+  LexicalGroupSearchResult,
+  LexicalMatchKind,
+  PassagePatch,
+  SourcePassageRow,
+  StoredVector,
 } from '../IVectorStore.js';
 import { sha256Hex } from '../../../core/utils/sha256.js';
+import {
+  LEXICAL_GROUP_EXPANSION_MAX as EXPANSION_MAX,
+  LEXICAL_GROUP_WORDS_MAX as GROUP_WORDS_MAX,
+  isLexicalGroupExpansion as isExpansion,
+  lexicalGroupExpansionRoom as expansionRoom,
+  lexicalGroupWordBytes as wordBytes,
+  LEXICAL_GROUP_STORED_WORD_BYTES_MAX as STORED_WORD_BYTES_MAX,
+  isLexicalGroupInstant as isInstant,
+  isLexicalGroupRank as isRank,
+  isLexicalGroupSourceId as isSourceId,
+} from '../../../core/vector-store/lexicalGroupForms.js';
+import { withinOneEdit } from '../search/FuzzyIndex.js';
 
 // ---------------------------------------------------------------------------
 // Configuration
@@ -109,7 +131,8 @@ interface CollectionMeta {
 /** A row of the lexical search's statement, as pg reads it. */
 interface LexicalRow {
   id: string;
-  embedding: string | null;
+  /** Present only when the search asked for vectors. */
+  embedding?: string | null;
   metadata_json: Record<string, MetadataValue> | null;
   text_content: string | null;
   score: number;
@@ -152,9 +175,9 @@ interface VectorSqlExecutor {
 }
 
 /**
- * The store's statements on a `StorageAdapter`: a read (`SELECT` or `WITH`) through `all`, anything else through
- * `run`, whose `changes` is the row count. It runs no transaction command and never opens a `pg` pool. Its SQL comes
- * only from this store, whose `WITH` statements are read queries.
+ * The store's statements on a `StorageAdapter`: a read (`SELECT`, `WITH`, or a `FETCH` from a cursor) through `all`,
+ * anything else through `run`, whose `changes` is the row count. It runs no transaction command and never opens a
+ * `pg` pool. Its SQL comes only from this store, whose `WITH` statements are read queries.
  *
  * @throws When the adapter is not a PostgreSQL adapter with transactions.
  */
@@ -164,7 +187,7 @@ function adapterExecutor(adapter: StorageAdapter): VectorSqlExecutor {
   }
   return {
     async query(sql, params = []) {
-      if (/^\s*(SELECT|WITH)\b/i.test(sql)) {
+      if (/^\s*(SELECT|WITH|FETCH)\b/i.test(sql)) {
         const rows = await adapter.all<Record<string, unknown>>(sql, params);
         return { rows, rowCount: rows.length };
       }
@@ -172,6 +195,134 @@ function adapterExecutor(adapter: StorageAdapter): VectorSqlExecutor {
       return { rows: [], rowCount: result.changes };
     },
   };
+}
+
+// ---------------------------------------------------------------------------
+// Grouped lexical search
+// ---------------------------------------------------------------------------
+
+/** How many stored words one FETCH reads from the cursor over a group's stored words. */
+const STORED_WORDS_BATCH = 1000;
+
+/** A word of a grouped search: a letter or a digit, then letters, digits and combining marks, so no part of it is a tsquery operator. */
+const GROUP_WORD = /^[\p{L}\p{N}][\p{L}\p{N}\p{M}]*$/u;
+
+/** The kinds of match by the number the grouped search's statement answers. */
+const MATCH_KINDS: Record<string, LexicalMatchKind> = { '3': 'same', '2': 'start', '1': 'edit' };
+
+/** Counts the cursors over stored words, so that two of one connection never share a name. */
+let storedWordsCursors = 0;
+
+/** A grouped search as its statements read it, each part checked. */
+interface GroupSearch {
+  words: string[];
+  /** The caller's stored words one edit away, from an earlier page; without them the first page reads its own. */
+  expansion: string[][] | undefined;
+  oneEdit: { minLength: number; max: number } | undefined;
+  ids: string[];
+  dates: Array<string | null>;
+  /** The part kinds that narrow the passages, or null when none does. */
+  partKinds: string[] | null;
+  fields: Record<string, number>;
+  fallback: string;
+  /** The field an item's title read from the metadata ranks as, or null when titles are read from passages alone. */
+  titleField: string | null;
+  order: 'rank' | 'date';
+  pageSize: number;
+  after: LexicalGroupKey | undefined;
+}
+
+/** A row of a grouped search's statement: the count on every row, and an item with its passage unless nothing matched. */
+interface GroupSqlRow {
+  total: number;
+  live?: string | null;
+  part?: number | null;
+  source_id: string | null;
+  rank?: string | null;
+  item_kinds?: string | null;
+  held_kinds?: string | null;
+  field: string | null;
+  id: string | null;
+  metadata_json: Record<string, MetadataValue> | string | null;
+  text_content: string | null;
+}
+
+/**
+ * The parts of a grouped search, checked. Its values reach the statements as parameters, but for the words, which
+ * are written into a tsquery's text and so may hold nothing a tsquery reads as an operator.
+ *
+ * @throws When a part is not in the form {@link LexicalGroupSearchOptions} gives it.
+ */
+function groupSearchOf(options: LexicalGroupSearchOptions): GroupSearch {
+  const refused = (what: string): Error => new Error(`PostgresVectorStore.lexicalGroupSearch: ${what}.`);
+  const whole = (value: unknown): boolean => typeof value === 'number' && Number.isSafeInteger(value) && value >= 1;
+  const { words, expansion, oneEdit, group, profile, order, pageSize, after } = options;
+  if (!Array.isArray(words) || words.length > GROUP_WORDS_MAX || words.some((word) => typeof word !== 'string' || !GROUP_WORD.test(word))) {
+    throw refused(`the words must be at most ${GROUP_WORDS_MAX}, each a letter or a digit followed by letters, digits and combining marks`);
+  }
+  if (new Set(words).size !== words.length) throw refused('a word is given twice');
+  if (expansion !== undefined && !isExpansion(expansion, words)) {
+    throw refused(
+      `the expansion must hold one list of at most ${EXPANSION_MAX} stored words for each word, each word a text that is not empty, holds no NUL and is at most 2046 bytes of UTF-8, and all of them at most what one tsquery holds beside the search's own words`,
+    );
+  }
+  if (oneEdit !== undefined && !(whole(oneEdit.minLength) && whole(oneEdit.max) && oneEdit.max <= EXPANSION_MAX)) {
+    throw refused(`oneEdit.minLength must be a whole number from 1 to ${Number.MAX_SAFE_INTEGER}, and oneEdit.max one from 1 to ${EXPANSION_MAX}`);
+  }
+  if (!Array.isArray(group?.items)) throw refused('the group needs its items');
+  const ids = group.items.map((item) => item.sourceId);
+  if (ids.some((id) => !isSourceId(id))) throw refused("an item's sourceId must be a text that is not empty and holds no NUL");
+  if (new Set(ids).size !== ids.length) throw refused('an item is listed twice');
+  const dates = group.items.map((item) => item.date ?? null);
+  if (dates.some((date) => date !== null && !isInstant(date))) {
+    throw refused("an item's date must be an ISO 8601 instant with its zone that names a real day and time, to the microsecond at most, or null");
+  }
+  if (group.partKinds !== undefined && !(Array.isArray(group.partKinds) && group.partKinds.every((kind) => typeof kind === 'string'))) {
+    throw refused('partKinds must be a list of texts');
+  }
+  const fields = profile?.fields;
+  const names = fields !== null && typeof fields === 'object' ? Object.keys(fields) : [];
+  if (names.length === 0 || names.some((name) => !(typeof fields[name] === 'number' && Number.isFinite(fields[name]) && fields[name] > 0))) {
+    throw refused("each of the profile's fields needs a weight, a finite number above 0");
+  }
+  if (typeof profile.fallback !== 'string' || !names.includes(profile.fallback)) throw refused("the profile's fallback must be one of its fields");
+  if (profile.title !== undefined && profile.title !== 'passage' && profile.title !== 'metadata') {
+    throw refused("the profile's title must be 'passage' or 'metadata'");
+  }
+  if (order !== 'rank' && order !== 'date') throw refused("the order must be 'rank' or 'date'");
+  if (!whole(pageSize)) throw refused(`pageSize must be a whole number from 1 to ${Number.MAX_SAFE_INTEGER}`);
+  if (after !== undefined) {
+    if (!isRank(after.rank) || !isSourceId(after.sourceId)) {
+      throw refused('the key to start after needs a rank in decimal digits that a Postgres numeric holds and a sourceId that is not empty and holds no NUL');
+    }
+    if (after.date !== undefined && after.date !== null && !isInstant(after.date)) {
+      throw refused('the date of the key to start after must be an ISO 8601 instant with its zone that names a real day and time, or null');
+    }
+  }
+  return {
+    words,
+    expansion,
+    oneEdit,
+    ids,
+    dates,
+    partKinds: group.partKinds !== undefined && group.partKinds.length > 0 ? [...new Set(group.partKinds)] : null,
+    fields: Object.fromEntries(names.map((name) => [name, fields[name]])),
+    fallback: profile.fallback,
+    titleField: profile.title === 'metadata' ? (names.includes('title') ? 'title' : profile.fallback) : null,
+    order,
+    pageSize,
+    after,
+  };
+}
+
+/** A stored word as a lexeme of a tsquery's text: in single quotes, a quote and a backslash doubled, so nothing in it is read as an operator. */
+function quotedLexeme(word: string): string {
+  return `'${word.replace(/\\/g, '\\\\').replace(/'/g, "''")}'`;
+}
+
+/** A numeric's text without the zeros that end its fraction: `75.7500` is `75.75` and `100.0` is `100`. */
+function trimmedDecimal(text: string): string {
+  return text.includes('.') ? text.replace(/0+$/, '').replace(/\.$/, '') : text;
 }
 
 // ---------------------------------------------------------------------------
@@ -198,6 +349,11 @@ export class PostgresVectorStore implements IVectorStore {
    * so that it refuses that adapter too and may lend on the transaction it holds.
    */
   private ownAdapter: StorageAdapter | undefined;
+  /**
+   * Set on the view `withSourceLock` lends: its statements run on the lock's transaction, and a write that would open
+   * a transaction of its own runs there instead.
+   */
+  private boundSql: VectorSqlExecutor | null = null;
   private readonly manageSchema: boolean;
   private readonly textConfig: string;
 
@@ -559,7 +715,7 @@ export class PostgresVectorStore implements IVectorStore {
       : '<=>'; // cosine (default)
 
     // Build query with optional JSONB metadata filtering.
-    let sql = `SELECT id, embedding::text, metadata_json, text_content,
+    let sql = `SELECT id${this._vectorColumn(options?.includeEmbedding)}, metadata_json, text_content,
                (embedding ${op} $1::vector) AS distance
                FROM ${table}`;
     const params: unknown[] = [vecStr];
@@ -632,8 +788,9 @@ export class PostgresVectorStore implements IVectorStore {
     await this._ensureInit();
     const table = this._t(collectionName);
 
+    // A fetch by id never returns a vector, so the statement reads none.
     const sql = `
-      SELECT id, embedding::text, metadata_json, text_content
+      SELECT id, metadata_json, text_content
       FROM ${table}
       WHERE id = ANY($1::text[])
     `;
@@ -664,7 +821,7 @@ export class PostgresVectorStore implements IVectorStore {
     const limit = Math.max(1, options?.limit ?? 100);
 
     const result = await this.pool.query(
-      `SELECT id, embedding::text, metadata_json, text_content
+      `SELECT id${this._vectorColumn(options?.includeEmbedding)}, metadata_json, text_content
        FROM ${table}
        ORDER BY updated_at ASC NULLS FIRST, created_at ASC
        LIMIT $1`,
@@ -785,7 +942,7 @@ export class PostgresVectorStore implements IVectorStore {
         ORDER BY rrf_score DESC
         LIMIT $${topKParam}
       )
-      SELECT f.id, f.rrf_score, t.embedding::text, t.metadata_json, t.text_content
+      SELECT f.id, f.rrf_score${this._vectorColumn(options?.includeEmbedding, 't.')}, t.metadata_json, t.text_content
       FROM fused f
       JOIN ${table} t ON t.id = f.id
       ORDER BY f.rrf_score DESC
@@ -856,7 +1013,7 @@ export class PostgresVectorStore implements IVectorStore {
     // The one table in the statement makes the filter's bare metadata_json unambiguous: to_tsquery yields a
     // single column, named q.
     const sql = `
-      SELECT t.id, t.embedding::text, t.metadata_json, t.text_content, ts_rank(t.tsv, q) AS score
+      SELECT t.id${this._vectorColumn(options?.includeEmbedding, 't.')}, t.metadata_json, t.text_content, ts_rank(t.tsv, q) AS score
       FROM ${table} t, to_tsquery('${this.textConfig}'::regconfig, $1) AS q
       WHERE t.tsv @@ q
       ${clause ? `AND ${clause}` : ''}
@@ -879,6 +1036,553 @@ export class PostgresVectorStore implements IVectorStore {
       queryId: `pg-lexical-${Date.now()}`,
       stats: { totalCandidates: result.rowCount ?? 0, filteredCandidates: documents.length, returnedCount: documents.length },
     };
+  }
+
+  /**
+   * One search over the items of one of the caller's groups, on the tsvector column alone, with no embedding. An
+   * item is a source, the passages whose `sourceId` metadata key is its id, and the search reads the passages of the
+   * handed items that `filter` admits, narrowed by `partKinds`, and no other: for the stored words it widens to, the
+   * match, the count, the rank and the passage it shows.
+   *
+   * - **The match is an item's.** Each word is tested on every passage on its own (the same word, a word it begins,
+   *   or one of the stored words one edit away), and an item matches when every word matches in at least one of its
+   *   passages, the same passage or different ones. A word the text search configuration reads as no word, a stop
+   *   word, is left out of the rule; a search whose every word is one finds nothing.
+   * - **The rank is explicit.** For each word, the best of its matches over the item's passages, the weight of the
+   *   passage's field (`profile`) times 1 for the same word, 0.75 for a word it begins and 0.5 for a word one edit
+   *   away, summed over the words, in exact decimal arithmetic. `ts_rank` is not read.
+   * - **The stored words one edit away** come from `ts_stat` over the same passages: every stored word within one
+   *   letter of a query word's length, read 1,000 at a time through a cursor in a transaction, held to one edit in
+   *   process, the most frequent `oneEdit.max` (64 at most) kept for each word while one tsquery holds them beside the query's
+   *   words (each at most 2046 bytes, all of them with the query's words at most 1048575); a word past either is left
+   *   out and marks the answer incomplete. A page after the first takes them as `expansion` and reads none.
+   * - **The page** is ordered by rank, or by the caller's dates with an undated item last, then by the source id in
+   *   byte order, and starts after `after`. The count, the page and each item's passage come from one statement, so
+   *   they describe one state of the table.
+   * - **With no word** every item that holds an admitted passage is listed, in the date order, each by its first
+   *   passage.
+   *
+   * @throws When a part of `options` is not in the form {@link LexicalGroupSearchOptions} gives it.
+   */
+  async lexicalGroupSearch(
+    collectionName: string,
+    options: LexicalGroupSearchOptions,
+  ): Promise<LexicalGroupSearchResult> {
+    await this._ensureInit();
+    const search = groupSearchOf(options);
+    const { signal, filter } = options;
+    const none = search.words.map((): string[] => []);
+    const answered = (incomplete: boolean, expansion: string[][]): LexicalGroupSearchResult => ({
+      total: 0, incomplete, expansion, rows: [], anyWord: [], more: false,
+    });
+    // An empty list is empty, never unrestricted: nothing is read.
+    if (search.ids.length === 0) return answered(false, search.expansion ?? none);
+    if (signal?.aborted) return answered(true, none);
+
+    let expansion = search.expansion ?? none;
+    let overflowed = search.words.map(() => false);
+    if (search.expansion === undefined && search.oneEdit !== undefined) {
+      const read = await this._storedWordsOneEdit(collectionName, search, search.oneEdit, filter, signal);
+      if (read === null) return answered(true, none);
+      ({ expansion, overflowed } = read);
+    }
+    if (signal?.aborted) return answered(true, none);
+    const statement = search.words.length === 0
+      ? this._groupListingSql(collectionName, search, filter)
+      : this._groupMatchSql(collectionName, search, expansion, filter);
+    const result: { rows: GroupSqlRow[] } = await this.pool.query(statement.sql, statement.params);
+    // The statement ran to its end; an answer that came after the signal aborted is dropped.
+    if (signal?.aborted) return answered(true, none);
+
+    const head = result.rows[0];
+    // A word the configuration reads as no word matched nothing, whatever stored words were found for it.
+    const live = search.words.map((_word, at) => (head?.live ?? '')[at] === '1');
+    const kindsOf = (text: string | null | undefined): Array<LexicalMatchKind | null> => {
+      const kinds: Array<LexicalMatchKind | null> = search.words.map(() => null);
+      for (const pair of text ? text.split(',') : []) {
+        const [place, kind] = pair.split(':');
+        kinds[Number(place) - 1] = MATCH_KINDS[kind] ?? null;
+      }
+      return kinds;
+    };
+    const rowOf = (row: GroupSqlRow): LexicalGroupRow => {
+      // The rank is a numeric, which pg answers as text; a listing has none.
+      const rank = trimmedDecimal(String(row.rank ?? '0'));
+      const metadata: Record<string, MetadataValue> | null =
+        typeof row.metadata_json === 'string' ? JSON.parse(row.metadata_json) : row.metadata_json;
+      const document: RetrievedVectorDocument = {
+        id: String(row.id), embedding: [], similarityScore: Number(rank), textContent: row.text_content ?? '',
+      };
+      if (metadata) document.metadata = metadata;
+      return {
+        sourceId: String(row.source_id), rank, field: String(row.field),
+        kinds: kindsOf(row.item_kinds), document, held: kindsOf(row.held_kinds),
+      };
+    };
+    // Every row carries the count; a row with no item is the count alone.
+    const found = result.rows.filter((row) => row.source_id !== null);
+    const page = found.filter((row) => (row.part ?? 0) === 0);
+    return {
+      total: Number(head?.total ?? 0),
+      incomplete: overflowed.some((over, at) => over && live[at]),
+      expansion: expansion.map((list, at) => (live[at] ? list : [])),
+      rows: page.slice(0, search.pageSize).map(rowOf),
+      anyWord: found.filter((row) => row.part === 1).map(rowOf),
+      more: page.length > search.pageSize,
+    };
+  }
+
+  /**
+   * The stored words one edit from each word of a grouped search, read from the passages the search admits and no
+   * other, so a word that only another tenant's, another group's or an unshared passage holds is neither found nor
+   * counted against the limit. `ts_stat` takes its query as text, so that text is built by Postgres's own `format()`,
+   * the table through `%I` and every value through `%L`; no value is written into SQL here. Every stored word within
+   * one letter of a query word's length comes back, the most frequent first, with no limit before the edit check: a
+   * limit there would let frequent words of the right length crowd out the one word that is one edit away. A word is
+   * kept only while the statement's one tsquery has room for it beside the search's own words, and only at 2046 bytes
+   * of UTF-8 or fewer (`lexicalGroupExpansionRoom`); one left out marks its query word as `max` does.
+   *
+   * @returns Each word's stored words and whether more than `max` were found or one was left out for room, or null
+   *   when the signal stopped the read.
+   */
+  private async _storedWordsOneEdit(
+    collectionName: string,
+    search: GroupSearch,
+    oneEdit: { minLength: number; max: number },
+    filter: MetadataFilter | undefined,
+    signal: AbortSignal | undefined,
+  ): Promise<{ expansion: string[][]; overflowed: boolean[] } | null> {
+    const { words } = search;
+    const kept = words.map((): string[] => []);
+    const overflowed = words.map(() => false);
+    // A word left out as the tsquery has no room for it: too long for one, or past what the words kept already leave.
+    const leftOut = words.map(() => false);
+    let room = expansionRoom(words);
+    // A letter is a code point, as Postgres's length() counts a character.
+    const letters = words.map((word) => Array.from(word).length);
+    const widened = letters.map((count) => count >= oneEdit.minLength);
+    const lengths = [...new Set(letters.flatMap((count, at) => (widened[at] ? [count - 1, count, count + 1] : [])))]
+      .filter((count) => count >= oneEdit.minLength)
+      .sort((a, b) => a - b);
+    if (lengths.length === 0) return { expansion: kept, overflowed };
+
+    const { clause, filterParams } = filter ? this._buildMetadataFilter(filter, 1, true) : { clause: '', filterParams: [] };
+    // The filter's $n become format()'s %n$L, after the table, the items and the part kinds; a % of the clause's own
+    // would be read as a format specifier, so it is doubled first.
+    const admitted = clause
+      ? ` AND (${clause.replace(/%/g, '%%').replace(/\$(\d+)/g, (_match, place: string) => `%${Number(place) + 3}$L`)})`
+      : '';
+    const tsv = search.titleField === null
+      ? 'tsv'
+      : `tsv || to_tsvector('${this.textConfig}'::regconfig, COALESCE(metadata_json->>'title', ''))`;
+    const passages =
+      `SELECT ${tsv} FROM %1$I WHERE jsonb_typeof(metadata_json->'sourceId') = 'string' AND metadata_json->>'sourceId' = ANY(%2$L::text[])` +
+      ` AND (%3$L::text[] IS NULL OR metadata_json->>'partKind' = ANY(%3$L::text[]))${admitted}`;
+    const values: unknown[] = [`${this.prefix}${collectionName}`, search.ids, search.partKinds, ...filterParams];
+    // format() takes its values as text: pg writes an array as an array literal, which %L quotes and the clause casts.
+    const placeholders = values.map((_value, at) => `$${at + 2}::text`).join(', ');
+    storedWordsCursors += 1;
+    const cursor = `agentos_stored_words_${storedWordsCursors}`;
+    const declare =
+      `DECLARE ${cursor} NO SCROLL CURSOR FOR SELECT word, ndoc FROM ts_stat(format($1::text, ${placeholders}))` +
+      ` WHERE length(word) = ANY($${values.length + 2}::int[]) ORDER BY ndoc DESC, word COLLATE "C"`;
+
+    return this._transaction(async (client) => {
+      await client.query(declare, [passages, ...values, lengths]);
+      let stopped = false;
+      for (;;) {
+        if (signal?.aborted) {
+          stopped = true;
+          break;
+        }
+        const batch = await client.query(`FETCH ${STORED_WORDS_BATCH} FROM ${cursor}`);
+        for (const row of batch.rows) {
+          const stored = String(row.word);
+          const count = Array.from(stored).length;
+          for (let at = 0; at < words.length; at += 1) {
+            if (!widened[at] || overflowed[at] || count < oneEdit.minLength || Math.abs(count - letters[at]) > 1) continue;
+            // The word itself and a word it begins match as such, and take no place among the words one edit away.
+            if (stored === words[at] || stored.startsWith(words[at]) || !withinOneEdit(words[at], stored)) continue;
+            if (kept[at].length >= oneEdit.max) {
+              overflowed[at] = true;
+              continue;
+            }
+            const bytes = wordBytes(stored);
+            if (bytes > STORED_WORD_BYTES_MAX || bytes + 1 > room) {
+              leftOut[at] = true;
+              continue;
+            }
+            kept[at].push(stored);
+            room -= bytes + 1;
+          }
+        }
+        // The last batch is a short one; and once every word has more than its limit, the rest changes nothing.
+        if (batch.rows.length < STORED_WORDS_BATCH || widened.every((wide, at) => !wide || overflowed[at])) break;
+      }
+      await client.query(`CLOSE ${cursor}`);
+      return stopped ? null : { expansion: kept, overflowed: overflowed.map((over, at) => over || leftOut[at]) };
+    });
+  }
+
+  /**
+   * The statement of a grouped search with words: the count, the page, the items that match some of the words when
+   * none matches every word, and each item's passage, read in one statement. Its parts, by name:
+   *
+   * - `q`: each word as three queries (the same word, a word it begins, the stored words one edit away) and whether
+   *   the configuration reads it as a word at all.
+   * - `p`: the passages the search admits that hold any of the words; with titles read from the metadata, every
+   *   admitted passage of an item whose title holds one as well.
+   * - `h`: how each of those passages holds each word. `tt`: how each item's title read from the metadata does.
+   * - `a`: every match with its score. `b`: an item's best match of each word. `i`: the items, with the words each
+   *   holds, its rank and the caller's date. `m`: the items that hold every word.
+   * - `pg`: the page. `aw`: on a first page of two words or more with nothing in `m`, the items of `i`.
+   * - `bp`: the passage to show for each item of `pg` and `aw`. `fp`: the first passage of an item none of whose
+   *   passages holds a word.
+   */
+  private _groupMatchSql(
+    collectionName: string,
+    search: GroupSearch,
+    expansion: string[][],
+    filter: MetadataFilter | undefined,
+  ): { sql: string; params: unknown[] } {
+    const table = this._t(collectionName);
+    const config = `'${this.textConfig}'::regconfig`;
+    const params: unknown[] = [];
+    const bind = (value: unknown, type: string): string => {
+      params.push(value);
+      return `$${params.length}::${type}`;
+    };
+    const starts = search.words.map((word) => `${word}:*`);
+    const edits = expansion.map((list) => list.map(quotedLexeme).join(' | '));
+    const same = bind(search.words, 'text[]');
+    const start = bind(starts, 'text[]');
+    const edit = bind(edits, 'text[]');
+    const ids = bind(search.ids, 'text[]');
+    const dates = bind(search.dates, 'timestamptz[]');
+    const kinds = bind(search.partKinds, 'text[]');
+    const weights = bind(JSON.stringify(search.fields), 'jsonb');
+    const fallback = bind(search.fallback, 'text');
+    // One row more than the page says whether an item follows it. row_number() is a bigint, and so is the bound.
+    const limit = bind(search.pageSize + 1, 'bigint');
+    // Any word, by any of its three queries, each written as `q` writes it: what a passage must hold to count at all.
+    const anyStart = `to_tsquery(${config}, ${bind([...search.words, ...starts].join(' | '), 'text')})`;
+    const allEdits = edits.filter((text) => text !== '').join(' | ');
+    const anyWord = allEdits === '' ? anyStart : `(${anyStart} || ${bind(allEdits, 'tsquery')})`;
+    const titled = search.titleField !== null;
+    const titleField = titled ? bind(search.titleField, 'text') : '';
+    const order = (row: string): string =>
+      (search.order === 'date' ? `${row}.date DESC NULLS LAST, ` : '') + `${row}.rank DESC, ${row}.source_id COLLATE "C" ASC`;
+    const after = this._groupAfterSql(search, bind);
+    // The items that match some of the words are read on a first page alone, and only where two words or more could differ.
+    const others = search.after === undefined && search.words.length > 1;
+    const pageSize = others ? bind(search.pageSize, 'bigint') : '';
+    const { clause, filterParams } = filter ? this._buildMetadataFilter(filter, params.length + 1, true) : { clause: '', filterParams: [] };
+    params.push(...filterParams);
+    const kindOf = (tsv: string): string =>
+      `CASE WHEN ${tsv} @@ q.same THEN 3 WHEN ${tsv} @@ q.start THEN 2 WHEN ${tsv} @@ q.edit THEN 1 END`;
+    const scoreOf = (field: string, kind: string): string =>
+      `(${weights}->>${field})::numeric * (CASE ${kind} WHEN 3 THEN 1 WHEN 2 THEN 0.75 ELSE 0.5 END)`;
+    const sql = `
+      WITH q AS MATERIALIZED (
+        SELECT u.n::int AS n, z.same, z.start, z.edit, numnode(z.same) > 0 AS live
+        FROM unnest(${same}, ${start}, ${edit}) WITH ORDINALITY AS u(same, start, edit, n)
+        CROSS JOIN LATERAL (
+          SELECT to_tsquery(${config}, u.same) AS same, to_tsquery(${config}, u.start) AS start,
+                 CASE WHEN u.edit = '' THEN NULL ELSE u.edit::tsquery END AS edit
+        ) z
+      ),
+      x AS MATERIALIZED (SELECT ${anyWord} AS words),
+      p AS MATERIALIZED (
+        SELECT t.id, t.metadata_json->>'sourceId' AS source_id,
+               CASE WHEN jsonb_exists(${weights}, t.metadata_json->>'field') THEN t.metadata_json->>'field' ELSE ${fallback} END AS field,
+               CASE WHEN jsonb_typeof(t.metadata_json->'index') = 'number' THEN (t.metadata_json->>'index')::numeric END AS idx,
+               t.tsv${titled ? ', y.title' : ''}
+        FROM ${table} t
+        ${titled ? `CROSS JOIN LATERAL (SELECT to_tsvector(${config}, COALESCE(t.metadata_json->>'title', '')) AS title) y` : ''}
+        WHERE jsonb_typeof(t.metadata_json->'sourceId') = 'string' AND t.metadata_json->>'sourceId' = ANY(${ids})
+          AND (${kinds} IS NULL OR t.metadata_json->>'partKind' = ANY(${kinds}))
+          AND ${titled ? '(t.tsv @@ (SELECT x.words FROM x) OR y.title @@ (SELECT x.words FROM x))' : 't.tsv @@ (SELECT x.words FROM x)'}
+          ${clause ? `AND (${clause})` : ''}
+      ),
+      h AS MATERIALIZED (
+        SELECT w.id, w.source_id, w.field, w.idx, w.n, w.kind
+        FROM (SELECT p.id, p.source_id, p.field, p.idx, q.n, ${kindOf('p.tsv')} AS kind FROM p CROSS JOIN q WHERE q.live) w
+        WHERE w.kind IS NOT NULL
+      ),
+      ${titled ? `tt AS (
+        SELECT w.source_id, w.n, w.kind
+        FROM (
+          SELECT f.source_id, q.n, ${kindOf('f.title')} AS kind
+          FROM (
+            SELECT DISTINCT ON (p.source_id) p.source_id, p.title
+            FROM p ORDER BY p.source_id, p.idx ASC NULLS LAST, p.id COLLATE "C" ASC
+          ) f
+          CROSS JOIN q WHERE q.live
+        ) w
+        WHERE w.kind IS NOT NULL
+      ),` : ''}
+      a AS (
+        SELECT h.source_id, h.n, h.kind, ${scoreOf('h.field', 'h.kind')} AS score FROM h
+        ${titled ? `UNION ALL SELECT tt.source_id, tt.n, tt.kind, ${scoreOf(titleField, 'tt.kind')} FROM tt` : ''}
+      ),
+      b AS (
+        SELECT a.source_id, a.n, max(ARRAY[a.score, a.kind::numeric]) AS best FROM a GROUP BY a.source_id, a.n
+      ),
+      i AS MATERIALIZED (
+        SELECT g.source_id, g.held, g.rank, g.kinds, d.date
+        FROM (
+          SELECT b.source_id, count(*)::int AS held, sum(b.best[1]) AS rank,
+                 string_agg(b.n::text || ':' || (b.best[2])::int::text, ',' ORDER BY b.n) AS kinds
+          FROM b GROUP BY b.source_id
+        ) g
+        JOIN unnest(${ids}, ${dates}) AS d(source_id, date) ON d.source_id = g.source_id
+      ),
+      m AS MATERIALIZED (
+        SELECT i.source_id, i.rank, i.kinds, i.date FROM i WHERE i.held = (SELECT count(*)::int FROM q WHERE q.live)
+      ),
+      pg AS (
+        SELECT o.source_id, o.rank, o.kinds, o.pos
+        FROM (SELECT m.source_id, m.rank, m.kinds, row_number() OVER (ORDER BY ${order('m')}) AS pos FROM m WHERE ${after}) o
+        WHERE o.pos <= ${limit}
+      ),
+      ${others ? `aw AS (
+        SELECT o.source_id, o.rank, o.kinds, o.pos
+        FROM (
+          SELECT i.source_id, i.rank, i.kinds, row_number() OVER (ORDER BY ${order('i')}) AS pos
+          FROM i WHERE NOT EXISTS (SELECT 1 FROM m)
+        ) o
+        WHERE o.pos <= ${pageSize}
+      ),` : ''}
+      r AS MATERIALIZED (
+        SELECT 0 AS part, pg.source_id, pg.rank, pg.kinds, pg.pos FROM pg
+        ${others ? 'UNION ALL SELECT 1, aw.source_id, aw.rank, aw.kinds, aw.pos FROM aw' : ''}
+      ),
+      bp AS (
+        SELECT DISTINCT ON (s.source_id) s.source_id, s.id, s.field, s.kinds
+        FROM (
+          SELECT h.source_id, h.id, h.field, h.idx, count(*) AS held,
+                 string_agg(h.n::text || ':' || h.kind::text, ',' ORDER BY h.n) AS kinds
+          FROM h WHERE h.source_id IN (SELECT r.source_id FROM r)
+          GROUP BY h.source_id, h.id, h.field, h.idx
+        ) s
+        ORDER BY s.source_id, s.held DESC, (${weights}->>s.field)::numeric DESC, s.idx ASC NULLS LAST, s.id COLLATE "C" ASC
+      )${titled ? `,
+      fp AS (
+        SELECT DISTINCT ON (p.source_id) p.source_id, p.id
+        FROM p
+        WHERE p.source_id IN (SELECT r.source_id FROM r) AND p.source_id NOT IN (SELECT bp.source_id FROM bp)
+        ORDER BY p.source_id, p.idx ASC NULLS LAST, p.id COLLATE "C" ASC
+      )` : ''}
+      SELECT c.total, c.live, r.part, r.source_id, r.rank::text AS rank, r.kinds AS item_kinds, bp.kinds AS held_kinds,
+             ${titled ? `COALESCE(bp.field, ${titleField})` : 'bp.field'} AS field, t.id, t.metadata_json, t.text_content
+      FROM (
+        SELECT (SELECT count(*)::int FROM m) AS total,
+               (SELECT string_agg(CASE WHEN q.live THEN '1' ELSE '0' END, '' ORDER BY q.n) FROM q) AS live
+      ) c
+      LEFT JOIN (
+        r LEFT JOIN bp ON bp.source_id = r.source_id
+        ${titled ? 'LEFT JOIN fp ON fp.source_id = r.source_id' : ''}
+        JOIN ${table} t ON t.id = ${titled ? 'COALESCE(bp.id, fp.id)' : 'bp.id'}
+      ) ON TRUE
+      ORDER BY r.part, r.pos
+    `;
+    return { sql, params };
+  }
+
+  /**
+   * The statement of a grouped search with no word: every item that holds an admitted passage, counted, in the date
+   * order (the newest of the caller's dates first, an undated item last, then by the source id), each with its first
+   * passage. `p` is the admitted passages, `m` each item's first with the caller's date, `pg` the page.
+   */
+  private _groupListingSql(
+    collectionName: string,
+    search: GroupSearch,
+    filter: MetadataFilter | undefined,
+  ): { sql: string; params: unknown[] } {
+    const table = this._t(collectionName);
+    const params: unknown[] = [];
+    const bind = (value: unknown, type: string): string => {
+      params.push(value);
+      return `$${params.length}::${type}`;
+    };
+    const ids = bind(search.ids, 'text[]');
+    const dates = bind(search.dates, 'timestamptz[]');
+    const kinds = bind(search.partKinds, 'text[]');
+    const weights = bind(JSON.stringify(search.fields), 'jsonb');
+    const fallback = bind(search.fallback, 'text');
+    const limit = bind(search.pageSize + 1, 'bigint');
+    // No word ranks an item, so every item's rank is 0 and the date decides under either order.
+    const after = this._groupAfterSql({ ...search, order: 'date' }, bind);
+    const { clause, filterParams } = filter ? this._buildMetadataFilter(filter, params.length + 1, true) : { clause: '', filterParams: [] };
+    params.push(...filterParams);
+    const sql = `
+      WITH p AS MATERIALIZED (
+        SELECT t.id, t.metadata_json->>'sourceId' AS source_id,
+               CASE WHEN jsonb_exists(${weights}, t.metadata_json->>'field') THEN t.metadata_json->>'field' ELSE ${fallback} END AS field,
+               CASE WHEN jsonb_typeof(t.metadata_json->'index') = 'number' THEN (t.metadata_json->>'index')::numeric END AS idx
+        FROM ${table} t
+        WHERE jsonb_typeof(t.metadata_json->'sourceId') = 'string' AND t.metadata_json->>'sourceId' = ANY(${ids})
+          AND (${kinds} IS NULL OR t.metadata_json->>'partKind' = ANY(${kinds}))
+          ${clause ? `AND (${clause})` : ''}
+      ),
+      m AS MATERIALIZED (
+        SELECT f.source_id, f.id, f.field, 0::numeric AS rank, d.date
+        FROM (
+          SELECT DISTINCT ON (p.source_id) p.source_id, p.id, p.field
+          FROM p ORDER BY p.source_id, p.idx ASC NULLS LAST, p.id COLLATE "C" ASC
+        ) f
+        JOIN unnest(${ids}, ${dates}) AS d(source_id, date) ON d.source_id = f.source_id
+      ),
+      pg AS (
+        SELECT o.source_id, o.id, o.field, o.pos
+        FROM (
+          SELECT m.source_id, m.id, m.field,
+                 row_number() OVER (ORDER BY m.date DESC NULLS LAST, m.source_id COLLATE "C" ASC) AS pos
+          FROM m WHERE ${after}
+        ) o
+        WHERE o.pos <= ${limit}
+      )
+      SELECT c.total, pg.source_id, pg.field, t.id, t.metadata_json, t.text_content
+      FROM (SELECT (SELECT count(*)::int FROM m) AS total) c
+      LEFT JOIN (pg JOIN ${table} t ON t.id = pg.id) ON TRUE
+      ORDER BY pg.pos
+    `;
+    return { sql, params };
+  }
+
+  /**
+   * The condition that keeps the items of `m` after a page's last, in the page's complete order: by rank, the lower
+   * ranks and, level in rank, the later source ids; by date, the older dates, then the undated items, and within one
+   * date the same. `TRUE` on a first page.
+   */
+  private _groupAfterSql(search: GroupSearch, bind: (value: unknown, type: string) => string): string {
+    const key = search.after;
+    if (key === undefined) return 'TRUE';
+    const rank = bind(key.rank, 'numeric');
+    const lower = `(m.rank < ${rank} OR (m.rank = ${rank} AND m.source_id COLLATE "C" > ${bind(key.sourceId, 'text')}))`;
+    if (search.order !== 'date') return lower;
+    if (key.date === undefined || key.date === null) return `(m.date IS NULL AND ${lower})`;
+    const date = bind(key.date, 'timestamptz');
+    return `(m.date < ${date} OR m.date IS NULL OR (m.date = ${date} AND ${lower}))`;
+  }
+
+  /**
+   * The id and metadata of each row of a source, ordered by id, with no vector and no text. The condition is a
+   * containment the table's GIN index on `metadata_json` serves, so the listing reads the source's rows and no others.
+   */
+  async listSourcePassages(collectionName: string, sourceId: string): Promise<SourcePassageRow[]> {
+    await this._ensureInit();
+    const result = await this.pool.query(
+      `SELECT id, metadata_json FROM ${this._t(collectionName)} WHERE metadata_json @> jsonb_build_object('sourceId', $1::text) ORDER BY id`,
+      [sourceId],
+    );
+    return result.rows.map((row: { id: unknown; metadata_json: Record<string, MetadataValue> | null }) => ({
+      id: String(row.id),
+      metadata: row.metadata_json ?? {},
+    }));
+  }
+
+  /**
+   * Replaces each row's whole metadata, and its text where given (the lexical column follows the text), keeping its
+   * vector, in one transaction. A row that does not exist is skipped.
+   */
+  async patchPassages(collectionName: string, rows: PassagePatch[]): Promise<{ updatedCount: number }> {
+    if (rows.length === 0) return { updatedCount: 0 };
+    await this._ensureInit();
+    const table = this._t(collectionName);
+    const now = Date.now();
+    let updatedCount = 0;
+    await this._transaction(async (sql) => {
+      for (const row of rows) {
+        const result = row.textContent === undefined
+          ? await sql.query(`UPDATE ${table} SET metadata_json = $2::jsonb, updated_at = $3 WHERE id = $1`, [row.id, JSON.stringify(row.metadata), now])
+          : await sql.query(
+            `UPDATE ${table} SET metadata_json = $2::jsonb, text_content = $3, updated_at = $4 WHERE id = $1`,
+            [row.id, JSON.stringify(row.metadata), row.textContent, now],
+          );
+        updatedCount += result.rowCount;
+      }
+    });
+    return { updatedCount };
+  }
+
+  /**
+   * The vectors of the rows among `ids` that `filter` admits, with the filter in the statement, so a row it refuses
+   * is never read out of the table. The filter compares JSON values, so a number never matches a text that spells it.
+   */
+  async fetchVectors(collectionName: string, ids: string[], filter: MetadataFilter): Promise<StoredVector[]> {
+    if (ids.length === 0) return [];
+    await this._ensureInit();
+    const { clause, filterParams } = this._buildMetadataFilter(filter, 2, true);
+    const result = await this.pool.query(
+      `SELECT id, embedding::text, metadata_json FROM ${this._t(collectionName)} WHERE id = ANY($1::text[])${clause ? ` AND ${clause}` : ''}`,
+      [ids, ...filterParams],
+    );
+    return result.rows.map((row: { id: unknown; embedding: string; metadata_json: Record<string, MetadataValue> | null }) => ({
+      id: String(row.id),
+      embedding: this._parseVectorString(row.embedding),
+      metadata: row.metadata_json ?? {},
+    }));
+  }
+
+  /**
+   * Runs `work` in one transaction holding `pg_advisory_xact_lock` on the collection's table and the source id. With
+   * `options.tenantId` it first takes `pg_advisory_xact_lock_shared` on the table and the tenant, which
+   * `withTenantLock` takes exclusively. On a view of a caller's transaction the transaction is the caller's, and the
+   * locks are held until it ends. `work` receives a view whose statements run in that transaction.
+   */
+  async withSourceLock<T>(
+    collectionName: string,
+    sourceId: string,
+    work: (store: IVectorStore) => Promise<T>,
+    options?: { tenantId?: string },
+  ): Promise<T> {
+    await this._ensureInit();
+    // A table name holds no colon, so the key names one source of one table. Postgres text holds no NUL.
+    const key = `${this._t(collectionName)}:${sourceId}`;
+    const tenantId = options?.tenantId;
+    return this._transaction(async (sql) => {
+      if (tenantId !== undefined) {
+        await sql.query('SELECT pg_advisory_xact_lock_shared(hashtextextended($1, 0))', [this._tenantLockKey(collectionName, tenantId)]);
+      }
+      await sql.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [key]);
+      return this._lentView(sql, work);
+    });
+  }
+
+  /**
+   * Runs `work` in one transaction holding `pg_advisory_xact_lock` on the collection's table and the tenant id, the
+   * lock `withSourceLock` takes in shared mode when given that tenant. `work` receives a view whose statements run in
+   * that transaction.
+   */
+  async withTenantLock<T>(collectionName: string, tenantId: string, work: (store: IVectorStore) => Promise<T>): Promise<T> {
+    await this._ensureInit();
+    return this._transaction(async (sql) => {
+      await sql.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [this._tenantLockKey(collectionName, tenantId)]);
+      return this._lentView(sql, work);
+    });
+  }
+
+  /** The key of a tenant's lock: it begins with a word, where a source's key begins with the quoted table name. */
+  private _tenantLockKey(collectionName: string, tenantId: string): string {
+    return `tenant ${this._t(collectionName)}:${tenantId}`;
+  }
+
+  /** Runs `work` on a view whose statements run on `sql`, ending the view when `work` settles. */
+  private async _lentView<T>(sql: VectorSqlExecutor, work: (store: IVectorStore) => Promise<T>): Promise<T> {
+    const view = new PostgresVectorStore({ ...this.config, manageSchema: false });
+    view.ownAdapter = this.ownAdapter;
+    view.pool = sql;
+    view.boundSql = sql;
+    view.isInitialized = true;
+    try {
+      return await work(view);
+    } finally {
+      view.borrowedEnded = true;
+      view.boundSql = null;
+      view.pool = null;
+      view.isInitialized = false;
+    }
   }
 
   /**
@@ -1057,6 +1761,7 @@ export class PostgresVectorStore implements IVectorStore {
    * the adapter's `transaction` runs `work` on that same transaction, which commits when the caller's does.
    */
   private async _transaction<T>(work: (sql: VectorSqlExecutor) => Promise<T>): Promise<T> {
+    if (this.boundSql) return work(this.boundSql);
     if (this.config.adapter) {
       return this.config.adapter.transaction((tx) => work(adapterExecutor(tx)));
     }
@@ -1117,6 +1822,15 @@ export class PostgresVectorStore implements IVectorStore {
   }
 
   /**
+   * The vector column of a search's select list: `, <alias>embedding::text` when the caller asked for vectors, and
+   * nothing otherwise. A vector of 1,536 dimensions is about 18 KB of text, so a search that returns none reads none;
+   * the ranking still uses the stored vectors.
+   */
+  private _vectorColumn(includeEmbedding: boolean | undefined, alias = ''): string {
+    return includeEmbedding ? `, ${alias}embedding::text` : '';
+  }
+
+  /**
    * Parse pgvector string format '[0.1,0.2,0.3]' to number[].
    */
   private _parseVectorString(str: string): number[] {
@@ -1138,11 +1852,13 @@ export class PostgresVectorStore implements IVectorStore {
    * Build JSONB metadata filter SQL clauses. `$in`, `$nin`, `$all` and `$contains` also read a field that holds an
    * array, comparing its elements as JSON values, so a number matches a number and not its text: `$in` matches
    * when the array holds a value in the list, `$nin` when it holds none, `$all` when it holds every value, and
-   * `$contains` when it holds the value. A field that holds a single value is compared as text. `$textSearch`
-   * matches a string value that contains the text, in any case.
+   * `$contains` when it holds the value. A field that holds a single value is compared as text, unless `typed`.
+   * `$textSearch` matches a string value that contains the text, in any case.
    *
    * @param filter   - MetadataFilter to translate.
    * @param startIdx - Starting parameter index ($N).
+   * @param typed    - Compare a field that holds a single value as a JSON value too, under a plain value, `$eq`,
+   *   `$ne`, `$in` and `$nin`: the number 7 then matches 7 and not the text "7", as `LibraryIndex` checks a scope.
    * @returns SQL WHERE clause and parameter values.
    * @throws When a key is not letters, digits, underscore, dot or hyphen, or when a key's condition holds an
    *   operator the store does not know, `$in`, `$nin` or `$all` without an array, or no operator at all. A
@@ -1151,6 +1867,7 @@ export class PostgresVectorStore implements IVectorStore {
   private _buildMetadataFilter(
     filter: MetadataFilter,
     startIdx: number,
+    typed = false,
   ): { clause: string; filterParams: unknown[] } {
     const conditions: string[] = [];
     const params: unknown[] = [];
@@ -1160,12 +1877,19 @@ export class PostgresVectorStore implements IVectorStore {
       const key = this._field(field);
       const path = `metadata_json->>'${key}'`;
       const json = `metadata_json->'${key}'`;
+      // A single value, compared as a JSON value (`typed`) or as text.
+      const single = (operator: '=' | '!=', value: unknown): void => {
+        conditions.push(typed ? `${json} ${operator} $${idx}::jsonb` : `${path} ${operator} $${idx}`);
+        params.push(typed ? JSON.stringify(value) : String(value));
+        idx++;
+      };
+      // How `$in` and `$nin` compare a field that holds a single value with their list, and the list as they bind it.
+      const inList = (place: number): string => (typed ? `${json} = ANY($${place}::jsonb[])` : `${path} = ANY($${place}::text[])`);
+      const listed = (values: unknown[]): string[] => values.map((value) => (typed ? JSON.stringify(value) : String(value)));
 
       // Direct scalar match (implicit $eq).
       if (typeof condition !== 'object' || condition === null) {
-        conditions.push(`${path} = $${idx}`);
-        params.push(String(condition));
-        idx++;
+        single('=', condition);
         continue;
       }
 
@@ -1181,16 +1905,8 @@ export class PostgresVectorStore implements IVectorStore {
       }
       const first = conditions.length;
 
-      if (cond.$eq !== undefined) {
-        conditions.push(`${path} = $${idx}`);
-        params.push(String(cond.$eq));
-        idx++;
-      }
-      if (cond.$ne !== undefined) {
-        conditions.push(`${path} != $${idx}`);
-        params.push(String(cond.$ne));
-        idx++;
-      }
+      if (cond.$eq !== undefined) single('=', cond.$eq);
+      if (cond.$ne !== undefined) single('!=', cond.$ne);
       if (cond.$gt !== undefined) {
         conditions.push(typeof cond.$gt === 'number' ? `(${path})::numeric > $${idx}` : `${path} > $${idx}`);
         params.push(typeof cond.$gt === 'number' ? cond.$gt : String(cond.$gt));
@@ -1212,13 +1928,13 @@ export class PostgresVectorStore implements IVectorStore {
         idx++;
       }
       if (cond.$in !== undefined && Array.isArray(cond.$in)) {
-        conditions.push(`(CASE WHEN jsonb_typeof(${json}) = 'array' THEN ${json} @> ANY($${idx + 1}::jsonb[]) ELSE ${path} = ANY($${idx}::text[]) END)`);
-        params.push(cond.$in.map(String), cond.$in.map((value) => JSON.stringify([value])));
+        conditions.push(`(CASE WHEN jsonb_typeof(${json}) = 'array' THEN ${json} @> ANY($${idx + 1}::jsonb[]) ELSE ${inList(idx)} END)`);
+        params.push(listed(cond.$in), cond.$in.map((value) => JSON.stringify([value])));
         idx += 2;
       }
       if (cond.$nin !== undefined && Array.isArray(cond.$nin)) {
-        conditions.push(`(${json} IS NOT NULL AND NOT (CASE WHEN jsonb_typeof(${json}) = 'array' THEN ${json} @> ANY($${idx + 1}::jsonb[]) ELSE ${path} = ANY($${idx}::text[]) END))`);
-        params.push(cond.$nin.map(String), cond.$nin.map((value) => JSON.stringify([value])));
+        conditions.push(`(${json} IS NOT NULL AND NOT (CASE WHEN jsonb_typeof(${json}) = 'array' THEN ${json} @> ANY($${idx + 1}::jsonb[]) ELSE ${inList(idx)} END))`);
+        params.push(listed(cond.$nin), cond.$nin.map((value) => JSON.stringify([value])));
         idx += 2;
       }
       if (cond.$all !== undefined && Array.isArray(cond.$all)) {

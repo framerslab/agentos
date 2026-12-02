@@ -80,6 +80,14 @@ export {
   openAITranscriptionPricing,
 } from '../../core/llm/providers/implementations/openaiPricing.js';
 export type { OpenAIModelPrice } from '../../core/llm/providers/implementations/openaiPricing.js';
+// The OpenAI models OpenAI has shut down or set a shutdown day for, each with its replacement, so a host can refuse or
+// move a call before it reserves for it.
+export {
+  OPENAI_MODEL_SHUTDOWNS,
+  openAIModelShutdown,
+  retiredOpenAIModel,
+} from '../../core/llm/providers/implementations/openaiRetirements.js';
+export type { OpenAIModelShutdown } from '../../core/llm/providers/implementations/openaiRetirements.js';
 // Claude's prices in the same shape, from the catalog module, which loads no provider either.
 export { anthropicModelPricing } from '../../core/llm/providers/implementations/anthropicCatalog.js';
 export type { AnthropicModelPrice } from '../../core/llm/providers/implementations/anthropicCatalog.js';
@@ -237,3 +245,14 @@ export {
   settleTimedTextBudget,
 } from './TimedTextBudget.js';
 export type { TimedTextBudgetView } from './TimedTextBudget.js';
+
+// Governed tools: evidence checked against the host's store, limits in a shared store, an audit record before and after.
+export { ACTION_EVIDENCE_SCHEMA, verifyActionEvidence } from './ActionEvidence.js';
+export type { ActionEvidence, ActionEvidenceQuote, EvidenceCheck, EvidenceFailure, EvidenceRule, EvidenceSource, RuleBook, StoredMessage } from './ActionEvidence.js';
+export { SqlActionLimiter, actionLimiterDdl } from './ActionLimiter.js';
+export type { ActionLimitAnswer, ActionLimitRule, ActionLimiter, SqlActionLimiterOptions } from './ActionLimiter.js';
+export { governTool, governedActionOf } from './GovernedTool.js';
+export type {
+  ActionActor, ActionAuditRecord, ActionAuditSink, ActionEndCode, ActionGovernance, ActionOutcome,
+  GovernedActionIds, GovernedToolContext, GovernedToolPolicy,
+} from './GovernedTool.js';

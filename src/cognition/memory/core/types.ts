@@ -24,8 +24,11 @@ import type {
 /** Long-term memory subtypes (Tulving's taxonomy + extensions). */
 export type MemoryType = 'episodic' | 'semantic' | 'procedural' | 'prospective' | 'relational';
 
-/** Visibility / ownership scope for a memory trace. */
-export type MemoryScope = 'thread' | 'user' | 'persona' | 'organization';
+/**
+ * Visibility / ownership scope for a memory trace. `conversation` holds one subject's conversation traces and wiki
+ * page chunks with one agent, under a scope id `conversationScopeKey()` builds.
+ */
+export type MemoryScope = 'thread' | 'user' | 'persona' | 'organization' | 'conversation';
 
 /**
  * How the content of this memory was originally produced.
@@ -298,6 +301,19 @@ export interface MemoryTrace {
    * (`LearningLayer.forgetUser`) finds the trace by it. Absent on every other trace.
    */
   turnUserId?: string;
+  /**
+   * Who filed this trace, set on a trace a souled agent's mind files for a turn: `filedBy: 'mind'`, the side of the
+   * turn that said it (`speaker`) and the person or session whose memory it is (`subject`). A store with a Brain writes
+   * the three as top-level keys of the row's metadata (`filedBy`, `speaker`, `subject`) and reads them back when it
+   * loads the row. Absent on every other trace.
+   *
+   * @internal
+   */
+  filing?: {
+    filedBy: 'mind';
+    speaker: 'user' | 'assistant';
+    subject: { kind: 'user' | 'session'; id: string };
+  };
 
   // --- Content ---
   content: string;
@@ -413,8 +429,20 @@ export interface CognitiveRetrievalOptions {
    */
   usableFor?: TrustCapability | TrustCapability[];
   timeRange?: { after?: number; before?: number };
-  /** If true, skip emotional congruence bias (useful for factual lookups). */
+  /**
+   * If true, skip emotional congruence bias (useful for factual lookups). Unset, a recall whose manager sets
+   * `recall.order: 'relevance'` reads it as true in its dense leg.
+   */
   neutralMood?: boolean;
+  /**
+   * If true, the traces this call reads are not reconsolidated: their emotional context stays as stored and no drift
+   * record is written, whatever the `reconsolidation` mechanism is set to. The access is still counted, and strength
+   * and stability update as on any recall. A souled agent sets it for a person who objects to profiling and for a
+   * minor.
+   *
+   * @default false
+   */
+  skipReconsolidation?: boolean;
   /**
    * Optional visibility ceiling for prospective alerts. Items registered with a
    * `tierRank` greater than this are withheld from the assembled "Reminders"
@@ -444,9 +472,67 @@ export interface CognitiveRetrievalOptions {
    * keys fall back to {@link DEFAULT_SCORING_WEIGHTS}. Useful for
    * ablation studies (zero one weight at a time and measure
    * Δaccuracy) and for A/B testing alternate weight configurations
-   * without mutating global defaults.
+   * without mutating global defaults. The store's ranking and the
+   * memory graph's re-score of the traces its activation reaches both
+   * read them. Unset, a recall whose manager sets
+   * `recall.order: 'relevance'` ranks its dense leg on similarity
+   * alone; a call's own weights win over that order, which still sets `neutralMood: true` unless the call sets
+   * `neutralMood` itself.
    */
   scoringWeights?: Partial<import('./decay/RetrievalPriorityScorer.js').ScoringWeights>;
+  /**
+   * Candidates the caller adds to the recall pool for this call (account facts, attachments): data, not a second
+   * recall. Read under `retrieval: 'hybrid'`; under `'dense'` they are counted as `ineligible` and not read. `scope`
+   * is required and must equal one of this call's `scopes`, both fields as passed; a candidate outside them, and every
+   * candidate on a call with no scopes, is dropped before the pool and counted, never named. A candidate has no type,
+   * confidence or trust policy, so a call that sets `types`, `minConfidence` or `usableFor` drops them all; so does a
+   * blank id or text, an id given twice, a `createdAt` before `timeRange.after`, and every one past the first
+   * `topK × overFetch`, the best-scored first. One whose id names a memory the pool or the store holds is that memory
+   * and is not added. `score` is on the caller's own scale and is compared with fused scores as it is (those are at
+   * most about 0.0164, `1 / 61`, at the starting constants); unset, it is the pool's lowest. A retrieval `policy` reads
+   * the recalled memories alone, and a recall it suppresses returns the supplied candidates alone. `createdAt`
+   * (milliseconds) sets the line's age; unset, the line reads as written now. Nothing supplied is stored, recorded as
+   * accessed or focused in working memory.
+   */
+  supplied?: Array<{ id: string; text: string; scope: { scope: MemoryScope; scopeId: string }; score?: number; createdAt?: number }>;
+  /**
+   * When the question was asked, in Unix milliseconds; unset is `Date.now()`. A host that replays a past conversation
+   * passes each turn's own time. The recall reads it as its clock: the store's scoring (strength and recency) and its
+   * tip-of-the-tongue check, hybrid's legs and the time of a supplied candidate with no `createdAt`, the dense leg's
+   * trust-policy check (`usableFor`), the access it records on its five best traces, and, in `assembleForPrompt()`,
+   * the age of every line of the block (kept for a rendering again at a smaller budget). An access at a time before a
+   * trace's last access leaves `lastAccessedAt` where it is, so a replay never moves a trace's clock back; its
+   * strength at that time reads no decay. `updatedAt`, timings, working memory, prospective memory and the mechanisms
+   * stay on the wall clock. A value that is not a finite number is refused with a `TypeError` naming `at`, and one
+   * that is not a whole number of milliseconds, is at or before the epoch, or lies more than a day after the wall
+   * clock with a `RangeError` naming it: a recall at a far-future time would set its traces' last access there, for
+   * good. A memory filed at a time after this one reads as ahead of it in the block (`in 5d, 2023-05-30`).
+   */
+  at?: number;
+  /**
+   * Whose turn the block of `assembleForPrompt()` is for, which decides the lines that may say `They said: `
+   * ({@link MemoryBlockPerson}); kept for a rendering again at a smaller budget. A GMI's memory bridge sets it on every
+   * turn of a learning layer. `retrieve()` does not read it. Unset: a trace filed for a second user (`turnUserId`)
+   * carries no label, and what the person said otherwise does.
+   */
+  person?: MemoryBlockPerson;
+}
+
+/**
+ * Whose turn a memory block is rendered for. A line of what a person said (sourceType `user_statement`, first tag
+ * `user`) starts `They said: ` only when the words are this turn's person's: a trace filed for a second user
+ * (`MemoryTrace.turnUserId`) only when `turnUserId` names that user, and, where `sharedScope` is true, a trace with
+ * no second user on no turn.
+ */
+export interface MemoryBlockPerson {
+  /**
+   * True when the turn reads a user scope that more than one person's turns file under: a learning layer's turn with
+   * no learner, which files and reads under its session's form. An anonymous turn there, and the session's own user's
+   * turn once its learner is off, file their words with no second user, so such words are labelled on no turn.
+   */
+  sharedScope: boolean;
+  /** The turn's own user where the turn names one apart from the scope's learner: the learning layer's `turnUserId`. */
+  turnUserId?: string;
 }
 
 export interface ScoredMemoryTrace extends MemoryTrace {
@@ -545,6 +631,20 @@ export interface CognitiveRetrievalResult {
      * merged ranking. See `2026-04-26-hindsight-4network-observer-design.md`.
      */
     retrievedTypedTraces?: ScoredMemoryTrace[];
+    /**
+     * The rerank of this retrieval, when the manager's `recall.rerank` names
+     * a provider: `local` or `llm` with its model, the candidates it was sent
+     * and the time it took, or `provider: 'none'` with the reason when no
+     * scores were applied. Absent with no `recall.rerank`, and under
+     * `recall.capture: 'off'`.
+     */
+    reranker?: import('../retrieval/recall/capture.js').MemoryRecallReranker;
+    /**
+     * Set by `CognitiveMemoryManager`: each returned trace's dense rank from
+     * before any rerank, the dense leg's time, and the reranker's own scores,
+     * which the recall capture reports.
+     */
+    recall?: import('../retrieval/recall/capture.js').RetrievalRecallReport;
   };
 }
 
@@ -552,6 +652,11 @@ export interface CognitiveRetrievalResult {
 // Prompt assembly types
 // ---------------------------------------------------------------------------
 
+/**
+ * Each memory-block section's share of the budget, as a fraction. A share is
+ * a floor for a section with content, not a ceiling: budget other sections
+ * leave unused flows to it (see `assembleMemoryContext`).
+ */
 export interface MemoryBudgetAllocation {
   workingMemory: number;
   semanticRecall: number;
@@ -560,13 +665,88 @@ export interface MemoryBudgetAllocation {
   graphAssociations: number;
   observationNotes: number;
   persistentMemory: number;
+  /**
+   * The share of the one Relevant Memories section `retrieval: 'hybrid'`
+   * renders in place of Semantic Recall and Recent Episodic. Unset, it is
+   * `semanticRecall + recentEpisodic`. Read only under `'hybrid'`; a hybrid
+   * block's returned allocation sets it, with `semanticRecall` and
+   * `recentEpisodic` at 0.
+   */
+  recall?: number;
+}
+
+/**
+ * What became of one line of the memory block that shows a memory: a
+ * retrieved trace's line, a graph association that carries the id of the
+ * trace it leads to, or the involuntary memory. Such a line renders whole or
+ * not at all.
+ */
+export interface AssembledLineOutcome {
+  /** The id of the trace the line shows, or leads to. */
+  id: string;
+  /**
+   * The section the line belongs to: the one that shows it, or, for a line
+   * left out, the first section in the block's order that had a line for its
+   * trace. `involuntary` is the involuntary memory's own section.
+   */
+  section: keyof MemoryBudgetAllocation | 'involuntary';
+  /** Whether the block shows the line. */
+  outcome: 'included' | 'left_out';
+  /**
+   * Set for a line left out, and only then: `budget` when its section was
+   * offered no tokens at all (its share is 0, or the budget had none for it),
+   * `section_full` when the whole line did not fit what the section was
+   * offered.
+   */
+  reason?: 'budget' | 'section_full';
+  /**
+   * Tokens of the line with its newline, about 4 characters a token: as
+   * rendered when included, as it would render whole when left out.
+   */
+  tokens: number;
 }
 
 export interface AssembledMemoryContext {
   contextText: string;
+  /** Estimated tokens of `contextText` (about 4 characters a token), headers included; never above the budget. */
   tokensUsed: number;
+  /**
+   * The shares the sections were granted from: the configured shares over the
+   * defaults, 0 for a share that is 0 or not a finite positive number, scaled
+   * down when they add up to more than 1.
+   */
   allocation: MemoryBudgetAllocation;
+  /**
+   * The ids of the retrieved traces rendered in Relevant Memories and Recent
+   * Experiences, then the involuntary memory's when the block shows one. A
+   * trace the block shows only through its graph association is not listed
+   * here; `lineOutcomes` reports it as included under `graphAssociations`.
+   */
   includedMemoryIds: string[];
+  /**
+   * What became of each line that shows a memory, one entry a trace, in the
+   * block's order: the retrieved traces of Relevant Memories and Recent
+   * Experiences, the graph associations that carry a trace id, then the
+   * involuntary memory. A trace is reported under the section that shows it,
+   * so one shown through its association is reported once, under
+   * `graphAssociations`, and an association left out because the block
+   * already holds its trace adds no entry. `assembleMemoryContext` always
+   * sets it; a memory manager that builds its context another way may leave
+   * it out.
+   */
+  lineOutcomes?: AssembledLineOutcome[];
+  /**
+   * The recall capture of this assembly: every candidate with its ranks,
+   * scores and outcome, the legs, the reranker, the budget and the timings,
+   * with no memory text and no query text. `CognitiveMemoryManager` sets it
+   * unless its `recall.capture` is `'off'`; a memory manager that builds its
+   * context another way may leave it out.
+   */
+  capture?: import('../retrieval/recall/capture.js').MemoryRecallCapture;
+  /** Candidate text and attribution for the block's renderings, available with `recall.capture: 'metadata+text'`. */
+  shownTexts?: Array<{ id: string; text: string; speaker?: 'user' | 'assistant'; createdAt: number }>;
+  /** The exact rendered entries and their sections, available with `recall.capture: 'metadata+text'`. @internal */
+  renderedRecallSections?: Array<{ header: string; entries: Array<{ id?: string; text: string }> }>;
 }
 
 // ---------------------------------------------------------------------------

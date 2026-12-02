@@ -127,6 +127,12 @@ export interface AttemptOutcome {
   status: number | null;
   /** True when it answered with a success. */
   ok: boolean;
+  /**
+   * The tokens an attempt answered with an error status reported for itself (its error body's `usage`, as the wire
+   * spells it), present only when the body reported some. A later attempt replaces that error, so a caller that settles
+   * the whole call reads them here; a success reports its usage with its result.
+   */
+  usage?: unknown;
 }
 
 /**
@@ -176,6 +182,14 @@ export interface ModelCompletionOptions {
    */
   onAttempt?: (outcome: AttemptOutcome) => void;
   /**
+   * The id the call sends in its operation id header (`operationIdHeader`, `AGENTOS_OPERATION_ID_HEADER`), on every
+   * attempt and key hop, and on OpenRouter's request sent again without its schema, in place of the id the provider
+   * makes for each request. A generation helper on a budget with a spend meter passes the id the call's reservation is
+   * under, so a server in front of the provider and the meter name the call alike. Sends nothing by itself: with no
+   * header named, or on a provider that sends none, it is ignored.
+   */
+  operationId?: string;
+  /**
    * Anthropic extended-thinking switch. `{ budgetTokens }` turns thinking on:
    * on a thinking-capable Claude model the provider sends
    * `thinking: { type: 'adaptive' }` (the budget number is not sent and
@@ -191,7 +205,11 @@ export interface ModelCompletionOptions {
    * Reasoning-effort control. On effort-capable Claude models (Opus 4.5+,
    * Sonnet 4.6, Fable/Mythos 5) the provider sends `output_config.effort`
    * (low|medium|high|xhigh|max). Independent of `thinking` and tool_choice;
-   * dropped on unsupported models or invalid values.
+   * dropped on unsupported models or invalid values. The OpenAI provider
+   * sends it as `reasoning_effort` (Chat Completions) or `reasoning.effort`
+   * (Responses) on its reasoning models, and OpenRouter as
+   * `reasoning: { effort }` on the OpenAI
+   * reasoning slugs (`openai/o*`, `openai/gpt-5*`, `openai/gpt-6*`).
    */
   effort?: string;
   /**
@@ -284,6 +302,22 @@ export interface ModelCompletionOptions {
    * not implemented.
    */
   serviceTier?: 'auto' | 'default' | 'flex' | 'priority';
+  /**
+   * Whether OpenAI keeps the request's output, sent as `store` on the request
+   * body, on `/v1/chat/completions` and `/v1/responses` alike. Left out, a
+   * chat completion sends no `store` key and a Responses request sends
+   * `store: false`. OpenAI's rule: "Responses are stored by default. Chat
+   * completions are stored by default for new accounts. To disable storage
+   * when using either API, set store: false."
+   * (https://developers.openai.com/api/docs/guides/migrate-to-responses).
+   * Other providers ignore it, those built on the OpenAI provider (Groq, xAI,
+   * Together, Mistral, LiteLLM, MiniMax) included: they leave it out of the
+   * request to their own endpoint, which can refuse a field outside its
+   * schema (Mistral answers "Extra inputs are not permitted"). A `store` key
+   * in `customModelParams` replaces it, as the passthrough does for every
+   * typed field, and reaches those endpoints too.
+   */
+  store?: boolean;
   /**
    * Positive values penalize new tokens based on whether they appear in the text so far,
    * increasing the model's likelihood to talk about new topics.
@@ -420,6 +454,12 @@ export interface ModelUsage {
    * report enough to compute; a reported 0 is meaningful and preserved.
    */
   inclusiveInputTokens?: number;
+  /**
+   * True when {@link ModelUsage.completionTokens} is an estimate rather than the provider's count: the stream ended
+   * (the caller's abort) before the event that carries the output count arrived, so the provider counted the
+   * characters it had streamed instead, at four characters a token. Absent when the count is the provider's own.
+   */
+  completionTokensEstimated?: true;
 }
 
 /**
@@ -431,6 +471,15 @@ export interface ModelCompletionChoice {
   text?: string;
   logprobs?: unknown;
   finishReason: string | null;
+  /**
+   * The model's refusal message, when it declined the request with one (OpenAI's `message.refusal` on Chat
+   * Completions, a `refusal` content part on the Responses API), on a completion and on the stream chunk that ends the
+   * answer; the message's `content` holds no answer text then. Present only when the model refused, and possibly the
+   * empty string. `finishReason` is the one the provider gave beside it: `'stop'` with a whole message, `'length'` or
+   * `'content_filter'` with the piece that came before the output cap or a content filter cut it off, `'tool_calls'`
+   * when function calls came beside it.
+   */
+  refusal?: string;
 }
 
 /**
@@ -445,6 +494,13 @@ export interface ModelCompletionResponse {
   created: number;
   /** Resolved model identifier actually used (may differ from requested if routing / aliasing applied). */
   modelId: string;
+  /**
+   * `'requested'` when `modelId` is the model the request named (or the provider's default model), filled in by the
+   * adapter because the answer named no model or the adapter does not read the model the answer names. Absent when
+   * `modelId` is the model the answer named. A reader shows a `'requested'` id as the model asked for, never as the
+   * model that answered.
+   */
+  modelIdSource?: 'requested';
   /**
    * Upstream host that actually served the request when the provider is an
    * aggregator/router (e.g. OpenRouter returns `provider: 'Groq'` in the
@@ -514,6 +570,11 @@ export interface ModelCompletionResponse {
    * `ChatMessage.reasoningText`). Never part of `responseTextDelta`.
    */
   reasoningTextDelta?: string;
+  /**
+   * Incremental append-only piece of the model's refusal message for streaming. Never part of `responseTextDelta`;
+   * the chunk that ends the answer carries the whole message in `choices[0].refusal`.
+   */
+  refusalDelta?: string;
   /** Array of incremental tool/function call argument deltas building up tool invocation payloads. */
   toolCallsDeltas?: Array<{
     /** Choice index if multiple parallel choices produce tool calls. */
@@ -555,6 +616,14 @@ export interface ProviderEmbeddingOptions {
    * sends nothing, and an abort ends that read at once.
    */
   abortSignal?: AbortSignal;
+  /**
+   * The id the call sends in its operation id header (`AGENTOS_OPERATION_ID_HEADER`, or the provider's
+   * `operationIdHeader`) on every request and retry of it. OpenAI and OpenRouter send it in place of the id they make
+   * for each embeddings request; Gemini sends a header only when the call names this id. `embedText()` on a budget
+   * with a spend meter passes the id the call's reservation is under. Sends nothing by itself: with no header named,
+   * or on a provider that sends none, it is ignored.
+   */
+  operationId?: string;
 }
 
 /**

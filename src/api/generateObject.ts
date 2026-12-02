@@ -13,7 +13,7 @@
  */
 import { z, type ZodType, type ZodError } from 'zod';
 
-import { generateText } from './generateText.js';
+import { generateText, sumTokenUsage } from './generateText.js';
 import type { GenerateTextOptions, Message, SystemContentBlock, TokenUsage } from './generateText.js';
 import type { AttemptOutcome } from '../core/llm/providers/IProvider.js';
 import { resolveModelOption } from './model.js';
@@ -23,6 +23,7 @@ import { buildResponseFormatForProvider } from './runtime/responseFormatForProvi
 import { buildResponseFormat } from '../core/llm/providers/structuredOutputFormat.js';
 import {
   buildSchemaInstructionText,
+  dropNullsForOptionalFields,
   extractJson,
   repairEnumCasing,
   repairStringEncodedContainers,
@@ -66,10 +67,10 @@ function isTopLevelArraySchema(schema: ZodType): boolean {
 // ---------------------------------------------------------------------------
 
 /**
- * Thrown when structured output generation fails after exhausting all retries.
+ * Thrown when structured output generation exhausts its retries or the model refuses.
  *
- * Captures both the raw LLM output and the Zod validation issues so callers
- * can inspect what went wrong and surface useful diagnostics.
+ * Captures the raw LLM output and any Zod validation issues. Errors from
+ * {@link generateObject} also carry the usage accumulated across attempts.
  *
  * @example
  * ```ts
@@ -91,6 +92,8 @@ export class ObjectGenerationError extends Error {
    * @param message - Human-readable summary of the failure.
    * @param rawText - The last raw text the LLM produced before we gave up.
    * @param validationErrors - Zod validation issues from the final attempt.
+   * @param refusal - The model's refusal message, when the model refused the request.
+   * @param usage - Usage summed across the model replies received before the error.
    */
   constructor(
     message: string,
@@ -98,6 +101,15 @@ export class ObjectGenerationError extends Error {
     public readonly rawText: string,
     /** Zod validation error details from the last parse attempt, if available. */
     public readonly validationErrors?: ZodError,
+    /**
+     * The model's refusal message, when the model declined the request with
+     * one (OpenAI's refusal) instead of writing the object. The call ends on
+     * it without asking for a repair. When the output cap cut the message off,
+     * this holds the piece that came.
+     */
+    public readonly refusal?: string,
+    /** The combined token usage and any reported cost across attempts. */
+    public readonly usage?: TokenUsage,
   ) {
     super(message);
     Object.setPrototypeOf(this, ObjectGenerationError.prototype);
@@ -323,6 +335,16 @@ export interface GenerateObjectOptions<T extends ZodType> {
   serviceTier?: GenerateTextOptions['serviceTier'];
 
   /**
+   * Sent to OpenAI as `store` on the request, on `/v1/chat/completions` and `/v1/responses` alike, forwarded to
+   * {@link GenerateTextOptions.store} on every attempt, a validation retry included. Left out, a chat completion
+   * sends no `store` key and a Responses request sends `store: false`, as before. Other providers ignore it, those
+   * built on the OpenAI provider included, which leave it out of the request to their own endpoint. "Chat completions are stored by default
+   * for new accounts" (https://developers.openai.com/api/docs/guides/migrate-to-responses), so a call whose output
+   * OpenAI must not keep sets `store: false`.
+   */
+  store?: boolean;
+
+  /**
    * Provider-specific top-level request fields, forwarded to {@link GenerateTextOptions.customModelParams} and
    * spread onto every attempt's request body, a validation retry included, with the same rules as there: a fallback
    * leg gets them minus the fields only another vendor accepts (OpenRouter's routing controls, Gemini's request
@@ -367,7 +389,11 @@ export interface GenerateObjectResult<T> {
   /** The raw LLM output text before parsing. */
   text: string;
 
-  /** Aggregated token usage across all attempts (including retries). */
+  /**
+   * Aggregated token usage across all attempts (including retries), summed as
+   * {@link generateText} sums its steps: every counter it reports, the cache
+   * reads and writes and `inclusiveInputTokens` among them.
+   */
   usage: TokenUsage;
 
   /**
@@ -509,8 +535,8 @@ function escalateForTruncation(current: number): number {
  *   and optional provider/model overrides.
  * @returns A promise resolving to the validated object, raw text, usage, and metadata.
  *
- * @throws {ObjectGenerationError} When all retries are exhausted without
- *   producing valid JSON that passes Zod validation.
+ * @throws {ObjectGenerationError} When the model refuses or all attempts fail
+ *   to produce valid JSON that passes Zod validation.
  * @throws {Error} When provider resolution fails (missing API key, unknown provider, etc.).
  *
  * @example
@@ -632,7 +658,7 @@ export async function generateObject<T extends ZodType>(
   }
 
   // Aggregate usage across all attempts (including retries)
-  const totalUsage: TokenUsage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
+  let totalUsage: TokenUsage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
   let lastRawText = '';
   let lastValidationError: ZodError | undefined;
 
@@ -705,6 +731,8 @@ export async function generateObject<T extends ZodType>(
       // The OpenAI service tier and the provider passthrough fields, sent as
       // generateText sends them.
       ...(opts.serviceTier !== undefined ? { serviceTier: opts.serviceTier } : {}),
+      // OpenAI's `store`, on every attempt.
+      ...(typeof opts.store === 'boolean' ? { store: opts.store } : {}),
       ...(opts.customModelParams !== undefined ? { customModelParams: opts.customModelParams } : {}),
       // Observer source label (see GenerateObjectOptions.source).
       ...(opts.source !== undefined ? { source: opts.source } : {}),
@@ -717,39 +745,30 @@ export async function generateObject<T extends ZodType>(
       ...(budget ? { budget } : {}),
     });
 
-    // Accumulate token usage across attempts
-    totalUsage.promptTokens += result.usage.promptTokens;
-    totalUsage.completionTokens += result.usage.completionTokens;
-    totalUsage.totalTokens += result.usage.totalTokens;
-    if (typeof result.usage.costUSD === 'number') {
-      totalUsage.costUSD = (totalUsage.costUSD ?? 0) + result.usage.costUSD;
-    }
+    // Accumulate token usage across attempts with generateText's own sum, so
+    // every counter it reports is carried: the cost, the prompt-cache reads
+    // and writes, and the inclusive input total (Anthropic's promptTokens
+    // leaves the cached prompt out). An optional counter stays undefined
+    // when no attempt reported it, so callers can tell "not reported" from
+    // a reported zero.
+    totalUsage = sumTokenUsage(totalUsage, result.usage);
 
     // Accumulate the fallback trail across attempts (see anyFallbackFired above).
     if (result.fallback?.fired) anyFallbackFired = true;
     if (result.fallback?.hops?.length) accumulatedFallbackHops.push(...result.fallback.hops);
-    // Prompt-cache metrics. generateText propagates these from the
-    // provider layer (Anthropic's cache_read_input_tokens /
-    // cache_creation_input_tokens); without this accumulation every
-    // generateObject caller saw usage.cacheReadTokens as undefined even
-    // on hits, blinding cost trackers to prompt-cache savings.
-    // Only set the aggregate when the provider actually reported a
-    // value — leaving it undefined for OpenAI (whose auto-cache does
-    // not surface per-call counters) so callers can distinguish
-    // "not reported" from "zero hits".
-    if (typeof result.usage.cacheReadTokens === 'number') {
-      totalUsage.cacheReadTokens = (totalUsage.cacheReadTokens ?? 0) + result.usage.cacheReadTokens;
-    }
-    if (typeof result.usage.cacheCreationTokens === 'number') {
-      totalUsage.cacheCreationTokens =
-        (totalUsage.cacheCreationTokens ?? 0) + result.usage.cacheCreationTokens;
-    }
-    if (typeof result.usage.cacheCreationExtendedTokens === 'number') {
-      totalUsage.cacheCreationExtendedTokens =
-        (totalUsage.cacheCreationExtendedTokens ?? 0) + result.usage.cacheCreationExtendedTokens;
-    }
 
     lastRawText = result.text;
+
+    // A refusal from the model is its answer to the request, not JSON to repair: the call ends on it, its message kept.
+    if (result.refusal !== undefined) {
+      throw new ObjectGenerationError(
+        'The model refused the request instead of writing the object',
+        result.text,
+        undefined,
+        result.refusal,
+        totalUsage,
+      );
+    }
 
     // Step 1: Try to extract JSON from the raw text
     let parsed: unknown;
@@ -780,10 +799,18 @@ export async function generateObject<T extends ZodType>(
             : ''
         }: ${(parseErr as Error).message}`,
         result.text,
+        undefined,
+        undefined,
+        totalUsage,
       );
     }
 
     // Step 2: Validate against the Zod schema
+    // A strict json_schema payload (OpenAI, OpenRouter: the primary or any
+    // fallback leg) makes every optional property nullable, since strict mode
+    // takes no optional property; the model writes `null` for one it leaves
+    // out, and that `null` means absent. Drop it before the schema reads it.
+    parsed = dropNullsForOptionalFields(parsed, effectiveSchema);
     // Use safeParse to capture structured validation errors for retry feedback
     let validation = effectiveSchema.safeParse(parsed) as
       | { success: true; data: { items: z.infer<T> } | z.infer<T> }
@@ -800,7 +827,9 @@ export async function generateObject<T extends ZodType>(
       // issues point at and re-validate once before spending a retry.
       const repair = repairStringEncodedContainers(parsed, validation.error);
       if (repair.repaired) {
-        const revalidation = effectiveSchema.safeParse(repair.value) as typeof validation;
+        const revalidation = effectiveSchema.safeParse(
+          dropNullsForOptionalFields(repair.value, effectiveSchema),
+        ) as typeof validation;
         // Adopt the repaired candidate even when it STILL fails validation:
         // the unwrap succeeded, so the real defect lives inside the container
         // (a bad enum, a missing field, out-of-range value). Keeping the
@@ -808,7 +837,7 @@ export async function generateObject<T extends ZodType>(
         // ObjectGenerationError — the misleading "expected array, received
         // string" issue instead of the true one, so retries fixed the wrong
         // thing and the failure log masked the actual cause.
-        parsed = repair.value;
+        parsed = dropNullsForOptionalFields(repair.value, effectiveSchema);
         validation = revalidation;
       }
     }
@@ -898,6 +927,8 @@ export async function generateObject<T extends ZodType>(
     `Failed to generate valid structured output after ${maxRetries + 1} attempts.`,
     lastRawText,
     lastValidationError,
+    undefined,
+    totalUsage,
   );
 }
 

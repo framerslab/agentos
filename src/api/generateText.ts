@@ -12,7 +12,8 @@
  * the system prompt so the tool loop executes with awareness of the strategy.
  */
 import { randomUUID } from 'node:crypto';
-import { resolveModelOption, resolveProvider, createProviderManager, knownProviderPrefixOf } from './model.js';
+import { resolveModelOption, resolveProvider, resolveProviderRoute, createProviderManager, knownProviderPrefixOf } from './model.js';
+import { PROVIDER_DEFAULTS } from './runtime/provider-defaults.js';
 import { providerHealthKey } from './runtime/providerHealthKey.js';
 import { attachGenAiAttributes, attachUsageAttributes, toTurnMetricUsage } from './observability.js';
 import { fireLlmUsageObserver, type LlmUsageAccountResolver, type LlmUsageAccountSource } from './observers.js';
@@ -29,14 +30,20 @@ import { resolveDynamicToolCalls } from './runtime/dynamicToolCalling.js';
 import type { ITool, ToolExecutionContext } from '../core/tools/ITool.js';
 import { recordAgentOSTurnMetrics, withAgentOSSpan } from '../safety/evaluation/observability/otel.js';
 import { moduleLogger } from '../core/logging/loggerFactory.js';
-import { errorFields, providerName } from '../core/logging/events.js';
+import { listedErrorFields, providerName, safePath } from '../core/logging/events.js';
 import { isCallMask } from './runtime/pool/redact.js';
 import { createContentSafeConsole } from '../core/logging/contentSafeConsole.js';
+import type { ModelCompletionOptions } from '../core/llm/providers/IProvider.js';
 import type { AgentCallRecord, AgencyTraceEvent } from './types.js';
 import { globalLLMProviderHealth } from '../core/safety/LLMProviderHealthRegistry.js';
 import { CONTEXT_WINDOW_EXCEEDED_CODE } from '../core/llm/providers/errors/errorCodes.js';
 import { ContextWindowExceededError } from '../core/llm/providers/errors/ContextWindowExceededError.js';
 import { OPENROUTER_ONLY_PARAM_KEYS } from '../core/llm/providers/openrouter-only-params.js';
+import {
+  ANTHROPIC_FORCED_TOOL_SONNET,
+  modelSupportsForcedToolChoice,
+  toolChoiceForcesTool,
+} from '../core/llm/providers/model-forced-tool-choice.js';
 import {
   catalogEntryHasCapability,
   createUncensoredModelCatalog,
@@ -45,15 +52,18 @@ import {
 } from '../core/llm/routing/UncensoredModelCatalog.js';
 import { checkContextFit } from './runtime/contextWindowFit.js';
 import { responseFormatCarriesSchema } from './runtime/responseFormatForProvider.js';
+import { splitHardLimits } from './runtime/hardLimitsSystem.js';
 import {
   asSpendBudget,
-  assertCallWithinBudget,
   costOfUsageUSD,
-  promptCharsOf,
+  holdCall,
+  withReservation,
+  type HelperCall,
   type SpendBudget,
   type SpendBudgetOptions,
 } from './runtime/spendBudget.js';
 import { isCallerStop, markHookStop } from './runtime/callerStop.js';
+import { guardedGenerateText, refusalGuardEnd, type TextGuardRun, type TextGuardrailOptions, type TextGuardrailReport, type TextGuardrailVerdict } from './runtime/textGuardrails.js';
 
 /**
  * The `fallback` component's events, to the target current when each is
@@ -61,6 +71,8 @@ import { isCallerStop, markHookStop } from './runtime/callerStop.js';
  * after this module was imported still receives every failover event.
  */
 const fallbackLogger = moduleLogger('fallback', 'generate_text');
+/** The model router's component: a payload rebuilt for the router's pick reports its builder's failure here. */
+const routingLogger = moduleLogger('routing', 'generate_text');
 
 // A fallback skip's reason as one of the fixed words `llm.fallback_skipped` takes, never the reason's own text.
 function skipReason(reason: string): 'duplicate' | 'excluded' | 'capability' | 'refusal' | 'refill' | 'unknown' {
@@ -73,10 +85,11 @@ function skipReason(reason: string): 'duplicate' | 'excluded' | 'capability' | '
 }
 
 /**
- * Invoke a caller-supplied per-leg responseFormat builder without letting a
- * builder bug kill a fallback that would otherwise succeed. Failure -> one
- * WARN + `undefined` (the leg proceeds schema-in-prompt only, identical to
- * the guarded-drop outcome — but explicit).
+ * Invoke a caller-supplied responseFormat builder, for a fallback leg or for
+ * the provider and model a model router picked, without letting a builder bug
+ * kill a call that would otherwise succeed. Failure -> one WARN on `logger` +
+ * `undefined` (the leg or the routed call proceeds schema-in-prompt only,
+ * identical to the guarded-drop outcome — but explicit).
  *
  * @internal
  */
@@ -84,11 +97,12 @@ function safeBuildLegResponseFormat(
   builder: NonNullable<GenerateTextOptions['_responseFormatBuilder']>,
   providerId: string,
   modelId: string,
+  logger: typeof fallbackLogger = fallbackLogger,
 ): Record<string, unknown> | undefined {
   try {
     return builder(providerId, modelId);
   } catch (err) {
-    fallbackLogger.warn('llm.response_format_failed', { provider: providerName(providerId), ...errorFields(err) });
+    logger.warn('llm.response_format_failed', { provider: providerName(providerId), ...listedErrorFields(err) });
     return undefined;
   }
 }
@@ -128,6 +142,7 @@ const console = createContentSafeConsole('generate_text');
 // Re-export multimodal types for downstream consumers
 export type { MessageContent, MessageContentPart };
 export type { HostLLMPolicy } from './runtime/hostPolicy.js';
+export type { TextGuardrailOptions, TextGuardrailReport, TextGuardrailVerdict };
 
 async function recordAgentOSUsageLazy(
   input: Parameters<typeof import('./runtime/usageLedger.js')['recordAgentOSUsage']>[0]
@@ -190,10 +205,14 @@ export interface TokenUsage {
   costUSD?: number;
   /**
    * Provider-independent total input tokens INCLUDING cached reads/writes,
-   * summed across steps (spec batch-1 C1). Anthropic reports input
-   * exclusive of cache (this field adds it back); OpenAI/OpenRouter report
-   * prompt tokens already inclusive (used as-is). Tri-state: undefined =
-   * no step reported enough to compute; a reported 0 is preserved.
+   * summed across steps, and across attempts in `generateObject` (spec
+   * batch-1 C1). Anthropic's `promptTokens` is `input_tokens` alone, which
+   * leaves the cache out, so this field is `input_tokens +
+   * cache_creation_input_tokens + cache_read_input_tokens`; OpenAI and
+   * OpenRouter report prompt tokens already inclusive (used as-is). Price
+   * input from this field: on a cached Anthropic call `promptTokens` counts
+   * only the uncached tail. Tri-state: undefined = no step reported enough
+   * to compute; a reported 0 is preserved.
    */
   inclusiveInputTokens?: number;
   /**
@@ -233,6 +252,13 @@ export interface TokenUsage {
    * writes by lifetime.
    */
   cacheCreationExtendedTokens?: number;
+  /**
+   * True when some step's {@link TokenUsage.completionTokens} is an estimate rather than the provider's count: a
+   * stream the caller aborted before the provider sent its output count (Anthropic sends it only on the final
+   * `message_delta`) reports the characters it had streamed, at four characters a token. Absent when every count is
+   * the provider's own.
+   */
+  completionTokensEstimated?: true;
 }
 
 /**
@@ -423,6 +449,8 @@ export interface SystemContentBlock {
    * `cacheBreakpoint: true`.
    */
   cacheTtl?: '5m' | '1h';
+  /** @internal Set by agent() on the hard-limits block it appends, so a schema instruction is sent before it. */
+  _hardLimits?: boolean;
 }
 
 export interface GenerateTextOptions {
@@ -466,6 +494,15 @@ export interface GenerateTextOptions {
    * the prompt-emulation shim).
    */
   toolChoice?: string | Record<string, unknown>;
+  /**
+   * Provider-specific response format for one call of an agent on the GMI
+   * runtime: its `generate()` and `stream()` send it with the call's requests.
+   * With an agent-level `responseSchema`, `generate()` still states that
+   * schema in each request and validates the reply against it.
+   * `generateText()`, `streamText()` and an agent on the legacy runtime
+   * ignore this option.
+   */
+  responseFormat?: ModelCompletionOptions['responseFormat'];
   /**
    * Per-call request timeout in milliseconds, forwarded to the provider for
    * this call only. Large-output callers (e.g. structured-output generation
@@ -575,6 +612,24 @@ export interface GenerateTextOptions {
    */
   serviceTier?: 'auto' | 'default' | 'flex' | 'priority';
   /**
+   * Sent to OpenAI as `store` on the request, on `/v1/chat/completions` and
+   * `/v1/responses` alike. Left out, a chat completion sends no `store` key
+   * and a Responses request sends `store: false`, as before. Other providers
+   * ignore it, those built on the OpenAI provider (Groq, xAI, Together,
+   * Mistral, LiteLLM, MiniMax) included, which leave it out of the request to
+   * their own endpoint; `customModelParams: { store }` reaches such an
+   * endpoint when it takes the field.
+   *
+   * OpenAI keeps output unless a request says otherwise: "Responses are
+   * stored by default. Chat completions are stored by default for new
+   * accounts. To disable storage when using either API, set store: false."
+   * (https://developers.openai.com/api/docs/guides/migrate-to-responses).
+   * Every request the call makes carries it, on `generateText()` and
+   * `streamText()` alike: each step of the tool loop, the planning request,
+   * the prompt-tool loop's requests and a fallback leg.
+   */
+  store?: boolean;
+  /**
    * Per-call prompt-cache control, forwarded to cache-capable providers
    * (Anthropic directly and on `anthropic/*` slugs through OpenRouter;
    * `false` also suppresses OpenAI's session-derived `prompt_cache_key`).
@@ -655,7 +710,8 @@ export interface GenerateTextOptions {
    * that turns thinking off only at effort `high` or below (Opus 5, Sonnet
    * 5.5, Haiku 5.5), an `output_config.effort` of `xhigh` or `max` passed here
    * is sent as `high`; a `temperature` or `top_p` passed here for a model that
-   * rejects them is dropped (and `top_k` on Claude Haiku 5.5); and a `model`
+   * rejects them is dropped (and `top_k` on Claude Sonnet 5.5 and Claude
+   * Haiku 5.5); and a `model`
    * passed here is the one the request is shaped for.
    *
    * With `planning` on, the planning call takes OpenRouter's routing controls
@@ -745,7 +801,13 @@ export interface GenerateTextOptions {
    * primary (or a previous fallback) failed.  Useful for logging or metrics.
    *
    * @param error - The error that triggered the fallback.
-   * @param fallbackProvider - The provider identifier being tried next.
+   * @param fallbackProvider - The provider the next leg is sent to. An entry
+   *   whose model id carries another provider's prefix (`{ provider:
+   *   'anthropic', model: 'openrouter:anthropic/claude-sonnet-4.5' }`) is sent
+   *   to the provider the prefix names, so this is `'openrouter'`. So is an
+   *   Anthropic entry with no Anthropic key or base URL (its own, the global
+   *   default's or `ANTHROPIC_BASE_URL`) while `OPENROUTER_API_KEY` is set:
+   *   the credential layer sends it to OpenRouter.
    */
   onFallback?: (error: Error, fallbackProvider: string) => void;
   /**
@@ -872,6 +934,27 @@ export interface GenerateTextOptions {
    */
   onBeforeToolExecution?: (info: ToolCallHookInfo) => Promise<ToolCallHookInfo | null>;
   /**
+   * Guards enforced on this call: the call's own user turn before the first provider request, every tool call before
+   * any hook, and the whole reply before it is returned. A guard runs closed unless its config says
+   * `failClosed: false`. A stop rejects with `GuardrailStopError`; `mode: 'dryRun'` evaluates and reports and changes
+   * nothing. Named `guards` because an agent's `guardrails` field is a list of ids that nothing enforces.
+   */
+  guards?: TextGuardrailOptions;
+  /**
+   * Internal: the run of a call that carries `guards`, set by the wrapper and carried by every fallback leg so each
+   * tool loop can ask it about a call. Not part of the public API.
+   *
+   * @internal
+   */
+  __guardRun?: TextGuardRun;
+  /**
+   * Internal: set by the guards when a sanitizer removed the whole text of `prompt`. The empty prompt is then sent as
+   * an empty user turn, where an empty prompt a caller passes adds none. Not part of the public API.
+   *
+   * @internal
+   */
+  __emptyPrompt?: boolean;
+  /**
    * Internal — DO NOT set from application code. The tool-approval gate,
    * set by `agency()` when `hitl.approvals.beforeTool` is listed, or
    * forwarded from a parent agency. Every tool loop calls it after
@@ -939,12 +1022,17 @@ export interface GenerateTextOptions {
   _responseFormat?: { type: string } | Record<string, unknown>;
   /**
    * @internal Rebuilds the provider-native structured-output payload for a
-   * FALLBACK leg's provider. When absent, legs receive `_responseFormat`
-   * verbatim (legacy behavior — provider-side guards then drop foreign
-   * shapes, so the leg runs with zero provider enforcement). generateObject
-   * and AgentSession.send supply this; hand-rolled generateText callers are
-   * unaffected. `modelId` is `''` when the fallback entry omits `model`
-   * (the provider's default text model is resolved later).
+   * FALLBACK leg's provider, and for the provider and model a call resolves
+   * to when a `router` moved it off the call's own provider and model (the
+   * pair `_responseFormat` is built for) or the resolver sends it to another
+   * provider (an Anthropic call with no Anthropic key or base URL goes to
+   * OpenRouter). When absent, legs and a routed call
+   * receive `_responseFormat` verbatim (legacy behavior — provider-side
+   * guards then drop foreign shapes, so the leg runs with zero provider
+   * enforcement). generateObject and AgentSession.send supply this;
+   * hand-rolled generateText callers are unaffected. `modelId` is `''` when
+   * the fallback entry omits `model` (the provider's default text model is
+   * resolved later).
    */
   _responseFormatBuilder?: (
     providerId: string,
@@ -959,6 +1047,11 @@ export interface GenerateTextOptions {
    * own system prompt and leaves it unset.
    */
   _schemaInstruction?: string;
+  /**
+   * @internal The exact text of the hard-limits block a string `system` ends with, set by agent() beside it: a call
+   * that sends schema instructions sends them before that block, which stays the last system text.
+   */
+  _hardLimitsText?: string;
   /**
    * INTERNAL (sessions): how many TRAILING entries of `messages` belong to
    * THIS call's transcript delta rather than prior history. Sessions that
@@ -976,6 +1069,15 @@ export interface GenerateTextOptions {
    * `messages` instead). Not part of the public API.
    */
   _continuation?: { helperToolRunId: string; stepOffset: number; prompt?: string };
+  /**
+   * INTERNAL: the caller this call's tools run for, set by agent() from the
+   * session's user, or from a one-shot call's own id. Each tool is told its
+   * user and the subject its memory is keyed by in `userContext`, its session
+   * in `sessionData.sessionId`, and the user id the caller named in
+   * `callerTurn.providerUserId`. A direct call has none, and its tools are
+   * told `system`. Not part of the public API.
+   */
+  _callerUser?: { userId: string; sessionId: string; providerUserId?: string; subject: { kind: 'user' | 'session'; id: string } };
 }
 
 /**
@@ -1048,8 +1150,23 @@ export interface GenerateTextResult {
    * - `"length"`: `maxTokens` limit reached.
    * - `"tool-calls"`: loop exhausted `maxSteps` while still calling tools.
    * - `"error"`: provider returned an error.
+   *
+   * An answer the model refused keeps the reason it reports here (`"stop"`,
+   * or `"length"` when the output cap cut the refusal message off) and
+   * carries the message in {@link GenerateTextResult.refusal}.
    */
   finishReason: 'stop' | 'length' | 'tool-calls' | 'error';
+  /**
+   * The model's refusal message when it declined the request with one
+   * (OpenAI's refusal): present only when the model refused, and possibly the
+   * empty string. `text` is empty then, unless the model wrote text beside
+   * the message in the same reply: `text` keeps that text. `finishReason` is `'stop'`
+   * beside a whole message, and `'length'` when the output cap cut the
+   * message off, with the piece that came here. Read this field to tell a
+   * refusal from an empty answer. Set by `generateText()`; other surfaces
+   * that return this shape may leave it unset.
+   */
+  refusal?: string;
   /**
    * Ordered records of every sub-agent call made during an `agency()` run.
    * `undefined` for plain `generateText` / `agent()` calls.
@@ -1080,12 +1197,55 @@ export interface GenerateTextResult {
    */
   grounding?: import('../cognition/rag/citation/types.js').VerifiedResponse;
   /**
+   * On a `gmi()` or `agent({ runtime: 'gmi' })` session's turn with cognitive
+   * memory: the recall capture of the model hop that served the turn (every
+   * candidate with its ranks, scores and outcome, the legs, the reranker, the
+   * hop's budget and delivery, and the timings; never a memory's text or the
+   * query's). `undefined` when the turn assembled no memory block or the
+   * manager's `recall.capture` is `'off'`.
+   */
+  memoryRecall?: import('../cognition/memory/retrieval/recall/capture.js').MemoryRecallCapture;
+  /**
+   * The memories shown to the model on a GMI session turn with
+   * `memory.recall.capture: 'metadata+text'`. A souled agent includes items
+   * from both recall blocks. Unset when no recalled items were shown.
+   */
+  memoryShown?: import('./runtime/memoryWriteRecord.js').MemoryShownItem[];
+  /**
+   * On a `gmi()` or `agent({ runtime: 'gmi' })` session's turn: the
+   * conversation history the turn's requests left out to fit the prompt
+   * engine's history budget (35 percent of the serving model's context
+   * window). `messages` counts the oldest messages left out of the request
+   * that left out the most, `tokens` is their size at the prompt engine's
+   * estimate; the session's `messages()` still lists them. `undefined` when
+   * every request of the turn carried the whole history, and on the default
+   * runtime, which sends the whole history.
+   */
+  historyOmitted?: import('../core/llm/IPromptEngine.js').PromptHistoryOmission;
+  /**
+   * On a session's `send()` of an agent whose memory provider observes its
+   * turns (a `souledAgent()`, or an `agent()` with a `memoryProvider` that has
+   * `observe`): the record of the turn's memory writes, one entry for each
+   * side that had text, the user's message first. Each entry says whether the
+   * side was `written` (with the id of its trace), `skipped` (with the reason)
+   * or `failed` (with the error's class name); it holds no text. The turn does
+   * not wait for its writes: the promise settles when they have, and never
+   * rejects. Its record has no entry when an input guard replaced the turn,
+   * or rewrote it on the default runtime: such a turn is not filed. On
+   * `runtime: 'gmi'` a rewritten turn is filed with the rewritten text. Unset
+   * on `generateText()`, on a one-shot `generate()`, and on an agent with no
+   * observing memory provider.
+   */
+  memoryWrite?: Promise<import('./runtime/memoryWriteRecord.js').MemoryWriteRecord>;
+  /**
    * Per-hop provider fallback trail. `fired` is true when any non-primary
    * provider produced — or was tried for — the result, so callers can flag a
    * degraded run even when the final attempt recovered on the primary.
    * `undefined` only on legacy code paths that predate the field.
    */
   fallback?: FallbackSignal;
+  /** With `guards`: what each stage's guards answered, as codes and ids, and whether the reply passed, was rewritten or was replaced. */
+  guardReport?: TextGuardrailReport;
 }
 
 /** @see {@link GenerateTextResult.fallback} */
@@ -1096,7 +1256,17 @@ export interface FallbackSignal {
   finalProvider: string;
   /** Model that produced the returned result. */
   finalModel: string;
-  /** Ordered trail of every provider hop attempted, in order. */
+  /**
+   * Ordered trail of every provider hop attempted, in order. Each hop names
+   * the provider and model it was sent as: a fallback entry whose model id
+   * carries another provider's prefix (`{ provider: 'anthropic', model:
+   * 'openrouter:anthropic/claude-sonnet-4.5' }`) is recorded as `{ provider:
+   * 'openrouter', model: 'anthropic/claude-sonnet-4.5' }`, and an entry
+   * `{ provider: 'anthropic', model: 'claude-sonnet-4-5' }` that the
+   * credential layer sends to OpenRouter (no Anthropic key or base URL,
+   * `OPENROUTER_API_KEY` set) as `{ provider: 'openrouter', model:
+   * 'anthropic/claude-sonnet-4-5' }`.
+   */
   hops: Array<{ provider: string; model?: string; ok: boolean }>;
 }
 
@@ -1245,8 +1415,9 @@ function planningModelParams(params: Record<string, unknown> | undefined): Recor
  * @param toolNames - Names of available tools (informational context for the planner).
  * @param config - Optional planning configuration overrides, the call's abort signal, which the planning request
  *   is handed as it is handed `requestTimeout`, the call's `customModelParams`, of which the planning request
- *   takes the routing keys (`PLANNING_INHERITED_PARAM_KEYS`), and `onUsageReport`, called when the planning
- *   response reports usage (streamText passes its call's `__onUsageReport` there).
+ *   takes the routing keys (`PLANNING_INHERITED_PARAM_KEYS`), `onUsageReport`, called when the planning
+ *   response reports usage (streamText passes its call's `__onUsageReport` there), and `store`, OpenAI's `store`
+ *   for the planning request (generateText passes its call's).
  * @param totalUsage - Mutable usage aggregator: the planning call's tokens are added here.
  * @param spend - The run's spend budget, the provider the planning call is sent to, and what to call the call in the
  *   budget's records: the planning call is checked against the budget before it is made and recorded after it.
@@ -1266,6 +1437,7 @@ export async function createPlan(
         maxAttempts?: number;
         onAttempt?: (outcome: AttemptOutcome) => void;
         onUsageReport?: () => void;
+        store?: boolean;
       })
     | undefined,
   totalUsage: TokenUsage,
@@ -1295,17 +1467,24 @@ export async function createPlan(
     planMessages.push(msg);
   }
 
-  if (spend) {
-    assertCallWithinBudget(spend.budget, { providerId: spend.providerId, modelId }, promptCharsOf(planMessages), maxTokens, spend.what);
-  }
-  const response = await provider.generateCompletion(modelId, planMessages, {
+  // The run's budget checks the planning call before it is sent; a budget with a meter reserves it and settles it.
+  const planCall: HelperCall = {
+    what: spend?.what ?? 'generate_text.plan',
+    route: { providerId: spend?.providerId ?? '', modelId },
+    messages: planMessages,
+    maxTokens,
+    options: { cache: config?.cache, customModelParams: inheritedParams },
+    onAttempt: config?.onAttempt,
+    abortSignal: config?.abortSignal,
+  };
+  const response = await withReservation(spend?.budget, planCall, (held) => provider.generateCompletion(modelId, planMessages, {
     temperature,
     maxTokens,
     ...(requestTimeout !== undefined ? { requestTimeout } : {}),
     ...(config?.abortSignal ? { abortSignal: config.abortSignal } : {}),
     // The call's attempt count and its report hold for the planning request too.
     ...(config?.maxAttempts !== undefined ? { maxAttempts: config.maxAttempts } : {}),
-    ...(config?.onAttempt ? { onAttempt: config.onAttempt } : {}),
+    ...held,
     // Inherited (or planning-specific) cache control: a cache:false root
     // call's planning sub-call must not auto-cache behind the caller's back.
     ...(config?.cache !== undefined ? { cache: config.cache } : {}),
@@ -1313,7 +1492,9 @@ export async function createPlan(
     // Of the caller's provider-specific fields, the routing ones (OpenRouter's
     // provider preferences and plugins) apply to the planning call too.
     ...(inheritedParams ? { customModelParams: inheritedParams } : {}),
-  });
+    // OpenAI's `store`: the planning request carries the caller's messages.
+    ...(typeof config?.store === 'boolean' ? { store: config.store } : {}),
+  }));
 
   spend?.budget.record(costOfUsageUSD(spend.providerId, modelId, response.usage), response.usage?.totalTokens ?? 0, spend.what);
 
@@ -1490,6 +1671,7 @@ export function addModelUsage(target: TokenUsage, usage: unknown): void {
   }
   const inclusive = num(u.inclusiveInputTokens);
   if (inclusive !== undefined) target.inclusiveInputTokens = (target.inclusiveInputTokens ?? 0) + inclusive;
+  if (u.completionTokensEstimated === true) target.completionTokensEstimated = true;
 }
 
 /**
@@ -1516,8 +1698,12 @@ export function hasBillableUsage(usage: TokenUsage): boolean {
   );
 }
 
-/** The sum of two usage reports; an optional counter stays absent when neither has it. */
-function sumTokenUsage(a: TokenUsage, b: TokenUsage): TokenUsage {
+/**
+ * The sum of two usage reports; an optional counter stays absent when neither has it.
+ *
+ * @internal Shared with generateObject, which sums its attempts with it.
+ */
+export function sumTokenUsage(a: TokenUsage, b: TokenUsage): TokenUsage {
   const optional = (x: number | undefined, y: number | undefined): number | undefined =>
     x === undefined && y === undefined ? undefined : (x ?? 0) + (y ?? 0);
   const costUSD = optional(a.costUSD, b.costUSD);
@@ -1534,6 +1720,7 @@ function sumTokenUsage(a: TokenUsage, b: TokenUsage): TokenUsage {
     ...(cacheReadTokens !== undefined ? { cacheReadTokens } : {}),
     ...(cacheCreationTokens !== undefined ? { cacheCreationTokens } : {}),
     ...(cacheCreationExtendedTokens !== undefined ? { cacheCreationExtendedTokens } : {}),
+    ...(a.completionTokensEstimated || b.completionTokensEstimated ? { completionTokensEstimated: true as const } : {}),
   };
 }
 
@@ -1780,17 +1967,21 @@ export function isRetryableError(error: unknown): boolean {
  *
  * Each entry in the returned array contains a provider identifier and an
  * optional model suitable for fallback use.  Providers are ordered by
- * general availability; the OpenAI legs pin `gpt-5.6-sol` — the platform's
+ * general availability; the OpenAI legs pin a Sol model, the platform's
  * quality floor for failover traffic. A primary-provider outage must not
  * silently downgrade user-facing output to a mini-tier model:
- * 1. OpenAI (`gpt-5.6-sol`)
+ * 1. OpenAI (`gpt-6.2-sol`)
  * 2. Anthropic (`claude-sonnet-5-5` at effort `low`, with 1024 tokens of
- *    output headroom for thinking)
+ *    output headroom for thinking; `claude-sonnet-5` for a call whose
+ *    `toolChoice` forces a tool, since Sonnet 5.5 refuses a forced choice and
+ *    would be sent `auto`)
  * 3. OpenRouter (`openai/gpt-5.6-sol`)
  * 4. Gemini (`gemini-3.1-pro-preview`)
  *
  * @param excludeProvider - Provider to omit from the chain (typically the
  *   primary provider that already failed).
+ * @param call - The call the chain rescues: its `toolChoice` picks the
+ *   Anthropic leg's model, so a required tool stays required on that hop.
  * Every leg pins `cache: false`: failover hops are sporadic one-shots, so
  * prompt-cache writes on a rescue leg almost never earn their reads back
  * (see {@link FallbackProviderEntry.cache}). Callers wanting a cached hop
@@ -1803,31 +1994,40 @@ export function isRetryableError(error: unknown): boolean {
  * ```ts
  * // Primary is anthropic: build fallback chain from remaining providers
  * const chain = buildFallbackChain('anthropic');
- * // => [{ provider: 'openai', model: 'gpt-5.6-sol' }, { provider: 'openrouter', model: 'openai/gpt-5.6-sol' }, ...]
+ * // => [{ provider: 'openai', model: 'gpt-6.2-sol' }, { provider: 'openrouter', model: 'openai/gpt-5.6-sol' }, ...]
  * ```
  */
 export function buildFallbackChain(
   excludeProvider?: string,
+  call?: { toolChoice?: GenerateTextOptions['toolChoice'] },
 ): FallbackProviderEntry[] {
   const chain: FallbackProviderEntry[] = [];
 
   if (process.env.OPENAI_API_KEY && excludeProvider !== 'openai') {
-    // gpt-5.6-sol: the 5.6 flagship variant at the gpt-5.5 price class
-    // ($5/$30 per MTok, verified against the live catalogs 2026-08-06).
-    // Always the -sol pin — the bare `gpt-5.6` alias has undocumented
-    // billing and luna/terra are cheaper tiers.
-    chain.push({ provider: 'openai', model: 'gpt-5.6-sol', cache: false });
+    // gpt-6.2-sol: the current Sol model, at half gpt-5.6-sol's price ($2
+    // input, $0.10 cached input and $10 output per 1M tokens against $4,
+    // $0.40 and $20; developers.openai.com/api/docs/pricing, read
+    // 2026-11-17). It always reasons and refuses temperature, top_p, stop,
+    // the sampling penalties and Chat Completions function tools;
+    // OpenAIProvider sends it none of them and takes its tool calls to the
+    // Responses API.
+    chain.push({ provider: 'openai', model: 'gpt-6.2-sol', cache: false });
   }
   if (process.env.ANTHROPIC_API_KEY && excludeProvider !== 'anthropic') {
-    // Sonnet-class, matching the gpt-5.6-sol floor on the OpenAI legs — an
+    // Sonnet-class, matching the Sol floor on the OpenAI legs — an
     // OpenAI-primary outage keeps frontier-adjacent quality on the way down.
     // Sonnet 5.5 thinks by default and its thinking shares max_tokens: the hop
     // runs at effort `low` (it skips thinking on most simple requests) with
     // 1024 tokens of headroom over the caller's budget. A caller's
     // `thinking: false` still reaches the hop and turns thinking off.
+    // Sonnet 5.5 refuses a forced tool_choice, which AnthropicProvider sends
+    // it as `auto`: a call that forces a tool takes Claude Sonnet 5, which
+    // takes the forced choice, so the tool stays required on this hop.
+    const rescueSonnet = 'claude-sonnet-5-5';
+    const needsForcedToolModel = toolChoiceForcesTool(call?.toolChoice) && !modelSupportsForcedToolChoice(rescueSonnet);
     chain.push({
       provider: 'anthropic',
-      model: 'claude-sonnet-5-5',
+      model: needsForcedToolModel ? ANTHROPIC_FORCED_TOOL_SONNET : rescueSonnet,
       effort: 'low',
       maxTokensHeadroom: 1024,
       cache: false,
@@ -1838,10 +2038,11 @@ export function buildFallbackChain(
     // defaults to the provider's `defaultModel`, so failover traffic
     // silently lands on whatever that happens to be — an unpinned entry
     // made `openrouter/openai/gpt-4o` the #1 LLM cost in wilds prod
-    // (2026-06-07, ~half the LLM bill). gpt-5.6-sol is the pinned quality
-    // floor (same family as the direct leg, structured-output safe) and
-    // routes around an OpenAI-direct outage that already knocked the
-    // `openai` link above out.
+    // (2026-06-07, ~half the LLM bill). openai/gpt-5.6-sol is the pinned
+    // quality floor (the Sol class of the direct leg, structured-output safe;
+    // OpenRouter lists its own models and prices, so this leg moves only
+    // after a read of its catalog) and routes around an OpenAI-direct outage
+    // that already knocked the `openai` link above out.
     chain.push({ provider: 'openrouter', model: 'openai/gpt-5.6-sol', cache: false });
   }
   if (process.env.GEMINI_API_KEY && excludeProvider !== 'gemini') {
@@ -2001,27 +2202,147 @@ export function explicitRequiredCapabilities(
 /**
  * The provider and model a fallback entry is sent as: resolved the way the
  * leg's own call resolves it (a provider's default model when the entry
- * names none, a `provider:model` id split), or the entry as written when it
- * does not resolve.
+ * names none, a `provider:model` id split), then through the credential
+ * layer with the entry's own key and base URL, so an Anthropic entry with no
+ * Anthropic key or base URL that `resolveProvider()` sends to OpenRouter is
+ * `openrouter` and `anthropic/<model>`. When the credentials do not resolve
+ * (the leg will fail on them), it is the model resolution's answer; when the
+ * model does not resolve, the entry as written.
  *
+ * @param entry - The fallback entry.
+ * @param opts - `strict` for a seat's walk, whose legs resolve strictly (no
+ *   Anthropic to OpenRouter reroute).
  * @internal Shared with streamText.
  */
-export function fallbackEntrySentAs(entry: FallbackProviderEntry): { provider: string; model?: string } {
+export function fallbackEntrySentAs(
+  entry: FallbackProviderEntry,
+  opts: { strict?: boolean } = {},
+): { provider: string; model?: string } {
+  return fallbackEntryRoute(entry, opts).sentAs;
+}
+
+/**
+ * {@link fallbackEntrySentAs} with the model resolution's own answer beside
+ * it: `resolvedModel` is the model id before the credential layer moves the
+ * entry (the provider's default model when the entry names none, the id with
+ * a `provider:` or `provider/` prefix split off), undefined when the model
+ * does not resolve.
+ */
+function fallbackEntryRoute(
+  entry: FallbackProviderEntry,
+  opts: { strict?: boolean },
+): { resolvedModel?: string; sentAs: { provider: string; model?: string } } {
+  let parsed: { providerId: string; modelId: string };
   try {
-    const { providerId, modelId } = resolveModelOption({ provider: entry.provider, model: entry.model }, 'text');
-    return { provider: providerId, model: modelId };
+    parsed = resolveModelOption({ provider: entry.provider, model: entry.model }, 'text');
   } catch {
-    return { provider: entry.provider, model: entry.model };
+    return { sentAs: { provider: entry.provider, model: entry.model } };
   }
+  try {
+    // The route resolveProvider sends the leg on, read quietly: this lookup sends nothing.
+    const sent = resolveProviderRoute(parsed.providerId, parsed.modelId, {
+      apiKey: entry.apiKey,
+      baseUrl: entry.baseUrl,
+      strict: opts.strict === true,
+    });
+    if (sent && typeof sent.providerId === 'string' && typeof sent.modelId === 'string') {
+      return { resolvedModel: parsed.modelId, sentAs: { provider: sent.providerId, model: sent.modelId } };
+    }
+  } catch {
+    // No credentials: the leg fails on them, and is reported as the model resolution names it.
+  }
+  return { resolvedModel: parsed.modelId, sentAs: { provider: parsed.providerId, model: parsed.modelId } };
+}
+
+/** Gateways that name a vendor's model `vendor/model`, as OpenRouter names Claude `anthropic/claude-sonnet-4-6`. */
+const VENDOR_SLUG_GATEWAYS: ReadonlySet<string> = new Set(['openrouter', 'requesty']);
+
+/** A snapshot's release-date suffix (Anthropic's `-20251001`), which OpenRouter's slugs drop. */
+const RELEASE_DATE_SUFFIX = /-\d{8}$/;
+
+/**
+ * A Claude id with its version written in dashes: Anthropic's API names
+ * Sonnet 5.5 `claude-sonnet-5-5` and OpenRouter names it
+ * `anthropic/claude-sonnet-5.5`, so `claude-sonnet-5.5` reads as
+ * `claude-sonnet-5-5`. Any other id is returned as it is.
+ */
+function claudeVersionInDashes(id: string): string {
+  return id.includes('claude-') ? id.replace(/(\d)\.(?=\d)/g, '$1-') : id;
+}
+
+/**
+ * The spellings an exclusion names a model by: the id as written, the id
+ * after a known `provider:` prefix, and the id after a known `provider/`
+ * prefix, the way {@link resolveModelOption} reads `anthropic/claude-sonnet-4-6`
+ * with no provider as Anthropic's `claude-sonnet-4-6`; and each of those with
+ * a Claude version in dashes (see {@link claudeVersionInDashes}), so
+ * OpenRouter's `claude-sonnet-5.5` names Anthropic's `claude-sonnet-5-5` too.
+ * A colon id keeps its slash, as the model resolution keeps it, so
+ * `openrouter:anthropic/<model>` names OpenRouter's slug and not Anthropic's
+ * own API.
+ */
+function exclusionSpellings(id: string): string[] {
+  const spellings = [id];
+  const colonPrefix = knownProviderPrefixOf(id);
+  if (colonPrefix) {
+    spellings.push(id.slice(colonPrefix.length + 1));
+  } else {
+    const slash = id.includes(':') ? -1 : id.indexOf('/');
+    if (slash > 0 && Object.prototype.hasOwnProperty.call(PROVIDER_DEFAULTS, id.slice(0, slash))) {
+      spellings.push(id.slice(slash + 1));
+    }
+  }
+  return [...spellings, ...spellings.map(claudeVersionInDashes)];
+}
+
+/**
+ * The ids a fallback leg is matched against an exclusion by: its model as
+ * written, as the model resolution names it, and as it is sent; on a gateway
+ * that names models `vendor/model`, the sent id after the vendor; each of
+ * those without a `-YYYYMMDD` release date; and each with a Claude version in
+ * dashes (see {@link claudeVersionInDashes}). So a leg sent to OpenRouter as
+ * `anthropic/claude-haiku-4-5` is matched by `claude-haiku-4-5` however its
+ * entry is written, Anthropic's `claude-sonnet-5-5` and OpenRouter's
+ * `anthropic/claude-sonnet-5.5` are matched by both spellings, and an entry's
+ * verdict does not change with the key that decides where it is sent.
+ */
+function legMatchIds(
+  entry: FallbackProviderEntry,
+  resolvedModel: string | undefined,
+  sentAs: { provider: string; model?: string },
+): Set<string> {
+  const ids = new Set<string>();
+  const add = (id: string | undefined): void => {
+    if (!id) return;
+    for (const spelling of new Set([id, claudeVersionInDashes(id)])) {
+      ids.add(spelling);
+      const dateless = spelling.replace(RELEASE_DATE_SUFFIX, '');
+      if (dateless !== spelling) ids.add(dateless);
+    }
+  };
+  add(entry.model);
+  add(resolvedModel);
+  add(sentAs.model);
+  const slash = sentAs.model?.indexOf('/') ?? -1;
+  if (VENDOR_SLUG_GATEWAYS.has(sentAs.provider) && slash > 0) add(sentAs.model!.slice(slash + 1));
+  return ids;
 }
 
 /**
  * Resolve a call's fallback chain once, at the start of the top-level walk.
  * Policy-chain entries (`origin: 'policy-default'`) naming the failed first
  * model are dropped; every entry is checked, as the provider and model it
- * will be sent as, against the call's explicitly required capabilities and
- * excluded models (a model outside the catalog counts as capable); the
- * uncensored group's first two remaining entries become standing legs and
+ * will be sent as, against the call's explicitly required capabilities (a
+ * model outside the catalog counts as capable), and against the excluded
+ * models: an exclusion (a bare id, a `provider:model` id or a
+ * `provider/model` id with a known provider) skips an entry whose model as
+ * written, as the model resolution names it (the provider's default when the
+ * entry names none, a prefix split off) or as it is sent names it, a
+ * gateway's `vendor/model` id read also as the model after the vendor, and
+ * every id also without a `-YYYYMMDD` release date and with a Claude version
+ * in dashes, so `claude-sonnet-5.5` and `claude-sonnet-5-5` skip the same
+ * legs (see {@link legMatchIds});
+ * the uncensored group's first two remaining entries become standing legs and
  * the rest refills. Caller-written entries keep their order.
  *
  * @internal
@@ -2033,18 +2354,16 @@ export function resolveFallbackChain(
     requiredCapabilities?: readonly string[];
     excludedModelIds?: readonly string[];
     onSkip?: (entry: FallbackProviderEntry, reason: FallbackSkipReason) => void;
+    /** A seat's walk: its legs resolve strictly, as {@link fallbackEntrySentAs} reads them. */
+    strictCredentials?: boolean;
   },
 ): ResolvedFallbackEntry[] {
   const required = ctx.requiredCapabilities ?? [];
-  // An exclusion names a model as written or as a `provider:model` id; a leg
-  // matches by its model as written and as it is sent.
   const excluded = new Set<string>();
   for (const id of ctx.excludedModelIds ?? []) {
-    excluded.add(id);
-    const prefix = knownProviderPrefixOf(id);
-    if (prefix) excluded.add(id.slice(prefix.length + 1));
+    for (const spelling of exclusionSpellings(id)) excluded.add(spelling);
   }
-  const isExcluded = (model: string | undefined): boolean => model !== undefined && excluded.has(model);
+  const isExcluded = (ids: Set<string>): boolean => [...ids].some((id) => excluded.has(id));
   const resolved: ResolvedFallbackEntry[] = [];
   let uncensoredLegs = 0;
   for (const entry of chain) {
@@ -2056,8 +2375,8 @@ export function resolveFallbackChain(
       ctx.onSkip?.(entry, 'failed_primary');
       continue;
     }
-    const sentAs = fallbackEntrySentAs(entry);
-    if (isExcluded(entry.model) || isExcluded(sentAs.model)) {
+    const { resolvedModel, sentAs } = fallbackEntryRoute(entry, { strict: ctx.strictCredentials });
+    if (excluded.size > 0 && isExcluded(legMatchIds(entry, resolvedModel, sentAs))) {
       ctx.onSkip?.(entry, 'excluded_model');
       continue;
     }
@@ -2146,13 +2465,15 @@ const NEVER_A_LEG_MODEL = 'meta-llama/llama-3.1-8b-instruct';
  *   (typically the failed primary's). The ladder legs ignore it: another
  *   model on the same provider is a valid rescue, and the walk drops the
  *   exact failed model.
+ * @param call - The call the chain rescues, passed to {@link buildFallbackChain}.
  */
 export function buildPolicyAwareFallbackChain(
   tier: 'safe' | 'standard' | 'mature' | 'private-adult' | undefined,
   excludeProvider?: string,
+  call?: { toolChoice?: GenerateTextOptions['toolChoice'] },
 ): FallbackProviderEntry[] {
   if (tier !== 'mature' && tier !== 'private-adult') {
-    return buildFallbackChain(excludeProvider);
+    return buildFallbackChain(excludeProvider, call);
   }
 
   const chain: FallbackProviderEntry[] = [];
@@ -2173,7 +2494,7 @@ export function buildPolicyAwareFallbackChain(
     }
   }
 
-  for (const entry of buildFallbackChain(excludeProvider)) {
+  for (const entry of buildFallbackChain(excludeProvider, call)) {
     const listed = chain.some((e) => e.provider === entry.provider && e.model === entry.model);
     if (!listed) chain.push({ ...entry, origin: 'policy-default' });
   }
@@ -2185,20 +2506,24 @@ function buildHelperToolExecutionContext(
   runId: string,
   stepIndex: number,
   correlationId?: string,
+  callerUser?: GenerateTextOptions['_callerUser'],
 ): ToolExecutionContext {
   return {
     gmiId: `${source}:${runId}`,
     personaId: `${source}:persona`,
     userContext: {
-      userId: 'system',
+      // The session's user when an agent made the call; a direct call has none, and tools read `system` as no user.
+      userId: callerUser?.userId ?? 'system',
+      ...(callerUser ? { memorySubject: callerUser.subject } : {}),
       source,
     },
     correlationId: correlationId ?? `${source}:tool:${stepIndex + 1}:${randomUUID()}`,
     sessionData: {
-      sessionId: `${source}:${runId}`,
+      sessionId: callerUser?.sessionId ?? `${source}:${runId}`,
       source,
       stepIndex,
     },
+    ...(callerUser?.providerUserId !== undefined ? { callerTurn: { providerUserId: callerUser.providerUserId } } : {}),
   };
 }
 
@@ -2229,6 +2554,8 @@ function buildHelperToolExecutionContext(
 export async function generateText(opts: GenerateTextOptions): Promise<GenerateTextResult> {
   // A call whose signal has already aborted is refused before anything is set up or sent.
   opts.abortSignal?.throwIfAborted();
+  // A call with guards runs its input and output stages once, around every leg (runtime/textGuardrails).
+  if (opts.guards && !opts.__guardRun) return guardedGenerateText(opts, generateText);
   // One budget instance for the whole call: every options object built from
   // `opts` below (a fallback hop, a continuation leg) carries it, so each hop
   // is charged to the same budget.
@@ -2332,6 +2659,9 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
       // moves the call to another provider sends it there on that provider's
       // own credentials, as a fallback leg runs.
       const credentialProviderId = providerId;
+      // The call's own model: with that provider, the pair a caller's
+      // structured-output payload (`_responseFormat`) is built for.
+      const ownModelId = modelId;
 
       // --- Model routing (optional) ---
       if (opts.router) {
@@ -2403,6 +2733,26 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
       );
       metricProviderId = resolved.providerId;
       metricModelId = resolved.modelId;
+
+      // The structured-output payload this call sends. The caller built
+      // `_responseFormat` for the call's own provider and model. A call the
+      // router moved to another provider or model, and a call the resolver
+      // sends to another provider than the one it names (an Anthropic call
+      // with no Anthropic key or base URL goes to OpenRouter), is sent the
+      // payload of the provider and model it resolved to, rebuilt with the
+      // caller's builder as each fallback leg's is: that provider drops a
+      // payload shaped for another (OpenRouter forwards only json_object and
+      // json_schema), while such a payload would still count below as carrying
+      // the schema and keep the schema instructions out of the prompt. A call
+      // sent to its own provider and model, and a call with no builder, sends
+      // the caller's payload as it is.
+      const movedByRouter = providerId !== credentialProviderId || modelId !== ownModelId;
+      const sentToAnotherProvider = resolved.providerId !== providerId;
+      const responseFormat: GenerateTextOptions['_responseFormat'] =
+        (movedByRouter || sentToAnotherProvider) && typeof opts._responseFormatBuilder === 'function'
+          ? safeBuildLegResponseFormat(opts._responseFormatBuilder, resolved.providerId, resolved.modelId, routingLogger)
+          : opts._responseFormat;
+
       // A key or base URL of the call's own, when it differs from the
       // provider's, has a health record of its own. So do the credentials a
       // seat's strict resolution reaches when they differ from the provider's:
@@ -2457,19 +2807,30 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
       const cotInstruction = resolveChainOfThought(opts.chainOfThought);
       const hasTools = tools.length > 0;
 
-      if (typeof opts.system === 'string' || !opts.system) {
+      // A structured call whose payload carries no schema sends the schema instructions as a system message. When the
+      // system prompt closes with a hard-limits block, the instructions go before that block, which is sent as the
+      // last system message, so the limits stay the last system text of the call.
+      const schemaInstruction =
+        opts._schemaInstruction && !responseFormatCarriesSchema(responseFormat as Record<string, unknown> | undefined)
+          ? opts._schemaInstruction
+          : undefined;
+      const { head: systemHead, limits: closingLimits } = schemaInstruction
+        ? splitHardLimits(opts.system, opts._hardLimitsText)
+        : { head: opts.system, limits: undefined };
+
+      if (typeof systemHead === 'string' || !systemHead) {
         // Plain string system prompt (existing behavior)
         if (cotInstruction && hasTools) {
-          const systemContent = opts.system
-            ? `${cotInstruction}\n\n${opts.system}`
+          const systemContent = systemHead
+            ? `${cotInstruction}\n\n${systemHead}`
            : cotInstruction;
           messages.push({ role: 'system', content: systemContent });
-        } else if (opts.system) {
-          messages.push({ role: 'system', content: opts.system });
+        } else if (systemHead) {
+          messages.push({ role: 'system', content: systemHead });
         }
       } else {
         // Structured SystemContentBlock[]: convert to content parts with cache_control
-        const blocks = opts.system as SystemContentBlock[];
+        const blocks = systemHead;
         const parts = blocks.map(block => ({
           type: 'text' as const,
           text: block.text,
@@ -2486,11 +2847,10 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
         messages.push({ role: 'system', content: parts });
       }
 
-      // A structured call whose payload carries no schema sends it after the
-      // system prompt, so the model sees what it has to answer in.
-      if (opts._schemaInstruction && !responseFormatCarriesSchema(opts._responseFormat as Record<string, unknown> | undefined)) {
-        messages.push({ role: 'system', content: opts._schemaInstruction });
-      }
+      // The schema instructions follow the system prompt, so the model sees what it has to answer in; a closing
+      // hard-limits block split off above follows them.
+      if (schemaInstruction) messages.push({ role: 'system', content: schemaInstruction });
+      if (closingLimits !== undefined) messages.push({ role: 'system', content: closingLimits });
 
       // Everything above is built from opts (system prompt, chain-of-thought
       // instruction, schema instructions); a failover continuation rebuilds
@@ -2513,7 +2873,7 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
       // The plan's system message, when planning adds one; a continuation
       // leaves it out (the fallback plans again if planning is on).
       let planMessage: Record<string, unknown> | undefined;
-      if (opts.prompt) messages.push({ role: 'user', content: opts.prompt });
+      if (opts.prompt || (opts.prompt === '' && opts.__emptyPrompt)) messages.push({ role: 'user', content: opts.prompt });
 
       span?.setAttribute('agentos.api.tool_count', tools.length);
 
@@ -2615,6 +2975,8 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
             ...(opts.maxAttempts !== undefined ? { maxAttempts: opts.maxAttempts } : {}),
             ...(opts.onAttempt ? { onAttempt: opts.onAttempt } : {}),
             ...(opts.customModelParams !== undefined ? { customModelParams: opts.customModelParams } : {}),
+            // The planning request carries the caller's messages, so it takes the call's `store` too.
+            ...(typeof opts.store === 'boolean' ? { store: opts.store } : {}),
           },
           totalUsage,
           budget ? { budget, providerId: resolved.providerId, what: 'generate_text.plan' } : undefined,
@@ -2661,6 +3023,16 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
           onBeforeToolExecution: opts.onBeforeToolExecution,
           hookErrors: opts.hookErrors,
           approvalGate: opts.__approvalGate,
+          // The guards of the call judge each parsed call before the hook.
+          // The step is the call's own (a continuation's shim starts after the rounds before it), and a caller's
+          // abort while the guards were judging ends the round before any tool runs.
+          judgeToolCall: opts.__guardRun
+            ? async (call) => {
+                const refusal = await opts.__guardRun!.judgeToolCall({ ...call, step: stepOffset + call.step });
+                opts.abortSignal?.throwIfAborted();
+                return refusal;
+              }
+            : undefined,
           // A seat's mask reaches the shim's tool errors too, and a successful
           // output passes the listed values alone.
           maskToolError: opts.__maskError ? maskToolText : undefined,
@@ -2679,8 +3051,8 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
               shimSendChecked = true;
               assertFitsContextWindow({ messages: msgs });
             }
-            if (budget) assertCallWithinBudget(budget, resolved, promptCharsOf(msgs), opts.maxTokens, 'generate_text.shim');
-            const r = await provider.generateCompletion(resolved.modelId, msgs as any, {
+            const shimCall: HelperCall = { what: 'generate_text.shim', route: resolved, messages: msgs, maxTokens: opts.maxTokens, options: opts, onAttempt: opts.onAttempt, abortSignal: opts.abortSignal };
+            const r = await withReservation(budget, shimCall, (held) => provider.generateCompletion(resolved.modelId, msgs as any, {
               temperature: opts.temperature,
               ...(opts.topP !== undefined ? { topP: opts.topP } : {}),
               ...(opts.frequencyPenalty !== undefined ? { frequencyPenalty: opts.frequencyPenalty } : {}),
@@ -2705,6 +3077,8 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
                 : {}),
               ...(opts.promptCacheRetention !== undefined ? { promptCacheRetention: opts.promptCacheRetention } : {}),
               ...(opts.serviceTier !== undefined ? { serviceTier: opts.serviceTier } : {}),
+              // OpenAI's `store`; other providers ignore it.
+              ...(typeof opts.store === 'boolean' ? { store: opts.store } : {}),
               // Forward provider-specific top-level payload params (e.g.
               // OpenRouter provider-routing preferences) on the shim path too.
               ...(opts.customModelParams !== undefined
@@ -2719,8 +3093,8 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
               ...(opts.abortSignal ? { abortSignal: opts.abortSignal } : {}),
               // The call's attempt count and its report, as on the native step loop below.
               ...(opts.maxAttempts !== undefined ? { maxAttempts: opts.maxAttempts } : {}),
-              ...(opts.onAttempt ? { onAttempt: opts.onAttempt } : {}),
-            } as any);
+              ...held,
+            } as any));
             budget?.record(costOfUsageUSD(resolved.providerId, resolved.modelId, r.usage), r.usage?.totalTokens ?? 0, 'generate_text.shim');
             // Aggregate the COMPLETE normalized usage from every shim
             // roundtrip (spec batch-1 review fold) as each call returns, so
@@ -2751,9 +3125,14 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
             // its usage is counted above, and the call stops here.
             opts.abortSignal?.throwIfAborted();
             const cc = r.choices?.[0]?.message?.content;
+            const answer = r.choices?.[0];
             return {
               text: typeof cc === 'string' ? cc : ((cc as any)?.text ?? ''),
               usage: { totalTokens: r.usage?.totalTokens ?? 0 },
+              // The provider's finish reason: the loop ends on the output cap as the native loop does.
+              ...(answer?.finishReason ? { finishReason: answer.finishReason } : {}),
+              // The model's refusal message, a whole one or the piece the cap cut off: the loop ends on it.
+              ...(typeof answer?.refusal === 'string' ? { refusal: answer.refusal } : {}),
             };
           },
         });
@@ -2765,7 +3144,17 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
         // Dual-emit the same root-span attribute pairs as the native
         // terminals below — the shim early-return is a first-class chat
         // terminal, not a bypass (spec batch-1 residual).
-        span?.setAttribute('agentos.api.finish_reason', loopResult.finishReason);
+        // A reply the output cap cut off, a refused one included, ends the call on `length`, as the native loop does.
+        const shimFinishReason = loopResult.cut ? 'length' : loopResult.finishReason;
+        const shimRefused = loopResult.refusal !== undefined;
+        // With guards set, a refusal message the output guards block ends the call on an error: the span and the
+        // usage event say so (the guards' wrapper reads the same verdict when it delivers the message).
+        const shimGuardEnd = shimRefused ? await refusalGuardEnd(opts.__guardRun, loopResult.refusal, opts.abortSignal) : undefined;
+        const shimRecordedReason = shimGuardEnd ? 'error' : shimFinishReason;
+        const shimRecordedRefused = shimRefused && shimGuardEnd !== 'aborted';
+        span?.setAttribute('agentos.api.finish_reason', shimRecordedReason);
+        if (shimRecordedRefused) span?.setAttribute('agentos.api.refused', true);
+        if (shimGuardEnd === 'blocked') span?.setAttribute('agentos.api.guard_blocked', true);
         span?.setAttribute('agentos.api.tool_calls', loopResult.toolCalls.length);
         attachUsageAttributes(span, shimUsage);
         attachGenAiAttributes(span, { providerName: resolved.providerId, operationName: 'chat', requestModel: resolved.modelId, responseModel: lastResponseModelId, usage: shimUsage, ...(opts.serviceTier !== undefined ? { requestServiceTier: opts.serviceTier } : {}), ...(lastServiceTier !== undefined ? { responseServiceTier: lastServiceTier } : {}) });
@@ -2776,7 +3165,8 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
           usage: shimUsage,
           source: opts.source,
           ...(opts.__fallbackDepth ? { fallbackDepth: opts.__fallbackDepth } : {}),
-          finishReason: loopResult.finishReason,
+          finishReason: shimRecordedReason,
+          ...(shimRecordedRefused ? { refused: true as const } : {}),
           surface: 'generateText',
           durationMs: Date.now() - rootStartedAt,
         }, usageAccount);
@@ -2796,7 +3186,9 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
             args: c.args,
             ...(c.error ? { error: c.error } : {}),
           })) as ToolCallRecord[],
-          finishReason: loopResult.finishReason,
+          finishReason: shimFinishReason,
+          // The model's refusal message, a whole one or the piece the output cap cut off.
+          ...(loopResult.refusal !== undefined ? { refusal: loopResult.refusal } : {}),
           plan: resolvedPlan,
         };
       };
@@ -2856,11 +3248,19 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
         // A continuation leg's first send carries its completed tool rounds.
         // Later steps are not checked again.
         if (step === 0) assertFitsContextWindow({ messages: effectiveMessages, tools: toolSchemas });
-        if (budget) {
-          assertCallWithinBudget(budget, resolved, promptCharsOf(effectiveMessages, undefined, toolSchemas), opts.maxTokens, 'generate_text.step');
-        }
+        // Checked against the budget before it is sent; a budget with a meter reserves the step and settles it.
+        const stepHold = await holdCall(budget, {
+          what: 'generate_text.step',
+          route: resolved,
+          messages: effectiveMessages,
+          tools: toolSchemas,
+          maxTokens: opts.maxTokens,
+          options: { ...opts, responseFormat },
+          onAttempt: opts.onAttempt,
+          abortSignal: opts.abortSignal,
+        });
 
-        const response = await withAgentOSSpan(
+        const response = await stepHold.run(() => withAgentOSSpan(
           'agentos.api.generate_text.step',
           async (stepSpan) => {
             stepSpan?.setAttribute('llm.provider', resolved.providerId);
@@ -2899,6 +3299,8 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
                 : {}),
               ...(opts.promptCacheRetention !== undefined ? { promptCacheRetention: opts.promptCacheRetention } : {}),
               ...(opts.serviceTier !== undefined ? { serviceTier: opts.serviceTier } : {}),
+              // OpenAI's `store`; other providers ignore it.
+              ...(typeof opts.store === 'boolean' ? { store: opts.store } : {}),
                 // Cache diagnostics: thread the previous step's message id so
                 // the API explains any prefix divergence between loop steps.
                 ...(opts.cacheDiagnostics
@@ -2921,8 +3323,8 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
                 ...(opts.abortSignal ? { abortSignal: opts.abortSignal } : {}),
                 // The most requests this step sends and the report of each, so a caller can settle the attempts it paid for.
                 ...(opts.maxAttempts !== undefined ? { maxAttempts: opts.maxAttempts } : {}),
-                ...(opts.onAttempt ? { onAttempt: opts.onAttempt } : {}),
-                ...(opts._responseFormat ? { responseFormat: opts._responseFormat }: {}),
+                ...stepHold.providerOptions,
+                ...(responseFormat ? { responseFormat }: {}),
               } as any
             );
             attachUsageAttributes(stepSpan, {
@@ -2955,7 +3357,7 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
             });
             return stepResponse;
           }
-        );
+        ));
 
         if (typeof response.servingProvider === 'string' && response.servingProvider.length > 0) {
           lastServingProvider = response.servingProvider;
@@ -3061,9 +3463,33 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
         // not returned, and its tools do not run.
         opts.abortSignal?.throwIfAborted();
 
+        // A reply that holds the model's refusal message ends the call on it.
+        // OpenAI may send function calls beside the refusal: they are not run.
+        // The finish reason stays the provider's, except that the calls' own
+        // reason no longer holds once they are dropped: the call then stopped
+        // on the model's answer, unless the output cap or a content filter
+        // cut that answer off.
+        const refused = typeof choice.refusal === 'string';
+        const refusedWithCalls = refused && toolCallsInChoice.length > 0;
+        if (refusedWithCalls) toolCallsInChoice = [];
+        const reportedFinishReason = choice.finishReason ?? 'stop';
+        const stepFinishReason =
+          refusedWithCalls && reportedFinishReason !== 'length' && reportedFinishReason !== 'content_filter'
+            ? 'stop'
+            : reportedFinishReason;
+        // With guards set, the output guards judge the refusal message before
+        // the caller reads it, and a block ends the call on an error: the span
+        // and the usage event say how the call ended (the guards' wrapper
+        // reads the same verdict when it delivers the message).
+        const refusalGuardOutcome = refused ? await refusalGuardEnd(opts.__guardRun, choice.refusal, opts.abortSignal) : undefined;
+        const recordedFinishReason = refusalGuardOutcome ? 'error' : stepFinishReason;
+        const recordedRefused = refused && refusalGuardOutcome !== 'aborted';
+
         if (textContent && toolCallsInChoice.length === 0) {
           metricUsage = totalUsage;
-          span?.setAttribute('agentos.api.finish_reason', choice.finishReason ?? 'stop');
+          span?.setAttribute('agentos.api.finish_reason', recordedFinishReason);
+          if (recordedRefused) span?.setAttribute('agentos.api.refused', true);
+          if (refusalGuardOutcome === 'blocked') span?.setAttribute('agentos.api.guard_blocked', true);
           span?.setAttribute('agentos.api.tool_calls', allToolCalls.length);
           attachUsageAttributes(span, totalUsage);
         attachGenAiAttributes(span, { providerName: resolved.providerId, operationName: 'chat', requestModel: resolved.modelId, responseModel: lastResponseModelId, usage: totalUsage, ...(opts.serviceTier !== undefined ? { requestServiceTier: opts.serviceTier } : {}), ...(lastServiceTier !== undefined ? { responseServiceTier: lastServiceTier } : {}) });
@@ -3078,7 +3504,8 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
             usage: totalUsage,
             source: opts.source,
             ...(opts.__fallbackDepth ? { fallbackDepth: opts.__fallbackDepth } : {}),
-            finishReason: choice.finishReason ?? 'stop',
+            finishReason: recordedFinishReason,
+            ...(recordedRefused ? { refused: true as const } : {}),
             surface: 'generateText',
             durationMs: Date.now() - rootStartedAt,
             ...(lastServingProvider ? { servingProvider: lastServingProvider } : {}),
@@ -3112,7 +3539,9 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
             text: textContent,
             usage: totalUsage,
             toolCalls: allToolCalls,
-            finishReason: (choice.finishReason ?? 'stop') as GenerateTextResult['finishReason'],
+            finishReason: stepFinishReason as GenerateTextResult['finishReason'],
+            // The model's refusal message, a whole one or the piece the output cap cut off.
+            ...(typeof choice.refusal === 'string' ? { refusal: choice.refusal } : {}),
             plan: resolvedPlan,
           };
         }
@@ -3138,7 +3567,7 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
               : {}),
           } as any);
 
-          for (const tc of toolCallsInChoice) {
+          for (const [callIndex, tc] of toolCallsInChoice.entries()) {
             const fnName = (tc as any).function?.name ?? (tc as any).name ?? '';
             const fnArgs = (tc as any).function?.arguments ?? '{}';
             const tcId = (tc as any).id ?? '';
@@ -3162,6 +3591,19 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
               } as any);
               allToolCalls.push(record);
               continue;
+            }
+
+            // --- guards: judged before any hook, on the arguments the model sent ---
+            if (opts.__guardRun) {
+              const refusal = await opts.__guardRun.judgeToolCall({ name: fnName, args: parsedArgs, step: runStep, index: callIndex, registered: tool !== undefined });
+              // a caller's abort while the guards were judging: no hook and no tool runs
+              opts.abortSignal?.throwIfAborted();
+              if (refusal) {
+                record.error = refusal.error;
+                messages.push({ role: 'tool', tool_call_id: tcId, content: JSON.stringify(refusal.result) } as any);
+                allToolCalls.push(record);
+                continue;
+              }
             }
 
             // --- onBeforeToolExecution hook ---
@@ -3223,6 +3665,7 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
                     helperToolRunId,
                     runStep,
                     tcId || undefined,
+                    opts._callerUser,
                   ),
                 );
                 // One masked output serves the record and the tool turn: the
@@ -3277,7 +3720,9 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
         }
 
         metricUsage = totalUsage;
-        span?.setAttribute('agentos.api.finish_reason', choice.finishReason ?? 'stop');
+        span?.setAttribute('agentos.api.finish_reason', recordedFinishReason);
+        if (recordedRefused) span?.setAttribute('agentos.api.refused', true);
+        if (refusalGuardOutcome === 'blocked') span?.setAttribute('agentos.api.guard_blocked', true);
         span?.setAttribute('agentos.api.tool_calls', allToolCalls.length);
         attachUsageAttributes(span, totalUsage);
         attachGenAiAttributes(span, { providerName: resolved.providerId, operationName: 'chat', requestModel: resolved.modelId, responseModel: lastResponseModelId, usage: totalUsage, ...(opts.serviceTier !== undefined ? { requestServiceTier: opts.serviceTier } : {}), ...(lastServiceTier !== undefined ? { responseServiceTier: lastServiceTier } : {}) });
@@ -3288,7 +3733,8 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
           usage: totalUsage,
           source: opts.source,
           ...(opts.__fallbackDepth ? { fallbackDepth: opts.__fallbackDepth } : {}),
-          finishReason: choice.finishReason ?? 'stop',
+          finishReason: recordedFinishReason,
+          ...(recordedRefused ? { refused: true as const } : {}),
           surface: 'generateText',
           durationMs: Date.now() - rootStartedAt,
           ...(lastServingProvider ? { servingProvider: lastServingProvider } : {}),
@@ -3320,7 +3766,10 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
           text: textContent,
           usage: totalUsage,
           toolCalls: allToolCalls,
-          finishReason: (choice.finishReason ?? 'stop') as GenerateTextResult['finishReason'],
+          finishReason: stepFinishReason as GenerateTextResult['finishReason'],
+          // The model's refusal message: a whole one beside finish reason 'stop', or the piece of one the output cap
+          // cut off beside finish reason 'length' (a cut answer, which keeps what the model sent).
+          ...(typeof choice.refusal === 'string' ? { refusal: choice.refusal } : {}),
           plan: resolvedPlan,
         };
       }
@@ -3456,10 +3905,16 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
     // refills. A leg receives its resolved slice and never resolves it again.
     const walkTier = resolvePolicyTier(opts);
     const chainEntries = opts.fallbackProviders === undefined
-      ? buildPolicyAwareFallbackChain(walkTier, metricProviderId)
+      ? buildPolicyAwareFallbackChain(walkTier, metricProviderId, { toolChoice: opts.toolChoice })
       : opts.fallbackProviders;
-    const logLegSkip = (entry: FallbackProviderEntry, reason: FallbackSkipReason): void =>
-      fallbackLogger.warn('llm.fallback_skipped', { api: 'generateText', primaryProvider: providerName(metricProviderId), fallbackProvider: providerName(entry.provider), reason: skipReason(reason) });
+    // A seat's legs resolve strictly: no Anthropic to OpenRouter reroute.
+    const strictLegs = opts.__strictCredentials === true;
+    // The skip line names the provider and model the entry would be sent as,
+    // as the circuit-open and fired lines do, so one entry is one provider.
+    const logLegSkip = (entry: FallbackProviderEntry, reason: FallbackSkipReason): void => {
+      const skippedAs = fallbackEntrySentAs(entry, { strict: strictLegs });
+      fallbackLogger.warn('llm.fallback_skipped', { api: 'generateText', primaryProvider: providerName(metricProviderId), fallbackProvider: providerName(skippedAs.provider), ...(skippedAs.model !== undefined ? { fallbackModel: safePath(skippedAs.model) } : {}), reason: skipReason(reason) });
+    };
     // Resolved only when the walk runs, so its skip lines describe a walk.
     // A call whose prompt-shim tools already ran cannot be continued, and a
     // restart would run them again; it surfaces the error instead.
@@ -3473,6 +3928,7 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
             requiredCapabilities: explicitRequiredCapabilities(opts),
             excludedModelIds: opts.routerParams?.excludedModelIds,
             onSkip: logLegSkip,
+            strictCredentials: strictLegs,
           });
     // This attempt's own failure updates the walk: a refusal is recorded,
     // and a standing leg that failed on availability is owed a refill.
@@ -3510,7 +3966,11 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
         // (providerHealthKey), which the call below reads before it sends;
         // a failure of another key skips none of them.
         // A blank fb.baseUrl skips only this read: the call below drops it and reads its breaker before it sends.
-        const legProvider = fallbackEntrySentAs(fb).provider;
+        // An Anthropic entry with no Anthropic key or base URL is sent to
+        // OpenRouter by the credential layer: its breaker read, its lines and
+        // its hop are OpenRouter's.
+        const legSentAs = fallbackEntrySentAs(fb, { strict: strictLegs });
+        const legProvider = legSentAs.provider;
         const legOnSharedCredentials =
           fb.apiKey === undefined && fb.baseUrl === undefined && opts.__strictCredentials !== true;
         if (legOnSharedCredentials && globalLLMProviderHealth.isOpen(legProvider)) {
@@ -3524,14 +3984,26 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
           const lastErr = lastError instanceof Error ? lastError: new Error(String(lastError));
           // Per-leg structured-output rebuild: when the caller supplied a
           // builder, recompute the provider-native payload for THIS leg's
-          // provider, once, for the recursion below.
+          // provider, once, for the recursion below. The payload is built for
+          // the provider and model the leg is sent to, not the provider the
+          // entry names: `{ provider: 'anthropic', model:
+          // 'openrouter:anthropic/...' }` goes to OpenRouter, which drops an
+          // Anthropic marker while the marker would still keep the schema out
+          // of the prompt. An entry with no model keeps `''`, so the builder
+          // decides on the schema alone.
           const hasResponseFormatBuilder = typeof opts._responseFormatBuilder === 'function';
           const rebuiltResponseFormat = hasResponseFormatBuilder
-            ? safeBuildLegResponseFormat(opts._responseFormatBuilder!, fb.provider, fb.model ?? '')
+            ? safeBuildLegResponseFormat(
+                opts._responseFormatBuilder!,
+                legSentAs.provider,
+                fb.model ? (legSentAs.model ?? '') : '',
+              )
             : undefined;
-          fallbackLogger.warn('llm.fallback_fired', { api: 'generateText', primaryProvider: providerName(metricProviderId), fallbackProvider: providerName(fb.provider), attempt, ...errorFields(lastErr) });
+          // The line, the callback and the leg's hop name the provider and
+          // model the leg is sent as, not the provider the entry says.
+          fallbackLogger.warn('llm.fallback_fired', { api: 'generateText', primaryProvider: providerName(metricProviderId), fallbackProvider: providerName(legSentAs.provider), ...(legSentAs.model !== undefined ? { fallbackModel: safePath(legSentAs.model) } : {}), attempt, ...listedErrorFields(lastErr) });
           // A seat's callback is handed the error through the seat's mask, as it would leave the seat.
-          opts.onFallback?.(opts.__maskError ? (opts.__maskError(lastErr) as Error) : lastErr, fb.provider);
+          opts.onFallback?.(opts.__maskError ? (opts.__maskError(lastErr) as Error) : lastErr, legSentAs.provider);
           // Build a new options object targeting the fallback provider.
           const fallbackResult = await generateText({
             ...opts,
@@ -3646,7 +4118,7 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
             throw opts.abortSignal.reason;
           }
           lastError = fbError;
-          fallbackHops.push({ provider: fb.provider, model: fb.model, ok: false });
+          fallbackHops.push({ provider: legSentAs.provider, model: legSentAs.model, ok: false });
           // The leg ran tools before it failed. A later leg would start
           // from a conversation that does not show them and run them again.
           if (toolsRanBefore(fbError)) break;
@@ -3660,7 +4132,7 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
       }
       // All fallbacks exhausted: fall through to throw
       const lastErr = lastError instanceof Error ? lastError: new Error(String(lastError));
-      fallbackLogger.error('llm.fallback_exhausted', { api: 'generateText', primaryProvider: providerName(metricProviderId), attempts: attempt, ...errorFields(lastErr) });
+      fallbackLogger.error('llm.fallback_exhausted', { api: 'generateText', primaryProvider: providerName(metricProviderId), attempts: attempt, ...listedErrorFields(lastErr) });
       metricStatus = 'error';
       throw markChainWalked(
         toolProgress.shimRanTool || toolProgress.completedToolRounds ? markToolsRan(lastError) : lastError,

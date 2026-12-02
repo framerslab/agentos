@@ -681,8 +681,8 @@ export interface StreamingSTTUsageEvent {
  * | Event            | Payload                         | Description                                          |
  * |------------------|---------------------------------|------------------------------------------------------|
  * | `'transcript'`   | {@link TranscriptEvent}         | Interim or final hypothesis.                         |
- * | `'speech_start'` | *(none)*                        | Speech began (providers with voice-activity events). |
- * | `'speech_end'`   | *(none)*                        | Speech ended (providers with voice-activity events). |
+ * | `'speech_start'` | {@link SttSpeechEdge} or none   | Speech began (providers with voice-activity events). |
+ * | `'speech_end'`   | {@link SttSpeechEdge} or none   | Speech ended (providers with voice-activity events). |
  * | `'usage'`        | {@link StreamingSTTUsageEvent}  | Audio sent on one provider connection (providers that meter per connection). |
  * | `'error'`        | `Error`                         | Unrecoverable provider error.                        |
  * | `'close'`        | *(none)*                        | Session has been fully terminated.                   |
@@ -716,6 +716,23 @@ export interface StreamingSTTSession extends EventEmitterLike {
    * buffered audio and emit a final {@link TranscriptEvent} before `'close'`.
    */
   flush(): Promise<void>;
+
+  /**
+   * Whether a `flush()` ended this session's stream: `true` from the moment
+   * the provider was told the input is over, and for the rest of the session,
+   * its `'close'` included. A session that reports it takes no more audio from
+   * then on, so {@link pushAudio} drops a frame that arrives after that before
+   * checking it (an empty or malformed one fails nothing either), and
+   * its `'close'` is the end the flush asked for, whatever frames arrived
+   * since. A frame the client had in flight when it stopped is no new input.
+   * A flush that rejects ends nothing and leaves this `false`.
+   *
+   * A session whose flush commits a turn and leaves the stream open never sets
+   * it, and may omit it; the frame after such a flush is new input. A wrapper
+   * reports what the session under it reports. Without this report a `'close'`
+   * counts as the end of input only with no frame pushed since the flush.
+   */
+  readonly inputEnded?: boolean;
 
   /**
    * Immediately terminate the session without waiting for a final result.
@@ -803,6 +820,34 @@ export interface VadEvent {
    * a dedicated VAD is not available, using the source field to distinguish them.
    */
   source?: 'vad' | 'stt';
+
+  /**
+   * The provider input item the speech belongs to, on a `speech_start` or
+   * `speech_end` the transcriber reported with one (its {@link SttSpeechEdge}),
+   * as `OpenAIRealtimeTranscriptionSTT` does. The same id its finals carry as
+   * `TranscriptEvent.itemId`, so {@link HeuristicEndpointDetector} pairs the
+   * speech end with that item's final alone: a final that arrives after its
+   * own speech end stopped waiting answers no later one, and a final of an
+   * item whose turn has completed joins no later turn. `VoicePipelineOrchestrator`
+   * and `startListenSession()` copy it from the transcriber's event. Undefined
+   * on a standalone VAD's events and on a speech edge the transcriber names
+   * no item for, which keep the detector's matching by order.
+   */
+  itemId?: string;
+}
+
+/**
+ * What a streaming STT session passes with its `'speech_start'` and
+ * `'speech_end'`, when it passes anything: the provider input item the
+ * speech belongs to. `OpenAIRealtimeTranscriptionSTT` passes the item its
+ * `input_audio_buffer.speech_started`, `speech_stopped` or `committed`
+ * names; a speech edge it raises for no item (a connection that stops
+ * leading) passes none. Providers that know no item emit the events with
+ * no argument.
+ */
+export interface SttSpeechEdge {
+  /** The provider input item, the same id that item's transcripts carry as `TranscriptEvent.itemId`. */
+  itemId?: string;
 }
 
 /**
@@ -1239,6 +1284,12 @@ export interface StreamingTTSConfig {
 
   /** Optional scoped synthesis request. A call-profile provider reports this identity on every chunk and usage event. */
   call?: AudioIdentity & { requestId: string };
+
+  /**
+   * The language the text is in, a BCP-47 tag. `OpenAIRealtimeTTS` reads it for a reply's transcript check
+   * (`outputTranscript`), so numbers written in that language's words compare with digits.
+   */
+  language?: string;
 }
 
 /**
@@ -1254,6 +1305,7 @@ export interface StreamingTTSConfig {
  * | `'warning'`        | `Error`                   | A failure the session goes on after, such as a provider socket lost mid-segment and the segment spoken again (`ElevenLabsStreamingTTS`), or a socket that failed to open for a reply, which ends unplayed, or one lost while the late audio of a segment that timed out was still to come, or a reply whose last segment timed out, whose flush completes before that audio could come (`DeepgramAuraStreamingTTS`). With nothing listening for it, the provider writes one warning line; `StreamingTTSChain`'s failover facade carries the warning of the provider session in use; `VoicePipelineOrchestrator` listens, and reports it as a recoverable `session_error` of the TTS part. |
  * | `'error'`          | `Error`                   | Unrecoverable synthesis error.       |
  * | `'close'`          | *(none)*                  | Session terminated.                  |
+ * | `'reply_transcript'` | `OpenAIRealtimeReplyTranscript` | `OpenAIRealtimeTTS` opened with `outputTranscript` alone, and a `StreamingTTSChain`'s facade over one: at each reply's end, the text asked for, the model's transcript of its audio and whether the two match. |
  *
  * See `IStreamingTTS.startSession()` for the factory method that creates these sessions.
  */
@@ -1319,10 +1371,6 @@ export interface IStreamingTTS {
 // ============================================================================
 
 /**
- * Configuration for a batch (one-shot) TTS synthesis request.
- * Used by {@link IBatchTTS.synthesize} for non-streaming narration.
- */
-/**
  * Optional prosody / expressiveness controls for TTS synthesis.
  *
  * Providers apply the SUBSET of knobs their API supports and silently
@@ -1358,6 +1406,29 @@ export interface TTSExpressiveness {
   instructions?: string;
 }
 
+/**
+ * Acting and timing cues for a line of speech. Providers apply the cues their
+ * models support and report them in {@link BatchTTSResult.appliedDirection}.
+ */
+export interface SpeechDirection {
+  /** Emotion to convey. */
+  emotion?: string;
+  /** Natural-language acting direction. */
+  delivery?: string;
+  /** Speaking pace. */
+  pace?: 'slow' | 'measured' | 'natural' | 'brisk' | 'fast';
+  /** Words to stress. */
+  emphasis?: string[];
+  /** Pauses anchored to words in the transcript. */
+  pauses?: Array<{ after: string; length: 'short' | 'long' }>;
+  /** Vocal reactions anchored to words in the transcript. */
+  bursts?: Array<{ after: string; kind: 'breath' | 'sigh' | 'laugh' | 'gasp' }>;
+}
+
+/**
+ * Configuration for a batch (one-shot) TTS synthesis request.
+ * Used by {@link IBatchTTS.synthesize} for non-streaming narration.
+ */
 export interface BatchTTSConfig {
   /** Provider-specific voice identifier. */
   voice?: string;
@@ -1373,6 +1444,8 @@ export interface BatchTTSConfig {
    * `speed` takes precedence over `expressiveness.speed`.
    */
   expressiveness?: TTSExpressiveness;
+  /** Acting and timing cues for providers that support speech direction. */
+  direction?: SpeechDirection;
   /** Pass-through options forwarded to the underlying provider SDK. */
   providerOptions?: Record<string, unknown>;
 }
@@ -1381,10 +1454,10 @@ export interface BatchTTSConfig {
  * Result of a batch TTS synthesis operation.
  */
 export interface BatchTTSResult {
-  /** Raw audio bytes in the requested format. */
+  /** Raw audio bytes in the returned format. */
   audio: Buffer;
   /** Audio format of the returned buffer. */
-  format: 'mp3' | 'opus' | 'pcm';
+  format: 'mp3' | 'opus' | 'pcm' | 'wav';
   /** Estimated duration in milliseconds. */
   durationMs: number;
   /** Provider ID that served this request. */
@@ -1396,6 +1469,15 @@ export interface BatchTTSResult {
    * e.g. Deepgram Aura, which has no prosody parameters.
    */
   appliedExpressiveness?: string[];
+  /** Direction fields applied to the request. Unset when none were applied. */
+  appliedDirection?: Array<keyof SpeechDirection>;
+  /** Token usage, when the provider can report or estimate it. */
+  usage?: {
+    /** Text input tokens reported by the provider. */
+    textTokens?: number;
+    /** Audio output tokens, reported by the provider or estimated from duration. */
+    audioTokens?: number;
+  };
 }
 
 /**

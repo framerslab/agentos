@@ -16,6 +16,7 @@ import type { ITool } from '../../core/tools/ITool.js';
 import type { IModelRouter, ModelRouteParams } from '../../core/llm/routing/IModelRouter.js';
 import { globalLLMProviderHealth } from '../../core/safety/LLMProviderHealthRegistry.js';
 import { lowerZodToJsonSchema } from '../../orchestration/compiler/SchemaLowering.js';
+import { findDuplicateJsonKey } from '../../core/utils/jsonDuplicateKeys.js';
 import { resolveModelOption, resolveProvider, createProviderManager, type ModelOption } from '../model.js';
 import { providerHealthKey } from './providerHealthKey.js';
 import { credentialsGoWith, modelNamesAnotherProvider } from './credentialOwner.js';
@@ -23,6 +24,7 @@ import {
   advanceFallbackWalk,
   buildPolicyAwareFallbackChain,
   explicitRequiredCapabilities,
+  fallbackEntrySentAs,
   fallbackHopOverrides,
   gateFallbackEntry,
   INITIAL_FALLBACK_WALK,
@@ -80,11 +82,43 @@ export interface CompletionRoute {
   onHopSkipped?: (info: CompletionHopSkip) => void;
 }
 
-/** A chain entry the walk passed over without an attempt, and why. */
+/**
+ * A chain entry the walk passed over without an attempt, and why.
+ * `provider` and `model` name the entry as written; `sentAsProvider` and
+ * `sentAsModel` name the provider and model the gateway would have sent it
+ * to, the names `onFallback` (`to`) and `onHopFailure` (`providerId`) use for
+ * a hop: an Anthropic entry with no Anthropic key or base URL and
+ * `OPENROUTER_API_KEY` set is `openrouter` and `anthropic/<model>` there, a
+ * `provider:model` id its prefix's provider and the id after it, an entry
+ * with no model its provider's default.
+ */
 export interface CompletionHopSkip {
+  /** The entry's provider, as written. */
   provider: string;
+  /** The entry's model, as written (undefined for a provider's default). */
   model?: string;
   reason: FallbackSkipReason;
+  /** The provider the entry would have been sent to. */
+  sentAsProvider?: string;
+  /** The model id the entry would have been sent as. */
+  sentAsModel?: string;
+}
+
+/** The skip report for a passed-over entry: the entry as written, and as the gateway sends a hop. */
+function hopSkip(
+  entry: { provider: string; model?: string; apiKey?: string; baseUrl?: string },
+  reason: FallbackSkipReason,
+): CompletionHopSkip {
+  // A fallback hop is sent on its entry's own key and base URL, else the
+  // environment's (see resolve's hop loop), as the walkers send a leg.
+  const sentAs = fallbackEntrySentAs({ provider: entry.provider, model: entry.model, apiKey: entry.apiKey, baseUrl: entry.baseUrl });
+  return {
+    provider: entry.provider,
+    model: entry.model,
+    reason,
+    sentAsProvider: sentAs.provider,
+    ...(sentAs.model !== undefined ? { sentAsModel: sentAs.model } : {}),
+  };
 }
 
 /** One entry of the hop list a route resolves to. */
@@ -234,6 +268,45 @@ export interface CompletionGateway {
    * the text in its prompt itself passes `schemaInPrompt` to `stream()`.
    */
   schemaInstruction?(resolution: CompletionResolution, responseSchema: ZodType, schemaName?: string): string | undefined;
+  /**
+   * The provider payload a hop's request carries `responseSchema` in, as
+   * `stream()` sends it (a strict `json_schema`, Anthropic's JSON output format
+   * or forced schema tool, Gemini's `responseSchema`); undefined when the hop's
+   * payload carries no schema, where {@link schemaInstruction} gives the text
+   * the hop's prompt needs. The payload travels beside the prompt, as tool
+   * schemas do, so a caller that sizes a request for the model's context
+   * counts its JSON with them.
+   */
+  schemaPayload?(resolution: CompletionResolution, responseSchema: ZodType, schemaName?: string): Record<string, unknown> | undefined;
+  /**
+   * Whether `stream()` sends a hop's request the caller's tools when the request has a response schema. The gateway
+   * of `createCompletionGateway` answers false: it sends such a request the schema and no tools. A caller that sizes
+   * a request for the model's context (the GMI, for a turn's memory block and its earlier history) counts the tool
+   * schemas on a response-schema turn only where this is true, or where the gateway has no such method: a gateway
+   * written before it may send both, so both are counted.
+   */
+  toolsSentWithSchema?(resolution: CompletionResolution): boolean;
+  /**
+   * Whether `stream()` sends a hop's request the lowered response schema in place of the `responseFormat` the caller
+   * forwards in its options, when the request has a response schema. The gateway of `createCompletionGateway` answers
+   * true: it sends such a request the schema's payload and drops the forwarded format. A caller that sizes a request
+   * for the model's context (the GMI) leaves the forwarded format out of its count only where this is true; a gateway
+   * without the method, or one that answers false, may pass the options through to its provider as they are, so the
+   * format is counted.
+   */
+  responseFormatReplacedWithSchema?(resolution: CompletionResolution): boolean;
+  /**
+   * Whether `stream()` hands a hop's request to the built-in provider `resolution.providerId` names, which writes the
+   * request as that provider does: the passthrough parameters (`customModelParams`) without the keys it strips (OpenAI
+   * drops Gemini's `generationConfig`; Gemini and Anthropic drop `response_format`), written over its own fields where
+   * it does so, and an assistant message's tool calls without Gemini's `thoughtSignature` where it leaves that out. The
+   * gateway of `createCompletionGateway` answers true. A caller that sizes a request for the model's context (the GMI)
+   * leaves out what that provider strips only where this is true. A gateway without the method, or one that answers
+   * false, may write the request its own way (the passthrough parameters at the root of an OpenAI-compatible body,
+   * whatever provider its hop names), so the passthrough parameters are counted whole, beside the tools and the
+   * response format they could replace, and the tool calls with everything they carry.
+   */
+  requestWrittenByProvider?(resolution: CompletionResolution): boolean;
 }
 
 /** The tool format a provider expects; the same mapping as GMI.determineToolFormat. */
@@ -461,8 +534,12 @@ function usageBeyond(latest: ModelUsage, counted: ModelUsage | undefined): Model
   return Object.values(beyond).some((count) => count > 0) ? (beyond as unknown as ModelUsage) : undefined;
 }
 
-/** Hands a late usage report to `onLateUsage`; without one, or when it throws, logs it with its token counts. */
-function reportLateUsage(report: LateAttemptUsage, onLateUsage: ((report: LateAttemptUsage) => void) | undefined): void {
+/**
+ * Hands a late usage report to `onLateUsage`; without one, or when it throws, logs it with its token counts.
+ *
+ * @internal Also called by an attempt held in a spend meter (heldAttempt.ts), which reads the report on the way.
+ */
+export function reportLateUsage(report: LateAttemptUsage, onLateUsage: ((report: LateAttemptUsage) => void) | undefined): void {
   if (onLateUsage) {
     try {
       onLateUsage(report);
@@ -639,7 +716,8 @@ function stoppedAtOutputLimit(chunk: ModelCompletionResponse): boolean {
  * removed, its raw arguments become the chunk's text and nothing goes into
  * `structuredOutput`, so the step keeps its finish reason and the session
  * names the failure, and the GMI never parses or runs the cut call: arguments
- * that do not parse, and any call on a chunk that stopped at the output limit
+ * that do not parse or that repeat a key (the parse would keep only the
+ * key's last value), and any call on a chunk that stopped at the output limit
  * (`length`), whose arguments can parse though the call was cut (the limit
  * can fall just after the closing brace; Anthropic's provider gives a call
  * none of whose input arrived empty arguments, never a `{}`).
@@ -666,6 +744,9 @@ function liftSchemaToolCall(chunk: ModelCompletionResponse, toolName: string): M
     } catch {
       return asText();
     }
+    // A key the model repeated would keep only its last value in the parse:
+    // the call stays text, which the session's parse refuses and repairs.
+    if (findDuplicateJsonKey(args)) return asText();
   }
   return {
     ...chunk,
@@ -692,6 +773,8 @@ function liftSchemaText(chunk: ModelCompletionResponse, text: string): ModelComp
   } catch {
     return chunk;
   }
+  // As in liftSchemaToolCall: a repeated key leaves the answer as text.
+  if (findDuplicateJsonKey(text)) return chunk;
   return { ...chunk, structuredOutput } as ModelCompletionResponse & { structuredOutput: unknown };
 }
 
@@ -743,7 +826,7 @@ export function createCompletionGateway(defaults: Partial<CompletionRoute> = {})
         primary,
         requiredCapabilities: explicitRequiredCapabilities({ hostPolicy: route.hostPolicy, routerParams: route.routerParams }),
         excludedModelIds: route.routerParams?.excludedModelIds,
-        onSkip: (entry, reason) => pendingSkips.push({ provider: entry.provider, model: entry.model, reason }),
+        onSkip: (entry, reason) => pendingSkips.push(hopSkip(entry, reason)),
       });
       chain = [
         { provider: primary.provider, model: primary.model, ownCredentials: primary.ownCredentials },
@@ -759,7 +842,7 @@ export function createCompletionGateway(defaults: Partial<CompletionRoute> = {})
       if (h.entry) {
         const gate = gateFallbackEntry(walk, h.entry);
         if (!gate.run) {
-          route.onHopSkipped?.({ provider: h.provider, model: h.model, reason: gate.reason });
+          route.onHopSkipped?.(hopSkip(h.entry, gate.reason));
           continue;
         }
         walk = gate.state;
@@ -770,16 +853,29 @@ export function createCompletionGateway(defaults: Partial<CompletionRoute> = {})
       let servingProviderId: string | undefined;
       let healthId: string | undefined;
       try {
-        const parsed = hop === 0 && h.model ? { providerId: h.provider, modelId: h.model } : resolveModelOption({ provider: h.provider, model: h.model }, 'text');
         // The route's own credentials go to the primary only when they are for
-        // its provider (a router may have picked another).
+        // its provider (a router may have picked another). A fallback hop goes
+        // with its entry's own key and base URL, as generateText and streamText
+        // send a leg and as resolveFallbackChain judged it, else on the
+        // environment's.
         const routeCredentials = hop === 0 && h.ownCredentials !== false;
-        const resolved = routeCredentials
-          ? resolveProvider(parsed.providerId, parsed.modelId, { apiKey: route.apiKey, baseUrl: route.baseUrl })
+        const entryCredentials = !routeCredentials && h.entry ? { apiKey: h.entry.apiKey, baseUrl: h.entry.baseUrl } : undefined;
+        const credentials = routeCredentials ? { apiKey: route.apiKey, baseUrl: route.baseUrl } : entryCredentials;
+        // The model resolution sees the entry's credentials, so an entry whose
+        // model prefix names another provider (`provider: 'anthropic'`,
+        // `model: 'openrouter:...'`, an Anthropic key) is refused, as the
+        // walkers refuse that leg, instead of sending its key to the provider
+        // the prefix names; the hop cannot start and the walk goes on.
+        const parsed =
+          hop === 0 && h.model
+            ? { providerId: h.provider, modelId: h.model }
+            : resolveModelOption({ provider: h.provider, model: h.model, ...entryCredentials }, 'text');
+        const resolved = credentials
+          ? resolveProvider(parsed.providerId, parsed.modelId, credentials)
           : resolveProvider(parsed.providerId, parsed.modelId);
         servingProviderId = resolved.providerId;
         // A blank baseUrl counts here and changes nothing: resolveProvider dropped it, so the record is the provider's own.
-        const ownCredentials = routeCredentials && (route.apiKey !== undefined || route.baseUrl !== undefined);
+        const ownCredentials = credentials !== undefined && (credentials.apiKey !== undefined || credentials.baseUrl !== undefined);
         // The provider's shared credentials are read quietly: that lookup sends nothing.
         const hopHealthId = providerHealthKey(
           resolved,
@@ -1005,5 +1101,25 @@ export function createCompletionGateway(defaults: Partial<CompletionRoute> = {})
     return lowerForHop(resolution, responseSchema, schemaName).schemaInstruction;
   }
 
-  return { resolve, stream, schemaInstruction };
+  function schemaPayload(resolution: CompletionResolution, responseSchema: ZodType, schemaName = 'response'): Record<string, unknown> | undefined {
+    const { responseFormat } = lowerForHop(resolution, responseSchema, schemaName);
+    return responseFormatCarriesSchema(responseFormat) ? responseFormat : undefined;
+  }
+
+  /** A request with a response schema carries no tools: `stream()` clears `tools` and `toolChoice` on it, on every hop. */
+  function toolsSentWithSchema(): boolean {
+    return false;
+  }
+
+  /** A request with a response schema carries the hop's lowering of it: `stream()` writes it over the forwarded `responseFormat`, on every hop. */
+  function responseFormatReplacedWithSchema(): boolean {
+    return true;
+  }
+
+  /** `stream()` calls the hop's provider from the resolution's provider manager, which writes the request itself. */
+  function requestWrittenByProvider(): boolean {
+    return true;
+  }
+
+  return { resolve, stream, schemaInstruction, schemaPayload, toolsSentWithSchema, responseFormatReplacedWithSchema, requestWrittenByProvider };
 }

@@ -21,7 +21,7 @@
 
 import type { IAudioGenerator } from '../IAudioGenerator.js';
 import type { MusicGenerateRequest, SFXGenerateRequest, AudioResult } from '../types.js';
-import { ApiKeyPool } from '../../../../core/providers/ApiKeyPool.js';
+import { ApiKeyPool, keyPoolStrategyFromEnv } from '../../../../core/providers/ApiKeyPool.js';
 import { isQuotaError } from '../../../../core/providers/quotaErrors.js';
 
 // ---------------------------------------------------------------------------
@@ -113,7 +113,7 @@ export class ElevenLabsSFXProvider implements IAudioGenerator {
           ? config.baseURL.trim()
           : 'https://api.elevenlabs.io/v1',
     };
-    this.keyPool = new ApiKeyPool(apiKey);
+    this.keyPool = new ApiKeyPool(apiKey, keyPoolStrategyFromEnv('elevenlabs'));
 
     this.isInitialized = true;
   }

@@ -6,7 +6,7 @@
  * @module agentos/cognition/nlp/language/log
  */
 import { moduleLogger } from '../../../core/logging/loggerFactory.js';
-import { errorFields } from '../../../core/logging/events.js';
+import { listedErrorFields } from '../../../core/logging/events.js';
 
 /** Writes the `language.*` events to the logger current when each is written. */
 export const languageLog = moduleLogger('language', 'language_service');
@@ -21,10 +21,14 @@ export function statusOf(error: unknown): number | undefined {
   return undefined;
 }
 
-/** Writes one `language.translation_failed` line for a failed or empty translation. */
+/**
+ * Writes one `language.translation_failed` line for a failed translation: the request failed, the answer was empty,
+ * the call ran past the translator's own timeout (`timeout`), the answer stopped at the output cap (`truncated`), or
+ * it stopped for another reason before its end, a content filter among them (`incomplete`).
+ */
 export function logTranslationFailed(
   provider: 'openai' | 'deepl',
-  reason: 'request_failed' | 'empty_output',
+  reason: 'request_failed' | 'empty_output' | 'timeout' | 'truncated' | 'incomplete',
   status: number | undefined,
   error?: unknown,
 ): void {
@@ -32,6 +36,6 @@ export function logTranslationFailed(
     provider,
     reason,
     status: status ?? 0,
-    ...(error === undefined ? {} : errorFields(error)),
+    ...(error === undefined ? {} : listedErrorFields(error)),
   });
 }

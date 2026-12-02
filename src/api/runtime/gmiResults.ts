@@ -14,6 +14,7 @@
 import { GMIError, GMIErrorCode } from '../../core/utils/errors.js';
 import {
   GMIOutputChunkType,
+  type GMIOutput,
   type GMIOutputChunk,
   type StepFinishedChunkPayload,
   type ToolCallRequest,
@@ -22,6 +23,10 @@ import {
 import { addModelUsage, type GenerateTextResult, type TokenUsage, type ToolCallRecord } from '../generateText.js';
 import { normalizeStreamFinishReason, type StreamPart, type StreamTextResult } from '../streamText.js';
 import type { SessionTranscriptMessage } from '../sessionTranscript.js';
+import type { MemoryRecallCapture } from '../../cognition/memory/retrieval/recall/capture.js';
+import type { PromptHistoryOmission } from '../../core/llm/IPromptEngine.js';
+import type { TextGuardrailReport } from './textGuardrails.js';
+import { emptyMemoryWriteRecord, type MemoryShownItem, type MemoryWriteRecord } from './memoryWriteRecord.js';
 
 /** The error a turn ended with, as the GMI reported it. */
 export interface GmiTurnError {
@@ -69,8 +74,8 @@ export interface GmiTurnFolderOptions {
    * streamText report it: it is the thread key for the next request's diagnostics.
    */
   cacheDiagnostics?: boolean;
-  /** Called once, when the turn's failure is first recorded (an ERROR chunk or a thrown error). */
-  onFailure?: () => void;
+  /** Called when the turn's failure is first recorded, with whether the GMI had reached its commit point. */
+  onFailure?: (committed: boolean) => void;
 }
 
 /**
@@ -80,12 +85,14 @@ export interface GmiTurnFolderOptions {
 export class GmiTurnFolder {
   constructor(private readonly options: GmiTurnFolderOptions = {}) {}
 
+  private committed = false;
   /** The STEP_FINISHED payloads, in order. */
   readonly steps: StepFinishedChunkPayload[] = [];
   /** Every requested call in order, with its result once the TOOL_RESULT arrived. */
   private readonly calls: Array<{ call: ToolCallRequest; result?: ToolResultChunkPayload }> = [];
   private readonly overrides = new Map<number, string>();
   private readonly failed: GmiFailedAttempt[] = [];
+  private readonly priorUsage = emptyUsage();
   private failure: GmiTurnError | undefined;
   /** The provider and model the turn's first model call was routed to, and who waits for them. */
   private firstRoute: { providerId: string; modelId: string } | undefined;
@@ -94,6 +101,19 @@ export class GmiTurnFolder {
   private callsBeforeLastStep = 0;
   /** Whether the latest finished step requested tools (the GMI then runs them and goes on, unless the step limit ran out). */
   private lastStepCalledTools = false;
+  /** The recall capture of the turn's memory assembly, from the GMI's output that ended the turn. */
+  private memoryRecall: MemoryRecallCapture | undefined;
+  private memoryShown: MemoryShownItem[] | undefined;
+  /** The history the turn's requests left out, from the GMI's output that ended the turn. */
+  private historyOmitted: PromptHistoryOmission | undefined;
+  /** What the turn's input guards decided, when the turn carried `guards`: their report, and the reply that took the turn's place. */
+  private inputGuards: { report: TextGuardrailReport | undefined; replacement?: string } | undefined;
+  /** The record of the turn's memory writes, once the turn handed its two sides to the memory provider. */
+  private memoryWrite: Promise<MemoryWriteRecord> | undefined;
+  /** The record of the writes a souled agent's mind started as its GMI ended the turn, from the GMI's output. */
+  private mindMemoryWrite: Promise<MemoryWriteRecord> | undefined;
+  /** The reply as the GMI wrote it, which its memory files: its output's text, before any hook replaced a step's. */
+  private gmiReplyText = '';
 
   push(chunk: GMIOutputChunk): void {
     switch (chunk.type) {
@@ -133,12 +153,95 @@ export class GmiTurnFolder {
           message: String(chunk.content),
           details: details?.details,
         };
-        if (first) this.options.onFailure?.();
+        if (first) this.options.onFailure?.(this.committed);
         break;
       }
       default:
         break;
     }
+  }
+
+  /** Records the GMI's decision to run after-turn work. Later failures keep their own error. */
+  markCommitted(): void {
+    this.committed = true;
+  }
+
+  /** Starts a repair, keeping the earlier attempt's usage for the turn's accounting. */
+  startRepair(): void {
+    addTokenUsage(this.priorUsage, this.usage());
+    this.steps.length = 0;
+    this.calls.length = 0;
+    this.failed.length = 0;
+    this.overrides.clear();
+    this.callsBeforeLastStep = 0;
+    this.lastStepCalledTools = false;
+  }
+
+  /** Records recall, history and the reply from the GMI's output that ended the turn. */
+  finish(output: GMIOutput | undefined): void {
+    this.memoryRecall = output?.memoryRecall;
+    this.memoryShown = output?.memoryShown;
+    this.historyOmitted = output?.historyOmitted ? { ...output.historyOmitted } : undefined;
+    this.mindMemoryWrite = output?.memoryWrite;
+    this.gmiReplyText = output?.responseText ?? '';
+  }
+
+  /**
+   * The record of the writes a souled agent's mind started as its GMI ended the turn (`GMIOutput.memoryWrite`);
+   * undefined when the GMI's output carried none.
+   */
+  mindWrite(): Promise<MemoryWriteRecord> | undefined {
+    return this.mindMemoryWrite;
+  }
+
+  /**
+   * The reply as the GMI's output wrote it (`GMIOutput.responseText`), the text its memory was handed to file; '' before
+   * the turn ended or when it had none. {@link text} is the reply as the session keeps it, an `onAfterGeneration`
+   * hook's replacement included.
+   */
+  gmiReply(): string {
+    return this.gmiReplyText;
+  }
+
+  /** The recall capture of the GMI's output that ended the turn; undefined before the turn ended, or when it carried none. */
+  recall(): MemoryRecallCapture | undefined {
+    return this.memoryRecall;
+  }
+
+  /** The items shown on a turn with text capture, when any reached the model. */
+  shown(): MemoryShownItem[] | undefined {
+    return this.memoryShown;
+  }
+
+  /** Records the promise of the turn's memory writes, when the turn hands its sides to the memory provider. */
+  wrote(record: Promise<MemoryWriteRecord>): void {
+    this.memoryWrite = record;
+  }
+
+  /**
+   * The record of the turn's memory writes: the promise the turn recorded, which never rejects, or a record with no
+   * entry for a turn that handed nothing to the memory provider (it failed, was stopped, or a guard replaced it).
+   */
+  written(): Promise<MemoryWriteRecord> {
+    return this.memoryWrite ?? Promise.resolve(emptyMemoryWriteRecord());
+  }
+
+  /** The history the turn's requests left out, from the GMI's output that ended the turn; undefined when they left none out. */
+  omittedHistory(): PromptHistoryOmission | undefined {
+    return this.historyOmitted;
+  }
+
+  /**
+   * Records what the turn's input guards decided: their report, which the result carries, and, when they replaced the
+   * turn, the reply that takes its place with no model call.
+   */
+  guarded(report: TextGuardrailReport | undefined, replacement?: string): void {
+    this.inputGuards = { report, ...(replacement !== undefined ? { replacement } : {}) };
+  }
+
+  /** Whether the turn carried `guards`, and the report they made. */
+  guards(): { report: TextGuardrailReport | undefined } | undefined {
+    return this.inputGuards ? { report: this.inputGuards.report } : undefined;
   }
 
   /** Marks the turn failed by a thrown error (the turn's generator itself threw). An ERROR chunk already seen wins. */
@@ -149,7 +252,7 @@ export class GmiTurnFolder {
       message: error instanceof Error ? error.message : String(error),
       details: error instanceof GMIError ? error.details : undefined,
     };
-    this.options.onFailure?.();
+    this.options.onFailure?.(this.committed);
   }
 
   /**
@@ -185,20 +288,46 @@ export class GmiTurnFolder {
     return this.overrides.get(step.stepIndex) ?? step.text;
   }
 
-  /** The latest step that produced text, streamText's rule. */
+  /** The latest step that produced text, streamText's rule; the input guards' replacement for a turn they replaced. */
   text(): string {
     for (let i = this.steps.length - 1; i >= 0; i--) {
       const t = this.stepText(this.steps[i]);
       if (t) return t;
     }
-    return '';
+    return this.inputGuards?.replacement ?? '';
   }
 
-  /** Each step's usage once, plus every billed failed attempt. */
+  /**
+   * The model's refusal message when the last step refused (possibly the empty string), else undefined: the
+   * `refusal` that `generateText` and `streamText` report. Read from the step's `refused` flag.
+   */
+  refusal(): string | undefined {
+    const last = this.steps.at(-1);
+    return last?.refused === true ? last.refusal ?? '' : undefined;
+  }
+
+  /**
+   * The text a result reports: a refused last step's own text (the hook's replacement, else the step's text, never
+   * its lifted value, which is no answer), as generateText keeps only the text written beside the refusal in the
+   * same reply; else {@link text}.
+   */
+  replyText(): string {
+    const last = this.steps.at(-1);
+    return last?.refused === true ? this.overrides.get(last.stepIndex) ?? last.text : this.text();
+  }
+
+  /** Each step's usage in this attempt, plus its billed provider failures. */
   usage(): TokenUsage {
     const total = emptyUsage();
     for (const step of this.steps) addModelUsage(total, step.usage);
     for (const attempt of this.failed) addTokenUsage(total, attempt.usage);
+    return total;
+  }
+
+  /** The whole turn's usage, including completed schema attempts. */
+  totalUsage(): TokenUsage {
+    const total = this.usage();
+    addTokenUsage(total, this.priorUsage);
     return total;
   }
 
@@ -260,13 +389,14 @@ export class GmiTurnFolder {
 
   /**
    * The turn as `generateText` reports a run: provider, model and response
-   * metadata from the last step, the text, the usage, the tool calls and the
-   * finish reason.
+   * metadata from the last step, the text, the refusal message when the last
+   * step refused, the usage, the tool calls and the finish reason.
    *
    * @param transcriptDelta - The messages the turn added to the session store.
    */
   toGenerateTextResult(transcriptDelta?: SessionTranscriptMessage[]): GenerateTextResult {
     const last = this.steps.at(-1);
+    const refusal = this.refusal();
     return {
       provider: last?.providerId ?? '',
       model: last?.modelId ?? '',
@@ -274,22 +404,27 @@ export class GmiTurnFolder {
       ...(last?.serviceTier ? { serviceTier: last.serviceTier } : {}),
       ...(this.options.cacheDiagnostics ? { providerMessageId: this.providerMessageId() } : {}),
       ...(last?.cacheDiagnostics !== undefined ? { cacheDiagnostics: last.cacheDiagnostics as GenerateTextResult['cacheDiagnostics'] } : {}),
-      text: this.text(),
+      text: this.replyText(),
+      ...(refusal !== undefined ? { refusal } : {}),
       usage: this.usage(),
       toolCalls: this.toolCalls(),
       finishReason: this.finishReason(),
       ...(transcriptDelta ? { transcriptDelta } : {}),
+      ...(this.memoryRecall ? { memoryRecall: this.memoryRecall } : {}),
+      ...(this.memoryShown ? { memoryShown: this.memoryShown } : {}),
+      ...(this.historyOmitted ? { historyOmitted: this.historyOmitted } : {}),
+      ...(this.inputGuards ? { guardReport: this.inputGuards.report } : {}),
     };
   }
 }
 
 interface Deferred<T> {
   promise: Promise<T>;
-  resolve: (value: T) => void;
+  resolve: (value: T | PromiseLike<T>) => void;
 }
 
 function deferred<T>(): Deferred<T> {
-  let resolve!: (value: T) => void;
+  let resolve!: (value: T | PromiseLike<T>) => void;
   const promise = new Promise<T>((r) => {
     resolve = r;
   });
@@ -316,6 +451,15 @@ export interface GmiStreamOptions {
    * turn's failure is recorded (`GmiTurnFolderOptions.onFailure`).
    */
   stoppedBy?: () => Error | undefined;
+  /** True when the turn carries `guards`: the result then has `guardReport`, which resolves when the turn ends. */
+  guarded?: boolean;
+  /** True when the host opted in to the stream result's `memoryShown` promise. */
+  captureMemoryText?: boolean;
+  /**
+   * True for a session turn whose memory provider observes it: the result then has `memoryWrite`, which settles once
+   * the turn has ended and its memory writes have.
+   */
+  observed?: boolean;
 }
 
 /**
@@ -331,8 +475,16 @@ export interface GmiStreamOptions {
  * TEXT_DELTA to `text`, TOOL_CALL_REQUEST to `tool-call`, TOOL_RESULT to
  * `tool-result` and ERROR (or a thrown error) to a final `error` part, whose
  * error is `options.stoppedBy`'s when it gives one. `text`
- * is the latest step's text; after an error it is the text the failed step
- * delivered, as streamText resolves it.
+ * is the latest step's text (a refused last step's own text); after an error it is the text the failed step
+ * delivered, as streamText resolves it. `refusal` is the refused last step's message, undefined when the last step
+ * did not refuse or the turn ended on an error. `memoryRecall` is the recall capture of
+ * the GMI's output that ended the turn (`GmiTurnFolder.finish`), undefined when
+ * the turn stopped before it returned one; `historyOmitted` is that output's
+ * report of the history the turn's requests left out, undefined likewise or
+ * when they left none out. With `options.observed`, `memoryWrite` is the
+ * record of the turn's memory writes (`GmiTurnFolder.written`), which settles
+ * after the turn has ended and the writes have, with no entry for a turn that
+ * failed or was stopped.
  *
  * @param turn - The turn's chunks.
  * @param options - A caller-owned folder; see {@link GmiStreamOptions}.
@@ -362,6 +514,7 @@ export function streamFromGmiTurn(turn: AsyncIterable<GMIOutputChunk>, options: 
   };
   const p = {
     text: deferred<string>(),
+    refusal: deferred<string | undefined>(),
     usage: deferred<TokenUsage>(),
     toolCalls: deferred<ToolCallRecord[]>(),
     provider: deferred<string>(),
@@ -371,6 +524,11 @@ export function streamFromGmiTurn(turn: AsyncIterable<GMIOutputChunk>, options: 
     serviceTier: deferred<string | undefined>(),
     cacheDiagnostics: deferred<Awaited<StreamTextResult['cacheDiagnostics']>>(),
     providerMessageId: deferred<string | null>(),
+    memoryRecall: deferred<MemoryRecallCapture | undefined>(),
+    memoryShown: options.captureMemoryText ? deferred<MemoryShownItem[]>() : undefined,
+    historyOmitted: deferred<PromptHistoryOmission | undefined>(),
+    guardReport: deferred<TextGuardrailReport | undefined>(),
+    memoryWrite: deferred<MemoryWriteRecord>(),
   };
   // Provider and model resolve once the turn's model call is routed, as streamText's do.
   folder.onRoute(({ providerId, modelId }) => {
@@ -416,7 +574,9 @@ export function streamFromGmiTurn(turn: AsyncIterable<GMIOutputChunk>, options: 
       parts.push({ type: 'error', error: options.stoppedBy?.() ?? (error instanceof Error ? error : new Error(String(error))) });
     } finally {
       const last = folder.steps.at(-1);
-      p.text.resolve(folder.error() && stepDelivered ? stepDelivered : folder.text());
+      p.text.resolve(folder.error() && stepDelivered ? stepDelivered : folder.replyText());
+      // As streamText's: the last step's refusal message, undefined when the turn ended on an error.
+      p.refusal.resolve(folder.error() ? undefined : folder.refusal());
       p.usage.resolve(folder.usage());
       p.toolCalls.resolve(folder.toolCalls());
       // Already resolved when the turn was routed; '' when it failed before routing.
@@ -427,6 +587,13 @@ export function streamFromGmiTurn(turn: AsyncIterable<GMIOutputChunk>, options: 
       p.serviceTier.resolve(last?.serviceTier);
       p.cacheDiagnostics.resolve((last?.cacheDiagnostics as Awaited<StreamTextResult['cacheDiagnostics']> | undefined) ?? null);
       p.providerMessageId.resolve(folder.providerMessageId());
+      // The GMI's output reaches the folder when its generator returns, before the turn's chunks end.
+      p.memoryRecall.resolve(folder.recall());
+      p.memoryShown?.resolve(folder.shown() ?? []);
+      p.historyOmitted.resolve(folder.omittedHistory());
+      p.guardReport.resolve(folder.guards()?.report);
+      // The turn handed its sides to the memory provider before its chunks ended; the record settles when they do.
+      p.memoryWrite.resolve(folder.written());
       done = true;
       wake();
     }
@@ -458,6 +625,7 @@ export function streamFromGmiTurn(turn: AsyncIterable<GMIOutputChunk>, options: 
     textStream: replay(texts),
     fullStream: replay(parts),
     text: p.text.promise,
+    refusal: p.refusal.promise,
     usage: p.usage.promise,
     toolCalls: p.toolCalls.promise,
     provider: p.provider.promise,
@@ -467,5 +635,10 @@ export function streamFromGmiTurn(turn: AsyncIterable<GMIOutputChunk>, options: 
     serviceTier: p.serviceTier.promise,
     cacheDiagnostics: p.cacheDiagnostics.promise,
     providerMessageId: p.providerMessageId.promise,
+    memoryRecall: p.memoryRecall.promise,
+    ...(p.memoryShown ? { memoryShown: p.memoryShown.promise } : {}),
+    historyOmitted: p.historyOmitted.promise,
+    ...(options.guarded ? { guardReport: p.guardReport.promise } : {}),
+    ...(options.observed ? { memoryWrite: p.memoryWrite.promise } : {}),
   };
 }

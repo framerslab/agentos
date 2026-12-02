@@ -21,6 +21,15 @@ export type {
   MetadataValue,
   MetadataFieldCondition,
   MetadataScalarValue,
+  LexicalGroupItem,
+  LexicalGroupKey,
+  LexicalGroupRow,
+  LexicalGroupSearchOptions,
+  LexicalGroupSearchResult,
+  LexicalMatchKind,
+  PassagePatch,
+  SourcePassageRow,
+  StoredVector,
 } from './IVectorStore.js';
 
 export type {

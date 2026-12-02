@@ -11,12 +11,14 @@ vi.mock('../../core/llm/providers/implementations/AnthropicProvider', async () =
 import { z } from 'zod';
 import { agent, type AgentOptions } from '../agent';
 import { DEFAULT_COT_INSTRUCTION } from '../generateText';
+import { MEMORY_RECALL_SYSTEM_LINE } from '../runtime/memoryDataBlock';
 import { reply, script } from './helpers/stubProviders';
 import { ObjectGenerationError } from '../generateObject';
 import { setGlobalLlmObserver, type LlmUsageEvent } from '../observers';
 import { globalLLMProviderHealth } from '../../core/safety/LLMProviderHealthRegistry';
 import { GMIErrorCode } from '../../core/utils/errors';
 import { clearProviderPriority, setProviderPriority } from '../runtime/provider-priority';
+import type { SessionTranscriptMessage } from '../sessionTranscript';
 
 let n = 0;
 const key = () => `k-session-${++n}`;
@@ -50,6 +52,20 @@ afterEach(() => {
 });
 
 describe("agent({ runtime: 'gmi' }) sessions", () => {
+  it('a send or a stream whose guards name no stages is refused before any turn: the GMI path enforces the input stage alone', async () => {
+    const k = key(); script('openai', k, { replies: [reply.text('Unguarded.')] });
+    const a = agent({ ...base(k), instructions: 'Be brief.' });
+    const s = a.session('guarded');
+    const guards = { services: [], context: { userId: 'u1', sessionId: 'guarded' } };
+    await expect(s.send('hi', { guards })).rejects.toThrow("the per-call option 'guards' is not supported on the GMI path");
+    expect(() => s.stream('hi', { guards })).toThrow("the per-call option 'guards' is not supported on the GMI path");
+    expect(() => a.stream('hi', { guards })).toThrow("the per-call option 'guards' is not supported on the GMI path");
+    expect(s.messages()).toEqual([]);
+    // the session still serves a turn without them
+    await expect(s.send('hi')).resolves.toMatchObject({ text: 'Unguarded.' });
+    await a.close();
+  });
+
   it('send returns the reply with stop, usage from the trailing chunk and the provider', async () => {
     const k = key(); script('openai', k, { replies: [reply.text('Hello there.')] });
     const a = agent({ ...base(k), name: 'Greeter', instructions: 'Be brief.' });
@@ -204,6 +220,23 @@ describe("agent({ runtime: 'gmi' }) sessions", () => {
     expect(s.seen[0].options.responseFormat).toBeTruthy();
   });
 
+  it('a structured send on OpenAI is sent its optional fields required and nullable, and reads the nulls the model writes for them as absent', async () => {
+    const answer = '{"text":"Hello","speaker":null,"imageUrl":null,"transition":null}';
+    const k = key(); const s = script('openai', k, { replies: [reply.text(answer)] });
+    const schema = z.object({
+      text: z.string().min(1),
+      speaker: z.string().min(1).optional(),
+      imageUrl: z.string().min(1).optional(),
+      transition: z.object({ kind: z.enum(['cut', 'fade']), durationMs: z.number().min(150) }).optional(),
+    });
+    const r = await agent(base(k)).session('s').send('frame?', { responseSchema: schema, schemaName: 'frame' });
+    expect(r.object).toEqual({ text: 'Hello' });
+    const strict = (s.seen[0].options.responseFormat as { json_schema: { schema: any } }).json_schema.schema;
+    expect(strict.required).toEqual(['text', 'speaker', 'imageUrl', 'transition']);
+    expect(strict.properties.speaker).toEqual({ type: ['string', 'null'] });
+    expect(strict.properties.transition.anyOf[1]).toEqual({ type: 'null' });
+  });
+
   it('a structured send on an Anthropic model that takes a forced tool: the schema tool call becomes the object; preamble text stays text', async () => {
     const k = key(); const s = script('anthropic', k, { replies: [reply.schemaTool('answer', { city: 'Lyon' }, 'Here you go.')] });
     const session = agent({ ...base(k), provider: 'anthropic', model: 'claude-x' }).session('s');
@@ -283,6 +316,85 @@ describe("agent({ runtime: 'gmi' }) sessions", () => {
     } finally {
       setGlobalLlmObserver(null);
     }
+  });
+
+  it.each([
+    { name: 'beside JSON that matches the schema', content: '{"city":"Lyon"}' },
+    { name: 'with no text', content: null },
+  ])('a structured send the model refused ($name) rejects naming the refusal, keeps nothing and asks for no repair', async ({ content }) => {
+    // OpenAI's refusal field on the final chunk; the JSON beside it is no answer to parse.
+    const chunk = { id: 'stub', object: 'chat.completion.chunk', created: 0, modelId: 'stub-model' };
+    const refused = [
+      ...(content ? [{ ...chunk, choices: [], responseTextDelta: content }] : []),
+      {
+        ...chunk,
+        isFinal: true,
+        choices: [{ index: 0, message: { role: 'assistant', content }, finishReason: 'stop', refusal: "I'm sorry, I cannot assist with that request." }],
+        usage: { promptTokens: 12, completionTokens: 11, totalTokens: 23 },
+      },
+    ];
+    const k = key(); const s = script('openai', k, { replies: [refused] });
+    const session = agent(base(k)).session('s');
+    const error = await session
+      .send('where?', { responseSchema: z.object({ city: z.string() }) })
+      .then(() => undefined, (e: unknown) => e);
+    expect(error).toBeInstanceOf(ObjectGenerationError);
+    expect((error as ObjectGenerationError).message).toContain('the model refused the request');
+    expect(session.messages()).toEqual([]);
+    expect(s.seen).toHaveLength(1);
+  });
+
+  it('a structured send whose first step was refused after whole tool calls rejects though a later step answers the schema', async () => {
+    // A provider that sends the calls on a chunk before the final one: the GMI takes them before the refusal arrives,
+    // the tool round runs and a second step answers. The refused step still ends the send.
+    const chunk = { id: 'stub', object: 'chat.completion.chunk', created: 0, modelId: 'stub-model' };
+    const callsThenRefusal = [
+      { ...chunk, choices: [{ index: 0, message: { role: 'assistant', content: null, tool_calls: [{ id: 'c1', type: 'function', function: { name: 'lookup', arguments: '{}' } }] }, finishReason: null }] },
+      { ...chunk, isFinal: true, choices: [{ index: 0, message: { role: 'assistant', content: null }, finishReason: 'stop', refusal: 'No.' }], usage: { promptTokens: 12, completionTokens: 2, totalTokens: 14 } },
+    ];
+    const k = key(); const s = script('openai', k, { replies: [callsThenRefusal, reply.text('{"city":"Lyon"}')] });
+    const session = agent(base(k, { tools: [lookupTool(async () => ({ success: true, output: 'x' }))] })).session('s');
+    const error = await session
+      .send('where?', { responseSchema: z.object({ city: z.string() }) })
+      .then((value: unknown) => value, (e: unknown) => e);
+    expect(s.seen).toHaveLength(2);
+    expect(error).toBeInstanceOf(ObjectGenerationError);
+    expect(error).toMatchObject({ refusal: 'No.', message: 'session.send: the model refused the request instead of writing the object' });
+    expect(session.messages()).toEqual([]);
+  });
+
+  it('a send whose last step refused after a tool step returns that step\'s own text beside the refusal, not the earlier step\'s', async () => {
+    const chunk = { id: 'stub', object: 'chat.completion.chunk', created: 0, modelId: 'stub-model' };
+    const refused = [
+      { ...chunk, isFinal: true, choices: [{ index: 0, message: { role: 'assistant', content: null }, finishReason: 'stop', refusal: "I can't help with that." }], usage: { promptTokens: 12, completionTokens: 6, totalTokens: 18 } },
+    ];
+    const k = key(); script('openai', k, { replies: [reply.tools([{ id: 'c1', name: 'lookup', args: { q: 'room' } }], 'Let me check.'), refused] });
+    const r = await agent(base(k, { tools: [lookupTool(async () => ({ success: true, output: 'room 4' }))] })).session('s').send('book the room');
+    expect(r).toMatchObject({ text: '', refusal: "I can't help with that.", finishReason: 'stop' });
+  });
+
+  it('a stream the model refused resolves its refusal message beside empty text, as send() returns it', async () => {
+    const chunk = { id: 'stub', object: 'chat.completion.chunk', created: 0, modelId: 'stub-model' };
+    const refusal = "I'm sorry, I cannot assist with that request.";
+    const refused = () => [
+      { ...chunk, choices: [], refusalDelta: "I'm sorry, " },
+      { ...chunk, choices: [], refusalDelta: 'I cannot assist with that request.' },
+      { ...chunk, isFinal: true, choices: [{ index: 0, message: { role: 'assistant', content: null }, finishReason: 'stop', refusal }], usage: { promptTokens: 12, completionTokens: 11, totalTokens: 23 } },
+    ];
+    const k = key(); script('openai', k, { replies: [refused(), refused(), reply.text('Plain.')] });
+    const a = agent(base(k));
+    const session = a.session('s');
+    const streamed = session.stream('plan my week');
+    expect(await streamed.text).toBe('');
+    expect(await streamed.finishReason).toBe('stop');
+    expect(await streamed.refusal).toBe(refusal);
+    // The agent's own stream reports it the same way, and a turn the model answered resolves no refusal.
+    const direct = a.stream('plan my week');
+    expect(await direct.refusal).toBe(refusal);
+    const plain = session.stream('hi');
+    expect(await plain.text).toBe('Plain.');
+    expect(await plain.refusal).toBeUndefined();
+    await a.close();
   });
 
   it('a structured send stopped at maxTokens whose JSON parses but misses a required field rejects naming the cut-off, not a schema mismatch', async () => {
@@ -433,6 +545,41 @@ describe("agent({ runtime: 'gmi' }) sessions", () => {
     session.clear();
     await session.send('what is the code word?');
     expect(JSON.stringify(s.seen[1].messages)).not.toContain('heron');
+  });
+
+  it("reseed() refuses a row whose role the session does not carry, naming its index and role, and the history stays as it was", async () => {
+    const k = key(); const s = script('openai', k, { replies: [reply.text('One.'), reply.text('Two.')] });
+    const session = agent(base(k)).session('s');
+    await session.send('first');
+    const before = session.messages();
+    expect(() => session.reseed([{ role: 'system', content: 'x' } as never, { role: 'user', content: 'hi' }])).toThrow(
+      /^reseed rejected: .*\bindex 0\b.*'system'/,
+    );
+    expect(session.messages()).toEqual(before);
+    await session.send('second');
+    // The refused row reaches the model in no form: not as the agent's own reply, not as any message.
+    const sent = s.seen[1].messages.filter((m) => m.role !== 'system');
+    expect(sent.map((m) => [m.role, m.content])).toEqual([['user', 'first'], ['assistant', 'One.'], ['user', 'second']]);
+    expect(s.seen[1].messages.some((m) => m.content === 'x')).toBe(false);
+  });
+
+  it('reseed() takes user, assistant and paired tool rows, and the next request carries them', async () => {
+    const k = key(); const s = script('openai', k, { replies: [reply.text('Glad to help.')] });
+    const session = agent(base(k, { tools: [lookupTool(async () => ({ success: true, output: { found: 'x' } }))] })).session('s');
+    const snapshot: SessionTranscriptMessage[] = [
+      { role: 'user', content: 'find x' },
+      { role: 'assistant', content: 'Let me check.', tool_calls: [{ id: 'c1', type: 'function', function: { name: 'lookup', arguments: '{"q":"x"}' } }] },
+      { role: 'tool', tool_call_id: 'c1', content: '{"found":"x"}' },
+      { role: 'assistant', content: 'Found x.' },
+    ];
+    session.reseed(snapshot);
+    expect(session.messages()).toEqual(snapshot);
+    await session.send('thanks');
+    const sent = s.seen[0].messages.filter((m) => m.role !== 'system');
+    expect(sent.map((m) => m.role)).toEqual(['user', 'assistant', 'tool', 'assistant', 'user']);
+    expect(sent[1].tool_calls?.[0]?.id).toBe('c1');
+    expect(sent[2].tool_call_id).toBe('c1');
+    expect(sent.map((m) => m.content)).toEqual(['find x', 'Let me check.', '{"found":"x"}', 'Found x.', 'thanks']);
   });
 
   it('two concurrent sends on one session run one after the other', async () => {
@@ -684,15 +831,26 @@ describe("agent({ runtime: 'gmi' }) sessions", () => {
     expect(session.messages().at(-1)).toMatchObject({ role: 'assistant', content: 'RAW TEXT' });
   });
 
-  it("memoryProvider: getContext text is its own system message after the agent's, observe runs for both sides", async () => {
+  it("memoryProvider: getContext text is a data block in a user message before the turn's, observe runs for both sides", async () => {
     const k = key(); const s = script('openai', k, { replies: [reply.text('Done.')] });
     const getContext = vi.fn(async (_text: string) => ({ contextText: 'RECALL: likes tea' }));
     const observe = vi.fn(async (_role: string, _text: string) => undefined);
     await agent(base(k, { instructions: 'Be brief.', memoryProvider: { getContext, observe } })).session('s').send('hi');
     expect(getContext).toHaveBeenCalledTimes(1);
-    expect(s.seen[0].messages.filter((m) => m.role === 'system').map((m) => m.content)).toEqual(['Be brief.', 'RECALL: likes tea']);
+    const messages = s.seen[0].messages;
+    expect(messages.filter((m) => m.role === 'system').map((m) => m.content)).toEqual([`Be brief.\n\n${MEMORY_RECALL_SYSTEM_LINE}`]);
+    const turnIndex = messages.map((m) => m.role).lastIndexOf('user');
+    expect(String(messages[turnIndex].content)).toContain('hi');
+    const block = messages[turnIndex - 1];
+    expect(block.role).toBe('user');
+    const raw = String(block.content);
+    expect(raw.startsWith('<memory_recall>') && raw.endsWith('</memory_recall>')).toBe(true);
+    expect(JSON.parse(raw.slice('<memory_recall>'.length, -'</memory_recall>'.length)).items).toEqual([{ text: 'RECALL:^likes^tea' }]);
     await vi.waitFor(() => expect(observe).toHaveBeenCalledTimes(2));
-    expect(observe.mock.calls).toEqual([['user', 'hi'], ['assistant', 'Done.']]);
+    expect(observe.mock.calls).toEqual([
+      ['user', 'hi', expect.objectContaining({ sessionId: 's' })],
+      ['assistant', 'Done.', expect.objectContaining({ sessionId: 's' })],
+    ]);
   });
 
   it('onFallback hears the move to a fallback hop, and one that throws does not fail that hop', async () => {
@@ -826,6 +984,36 @@ describe("agent({ runtime: 'gmi' }) resolves the model and builds memory on firs
     await a.session('carol-1').close();
     await a.session('carol-2', { userId: 'carol' }).send(QUESTION);
     expect(JSON.stringify(s.seen[3].messages)).toContain('vault');
+    await a.close();
+  });
+
+  it('two sessions opened with an anonymous user id share no memory: an anonymous id names no user', async () => {
+    const k = key(); const emb = key();
+    const s = script('openai', k, { replies: [reply.text('Noted.'), reply.text('No idea.')] });
+    script('openai', emb);
+    vi.stubEnv('OPENAI_API_KEY', emb);
+    const a = agent(base(k, plainMemory()));
+
+    await a.session('kiosk-a', { userId: 'anonymous' }).send(FACT);
+    await a.session('kiosk-b', { userId: 'anonymous' }).send(QUESTION);
+    expect(JSON.stringify(s.seen[1].messages)).not.toContain('vault');
+    await a.close();
+  });
+
+  it("an id the agent's learning.anonymousUserIds names is no user either: two sessions opened with it share no memory", async () => {
+    vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    const k = key(); const emb = key();
+    const s = script('openai', k, { replies: Array.from({ length: 6 }, () => reply.text('Noted.')) });
+    script('openai', emb);
+    vi.stubEnv('OPENAI_API_KEY', emb);
+    const a = agent(base(k, { ...plainMemory(), learning: { anonymousUserIds: ['kiosk'] } }));
+
+    await a.session('kiosk-a', { userId: 'kiosk' }).send(FACT);
+    const before = s.seen.length;
+    await a.session('kiosk-b', { userId: 'kiosk' }).send(QUESTION);
+    const asked = s.seen.slice(before).filter((call) => JSON.stringify(call.messages).includes(QUESTION));
+    expect(asked.length).toBeGreaterThan(0);
+    for (const call of asked) expect(JSON.stringify(call.messages)).not.toContain('vault');
     await a.close();
   });
 

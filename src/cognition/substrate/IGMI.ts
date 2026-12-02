@@ -22,6 +22,7 @@ import type { ChatMessage, ModelUsage, ThinkingBlock } from '../../core/llm/prov
 import type { HexacoTraitValues } from './personas/hexaco';
 import type { ILearnerSession } from '../learning/types.js';
 import type { AgencyLaunchFrame } from '../../api/runtime/agencyLaunch/types';
+import type { SoulTurnMemory } from './soulTurnMemory';
 
 /**
  * Defines the possible moods a GMI can be in, influencing its behavior and responses.
@@ -61,6 +62,8 @@ export enum GMIPrimeState {
  */
 export interface UserContext {
   userId: string;
+  /** The subject the turn's conversation memory is keyed by: the session's user, else the session. Set by `agent()` and `gmi()`. */
+  memorySubject?: { kind: 'user' | 'session'; id: string };
   skillLevel?: string;
   preferences?: Record<string, any>;
   pastInteractionSummary?: string;
@@ -169,6 +172,17 @@ export interface GMIToolResultOptions {
   preferredModelId?: string;
   /** The provider the continuation's model calls go to, with `preferredModelId`. */
   preferredProviderId?: string;
+  /**
+   * The note the continuation's requests carry: the host's note of the turn it continues (`AgentOSInput.applicationNote`).
+   * Unset, they carry none.
+   */
+  applicationNote?: string;
+  /**
+   * The time the turn it continues was said (that turn's `GMITurnInput.metadata.turnTime`), in Unix milliseconds: the
+   * continuation's reply is filed at it, so one turn's memories carry one time. The GMI keeps no turn's time between
+   * calls; unset, the reply is filed now.
+   */
+  turnTime?: number;
 }
 
 /**
@@ -215,6 +229,15 @@ export interface CostAggregator {
     promptTokens: number;
     completionTokens: number;
     totalCostUSD?: number;
+    /**
+     * Prompt-cache counts summed over the turn's billed model steps, each only when a provider reported it (a
+     * reported zero is kept; a count no step reported is absent): prompt tokens read from the cache, written to it,
+     * of those writes the ones with the longer lifetime, and all input tokens with the cached ones included.
+     */
+    cacheReadTokens?: number;
+    cacheCreationTokens?: number;
+    cacheCreationExtendedTokens?: number;
+    inclusiveInputTokens?: number;
     breakdown?: Array<{
         providerId: string;
         modelId: string;
@@ -235,6 +258,8 @@ export interface GMIModelCallContext {
   hop: number;
   providerId: string;
   modelId: string;
+  /** The validation feedback that prompted this model step, on a schema repair. @internal */
+  schemaRepairPrompt?: string;
   /** The attempt's prompt, system messages included. A copy: return the messages to send instead. */
   messages: ChatMessage[];
 }
@@ -343,9 +368,21 @@ export interface GMITurnInput {
      */
     providerUserId?: string | null;
     /**
+     * True when no request of the turn may carry the user's id: the user's message is recorded with no `name`, which
+     * would be its `userId` and which OpenAI's Chat Completions API receives with the message. A souled agent on the GMI
+     * runtime sets it unless its host opts in to sending the end user's id (`sendUserIdToProvider`), with
+     * `providerUserId: null`.
+     */
+    withholdUserId?: boolean;
+    /**
      * The ids the turn's cognitive memory files and recalls traces under, in
      * place of the turn's `userId` and `sessionId` (the session also stands in
-     * for the conversation when no `conversationId` is given). Tools, the user
+     * for the conversation when no `conversationId` is given). Where no
+     * learning layer gives the turn's scope ids, the session's key within the
+     * `user` scope is written in the session form (a leading `/`) and the
+     * user's in the plain form (`/`, `%` and `:` percent-encoded), so a
+     * session id that equals another person's user id names another key, and
+     * the turn reads those two keys alone in that scope. Tools, the user
      * context and the reasoning trace keep the turn's own ids. Unset, memory
      * uses the turn's ids.
      */
@@ -355,6 +392,34 @@ export interface GMITurnInput {
      * their own session id, which is no user's. A learning layer reads such a turn's user as `null`.
      */
     noTurnUser?: boolean;
+    /** Checks a completed reply after the host's generation hook, before the turn commits. @internal */
+    onTurnReply?: (canRepair: boolean) =>
+      | { kind: 'accepted'; text: string }
+      | { kind: 'repair'; text: string; prompt: string }
+      | { kind: 'rejected' };
+    /** Called at the GMI's commit point, before after-turn work starts. @internal */
+    onTurnCommitted?: () => void;
+    /**
+     * A souled agent's view of its memory rules for this turn (`souledAgent()` on the GMI runtime): the GMI asks for the
+     * turn's answer once, before it scores the user's message for sentiment, and skips the analysis when the answer
+     * says so, as it does for a subject whose id no memory key can be built from. A tool continuation keeps the answer
+     * of the turn it continues. Internal.
+     *
+     * @internal
+     */
+    soulMemory?: SoulTurnMemory;
+    /**
+     * The time this turn's words were said, in Unix milliseconds (a session's `send()` and `stream()` set it from
+     * their `at`). The GMI's cognitive memory recalls at it before the turn's first model call, dates the memory block's
+     * lines from it (a fallback hop's block too), and files the turn's two sides at it: their `createdAt`,
+     * `provenance.sourceTimestamp` and first `lastAccessedAt`. Unset, the turn runs now. The memory manager refuses a
+     * value that is not a whole number of milliseconds after the epoch and no more than a day after the wall clock; the
+     * turn's recall and filing then trace the failure and go on without memory. A tool continuation through
+     * `handleToolResult()` or `handleToolResults()` files its reply at the time its options name
+     * ({@link GMIToolResultOptions.turnTime}), since the GMI keeps no turn's time between calls. It is not
+     * {@link GMITurnInput.timestamp}, which the GMI does not read.
+     */
+    turnTime?: number;
     /**
      * The launched team this turn's GMI sits in (`launch_agency`): the launch, the seat's role and the team's level.
      * The GMI hands each tool call of the turn a frozen copy in `sessionData.agencyLaunch`, where a launch from that
@@ -427,6 +492,13 @@ export enum GMIOutputChunkType {
    */
   RAG_SOURCES_AVAILABLE = 'rag_sources_available',
   /**
+   * Emitted once a user turn's memory block is assembled, only when the
+   * memory manager's `recall.capture` is `'metadata+stream'`. The chunk
+   * content is `{ memorySources: MemoryRecallCapture }`: ids, ranks, scores,
+   * counts and timings, never a memory's text or the query's.
+   */
+  MEMORY_SOURCES_AVAILABLE = 'memory_sources_available',
+  /**
    * One per model step that completes: the step's text, finish reason, provider, model, hop and usage.
    * A step that fails emits none: a USAGE_UPDATE with `metadata.attemptFailed: true` reports what it was
    * billed, when the provider reported that, and the turn's ERROR chunk follows. Content: StepFinishedChunkPayload.
@@ -482,6 +554,17 @@ export interface StepFinishedChunkPayload {
    * here: it stays the step's text, with the step's own finish reason.
    */
   structuredOutput?: unknown;
+  /**
+   * Set when the step's answer held the model's refusal (a provider refusal field, such as OpenAI's `refusal`). Its
+   * `text` and `structuredOutput` are then no answer. Read this flag to tell a refused step; {@link refusal} holds
+   * the message.
+   */
+  refused?: true;
+  /**
+   * The model's refusal message, possibly the empty string: set on a step marked {@link refused}, and only there.
+   * The GMI writes both from one value, so they never disagree.
+   */
+  refusal?: string;
   /** The step's extended-thinking blocks (Anthropic), so a session store can replay the step. */
   thinkingBlocks?: ThinkingBlock[];
 }
@@ -573,8 +656,37 @@ export interface GMIOutput {
      * the same sources the model saw.
      */
     ragSources?: import('../rag/IRetrievalAugmentor.js').RagRetrievedChunk[];
+    /**
+     * The recall capture of the turn, when the GMI assembled a memory block and
+     * the memory manager's `recall.capture` is not `'off'`, on a turn that
+     * fails after the assembly as on one that completes: the record of the last
+     * model hop the turn's prompt was built for (on a completed turn, the hop
+     * that served it), with that hop's `budget` and `delivery`; the assembly's
+     * record when the turn failed before a prompt was built. The
+     * `MEMORY_SOURCES_AVAILABLE` chunk carries the assembly's record. A tool
+     * continuation assembles none and carries none.
+     */
+    memoryRecall?: import('../memory/retrieval/recall/capture.js').MemoryRecallCapture;
+    /** The trace text and attribution included in the serving hop's memory block under `'metadata+text'`; on a failed turn, the hop last tried. */
+    memoryShown?: import('../../api/runtime/memoryWriteRecord.js').MemoryShownItem[];
+    /**
+     * The conversation history the turn's requests left out to fit the prompt engine's history budget: of the
+     * requests that served the turn's steps, the one that left the most messages out (a fallback hop's prompt that
+     * served nothing does not count). Unset when every one of them carried the whole history. Set on a turn that
+     * fails after such a step too.
+     */
+    historyOmitted?: import('../../core/llm/IPromptEngine.js').PromptHistoryOmission;
     /** On a structured turn: the parsed value and its check (see `api/runtime/structuredReply`). */
     structuredOutput?: import('../../api/runtime/structuredReply.js').StructuredReplyOutput;
+    /**
+     * On a turn of a souled agent's mind that carried the agent's view of its memory rules (`metadata.soulMemory`): the
+     * record of the turn's memory writes, one entry for each side that had text. The turn does not wait for it: it
+     * settles once the view has answered for both sides, and never rejects. Unset on any other turn, and on a turn
+     * that failed or stopped before it was filed.
+     *
+     * @internal
+     */
+    memoryWrite?: Promise<import('../../api/runtime/memoryWriteRecord.js').MemoryWriteRecord>;
 }
 
 
@@ -819,6 +931,15 @@ export interface IGMI {
   replaceHistory?(messages: ConversationMessage[]): void;
   /** Empties the conversation history; `GMI` drops what it recorded about its turns, as for `replaceHistory`. */
   clearHistory?(): void;
+  /**
+   * Drops what the GMI holds of the person its session serves, for a deletion of that person: the conversation
+   * history as `clearHistory()` drops it, and whatever else the implementation keeps of the person between turns.
+   * `GMI` also drops its reasoning trace, the input and the retrieved sources of its last turn, the working-memory
+   * slots of its cognitive memory, its sentiment history and events, the user context's `currentSentiment` and the
+   * memory imprints its metaprompts wrote, and no metaprompt queued or running applies its results. A runtime calls it
+   * between turns, and it rejects when a store it writes to fails.
+   */
+  forgetPerson?(): Promise<void>;
 
   /**
    * Sets the turn a tool continuation goes on with: the session, conversation and organization the continuation runs

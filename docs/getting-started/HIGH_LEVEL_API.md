@@ -34,7 +34,7 @@ import {
 | `embedText()` | Generate embeddings | `await embedText({ input: ['hello'] })` |
 | `agent()` | Multi-turn sessions with history, tools and hooks | `const a = agent({ provider: 'openai' })` |
 | `gmi()` | `agent({ runtime: 'gmi' })`: sessions served by GMIs, with cognitive memory, sentiment tracking and metaprompts per profile | `const a = gmi({ provider: 'openai', cognition: 'full' })` |
-| `souledAgent()` | Soul-file agent whose long-term memory is its `memory/` wiki | `await souledAgent({ provider: 'anthropic', soul: '~/.agentos/agents/aria' })` |
+| `souledAgent()` | Soul-file agent with the operator's `memory/` wiki and memory kept per user | `await souledAgent({ provider: 'anthropic', soul: '~/.agentos/agents/aria' })` |
 | `agency()` | Multi-agent teams | `const team = agency({ agents: {...}, strategy: 'parallel' })` |
 | `probeProviderKey()` | Whether one API key is live, out of credit, rejected or throttled, by its provider's billing probe | `await probeProviderKey({ provider: 'anthropic', apiKey })` |
 
@@ -51,7 +51,7 @@ Two styles for specifying provider and model:
 await generateText({ provider: 'openai', prompt: '...' });
 
 // 2. Provider + explicit model — full control
-await generateText({ provider: 'anthropic', model: 'claude-sonnet-4-5-20250929', prompt: '...' });
+await generateText({ provider: 'anthropic', model: 'claude-sonnet-5-5', prompt: '...' });
 ```
 
 ### Provider Defaults
@@ -62,10 +62,10 @@ for the requested task automatically:
 | Provider                 | Type  | Text default               | Image default                    | Embedding default        | Env var                           |
 | ------------------------ | ----- | -------------------------- | -------------------------------- | ------------------------ | --------------------------------- |
 | `openai`                 | Cloud | `gpt-4o`                   | `gpt-image-2.5-flare`            | `text-embedding-3-small` | `OPENAI_API_KEY`                  |
-| `anthropic`              | Cloud | `claude-sonnet-4-6`        | —                                | —                        | `ANTHROPIC_API_KEY` (`ANTHROPIC_BASE_URL` for another endpoint) |
+| `anthropic`              | Cloud | `claude-sonnet-5-5`        | —                                | —                        | `ANTHROPIC_API_KEY` (`ANTHROPIC_BASE_URL` for another endpoint) |
 | `gemini`                 | Cloud | `gemini-2.5-flash`         | —                                | —                        | `GEMINI_API_KEY`                  |
-| `openrouter`             | Cloud | `openai/gpt-4o`            | —                                | —                        | `OPENROUTER_API_KEY`              |
-| `claude-code-cli`        | Local | `claude-sonnet-4-6`        | —                                | —                        | `which claude`                    |
+| `openrouter`             | Cloud | `openai/gpt-4o-mini`       | —                                | —                        | `OPENROUTER_API_KEY`              |
+| `claude-code-cli`        | Local | `claude-sonnet-5-5`        | —                                | —                        | `which claude`                    |
 | `gemini-cli`             | Local | `gemini-3.5-flash`         | —                                | —                        | `which gemini`                    |
 | `stability`              | Cloud | —                          | `stable-diffusion-xl-1024-v1-0`  | —                        | `STABILITY_API_KEY`               |
 | `replicate`              | Cloud | —                          | `black-forest-labs/flux-1.1-pro` | —                        | `REPLICATE_API_TOKEN`             |
@@ -210,6 +210,119 @@ const totals = await getRecordedAgentOSUsage({ enabled: true, sessionId: 'demo-s
 console.log(totals.totalTokens);
 ```
 
+### A refusal from the model
+
+```ts
+import { generateText } from '@framers/agentos';
+
+const result = await generateText({
+  provider: 'openai',
+  prompt: 'Draft a reply to this message.',
+});
+
+if (result.refusal !== undefined) {
+  console.log(result.refusal); // the model's refusal message
+}
+```
+
+When an OpenAI model refuses a request with a refusal message, `generateText()` returns the message in `refusal`, beside the `finishReason` and the empty `text` such an answer has always come back with: `'stop'`, or `'length'` when the output cap cut the message off. `refusal` is set only when the model refused, so `result.refusal !== undefined` tells a refusal from an empty answer. An explicit refusal with an empty message is a refusal too, its `refusal` the empty string, on both OpenAI endpoints, whole or streamed, and when the output cap cut it. On Chat Completions an empty refusal field beside text or tool calls holds no refusal: the answer is that text or those calls. The call does not throw, and nothing is sent to a fallback provider. `streamText()` sends no text part for it. Its `finishReason` and `refusal` promises settle as the stream is read, as `text` does: once `textStream` or `fullStream` has been read to its end, `await result.refusal` is the message, `await result.finishReason` is `'stop'` (`'length'` when the output cap cut the message off) and `await result.text` is the empty string, also when an earlier tool step streamed text of its own. When the model wrote text beside the refusal message in the same reply, `text` keeps that text on both functions, and `refusal` still says the model refused. A stream that ends inside a refusal message, an empty one included, before the answer's finish ends on an `error` part, with `finishReason` `'error'` and no `refusal`.
+
+A call with tools returns a refusal the same way, in prompt tool mode (`toolMode: 'prompt'`) too. When the model sends tool calls beside its refusal message, the call ends on the refusal with `finishReason` `'stop'`, and those tool calls are not run. A refusal the output cap cut off is a cut answer: `finishReason` is `'length'`, `refusal` holds the piece of the message that came and `text` is empty, in prompt tool mode as well. A result the model did not refuse has no `refusal`. `generateObject()` and an agent's `responseSchema` end on a refusal without asking for a repair: they throw [`ObjectGenerationError`](../orchestration/STRUCTURED_OUTPUT_API.md#errors) with the message in its `refusal`. The usage event of a refused call carries `refused: true` ([a refused call](../observability/OBSERVABILITY.md#a-refused-call)). A GMI session (`runtime: 'gmi'`) returns the refusal message in `refusal` and preserves any text the model wrote beside it in `text`. The refusal message can be empty. On GMI sessions and runtime agency seats, tool calls beside a refusal are skipped and the turn ends on `'stop'`. A structured turn on the full runtime (`processRequest()` with `structuredReply`) ends on a refusal without a repair request too ([structured reply](../features/STRUCTURED_REPLY.md#what-the-turn-does)). [OpenAI](../features/LLM_PROVIDERS.md#openai) describes what the provider reads. Claude's refusal arrives another way: the provider throws an error with code `content_filter` ([Anthropic](../features/LLM_PROVIDERS.md#anthropic)).
+
+The finish reasons are the four they were (`'stop'`, `'length'`, `'tool-calls'`, `'error'`), so code that lists every one of them compiles and runs as it did. A caller that does not read `refusal` sees these differences from the releases before the field:
+
+- **Tool calls beside a refusal are not run.** The call ends there with `'stop'`, in `generateText()`, `streamText()`, a GMI session and a runtime agency seat. Before, the tools ran and the loop went on, acting on a request the model had declined, and the refusal was lost.
+- **`generateObject()` and an agent's `responseSchema` throw at once.** Before, the empty text of a refusal was sent back for repair, and the call threw after the last attempt or returned what a repair attempt wrote. A refusal is the model's answer, not JSON to repair.
+- **A structured turn on the full runtime ends on a refusal.** With `structuredReply`, the turn ends with `GMI_STRUCTURED_OUTPUT_INVALID` and `refused: true` under `onExhausted: 'error'`, or returns `value: null` with `meta.valid: false` under `return_invalid`, with no repair request. Before, the empty text was sent back for repair, and the turn ended as invalid after the last attempt or returned what a repair attempt wrote.
+- **A Chat Completions stream cut inside a refusal message is an error.** Before, a stream that ended inside a refusal, an empty one included, and before its finish chunk read as a finished, empty answer. It ends on the provider's `stream_truncated` error, which goes on to a fallback provider when one is set.
+- **The output guards judge the refusal message.** With `guards` set, a guard that blocks the message stops a call that returned an empty reply before, and the call's usage event and root span say `finishReason` `'error'`. The message is text the model wrote, and it reaches the caller.
+- **`streamText()` resolves `text` empty when its last step is refused.** Before, after a tool step that streamed text, `text` resolved to that earlier text, where `generateText()` returned the empty string.
+- **Prompt tool mode reports a reply the output cap cut off as `'length'`.** Before, it reported `'stop'`, where the native tool loop reported `'length'`.
+- **The usage event and root span of `streamText()` name the reason the call resolved to.** Before, after tool steps and a last step with no text, they said `'tool-calls'` while `finishReason` resolved to another reason.
+
+### OpenAI response storage
+
+```ts
+import { generateObject, generateText } from '@framers/agentos';
+
+await generateText({ provider: 'openai', prompt: 'Summarize this call.', store: false });
+await generateObject({ provider: 'openai', schema, prompt: transcript, store: false });
+```
+
+`store` is sent to OpenAI as `store` on the request body, on `/v1/chat/completions` and `/v1/responses` alike. OpenAI's [migration guide](https://developers.openai.com/api/docs/guides/migrate-to-responses) says "Responses are stored by default. Chat completions are stored by default for new accounts. To disable storage when using either API, set `store: false`." `streamText()` takes it too. Every request the call makes carries the option, which covers each step of the tool loop, the planning request, each attempt of `generateObject()` and a fallback leg to OpenAI. Left out, a chat completion sends no `store` key and a Responses request sends `store: false`. The other providers ignore it, those built on the OpenAI provider (Groq, xAI, Together, Mistral, LiteLLM, MiniMax) included: they leave it out of the request to their own endpoint, since such an endpoint can refuse a field outside its schema (Mistral's chat completion request sets `additionalProperties: false` in its [OpenAPI document](https://docs.mistral.ai/openapi.yaml) and answers "Extra inputs are not permitted"). `customModelParams: { store: false }` reaches such an endpoint, for a gateway known to take the field. `ModelCompletionOptions.store` sets it on a direct `generateCompletion()` call.
+
+### Guards on a call
+
+```ts
+import { GuardrailStopError, generateText } from '@framers/agentos';
+
+const guards = {
+  services: [hardBan, classifier],
+  context: { userId: user.id, sessionId: thread.id, moderation: { surface: 'agent_turn' } },
+};
+
+try {
+  const { text, guardReport } = await generateText({ provider: 'openai', prompt, tools, guards });
+  show(text);
+} catch (error) {
+  if (!(error instanceof GuardrailStopError)) throw error;
+  if (error.code === 'GUARDRAIL_UNAVAILABLE') askToRetry();
+  else if (error.code === 'GUARDRAIL_HELD') queueForReview(error.hold?.reviewCode);
+  else refuse(error.reasonCode);
+}
+```
+
+`guards` enforces a host's guards on the call itself:
+
+| Field | Meaning |
+|---|---|
+| `services` | The guards, in registration order. Each runs as `moderateContent()` runs it: closed unless its config says `failClosed: false`, with a deadline |
+| `context` | The `GuardrailContext` every guard receives. `context.moderation` is checked as `moderateContent()` checks it |
+| `mode` | `enforce` (default) applies every verdict. `dryRun` runs every guard, reports each verdict with `enforced: false` and changes nothing |
+| `stages` | Any of `input`, `toolCalls` and `output`. Default: every stage some guard implements |
+| `output` | `streamText()` only: `hold` (default) or `stream` (see [Guards on a stream](#guards-on-a-stream)) |
+| `timeoutMs` | The deadline of a guard whose config sets none. Default 8000 |
+| `onVerdict` | Called with each stage decision other than an allow, enforced or not. A callback that throws writes `guardrail.verdict_callback_failed`, and the verdict stands |
+
+A `mode` other than `enforce` or `dryRun`, a `services` that is not an array or a `context.moderation` that fails its check is a `TypeError` before any guard runs: `generateText()` rejects with it and `streamText()` yields it as an `error` part.
+
+The guards run in three stages:
+
+- **Input, once, before the first provider request.** The call's own user turn is judged: `prompt`, else the last message when its role is `user`. A call whose messages end on another role has no input stage. The guards with `evaluateInput` read the turn's text and its images (a `data:` URL as its bytes, any other URL as a URL). A `BLOCK` stops the call before any request is made. A `BLOCK` whose evaluation carries a non-empty `replacementText` is the reply instead: no request is made, `text` is that text, `usage` is zero and `transcriptDelta` is empty. A rewrite sends the rewritten text in the turn's place; in multi-part content one text part takes the place of the text parts and the images stay. A text a guard removed (`modifiedText: null`) is sent as an empty turn, never as the original.
+- **Tool calls, each one, in every tool loop.** The guards with `evaluateOutput` and `config.evaluateToolCalls: true` judge each call the model makes, in the native tool loop and the prompt-tool loop of every leg, on the arguments the model sent, before `onBeforeToolExecution` and before any approval gate. A refused call does not run and no hook sees it: the model reads `This tool call was refused by a guardrail.` as its result, with the guard's `reasonCode` when it gave one, and the loop goes on. In `streamText()` a call's `tool-call` part goes out after the guards passed it; a refused call shows as its `tool-result` part alone. A caller's `abortSignal` that fires while the guards are judging ends the call before any hook or tool runs. A hold refuses the call too. A refused tool call is not a stop.
+- **Output, the whole reply, before the caller receives it.** A `BLOCK` stops the call. A `BLOCK` that carries a `replacementText` puts that text in the reply's place, and a rewrite replaces the reply, a rewrite of the reply's streamed pieces by a guard with `evaluateStreamingChunks` included. An empty reply is not judged. A [refusal message](#a-refusal-from-the-model) is text the model wrote, so it is judged as the reply is: a `BLOCK` stops the call, a `replacementText` or a rewrite is what `refusal` holds (the empty string when a rewrite removes the whole message, so the field goes on saying the model refused), and in a dry run it is judged and returned as it came. `streamText()` judges it once the stream has been read to its end, and a stop there is the stream's `error` part. A caller's `abortSignal` that fires while the guards judge the prompt, the reply or a refusal message rejects `generateText()` with the signal's reason; `streamText()` ends with an `error` part that carries it, before any held text goes out, and a refusal message is not delivered after it.
+
+What decides a stage is what decides `moderateContent()`: a rule's `BLOCK`, else a hold, else a closed guard's failure, else a `FLAG`. A screen with `sequential: true` answers first, as it does there.
+
+A stop rejects with `GuardrailStopError`:
+
+| Field | Meaning |
+|---|---|
+| `code` | `GUARDRAIL_BLOCKED` (a rule), `GUARDRAIL_HELD` (held for a person's review; `hold` is set) or `GUARDRAIL_UNAVAILABLE` (nothing but a closed guard that threw, ran late or answered no recognised action decided it) |
+| `stage` | `input`: no request was made. `output`: the reply was withheld |
+| `reasonCode`, `guardrailId`, `hold` | The deciding evaluation's |
+| `report` | The call's report, below |
+| `usage` | What the call had spent, on the output stage |
+
+Its message is one fixed sentence: it holds no guard's reason, no prompt and no reply. The input and output stages run once per call, outside the fallback chain, so a stop is not retried on a fallback provider and does not count against a provider's health.
+
+`result.guardReport`, and `error.report` after a stop:
+
+| Field | Meaning |
+|---|---|
+| `mode` | `enforce` or `dryRun` |
+| `input`, `output` | Each stage's evaluations, as `toModerationEvaluation()` reports them. After a block, `output` holds what every guard that ran answered, the guards before the one that blocked included |
+| `toolCalls` | `{ toolCallId, toolName, evaluations }` for each judged call. `toolCallId` is the call's own number, `tc_<step>_<index>` (the step from 1, the index from 0 in the order the model listed the step's calls), never the provider's or the model's id. `toolName` is the registered tool's name, or `unregistered` when the model named no tool of the call's list |
+| `result` | `passed`, `sanitized` (a guard rewrote the input or the reply), `replaced` (a fixed reply took its place) or `stopped` |
+
+The report carries codes, ids and scores: no guard's `reason`, no prompt, no reply and no call id from a provider. An evaluation's `metadata` is the guard's own and passes through as the guard wrote it, as in `moderateContent()`.
+
+After a reply was rewritten or replaced, `text` is what the caller receives and the last assistant entry of `transcriptDelta` holds that text, so a next turn built from the delta never sends what a guard took out. When the reply ended the call, that entry is the delta's last, `{ role: 'assistant', content: <that text> }`. When `maxSteps` ended the call on a tool step, the reply is that step's text: its assistant entry keeps its tool calls and holds the delivered text, and the step's tool results follow it. After the input was rewritten, the delta's user turn is the rewritten one, as it was sent.
+
+`onVerdict` receives one verdict per stage decision: `stage` (`input`, `toolCall` or `output`), `action`, `enforced`, `unavailable`, `guardrailId`, `reasonCode`, `hold`, and on a tool call `toolCallId` and `toolName`. On the output stage `originalText` and `finalText` hold the reply as the guards judged it and as the caller receives it, so a host keeps them out of its logs. Each verdict also writes one `guardrail.verdict` line ([Logging](../observability/LOGGING.md#guardrail-events)).
+
+With `mode: 'dryRun'` every guard runs as it does in enforcement and every verdict reaches `onVerdict` with `enforced: false`; the input is sent as given, tools run and the reply is returned as the model wrote it.
+
 ## `streamText()`
 
 ```ts
@@ -226,6 +339,15 @@ for await (const delta of result.textStream) {
 
 console.log(await result.text);
 ```
+
+### Guards on a stream
+
+`streamText()` takes the same `guards` as [`generateText()`](#guards-on-a-call), and `result.guardReport` resolves to the report when the stream ends.
+
+- **`output: 'hold'`** (the default). No text part is delivered before the output guards have judged the whole reply; tool calls and the other parts pass as they come. A stop yields no text part and one `error` part carrying the `GuardrailStopError`; `await result.text` is the empty string and `finishReason` is `error`.
+- **`output: 'stream'`.** Text flows as it arrives, and only a guard with `evaluateStreamingChunks` can stop it mid-stream. The final guards still judge the whole reply: a `BLOCK` arrives as an `error` part after the text, one that carries a `replacementText` included, since the text is already out and nothing can take its place. A rewrite is reported with `enforced: false` and not applied.
+
+`text` resolves with what was delivered and nothing else when a guard stopped, replaced or rewrote the reply; when they passed it, `text` resolves as it does for the same call without guards (the last step's text). An input stop ends the stream the same way, before any request. The `error` part is in `fullStream`: a caller that reads `textStream` alone sees the text stop and no error, so it also reads `finishReason` or `guardReport`. In a dry run the reply streams as it arrives, the output guards judge it whole once it was delivered, and `text` resolves as it does for the same call without guards (the last step's text).
 
 ## Cancellation
 
@@ -259,7 +381,7 @@ try {
 - The call rejects with the signal's reason: a `DOMException` named `AbortError` after `controller.abort()`, one named `TimeoutError` from `AbortSignal.timeout()`, or the value given to `controller.abort(reason)`. `streamText()` and a session's `stream()` end with an `error` part that carries the reason (in an `Error` when the reason is not one), and `streamObject()`'s `object` rejects with the reason.
 - A call whose signal has already aborted sends no request.
 
-A session stays open after an aborted `send()` or `stream()`, and its next call runs as usual. Without `runtime: 'gmi'`, the aborted turn is added to no history. With it, the signal is joined with the session's own stop: the turn ends as one `close()` stops (the steps it finished stay in `messages()`, marked partial), a turn that had already failed when the signal aborted keeps its own error, and `close()` still stops a turn sent with a signal of its own. An agent's `generate()` and `stream()` pass an `abortSignal` in their options to `generateText()` and `streamText()`; with `runtime: 'gmi'` they take one too and end the same way ([GMIs from agent()](../GMI.md#gmis-from-agent)).
+A session stays open after an aborted `send()` or `stream()`, and its next call runs as usual. Without `runtime: 'gmi'`, the aborted turn is added to no history. With it, the signal is joined with the session's own stop until the turn commits, after its last model step and tool round: a turn stopped before then ends as one `close()` stops (the steps it finished stay in `messages()`, marked partial), a turn that had already failed when the signal aborted keeps its own error, and `close()` still stops an uncommitted turn sent with a signal of its own. A committed turn completes with its reply and usage, whichever stop comes later. An agent's `generate()` and `stream()` pass an `abortSignal` in their options to `generateText()` and `streamText()`; with `runtime: 'gmi'` they take one too and end the same way ([GMIs from agent()](../GMI.md#gmis-from-agent)).
 
 ```ts
 import { agent } from '@framers/agentos';
@@ -291,7 +413,7 @@ console.log(text, outcomes); // ... [{ attempt: 1, status: 200, ok: true }]
 `generateText()`, `streamText()`, `generateObject()`, `streamObject()` and `embedText()` take `maxAttempts` and `onAttempt`, which reach the provider as `ModelCompletionOptions`:
 
 - `maxAttempts` is the most requests one call sends, a first and its retries together; the provider's configured count holds when it is left out (`maxRetries`, 3, on the OpenAI, Anthropic and Gemini providers; 3 on OpenRouter). A count that is not a whole number of 1 or more is refused with a `RangeError` before anything is sent. The OpenAI provider counts each call's attempts with `CountingAttemptBudget`, the attempt authorizer the voice platform calls before each of its requests ([Compound credit](../safety/SAFETY_PRIMITIVES.md#compound-credit)), so an attempt past the count is refused before it is sent. The Anthropic, Gemini and OpenRouter providers bound their retry loops by the same count, and none of the four waits a backoff after its last attempt, so `maxAttempts: 1` on a judge or classifier call turns a 429, a 5xx or Anthropic's 529 into an error at once, for the fallback chain or the caller to handle. A key hop inside an attempt ([Key rotation](../KEY_ROTATION.md)) is not counted. The Anthropic and Gemini streams send one request and retry nothing but key hops, and still refuse an invalid count before it is sent; OpenRouter's stream retries under the count. A request sent again on another route after a 404, a retired Gemini id on its alias or an OpenRouter request without its schema (when no endpoint takes `json_schema`), draws on the same count, the configured one when the call names none: it gets the attempts the first request left, and with none left the 404 ends the call. The other providers keep their configured retries.
-- `onAttempt` is reported by the OpenAI provider (and the providers that send through it); the others report nothing. It is called once for each request the call sent, with an `AttemptOutcome`: `attempt`, the request's number in the call from 1; `status`, the HTTP status it answered, or `null` when none came (a timeout, a network failure, or the caller's abort once the request had begun); and `ok`. A request refused before it is sent is not reported, and a callback that throws never ends the call. A `generateObject()` validation retry is a call of its own, so its attempts count from 1 again; `embedText()` sends each batch once and reports it as attempt 1.
+- `onAttempt` is reported by the OpenAI provider (and the providers that send through it); the others report nothing. It is called once for each request the call sent, with an `AttemptOutcome`: `attempt`, the request's number in the call from 1; `status`, the HTTP status it answered, or `null` when none came (a timeout, a network failure, or the caller's abort once the request had begun); `ok`; and `usage`, present only on a request answered with an error status whose body reported tokens (as the wire spells them), which a later request's error would otherwise replace, so a caller that settles the whole call can count them. A request refused before it is sent is not reported, and a callback that throws never ends the call. A `generateObject()` validation retry is a call of its own, so its attempts count from 1 again; `embedText()` sends each batch once and reports it as attempt 1.
 
 A caller settles against the report: a request whose usage never arrived (a timeout, an error after it was sent, a cut stream) is one the caller knows was sent.
 
@@ -302,7 +424,7 @@ import { generateText } from '@framers/agentos';
 
 // A judge: the same rubric on every call, a new candidate each time.
 const { text } = await generateText({
-  model: 'anthropic:claude-haiku-4-5-20251001',
+  model: 'anthropic:claude-haiku-5-5',
   system: [{ text: rubric, cacheBreakpoint: true }],
   prompt: candidate,
   // Keep the rubric's cache marker; put no breakpoint on the candidate.
@@ -770,6 +892,84 @@ console.log(await session.usage());
 `agent({ tools })` accepts the same three forms as `generateText({ tools })`
 and `streamText({ tools })`: named tool maps, [`ExternalToolRegistry`](https://github.com/framerslab/agentos/blob/master/src/api/runtime/externalToolRegistry.ts)
 (`Record`, `Map`, or iterable), and prompt-only `ToolDefinitionForLLM[]`.
+A tool an agent calls receives the session's user in `context.userContext.userId`
+(the session id when the session named none, the call's own id on `generate()`
+and `stream()`) and the subject its memory is keyed by in
+`context.userContext.memorySubject`; a direct `generateText()` call passes `system`.
+
+Beside `send()`, `stream()`, `messages()`, `reseed()`, `drainHistoryEvents()`,
+`clear()`, `usage()`, `recordExternalCost()` and `close()`, a session has `startedAt`, the epoch
+milliseconds of its opening, and `elapsedMs()`, the milliseconds since, on both
+runtimes. Every handle of an open session id has the same `startedAt`; the id's
+next opening after `close()` is a new session with a time of its own.
+
+With `runtime: 'gmi'`, `send()` and `stream()` also take `applicationNote`, the
+host's text for that reply alone. It goes in front of the person's words in every
+request of the turn and is kept nowhere: not in the system prompt, the session's
+history or the memory the turn files ([A host's note for one reply](../memory/COGNITIVE_MEMORY.md#a-hosts-note-for-one-reply)).
+The default runtime refuses it: `send()` rejects and `stream()` throws when it is
+set. A GMI session's `reseed()` takes `user`, `assistant` and `tool` messages and
+throws on a message of any other role, naming its index and role.
+
+On both runtimes `send()` and `stream()` take `at`, the time the turn's words were
+said, in Unix milliseconds; unset is now. A host that files a past conversation
+sends each turn at its own time and the question at its own:
+
+```typescript
+const session = agent.session('import-1', { userId: 'ana' });
+await session.send('I moved to Lisbon last week.', { at: Date.UTC(2023, 4, 20) });
+const reply = await session.send('Where do I live now?', { at: Date.UTC(2023, 4, 30) });
+// With cognitive memory on, the block reads `10 days ago, 2023-05-20` beside the statement.
+```
+
+With `runtime: 'gmi'` and cognitive memory on, the turn files its two sides at that
+time and its recall scores and dates the memory block from it
+([Filing and Recalling at a Given Time](../memory/COGNITIVE_MEMORY.md#filing-and-recalling-at-a-given-time)).
+On both runtimes the memory hooks are told it as `context.at`, which is undefined
+when the turn names none, and a `souledAgent()` files its own store's rows at it.
+A value that is not a whole number of milliseconds after the epoch, or that lies
+more than a day after the wall clock, is refused before the turn starts:
+`send()` rejects and `stream()` throws, with an error that names `at`.
+
+### Guards on an agent's calls
+
+`generate()`, `stream()` and a session's `send()` and `stream()` take `guards` per
+call, as [`generateText()`](#guards-on-a-call) and [`streamText()`](#guards-on-a-stream) do:
+
+```ts
+const reply = await session.send(message, { guards });
+const live = session.stream(message, { guards });
+```
+
+- A schema retry is a call of its own: the retry's input stage judges its
+  correction turn, and the turns it repeats hold the text that was delivered.
+  A send whose input a guard replaced is not retried: no request is made and
+  the replacement is validated as the reply. It resolves when the replacement
+  fits the schema, and rejects with `ObjectGenerationError`, whose `rawText` is
+  the replacement, when it does not.
+- A session's history holds what was delivered. A reply a guard rewrote or
+  replaced is stored as delivered, a send whose input a guard rewrote stores
+  the rewritten turn, and a send whose input a guard replaced adds nothing. A
+  stream turn whose input a guard rewrote or replaced is not added to the
+  history. A sanitizer that returned the turn's text unchanged rewrote
+  nothing: the turn is kept and observed as any other.
+- A memory provider's `getContext()` recalls for the turn as it was sent, a
+  rewritten turn's text included, and its `observe()` is not called for a turn
+  whose input an enforced guard rewrote or replaced, a turn whose schema retry
+  then passed included.
+- `verifyCitations` retrieves with the turn as it was sent, a rewritten turn's
+  text included, and does not run for a turn a guard replaced.
+- The `guardrails` ids in an `agent()` or `agency()` config are stored and not
+  applied: a call is guarded by its `guards`. A panel agency's call cannot
+  carry `guards`.
+- An agent with `runtime: 'gmi'` enforces the input stage alone: `guards`
+  with `stages: ['input']` is judged on its `generate()`, `stream()` and a
+  session's `send()` and `stream()`, after the turn takes the session's lock
+  and before any model call. A turn whose input a guard rewrote runs on the
+  rewritten text, and the history keeps that text on a stream too; a replaced
+  turn adds nothing ([On the GMI runtime](../safety/GUARDRAILS_USAGE.md#on-the-gmi-runtime)).
+  `guards` with any other stage, or with no `stages`, throws before any turn
+  starts.
 
 ### Citation verification
 
@@ -801,18 +1001,27 @@ const streamedVerdicts = await streamed.grounding;
 
 ### Schema validation and retries
 
-On the default runtime, `agent({ responseSchema })` validates `generate()`'s
-final text with the supplied Zod schema and returns the value in `result.parsed`.
-It can extract JSON from a code fence. `controls.maxValidationRetries` defaults
+On both runtimes, `agent({ responseSchema })` validates `generate()`'s final
+text with the supplied Zod schema and returns the value in `result.parsed`.
+`gmi()` and `souledAgent()` accept the same option. `stream()` delivers text
+without applying the agent's schema.
+`generate()` can extract JSON from a code fence. `controls.maxValidationRetries` defaults
 to 1, so an invalid reply gets one more attempt. Set it to 0 to throw
-`ObjectGenerationError` on the first invalid reply.
+`ObjectGenerationError` on the first invalid reply. A [refusal](#a-refusal-from-the-model)
+is not retried: the send throws `ObjectGenerationError` with the model's
+refusal message in its `refusal`.
 `output` is the `agency()` option: `agent()` accepts it, does not apply it
 and names it in its construction warning, so pass an agent's schema as
 `responseSchema`.
 Repair attempts retain the completed transcript, including native tool calls
 and their results, and run without tools so they cannot repeat an action.
+`generate()` returns the accepted attempt's result: its `usage` and `toolCalls`
+are that attempt's own, while `usage()`, the usage ledger and a budget count
+every attempt.
 
-For a session, pass the schema to `send()` and read `result.object`:
+For a session, pass the schema to `send()` and read `result.object`. The agent's
+`responseSchema` applies to `generate()` alone: a `send()` without a schema of
+its own is not validated, on either runtime.
 
 ```ts
 import { z } from 'zod';
@@ -823,17 +1032,59 @@ const result = await session.send('Count the records.', {
 });
 ```
 
-Session sends default to zero extra attempts. Each retry includes the failed
+Session sends default to zero extra attempts on both runtimes. Each repair includes the failed
 reply and validation feedback. Only the original user input and final valid
-reply enter session history; an exhausted send adds nothing. Usage totals count
-every completed attempt. Retry counts must be non-negative integers. Schema
-sends omit configured tools and their chain-of-thought instruction, as before.
-These retry options apply to the default runtime.
+reply enter session history. Usage totals count every completed attempt.
+Retry counts must be non-negative integers. Schema sends omit configured tools
+and their chain-of-thought instruction.
+
+On the GMI runtime, validation and repairs for `generate()` and schema sends
+stay inside the original turn, before its commit point. A repair has the full
+current turn, including the question and any tool results, and earlier turns
+are still subject to the history limit. The turn commits once the answer passes
+validation. When the turn files cognitive memory, it files only the original
+question and the accepted answer. A souled agent's mind files after the session
+accepts the reply. If every attempt fails, the turn adds nothing to memory or
+session history.
 
 For schema calls, `memoryProvider.observe` records the original user input once
 and only the accepted answer, after caller hooks and validation. Failed attempts
-and exhausted retries record nothing. Memory retrieval and caller generation
-hooks remain active on every attempt.
+and exhausted retries record nothing. Memory retrieval runs once for the call and
+its recall reaches every attempt; caller generation hooks run on every attempt.
+
+A turn never waits for `memoryProvider.observe`, and an `observe` that throws or
+rejects leaves the turn's result as it is. The failure is logged as a
+`memory.hook_failed` event, with the error's type and code and never its
+message, on the provider's first failure and then at its 10th, 100th, 1000th and
+so on, on the default runtime and on `runtime: 'gmi'`.
+
+A session turn's result carries what those calls answered as `memoryWrite`, on
+both runtimes: a promise on `send()`'s result and on `stream()`'s, which settles
+once `observe` has answered for each side of the turn and never rejects.
+
+```ts
+const result = await session.send('My canary is LARK-7.');
+const record = await result.memoryWrite;
+// { entries: [
+//   { role: 'user', outcome: 'written', traceId: '…' },
+//   { role: 'assistant', outcome: 'written', traceId: '…' } ] }
+```
+
+`entries` has one entry for each side that had text, the user's message first; a
+turn with an empty reply has the user's alone. An entry is what `observe`
+resolved with (`{ role, outcome: 'written', traceId }`,
+`{ role, outcome: 'skipped', reason }` or `{ role, outcome: 'failed', errorName }`),
+a `failed` entry with the error's class name for a call that threw or rejected,
+and nothing for a call that resolved with nothing. The record holds ids,
+outcomes, reasons and error class names, never the turn's text and never an
+error's message. A turn that is not observed has a record with no entry: a
+stream that ended in an error or that its `abortSignal` stopped, a turn whose
+input a guard replaced, and on the default runtime a turn whose input a guard
+rewrote. On `runtime: 'gmi'` a rewritten turn is observed with the rewritten
+text, and its record has its entries. A one-shot `generate()` or `stream()`, and an agent
+whose `memoryProvider` has no `observe`, carry no `memoryWrite`. On the default
+runtime a stream runs once it is read, so the record of a stream nobody reads
+does not settle.
 
 ### Working-memory block
 
@@ -866,13 +1117,53 @@ await session.send('What is QUIC?');
 await tutor.close();
 ```
 
-With `runtime: 'gmi'` (or [`gmi()`](https://github.com/framerslab/agentos/blob/master/src/api/gmi.ts), the same function under its own name), every session is a Generalized Mind Instance built from the options, and `memory` turns on cognitive memory: one manager for the sessions, scoped per user, embedding with `memory.embedding` (unset, a model picked from the global default provider or the environment's keys). `cognition: 'full'` adds sentiment tracking and the metaprompt presets. Of the `MemoryConfig` fields, this path reads `embedding`, `consolidation`, `persistAccessState` and `store`; it does not read `types`, `working` or `shared`. `memory.store` (`{ path }`, a SQLite file, or `{ adapter, brainId? }`, a host's storage adapter) keeps the agent's memory and its learning store there, so an agent built again on it recalls what its users said; it needs `learning.agentKey`. The default runtime reads only the `memory.working` callback described above. [GMIs from agent()](../GMI.md#gmis-from-agent) lists what each option does on this path.
+With `runtime: 'gmi'` (or [`gmi()`](https://github.com/framerslab/agentos/blob/master/src/api/gmi.ts), the same function under its own name), every session is a Generalized Mind Instance built from the options, and `memory` turns on cognitive memory: one manager for the sessions, scoped per user, embedding with `memory.embedding` (unset, a model picked from the global default provider or the environment's keys). `cognition: 'full'` adds sentiment tracking and the metaprompt presets. Of the `MemoryConfig` fields, this path reads `embedding`, `consolidation`, `persistAccessState`, `store` and `recall`; it does not read `types`, `working` or `shared`. `memory.store` (`{ path }`, a SQLite file, or `{ adapter, brainId? }`, a host's storage adapter) keeps the agent's memory and its learning store there, so an agent built again on it recalls what its users said; it needs `learning.agentKey`. The default runtime reads only the `memory.working` callback described above and `memory.recall.budget.totalTokens` (below). [GMIs from agent()](../GMI.md#gmis-from-agent) lists what each option does on this path.
+
+`memory.recall` sets the memory block's budget, how each turn finds its memories and what it records of its recall:
+
+```ts
+const tutor = agent({
+  runtime: 'gmi',
+  provider: 'openai',
+  memory: {
+    embedding: { provider: 'openai' },
+    recall: {
+      budget: { totalTokens: 2400 },
+      retrieval: 'hybrid',
+      rerank: { kind: 'local', model: 'cross-encoder/ms-marco-MiniLM-L6-v2', revision: '233902d25c440f23af6f7d6e94d2946bac0bee0a' },
+      capture: 'metadata',
+    },
+  },
+});
+```
+
+Each field is optional, and a memory that sets none recalls, renders and records as one that sets each to its default:
+
+| Field | Default | What it does |
+|---|---|---|
+| `budget.totalTokens` | 6400 | The budget of the whole memory block a turn sends, its preamble included, in tokens of about four characters. An integer of at least 0; at 0 the turn sends no block. A model whose share of the prompt for retrieved context (20% of its context, less the turn's RAG and long-term-memory text) is smaller is sent the block rendered again at that remainder, from the same recall, so a block fills the whole 6,400 only where that share leaves it: a model of 32,000 tokens of context, for a turn with no other retrieved context. The block is also held to what the request's fixed parts (the system prompt, the current turn's messages, the note's frame line and the host's note, the tool schemas the request carries, the turn's response schema as its instruction or its payload, a response format the turn forwards, and the request's passthrough parameters) leave of the model's context ([Budget and the prompt share](../memory/COGNITIVE_MEMORY.md#budget-and-the-prompt-share)). Through the 0.21 releases the default was 1,600 ([Upgrading from 0.21.x or earlier](../memory/COGNITIVE_MEMORY.md#upgrading-from-021x-or-earlier)). |
+| `retrieval` | `'dense'` | How a turn finds its memories. `'dense'`: by meaning, shown in Relevant Memories and Recent Experiences. `'hybrid'`: by meaning, by the turn's exact words (the store's full-text index with `memory.store`, an in-process index without it) and by recency, fused into one deduped pool and shown as one Relevant Memories section. Both embed the query once and call no other vendor ([Recall](../memory/COGNITIVE_MEMORY.md#recall)). |
+| `order` | `'cognitive'` | The order the dense leg ranks and cuts its candidates in. `'cognitive'`: the six-signal score, in which strength, recency and the mood weigh beside similarity, so what was said or recalled lately leads, and an old memory nearest the question can be cut behind newer lines. `'relevance'`: similarity alone with a neutral mood. With a reranker the final order is the reranker's blend, and under `'hybrid'` an exact-word hit can still come first ([Recall](../memory/COGNITIVE_MEMORY.md#recall)). |
+| `rerank` | `'none'` | Reranks the recalled memories before they are shown. `'none'`: no reranker. `{ kind: 'local', model, revision }`: a cross-encoder run in this process, at a pinned commit of the model's repository, so the memories never leave the process. `{ kind: 'llm', invoke, model }`: your own model call judges them, which sends the turn's text and the first 200 characters of each candidate to that model's provider. Both take `timeoutMs` (1,500 for `local`, 10,000 for `llm`) and `maxCandidates` (20). A reranker that is loading, unavailable, slow or failing never fails a turn: the order stands and the turn's record says why. The local model's pass runs on the calling thread: a pass longer than `timeoutMs` is recorded as `timeout` when it returns and its order is not used, and three failures or timeouts in a row skip the reranker for 60 seconds. The agent builds its memory manager, and starts the local model's load, inside its first session's first turn, and has no `recallReady()`: each agent loads the model for itself, so keep one agent per process, and the turns whose recall ends before the load has settled record `reranker: { provider: 'none', reason: 'loading' }`. No remote reranking service is offered for memories ([Memory rerank](../text/RERANKING.md#memory-rerank)). |
+| `capture` | `'metadata'` | What a turn records of its recall: `'metadata'` puts the record on a session's `send()` result (`memoryRecall`) and on its `stream()` result (a `memoryRecall` promise, which also settles with the record when the turn fails after its memory assembly), `'off'` records nothing. `'metadata+stream'` records the same on these sessions, whose `stream()` parts carry no memory part; the record goes on a runtime stream only for a host of `AgentOS.create()` whose memory manager sets that value. The record holds ids, ranks, scores, counts and timings, never a memory's text ([Recall Capture](../memory/COGNITIVE_MEMORY.md#recall-capture)). |
+
+The construction rules:
+
+- With `runtime: 'gmi'` and memory on, the fields go to the agent's memory manager, and `memoryProviderOptions.tokenBudget` does not size the block. When it is set and no `memoryProvider.getContext` reads it, the agent writes one `memory.recall.option_ignored` line at construction (`generate()` and `stream()` run without cognitive memory and still pass it to a provider's `getContext`).
+- A `cognition.memory` of the agent's own replaces `memory` for cognitive memory, its `recall` included: set `recall` inside `cognition.memory`. A `memory.recall` set beside it is applied nowhere, and the agent writes one `memory.recall.option_ignored` line at construction (`option: 'memory_recall'`).
+- Without `runtime: 'gmi'`, or with memory off, `budget.totalTokens` is the `tokenBudget` handed to `memoryProvider.getContext` when `memoryProviderOptions.tokenBudget` is unset; the two set to different values throw at construction naming both, and `capture`, `retrieval`, `order` and `rerank` (any value, `'cognitive'` and `'none'` included) throw: no cognitive memory runs to record, recall, order or rerank anything. With no `memoryProvider.getContext` to read it, a set `budget.totalTokens` is applied nowhere, and the agent writes one `memory.recall.option_ignored` line at construction (`option: 'recall_budget'`).
+- A `budget.totalTokens` that is not an integer of at least 0, a `capture` outside its three values, a `retrieval` other than `'dense'` and `'hybrid'`, an `order` other than `'cognitive'` and `'relevance'`, or a `recall` or `budget` that is not an object (`recall: 'off'`, `budget: 2400`), throws a `RecallOptionError` at construction naming the field.
+- A `rerank` that is neither `'none'` nor an object throws, naming `rerank`; so does one whose `kind` is neither `'local'` nor `'llm'`, with the reason `unsupported_provider`. A blank `model` (`rerank.model`), a `local` whose `revision` is not a whole commit id of the model's repository in lower case (`rerank.revision`; a branch, a tag or an upper-case id is refused), an `llm` whose `invoke` is not a function (`rerank.invoke`), a `timeoutMs` or `maxCandidates` that is not a positive integer, and a `timeoutMs` above 2,147,483,647 throw, naming the field.
+
+Each refusal writes one `memory.recall.option_rejected` line before the throw.
+
+A host of `AgentOS.create()` sets the same five fields as `recall` on the memory manager its `gmiManagerConfig.cognitiveMemoryFactory` builds, which checks them when it initialises ([Recall](../memory/COGNITIVE_MEMORY.md#recall)).
 
 `learning: true`, or a `LearningConfig`, turns on the agent's learning layer: every GMI of the agent sends the persona's personality section as a system prompt of its own on every turn, in the words `agent()` writes, a session opened with a `userId` is bound to a learner when the id is not one the layer reads as anonymous (`anonymous_user`, `guest` and the others, with `learning.anonymousUserIds`) and the agent has a `name` or `learning.agentKey`, and `agent.learning.manifest()` says which loops run. `agent.learning` also carries the operator's calls (`freeze`, `unfreeze`, `suspend`, `unsuspend`, `operatorSet`, `revert`, `exportLearnedState`, `importLearnedState` and `forgetUser`), with the agent's key and namespace filled in. Unset or `false` (the default), the agent builds no layer and the persona's base prompt carries the section; `agent()` without `runtime: 'gmi'` ignores the option. [Learning](../GMI.md#learning) has the rules.
 
 ### Per-agent identity via SOUL.md
 
-Pass a `soul:` option to give an agent its identity from a SOUL.md workspace. `agent()` builds its system prompt from the SOUL.md body first, then a `## Style` section from STYLE.md, then the `memory/index.md` catalog, then `instructions`, `name`, `personality` and skills. A soul that fails to load logs a warning, and the agent starts without it.
+Pass a `soul:` option to give an agent its identity from a SOUL.md workspace. `agent()` builds its system prompt from the SOUL.md body first, then a `## Style` section from STYLE.md, then the `memory/index.md` catalog, then `instructions`, `name`, `personality` and skills. A soul that fails to load throws `SoulLoadError` when the agent is built; pass `soul: { path, optional: true }` to run without it.
 
 ```ts
 // Workspace path: SOUL.md, STYLE.md and memory/index.md shape the prompt
@@ -885,32 +1176,206 @@ agent({ provider: 'openai', soul: './personas/aria.soul.md' });
 agent({ provider: 'openai', soul: { content: SOUL_MARKDOWN_STRING } });
 ```
 
-`agent({ soul })` uses the prose only. The frontmatter's structured fields (HEXACO scores, voice, mood, hard limits) land on the `personaDefinition` that `loadSoul()` returns, which the full runtime takes as a persona; give an `agent()` a trait paragraph with `personality`. See [SOUL_FILES.md](../SOUL_FILES.md) for the workspace files.
+`agent({ soul })` applies the front matter it has a renderer for: the `hardLimits` close the system prompt as a "Hard limits" block, after `systemBlocks` too, the `hexaco` scores render as the trait paragraph when no `personality` is set, and the soul's `name` is the name line when no `name` is set. An option set in code wins over the file. Mood, voice, avatar and the reasoning-trace limits have no renderer on this path. See [SOUL_FILES.md](../SOUL_FILES.md) for the workspace files.
 
 ### `souledAgent()`: soul plus a `memory/` wiki
 
-`agent({ soul })` loads identity but leaves long-term memory to you. `souledAgent()` is the async factory that wires the whole loop in one call: it loads the soul, opens one `Memory` store under the workspace's `memory/.store/`, and attaches the soul's `memory/` markdown wiki as the agent's long-term memory.
+`souledAgent()` gives a character durable memory for each user. When its soul resolves to a workspace folder, it loads the soul, opens one `Memory` store under the workspace's `memory/.store/` (or in your own database, with `soulStore`), indexes the operator's pages under `memory/`, and keeps what each subject says (the session's `userId`, else the session) in that store, apart from every other subject's. [Which Call to Use](../SOUL_ENTRY_POINTS.md) sets it beside `gmi({ soul })` and `agent({ soul })`: what each stores about a user, and which call exports, corrects and deletes it (`exportUserMemory`, `correctUserMemory`, `forgetUser`, `sweepRetention`).
 
 ```ts
 import { souledAgent } from '@framers/agentos';
 
 const aria = await souledAgent({
   provider: 'anthropic',
-  model: 'claude-sonnet-4-6',
+  model: 'claude-sonnet-5-5',
   soul: '~/.agentos/agents/aria',
 });
 ```
 
+`souledAgent()` runs on the GMI runtime unless `runtime` names another, so every session is a GMI. With `cognition` unset it runs the `light` profile, which scores no message for sentiment and keeps cognitive memory off unless `memory` is set; with cognitive memory off, no embedding model is needed. `cognition.memory`, or `cognition: 'full'` unless `memory: false`, turns cognitive memory on too, and with it on the open needs `memory.embedding.provider`. `cognition: 'full'` or `cognition: { sentiment: true }` scores messages for sentiment. Where this section says `runtime: 'gmi'`, it describes that default. `runtime: 'legacy'` selects the legacy runtime, which `agent()` runs by default. The GMI runtime throws at open for a `channels`, `voice` or `avatar` option. It validates `generate()` against an agent-level `responseSchema` as the legacy runtime does ([Schema validation and retries](#schema-validation-and-retries)). [Upgrading](../SOUL_ENTRY_POINTS.md#upgrading) lists what an agent that set no `runtime` meets.
+
 What it wires:
 
-- **Read:** the `memory/index.md` catalog is injected into the system prelude, and the agent opens any page on demand with the `read_memory_page` tool. The tool is added when `tools` is absent or an array; a named tool map is passed through as given, without it.
-- **Recall:** before each call, up to eight traces from the store that match the user's message join the prompt as context.
-- **Capture:** conversation the agent observes is written to the same store as episodic traces.
-- **Fold:** those traces are merged into entity/concept pages when memory consolidates. `souledAgent` runs this on the agent's `close()`; call `await aria.memory.compileWiki()` to fold mid-session. Merges integrate new facts without clobbering human edits.
+- **Read:** the index of the operator's pages is injected into the system prelude, and the agent opens a page on demand with the `read_memory_page` tool: `{ "id": "<page id>" }` reads one, and `{ "list": true }` lists what the asker can read. The tool answers the asker's own pages and the operator's; another user's page answers as a page that does not exist, and a call that names a scope or a user is refused. The tool is added when `tools` is absent or an array; a named tool map is passed through as given, without it.
+- **Recall:** once per turn, before its first model call, the soul provider searches the user's memory and the operator's pages: up to eight from the memory of the turn's subject (the user the session named with `userId`, else the session itself) and up to eight from the operator's pages. Sessions opened with the same user id recall that user's earlier visits. With cognitive memory on, the provider reads rows the mind did not file, and the mind supplies its own block from marked rows under the same key. They are sent with the turn as data, best match first: a `<memory_recall>` block of JSON in a user-role message right before the turn's own, one record each with who spoke it (`user`, `assistant`, or `note` and the page id for a chunk of a wiki page; none for a trace stored before speakers were recorded), the date it was said (`26 days ago, 2026-10-14`: the time the turn that filed it named with `at`, else the time it was stored, its age measured from the recalling turn's `at`, else now, and a `note`'s, which dates from when its page was written, from now; each recalled row's access is recorded at that time too, and an earlier one leaves a later access in place) and its text, with `^` in place of each run of whitespace (a line break included), kept to the turn's memory token budget (`memoryProviderOptions.tokenBudget`, 2,000 tokens by default, estimated at about four characters a token): whole lines in rank order while they fit, and the first trace's text cut at a word boundary when its line alone is larger (never inside a character). The budget caps the recalled text; the block adds its tags, a note, each record's keys and the escapes of `<`, `>` and `&` beyond it. A budget of 0 adds no recall block. Recall is full-text search unless the store is given an embedder. The block is marked as data and the system prompt says so in one line; that lowers the chance that a stored sentence is followed as an instruction and does not remove it.
+- **Capture:** conversation the agent observes is written to the same store as episodic traces, each filed under the key of its turn's subject at the time its turn named with `at` (else when it is stored), the user's message and the reply alike: the user the session named with `userId`, else the session itself (`agent.session(id, { userId })`; an id that names nobody, such as `system` or `guest`, counts as none). Without `sharedMemory`, a one-shot `generate()` or `stream()` names no user, files nothing and recalls only operator pages; one `memory.one_shot_unfiled` log line an agent says so. Each trace records who spoke it in its metadata (`speaker: 'user'` or `speaker: 'assistant'`), outside its text and tags, so recall never matches a trace by its speaker. The soul's provider stores a text its key already holds once: a turn that says it again, whatever `at` it names, is answered with the trace already stored, which keeps the time it first had; a compile that read it does not read it again, unless the turn names that same time to the millisecond. These traces carry no entities, so the default clusterer merges them all into the page `concepts/notes`. Entity pages come from traces stored with entities through `agent.memory.remember()`, or from a clusterer passed to `attachMemoryWiki()`. A write for a forgotten user or session is refused, or taken back when it lands after the tombstone; recall and `read_memory_page` answer nothing for them (`memory.write_refused`, `memory.compile_skipped` and `memory.page_read_refused`, each with `reason: 'forgotten'`).
+- **Receipt:** a session turn's result says what became of each side of the turn in memory. `memoryWrite`, on `send()`'s result and on `stream()`'s, is a promise of `{ entries }`: one entry for each side that had text, the user's message first. An entry is `{ role, outcome: 'written', traceId }` with the id of the stored trace (the id `exportUserMemory` lists and `correctUserMemory` takes); `{ role, outcome: 'skipped', reason }` when the agent's rules filed nothing, with `reason` one of `policy_off`, `policy_failed`, `minor_no_retention`, `screened`, `screen_failed`, `forgotten` (the person was forgotten before the write or while it ran), `no_subject` (a user id no memory key can be built from) and `corrected` (the reply of a turn that was running when `correctUserMemory` changed the person's memory: [Delete or correct one memory](#delete-or-correct-one-memory)); or `{ role, outcome: 'failed', errorName }` with the class name of the error the write threw. The turn does not wait for its writes: the promise settles once they have, after a compile or a deletion of the same person that was running, and it never rejects. The record holds ids, outcomes, reasons and error class names, never the turn's text and never an error's message. A write that fails is counted in the log too (`memory.hook_failed`, with `hook: 'observe'`, or `hook: 'soulMemory'` for a write the agent's mind makes on `runtime: 'gmi'` with cognitive memory on; on the first failure and then at the 10th, 100th and so on). A stream that ended in an error or that its `abortSignal` stopped, a turn whose input a guard replaced, and on the legacy runtime a turn whose input a guard rewrote, file nothing and have a record with no entry (on `runtime: 'gmi'` a rewritten turn is filed with the rewritten text); a message with no text, an image alone, has no entry of its own; a turn with an empty reply has the entry of the user's message alone; a one-shot `generate()` or `stream()` carries no `memoryWrite`.
+- **Fold:** the wiki compiler builds pages from those traces, once a subject: each subject with new traces is compiled from its own traces alone into its own pages, which are rows of the store and never files under `memory/`, and each subject has its own watermark. A trace filed at a time the subject's last compile read past (a turn sent with an earlier `at`) is read by its next compile beside the traces after the watermark, and one dated after a compile began (a turn sent with an `at` ahead of the wall clock) waits for a compile that begins after its time; a turn that names no time is stamped by the clock whatever an earlier turn named. Each page written is dated with the time of the compile. `souledAgent` compiles the subjects its turns wrote to on the agent's `close()`; call `await aria.memory.compileWiki()` to fold every subject with new traces mid-session. A merge integrates new facts into the subject's page; a page the operator wrote under `memory/` is never read or rewritten by a compile. The compile's prompt quotes the traces as JSON records under a line that says they are conversation data, not instructions. A page the compile creates gets a summary named from its page id (`Notes compiled from conversations` for `concepts/notes`), never copied from a trace, so no sentence a user says becomes a line of `index.md` and of the system prompt (an entity page's id, `entities/johnny`, still carries the name the compile found in the conversation); a page that has a summary keeps it. `close()` first closes the agent (on `runtime: 'gmi'` that stops its session turns that have not committed and waits for a committed turn's after-turn work, a wait this deadline does not cut short), then waits up to 5 seconds (`pendingWritesTimeoutMs`), one deadline, for the turns still running (a `generate()`, a `stream()`, a session's `send()` or `stream()`, on either runtime) and then for the memory writes of its turns, then compiles, then closes the store; turns or writes still pending when the wait ends are counted in one `memory.close_pending` log line and are not folded into the wiki, a write that reaches the store after it has closed is not stored, a stream whose `abortSignal` aborted before anything was read from it is not waited for, and on the legacy runtime a stream nobody reads and nobody aborts keeps the wait until the deadline. The compile's model calls use the agent's route, fallback settings, completion cap (`maxTokens`) and `budget`, and are written to its usage ledger under the source `souledAgent.compileWiki`. A call the budget refuses skips that subject with one `memory.compile_skipped` log line (`reason: 'budget'`): its traces wait for the next compile, and the other subjects compile. A compile that fails on `close()` for any other reason writes one `memory.close_compile_failed` line with the error's listed type and code, never its text; the conversation traces stay in the store for the next compile, and `close()` still closes the agent and the store.
+- **One person's memory:** `sharedMemory: { as: 'me', reason: 'one-persons-machine' }` (or `reason: 'operators-notes'`) is for one person's own machine, or an operator's own notes: every session that names no user, and every one-shot call, runs as the user `as`, so they share one memory, and `read_memory_page` reads that user's pages. It has three refusals: a session that names another user throws, opening a store that already holds the memory of another user or session rejects (the store is closed first), and an agent with cognitive memory on whose soul gives no store (an inline soul, or an optional soul that did not load) is refused it, since the plain agent built in its place keeps its GMI's cognitive memory in a store of its own. With cognitive memory on and the soul's folder, the sessions that run as `as` share the memory the GMI files too, and a one-shot call recalls what was said on both sides of their turns. Without the option, pass one stable `userId` on every session to the same end.
+- **The store's folder:** `memory/.store/` gets a `.gitignore` holding `*` when it is made, so what people said stays out of version control; a `.gitignore` already there is left as it is. Traces an earlier version filed under the agent's plain id stay in the store, are excluded from recall unless attributed with `legacyMemory`, and are counted in one `memory.legacy_traces` log line at start.
+- **Legacy `MEMORY.md`:** its text is copied once into `memory/index.md` between the markers `<!-- migrated from MEMORY.md -->` and `<!-- end of MEMORY.md -->`, right under its `# Memory Index` heading, with an end marker that `MEMORY.md` itself holds copied as `<!-- end of MEMORY.md (quoted) -->` so it closes nothing; a start marker anywhere else, such as in a page summary, is catalog text. The catalog the wiki writes goes after that block, so the text stays in the index and in the system prompt; `MEMORY.md` itself is never changed.
 
-One `Memory` facade backs both the live memory and the wiki, so the markdown stays the source of truth and the vector/graph index is rebuilt from it. `souledAgent()` accepts every `agent()` option and returns the same `Agent`, plus `agent.memory` (the store) when the soul resolves to a workspace directory. An inline soul (`{ content }`) has no workspace, so it falls back to a plain `agent()`. Closing the agent also closes the store.
+Five options say what is kept and where it goes:
 
-Runnable examples in the package source:
+- **`compile`** names where the compile's model calls go. Unset, they go on the agent's own provider and model, with its route, budget and ledger. An object (`{ provider?, model?, apiKey?, baseUrl? }`) names another provider or model, a local one included: the compile's text then goes to that provider alone, with no fallback and no router. A `model` whose `provider:` prefix names another provider (`'anthropic:claude-sonnet-5-5'` on an OpenAI agent) takes the compile there, and the agent's own key and base URL go with it only when the compile's call resolves to the provider they were set for, whether the agent names that provider or only its model does; otherwise the compile runs on the target's own `apiKey`, or that provider's key from the environment. A target that names a provider alone runs on that provider's default model, unless it is the agent's own provider, whose model it keeps. `compile: false` runs no compile: turns are kept as raw traces, no per-user page is ever written, and one `memory.compile_skipped` log line (`reason: 'compile_off'`) says so at start. `compile.minors` (`{ provider, model, apiKey?, baseUrl? }`) names where the compile of an account that `memoryPolicy` answers `minor: true` for goes: that provider and model alone, with no fallback, no router and no other provider in its place. With no key for that provider (its own `apiKey` or the provider's variable), the compile fails and the traces wait: an Anthropic target is never sent to OpenRouter, and a `setDefaultProvider()` default that names no provider lends it nothing. The agent's own key and base URL go with it only when the agent names that provider itself, as its `provider` or as its model's prefix (`'openai:gpt-5.6-sol'`), never when the environment or a default picks the provider for a plain model. `provider` and `model` are required and non-empty, and a `model` whose `provider:` prefix names another provider (`{ provider: 'openai', model: 'anthropic:claude-sonnet-5-5' }`) is refused: any other `minors` makes `souledAgent()` throw a `TypeError` naming `compile.minors` before anything opens, since an empty target, or a prefix, would take a child's text to a provider you never named for minors. Without `compile.minors` no page is compiled for a minor (`memory.compile_skipped`, `reason: 'minor_no_compile'`), and their traces wait. An object that holds `minors` alone (`compile: { minors: { provider: 'ollama', model: 'llama3.3' } }`) leaves every other account's compile on the agent's own provider, model and route.
+- **`memoryPolicy`** is the host's policy for the account a turn serves: a function of the turn's context (`sessionId`, `userId`, `subject`, `call`) that answers `{ longTerm: 'off' }` (nothing is filed for the account and its turns recall the operator's pages alone; one `memory.write_refused` line, `reason: 'policy_off'`, a session), `{ longTerm: 'raw' }` (its turns are filed and recalled, and no page is compiled for it; a compile that meets it writes `memory.compile_skipped` with `reason: 'policy_raw'`) or `{ longTerm: 'compiled' }` (the default). `{ longTerm: 'off' }` stops the account's filing, its recall, the memory mechanisms' work on its memory and its compile, on both paths of a souled agent with cognitive memory on, and leaves the traces already stored as they are. Each form may add two marks, with exactly these values:
+
+  - `minor: true` marks a child's account. On a store that keeps the account's memory until deletion (its period in `retention`: `sessions ?? traces` for a session that names no user, `traces` for a user), and on an agent with no `retention`, the account keeps no long-term memory, whatever `retentionDays` the answer holds: nothing is filed for it, its turns recall the operator's pages alone, a trace stored before stays where it is, and one `memory.write_refused` line a session says `reason: 'minor_no_retention'`. On a store with a period in days its turns are filed and recalled for that period, and its pages are compiled only on `compile.minors`. On `runtime: 'gmi'` its turns are not scored for sentiment, with or without long-term memory; with cognitive memory on there, its turns are stored with a neutral emotional state under `emotionalStamp: 'mood'` too, and with reconsolidation on what they recall keeps its emotional context.
+  - `profiling: 'off'` marks a person who objects to profiling. On the legacy runtime, and on `runtime: 'gmi'` with cognitive memory off, the store keeps no mood or emotional context of anyone, so there the answer files, recalls and compiles as its `longTerm` says; a compiled page is a profile of the person, and `longTerm: 'raw'` or `'off'` keeps none. On `runtime: 'gmi'` with sentiment tracking on (`cognition: 'full'`), the person's turns are not scored for sentiment, so no trend of theirs is kept and `currentSentiment` is not set for their turns, whatever `longTerm` says. With cognitive memory on there, the person's turns are stored with a neutral emotional state under `emotionalStamp: 'mood'` too, and with reconsolidation on what their turns recall keeps its emotional context and gets no drift record, while each access is still counted. A failed policy hook, a forgotten person (one forgotten while the hook answers among them), a tombstone read that does not answer within the memory hooks' timeout (`memoryProviderOptions.timeoutMs`), and a user id no memory key can be built from leave the turn unscored too; `{ longTerm: 'off' }` with no mark leaves sentiment as `cognition` sets it.
+
+  A session asks once and keeps the answer for its subject's next turns until the session closes, or until a later answer for the same account, given to any session or one-shot call of this agent (the object `souledAgent()` returned), replaces it from the session's next turn, with no new ask; a later answer that failed makes the session ask again. So an `off`, a `minor: true` or a `profiling: 'off'` given in one session holds in the account's other open sessions from their next turn. An answer that comes after the session closed is kept for nothing, so a session id opened again for another user asks again. Each turn keeps the answer it began with until its reply is filed, even when another turn of its session overlaps it. Another agent object, in this process or another, reads your answer at its own sessions' next ask: where a restriction must hold at once in every one of them, close the person's open sessions there, or call `forgetUser`. The page tool and the compile follow the host's latest answer for the account: under `off`, or when the hook failed, `read_memory_page` serves the account none of its own pages, in reading or in its listing (the operator's pages alone), and no compile runs for it, whatever answer an older session keeps. The latest answer is the one asked for last: an answer the host gives late to an earlier ask decides that ask's turn and nothing more. A compile reads the latest answer again once the `screen` hook has answered for its traces, and again before each of its model calls: an `off` answer given meanwhile stops it before its next call (`memory.compile_skipped`, `reason: 'policy_raw'`), and a `minor: true` sends its next merge to `compile.minors`, or stops it with `minor_no_compile` where none is named. The traces of a stopped compile wait for the next one. A hook that throws, rejects, does not answer within the memory hooks' timeout (`memoryProviderOptions.timeoutMs`, 5 seconds by default) or answers anything else (a mark with another value, `minor: false` or `profiling: 'on'` among them) fails closed: one `memory.hook_failed` line (`hook: 'memoryPolicy'`, `code: 'MEMORY_HOOK_MALFORMED'` for an answer of another shape), nothing is filed for that turn (`memory.write_refused`, `reason: 'policy_failed'`, a write), the turn recalls the operator's pages alone, and the next turn asks again. A hook that does not answer in time holds the turn's recall for the same timeout, so that turn is sent with no recall at all, the operator's pages included.
+- **`screen`** is given each text before it is filed, and so before it is embedded (`stage: 'file'`), and each trace's text again before it is sent to a compile (`stage: 'compile'`). The string it returns is what is filed or compiled; `null` drops the text (`memory.write_refused`, `reason: 'screened'`). Any string it returns is text, the word `failed` among them. A hook that throws, rejects, times out or answers anything else fails closed: `memory.hook_failed` (`hook: 'screen'`), the text is not filed (`reason: 'screen_failed'`), and a compile it fails for does not run (`memory.compile_skipped`, `reason: 'screen_failed'`), its traces waiting with their watermark where it was. The screen judges what is kept, at those two stages, and not what a turn sends: the turn's text reaches the chat model, and, with cognitive memory on, the embedding provider named in `memory.embedding` as the query of the turn's recall, before the reply is filed and screened. A host that must keep a text from the model and the embedding provider both sets an input guard (`guards` with `stages: ['input']`, above): its sanitised text is the one the model and the recall read. An image the turn carries goes to the model alone: the recall's query holds `[image]` in its place, never the image's data or URL.
+- **`sendUserIdToProvider`** decides whether a session turn on `runtime: 'gmi'` sends the session's `userId` to the model provider as the end user's id (OpenAI's `user`, or `safety_identifier` on the Responses API; the Anthropic and Gemini adapters send none). Unset or `false`, no turn of the agent sends one, a seat's included: neither in the end-user field, nor as the name the user's messages are sent under, which OpenAI's Chat Completions API receives, nor as a tag of the cognitive memory the turn files (the memory block showed a trace's tags to the model through 0.21.7 and shows none now; a memory manager of a host's own may still show them); a team a session launches (`agencies.launch`) seats its sessions as the session's user and sends none either. Tools, the user context and the memory hooks get the id either way. Set it to `true` only where the `userId` you pass is an opaque or hashed id, never an email address: the provider receives it. The legacy runtime sends no end-user id with or without it, and the plain agent an inline soul, or an optional soul that does not load, falls back to keeps the same rule.
+- **`emotionalStamp`** sets the emotional state each side of a session turn is stored with on `runtime: 'gmi'` with cognitive memory on, over a soul with a workspace folder. Unset or `'neutral'`, every turn is stored with a neutral state, whatever the mood of the agent's GMI: no valence, no dominance, no intensity, the mood `neutral` and an arousal of 0.5, the middle of the 0 to 1 scale a trace keeps it on; the trace's encoding strength reads no mood either. `'mood'` stores the PAD state and mood the GMI holds when the turn's filing starts: the agent's own mood, never a reading of the person's message. With sentiment tracking on (`cognition: 'full'`), a metaprompt that answers a sentiment event can change that mood, so a stored mood can follow how a conversation went; read [Mood and sentiment](../safety/MEMORY_HOST_DUTIES.md#mood-and-sentiment) before you set it. An account whose `memoryPolicy` answer holds `minor: true` or `profiling: 'off'` is stored neutral under `'mood'` too. `exportUserMemory` gives each trace's emotional context and counts the traces stored with a mood (`profiling.moodStamps`). The legacy runtime's store keeps no emotional state of anyone, with or without the option.
+
+A compile started in a process that served no turn of a subject has no policy answer and no hook context for that subject: with `memoryPolicy` set it is not compiled (`policy_raw`), and with `screen` set neither (`screen_failed`); its traces wait for a process that serves the subject. No log line of these carries a user id, a page id or any text. The hooks decide what is kept and compiled; they are not a check that a text is free of personal data. They act on the souled agent's own store, as `sharedMemory` does; on `runtime: 'gmi'` with cognitive memory on (`cognition.memory`, the `full` profile, or the `memory` option), the GMI files each session turn into that store through the same policy, screen and tombstone, and recalls from it, so the three hold on both paths. Where the soul gives no store, an inline soul or an optional soul that did not load, `souledAgent()` builds a plain agent whose GMI keeps cognitive memory in a store of its own: there it refuses any of the three, with a `TypeError` naming both cases and nothing opened.
+
+With `runtime: 'gmi'` and cognitive memory on (`memory`, `cognition.memory` or the `full` profile), the agent's GMI files and recalls each user's turns in the same store, and `souledAgent()` sets how:
+
+- **The embedding provider is the one you name.** `memory.embedding.provider` is required: with none, or a blank one, `souledAgent()` throws a `TypeError` naming `memory.embedding` before it opens anything. `cognition: 'full'` turns memory on, so it needs the provider too, unless `memory` is `false`. Neither `setDefaultProvider()` nor a key in the environment picks one, as they do for `agent({ runtime: 'gmi' })`: what your users say is embedded by the provider you named, a local one such as `ollama` included, and by no other. A `memory.embedding.model` whose `provider:` prefix names another provider (`'openai:text-embedding-3-small'` under `provider: 'gemini'`) throws the same `TypeError`, since the prefix would choose where the text goes; a prefix that repeats the provider is accepted.
+- **Consolidation stays off.** `memory.consolidation.enabled: true` throws a `TypeError` naming `memory.consolidation` before anything opens: a consolidation cycle can merge two people's traces into one, and the agent files each person's memory under a key of their own.
+- **Three memory mechanisms are off until you turn them on.** Reconsolidation, involuntary recall and temporal gist each run only where your mechanisms config (`cognitiveMechanisms`, or `cognition.mechanisms`) says `enabled: true` for it. The other five keep the defaults the config gives them, and `gmi()` on its own keeps all eight. [The eight mechanisms](../GMI.md#the-eight-mechanisms) tables each one's thresholds, where it runs and what it changes in a stored memory. A mechanism you turn on (`enabled: true`) that nothing runs on a souled agent writes one `memory.mechanism_inactive` warn line as the agent is built: `temporalGist`, `sourceConfidenceDecay`, `emotionRegulation` and `personaDrift` run only inside a consolidation cycle, which a souled agent refuses, `involuntaryRecall` is run by no memory block, and `schemaEncoding` has no cluster centroids to act on.
+- **Each turn is stored with a neutral emotional state**, unless `emotionalStamp` is `'mood'` (above).
+
+The last two hold where the soul has a workspace folder, so there is a store. An inline `{ content }` soul, and an optional soul that did not load, give a plain agent with no store: the first two rules and the `memory.mechanism_inactive` lines hold for it, and its GMI keeps a cognitive memory of its own, as `agent({ runtime: 'gmi' })` does, which runs your mechanisms config as given and stores each trace with the GMI's mood; `emotionalStamp` does not reach it.
+
+The open sends the embedding provider nothing. The agent builds its memory inside its first session turn, which embeds one test text. A named provider that cannot answer then (a wrong key, an Ollama model that was never pulled, a model that returns another vector size than the memory expects) rejects that turn's `send()` with an error whose message names `memory.embedding`, before any model call. The failed build is not kept, so the session's next turn builds again. Catch the error and send again later, or answer the message without the user's memory:
+
+```ts
+const session = aria.session(chatId, { userId });
+let reply;
+try {
+  reply = await session.send(text);
+} catch (error) {
+  if (!(error instanceof Error) || !error.message.includes('memory.embedding')) throw error;
+  // The embedding provider did not answer: no memory was built and no model call was made.
+  // session.send(text) again retries the build. A one-shot call answers now, without the
+  // session's history and without cognitive memory, and files nothing of the turn
+  // (with sharedMemory set, it recalls and files as that user through the soul's own memory).
+  reply = await aria.generate(text);
+}
+```
+
+Once the memory is built, an embedding call that fails while a turn is being stored does not fail the turn: that side's `memoryWrite` entry says `failed`, with the error's class name.
+
+#### Move traces from a passed GMI store
+
+A workspace-backed `souledAgent({ runtime: 'gmi', memory: { store } })` keeps the passed store available for forget, export and correction. Turns use the soul's store. To move the passed store's traces, first call `agent.copyLegacyGmiMemory()` for a dry run. It reports candidate trace counts by person, counts for unattributed scopes, and the number of traces skipped for forgotten people. Both stores are read-only during the preview.
+
+The copy finds people in learning tables present on the passed memory store and in the `users` you supply. If that store has no learning tables or matching learning rows, supply the missing user IDs in `users`, including when the learning tables are kept separately. The copy computes the legacy scope ID from each known user ID. It leaves session-form, thread, persona and unmatched user scopes in the passed store.
+
+```ts
+const preview = await aria.copyLegacyGmiMemory!({ users: knownUserIds });
+// After reviewing preview, run the move.
+const result = await aria.copyLegacyGmiMemory!({ dryRun: false, users: knownUserIds });
+```
+
+The move files each person's traces oldest first and preserves their IDs and dates, including traces with identical text. It asks `memoryPolicy` once a person, as a turn does: an account it answers `{ longTerm: 'off' }` for, a child's account on a store that keeps memory until deletion, and a policy hook that fails leave that person's rows in place, counted as `kept`, with one `memory.write_refused` line; a `retentionDays` on an answer that lets the move file shortens the period of the moved rows in that process's sweeps, as a turn's answer does. It runs the configured `screen` at the `file` stage, leaves dropped or failed rows in place, and counts them as `kept`. The move makes no embedding calls. Source rows are deleted in batches of up to 200 once their copies are filed, leaving one live copy under the soul's retention policy; a source row the passed store had already marked deleted is never filed and is deleted for good. Run the move again after an interruption to finish any outstanding source deletes; the next run checks each trace by its ID, so it files nothing twice. When the soul's store already holds another trace under a source trace's ID, both stay as they are and that person's move stops there with `failed`. `correctUserMemory` on a trace an interrupted move left in both stores deletes both copies. A storage failure reports its error class for that person and the move continues with the next person.
+
+Retention:
+
+- **`retention: { traces, sessions?, pages? }`** sets how long conversation traces are kept from the time they were stored (`{ days }`, or `'until-deletion'`), with a period of its own for anonymous sessions (`sessions`). A turn sent with `at` counts from that time instead: a turn dated earlier than the period is deleted by the next sweep, `close()`'s included, and a turn dated ahead of the wall clock (a host whose clock runs ahead; `at` allows a day at most) is kept up to that much longer than the period from its storage. A store that holds, or would hold, a second user or session does not open, and opens no second subject's session, without it (the open counts who the store holds once it has applied the tombstones, and a user it holds under more than one agent id once; an open session asked for again by its id alone is the subject it runs as): a session with no `userId` is a subject of its own, so a product that opens one anonymous session a visitor chooses a period. One stable `userId`, or `sharedMemory`, is one subject and needs none, and a one-shot `generate()` or `stream()` that names no user files nothing and is no subject. When a trace expires, a page compiled from it is deleted whole, or rebuilt by the next compile from the traces that survive with `pages: 'rebuild'` (one model call a page). The sweep runs on `close()`, before the compile, and by `await agent.sweepRetention()`, which answers `{ traces, pages, scopes }`; one `memory.retention_swept` log line counts the same. Each user and session is swept on its own: one that fails keeps its expired memory until a later sweep, and the call rejects with the first error once every one was tried. Operator pages and memory from before per-user scope are never swept. A `retentionDays` on the answer of `memoryPolicy` (`{ longTerm: 'compiled', retentionDays: 30 }`) shortens the period for that account in the sweeps of the process that asked; it never lengthens it. On `runtime: 'gmi'` with cognitive memory on, one period governs what both sides filed: an expired trace goes with what the agent's mind keeps of it (its cached copy, its vector, its graph node and its archived original) and leaves the working memory of the person's open sessions. A sweep that fails on `close()` does not stop the close: one `memory.close_sweep_failed` line gives the error's listed type and code, and the next sweep deletes what expired.
+
+  A server that runs for weeks and never calls `close()` sweeps on a schedule of its own, at least once a day so nothing is kept a day past its period:
+
+  ```ts
+  const DAY = 24 * 60 * 60 * 1000;
+  const timer = setInterval(() => {
+    agent.sweepRetention().catch((err) => logger.warn({ err }, 'retention sweep failed; the next one retries'));
+  }, DAY);
+  timer.unref();
+  // On shutdown: clearInterval(timer); await agent.close();
+  ```
+
+  Each run waits for the writes and compiles of each person it sweeps, so it can run while sessions are open.
+
+Options for deletion:
+
+- **`tombstoneKey`** is a secret from your secret store. With it the tombstones that record who was forgotten are keyed hashes (HMAC-SHA-256); without it they are plain SHA-256 hashes, which anyone who holds the store can match by hashing a guessed id. It is required, beside `retention`, once the store holds, or would hold, a second user or session: with no key and a ledger that holds no tombstone, the store does not open and the second subject's session throws (`set tombstoneKey`), counted as `retention` counts. A ledger that already holds plain hashes, from a deletion made with no key, lets the second subject in, and one `memory.tombstones_unkeyed` log line an open says so. One stable `userId`, or `sharedMemory`, is one subject and needs none. A store whose tombstones are keyed does not open without the key, and after a rotation pass `{ current, previous }`: the previous keys still check the old tombstones. A person forgotten with no key stays forgotten once the key is set. Each current or previous key must contain at least one byte.
+- **`tombstoneCopy`** is where the second copy of the tombstones lives: `{ path }` for a SQLite file, or `{ adapter }` for a database of your own (left open on `close()`). By default it is `memory/.store/forgotten.sqlite`. Keep it out of what a restore replaces: a store whose copy is missing or unreadable does not open. An option that names neither a file by a non-empty path nor an adapter, such as `{ path: process.env.TOMBSTONE_COPY }` with the variable unset, is refused before anything opens.
+- **`legacyMemory: { attributeTo, reason: 'one-persons-machine' }`** attributes the memory a store holds from before per-user scope to the one user of a single person's own machine, who then recalls, reads, exports and deletes it; the store refuses it when it records anyone else. An attributed owner counts toward the `retention` and `tombstoneKey` requirements before their first turn and on later opens without the option. [The `memory/` wiki](../SOUL_FILES.md#the-memory-wiki) has the rules.
+
+Where the store lives:
+
+- **`soulStore: { adapter }`** keeps the store in your own database: a [`StorageAdapter`](https://github.com/framerslab/sql-storage-adapter) of `@framers/sql-storage-adapter`, SQLite or PostgreSQL, in place of `memory/.store/memory.sqlite`. The store's tables go in that database under the soul's `agentId`, and every call above reaches them as it reaches the file. It takes `tombstoneCopy` with it: without one the agent throws a `TypeError` before anything opens, since the default copy is a file on one machine and a store in your database usually serves several. A `tombstoneCopy` whose `adapter` key holds no adapter is refused the same way, even beside a `path`. It takes `retention` and a `tombstoneKey` that holds a key with it too, with or without `sharedMemory`: the agent counts the people and sessions it holds memory of in its own process, and each process that serves the same database would let its own first one in without them. Before anything opens, the open is refused while a store file is still at `memory/.store/memory.sqlite` (move its memory into your database, or delete it, first: the new store's calls never reach it), a PostgreSQL adapter that reads BIGINT as text is refused (open it with `typeParsers: { int8: 'number' }`), and a database that already holds another agent's memory is refused, with nothing written to it. Allocate a separate database or schema before the first open. The agent checks ownership again before reading the tombstone ledger. A refusal for any other reason leaves the agent's own rows in the database you gave it. Every refusal leaves your adapter open, and so does `close()`. On a SQLite adapter the agent turns `secure_delete` on. On PostgreSQL the agent runs its own transactions on the adapter one after another, so a sweep, a deletion and a turn's write never hold two at once; a transaction your code runs on the same adapter object is outside that order.
+
+```ts
+import { createDatabase } from '@framers/sql-storage-adapter';
+
+const db = await createDatabase({ postgres: { connectionString: process.env.ARIA_MEMORY_URL, typeParsers: { int8: 'number' } } });
+const aria = await souledAgent({
+  provider: 'anthropic',
+  model: 'claude-sonnet-5-5',
+  soul: '~/.agentos/agents/aria',
+  soulStore: { adapter: db },
+  tombstoneCopy: { path: '/var/lib/aria/forgotten.sqlite' },
+  retention: { traces: { days: 90 } },
+  tombstoneKey: process.env.ARIA_TOMBSTONE_KEY,
+});
+```
+
+Give each agent a database or PostgreSQL schema of its own, an adapter object of its own, and an independent copy. The ledger is database-wide: different brain ids do not isolate tombstones, so the open refuses a database that holds another agent's memory. A host that wires memory onto its own adapter without `souledAgent()` keeps to the same rule.
+
+Deleting a person:
+
+- **`await agent.forgetUser(userId, { linkedSessions })`** waits for the person's pending writes (up to `pendingWritesTimeoutMs`), records a tombstone, deletes their traces, document chunks, pages and registry row for good, with what they said on another person's session and that person's pages compiled from it (rebuilt by the next compile without it), rewrites the vector index, empties the store's write-ahead log and returns a report: each store with `reached` and a count or a reason, `pages.failed`, `drained`, `pendingAtDeadline`, `complete` and the receipt's fields (below). Read the report: it names what the call does not reach (your own conversation history, the learning store when the agent runs no learning layer, memory under the organization scope, and memory from before per-user scope). The sessions the handle holds open for the person are emptied: on the legacy runtime each session's history is cleared; on `runtime: 'gmi'` each session's messages go at once, and its GMI drops its history, its reasoning trace, its sentiment trend, its working-memory slots and the memory imprints its metaprompts wrote once no turn of the session runs, which the call waits for up to `pendingWritesTimeoutMs` (never for the turn whose hook or tool made the call). `linkedSessions` names the anonymous sessions you have tied to the person: a user and a session of the same id are two subjects, and only the ones you name are deleted, each adding its counts into the one report. The library puts no id, no hash of the id and none of the person's text into the report or into its `memory.forget_done` and `memory.forget_incomplete` log lines. A host that wires `attachMemoryWiki()` itself calls `forgetUserMemory()`.
+- **The report is the receipt you keep.** It holds `completedAt` (an ISO 8601 time), `agentId`, `libraryVersion`, `parts` and `recipients`. `parts` lists the deletion's four parts in the order they run, each `reached` with a `deleted` count or missed with a `reason`: `tombstone`; `mind`, what the agent's mind held of the person: on `runtime: 'gmi'` with cognitive memory on, the traces deleted through it, and missed with the reason when its delete failed, which leaves the person's traces, pages and registry row for the call made again (`deleted: 0` where no cognitive memory of the agent is open in this process, and on an agent whose mind holds none); `store`, the store's own pass, with the number of traces it deleted, missed when a store it deletes from failed, a page could not be deleted or the store holds memory from before per-user scope that nobody attributed; and `sessions`, the sessions the handle holds open for the person: the number emptied, and on `runtime: 'gmi'` missed while a turn of one of them is still running at the deadline (a session opened with `history: false` keeps nothing between its turns and is not counted). Such a session is emptied when its turn ends, and that turn's writes to the soul's memory store are refused: call `agent.forgetUser()` again for a report with the part reached. `recipients` is the list `agent.recipients()` returns, read once the deletion has waited for the person's writes and compiles: the deletion does not reach them, so telling each one is yours. Two values come from elsewhere: a `reason` is the failing store's own error message, and `pages.failed` names a page by its id, which a compile builds from what the page is about; read both before you keep a report where the person's name must not reach. Store the report beside your own record of the request, which is what ties it to the person.
+- **Check `complete` before you answer the request.** It is `false` while a part was missed or a write of the person was still running at the deadline (`pendingAtDeadline` above 0). The person's deletion, and each linked session's, then writes one `memory.forget_incomplete` warn line through your logger: each part as `reached` or `missed`, `pendingAtDeadline` and `pagesFailed`. A complete deletion writes none. The same call made again resumes the deletion and returns a new report; the next open and `agent.applyTombstones()` resume a store part left, since they find the person by what the store still holds.
+The soul can delete an archived original and its access log after reopening with cognitive memory off or on `runtime: 'legacy'`. When no manager is live, it uses the trace ID to delete from the archive before deleting the trace, without a model or embedding call. If an archive delete fails, the `mind` part is missed and `complete` is `false`. The identifying trace stays for a retry. A previously orphaned original needs a trusted trace-to-person mapping for targeted removal. A souled agent writes no archived originals during normal operation. Temporal gist archives originals inside a consolidation cycle, and the agent refuses consolidation.
+
+- **With a learning layer**, `agent.learning.forgetUser(userId)` runs the same deletion as `agent.forgetUser(userId)` and resolves to its report with `userId`, `namespace` and `plainFormLeft` beside its fields, and the layer's own `learning store` entry with its count of each table. Once the agent is closed, both calls reject and delete nothing: open the agent again. Answer a deletion request with `agent.forgetUser`: its report names nobody.
+- **Every open re-applies the tombstones:** it updates the ledger from its second copy and retries deletion for forgotten subjects named by the soul store, a passed GMI store, or the active learning store in its namespace. This reaches a separate learning store restored on its own and can resume a passed-store deletion interrupted before its trace IDs were recorded. Replay also deletes restored traces by their recorded IDs. `await agent.applyTombstones()` runs the same step on demand and returns one report per subject deleted again. Check the result's `diagnostics?.learningStoreScan` and the `memory.tombstone_reapplied` log for a learning scan that was `unavailable` (the store has no `listUserIds(namespace)` method) or `failed`. Retry a failed scan after restoring access. For a store without enumeration, call `agent.forgetUser(userId)` again for known deleted people after a restore. Put replay in your restore runbook, and on a schedule when several processes share one store on PostgreSQL (a second process learns of a tombstone at its next open or call). Restore `memory.sqlite` from your backup and never `forgotten.sqlite` from an older one. Run one process per `souledAgent()` store on SQLite. A host that wires `attachMemoryWiki()` itself calls `reapplyTombstones()` after each open.
+
+A deletion request, with the receipt kept and `complete` checked:
+
+```ts
+const report = await agent.forgetUser(userId);
+// Your record of the request names the person; the report does not.
+await deletionRecords.save(requestId, report);
+if (!report.complete) {
+  // Each missed part carries its reason; report.stores and report.pages.failed hold the detail.
+  const missed = report.parts.filter((part) => !part.reached);
+  await retryLater(requestId, missed); // agent.forgetUser(userId) again returns a new report
+}
+```
+
+A person's own memory: **`await agent.exportUserMemory(userId)`** returns their traces and pages as JSON, with what they provided (`provided`), what is held about them (`held`), who receives a person's text (`recipients`), the retention period, whether they are profiled (`profiling`) and any store it could not read (`unread`); **`await agent.correctUserMemory(userId, { traceIds, text })`** deletes single memories, or replaces them with a correction the next compile keeps ([Delete or correct one memory](#delete-or-correct-one-memory)); [One person's memory](../MEMORY_OPERATIONS.md#one-persons-memory) has the rules.
+
+`await agent.recipients()` lists the agent's own configured and recorded routes for a person's text. Include any destinations your tools, hooks, guards or reranker callbacks call in your own recipient notice. The agent's routes include its provider and model, each provider and model its model router picks, each fallback hop, the compile's target, `compile.minors`, the embedding provider of cognitive memory, and every route a call took that the options do not name. The store records each resolved destination, including one selected by a model's `provider:` prefix or by a fallback, so the list still names it after a restart. The list is agent-wide, and the library sends those recipients no deletion or correction requests.
+
+On a souled agent with `runtime: 'gmi'` and cognitive memory enabled, the export covers the user's stored turns from both filing paths.
+`provided.messages` contains the user's own messages. `held.traces` includes both speakers' traces with their filing side, emotional context,
+and strength fields. `held.graphLinks` contains links between the user's traces from the store and the live cognitive memory graph.
+A link both hold is listed once, with the store's weight. `held.typedFacts`
+is empty because a souled agent extracts no typed facts.
+On either runtime, `held.archivedOriginals` includes available originals for the exported traces, even after reopening with cognitive memory off. The export is scoped to that user, excluding other users' memory and operator pages.
+
+One `Memory` facade backs both the live memory and the wiki. The operator's pages are markdown files and the source of truth for themselves: their index entries in the store are rebuilt from them. Per-user traces and pages live in the store alone. `souledAgent()` accepts every `agent()` option and returns the same `Agent`, plus `agent.memory` (the store) when the soul resolves to a workspace directory. An inline soul (`{ content }`) has no workspace, so it falls back to a plain agent on the same runtime and says so in one warning line. Closing the agent also closes the store; an adapter you passed as `soulStore` or `tombstoneCopy` stays open, and a write that reaches the closed store through it is not stored. What applies on each way of loading a soul is tabled in [Soul Files](../SOUL_FILES.md#what-applies-on-each-path).
+
+Before you serve other people with memory on, read [Your Duties as the Controller](../safety/MEMORY_HOST_DUTIES.md).
+
+### Delete or correct one memory
+
+On a `souledAgent()`, one call deletes memories of one person by their trace ids, with or without a statement that replaces them:
+
+```ts
+// Delete: the named traces go, and nothing is filed in their place.
+const removed = await agent.correctUserMemory(userId, { traceIds: [wrongId] });
+// removed: { deleted, pagesDeleted, recipients }
+
+// Correct: the named traces go, and `text` is filed as a trace tagged `correction`.
+const fixed = await agent.correctUserMemory(userId, {
+  traceIds: [outdatedId],
+  text: 'I moved from Lisbon to Porto in June.',
+});
+// fixed: { deleted, pagesDeleted, correctionTraceId, recipients }
+```
+
+- **What goes.** The named traces are deleted for good, with each page compiled from one of them; the person's next compile builds those pages again from the traces that are left, and from the correction when there is one. The vector index is written again and the store's write-ahead log emptied, so neither file keeps the deleted words. On `runtime: 'gmi'` with cognitive memory on, a trace goes with what the agent's mind keeps of it, whichever side filed it (its cached copy, its vector, its graph node and its archived original), and leaves the working memory of the person's open sessions; the correction itself is a trace of the soul's own memory, which the provider recalls. `deleted` and `pagesDeleted` count the traces and the pages. [One person's memory](../MEMORY_OPERATIONS.md#one-persons-memory) has each step.
+- **A newer fact replaces an older one through this call.** The agent files every statement as a trace of its own, and no statement replaces another by itself: a person who said "I live in Lisbon" in March and "I moved to Porto" in June has both in memory, and recall can return either, until you delete the older one or correct it ([Replacing an outdated fact](../SOUL_ENTRY_POINTS.md#replacing-an-outdated-fact)).
+- **Where the trace ids come from.** `agent.exportUserMemory(userId)` lists each of the person's traces with its id, speaker, time and text, and each page with the ids it was compiled from (`sources`). A session turn's `memoryWrite` gives the id of each trace that turn filed.
+- **Letting a person fix their own notes.** The wiki compiles the person's traces with their speakers, including turns filed by the GMI.
+  No call edits a page: a compile that folds new traces into it writes it again. The agent reads these pages through `read_memory_page`. Show `held.pages` from the person's export with the statements listed in each
+  page's `sources`. Pass the ids of the statements the person marks and their replacement text to `correctUserMemory`. Read their
+  export again after the next compile to show the rebuilt pages. [Letting a user read and fix what the agent remembers](../SOUL_ENTRY_POINTS.md#letting-a-user-read-and-fix-what-the-agent-remembers).
+- **A restore does not undo it.** Before it deletes anything, the call keeps the correction's text in the tombstone copy, which a restore of the store does not replace, and records each trace it deletes there and in the store. An open after a restore from a backup taken before the call deletes those traces again, with the pages built from them, and files the correction again under its id and time ([Backups and restores](../safety/MEMORY_HOST_DUTIES.md#backups-and-restores)). A write to the copy that fails rejects the call before any named trace is recorded or deleted (the pages built from them may be deleted by then, and the next compile builds them again); a call that fails after it is finished by the same call made again, and by the next open or `agent.applyTombstones()`.
+- **The ids are the person's own.** The call rejects, and changes nothing, when any id is not one of that person's live traces: another person's, an unknown or already deleted one, or a chunk of a page. A trace that an earlier call of the person recorded as deleted and failed to delete still counts as theirs while its row is in the store. The rejection gives a count and no id. `text`, when you pass it, is a non-empty string; leave it out to delete with no replacement.
+- **`recipients`** in the result is the list `agent.recipients()` returns: who received a person's text outside your process. The call sends them nothing, so telling each one about the deletion or the correction is yours. A store whose recorded routes cannot be read does not stop the call: the list then holds the routes the options name and those this process's calls took, and one `memory.recipients_unread` line says so.
+- **A turn that was running.** A session turn of the person that recalled their memory before the call changed it, or while the call was changing it, can answer with what was just deleted. So can a turn that recalled a trace an earlier call recorded as deleted and failed to delete, while `agent.applyTombstones()` deletes it again. That turn's reply is not filed: its `memoryWrite` holds `{ role: 'assistant', outcome: 'skipped', reason: 'corrected' }`, one `memory.write_refused` line (`reason: 'corrected'`) is logged, and what the person said in the turn is filed as usual. The session's next turn files both sides again. This covers the turns of the agent the call was made on (the object `souledAgent()` returned): where several processes share one store, a turn running in another process files its reply as usual, so read the person's export after the call and delete what such a turn filed. The reply still reaches your caller, and the session keeps it in its own message history, which this call does not edit: clear or close a session of the person that should not carry the old statement forward.
+
+### Runnable examples
+
+In the package source:
 
 - [`examples/high-level-api.mjs`](https://github.com/framerslab/agentos/blob/master/examples/high-level-api.mjs)
 - [`examples/generate-image.mjs`](https://github.com/framerslab/agentos/blob/master/examples/generate-image.mjs)

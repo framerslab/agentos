@@ -30,14 +30,34 @@ export type {
   EncodingWeights,
   EncodingResult,
   CognitiveRetrievalOptions,
+  MemoryBlockPerson,
   ScoredMemoryTrace,
   PartiallyRetrievedTrace,
   CognitiveRetrievalResult,
   MemoryBudgetAllocation,
+  AssembledLineOutcome,
   AssembledMemoryContext,
   MemoryHealthReport,
 } from './core/types.js';
 export { DEFAULT_TRUST_POLICY_BY_SOURCE, canUseFor } from './core/types.js';
+
+// --- Recall capture (the record of each memory assembly) ---
+export type {
+  RecallLeg,
+  LegAbsentReason,
+  RerankSkipReason,
+  RecallCaptureMode,
+  MemoryRecallCandidate,
+  MemoryRecallReranker,
+  MemoryRecallCapture,
+  RankedRecallCandidate,
+  RetrievalRecallReport,
+} from './retrieval/recall/index.js';
+export { MEMORY_RECALL_CAPTURE_VERSION, MEMORY_RERANK_MAX_DOCUMENTS, candidatesFrom, rerankerRecordOf } from './retrieval/recall/index.js';
+export { DEFAULT_RECALL_BUDGET_TOKENS, PROMPT_CONTEXT_SHARE, RecallOptionError, effectiveRecallBudget } from './retrieval/recall/index.js';
+export type { EffectiveRecallBudget, RecallOptionRejection } from './retrieval/recall/index.js';
+export { RECALL_CONSTANTS, RERANK_DEFAULTS, isMemoryQuestion } from './retrieval/recall/index.js';
+export type { RecallConstants } from './retrieval/recall/index.js';
 
 // --- Configuration ---
 export type {
@@ -51,6 +71,8 @@ export type {
   ReflectorConfig,
   MemoryGraphConfig,
   ConsolidationConfig,
+  MemoryRecallConfig,
+  ManagerRecallConfig,
 } from './core/config.js';
 export {
   DEFAULT_ENCODING_CONFIG,
@@ -107,10 +129,10 @@ export { CognitiveWorkingMemory } from './core/working/CognitiveWorkingMemory.js
 export type { CognitiveWorkingMemoryConfig } from './core/working/CognitiveWorkingMemory.js';
 
 // --- Prompt Assembly ---
-export { assembleMemoryContext } from './core/prompt/MemoryPromptAssembler.js';
-export type { MemoryAssemblerInput } from './core/prompt/MemoryPromptAssembler.js';
-export { formatMemoryTrace, formatMemoryTraces } from './core/prompt/MemoryFormatters.js';
-export type { FormattingStyle } from './core/prompt/MemoryFormatters.js';
+export { assembleMemoryContext, MEMORY_BUDGET_SPILL_ORDER } from './core/prompt/MemoryPromptAssembler.js';
+export type { MemoryAssemblerInput, MemoryGraphAssociation } from './core/prompt/MemoryPromptAssembler.js';
+export { formatMemoryTrace, formatMemoryTraces, MEMORY_CUT_MARKER } from './core/prompt/MemoryFormatters.js';
+export type { FormattingStyle, FormatMemoryTraceOptions } from './core/prompt/MemoryFormatters.js';
 
 // --- Persistent Markdown Working Memory ---
 export { MarkdownWorkingMemory } from './core/working/MarkdownWorkingMemory.js';
@@ -123,11 +145,19 @@ export { ReadWorkingMemoryTool } from './core/working/ReadWorkingMemoryTool.js';
 // ---------------------------------------------------------------------------
 
 // --- Store ---
-export { MemoryStore } from './retrieval/store/MemoryStore.js';
-export type { MemoryStoreConfig } from './retrieval/store/MemoryStore.js';
+export { MemoryStore, isQueryEmbeddingFailure } from './retrieval/store/MemoryStore.js';
+export type { MemoryStoreConfig, MemoryStoreTraceEvent } from './retrieval/store/MemoryStore.js';
 
 // --- SQLite Storage ---
 export { Brain } from './retrieval/store/Brain.js';
+export {
+  CONVERSATION_SCOPE,
+  conversationScopeKey,
+  parseConversationScopeKey,
+  type ConversationSubject,
+} from './retrieval/store/conversationScopeKey.js';
+export { ensureScopeRow, registerUnregisteredConversationScopes } from './retrieval/store/conversationScopes.js';
+export { encodePlainScopeId } from './retrieval/store/scopeIdForm.js';
 export { SqlKnowledgeGraph } from './retrieval/store/SqlKnowledgeGraph.js';
 export { HnswSidecar, type HnswSidecarConfig, type HnswQueryResult } from './retrieval/store/HnswSidecar.js';
 export { SqlMemoryGraph } from './retrieval/store/SqlMemoryGraph.js';
@@ -209,8 +239,9 @@ export type {
   HybridRetrieverOptions,
   HybridRetrieveOptions,
 } from './retrieval/hybrid/HybridRetriever.js';
-export { reciprocalRankFusion } from './retrieval/hybrid/reciprocalRankFusion.js';
+export { reciprocalRankFusion, fuseRankedLists } from './retrieval/hybrid/reciprocalRankFusion.js';
 export type {
+  FusedDoc,
   RankedDoc,
   RRFOptions,
   RRFResult,
@@ -305,7 +336,7 @@ export type { RecallResult, RememberResult, SearchOptions } from './AgentMemory.
 
 // --- Memory Facade (Phase 1: Ingestion + Self-Improving Graph) ---
 export { Memory } from './io/facade/index.js';
-export type { ScoredTrace } from './io/facade/index.js';
+export type { ScoredTrace, MemoryScopeRow, MemoryPageRow, MemoryPageChunk, AttachedWiki, CompileSkipReason } from './io/facade/index.js';
 // A trace as a ledger row's before-state holds it: `Memory.readTrace` reads one, `Memory.restoreTrace` writes one back.
 export { readTraceSnapshot } from './retrieval/store/tracePersistence.js';
 export type { TraceSnapshot } from './retrieval/store/tracePersistence.js';
@@ -404,6 +435,20 @@ export {
 // ---------------------------------------------------------------------------
 // Orchestrator (root level)
 // ---------------------------------------------------------------------------
+
+export { resolveExtractionPolicy } from './extraction/policy.js';
+export type {
+  ExtractionCallOptions,
+  ExtractionHostPolicy,
+  ExtractionIntent,
+  ExtractionObservationOptions,
+  ExtractionOptions,
+  ExtractionRole,
+  ExtractionSetting,
+  PersonaExtractionOptions,
+  PolicyTypedNetworkConfig,
+  ResolvedExtractionPolicy,
+} from './extraction/policy.js';
 
 export { CognitiveMemoryManager } from './CognitiveMemoryManager.js';
 export type { ICognitiveMemoryManager, FlushReflectionResult, MemoryDeletion } from './CognitiveMemoryManager.js';

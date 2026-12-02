@@ -10,6 +10,9 @@
 
 import type { MemoryRetrievalPolicy } from '../../../rag/unified/policy.js';
 import type { PathNameProblem } from '../../../../core/utils/pathName.js';
+import type { ForgottenLedger, ForgottenLedgerOptions } from '../../suppression/ForgottenLedger.js';
+import type { MemorySourceType } from '../../core/types.js';
+import type { ExtractionCallOptions, ExtractionSetting } from '../../extraction/policy.js';
 
 // ---------------------------------------------------------------------------
 // Embedding configuration
@@ -200,6 +203,15 @@ export interface IngestionConfig {
  */
 export interface MemoryConfig {
   /**
+   * Reserved for the conversational extraction pipeline. It has no effect in
+   * this release: `remember()` stores the text it is given, literally,
+   * whatever value this holds.
+   *
+   * @internal
+   */
+  extraction?: ExtractionSetting;
+
+  /**
    * Persistence backend for memory traces.
    *
    * The Phase 1 facade currently implements the SQLite path at runtime.
@@ -282,6 +294,28 @@ export interface MemoryConfig {
 
   /** Document ingestion settings applied to all `ingest()` calls by default. */
   ingestion?: IngestionConfig;
+
+  /**
+   * The forgotten-user ledger this store's deletions and guards use: one already open, or the options to open one
+   * over this store's own adapter. `Memory.markForgotten` and `Memory.isForgotten` write and read it. A store opened
+   * without one has neither call.
+   *
+   * With options, the ledger's table lives in the store's own database, and `copy` names the adapter of the second
+   * copy kept outside it (`openForgottenCopy` opens one). The open is refused, and the store closed again, when the
+   * ledger does not open: its copy is missing, or its tombstones are keyed and the key is not given. The open also
+   * compares the ledger identity the store holds with its copy's, and refuses a copy that belongs to another store.
+   *
+   * Tombstones are database-wide, including historical learner rows: brain ids do not isolate them. Give each
+   * agent its own database or PostgreSQL schema and a separate copy outside restores.
+   *
+   * @example
+   * ```typescript
+   * const { adapter: copy } = await openForgottenCopy('./data/forgotten.sqlite');
+   * const mem = await Memory.createSqlite('./data/agent-memory.sqlite', { forgotten: { copy } });
+   * await mem.markForgotten({ kind: 'user', id: userId });
+   * ```
+   */
+  forgotten?: ForgottenLedger | Omit<ForgottenLedgerOptions, 'primary'>;
 }
 
 // ---------------------------------------------------------------------------
@@ -290,8 +324,20 @@ export interface MemoryConfig {
 
 /**
  * Options for storing a new memory trace via `Memory.remember()`.
+ *
+ * The inherited `ExtractionCallOptions` fields (`inputKind`, `turnId`, `role`,
+ * `subjectId`, `extraction`) are reserved for the conversational extraction
+ * pipeline and have no effect in this release: `remember()` does not read them.
  */
-export interface RememberOptions {
+export interface RememberOptions extends ExtractionCallOptions {
+  /**
+   * Reserved for the conversational extraction pipeline. It has no effect in
+   * this release: `remember()` does not read it.
+   *
+   * @internal
+   */
+  sourceType?: MemorySourceType;
+
   /**
    * Tulving memory type.
    * @example 'episodic' | 'semantic' | 'procedural' | 'prospective'
@@ -300,7 +346,7 @@ export interface RememberOptions {
 
   /**
    * Visibility scope of the trace.
-   * @example 'thread' | 'user' | 'persona' | 'organization'
+   * @example 'thread' | 'user' | 'persona' | 'organization' | 'conversation'
    */
   scope?: string;
 
@@ -309,7 +355,9 @@ export interface RememberOptions {
    * under it, in the `scope_id` column and in its metadata, and a trace of the
    * same text, type and scope counts as its duplicate only under the same
    * scope id. A call that names none files the trace under `''`, whatever its
-   * `scope`.
+   * `scope`. Under the `'conversation'` scope it must be a key
+   * `conversationScopeKey` built: any other id is refused and nothing is
+   * stored.
    */
   scopeId?: string;
 
@@ -333,10 +381,28 @@ export interface RememberOptions {
 
   /**
    * The new trace's id, when the caller names it before the write: a write the learning ledger records names its new
-   * traces in its `pending` row first. A text the scope already holds is not stored again, and the trace that holds
-   * it is returned under its own id.
+   * traces in its `pending` row first. By default, a text the scope already holds returns the trace under its own id.
    */
   id?: string;
+
+  /**
+   * The trace's time, in Unix ms: when it was first stored, or when its words were said. Restored corrections and moved
+   * legacy traces keep their time, and a souled agent's soul provider files a turn that named its time (`at`) at it. A
+   * named time moves no stamp the facade gives a later trace, and a compile whose read began before it leaves the trace
+   * for a compile that begins after it. A compile does not wait for a trace of a named time while it is being stored,
+   * so its writer names it for the key's next compile (`addRebuildSources`) when the key's watermark is at or past its
+   * time. Unset uses the time of the call.
+   *
+   * @internal
+   */
+  createdAt?: number;
+
+  /**
+   * File a separate trace for an existing text. Legacy moves use this to retain each source id and date.
+   *
+   * @internal
+   */
+  keepDuplicates?: boolean;
 
   /**
    * Extra keys for the trace's stored metadata, merged under the keys the facade sets itself (`scopeId`,
@@ -344,6 +410,37 @@ export interface RememberOptions {
    * memory write on a turn with no learner records `turnUserId` (`MemoryTrace.turnUserId`).
    */
   metadata?: Record<string, unknown>;
+}
+
+// ---------------------------------------------------------------------------
+// Wiki page rows
+// ---------------------------------------------------------------------------
+
+/**
+ * One wiki page of one conversation scope, as a row of `memory_pages`: what `Memory.readPageRow()` and
+ * `Memory.listPageRows()` return.
+ */
+export interface MemoryPageRow {
+  /** The page's id within its scope, e.g. `'concepts/notes'`. */
+  pageId: string;
+  /** The page as a page file holds it: front matter (`summary`, `updated`, `sources`), then the body. */
+  content: string;
+  /** The SHA-256 of the page's body, in hex. */
+  contentHash: string;
+  /** The ids of the page's chunks in `memory_traces`. */
+  chunkIds: string[];
+  /** When the row was last written, in Unix milliseconds. */
+  updatedAt: number;
+}
+
+/** One chunk of a wiki page's body, as `Memory.writePageRow()` files it. */
+export interface MemoryPageChunk {
+  /** The chunk's text. */
+  text: string;
+  /** The trace type the chunk is stored as. */
+  type: 'episodic' | 'semantic';
+  /** The entities the chunk's trace names. */
+  entities?: readonly string[];
 }
 
 // ---------------------------------------------------------------------------
@@ -371,9 +468,21 @@ export interface RecallOptions {
   scope?: string;
 
   /**
-   * Filter by scope ID.
+   * Filter by scope ID: equality on the trace's `scope_id` column, never a
+   * prefix or a pattern.
    */
   scopeId?: string;
+
+  /**
+   * The side of a souled agent's memory to read. `'soul'` leaves out every trace the agent's mind filed, whose stored
+   * metadata names the mind as its filer (`filedBy: 'mind'`), and reads every other trace: the ones the soul's own calls
+   * filed, and every trace of a store no mind files to. It binds the full-text half and the vector half of the recall
+   * alike. Unset: every trace is read, whichever side filed it; a trace the mind filed is found by its words alone, since
+   * the facade's vector index holds the facade's own vectors.
+   *
+   * @throws TypeError from `recall` for any other value.
+   */
+  filedBy?: 'soul';
 
   /**
    * Minimum retrieval strength (Ebbinghaus current strength) to include.
@@ -399,6 +508,17 @@ export interface RecallOptions {
    * When omitted, recall preserves the current standalone behavior.
    */
   policy?: MemoryRetrievalPolicy;
+
+  /**
+   * The time the recall is made at, in Unix ms: the access it records on each trace it returns (`last_accessed` and
+   * the spaced-repetition state) is dated then. A souled agent's soul provider passes the time its turn named. An
+   * access before a trace's last access leaves that later time in place, and so does one made at once with a recall at
+   * a later time; two recalls of one trace made at once each count. Unset uses the time of the call.
+   *
+   * @throws TypeError or RangeError from `recall` for a value `CognitiveRetrievalOptions.at` refuses.
+   * @internal
+   */
+  at?: number;
 }
 
 // ---------------------------------------------------------------------------
@@ -821,6 +941,23 @@ export interface DocumentChunk {
    * Chunk-level metadata (e.g. bounding box, column number for layout mode).
    */
   metadata?: Record<string, unknown>;
+
+  /**
+   * Offset of the chunk's first UTF-16 code unit in the text that was chunked. Set by the `'anchored'` strategy,
+   * with `text.slice(start, end) === content`.
+   */
+  start?: number;
+
+  /**
+   * Offset just past the chunk's last UTF-16 code unit in the text that was chunked. Set by the `'anchored'` strategy.
+   */
+  end?: number;
+
+  /**
+   * Whether the chunk begins (`first`) and ends (`last`) where a sentence or a block begins and ends. False on a
+   * side where a sentence or a word longer than the chunk size was cut. Set by the `'anchored'` strategy.
+   */
+  edges?: { first: boolean; last: boolean };
 }
 
 /**

@@ -27,6 +27,7 @@ flowchart LR
 |---|---|---|
 | Split text into words, drop stop words, stem | `TextProcessingPipeline`, `createProsePipeline()`, `createRagPipeline()`, `createCodePipeline()` | [Text Processing Pipeline](./TEXT_PROCESSING.md) |
 | Count, compare and classify text: sentences, n-grams, keywords, readability, similarity, language, summaries, sentiment | `StatisticalUtilityAI`, `LLMUtilityAI`, `HybridUtilityAI` | [Text Statistics and Classification](./TEXT_STATISTICS.md) |
+| Translate a live transcript's final lines for a reader, one line into one target a call, with a spend bound | `TranscriptTranslator` | [TranscriptTranslator](./TEXT_STATISTICS.md#transcripttranslator) |
 | Search by keywords, save the index as JSON, search in a browser | `LexicalIndex`, `BM25Index` | [Lexical and Hybrid Search](./LEXICAL_AND_HYBRID_SEARCH.md) |
 | Search records as someone types, with typos, word beginnings and field weights, and mark the matches | `FuzzyIndex` | [Lexical and Hybrid Search](./LEXICAL_AND_HYBRID_SEARCH.md#fuzzyindex) |
 | Fuse keyword and vector search | `HybridSearcher`, `reciprocalRankFusion()` | [Lexical and Hybrid Search](./LEXICAL_AND_HYBRID_SEARCH.md#hybridsearcher) |
@@ -44,14 +45,15 @@ flowchart LR
 | Text pipeline and presets | `@framers/agentos/cognition/nlp` | Node: it loads `natural` through `node:module` | No |
 | `StatisticalUtilityAI` | The package root, `@framers/agentos/cognition/nlp`, `@framers/agentos/cognition/nlp/ai_utilities` | Node | No |
 | `LLMUtilityAI` | The package root, `@framers/agentos/cognition/nlp`, `@framers/agentos/cognition/nlp/ai_utilities` | Node | Yes: a provider's key or a local model server |
+| `TranscriptTranslator`, `LanguageService` | The package root, `@framers/agentos/cognition/nlp/language` | Node | `TranscriptTranslator` calls OpenAI with the key the host passes; `LanguageService` calls its configured provider |
 | `BM25Index`, `HybridSearcher`, `SemanticChunker` | `@framers/agentos/cognition/rag` | Node | `HybridSearcher` calls the embedder you give it |
 | `reciprocalRankFusion` | `@framers/agentos/cognition/memory` | Node | No |
 | `fuseRanked` | `@framers/agentos/cognition/rag` | Node | No |
-| Rerankers | `@framers/agentos/cognition/rag/reranking` | Node or a browser: no reranking module imports a Node module. Cohere sends its requests with the global `fetch`, and the local cross-encoder imports Transformers.js on its first call | The local cross-encoder runs a model in-process; Cohere and the LLM judge call out |
+| Rerankers | `@framers/agentos/cognition/rag/reranking` | Node or a browser: no reranking module imports a Node module. Cohere sends its requests with the global `fetch`, and the local cross-encoder imports Transformers.js on its first call (a bundled page passes it in `providerOptions.transformers`) | The local cross-encoder scores in process (it downloads its model once); Cohere sends the query and passages to Cohere; the LLM judge calls the model your `llmCallFn` calls |
 
 ## Examples
 
-Four examples in the repository's `examples/` folder run with no API key:
+Five examples in the repository's `examples/` folder run with no API key:
 
 | File | What it shows |
 |---|---|
@@ -59,8 +61,9 @@ Four examples in the repository's `examples/` folder run with no API key:
 | [`text-statistics.mjs`](../../examples/text-statistics.mjs) | `StatisticalUtilityAI`'s measures over one text |
 | [`text-search-bm25.mjs`](../../examples/text-search-bm25.mjs) | `BM25Index` with any, all and prefix matching, saved as JSON and restored; a stemming pipeline; `LexicalIndex` with snippets |
 | [`text-hybrid-search.mjs`](../../examples/text-hybrid-search.mjs) | `HybridSearcher` over an in-memory vector store, with a stand-in embedder written in the example, and each result's ranks |
+| [`rerank-llm-judge.mjs`](../../examples/rerank-llm-judge.mjs) | `LlmJudgeReranker` through `RerankerService`, with a stand-in judge written in the example; with `RERANK_JUDGE_PROVIDER` set it calls that provider's cheap model |
 
-They import the package by its name, which resolves to the build through the package's `exports` map, and CI runs all four against each build. From a clone:
+They import the package by its name, which resolves to the build through the package's `exports` map, and CI runs all five against each build. [Reranking](./RERANKING.md#examples) lists the local cross-encoder and Cohere examples too. From a clone:
 
 ```bash
 pnpm install && pnpm run build

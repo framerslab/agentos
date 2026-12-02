@@ -28,14 +28,10 @@ vi.mock('ws', () => {
       const behavior = MockWebSocket.nextBehavior;
       process.nextTick(() => {
         if (behavior === 'reject-400') {
-          const res = {
-            statusCode: 400,
-            on(event: string, cb: (arg?: unknown) => void) {
-              if (event === 'data') cb(Buffer.from('{"err_code":"BAD_REQUEST"}'));
-              if (event === 'end') cb();
-            },
-          };
+          const res = Object.assign(new EE(), { statusCode: 400 });
           this.emit('unexpected-response', {}, res);
+          res.emit('data', Buffer.from('{"err_code":"BAD_REQUEST"}'));
+          res.emit('end');
           return;
         }
         this.emit('open');
@@ -366,6 +362,38 @@ describe('DeepgramStreamingSTT – KeepAlive while audio pauses', () => {
       await flushing;
       vi.advanceTimersByTime(30_000);
       expect(textFrames(ws)).toEqual([JSON.stringify({ type: 'CloseStream' })]);
+    } finally {
+      session.close();
+    }
+  });
+
+  it('sends and counts no audio after flush() sent CloseStream, and reports the end of its stream', async () => {
+    const { session, ws } = await startSession();
+    try {
+      expect(session.inputEnded).toBe(false);
+      session.pushAudio(frame);
+      const sent = ws.send.mock.calls.length;
+      const seconds = (session as any).audioSeconds;
+      const flushing = session.flush();
+      expect(session.inputEnded).toBe(true);
+      session.pushAudio(frame); // a frame the client had in flight when the host flushed
+      await vi.advanceTimersByTimeAsync(200);
+      await flushing;
+      expect(ws.send.mock.calls.length).toBe(sent + 1);
+      expect((session as any).audioSeconds).toBe(seconds);
+    } finally {
+      session.close();
+    }
+  });
+
+  it('keeps its stream open when CloseStream cannot go out: the flush rejects and the session reports no end', async () => {
+    const { session, ws } = await startSession();
+    try {
+      ws.send.mockImplementationOnce(() => {
+        throw new Error('socket not open');
+      });
+      await expect(session.flush()).rejects.toThrow('socket not open');
+      expect(session.inputEnded).toBe(false);
     } finally {
       session.close();
     }

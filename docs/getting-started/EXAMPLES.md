@@ -254,7 +254,7 @@ import { readFileSync } from 'fs';
 
 const codeReviewer = agency({
   provider: 'anthropic',
-  model: 'claude-sonnet-4-6',
+  model: 'claude-sonnet-5-5',
   strategy: 'debate',
   maxRounds: 2,
   // Appended to the synthesizer's prompt after the last round.
@@ -676,7 +676,7 @@ Runnable source: [`examples/query-router-host-hooks.mjs`](https://github.com/fra
 
 ## 13. Per-Agent Identity via SOUL.md
 
-Load an agent's identity from a markdown workspace. `agent({ soul })` puts the `SOUL.md` body at the head of the system prompt, followed by `STYLE.md` and the `memory/index.md` catalog. The loader also parses the YAML frontmatter (HEXACO scores, voice, mood, hard limits) into an [`IPersonaDefinition`](https://github.com/framerslab/agentos/blob/master/src/cognition/substrate/personas/IPersonaDefinition.ts), which the full runtime takes as a persona; `agent()` does not read those fields. Compatible with the [aaronjmars/soul.md](https://github.com/aaronjmars/soul.md) and OpenClaw conventions.
+Load an agent's identity from a markdown workspace. `agent({ soul })` puts the `SOUL.md` body at the head of the system prompt, followed by `STYLE.md` and the `memory/index.md` catalog. The loader also parses the YAML frontmatter (HEXACO scores, voice, mood, hard limits) into an [`IPersonaDefinition`](https://github.com/framerslab/agentos/blob/master/src/cognition/substrate/personas/IPersonaDefinition.ts), which the full runtime takes as a persona; `agent()` renders the hard limits, the `hexaco` trait paragraph and the name from it, and has no renderer for mood or voice. Compatible with the [soul.md](https://github.com/aeonfun/soul.md) and OpenClaw conventions.
 
 Workspace layout (per agent):
 
@@ -686,7 +686,7 @@ Workspace layout (per agent):
 ├── STYLE.md      # voice, syntax, vocabulary patterns (optional)
 ├── IDENTITY.md   # display card: name, role, agent-ID (optional; loaded, not used by the runtime)
 ├── AGENTS.md     # procedural rules (optional; loaded, not used by the runtime)
-├── memory/       # long-term memory wiki: index.md + entities/ + concepts/ + log/ (auto-managed)
+├── memory/       # the operator's wiki pages (index.md + entities/ + concepts/ + log/) and .store/, the per-user memory
 └── examples/     # good-outputs.md + bad-outputs.md (optional; not read)
 ```
 
@@ -748,22 +748,26 @@ const ephemeral = agent({
 const reply = await aria.generate('I need help with my invoice.');
 ```
 
-`agent({ soul })` does not read the `hexaco` scores; pass `personality` to give the agent its trait directives. On the full runtime the scores become the persona's `personalityTraits`. See [SOUL_FILES.md](../SOUL_FILES.md) for the full 6-file workspace spec.
+`agent({ soul })` renders the soul's `hexaco` scores as the trait paragraph; a `personality` you pass takes their place, and `systemBlocks`, which replace the assembled prompt, leave the paragraph out ([`agent.ts` L794](https://github.com/framerslab/agentos/blob/f181338e45e19bde535541b1a614f20182ccd0d8/src/api/agent.ts#L794)). On the full runtime the scores become the persona's `personalityTraits`. See [SOUL_FILES.md](../SOUL_FILES.md) for the full 6-file workspace spec.
 
-For an agent whose long-term memory **is** its `memory/` wiki, use `souledAgent()` instead of `agent()`. It injects `memory/index.md` into the prelude, adds the `read_memory_page` tool, and folds new conversation into entity/concept pages:
+For an agent with long-term memory, use `souledAgent()` instead of `agent()`. It injects the index of the operator's pages (the markdown files under `memory/`) into the prelude, adds the `read_memory_page` tool, keeps what each user says apart under that user's own key, and folds it into that user's own pages, which are rows of the store and never files:
 
 ```typescript
 import { souledAgent } from '@framers/agentos';
 
 const aria = await souledAgent({ provider: 'anthropic', soul: '~/.agentos/agents/aria' });
 
-const reply = await aria.generate('I need help with my invoice.');
+// A session's turns are filed and recalled for its user (or for the session, when it names none).
+const session = aria.session('support-42', { userId: 'ana' });
+const reply = await session.send('I need help with my invoice.');
 
-// Fold this session's conversation into the wiki mid-session
-// (also runs automatically on close()):
+// Fold what was said into each user's pages mid-session
+// (close() compiles the users its turns wrote to):
 await aria.memory?.compileWiki();
 await aria.close();
 ```
+
+A one-shot `aria.generate()` names no user: nothing is filed for it, and it recalls the operator's pages alone.
 
 See [High-Level API](./HIGH_LEVEL_API.md) for the full `souledAgent()` reference.
 
@@ -973,6 +977,9 @@ node examples/<file>.mjs
 | [`text-statistics.mjs`](../../examples/text-statistics.mjs) | Words, sentences, stems, n-grams, keywords, readability, similarity, language, sentiment, keyword classification and a trained Naive Bayes model, with no model call and no API key | [`StatisticalUtilityAI`](https://github.com/framerslab/agentos/blob/master/src/cognition/nlp/ai_utilities/StatisticalUtilityAI.ts) |
 | [`text-search-bm25.mjs`](../../examples/text-search-bm25.mjs) | BM25 keyword search with any, all and prefix matching, an index saved as JSON and restored, a stemming pipeline, and snippets; no API key | [`BM25Index`](https://github.com/framerslab/agentos/blob/master/src/cognition/rag/search/BM25Index.ts), [`LexicalIndex`](https://github.com/framerslab/agentos/blob/master/src/cognition/rag/search/LexicalIndex.ts), `snippetAround` |
 | [`text-hybrid-search.mjs`](../../examples/text-hybrid-search.mjs) | BM25 and vector search fused by reciprocal rank fusion over a chunked handbook, with a stand-in embedder; no API key | [`HybridSearcher`](https://github.com/framerslab/agentos/blob/master/src/cognition/rag/search/HybridSearcher.ts), `SemanticChunker`, `InMemoryVectorStore`, `reciprocalRankFusion` |
+| [`rerank-local-cross-encoder.mjs`](../../examples/rerank-local-cross-encoder.mjs) | Reranks four passages with a cross-encoder run in process through Transformers.js; no API key, the network once for the model | [`LocalCrossEncoderReranker`](https://github.com/framerslab/agentos/blob/master/src/cognition/rag/reranking/providers/LocalCrossEncoderReranker.ts), [`RerankerService`](https://github.com/framerslab/agentos/blob/master/src/cognition/rag/reranking/RerankerService.ts) |
+| [`rerank-cohere.mjs`](../../examples/rerank-cohere.mjs) | Reranks four passages with Cohere's rerank API; needs `COHERE_API_KEY` | [`CohereReranker`](https://github.com/framerslab/agentos/blob/master/src/cognition/rag/reranking/providers/CohereReranker.ts), `RerankerService` |
+| [`rerank-llm-judge.mjs`](../../examples/rerank-llm-judge.mjs) | Reranks retrieved chunks with an LLM judge: a stand-in judge with no API key, or a provider's cheap model through `generateText` with `RERANK_JUDGE_PROVIDER` set | [`LlmJudgeReranker`](https://github.com/framerslab/agentos/blob/master/src/cognition/rag/reranking/providers/LlmJudgeReranker.ts), `RerankerService.rerankChunks`, `PROVIDER_DEFAULTS` |
 | [`office-documents.mjs`](../../examples/office-documents.mjs) | An OpenDocument text and an EPUB book read to text from their bytes, the same text read in a worker thread, a read cancelled by its own signal, a document refused past a bound, a PDF refused while OCR is off, or the office files named on the command line; no API key | [`OfficeLoader`](https://github.com/framerslab/agentos/blob/master/src/cognition/memory/io/ingestion/OfficeLoader.ts), `OFFICE_TYPES`, [`loadIsolated`](https://github.com/framerslab/agentos/blob/master/src/cognition/memory/io/ingestion/loadIsolated.ts), `DocumentTooLargeError`, `ScannedDocumentError` |
 | [`transcript-files.mjs`](../../examples/transcript-files.mjs) | One call written as SubRip, WebVTT, Otter's text, Fireflies's JSON and plain lines, each named by its bytes and read into the same turns with the speakers apart, its passages searched on the device, an archive's entries planned and two copies of one text found by their hash, or the transcript files named on the command line; no API key | [`readTranscript`](https://github.com/framerslab/agentos/blob/master/src/cognition/library/transcripts/index.ts), `transcriptFormatOf`, `readWordTranscript`, [`planEntries`](https://github.com/framerslab/agentos/blob/master/src/cognition/library/planEntries.ts), `sha256Hex`, `chunkTurns`, `LexicalIndex` |
 

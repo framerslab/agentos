@@ -408,6 +408,75 @@ describe('generateText', () => {
     ]);
   });
 
+  it("tells its tools the caller an agent made the call for: the user, the session and the memory subject", async () => {
+    const observedContexts: any[] = [];
+    const toolTurn = {
+      modelId: 'gpt-4.1-mini',
+      usage: { promptTokens: 8, completionTokens: 2, totalTokens: 10 },
+      choices: [
+        {
+          message: {
+            role: 'assistant',
+            content: null,
+            tool_calls: [{ id: 'tool-1', type: 'function', function: { name: 'whoami', arguments: '{}' } }],
+          },
+          finishReason: 'tool_calls',
+        },
+      ],
+    };
+    const done = {
+      modelId: 'gpt-4.1-mini',
+      usage: { promptTokens: 6, completionTokens: 1, totalTokens: 7 },
+      choices: [{ message: { role: 'assistant', content: 'Done.' }, finishReason: 'stop' }],
+    };
+    hoisted.generateCompletion
+      .mockResolvedValueOnce(toolTurn)
+      .mockResolvedValueOnce(done)
+      .mockResolvedValueOnce(toolTurn)
+      .mockResolvedValueOnce(done);
+    const tools = new Map([
+      [
+        'whoami',
+        {
+          description: 'Says who is asking.',
+          inputSchema: { type: 'object', properties: {} },
+          execute: async (_args: unknown, context: any) => {
+            observedContexts.push(context);
+            return { ok: true };
+          },
+        },
+      ],
+    ]) as any;
+
+    // A session that named its user, then one that named none.
+    await generateText({
+      model: 'openai:gpt-4.1-mini',
+      prompt: 'Who am I?',
+      maxSteps: 2,
+      tools,
+      _callerUser: { userId: 'ana', sessionId: 's1', providerUserId: 'ana', subject: { kind: 'user', id: 'ana' } },
+    } as never);
+    await generateText({
+      model: 'openai:gpt-4.1-mini',
+      prompt: 'Who am I?',
+      maxSteps: 2,
+      tools,
+      _callerUser: { userId: 's2', sessionId: 's2', subject: { kind: 'session', id: 's2' } },
+    } as never);
+
+    expect(observedContexts).toHaveLength(2);
+    expect(observedContexts[0]).toMatchObject({
+      userContext: { userId: 'ana', memorySubject: { kind: 'user', id: 'ana' }, source: 'generateText' },
+      sessionData: { sessionId: 's1', source: 'generateText', stepIndex: 0 },
+      callerTurn: { providerUserId: 'ana' },
+    });
+    expect(observedContexts[1]).toMatchObject({
+      userContext: { userId: 's2', memorySubject: { kind: 'session', id: 's2' }, source: 'generateText' },
+      sessionData: { sessionId: 's2' },
+    });
+    expect(observedContexts[1].callerTurn).toBeUndefined();
+  });
+
   it('uses onAfterGeneration text rewrites when continuing a text-fallback tool loop', async () => {
     hoisted.generateCompletion
       .mockResolvedValueOnce({
@@ -1141,13 +1210,13 @@ describe('buildFallbackChain — OpenRouter link pins a cheap model', () => {
       // A model-less OpenRouter entry silently defaults to the OpenRouter
       // provider's defaultModel, which made failover traffic the #1 LLM
       // cost in prod (2026-06-07). The entry must be PINNED — and pinned
-      // to the gpt-5.6-sol quality floor, so a primary outage neither lands
-      // on an unchosen model nor downgrades output to a mini tier.
+      // to the Sol quality floor, so a primary outage neither lands on an
+      // unchosen model nor downgrades output to a mini tier.
       expect(orEntry?.model).toBe('openai/gpt-5.6-sol');
-      // Both frontier legs move together (2026-08-06 flip): the direct
-      // OpenAI leg carries the same -sol pin.
+      // The direct OpenAI leg carries the current Sol model, gpt-6.2-sol, at
+      // half gpt-5.6-sol's price ($2 / $10 per 1M tokens against $4 / $20).
       const oaEntry = chain.find((e) => e.provider === 'openai');
-      expect(oaEntry?.model).toBe('gpt-5.6-sol');
+      expect(oaEntry?.model).toBe('gpt-6.2-sol');
     } finally {
       if (originalOrKey === undefined) delete process.env.OPENROUTER_API_KEY;
       else process.env.OPENROUTER_API_KEY = originalOrKey;

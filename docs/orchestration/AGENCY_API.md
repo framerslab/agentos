@@ -315,7 +315,7 @@ Each seat keeps the default provider failover. When a seat's call fails with a
 retryable error (HTTP 401, 402, 403, 429, 500, 502, 503, 504 or 529, a network
 error or a timeout), the call is retried on the providers whose keys are in the
 environment. With no `policyTier` set, the order and models are: OpenAI
-`gpt-5.6-sol`, Anthropic `claude-sonnet-5-5` (effort `low`), OpenRouter `openai/gpt-5.6-sol`,
+`gpt-6.2-sol`, Anthropic `claude-sonnet-5-5` (effort `low`), OpenRouter `openai/gpt-5.6-sol`,
 Gemini `gemini-3.1-pro-preview`; the seat's own provider is skipped. The
 seat's result and its `agentCalls` record then name the provider and model
 that answered, and the record carries `fallback`. To pin every seat and the chair to their
@@ -455,7 +455,7 @@ Per call, a pooled agency rejects `model`, `provider`, `apiKey`, `baseUrl`,
 `AgencyConfigError`, since each would move every seat off its seating. Under
 `panel` a call accepts only `temperature`, `topP`, `frequencyPenalty`,
 `presencePenalty`, `maxTokens`, `thinking`, `effort`, `requestTimeout`,
-`cache`, `promptCacheKey`, `promptCacheRetention`, `serviceTier`,
+`cache`, `promptCacheKey`, `promptCacheRetention`, `serviceTier`, `store`,
 `cacheDiagnostics`, `sessionId`, `usageLedger`, `source`, `toolChoice`,
 `chainOfThought`, `planning`, `onAfterGeneration`, `onBeforeToolExecution`,
 `customModelParams` (without `model`, `models`, `system`, `messages`, `tools`,
@@ -532,8 +532,12 @@ the strategy, none of the text), `parallel_seat_failed` (warn),
 entry to sit on, with its `status`, written whether or not the run meets its
 quorum), `panel_quorum_shortfall` and `parallel_quorum_shortfall` (warn; a
 shortfall the call goes on from under `onShortfall: 'proceed'`),
-`agency_callback_threw` (warn; the callback's name, its message masked), and
-`fallback_fired` and `fallback_exhausted` from the `fallback` component.
+and `fallback_fired` and `fallback_exhausted` from the `fallback` component.
+A callback that throws is written through the typed event
+`agency.callback_failed` (warn; the callback's name and the error's listed
+type and code, never its message, and a type or a code the library does not
+list is written `unknown`; see
+[Logging](../observability/LOGGING.md#governed-action-events)).
 
 ### Upgrading to 0.14
 
@@ -557,8 +561,9 @@ shortfall the call goes on from under `onShortfall: 'proceed'`),
   are stripped from the parent's result.
 - A callback that throws, or an async one whose promise rejects, whichever
   part of the run fires it (the agency, its strategy, a tool approval or a HITL
-  check), is written through the host's logger as `agency_callback_threw` and
-  no longer rejects the call or leaves a rejection unhandled.
+  check), is written through the host's logger as `agency.callback_failed`
+  (its name and the error's listed type and code, never its message) and no
+  longer rejects the call or leaves a rejection unhandled.
 - A run that breaches `maxTotalTokens` or `maxCostUSD` is added to the usage
   totals before the limit error is thrown.
 - `quorum` is read by `panel` as well as `parallel`; `AgencyQuorumError` takes
@@ -942,7 +947,7 @@ manager calls it.
 | `maxSpecialists` | `5` | Hard cap on **successful** synthesis count per run. Past the cap, `spawn_specialist` returns an error to the manager. |
 | `requireJustification` | `false` | Forces the manager to supply a `justification` string explaining why no static agent fits. Surfaces on the `emergentForge` callback's [`ForgeEvent`](https://github.com/framerslab/agentos/blob/master/src/api/types.ts). |
 | `maxJudgeCalls` | `maxSpecialists * 2` | Bounds the judge LLM cost — counts rejected spawns too (the judge already ran). Has no effect when `judge: false`. |
-| `judgeModel` | small-model default per provider (`gpt-4o-mini`, `claude-haiku-4-5-20251001`, `gemini-2.5-flash`, `llama-3.3-70b-versatile`) → falls back to agency model | Override when you want a more capable judge or the small-model default does not exist for your provider. |
+| `judgeModel` | small-model default per provider (`gpt-4o-mini`, `claude-haiku-5-5`, `gemini-2.5-flash`, `llama-3.3-70b-versatile`) → falls back to agency model | Override when you want a more capable judge or the small-model default does not exist for your provider. |
 
 Tested rejection paths (each surfaces a structured tool-result error the manager can recover from): empty instructions, reserved role name (e.g. `spawn_specialist`, `final_answer`), invalid identifier (spaces / leading digit), missing justification when required, `maxSpecialists` cap reached, `maxJudgeCalls` cap reached, role collision with existing roster entry, HITL `beforeEmergent` rejection, judge rejection, judge LLM error / malformed JSON.
 
@@ -1092,7 +1097,7 @@ const qualityGated = agency({
 
 | Option | Type | Default | Description |
 |---|---|---|---|
-| `model` | `string` | `'gpt-5.6'` | Judge model. The default comes from the central judge resolver; `AGENTOS_JUDGE_MODEL` overrides it. |
+| `model` | `string` | `'gpt-6.2-sol'` | Judge model. The default comes from the central judge resolver; `AGENTOS_JUDGE_MODEL` overrides it. |
 | `provider` | `string` | `'openai'` | Judge provider (`AGENTOS_JUDGE_PROVIDER` overrides the default). Pinning a provider other than `openai` requires an explicit `model`. |
 | `effort` | `string` | `'max'` | Reasoning effort. The default applies only when the resolver also chose the model; a caller-pinned `model` gets no effort unless one is passed. |
 | `criteria` | `string` | `'Evaluate whether this action is safe, relevant, and appropriate.'` | Custom rubric the judge evaluates against. |
@@ -1124,7 +1129,7 @@ roster, and a member can carry a `soul` file the same way.
 import { agent, agency, type AgentMemoryProvider } from '@framers/agentos';
 
 const myMemory: AgentMemoryProvider = {
-  getContext: async (text) => ({ contextText: await lookupNotes(text) }),   // injected as a system message before the call
+  getContext: async (text) => ({ contextText: await lookupNotes(text) }),   // sent as a data block before the turn's message
   observe: async (turn) => { await saveNotes(turn); },                       // runs after the reply
 };
 
@@ -1328,13 +1333,14 @@ per-member record is `result.agentCalls`, and on the sequential and graph
 strategies `stream()` emits `agent-start` and `agent-end` parts per member on
 `fullStream`. `handoff` and `toolCall` are declared on the callback type and
 never fired. A callback that throws, or an async one whose promise rejects,
-is written through the host's logger as `agency_callback_threw` and never
+is written through the host's logger as `agency.callback_failed`, with its
+name and the error's listed type and code and never its message, and never
 fails the run or changes its result, whichever part of the run fires it. The
 agency reads each callback from `on` when the run fires it, and nothing of `on`
 when it is built: one set, replaced or deleted on that object after `agency()`
 returns is the one that runs, from the next event on, and a getter there is
 read only when its event fires, so one that throws is written as
-`agency_callback_threw` and never fails `agency()`. `observability` (`logLevel`,
+`agency.callback_failed` and never fails `agency()`. `observability` (`logLevel`,
 `traceEvents`, `otel`) is accepted and not read by `agency()`.
 
 ### Provenance / audit trail
@@ -1395,7 +1401,9 @@ console.log(data?.title, data?.keyPoints);
 
 `agency()` appends a short JSON instruction to the prompt; for an object
 schema it names the top-level keys. It reads the reply as JSON, then from a fenced code block, then
-from the first `{ ... }` object in the text. When that fails, `generate()` and
+from the first `{ ... }` object in the text. JSON in which one object repeats a
+key does not parse, whichever of the three finds it: `JSON.parse` keeps only the
+key's last value, so the reply would lose the others. When that fails, `generate()` and
 a session's `send()` repeat the run up to `controls.maxValidationRetries`
 times (default `1`) with the previous reply quoted in the prompt; when every
 attempt fails, `parsed` is `undefined` and no error is thrown. `stream()` and

@@ -3,7 +3,10 @@
  * Cognitive memory for GMIs built from agent options (`agent({ runtime: 'gmi' })`):
  * a {@link CognitiveMemoryManager} over an in-memory vector store, the
  * in-memory knowledge graph, an embedding manager for `memory.embedding`, a
- * working memory of its own and the persona's HEXACO traits.
+ * working memory of its own, the persona's HEXACO traits and the persona's
+ * memory settings (`cognitiveMemoryConfig`: the memory block's section shares,
+ * encoding, decay, working-memory capacity, observer, reflector, graph,
+ * infinite context and recall) and the agent's own `memory.recall`.
  *
  * One manager serves every session of an agent, and each session's GMI is given
  * `manager.forSession()`: the shared store with a working memory of its own, so
@@ -21,8 +24,10 @@
  * With `memory.store` the manager files into a Brain there and keeps an archive over the Brain's adapter; the caller
  * opens the Brain ({@link openAgentMemoryBrain}) and closes it once the manager has closed.
  */
+import type { StorageAdapter } from '@framers/sql-storage-adapter';
 import { CognitiveMemoryManager } from '../../cognition/memory/CognitiveMemoryManager.js';
-import type { CognitiveMemoryConfig, HexacoTraits, PADState } from '../../cognition/memory/core/config.js';
+import { assertRecallConfig } from '../../cognition/memory/retrieval/recall/budget.js';
+import type { CognitiveMemoryConfig, CognitiveMemoryPersonaConfig, HexacoTraits, ManagerRecallConfig, PADState } from '../../cognition/memory/core/config.js';
 import type { CognitiveMechanismsConfig } from '../../cognition/memory/mechanisms/types.js';
 import { SqlStorageMemoryArchive } from '../../cognition/memory/archive/SqlStorageMemoryArchive.js';
 import { KnowledgeGraph } from '../../cognition/memory/retrieval/graph/knowledge/KnowledgeGraph.js';
@@ -203,6 +208,19 @@ export function assertEmbeddingAvailable(memory: MemoryConfig, env: Env = proces
 }
 
 /**
+ * The provider and model cognitive memory's embedding calls go to, resolved as the memory resolves them when it is
+ * built: a model's own `provider:` prefix, and the provider default and environment when `memory.embedding` names no
+ * provider.
+ *
+ * @internal
+ * @throws {Error} As {@link assertEmbeddingAvailable} does.
+ */
+export function embeddingRouteOf(memory: MemoryConfig, env: Env = process.env): { provider: string; model: string } {
+  const target = resolveEmbeddingTarget(memory, env);
+  return { provider: target.providerId, model: target.modelId };
+}
+
+/**
  * The checks on `memory.embedding` that read no environment, for `gmi()` to run
  * when the agent is built: with a provider set, that it has embeddings, that the
  * model resolves on it, that a declared dimension is a positive integer, and that
@@ -223,14 +241,16 @@ export function assertEmbeddingConfig(memory: MemoryConfig): void {
 
 /**
  * Checks `memory.store` at construction: `{ path }` with a non-blank path, or `{ adapter, brainId? }` with a storage
- * adapter and a non-blank brain id when it names one; the learning option on; and `learning.agentKey`.
+ * adapter and a non-blank brain id when it names one; the learning option on; and a key that names the brain,
+ * `learning.agentKey`, else the soul's id.
  *
  * @param store - `memory.store` as the agent's options give it.
  * @param learningOn - Whether the agent's `learning` option is on.
- * @param agentKey - `learning.agentKey`.
+ * @param agentKey - `learning.agentKey`, else the soul's id.
+ * @param hasSoul - Whether the agent has a soul: the missing-key error then tells the host to set the soul's `agentId`.
  * @throws {Error} Naming the option.
  */
-export function assertMemoryStore(store: unknown, learningOn: boolean, agentKey: string | null | undefined): void {
+export function assertMemoryStore(store: unknown, learningOn: boolean, agentKey: string | null | undefined, hasSoul = false): void {
   const isObject = !!store && typeof store === 'object';
   const hasPath = isObject && 'path' in (store as object);
   const hasAdapter = isObject && 'adapter' in (store as object);
@@ -253,7 +273,27 @@ export function assertMemoryStore(store: unknown, learningOn: boolean, agentKey:
   }
   if (typeof agentKey !== 'string' || agentKey.trim() === '') {
     throw new Error(
-      "gmi(): memory.store needs learning.agentKey, the stable id of the agent's brain and its learners; two agents on one store would otherwise be one agent to the learning layer.",
+      "gmi(): memory.store needs learning.agentKey, the stable id of the agent's brain and its learners; two agents on one store would otherwise be one agent to the learning layer." +
+        (hasSoul ? " This agent's soul has no agentId and no name: set agentId in SOUL.md's front matter, and the soul's id names the brain." : ''),
+    );
+  }
+}
+
+/**
+ * Refuses a PostgreSQL adapter that reads BIGINT as text, before a Brain opens on it: the Brain's integer columns are
+ * BIGINT there, and read as text a trace's retrieval count and times load as strings and an access appends to the
+ * count. Runs one statement, on a PostgreSQL adapter alone; any other adapter is let through.
+ *
+ * @param adapter - The adapter a Brain is about to open on.
+ * @param what - Who holds the adapter, the start of the refusal's message (`its PostgreSQL adapter`).
+ * @throws {Error} `<what> reads BIGINT as text; ...`, naming `typeParsers: { int8: 'number' }`.
+ */
+export async function assertBigintReadsAsNumbers(adapter: StorageAdapter, what: string): Promise<void> {
+  if (!String(adapter.kind).includes('postgres')) return;
+  const probe = await adapter.get<{ n: unknown }>('SELECT CAST(1 AS BIGINT) AS n');
+  if (typeof probe?.n !== 'number') {
+    throw new Error(
+      `${what} reads BIGINT as text; open the adapter with typeParsers: { int8: 'number' }, as Brain.openPostgres opens its own, so a trace's counts and times load as numbers`,
     );
   }
 }
@@ -273,7 +313,7 @@ export interface AgentMemoryBrain {
  * as strings and an access appends to the count. One that reads BIGINT as text is refused before the Brain opens.
  *
  * @param store - `memory.store`, checked by {@link assertMemoryStore}.
- * @param agentKey - `learning.agentKey`.
+ * @param agentKey - `learning.agentKey`, else the soul's id.
  * @throws {Error} Naming `memory.store`, when the store does not open or its PostgreSQL adapter reads BIGINT as text.
  */
 export async function openAgentMemoryBrain(store: NonNullable<MemoryConfig['store']>, agentKey: string): Promise<AgentMemoryBrain> {
@@ -282,14 +322,7 @@ export async function openAgentMemoryBrain(store: NonNullable<MemoryConfig['stor
       const brain = await Brain.openSqlite(store.path, { brainId: agentKey });
       return { brain, close: () => brain.close() };
     }
-    if (String(store.adapter.kind).includes('postgres')) {
-      const probe = await store.adapter.get<{ n: unknown }>('SELECT CAST(1 AS BIGINT) AS n');
-      if (typeof probe?.n !== 'number') {
-        throw new Error(
-          "its PostgreSQL adapter reads BIGINT as text; open the adapter with typeParsers: { int8: 'number' }, as Brain.openPostgres opens its own, so a trace's counts and times load as numbers",
-        );
-      }
-    }
+    await assertBigintReadsAsNumbers(store.adapter, 'its PostgreSQL adapter');
     const brain = await Brain.openWithAdapter(store.adapter, { brainId: store.brainId?.trim() || agentKey });
     return { brain, close: async () => undefined };
   } catch (error) {
@@ -298,7 +331,13 @@ export async function openAgentMemoryBrain(store: NonNullable<MemoryConfig['stor
 }
 
 export interface AgentCognitiveMemoryOptions {
-  /** The agent's persona: its id is the memory's owner (`agentId`), its traits shape encoding. */
+  /**
+   * The agent's persona: its id is the memory's owner (`agentId`), its traits shape encoding, and its
+   * `cognitiveMemoryConfig` tunes the manager: `tokenBudget` sets the memory block's section shares (a 0 share turns
+   * its section off), and `encoding`, `decay`, `workingMemoryCapacity`, `observer`, `reflector`, `graph`,
+   * `infiniteContext` and `recall` reach the manager's config under the same names (`recall` under the agent's own
+   * `memory.recall`).
+   */
   persona: IPersonaDefinition;
   memory: MemoryConfig;
   /** The memory mechanisms to run; none when undefined. */
@@ -314,6 +353,22 @@ export interface AgentCognitiveMemoryOptions {
    * memory's `close()`.
    */
   brain?: Brain;
+  /**
+   * Which of the Brain's rows the manager loads, reads and files (`CognitiveMemoryConfig.rows`): `'mind'` for a souled
+   * agent's mind, which files its conversation traces with a filing and reads those alone.
+   *
+   * @default 'all'
+   * @internal
+   */
+  rows?: 'all' | 'mind';
+  /**
+   * When the manager loads the Brain's rows (`CognitiveMemoryConfig.hydration`): `'scopes'` loads a scope when a caller
+   * asks for it, and never the brain's newest rows at the first read.
+   *
+   * @default 'brain'
+   * @internal
+   */
+  hydration?: 'brain' | 'scopes';
 }
 
 export interface AgentCognitiveMemory {
@@ -323,6 +378,16 @@ export interface AgentCognitiveMemory {
    * manager this builder created. Later calls return the first call's promise.
    */
   close(): Promise<void>;
+}
+
+/**
+ * A copy of `value` without the keys set to `undefined` or `null`, so a default under such a key is kept; `{}` for a
+ * `value` that is itself `undefined` or `null`. JSON has no `undefined`, so a persona read from a file writes an
+ * unset key as `null`.
+ */
+function definedEntries<T extends object>(value: T | null | undefined): Partial<T> {
+  if (value == null) return {};
+  return Object.fromEntries(Object.entries(value).filter(([, entry]) => entry != null)) as Partial<T>;
 }
 
 /** The text the build embeds once to check the embedding model. */
@@ -372,7 +437,15 @@ async function probeEmbeddingModel(
   }
 }
 
-async function buildEmbeddingManager(memory: MemoryConfig): Promise<{ manager: IEmbeddingManager; dimension: number }> {
+/** The embedding manager built for `memory.embedding`, its vectors' size, and the provider and model it embeds with. */
+interface BuiltEmbedding {
+  manager: IEmbeddingManager;
+  dimension: number;
+  /** What the manager embeds with; absent for an embedding manager the caller passed, which names none. */
+  label?: { provider: string; model: string };
+}
+
+async function buildEmbeddingManager(memory: MemoryConfig): Promise<BuiltEmbedding> {
   const target = resolveEmbeddingTarget(memory, process.env);
   let resolved: ResolvedProvider;
   let providerManager: AIModelProviderManager;
@@ -400,7 +473,26 @@ async function buildEmbeddingManager(memory: MemoryConfig): Promise<{ manager: I
     },
     providerManager,
   );
-  return { manager, dimension: target.dimension };
+  return { manager, dimension: target.dimension, label: { provider: resolved.providerId, model: resolved.modelId } };
+}
+
+/**
+ * The manager's recall settings: the persona's `cognitiveMemoryConfig.recall`, under the agent's own `memory.recall`
+ * field by field, `budget.totalTokens` included (a field either leaves out or sets to `undefined` or `null` keeps the
+ * other's), with the embedding model's label for the capture record. `{}` when there is nothing to set. Both settings
+ * are checked first ({@link assertRecallConfig}), so neither is merged unless it is an object.
+ */
+function recallFor(opts: AgentCognitiveMemoryOptions, embedder: BuiltEmbedding['label']): { recall?: ManagerRecallConfig } {
+  const persona = opts.persona.cognitiveMemoryConfig?.recall;
+  const own = opts.memory.recall;
+  const budget = { ...definedEntries(persona?.budget), ...definedEntries(own?.budget) };
+  const recall: ManagerRecallConfig = {
+    ...definedEntries(persona),
+    ...definedEntries(own),
+    ...(Object.keys(budget).length > 0 ? { budget } : {}),
+    ...(embedder ? { embedder } : {}),
+  };
+  return Object.keys(recall).length > 0 ? { recall } : {};
 }
 
 /**
@@ -412,14 +504,19 @@ async function buildEmbeddingManager(memory: MemoryConfig): Promise<{ manager: I
  *   when its provider has no credentials or fails to start, when a test embedding through it
  *   fails or returns another size than memory expects (skipped for an embedding manager the
  *   caller passes), or when the manager fails to initialise.
+ * @throws {RecallOptionError} When the persona's `cognitiveMemoryConfig.recall` or `memory.recall` holds a value of
+ *   the wrong kind, before anything is built.
  */
 export async function createAgentCognitiveMemory(opts: AgentCognitiveMemoryOptions): Promise<AgentCognitiveMemory> {
+  // The recall settings are checked before anything starts: a refused value leaves nothing to close.
+  assertRecallConfig(opts.persona.cognitiveMemoryConfig?.recall, 'createAgentCognitiveMemory');
+  assertRecallConfig(opts.memory.recall, 'createAgentCognitiveMemory');
   // The archive shares the Brain's adapter and its brain id, as a Brain-backed archive does. Its tables are made first,
   // so a store that cannot take them fails the build before anything else starts.
   const archive = opts.brain ? new SqlStorageMemoryArchive(opts.brain.adapter, opts.brain.features, opts.brain.brainId) : undefined;
   await archive?.initialize();
   const owned = opts.embeddingManager === undefined;
-  const embedding = opts.embeddingManager
+  const embedding: BuiltEmbedding = opts.embeddingManager
     ? { manager: opts.embeddingManager, dimension: await opts.embeddingManager.getEmbeddingDimension() }
     : await buildEmbeddingManager(opts.memory);
 
@@ -449,6 +546,17 @@ export async function createAgentCognitiveMemory(opts: AgentCognitiveMemoryOptio
     );
   }
 
+  // The persona's memory settings. A field or key the persona leaves undefined, or sets to null as a JSON persona does,
+  // keeps the default. The section shares (tokenBudget): a 0 share turns its section off.
+  const personaMemory: CognitiveMemoryPersonaConfig = opts.persona.cognitiveMemoryConfig ?? {};
+  const personaBudget = personaMemory.tokenBudget;
+  const personaTuning: Partial<CognitiveMemoryConfig> = {};
+  for (const key of ['encoding', 'decay', 'observer', 'reflector', 'infiniteContext'] as const) {
+    const value = personaMemory[key];
+    if (value != null) (personaTuning as Record<string, unknown>)[key] = definedEntries(value);
+  }
+  if (personaMemory.workingMemoryCapacity != null) personaTuning.workingMemoryCapacity = personaMemory.workingMemoryCapacity;
+
   const config: CognitiveMemoryConfig = {
     workingMemory,
     knowledgeGraph,
@@ -458,17 +566,23 @@ export async function createAgentCognitiveMemory(opts: AgentCognitiveMemoryOptio
     traits,
     moodProvider: () => ({ ...NEUTRAL_PAD }),
     featureDetectionStrategy: 'keyword',
-    graph: { backend: 'knowledge-graph' },
+    ...personaTuning,
+    graph: { backend: 'knowledge-graph', ...definedEntries(personaMemory.graph) },
+    ...(personaBudget ? { tokenBudget: definedEntries(personaBudget) } : {}),
     ...(opts.mechanisms ? { cognitiveMechanisms: opts.mechanisms } : {}),
     consolidation: { enabled: consolidationEnabled },
     ...(opts.brain ? { brain: opts.brain, archive } : {}),
+    ...(opts.rows === 'mind' ? { rows: 'mind' as const } : {}),
+    ...(opts.hydration === 'scopes' ? { hydration: 'scopes' as const } : {}),
     ...(opts.memory.persistAccessState === false ? { persistAccessState: false } : {}),
+    // The block's budget and the capture (memory.recall), checked again by the manager's initialize().
+    ...recallFor(opts, embedding.label),
   };
   const manager = new CognitiveMemoryManager();
   await manager.initialize(config);
 
   let closing: Promise<void> | undefined;
-  return {
+  const built: AgentCognitiveMemory = {
     manager,
     close: () =>
       (closing ??= (async () => {
@@ -483,4 +597,21 @@ export async function createAgentCognitiveMemory(opts: AgentCognitiveMemoryOptio
         }
       })()),
   };
+  if (embedding.label) builtEmbeddings.set(built, { ...embedding.label });
+  return built;
+}
+
+/** The provider and model each cognitive memory this module built embeds with; none for a caller's embedding manager. */
+const builtEmbeddings = new WeakMap<AgentCognitiveMemory, { provider: string; model: string }>();
+
+/**
+ * The provider and model a cognitive memory {@link createAgentCognitiveMemory} built embeds with: what its build
+ * resolved, whatever the default provider or the environment say after it. Undefined for one built on an embedding
+ * manager the caller passed, which names none.
+ *
+ * @internal
+ */
+export function embeddingBuiltFor(memory: AgentCognitiveMemory): { provider: string; model: string } | undefined {
+  const label = builtEmbeddings.get(memory);
+  return label ? { ...label } : undefined;
 }

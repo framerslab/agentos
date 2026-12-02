@@ -283,9 +283,50 @@ score = clamp(0, 1,
 
 Setting `neutralMood: true` in retrieval options disables emotional congruence bias (useful for factual lookups).
 
+A recall's `scoringWeights` replace these weights for that call, a key it leaves out keeping its default, in the store's ranking and in the memory graph's re-score of the traces the dense leg's [spreading activation](#spreading-activation) reaches, so an ablation that zeroes a signal holds for every trace of the recall; releases before `recall.order` re-scored them on the default weights whatever the call passed. A manager whose `recall.order` is `'relevance'` ranks its dense leg on similarity alone, with a neutral mood, where the call passes no `scoringWeights` or `neutralMood` of its own ([Order](#recall)).
+
 ### Tip-of-the-Tongue Detection
 
 Traces with high vector similarity (>0.6) but low strength (<0.3) or low confidence (<0.4) are returned as [`PartiallyRetrievedTrace`](https://github.com/framerslab/agentos/blob/master/src/cognition/memory/core/types.ts) — the agent "almost" remembers them. These include `suggestedCues` (tags) to help the user provide more context.
+
+---
+
+## Filing and Recalling at a Given Time
+
+A host that files a past conversation (an import, a migration, a replay of stored chats) passes each turn's own time as `at`, in Unix milliseconds: on the options of `encode()`, and in the retrieval options (`CognitiveRetrievalOptions`) that `retrieve()` and `assembleForPrompt()` take. Unset, it is `Date.now()`, so a call without it files and recalls as before.
+
+```typescript
+// A statement made on 20 May 2023, filed today:
+await manager.encode('I moved to Lisbon last week.', mood, gmiMood, {
+  scope: 'user',
+  scopeId: userId,
+  at: Date.UTC(2023, 4, 20),
+});
+
+// The question, asked on 30 May 2023:
+const context = await manager.assembleForPrompt('Where do I live now?', 6400, mood, {
+  scopes: [{ scope: 'user', scopeId: userId }],
+  at: Date.UTC(2023, 4, 30),
+});
+// The statement's line reads `10 days ago, 2023-05-20`.
+```
+
+The manager reads two clocks:
+
+| Clock | What reads it |
+|---|---|
+| The call's time: `at`, else `Date.now()` | At a write: the trace's `createdAt`, `provenance.sourceTimestamp` and first `lastAccessedAt`, and the `createdAt` of its memory graph node. At a recall: the store's scoring (strength and recency, [Retrieval Priority Scoring](#retrieval-priority-scoring)) and its tip-of-the-tongue check; the dense leg's trust-policy check (`usableFor`, whose reverification window counts from `sourceTimestamp`); under `recall.retrieval: 'hybrid'`, the other legs' trust-policy check, the scores of what only they found and the time of a supplied candidate with no `createdAt`; the access the recall records on its five best traces; and the age of each line of the block ([Trace Lines](#trace-lines)), which a rendering again at a smaller budget (`reassembleForBudget()`) keeps. |
+| The wall clock: `Date.now()` | `updatedAt`, timings, coordination fences, durability stamps, working memory, prospective memory, the reranker's back-off, consolidation and the cognitive mechanisms. They record when the process wrote, not when the words were said. |
+
+Consolidation and the mechanisms that age a trace measure from the wall clock to the times `at` set. Consolidation's decay sweep (`runConsolidation()`, and its timer unless `consolidation.enabled` is `false`) reads each trace's strength at `Date.now()`, decayed from its `lastAccessedAt`; temporal gist, involuntary recall and the feeling-of-knowing's `~N days ago` compare `Date.now()` with `createdAt`. A trace filed at a past `at` is as old to them as that time. At the sweep's next run it is pruned when its strength has decayed below the pruning threshold, unless its emotional intensity is 0.3 or more or a recall with no `at` has refreshed its last access first; at gist's next cycle, with the cognitive mechanisms on, its content is rewritten once it is past gist's age threshold and retrieved fewer times than gist's `minRetrievalCount`.
+
+A store opened afresh over a Brain loads the Brain's 1,000 traces newest by `createdAt` at its first recall ([Loading and moving one scope](#loading-and-moving-one-scope)), and `at` sets `createdAt`, so after a restart a trace filed at a past `at` loads only while it is among them, though it was filed minutes before. A host that files past conversations into a Brain holding more than 1,000 traces calls `manager.getStore().hydrateScope(scope, scopeId)` for each scope it serves, which loads that scope's 1,000 newest by `createdAt`.
+
+On `agent({ runtime: 'gmi' })` a session turn names its time with `at` on `send()` and `stream()` ([GMIs from agent()](../GMI.md#gmis-from-agent)). The GMI hands it to the manager as the `at` of the turn's recall before its first model call, of the block of each model hop (a fallback hop's block rendered again for a smaller context keeps the turn's ages), and of the filing of the turn's two sides, the person's words and the reply. The memory hooks are told it as `context.at`, and a `souledAgent()` files its own store's rows at it, dates each row its provider recalls from it and records that recall's access at it. A turn that names no time runs now. A GMI agent's store over `memory.store` loads the Brain's 1,000 newest traces at its first read and, when a session opens, the 1,000 newest of each of the session's own two scopes ([GMIs from agent()](../GMI.md#gmis-from-agent)), each by `createdAt`; a `souledAgent()`'s mind loads each person's key at their first turn of a session, that key's 1,000 newest. So after a restart, under the default `recall.retrieval: 'dense'`, a turn a session filed at a past `at` is recalled only while its traces are among those loaded. Under `recall.retrieval: 'hybrid'` the exact-words leg reads the Brain's full-text index and loads the traces it finds, so such a trace can still be recalled by its words.
+
+An access at a time before a trace's last access, as when a replay asks an earlier question after a later one, leaves `lastAccessedAt` where it is, and the next reinforcement stays due an interval after it: a replay never moves a trace's clock back. The trace's strength at that time reads no decay (the elapsed time is clamped at 0), and the access still counts. The Brain's `last_accessed` column keeps the later time too, whichever store writes the access. Two recalls of one trace through the `Memory` facade that overlap each count, whichever writes first: each writes the row only while it holds the retrieval count and last access the recall read, and otherwise reads the row again and records its access on what the other stored, so the row ends with both retrievals, the later time and a decay state that carries both. A trace whose row changes under each of ten such writes keeps what the other recalls stored, and `memory.recall_access_unrecorded` logs how many traces a recall left so. A memory filed at a time after the recall's own reads as ahead of it: `in 5d, 2023-05-30`.
+
+An `at` that is not a finite number (`NaN`, `Infinity`, a string, `null`) is refused with a `TypeError` that names `at`. A `RangeError` that names it refuses a time that is not a whole number of milliseconds (float seconds times 1000: the Brain's time columns hold integers, and Postgres refuses a fraction there), one at or before the epoch, and one more than a day after the wall clock. Words are never said in the future; a day leaves room for a host whose clock runs ahead, and the bound refuses a time in microseconds passed as milliseconds, which a recall would otherwise set as its traces' last access, for the later-access rule to keep through every later access. Each is refused before anything is filed or recalled.
 
 ---
 
@@ -354,7 +395,9 @@ With no Brain, the vector store is the store's only record. Each vector document
 
 ### Loading and moving one scope
 
-A store loads the 1,000 most recent traces of its Brain at its first recall, whatever their scope. `MemoryStore.hydrateScope(scope, scopeId, limit?)` loads one scope's most recent traces by the `scope_id` column, 1,000 by default, and skips the traces the store holds already, so a returning user's older memories are recallable however many traces other scopes hold. It returns how many traces it loaded, and refuses a `limit` that is not a positive integer with a `RangeError`. It reads by the column, so a row a release older than the column wrote since the Brain opened, which holds `''` there until the next open files it, is loaded by the whole-brain hydration while it is among the brain's 1,000 most recent.
+A store using whole-Brain hydration loads its 1,000 most recent traces at first recall, whatever their scope, newest first by `createdAt`. On the in-process vector index that `agent()` and `gmi()` build, two traces of a scope that a recall scores equally on every signal come back in the order the store loaded them. Traces stored in the same millisecond load by id, compared character code by character code (`B` before `a`), on SQLite and on PostgreSQL alike (there under the `C` collation, since a database's default collation sorts by language), so every load of the same traces gives two equally scored ones one order in the block. `MemoryStore.hydrateScope(scope, scopeId, limit?)` loads one scope's most recent traces by the `scope_id` column, 1,000 by default, in the same order, and skips the traces the store holds already, so a returning user's older memories are recallable however many traces other scopes hold. It returns how many traces it loaded, and refuses a `limit` that is not a positive integer with a `RangeError`. A souled agent's GMI memory loads a person's key this way, the rows it filed itself alone, as the first turn of each session opening begins, and never the brain's newest traces: a person with more than 1,000 of its traces has the older ones in a turn's recall only by their words (`recall.retrieval: 'hybrid'`). It reads by the column, so a row a release older than the column wrote since the Brain opened, which holds `''` there until the next open files it, is loaded by the whole-brain hydration while it is among the brain's 1,000 most recent.
+
+**Changing embedding dimensions.** When you reopen a souled agent with a `memory.embedding` model of another vector size, the agent skips incompatible vectors during the user's load. Dense recall omits those rows. Hybrid recall (`recall.retrieval: 'hybrid'`) can still retrieve them by their words. Export, correction, retention and deletion still reach them. The load leaves the stored text and vectors intact, makes no embedding call for them and logs their count in `memory.vectors_unfit`.
 
 `MemoryStore.refileScope(scope, fromScopeId, toScopeId)` moves one scope id's traces to another, as a host does once when it starts passing an organization id: a learner under a namespace reads `user:<namespace>/<userId>`, not the plain form filed before. Every Brain row filed under the old id moves (`scope_id` and the metadata's `scopeId`), soft-deleted rows included, so a later delete of the new id finds them all. Each live trace the store holds moves with its vector document, from the old collection into the new one, with the vector the store holds, the one its Brain row or the index holds, or a new embedding of its text. A trace the store does not hold leaves the old collection, and a store files it in the new one when it loads it (`hydrateScope`, or the whole-brain hydration). A live trace's knowledge-graph copy moves where the graph holds one; a trace with no copy gets none. With no Brain, the old collection is walked from its start as `deleteScope` walks it, and the documents another store filed into a durable index before a restart move too; a stale document there, of a trace the store holds under another scope, is deleted from it, as `deleteScope` deletes one. Each Brain row's metadata is written with a compare against what the move read, so a write another writer makes to the row meanwhile, such as a facade's recall or feedback, is read again and kept. A hydration of this store, or of another store on the same Brain in this process, that read a row before the move reads it again before it loads it, so the trace loads under the new id. It returns the number of traces it moved. An empty scope id on either side is refused with a `TypeError`, so a caller's missing id never moves the traces filed under no scope id or files a scope's traces under none. Each trace's row moves before its vector document, as a Brain's re-file moves its rows: a store on the same Brain or vector index that reads the new id meanwhile finds no document there yet, where a document whose row still named the old id would read as stale, and such a read deletes a stale document. It throws when a live trace's vector cannot be embedded or written into the new collection, or when a row changes under each of three reads; the traces moved before it stay moved, and a call made again moves the rest. A trace whose vector could not be written has its row under the new id already, and the store reads it under neither id until that call moves its vector. A trace the store holds under the old id whose row another store or process moved to another scope or a third id, or deleted for good, before this move or while it runs, stays as the store holds it, and the move does not count it: the words of a deleted trace go into no collection.
 
@@ -588,23 +631,92 @@ interface ConsolidationResult {
 
 Source: `src/cognition/memory/core/prompt/MemoryPromptAssembler.ts`
 
-Assembles memory context into a single formatted string within a token budget, split across seven sections with overflow redistribution.
+Assembles memory context into a single formatted string within a token budget, split across seven sections with overflow redistribution. The preamble's tokens come off the budget first; each section is granted its share of the rest. `tokensUsed` counts the headers and blank lines too, and never exceeds the budget.
 
 ### Default Budget Allocation
+
+A share is the least a section with content gets, not a cap (see [Overflow Redistribution](#overflow-redistribution)). Shares set through `tokenBudget` that add up to more than 1 are scaled down, and a share that is not a finite positive number counts as 0. A share set to exactly 0 turns its section off: it gets no grant, takes none of the budget other sections leave unused, and is left out of the block. A key left out of `tokenBudget`, or set to `undefined` or `null`, keeps its default share. The `allocation` the assembly returns holds the shares it used: the defaults with the configured shares over them, 0 for the ones that count as 0, scaled down when they add up to more than 1.
+
+```typescript
+// Never show recent episodic memories; every other section keeps its default share.
+await memory.initialize({ ...deps, tokenBudget: { recentEpisodic: 0 } });
+```
+
+A persona sets the same shares in `cognitiveMemoryConfig.tokenBudget`. [`createAgentCognitiveMemory`](https://github.com/framerslab/agentos/blob/master/src/api/runtime/agentCognitiveMemory.ts) passes the shares of the persona it is given to the manager it builds as `tokenBudget`, and the persona's `encoding`, `decay`, `workingMemoryCapacity`, `observer`, `reflector`, `graph` and `infiniteContext` under the same names. A host that builds its manager from a persona itself, in `gmiManagerConfig.cognitiveMemoryFactory`, passes `persona.cognitiveMemoryConfig?.tokenBudget` the same way. `agent({ runtime: 'gmi' })` and `gmi()` build their persona from their options, which set only `cognitiveMemoryConfig.recall` (from `memory.recall`) and no shares, so their memory runs on the default shares.
+
+```typescript
+const persona: IPersonaDefinition = {
+  ...basePersona,
+  cognitiveMemoryConfig: { tokenBudget: { recentEpisodic: 0 } },
+};
+const { manager } = await createAgentCognitiveMemory({ persona, memory: { embedding: { provider: 'openai' } } });
+```
 
 | Section | Budget % | Content |
 |---------|---------|---------|
 | Persistent Memory | 5% | The persistent markdown working memory, truncated to fit |
 | Working Memory | 15% | Active context from slot buffer |
-| Semantic Recall | 40% | Retrieved traces other than episodic |
-| Recent Episodic | 25% | Retrieved episodic traces |
+| Semantic Recall | 40% | Retrieved traces other than episodic, except the agent's own replies |
+| Recent Episodic | 25% | Retrieved episodic traces, and the agent's own earlier replies ([Trace Lines](#trace-lines)) |
 | Prospective Alerts | 5% | Triggered reminders (Batch 2) |
 | Graph Associations | 5% | Spreading activation context (Batch 2) |
 | Observation Notes | 5% | Recent observer notes (Batch 2) |
+| Recall (`recall`) | unset: Semantic Recall's and Recent Episodic's together (65% at the defaults) | The one section of `retrieval: 'hybrid'`, in their place ([Recall](#recall)); not read under `'dense'` |
 
 ### Overflow Redistribution
 
-The budget working memory leaves unused flows to Semantic Recall, and so do the budgets of empty Batch 2 sections (no prospective alerts, no graph context, no observation notes).
+Budget a section leaves unused (it is empty, or its content is shorter than its share) flows to the sections that still have content, in `MEMORY_BUDGET_SPILL_ORDER`: Semantic Recall, Recent Episodic, Persistent Memory, Working Memory, Prospective Alerts, Graph Associations, Observation Notes. Each section in that order renders with its own share plus whatever the sections before it left unspent. A second pass in the same order gives what is still unspent (for example the share of a working memory too long for it) to the sections that still have content left out, so the block can fill the whole budget. The second pass only adds to the block. It adds a later line that now fits whole, at its place in the order, adds lines to a section that rendered none, and lengthens the persistent-memory text when the first pass cut it. Every line the first pass rendered stays, in its section and its order. A store that holds only episodic traces, assembled at the configured budget the GMI's memory bridge asks for, 6,400 tokens by default ([Recall Budget](#recall-budget)), fills the block with episodic traces rather than stopping at their 25%. Sections still appear in the block in the order shown under [Output Sections](#output-sections). When a host passes the mechanisms engine, the involuntary memory is chosen first, from the traces the turn did not retrieve, and a tenth of the budget after the preamble is set aside for it before the sections are granted theirs. A memory that does not fit that tenth whole is tried again on what the sections leave unspent, and is left out when it does not fit that whole either.
+
+### Overflow: whole memories only
+
+A line that shows a memory renders whole or not at all: a retrieved trace in Relevant Memories or Recent Experiences, a graph association in Related Context, and the involuntary memory. One that does not fit whole in what is left of its section is left out, never cut, and the lines after it in the section's order are still tried, so its room goes to the next line that fits. What drops when the block overflows is whole memories, the ones that find no room. No memory line carries `…[cut]`.
+
+A section with 200 characters left and two traces to place, the first with a 500-character line and the second with a 150-character line, leaves the first out and shows the second whole:
+
+```typescript
+const context = assembleMemoryContext({ totalTokenBudget, traits, retrievedTraces: [long, short] });
+
+context.includedMemoryIds; // ['short']
+context.lineOutcomes;
+// [
+//   { id: 'long',  section: 'semanticRecall', outcome: 'left_out', reason: 'section_full', tokens: 126 },
+//   { id: 'short', section: 'semanticRecall', outcome: 'included', tokens: 38 },
+// ]
+```
+
+`lineOutcomes` reports what became of each such line, one entry a trace, in the block's order: the retrieved traces of Relevant Memories and Recent Experiences, the graph associations that carry a trace id, then the involuntary memory. Each entry is an [`AssembledLineOutcome`](https://github.com/framerslab/agentos/blob/master/src/cognition/memory/core/types.ts):
+
+| Field | Value |
+|-------|-------|
+| `id` | The id of the trace the line shows, or leads to |
+| `section` | `semanticRecall`, `recentEpisodic`, `recall` (the one Relevant Memories section of `retrieval: 'hybrid'`), `graphAssociations` or `involuntary`: the section that shows the trace, or, for a trace left out, the first section in the block's order that had a line for it |
+| `outcome` | `included` or `left_out` |
+| `reason` | Set only for a line left out. `section_full`: the whole line did not fit what its section was offered. `budget`: its section was offered no tokens at all (its share is 0, or the budget had none for it) |
+| `tokens` | Tokens of the line with its newline, about 4 characters a token: as rendered when included, as it would render whole when left out |
+
+A trace is reported once, under the section that shows it. A trace the block shows only through its graph association is reported as included under `graphAssociations` and is not listed in `includedMemoryIds`, which holds the traces rendered in their own sections and the involuntary memory. An association left out because the block already holds its trace adds no entry. `assembleForPrompt()` returns `lineOutcomes` with every block it assembles; a memory manager that builds its context another way may leave the field out.
+
+The persistent-memory section is the exception. Its text is one document, not a ranked memory: when it does not fit it is cut to fit and ends with `<!-- truncated -->`.
+
+### Trace Lines
+
+A trace's content is rendered whole. A trace that does not fit whole in what is left of its section is left out, and the traces after it are still tried, in order, while the section has room (see [Overflow: whole memories only](#overflow-whole-memories-only)). Graph associations follow the same rule. Lines of the other sections are whole or skipped too; only the persistent-memory text is cut to fit. An association that leads to a trace the block already holds, in Relevant Memories, Recent Experiences or the involuntary memory, is left out of Related Context, and the associations after it take its room: spreading activation leaves out only the top three retrieved traces, so a fourth can come back as an association of the first, and it then appears once, in its own section. In the second pass a trace section leaves out a trace that Related Context already shows through its association, so the trace still appears once and the room goes to the lines after it. As the second pass drops no line, a trace whose association was left out stays in the block. `assembleMemoryContext()` takes a graph association as `{ traceId, text }` (`MemoryGraphAssociation`) for this; a plain string line carries no id and is never left out for it. Persistent memory's text, when cut to fit, is never cut inside a surrogate pair, so an emoji is kept or dropped whole. Working memory keeps its leading slots when the whole list does not fit: its slots are sorted by activation, so the first slot that does not fit ends the section and no lower slot takes its place.
+
+Every line carries the trace's age and the UTC date it was filed at (`createdAt`: the `at` its write was given, else the time it was stored; see [Filing and Recalling at a Given Time](#filing-and-recalling-at-a-given-time)): `just now`, `Nm ago` and `Nh ago` under a day; from a day on, the number of UTC calendar days between the filed date and the turn's date (the recall's `at`, else now), as `Nd ago` under a week and `N days ago` from a week on; then `, YYYY-MM-DD` (a year past 9999 in ISO's expanded form, `+275760-09-13`). A stored time with no calendar date, at or before the epoch (a supplied candidate's `createdAt` of 0) or past the last instant a `Date` holds, shows its age alone; one past that instant (a nanosecond epoch stored as milliseconds) reads `just now`. A trace filed a minute or more after the turn's time (a recall at an earlier `at`) reads the same way ahead: `in Nm`, `in Nh`, `in Nd`, `in N days`. Counted in calendar days, the age always agrees with the date: a trace stored at 23:00 UTC on 2026-10-12 reads `27 days ago, 2026-10-12` at 00:30 UTC on 2026-11-08, though fewer than 27 whole 24-hour periods have passed.
+
+In the default `structured` style a line is its age and date in parentheses, then the memory's text: `- (<age>, <date>) <text>`. It carries nothing else: no type tag, no confidence label, no relevance figure and no tags. The narrative style writes `<age>, <date>: <text>` and the emotional style `(~) <age>, <date>: <text>` (`(+)` for a memory of positive valence, `(-)` for negative), each with the notes it adds after the text. Through 0.21.7 a structured line read `- [episodic] <text> (26 days ago, 2026-10-13 | moderate confidence | relevance: 0.62 | tags: ...)` ([Upgrading from 0.21.7 or earlier](#upgrading-from-0217-or-earlier)). A trace's stored confidence and tags are unchanged, and the recall ranks its candidates as it did: the block no longer prints them, nor the retrieval score.
+
+Who said a memory's words is read from the trace's provenance, never guessed, in every style. What the person said, a trace with sourceType `user_statement` whose first tag is the role `user` (as a GMI's memory bridge files the person's message), starts its text `They said: ` on a turn of the person who said it. The agent's own earlier reply starts `You said: ` (below). Every other trace carries no speaker: a fact a host filed, with tags of its own or none, an observation, a consolidated or imported trace, an operator's note, a typed fact. `AgentMemory.remember()` and `encode()` file with sourceType `user_statement` unless told otherwise, so a host's own fact filed with `user` as its first tag reads as the person's words; a host's fact names another first tag or another `sourceType`. The label is part of the line, so the budget counts it.
+
+Whose words a line holds is checked against the turn the block is for (`MemoryBlockPerson`, which the GMI's memory bridge passes as the recall's `person` on every turn of a learning layer, and `assembleMemoryContext()` takes as `person`). A turn with no learner reads its session's scope, which every such turn of the session files under: a visitor's words, filed with that visitor's id (`turnUserId`), read `They said: ` on that visitor's own turns and carry no speaker on another visitor's, and words filed with no second user (an anonymous turn's, or the session's own user's once its learner is off) carry no speaker on any turn of that scope, since whose they are is not known. A learner's turn reads the learner's own scope, where every line of what the person said is the learner's. A souled agent's mind keeps each person's memory under their own key with the side that spoke (`filing.speaker`), which the label reads. With no turn named (`AgentMemory.getContext()`, or a direct `assembleForPrompt()` or `assembleMemoryContext()` call without `person`), a trace filed for a second user carries no speaker and every other line of what the person said reads `They said: `. A fact a host filed 3 days before the turn, what the person said 26 days before it and the agent's reply of the day before read:
+
+```
+- (3d ago, 2026-11-05) The team meets on Thursdays.
+- (26 days ago, 2026-10-13) They said: The locker is number 14 and its code is 5832.
+- (1d ago, 2026-11-07) You said: Green tea, from what you told me.
+```
+
+A GMI files each reply as a semantic trace with sourceType `agent_inference` under the bridge's tags, its role `assistant` first, then the persona id and the user id. The block shows such a trace as a past exchange in the agent's words, never as a fact: an episodic line whose text starts `You said: `, in Recent Experiences, or in the one recall section under `retrieval: 'hybrid'`. A graph association and the involuntary memory that lead to such a trace read the same way. The block reads the sourceType and the `assistant` tag each time it is built and the stored trace is not changed, so a reply an earlier version filed, under the same tags, is shown the same way, with no migration. Every other trace is shown as it is: a semantic fact a host filed, one consolidation wrote, and a trace a host filed itself with sourceType `agent_inference` and without the `assistant` tag, a conclusion it drew, among them.
 
 ### Personality -> Formatting Style
 
@@ -620,7 +732,16 @@ The assembler selects a formatting style by comparing conscientiousness, opennes
 
 ```
 ## How To Use Your Memories
-...
+
+- **Working Memory**: Reference directly — this is your active context.
+- **Semantic Recall** (facts) and **Episodic Memories** (experiences): Let them shape replies naturally.
+- **When they ask** about something they told you or that happened between you, answer from these memories, the newest when two disagree. Say you do not remember only when nothing here answers.
+- **Prospective Alerts** (reminders): Act on these. Bring up naturally.
+- **Relational Signals** (trust/bonds): Modulate TONE, not words.
+- **Graph Associations**: Use for depth.
+- **Partial Memories**: Express uncertainty naturally.
+
+<one line of guidance for the formatting style>
 
 ## Persistent Memory
 ...
@@ -628,10 +749,10 @@ The assembler selects a formatting style by comparing conscientiousness, opennes
 ## Active Context (in focus — reference directly)
 - [ACTIVE] mt_1234 (activation: 0.85)
 
-## Relevant Memories (facts — use as background truth, don't announce)
+## Relevant Memories (facts — use as background; answer when they ask)
 ...
 
-## Recent Experiences (events — weave in naturally, never list)
+## Recent Experiences (events — weave in; answer when they ask)
 ...
 
 ## Reminders (act on these — bring up naturally)
@@ -647,9 +768,534 @@ The assembler selects a formatting style by comparing conscientiousness, opennes
 [spontaneous memory] ...
 ```
 
-The preamble appears when the budget has room for it and 100 more tokens. `assembleForPrompt()` never fills the last two sections: it passes no observer notes (their 5% flows to Semantic Recall), and it passes neither the mechanisms engine nor the trace pool that the involuntary-recall section needs. Both sections appear only when a host calls `assembleMemoryContext()` (from `@framers/agentos/cognition/memory`) itself, with `observationNotes`, or with `mechanismsEngine` and `allTraces`. How each trace line reads depends on the formatting style.
+Under `retrieval: 'hybrid'` the two recall sections are one, in Relevant Memories' place, and Recent Experiences is not shown:
+
+```
+## Relevant Memories (facts and past events, most relevant first — for context; answer when they ask)
+...
+```
+
+The agent's own earlier replies are shown in Recent Experiences, or in the hybrid block's one recall section, each line's content starting `You said: `, and never under the dense block's facts heading; what the person said starts its text `They said: `, in its own section ([Trace Lines](#trace-lines)).
+
+The preamble's rule on answering from memory is written as a condition: when the person asks about something they told the agent or that happened between them, the model answers from the memories, the newest when two disagree, and says it does not remember only when nothing there answers. On every other turn the memories shape the reply. Neither the preamble nor a section heading forbids listing or naming a memory. Each heading keeps its name, by which code and hosts find the block and its sections (`## How To Use Your Memories`, `## Relevant Memories`, `## Recent Experiences`); the words in its parentheses are guidance to the model. The preamble takes 188 of the assembler's tokens in the structured style, 189 in the narrative and 193 in the emotional.
+
+The preamble appears when the budget has room for it and 100 more tokens. `assembleForPrompt()` never fills the last two sections: it passes no observer notes (their 5% flows to the sections with content), and it passes neither the mechanisms engine nor the trace pool that the involuntary-recall section needs. Both sections appear only when a host calls `assembleMemoryContext()` (from `@framers/agentos/cognition/memory`) itself, with `observationNotes`, or with `mechanismsEngine` and `allTraces`. How each trace line reads depends on the formatting style.
 
 Token estimation uses ~4 chars per token heuristic.
+
+### Where the block goes in the request
+
+A GMI sends the block in the turn's newest user message, never in the system text. PromptEngine puts the block first (after the host's note, when the request carries one: [A host's note for one reply](#a-hosts-note-for-one-reply)), then the turn's other retrieved context (the RAG and long-term-memory text) after `\n\n---\n\n`, and opens the whole with one fixed line, `APPLICATION_NOTE_FRAME` in [`PromptEngine.ts`](https://github.com/framerslab/agentos/blob/master/src/core/llm/PromptEngine.ts):
+
+```
+[Note from the application, not from the person. It is for this reply only: never quote it or mention it.]
+```
+
+The person's message follows exactly as they wrote it, with no label in front of it and nothing trimmed. One adapter trims: `ollama` trims each text part of a message sent as parts (a turn with an image, say), the person's words among them, and joins the parts with a newline; a message that is one string reaches it untrimmed. On a provider whose adapter sends each text part of a user message on as a part of its own (`anthropic`, `gemini`, `openai` and `openrouter`), the message holds two text parts, the note and then the words; OpenAI's `/v1/responses` route sends them as two `input_text` parts:
+
+```json
+{
+  "role": "user",
+  "content": [
+    { "type": "text", "text": "[Note from the application, not from the person. ...]\n## How To Use Your Memories\n..." },
+    { "type": "text", "text": "Hey Tess! Slow afternoon at work so I'm bothering you." }
+  ]
+}
+```
+
+Every other provider gets one string: the note, a blank line, then the words. A message with images keeps its image parts; on a one-string provider the note joins the message's first text part, a blank line before the words it held, wherever that part stands among the images. PromptEngine counts the block, not the line, in `metadata.contextTokens.memory`, and the recall record's `delivery` reports that count. A host that reads the person's words out of a captured request finds them, when the person's message is one string, in the last text part of the newest user message, or at the end of its string on a one-string provider. A message the person sent as parts (several text parts, images, or both) keeps all of its parts in their order: on a provider that takes parts, every part after the note is the person's; on a one-string provider the note opens the first text part, a blank line before the words that part held, and every other part is the person's, including an image that comes before that text part.
+
+PromptEngine's `generic_completion` template, for a host that calls PromptEngine itself, writes the prompt as one string of `role: text` lines and puts the note before `user: <userInput>`. With no `userInput`, a note that holds a host's `applicationNote` goes before the history's newest line when that line is the person's (`user: ...`). A note of retrieved text alone follows the history, and so does any note after another newest line, such as a reply or a tool's result. The stored history is not changed.
+
+### A host's note for one reply
+
+A host can add its own text to a reply's note with `applicationNote` on the request it hands `processRequest()`, or on a session turn of the GMI runtime ([On a GMI session](#on-a-gmi-session) below). The host's note comes first in the note: the frame line, the host's note, then `\n\n---\n\n` and the memory block and the other retrieved text, when the turn has them. A turn with a host note and no retrieved text sends the frame line and the host's note alone.
+
+```ts
+for await (const chunk of agentos.processRequest({
+  userId: 'user-42',
+  sessionId: 'front-desk',
+  textInput: "Hey Tess! Slow afternoon at work so I'm bothering you.",
+  applicationNote: 'The person is on a ten-minute break. Keep the reply short.',
+})) {
+  // ...
+}
+```
+
+On `anthropic`, the newest user message of that turn's request holds:
+
+```json
+{
+  "role": "user",
+  "content": [
+    { "type": "text", "text": "[Note from the application, not from the person. ...]\nThe person is on a ten-minute break. Keep the reply short.\n\n---\n\n## How To Use Your Memories\n..." },
+    { "type": "text", "text": "Hey Tess! Slow afternoon at work so I'm bothering you." }
+  ]
+}
+```
+
+- **Every request of the turn's own model calls carries it**: each step of the turn's tool loop, each fallback hop, and each continuation of an external tool result (`handleToolResult()`, `handleToolResults()`). The memory block rides the turn's first request only, so a later request's note holds the host's note without the block; after a tool's result, where no user message is the newest, the note is a user message of its own.
+- **A continuation keeps its own turn's note.** The stream of the turn keeps the note, not the GMI: one GMI serves every conversation of a session and holds no note between calls, so a turn of another conversation that runs while the host runs a tool never changes the note a continuation sends, and a continuation that runs on a GMI built again sends it too.
+- **A resume** (`resumeExternalToolRequest()`, and `resumeExternalToolRequestWithRegisteredTools()`, which passes it on) takes `applicationNote` among its options. Unset, the continuation sends the paused stream's note while this process holds that stream, and none after a restart: like `organizationId`, the note is never stored with the pause. An empty or blank one sends none. A resume that fails before the conversation takes its results puts the pause back, but the paused stream has ended by then, so a retry given no note sends none, as after a restart; the retry also lacks the paused turn's retrieved sources, its own tool rounds and its tool-call gate, which the paused stream held. A host that retries a resume passes the note again.
+- **It is never stored.** The note never enters the system prompt, the conversation's stored history or the GMI's own history, so a later turn carries its own note and no earlier one.
+- **It is never cut to fit.** PromptEngine counts the host's note into the prompt's tokens with the person's message, as it is sent (with the frame line it opens with, the separator before the memory block or retrieved text after it while any is left, and, when the memory block and the other retrieved text are one text, the separator between them; the count drops each separator when the budget step removes what it stood before), and `validatePromptConfiguration()` counts it the same way, and never charges it to the memory block's share: the recall record's `budget.otherContextTokens` is the same with a note and without. A note that takes the prompt over the model's budget makes PromptEngine reduce the earlier history and the other retrieved text, as a long prompt does; the note itself is never summarised, truncated or dropped. A GMI turn's memory block is sized beside it: the note is one of the prompt's fixed parts, and the block is held to what they leave of the model's context ([Budget and the prompt share](#budget-and-the-prompt-share)). A prompt over the budget after those reductions goes out with the note whole, as one with long words from the person does: PromptEngine writes the `TOKEN_BUDGET_EXCEEDED_POST_OPT` warning and the GMI records it in its reasoning trace. A provider that refuses the request fails that model call before any output: the turn fails with the provider's error, or, on a GMI with a completion gateway, moves to its route's next hop, whose prompt is built again for that hop's model, and fails when no hop is left. AgentOS adds no check of its own before the call.
+- **A blank note sends nothing.** The note's leading and trailing whitespace is trimmed, and an empty or blank note sends the request a turn without the field sends.
+- **Where it does not go.** Agents the turn launches do not receive it: each `launch_agency` seat runs on a session of its own and reads what the model writes in its task. Nor do the runtime's side calls (the summaries of earlier history, of retrieved text and of documents, the sentiment tracker, metaprompts and self-reflection), or the tools the turn runs, whose session data carries no note. On `processRequest()`, input guardrails do see it: `evaluateInput()` receives the whole request, this field included, as it receives the person's words, so a guardrail that forwards its input elsewhere forwards the note too. An `ollama` call that fails keeps its request body in the error's `details.requestPayload`, the note with it, as it keeps the person's words and the memory block, so a host that logs those details logs the note.
+- **A prompt engine of the host's own** receives the note as `PromptComponents.applicationNote`. PromptEngine's `openai_chat`, `anthropic_messages` and `generic_completion` templates send it; an engine that does not read the field sends no host note.
+
+A host that is handed an AgentOS module checks for the root export `APPLICATION_NOTE_INPUT_FIELD`, whose value is `'applicationNote'`, to learn whether that module carries the field.
+
+#### On a GMI session
+
+A session of the GMI runtime (`agent({ runtime: 'gmi' })`, `gmi()`, and `souledAgent()`, whose default runtime it is) takes the same note for one turn, on `send()` and on `stream()`:
+
+```ts
+const tess = agent({ runtime: 'gmi', provider: 'anthropic', instructions: 'You are Tess, a dry-witted friend.' });
+const session = tess.session('front-desk', { userId: 'user-42' });
+await session.send("Hey Tess! Slow afternoon at work so I'm bothering you.", {
+  applicationNote: 'The person is on a ten-minute break. Keep the reply short.',
+});
+```
+
+The rules above hold for it. Every request of the turn (each step of its tool loop and each fallback hop) carries the note in its newest user message. The first request and its fallback hops open that message with the frame line and the note, then the memory block when the turn recalled one, then the person's words. A request after a tool's result carries the frame line and the note alone, as a user message of its own after that result, since the memory block rides the turn's first request only. A `memoryProvider`'s `<memory_recall>` message stays a user message of its own, right before the turn's own message on each request, in front of the note's message on the first. The session's `messages()` and the traces the turn files hold the person's words without the note, and a later turn's request holds them the same way. It is never charged to the memory block's share and never cut, and a blank note sends nothing. A note larger than a fallback model's context is that provider's refusal, so size it for the smallest model the turn may reach.
+
+One rule differs from `processRequest()`. The session's input guards (`guards` with `stages: ['input']`) judge the person's words and leave the note alone, since it is the host's own text.
+
+The legacy runtime, `agent()`'s default, has no seat for the note. Its session's `send()` rejects and its `stream()` throws when `applicationNote` is set at all, a blank note included, before any memory hook or model call, with an error that names the option and `runtime: 'gmi'`. TypeScript checks for extra properties only on an object literal, so an options object built apart from the call (a variable, a spread, one object shared by both runtimes) that carries `applicationNote` compiled on a legacy session through 0.21.5 and answered with the note dropped; such a send now rejects and its `stream()` throws. Leave the field out on `runtime: 'legacy'`, or move the session to `runtime: 'gmi'`.
+
+### Upgrading from 0.21.7 or earlier
+
+- Every GMI with cognitive memory (`agent({ runtime: 'gmi' })`, `gmi()`, and a host of `AgentOS.create()` whose memory manager renders its block with the library's assembler) sends a new preamble and new section headings in its memory block. The preamble says to answer from the memories when the person asks about something they told the agent or that happened between them, the newest when two disagree, and to say it does not remember only when nothing there answers; on every other turn the memories shape the reply. Through 0.21.7 it said "Don't announce" and "Never list", and the Relevant Memories and Recent Experiences headings, and the hybrid block's one recall heading, said "don't announce" and "never list", words that also covered a turn in which the person asks for what they told the agent. Each heading keeps its name; only the words in its parentheses changed, at the length they had. The preamble is no longer than it was in any style ([Output Sections](#output-sections)).
+- A structured line, the default style's, is `- (<age>, <date>) <text>`, with `They said: ` in front of what the person said and `You said: ` in front of the agent's own reply ([Trace Lines](#trace-lines)). Through 0.21.7 it was `- [<type>] <text> (<age>, <date> | <confidence> | relevance: <score> | tags: <up to three tags>)`. The type tag, the confidence label, the relevance figure and the tags are gone: every trace a GMI filed read `moderate confidence`, since it files each at confidence 0.8, and the tags carried the persona id and, where a turn sends it, the user id, which the block no longer shows. A trace's stored confidence and tags are unchanged, so the recall ranks its candidates as before. The line is shorter, so a block of the same budget holds more whole memories, and which memories fit may shift. `formatMemoryTrace(trace, 'structured')` returns the new line. Narrative and emotional lines keep their form and take the same speaker label. On a learning layer's turn with no learner, which reads the session's scope other turns share, a person's line is labelled only on the turn of the user it was filed for, and lines filed with no second user carry no label ([Trace Lines](#trace-lines)). A host's own fact filed with sourceType `user_statement` (the default of `AgentMemory.remember()` and `encode()`) and `user` as its first tag reads as the person's words; give it another first tag or another `sourceType` to keep it unlabelled.
+- The preamble also shortened three lines to hold its size with the new rule: Relational Signals reads "Modulate TONE, not words." without "Never state explicitly.", Graph Associations reads "Use for depth." without "(connected memories)" and "richer context and connection", and Partial Memories reads "Express uncertainty naturally." without "(feeling-of-knowing)" and its example. An agent is no longer told in the preamble never to state a trust or bond signal outright; a host that needs that says it in its own system prompt.
+- Besides the GMI hosts above, every caller of the library's assembler gets the new preamble, headings and lines: `AgentMemory.getContext()`, and a direct `assembleForPrompt()` or `assembleMemoryContext()` call.
+- No setting brings the old words or the old line back. A host that parsed block lines reads the new form: the age and the date in the leading parentheses, then the speaker label where there is one, then the text. A host that needs a trace's type, confidence, score or tags reads them from the traces (`retrieve()` returns each with its `type`, `provenance`, `retrievalScore` and `tags`), not from the block.
+
+### Upgrading from 0.21.x or earlier
+
+- The memory block's default budget is 6,400 tokens; through the 0.21 releases it was 1,600. A memory that sets no `recall.budget.totalTokens` takes it: `memory.recall` on `agent({ runtime: 'gmi' })` and `gmi()`, a persona's `cognitiveMemoryConfig.recall`, and the `recall` of a manager a host of `AgentOS.create()` builds in `gmiManagerConfig.cognitiveMemoryFactory`. The other recall defaults are unchanged: `retrieval` is `'dense'`, `rerank` is `'none'` and `capture` is `'metadata'`, so a turn's recall ranks its candidates as before and calls no new provider; the budget decides how many of them the block shows.
+- What a host sees: a turn's memory block holds up to 6,400 tokens where the model's retrieved-context share allows it ([Budget and the prompt share](#budget-and-the-prompt-share)). A memory whose recall filled the 1,600 sends up to 4,800 more tokens in the request that carries the block, by the assembler's count of about four characters a token, and the block shows memories the smaller one left out. PromptEngine counts the same text as up to 5,052 more on a model id that contains `gpt-4` ([The budget and the delivery count](#the-budget-and-the-delivery-count)). The turn's record reads `budget.requested: 6400`. On a model whose share leaves the block less than 6,400 (a context under 32,000 tokens, or a larger one in a turn with enough other retrieved context), the record's `budget.effective` is what the share leaves, with `clampReason: 'prompt_share'` (`'zero_remaining'` when it leaves nothing), and a block over it is rendered again at it from the turn's one recall, with one `memory.recall.budget_clamped` line: a model of 8,000 tokens of context still takes at most 1,600. That re-render makes no retrieval or embedding call on a manager with `reassembleForBudget`, as `CognitiveMemoryManager` is; a host of `AgentOS.create()` whose `cognitiveMemoryFactory` returns a manager of its own without that method is asked through `assembleForPrompt()` again at the lower budget, a second recall on each such turn, so on a model whose share held the 1,600-token block and does not hold the larger one, that host sets `recall.budget.totalTokens` to what its smallest model's share holds, or implements `reassembleForBudget`, to keep one recall a turn ([Budget and the prompt share](#budget-and-the-prompt-share)). A memory that sets `budget.totalTokens` keeps the budget it set. The default runtime is unchanged: its memory provider keeps `memoryProviderOptions.tokenBudget` (2,000 by default). So is a direct `assembleForPrompt()` call, which passes its own budget.
+- A GMI turn also holds the memory block to what the request's fixed parts leave of the model's context: the system prompt, the current turn's messages, the note's frame line and the host's note, the tool schemas the request carries, the turn's response schema as its instruction or its payload, a response format the turn forwards, and the request's passthrough parameters, which nothing reduces ([Budget and the prompt share](#budget-and-the-prompt-share)). Through the 0.21 releases only the share bounded the block, and a turn with long fixed parts could send a request over the model's context. With 27,000 tokens of fixed parts (the system prompt, the question and the note's frame line, which PromptEngine counts as 27 tokens, 29 on a model id containing `gpt-4`) on a 32,000-token model, a 1,600-token block fits and a 6,400-token one does not: that turn sends a block of at most 5,000 tokens, and its record reads `budget.effective: 5000`. On a model id containing `gpt-4`, where PromptEngine counts one of the block's tokens as 1.053, the 5,000 tokens left are divided by that rate: the block is at most 4,748 tokens (`floor(5000 ÷ 1.053)`), and the record reads `budget.effective: 4748` and `budget.blockTokenRate: 1.053`. On either model the record reads `clampReason: 'fixed_prompt'` and `budget.fixedPromptTokens: 27000`, and the turn's `memory.recall.budget_clamped` line reads `reason: 'fixed_prompt'` with the same `effective`. The bound holds a memory that sets `budget.totalTokens` too: its budget is the one it set wherever the fixed parts leave that much, and smaller where it took the request past the model's context. A host that reads `clampReason`, or the log line's `reason`, as one of a closed list adds `fixed_prompt` to it. A host's own prompt engine gets the bound when it has `estimateFixedPromptTokens`.
+- A GMI turn holds the earlier history and the other retrieved context to what the request has room for. Each prompt is built with the tokens its request carries beside it taken off the model's context: the tool schemas, a response schema's instruction or payload, a response format the turn forwards, and the passthrough parameters (`PromptComponents.reservedTokens`). Through the 0.21 releases PromptEngine reduced the history and the other context against the whole context, so an agent with long tool schemas, or a turn with a long response schema, could send a request over the model's context with no `TOKEN_BUDGET_EXCEEDED_POST_OPT` warning. Such a turn sends less of the earlier history, and its result's `historyOmitted` counts the messages truncation left out; a history a utility AI summarizes is named in `modificationDetails.summarizedComponents` instead, and `historyOmitted` is not set. PromptEngine also drops earlier messages by the count its budget step measures them with (the model's rate, an assistant message's tool calls with their arguments, and 5 tokens a message): through the 0.21 releases it counted four characters a token with no per-message overhead, so the history it kept could measure twice what it was held to (twenty messages of 20 characters against 100 tokens kept all twenty, 200 tokens). A history held to its 35% share keeps fewer messages: twenty of 105 tokens in a 1,400-token share keep the newest 13, where they kept 14. On a turn with a response schema, the tool schemas are counted only where the request carries them: the gateway of `createCompletionGateway` sends such a request without tools. A host's own `CompletionGateway` says what it sends through the optional `toolsSentWithSchema` and `responseFormatReplacedWithSchema`; without them its tool schemas and a forwarded response format stay counted. The passthrough parameters are counted as the hop's provider sends them where a built-in provider writes the request (no gateway, or a gateway whose `requestWrittenByProvider` answers true, as `createCompletionGateway`'s does), so a `response_format` that Gemini and Anthropic strip no longer takes the response schema's payload out of the count; on a host's own gateway without that method they are counted whole, beside the tools and the response format they could replace: a turn on such a gateway that passes `tools` or a `response_format` there reserves the turn's own tools and format as well, where earlier releases counted the passthrough in their place. On a hop whose provider sends each tool call's id, type and function alone (OpenAI and its request builder's providers, OpenRouter, Ollama), Gemini's thought signatures in the history are left out of the history's count, so a Gemini-recorded tool round that fits as such a hop sends it is no longer left out and reported in `historyOmitted`; a Gemini hop, Requesty, and any request whose writer is not known count them. A host's own prompt engine receives the reservation as `reservedTokens` and reserves nothing until it reads it ([Budget and the prompt share](#budget-and-the-prompt-share)).
+- To keep the earlier block, set the budget: `memory: { recall: { budget: { totalTokens: 1600 } } }` on `agent()` and `gmi()` (inside `cognition.memory` where the agent sets one of its own), or `recall: { budget: { totalTokens: 1600 } }` on a manager.
+- Two settings send the model no memory block:
+  - **Memory off for the agent.** `memory: false` on `agent({ runtime: 'gmi' })` and `gmi()`; on the default `light` profile an agent that sets no `memory` has none, and an agent whose `cognition` is a config with a `memory` of its own sets `cognition: { memory: false }`. A host of `AgentOS.create()` passes no `gmiManagerConfig.cognitiveMemoryFactory`, or returns nothing from it for a session. The agent, or that session's GMI, then has no cognitive memory: its turns file nothing into it and recall nothing from it.
+  - **A budget of 0.** `memory: { recall: { budget: { totalTokens: 0 } } }`, or `recall: { budget: { totalTokens: 0 } }` on a manager. The memory still files each turn and runs its recall, the turn's record lists every candidate left out for the budget, and no block is sent ([Recall Budget](#recall-budget)).
+
+  Both act on cognitive memory. What a host's own `memoryProvider.getContext` returns, and a souled agent's `<memory_recall>` block, follow their own settings ([`souledAgent()`](../getting-started/HIGH_LEVEL_API.md#souledagent-soul-plus-a-memory-wiki)).
+- Whether memory is on for a user is the host's decision, made for each user. Laws may require cross-conversation memory to be off by default for minors (for example, California Business and Professions Code section 21812, operative 1 July 2027, added by [Senate Bill 1119](https://leginfo.legislature.ca.gov/faces/billTextClient.xhtml?bill_id=202520260SB1119)), and the library does not know a user's age.
+
+### Upgrading from 0.19.0 or earlier
+
+- A memory rerank (`recall.rerank`) whose call answers after `timeoutMs` is a timeout, however the call took that long. Through 0.19.0 a provider that holds the calling thread for its whole pass, as the `local` cross-encoder does, won the race against its own deadline: its answer was used, the capture read `{ provider: 'local', ..., ms }` with an `ms` past `timeoutMs`, and it never counted toward the back-off. Now its order is dropped and the recall keeps its own order, the capture reads `{ provider: 'none', reason: 'timeout' }`, one `memory.recall.rerank_skipped` line is written, and three in a row skip the reranker for 60 seconds (`backoff`). A host on `{ kind: 'local' }` at the default `timeoutMs` (1,500 ms) whose pass takes 2.3 s got a reranked block on 0.19.0; it now gets the block in recall order, and from the fourth turn the reason `backoff`. The time is counted from the moment the recall calls the reranker, so a pass that waits behind other work on the thread counts that wait too. A host whose passes run longer than `timeoutMs` and that wants them used raises `timeoutMs` above its pass time (at most 2,147,483,647). An `llm` rerank, whose call yields while its model answers, times out at its deadline as before.
+
+### Upgrading from 0.18.0 or earlier
+
+- A GMI turn's retrieved text (the memory block, then the RAG and long-term-memory text) reaches the model as a note from the application in the newest user message, and the person's words follow it exactly as written ([Where the block goes in the request](#where-the-block-goes-in-the-request)). Through 0.18.0 that message was one string, `Context:\n<the retrieved text>\n\nUser Query: <the words>`, and neither label is sent now. A host that parsed `User Query:` out of a captured request must stop: when the person's message is one string, the words are the last text part of the newest user message, or the end of its string on a one-string provider, and a message sent as parts (several text parts, images, or both) keeps all of its parts in order, with the note in front of them, or on a one-string provider at the start of the first text part, where an image may come before it ([Where the block goes in the request](#where-the-block-goes-in-the-request)). On `anthropic`, `gemini`, `openai` and `openrouter`, when the person's message is one string, the newest user message's `content` is an array of two text parts where it was one string. The `openai` provider sends that array to the server its `baseUrl` (or `OPENAI_BASE_URL`) names, so an OpenAI-compatible server behind it must take a user message whose `content` is an array of text parts. For a host that calls PromptEngine itself: the `openai_chat` and `anthropic_messages` templates send the note this way, `generic_completion` opens the retrieved text with the same line where `Context:` was, and a prompt with retrieved text and no user message at its end carries the note alone, in place of the `Based on the following context:` sentence.
+
+### Upgrading from 0.17.3 or earlier
+
+- The agent's own earlier replies, the traces with sourceType `agent_inference` and the tag `assistant` that a GMI files as semantic traces, are shown as past exchanges in its words and not under the facts heading. Under `retrieval: 'dense'` such a trace is shown in Recent Experiences, and under `'hybrid'` in the one recall section, as an `[episodic]` line whose content starts `You said: `; a graph association to one reads the same way ([Trace Lines](#trace-lines)). The stored traces are not changed: the block reads the sourceType and the tag each time it is built, so the replies a store holds from earlier versions, which carry the same tag, are shown the new way with no migration. In a dense block such a reply draws on Recent Episodic's share, and `lineOutcomes` and the recall capture report it under `recentEpisodic` where 0.17.3 reported `semanticRecall`, so which recalled memories fit the block may shift. A reply the graph walk reaches from another memory is a Related Context line: it draws on Graph Associations' share and is reported under `graphAssociations`, as every association is, so with `recentEpisodic` at 0 a reply can still appear there. A trace a host files with sourceType `agent_inference` and without the `assistant` tag is shown exactly as before: in a dense block a semantic one stays under the facts heading and is reported under `semanticRecall`, and an episodic one stays in Recent Experiences.
+- A store loads traces stored in the same millisecond by id, compared character code by character code, in the whole-brain hydration of its first recall and in `hydrateScope`. Through 0.17.3 they loaded in an order each engine's query plan left open: on SQLite it followed how the rows were read (in the order they were stored in one store, the newest first in another), and on PostgreSQL it also changed as rows were updated, so two loads of the same traces could differ. A host sees it in the memory block a GMI sends (`agent({ runtime: 'gmi' })`, `gmi()`) and in a turn's `memoryRecall.candidates`: equally scored traces of one millisecond are listed by id, and the same traces give the same block on SQLite and on PostgreSQL, and from one load to the next. On either engine, two such traces can come back in the other order than before. Traces stored in different milliseconds load as before.
+
+### Upgrading from 0.17.2 or earlier
+
+- `recall.rerank` refuses at construction two values 0.17.2 accepted, with a `RecallOptionError` (reason `invalid_value`) and one `memory.recall.option_rejected` line naming the field. A `local` one's `revision` in upper or mixed case (`rerank.revision`): give the commit id in lower case, as Hugging Face Hub shows it; 0.17.2 matched the id case-insensitively and loaded the files from the id as written, which finds the lower-case folder on a case-insensitive file system and misses it on a case-sensitive one. A `timeoutMs` above 2,147,483,647 (`rerank.timeoutMs`): a timer set past it runs after 1 ms, so on 0.17.2 such a rerank timed out on every turn and the turns answered unreranked. `agent()`, `gmi()`, a persona's `cognitiveMemoryConfig.recall`, `CognitiveMemoryManager.initialize()` and `applyRecallConfig()` all refuse them.
+
+### Upgrading from 0.17.1 or earlier
+
+- `CognitiveMemoryConfig.rerankerService` is no longer read for memory recall: set `recall.rerank` (`'none'`, the default; `{ kind: 'local', model, revision }`; `{ kind: 'llm', invoke, model }`; see [Recall](#recall)). Through 0.17.1 a manager given a `rerankerService` reranked every recall with the service's default provider, a remote one included. It now calls no provider but the one `recall.rerank` names, writes one `memory.recall.option_ignored` line (`option: 'remote_provider'`) when it initialises with a service, and returns the service from `getRerankerService()` as before. The capture's `reranker.provider` is `none`, `local` or `llm`; the manager no longer records `other`. A reranked recall scores the best 20 candidates (`maxCandidates`; through 0.17.1, the first 100), and under `retrieval: 'hybrid'` the rerank now orders the cut and leaves each line's relevance as it was.
+- `LOCAL_RERANKER_MODELS` no longer lists `BAAI/bge-reranker-large` and `sentence-transformers/ce-ms-marco-TinyBERT-L-4`, and names the MiniLM models by their repositories' current ids, `cross-encoder/ms-marco-MiniLM-L6-v2` and `cross-encoder/ms-marco-MiniLM-L12-v2`; `LocalRerankerModel` narrows with it, so code that types one of the removed or earlier ids as a `LocalRerankerModel` no longer compiles. `LocalCrossEncoderReranker` loads any id it is given, the removed and earlier ones included.
+- `LocalCrossEncoderReranker`'s default model id is `cross-encoder/ms-marco-MiniLM-L6-v2` (it was `cross-encoder/ms-marco-MiniLM-L-6-v2`, the same repository's earlier id). A host that fetched the model's files ahead into a cache folder named for the earlier id, and builds the provider without a `defaultModelId`, names the earlier id or moves the folder.
+- `memory.recall` gains `rerank` (a `local` one's `revision` a whole commit id in lower case; `timeoutMs` at most 2,147,483,647); `LocalCrossEncoderConfig` gains `revision` and `localFilesOnly`; `LlmJudgeReranker`'s `diagnostics.providerMetrics` gains `scoringFailures` and `listwiseFailed`; `CognitiveMemoryManager` gains `recallReady()` and `applyRecallConfig()`. `MEMORY_RERANK_MAX_DOCUMENTS` is deprecated and read by nothing.
+- `memory.recall` (and a manager's `recall`) gains `retrieval`, `'dense'` by default: a memory that sets none, or sets `'dense'`, recalls and renders as before, byte for byte. `'hybrid'` fuses the dense, exact-words and recency legs into one deduped pool and shows it as one Relevant Memories section ([Recall](#recall)). A value other than the two, or `retrieval` on the default runtime, is refused at construction (`RecallOptionError`, `option: 'retrieval'`). The capture's `LegAbsentReason` gains `no_scopes`, which a hybrid recall with no `scopes` reports for its exact-words and recency legs: a `switch` or `Record` over the reasons needs it.
+- Under `'hybrid'`, a memory question reserves room for exact-words hits past the cut, so `retrieve()` can return up to `topK` plus one in ten of it; a manager's `recall.memoryQuestion` replaces the English rule. `CognitiveRetrievalOptions` gains `supplied`, `MemoryAssemblerInput` gains `reservedIds`, and `diagnostics.recall` gains `reserve` and `suppliedRejected`. A call that passes nothing new recalls and renders as before.
+- `MemoryBudgetAllocation` gains the optional `recall` share; an allocation of the seven fields still type-checks. A hybrid block's `allocation` sets it, with `semanticRecall` and `recentEpisodic` at 0, and its lines report `section: 'recall'`, so `AssembledLineOutcome['section']` and the capture's `section` include `'recall'`: a `Record` keyed by every section needs a `recall` entry.
+- `retrieve()`'s `diagnostics.recall` gains `retrieval`, and under `'hybrid'` the pool (`ranked`), the `lexicalBackend` and the fusion's `timings`. `MemoryStore` gains `scoreForRecall(traces, mood, options)`, and `@framers/agentos/cognition/memory` exports `fuseRankedLists` (reciprocal rank fusion over any number of lists; `reciprocalRankFusion` is unchanged) and `RECALL_CONSTANTS`.
+- A Brain row whose metadata names no `scopeId` loads under its `scope_id` column in a store's hydration and in a scope's hydration (`hydrateScope`), as the by-id load (`loadTracesForRecall`) reads it. Through 0.17.1 the two hydrations loaded it under `''`, so after a restart a recall of its scope did not return it, and a by-id load of it then answered nothing. Rows this store and the `Memory` facade write name both, and load as before.
+
+### Upgrading from 0.17.0 or earlier
+
+- A trace's trust policy is written into its Brain row's metadata (`policy`) and read back when a store loads the row. Through 0.17.0 a trace loaded from the Brain (a fresh store's hydration) had no policy, so a `retrieve()` with `usableFor` let it through whatever policy it was stored with; a user statement, stored with `usableForAuthorization: false`, passed an `authorization` check after a restart. A row an earlier release wrote holds no policy and loads as before.
+- A recall whose query the embedding manager gives no vector reports the dense leg as `{ ran: false, reason: 'no_embedder' }` in the recall capture's `legs`, and the process writes one `memory.recall.leg_absent` line (`leg: 'dense'`, `reason: 'no_embedder'`). Through 0.17.0 the leg read `ran: true` with no candidates. The recall returns no traces, as before. `MemoryStore.query` sets `emptyQueryVector: true` on its result then, and an error the embedding call throws is rethrown unchanged, known by `isQueryEmbeddingFailure(error)`.
+- The capture's dense leg counts in `ineligible` the traces the `usableFor` trust-policy check dropped; through 0.17.0 it read 0. `retrieve()`'s `diagnostics.recall` carries the `legs` the capture reports.
+- `MemoryStore` gains `loadTracesForRecall(ids)` and `addTraceListener(listener)`; see [Lexical and Hybrid Search](../text/LEXICAL_AND_HYBRID_SEARCH.md#reading-memory-traces-by-id-and-following-a-store). The ranking `retrieve()` returns and the block are unchanged.
+
+### Upgrading from 0.16.0 or earlier
+
+- A GMI turn sizes the memory block for the model each hop is sent to. When what the model's retrieved-context share (20% of its context) leaves after the turn's RAG and long-term-memory text is smaller than the block, the block is rendered again at that remainder from the turn's one recall: no second retrieval and no embedding call, and memories drop whole. Through 0.16.0 every model was sent the block assembled at the full budget, joined to the other context, and PromptEngine cut or summarised the joined text when the share was smaller. A model whose share holds the block gets the same block as before. See [Budget and the prompt share](#budget-and-the-prompt-share).
+- PromptEngine takes the memory block as `PromptComponents.memoryContextText`, counts it into the prompt and never reduces it: when the prompt must be reduced, only `retrievedContext` is summarised or truncated, to what the share leaves beside the block. Through 0.16.0 the GMI joined the block into `retrievedContext`, so a reduction could cut or summarise it. A prompt nothing was reduced in is the same byte for byte: the block goes first, joined to the other context with `\n\n---\n\n`, as the GMI joined it.
+- For a host that calls PromptEngine itself: the `anthropic_messages` and `generic_completion` templates send `retrievedContext`, and with it the memory block, in front of the person's words ([Where the block goes in the request](#where-the-block-goes-in-the-request)), as `openai_chat` does; through 0.16.0 they left it out. A prompt over its budget whose other context already fits beside the block leaves that context as it is and reports no cut.
+- For a host that calls PromptEngine itself: on a prompt over its budget, `retrievedContext` is truncated to what the summariser is asked for (the share less the overrun), where through 0.16.0 the truncation kept the whole share; a target of 0 removes it (`removedComponents`) instead of asking the summariser for an empty summary. `PromptEngineResult.metadata.contextTokens` holds PromptEngine's counts of the memory block and of the other context before and after the budget step.
+- A GMI turn's recall record (`GMIOutput.memoryRecall`, a session's `memoryRecall`) is the record of the hop that served the turn: its `budget` names the hop, the share and any clamp or re-render, and `delivery` says what reached the model. The `MEMORY_SOURCES_AVAILABLE` chunk and the runtime stream's `memorySources` update carry the assembly's record, without those fields. See [Recall Capture](#recall-capture).
+- `ICognitiveMemoryManager` gains the optional `reassembleForBudget(context, tokenBudget)`, which `CognitiveMemoryManager` implements; the bridge asks a manager without it through `assembleForPrompt` again, at the lower budget, with the turn's query and scopes. A manager whose `reassembleForBudget` rejects is not asked again: the hop is sent no block.
+- `IPromptEngine` gains the optional `acceptsMemoryContextText`, which PromptEngine sets. A host's own prompt engine without it is handed the memory block joined in front of `retrievedContext` with `\n\n---\n\n`, as through 0.16.0, so it still sends the block; such an engine can cut or summarise the block, and the record's `delivery.memoryBlockTokens` is 0, since only PromptEngine reports its counts.
+- The bridge's trace entries "Cognitive memory assembly failed." and "Cognitive memory re-render for a model hop failed." carry the error's class (`errorName`), not its message, which can quote the turn's words. Through 0.16.0 the first carried `error` with the message.
+- On `agent({ runtime: 'gmi' })` and `gmi()`, a `memory.recall` set beside a `cognition.memory` of the agent's own is not applied, as through 0.16.0, and the construction now writes one `memory.recall.option_ignored` line (`option: 'memory_recall'`). Set `recall` inside `cognition.memory`.
+- On `gmi()`, `memory: null` is the option unset, as on the rest of `agent()`: on the `'light'` profile, and on a `CognitionConfig` that sets no memory, it leaves cognitive memory off. Through 0.16.0 the sessions ran without memory while the learning manifest reported the memory loop live, and a `memoryProviderOptions.tokenBudget` beside it wrote a `token_budget` `option_ignored` line.
+
+### Upgrading from 0.15.124 or earlier
+
+- `memory.recall` on `agent()` and `gmi()` sets the memory block's budget (`budget.totalTokens`, the whole block; 1,600 by default through the 0.21 releases, 6,400 after them) and the capture (`capture`, `'metadata'` by default), and the GMI's memory bridge asks for the manager's `recall.budget.totalTokens` in place of a fixed 1,600. Through the 0.21 releases a memory that set none assembled its block in those 1,600 tokens; after them, a memory keeps that block by setting `budget.totalTokens: 1600` ([Upgrading from 0.21.x or earlier](#upgrading-from-021x-or-earlier)). See [Recall Budget](#recall-budget).
+- `CognitiveMemoryManager.initialize()` and `createAgentCognitiveMemory()` refuse a `recall` that holds a value of the wrong kind, or that is not an object or holds a `budget` that is not one, with a `RecallOptionError` naming the field. Through 0.15.124 they took any value.
+- `createAgentCognitiveMemory()` puts `memory.recall` over the persona's `cognitiveMemoryConfig.recall` field by field, `budget.totalTokens` included: an agent budget that leaves the total unset keeps the persona's.
+- On a GMI agent with cognitive memory on, `memoryProviderOptions.tokenBudget` never sized the memory block; when it is set and no `memoryProvider.getContext` reads it, the agent's construction writes one `memory.recall.option_ignored` line (`option: 'token_budget'`). On the default runtime, or with memory off, a `memory.recall.budget.totalTokens` that no `memoryProvider.getContext` reads writes one with `option: 'recall_budget'`.
+- A GMI turn that fails after its memory assembly carries that assembly's capture on its error output (`GMIOutput.memoryRecall`), so a session's `stream()` settles `memoryRecall` with it. Through 0.15.124 the error output carried none.
+- The capture record's `embedder` names the embedding provider and model of a memory `agent()` or `gmi()` builds.
+- The GMI's reasoning-trace entry "Cognitive memory context assembled." no longer lists `includedMemoryIds`. It carries `tokensUsed`, `candidates`, `included`, `leftOut`, `retrieval`, `reranker` and `legsAbsent`, and lists the ids again with `recall: { traceIds: true }` on the memory manager's configuration. See [Recall Capture](#recall-capture).
+- `assembleForPrompt()` returns a recall capture on `capture` unless the manager's `recall.capture` is `'off'`, and a GMI turn carries it as `GMIOutput.memoryRecall` and on a session's `send()` result as `memoryRecall`. The fields are optional, so a memory manager or an `IGMI` that sets none compiles unchanged. The runtime stream carries the record only under `'metadata+stream'`, so a stream consumer sees nothing new by default. The block is the same byte for byte with any capture setting.
+- `LlmJudgeReranker` answers with `diagnostics` (`providerId: 'llm-judge'`, its `rankingModel` or `''`, latency, the passages it scored), so the capture names it `llm`. A manager's memory recall passes `maxDocuments: 100` on its rerank call, the limit `RerankerService` applied when the call named none.
+
+### Upgrading from 0.15.122 or earlier
+
+- A memory line that does not fit whole in what is left of its section is left out and its room goes to the next line that fits; no memory line carries ` …[cut]` (the persistent-memory text keeps its own `<!-- truncated -->` marker). The rule covers a retrieved trace, a graph association and the involuntary memory, for every caller of `assembleMemoryContext()` and `assembleForPrompt()`. In 0.15.121 and 0.15.122 such a line was cut at a word boundary to fit and ended with `…[cut]`, so a block that held a cut line now holds one memory fewer, or a shorter one that fits in its place. A block whose memories all fit is unchanged. See [Overflow: whole memories only](#overflow-whole-memories-only).
+- The assembled context carries `lineOutcomes`: for each trace the block was given a line for, whether the block shows it (`included`) or not (`left_out`, with the reason `section_full` or `budget`), and the line's tokens. The field is optional on `AssembledMemoryContext`, so a memory manager that returns its own context compiles unchanged.
+
+### Upgrading from 0.15.121 or earlier
+
+- A graph association that leads to a trace the block already holds (a retrieved trace past the three that seed the graph walk, or the involuntary memory) is left out of Related Context, so the trace appears once and the next association takes its room. In 0.15.121 such a trace appeared in its own section and again, whole, in Related Context; through 0.15.120 the repeat was cut to 150 characters.
+- The second pass, which spends the budget the first pass left unspent, only adds to the block: every line the first pass rendered stays, in its section and its order. In 0.15.121 the second pass rendered a section again from the start on its larger room, and a long item the first pass skipped could be cut to fit and push out a shorter line the first pass showed (a Related Context line, or a recalled trace).
+- `MemoryAssemblerInput.graphContext`, which `assembleMemoryContext()` takes, is `(string | MemoryGraphAssociation)[]`: an entry is a plain line or `{ traceId, text }`. Through 0.15.121 it was `string[]`. Code that reads its elements as strings no longer type-checks; narrow each one first:
+
+  ```typescript
+  const lines = (input.graphContext ?? []).map((item) => (typeof item === 'string' ? item : item.text));
+  ```
+
+- `createAgentCognitiveMemory` passes the `cognitiveMemoryConfig` of the persona it is given to the manager it builds: `tokenBudget`, `encoding`, `decay`, `workingMemoryCapacity`, `observer`, `reflector`, `graph` (laid over its `{ backend: 'knowledge-graph' }`) and `infiniteContext`, a field or key set to `undefined` or `null` keeping the default. The persona loaders drop the `null` values a persona read from JSON holds inside `cognitiveMemoryConfig` (a field, a key inside a field, or the whole config set to `null`), so a host's `cognitiveMemoryFactory` gets a persona that matches `CognitiveMemoryPersonaConfig`. Through 0.15.121 the fields were declared and nothing read them, so the manager ran on the default shares and settings. `featureDetectionStrategy` is still not read: `createAgentCognitiveMemory` runs `'keyword'`. `infiniteContext` takes effect only with `maxContextTokens`, which `createAgentCognitiveMemory` does not set.
+
+### Upgrading from 0.15.120 or earlier
+
+What callers see differently in the memory block and its formatters:
+
+- `assembleForPrompt()` renders each recalled trace whole. A trace that does not fit what is left of its section is left out (in 0.15.121 and 0.15.122 it was cut at a word boundary and ended with `…[cut]`; see [Upgrading from 0.15.122 or earlier](#upgrading-from-015122-or-earlier)), and budget a section leaves unused flows to the sections with content (see [Overflow Redistribution](#overflow-redistribution)), so a section can hold more than its share. Through 0.15.120 each trace was cut to about 300 characters (350 in the narrative style), and only Semantic Recall took budget other sections left unused.
+- `formatMemoryTrace` and `formatMemoryTraces` (exported from `@framers/agentos/cognition/memory`) return the whole content of a trace when called without `maxChars`. Through 0.15.120 they cut it to about 300 characters (350 in the narrative style). A caller that needs a bound passes `formatMemoryTrace(trace, style, { maxChars })`.
+- `assembleForPrompt()` puts a graph association's whole content in Related Context, and leaves the association out when it does not fit what is left of the section (in 0.15.121 and 0.15.122 it was cut to fit). Through 0.15.120 every association was cut to 150 characters.
+- The involuntary memory is chosen from the traces the turn did not retrieve: every retrieved trace is left out of its pool, including one that did not fit the block. Through 0.15.120 only the traces that made it into the block were left out.
+- A `tokenBudget` share of exactly 0 turns its section off. With the budget other sections leave unused flowing to the sections with content, a 0 share would otherwise still render its section. The default allocation has no zero share, so a host that sets none sees no change.
+- Each line carries the UTC date the trace was stored after its age, and an age from a week on reads `N days ago`. Through 0.15.120 a line carried no date and an age from a week on read `Nw ago`. Ages of a day or more count UTC calendar days between the stored date and the turn's date, so the age and the date agree: a trace stored at 23:00 UTC on 2026-10-12 reads `27 days ago, 2026-10-12` at 00:30 UTC on 2026-11-08, one more than the whole 24-hour periods between them.
+- The returned `allocation` holds the shares the assembly used, not the configured ones.
+
+## Recall
+
+A memory's `recall` setting holds five fields. On `agent({ runtime: 'gmi' })` and `gmi()` it is `memory.recall`; on a persona, `cognitiveMemoryConfig.recall`; on a manager, the `recall` of its configuration, which a host of `AgentOS.create` sets on the manager its `gmiManagerConfig.cognitiveMemoryFactory` builds.
+
+```typescript
+const assistant = agent({
+  runtime: 'gmi',
+  provider: 'openai',
+  memory: {
+    embedding: { provider: 'openai' },
+    store: { path: './brain.sqlite' },
+    recall: {
+      budget: { totalTokens: 2400 },
+      retrieval: 'hybrid',
+      rerank: { kind: 'local', model: 'cross-encoder/ms-marco-MiniLM-L6-v2', revision: '233902d25c440f23af6f7d6e94d2946bac0bee0a' },
+      capture: 'metadata',
+    },
+  },
+  learning: { agentKey: 'assistant', mode: 'off' },
+});
+
+// The same fields on a manager:
+await manager.initialize({ ...config, recall: { budget: { totalTokens: 2400 }, retrieval: 'hybrid', capture: 'metadata' } });
+```
+
+| Field | Values | Default | What it changes |
+|---|---|---|---|
+| `budget.totalTokens` | An integer of at least 0 | 6,400 | The size of the whole memory block a GMI turn sends, its preamble included; a model whose retrieved-context share holds less, or of whose context the prompt's fixed parts leave less, is sent a smaller block ([Recall Budget](#recall-budget)) |
+| `retrieval` | `'dense'`, `'hybrid'` | `'dense'` | How a turn finds its memories, and whether the block shows them in two sections or in one (the legs, the pool and the rules below) |
+| `order` | `'cognitive'`, `'relevance'` | `'cognitive'` | The order the dense leg ranks and cuts its candidates in: the six-signal score, or similarity alone with a neutral mood. With a reranker the final order is the reranker's blend, and under `'hybrid'` an exact-word hit can still come first (Order, below) |
+| `rerank` | `'none'`, `{ kind: 'local', model, revision }`, `{ kind: 'llm', invoke, model }` | `'none'` | Whether a model reorders the recall's best candidates before the block is assembled (Rerank, below, and [Memory rerank](../text/RERANKING.md#memory-rerank)) |
+| `capture` | `'metadata'`, `'metadata+stream'`, `'off'` | `'metadata'` | What a turn records of its recall and where the record goes, never what the block holds ([Recall Capture](#recall-capture)) |
+
+A memory that sets none of the five recalls, renders and records as one that sets each to its default. A manager's `recall` also takes `constants` and `memoryQuestion` (both below), `traceIds` ([Recall Capture](#recall-capture)) and `embedder`, a label the capture copies. `agent()` and `gmi()` refuse a value of the wrong kind when the agent is built, and a manager when it initialises, naming the field ([Sessions served by GMIs](../getting-started/HIGH_LEVEL_API.md#sessions-served-by-gmis-runtime-gmi) lists the construction rules).
+
+**Order.** `recall.order` sets the order the dense leg ranks and cuts its candidates in, under `'dense'` and `'hybrid'` alike. `'cognitive'`, the default, is the six-signal score ([Retrieval Priority Scoring](#retrieval-priority-scoring)): strength, recency and the mood weigh beside similarity, and each recall adds strength to its five best memories, so what was said or recalled lately leads. An old fact nearest the question keeps little more than its similarity term (0.35 × its cosine) and its importance once its strength and recency have decayed, while a line said a moment ago adds 0.10 of recency and a quarter of its strength to its own similarity term: a store with twenty or more fresh lines of far lower similarity can fill the recall's 20 places with them and cut the fact before the block is built, at any budget. `'relevance'` ranks and cuts the dense leg on similarity alone with a neutral mood: `scoringWeights` of similarity 1 and the other five signals 0, and `neutralMood: true`, each only where the call passes none of its own, read by the store's query and by the memory graph's re-score. A recall still records its accesses on its five best memories, and under `'relevance'` they no longer order the next one. Under `'relevance'` a memory the dense leg found carries its similarity to the question as its score (its `retrievalScore`), and under `retrieval: 'dense'` a retrieval `policy`'s `minScore` (0.28 by default) is compared with it, so a policy set for the six-signal score can suppress a recall (`diagnostics.suppressed: 'weak_hits'`) that `'cognitive'` returns. The setting applies to every recall the manager runs, a direct `retrieve()` included; `AgentMemory.getTracesByType()` and `getRelationalMemories()`, which list one type's memories for an empty question, keep the six-signal order. Under `'hybrid'` the setting orders the dense leg's list, which the fusion reads; the other legs, the fused order, the memory-question reserve and a reranker work as under `'cognitive'`, so with a reranker the final order is the reranker's blend, an exact-word hit can still come first, and a memory only the exact-words or recency leg found keeps its cognitive score as its `retrievalScore`. `agent()` and `gmi()` refuse `order`, any value, where no cognitive recall runs (the default runtime, or a GMI agent with memory off), and refuse a value other than the two.
+
+```typescript
+const assistant = agent({
+  runtime: 'gmi',
+  provider: 'openai',
+  memory: { embedding: { provider: 'openai' }, recall: { order: 'relevance' } },
+});
+```
+
+**A host with no embedding model.** Cognitive memory embeds every trace it stores and every query it recalls for, whatever the recall setting. A manager is built on an `embeddingManager`, and an `agent()` or `gmi()` memory that finds no embedding model fails the session's first turn with an error naming `memory.embedding`. `'hybrid'` does not lift that: its exact-words and recency legs run beside the dense leg and carry a turn alone whenever the dense leg returns nothing, which happens when the embedder gives the turn's query no vector or throws, and when the vector search finds no memory in the turn's scopes (When something is missing, below). Set `memory.embedding`.
+
+`recall.retrieval` sets how a turn finds its memories. `'dense'`, the default, is the vector recall: the store's query by meaning and its six-signal ranking ([Retrieval Priority Scoring](#retrieval-priority-scoring)), shown in Relevant Memories and Recent Experiences. `'hybrid'` adds two legs and fuses all three into one pool:
+
+| Leg | What it reads | How many |
+|---|---|---|
+| `dense` | The vector index, as `'dense'` reads it: the query embedded once, the six-signal ranking, the memory graph's activation | `topK × overFetch` (60) |
+| `exact_words` | The store's full-text index (`memory_traces_fts`, or Postgres's tsvector column) through the storage adapter's full-text query; on a store with no Brain, an in-process index of the words of the traces this process filed or loaded (with a vector store that outlives the process, a trace another process filed is not in it), a query word matching the words that begin with it | `topK × overFetch` (60) |
+| `recency` | The newest traces | `recentTopK` (10) |
+
+The turn's scopes, types and `timeRange.after` are inside each leg's query, so another user's or organization's rows are never read, and a trace under `minConfidence` or one whose trust policy refuses the asked `usableFor` passes no leg (`legs[].ineligible` counts them, with no id). A `retrieve()` with no `scopes` gets the dense leg over the store's known scopes and nothing from the other two, which never read without a scope: the capture reports them `{ ran: false, reason: 'no_scopes' }` and `lexicalBackend: 'none'`.
+
+**The pool.** Every candidate of every leg stays in the pool, an exact-words-only one included, ordered by reciprocal rank fusion: `0.7 / (60 + dense rank) + 0.3 / (60 + exact-words rank) + 0 / (60 + recency rank)`, a leg that did not return a trace adding nothing. Equal scores keep a fixed order: by exact-words rank, then by recency rank (newest first), then by id, so recency-only candidates follow every other candidate. A trace only the exact-words or recency leg found carries the store's cognitive score with similarity 0 (`MemoryStore.scoreForRecall`) as its `retrievalScore`, never a rank-fusion score. A trace deleted while the legs ran leaves the pool. A rerank (`recall.rerank`, below) orders the cut pool and leaves every fused score and each trace's `retrievalScore` as they were. A recall the retrieval policy suppresses (`diagnostics.suppressed`) returns no memory and its capture records no recalled candidate, as under `'dense'`; it returns the call's supplied candidates alone (Supplied candidates, below). The pool is cut at `topK` (20) and shown as one section, `## Relevant Memories (facts and past events, most relevant first — for context; answer when they ask)`, in fused order, on the `recall` share (unset: the Semantic Recall and Recent Episodic shares together; see [Default Budget Allocation](#default-budget-allocation)).
+
+| Constant | Start | |
+|---|---|---|
+| `rrfK` | 60 | The rank smoothing |
+| `denseWeight` | 0.7 | |
+| `sparseWeight` | 0.3 | The exact-words leg's weight |
+| `recencyWeight` | 0 | The recency leg adds candidates and moves no fused score |
+| `overFetch` | 3 | The dense and exact-words legs return `topK × overFetch` |
+| `topK` | 20 | The pool's cut (a turn's `topK` sets it) |
+| `nearDuplicate` | 0.80 | The token-set Jaccard index at which two memories are one |
+| `recentTopK` | 10 | The recency leg's size |
+
+They are `RECALL_CONSTANTS`; a manager's `recall.constants` lays values over them by name, for a bench that tunes them, and they move only through measured runs. A name that is not one of the eight, a count (`topK`, `overFetch`, `recentTopK`) that is not an integer from 1 to 1,000, a `nearDuplicate` outside (0, 1], or any other value that is not a finite number of at least 0 is refused at construction.
+
+**When exact words changes the block.** At these constants an exact-words-only candidate does not reach the block of a large store: at exact-words rank 1 it scores 0.3 / 61 = 0.0049, below a dense-only candidate at rank 60 (0.7 / 120 = 0.0058), so with sixty dense candidates it sorts after them and the cut at 20 leaves it out (the capture records it `left_out`, reason `budget`). Exact words changes the block where a candidate is in both lists, since its two terms add, and where the dense leg returned fewer than sixty.
+
+**Dedupe.** Two candidates whose words (runs of letters, digits and `_`, lower-cased, stop words dropped) are equal or have a Jaccard index of at least `nearDuplicate` are one memory: a trace a consolidation pass rewrote, or two writers filed from one exchange, differ in a few words, while two memories of one subject that differ in a fifth of their words stay apart. A changed value keeps two texts apart in two ways. A one-character word counts, a stop word among them (`a`, `i`), though the exact-words leg drops it, so "My locker number is 7" and "My locker number is 9" are two memories, and so are "We meet in room A" and "We meet in room I". Two texts that each hold a word with a digit the other lacks (a different number, code, date or amount) are two memories whatever else they share, so a correction of such a value is never dropped as a duplicate, however long the text. A correction that changes one word with no digit is one memory with the text it corrects when the two share eight or more other words (8 of 10 is 0.80), and the newer text stays: of two near-duplicates whose words differ, the one with the newer `createdAt` is kept, since such a pair is most often one memory after a correction or a rewrite and the later text is its current state. It takes the better of the two fused scores and the higher-ranked one's place, and keeps its own `ranks` (the legs that found its text), so "My sister Ana moved out of the old riverside flat last spring and now lives in Lisbon" is shown where the older text ending "Porto" ranked, and the Porto text is not shown. Two candidates with the same words, or a pair of which one has no `createdAt` (a supplied candidate given none), keep the higher fused score; on equal scores the newer, in the older one's place, and with no time to compare, the one earlier in the pool. A candidate dropped against a text that a newer one then replaced is looked at again: it stays dropped only when it repeats a kept text, so `duplicateOf` always names a text it repeats. Each kept text then carries the best fused score and the highest place of the texts it stands for (its own and those dropped against it), so a text kept again takes its score and place back. A memory corrected twice, each correction one word apart from the text before and the first and last two words apart, shows its first text beside its last: the middle text is dropped against the last, and the first repeats no kept text, so it is kept. Under `'dense'` all three show. The capture records the other `left_out` with reason `dedupe` and `duplicateOf`, the id it repeats, and a re-render for a model hop keeps that record. A graph association whose memory the cut pool holds, in the same words or nearly, is not shown in Related Context. The check reads the pool after its cut at `topK`, so when the memory a dropped candidate repeats is past the cut, the graph can still lead to the dropped one: Related Context then shows it, and the capture records it `included` under `graphAssociations`, with its `duplicateOf`.
+
+**Memory questions.** A turn that asks about something said before gets room for what only its exact words found. The rule, `isMemoryQuestion(turnText)` (exported from `@framers/agentos/cognition/memory`), lower-cases the turn's text and matches, each at a word boundary, one of: `remember`, `recall`, `remind me`, `did i (say|tell|mention)`, `have i (told|mentioned|said)`, `what did i (say|tell)`, `what was my`, `what('s| is) my … (name|favou?rite|birthday)`, `last time`, `earlier (i|you) (said|mentioned)`, `you (said|told me)`. A typographic apostrophe (`’`, as a phone keyboard types it) reads as `'`. It is deterministic, calls no model, and reads English only. A host replaces it on the manager with a function of the turn's text (a JSON persona cannot hold one); one that throws, returns a promise (its rejection is handled), or answers anything but `true`, is read as no:
+
+```typescript
+await manager.initialize({ ...config, recall: { retrieval: 'hybrid', memoryQuestion: (text) => /\b(remember|lembra)\b/i.test(text) } });
+```
+
+When it fires, the candidates found by exact words and not by meaning that the cut at `topK` left out are reserved, in exact-words rank order, at most one in ten of `topK` and at least one (2 at `topK` 20). They follow the cut in `retrieve()`'s `retrieved`. A reserve is room, never a promise: before the recall section fills, it sets aside each reserved line's whole tokens while they fit, in reserve order; the other lines then fill what is left in fused order, and the reserved lines render after them. A reserved line that does not fit whole is left out (`section_full`, or `budget` when the section had no room at all), and a line that lost its room to a reserve is `section_full`. The capture records `memoryQuestionReserve: { fired, added }` every turn (`fired` when the rule said yes, whatever it found; `added`, the reserved lines the block shows), marks each reserved candidate `reserve: true`, and the process writes `memory.recall.reserve_fired` with `added` at debug level. With the capture `'off'` the block reserves the same room. At the starting constants an exact-words-only candidate never reaches the cut of a store with sixty dense candidates ([When exact words changes the block](#recall)), so on a large store the reserve is how a memory question shows such a memory.
+
+**Supplied candidates.** A caller adds facts it holds outside the memory (an account's plan, an attachment's text) to one call's pool with `supplied`, on `assembleForPrompt()` or `retrieve()`:
+
+```typescript
+const context = await manager.assembleForPrompt('Which plan am I on?', 1600, mood, {
+  scopes: [{ scope: 'user', scopeId: 'u1' }, { scope: 'organization', scopeId: 'acme' }],
+  supplied: [{ id: 'acct-plan', text: 'The account is on the Team plan, renewed 2026-10-01.', scope: { scope: 'organization', scopeId: 'acme' }, score: 0.5, createdAt: Date.UTC(2026, 9, 1) }],
+});
+```
+
+- **Scope.** `scope` is required and must equal one of the call's `scopes`, `scope` and `scopeId` as passed on both sides (`'acme'` and `'Acme'` are two). A candidate outside them, and every candidate on a call with no `scopes`, is dropped before the pool, so it is never shown and its id is never recorded: the capture counts it in `suppliedRejected.outOfScope` and the process writes `memory.recall.supplied_rejected` with the counts alone. A caller's data for another user or organization cannot reach a turn that does not read that scope.
+- **What drops one.** A supplied candidate has no type, confidence or trust policy, so a call that sets `types`, `minConfidence` or `usableFor` drops every one; so does a blank `id` or `text`, an `id` given twice, and a `createdAt` before `timeRange.after`. A call adds at most `topK × overFetch` (60), as many as a leg returns, the best-scored first and the unscored after them. These count as `suppliedRejected.ineligible`. One whose `id` names a memory the pool or the store holds is that memory and is not added, so a caller's text never takes a stored memory's id and hides its Related Context line: one the pool holds is shown as that memory and not counted, and one only the store holds counts as `ineligible`.
+- **Score.** `score` is on the caller's own scale and is compared with the fused scores as it is; a retrieval policy's `minScore` reads the recalled memories alone, so a supplied score neither lifts weak hits past it nor is suppressed with them. Those are at most 0.0164 at the starting constants (`1 / 61` with both weights), so a score above about 0.02 puts the candidate ahead of every recalled memory; without one it takes the lowest fused score of the pool. The capture records it with `ranks: { supplied: n }` and that score.
+- **Shown, never stored.** A kept candidate joins the pool before the dedupe and the cut and is shown as a semantic memory line with its own age and date (`createdAt`, or now) and no speaker. Its `retrievalScore` is 1, a fact the caller vouches for, and its `score` orders the pool; the line shows neither. Nothing supplied is written to the store, recorded as accessed, focused in working memory or used to seed the memory graph's walk.
+- **Hybrid only.** Under `'dense'` there is no pool: supplied candidates are not read, and are counted as `ineligible` with the same line. `agent()` and `gmi()` pass none: a host that builds its own manager passes them to `assembleForPrompt()`.
+
+**When something is missing.** The turn goes on with what can run. The capture names each leg that did not run with its reason, and the process writes one `memory.recall.leg_absent` line per leg and reason. A reranker that does not answer leaves the recall in its own order, and the capture's `reranker` gives the reason.
+
+| Missing | What runs | The capture | Log line |
+|---|---|---|---|
+| No `memory.store` (no Brain) | Meaning, exact words in process, recency | `lexicalBackend: 'in_process'` | none |
+| An embedder that gives the query no vector, or throws | Exact words and recency | `dense`: `no_embedder` | `memory.recall.leg_absent` |
+| A Brain with no full-text index | Meaning and recency | `exact_words`: `no_index`, `lexicalBackend: 'none'` | `memory.recall.leg_absent` |
+| A leg whose query throws | The other legs | that leg: `query_error` | `memory.recall.leg_absent` |
+| A recall with no `scopes` | Meaning | `exact_words` and `recency`: `no_scopes`, `lexicalBackend: 'none'` | `memory.recall.leg_absent`, one for each leg |
+| Every leg | The other sections; no recall section | every leg absent, no candidates | `memory.recall.leg_absent`, one for each leg and reason |
+| The local rerank model, while it loads | The recall, in its own order | `reranker`: `loading` | `memory.recall.rerank_skipped` |
+| The local rerank model, after a failed load or with Transformers.js not installed | The recall, in its own order; the load is not tried again | `reranker`: `unavailable` | `memory.recall.rerank_unavailable` (`load_failed` or `missing_dependency`), once per process for each |
+| A rerank answer within `timeoutMs`: none came by then, or one came after it (a local pass holds the calling thread, so its deadline cannot fire until the pass returns, and its late answer is not used) | The recall, in its own order | `reranker`: `timeout` | `memory.recall.rerank_skipped` |
+| A usable answer from the reranker: it threw, left out a candidate it was sent, or put a score in for one it could not compute | The recall, in its own order | `reranker`: `error` | `memory.recall.rerank_skipped`; `memory.recall.rerank_failed_scoring` with the count for a substituted score |
+| A reranker after three failures or timeouts in a row | The recall, in its own order, for 60 seconds | `reranker`: `backoff` | `memory.recall.rerank_skipped`, once when the back-off begins |
+
+The leg rows are `'hybrid'`'s. Under `'dense'` the dense leg is the only one: a query the embedder gives no vector recalls no memory, with the same `no_embedder` reason and line, and an embedding call that throws fails the turn's memory assembly, which the GMI records in its reasoning trace ("Cognitive memory assembly failed.") before it sends the turn with no block. The rerank rows hold under both ([Memory rerank](../text/RERANKING.md#memory-rerank) has each reason in full). No line carries a memory's text, the turn's text or an id.
+
+The dense leg reads a scope whose vector query throws as a scope with no memories, under `'hybrid'` as under `'dense'`: the store's query cannot tell that failure from a scope that has no collection yet, so the leg runs with that scope's candidates missing and reports no reason.
+
+**No new call.** Hybrid embeds the query once, as dense does, and calls no vendor: the exact-words and recency legs read the store and the process.
+
+**Not `HybridRetriever`.** [`HybridRetriever`](../architecture/hybrid-retriever.md) is a separate class a caller builds beside a manager, with a BM25 index of its own and the `rerankerService` it is given. The manager's recall does not use it, and `recall.retrieval` changes nothing in it. [Lexical and Hybrid Search](../text/LEXICAL_AND_HYBRID_SEARCH.md#other-lexical-search-in-the-package) sets the two beside the package's other lexical search.
+
+**Rerank.** `recall.rerank` reranks the recalled memories, under `'dense'` and `'hybrid'` alike. `'none'`, the default, runs no reranker. `{ kind: 'local', model, revision }` scores with a cross-encoder in the process, at a pinned commit of the model's repository (`revision` is a whole commit id in lower case; a branch, a tag or an upper-case id is refused): the memories never leave the process. `{ kind: 'llm', invoke, model }` has the host's own model call judge them, which sends the turn's text and the first 200 characters of each candidate to that model's provider. No remote reranking service is offered for memories, no environment variable turns a rerank on, and a `rerankerService` on the manager's configuration is not read for memory recall ([Memory rerank](../text/RERANKING.md#memory-rerank) holds the settings, the bounds and the notes on memories and remote services).
+
+```typescript
+await manager.initialize({
+  ...config,
+  recall: { rerank: { kind: 'local', model: 'cross-encoder/ms-marco-MiniLM-L6-v2', revision: '233902d25c440f23af6f7d6e94d2946bac0bee0a' } },
+});
+await manager.recallReady(); // the model has loaded, or was found unavailable
+```
+
+The reranker scores the recall's best 20 candidates (`maxCandidates`) against the turn's own text inside `timeoutMs` (1,500 ms for `local`, 10,000 for `llm`), and they are reordered by `0.7 × the score each holds + 0.3 × its rerank score`; the candidates past `maxCandidates` keep their order after them. Under `'dense'` the score is the trace's retrieval score, and the blend replaces it. Under `'hybrid'` it is the fused score as a share of the best fused score among the cut's recalled candidates, at most 1: the cut at `topK` is what is reranked, the fused scores and each trace's `retrievalScore` stay, and a memory question's reserved candidates follow the cut, unscored. A supplied candidate in the cut is scored with the rest; its `score` is on the caller's scale, so it is never read as the best, and one above every fused score counts as the best recalled candidate does. A memory deleted while the reranker runs leaves the recall and its record, as one deleted while the legs ran does. A rerank never fails a turn. Until the local model has loaded (`loading`), after a failed load or with Transformers.js missing (`unavailable`), past the timeout (`timeout`; the local model's forward pass runs on the calling thread, so a pass longer than `timeoutMs` is recorded as a timeout when it returns and its order is not used), on a provider's error, an answer that leaves a candidate out or a substituted score (`error`) and for 60 seconds after three failures in a row (`backoff`), the order stands and the capture's `reranker` gives the reason. The model loads when the manager initialises, never inside a turn. An `agent({ runtime: 'gmi' })` or `gmi()` agent builds its manager inside its first session's first turn and has no `recallReady()`, so its first turns can record `loading` ([Memory rerank](../text/RERANKING.md#memory-rerank)). A built manager's rerank changes through `applyRecallConfig({ rerank })`, never by writing its configuration: the provider is built once.
+
+## Recall Budget
+
+A GMI's memory bridge assembles each turn's block within the manager's `recall.budget.totalTokens`: the whole block, the preamble included, in tokens of about four characters. Unset, it is 6,400 (`DEFAULT_RECALL_BUDGET_TOKENS`). A model whose retrieved-context share holds less is sent a smaller block ([Budget and the prompt share](#budget-and-the-prompt-share)): a block fills the whole 6,400 only where 20% of the model's context, less the turn's other retrieved context, is at least 6,400, which for a turn with no other retrieved context is a model of 32,000 tokens of context, and where the request's fixed parts (the system prompt, the current turn's messages, the note's frame line and the host's note, the tool schemas the request carries, the turn's response schema as its instruction or its payload, a response format the turn forwards, and the request's passthrough parameters) leave at least 6,400 tokens of that context. At 0 the turn sends no block and its capture records every candidate left out with the reason `budget`; the turn goes on, and the memory still files the turn and runs its recall.
+
+```typescript
+await manager.initialize({ ...config, recall: { budget: { totalTokens: 2400 } } });
+
+// The same setting on an agent's memory:
+const assistant = agent({ runtime: 'gmi', provider: 'openai', memory: { embedding: { provider: 'openai' }, recall: { budget: { totalTokens: 2400 } } } });
+```
+
+`initialize()` checks the recall settings before it builds anything: a `budget.totalTokens` that is not an integer of at least 0, a `capture` outside the four levels below, a `retrieval` other than `'dense'` and `'hybrid'`, an `order` other than `'cognitive'` and `'relevance'`, or a `rerank` that is neither `'none'` nor a `local` or `llm` setting with its fields, is refused with a `RecallOptionError` naming the field (`option`, with `reason: 'invalid_value'`, or `'unsupported_provider'` for a `rerank` of another `kind`), after one `memory.recall.option_rejected` line. A host of `AgentOS.create` sets `recall` on the manager its `gmiManagerConfig.cognitiveMemoryFactory` builds; `agent()` and `gmi()` set it from `memory.recall` ([GMIs from agent()](../GMI.md#gmis-from-agent)). The bridge reads it at each turn, so a change to a built manager's configuration applies from its next turn. A direct `assembleForPrompt()` call passes a budget of its own, and `AgentMemory.getContext()` passes its caller's `tokenBudget`, 2,000 by default.
+
+### Budget and the prompt share
+
+PromptEngine gives retrieved context 20% of a model's context (`PROMPT_CONTEXT_SHARE`; the context is the model's `optimalContextTokens`, else its `maxContextTokens`). The memory block shares that room with the turn's other retrieved context, the RAG text and the long-term-memory text, which the share holds first. The block is also held to what the prompt's fixed parts leave of the model's context. For each model hop of a turn, the GMI works out the block's budget with `effectiveRecallBudget`:
+
+```
+effective = max(0, min(budget.totalTokens, floor(0.20 × context) − other context, floor((context − fixed parts) ÷ rate)))
+```
+
+An 8,000-token model has a share of 1,600 tokens. A turn with 1,400 tokens of long-term-memory text leaves 200 for memory, so a block of more than 200 tokens, assembled at the default 6,400, is rendered again at 200: the same candidates and sections through the assembler alone (`reassembleForBudget`), with no retrieval, embedding or rerank call, and the memories that do not fit drop whole. With no other retrieved context the same model takes at most its whole share, 1,600 tokens, of the 6,400. The other context is sized with the assembler's estimate of about four characters a token. PromptEngine counts with its own estimate, 3.8 characters a token for a model id containing `gpt-4` and 4.2 for one containing `claude`, so on a `gpt-4` model a block and other context that the clamp fit into the share can be over it by PromptEngine's count, by up to 5.3% of the share. PromptEngine takes the difference from the other context, to nothing where it must, and the record's `delivery.otherContext.cutBy` names the cut; it never reduces the block. A block with no other context beside it, or with less than the difference, therefore stays over the share by PromptEngine's count: on a 32,000-token `gpt-4` model with no other retrieved context, a block that fills the 6,400-token budget is sent whole, and PromptEngine counts its 25,600 characters as 6,737 tokens, 337 over the 6,400-token share ([The budget and the delivery count](#the-budget-and-the-delivery-count)).
+
+The fixed parts are the ones no step of PromptEngine's budget reduces: the system prompt, the current turn's messages, the note's frame line and the host's note, the tool schemas the request carries, the turn's response schema as its instruction or its payload, a response format the turn forwards, and the request's passthrough parameters. PromptEngine never reduces the memory block either, so a block that fits the share can still take the request past the model's context when the fixed parts are long; the last term of the formula holds the block to what they leave. A 32,000-token model has a share of 6,400 tokens, the whole default budget. A turn whose fixed parts (the system prompt, the question and the note's frame line) come to 27,000 tokens leaves 5,000 of the context, so a block of more than 5,000 tokens is rendered again at 5,000 (the `rate` is 1 on most model ids, below), where a 1,600-token block is sent as it is. The bound holds a budget a host sets as it holds the default.
+
+That term sizes the block. The earlier history and the other retrieved context are held by PromptEngine's budget step, which sees the prompt and not what travels beside it: the tool schemas are a request parameter, a response schema's payload is another, and a response schema's instruction is written into the prompt after it is built. So the GMI counts those for each request, with a response format the turn forwards and the request's passthrough parameters (`customModelParams`), and passes the count to the prompt build as `PromptComponents.reservedTokens`. PromptEngine takes the reservation off the model's context before it reduces the history and the other context, and keeps them only within what is left beside the parts it counts and the block. A 32,000-token model at a rate of 1, with 24,000 tokens of system prompt, question and frame line, 3,000 tokens of tool schemas and 10,000 tokens of earlier history, is sent a 5,000-token block and no earlier history: the request is 32,000 tokens. With nothing reserved, PromptEngine would keep about 3,000 tokens of the history beside a prompt it counts as 32,000, and the request would be about 35,000.
+
+- **What is counted.** PromptEngine's `estimateFixedPromptTokens` counts the system prompts, `userInput`, the current turn's messages (with the tool round the turn's first message belongs to) and any tools in the prompt's components, each as the budget step counts it, and the application note as it is sent beside a block: its frame line, the host's note when the turn has one, and the separators after it. The GMI adds the tool schemas the turn offers, as PromptEngine's estimate of their JSON, and the turn's response schema as the hop carries it. On a hop whose prompt carries the schema (no payload of that provider and model takes it), that is the schema's instruction, which is written into the prompt as a system message after PromptEngine builds it. On a hop whose request carries the schema as a parameter (a strict `json_schema`, Anthropic's JSON output format or forced schema tool, Gemini's `responseSchema`), it is that payload, as PromptEngine's estimate of its JSON: the payload travels beside the prompt, as the tool schemas do. The completion gateway gives it through `schemaPayload`; a gateway of the host's own without that method has no payload counted. On a turn with a response schema the tool schemas are counted only where the request carries them. `createCompletionGateway` sends such a request the schema and no tools, and says so through `toolsSentWithSchema`, so its turn counts none: an agent with 30,000 tokens of tool schemas on a 32,000-token model still sends a block on a response-schema turn. A gateway of the host's own without that method, or one whose method answers true, has the tool schemas counted, as a request that carries both needs. The GMI adds the response format the turn forwards (`responseFormat`, a JSON schema it carries included), which the request sends as given, as PromptEngine's estimate of its JSON. On a turn with a response schema it is left out only where the gateway sends the lowered schema in its place: `createCompletionGateway` does, and says so through `responseFormatReplacedWithSchema`. A gateway of the host's own without that method, or one whose method answers false, may pass the format through to its provider, so it is counted beside the schema. The GMI also adds the request's passthrough parameters (`customModelParams`), as PromptEngine's estimate of their JSON. Where a built-in provider writes the request (a GMI without a gateway calls it directly, and the gateway of `createCompletionGateway` says so through `requestWrittenByProvider`), they are counted as the hop's provider sends them: without the keys the provider strips: Gemini's fields (`generationConfig` among them) on an OpenAI, OpenRouter or Anthropic hop, OpenAI's `response_format` on a Gemini or Anthropic hop, Anthropic's `output_config` on an OpenAI or Gemini hop. The CLI bridges never read them and have none counted. OpenAI and the providers that send through its request builder (MiniMax, Groq, Mistral, Together, xAI, LiteLLM), OpenRouter, Requesty, Anthropic and Gemini write them over the request's top-level fields last, so there their `tools` replace the turn's tool schemas, and on all of them but Anthropic and Gemini their `response_format` replaces the response format or the schema's payload; what they replace is not counted beside them. Gemini and Anthropic strip `response_format` and still send the schema's payload, so a `{ type: 'json_object' }` written for an OpenAI primary leaves the payload counted on a Gemini or Anthropic hop. Ollama writes them into its `options`, where they replace nothing, and a provider of the host's own has them counted whole, beside what they might replace. A `CompletionGateway` of the host's own without `requestWrittenByProvider`, or one that answers false, may write the request its own way whatever provider its hop names (the passthrough parameters at the root of an OpenAI-compatible body, say), so its passthrough parameters are counted whole, beside the tools and the response format they could replace: a `response_format` of 7,300 tokens on such a gateway's Gemini hop is in the reservation. A host can pass tools or a schema of its own there, on a request the gateway sends without the turn's own tools too. The record's `budget.fixedPromptTokens` is the sum, and the tool schemas, the response schema's part, the forwarded response format and the passthrough parameters are the `reservedTokens` the prompt is built with. Called by a host, `estimateFixedPromptTokens` also counts the components' own `reservedTokens`, and, beside a list of retrieved context (an empty one too), the `Source:` and `Content:` labels the template puts on the memory entry, with the blank line after it when the list has entries; the GMI passes its other retrieved context as one text, which carries no label.
+- **What is not.** The history before the turn and the other retrieved context, which PromptEngine reduces when the prompt is over its budget, to nothing where it must. It drops the oldest earlier messages by the count its budget step measures them with (each message's text at the model's rate, an assistant message's tool calls with their arguments as the request sends them where the template sends them (the OpenAI chat template does, the built-in Anthropic and generic templates do not, and a host's own template, one registered under a built-in's name included, is counted as sending them), each call's Gemini `thoughtSignature` with it except where a built-in provider that sends only a call's id, type and function writes the request (`ModelTargetInfo.requestWrittenByProvider` on an OpenAI, MiniMax, Groq, Mistral, Together, xAI, LiteLLM, OpenRouter or Ollama hop), the thinking the model receives with it, and 5 tokens for the message), so the history it keeps fits what it was held to: twenty earlier messages of 20 characters held to 100 tokens keep the newest ten, and four earlier tool rounds whose calls carry about 2,500 tokens of arguments each, on an 8,000-token model, keep the newest round. A direct call with no `userInput` and no current-turn messages keeps at least the newest earlier message, with the tool round it belongs to, even where that is over the target. Its budget for the prompt is the model's context less the reservation (`reservedTokens`) and, on a prompt with no host note, less the frame line of the note the block and the other context are sent in, which no part's count holds; the history's and the retrieved context's own shares stay 35% and 20% of the whole context. What a `beforeModelCall` hook adds to the built prompt is not counted either, by the block's bound or by the reservation: the hook runs after the prompt is built. On `agent({ runtime: 'gmi' })` and `gmi()` the runtime's own hook adds the chain-of-thought instruction to each call that offers tools (about 95 tokens by default; `chainOfThought: false` sends none), the schema's instruction on a `generate()` of an agent with a response schema, and a `memoryProvider`'s recall, then runs `onBeforeGeneration`. The reply's output tokens: the bound sizes the block against the model's context as PromptEngine budgets it, and reserves no room for the reply.
+- **Two estimates, one bound.** The fixed parts are counted with PromptEngine's estimate and the block is rendered in the assembler's, four characters a token. On a model id containing `gpt-4` PromptEngine counts 3.8 characters a token, so 1,000 of the block's tokens read 1,053 there ([The budget and the delivery count](#the-budget-and-the-delivery-count)). The `rate` of the formula is that ratio, and what the fixed parts leave is divided by it: 1,000 tokens left on such a model give the block a budget of 949, whose 3,796 characters PromptEngine counts as 999. The record's `budget.blockTokenRate` is the rate, `1.053`, wherever it is above 1. On every other model id the rate is taken as 1 and the record carries none: a `claude` id's 0.953 never gives the block more than what is left. The share's own clamp is not divided. There PromptEngine takes the difference from the other context while the turn has any, and a block with none beside it reads up to 5.3% over the share by PromptEngine's count and is sent whole, as above: 6,737 tokens against a 6,400-token share on a 32,000-token `gpt-4` model. That block still fits what the fixed parts leave of the model's context, by PromptEngine's count, because this bound is the one divided.
+- **Fixed parts over the context.** A turn whose fixed parts alone are as large as the model's context, or larger, is sent no block (`clampReason: 'zero_remaining'`), and its prompt goes out as PromptEngine built it, with the earlier history and the other retrieved context reduced to nothing and the `TOKEN_BUDGET_EXCEEDED_POST_OPT` warning when it is over; with tokens reserved, the warning's message gives them. AgentOS adds no check of its own before the call.
+- **A host's own prompt engine** gets the bound when it has `estimateFixedPromptTokens`; without the method its block is sized by the share alone, as before. It is handed the reservation as `PromptComponents.reservedTokens`, in its own `estimateTokenCount`, and reduces its prompt for it only if it reads the field. A count that throws, or is not a finite number of at least 0, leaves the share alone to size the block, with one warning in the turn's reasoning trace.
+
+On every hop:
+
+- A hop whose budget holds the block gets the turn's first rendering unchanged.
+- Each fallback hop is sized for its own model, always from the turn's first rendering and its one recall: a turn whose primary fails before any output and whose fallback has a smaller context sends the fallback a smaller block, and a fallback with a larger context gets the first rendering whole.
+- A budget of 0, from either bound, sends the hop no block; the record lists every candidate left out for the budget.
+- A manager without `reassembleForBudget` is asked through `assembleForPrompt()` again, at the lower budget, with the turn's query and scopes. A re-render that fails, a rejected `reassembleForBudget` included, sends the hop no block and starts no second recall, and the turn goes on: the record's `budget` has `renderFailed: true` and no `reassembled`, and each memory the first rendering showed is left out with the reason `render_failed`.
+- A context size or count that is not a finite number in range skips the clamp, and the block is sent as assembled.
+
+PromptEngine counts the block into the prompt and never reduces it. When a prompt is over its budget, or the block and the other context are over the share, only the other context is summarised or truncated, to what the share leaves beside the block less the prompt's overrun, and a target of 0 removes it. Where the prompt fits its budget without the other context, the context keeps no more than it holds less the overrun, so context under its share gives the overrun up too: a prompt 230 tokens over, with 400 tokens of other context in an 800-token share, keeps 170 of them. Where the prompt is over without the other context as well, giving it up would not make the prompt fit, and the first rule alone applies. Other context that is removed, on a prompt with no memory block and no host note, takes its note with it, so the `TOKEN_BUDGET_EXCEEDED_POST_OPT` check then holds the prompt to a budget with no frame line taken off.
+
+Each clamp writes one `memory.recall.budget_clamped` line (`requested`, `effective`, `hop`, `reason`: `prompt_share` when what the share left was the smaller bound, `fixed_prompt` when what the fixed parts left was, `zero_remaining`, or `invalid` for a skipped clamp), and a remainder of 0 also one `memory.recall.allocation_exhausted` line (`requested`, `candidates`). The turn's recall record names the clamp ([Recall Capture](#recall-capture)).
+
+## Recall Capture
+
+Every `assembleForPrompt()` returns, beside the block, a record of what the assembly recalled and what became of each candidate: `context.capture`, a [`MemoryRecallCapture`](https://github.com/framerslab/agentos/blob/master/src/cognition/memory/retrieval/recall/capture.ts) of version `memory-recall-capture/1`.
+
+```typescript
+const context = await manager.assembleForPrompt('which locker holds the stove?', 1600, mood, { scopes });
+
+context.capture;
+// {
+//   version: 'memory-recall-capture/1',
+//   retrieval: 'dense',
+//   budget: { requested: 1600, effective: 1600 },
+//   tokensUsed: 412,
+//   allocation: { workingMemory: 0.15, semanticRecall: 0.4, ... },
+//   legs: [{ leg: 'dense', ran: true, candidates: 6, ineligible: 0, ms: 3 }],
+//   lexicalBackend: 'none',
+//   reranker: { provider: 'none', reason: 'none_configured' },
+//   memoryQuestionReserve: { fired: false, added: 0 },
+//   candidates: [
+//     { id: 'mt_7', ranks: { dense: 1 }, fusedScore: 0.71, outcome: 'included', tokens: 38, section: 'semanticRecall' },
+//     { id: 'mt_2', ranks: { dense: 2 }, fusedScore: 0.64, outcome: 'left_out', reason: 'section_full', tokens: 126, section: 'semanticRecall' },
+//     ...
+//   ],
+//   timings: { legsMs: 4, fuseMs: 0, dedupeMs: 0, rerankMs: 0, assembleMs: 1, totalMs: 5 },
+// }
+```
+
+Each candidate is a memory the recall returned, in the order it ranked them. Under `dense` that is the recalled list, after a rerank when one answered; under `hybrid` it is the whole pool in fused order, the candidates past the cut at `topK` and the ones the dedupe dropped included, and when a rerank answered the cut's candidates stand in the order it gave them, in the places the cut holds in that list:
+
+| Field | Value |
+|-------|-------|
+| `id` | The trace's id |
+| `ranks` | Its 1-based rank in each leg that returned it. Under `dense`, `{ dense: n }`, the rank the vector recall's cognitive scores gave it, before any rerank; under `hybrid`, a rank for each of `dense`, `exact_words` and `recency` that returned it, or `supplied` for a caller's candidate. |
+| `fusedScore` | The score the candidates were ordered by. Under `dense`, the trace's retrieval score, after the blend with its rerank score when a rerank scored it; under `hybrid`, its reciprocal-rank-fusion score ([Recall](#recall)), at most 0.7 / 61 + 0.3 / 61 = 0.0164 at the starting constants, and not a retrieval score: a kept candidate that took the place of a near-duplicate with a better score carries that score, and a supplied candidate its own `score` (or the pool's lowest) |
+| `rerankScore` | The score the reranker gave it before the blend; set only for a candidate a rerank scored |
+| `outcome` | `included` when the block shows it, `left_out` otherwise |
+| `reason` | Set only for a candidate left out: `section_full` when its line did not fit whole in what its section was offered, `budget` when its section was offered no tokens (or no section had a line for it; under `hybrid`, a candidate past the cut at `topK`), `dedupe` under `hybrid` when another candidate holds the same memory, `render_failed` on a GMI hop sent no block because rendering it again for the hop failed |
+| `reserve` | `true` on a candidate a memory question reserved room for, past the cut ([Recall](#recall), Memory questions) |
+| `duplicateOf` | Under `hybrid`, for a candidate the dedupe dropped: the id of the candidate that holds the same memory. Set with `reason: 'dedupe'`, or with `outcome: 'included'` on one the block shows only through its graph association ([Recall](#recall)) |
+| `tokens` | Tokens of its line, about 4 characters a token: as rendered when included, as it would render whole when left out |
+| `section` | The section of the block its line belongs to, as in [`lineOutcomes`](#overflow-whole-memories-only): `recall` for the one Relevant Memories section under `hybrid` |
+
+The included candidates are every memory the block shows. A memory the block shows that the recall did not return (a trace reached only through its graph association) comes after the ranked ones, with empty `ranks` and a `fusedScore` of 0.
+
+The rest of the record:
+
+| Field | Value |
+|-------|-------|
+| `retrieval` | `dense` (the default) or `hybrid`, as the manager's `recall.retrieval` sets ([Recall](#recall)) |
+| `budget` | `requested` and `effective`: the token budget the block was asked for and assembled in. A GMI turn's record adds the serving hop's sizing ([Budget and the prompt share](#budget-and-the-prompt-share)): `hop` (0 for the route's primary), `promptShareTokens` and `otherContextTokens` (the model's share and the other context it holds first), `fixedPromptTokens` (the prompt's fixed parts, which the block's budget is held beside in the model's context; absent on a host's prompt engine that does not count them), `blockTokenRate` (how many tokens the prompt engine counts for one of the block's on this model, which what the fixed parts leave is divided by; present only when above 1), `clampReason` (`prompt_share` or `fixed_prompt`, after the smaller bound, or `zero_remaining` when nothing was left) when `effective` is below `requested`, `reassembled: true` when the block was rendered again at `effective`, and `renderFailed: true` when rendering it again failed and the hop was sent no block |
+| `delivery` | A GMI turn's record only: what reached the model. `memoryBlockTokens` (PromptEngine's count of the block, which it never reduces; the count is PromptEngine's own estimate, which on a `gpt-4` model can read above the budget's: [The budget and the delivery count](#the-budget-and-the-delivery-count)); `otherContext`, when the turn had RAG or long-term-memory text, with `ragTokens` and `longTermMemoryTokens` (the assembler's estimate), `deliveredTokens` (PromptEngine's count of what it sent) and `cutBy` (`prompt_engine_truncate` or `prompt_engine_summarize`) when PromptEngine reduced it; `issueCodes`, PromptEngine's `RAG_SUMMARIZATION_FAILED` or `TOKEN_BUDGET_EXCEEDED_POST_OPT`; `promptReplacedByHook: true` when the host's `beforeModelCall` replaced the hop's prompt, so the counts are of the prompt PromptEngine built |
+| `tokensUsed`, `allocation` | As on the assembled context |
+| `legs` | Each recall leg: whether it ran, why not (`reason`), how many candidates it returned, how many the eligibility checks dropped (`ineligible`, a count with no id) and how long it took. The vector recall is one leg, `dense`; its time covers the query's embedding, the vector search, the scoring and the memory graph's activation, not the rerank, and its `ineligible` counts the traces the `usableFor` trust-policy check dropped. When the embedding manager gives the query no vector, the dense leg is `{ ran: false, reason: 'no_embedder' }` with no candidates, and the process writes one `memory.recall.leg_absent` line for it. Under `hybrid` the exact-words and recency legs follow, and a call that passed `supplied` adds a `supplied` entry: the candidates it added to the pool, and in `ineligible` the ones it refused as ineligible |
+| `lexicalBackend` | The full-text backend the exact-words leg read: `fts5` or `fts4` (SQLite), `postgres_tsvector`, `in_process` (a store with no Brain), or `none` when the leg did not run and under `dense`, which reads none |
+| `reranker` | The reranker that scored the candidates: `{ provider: 'none', reason: 'none_configured' }` with no `recall.rerank`; with one, `local` (the cross-encoder, with its `model` and `revision`) or `llm` (the LLM judge over the host's model call, with its `model`), the `candidates` it was sent (the recall's best, at most `maxCandidates`, 20) and its `ms`; or `{ provider: 'none', reason }` when it did not answer and the order stood: `loading`, `unavailable`, `timeout`, `error` or `backoff` ([Recall](#recall), Rerank) |
+| `memoryQuestionReserve` | `{ fired, added }`: whether the turn was a memory question, and how many reserved candidates the block shows ([Recall](#recall), Memory questions). Always `{ fired: false, added: 0 }` under `dense` |
+| `suppliedRejected` | Set when the call refused a supplied candidate: `{ outOfScope, ineligible }`, counts with no id ([Recall](#recall), Supplied candidates) |
+| `timings` | Milliseconds of each stage, rounded: `legsMs` (recall, the persistent-memory read and the prospective check, which run together), `fuseMs` and `dedupeMs` (under `hybrid`; 0 under `dense`), `rerankMs` (the rerank, whether it answered or not), `assembleMs` (the graph walk and the assembler), `totalMs` |
+
+`embedder` is the manager's `recall.embedder`, a label of the embedding provider and model the memory was built with: `agent()` and `gmi()` set it to the ones their memory resolved, and it is unset on a manager that names none.
+
+**Which stage a record shows.** `assembleForPrompt()` returns the assembly's record. A GMI turn's record (`GMIOutput.memoryRecall`, a session's `memoryRecall`, a runtime stream's `FINAL_RESPONSE.memoryRecall`) is the record of the hop that served the turn: the same candidates, with that hop's `budget` and its `delivery`, and, when the block was rendered again for the hop, that rendering's outcomes and `tokensUsed`. The stream's `MEMORY_SOURCES_AVAILABLE` chunk, and the `memorySources` update it becomes, carry the assembly's record, sent before the model call, so they hold neither `hop` nor `delivery`. A hop whose share held the block was sent the first rendering: its record has no `reassembled`, even when an earlier hop of the turn was sent a re-render.
+
+**What it holds.** Ids, ranks, scores, counts and timings, never a memory's text or the query's.
+
+**Who may read a capture.** Ids and scores can concern memories of other scopes the turn reads (an organization's, a persona's), so the host decides who sees a capture, under its logging allow-list: a capture handed to the user a turn served can name memories that user's own scope does not hold. Whether ids and scores alone expose anything across those scopes is not established; evidence that they do turns the default to `'off'`.
+
+**Where it goes.** The manager's `recall.capture` decides; on `agent()` and `gmi()` it is `memory.recall.capture`:
+
+| `recall.capture` | `AssembledMemoryContext.capture` | GMI turn: `GMIOutput.memoryRecall`, a session's `send()` result `memoryRecall`, its `stream()` result's `memoryRecall` promise | Runtime stream: `METADATA_UPDATE` with `memorySources`, `FINAL_RESPONSE.memoryRecall` |
+|---|---|---|---|
+| `'metadata'` (default) | Set | Set | Not sent |
+| `'metadata+stream'` | Set | Set | Sent, the update before the reply's text; a turn that stops for the host's tool calls ends, after the host's results, with a `FINAL_RESPONSE` that carries the capture the turn announced. The runtime stream is the one `AgentOS.create()`'s `processRequest()` returns: a session of `agent({ runtime: 'gmi' })` or `gmi()` records under `'metadata+stream'` what it records under `'metadata'`, and its `stream()` parts carry no memory part |
+| `'metadata+text'` | Set | Set, with a separate `memoryShown` result for recalled items shown to the model | Not sent |
+| `'off'` | Unset | Unset | Not sent |
+
+**Recall text.** With `'metadata+text'`, `memoryShown` lists the text, speaker when known, and date of the recalled items shown on the serving hop. On a souled GMI, the list includes cognitive memory items (`source: 'memory'`, with an ISO 8601 date) and the soul provider's items (`source: 'provider'`, with the date as the block phrases it). A page note carries its page and has no trace id. Other items carry the trace id, which a souled agent's host can pass to `correctUserMemory` for the person who owns the trace. A provider's trace ids stay out of the model's data block. `send()` omits `memoryShown` when there are no shown items. An opted-in `stream()` exposes it as a promise that resolves at the end of the stream and yields an empty list when there are no shown items; a stream that ends on an error lists what the hop last tried was sent, as `memoryRecall` reports that hop. A host hook can remove or rewrite entries in either recall source. A block that reaches the model unchanged lists every entry, identical entries included. Otherwise the receipt lists each unchanged entry that reached the model on the serving hop when it can be matched to one original. Removed entries, rewritten entries and ambiguous duplicates are omitted. The default capture keeps recall text out of the turn result. Opting in puts people's words in the result, so keep `memoryShown` out of application logs.
+
+```typescript
+await manager.initialize({ ...config, recall: { capture: 'metadata+stream' } });
+
+// The same setting on an agent's memory:
+const assistant = agent({ runtime: 'gmi', provider: 'openai', memory: { embedding: { provider: 'openai' }, recall: { capture: 'off' } } });
+```
+
+The setting is read at each `assembleForPrompt()` and `retrieve()`, so a change to a built manager's configuration applies from its next turn. The block is the same byte for byte whatever it says. Under `'off'` the manager builds no part of the record: a `retrieve()` result carries neither `diagnostics.recall` (the dense ranks, the reranker's scores, the dense leg's time, the `legs` the capture reports) nor `diagnostics.reranker`, and the assembly takes no timings. A configured reranker still orders the traces.
+
+**The reasoning trace.** With a memory block assembled, the GMI's reasoning trace gets the entry "Cognitive memory context assembled." with `tokensUsed`, `candidates`, `included`, `leftOut`, `retrieval`, `reranker` (the provider) and `legsAbsent` (each leg that did not run, with its reason). `recall: { traceIds: true }` adds `includedMemoryIds`. With the capture `'off'` the counts come from the block's `lineOutcomes`, so `leftOut` still counts the memories the block left out, and `retrieval` from the manager's `recall.retrieval`. The entry never holds text.
+
+### The budget and the delivery count
+
+A GMI turn's record measures the block with two estimates:
+
+| Field | Counted by | Rule |
+|---|---|---|
+| `tokensUsed`, each candidate's `tokens`, and the limits they are held to (`budget.requested`, `budget.effective`) | The assembler | `ceil(characters / 4)` for each section, header and separator, summed ([`MemoryPromptAssembler.ts` L70-L71](https://github.com/framerslab/agentos/blob/f181338e45e19bde535541b1a614f20182ccd0d8/src/cognition/memory/core/prompt/MemoryPromptAssembler.ts#L70-L71)) |
+| `delivery.memoryBlockTokens` | PromptEngine, with the id of the model the hop calls | `ceil(characters / 3.8)` for a model id that contains `gpt-4`, `ceil(characters / 4.2)` for one that contains `claude`, `ceil(characters / 4)` for any other ([`PromptEngine.ts` L584-L599](https://github.com/framerslab/agentos/blob/f181338e45e19bde535541b1a614f20182ccd0d8/src/core/llm/PromptEngine.ts#L584-L599)) |
+
+The budget is kept in the assembler's count: `tokensUsed` counts the block's headers and separators and never exceeds the budget ([`MemoryPromptAssembler.ts` L518-L519](https://github.com/framerslab/agentos/blob/f181338e45e19bde535541b1a614f20182ccd0d8/src/cognition/memory/core/prompt/MemoryPromptAssembler.ts#L518-L519)), so a block assembled at a budget of `N` tokens holds at most `4 × N` characters. PromptEngine counts the same text with its own divisor ([`PromptEngine.ts` L1125-L1127](https://github.com/framerslab/agentos/blob/f181338e45e19bde535541b1a614f20182ccd0d8/src/core/llm/PromptEngine.ts#L1125-L1127)), and the GMI writes that count into the record ([`GMI.ts` L2247](https://github.com/framerslab/agentos/blob/f181338e45e19bde535541b1a614f20182ccd0d8/src/cognition/substrate/GMI.ts#L2247)):
+
+- On a model id that contains `gpt-4`, `delivery.memoryBlockTokens` reads up to about 5.3% above `tokensUsed` (4 / 3.8). A block that fills the default 6,400-token budget reads up to 6,737, and one that fills a 1,600-token budget up to 1,685. The block is within its budget, and the record's delivery count can be above the budget's figure.
+- On a model id that contains `claude`, it reads at or under `tokensUsed` (4.2 characters a token against 4).
+- On any other model id both estimates divide by four, and it reads at or under `tokensUsed`.
+
+To hold `delivery.memoryBlockTokens` at or under a figure `T` on a `gpt-4` model, set `budget.totalTokens` to `floor(T × 0.95)`: the block then holds at most `3.8 × T` characters, which PromptEngine counts as at most `T`. For 6,400 that budget is 6,080, and for 1,600 it is 1,520. On every other model id the budget itself bounds the count.
+
+Two things stay outside both counts and the budget. The fixed line that opens the note ([Where the block goes in the request](#where-the-block-goes-in-the-request)), which `budget.fixedPromptTokens` does count, is 107 characters with its line break ([`PromptEngine.ts` L150-L169](https://github.com/framerslab/agentos/blob/f181338e45e19bde535541b1a614f20182ccd0d8/src/core/llm/PromptEngine.ts#L150-L169)). And the labels `Source: cognitive_memory` and `Content:` are counted with the block only for a host that calls PromptEngine itself with its other retrieved context as a list ([`PromptEngine.ts` L127-L130](https://github.com/framerslab/agentos/blob/f181338e45e19bde535541b1a614f20182ccd0d8/src/core/llm/PromptEngine.ts#L127-L130)); a GMI passes that context as one string ([`GMI.ts` L2006](https://github.com/framerslab/agentos/blob/f181338e45e19bde535541b1a614f20182ccd0d8/src/cognition/substrate/GMI.ts#L2006)), so its record counts the block's text alone.
+
+---
+
+## Write Record
+
+A session turn's result says what became of the turn in memory, beside `memoryRecall` and `historyOmitted`. On an agent whose memory provider observes its turns (a [`souledAgent()`](../getting-started/HIGH_LEVEL_API.md#souledagent-soul-plus-a-memory-wiki), or an `agent()` whose `memoryProvider` has `observe`), `send()`'s result carries `memoryWrite` and so does `stream()`'s: a promise of the turn's write record, on the legacy runtime and on `runtime: 'gmi'`. On a `souledAgent()` on `runtime: 'gmi'` with cognitive memory on, the turn is filed by its GMI's memory into the souled agent's own store, under the person's key, and the record names the traces it filed there ([GMI.md](../GMI.md#gmis-from-agent)).
+
+```typescript
+const result = await session.send('My canary is LARK-7.');
+const record = await result.memoryWrite;
+// { entries: [
+//   { role: 'user', outcome: 'written', traceId: '…' },
+//   { role: 'assistant', outcome: 'written', traceId: '…' } ] }
+```
+
+`entries` has one entry for each side of the turn that had text, the user's message first. A turn with an empty reply has the entry of the user's message alone, and a message with no text (an image alone) has no entry of its own.
+
+| `outcome` | With | Meaning |
+|---|---|---|
+| `written` | `traceId` | The side was filed as that trace |
+| `skipped` | `reason` | The agent's rules filed nothing. On a `souledAgent()`: `policy_off`, `policy_failed` and `minor_no_retention` (the host's `memoryPolicy`), `screened` and `screen_failed` (the host's `screen`), `forgotten` (the person was forgotten before the write or while it ran, and nothing of it is left), `no_subject` (a user id no memory key can be built from), `corrected` (the reply of a turn that was running when `correctUserMemory` changed the person's memory; what the person said in that turn is filed: [Delete or correct one memory](../getting-started/HIGH_LEVEL_API.md#delete-or-correct-one-memory)) |
+| `failed` | `errorName` | The write threw or rejected: the error's class name |
+
+**What it holds.** Ids, outcomes, reasons and error class names, never the turn's text and never an error's message, which can quote the text.
+
+**When it settles.** The turn does not wait for its writes. On `send()` the promise is on the result the turn resolves with and settles when the writes have; on `stream()` it settles after the stream has ended and the writes have. On a `souledAgent()` a person's writes run one after another with that person's compiles and deletions, so a record can settle after a compile that was running. The promise never rejects. On the legacy runtime a stream runs once it is read, so the record of a stream nobody reads does not settle.
+
+**A turn that is not filed.** A turn whose model call failed rejects and files neither side. A stream that ended in an error or that its `abortSignal` stopped, a turn whose input a guard replaced, and on the legacy runtime a turn whose input a guard rewrote, are not observed: the record has no entry. On `runtime: 'gmi'` a rewritten turn is observed with the rewritten text ([On the GMI runtime](../safety/GUARDRAILS_USAGE.md#on-the-gmi-runtime)), and its record has its entries.
+
+**A souled agent's GMI memory.** The GMI's memory files a turn once the session keeps it, so the turns above that are not filed file neither side there too, and so does a structured send whose answer does not parse. A write of the GMI's memory that throws or rejects (its embedding provider down, for one) is a `failed` entry; the log writes it as `memory.hook_failed` with the hook `soulMemory`, the error's type and code, on the first failure and then at the 10th, 100th and so on, and never as the memory provider's `observe`. A write whose trace is stored and that then fails to write its key's registry row or compile mark is a `written` entry, logged the same way. The turn's own recall goes on with the provider's block.
+
+**A host's own provider.** The entry of a side is what the provider's `observe` resolved with. An `observe` that resolves with nothing leaves no entry, and one that throws or rejects gives a `failed` entry while the log keeps its `memory.hook_failed` line ([High-Level API](../getting-started/HIGH_LEVEL_API.md#schema-validation-and-retries)). A provider wrapped with `guardMemoryProvider()` answers `skipped` with `forgotten` for a forgotten person, and what the provider itself resolves with for anyone else.
+
+**Where it is unset.** On `generateText()` and `streamText()`, on a one-shot `generate()` or `stream()`, and on an agent with no observing memory provider. The cognitive memory of a `gmi()` or `agent({ runtime: 'gmi' })` files the turn inside the turn, awaits those writes and adds no entry: the record is the memory provider's. A seat's session of a team on that runtime calls no `observe` and carries no record.
 
 ---
 
@@ -721,6 +1367,21 @@ interface CognitiveMemoryConfig {
   enableGraphActivation?: boolean;
   brain?: Brain;
   persistAccessState?: boolean;                // Default: true (see Access state across restarts)
+  recall?: ManagerRecallConfig;               // See Recall Budget and Recall Capture
+}
+
+interface ManagerRecallConfig {
+  budget?: { totalTokens?: number };           // Default: 6400, the whole block (see Recall Budget)
+  capture?: 'metadata' | 'metadata+stream' | 'metadata+text' | 'off'; // Default: 'metadata' (see Recall Capture)
+  retrieval?: 'dense' | 'hybrid';              // Default: 'dense' (see Recall)
+  rerank?:                                     // Default: 'none' (see Recall, Rerank)
+    | 'none'
+    | { kind: 'local'; model: string; revision: string; timeoutMs?: number; maxCandidates?: number }
+    | { kind: 'llm'; invoke: (system: string, user: string, model?: string) => Promise<string>; model: string; timeoutMs?: number; maxCandidates?: number };
+  traceIds?: boolean;                          // Default: false
+  embedder?: { provider: string; model: string }; // A label for the capture record
+  constants?: Partial<RecallConstants>;        // The hybrid recall's constants (see Recall)
+  memoryQuestion?: (turnText: string) => boolean; // Replaces the memory-question rule (see Recall)
 }
 ```
 
@@ -843,7 +1504,7 @@ console.log(`Pruned ${consolidation.prunedCount}, created ${consolidation.schema
 
 ## Integration with GMI
 
-A GMI with cognitive memory calls the manager through [`CognitiveMemoryBridge`](https://github.com/framerslab/agentos/blob/master/src/cognition/substrate/CognitiveMemoryBridge.ts) at two points of its turn. The calls below are the bridge's, in outline; `mood` is the GMI's PAD state and `gmiMood` its mood label.
+A GMI with cognitive memory calls the manager through [`CognitiveMemoryBridge`](https://github.com/framerslab/agentos/blob/master/src/cognition/substrate/CognitiveMemoryBridge.ts) at two points of its turn. The calls below show a standalone GMI. A workspace-backed souled agent instead files accepted session turns under its user's or anonymous session's conversation key and uses a neutral stamp by default. In these examples, `mood` is the GMI's PAD state and `gmiMood` its mood label.
 
 ### Before Prompt Construction (Retrieve + Assemble)
 
@@ -851,7 +1512,7 @@ A GMI with cognitive memory calls the manager through [`CognitiveMemoryBridge`](
 // Before the turn's first model call, with the user's message as the query:
 const memoryContext = await cognitiveMemory.assembleForPrompt(
   userMessage,
-  1600, // token budget
+  cognitiveMemory.getConfig().recall?.budget?.totalTokens ?? 6400, // token budget: the configured budget, 6,400 by default
   mood,
   { scopes }, // the scopes of the turn's user, session, conversation, persona and organization
 );
@@ -859,6 +1520,8 @@ const memoryContext = await cognitiveMemory.assembleForPrompt(
 ```
 
 ### After the Turn (Observe + Encode)
+
+The GMI checks for a stop before filing or any other after-turn work. Schema validation and repairs run inside the same GMI turn before it commits. The repair reads the whole current turn, including any tool results, and the history limit still applies to previous turns. The turn commits once the answer passes and files the original user message and accepted reply. If validation runs out of attempts, the turn files neither side and counts all completed attempts toward usage. A turn stopped by then skips filing both sides, turn-summary RAG ingestion, the final sentiment wait and the metaprompt check. A turn that passes the check is committed. If a stop arrives during its after-turn work, the session reports the completed reply and usage, and `session.close()` waits for the turn before shutting down its GMI. A souled agent's mind files the exchange once the session accepts the reply. A host that calls `GMI.shutdown()` directly gets a bounded wait (`shutdownTimeoutMs`, 8000 ms by default). The GMI then closes its memories, so a write still under way can fail to land. See [Getting a GMI](../GMI.md#getting-a-gmi).
 
 ```typescript
 // After the turn, for the user's message:
@@ -877,8 +1540,11 @@ await cognitiveMemory.encode(assistantResponse, mood, gmiMood, {
   scope: 'user',
   scopeId: sessionId,
   sourceType: 'agent_inference',
+  tags: ['assistant', personaId, userId],
 });
 ```
+
+A later turn's block shows the reply as the agent's own earlier words, a past exchange whose content starts `You said: `, and never as a fact; it reads that from the `agent_inference` sourceType and the `assistant` tag ([Trace Lines](#trace-lines)).
 
 With a learning layer the GMI reads and files under the scope ids its learner session gives the turn: the user's message and the reply both go under the turn's own user scope id (the learner's, or the session's form on a turn with no learner), each encode runs inside the user's write chain with the tombstone read before it and once it has committed, and the recall lists only the turn's own scopes ([Where a turn's memory is filed and read](../GMI.md#where-a-turns-memory-is-filed-and-read)).
 
@@ -911,6 +1577,7 @@ All source lives in `src/cognition/memory/`:
 | `core/types.ts` | [`MemoryTrace`](https://github.com/framerslab/agentos/blob/master/src/cognition/memory/core/types.ts), [`MemoryType`](https://github.com/framerslab/agentos/blob/master/src/cognition/memory/core/types.ts), [`MemoryScope`](https://github.com/framerslab/agentos/blob/master/src/cognition/memory/core/types.ts), [`ScoredMemoryTrace`](https://github.com/framerslab/agentos/blob/master/src/cognition/memory/core/types.ts) and the other shared types |
 | `core/config.ts` | [`CognitiveMemoryConfig`](https://github.com/framerslab/agentos/blob/master/src/cognition/memory/core/config.ts), [`EncodingConfig`](https://github.com/framerslab/agentos/blob/master/src/cognition/memory/core/config.ts), [`DecayConfig`](https://github.com/framerslab/agentos/blob/master/src/cognition/memory/core/config.ts), defaults |
 | `CognitiveMemoryManager.ts` | [`CognitiveMemoryManager`](https://github.com/framerslab/agentos/blob/master/src/cognition/memory/CognitiveMemoryManager.ts), [`ICognitiveMemoryManager`](https://github.com/framerslab/agentos/blob/master/src/cognition/memory/CognitiveMemoryManager.ts) |
+| `core/eventTime.ts` | `eventTimeOf`: the check of a call's `at` ([Filing and Recalling at a Given Time](#filing-and-recalling-at-a-given-time)) |
 | `core/encoding/EncodingModel.ts` | [`computeEncodingStrength`](https://github.com/framerslab/agentos/blob/master/src/cognition/memory/core/encoding/EncodingModel.ts), [`yerksDodson`](https://github.com/framerslab/agentos/blob/master/src/cognition/memory/core/encoding/EncodingModel.ts), [`buildEmotionalContext`](https://github.com/framerslab/agentos/blob/master/src/cognition/memory/core/encoding/EncodingModel.ts) |
 | `core/encoding/ContentFeatureDetector.ts` | [`createFeatureDetector`](https://github.com/framerslab/agentos/blob/master/src/cognition/memory/core/encoding/ContentFeatureDetector.ts), [`IContentFeatureDetector`](https://github.com/framerslab/agentos/blob/master/src/cognition/memory/core/encoding/ContentFeatureDetector.ts) |
 | `core/decay/DecayModel.ts` | [`computeCurrentStrength`](https://github.com/framerslab/agentos/blob/master/src/cognition/memory/core/decay/DecayModel.ts), [`updateOnRetrieval`](https://github.com/framerslab/agentos/blob/master/src/cognition/memory/core/decay/DecayModel.ts), [`computeInterference`](https://github.com/framerslab/agentos/blob/master/src/cognition/memory/core/decay/DecayModel.ts) |
@@ -1020,6 +1687,8 @@ Modulation runs once via `applyPersonalityModulation()`. Trait-to-parameter scal
 - **Dead-trace protection:** RIF skips traces with `encodingStrength < 0.1`.
 - **Inactive skip:** all consolidation mechanisms skip `isActive === false` traces.
 - **Disabled bypass:** every mechanism returns immediately when `config.enabled === false`.
+- **Corrections kept:** reconsolidation and temporal gist skip a trace tagged `correction`, the tag a person's own correction of their memory is stored under, so it keeps its emotional context and its text.
+- **A recall that skips reconsolidation:** `retrieve()` and `assembleForPrompt()` called with `skipReconsolidation: true` pass `{ reconsolidate: false }` to `recordAccess()`: the access is counted, strength and stability update, and `engine.onAccess()` is not called for the traces that recall reads.
 
 ### Rehydration
 
