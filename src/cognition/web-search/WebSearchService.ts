@@ -15,14 +15,25 @@ import { semanticDedup } from './dedup';
 import type { ILogger } from '../../core/logging/ILogger';
 import { createLogger } from '../../core/logging/loggerFactory';
 
-/** A rejection's message: an Error's own, else the reason as a string, else a fixed word when it has no string form. */
-function describeRejection(reason: unknown): string {
-  if (reason instanceof Error) return reason.message;
+/** The most of a rejection's message a log line carries. */
+const MAX_ERROR_CHARS = 200;
+
+/**
+ * A rejection's message for a log line: an Error's message, else the reason as a string, else a fixed word when
+ * neither can be read. The answer's body a provider puts after its status (`Tavily search failed (401): <body>`) is
+ * dropped, the query as given is written as `[query]`, and the text is cut at {@link MAX_ERROR_CHARS}.
+ */
+function describeRejection(reason: unknown, query: string): string {
+  let text: string;
   try {
-    return String(reason);
+    text = reason instanceof Error ? String(reason.message) : String(reason);
   } catch {
     return 'unprintable rejection';
   }
+  const status = /\(\d{3}\)/.exec(text);
+  if (status) text = text.slice(0, status.index + status[0].length);
+  if (query.trim() !== '') text = text.split(query).join('[query]');
+  return text.length > MAX_ERROR_CHARS ? `${text.slice(0, MAX_ERROR_CHARS)}...` : text;
 }
 
 export class WebSearchService {
@@ -74,7 +85,7 @@ export class WebSearchService {
       available.map((p) => p.search(query))
     );
 
-    // ── A provider whose search rejected is left out, with one line naming it and its error (never the query) ──
+    // ── A provider whose search rejected is left out, with one line naming it and its error, never the query ──
     const answered = settled.filter((outcome) => outcome.status === 'fulfilled').length;
     for (let i = 0; i < available.length; i++) {
       const outcome = settled[i];
@@ -82,7 +93,7 @@ export class WebSearchService {
       try {
         this.logger.warn('web_search.provider_failed', {
           providerId: available[i].providerId,
-          error: describeRejection(outcome.reason),
+          error: describeRejection(outcome.reason, query),
           answered,
           providers: available.length,
         });
