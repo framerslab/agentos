@@ -1,7 +1,9 @@
 import { EventEmitter, once } from 'node:events';
 import { createServer, type IncomingMessage } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { PassThrough } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { listedErrorFields } from '../../../core/logging/events.js';
 import { SpeechRuntime } from '../../speech/SpeechRuntime.js';
 import { getKeyPool, resetAllPools } from '../../../core/providers/ApiKeyPoolRegistry.js';
 import { createVoiceProvidersFromEnv } from '../env-constructor.js';
@@ -9,6 +11,7 @@ import { DeepgramAuraBatchTTS } from '../providers/DeepgramAuraBatchTTS.js';
 import { DeepgramAuraStreamingTTS } from '../providers/DeepgramAuraStreamingTTS.js';
 import { DeepgramPreRecordedBatchSTT } from '../providers/DeepgramPreRecordedBatchSTT.js';
 import { DeepgramStreamingSTT } from '../providers/DeepgramStreamingSTT.js';
+import { readDeepgramUpgradeRefusal } from '../providers/deepgramKeyPool.js';
 import { StreamingTTSChain } from '../providers/StreamingTTSChain.js';
 import { defaultCapabilities } from '../HealthyProvider.js';
 import type { StreamingTTSSession } from '../types.js';
@@ -131,6 +134,35 @@ describe('Deepgram key pools', () => {
     const session = await tts.startSession();
     session.close();
     expect(upgrades).toEqual([FIRST, SECOND]);
+  });
+
+  it('keeps a parsed credential refusal and its cause when the upgrade body read fails', () => {
+    const response = Object.assign(new PassThrough(), {
+      statusCode: 403,
+      headers: { 'retry-after': '30' },
+    });
+    const reject = vi.fn();
+    const cause = new Error('refusal body interrupted');
+    readDeepgramUpgradeRefusal(response as unknown as IncomingMessage, 'upgrade refused', reject);
+
+    response.write('{"err_code":"INVALID_AUTH"}');
+    response.destroy();
+    response.emit('error', cause);
+
+    expect(reject).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      status: 403,
+      kind: 'auth',
+      retryAfter: '30',
+      cause,
+    }));
+  });
+
+  it('logs a Deepgram request refusal by its listed error type', async () => {
+    refusals.set(FIRST, { status: 400 });
+    const tts = new DeepgramAuraBatchTTS({ apiKey: 'dg-test-1', baseUrl: httpUrl });
+    await expect(tts.synthesize('One').catch(listedErrorFields)).resolves.toMatchObject({
+      type: 'DeepgramRequestError',
+    });
   });
 
   it('opens streaming STT on the next key after an upgrade returns 401', async () => {
