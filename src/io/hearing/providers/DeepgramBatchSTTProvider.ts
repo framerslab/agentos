@@ -223,7 +223,7 @@ export class DeepgramBatchSTTProvider implements SpeechToTextProvider {
 
   constructor(private readonly config: DeepgramBatchSTTProviderConfig) {
     this.fetchImpl = config.fetchImpl ?? fetch;
-    this.keyPool = createDeepgramKeyPool(config.apiKey, config.keyPool);
+    this.keyPool = createDeepgramKeyPool(config.apiKey, config.keyPool, { fetchImpl: config.fetchImpl });
   }
 
   /**

@@ -688,7 +688,8 @@ export class DeepgramStreamingSTT implements IStreamingSTT, HealthyProvider {
   private readonly healthProbe: VoiceHealthProbe;
 
   constructor(private readonly config: DeepgramStreamingSTTConfig) {
-    this.keyPool = createDeepgramKeyPool(config.apiKey, config.keyPool);
+    const target = { baseUrl: config.baseUrl, endpoint: 'listen' as const };
+    this.keyPool = createDeepgramKeyPool(config.apiKey, config.keyPool, target);
     this.priority = config.priority ?? 10;
     this.capabilities = defaultCapabilities({
       languages: ['*'],
@@ -697,7 +698,7 @@ export class DeepgramStreamingSTT implements IStreamingSTT, HealthyProvider {
       latencyClass: 'realtime',
       ...(config.capabilities ?? {}),
     });
-    this.healthProbe = config.healthProbe ?? deepgramHealthProbe;
+    this.healthProbe = config.healthProbe ?? ((key) => deepgramHealthProbe(key, target));
   }
 
   async healthCheck(): Promise<HealthCheckResult> {

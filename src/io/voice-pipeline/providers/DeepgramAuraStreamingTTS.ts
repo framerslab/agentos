@@ -871,7 +871,8 @@ export class DeepgramAuraStreamingTTS implements IStreamingTTS, HealthyProvider 
   private readonly healthProbe: NonNullable<DeepgramAuraStreamingTTSConfig['healthProbe']>;
 
   constructor(private readonly config: DeepgramAuraStreamingTTSConfig) {
-    this.keyPool = createDeepgramKeyPool(config.apiKey, config.keyPool);
+    const target = { baseUrl: config.baseUrl, endpoint: 'speak' as const };
+    this.keyPool = createDeepgramKeyPool(config.apiKey, config.keyPool, target);
     this.priority = config.priority ?? 5;
     this.capabilities = defaultCapabilities({
       languages: ['*'],
@@ -880,7 +881,7 @@ export class DeepgramAuraStreamingTTS implements IStreamingTTS, HealthyProvider 
       latencyClass: 'realtime',
       ...(config.capabilities ?? {}),
     });
-    this.healthProbe = config.healthProbe ?? deepgramHealthProbe;
+    this.healthProbe = config.healthProbe ?? ((key) => deepgramHealthProbe(key, target));
   }
 
   async healthCheck(): Promise<HealthCheckResult> {

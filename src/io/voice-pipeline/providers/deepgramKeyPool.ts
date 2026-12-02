@@ -8,36 +8,82 @@ import { readUpgradeRefusal } from './speechKeyPool.js';
 const PROJECTS_URL = 'https://api.deepgram.com/v1/projects';
 const startedPools = new WeakSet<ApiKeyPool>();
 
-function fetchProjects(key: string, timeoutMs: number) {
-  return fetch(PROJECTS_URL, {
+/** The endpoint and HTTP transport that own a provider's credentials. */
+export interface DeepgramProbeTarget {
+  baseUrl?: string;
+  /** Set when baseUrl is a complete operation URL. */
+  endpoint?: 'listen' | 'speak';
+  fetchImpl?: (input: string, init: RequestInit) => Promise<Response>;
+}
+
+function projectsUrl(target?: DeepgramProbeTarget): string | undefined {
+  if (target?.baseUrl === undefined) return PROJECTS_URL;
+  try {
+    const url = new URL(target.baseUrl);
+    if (url.protocol === 'ws:') url.protocol = 'http:';
+    if (url.protocol === 'wss:') url.protocol = 'https:';
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return undefined;
+    const path = url.pathname.replace(/\/+$/, '');
+    if (target.endpoint && !path.endsWith(`/${target.endpoint}`)) return undefined;
+    const basePath = target.endpoint ? path.slice(0, -target.endpoint.length - 1) : path;
+    url.pathname = `${basePath}/projects`;
+    url.search = '';
+    url.hash = '';
+    return url.href;
+  } catch {
+    return undefined;
+  }
+}
+
+function fetchProjects(
+  url: string,
+  key: string,
+  timeoutMs: number,
+  fetchImpl: NonNullable<DeepgramProbeTarget['fetchImpl']> = fetch,
+) {
+  return fetchImpl(url, {
     headers: { Authorization: `Token ${key}` },
     signal: AbortSignal.timeout(timeoutMs),
   });
 }
 
 /** Check a Deepgram credential without sending audio or text. */
-export async function deepgramHealthProbe(key: string) {
+export async function deepgramHealthProbe(key: string, target?: DeepgramProbeTarget) {
   const start = Date.now();
-  const response = await fetchProjects(key, 1_000);
-  await response.body?.cancel();
+  const url = projectsUrl(target);
+  if (!url) return { ok: false, status: 0, latencyMs: Date.now() - start };
+  const response = await fetchProjects(url, key, 1_000, target?.fetchImpl);
+  await response.body?.cancel().catch(() => undefined);
   return { ok: response.ok, status: response.status, latencyMs: Date.now() - start };
 }
 
-async function probeDeepgramKey(key: string, timeoutMs: number): Promise<ProbeResult> {
-  const response = await fetchProjects(key, timeoutMs);
+async function probeDeepgramKey(
+  url: string,
+  key: string,
+  timeoutMs: number,
+  fetchImpl?: DeepgramProbeTarget['fetchImpl'],
+): Promise<ProbeResult> {
+  const response = await fetchProjects(url, key, timeoutMs, fetchImpl);
   if (response.ok) {
-    await response.body?.cancel();
+    await response.body?.cancel().catch(() => undefined);
     return 'ok';
   }
   return classifyKeyFailure(response.status, await response.text(), 'deepgram') ?? 'unknown';
 }
 
-function deepgramPoolConfig(config?: ApiKeyPoolConfig, env?: Record<string, string | undefined>): ApiKeyPoolConfig {
+function deepgramPoolConfig(
+  config?: ApiKeyPoolConfig,
+  env?: Record<string, string | undefined>,
+  target?: DeepgramProbeTarget,
+): ApiKeyPoolConfig {
+  const url = projectsUrl(target);
   return {
     ...config,
     id: config?.id ?? 'deepgram:DEEPGRAM_API_KEY',
     strategy: config?.strategy ?? keyPoolStrategyFromEnv('deepgram', env).strategy,
-    probe: config?.probe ?? ((key) => probeDeepgramKey(key, config?.probeTimeoutMs ?? 10_000)),
+    probe: config?.probe ?? (url
+      ? (key) => probeDeepgramKey(url, key, config?.probeTimeoutMs ?? 10_000, target?.fetchImpl)
+      : undefined),
   };
 }
 
@@ -50,8 +96,14 @@ function startRechecks(pool: ApiKeyPool): ApiKeyPool {
 }
 
 /** Use the supplied pool or build a pool owned by this provider. */
-export function createDeepgramKeyPool(apiKey: string, config?: ApiKeyPoolConfig | ApiKeyPool): ApiKeyPool {
-  return config instanceof ApiKeyPool ? config : startRechecks(new ApiKeyPool(apiKey, deepgramPoolConfig(config)));
+export function createDeepgramKeyPool(
+  apiKey: string,
+  config?: ApiKeyPoolConfig | ApiKeyPool,
+  target?: DeepgramProbeTarget,
+): ApiKeyPool {
+  return config instanceof ApiKeyPool
+    ? config
+    : startRechecks(new ApiKeyPool(apiKey, deepgramPoolConfig(config, undefined, target)));
 }
 
 /** Share the environment's Deepgram pool across speech providers. */

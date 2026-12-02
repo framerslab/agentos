@@ -122,12 +122,13 @@ export class DeepgramAuraBatchTTS implements IBatchTTS, HealthyProvider {
   private readonly healthProbe: NonNullable<DeepgramAuraBatchTTSConfig['healthProbe']>;
 
   constructor(config: DeepgramAuraBatchTTSConfig) {
-    this.keyPool = createDeepgramKeyPool(config.apiKey, config.keyPool);
+    const target = { baseUrl: config.baseUrl };
+    this.keyPool = createDeepgramKeyPool(config.apiKey, config.keyPool, target);
     this.voice = config.voice ?? DEFAULT_VOICE;
     this.baseUrl = config.baseUrl ?? BASE_URL;
     this.mipOptOut = config.mipOptOut === true;
     this.priority = config.priority ?? 70;
-    this.healthProbe = config.healthProbe ?? deepgramHealthProbe;
+    this.healthProbe = config.healthProbe ?? ((key) => deepgramHealthProbe(key, target));
     this.capabilities = defaultCapabilities({
       languages: ['*'],
       streaming: false,

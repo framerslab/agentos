@@ -73,7 +73,7 @@ export class DeepgramPreRecordedBatchSTT implements IBatchSTT {
   private readonly fetchImpl: FetchLike;
 
   constructor(config: DeepgramPreRecordedBatchSTTConfig) {
-    this.keyPool = createDeepgramKeyPool(config.apiKey, config.keyPool);
+    this.keyPool = createDeepgramKeyPool(config.apiKey, config.keyPool, { baseUrl: config.baseUrl, endpoint: 'listen', fetchImpl: config.fetchImpl });
     this.model = config.model ?? 'nova-3';
     this.language = config.language ?? 'en';
     this.smartFormat = config.smartFormat ?? true;

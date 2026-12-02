@@ -132,7 +132,7 @@ export class DeepgramTextToSpeechProvider implements TextToSpeechProvider {
 
   constructor(private readonly config: DeepgramTextToSpeechProviderConfig) {
     this.fetchImpl = config.fetchImpl ?? fetch;
-    this.keyPool = createDeepgramKeyPool(config.apiKey, config.keyPool);
+    this.keyPool = createDeepgramKeyPool(config.apiKey, config.keyPool, { baseUrl: config.baseUrl, fetchImpl: config.fetchImpl });
   }
 
   getProviderName(): string {
