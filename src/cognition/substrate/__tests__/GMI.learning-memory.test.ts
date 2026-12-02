@@ -262,6 +262,34 @@ describe('a turn with no learner', () => {
     );
   });
 
+  it("never shows one visitor's words as another's: a line reads `They said: ` on the turn of the user who said it, and on no other turn that reads the session's form", async () => {
+    const { manager } = await managerOver(tempFile(), 'brain-1');
+    const layer = createLearningLayer({ store: new InMemoryLearningStore() });
+    const session = await layer.forLearner(KEY_A, context(manager));
+    const { provider } = scriptedProvider([textReply('Noted.'), textReply('I do not know.'), textReply('Two canaries.'), textReply('Hello.')]);
+    const { gmi } = await createScriptedGmi({ provider, config: { learning: session, cognitiveMemory: manager } });
+    const assemble = vi.spyOn(manager, 'assembleForPrompt');
+
+    // Visitor B, visitor C, visitor B again, then an anonymous turn: all four have no learner and read the session's form.
+    await runTurn(gmi, { ...textTurn('t1', 'I keep two canaries.', { organizationId: 'A' }), userId: 'user-b' });
+    await runTurn(gmi, { ...textTurn('t2', 'What pets do I have?', { organizationId: 'A' }), userId: 'user-c' });
+    await runTurn(gmi, { ...textTurn('t3', 'What pets do I have?', { organizationId: 'A' }), userId: 'user-b' });
+    await runTurn(gmi, { ...textTurn('t4', 'What pets do I have?', { organizationId: 'A' }), userId: 'anonymous_user' });
+
+    const blocks = await Promise.all(assemble.mock.results.map(async (result) => (await result.value).contextText as string));
+    expect(blocks).toHaveLength(4);
+    // B's line in a block's trace sections (a graph association of it would start `[associated`).
+    const bLine = (block: string) => block.split('\n').filter((line) => line.includes('I keep two canaries.') && !line.includes('[associated'));
+    // C's turn recalls B's words, and its block does not say C said them.
+    expect(bLine(blocks[1])).toHaveLength(1);
+    expect(bLine(blocks[1])[0]).not.toContain('They said: ');
+    // B's own later turn reads them as B's.
+    expect(bLine(blocks[2])).toEqual([expect.stringContaining('They said: I keep two canaries.')]);
+    // An anonymous turn on the session's form cannot tell whose they are: no speaker.
+    expect(bLine(blocks[3])).toHaveLength(1);
+    expect(bLine(blocks[3])[0]).not.toContain('They said: ');
+  });
+
   it('files each anonymous session under its own form: two of them, and a learner whose id is a session id, recall nothing of each other', async () => {
     const { manager, brain } = await managerOver(tempFile(), 'brain-1');
     const layer = createLearningLayer({ store: new InMemoryLearningStore() });

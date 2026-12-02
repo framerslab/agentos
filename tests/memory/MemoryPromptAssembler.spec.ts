@@ -1801,6 +1801,43 @@ describe("the memory block's rule on answering from memory, and its lean line", 
       }
     });
 
+    it("a person's line names the turn's person only when the trace is theirs: a scope several people's turns share labels the turn's own user's lines alone", () => {
+      const HIS = 'I keep two canaries.';
+      const UNNAMED = 'I live by the harbor.';
+      // A second user's words carry that user's id (`turnUserId`); words of an anonymous turn, or of the session's own
+      // user once its learner is off, carry none.
+      const visitorB = said('b', HIS, { turnUserId: 'user-b' });
+      const unnamed = said('anon', UNNAMED);
+      const at = (label: string, text: string) => `- (10 days ago, 2023-05-20) ${label}${text}`;
+      const recent = (person?: MemoryAssemblerInput['person']) =>
+        sectionLines(
+          assembleMemoryContext({ totalTokenBudget: 1600, traits: { conscientiousness: 0.9 }, retrievedTraces: [visitorB, unnamed], now: NOW, ...(person ? { person } : {}) }).contextText,
+          '## Recent Experiences',
+        );
+
+      // Visitor C's turn on the session's shared scope: B's words are not C's, and the unnamed ones may not be either.
+      expect(recent({ sharedScope: true, turnUserId: 'user-c' })).toEqual([at('', HIS), at('', UNNAMED)]);
+      // B's own turn: B's words read as B's.
+      expect(recent({ sharedScope: true, turnUserId: 'user-b' })).toEqual([at('They said: ', HIS), at('', UNNAMED)]);
+      // An anonymous turn on the shared scope names no one.
+      expect(recent({ sharedScope: true })).toEqual([at('', HIS), at('', UNNAMED)]);
+      // A learner's own scope (not shared), and a caller that names no turn: a trace filed for a second user is still
+      // not the reader's; one with no second user is the scope's own person's.
+      for (const person of [{ sharedScope: false }, undefined]) {
+        expect(recent(person), JSON.stringify(person)).toEqual([at('', HIS), at('They said: ', UNNAMED)]);
+      }
+
+      // formatMemoryTrace and the length the assembler sizes a line with read the same person.
+      for (const [style] of STYLES) {
+        const asC = { now: NOW, person: { sharedScope: true, turnUserId: 'user-c' } };
+        expect(formatMemoryTrace(visitorB, style, asC), style).not.toContain('They said: ');
+        expect(memoryTraceLineLength(visitorB, style, asC), style).toBe(formatMemoryTrace(visitorB, style, asC).length);
+        const asB = { now: NOW, person: { sharedScope: true, turnUserId: 'user-b' } };
+        expect(formatMemoryTrace(visitorB, style, asB), style).toContain(`They said: ${HIS}`);
+        expect(memoryTraceLineLength(visitorB, style, asB), style).toBe(formatMemoryTrace(visitorB, style, asB).length);
+      }
+    });
+
     it('the label is read from provenance, never guessed: any other trace renders with no speaker label', () => {
       const FACT = 'The cat is called Miso.';
       const unlabelled: Array<[string, Partial<ScoredMemoryTrace>]> = [
