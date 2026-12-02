@@ -135,6 +135,25 @@ describe('ElevenLabsStreamingTTS', () => {
     expect(typeof session.close).toBe('function');
   });
 
+  it('uses the ordered backup for health checks and sessions after the primary probe returns 401', async () => {
+    const healthProbe = vi.fn(async (key: string) => {
+      const status = key === 'xi-test-1' ? 401 : 200;
+      return { ok: status === 200, status, latencyMs: 1 };
+    });
+    const provider = new ElevenLabsStreamingTTS({
+      apiKey: 'xi-test-1,xi-test-2',
+      keyPool: { strategy: 'ordered' },
+      healthProbe,
+    });
+
+    await expect(provider.healthCheck()).resolves.toMatchObject({ ok: false });
+    await expect(provider.healthCheck()).resolves.toMatchObject({ ok: true });
+    (await provider.startSession()).close();
+
+    expect(healthProbe.mock.calls).toEqual([['xi-test-1'], ['xi-test-2']]);
+    expect(sockets().map((ws) => ws.key)).toEqual(['xi-test-2']);
+  });
+
   it('chooses the backup for later sessions after the ordered primary returns 401', async () => {
     const provider = new ElevenLabsStreamingTTS({
       apiKey: 'xi-test-1,xi-test-2',
