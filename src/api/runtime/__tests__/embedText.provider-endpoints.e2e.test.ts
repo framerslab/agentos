@@ -231,6 +231,36 @@ describe("embedText posts a key to its provider's own embeddings endpoint", () =
   });
 });
 
+describe("embedText reads Opper's own root in OPPER_BASE_URL as Opper's endpoint, not a custom one", () => {
+  // A global default's chat model is dropped for an embedding call on the
+  // provider's own endpoint, and Opper has no default embedding model, so the
+  // call is refused before any request. Naming Opper's root in OPPER_BASE_URL
+  // changes nothing; only another URL keeps the default's model.
+  it.each(['', 'https://api.opper.ai/v3/compat', 'HTTPS://API.OPPER.AI/v3/compat/'])(
+    "refuses a global Opper default's chat model before any request with OPPER_BASE_URL %j",
+    async (root) => {
+      if (root) setEnv({ OPPER_BASE_URL: root });
+      setDefaultProvider({ provider: 'opper', model: 'gpt-4o', apiKey: 'opper-default-key' });
+
+      await expect(embedText({ input: 'hello' })).rejects.toThrow('Provider "opper" has no default embedding model');
+
+      expect(fetch).not.toHaveBeenCalled();
+    },
+  );
+
+  it("keeps a global Opper default's model at an OPPER_BASE_URL other than Opper's root", async () => {
+    setEnv({ OPPER_BASE_URL: 'https://opper-proxy.example/v3/compat' });
+    setDefaultProvider({ provider: 'opper', model: 'gpt-4o', apiKey: 'opper-default-key' });
+
+    await embedText({ input: 'hello' });
+
+    expect(requestsSent()).toEqual([
+      { url: 'https://opper-proxy.example/v3/compat/embeddings', authorization: 'Bearer opper-default-key' },
+    ]);
+    expect(bodiesSent()[0].model).toBe('gpt-4o');
+  });
+});
+
 describe("embedText charges a provider the host prices at the host's rate", () => {
   it("prices Mistral's reported tokens with the host's table, since Mistral reports no cost", async () => {
     setEnv({ MISTRAL_API_KEY: 'mistral-test-key' });

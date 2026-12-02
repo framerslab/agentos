@@ -738,6 +738,10 @@ const NON_CHAT_MODEL_MARKER = /embed|image|dall-e|imagen|tts|whisper|transcri|au
  * gets MiniMax's own authentication error, as on api.minimax.cn; checked
  * 2026-10-26), so it stays a root and a configuration that sends to it keeps
  * working.
+ * Opper's root is https://api.opper.ai/v3/compat, where agentos sends an Opper
+ * call with no base URL (OPPER_DEFAULT_BASE_URL in OpperProvider.ts) and under
+ * which Opper's API reference serves its OpenAI-compatible chat, embeddings
+ * and models routes (https://api.opper.ai/v3/openapi.yaml, read 2026-12-02).
  */
 const PROVIDER_API_ROOTS: Record<string, readonly string[]> = {
   openai: [
@@ -746,6 +750,7 @@ const PROVIDER_API_ROOTS: Record<string, readonly string[]> = {
   ],
   minimax: ['https://api.minimax.io/v1', 'https://api.minimax.cn/v1', 'https://api.minimaxi.com/v1'],
   anthropic: ['https://api.anthropic.com'],
+  opper: ['https://api.opper.ai/v3/compat'],
 };
 
 /**
