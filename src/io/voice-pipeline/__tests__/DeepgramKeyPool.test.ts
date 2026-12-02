@@ -1,0 +1,180 @@
+import { EventEmitter, once } from 'node:events';
+import { createServer, type IncomingMessage } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { getKeyPool, resetAllPools } from '../../../core/providers/ApiKeyPoolRegistry.js';
+import { createVoiceProvidersFromEnv } from '../env-constructor.js';
+import { DeepgramAuraBatchTTS } from '../providers/DeepgramAuraBatchTTS.js';
+import { DeepgramAuraStreamingTTS } from '../providers/DeepgramAuraStreamingTTS.js';
+import { DeepgramPreRecordedBatchSTT } from '../providers/DeepgramPreRecordedBatchSTT.js';
+import { DeepgramStreamingSTT } from '../providers/DeepgramStreamingSTT.js';
+import { StreamingTTSChain } from '../providers/StreamingTTSChain.js';
+import { defaultCapabilities } from '../HealthyProvider.js';
+import type { StreamingTTSSession } from '../types.js';
+
+const KEYS = 'dg-test-1,dg-test-2';
+const FIRST = 'Token dg-test-1';
+const SECOND = 'Token dg-test-2';
+
+interface StubWebSocketServer {
+  clients: Set<{ terminate(): void }>;
+  close(): void;
+}
+
+describe('Deepgram key pools', () => {
+  const requests: string[] = [];
+  const upgrades: string[] = [];
+  const refusals = new Map<string, { status: number; body?: string }>();
+  let server: ReturnType<typeof createServer>;
+  let sockets: StubWebSocketServer;
+  let httpUrl: string;
+  let wsUrl: string;
+
+  beforeEach(async () => {
+    requests.length = 0;
+    upgrades.length = 0;
+    refusals.clear();
+    vi.stubEnv('AGENTOS_KEY_POOL_STRATEGY', 'round-robin');
+    vi.stubEnv('AGENTOS_KEY_POOL_STRATEGY_DEEPGRAM', 'ordered');
+    server = createServer((request, response) => {
+      const key = request.headers.authorization ?? '';
+      requests.push(key);
+      request.resume();
+      const refusal = refusals.get(key);
+      if (refusal) {
+        response.writeHead(refusal.status, { 'Content-Type': 'application/json' });
+        response.end(refusal.body);
+      } else if (request.url?.startsWith('/v1/listen')) {
+        response.end(JSON.stringify({
+          results: { channels: [{ alternatives: [{ transcript: 'hello' }] }] },
+        }));
+      } else {
+        response.end(Buffer.from([1, 2]));
+      }
+    });
+    // The repository's ambient ws declaration only describes the client.
+    const { WebSocketServer } = (await import('ws')) as unknown as {
+      WebSocketServer: new (options: {
+        server: typeof server;
+        verifyClient: (
+          info: { req: IncomingMessage },
+          accept: (accepted: boolean, status?: number) => void
+        ) => void;
+      }) => StubWebSocketServer;
+    };
+    sockets = new WebSocketServer({
+      server,
+      verifyClient({ req }, accept) {
+        const key = req.headers.authorization ?? '';
+        upgrades.push(key);
+        const refusal = refusals.get(key);
+        accept(!refusal, refusal?.status);
+      },
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const { port } = server.address() as AddressInfo;
+    httpUrl = `http://127.0.0.1:${port}/v1`;
+    wsUrl = `ws://127.0.0.1:${port}/v1`;
+  });
+
+  afterEach(async () => {
+    for (const socket of sockets.clients) socket.terminate();
+    sockets.close();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    resetAllPools();
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+  });
+
+  it('uses the Deepgram environment strategy ahead of the global strategy', async () => {
+    const tts = new DeepgramAuraBatchTTS({ apiKey: KEYS, baseUrl: httpUrl });
+    for (const text of ['One', 'Two', 'Three']) await tts.synthesize(text);
+    expect(requests).toEqual([FIRST, FIRST, FIRST]);
+  });
+
+  it('hops to the next batch TTS key after a 402', async () => {
+    refusals.set(FIRST, { status: 402 });
+    const tts = new DeepgramAuraBatchTTS({ apiKey: KEYS, baseUrl: httpUrl });
+    await tts.synthesize('One');
+    await tts.synthesize('Two');
+    expect(requests).toEqual([FIRST, SECOND, SECOND]);
+  });
+
+  it('opens streaming TTS on the next key after an upgrade returns 401', async () => {
+    refusals.set(FIRST, { status: 401 });
+    const tts = new DeepgramAuraStreamingTTS({ apiKey: KEYS, baseUrl: `${wsUrl}/speak` });
+    const session = await tts.startSession();
+    session.close();
+    expect(upgrades).toEqual([FIRST, SECOND]);
+  });
+
+  it('opens streaming STT on the next key after an upgrade returns 401', async () => {
+    refusals.set(FIRST, { status: 401 });
+    const stt = new DeepgramStreamingSTT({ apiKey: KEYS, baseUrl: `${wsUrl}/listen` });
+    const session = await stt.startSession();
+    session.close();
+    expect(upgrades).toEqual([FIRST, SECOND]);
+  });
+
+  it('sends a single key for pre-recorded STT', async () => {
+    const stt = new DeepgramPreRecordedBatchSTT({ apiKey: KEYS, baseUrl: `${httpUrl}/listen` });
+    await expect(stt.transcribe(Buffer.from([1, 2]))).resolves.toMatchObject({ transcript: 'hello' });
+    expect(requests).toEqual([FIRST]);
+  });
+
+  it('shares the registry pool across the factory TTS and STT providers', async () => {
+    vi.stubEnv('DEEPGRAM_API_KEY', KEYS);
+    const { stt, tts } = createVoiceProvidersFromEnv();
+    getKeyPool('DEEPGRAM_API_KEY').markFailed('dg-test-1', 'auth');
+    const fetchImpl = globalThis.fetch;
+    vi.stubGlobal('fetch', (_url: string, options: RequestInit) =>
+      fetchImpl(`${httpUrl}/projects`, options)
+    );
+    expect(await tts.providers[0].healthCheck()).toMatchObject({ ok: true });
+    expect(await stt.providers[0].healthCheck()).toMatchObject({ ok: true });
+    expect(requests).toEqual([SECOND, SECOND]);
+  });
+
+  it('reports an exhausted pool and lets the TTS chain use its next provider', async () => {
+    refusals.set(FIRST, { status: 401 });
+    refusals.set(SECOND, { status: 402 });
+    const tts = new DeepgramAuraStreamingTTS({ apiKey: KEYS, baseUrl: `${wsUrl}/speak` });
+    await expect(tts.startSession()).rejects.toMatchObject({
+      code: 'ALL_KEYS_FAILED',
+      details: { kinds: expect.arrayContaining(['auth', 'billing']), retryAfterMs: expect.any(Number) },
+    });
+    const fallbackSession = Object.assign(new EventEmitter(), {
+      pushTokens() {},
+      async flush() {},
+      cancel() {},
+      close() {},
+    }) as unknown as StreamingTTSSession;
+    const chain = new StreamingTTSChain([tts, {
+      providerId: 'fallback',
+      priority: 30,
+      capabilities: defaultCapabilities({ streaming: true }),
+      healthCheck: async () => ({ ok: true }),
+      startSession: async () => fallbackSession,
+    }]);
+    const session = await chain.startSession();
+    expect(chain.currentProviderId).toBe('fallback');
+    session.close();
+    expect(upgrades).toEqual([FIRST, SECOND]);
+  });
+
+  it('keeps the key in rotation when a 403 denies access to a model', async () => {
+    refusals.set(FIRST, {
+      status: 403,
+      body: JSON.stringify({
+        err_code: 'INSUFFICIENT_PERMISSIONS',
+        err_msg: 'This project cannot access the requested model aura-2-thalia-en.',
+      }),
+    });
+    const tts = new DeepgramAuraBatchTTS({ apiKey: KEYS, baseUrl: httpUrl });
+    await expect(tts.synthesize('One')).rejects.toThrow(/403/);
+    refusals.clear();
+    await tts.synthesize('Two');
+    expect(requests).toEqual([FIRST, FIRST]);
+  });
+});
