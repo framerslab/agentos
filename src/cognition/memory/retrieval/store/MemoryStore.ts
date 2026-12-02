@@ -1765,8 +1765,8 @@ export class MemoryStore {
   /**
    * Scores traces the vector query did not return, for a recall pool that holds them beside the ones it did: the
    * six-signal composite the query ranks by, with similarity and graph activation 0, under this store's decay
-   * settings. A trace's line shows this score as its relevance, so a candidate found by its words or its age alone
-   * shows its strength, recency, mood congruence and importance, never a rank-fusion score. Returned in the order
+   * settings. It is the trace's `retrievalScore`, so a candidate found by its words or its age alone carries its
+   * strength, recency, mood congruence and importance, never a rank-fusion score. Returned in the order
    * given; nothing is recorded, written or embedded.
    *
    * @param traces - The traces, as the store loaded them.

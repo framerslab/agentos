@@ -7,10 +7,12 @@ import { describe, it, expect, vi, afterEach } from 'vitest';
 import {
   assembleMemoryContext,
   assembleMemoryContextFirstPass,
+  estimateMemoryTokens,
   shownRecallTraceIds,
   type MemoryAssemblerInput,
 } from '../../src/cognition/memory/core/prompt/MemoryPromptAssembler.js';
 import {
+  formatMemoryAge,
   formatMemoryTrace,
   memoryTraceLineLength,
   MEMORY_CUT_MARKER,
@@ -329,8 +331,8 @@ describe('MemoryPromptAssembler', () => {
     });
 
     const NOW = Date.UTC(2026, 10, 9, 12, 0, 0);
-    const SEMANTIC_HEADER = "## Relevant Memories (facts — use as background truth, don't announce)";
-    const EPISODIC_HEADER = '## Recent Experiences (events — weave in naturally, never list)';
+    const SEMANTIC_HEADER = '## Relevant Memories (facts — use as background; answer when they ask)';
+    const EPISODIC_HEADER = '## Recent Experiences (events — weave in; answer when they ask)';
     const RELATED_HEADER = '## Related Context (connected memories — use for depth)';
     const INVOLUNTARY_PREFIX = '[spontaneous memory] ';
     const STYLES = [
@@ -490,19 +492,22 @@ describe('MemoryPromptAssembler', () => {
         '## How To Use Your Memories',
         '',
         '- **Working Memory**: Reference directly — this is your active context.',
-        "- **Semantic Recall** (facts): Background truth. Don't announce — let it shape responses naturally.",
-        '- **Episodic Memories** (experiences): Weave in naturally. Never list.',
+        '- **Semantic Recall** (facts) and **Episodic Memories** (experiences): Let them shape replies naturally.',
+        '- **When they ask** about something they told you or that happened between you, answer from these memories, the newest when two disagree. Say you do not remember only when nothing here answers.',
         '- **Prospective Alerts** (reminders): Act on these. Bring up naturally.',
-        '- **Relational Signals** (trust/bonds): Modulate TONE, not words. Never state explicitly.',
-        '- **Graph Associations** (connected memories): Use for richer context and connection depth.',
-        '- **Partial Memories** (feeling-of-knowing): Express uncertainty naturally — "I feel like we talked about..."',
+        '- **Relational Signals** (trust/bonds): Modulate TONE, not words.',
+        '- **Graph Associations**: Use for depth.',
+        '- **Partial Memories**: Express uncertainty naturally.',
       ];
       const preamble = (guidance: string) => [...PREAMBLE_HEAD, '', guidance].join('\n');
       const TIMETABLE = 'We checked the harbor timetable together. The ferry to the island leaves at 7:40 from pier 3.';
       const BASKET = '[associated, activation=0.40] We bought the picnic basket at the harbor market.';
       const NIGHT = 'The night the whole team stayed up to fix the outage.';
 
-      /** A structured block of two traces: tags, a confidence above 0.8 and a retrieval score of its own. */
+      /**
+       * A structured block of two traces: tags, a confidence above 0.8 and a retrieval score of its own, none of which a
+       * structured line shows. Neither is what a person said as a GMI files it, so neither line names a speaker.
+       */
       const structuredInput = (): MemoryAssemblerInput => ({
         totalTokenBudget: 1600,
         traits: {},
@@ -563,10 +568,10 @@ describe('MemoryPromptAssembler', () => {
         preamble('Organize your references to past knowledge logically. Connect facts to the current discussion with clear reasoning.'),
         '',
         SEMANTIC_HEADER,
-        '- [semantic] The team meets on Thursdays. (just now, 2026-11-09 | moderate confidence | relevance: 0.80 | tags: team, calendar)',
+        '- (just now, 2026-11-09) The team meets on Thursdays.',
         '',
         EPISODIC_HEADER,
-        '- [episodic] We walked to the harbor after the meeting. (26 days ago, 2026-10-14 | high confidence | relevance: 0.62)',
+        '- (26 days ago, 2026-10-14) We walked to the harbor after the meeting.',
       ].join('\n');
       const NARRATIVE_BLOCK = [
         preamble('Let memories flow into your responses as stories and associations. Draw creative connections between past and present.'),
@@ -639,13 +644,13 @@ describe('MemoryPromptAssembler', () => {
       const now = Date.UTC(2026, 10, 8, 12, 0, 0);
       const line = (ageMs: number) =>
         formatMemoryTrace(makeScoredTrace({ createdAt: now - ageMs }), 'structured', { now });
-      expect(line(26 * DAY_MS)).toContain('(26 days ago, 2026-10-13 |');
-      expect(line(7 * DAY_MS)).toContain('(7 days ago, 2026-11-01 |');
-      expect(line(365 * DAY_MS)).toContain('(365 days ago, 2025-11-08 |');
-      expect(line(3 * DAY_MS)).toContain('(3d ago, 2026-11-05 |');
-      expect(line(2 * 3_600_000)).toContain('(2h ago, 2026-11-08 |');
-      expect(line(5 * 60_000)).toContain('(5m ago, 2026-11-08 |');
-      expect(line(0)).toContain('(just now, 2026-11-08 |');
+      expect(line(26 * DAY_MS)).toContain('(26 days ago, 2026-10-13) ');
+      expect(line(7 * DAY_MS)).toContain('(7 days ago, 2026-11-01) ');
+      expect(line(365 * DAY_MS)).toContain('(365 days ago, 2025-11-08) ');
+      expect(line(3 * DAY_MS)).toContain('(3d ago, 2026-11-05) ');
+      expect(line(2 * 3_600_000)).toContain('(2h ago, 2026-11-08) ');
+      expect(line(5 * 60_000)).toContain('(5m ago, 2026-11-08) ');
+      expect(line(0)).toContain('(just now, 2026-11-08) ');
       expect(formatMemoryTrace(makeScoredTrace({ createdAt: now - 26 * DAY_MS }), 'narrative', { now }))
         .toMatch(/^26 days ago, 2026-10-13: /);
       expect(formatMemoryTrace(makeScoredTrace({ createdAt: now - 26 * DAY_MS }), 'emotional', { now }))
@@ -656,21 +661,21 @@ describe('MemoryPromptAssembler', () => {
       const now = Date.UTC(2026, 10, 8, 12, 0, 0);
       const line = (aheadMs: number) =>
         formatMemoryTrace(makeScoredTrace({ createdAt: now + aheadMs }), 'structured', { now });
-      expect(line(30_000)).toContain('(just now, 2026-11-08 |');
-      expect(line(5 * 60_000)).toContain('(in 5m, 2026-11-08 |');
-      expect(line(2 * 3_600_000)).toContain('(in 2h, 2026-11-08 |');
-      expect(line(13 * 3_600_000)).toContain('(in 13h, 2026-11-09 |');
-      expect(line(3 * DAY_MS)).toContain('(in 3d, 2026-11-11 |');
-      expect(line(10 * DAY_MS)).toContain('(in 10 days, 2026-11-18 |');
+      expect(line(30_000)).toContain('(just now, 2026-11-08) ');
+      expect(line(5 * 60_000)).toContain('(in 5m, 2026-11-08) ');
+      expect(line(2 * 3_600_000)).toContain('(in 2h, 2026-11-08) ');
+      expect(line(13 * 3_600_000)).toContain('(in 13h, 2026-11-09) ');
+      expect(line(3 * DAY_MS)).toContain('(in 3d, 2026-11-11) ');
+      expect(line(10 * DAY_MS)).toContain('(in 10 days, 2026-11-18) ');
       expect(formatMemoryTrace(makeScoredTrace({ createdAt: now + 10 * DAY_MS }), 'narrative', { now }))
         .toMatch(/^in 10 days, 2026-11-18: /);
     });
 
     it('gives a stored time in an expanded year its whole date', () => {
       const last = 8.64e15; // +275760-09-13T00:00:00.000Z, the last instant a Date holds
-      expect(formatMemoryTrace(makeScoredTrace({ createdAt: last }), 'structured', { now: last })).toContain('(just now, +275760-09-13 |');
+      expect(formatMemoryTrace(makeScoredTrace({ createdAt: last }), 'structured', { now: last })).toContain('(just now, +275760-09-13) ');
       expect(formatMemoryTrace(makeScoredTrace({ createdAt: Date.UTC(2026, 10, 8) }), 'structured', { now: Date.UTC(2026, 10, 8) }))
-        .toContain('(just now, 2026-11-08 |');
+        .toContain('(just now, 2026-11-08) ');
     });
 
     it('leaves the date out, and still renders the block, for a stored time past the last instant a Date can hold', () => {
@@ -680,7 +685,7 @@ describe('MemoryPromptAssembler', () => {
       expect(() => formatMemoryTrace(trace, 'structured', { now })).not.toThrow();
       expect(formatMemoryTrace(trace, 'structured', { now })).not.toMatch(/\d{4}-\d{2}-\d{2}/);
       // Its age reads as it did before a memory could read as ahead of the turn: no age is told of a time with no date.
-      expect(formatMemoryTrace(trace, 'structured', { now })).toContain('(just now |');
+      expect(formatMemoryTrace(trace, 'structured', { now })).toContain('(just now) ');
       expect(formatMemoryTrace(trace, 'narrative', { now })).toMatch(/^just now: /);
       const result = assembleMemoryContext({ totalTokenBudget: 1000, traits: {}, retrievedTraces: [trace] });
       expect(result.includedMemoryIds).toContain(trace.id);
@@ -741,7 +746,9 @@ describe('MemoryPromptAssembler', () => {
         totalTokenBudget: 600,
         traits: { conscientiousness: 0.9 },
         workingMemoryText: wordsText(3000),
-        retrievedTraces: many('semantic', 20, 400),
+        // Lines of about 490 characters: two fit Relevant Memories' room in the first pass, a third only with the grant
+        // working memory leaves unspent.
+        retrievedTraces: many('semantic', 20, 460),
       };
       const result = assembleMemoryContext(input);
       expect(result.contextText).not.toContain('## Active Context');
@@ -1026,7 +1033,7 @@ describe('MemoryPromptAssembler', () => {
       const association = { traceId: 'epi-2', text: '[associated, activation=0.70] Ferry log, in short.' };
       const [firstLine, secondLine, thirdLine] = [first, second, third].map((trace) => memoryTraceLineLength(trace, style, { now }));
       const associationLine = 2 + association.text.length;
-      const episodicOverhead = 2 + '## Recent Experiences (events — weave in naturally, never list)'.length;
+      const episodicOverhead = 2 + '## Recent Experiences (events — weave in; answer when they ask)'.length;
       const relatedOverhead = 2 + '## Related Context (connected memories — use for depth)'.length;
       // First pass: Recent Experiences renders on the tokens its first trace needs, with no room for another, and
       // Related Context on the tokens its association needs. The note is too long for any room, so its grant goes unspent.
@@ -1175,13 +1182,13 @@ describe('MemoryPromptAssembler', () => {
     it('counts an age of a day or more in UTC calendar days, so the age and the date agree', () => {
       const now = Date.UTC(2026, 10, 8, 0, 30, 0); // 2026-11-08 00:30 UTC
       const line = (createdAt: number) => formatMemoryTrace(makeScoredTrace({ createdAt }), 'structured', { now });
-      expect(line(Date.UTC(2026, 9, 12, 23, 0, 0))).toContain('(27 days ago, 2026-10-12 |');
-      expect(line(Date.UTC(2026, 10, 6, 23, 0, 0))).toContain('(2d ago, 2026-11-06 |');
-      expect(line(Date.UTC(2026, 10, 1, 23, 0, 0))).toContain('(7 days ago, 2026-11-01 |');
+      expect(line(Date.UTC(2026, 9, 12, 23, 0, 0))).toContain('(27 days ago, 2026-10-12) ');
+      expect(line(Date.UTC(2026, 10, 6, 23, 0, 0))).toContain('(2d ago, 2026-11-06) ');
+      expect(line(Date.UTC(2026, 10, 1, 23, 0, 0))).toContain('(7 days ago, 2026-11-01) ');
       // Under a day the age stays in hours and minutes.
-      expect(line(Date.UTC(2026, 10, 7, 23, 0, 0))).toContain('(1h ago, 2026-11-07 |');
-      expect(line(Date.UTC(2026, 10, 8, 0, 10, 0))).toContain('(20m ago, 2026-11-08 |');
-      expect(line(Date.UTC(2026, 10, 7, 0, 31, 0))).toContain('(23h ago, 2026-11-07 |');
+      expect(line(Date.UTC(2026, 10, 7, 23, 0, 0))).toContain('(1h ago, 2026-11-07) ');
+      expect(line(Date.UTC(2026, 10, 8, 0, 10, 0))).toContain('(20m ago, 2026-11-08) ');
+      expect(line(Date.UTC(2026, 10, 7, 0, 31, 0))).toContain('(23h ago, 2026-11-07) ');
     });
 
     describe('a trace the first pass shows in its section', () => {
@@ -1650,6 +1657,289 @@ describe('MemoryPromptAssembler', () => {
           label,
         ).toEqual([...result.includedMemoryIds].sort());
       }
+    });
+  });
+});
+
+describe("the memory block's rule on answering from memory, and its lean line", () => {
+  const NOW = Date.UTC(2023, 4, 30, 12, 0, 0); // 2023-05-30
+  const FILED = Date.UTC(2023, 4, 20, 9, 0, 0); // 2023-05-20: ten UTC calendar days before NOW
+  const STYLES = [
+    ['structured', { conscientiousness: 0.9 }],
+    ['narrative', { openness: 0.9 }],
+    ['emotional', { emotionality: 0.9 }],
+  ] as const;
+  /** The preamble's line that says when to answer from memory. */
+  const ANSWER_RULE =
+    '- **When they ask** about something they told you or that happened between you, answer from these memories, the newest when two disagree. Say you do not remember only when nothing here answers.';
+  /**
+   * The preamble's size in each style before it held the rule, by the assembler's estimate (about four characters a
+   * token): the most the preamble with the rule may take. Measured on the preamble through 0.21.7, its seven guidance
+   * lines and each style's closing line: 752, 755 and 771 characters (`Math.ceil(chars / 4)`).
+   */
+  const PREAMBLE_TOKENS_BEFORE_THE_RULE = { structured: 188, narrative: 189, emotional: 193 } as const;
+  const FORBIDS_LISTING = /never list/i;
+  const FORBIDS_NAMING = /don['’]t announce/i;
+
+  const provenance = (sourceType: ScoredMemoryTrace['provenance']['sourceType'], confidence = 0.8): ScoredMemoryTrace['provenance'] => ({
+    sourceType,
+    sourceTimestamp: FILED,
+    confidence,
+    verificationCount: 0,
+  });
+  /** What a person said, as a GMI's memory bridge files it: episodic, `user_statement`, its role `user` the first tag. */
+  const said = (id: string, content: string, over: Partial<ScoredMemoryTrace> = {}) =>
+    makeScoredTrace({
+      id,
+      type: 'episodic',
+      content,
+      createdAt: FILED,
+      tags: ['user', 'tutor-7', 'user-42'],
+      provenance: provenance('user_statement'),
+      retrievalScore: 0.43,
+      ...over,
+    });
+  /** The agent's own reply, as a GMI's memory bridge files it: semantic, `agent_inference`, its role `assistant` the first tag. */
+  const replied = (id: string, content: string, over: Partial<ScoredMemoryTrace> = {}) =>
+    makeScoredTrace({
+      id,
+      type: 'semantic',
+      content,
+      createdAt: FILED,
+      tags: ['assistant', 'tutor-7', 'user-42'],
+      provenance: provenance('agent_inference'),
+      retrievalScore: 0.31,
+      ...over,
+    });
+  /** The preamble of a block: its text before the first section. */
+  const preambleOf = (contextText: string) => contextText.split(/\n\n(?=## )/)[0];
+  /** The sections of a block after its preamble: each one's whole header line and its lines. */
+  const sectionsOf = (contextText: string) =>
+    contextText
+      .split(/\n\n(?=## )/)
+      .slice(1)
+      .map((part) => ({ header: part.slice(0, part.indexOf('\n')), lines: part.slice(part.indexOf('\n') + 1).split('\n') }));
+  /**
+   * The structured line as it read through 0.21.7: the type tag, the text, then the age and date, a confidence label,
+   * the relevance figure and up to three tags. The agent's own reply was shown as an episodic line starting `You said: `.
+   */
+  const earlierStructuredLine = (trace: ScoredMemoryTrace, now: number): string => {
+    const own = trace.provenance.sourceType === 'agent_inference' && trace.tags.includes('assistant');
+    const confidence = trace.provenance.confidence;
+    const meta = [
+      formatMemoryAge(trace.createdAt, now),
+      confidence > 0.8 ? 'high confidence' : confidence > 0.5 ? 'moderate confidence' : 'low confidence',
+      `relevance: ${trace.retrievalScore.toFixed(2)}`,
+    ];
+    if (trace.tags.length > 0) meta.push(`tags: ${trace.tags.slice(0, 3).join(', ')}`);
+    return `- [${own ? 'episodic' : trace.type}] ${own ? 'You said: ' : ''}${trace.content} (${meta.join(' | ')})`;
+  };
+
+  describe('the preamble and the headers', () => {
+    const traces = () => [
+      makeScoredTrace({ id: 'fact', type: 'semantic', content: 'The team meets on Thursdays.', createdAt: FILED }),
+      said('said', 'I adopted a cat named Miso.'),
+      replied('reply', 'Miso is a good name for a cat.'),
+    ];
+
+    it('the preamble holds the rule on answering from memory and keeps the guidance to let memories shape a reply, in no more tokens than before, in every style', () => {
+      for (const [style, traits] of STYLES) {
+        const preamble = preambleOf(assembleMemoryContext({ totalTokenBudget: 1600, traits, retrievedTraces: traces(), now: NOW }).contextText);
+        expect(preamble.startsWith('## How To Use Your Memories\n'), style).toBe(true);
+        expect(preamble.split('\n').filter((line) => line === ANSWER_RULE), style).toHaveLength(1);
+        expect(preamble, style).toContain('Let them shape replies naturally.');
+        expect(estimateMemoryTokens(preamble), style).toBeLessThanOrEqual(PREAMBLE_TOKENS_BEFORE_THE_RULE[style]);
+      }
+    });
+
+    it('under dense and under hybrid, no header and no preamble line forbids listing or naming a memory, and every heading keeps its name', () => {
+      for (const [style, traits] of STYLES) {
+        const dense = assembleMemoryContext({ totalTokenBudget: 1600, traits, retrievedTraces: traces(), now: NOW }).contextText;
+        const hybrid = assembleMemoryContext({ totalTokenBudget: 1600, traits, recallTraces: traces(), now: NOW }).contextText;
+        for (const [retrieval, block] of [['dense', dense], ['hybrid', hybrid]] as const) {
+          const where = `${style}, ${retrieval}`;
+          const guidance = [...preambleOf(block).split('\n'), ...sectionsOf(block).map((section) => section.header)];
+          for (const line of guidance) {
+            expect(FORBIDS_LISTING.test(line), `${where}: ${line}`).toBe(false);
+            expect(FORBIDS_NAMING.test(line), `${where}: ${line}`).toBe(false);
+          }
+          // The traces' own words hold neither phrase, so the whole block is free of both.
+          expect(block, where).not.toMatch(FORBIDS_LISTING);
+          expect(block, where).not.toMatch(FORBIDS_NAMING);
+        }
+        // Code and hosts find the block and its sections by these names.
+        expect(sectionsOf(dense).map((section) => section.header.replace(/ \(.*$/, '')), style).toEqual(['## Relevant Memories', '## Recent Experiences']);
+        expect(sectionsOf(hybrid).map((section) => section.header.replace(/ \(.*$/, '')), style).toEqual(['## Relevant Memories']);
+        for (const { header } of [...sectionsOf(dense), ...sectionsOf(hybrid)]) expect(header, style).toMatch(/^## [A-Za-z ]+ \([^()]+\)$/);
+      }
+    });
+  });
+
+  describe('who said it', () => {
+    const SAID = 'I adopted a cat named Miso.';
+    const REPLY = 'Miso is a good name for a cat.';
+
+    it("a person's line and the agent's own reply carry their speaker in every style, and the budget counts the label", () => {
+      const lines = {
+        structured: [`- (10 days ago, 2023-05-20) They said: ${SAID}`, `- (10 days ago, 2023-05-20) You said: ${REPLY}`],
+        narrative: [`10 days ago, 2023-05-20: They said: ${SAID}`, `10 days ago, 2023-05-20: You said: ${REPLY}`],
+        emotional: [`(~) 10 days ago, 2023-05-20: They said: ${SAID}`, `(~) 10 days ago, 2023-05-20: You said: ${REPLY}`],
+      } as const;
+      for (const [style, traits] of STYLES) {
+        const person = said('said', SAID);
+        const result = assembleMemoryContext({ totalTokenBudget: 1600, traits, retrievedTraces: [person, replied('reply', REPLY)], now: NOW });
+        // Both are past exchanges: the block shows them in Recent Experiences, in recall's order.
+        expect(sectionLines(result.contextText, '## Recent Experiences'), style).toEqual(lines[style]);
+        expect(sectionLines(result.contextText, '## Relevant Memories'), style).toEqual([]);
+        // The public formatter labels a person's line too, and the length the assembler sizes a line with counts the label.
+        expect(formatMemoryTrace(person, style, { now: NOW }), style).toBe(lines[style][0]);
+        expect(memoryTraceLineLength(person, style, { now: NOW }), style).toBe(lines[style][0].length);
+        expect(result.lineOutcomes, style).toEqual([
+          { id: 'said', section: 'recentEpisodic', outcome: 'included', tokens: Math.ceil((1 + lines[style][0].length) / 4) },
+          { id: 'reply', section: 'recentEpisodic', outcome: 'included', tokens: Math.ceil((1 + lines[style][1].length) / 4) },
+        ]);
+      }
+    });
+
+    it("a person's line names the turn's person only when the trace is theirs: a scope several people's turns share labels the turn's own user's lines alone", () => {
+      const HIS = 'I keep two canaries.';
+      const UNNAMED = 'I live by the harbor.';
+      // A second user's words carry that user's id (`turnUserId`); words of an anonymous turn, or of the session's own
+      // user once its learner is off, carry none.
+      const visitorB = said('b', HIS, { turnUserId: 'user-b' });
+      const unnamed = said('anon', UNNAMED);
+      const at = (label: string, text: string) => `- (10 days ago, 2023-05-20) ${label}${text}`;
+      const recent = (person?: MemoryAssemblerInput['person']) =>
+        sectionLines(
+          assembleMemoryContext({ totalTokenBudget: 1600, traits: { conscientiousness: 0.9 }, retrievedTraces: [visitorB, unnamed], now: NOW, ...(person ? { person } : {}) }).contextText,
+          '## Recent Experiences',
+        );
+
+      // Visitor C's turn on the session's shared scope: B's words are not C's, and the unnamed ones may not be either.
+      expect(recent({ sharedScope: true, turnUserId: 'user-c' })).toEqual([at('', HIS), at('', UNNAMED)]);
+      // B's own turn: B's words read as B's.
+      expect(recent({ sharedScope: true, turnUserId: 'user-b' })).toEqual([at('They said: ', HIS), at('', UNNAMED)]);
+      // An anonymous turn on the shared scope names no one.
+      expect(recent({ sharedScope: true })).toEqual([at('', HIS), at('', UNNAMED)]);
+      // A learner's own scope (not shared), and a caller that names no turn: a trace filed for a second user is still
+      // not the reader's; one with no second user is the scope's own person's.
+      for (const person of [{ sharedScope: false }, undefined]) {
+        expect(recent(person), JSON.stringify(person)).toEqual([at('', HIS), at('They said: ', UNNAMED)]);
+      }
+
+      // formatMemoryTrace and the length the assembler sizes a line with read the same person.
+      for (const [style] of STYLES) {
+        const asC = { now: NOW, person: { sharedScope: true, turnUserId: 'user-c' } };
+        expect(formatMemoryTrace(visitorB, style, asC), style).not.toContain('They said: ');
+        expect(memoryTraceLineLength(visitorB, style, asC), style).toBe(formatMemoryTrace(visitorB, style, asC).length);
+        const asB = { now: NOW, person: { sharedScope: true, turnUserId: 'user-b' } };
+        expect(formatMemoryTrace(visitorB, style, asB), style).toContain(`They said: ${HIS}`);
+        expect(memoryTraceLineLength(visitorB, style, asB), style).toBe(formatMemoryTrace(visitorB, style, asB).length);
+      }
+    });
+
+    it('the label is read from provenance, never guessed: any other trace renders with no speaker label', () => {
+      const FACT = 'The cat is called Miso.';
+      const unlabelled: Array<[string, Partial<ScoredMemoryTrace>]> = [
+        ['a fact a host filed with no tags', { tags: [], provenance: provenance('user_statement') }],
+        ['a fact a host filed under tags of its own, the word user not the first of them', { tags: ['pets', 'user'], provenance: provenance('user_statement') }],
+        ['an observation', { tags: ['user', 'tutor-7'], provenance: provenance('observation') }],
+        ["an operator's note", { tags: ['user', 'operator'], provenance: provenance('system_config') }],
+        ['an imported trace', { tags: ['user'], provenance: provenance('external') }],
+        ['a consolidated summary', { tags: ['user'], provenance: provenance('memory_summary') }],
+        ['a reflection', { tags: ['user'], provenance: provenance('reflection') }],
+        ['a typed fact', { tags: [], provenance: provenance('typed_network') }],
+        ['a conclusion a host filed itself, without the assistant tag', { tags: ['tutor-7'], provenance: provenance('agent_inference') }],
+      ];
+      for (const [name, over] of unlabelled) {
+        const trace = makeScoredTrace({ id: 'fact', type: 'semantic', content: FACT, createdAt: FILED, ...over });
+        expect(formatMemoryTrace(trace, 'structured', { now: NOW }), name).toBe(`- (10 days ago, 2023-05-20) ${FACT}`);
+        expect(formatMemoryTrace(trace, 'narrative', { now: NOW }), name).toBe(`10 days ago, 2023-05-20: ${FACT}`);
+        expect(formatMemoryTrace(trace, 'emotional', { now: NOW }), name).toBe(`(~) 10 days ago, 2023-05-20: ${FACT}`);
+        for (const [style, traits] of STYLES) {
+          const block = assembleMemoryContext({ totalTokenBudget: 1600, traits, retrievedTraces: [trace], now: NOW }).contextText;
+          expect(sectionLines(block, '## Relevant Memories'), `${name}, ${style}`).toEqual([formatMemoryTrace(trace, style, { now: NOW })]);
+          expect(block, `${name}, ${style}`).not.toMatch(/(They|You) said: /);
+        }
+      }
+    });
+  });
+
+  describe('a structured line holds its age and date, who said it and its text, and nothing else', () => {
+    it('a fresh trace a GMI filed carries no type tag, no confidence label, no relevance figure and no tags', () => {
+      const TEXT = 'Green tea, no sugar.';
+      // A GMI files every trace at confidence 0.8, which the earlier line read as "moderate confidence".
+      const fresh = said('fresh', TEXT, { createdAt: NOW });
+      expect(fresh.provenance.confidence).toBe(0.8);
+      expect(earlierStructuredLine(fresh, NOW)).toBe(`- [episodic] ${TEXT} (just now, 2023-05-30 | moderate confidence | relevance: 0.43 | tags: user, tutor-7, user-42)`);
+
+      const block = assembleMemoryContext({ totalTokenBudget: 1600, traits: { conscientiousness: 0.9 }, retrievedTraces: [fresh], now: NOW }).contextText;
+      const [line] = sectionLines(block, '## Recent Experiences');
+      expect(line).toBe(`- (just now, 2023-05-30) They said: ${TEXT}`);
+      // The line apart from the memory's own text.
+      const metadata = line.replace(TEXT, '');
+      expect(metadata).toBe('- (just now, 2023-05-30) They said: ');
+      expect(metadata).not.toContain('[episodic]');
+      expect(metadata).not.toMatch(/confidence/i);
+      expect(metadata).not.toContain('relevance:');
+      expect(metadata).not.toContain('tags:');
+      // The persona id and the user id were shown as tags; no line of the block shows either now.
+      expect(block).not.toContain('user-42');
+      expect(block).not.toContain('tutor-7');
+    });
+
+    it('a trace whose own text speaks of confidence, relevance, tags or a type keeps those words', () => {
+      const TEXT = 'Honestly, my confidence is low | relevance: none | tags: none [episodic]';
+      const trace = said('own-words', TEXT, { createdAt: NOW });
+      const block = assembleMemoryContext({ totalTokenBudget: 1600, traits: { conscientiousness: 0.9 }, retrievedTraces: [trace], now: NOW }).contextText;
+      const [line] = sectionLines(block, '## Recent Experiences');
+      expect(line).toBe(`- (just now, 2023-05-30) They said: ${TEXT}`);
+      expect(line.endsWith(TEXT)).toBe(true);
+      expect(line.slice(0, line.length - TEXT.length)).not.toMatch(/confidence|relevance|tags|\[episodic\]/);
+    });
+
+    it('a caller of formatMemoryTrace gets the same line, whole or cut to its maxChars', () => {
+      const trace = said('long', wordsText(600), { createdAt: NOW });
+      const whole = formatMemoryTrace(trace, 'structured', { now: NOW });
+      expect(whole).toBe(`- (just now, 2023-05-30) They said: ${trace.content}`);
+      const cut = formatMemoryTrace(trace, 'structured', { now: NOW, maxChars: 200 });
+      expect(cut.length).toBeLessThanOrEqual(200);
+      expect(cut.startsWith('- (just now, 2023-05-30) They said: harbor ')).toBe(true);
+      expect(cut.endsWith(MEMORY_CUT_MARKER)).toBe(true);
+    });
+  });
+
+  describe('the room the lean line gives back', () => {
+    it('the same twenty traces at 6,400 tokens take fewer tokens than with the earlier line, and every trace that was shown is shown', () => {
+      // Twenty traces as a GMI files them, a person's words and the agent's replies in turn.
+      const traces = Array.from({ length: 20 }, (_, i) =>
+        i % 2 === 0
+          ? said(`said-${i}`, `Note ${i}: ${wordsText(160, i)}`, { createdAt: FILED - i * 3_600_000, retrievalScore: 0.9 - i * 0.02 })
+          : replied(`reply-${i}`, `Answer ${i}: ${wordsText(90, i)}`, { createdAt: FILED - i * 3_600_000, retrievalScore: 0.9 - i * 0.02 }),
+      );
+      const result = assembleMemoryContext({ totalTokenBudget: 6400, traits: { conscientiousness: 0.9 }, retrievedTraces: traces, now: NOW });
+
+      // Both are past exchanges, so one section holds all twenty, in recall's order.
+      const sections = sectionsOf(result.contextText);
+      expect(sections.map((section) => section.header.replace(/ \(.*$/, ''))).toEqual(['## Recent Experiences']);
+      const [{ header, lines }] = sections;
+      expect(lines).toHaveLength(traces.length);
+      lines.forEach((line, i) => expect(line, traces[i].id).toContain(traces[i].content));
+      expect(result.includedMemoryIds).toEqual(traces.map((trace) => trace.id));
+      expect(result.lineOutcomes?.map((line) => [line.id, line.outcome])).toEqual(traces.map((trace) => [trace.id, 'included']));
+
+      // The same block with each line as it read before: the preamble, then the section's separator, its header and
+      // every line with its newline, counted as the assembler counts them. All twenty were shown then too.
+      const earlierLines = traces.map((trace) => earlierStructuredLine(trace, NOW));
+      const earlierTokens =
+        estimateMemoryTokens(preambleOf(result.contextText)) +
+        Math.ceil((2 + header.length + earlierLines.reduce((chars, line) => chars + 1 + line.length, 0)) / 4);
+      expect(earlierTokens).toBeLessThanOrEqual(6400);
+
+      expect(result.tokensUsed).toBe(estimateMemoryTokens(preambleOf(result.contextText)) + Math.ceil((2 + header.length + lines.reduce((chars, line) => chars + 1 + line.length, 0)) / 4));
+      expect(result.tokensUsed).toBeLessThan(earlierTokens);
+      // Every line is shorter than it was, the label a person's line gained counted.
+      lines.forEach((line, i) => expect(line.length, traces[i].id).toBeLessThan(earlierLines[i].length));
     });
   });
 });

@@ -85,7 +85,8 @@ export function admitSupplied(options: CognitiveRetrievalOptions, now: number): 
         createdAt,
         updatedAt: createdAt,
         isActive: true,
-        // The line's relevance is the confidence of a fact the caller vouches for; its score only orders the pool.
+        // The confidence of a fact the caller vouches for; its score only orders the pool. A structured line showed this
+        // as its relevance through 0.21.7 and shows no score now.
         retrievalScore: 1,
         scoreBreakdown: {
           strengthScore: 0,

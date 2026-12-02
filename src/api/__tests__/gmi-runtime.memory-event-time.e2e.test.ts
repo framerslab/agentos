@@ -354,7 +354,7 @@ describe.each(ENGINES)("a session turn's own time on agent({ runtime: 'gmi' }), 
         // The question's request holds the statement's line, ten days old against the question's own day.
         const lines = linesWith(memoryBlockOf(r.primary, r.questionCall), STATEMENT);
         expect(lines.length).toBeGreaterThan(0);
-        for (const line of lines) expect(line).toContain('(10 days ago, 2023-05-20 |');
+        for (const line of lines) expect(line).toContain('(10 days ago, 2023-05-20) ');
       } finally {
         await db.close();
       }
@@ -393,7 +393,7 @@ describe.each(ENGINES)("a session turn's own time on agent({ runtime: 'gmi' }), 
         expect(Number(rowOf(r.askedRows, STATEMENT).last_accessed)).toBe(MAY_30);
         const lines = linesWith(memoryBlockOf(r.primary, r.questionCall + 1), STATEMENT);
         expect(lines.length).toBeGreaterThan(0);
-        for (const line of lines) expect(line).toContain('(5d ago, 2023-05-20 |');
+        for (const line of lines) expect(line).toContain('(5d ago, 2023-05-20) ');
       } finally {
         await db.close();
       }
@@ -415,7 +415,7 @@ describe.each(ENGINES)("a session turn's own time on agent({ runtime: 'gmi' }), 
         expect(sourceTimestampOf(row)).toBe(filedAt);
         const lines = linesWith(memoryBlockOf(r.primary, r.questionCall), STATEMENT);
         expect(lines.length).toBeGreaterThan(0);
-        for (const line of lines) expect(line).toContain('(10 days ago, 2026-11-10 |');
+        for (const line of lines) expect(line).toContain('(10 days ago, 2026-11-10) ');
       } finally {
         await db.close();
       }

@@ -139,6 +139,10 @@ export interface ICognitiveMemoryManager {
    * `subjectId`, `extraction`) are reserved for the conversational extraction pipeline
    * and have no effect in this release: the manager does not read them, and
    * `extraction: false` does not keep the input from a configured model callback.
+   *
+   * `sourceType` defaults to `user_statement`. A trace with that sourceType whose first tag is `user` is the form a
+   * GMI files a person's message in, and the memory block shows its line as the person's words, starting `They said: `;
+   * a host filing a fact of its own names another first tag or another sourceType.
    */
   encode(
     input: string,
@@ -1353,6 +1357,8 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
       captureRecallEntries: textTraces !== undefined,
       // Kept with the input, so a rendering again for a smaller budget dates its lines as this one does.
       ...(at !== undefined ? { now: at } : {}),
+      // Kept too, so a rendering again names a line's speaker as this one does.
+      ...(options.person ? { person: { ...options.person } } : {}),
     };
 
     const context = assembleMemoryContext(input);

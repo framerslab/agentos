@@ -215,6 +215,11 @@ export class AgentMemory {
    * `subjectId`, `extraction`) are reserved for the conversational extraction pipeline
    * and have no effect in this release: this method does not forward them.
    *
+   * `sourceType` defaults to `user_statement`. A trace whose sourceType is `user_statement` and whose first tag is
+   * `user` is the form a GMI files a person's message in, and a memory block shows its line as the person's words,
+   * starting `They said: ` (see `formatMemoryTrace`). A fact of the host's own put under the tag `user` names another
+   * first tag, or another `sourceType`, so its line carries no speaker.
+   *
    * @example
    * await memory.remember("User prefers dark mode");
    * await memory.remember("Deploy by Friday", { type: 'prospective', tags: ['deadline'] });

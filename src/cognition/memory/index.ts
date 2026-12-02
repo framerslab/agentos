@@ -30,6 +30,7 @@ export type {
   EncodingWeights,
   EncodingResult,
   CognitiveRetrievalOptions,
+  MemoryBlockPerson,
   ScoredMemoryTrace,
   PartiallyRetrievedTrace,
   CognitiveRetrievalResult,

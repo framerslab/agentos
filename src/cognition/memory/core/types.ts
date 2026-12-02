@@ -509,6 +509,30 @@ export interface CognitiveRetrievalOptions {
    * good. A memory filed at a time after this one reads as ahead of it in the block (`in 5d, 2023-05-30`).
    */
   at?: number;
+  /**
+   * Whose turn the block of `assembleForPrompt()` is for, which decides the lines that may say `They said: `
+   * ({@link MemoryBlockPerson}); kept for a rendering again at a smaller budget. A GMI's memory bridge sets it on every
+   * turn of a learning layer. `retrieve()` does not read it. Unset: a trace filed for a second user (`turnUserId`)
+   * carries no label, and what the person said otherwise does.
+   */
+  person?: MemoryBlockPerson;
+}
+
+/**
+ * Whose turn a memory block is rendered for. A line of what a person said (sourceType `user_statement`, first tag
+ * `user`) starts `They said: ` only when the words are this turn's person's: a trace filed for a second user
+ * (`MemoryTrace.turnUserId`) only when `turnUserId` names that user, and, where `sharedScope` is true, a trace with
+ * no second user on no turn.
+ */
+export interface MemoryBlockPerson {
+  /**
+   * True when the turn reads a user scope that more than one person's turns file under: a learning layer's turn with
+   * no learner, which files and reads under its session's form. An anonymous turn there, and the session's own user's
+   * turn once its learner is off, file their words with no second user, so such words are labelled on no turn.
+   */
+  sharedScope: boolean;
+  /** The turn's own user where the turn names one apart from the scope's learner: the learning layer's `turnUserId`. */
+  turnUserId?: string;
 }
 
 export interface ScoredMemoryTrace extends MemoryTrace {

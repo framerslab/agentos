@@ -506,7 +506,8 @@ export class GMI implements IGMI {
 
   /**
    * True while the turn may send no request the user's id (`metadata.withholdUserId`): the memory the turn files is
-   * not tagged with it, since the memory block shows a trace's tags to the model. Set when a user turn starts.
+   * not tagged with it. A memory block's lines showed a trace's tags to the model through 0.21.7, and a memory manager
+   * of a host's own may still show them. Set when a user turn starts.
    */
   private turnWithholdsUserId = false;
 
