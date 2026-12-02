@@ -49,7 +49,8 @@ function httpStatus(value: unknown): number | undefined {
  *   is never written: another name is written as `Error` and another code is left out; `non-error rejection` for a
  *   reason that is not an Error, `unprintable rejection` for one that cannot be read.
  * - `status`: a numeric `status` or `statusCode` field on the error, else the status of the bundled providers' form
- *   `<name> search failed (<status>)` at the start of the message; a number elsewhere in a message is not a status.
+ *   `<name> search failed (<status>)` at the start of the message, each only from 100 to 599; a number elsewhere in a
+ *   message is not a status.
  */
 function describeRejection(reason: unknown): { error: string; status?: number } {
   if (typeof reason !== 'object' || reason === null) return { error: 'non-error rejection' };
@@ -69,7 +70,7 @@ function describeRejection(reason: unknown): { error: string; status?: number } 
     status = httpStatus(fields.status) ?? httpStatus(fields.statusCode);
     if (status === undefined && reason instanceof Error && typeof fields.message === 'string') {
       const form = PROVIDER_FAILURE.exec(fields.message);
-      if (form) status = Number(form[1]);
+      if (form) status = httpStatus(Number(form[1]));
     }
   } catch {
     // A status that cannot be read is left out; the kind is still written.
