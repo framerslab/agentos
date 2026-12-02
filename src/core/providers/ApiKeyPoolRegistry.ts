@@ -2,14 +2,26 @@
  * @module core/providers/ApiKeyPoolRegistry
  *
  * Singleton registry for API key pools keyed by environment variable name and key string.
- * Providers that look up the same variable and key string get the same
- * instance, so key standing is consistent across the process.
+ * Live providers that look up the same variable and key string share the
+ * same instance and key standing.
  */
 
 import { createLogger } from '../logging/index.js';
 import { ApiKeyPool, type ApiKeyPoolConfig } from './ApiKeyPool.js';
 
-const pools = new Map<string, Map<string, ApiKeyPool>>();
+const pools = new Map<string, Map<string, WeakRef<ApiKeyPool>>>();
+const retiredPools = new FinalizationRegistry<{
+  envVar: string;
+  keys: string;
+  reference: WeakRef<ApiKeyPool>;
+}>(({ envVar, keys, reference }) => {
+  const byKey = pools.get(envVar);
+  // A later lookup may already have replaced this entry with a live pool.
+  if (byKey?.get(keys) !== reference) return;
+  byKey.delete(keys);
+  if (byKey.size === 0) pools.delete(envVar);
+});
+
 /** The variables whose dropped later config has been logged, so each writes its warning once. */
 const ignoredConfigLogged = new Set<string>();
 
@@ -30,10 +42,14 @@ export function getKeyPool(
     byKey = new Map();
     pools.set(envVar, byKey);
   }
-  let pool = byKey.get(keys);
+  const previous = byKey.get(keys);
+  let pool = previous?.deref();
   if (!pool) {
+    if (previous) retiredPools.unregister(previous);
     pool = new ApiKeyPool(keys, typeof config === 'function' ? config() : config);
-    byKey.set(keys, pool);
+    const reference = new WeakRef(pool);
+    byKey.set(keys, reference);
+    retiredPools.register(pool, { envVar, keys, reference }, reference);
   } else if (config && typeof config !== 'function' && !ignoredConfigLogged.has(envVar)) {
     ignoredConfigLogged.add(envVar);
     createLogger('key-pool').warn('key_pool.registry_config_ignored', { envVar });
@@ -44,7 +60,10 @@ export function getKeyPool(
 /** Reset all pools. For testing only. */
 export function resetAllPools(): void {
   for (const byKey of pools.values()) {
-    for (const pool of byKey.values()) pool.stopRechecks();
+    for (const reference of byKey.values()) {
+      reference.deref()?.stopRechecks();
+      retiredPools.unregister(reference);
+    }
   }
   pools.clear();
   ignoredConfigLogged.clear();
