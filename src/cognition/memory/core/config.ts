@@ -564,7 +564,7 @@ export interface MemoryRecallConfig {
    * similarity alone (`scoringWeights` of similarity 1 and the other five signals 0) with a neutral mood, each only
    * where the call sets none of its own. A recall still records its accesses on its five best memories; under
    * `'relevance'` they no longer order the next one. Under `'relevance'` a memory the dense leg found carries its
-   * similarity to the question as its score: its line's `relevance:` shows it, and under `retrieval: 'dense'` a
+   * similarity to the question as its score (its `retrievalScore`), and under `retrieval: 'dense'` a
    * retrieval `policy`'s `minScore` (0.28 by default) is compared with it, so a policy set for the six-signal score can
    * suppress a recall (`diagnostics.suppressed: 'weak_hits'`) that `'cognitive'` returns.
    *

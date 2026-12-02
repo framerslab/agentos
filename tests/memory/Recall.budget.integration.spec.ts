@@ -151,7 +151,7 @@ describe('reassembleForBudget', () => {
       expect(lower.tokensUsed).toBeLessThanOrEqual(600);
       expect(lower.contextText).not.toContain(MEMORY_CUT_MARKER);
       const firstLines = new Set(first.contextText.split('\n'));
-      for (const line of lower.contextText.split('\n').filter((l) => l.startsWith('- ['))) expect(firstLines.has(line), line).toBe(true);
+      for (const line of lower.contextText.split('\n').filter((l) => l.startsWith('- ('))) expect(firstLines.has(line), line).toBe(true);
       expect(lower.capture?.budget).toMatchObject({ requested: 1600, effective: 600, reassembled: true });
       expect(lower.capture?.tokensUsed).toBe(lower.tokensUsed);
       expect(lower.capture?.candidates.map((c) => c.id)).toEqual(first.capture?.candidates.map((c) => c.id));

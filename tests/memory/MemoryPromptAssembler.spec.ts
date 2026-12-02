@@ -331,8 +331,8 @@ describe('MemoryPromptAssembler', () => {
     });
 
     const NOW = Date.UTC(2026, 10, 9, 12, 0, 0);
-    const SEMANTIC_HEADER = "## Relevant Memories (facts — use as background truth, don't announce)";
-    const EPISODIC_HEADER = '## Recent Experiences (events — weave in naturally, never list)';
+    const SEMANTIC_HEADER = '## Relevant Memories (facts — use as background; answer when they ask)';
+    const EPISODIC_HEADER = '## Recent Experiences (events — weave in; answer when they ask)';
     const RELATED_HEADER = '## Related Context (connected memories — use for depth)';
     const INVOLUNTARY_PREFIX = '[spontaneous memory] ';
     const STYLES = [
@@ -492,19 +492,22 @@ describe('MemoryPromptAssembler', () => {
         '## How To Use Your Memories',
         '',
         '- **Working Memory**: Reference directly — this is your active context.',
-        "- **Semantic Recall** (facts): Background truth. Don't announce — let it shape responses naturally.",
-        '- **Episodic Memories** (experiences): Weave in naturally. Never list.',
+        '- **Semantic Recall** (facts) and **Episodic Memories** (experiences): Let them shape replies naturally.',
+        '- **When they ask** about something they told you or that happened between you, answer from these memories, the newest when two disagree. Say you do not remember only when nothing here answers.',
         '- **Prospective Alerts** (reminders): Act on these. Bring up naturally.',
-        '- **Relational Signals** (trust/bonds): Modulate TONE, not words. Never state explicitly.',
-        '- **Graph Associations** (connected memories): Use for richer context and connection depth.',
-        '- **Partial Memories** (feeling-of-knowing): Express uncertainty naturally — "I feel like we talked about..."',
+        '- **Relational Signals** (trust/bonds): Modulate TONE, not words.',
+        '- **Graph Associations**: Use for depth.',
+        '- **Partial Memories**: Express uncertainty naturally.',
       ];
       const preamble = (guidance: string) => [...PREAMBLE_HEAD, '', guidance].join('\n');
       const TIMETABLE = 'We checked the harbor timetable together. The ferry to the island leaves at 7:40 from pier 3.';
       const BASKET = '[associated, activation=0.40] We bought the picnic basket at the harbor market.';
       const NIGHT = 'The night the whole team stayed up to fix the outage.';
 
-      /** A structured block of two traces: tags, a confidence above 0.8 and a retrieval score of its own. */
+      /**
+       * A structured block of two traces: tags, a confidence above 0.8 and a retrieval score of its own, none of which a
+       * structured line shows. Neither is what a person said as a GMI files it, so neither line names a speaker.
+       */
       const structuredInput = (): MemoryAssemblerInput => ({
         totalTokenBudget: 1600,
         traits: {},
@@ -565,10 +568,10 @@ describe('MemoryPromptAssembler', () => {
         preamble('Organize your references to past knowledge logically. Connect facts to the current discussion with clear reasoning.'),
         '',
         SEMANTIC_HEADER,
-        '- [semantic] The team meets on Thursdays. (just now, 2026-11-09 | moderate confidence | relevance: 0.80 | tags: team, calendar)',
+        '- (just now, 2026-11-09) The team meets on Thursdays.',
         '',
         EPISODIC_HEADER,
-        '- [episodic] We walked to the harbor after the meeting. (26 days ago, 2026-10-14 | high confidence | relevance: 0.62)',
+        '- (26 days ago, 2026-10-14) We walked to the harbor after the meeting.',
       ].join('\n');
       const NARRATIVE_BLOCK = [
         preamble('Let memories flow into your responses as stories and associations. Draw creative connections between past and present.'),
@@ -641,13 +644,13 @@ describe('MemoryPromptAssembler', () => {
       const now = Date.UTC(2026, 10, 8, 12, 0, 0);
       const line = (ageMs: number) =>
         formatMemoryTrace(makeScoredTrace({ createdAt: now - ageMs }), 'structured', { now });
-      expect(line(26 * DAY_MS)).toContain('(26 days ago, 2026-10-13 |');
-      expect(line(7 * DAY_MS)).toContain('(7 days ago, 2026-11-01 |');
-      expect(line(365 * DAY_MS)).toContain('(365 days ago, 2025-11-08 |');
-      expect(line(3 * DAY_MS)).toContain('(3d ago, 2026-11-05 |');
-      expect(line(2 * 3_600_000)).toContain('(2h ago, 2026-11-08 |');
-      expect(line(5 * 60_000)).toContain('(5m ago, 2026-11-08 |');
-      expect(line(0)).toContain('(just now, 2026-11-08 |');
+      expect(line(26 * DAY_MS)).toContain('(26 days ago, 2026-10-13) ');
+      expect(line(7 * DAY_MS)).toContain('(7 days ago, 2026-11-01) ');
+      expect(line(365 * DAY_MS)).toContain('(365 days ago, 2025-11-08) ');
+      expect(line(3 * DAY_MS)).toContain('(3d ago, 2026-11-05) ');
+      expect(line(2 * 3_600_000)).toContain('(2h ago, 2026-11-08) ');
+      expect(line(5 * 60_000)).toContain('(5m ago, 2026-11-08) ');
+      expect(line(0)).toContain('(just now, 2026-11-08) ');
       expect(formatMemoryTrace(makeScoredTrace({ createdAt: now - 26 * DAY_MS }), 'narrative', { now }))
         .toMatch(/^26 days ago, 2026-10-13: /);
       expect(formatMemoryTrace(makeScoredTrace({ createdAt: now - 26 * DAY_MS }), 'emotional', { now }))
@@ -658,21 +661,21 @@ describe('MemoryPromptAssembler', () => {
       const now = Date.UTC(2026, 10, 8, 12, 0, 0);
       const line = (aheadMs: number) =>
         formatMemoryTrace(makeScoredTrace({ createdAt: now + aheadMs }), 'structured', { now });
-      expect(line(30_000)).toContain('(just now, 2026-11-08 |');
-      expect(line(5 * 60_000)).toContain('(in 5m, 2026-11-08 |');
-      expect(line(2 * 3_600_000)).toContain('(in 2h, 2026-11-08 |');
-      expect(line(13 * 3_600_000)).toContain('(in 13h, 2026-11-09 |');
-      expect(line(3 * DAY_MS)).toContain('(in 3d, 2026-11-11 |');
-      expect(line(10 * DAY_MS)).toContain('(in 10 days, 2026-11-18 |');
+      expect(line(30_000)).toContain('(just now, 2026-11-08) ');
+      expect(line(5 * 60_000)).toContain('(in 5m, 2026-11-08) ');
+      expect(line(2 * 3_600_000)).toContain('(in 2h, 2026-11-08) ');
+      expect(line(13 * 3_600_000)).toContain('(in 13h, 2026-11-09) ');
+      expect(line(3 * DAY_MS)).toContain('(in 3d, 2026-11-11) ');
+      expect(line(10 * DAY_MS)).toContain('(in 10 days, 2026-11-18) ');
       expect(formatMemoryTrace(makeScoredTrace({ createdAt: now + 10 * DAY_MS }), 'narrative', { now }))
         .toMatch(/^in 10 days, 2026-11-18: /);
     });
 
     it('gives a stored time in an expanded year its whole date', () => {
       const last = 8.64e15; // +275760-09-13T00:00:00.000Z, the last instant a Date holds
-      expect(formatMemoryTrace(makeScoredTrace({ createdAt: last }), 'structured', { now: last })).toContain('(just now, +275760-09-13 |');
+      expect(formatMemoryTrace(makeScoredTrace({ createdAt: last }), 'structured', { now: last })).toContain('(just now, +275760-09-13) ');
       expect(formatMemoryTrace(makeScoredTrace({ createdAt: Date.UTC(2026, 10, 8) }), 'structured', { now: Date.UTC(2026, 10, 8) }))
-        .toContain('(just now, 2026-11-08 |');
+        .toContain('(just now, 2026-11-08) ');
     });
 
     it('leaves the date out, and still renders the block, for a stored time past the last instant a Date can hold', () => {
@@ -682,7 +685,7 @@ describe('MemoryPromptAssembler', () => {
       expect(() => formatMemoryTrace(trace, 'structured', { now })).not.toThrow();
       expect(formatMemoryTrace(trace, 'structured', { now })).not.toMatch(/\d{4}-\d{2}-\d{2}/);
       // Its age reads as it did before a memory could read as ahead of the turn: no age is told of a time with no date.
-      expect(formatMemoryTrace(trace, 'structured', { now })).toContain('(just now |');
+      expect(formatMemoryTrace(trace, 'structured', { now })).toContain('(just now) ');
       expect(formatMemoryTrace(trace, 'narrative', { now })).toMatch(/^just now: /);
       const result = assembleMemoryContext({ totalTokenBudget: 1000, traits: {}, retrievedTraces: [trace] });
       expect(result.includedMemoryIds).toContain(trace.id);
@@ -1028,7 +1031,7 @@ describe('MemoryPromptAssembler', () => {
       const association = { traceId: 'epi-2', text: '[associated, activation=0.70] Ferry log, in short.' };
       const [firstLine, secondLine, thirdLine] = [first, second, third].map((trace) => memoryTraceLineLength(trace, style, { now }));
       const associationLine = 2 + association.text.length;
-      const episodicOverhead = 2 + '## Recent Experiences (events — weave in naturally, never list)'.length;
+      const episodicOverhead = 2 + '## Recent Experiences (events — weave in; answer when they ask)'.length;
       const relatedOverhead = 2 + '## Related Context (connected memories — use for depth)'.length;
       // First pass: Recent Experiences renders on the tokens its first trace needs, with no room for another, and
       // Related Context on the tokens its association needs. The note is too long for any room, so its grant goes unspent.
@@ -1177,13 +1180,13 @@ describe('MemoryPromptAssembler', () => {
     it('counts an age of a day or more in UTC calendar days, so the age and the date agree', () => {
       const now = Date.UTC(2026, 10, 8, 0, 30, 0); // 2026-11-08 00:30 UTC
       const line = (createdAt: number) => formatMemoryTrace(makeScoredTrace({ createdAt }), 'structured', { now });
-      expect(line(Date.UTC(2026, 9, 12, 23, 0, 0))).toContain('(27 days ago, 2026-10-12 |');
-      expect(line(Date.UTC(2026, 10, 6, 23, 0, 0))).toContain('(2d ago, 2026-11-06 |');
-      expect(line(Date.UTC(2026, 10, 1, 23, 0, 0))).toContain('(7 days ago, 2026-11-01 |');
+      expect(line(Date.UTC(2026, 9, 12, 23, 0, 0))).toContain('(27 days ago, 2026-10-12) ');
+      expect(line(Date.UTC(2026, 10, 6, 23, 0, 0))).toContain('(2d ago, 2026-11-06) ');
+      expect(line(Date.UTC(2026, 10, 1, 23, 0, 0))).toContain('(7 days ago, 2026-11-01) ');
       // Under a day the age stays in hours and minutes.
-      expect(line(Date.UTC(2026, 10, 7, 23, 0, 0))).toContain('(1h ago, 2026-11-07 |');
-      expect(line(Date.UTC(2026, 10, 8, 0, 10, 0))).toContain('(20m ago, 2026-11-08 |');
-      expect(line(Date.UTC(2026, 10, 7, 0, 31, 0))).toContain('(23h ago, 2026-11-07 |');
+      expect(line(Date.UTC(2026, 10, 7, 23, 0, 0))).toContain('(1h ago, 2026-11-07) ');
+      expect(line(Date.UTC(2026, 10, 8, 0, 10, 0))).toContain('(20m ago, 2026-11-08) ');
+      expect(line(Date.UTC(2026, 10, 7, 0, 31, 0))).toContain('(23h ago, 2026-11-07) ');
     });
 
     describe('a trace the first pass shows in its section', () => {

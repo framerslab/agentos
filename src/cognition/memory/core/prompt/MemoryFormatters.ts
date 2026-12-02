@@ -3,9 +3,22 @@
  *
  * Formats MemoryTrace objects into text appropriate for prompt injection,
  * with style adapted to the agent's personality:
- * - **structured** (high conscientiousness): bullet lists with metadata
+ * - **structured** (high conscientiousness): a bullet that holds the trace's
+ *   age and date, who said it, and its text, and nothing else:
+ *   `- (26 days ago, 2026-10-13) They said: <text>`. Versions through 0.21.7
+ *   wrote `- [episodic] <text> (<age>, <date> | <confidence> | relevance: 0.62 | tags: ...)`;
+ *   the type tag, the confidence label, the relevance figure and the tags are
+ *   no longer part of a line.
  * - **narrative** (high openness): flowing prose with associations
  * - **emotional** (high emotionality): includes emotional context annotations
+ *
+ * In every style a line says who said its text where the trace's provenance
+ * tells: {@link THEIR_WORDS_PREFIX} on what the person said (sourceType
+ * `user_statement` whose first tag is the role `user`, as a GMI's memory
+ * bridge files a turn's input) and, in the memory block,
+ * {@link OWN_WORDS_PREFIX} on the agent's own reply
+ * ({@link asShownInMemoryBlock}). Every other trace carries no label: the
+ * label is read, never guessed.
  *
  * A trace's content is rendered whole. Only a caller that passes
  * `maxChars` gets a shortened line: the content is cut at a word boundary so
@@ -58,6 +71,15 @@ export const MIN_CUT_CONTENT_CHARS = 40;
 /** Starts the content of a line that shows the agent's own earlier reply in the memory block. */
 export const OWN_WORDS_PREFIX = 'You said: ';
 
+/** Starts the text of a line that shows what the person said to the agent. */
+export const THEIR_WORDS_PREFIX = 'They said: ';
+
+/**
+ * The tag a GMI's memory bridge files the person's message under: its role, the first of the tags it stamps (the
+ * persona id and the user id follow).
+ */
+export const PERSON_STATEMENT_TAG = 'user';
+
 /**
  * The tag a GMI's memory bridge files each reply under: its role, the first of the tags it stamps (the persona id and
  * the user id follow).
@@ -69,7 +91,8 @@ export const OWN_REPLY_TAG = 'assistant';
  * and the tag {@link OWN_REPLY_TAG}, and earlier versions filed it the same way. The block shows such a trace as a past
  * exchange, never as a fact: an episodic trace whose content starts with {@link OWN_WORDS_PREFIX}. Every other trace is
  * returned as it is, an `agent_inference` trace without the tag (a conclusion a host filed itself) among them. The
- * trace in the store is not changed.
+ * trace in the store is not changed. What the person said is returned as it is too: its line gains
+ * {@link THEIR_WORDS_PREFIX} when it is rendered ({@link formatMemoryTrace}), and its content is not changed.
  */
 export function asShownInMemoryBlock<T extends MemoryTrace>(trace: T): T {
   if (trace.provenance?.sourceType !== 'agent_inference') return trace;
@@ -151,10 +174,17 @@ function when(trace: FormatTrace, now: number): string {
   return formatMemoryAge(trace.createdAt, now);
 }
 
-function confidenceLabel(confidence: number): string {
-  if (confidence > 0.8) return 'high confidence';
-  if (confidence > 0.5) return 'moderate confidence';
-  return 'low confidence';
+/**
+ * Who said `trace`'s text, as the start of its line's text: {@link THEIR_WORDS_PREFIX} on what the person said, and
+ * `''` on every other trace. It is read from the trace's provenance alone: sourceType `user_statement` and
+ * {@link PERSON_STATEMENT_TAG} as the first tag, which is how a GMI's memory bridge files a turn's input. A fact a host
+ * filed without the role tag, an observation, a consolidated or imported trace, an operator's note and a typed fact
+ * carry no label, so a line never says the person said what they did not. The agent's own reply carries its label in
+ * its content ({@link asShownInMemoryBlock}).
+ */
+function speakerLabel(trace: FormatTrace): string {
+  if (trace.provenance?.sourceType !== 'user_statement') return '';
+  return Array.isArray(trace.tags) && trace.tags[0] === PERSON_STATEMENT_TAG ? THEIR_WORDS_PREFIX : '';
 }
 
 function valenceEmoji(valence: number): string {
@@ -205,23 +235,16 @@ export function cutMemoryContent(content: string, maxChars: number): string {
 // Formatters (each renders the content it is given, whole)
 // ---------------------------------------------------------------------------
 
+/**
+ * The structured line: the trace's age and date, who said it, and its text. Its type, its stored confidence, its
+ * retrieval score and its tags are not part of the line.
+ */
 function formatStructured(trace: FormatTrace, content: string, now: number): string {
-  const parts = [`- [${trace.type}]`, content];
-
-  const meta: string[] = [];
-  meta.push(when(trace, now));
-  meta.push(confidenceLabel(trace.provenance.confidence));
-  meta.push(`relevance: ${(trace.retrievalScore ?? trace.provenance.confidence).toFixed(2)}`);
-  if (trace.tags.length > 0) {
-    meta.push(`tags: ${trace.tags.slice(0, 3).join(', ')}`);
-  }
-
-  parts.push(`(${meta.join(' | ')})`);
-  return parts.join(' ');
+  return `- (${when(trace, now)}) ${speakerLabel(trace)}${content}`;
 }
 
 function formatNarrative(trace: FormatTrace, content: string, now: number): string {
-  let text = `${when(trace, now)}: ${content}`;
+  let text = `${when(trace, now)}: ${speakerLabel(trace)}${content}`;
   if (trace.associatedTraceIds.length > 0) {
     text += ` [linked to ${trace.associatedTraceIds.length} other memories]`;
   }
@@ -235,7 +258,7 @@ function formatEmotional(trace: FormatTrace, content: string, now: number): stri
   const emoji = valenceEmoji(trace.emotionalContext.valence);
   const intensity = trace.emotionalContext.intensity;
 
-  let text = `${emoji} ${when(trace, now)}: ${content}`;
+  let text = `${emoji} ${when(trace, now)}: ${speakerLabel(trace)}${content}`;
   if (intensity > 0.6) {
     text += ` [strongly felt, mood: ${trace.emotionalContext.gmiMood}]`;
   } else if (intensity > 0.3) {
@@ -262,7 +285,8 @@ function render(trace: FormatTrace, style: FormattingStyle, content: string, now
 
 /**
  * The length, in characters, of the line {@link formatMemoryTrace} renders for
- * a trace whole, without building it.
+ * a trace whole, without building it. The speaker label of a line that has
+ * one is counted.
  */
 export function memoryTraceLineLength(
   trace: FormatTrace,
@@ -274,6 +298,12 @@ export function memoryTraceLineLength(
 
 /**
  * Format a single memory trace according to the given style.
+ *
+ * The structured line is `- (<age>, <date>) <text>`; versions through 0.21.7
+ * wrote `- [<type>] <text> (<age>, <date> | <confidence> | relevance: <score> | tags: <tags>)`.
+ * In every style the text of what the person said (sourceType
+ * `user_statement` whose first tag is {@link PERSON_STATEMENT_TAG}) starts
+ * with {@link THEIR_WORDS_PREFIX}; no other trace gains a label here.
  *
  * Without `options.maxChars` the line carries the trace's whole content,
  * however long. Versions through 0.15.120 cut the content to about 300

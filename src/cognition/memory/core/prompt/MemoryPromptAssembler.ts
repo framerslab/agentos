@@ -40,7 +40,15 @@
  * agent's own earlier reply: a GMI files each reply so. The block shows it as
  * a past exchange in the agent's words, never as a fact: as an episodic trace
  * whose content starts `You said: `, in Recent Experiences (in a hybrid block,
- * the one recall section), and the same way as the involuntary memory.
+ * the one recall section), and the same way as the involuntary memory. The
+ * line of what the person said (sourceType `user_statement` whose first tag
+ * is the role `user`) starts its text `They said: `; no other line carries a
+ * speaker.
+ *
+ * The preamble says how to use each kind of memory, and when to answer from
+ * memory: when the person asks about something they told the agent or that
+ * happened between them. Neither it nor a section header forbids listing or
+ * naming a memory.
  *
  * @module agentos/memory/prompt/MemoryPromptAssembler
  */
@@ -108,9 +116,17 @@ function selectFormattingStyle(traits: HexacoTraits): FormattingStyle {
  * each memory type differently in its response.
  *
  * This preamble is critical for memory-aware behavior. Without it,
- * LLMs treat all memory sections as flat context and may announce
- * facts, list memories, or state relationships explicitly — all of
- * which feel unnatural.
+ * LLMs treat all memory sections as flat context.
+ *
+ * It holds one rule on answering from memory, written as a condition: when
+ * the person asks about something they told the agent or that happened
+ * between them, answer from the memories, the newest when two disagree, and
+ * say you do not remember only when nothing there answers. On every other
+ * turn the memories shape the reply. Through 0.21.7 the preamble said "Don't
+ * announce" and "Never list" instead, words that also covered a turn in which
+ * the person asks for what they told the agent. With the rule the preamble is
+ * no longer than it was: 188 tokens of four characters in the structured
+ * style, 189 in the narrative, 193 in the emotional.
  *
  * Personality variants add style-specific guidance:
  * - Structured (high conscientiousness): logical, organized references
@@ -133,12 +149,12 @@ function buildMemoryPreamble(traits: HexacoTraits): string {
   return `## How To Use Your Memories
 
 - **Working Memory**: Reference directly — this is your active context.
-- **Semantic Recall** (facts): Background truth. Don't announce — let it shape responses naturally.
-- **Episodic Memories** (experiences): Weave in naturally. Never list.
+- **Semantic Recall** (facts) and **Episodic Memories** (experiences): Let them shape replies naturally.
+- **When they ask** about something they told you or that happened between you, answer from these memories, the newest when two disagree. Say you do not remember only when nothing here answers.
 - **Prospective Alerts** (reminders): Act on these. Bring up naturally.
-- **Relational Signals** (trust/bonds): Modulate TONE, not words. Never state explicitly.
-- **Graph Associations** (connected memories): Use for richer context and connection depth.
-- **Partial Memories** (feeling-of-knowing): Express uncertainty naturally — "I feel like we talked about..."
+- **Relational Signals** (trust/bonds): Modulate TONE, not words.
+- **Graph Associations**: Use for depth.
+- **Partial Memories**: Express uncertainty naturally.
 ${styleGuidance}`;
 }
 
@@ -176,7 +192,8 @@ export interface MemoryAssemblerInput {
   /**
    * Scored semantic/episodic traces from retrieval. Episodic traces are shown in Recent Experiences, the others in
    * Relevant Memories; a trace with sourceType `agent_inference` and the tag `assistant` (the agent's own reply) is
-   * shown as an episodic one whose content starts `You said: `.
+   * shown as an episodic one whose content starts `You said: `, and the line of a trace with sourceType
+   * `user_statement` whose first tag is `user` (what the person said) starts its text `They said: `.
    */
   retrievedTraces?: ScoredMemoryTrace[];
   /**
@@ -260,18 +277,24 @@ export const MEMORY_BUDGET_SPILL_ORDER: readonly Exclude<keyof MemoryBudgetAlloc
   'observationNotes',
 ];
 
+/**
+ * The heading of each section. Code and hosts find the block and its sections by the names (`## Relevant Memories`,
+ * `## Recent Experiences`), which never change; the words in parentheses are guidance to the model. Through 0.21.7 the
+ * recall headings read "don't announce" and "never list"; they say to answer from the memories when the person asks
+ * instead, each at the length it had, so a block's budget arithmetic is what it was.
+ */
 const HEADERS: Record<SectionKey, string> = {
   persistentMemory: '## Persistent Memory\n',
   workingMemory: '## Active Context (in focus — reference directly)',
-  semanticRecall: "## Relevant Memories (facts — use as background truth, don't announce)",
-  recentEpisodic: '## Recent Experiences (events — weave in naturally, never list)',
+  semanticRecall: '## Relevant Memories (facts — use as background; answer when they ask)',
+  recentEpisodic: '## Recent Experiences (events — weave in; answer when they ask)',
   prospectiveAlerts: '## Reminders (act on these — bring up naturally)',
   graphAssociations: '## Related Context (connected memories — use for depth)',
   observationNotes: '## Observations',
 };
 
 /** The header of the one recall section a hybrid block shows in place of Relevant Memories and Recent Experiences. */
-const RECALL_HEADER = "## Relevant Memories (facts and past events, most relevant first — use as background, don't announce)";
+const RECALL_HEADER = '## Relevant Memories (facts and past events, most relevant first — for context; answer when they ask)';
 
 const PERSISTENT_TRUNCATED_MARKER = '\n<!-- truncated -->';
 const INVOLUNTARY_HEADER = '## Something This Reminds Me Of';
@@ -632,7 +655,9 @@ function renderInvoluntary(
  * starts `You said: `: in Recent Experiences, or in a hybrid block's one
  * recall section, and reported under the section that shows it. The
  * involuntary memory is shown the same way. Every other trace is shown as it
- * is, an `agent_inference` trace without the tag among them.
+ * is, an `agent_inference` trace without the tag among them; the line of what
+ * the person said (sourceType `user_statement` whose first tag is `user`)
+ * starts its text `They said: `, in its own section.
  */
 export function assembleMemoryContext(input: MemoryAssemblerInput): AssembledMemoryContext {
   return assemble(input, true);

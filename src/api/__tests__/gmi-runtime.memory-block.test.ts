@@ -413,7 +413,7 @@ describe("agent({ runtime: 'gmi' }) memory block in the model request", () => {
       await session.send('What did we write in the trail journal about the hiking day and the view?');
 
       const block = memoryBlockOf(s, places.length);
-      const hikes = sectionLines(block, EPISODIC_HEADER).filter((line) => line.startsWith('- [episodic]') && line.includes('Hiking day'));
+      const hikes = sectionLines(block, EPISODIC_HEADER).filter((line) => line.startsWith('- (') && line.includes('Hiking day'));
       // A fixed 25% share of the block held three or four of these; the share the empty sections leave now reaches them.
       expect(hikes.length).toBeGreaterThan(6);
       expect(tokensOf(block)).toBeLessThanOrEqual(1600);

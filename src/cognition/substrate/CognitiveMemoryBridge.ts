@@ -197,9 +197,13 @@ export interface CognitiveMemoryEncodeOptions {
 
 
 /**
- * `text`, a memory block, with `tag` left out of each tag list its structured lines show (`| tags: a, b, c)`). A turn
- * that sends the model no user id shows the user's id among no recalled trace's tags, a trace an earlier turn or an
- * earlier release tagged with it included. A list that held `tag` alone goes with it; the stored traces are unchanged.
+ * `text`, a memory block, with `tag` left out of each tag list its lines show (`| tags: a, b, c)`). A turn that sends
+ * the model no user id shows the user's id among no recalled trace's tags, a trace an earlier turn or an earlier
+ * release tagged with it included. A list that held `tag` alone goes with it; the stored traces are unchanged.
+ *
+ * The block the library's own assembler renders has no such list: its structured line carried up to three tags
+ * through 0.21.7 and carries none now, so this returns that block as it is. A block from a memory manager of a host's
+ * own may still show tags this way, and this keeps the id out of it.
  *
  * @internal
  */
@@ -316,9 +320,11 @@ export class CognitiveMemoryBridge {
    *
    * Tags include the message role, active persona ID, current user ID (none on
    * a turn that sends the model no user id), and the task domain. Falsy or
-   * whitespace-only values are filtered out. The
+   * whitespace-only values are filtered out. The role is the first tag. The
    * memory block reads the role tag 'assistant' on a trace with sourceType
-   * 'agent_inference' as the agent's own earlier reply.
+   * 'agent_inference' as the agent's own earlier reply, and the role tag
+   * 'user', the first tag, on a trace with sourceType 'user_statement' as
+   * what the person said.
    *
    * @param role - The conversational role producing the content.
    * @returns A unique array of non-empty tag strings.
@@ -328,7 +334,8 @@ export class CognitiveMemoryBridge {
     const tags = [
       role,
       this.getPersonaId(),
-      // The memory block shows a trace's tags to the model: a turn that sends it no user id tags nothing with one.
+      // A memory block's lines showed a trace's tags to the model through 0.21.7, and a memory manager of a host's own
+      // may still show them: a turn that sends the model no user id tags nothing with one.
       this.withholdsUserId() ? undefined : userCtx?.userId,
       (userCtx as any)?.domain,
     ].filter((value): value is string => typeof value === 'string' && value.trim().length > 0);
@@ -735,7 +742,10 @@ export class CognitiveMemoryBridge {
    * Syncs a full turn's input and output into cognitive memory.
    *
    * - User input (TEXT or MULTIMODAL_CONTENT) is encoded as an episodic
-   *   memory with sourceType 'user_statement'.
+   *   memory with sourceType 'user_statement', under the tags
+   *   {@link CognitiveMemoryBridge.buildTags} gives the role 'user'. A later
+   *   turn's memory block starts the text of its line "They said: ", read
+   *   from the sourceType and the 'user' tag, the first of them.
    * - The assistant's response text is encoded as a semantic memory with
    *   sourceType 'agent_inference', under the tags
    *   {@link CognitiveMemoryBridge.buildTags} gives the role 'assistant'. A
