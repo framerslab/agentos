@@ -334,7 +334,7 @@ export class RecallPipeline {
 
     const fuseStarted = performance.now();
     // A trace the dense leg returned keeps its cognitive score; one only the other legs found is scored by the store
-    // with similarity 0, so its line shows a relevance and never a rank-fusion score.
+    // with similarity 0, so its retrievalScore is a cognitive score and never a rank-fusion score.
     const byDense = new Map(dense.traces.map((trace) => [trace.id, trace]));
     const others = new Map<string, MemoryTrace>();
     for (const trace of [...words.traces, ...recent.traces]) if (!byDense.has(trace.id)) others.set(trace.id, trace);
