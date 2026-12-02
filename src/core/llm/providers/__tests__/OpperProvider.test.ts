@@ -82,6 +82,27 @@ describe('OpperProvider initialization', () => {
     expect(sent()).toEqual([{ url: `${BASE}/models`, method: 'GET', authorization: `Bearer ${KEY}`, body: undefined }]);
   });
 
+  it('is not ready after a later initialize whose key Opper rejects, as its delegate is not', async () => {
+    const provider = await started();
+    expect(provider.isInitialized).toBe(true);
+    fetchMock.mockResolvedValueOnce(json({ error: { message: 'Invalid API key' } }, 401));
+
+    await expect(provider.initialize({ apiKey: 'opper-revoked-key' })).rejects.toThrow();
+
+    expect(provider.isInitialized).toBe(false);
+    expect(sent()[0]).toMatchObject({ url: `${BASE}/models`, method: 'GET', authorization: 'Bearer opper-revoked-key' });
+  });
+
+  it('is ready again after a later initialize succeeds', async () => {
+    const provider = await started();
+    fetchMock.mockResolvedValueOnce(json({ error: { message: 'Invalid API key' } }, 401));
+    await expect(provider.initialize({ apiKey: 'opper-revoked-key' })).rejects.toThrow();
+
+    await provider.initialize({ apiKey: KEY });
+
+    expect(provider.isInitialized).toBe(true);
+  });
+
   it('is built by the provider manager for the provider id "opper"', async () => {
     const manager = new AIModelProviderManager();
     await manager.initialize({

@@ -152,7 +152,10 @@ export class OpperProvider implements IProvider {
   /**
    * Initializes the provider by configuring the underlying OpenAI delegate
    * with Opper's base URL and the caller's API key. The delegate lists the
-   * models at `GET /models` to check the key, as it does for OpenAI.
+   * models at `GET /models` to check the key, as it does for OpenAI. This
+   * provider is ready exactly when its delegate is: an initialize that fails
+   * after an earlier one succeeded leaves it not ready, as it leaves the
+   * delegate.
    *
    * @param {OpperProviderConfig} config - Opper-specific configuration.
    * @returns {Promise<void>}
@@ -165,20 +168,24 @@ export class OpperProvider implements IProvider {
 
     this.defaultModelId = config.defaultModelId ?? OPPER_DEFAULT_MODEL;
 
-    await this.delegate.initialize({
-      apiKey: config.apiKey,
-      baseURL: config.baseURL ?? OPPER_DEFAULT_BASE_URL,
-      // The default model stays on this wrapper and is not passed on. With a
-      // default, OpenAIProvider's health check asks for `GET /models/{id}`,
-      // a route Opper's API does not have (it answers 404); without one, the
-      // check lists the models at `GET /models`, which it serves.
-      requestTimeout: config.requestTimeout ?? 60000,
-      // The host's pool options reach the delegate's pool, with this provider's own strategy variable: the strategy
-      // is always given, so the delegate never reads AGENTOS_KEY_POOL_STRATEGY_OPENAI, which names OpenAI's keys.
-      keyPool: { ...config.keyPool, strategy: config.keyPool?.strategy ?? keyPoolStrategyFromEnv('opper').strategy ?? 'round-robin' },
-    });
-
-    this.isInitialized = true;
+    try {
+      await this.delegate.initialize({
+        apiKey: config.apiKey,
+        baseURL: config.baseURL ?? OPPER_DEFAULT_BASE_URL,
+        // The default model stays on this wrapper and is not passed on. With a
+        // default, OpenAIProvider's health check asks for `GET /models/{id}`,
+        // a route Opper's API does not have (it answers 404); without one, the
+        // check lists the models at `GET /models`, which it serves.
+        requestTimeout: config.requestTimeout ?? 60000,
+        // The host's pool options reach the delegate's pool, with this provider's own strategy variable: the strategy
+        // is always given, so the delegate never reads AGENTOS_KEY_POOL_STRATEGY_OPENAI, which names OpenAI's keys.
+        keyPool: { ...config.keyPool, strategy: config.keyPool?.strategy ?? keyPoolStrategyFromEnv('opper').strategy ?? 'round-robin' },
+      });
+    } finally {
+      // The delegate clears its own flag when its model listing fails and keeps it when it refuses the config before
+      // touching its state, so following it reports what the delegate will serve.
+      this.isInitialized = this.delegate.isInitialized;
+    }
   }
 
   /** @inheritdoc */
