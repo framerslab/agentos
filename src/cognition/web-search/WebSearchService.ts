@@ -15,55 +15,56 @@ import { semanticDedup } from './dedup';
 import type { ILogger } from '../../core/logging/ILogger';
 import { createLogger } from '../../core/logging/loggerFactory';
 
-/** The most of a rejection's message a log line carries. */
-const MAX_ERROR_CHARS = 200;
-
 /** An error's name: letters and digits, as `SyntaxError` or `TimeoutError`. */
 const ERROR_NAME = /^[A-Za-z][A-Za-z0-9]{0,39}$/;
 /** A system or runtime error code: capitals, digits and underscores, as `ECONNRESET` or `UND_ERR_CONNECT_TIMEOUT`. */
 const ERROR_CODE = /^[A-Z][A-Z0-9_]{1,39}$/;
+/** The bundled providers' error form, `Tavily search failed (401): <body>`, from the start of the message. */
+const PROVIDER_FAILURE = /^[A-Za-z][A-Za-z0-9 ._-]{0,39} search failed \((\d{3})\)(?::|$)/;
 
 /** `value` when it is a string `pattern` matches, else undefined. */
 function matching(value: unknown, pattern: RegExp): string | undefined {
   return typeof value === 'string' && pattern.test(value) ? value : undefined;
 }
 
-/**
- * A rejection's kind, for a message that names no status: the error's name, and its code or its cause's code where one
- * is set (`TypeError (ECONNRESET)`). The message itself is left out, since it can quote an answer's body: a JSON parse
- * error does. A reason that is not an object is written as `non-error rejection`.
- */
-function rejectionKind(reason: unknown): string {
-  if (typeof reason !== 'object' || reason === null) return 'non-error rejection';
-  try {
-    const { name, code, cause } = reason as { name?: unknown; code?: unknown; cause?: unknown };
-    const causeCode = typeof cause === 'object' && cause !== null ? (cause as { code?: unknown }).code : undefined;
-    const kind = matching(name, ERROR_NAME) ?? 'Error';
-    const errorCode = matching(code, ERROR_CODE) ?? matching(causeCode, ERROR_CODE);
-    return errorCode ? `${kind} (${errorCode})` : kind;
-  } catch {
-    return 'unprintable rejection';
-  }
+/** `value` when it is a whole number in the HTTP status range, else undefined. */
+function httpStatus(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 100 && value <= 599 ? value : undefined;
 }
 
 /**
- * A rejection's message for a log line. A message that names an HTTP status (`Tavily search failed (401): <body>`) is
- * kept up to the status, so the answer's body is dropped; the query as given is written as `[query]`, and the text is
- * cut at {@link MAX_ERROR_CHARS}. A message that names no status is replaced by the error's kind ({@link rejectionKind}),
- * and a reason that cannot be read by a fixed word.
+ * What a log line says of a rejection, with no text copied from its message, since a message can quote an answer's
+ * body (the bundled providers append it, and a JSON parse error of a malformed body repeats it) or the query:
+ *
+ * - `error`: the error's name, and its code or its cause's code where one is set (`TypeError (ECONNRESET)`);
+ *   `non-error rejection` for a reason that is not an Error, `unprintable rejection` for one that cannot be read.
+ * - `status`: a numeric `status` or `statusCode` field on the error, else the status of the bundled providers' form
+ *   `<name> search failed (<status>)` at the start of the message; a number elsewhere in a message is not a status.
  */
-function describeRejection(reason: unknown, query: string): string {
-  let text: string;
+function describeRejection(reason: unknown): { error: string; status?: number } {
+  if (typeof reason !== 'object' || reason === null) return { error: 'non-error rejection' };
+  let error: string;
   try {
-    text = reason instanceof Error ? String(reason.message) : String(reason);
+    const { name, code, cause } = reason as { name?: unknown; code?: unknown; cause?: unknown };
+    const causeCode = typeof cause === 'object' && cause !== null ? (cause as { code?: unknown }).code : undefined;
+    const kind = matching(name, ERROR_NAME) ?? (reason instanceof Error ? 'Error' : 'non-error rejection');
+    const errorCode = matching(code, ERROR_CODE) ?? matching(causeCode, ERROR_CODE);
+    error = errorCode ? `${kind} (${errorCode})` : kind;
   } catch {
-    return 'unprintable rejection';
+    return { error: 'unprintable rejection' };
   }
-  const status = /\(\d{3}\)/.exec(text);
-  if (!status) return rejectionKind(reason);
-  text = text.slice(0, status.index + status[0].length);
-  if (query.trim() !== '') text = text.split(query).join('[query]');
-  return text.length > MAX_ERROR_CHARS ? `${text.slice(0, MAX_ERROR_CHARS)}...` : text;
+  let status: number | undefined;
+  try {
+    const fields = reason as { status?: unknown; statusCode?: unknown; message?: unknown };
+    status = httpStatus(fields.status) ?? httpStatus(fields.statusCode);
+    if (status === undefined && reason instanceof Error && typeof fields.message === 'string') {
+      const form = PROVIDER_FAILURE.exec(fields.message);
+      if (form) status = Number(form[1]);
+    }
+  } catch {
+    // A status that cannot be read is left out; the kind is still written.
+  }
+  return status === undefined ? { error } : { error, status };
 }
 
 export class WebSearchService {
@@ -115,7 +116,7 @@ export class WebSearchService {
       available.map((p) => p.search(query))
     );
 
-    // ── A provider whose search rejected is left out, with one line naming it and its error, never the query ──
+    // ── A provider whose search rejected is left out, with one line naming it, its error's kind and its status ──
     const answered = settled.filter((outcome) => outcome.status === 'fulfilled').length;
     for (let i = 0; i < available.length; i++) {
       const outcome = settled[i];
@@ -123,7 +124,7 @@ export class WebSearchService {
       try {
         this.logger.warn('web_search.provider_failed', {
           providerId: available[i].providerId,
-          error: describeRejection(outcome.reason, query),
+          ...describeRejection(outcome.reason),
           answered,
           providers: available.length,
         });
