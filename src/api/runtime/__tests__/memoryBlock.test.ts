@@ -111,9 +111,9 @@ describe('memory block: ages count days and carry the date', () => {
 
       const out = await mem.manager.assembleForPrompt('when did we take the harbor ferry to the island', 1600, neutral);
 
-      expect(out.contextText).toMatch(/booked the harbor ferry tickets[^\n]*26 days ago, 2026-10-13/);
-      expect(out.contextText).toMatch(/first time[^\n]*365 days ago, 2025-11-08/);
-      expect(out.contextText).toMatch(/ferry times to the island[^\n]*3d ago, 2026-11-05/);
+      expect(out.contextText).toMatch(/\(26 days ago, 2026-10-13\)[^\n]*booked the harbor ferry tickets/);
+      expect(out.contextText).toMatch(/\(365 days ago, 2025-11-08\)[^\n]*first time/);
+      expect(out.contextText).toMatch(/\(3d ago, 2026-11-05\)[^\n]*ferry times to the island/);
       expect(out.contextText).not.toMatch(/\dw ago/);
     } finally {
       await mem.close();

@@ -95,7 +95,7 @@ type Recall = { budget?: { totalTokens?: number }; capture?: 'off' | 'metadata' 
 const EARLIER_DEFAULTS: Recall = { retrieval: 'dense', rerank: 'none', budget: { totalTokens: 1600 } };
 /**
  * An agent whose sessions share cognitive memory (no mechanisms) that embeds through OpenAI, with the given recall
- * setting. Named, so its persona id, which each memory line's tags carry, is the same for every agent built here.
+ * setting. Named, so its persona id is the same for every agent built here.
  */
 const withRecall = (apiKey: string, recall?: Recall, extra: Partial<AgentOptions> = {}) =>
   agent({
@@ -725,7 +725,8 @@ describe("agent({ runtime: 'gmi' }) earlier history beside what a request carrie
       const beside = besideOf(s, call);
       expect(beside).toEqual(first);
       const block = memoryBlockOf(s, call);
-      expect(tokensOf(block), 'the memory block').toBeGreaterThan(1_000);
+      // The block holds every memory the recall returned: about 1,000 tokens of lines that show an age, a date and a text.
+      expect(tokensOf(block), 'the memory block').toBeGreaterThan(900);
       const kept = request.messages.map(textOf).filter((text) => text.startsWith('Earlier crossing log')).length;
       // The request the model received fits its context: each text it carries, and what travels beside them, by
       // PromptEngine's estimate.
@@ -791,7 +792,7 @@ describe("agent({ runtime: 'gmi' }) memory budget on a response-schema turn of a
       expect(budget.fixedPromptTokens).toBeLessThan(toolTokens);
       expect(budget.fixedPromptTokens).toBeGreaterThanOrEqual(engineTokensOf(systemTextOf(request.messages)) + engineTokensOf(question) + beside.payload);
       const block = memoryBlockOf(s, call);
-      expect(tokensOf(block)).toBeGreaterThan(1_000);
+      expect(tokensOf(block)).toBeGreaterThan(900);
       expect(tokensOf(block)).toBeLessThanOrEqual(budget.effective);
       const texts = request.messages.flatMap(textPartsOf).reduce((sum, text) => sum + engineTokensOf(text), 0);
       expect(texts + beside.payload, `the request: ${texts} tokens of text and a schema payload of ${beside.payload}`).toBeLessThanOrEqual(WINDOW);

@@ -226,7 +226,7 @@ async function askAfterRestart(db: OpenStore, recall: MemoryRecallConfig | undef
     // Typed as a host writes it: no cast on the memory option or its recall setting.
     const memory: MemoryConfig = { embedding: { provider: 'openai' }, store: await db.store(), ...(recall ? { recall } : {}) };
     // The memory config whole under cognition.memory, and durable memory's key under learning. Named, so the persona
-    // id each memory line's tags carry is the same for every agent built here.
+    // id is the same for every agent built here.
     return agent({
       runtime: 'gmi',
       name: 'Shed',

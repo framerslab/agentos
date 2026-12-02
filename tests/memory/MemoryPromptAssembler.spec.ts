@@ -746,7 +746,9 @@ describe('MemoryPromptAssembler', () => {
         totalTokenBudget: 600,
         traits: { conscientiousness: 0.9 },
         workingMemoryText: wordsText(3000),
-        retrievedTraces: many('semantic', 20, 400),
+        // Lines of about 490 characters: two fit Relevant Memories' room in the first pass, a third only with the grant
+        // working memory leaves unspent.
+        retrievedTraces: many('semantic', 20, 460),
       };
       const result = assembleMemoryContext(input);
       expect(result.contextText).not.toContain('## Active Context');
@@ -1672,7 +1674,8 @@ describe("the memory block's rule on answering from memory, and its lean line", 
     '- **When they ask** about something they told you or that happened between you, answer from these memories, the newest when two disagree. Say you do not remember only when nothing here answers.';
   /**
    * The preamble's size in each style before it held the rule, by the assembler's estimate (about four characters a
-   * token): the most the preamble with the rule may take.
+   * token): the most the preamble with the rule may take. Measured on the preamble through 0.21.7, its seven guidance
+   * lines and each style's closing line: 752, 755 and 771 characters (`Math.ceil(chars / 4)`).
    */
   const PREAMBLE_TOKENS_BEFORE_THE_RULE = { structured: 188, narrative: 189, emotional: 193 } as const;
   const FORBIDS_LISTING = /never list/i;

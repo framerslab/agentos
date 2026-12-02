@@ -383,9 +383,9 @@ describe("agent({ runtime: 'gmi' }) memory block in the model request", () => {
       await session.send('When did we take the harbor ferry to the island?');
 
       const block = memoryBlockOf(s, 3);
-      expect(block).toMatch(/first time[^\n]*365 days ago, 2025-11-08/);
-      expect(block).toMatch(/booked the harbor ferry tickets[^\n]*26 days ago, 2026-10-13/);
-      expect(block).toMatch(/ferry times to the island[^\n]*3d ago, 2026-11-05/);
+      expect(block).toMatch(/\(365 days ago, 2025-11-08\)[^\n]*first time/);
+      expect(block).toMatch(/\(26 days ago, 2026-10-13\)[^\n]*booked the harbor ferry tickets/);
+      expect(block).toMatch(/\(3d ago, 2026-11-05\)[^\n]*ferry times to the island/);
       expect(block).not.toMatch(/\dw ago/);
     } finally {
       await a.close();
@@ -509,10 +509,18 @@ describe("agent({ runtime: 'gmi' }) memory block in the model request", () => {
         }
         expect(tokensOf(assembled), label).toBeLessThanOrEqual(1600);
         if (assembled !== firstPass) {
-          // The second pass placed something the first pass did not, and it reached the model too.
-          const placed = new Set([...firstSections.values()].flat());
+          // The second pass placed something the first pass did not, and it reached the model too. Lines are counted,
+          // not only compared: the agent's replies ("You said: Noted.") filed in one minute read the same.
+          const placed = new Map<string, number>();
+          for (const [header, lines] of firstSections) {
+            for (const line of lines) placed.set(`${header}\n${line}`, (placed.get(`${header}\n${line}`) ?? 0) + 1);
+          }
           const added = [...blockSections(assembled).entries()].flatMap(([header, lines]) =>
-            lines.filter((line) => !placed.has(line)).map((line) => ({ header, line })),
+            lines.filter((line) => {
+              const left = placed.get(`${header}\n${line}`) ?? 0;
+              if (left > 0) placed.set(`${header}\n${line}`, left - 1);
+              return left === 0;
+            }).map((line) => ({ header, line })),
           );
           expect(added.length, `${label}: lines the second pass added`).toBeGreaterThan(0);
           for (const { header, line } of added) {
@@ -746,10 +754,10 @@ describe("agent({ runtime: 'gmi' }) memory block in the model request", () => {
       await session.send('When did we mail the kayak repair form to the outfitter?');
 
       const block = memoryBlockOf(s, 3);
-      expect(block).toMatch(/mailed the kayak repair form[^\n]*27 days ago, 2026-10-12/);
-      expect(block).toMatch(/called the outfitter[^\n]*2d ago, 2026-11-06/);
+      expect(block).toMatch(/\(27 days ago, 2026-10-12\)[^\n]*mailed the kayak repair form/);
+      expect(block).toMatch(/\(2d ago, 2026-11-06\)[^\n]*called the outfitter/);
       // Under a day the age stays in hours, whatever the date.
-      expect(block).toMatch(/kayak repair form arrived[^\n]*1h ago, 2026-11-07/);
+      expect(block).toMatch(/\(1h ago, 2026-11-07\)[^\n]*kayak repair form arrived/);
       expect(block).not.toMatch(/26 days ago|1d ago/);
     } finally {
       await a.close();
