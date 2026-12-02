@@ -87,20 +87,12 @@ import {
 } from '../HealthyProvider.js';
 import { VoicePipelineError } from '../VoicePipelineError.js';
 import { drawSpeechKey, readUpgradeRefusal, SpeechRequestError } from './speechKeyPool.js';
+import { probeElevenLabsKey, type ElevenLabsHealthProbeResult } from './elevenLabsHealthProbe.js';
 
 /** How long a socket has to open before the open is given up. */
 const CONNECT_TIMEOUT_MS = 8_000;
 /** How long the next segment waits for the late `isFinal` of a segment that timed out, and for the audio before it. */
 const STALE_FINAL_MS = 5_000;
-
-async function defaultElevenLabsTtsProbe(apiKey: string) {
-  const start = Date.now();
-  const res = await fetch('https://api.elevenlabs.io/v1/user', {
-    headers: { 'xi-api-key': apiKey },
-    signal: AbortSignal.timeout(1000),
-  });
-  return { ok: res.ok, status: res.status, latencyMs: Date.now() - start };
-}
 
 // ---------------------------------------------------------------------------
 // Configuration
@@ -140,7 +132,7 @@ export interface ElevenLabsStreamingTTSConfig {
   capabilities?: Partial<ProviderCapabilities>;
 
   /** Injectable health probe for tests. */
-  healthProbe?: (apiKey: string) => Promise<{ ok: boolean; status: number; latencyMs: number }>;
+  healthProbe?: (apiKey: string) => Promise<ElevenLabsHealthProbeResult>;
 }
 
 // ---------------------------------------------------------------------------
@@ -658,7 +650,7 @@ export class ElevenLabsStreamingTTS implements IStreamingTTS, HealthyProvider {
       latencyClass: 'realtime',
       ...(config.capabilities ?? {}),
     });
-    this.healthProbe = config.healthProbe ?? defaultElevenLabsTtsProbe;
+    this.healthProbe = config.healthProbe ?? probeElevenLabsKey;
   }
 
   async healthCheck(): Promise<HealthCheckResult> {
@@ -666,16 +658,21 @@ export class ElevenLabsStreamingTTS implements IStreamingTTS, HealthyProvider {
       return { ok: false, error: { class: 'auth', message: 'no api key available' } };
     }
     try {
-      const res = await this.healthProbe(drawSpeechKey(this.keyPool));
+      const key = drawSpeechKey(this.keyPool);
+      const at = Date.now();
+      const res = await this.healthProbe(key);
       if (res.ok) return { ok: true, latencyMs: res.latencyMs };
-      const classified = VoicePipelineError.classifyError(
-        new Error(`HTTP ${res.status}`),
-        { kind: 'tts', provider: this.providerId }
-      );
+      const message = `HTTP ${res.status}`;
+      const error = new SpeechRequestError(message, res.status, res.body ?? '', res.retryAfter);
+      error.markFailed(this.keyPool, key, at);
+      const classified = VoicePipelineError.classifyError(error, {
+        kind: 'tts',
+        provider: this.providerId,
+      });
       return {
         ok: false,
         latencyMs: res.latencyMs,
-        error: { class: classified.errorClass, message: `HTTP ${res.status}` },
+        error: { class: classified.errorClass, message },
       };
     } catch (err) {
       const classified = VoicePipelineError.classifyError(err, {

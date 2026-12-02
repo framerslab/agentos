@@ -42,15 +42,7 @@ import {
 } from '../HealthyProvider.js';
 import { VoicePipelineError } from '../VoicePipelineError.js';
 import { drawSpeechKey, SpeechRequestError } from './speechKeyPool.js';
-
-async function defaultElevenLabsProbe(apiKey: string) {
-  const start = Date.now();
-  const res = await fetch('https://api.elevenlabs.io/v1/user', {
-    headers: { 'xi-api-key': apiKey },
-    signal: AbortSignal.timeout(1000),
-  });
-  return { ok: res.ok, status: res.status, latencyMs: Date.now() - start };
-}
+import { probeElevenLabsKey, type ElevenLabsHealthProbeResult } from './elevenLabsHealthProbe.js';
 
 // ---------------------------------------------------------------------------
 // Configuration
@@ -85,7 +77,7 @@ export interface ElevenLabsStreamingSTTConfig {
   capabilities?: Partial<ProviderCapabilities>;
 
   /** Injectable health probe for tests. */
-  healthProbe?: (apiKey: string) => Promise<{ ok: boolean; status: number; latencyMs: number }>;
+  healthProbe?: (apiKey: string) => Promise<ElevenLabsHealthProbeResult>;
 }
 
 /** ElevenLabs' current batch speech-to-text model. */
@@ -409,7 +401,7 @@ export class ElevenLabsStreamingSTT implements IStreamingSTT, HealthyProvider {
       latencyClass: 'near-realtime',
       ...(config.capabilities ?? {}),
     });
-    this.healthProbe = config.healthProbe ?? defaultElevenLabsProbe;
+    this.healthProbe = config.healthProbe ?? probeElevenLabsKey;
   }
 
   async healthCheck(): Promise<HealthCheckResult> {
@@ -417,16 +409,21 @@ export class ElevenLabsStreamingSTT implements IStreamingSTT, HealthyProvider {
       return { ok: false, error: { class: 'auth', message: 'no api key available' } };
     }
     try {
-      const res = await this.healthProbe(drawSpeechKey(this.keyPool));
+      const key = drawSpeechKey(this.keyPool);
+      const at = Date.now();
+      const res = await this.healthProbe(key);
       if (res.ok) return { ok: true, latencyMs: res.latencyMs };
-      const classified = VoicePipelineError.classifyError(
-        new Error(`HTTP ${res.status}`),
-        { kind: 'stt', provider: this.providerId }
-      );
+      const message = `HTTP ${res.status}`;
+      const error = new SpeechRequestError(message, res.status, res.body ?? '', res.retryAfter);
+      error.markFailed(this.keyPool, key, at);
+      const classified = VoicePipelineError.classifyError(error, {
+        kind: 'stt',
+        provider: this.providerId,
+      });
       return {
         ok: false,
         latencyMs: res.latencyMs,
-        error: { class: classified.errorClass, message: `HTTP ${res.status}` },
+        error: { class: classified.errorClass, message },
       };
     } catch (err) {
       const classified = VoicePipelineError.classifyError(err, {
