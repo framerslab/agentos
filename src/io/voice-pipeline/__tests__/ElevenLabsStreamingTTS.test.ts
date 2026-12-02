@@ -23,14 +23,28 @@ vi.mock('ws', () => {
     static instances: MockWebSocket[] = [];
     /** How the next sockets behave: 'open' opens on the next tick; 'hang' never opens, errors or closes. */
     static behavior: 'open' | 'hang' = 'open';
+    static refusedKeys = new Set<string>();
     readyState = 1;
     send = vi.fn();
     close = vi.fn();
 
-    constructor() {
+    readonly key: string;
+    constructor(_url: string, options: { headers: { 'xi-api-key': string } }) {
       super();
+      this.key = options.headers['xi-api-key'];
       MockWebSocket.instances.push(this);
-      if (MockWebSocket.behavior === 'open') process.nextTick(() => this.emit('open'));
+      if (MockWebSocket.behavior === 'open') {
+        process.nextTick(() => {
+          if (!MockWebSocket.refusedKeys.has(this.key)) {
+            this.emit('open');
+            return;
+          }
+          const response = new EE();
+          response.statusCode = 401;
+          if (this.emit('unexpected-response', {}, response)) response.emit('end');
+          else this.emit('error', new Error('Unexpected server response: 401'));
+        });
+      }
     }
   }
   return { default: MockWebSocket, WebSocket: MockWebSocket };
@@ -43,13 +57,19 @@ import MockedWs from 'ws';
 
 /** A mock socket the session opened. */
 interface MockSocket {
+  readonly key: string;
   send: ReturnType<typeof vi.fn>;
   close: ReturnType<typeof vi.fn>;
   emit(event: string, ...args: unknown[]): boolean;
 }
 
 /** The mock's class-level controls: the sockets opened so far, in order, and how the next ones behave. */
-const mock = (): { instances: MockSocket[]; behavior: 'open' | 'hang' } => MockedWs as unknown as { instances: MockSocket[]; behavior: 'open' | 'hang' };
+interface MockSocketClass {
+  instances: MockSocket[];
+  behavior: 'open' | 'hang';
+  refusedKeys: Set<string>;
+}
+const mock = (): MockSocketClass => MockedWs as unknown as MockSocketClass;
 /** The sockets the session has opened so far, in order. */
 const sockets = (): MockSocket[] => mock().instances;
 /** The JSON messages the session sent on the socket, in order. */
@@ -90,6 +110,7 @@ describe('ElevenLabsStreamingTTS', () => {
 
   beforeEach(() => {
     sockets().length = 0;
+    mock().refusedKeys.clear();
     mock().behavior = 'open';
     tts = new ElevenLabsStreamingTTS({
       apiKey: 'test-key-123',
@@ -112,6 +133,24 @@ describe('ElevenLabsStreamingTTS', () => {
     expect(typeof session.flush).toBe('function');
     expect(typeof session.cancel).toBe('function');
     expect(typeof session.close).toBe('function');
+  });
+
+  it('chooses the backup for later sessions after the ordered primary returns 401', async () => {
+    const provider = new ElevenLabsStreamingTTS({
+      apiKey: 'xi-test-1,xi-test-2',
+      keyPool: { strategy: 'ordered' },
+    });
+    (await provider.startSession()).close();
+    (await provider.startSession()).close();
+    mock().refusedKeys.add('xi-test-1');
+
+    await expect(provider.startSession()).rejects.toThrow(/401/);
+    (await provider.startSession()).close();
+    (await provider.startSession()).close();
+
+    expect(sockets().map((ws) => ws.key)).toEqual([
+      'xi-test-1', 'xi-test-1', 'xi-test-1', 'xi-test-2', 'xi-test-2',
+    ]);
   });
 
   it("sends nothing at the open, and the voice and generation settings in the first message of each segment's context", async () => {

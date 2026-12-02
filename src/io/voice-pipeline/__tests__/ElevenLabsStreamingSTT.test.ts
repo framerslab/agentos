@@ -51,6 +51,38 @@ describe('ElevenLabsStreamingSTT', () => {
     vi.unstubAllGlobals();
   });
 
+  it('uses the next ordered key in later sessions after a transcription returns 401', async () => {
+    const stt = new ElevenLabsStreamingSTT({
+      apiKey: 'xi-test-1,xi-test-2',
+      keyPool: { strategy: 'ordered' },
+    });
+    const keys: Array<string | null> = [];
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+      const key = new Headers(init?.headers).get('xi-api-key');
+      keys.push(key);
+      return key === 'xi-test-1'
+        ? new Response('unauthorized', { status: 401 })
+        : Response.json({ text: 'hello', words: [] });
+    }));
+    const errors = vi.fn();
+    const transcripts = vi.fn();
+    for (let i = 0; i < 3; i++) {
+      const session = await stt.startSession();
+      session.on('error', errors);
+      session.on('transcript', transcripts);
+      try {
+        session.pushAudio({ samples: new Float32Array(1600), sampleRate: 16000, timestamp: 0 });
+        await session.flush();
+      } finally {
+        session.close();
+      }
+    }
+
+    expect(keys).toEqual(['xi-test-1', 'xi-test-2', 'xi-test-2']);
+    expect(errors).toHaveBeenCalledOnce();
+    expect(transcripts).toHaveBeenCalledTimes(2);
+  });
+
   it('sends model_id scribe_v2 when no model is configured', async () => {
     // ElevenLabs requires model_id and lists scribe_v1 as deprecated in favour of scribe_v2.
     expect(formField(await transcribeOnce(), 'model_id')).toBe('scribe_v2');

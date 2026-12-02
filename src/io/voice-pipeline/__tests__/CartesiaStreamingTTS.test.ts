@@ -4,13 +4,15 @@
  * HARD-cancel semantics (post-cancel chunk suppression + context rotation),
  * error surfacing.
  */
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 vi.mock('ws', () => {
   const { EventEmitter: EE } = require('node:events');
   class MockWebSocket extends EE {
     static OPEN = 1;
     static CLOSED = 3;
+    static keys: string[] = [];
+    static refusals = new Map<string, number>();
     readyState = 1;
     url: string;
     send = vi.fn();
@@ -19,20 +21,95 @@ vi.mock('ws', () => {
     constructor(url: string) {
       super();
       this.url = url;
-      process.nextTick(() => this.emit('open'));
+      const key = new URL(url).searchParams.get('api_key') ?? '';
+      MockWebSocket.keys.push(key);
+      process.nextTick(() => {
+        const status = MockWebSocket.refusals.get(key);
+        if (status === undefined) {
+          this.emit('open');
+          return;
+        }
+        const response = new EE();
+        response.statusCode = status;
+        if (this.emit('unexpected-response', {}, response)) response.emit('end');
+        else this.emit('error', new Error(`Unexpected server response: ${status}`));
+      });
     }
   }
   return { default: MockWebSocket, WebSocket: MockWebSocket };
 });
 
+import MockedWs from 'ws';
 import { CartesiaStreamingTTS } from '../providers/CartesiaStreamingTTS.js';
 import { CARTESIA_VERSION } from '../providers/CartesiaBatchTTS.js';
+
+const mock = MockedWs as unknown as { keys: string[]; refusals: Map<string, number> };
 
 describe('CartesiaStreamingTTS', () => {
   let tts: CartesiaStreamingTTS;
 
   beforeEach(() => {
+    mock.keys.length = 0;
+    mock.refusals.clear();
     tts = new CartesiaStreamingTTS({ apiKey: 'sk_car_x', voiceId: 'v1' });
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('retries a throttled health check with the next key and keeps using that key', async () => {
+    const provider = new CartesiaStreamingTTS({
+      apiKey: 'cartesia-test-1,cartesia-test-2',
+      keyPool: { strategy: 'ordered' },
+      voiceId: 'v1',
+    });
+    const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
+      const key = new Headers(init?.headers).get('authorization');
+      return new Response(null, { status: key === 'Bearer cartesia-test-1' ? 429 : 200 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    await expect(provider.healthCheck()).resolves.toMatchObject({ ok: true });
+    const session = await provider.startSession();
+    session.close();
+    expect(fetchMock.mock.calls.map(([, init]) => new Headers(init?.headers).get('authorization')))
+      .toEqual(['Bearer cartesia-test-1', 'Bearer cartesia-test-2']);
+    expect(mock.keys).toEqual(['cartesia-test-2']);
+  });
+
+  it('uses the ordered primary until an upgrade rejects it, then retries with the backup', async () => {
+    const provider = new CartesiaStreamingTTS({
+      apiKey: 'cartesia-test-1,cartesia-test-2',
+      keyPool: { strategy: 'ordered' },
+      voiceId: 'v1',
+    });
+    (await provider.startSession()).close();
+    (await provider.startSession()).close();
+    mock.refusals.set('cartesia-test-1', 401);
+
+    (await provider.startSession()).close();
+    (await provider.startSession()).close();
+
+    expect(mock.keys).toEqual([
+      'cartesia-test-1', 'cartesia-test-1', 'cartesia-test-1',
+      'cartesia-test-2', 'cartesia-test-2',
+    ]);
+  });
+
+  it('rejects a service refusal without rotating the key', async () => {
+    const provider = new CartesiaStreamingTTS({
+      apiKey: 'cartesia-test-1,cartesia-test-2',
+      keyPool: { strategy: 'ordered' },
+      voiceId: 'v1',
+    });
+    mock.refusals.set('cartesia-test-1', 503);
+
+    await expect(provider.startSession()).rejects.toThrow(/503/);
+    mock.refusals.clear();
+    (await provider.startSession()).close();
+
+    expect(mock.keys).toEqual(['cartesia-test-1', 'cartesia-test-1']);
   });
 
   it('has correct provider metadata', () => {
