@@ -189,4 +189,34 @@ describe('WebSearchService with a provider that rejects', () => {
     expect(lines).not.toContain('sk-test');
     expect(lines).not.toContain('upstream refused');
   });
+
+  it('writes only a known error name and a known code, never a value a provider put in those fields', async () => {
+    const logger = recordingLogger();
+    const service = new WebSearchService({ logger });
+    service.registerProvider(
+      provider('serper', () =>
+        Promise.reject(Object.assign(new Error('refused'), { name: 'ApiKey123', code: 'API_KEY_123', cause: { code: 'SK_SECRET_9' } })),
+      ),
+    );
+    service.registerProvider(
+      provider('brave', () => Promise.reject(Object.assign(new TypeError('fetch failed'), { cause: { code: 'SK_SECRET_9' } }))),
+    );
+    service.registerProvider(
+      provider('tavily', async () => [{ url: 'https://example.com/a', title: 'A', snippet: 'about a' }]),
+    );
+
+    const results = await service.search('weather today', { rerank: false });
+
+    expect(results.map((r) => r.url)).toEqual(['https://example.com/a']);
+    expect(logger.warn).toHaveBeenCalledTimes(2);
+    const byProvider = Object.fromEntries(
+      logger.warn.mock.calls.map(([, meta]) => [meta?.providerId as string, meta as Record<string, unknown>]),
+    );
+    expect(byProvider.serper).toMatchObject({ error: 'Error' });
+    expect(byProvider.brave).toMatchObject({ error: 'TypeError' });
+    const lines = JSON.stringify(logger.warn.mock.calls);
+    expect(lines).not.toContain('ApiKey123');
+    expect(lines).not.toContain('API_KEY_123');
+    expect(lines).not.toContain('SK_SECRET_9');
+  });
 });
