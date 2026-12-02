@@ -6,7 +6,7 @@ import type { ModelCompletionOptions } from '../IProvider';
 
 /**
  * A call's options without `store`, OpenAI's field for keeping a request's
- * output. Groq, xAI, Together, Mistral, LiteLLM and MiniMax send through the
+ * output. Groq, xAI, Together, Mistral, LiteLLM, MiniMax and Opper send through the
  * OpenAI transport to their own endpoint, and such an endpoint can refuse a
  * field outside its schema: Mistral's chat completion request lists no `store`
  * and sets `additionalProperties: false` (https://docs.mistral.ai/openapi.yaml,
