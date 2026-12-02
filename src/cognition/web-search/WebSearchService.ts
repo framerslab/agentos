@@ -15,6 +15,16 @@ import { semanticDedup } from './dedup';
 import type { ILogger } from '../../core/logging/ILogger';
 import { createLogger } from '../../core/logging/loggerFactory';
 
+/** A rejection's message: an Error's own, else the reason as a string, else a fixed word when it has no string form. */
+function describeRejection(reason: unknown): string {
+  if (reason instanceof Error) return reason.message;
+  try {
+    return String(reason);
+  } catch {
+    return 'unprintable rejection';
+  }
+}
+
 export class WebSearchService {
   private providers: IWebSearchProvider[] = [];
   private readonly config: Required<
@@ -69,13 +79,16 @@ export class WebSearchService {
     for (let i = 0; i < available.length; i++) {
       const outcome = settled[i];
       if (outcome.status === 'fulfilled') continue;
-      const reason: unknown = outcome.reason;
-      this.logger.warn('web_search.provider_failed', {
-        providerId: available[i].providerId,
-        error: reason instanceof Error ? reason.message : String(reason),
-        answered,
-        providers: available.length,
-      });
+      try {
+        this.logger.warn('web_search.provider_failed', {
+          providerId: available[i].providerId,
+          error: describeRejection(outcome.reason),
+          answered,
+          providers: available.length,
+        });
+      } catch {
+        // A failing log sink never costs the other providers' results.
+      }
     }
 
     // ── Collect as RRF candidates ──
