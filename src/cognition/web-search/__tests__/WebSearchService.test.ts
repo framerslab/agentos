@@ -219,4 +219,19 @@ describe('WebSearchService with a provider that rejects', () => {
     expect(lines).not.toContain('API_KEY_123');
     expect(lines).not.toContain('SK_SECRET_9');
   });
+
+  it('takes a status from the providers\' form only when it is in the HTTP range', async () => {
+    const logger = recordingLogger();
+    const service = new WebSearchService({ logger });
+    service.registerProvider(provider('serper', () => Promise.reject(new Error('Serper search failed (999)'))));
+    service.registerProvider(provider('brave', () => Promise.reject(new Error('Brave search failed (000)'))));
+    service.registerProvider(
+      provider('tavily', async () => [{ url: 'https://example.com/a', title: 'A', snippet: 'about a' }]),
+    );
+
+    await service.search('weather today', { rerank: false });
+
+    expect(logger.warn).toHaveBeenCalledTimes(2);
+    for (const [, meta] of logger.warn.mock.calls) expect(meta).not.toHaveProperty('status');
+  });
 });
