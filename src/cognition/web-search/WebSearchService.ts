@@ -15,16 +15,24 @@ import { semanticDedup } from './dedup';
 import type { ILogger } from '../../core/logging/ILogger';
 import { createLogger } from '../../core/logging/loggerFactory';
 
-/** An error's name: letters and digits, as `SyntaxError` or `TimeoutError`. */
-const ERROR_NAME = /^[A-Za-z][A-Za-z0-9]{0,39}$/;
-/** A system or runtime error code: capitals, digits and underscores, as `ECONNRESET` or `UND_ERR_CONNECT_TIMEOUT`. */
-const ERROR_CODE = /^[A-Z][A-Z0-9_]{1,39}$/;
+/** The error names a line writes as given; any other name is written as `Error`. */
+const KNOWN_ERROR_NAMES = new Set([
+  'Error', 'TypeError', 'SyntaxError', 'RangeError', 'ReferenceError', 'URIError', 'EvalError', 'AggregateError',
+  'AbortError', 'TimeoutError', 'NetworkError',
+]);
+/** The network and runtime error codes a line writes as given; any other code is left out. */
+const KNOWN_ERROR_CODES = new Set([
+  'ECONNRESET', 'ECONNREFUSED', 'ECONNABORTED', 'ETIMEDOUT', 'ENOTFOUND', 'EAI_AGAIN', 'EHOSTUNREACH', 'ENETUNREACH',
+  'EPIPE', 'ABORT_ERR', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT', 'UND_ERR_SOCKET',
+  'UND_ERR_ABORTED', 'CERT_HAS_EXPIRED', 'DEPTH_ZERO_SELF_SIGNED_CERT', 'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
+  'ERR_TLS_CERT_ALTNAME_INVALID',
+]);
 /** The bundled providers' error form, `Tavily search failed (401): <body>`, from the start of the message. */
 const PROVIDER_FAILURE = /^[A-Za-z][A-Za-z0-9 ._-]{0,39} search failed \((\d{3})\)(?::|$)/;
 
-/** `value` when it is a string `pattern` matches, else undefined. */
-function matching(value: unknown, pattern: RegExp): string | undefined {
-  return typeof value === 'string' && pattern.test(value) ? value : undefined;
+/** `value` when it is one of `known`, else undefined. */
+function known(value: unknown, names: ReadonlySet<string>): string | undefined {
+  return typeof value === 'string' && names.has(value) ? value : undefined;
 }
 
 /** `value` when it is a whole number in the HTTP status range, else undefined. */
@@ -36,8 +44,10 @@ function httpStatus(value: unknown): number | undefined {
  * What a log line says of a rejection, with no text copied from its message, since a message can quote an answer's
  * body (the bundled providers append it, and a JSON parse error of a malformed body repeats it) or the query:
  *
- * - `error`: the error's name, and its code or its cause's code where one is set (`TypeError (ECONNRESET)`);
- *   `non-error rejection` for a reason that is not an Error, `unprintable rejection` for one that cannot be read.
+ * - `error`: the error's name, and its code or its cause's code where one is set (`TypeError (ECONNRESET)`), each only
+ *   when it is one of {@link KNOWN_ERROR_NAMES} or {@link KNOWN_ERROR_CODES}, so a value a provider put in those fields
+ *   is never written: another name is written as `Error` and another code is left out; `non-error rejection` for a
+ *   reason that is not an Error, `unprintable rejection` for one that cannot be read.
  * - `status`: a numeric `status` or `statusCode` field on the error, else the status of the bundled providers' form
  *   `<name> search failed (<status>)` at the start of the message; a number elsewhere in a message is not a status.
  */
@@ -47,8 +57,8 @@ function describeRejection(reason: unknown): { error: string; status?: number } 
   try {
     const { name, code, cause } = reason as { name?: unknown; code?: unknown; cause?: unknown };
     const causeCode = typeof cause === 'object' && cause !== null ? (cause as { code?: unknown }).code : undefined;
-    const kind = matching(name, ERROR_NAME) ?? (reason instanceof Error ? 'Error' : 'non-error rejection');
-    const errorCode = matching(code, ERROR_CODE) ?? matching(causeCode, ERROR_CODE);
+    const kind = reason instanceof Error ? (known(name, KNOWN_ERROR_NAMES) ?? 'Error') : 'non-error rejection';
+    const errorCode = known(code, KNOWN_ERROR_CODES) ?? known(causeCode, KNOWN_ERROR_CODES);
     error = errorCode ? `${kind} (${errorCode})` : kind;
   } catch {
     return { error: 'unprintable rejection' };
