@@ -52,14 +52,10 @@ vi.mock('ws', () => {
           return;
         }
         if (behavior === 'reject-400') {
-          const res = {
-            statusCode: 400,
-            on(event: string, cb: (arg?: unknown) => void) {
-              if (event === 'data') cb(Buffer.from('{"err_code":"UNSUPPORTED_AUDIO_FORMAT"}'));
-              if (event === 'end') cb();
-            },
-          };
+          const res = Object.assign(new EE(), { statusCode: 400 });
           this.emit('unexpected-response', {}, res);
+          res.emit('data', Buffer.from('{"err_code":"UNSUPPORTED_AUDIO_FORMAT"}'));
+          res.emit('end');
           return;
         }
         this.emit('open');

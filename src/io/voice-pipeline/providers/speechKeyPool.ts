@@ -3,6 +3,7 @@ import type { ApiKeyPool } from '../../../core/providers/ApiKeyPool.js';
 import { classifyKeyFailure, retryAfterMs, statusOfKinds, type KeyFailureKind } from '../../../core/providers/quotaErrors.js';
 
 const MAX_UPGRADE_BODY_BYTES = 8_192;
+const UPGRADE_BODY_TIMEOUT_MS = 1_000;
 
 /** Draw a usable streaming credential, preserving the single-key pool's behavior. */
 export function drawSpeechKey(pool: ApiKeyPool): string {
@@ -42,30 +43,34 @@ export class SpeechRequestError extends Error {
   }
 }
 
-/** Drain a refused upgrade and report its status, headers and bounded body, even on a read error. */
+/** Report a refused upgrade with its HTTP status and as much of its body as the read limits allow. */
 export function readUpgradeRefusal(
   response: IncomingMessage,
   handle: (status: number, body: string, retryAfter?: string, cause?: Error) => void,
 ): void {
+  const status = response.statusCode ?? 0;
+  const retryAfter = response.headers?.['retry-after'];
   const chunks: Buffer[] = [];
   let size = 0;
   let settled = false;
   const finish = (cause?: Error): void => {
     if (settled) return;
     settled = true;
-    handle(
-      response.statusCode ?? 0,
-      Buffer.concat(chunks, size).toString('utf8'),
-      response.headers?.['retry-after'],
-      cause,
-    );
+    clearTimeout(timer);
+    response.off('data', onData);
+    handle(status, Buffer.concat(chunks, size).toString('utf8'), retryAfter, cause);
   };
-  response.on('data', (chunk: Buffer) => {
-    if (size >= MAX_UPGRADE_BODY_BYTES) return;
-    const part = chunk.subarray(0, MAX_UPGRADE_BODY_BYTES - size);
+  const onData = (chunk: Buffer): void => {
+    const remaining = MAX_UPGRADE_BODY_BYTES - size;
+    // Copy the prefix of a truncated chunk so its full buffer is not retained.
+    const part = chunk.length > remaining ? Buffer.from(chunk.subarray(0, remaining)) : chunk;
     chunks.push(part);
     size += part.length;
-  });
+    if (size === MAX_UPGRADE_BODY_BYTES) finish();
+  };
+  const timer = setTimeout(() => finish(new Error('Upgrade refusal body read timed out')), UPGRADE_BODY_TIMEOUT_MS);
   response.on('error', finish);
-  response.on('end', () => finish());
+  response.once('end', () => finish());
+  response.once('close', () => finish());
+  response.on('data', onData);
 }
