@@ -25,7 +25,7 @@ interface StubWebSocketServer {
 describe('Deepgram key pools', () => {
   const requests: string[] = [];
   const upgrades: string[] = [];
-  const refusals = new Map<string, { status: number; body?: string }>();
+  const refusals = new Map<string, { status: number; body?: string; truncatedUpgrade?: boolean }>();
   let server: ReturnType<typeof createServer>;
   let sockets: StubWebSocketServer;
   let httpUrl: string;
@@ -69,6 +69,10 @@ describe('Deepgram key pools', () => {
         const key = req.headers.authorization ?? '';
         upgrades.push(key);
         const refusal = refusals.get(key);
+        if (refusal?.truncatedUpgrade) {
+          req.socket.end(`HTTP/1.1 ${refusal.status} Unauthorized\r\nContent-Length: 20\r\nConnection: close\r\n\r\n{`);
+          return;
+        }
         accept(!refusal, refusal?.status);
       },
     });
@@ -115,6 +119,14 @@ describe('Deepgram key pools', () => {
 
   it('opens streaming TTS on the next key after an upgrade returns 401', async () => {
     refusals.set(FIRST, { status: 401 });
+    const tts = new DeepgramAuraStreamingTTS({ apiKey: KEYS, baseUrl: `${wsUrl}/speak` });
+    const session = await tts.startSession();
+    session.close();
+    expect(upgrades).toEqual([FIRST, SECOND]);
+  });
+
+  it('rotates after a 401 whose upgrade refusal body is cut short', async () => {
+    refusals.set(FIRST, { status: 401, truncatedUpgrade: true });
     const tts = new DeepgramAuraStreamingTTS({ apiKey: KEYS, baseUrl: `${wsUrl}/speak` });
     const session = await tts.startSession();
     session.close();
