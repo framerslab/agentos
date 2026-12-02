@@ -168,8 +168,19 @@ export function readDeepgramUpgradeRefusal(
 
 /** Run a batch request or WebSocket opening, trying each usable key at most once. */
 export async function withDeepgramKey<T>(pool: ApiKeyPool, send: (key: string) => Promise<T>): Promise<T> {
-  let key = await drawDeepgramKey(pool);
-  if (pool.size < 2) return send(key);
+  await pool.ready();
+  return withReadyDeepgramKey(pool, send);
+}
+
+/**
+ * Run with a pool whose standing has been loaded. When a key is usable,
+ * start the first attempt in the caller's turn so a reconnect can be shared.
+ */
+export async function withReadyDeepgramKey<T>(pool: ApiKeyPool, send: (key: string) => Promise<T>): Promise<T> {
+  if (pool.size < 2) return send(pool.next());
+
+  let key = pool.nextUsable() || await pool.nextAfterProbes(undefined, { usableOnly: true });
+  if (!key) throw allKeysFailed(pool);
 
   const tried = new Set<string>();
   for (;;) {

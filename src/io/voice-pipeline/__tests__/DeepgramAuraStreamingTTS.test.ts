@@ -1022,6 +1022,8 @@ describe('DeepgramAuraStreamingTTS', () => {
       ws.emit('close', 1000);
 
       session.pushTokens('Again. ');
+      expect(socketOf(session)).toBeTruthy();
+      expect(socketOf(session)).not.toBe(ws);
       const second = session.flush();
       await vi.waitFor(() => {
         const fresh = socketOf(session);

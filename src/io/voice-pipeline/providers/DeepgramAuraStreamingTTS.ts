@@ -118,7 +118,7 @@ import {
   deepgramHealthProbe,
   drawDeepgramKey,
   readDeepgramUpgradeRefusal,
-  withDeepgramKey,
+  withReadyDeepgramKey,
 } from './deepgramKeyPool.js';
 import {
   defaultCapabilities,
@@ -321,6 +321,7 @@ class DeepgramAuraStreamingTTSSession extends EventEmitter implements StreamingT
 
   /** Opens the session's first socket through the same pool as its reconnects. */
   async connect(): Promise<void> {
+    await this.keyPool.ready();
     await this.socket();
   }
 
@@ -609,7 +610,7 @@ class DeepgramAuraStreamingTTSSession extends EventEmitter implements StreamingT
   /** The open socket: the current one, the one opening, or a fresh one. */
   private socket(): Promise<WebSocket> {
     if (this.isOpen()) return Promise.resolve(this.ws!);
-    this.opening ??= withDeepgramKey(this.keyPool, (apiKey) => this.open(apiKey)).finally(() => {
+    this.opening ??= withReadyDeepgramKey(this.keyPool, (apiKey) => this.open(apiKey)).finally(() => {
       this.opening = undefined;
     });
     return this.opening;
