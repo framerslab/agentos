@@ -11,7 +11,7 @@ import { DeepgramAuraBatchTTS } from '../providers/DeepgramAuraBatchTTS.js';
 import { DeepgramAuraStreamingTTS } from '../providers/DeepgramAuraStreamingTTS.js';
 import { DeepgramPreRecordedBatchSTT } from '../providers/DeepgramPreRecordedBatchSTT.js';
 import { DeepgramStreamingSTT } from '../providers/DeepgramStreamingSTT.js';
-import { readDeepgramUpgradeRefusal } from '../providers/deepgramKeyPool.js';
+import { deepgramHealthProbe, readDeepgramUpgradeRefusal } from '../providers/deepgramKeyPool.js';
 import { StreamingTTSChain } from '../providers/StreamingTTSChain.js';
 import { defaultCapabilities } from '../HealthyProvider.js';
 import type { StreamingTTSSession } from '../types.js';
@@ -210,13 +210,17 @@ describe('Deepgram key pools', () => {
     expect(requests).toEqual([FIRST, SECOND, SECOND]);
   });
 
-  it('re-admits a billing-failed key after an authenticated request to /v1/projects', async () => {
+  it('re-admits a billing-failed key through the configured host even if body cleanup fails', async () => {
     const probes: Array<{ url: string; method?: string }> = [];
     const fetchImpl = globalThis.fetch;
-    vi.stubGlobal('fetch', (input: string, options: RequestInit) => {
+    vi.stubGlobal('fetch', async (input: string, options: RequestInit) => {
       if (input.endsWith('/projects')) {
         probes.push({ url: input, method: options.method });
-        return fetchImpl(`${httpUrl}/projects`, options);
+        const res = await fetchImpl(`${httpUrl}/projects`, options);
+        await res.body?.cancel();
+        return new Response(new ReadableStream({
+          cancel: () => Promise.reject(new Error('cleanup interrupted')),
+        }), { status: res.status });
       }
       return fetchImpl(input, options);
     });
@@ -239,8 +243,49 @@ describe('Deepgram key pools', () => {
     } finally {
       clock.mockRestore();
     }
-    expect(probes).toEqual([{ url: 'https://api.deepgram.com/v1/projects', method: undefined }]);
+    expect(probes).toEqual([{ url: `${httpUrl}/projects`, method: undefined }]);
     expect(requests).toEqual([FIRST, SECOND, SECOND, FIRST, FIRST]);
+  });
+
+  it('keeps a successful Deepgram health result when body cleanup rejects', async () => {
+    vi.stubGlobal('fetch', async () => new Response(new ReadableStream({
+      cancel: () => Promise.reject(new Error('cleanup interrupted')),
+    })));
+    await expect(deepgramHealthProbe('dg-test-1')).resolves.toMatchObject({ ok: true, status: 200 });
+  });
+
+  it('uses the configured HTTP transport and API prefix for a failed key recheck', async () => {
+    const outbound = vi.fn(async () => new Response(null, { status: 500 }));
+    vi.stubGlobal('fetch', outbound);
+    let failPrimary = true;
+    const requests: Array<[string, string | null]> = [];
+    const apiBase = 'https://deepgram.example.test/proxy/v1';
+    const provider = new DeepgramPreRecordedBatchSTT({
+      apiKey: KEYS,
+      baseUrl: `${apiBase}/listen`,
+      keyPool: { strategy: 'ordered', recheckMs: 60_000 },
+      fetchImpl: async (url, init) => {
+        const auth = new Headers(init?.headers).get('authorization');
+        requests.push([new URL(url).pathname, auth]);
+        if (url === `${apiBase}/projects`) return new Response(null, { status: 200 });
+        if (auth === FIRST && failPrimary) return new Response(null, { status: 401 });
+        if (auth === SECOND && !failPrimary) return new Response(null, { status: 429 });
+        return Response.json({
+          results: { channels: [{ alternatives: [{ transcript: 'hello' }] }] },
+        });
+      },
+    });
+    await provider.transcribe(Buffer.from([1, 2]));
+    failPrimary = false;
+    await expect(provider.transcribe(Buffer.from([1, 2]))).rejects.toMatchObject({ code: 'ALL_KEYS_FAILED' });
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 60_000);
+    try {
+      await provider.transcribe(Buffer.from([1, 2]));
+    } finally {
+      clock.mockRestore();
+    }
+    expect(outbound).not.toHaveBeenCalled();
+    expect(requests).toContainEqual(['/proxy/v1/projects', FIRST]);
   });
 
   it('reports an exhausted pool and lets the TTS chain use its next provider', async () => {
