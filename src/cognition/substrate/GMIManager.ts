@@ -765,6 +765,7 @@ export class GMIManager {
    * @param turnOrganizationId - The resolved organization of the turn the GMI is acquired for (`''` for none).
    *   With a learning layer a new GMI's learner session is bound under it; a caller that cannot resolve it before
    *   the GMI is acquired leaves it out, and the learner session is bound at the GMI's first prepared turn.
+   * @param assertAcquisitionAllowed - Throws if the turn cannot change the session's GMI or conversation.
    */
   public async getOrCreateGMIForSession(
     userId: string,
@@ -776,6 +777,7 @@ export class GMIManager {
     userApiKeys?: Record<string, string>,
     agencyOptions?: GMIAgencyContextOptions,
     turnOrganizationId?: string,
+    assertAcquisitionAllowed?: () => void,
   ): Promise<{ gmi: IGMI; conversationContext: ConversationContext }> {
     this.ensureInitialized();
     // shutdown() waits for this call to settle; a GMI the call builds once
@@ -796,6 +798,7 @@ export class GMIManager {
         userApiKeys,
         agencyOptions,
         turnOrganizationId,
+        assertAcquisitionAllowed,
       );
     } finally {
       this.creationsInFlight.delete(inFlight);
@@ -819,6 +822,7 @@ export class GMIManager {
     userApiKeys?: Record<string, string>,
     agencyOptions?: GMIAgencyContextOptions,
     turnOrganizationId?: string,
+    assertAcquisitionAllowed?: () => void,
   ): Promise<{ gmi: IGMI; conversationContext: ConversationContext }> {
     // A seat's session serves its team alone, whatever persona the request names: reusing its GMI would run the
     // request on the team's tools, budget and working memory, and a persona refresh would shut the seat down mid-run.
@@ -857,6 +861,8 @@ export class GMIManager {
       );
     }
 
+    // Persona access can wait while a continuation takes the conversation.
+    assertAcquisitionAllowed?.();
     const { persona: effectivePersona, overlay, overlayChanged } = this.resolvePersonaWithAgencyOverlay(
       personaDefinition,
       agencyOptions,
@@ -868,6 +874,7 @@ export class GMIManager {
     while (deactivation) {
       await deactivation.catch(() => false);
       this.ensureInitialized();
+      assertAcquisitionAllowed?.();
       deactivation = this.deactivations.get(sessionId);
     }
 
@@ -882,6 +889,7 @@ export class GMIManager {
       );
       await this.deactivateGMIForSession(sessionId);
       this.ensureInitialized();
+      assertAcquisitionAllowed?.();
       gmi = undefined;
       gmiInstanceId = undefined;
     }
@@ -940,6 +948,12 @@ export class GMIManager {
         await this.shutDownGMI(newGMI, newGmiInstanceId, sessionId);
         throw seatSessionRefused();
       }
+      try {
+        assertAcquisitionAllowed?.();
+      } catch (error) {
+        await this.shutDownGMI(newGMI, newGmiInstanceId, sessionId);
+        throw error;
+      }
       gmi = newGMI;
 
       this.activeGMIs.set(newGmiInstanceId, gmi);
@@ -959,6 +973,7 @@ export class GMIManager {
         throw new GMIManagerError("Failed to get or create GMI instance unexpectedly.", GMIErrorCode.INTERNAL_SERVER_ERROR, { sessionId, requestedPersonaId });
     }
 
+    assertAcquisitionAllowed?.();
     if (preferredModelId) currentConversationContext.setMetadata('preferredModelId', preferredModelId);
     if (preferredProviderId) currentConversationContext.setMetadata('preferredProviderId', preferredProviderId);
     if (currentConversationContext.getMetadata('userId') !== userId) currentConversationContext.setMetadata('userId', userId);

@@ -299,6 +299,7 @@ export class TurnExecutionPipeline {
         input.userApiKeys,
         undefined,
         'id' in organizationResolution ? (organizationResolution.id ?? '') : undefined,
+        () => this.dependencies.assertContinuationIdle?.(input.conversationId || input.sessionId),
       );
     });
     const gmi = gmiResult.gmi;
