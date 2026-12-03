@@ -78,6 +78,7 @@ vi.mock('../../cognition/memory/core/prompt/MemoryPromptAssembler', async (impor
   };
 });
 import { MEMORY_CUT_MARKER } from '../../cognition/memory/core/prompt/MemoryFormatters';
+import { CognitiveWorkingMemory } from '../../cognition/memory/core/working/CognitiveWorkingMemory';
 import { agent, type AgentOptions } from '../agent';
 import { reply, script, type ProviderScript } from './helpers/stubProviders';
 import { globalLLMProviderHealth } from '../../core/safety/LLMProviderHealthRegistry';
@@ -606,12 +607,57 @@ describe("agent({ runtime: 'gmi' }) memory block in the model request", () => {
     }
   });
 
-  it("a persona's workingMemoryCapacity bounds the Active Context the request carries", async () => {
+  it('a turn with memory sends no memory line without its text: no trace id stands alone in the request', async () => {
+    // Through 0.21.8 every such request carried an Active Context section that named the traces in focus by id and
+    // activation alone. A kept LongMemEval request of 2 Dec 2026 (gpt-4o-mini reader) held six of these lines, about
+    // 500 characters that told the model to reference memories it could not read:
+    //   ## Active Context (in focus — reference directly)
+    //   - [ACTIVE] mt_15e5d01e-1ebf-4ddd-83b4-a9805e39116e (activation: 0.80)
+    //   - [fading] mt_72bfe70a-ec6d-4810-b5a3-25561b42c91a (activation: 0.50)
+    //   - [weak] mt_7d4fae4b-75a8-4447-91ad-74ff7ce0bbaa (activation: 0.27)
+    const ID_ONLY_LINE = /^\s*-\s*(?:\[[^\]\n]*\]\s*)?mt_[\w-]+\s*(?:\(activation: [\d.]+\))?\s*$/;
+    expect(ID_ONLY_LINE.test('- [ACTIVE] mt_15e5d01e-1ebf-4ddd-83b4-a9805e39116e (activation: 0.80)')).toBe(true);
+    const notes = [
+      'We packed the camping stove and the blue tent for the lake trip.',
+      'The lake trip needs the camping stove fuel and two sleeping bags.',
+      'We tested the camping stove in the yard before the lake trip.',
+    ];
+    const k = key(); const emb = key();
+    const s = script('openai', k, { replies: [...notes.map(() => reply.text('Noted.')), reply.text('The stove and the tent.')] });
+    script('openai', emb, { replies: [] });
+    vi.stubEnv('OPENAI_API_KEY', emb);
+    const a = withMemory(k);
+    try {
+      const session = a.session('s');
+      for (const note of notes) await session.send(note);
+      session.clear();
+      await session.send('What did we pack for the camping stove on the lake trip?');
+      // The recalled memories reach the request with their words.
+      expect(memoryBlockOf(s, notes.length)).toContain('blue tent');
+      for (let call = 0; call <= notes.length; call += 1) {
+        const request = requestTextOf(s, call);
+        expect(request.split('\n').filter((line) => ID_ONLY_LINE.test(line)), `model call ${call}:\n${request}`).toEqual([]);
+        expect(request, `model call ${call}`).not.toContain('## Active Context');
+      }
+    } finally {
+      await a.close();
+    }
+  });
+
+  it("a persona's workingMemoryCapacity bounds the session's working memory", async () => {
     // Every send files the user's message and the reply, each focused in the session's working memory, and every
     // turn's recall focuses its top traces there too. With encoding's baseStrength at 1 a focused trace outlasts a few
     // turns of decay, so the slots fill: a capacity of 9 holds more than 5 of them, a capacity of 5 holds 5 at most.
     // The emotional traits leave the capacity as the persona sets it (openness and conscientiousness move it by one).
-    const ACTIVE_HEADER = '## Active Context (in focus — reference directly)';
+    // The slots name trace ids without their words, so the request carries none of them (the case above); the count
+    // is read from the working memory after each focus.
+    const focus = CognitiveWorkingMemory.prototype.focus;
+    let slotsHeld = 0;
+    vi.spyOn(CognitiveWorkingMemory.prototype, 'focus').mockImplementation(async function (this: CognitiveWorkingMemory, ...args) {
+      const slotId = await focus.apply(this, args);
+      slotsHeld = Math.max(slotsHeld, this.getSlotCount());
+      return slotId;
+    });
     const notes = [
       'We packed the camping stove and the blue tent for the lake trip.',
       'The lake trip needs the camping stove fuel and two sleeping bags.',
@@ -626,19 +672,19 @@ describe("agent({ runtime: 'gmi' }) memory block in the model request", () => {
     for (const capacity of [9, 5]) {
       personaMemory.config = { workingMemoryCapacity: capacity, encoding: { baseStrength: 1 } };
       const k = key(); const emb = key();
-      const s = script('openai', k, { replies: [...notes.map(() => reply.text('Noted.')), reply.text('By the lake.')] });
+      script('openai', k, { replies: [...notes.map(() => reply.text('Noted.')), reply.text('By the lake.')] });
       script('openai', emb, { replies: [] });
       vi.stubEnv('OPENAI_API_KEY', emb);
+      slotsHeld = 0;
       const a = withMemory(k, STYLE_TRAITS.emotional);
       try {
         const session = a.session('s');
         for (const note of notes) await session.send(note);
         session.clear();
         await session.send('What did we pack for the camping stove on the lake trip?');
-        const block = memoryBlockOf(s, notes.length);
-        counts[capacity] = sectionLines(block, ACTIVE_HEADER).filter((line) => line.startsWith('- [')).length;
-        if (capacity === 5) expect(counts[capacity], `capacity 5:\n${block}`).toBeLessThanOrEqual(5);
-        else expect(counts[capacity], `capacity ${capacity}:\n${block}`).toBeGreaterThan(5);
+        counts[capacity] = slotsHeld;
+        if (capacity === 5) expect(counts[capacity], 'capacity 5').toBeLessThanOrEqual(5);
+        else expect(counts[capacity], `capacity ${capacity}`).toBeGreaterThan(5);
       } finally {
         await a.close();
       }
