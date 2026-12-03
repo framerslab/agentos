@@ -487,6 +487,15 @@ describe("agent({ runtime: 'gmi' }) memory.recall.rerank", () => {
     [{ rerank: { kind: 'llm', invoke: emptyRanking, model: 'm', timeoutMs: 2_147_483_648 } }, 'rerank.timeoutMs', 'invalid_value'],
     [{ rerank: { kind: 'local', model: 'cross-encoder/ms-marco-MiniLM-L6-v2', revision: '233902D25C440F23AF6F7D6E94D2946BAC0BEE0A' } }, 'rerank.revision', 'invalid_value'],
     [{ rerank: { kind: 'llm', invoke: emptyRanking, model: 'm', maxCandidates: 2.5 } }, 'rerank.maxCandidates', 'invalid_value'],
+    ...([
+      ['maxSequenceLength', 0],
+      ['batchSize', 1.5],
+      ['intraOpNumThreads', -1],
+      ['interOpNumThreads', 'two'],
+      ['dtype', 'invalid'],
+    ] as const).map(([field, value]): [Record<string, unknown>, string, string] => [{
+      rerank: { kind: 'local', model: 'fixture/options', revision: 'a'.repeat(40), [field]: value },
+    }, `rerank.${field}`, 'invalid_value']),
     [{ rerank: 'cohere' }, 'rerank', 'invalid_value'],
   ];
   it.each(refused)('rejects %j at construction, naming memory.recall.%s', (recall, field, reason) => {
