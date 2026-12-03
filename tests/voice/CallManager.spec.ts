@@ -241,15 +241,15 @@ describe('CallManager', () => {
       expect(mockProvider.hangupCall).not.toHaveBeenCalled();
     });
 
-    it('still transitions even if provider.hangupCall throws', async () => {
+    it('ends the call with a pending hangup and reports the provider error', async () => {
       (mockProvider.hangupCall as ReturnType<typeof vi.fn>).mockRejectedValueOnce(
         new Error('Provider down'),
       );
 
       const call = await cm.initiateCall({ toNumber: '+15551234567' });
-      await cm.hangupCall(call.callId);
+      await expect(cm.hangupCall(call.callId)).rejects.toThrow('Provider down');
 
-      expect(cm.getCall(call.callId)?.state).toBe('hangup-bot');
+      expect(cm.getCall(call.callId)).toMatchObject({ state: 'hangup-bot', pendingCarrierHangup: true });
     });
   });
 
