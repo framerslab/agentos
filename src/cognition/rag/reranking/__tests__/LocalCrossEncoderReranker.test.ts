@@ -12,7 +12,7 @@
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import {
-  LocalCrossEncoderReranker,
+  LocalCrossEncoderSession as LocalCrossEncoderReranker,
   LOCAL_RERANKER_MODELS,
   LOCAL_RERANKER_DEFAULT_WEIGHTS,
 } from '../providers/LocalCrossEncoderReranker';

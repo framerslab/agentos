@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -181,10 +181,12 @@ test('the local reranker runs off-thread from the packed package', { skip: !proc
     // Start an independent test runner. A nested runner skips its files when it inherits NODE_TEST_CONTEXT.
     const env = { ...process.env, RERANK_LOADS: resolve(work, 'loads.jsonl') };
     delete env.NODE_TEST_CONTEXT;
-    const output = execFileSync(process.execPath, ['--test', '--test-reporter=tap', 'consumer.mjs'], {
+    const result = spawnSync(process.execPath, ['--test', '--test-reporter=tap', 'consumer.mjs'], {
       cwd: work, encoding: 'utf8', timeout: 15000, env,
     });
-    assert.match(output, /^# pass 3$/m);
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    assert.match(result.stdout, /^# pass 3$/m);
   } finally {
     rmSync(work, { recursive: true, force: true });
   }
