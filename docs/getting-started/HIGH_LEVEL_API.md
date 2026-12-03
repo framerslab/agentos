@@ -1572,12 +1572,13 @@ conversation in memory and saves it whole, so two instances that resume one
 pause at the same time both resume it, and the later save overwrites the
 earlier one. A deployment that runs several instances over one conversation
 store sends each conversation's turns, tool results and resumes to one
-instance at a time. Within one instance AgentOS does not queue a
-conversation's operations either: a turn, a continuation and a resume each
-start when the host calls them. Start a conversation's next turn once the
-stream of its continuation or resume has ended: a turn that starts while one
-runs finds no pause to end, and its input lands among the continuation's
-messages.
+instance at a time. Within one instance, iterating `processRequest()` for a
+conversation with an open tool-result continuation or resume stream rejects
+with `AgentOSServiceError` and code `SYS_INVALID_STATE`. The runtime refuses the
+turn before acquiring the GMI or recording any part of it. Retry once that
+stream completes, errors or is closed by its reader. The rule also applies to
+a tool run by the continuation that starts a turn on its own conversation.
+The runtime has no nested turn queue. Other conversations can accept turns.
 
 `AgentOSConfig.learning` turns on the runtime's learning layer: every GMI sends its persona's personality section as a system prompt of its own on every turn, each session is bound to its user under the turn's resolved organization, and `AgentOS.getLearningLayer()` returns the layer (`undefined` while learning is off), which carries the operator's calls (`freeze`, `unfreeze`, `suspend`, `unsuspend`, `operatorSet`, `revert`, `exportLearnedState`, `importLearnedState` and `forgetUser`). [Learning](../GMI.md#learning) has the rules.
 
