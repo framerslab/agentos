@@ -69,6 +69,7 @@ export {
   LIVEKIT_TRANSPORT_DEFAULT_TOPIC,
   type LiveKitStreamTransportOptions,
 } from '../voice-pipeline/LiveKitStreamTransport.js';
+export { DTMF_EVENT_CODES, dtmfCode, isDtmfDigit, type TransportDtmfEvent } from '../voice-pipeline/dtmf.js';
 export {
   isLiveKitSipParticipant,
   LIVEKIT_PLAYOUT_ATTRIBUTE,

@@ -1686,10 +1686,8 @@ describe('LiveKitStreamTransport DTMF', () => {
     room.addSipCaller('caller');
     const { transport } = conventions(room, { participant: 'caller' });
     try {
-      // @ts-expect-error The tests-only commit precedes the DTMF transport method.
       await expect(transport.sendDtmf('1x')).rejects.toThrow(RangeError);
       expect(room.localParticipant.publishDtmf).not.toHaveBeenCalled();
-      // @ts-expect-error The tests-only commit precedes the DTMF transport method.
       await transport.sendDtmf('12#');
       expect(room.localParticipant.publishDtmf.mock.calls).toEqual([[1, '1'], [2, '2'], [11, '#']]);
     } finally {
@@ -1704,7 +1702,6 @@ describe('LiveKitStreamTransport DTMF', () => {
     room.addSipCaller('caller');
     const { transport } = conventions(room, { participant: 'caller' });
     try {
-      // @ts-expect-error The tests-only commit precedes the DTMF transport method.
       await expect(transport.sendDtmf('1')).rejects.toThrow('@livekit/rtc-node 1.1.0');
     } finally {
       transport.close();

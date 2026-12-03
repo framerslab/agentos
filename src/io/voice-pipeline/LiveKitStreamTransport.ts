@@ -175,6 +175,7 @@ import { LiveKitAudioPublisher, isLiveKitSipParticipant, type LiveKitAudioPublis
 import { PlaybackAcknowledgementSchema } from './PlaybackAcknowledgements.js';
 import { isClientTranscriptMessage } from './clientTranscript.js';
 import { isClientTextInputMessage, MAX_TEXT_INPUT_LENGTH } from './clientTextInput.js';
+import { DTMF_EVENT_CODES, dtmfCode, isDtmfDigit, type TransportDtmfEvent } from './dtmf.js';
 import { LIVEKIT_TRANSCRIPTION_TOPIC } from './transcriptLedger.js';
 import { PlayedTextTracker } from './ttsTextBoundaries.js';
 import { LiveKitRoomAudioSource, type LiveKitParticipantLike, type LiveKitRoomLike, type LiveKitRtcModule, type LiveKitTextStreamReaderLike } from '../hearing/LiveKitRoomAudioSource.js';
@@ -366,6 +367,7 @@ const controlSchema = z.strictObject({ type: z.literal('control'), action: z.str
  * | `'audio'`   | `AudioFrame`              | The participant's audio, mono Float32.        |
  * | `'gap'`     | `{ droppedMs: number, reason: 'paused' }` | Audio dropped beyond the paused buffer, reported on resume before held frames; a pause asked again during the replay stops it, and the frames not yet emitted stay held. |
  * | `'message'` | {@link ClientTextMessage} | A JSON message from the linked participant on the topic; with a publisher, only a `text_input` message the check accepts, as `{ type, text }`, a `transcript` message or a `control` message with `mute`, `unmute` or `stop`. With text input, also a `text_input` message for each text the linked participant sends on the text-input topic. |
+ * | `'dtmf'`    | {@link TransportDtmfEvent} | A telephone key from the linked participant. |
  * | `'close'`   | *(none)*                  | The transport closed: `close()`, the room disconnecting, the linked participant leaving while `closeOnDisconnect` is on or, with a publisher, a refused message or a capture that never returned. |
  * | `'warning'` | `Error`                   | A failure the transport and a session on it go on after, with a fixed message that names no text: a text input refused (`livekit text input refused`), the first of a run of transcription writes that failed (`livekit transcription failed`), or a message held while nobody was linked that failed to reach the participant linked then (`livekit held message failed`). With nothing listening for it, one warning line, through `logger` when one is given. |
  * | `'error'`   | `Error`                   | A message that is not JSON, a text stream of the participant's that fails while it is read, a failure to read audio (the peer missing among them), or cleanup after `close()` that did not complete (`livekit cleanup incomplete`); with a publisher, also a refused message, and a capture that never returned (`livekit output stalled`), which closes the transport. A session on the transport ends on it, as `IStreamTransport` defines `'error'` as fatal. |
@@ -486,7 +488,8 @@ export class LiveKitStreamTransport extends EventEmitter implements IPlaybackTra
     // The source checks the options before the topic is taken, so a refused
     // option leaves the topic free; until it is read, the source holds nothing.
     this.source = new LiveKitRoomAudioSource({ room: options.room, participantIdentity: this.linked,
-      sampleRate: options.sampleRate, frameSizeMs: options.frameSizeMs, rtc: options.rtc, strictMono: !!options.publisher });
+      sampleRate: options.sampleRate, frameSizeMs: options.frameSizeMs, rtc: options.rtc, strictMono: !!options.publisher,
+      onDtmf: this.onDtmf });
     if (options.publisher) {
       this.playbackFormat = 'pcm';
       this.publisher = new LiveKitAudioPublisher(options.publisher, options.room.localParticipant, (message) => this.sendWire(message), {
@@ -531,6 +534,37 @@ export class LiveKitStreamTransport extends EventEmitter implements IPlaybackTra
   }
   /** Identity of the linked participant, or `undefined` while `'first'` waits for one to join. */
   get participantIdentity(): string | undefined { return this.linked; }
+
+  /**
+   * Publishes keys to the room in order using the local participant.
+   * @throws {RangeError} If any character is not a telephone key. Validation precedes publication.
+   * @throws {Error} If the transport closes, the peer lacks DTMF support, or publication fails.
+   */
+  async sendDtmf(digits: string): Promise<void> {
+    const keys = Array.from(digits, (digit) => ({ digit, code: dtmfCode(digit) }));
+    if (keys.length === 0) return;
+    const { room } = this.options;
+    const participant = room.localParticipant;
+    if (!participant?.publishDtmf) {
+      throw new Error('LiveKit DTMF publishing requires @livekit/rtc-node 1.1.0 or later');
+    }
+    for (const { code, digit } of keys) {
+      if (this._state !== 'open' || !room.isConnected) throw new Error('transport closed');
+      try {
+        await participant.publishDtmf(code, digit);
+      } catch {
+        throw new Error('LiveKit DTMF publication failed');
+      }
+    }
+  }
+
+  private readonly onDtmf = (code: number, digit: string, participant?: LiveKitParticipantLike): void => {
+    if (this._state !== 'open' || !participant || participant.identity !== this.linked) return;
+    if (!isDtmfDigit(digit) || DTMF_EVENT_CODES[digit] !== code) return;
+    const event: TransportDtmfEvent = { digit, code, source: 'room' };
+    this.emit('dtmf', event);
+  };
+
   /**
    * Links another participant: the audio source moves to its microphone, its frames carrying its identity as
    * `speakerHint`, the control topic and text input take its streams alone, control messages go to it, and the
