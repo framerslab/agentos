@@ -75,7 +75,7 @@ describe('ClaudeCodeCLIBridge', () => {
       const result = await bridge.execute({
         prompt: 'Say hello',
         systemPrompt: 'You are helpful.',
-        model: 'claude-sonnet-4-20250514',
+        model: 'claude-sonnet-5-5',
       });
 
       expect(execaMock).toHaveBeenCalledOnce();
@@ -90,7 +90,7 @@ describe('ClaudeCodeCLIBridge', () => {
       expect(args).toContain('--system-prompt');
       expect(args).toContain('You are helpful.');
       expect(args).toContain('--model');
-      expect(args).toContain('claude-sonnet-4-20250514');
+      expect(args).toContain('claude-sonnet-5-5');
       expect(opts.input).toBe('Say hello');
 
       expect(result.result).toBe('Hello world');

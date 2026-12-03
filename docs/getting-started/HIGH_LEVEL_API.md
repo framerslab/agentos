@@ -63,7 +63,7 @@ for the requested task automatically:
 | ------------------------ | ----- | -------------------------- | -------------------------------- | ------------------------ | --------------------------------- |
 | `openai`                 | Cloud | `gpt-4o`                   | `gpt-image-2.5-flare`            | `text-embedding-3-small` | `OPENAI_API_KEY`                  |
 | `anthropic`              | Cloud | `claude-sonnet-5-5`        | —                                | —                        | `ANTHROPIC_API_KEY` (`ANTHROPIC_BASE_URL` for another endpoint) |
-| `gemini`                 | Cloud | `gemini-2.5-flash`         | —                                | —                        | `GEMINI_API_KEY`                  |
+| `gemini`                 | Cloud | `gemini-3.8-flash`         | —                                | —                        | `GEMINI_API_KEY`                  |
 | `openrouter`             | Cloud | `openai/gpt-4o-mini`       | —                                | —                        | `OPENROUTER_API_KEY`              |
 | `claude-code-cli`        | Local | `claude-sonnet-5-5`        | —                                | —                        | `which claude`                    |
 | `gemini-cli`             | Local | `gemini-3.5-flash`         | —                                | —                        | `which gemini`                    |
@@ -594,7 +594,7 @@ for (const apiKey of keys) {
   const { state, detail, fingerprint } = await probeProviderKey({ provider: 'anthropic', apiKey });
   console.log(fingerprint, state, detail);
   // 3f9a1c0b7e2d exhausted no credit or a spend limit reached (HTTP 400): Your credit balance is too low to access the Anthropic API. ...
-  // 81c4e6a90d55 ok key accepted: HTTP 200 on claude-haiku-4-5-20251001
+  // 81c4e6a90d55 ok key accepted: HTTP 200 on claude-haiku-5-5
 }
 ```
 
@@ -604,7 +604,7 @@ It sends one key through the same billing probe the provider's key pool sends to
 |--------|---------|--------------|
 | `provider` | (required) | `anthropic`, `openai`, `gemini`, `openrouter` or `requesty` (`PROBEABLE_KEY_PROVIDERS`); any other is refused with a `RangeError`. |
 | `apiKey` | (required) | One key, trimmed; an empty key or a comma-separated list is refused with a `TypeError`. |
-| `model` | the probe's model | Anthropic `claude-haiku-4-5-20251001`, Gemini `gemini-2.5-flash`, OpenAI the first GPT chat model `GET /models` lists, else its first o-series model with a price (never a Responses-only one), OpenRouter and Requesty the cheapest chat model their catalog lists with a price above zero. A named OpenAI model that is Responses-only goes to `POST /responses`. |
+| `model` | the probe's model | Anthropic `claude-haiku-5-5`, Gemini `gemini-3.5-flash-lite`, OpenAI the first GPT chat model `GET /models` lists, else its first o-series model with a price (never a Responses-only one), OpenRouter and Requesty the cheapest chat model their catalog lists with a price above zero. A named OpenAI model that is Responses-only goes to `POST /responses`. |
 | `baseUrl` | the provider's endpoint | The API base as the provider's `baseURL` takes it; a blank string is unset. |
 | `timeoutMs` | `10000` | How long the probe waits; a value that is not a positive finite number is refused with a `RangeError`, and one past 2147483647, the longest timer Node keeps, is cut to it. |
 | `signal` | | Ends the probe, which reports `unknown`. |

@@ -67,7 +67,7 @@ describe('ClaudeCodeProvider', () => {
       });
 
       const response = await provider.generateCompletion(
-        'claude-sonnet-4-20250514',
+        'claude-sonnet-5-5',
         [systemMsg, userMsg],
         {},
       );
@@ -75,7 +75,7 @@ describe('ClaudeCodeProvider', () => {
       expect(response.choices[0].message.role).toBe('assistant');
       expect(response.choices[0].message.content).toBe('Hi there!');
       expect(response.choices[0].finishReason).toBe('stop');
-      expect(response.modelId).toBe('claude-sonnet-4-20250514');
+      expect(response.modelId).toBe('claude-sonnet-5-5');
       expect(response.usage?.totalTokens).toBe(15);
       expect(response.usage?.costUSD).toBe(0);
 
@@ -105,7 +105,7 @@ describe('ClaudeCodeProvider', () => {
       });
 
       const response = await provider.generateCompletion(
-        'claude-sonnet-4-20250514',
+        'claude-sonnet-5-5',
         [userMsg],
         { tools } as ModelCompletionOptions,
       );
@@ -142,7 +142,7 @@ describe('ClaudeCodeProvider', () => {
       }];
 
       const response = await provider.generateCompletion(
-        'claude-sonnet-4-20250514',
+        'claude-sonnet-5-5',
         [userMsg],
         { tools } as ModelCompletionOptions,
       );
@@ -163,7 +163,7 @@ describe('ClaudeCodeProvider', () => {
       });
 
       await provider.generateCompletion(
-        'claude-sonnet-4-20250514',
+        'claude-sonnet-5-5',
         [userMsg],
         {},
       );
@@ -188,7 +188,7 @@ describe('ClaudeCodeProvider', () => {
         { role: 'user', content: 'How are you?' },
       ];
 
-      await provider.generateCompletion('claude-sonnet-4-20250514', messages, {});
+      await provider.generateCompletion('claude-sonnet-5-5', messages, {});
 
       const callOpts = bridgeMocks.execute.mock.calls[0][0];
       expect(callOpts.prompt).toContain('<conversation>');
@@ -204,32 +204,22 @@ describe('ClaudeCodeProvider', () => {
       await provider.initialize({});
     });
 
-    it('returns the static Claude model catalog', async () => {
+    it('returns the static Claude model catalog: the current model of each tier', async () => {
       const models = await provider.listAvailableModels();
-      expect(models.length).toBe(10);
-      const ids = models.map(m => m.modelId);
-      expect(ids).toContain('claude-fable-5-1');
-      expect(ids).toContain('claude-opus-5-5');
-      expect(ids).toContain('claude-sonnet-5-5');
-      expect(ids).toContain('claude-sonnet-5');
-      expect(ids).toContain('claude-sonnet-4-6');
-      expect(ids).toContain('claude-fable-5');
-      expect(ids).toContain('claude-opus-4-20250514');
-      expect(ids).toContain('claude-sonnet-4-20250514');
-      expect(ids).toContain('claude-haiku-5-5');
-      expect(ids).toContain('claude-haiku-4-5-20251001');
+      expect(models.map(m => m.modelId)).toEqual(['claude-fable-5-2', 'claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5']);
       expect(models.every(m => m.pricePer1MTokensInput === 0)).toBe(true);
     });
 
-    it('defaults to claude-sonnet-5-5 and marks the retired Claude 4 snapshots deprecated', async () => {
+    it('defaults to claude-sonnet-5-5 and lists no retired or superseded model', async () => {
       // claude-sonnet-4-20250514 returns HTTP 404 on the Messages API (probed
       // 2026-09-29), so it cannot be the default. The default is the current
       // Sonnet, the model PROVIDER_DEFAULTS gives this provider.
       expect(provider.defaultModelId).toBe('claude-sonnet-5-5');
       const models = await provider.listAvailableModels();
       expect(models.filter(m => m.isDefaultModel).map(m => m.modelId)).toEqual(['claude-sonnet-5-5']);
-      for (const id of ['claude-opus-4-20250514', 'claude-sonnet-4-20250514']) {
-        expect(models.find(m => m.modelId === id)?.status).toBe('deprecated');
+      for (const id of ['claude-opus-4-20250514', 'claude-sonnet-4-20250514', 'claude-sonnet-4-5', 'claude-haiku-4-5-20251001', 'claude-fable-5-1']) {
+        expect(models.find(m => m.modelId === id)).toBeUndefined();
+        expect(await provider.getModelInfo(id)).toBeUndefined();
       }
     });
   });
@@ -275,7 +265,7 @@ describe('ClaudeCodeProvider', () => {
 
       const chunks: any[] = [];
       for await (const chunk of provider.generateCompletionStream(
-        'claude-opus-4-20250514',
+        'claude-opus-5-5',
         [{ role: 'user', content: 'Hello' }],
         {},
       )) {
@@ -284,7 +274,7 @@ describe('ClaudeCodeProvider', () => {
 
       const finalChunk = chunks[chunks.length - 1];
       expect(finalChunk.isFinal).toBe(true);
-      expect(finalChunk.modelId).toBe('claude-opus-4-20250514');
+      expect(finalChunk.modelId).toBe('claude-opus-5-5');
       expect(finalChunk.choices[0].message.content).toBe('Hello world');
     });
 
@@ -295,7 +285,7 @@ describe('ClaudeCodeProvider', () => {
 
       const chunks: any[] = [];
       for await (const chunk of provider.generateCompletionStream(
-        'claude-haiku-4-5-20251001',
+        'claude-haiku-5-5',
         [{ role: 'user', content: 'Hello' }],
         {},
       )) {
@@ -305,7 +295,7 @@ describe('ClaudeCodeProvider', () => {
       expect(chunks).toHaveLength(1);
       expect(chunks[0]).toMatchObject({
         isFinal: true,
-        modelId: 'claude-haiku-4-5-20251001',
+        modelId: 'claude-haiku-5-5',
         error: { message: expect.stringContaining('stream blew up') },
       });
     });
@@ -316,25 +306,25 @@ describe('ClaudeCodeProvider', () => {
         yield { type: 'text_delta', text: ' world' };
       });
       const chunks: any[] = [];
-      for await (const chunk of provider.generateCompletionStream('claude-opus-4-20250514', [{ role: 'user', content: 'Hello' }], {})) {
+      for await (const chunk of provider.generateCompletionStream('claude-opus-5-5', [{ role: 'user', content: 'Hello' }], {})) {
         chunks.push(chunk);
       }
       expect(chunks.filter((chunk) => !chunk.isFinal)).not.toHaveLength(0);
       for (const chunk of chunks) {
-        expect(chunk).toMatchObject({ modelId: 'claude-opus-4-20250514', modelIdSource: 'requested' });
+        expect(chunk).toMatchObject({ modelId: 'claude-opus-5-5', modelIdSource: 'requested' });
       }
 
       bridgeMocks.stream.mockImplementationOnce(async function* () {
         yield { type: 'error', error: 'stream blew up' };
       });
       const errorChunks: any[] = [];
-      for await (const chunk of provider.generateCompletionStream('claude-haiku-4-5-20251001', [{ role: 'user', content: 'Hello' }], {})) {
+      for await (const chunk of provider.generateCompletionStream('claude-haiku-5-5', [{ role: 'user', content: 'Hello' }], {})) {
         errorChunks.push(chunk);
       }
       expect(errorChunks).toHaveLength(1);
       expect(errorChunks[0]).toMatchObject({
         isFinal: true,
-        modelId: 'claude-haiku-4-5-20251001',
+        modelId: 'claude-haiku-5-5',
         modelIdSource: 'requested',
         error: { message: expect.stringContaining('stream blew up') },
       });

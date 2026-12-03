@@ -260,17 +260,21 @@ export const ANTHROPIC_MODELS: AnthropicModelInfo[] = [
     status: 'active',
   },
   {
+    // Retired by Anthropic on 2026-11-30: the Messages API no longer serves
+    // claude-sonnet-4-5 or claude-sonnet-4-5-20250929. The row stays, as
+    // `deprecated`, so usage recorded under either id is still priced and a
+    // caller holding one gets a status that says it is gone.
     modelId: 'claude-sonnet-4-5',
     providerId: 'anthropic',
-    displayName: 'Claude Sonnet 4.5',
-    description: 'Previous-generation Sonnet with same pricing as 4.6.',
+    displayName: 'Claude Sonnet 4.5 (retired)',
+    description: 'Retired 2026-11-30 and no longer served. Use claude-sonnet-5-5.',
     capabilities: ['chat', 'tool_use', 'vision_input'],
     contextWindowSize: 200000,
     outputTokenLimit: 64000,
     pricePer1MTokensInput: 3,
     pricePer1MTokensOutput: 15,
     supportsStreaming: true,
-    status: 'active',
+    status: 'deprecated',
   },
   {
     // Two rate cards, chosen by prompt length (pricing page,
@@ -315,13 +319,14 @@ export const ANTHROPIC_MODELS: AnthropicModelInfo[] = [
   // by Anthropic on 2026-06-15. Both ids return HTTP 404 not_found_error on the
   // Messages API (probed 2026-09-29, with a claude-sonnet-5 control returning
   // 200). They stay in the catalog as `deprecated` so a caller still holding
-  // one of them gets limits, a price and a status from the catalog. Anthropic's
-  // documented replacements are claude-opus-4-8 and claude-sonnet-4-6.
+  // one of them gets limits, a price and a status from the catalog. Anthropic
+  // documented claude-opus-4-8 and claude-sonnet-4-6 as their replacements; the
+  // current models of those tiers are claude-opus-5-5 and claude-sonnet-5-5.
   {
     modelId: 'claude-opus-4-20250514',
     providerId: 'anthropic',
     displayName: 'Claude Opus 4 (2025-05-14)',
-    description: 'Retired 2026-06-15 and no longer served. Use claude-opus-4-8.',
+    description: 'Retired 2026-06-15 and no longer served. Use claude-opus-5-5.',
     capabilities: ['chat', 'tool_use', 'vision_input'],
     contextWindowSize: 200000,
     outputTokenLimit: 32000,
@@ -334,7 +339,7 @@ export const ANTHROPIC_MODELS: AnthropicModelInfo[] = [
     modelId: 'claude-sonnet-4-20250514',
     providerId: 'anthropic',
     displayName: 'Claude Sonnet 4 (2025-05-14)',
-    description: 'Retired 2026-06-15 and no longer served. Use claude-sonnet-4-6.',
+    description: 'Retired 2026-06-15 and no longer served. Use claude-sonnet-5-5.',
     capabilities: ['chat', 'tool_use', 'vision_input'],
     contextWindowSize: 200000,
     outputTokenLimit: 64000,

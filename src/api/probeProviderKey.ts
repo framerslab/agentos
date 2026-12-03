@@ -49,8 +49,8 @@ export interface ProbeProviderKeyOptions {
   /** One API key, sent as given once trimmed. A comma-separated list is refused: probe each key on its own. */
   apiKey: string;
   /**
-   * The model the billable request goes to. Default: Anthropic `claude-haiku-4-5-20251001`, Gemini
-   * `gemini-2.5-flash`, OpenAI the first GPT chat model `GET /models` lists, else its first o-series model with a
+   * The model the billable request goes to. Default: Anthropic `claude-haiku-5-5`, Gemini
+   * `gemini-3.5-flash-lite`, OpenAI the first GPT chat model `GET /models` lists, else its first o-series model with a
    * price (never a Responses-only one), OpenRouter and Requesty the cheapest chat model their catalog lists with a price
    * above zero. A model the key may not use answers 403 or 404, which reads as
    * `unknown`, so name one the account can call.
@@ -164,7 +164,7 @@ function detailOf(state: ProviderKeyState, answer: KeyProbeAnswer, timeoutMs: nu
  * const keys = process.env.ANTHROPIC_API_KEY!.split(',').map((key) => key.trim()).filter(Boolean);
  * const states = await Promise.all(keys.map((apiKey) => probeProviderKey({ provider: 'anthropic', apiKey })));
  * // [{ state: 'exhausted', detail: 'no credit or a spend limit reached (HTTP 400): Your credit balance is too low ...', ... },
- * //  { state: 'ok', detail: 'key accepted: HTTP 200 on claude-haiku-4-5-20251001', ... }]
+ * //  { state: 'ok', detail: 'key accepted: HTTP 200 on claude-haiku-5-5', ... }]
  * ```
  */
 export async function probeProviderKey(options: ProbeProviderKeyOptions): Promise<ProbeProviderKeyResult> {

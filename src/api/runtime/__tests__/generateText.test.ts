@@ -1212,7 +1212,7 @@ describe('buildFallbackChain — OpenRouter link pins a cheap model', () => {
       // cost in prod (2026-06-07). The entry must be PINNED — and pinned
       // to the Sol quality floor, so a primary outage neither lands on an
       // unchosen model nor downgrades output to a mini tier.
-      expect(orEntry?.model).toBe('openai/gpt-5.6-sol');
+      expect(orEntry?.model).toBe('openai/gpt-6.2-sol');
       // The direct OpenAI leg carries the current Sol model, gpt-6.2-sol, at
       // half gpt-5.6-sol's price ($2 / $10 per 1M tokens against $4 / $20).
       const oaEntry = chain.find((e) => e.provider === 'openai');

@@ -7,7 +7,7 @@
  *
  * - a leg sent to a gateway that names models `vendor/model` (OpenRouter's
  *   `anthropic/claude-sonnet-4-6`, its default `openai/gpt-4o-mini`, the
- *   auto-built chain's `openai/gpt-5.6-sol`) is matched by the bare id and by
+ *   auto-built chain's `openai/gpt-6.2-sol`) is matched by the bare id and by
  *   the `provider:model` id;
  * - an exclusion written `anthropic/<model>` names Anthropic's model whether
  *   the leg goes to Anthropic or to OpenRouter;
@@ -275,26 +275,26 @@ describe('an exclusion skips a leg sent as the model it names, in every walker',
 
   it("all three skip the auto-built chain's OpenRouter leg by the bare id of the model it sends", async () => {
     // With OPENAI_API_KEY, OPENROUTER_API_KEY and GEMINI_API_KEY set and an
-    // OpenAI primary, the chain is OpenRouter's openai/gpt-5.6-sol, then Gemini.
-    const generated = await walkGenerate(undefined, ['gpt-5.6-sol']);
+    // OpenAI primary, the chain is OpenRouter's openai/gpt-6.2-sol, then Gemini.
+    const generated = await walkGenerate(undefined, ['gpt-6.2-sol']);
     expect(generated.sent).toEqual(['gemini-3.1-pro-preview']);
     expect(generated.skipped).toEqual([
-      expect.objectContaining({ fallbackProvider: 'openrouter', fallbackModel: 'openai/gpt-5.6-sol', reason: 'excluded' }),
+      expect.objectContaining({ fallbackProvider: 'openrouter', fallbackModel: 'openai/gpt-6.2-sol', reason: 'excluded' }),
     ]);
 
     hoisted.lines.length = 0;
     globalLLMProviderHealth.reset();
-    const streamed = await walkStream(undefined, ['gpt-5.6-sol']);
+    const streamed = await walkStream(undefined, ['gpt-6.2-sol']);
     expect(streamed.sent).toEqual(['gemini-3.1-pro-preview']);
     expect(streamed.skipped).toEqual([
-      expect.objectContaining({ fallbackProvider: 'openrouter', fallbackModel: 'openai/gpt-5.6-sol', reason: 'excluded' }),
+      expect.objectContaining({ fallbackProvider: 'openrouter', fallbackModel: 'openai/gpt-6.2-sol', reason: 'excluded' }),
     ]);
 
     globalLLMProviderHealth.reset();
-    const { next, skipped } = await walkGateway(undefined, ['gpt-5.6-sol']);
+    const { next, skipped } = await walkGateway(undefined, ['gpt-6.2-sol']);
     expect(next).toMatchObject({ providerId: 'gemini', modelId: 'gemini-3.1-pro-preview', hop: 1 });
     expect(skipped).toEqual([
-      expect.objectContaining({ provider: 'openrouter', model: 'openai/gpt-5.6-sol', reason: 'excluded_model' }),
+      expect.objectContaining({ provider: 'openrouter', model: 'openai/gpt-6.2-sol', reason: 'excluded_model' }),
     ]);
   });
 

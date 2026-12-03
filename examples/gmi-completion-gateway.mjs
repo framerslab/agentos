@@ -50,8 +50,8 @@ const persona = {
   version: '1.0.0',
   baseSystemPrompt: 'You answer weather questions. Call get_weather for current conditions.',
   defaultProviderId: 'anthropic',
-  defaultModelId: 'claude-haiku-4-5-20251001',
-  defaultModelCompletionOptions: { temperature: 0.2, maxTokens: 512 },
+  defaultModelId: 'claude-haiku-5-5',
+  defaultModelCompletionOptions: { effort: 'low', maxTokens: 512 },
   metaPrompts: [],
 };
 

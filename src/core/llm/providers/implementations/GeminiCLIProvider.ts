@@ -61,7 +61,7 @@ const GEMINI_CLI_MODELS: ModelInfo[] = [
     supportsStreaming: true,
     isDefaultModel: true,
   },
-  // Each of the next three answered as the model requested through Gemini CLI
+  // Both of the next two answered as the model requested through Gemini CLI
   // (probed 2026-09-29 and again 2026-09-30 with --output-format json).
   {
     modelId: 'gemini-3.1-pro-preview',
@@ -82,20 +82,6 @@ const GEMINI_CLI_MODELS: ModelInfo[] = [
     providerId: 'gemini-cli',
     displayName: 'Gemini 3.5 Flash-Lite',
     description: 'Lowest-cost Gemini 3.5 tier, for high-volume and latency-sensitive work',
-    capabilities: ['chat', 'vision_input', 'tool_use'],
-    contextWindowSize: 1_048_576,
-    inputTokenLimit: 1_048_576,
-    outputTokenLimit: 65_536,
-    pricePer1MTokensInput: 0,
-    pricePer1MTokensOutput: 0,
-    supportsStreaming: true,
-    isDefaultModel: false,
-  },
-  {
-    modelId: 'gemini-2.5-flash-lite',
-    providerId: 'gemini-cli',
-    displayName: 'Gemini 2.5 Flash-Lite',
-    description: 'Cheapest Gemini model, and the cheap tier for this provider',
     capabilities: ['chat', 'vision_input', 'tool_use'],
     contextWindowSize: 1_048_576,
     inputTokenLimit: 1_048_576,
@@ -609,7 +595,7 @@ export class GeminiCLIProvider implements IProvider {
   /* ---- Model catalog -------------------------------------------- */
 
   async listAvailableModels(): Promise<ModelInfo[]> {
-    return [...GEMINI_CLI_MODELS];
+    return GEMINI_CLI_MODELS.filter(m => m.status !== 'deprecated');
   }
 
   async getModelInfo(modelId: string): Promise<ModelInfo | undefined> {

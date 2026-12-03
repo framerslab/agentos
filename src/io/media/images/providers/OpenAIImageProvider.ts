@@ -33,7 +33,7 @@ const OPENAI_BASE_URL = 'https://api.openai.com/v1';
  * OpenAI retired `dall-e-2` and `dall-e-3` on 2026-05-12, retires
  * `gpt-image-1` on 2026-10-23, and `gpt-image-1.5`, `gpt-image-1-mini` and
  * `chatgpt-image-latest` on 2026-12-01; its replacement for each is one of the
- * two GPT Image 2.5 models (https://developers.openai.com/api/docs/deprecations).
+ * two GPT Image 2.6 models (https://developers.openai.com/api/docs/deprecations).
  */
 export const OPENAI_IMAGE_GENERATION_MODEL = 'gpt-image-2.5-flare';
 
@@ -57,10 +57,8 @@ export const OPENAI_STYLE_TRANSFER_MODELS: readonly string[] = [
   'gpt-image-2.5-flare-2026-09-08',
   'gpt-image-2',
   'gpt-image-2-2026-04-21',
-  'gpt-image-1.5',
-  'gpt-image-1',
-  'gpt-image-1-mini',
-  'chatgpt-image-latest',
+  'gpt-image-2.6-sunburst',
+  'gpt-image-2.6-flare',
 ];
 
 /** "each image should be a `png`, `webp`, or `jpg` file less than 50MB" (openai-node 7.32.0). */
@@ -438,6 +436,8 @@ export class OpenAIImageProvider implements IImageProvider {
     return [
       { providerId: this.providerId, modelId: OPENAI_IMAGE_GENERATION_MODEL, displayName: 'GPT Image 2.5 Flare' },
       { providerId: this.providerId, modelId: OPENAI_IMAGE_EDIT_MODEL, displayName: 'GPT Image 2.5 Sunburst' },
+      { providerId: this.providerId, modelId: 'gpt-image-2.6-sunburst', displayName: 'GPT Image 2.6 Sunburst' },
+      { providerId: this.providerId, modelId: 'gpt-image-2.6-flare', displayName: 'GPT Image 2.6 Flare' },
       { providerId: this.providerId, modelId: 'gpt-image-2', displayName: 'GPT Image 2' },
     ];
   }

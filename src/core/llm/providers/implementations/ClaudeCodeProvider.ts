@@ -45,29 +45,23 @@ export interface ClaudeCodeProviderConfig {
 /* ------------------------------------------------------------------ */
 
 /**
- * Static catalog of Claude models available through Claude Code CLI.
- * All prices are $0 because the user is on a subscription.
+ * Static catalog of Claude models available through Claude Code CLI: the
+ * current model of each tier. All prices are $0 because the user is on a
+ * subscription.
+ *
+ * Earlier models are not listed. The 2025-05-14 Claude Opus 4 and Sonnet 4
+ * snapshots were retired on 2026-06-15 and Claude Sonnet 4.5 on 2026-11-30;
+ * Claude Fable 5.1 and 5, Opus 5, Sonnet 5 and 4.6 and Haiku 4.5 are served
+ * but cost more through the API than the model that follows each. A caller
+ * that names one still reaches the CLI: ClaudeCodeCLIBridge passes the model
+ * id as given, and getModelInfo answers undefined for it.
  */
 const CLAUDE_CODE_MODELS: ModelInfo[] = [
   {
-    modelId: 'claude-fable-5-1',
+    modelId: 'claude-fable-5-2',
     providerId: 'claude-code-cli',
-    displayName: 'Claude Fable 5.1',
+    displayName: 'Claude Fable 5.2',
     description: 'Most capable Claude model, for demanding reasoning and long-horizon agentic work',
-    capabilities: ['chat', 'vision_input', 'tool_use'],
-    contextWindowSize: 1_000_000,
-    inputTokenLimit: 1_000_000,
-    outputTokenLimit: 128_000,
-    pricePer1MTokensInput: 0,
-    pricePer1MTokensOutput: 0,
-    supportsStreaming: true,
-    isDefaultModel: false,
-  },
-  {
-    modelId: 'claude-fable-5',
-    providerId: 'claude-code-cli',
-    displayName: 'Claude Fable 5',
-    description: 'Previous Fable generation, superseded by Claude Fable 5.1',
     capabilities: ['chat', 'vision_input', 'tool_use'],
     contextWindowSize: 1_000_000,
     inputTokenLimit: 1_000_000,
@@ -106,69 +100,6 @@ const CLAUDE_CODE_MODELS: ModelInfo[] = [
     isDefaultModel: true,
   },
   {
-    modelId: 'claude-sonnet-5',
-    providerId: 'claude-code-cli',
-    displayName: 'Claude Sonnet 5',
-    description: 'Near-Opus Sonnet for coding and agentic work',
-    capabilities: ['chat', 'vision_input', 'tool_use'],
-    contextWindowSize: 1_000_000,
-    inputTokenLimit: 1_000_000,
-    outputTokenLimit: 128_000,
-    pricePer1MTokensInput: 0,
-    pricePer1MTokensOutput: 0,
-    supportsStreaming: true,
-    isDefaultModel: false,
-  },
-  {
-    modelId: 'claude-sonnet-4-6',
-    providerId: 'claude-code-cli',
-    displayName: 'Claude Sonnet 4.6',
-    description: 'Balanced intelligence, cost and speed; the default before Claude Sonnet 5.5',
-    capabilities: ['chat', 'vision_input', 'tool_use'],
-    contextWindowSize: 1_000_000,
-    inputTokenLimit: 1_000_000,
-    outputTokenLimit: 128_000,
-    pricePer1MTokensInput: 0,
-    pricePer1MTokensOutput: 0,
-    supportsStreaming: true,
-    isDefaultModel: false,
-  },
-  // The 2025-05-14 Claude Opus 4 and Sonnet 4 snapshots were retired by
-  // Anthropic on 2026-06-15 and return HTTP 404 on the Messages API (probed
-  // 2026-09-29). ClaudeCodeCLIBridge passes the model id to the CLI as given.
-  // Kept as `deprecated` so a caller holding either id still sees a catalog
-  // row.
-  {
-    modelId: 'claude-opus-4-20250514',
-    providerId: 'claude-code-cli',
-    displayName: 'Claude Opus 4',
-    description: 'Retired 2026-06-15 and no longer served. Use claude-opus-5-5',
-    capabilities: ['chat', 'vision_input', 'tool_use'],
-    contextWindowSize: 200_000,
-    inputTokenLimit: 200_000,
-    outputTokenLimit: 32_000,
-    pricePer1MTokensInput: 0,
-    pricePer1MTokensOutput: 0,
-    supportsStreaming: true,
-    isDefaultModel: false,
-    status: 'deprecated',
-  },
-  {
-    modelId: 'claude-sonnet-4-20250514',
-    providerId: 'claude-code-cli',
-    displayName: 'Claude Sonnet 4',
-    description: 'Retired 2026-06-15 and no longer served. Use claude-sonnet-5-5',
-    capabilities: ['chat', 'vision_input', 'tool_use'],
-    contextWindowSize: 200_000,
-    inputTokenLimit: 200_000,
-    outputTokenLimit: 16_000,
-    pricePer1MTokensInput: 0,
-    pricePer1MTokensOutput: 0,
-    supportsStreaming: true,
-    isDefaultModel: false,
-    status: 'deprecated',
-  },
-  {
     modelId: 'claude-haiku-5-5',
     providerId: 'claude-code-cli',
     displayName: 'Claude Haiku 5.5',
@@ -177,20 +108,6 @@ const CLAUDE_CODE_MODELS: ModelInfo[] = [
     contextWindowSize: 1_000_000,
     inputTokenLimit: 1_000_000,
     outputTokenLimit: 128_000,
-    pricePer1MTokensInput: 0,
-    pricePer1MTokensOutput: 0,
-    supportsStreaming: true,
-    isDefaultModel: false,
-  },
-  {
-    modelId: 'claude-haiku-4-5-20251001',
-    providerId: 'claude-code-cli',
-    displayName: 'Claude Haiku 4.5',
-    description: 'Previous Haiku, for lightweight tasks and high throughput',
-    capabilities: ['chat', 'vision_input', 'tool_use'],
-    contextWindowSize: 200_000,
-    inputTokenLimit: 200_000,
-    outputTokenLimit: 64_000,
     pricePer1MTokensInput: 0,
     pricePer1MTokensOutput: 0,
     supportsStreaming: true,

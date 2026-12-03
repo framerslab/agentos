@@ -40,11 +40,6 @@ import { CONTEXT_WINDOW_EXCEEDED_CODE } from '../core/llm/providers/errors/error
 import { ContextWindowExceededError } from '../core/llm/providers/errors/ContextWindowExceededError.js';
 import { OPENROUTER_ONLY_PARAM_KEYS } from '../core/llm/providers/openrouter-only-params.js';
 import {
-  ANTHROPIC_FORCED_TOOL_SONNET,
-  modelSupportsForcedToolChoice,
-  toolChoiceForcesTool,
-} from '../core/llm/providers/model-forced-tool-choice.js';
-import {
   catalogEntryHasCapability,
   createUncensoredModelCatalog,
   findCatalogTextModel,
@@ -363,7 +358,7 @@ export interface FallbackProviderEntry {
    * Per-hop reasoning depth applied ONLY when THIS entry serves the call,
    * forwarded as `output_config.effort` (Anthropic) / `reasoning_effort`
    * (OpenAI). Lets a chain run a fallback at a different depth than the primary
-   * — e.g. a gpt-5.6-sol frontier fallback at `'max'` while the primary keeps its
+   * — e.g. a gpt-6.2-sol fallback at `'low'` while the primary keeps its
    * own (or no) effort, so arming the chain is dormant for the primary call.
    * Omitted -> the hop inherits the call-level `effort`.
    */
@@ -1972,16 +1967,13 @@ export function isRetryableError(error: unknown): boolean {
  * silently downgrade user-facing output to a mini-tier model:
  * 1. OpenAI (`gpt-6.2-sol`)
  * 2. Anthropic (`claude-sonnet-5-5` at effort `low`, with 1024 tokens of
- *    output headroom for thinking; `claude-sonnet-5` for a call whose
- *    `toolChoice` forces a tool, since Sonnet 5.5 refuses a forced choice and
- *    would be sent `auto`)
- * 3. OpenRouter (`openai/gpt-5.6-sol`)
+ *    output headroom for thinking)
+ * 3. OpenRouter (`openai/gpt-6.2-sol`)
  * 4. Gemini (`gemini-3.1-pro-preview`)
  *
  * @param excludeProvider - Provider to omit from the chain (typically the
  *   primary provider that already failed).
- * @param call - The call the chain rescues: its `toolChoice` picks the
- *   Anthropic leg's model, so a required tool stays required on that hop.
+ * @param _call - Optional call metadata accepted for compatibility.
  * Every leg pins `cache: false`: failover hops are sporadic one-shots, so
  * prompt-cache writes on a rescue leg almost never earn their reads back
  * (see {@link FallbackProviderEntry.cache}). Callers wanting a cached hop
@@ -1994,12 +1986,12 @@ export function isRetryableError(error: unknown): boolean {
  * ```ts
  * // Primary is anthropic: build fallback chain from remaining providers
  * const chain = buildFallbackChain('anthropic');
- * // => [{ provider: 'openai', model: 'gpt-6.2-sol' }, { provider: 'openrouter', model: 'openai/gpt-5.6-sol' }, ...]
+ * // => [{ provider: 'openai', model: 'gpt-6.2-sol' }, { provider: 'openrouter', model: 'openai/gpt-6.2-sol' }, ...]
  * ```
  */
 export function buildFallbackChain(
   excludeProvider?: string,
-  call?: { toolChoice?: GenerateTextOptions['toolChoice'] },
+  _call?: { toolChoice?: GenerateTextOptions['toolChoice'] },
 ): FallbackProviderEntry[] {
   const chain: FallbackProviderEntry[] = [];
 
@@ -2020,30 +2012,19 @@ export function buildFallbackChain(
     // runs at effort `low` (it skips thinking on most simple requests) with
     // 1024 tokens of headroom over the caller's budget. A caller's
     // `thinking: false` still reaches the hop and turns thinking off.
-    // Sonnet 5.5 refuses a forced tool_choice, which AnthropicProvider sends
-    // it as `auto`: a call that forces a tool takes Claude Sonnet 5, which
-    // takes the forced choice, so the tool stays required on this hop.
-    const rescueSonnet = 'claude-sonnet-5-5';
-    const needsForcedToolModel = toolChoiceForcesTool(call?.toolChoice) && !modelSupportsForcedToolChoice(rescueSonnet);
     chain.push({
       provider: 'anthropic',
-      model: needsForcedToolModel ? ANTHROPIC_FORCED_TOOL_SONNET : rescueSonnet,
+      model: 'claude-sonnet-5-5',
       effort: 'low',
       maxTokensHeadroom: 1024,
       cache: false,
     });
   }
   if (process.env.OPENROUTER_API_KEY && excludeProvider !== 'openrouter') {
-    // ALWAYS pin an explicit model here. A model-less OpenRouter entry
-    // defaults to the provider's `defaultModel`, so failover traffic
-    // silently lands on whatever that happens to be — an unpinned entry
-    // made `openrouter/openai/gpt-4o` the #1 LLM cost in wilds prod
-    // (2026-06-07, ~half the LLM bill). openai/gpt-5.6-sol is the pinned
-    // quality floor (the Sol class of the direct leg, structured-output safe;
-    // OpenRouter lists its own models and prices, so this leg moves only
-    // after a read of its catalog) and routes around an OpenAI-direct outage
-    // that already knocked the `openai` link above out.
-    chain.push({ provider: 'openrouter', model: 'openai/gpt-5.6-sol', cache: false });
+    // Keep the Sol quality floor when the direct OpenAI route is unavailable.
+    // OpenRouter lists this slug with tools and structured outputs, and its
+    // own price is $2 / $10 per million tokens through a 272K prompt.
+    chain.push({ provider: 'openrouter', model: 'openai/gpt-6.2-sol', cache: false, effort: 'low' });
   }
   if (process.env.GEMINI_API_KEY && excludeProvider !== 'gemini') {
     // Pinned at the pro tier, like every other leg: a model-less entry took
@@ -2470,7 +2451,7 @@ const NEVER_A_LEG_MODEL = 'meta-llama/llama-3.1-8b-instruct';
 export function buildPolicyAwareFallbackChain(
   tier: 'safe' | 'standard' | 'mature' | 'private-adult' | undefined,
   excludeProvider?: string,
-  call?: { toolChoice?: GenerateTextOptions['toolChoice'] },
+  _call?: { toolChoice?: GenerateTextOptions['toolChoice'] },
 ): FallbackProviderEntry[] {
   if (tier !== 'mature' && tier !== 'private-adult') {
     return buildFallbackChain(excludeProvider, call);
@@ -4050,7 +4031,7 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
             // already-tried entries). This stops the recursion from rebuilding
             // the default cheap chain (which includes gpt-4o-mini) when a
             // fallback hop also fails — so an explicit frontier-only chain
-            // (e.g. codegen's [gpt-5.6-sol, openrouter:gpt-5.6-sol]) is honored
+            // (e.g. [gpt-6.2-sol, openrouter:gpt-6.2-sol]) is honored
             // end-to-end. The final entry passes [] -> explicit opt-out -> throw.
             // When the leg walks these entries and every one fails, it throws a
             // chain-walked error and the loop below stops instead of trying the

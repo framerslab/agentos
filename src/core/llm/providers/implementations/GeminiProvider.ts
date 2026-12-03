@@ -70,7 +70,7 @@ interface StreamKeyFailureDetails {
  * @example
  * const config: GeminiProviderConfig = {
  *   apiKey: process.env.GEMINI_API_KEY!,
- *   defaultModelId: 'gemini-2.5-flash',
+ *   defaultModelId: 'gemini-3.8-flash',
  * };
  */
 export interface GeminiProviderConfig {
@@ -95,7 +95,7 @@ export interface GeminiProviderConfig {
   baseURL?: string;
   /**
    * Default model ID when none is specified per-request.
-   * @default "gemini-2.5-flash"
+   * @default "gemini-3.8-flash"
    */
   defaultModelId?: string;
   /**
@@ -699,30 +699,35 @@ const GEMINI_MODELS: ModelInfo[] = [
     status: 'active',
   },
   {
+    // Deprecated by Google: since 2026-12-01 the API answers a request for
+    // this id with gemini-3.5-flash-lite, billed at Gemini 3.5 Flash-Lite
+    // rates, the $0.30 / $2.50 below
+    // (ai.google.dev/gemini-api/docs/deprecations, read 2026-12-02). The row
+    // stays so a caller still holding the id gets limits and a price.
     modelId: 'gemini-2.5-flash',
     providerId: 'gemini',
-    displayName: 'Gemini 2.5 Flash',
-    description: 'Previous-generation Flash model with reasoning and multimodal input.',
+    displayName: 'Gemini 2.5 Flash (deprecated)',
+    description: 'Deprecated by Google: requests run on gemini-3.5-flash-lite. Use gemini-3.8-flash.',
     capabilities: ['chat', 'tool_use', 'vision_input', 'json_mode'],
     contextWindowSize: 1048576,
     outputTokenLimit: 65536,
     pricePer1MTokensInput: 0.30,
     pricePer1MTokensOutput: 2.50,
     supportsStreaming: true,
-    status: 'active',
+    status: 'deprecated',
   },
   {
     modelId: 'gemini-2.5-flash-lite',
     providerId: 'gemini',
-    displayName: 'Gemini 2.5 Flash-Lite',
-    description: 'Cheapest Gemini model served.',
+    displayName: 'Gemini 2.5 Flash-Lite (legacy)',
+    description: 'Cheapest Gemini model served, to a project that has used a Gemini 2.5 model before; gemini-3.5-flash-lite for any other.',
     capabilities: ['chat', 'tool_use', 'vision_input', 'json_mode'],
     contextWindowSize: 1048576,
     outputTokenLimit: 65536,
     pricePer1MTokensInput: 0.10,
     pricePer1MTokensOutput: 0.40,
     supportsStreaming: true,
-    status: 'active',
+    status: 'deprecated',
   },
 
   // --- Embeddings. Both ids accept embedContent and batchEmbedContents and
@@ -798,7 +803,7 @@ const GEMINI_MODELS: ModelInfo[] = [
 export const GEMINI_DEFAULT_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta';
 
 /** The model a billing probe and `checkHealth()` send their one-token request to when the provider has no default model. */
-export const GEMINI_BILLING_PROBE_MODEL = 'gemini-2.5-flash';
+export const GEMINI_BILLING_PROBE_MODEL = 'gemini-3.5-flash-lite';
 
 /**
  * @class GeminiProvider
@@ -814,7 +819,7 @@ export const GEMINI_BILLING_PROBE_MODEL = 'gemini-2.5-flash';
  * const provider = new GeminiProvider();
  * await provider.initialize({ apiKey: 'AIzaSy...' });
  * const response = await provider.generateCompletion(
- *   'gemini-2.5-flash',
+ *   'gemini-3.8-flash',
  *   [{ role: 'user', content: 'Hello!' }],
  *   { maxTokens: 1024 },
  * );
@@ -873,7 +878,7 @@ export class GeminiProvider implements IProvider {
       baseURL: GEMINI_DEFAULT_BASE_URL,
       maxRetries: 3,
       requestTimeout: 60000,
-      defaultModelId: 'gemini-2.5-flash',
+      defaultModelId: 'gemini-3.8-flash',
       ...config,
     };
     this.keyPool = keyPool;
@@ -901,7 +906,7 @@ export class GeminiProvider implements IProvider {
    * `functionDeclarations` format, and normalizes the response back to
    * IProvider conventions.
    *
-   * @param {string} modelId - The Gemini model to use (e.g., "gemini-2.5-flash").
+   * @param {string} modelId - The Gemini model to use (e.g., "gemini-3.8-flash").
    * @param {ChatMessage[]} messages - Conversation messages. System-role messages are
    *   extracted and sent as the `systemInstruction` field.
    * @param {ModelCompletionOptions} options - Completion options.
@@ -909,7 +914,7 @@ export class GeminiProvider implements IProvider {
    * @throws {GeminiProviderError} On authentication, validation, or network errors.
    *
    * @example
-   * const resp = await provider.generateCompletion('gemini-2.5-flash', [
+   * const resp = await provider.generateCompletion('gemini-3.8-flash', [
    *   { role: 'system', content: 'You are a helpful assistant.' },
    *   { role: 'user', content: 'Explain quantum computing in one sentence.' },
    * ], { maxTokens: 256 });
@@ -1370,15 +1375,15 @@ export class GeminiProvider implements IProvider {
   ): Promise<ModelInfo[]> {
     this.ensureInitialized();
     if (filter?.capability) {
-      return GEMINI_MODELS.filter(m => m.capabilities.includes(filter.capability!));
+      return GEMINI_MODELS.filter(m => m.status !== 'deprecated' && m.capabilities.includes(filter.capability!));
     }
-    return [...GEMINI_MODELS];
+    return GEMINI_MODELS.filter(m => m.status !== 'deprecated');
   }
 
   /**
    * Retrieves metadata for a specific Gemini model from the static catalog.
    *
-   * @param {string} modelId - Model identifier (e.g., "gemini-2.5-flash").
+   * @param {string} modelId - Model identifier (e.g., "gemini-3.8-flash").
    * @returns {Promise<ModelInfo | undefined>} Model info or undefined if not found.
    */
   public async getModelInfo(modelId: string): Promise<ModelInfo | undefined> {
@@ -2033,7 +2038,7 @@ export class GeminiProvider implements IProvider {
    * `unknown`), the HTTP status, the vendor's message, the model and the Retry-After. Any kind but `billing` sends the
    * models list; `kind: 'billing'` sends a one-token generateContent, since a list need not refuse a project that
    * cannot pay: the request the health check sends, on `options.model`, else the default model, else
-   * `gemini-2.5-flash`, so `checkHealth()` shows when that id stops being served. The answer goes through the same
+   * `gemini-3.5-flash-lite`, so `checkHealth()` shows when that id stops being served. The answer goes through the same
    * classifier as a request's. It works before `initialize()`: the base URL is `options.baseURL`, else the configured
    * one, else Gemini's own. The key pool's probe of a failed key is this method's verdict.
    */
@@ -2102,7 +2107,7 @@ export class GeminiProvider implements IProvider {
    * configured.
    *
    * @template T The expected response type.
-   * @param {string} endpoint - API endpoint path (e.g., "/models/gemini-2.5-flash:generateContent").
+   * @param {string} endpoint - API endpoint path (e.g., "/models/gemini-3.8-flash:generateContent").
    * @param {Record<string, unknown>} body - Request body.
    * @param {number} [requestTimeoutOverride] - Per-call timeout in ms, over the configured default.
    * @param {AbortSignal} [abortSignal] - Caller's signal. It aborts the fetch in flight, ends a wait
@@ -2292,7 +2297,7 @@ export class GeminiProvider implements IProvider {
    * Uses the `?alt=sse` query parameter to enable SSE streaming; the API key
    * goes in the `x-goog-api-key` header.
    *
-   * @param {string} endpoint - API endpoint (e.g., "/models/gemini-2.5-flash:streamGenerateContent").
+   * @param {string} endpoint - API endpoint (e.g., "/models/gemini-3.8-flash:streamGenerateContent").
    * @param {Record<string, unknown>} body - Request body.
    * @param {AbortSignal} [abortSignal] - The caller's signal. It ends a wait on the pool's probes and aborts the
    *   request in flight, the returned body's reads included.

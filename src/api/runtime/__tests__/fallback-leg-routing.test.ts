@@ -1,7 +1,7 @@
 /**
  * @file fallback-leg-routing.test.ts
  * A fallback leg on a gateway stays on the gateway: `{ provider: 'openrouter',
- * model: 'openai/gpt-5.6-sol' }` must reach OpenRouter with that model id, not
+ * model: 'openai/gpt-6.2-sol' }` must reach OpenRouter with that model id, not
  * OpenAI's own API as `gpt-5.6-sol`. The pinned OpenRouter leg of the default
  * fallback chain is written that way, so when OpenAI was the failing primary,
  * the leg retried OpenAI.
@@ -56,14 +56,14 @@ describe('a gateway fallback leg', () => {
   it('reaches the gateway with its vendor-prefixed model id', async () => {
     const result = await generateText({
       provider: 'openai',
-      model: 'gpt-5.6-sol',
+      model: 'gpt-6.2-sol',
       prompt: 'Hello?',
-      fallbackProviders: [{ provider: 'openrouter', model: 'openai/gpt-5.6-sol' }],
+      fallbackProviders: [{ provider: 'openrouter', model: 'openai/gpt-6.2-sol' }],
     });
 
     expect(hoisted.requests).toEqual([
-      { providerId: 'openai', modelId: 'gpt-5.6-sol' },
-      { providerId: 'openrouter', modelId: 'openai/gpt-5.6-sol' },
+      { providerId: 'openai', modelId: 'gpt-6.2-sol' },
+      { providerId: 'openrouter', modelId: 'openai/gpt-6.2-sol' },
     ]);
     expect(result.text).toBe('from the gateway');
     expect(result.provider).toBe('openrouter');

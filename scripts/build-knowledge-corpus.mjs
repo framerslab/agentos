@@ -210,7 +210,7 @@ function getFaqEntries(skillCount = 0) {
       id: 'faq:supported-models',
       heading: 'What LLM models are supported?',
       content:
-        'AgentOS supports 11 LLM providers: OpenAI (gpt-4o, gpt-4o-mini), Anthropic (claude-sonnet, claude-haiku, claude-opus), Google Gemini (gemini-2.5-pro, gemini-2.5-flash), Groq, Together AI, Mistral, xAI, OpenRouter (fans out to 200+ models), and Ollama (any local model), plus CLI bridges for Claude Code and Gemini CLI.',
+        'AgentOS supports 11 LLM providers: OpenAI (gpt-4o, gpt-4o-mini), Anthropic (claude-sonnet-5-5, claude-haiku-5-5, claude-opus-5-5), Google Gemini (gemini-2.5-pro, gemini-3.8-flash), Groq, Together AI, Mistral, xAI, OpenRouter (fans out to 200+ models), and Ollama (any local model), plus CLI bridges for Claude Code and Gemini CLI.',
       category: 'faq',
     },
     {
@@ -622,7 +622,7 @@ function getTroubleshootingEntries() {
       id: 'troubleshoot:model-not-found',
       heading: 'Error: Model not found or unsupported',
       content:
-        "Check the model string format: 'provider:model-name' (e.g., 'openai:gpt-4o', 'anthropic:claude-sonnet'). For Ollama, ensure the model is pulled locally: ollama pull <model-name>. For OpenRouter, prefix with 'openrouter:'.",
+        "Check the model string format: 'provider:model-name' (e.g., 'openai:gpt-4o', 'anthropic:claude-sonnet-5-5'). For Ollama, ensure the model is pulled locally: ollama pull <model-name>. For OpenRouter, prefix with 'openrouter:'.",
       category: 'troubleshooting',
     },
     {

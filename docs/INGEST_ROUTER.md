@@ -6,7 +6,7 @@ Input-stage smart orchestrator. Classifies incoming content and picks an ingest 
 
 Every piece of content entering memory (a new conversation turn, a long article, a code file, a CSV) goes through one classifier call:
 
-1. A `gpt-5-mini`-style classifier reads the content (truncated to ~1k chars for the kind detection) and emits an [`IngestContentKind`](https://github.com/framerslab/agentos/blob/master/src/orchestration/pipeline/ingest/routing-tables.ts) (short-conversation, long-conversation, long-article, code, structured-data, multimodal).
+1. A `gpt-6-luna`-style classifier reads the content (truncated to ~1k chars for the kind detection) and emits an [`IngestContentKind`](https://github.com/framerslab/agentos/blob/master/src/orchestration/pipeline/ingest/routing-tables.ts) (short-conversation, long-conversation, long-article, code, structured-data, multimodal).
 2. The routing table picks an ingest strategy for that kind.
 3. The dispatcher invokes a registered executor that actually writes to memory in the chosen format.
 

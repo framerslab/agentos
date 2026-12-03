@@ -148,7 +148,7 @@ const DEFAULT_TEMPLATE_VERSION = 'v1-2026-04-19';
  *     return { text: resp.text, tokensIn: resp.tokensIn, tokensOut: resp.tokensOut, model: resp.model };
  *   },
  *   cacheDir: '/path/to/data/.session-summary-cache',
- *   modelId: 'gpt-5-mini',
+ *   modelId: 'gpt-6-luna',
  * });
  *
  * const summary = await summarizer.summarize('conv-26-session-3', sessionText);

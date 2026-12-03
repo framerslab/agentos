@@ -1,12 +1,7 @@
 /**
  * @file fallback-rescue-forced-tool.integration.test.ts
- * The Anthropic rescue leg of the auto-built fallback chain keeps a required
- * tool required.
- *
- * Claude Sonnet 5.5, the leg's model, refuses a forced `tool_choice`, and
- * AnthropicProvider sends such a choice to it as `auto`. A call whose
- * `toolChoice` forces a tool therefore takes Claude Sonnet 5 on that leg,
- * which takes the forced choice; any other call keeps Sonnet 5.5.
+ * The Anthropic rescue leg sends required and named choices as an
+ * instruction with a strict tool and auto selection on Sonnet 5.5.
  *
  * generateText runs with the real OpenAI and Anthropic providers and only
  * fetch stubbed: the OpenAI primary answers 503, and the stub records the
@@ -99,9 +94,9 @@ afterEach(() => {
 
 describe('the Anthropic rescue leg of an OpenAI primary that answers 503', () => {
   it.each([
-    ["toolChoice 'required'", 'required' as const, { type: 'any' }],
-    ['a named function', { type: 'function', function: { name: 'get_weather' } }, { type: 'tool', name: 'get_weather' }],
-  ])('sends a call with %s to claude-sonnet-5 with a forced tool_choice', async (_label, toolChoice, wireChoice) => {
+    ["toolChoice 'required'", 'required' as const, 'Call one of the available tools now.'],
+    ['a named function', { type: 'function', function: { name: 'get_weather' } }, 'Call the get_weather tool now.'],
+  ])('instructs Sonnet 5.5 to call a tool for %s', async (_label, toolChoice, instruction) => {
     route();
 
     await generateText({
@@ -118,8 +113,10 @@ describe('the Anthropic rescue leg of an OpenAI primary that answers 503', () =>
     expect(postsTo('https://api.openai.com/').length).toBeGreaterThan(0);
     const [rescue] = postsTo('https://api.anthropic.com/');
     expect(rescue).toBeDefined();
-    expect(rescue.model).toBe('claude-sonnet-5');
-    expect(rescue.tool_choice).toEqual(wireChoice);
+    expect(rescue.model).toBe('claude-sonnet-5-5');
+    expect(rescue.tool_choice).toEqual({ type: 'auto' });
+    expect(JSON.stringify(rescue.system)).toContain(instruction);
+    expect(rescue.tools).toEqual([expect.objectContaining({ name: 'get_weather', strict: true })]);
   });
 
   it('keeps claude-sonnet-5-5 for a call that forces no tool', async () => {

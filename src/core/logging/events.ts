@@ -318,7 +318,7 @@ export function safeWord(value: unknown): string { return valid('word', value) ?
 /**
  * A value as a path, or `unknown` when it is not a valid path.
  *
- * @param value - The value to write, such as a model id (`anthropic/claude-sonnet-4.5`).
+ * @param value - The value to write, such as a model id (`anthropic/claude-sonnet-5.5`).
  * @returns The value when it is a valid path, otherwise `'unknown'`.
  */
 export function safePath(value: unknown): string { return valid('path', value) ? value as string : 'unknown'; }

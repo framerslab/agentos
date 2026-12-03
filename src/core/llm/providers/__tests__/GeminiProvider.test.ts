@@ -119,8 +119,8 @@ describe('GeminiProvider', () => {
       expect(provider.isInitialized).toBe(true);
     });
 
-    it('sets default model to gemini-2.5-flash', () => {
-      expect(provider.defaultModelId).toBe('gemini-2.5-flash');
+    it('sets default model to gemini-3.8-flash', () => {
+      expect(provider.defaultModelId).toBe('gemini-3.8-flash');
     });
   });
 
@@ -1023,7 +1023,8 @@ describe('GeminiProvider', () => {
       const ids = models.map(m => m.modelId);
       expect(ids).toContain('gemini-3.1-pro-preview');
       expect(ids).toContain('gemini-pro-latest');
-      expect(ids).toContain('gemini-2.5-flash');
+      expect(ids).not.toContain('gemini-2.5-flash');
+      expect(ids).toContain('gemini-3.8-flash');
       expect(ids).toContain('gemini-2.5-pro');
       expect(ids).toContain('gemini-2.0-flash');
       expect(ids).toContain('gemini-1.5-pro');

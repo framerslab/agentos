@@ -51,6 +51,9 @@ import {
   anthropicJsonOutputSchema,
   anthropicSchemaRoute,
   modelSupportsJsonOutputs,
+  strictSchemasWithinLimits,
+  toolInputSchemaSupportsStrict,
+  toolInputSchemaWithExplicitNoExtraProps,
   type AnthropicSchemaRoute,
 } from '../model-strict-tool-use.js';
 import {
@@ -119,7 +122,7 @@ export {
  * @example
  * const config: AnthropicProviderConfig = {
  *   apiKey: process.env.ANTHROPIC_API_KEY!,
- *   defaultModelId: 'claude-sonnet-4-6',
+ *   defaultModelId: 'claude-sonnet-5-5',
  *   maxRetries: 3,
  * };
  */
@@ -136,7 +139,7 @@ export interface AnthropicProviderConfig {
   baseURL?: string;
   /**
    * Default model ID to use if not specified in a request.
-   * @example "claude-sonnet-4-6"
+   * @example "claude-sonnet-5-5"
    */
   defaultModelId?: string;
   /**
@@ -721,7 +724,11 @@ function anthropicBase(baseURL: string | undefined): string {
 }
 
 /** The model a billing probe and `checkHealth()` send their one-token request to when the provider has no default model. */
-export const ANTHROPIC_BILLING_PROBE_MODEL = 'claude-haiku-4-5-20251001';
+export const ANTHROPIC_BILLING_PROBE_MODEL = 'claude-haiku-5-5';
+
+function isClaude55Model(modelId: string): boolean {
+  return /^claude-(haiku|sonnet|opus)-5-5\b/i.test(modelId);
+}
 
 /**
  * @class AnthropicProvider
@@ -736,7 +743,7 @@ export const ANTHROPIC_BILLING_PROBE_MODEL = 'claude-haiku-4-5-20251001';
  * const provider = new AnthropicProvider();
  * await provider.initialize({ apiKey: 'sk-ant-...' });
  * const response = await provider.generateCompletion(
- *   'claude-sonnet-4-6',
+ *   'claude-sonnet-5-5',
  *   [{ role: 'user', content: 'Hello!' }],
  *   { maxTokens: 1024 },
  * );
@@ -846,7 +853,7 @@ export class AnthropicProvider implements IProvider {
    * to Anthropic's `input_schema` format, and normalizes the response back
    * to IProvider conventions.
    *
-   * @param {string} modelId - The Anthropic model to use (e.g., "claude-sonnet-4-6").
+   * @param {string} modelId - The Anthropic model to use (e.g., "claude-sonnet-5-5").
    * @param {ChatMessage[]} messages - Conversation messages. System-role messages are
    *   extracted and sent as the top-level `system` parameter.
    * @param {ModelCompletionOptions} options - Completion options. `maxTokens` is strongly
@@ -1919,15 +1926,15 @@ export class AnthropicProvider implements IProvider {
   ): Promise<ModelInfo[]> {
     this.ensureInitialized();
     if (filter?.capability) {
-      return ANTHROPIC_MODELS.filter(m => m.capabilities.includes(filter.capability!));
+      return ANTHROPIC_MODELS.filter(m => m.status !== 'deprecated' && m.capabilities.includes(filter.capability!));
     }
-    return [...ANTHROPIC_MODELS];
+    return ANTHROPIC_MODELS.filter(m => m.status !== 'deprecated');
   }
 
   /**
    * Retrieves metadata for a specific model from the static catalog.
    *
-   * @param {string} modelId - Model identifier (e.g., "claude-sonnet-4-6").
+   * @param {string} modelId - Model identifier (e.g., "claude-sonnet-5-5").
    * @returns {Promise<ModelInfo | undefined>} Model info or undefined if not found.
    */
   public async getModelInfo(modelId: string): Promise<ModelInfo | undefined> {
@@ -1947,6 +1954,9 @@ export class AnthropicProvider implements IProvider {
       await this.makeApiRequest<AnthropicMessagesResponse>('/v1/messages', 'POST', {
         model: this.defaultModelId || ANTHROPIC_BILLING_PROBE_MODEL,
         max_tokens: 1,
+        ...(isClaude55Model(this.defaultModelId || ANTHROPIC_BILLING_PROBE_MODEL)
+          ? { output_config: { effort: 'low' } }
+          : {}),
         messages: [{ role: 'user', content: 'ping' }],
       });
       return { isHealthy: true };
@@ -2092,6 +2102,22 @@ export class AnthropicProvider implements IProvider {
           : msg,
       ),
     );
+
+    const lastMessage = anthropicMessages.at(-1);
+    if (isClaude55Model(capabilityModelId) && lastMessage?.role === 'assistant') {
+      // The Messages API rejects assistant prefill on 5.5. Carry its text
+      // into the next user instruction and leave completed turns intact.
+      const content = lastMessage.content;
+      const prefill = typeof content === 'string' ? content : Array.isArray(content)
+        ? content.filter(block => block.type === 'text').map(block => block.text).join('\n')
+        : '';
+      if (prefill) {
+        anthropicMessages[anthropicMessages.length - 1] = {
+          role: 'user',
+          content: `Begin your response with this text: ${prefill}`,
+        };
+      }
+    }
 
     // --- Per-call cache opt-out: options.cache === false (region strip) ---
     // Strip caller-placed markers from the system and message regions BEFORE
@@ -2352,7 +2378,7 @@ export class AnthropicProvider implements IProvider {
     // provider's default models, so a call that names no model and passes a
     // `top_k` Claude Sonnet 4.6 accepted is not refused.
     if (options.customModelParams && !modelSupportsTemperature(wireModelId)) {
-      const sampling = /^claude-(sonnet|haiku)-5-5\b/i.test(wireModelId)
+      const sampling = isClaude55Model(wireModelId)
         ? ['temperature', 'top_p', 'top_k']
         : ['temperature', 'top_p'];
       const dropped = sampling.filter((key) => Object.prototype.hasOwnProperty.call(payload, key));
@@ -2548,7 +2574,7 @@ export class AnthropicProvider implements IProvider {
     // it: the schema route above sends the schema in the prompt where thinking
     // is on or the model refuses a forced choice, rather than a clamped tool.
     {
-      const tc = payload.tool_choice as { type?: string } | undefined;
+      const tc = payload.tool_choice as { type?: string; name?: string } | undefined;
       if (tc && (tc.type === 'any' || tc.type === 'tool')) {
         // Only a thinking-on shape conflicts with a forced tool_choice; the
         // off shapes (disabled, between_tools) do not.
@@ -2565,6 +2591,30 @@ export class AnthropicProvider implements IProvider {
               `forced tool use is not guaranteed.`,
           );
           payload.tool_choice = { type: 'auto' };
+          if (modelRejectsForced && isClaude55Model(wireModelId) && Array.isArray(payload.tools)) {
+            const name = tc.type === 'tool' ? tc.name : undefined;
+            const text = name ? `Call the ${name} tool now.` : 'Call one of the available tools now.';
+            if (customSystemOverride) {
+              appendSchemaSystemBlock(payload, text);
+            } else {
+              systemBlocks.push({ type: 'text', text });
+              payload.system = systemBlocks.some(block => block.cache_control)
+                ? systemBlocks
+                : systemBlocks.map(block => block.text).join('\n\n');
+            }
+            // Strict schemas must fit within the same grammar as JSON output
+            // formats. Keep the instruction for schemas Anthropic cannot make strict.
+            const strictTools = payload.tools.map((tool: AnthropicToolDef) =>
+              (!name || tool.name === name) && toolInputSchemaSupportsStrict(tool.input_schema)
+                ? { ...tool, strict: true, input_schema: toolInputSchemaWithExplicitNoExtraProps(tool.input_schema) }
+                : tool,
+            );
+            const format = (payload.output_config as { format?: { schema?: unknown } } | undefined)?.format;
+            const strictSchemas = strictToolInputSchemas(strictTools);
+            if (strictSchemasWithinLimits(format?.schema ? [...strictSchemas, format.schema] : strictSchemas)) {
+              payload.tools = strictTools;
+            }
+          }
         }
       }
     }
@@ -3488,7 +3538,7 @@ export class AnthropicProvider implements IProvider {
    * the vendor's message, the model and the Retry-After. `kind: 'billing'`
    * sends the smallest billable request (`POST /v1/messages`, `max_tokens: 1`,
    * on `options.model`, else the default model, else
-   * `claude-haiku-4-5-20251001`), since a models list can answer 200 with no
+   * `claude-haiku-5-5`), since a models list can answer 200 with no
    * credit left; any other kind sends the cheapest authenticated read
    * (`GET /v1/models?limit=1`). The answer goes through the same classifier
    * as a request's. It works before `initialize()`: the base URL is
@@ -3516,7 +3566,12 @@ export class AnthropicProvider implements IProvider {
         const response = await fetch(`${baseURL}/v1/messages`, {
           method: 'POST',
           headers: headers(),
-          body: JSON.stringify({ model, max_tokens: 1, messages: [{ role: 'user', content: 'ping' }] }),
+          body: JSON.stringify({
+            model,
+            max_tokens: 1,
+            ...(isClaude55Model(model) ? { output_config: { effort: 'low' } } : {}),
+            messages: [{ role: 'user', content: 'ping' }],
+          }),
           signal: deadline.signal,
         });
         return await readKeyProbeAnswer(response, { model, apiKey, signal: deadline.signal });

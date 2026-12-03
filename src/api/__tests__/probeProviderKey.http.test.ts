@@ -187,25 +187,25 @@ describe('probeProviderKey on Anthropic', () => {
     expect(request.headers['x-api-key']).toBe(KEY);
     expect(request.headers['anthropic-version']).toBe('2023-06-01');
     expect(request.headers['content-type']).toBe('application/json');
-    expect(jsonOf(request)).toEqual({ model: 'claude-haiku-4-5-20251001', max_tokens: 1, messages: PING });
+    expect(jsonOf(request)).toEqual({ model: 'claude-haiku-5-5', max_tokens: 1, output_config: { effort: 'low' }, messages: PING });
     expect(result).toEqual({
       state: 'ok',
-      detail: 'key accepted: HTTP 200 on claude-haiku-4-5-20251001',
+      detail: 'key accepted: HTTP 200 on claude-haiku-5-5',
       provider: 'anthropic',
       fingerprint: api.keyFingerprint(KEY),
       httpStatus: 200,
-      model: 'claude-haiku-4-5-20251001',
+      model: 'claude-haiku-5-5',
     });
   });
 
   it('sends the billable request to the model the caller names', async () => {
     routes['POST /v1/messages'] = () => json({ id: 'msg_1', type: 'message', content: [] });
 
-    const result = await probe({ model: 'claude-haiku-5-5' });
+    const result = await probe({ model: 'claude-sonnet-5-5' });
 
-    expect(jsonOf(received[0]).model).toBe('claude-haiku-5-5');
+    expect(jsonOf(received[0]).model).toBe('claude-sonnet-5-5');
     expect(result.state).toBe('ok');
-    expect(result.model).toBe('claude-haiku-5-5');
+    expect(result.model).toBe('claude-sonnet-5-5');
   });
 
   it('reads the credit-balance 400 as exhausted, with the vendor message', async () => {
@@ -414,7 +414,7 @@ describe('probeProviderKey on OpenAI', () => {
 
 describe('probeProviderKey on Gemini', () => {
   const KEY = 'AIzaSy-probe-key-3';
-  const GENERATE = '/v1beta/models/gemini-2.5-flash:generateContent';
+  const GENERATE = '/v1beta/models/gemini-3.5-flash-lite:generateContent';
   const probe = (extra: Partial<ProbeOptions> = {}) => api.probeProviderKey({ provider: 'gemini', apiKey: KEY, baseUrl: `${origin}/v1beta`, ...extra });
 
   it('sends a one-token generateContent with the key in x-goog-api-key and reads a 200 as ok', async () => {
@@ -426,7 +426,7 @@ describe('probeProviderKey on Gemini', () => {
     expect(received[0].headers['x-goog-api-key']).toBe(KEY);
     expect(received[0].search).toBe('');
     expect(jsonOf(received[0])).toEqual({ contents: [{ role: 'user', parts: [{ text: 'ping' }] }], generationConfig: { maxOutputTokens: 1 } });
-    expect(result).toMatchObject({ state: 'ok', provider: 'gemini', httpStatus: 200, model: 'gemini-2.5-flash' });
+    expect(result).toMatchObject({ state: 'ok', provider: 'gemini', httpStatus: 200, model: 'gemini-3.5-flash-lite' });
   });
 
   it("reads the invalid-key 400 and a 401 as invalid", async () => {

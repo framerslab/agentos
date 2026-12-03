@@ -42,7 +42,7 @@ const console = createContentSafeConsole('litellm_provider');
  * const config: LiteLLMProviderConfig = {
  *   apiKey: process.env.LITELLM_API_KEY!,
  *   baseURL: 'http://localhost:4000/v1',
- *   defaultModelId: 'anthropic/claude-sonnet-4-6',
+ *   defaultModelId: 'anthropic/claude-sonnet-5-5',
  * };
  */
 export interface LiteLLMProviderConfig {
@@ -55,7 +55,7 @@ export interface LiteLLMProviderConfig {
   baseURL?: string;
   /**
    * Default model to use when none is specified.
-   * Uses LiteLLM's provider-prefixed format (e.g. "anthropic/claude-sonnet-4-6").
+   * Uses LiteLLM's provider-prefixed format (e.g. "anthropic/claude-sonnet-5-5").
    * @default "gpt-4o-mini"
    */
   defaultModelId?: string;
@@ -92,7 +92,7 @@ export interface LiteLLMProviderConfig {
  *   baseURL: 'http://localhost:4000/v1',
  * });
  * const res = await litellm.generateCompletion(
- *   'anthropic/claude-sonnet-4-6',
+ *   'anthropic/claude-sonnet-5-5',
  *   messages,
  *   {}
  * );
