@@ -4,7 +4,8 @@ const { resolveStorageAdapterMock } = vi.hoisted(() => ({
   resolveStorageAdapterMock: vi.fn(),
 }));
 
-vi.mock('@framers/sql-storage-adapter', () => ({
+vi.mock(import('@framers/sql-storage-adapter'), async (importOriginal) => ({
+  ...await importOriginal(),
   resolveStorageAdapter: resolveStorageAdapterMock,
 }));
 
@@ -31,25 +32,10 @@ function createMockAdapter(kind: 'better-sqlite3' | 'postgres' = 'better-sqlite3
         updated_at: row.updatedAt,
       })),
     ),
-    get: vi.fn().mockImplementation(async (_statement: string, parameters?: unknown[]) => {
-      const key = String(parameters?.[0] ?? '');
-      return rows.has(key) ? { scope_key: key } : null;
-    }),
+    get: vi.fn().mockResolvedValue(undefined),
     run: vi.fn().mockImplementation(async (statement: string, parameters?: unknown[]) => {
       const values = Array.isArray(parameters) ? parameters : [];
-      if (/INSERT OR REPLACE/i.test(statement)) {
-        const [scopeKey, entriesJson, updatedAt] = values;
-        rows.set(String(scopeKey), {
-          entriesJson: String(entriesJson ?? '[]'),
-          updatedAt: Number(updatedAt ?? Date.now()),
-        });
-      } else if (/UPDATE/i.test(statement)) {
-        const [entriesJson, updatedAt, scopeKey] = values;
-        rows.set(String(scopeKey), {
-          entriesJson: String(entriesJson ?? '[]'),
-          updatedAt: Number(updatedAt ?? Date.now()),
-        });
-      } else if (/INSERT INTO/i.test(statement)) {
+      if (/INSERT (?:OR REPLACE )?INTO/i.test(statement)) {
         const [scopeKey, entriesJson, updatedAt] = values;
         rows.set(String(scopeKey), {
           entriesJson: String(entriesJson ?? '[]'),
@@ -94,7 +80,7 @@ describe('SqlTaskOutcomeTelemetryStore', () => {
     });
   });
 
-  it('uses update path for postgres when scope already exists', async () => {
+  it('writes an existing Postgres scope in one upsert without looking up the window', async () => {
     const { adapter, rows } = createMockAdapter('postgres');
     rows.set('global', {
       entriesJson: '[]',
@@ -105,10 +91,13 @@ describe('SqlTaskOutcomeTelemetryStore', () => {
 
     await store.saveWindow('global', [{ status: 'success', score: 1, timestamp: 10 }]);
 
-    expect(adapter.get).toHaveBeenCalled();
-    expect(
-      adapter.run.mock.calls.some((call: unknown[]) => String(call[0]).includes('UPDATE')),
-    ).toBe(true);
+    expect(adapter.get).toHaveBeenCalledTimes(1);
+    expect(adapter.get).toHaveBeenCalledWith(expect.stringContaining('pg_catalog.pg_attribute'), expect.any(Array));
+    expect(adapter.run).toHaveBeenCalledTimes(1);
+    expect(adapter.run).toHaveBeenCalledWith(
+      expect.stringMatching(/ON CONFLICT\b[\s\S]*\bDO UPDATE/i),
+      ['global', JSON.stringify([{ status: 'success', score: 1, timestamp: 10 }]), expect.any(Number)],
+    );
   });
 
   it('ignores malformed persisted rows during load', async () => {
