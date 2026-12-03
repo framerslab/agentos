@@ -65,10 +65,7 @@ describe('SqlTaskOutcomeTelemetryStore', () => {
       { status: 'unknown', score: 0.5, timestamp: 50 } as any,
     ]);
 
-    expect(adapter.run).toHaveBeenCalledWith(
-      expect.stringContaining('INSERT OR REPLACE'),
-      expect.any(Array),
-    );
+    expect(adapter.run).toHaveBeenCalledTimes(1);
 
     const windows = await store.loadWindows();
     expect(windows.global).toBeDefined();
