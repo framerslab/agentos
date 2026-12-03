@@ -142,9 +142,11 @@ describe('MigrationEngine', () => {
     try {
       await admin.exec(`CREATE SCHEMA "${schema}"`);
       await admin.exec('CREATE EXTENSION IF NOT EXISTS vector');
+      await admin.exec(`CREATE TABLE "${schema}".documents (id TEXT PRIMARY KEY, score DOUBLE PRECISION, payload BYTEA)`);
+      await admin.run(`INSERT INTO "${schema}".documents VALUES (?, ?, ?)`, ['a', input[0].score, input[0].payload]);
       const postgres = { type: 'postgres', connectionString: scopedUrl.toString() } as const;
       const uploaded = await MigrationEngine.migrate({ from: { type: 'sqlite', path: from }, to: postgres, batchSize: 1 });
-      expect(uploaded).toMatchObject({ tablesProcessed: ['documents'], totalRows: 2, verified: true, errors: [] });
+      expect(uploaded).toMatchObject({ tablesProcessed: ['documents'], totalRows: 1, verified: true, errors: [] });
       expect(readFileSync(from)).toEqual(originalFile);
       expect(await admin.all(`SELECT * FROM "${schema}".documents ORDER BY id`)).toEqual(input);
 
@@ -159,6 +161,37 @@ describe('MigrationEngine', () => {
     } finally {
       try {
         await admin.exec(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
+      } finally {
+        await admin.close();
+      }
+    }
+  });
+
+  it.skipIf(!postgresUrl)('refuses a Postgres source whose scope-ID marker and traces resolve to different schemas', async () => {
+    const suffix = randomUUID().replaceAll('-', '');
+    const primary = `migrate_primary_${suffix}`;
+    const fallback = `migrate_fallback_${suffix}`;
+    const scopedUrl = new URL(postgresUrl!);
+    scopedUrl.searchParams.set('options', `-c search_path=${primary},${fallback}`);
+    const admin = createPostgresAdapter({ connectionString: postgresUrl! });
+    await admin.open();
+    try {
+      await admin.exec(`CREATE SCHEMA "${primary}"; CREATE SCHEMA "${fallback}"`);
+      await admin.exec(`
+        CREATE TABLE "${primary}".memory_traces (id TEXT, brain_id TEXT, scope TEXT, scope_id TEXT, metadata TEXT);
+        INSERT INTO "${primary}".memory_traces VALUES ('trace', 'brain', 'user', 'team%2Fmember', '{}');
+        CREATE TABLE "${fallback}".brain_meta (brain_id TEXT, key TEXT, value TEXT);
+        INSERT INTO "${fallback}".brain_meta VALUES ('brain', 'scope_id_form', 'encoded');
+      `);
+      const result = await MigrationEngine.migrate({
+        from: { type: 'postgres', connectionString: scopedUrl.toString() },
+        to: { type: 'sqlite', path: join(tmpDir, 'split-schema.sqlite') },
+      });
+      expect(result).toMatchObject({ tablesProcessed: [], totalRows: 0, verified: false });
+      expect(result.errors.join('\n')).toMatch(/scope_id_form.*different schemas/);
+    } finally {
+      try {
+        await admin.exec(`DROP SCHEMA IF EXISTS "${primary}" CASCADE; DROP SCHEMA IF EXISTS "${fallback}" CASCADE`);
       } finally {
         await admin.close();
       }

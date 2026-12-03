@@ -9,6 +9,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { resolveStorageAdapter } from '@framers/sql-storage-adapter';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -43,10 +44,14 @@ const mockPostgresAdapter = {
   transaction: vi.fn(async (fn: (trx: typeof mockTransaction) => Promise<unknown>) => fn(mockTransaction)),
 };
 
-vi.mock('@framers/sql-storage-adapter', async (importOriginal) => ({
-  ...await importOriginal<typeof import('@framers/sql-storage-adapter')>(),
-  createPostgresAdapter: () => mockPostgresAdapter,
-}));
+vi.mock('@framers/sql-storage-adapter', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@framers/sql-storage-adapter')>();
+  return {
+    ...actual,
+    createPostgresAdapter: () => mockPostgresAdapter,
+    resolveStorageAdapter: vi.fn(actual.resolveStorageAdapter),
+  };
+});
 
 // ---------------------------------------------------------------------------
 // Mock global fetch for Qdrant & Pinecone adapters
@@ -93,6 +98,7 @@ vi.stubGlobal('fetch', mockFetch);
 
 import { PostgresSourceAdapter } from '../adapters/PostgresSourceAdapter.js';
 import { PostgresTargetAdapter } from '../adapters/PostgresTargetAdapter.js';
+import { SqliteTargetAdapter } from '../adapters/SqliteTargetAdapter.js';
 import { QdrantSourceAdapter } from '../adapters/QdrantSourceAdapter.js';
 import { QdrantTargetAdapter } from '../adapters/QdrantTargetAdapter.js';
 import { PineconeSourceAdapter } from '../adapters/PineconeSourceAdapter.js';
@@ -110,6 +116,23 @@ function resetAll() {
   fetchResponseQueue.length = 0;
   mockFetch.mockClear();
 }
+
+it('opens an existing file-backed SQLite migration target through the native adapter only', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'migration-native-target-'));
+  const filePath = join(dir, 'target.sqlite');
+  new Database(filePath).close();
+  const target = new SqliteTargetAdapter(filePath);
+  try {
+    await target.ensureTable('documents', { id: 'a' });
+    expect(resolveStorageAdapter).toHaveBeenCalledWith(expect.objectContaining({ filePath, priority: ['better-sqlite3'] }));
+  } finally {
+    try {
+      await target.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
 
 // ---------------------------------------------------------------------------
 // PostgresSourceAdapter
