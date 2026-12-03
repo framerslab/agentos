@@ -20,9 +20,10 @@ export const AutoTokenizer = {
     const tokenize = (queries, { text_pair, max_length, return_tensor }) => {
       const inputIds = text_pair.map((text, index) => encode(queries[index], { text_pair: text }).slice(0, max_length));
       if (return_tensor === false) return { input_ids: inputIds };
-      if (modelId === 'fixture/length-aware') {
+      if (modelId === 'fixture/length-aware' || modelId === 'fixture/recall-options') {
         const width = Math.max(...inputIds.map((ids) => ids.length));
-        appendFileSync(`${fixture}.shapes`, JSON.stringify({ rows: text_pair.length, width }) + '\n');
+        const suffix = modelId === 'fixture/recall-options' ? 'options-shapes' : 'shapes';
+        appendFileSync(`${fixture}.${suffix}`, JSON.stringify({ rows: text_pair.length, width }) + '\n');
       }
       return text_pair;
     };
@@ -31,8 +32,9 @@ export const AutoTokenizer = {
   },
 };
 export const AutoModelForSequenceClassification = {
-  async from_pretrained(modelId) {
-    appendFileSync(fixture, JSON.stringify({ modelId, pid: process.pid }) + '\n');
+  async from_pretrained(modelId, options) {
+    const { model_file_name: modelFileName, dtype, session_options: sessionOptions } = options;
+    appendFileSync(fixture, JSON.stringify({ modelId, pid: process.pid, modelFileName, dtype, sessionOptions }) + '\n');
     const stuckLoad = `${fixture}.load`;
     while (holdModel && existsSync(stuckLoad)) await delay(10);
     return (documents) => {

@@ -211,3 +211,46 @@ test('the packed worker limits padding for one long candidate and preserves the 
     await Promise.all([batched.dispose(), single.dispose()]);
   }
 });
+
+test('recall forwards local inference options to the packed worker', async () => {
+  const model = 'fixture/recall-options';
+  const reranker = new RecallReranker({
+    kind: 'local', model, revision: 'a'.repeat(40), timeoutMs: 2500,
+    maxSequenceLength: 12, batchSize: 1, intraOpNumThreads: 2, interOpNumThreads: 3, dtype: 'fp16',
+  });
+  const candidates = [
+    { id: 'long', content: 'long '.repeat(20), score: 1 },
+    { id: 'short', content: 'best', score: 0.5 },
+  ];
+  try {
+    reranker.start();
+    await reranker.ready();
+    const output = await reranker.rerank('query', candidates);
+    assert.equal(output.record.provider, 'local');
+    assert.equal(output.scores.size, candidates.length);
+    const [load] = loadLog(model);
+    assert.equal(load.dtype, 'fp16');
+    assert.deepEqual(load.sessionOptions, { intraOpNumThreads: 2, interOpNumThreads: 3 });
+    const shapes = readFileSync(`${process.env.RERANK_LOADS}.options-shapes`, 'utf8').trim().split('\n')
+      .map((line) => JSON.parse(line));
+    assert.deepEqual(shapes, [{ rows: 1, width: 12 }, { rows: 1, width: 5 }]);
+  } finally {
+    await reranker.dispose();
+  }
+});
+
+test('recall loads the L12 model’s named 8-bit file with an unset dtype', async () => {
+  const model = 'cross-encoder/ms-marco-MiniLM-L12-v2';
+  const reranker = new RecallReranker({ kind: 'local', model, revision: 'a'.repeat(40), dtype: null });
+  try {
+    reranker.start();
+    await reranker.ready();
+    const output = await reranker.rerank('query', documents('short'));
+    assert.equal(output.record.provider, 'local');
+    const [load] = loadLog(model);
+    assert.equal(load.modelFileName, 'model_quint8_avx2');
+    assert.equal(load.dtype, 'fp32');
+  } finally {
+    await reranker.dispose();
+  }
+});

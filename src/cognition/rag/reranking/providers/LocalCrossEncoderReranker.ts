@@ -103,7 +103,7 @@ export interface LocalCrossEncoderConfig extends RerankerProviderConfig {
    * for `fp32`).
    *
    * Default: the model's entry in {@link LOCAL_RERANKER_DEFAULT_WEIGHTS}
-   * (for `cross-encoder/ms-marco-MiniLM-L6-v2`, `'model_quint8_avx2'`), else
+   * (for the MiniLM L6 and L12 models, `'model_quint8_avx2'`), else
    * `'model'` (`onnx/model.onnx`, full precision).
    */
   modelFileName?: string;
@@ -209,11 +209,13 @@ export type LocalRerankerModel = (typeof LOCAL_RERANKER_MODELS)[number];
  * time on a 2-vCPU x86 host. It loads and runs on ARM hosts too; the
  * repository's `onnx/model_qint8_arm64.onnx` (the same bytes as
  * `model_qint8_avx512`) is the file quantized for ARM, which
- * `modelFileName` can name.
+ * `modelFileName` can name. The MiniLM L12 model selects its repository's
+ * `onnx/model_quint8_avx2.onnx` by default as well.
  */
 export const LOCAL_RERANKER_DEFAULT_WEIGHTS: Readonly<Record<string, string>> = Object.freeze({
   'cross-encoder/ms-marco-MiniLM-L-6-v2': 'model_quint8_avx2',
   'cross-encoder/ms-marco-MiniLM-L6-v2': 'model_quint8_avx2',
+  'cross-encoder/ms-marco-MiniLM-L12-v2': 'model_quint8_avx2',
 });
 
 /** Labels that name the relevant class of a model with two or more logits. */
@@ -392,8 +394,8 @@ interface LoadedCrossEncoder {
  *
  * What loads: the model's tokenizer files and one ONNX weights file, picked
  * by `modelFileName` and `dtype` (by default
- * `onnx/model_quint8_avx2.onnx` for the default model, `onnx/model.onnx` for
- * the others; see {@link LOCAL_RERANKER_DEFAULT_WEIGHTS}). Transformers.js
+ * `onnx/model_quint8_avx2.onnx` for the MiniLM L6 and L12 models and
+ * `onnx/model.onnx` for unlisted models; see {@link LOCAL_RERANKER_DEFAULT_WEIGHTS}). Transformers.js
  * fetches them on the first load and reads them from its cache (`cacheDir`)
  * after that; `revision` pins the commit of the model's repository they come
  * from, and `localFilesOnly` loads from the cache alone. The model loads once, for the model of the first `rerank()` or

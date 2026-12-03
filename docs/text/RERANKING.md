@@ -270,6 +270,18 @@ agent({
 | `timeoutMs` (one rerank) | | 1,500 | 10,000 |
 | `maxCandidates` (the recall's best) | | 20 | 20 |
 
+Local recall accepts the [local provider’s inference options](#local-cross-encoder). The numeric options take positive safe integers.
+
+| Local recall option | Default | What it controls |
+|---|---|---|
+| `maxSequenceLength` | 512 | Maximum tokens in a query and memory pair |
+| `batchSize` | 32 | Maximum pairs per forward pass |
+| `intraOpNumThreads` | Runtime-selected | Threads for a single ONNX operator on Node |
+| `interOpNumThreads` | Runtime-selected | Threads for parallel ONNX operators on Node, when the session uses parallel execution |
+| `dtype` | Model’s default weights | Explicitly selects the weights suffix. Supported values are `fp32`, `fp16`, `q8`, `int8`, `uint8`, `q4`, `bnb4` and `q4f16`. |
+
+With `dtype` omitted, the MiniLM L6 and L12 models load their named 8-bit file, `onnx/model_quint8_avx2.onnx`. An explicit `dtype` selects the provider’s `onnx/model<suffix>.onnx` file. Choose a dtype that the pinned revision contains.
+
 No other `kind` exists: a remote reranking service is not offered for memories, and `agent()`, `gmi()` and `CognitiveMemoryManager.initialize()` refuse one at construction (`memory.recall.rerank`, reason `unsupported_provider`). A blank `model`, a `local` whose `revision` is not a whole commit id in lower case (40 hexadecimal characters, or 64 for a SHA-256 repository; a branch, a tag or a shortened id can name other weights later, so it pins nothing, and Transformers.js names the cache folder by the string as given, so an upper-case id misses the files on a case-sensitive file system), an `llm` without an `invoke`, a `timeoutMs` or `maxCandidates` that is not a positive integer, and a `timeoutMs` above 2,147,483,647 (a timer's longest delay; Node runs a timer set past it after 1 ms) are refused the same way, naming the field. No environment variable turns memory rerank on, and a `rerankerService` on the manager's configuration is not read for it (one `memory.recall.option_ignored` line, `option: 'remote_provider'`, when the manager initialises). On `agent()` without `runtime: 'gmi'` the setting is refused: that agent's memory comes from its `memoryProvider`.
 
 **What a turn does.** The reranker scores the recall's best `maxCandidates` candidates against the turn's own text, never a HyDE hypothesis, and they are reordered by `0.7 × the score each holds + 0.3 × its rerank score`; candidates past `maxCandidates` keep their order after them. Under `retrieval: 'dense'` the score is the trace's retrieval score, and the blend replaces it; the candidates come in the order `recall.order` sets, the six-signal score under `'cognitive'` (the default) and similarity alone under `'relevance'`, where the score each holds is its similarity to the question ([Recall](../memory/COGNITIVE_MEMORY.md#recall)). Under `'hybrid'` it is the candidate's fused score as a share of the best fused score among the cut's recalled candidates, at most 1, so both terms run from 0 to 1; the fused scores and each trace's `retrievalScore` stay, and a memory question's reserved candidates follow the reranked cut, unscored. A supplied candidate in the cut is scored with the rest, and its score, which is on the caller's own scale, is never read as the best. A memory deleted while the reranker runs leaves the recall and its record. The turn's capture names the reranker (`reranker: { provider, model, revision, candidates, ms }`) and each scored candidate's `rerankScore` ([Recall Capture](../memory/COGNITIVE_MEMORY.md#recall-capture)).

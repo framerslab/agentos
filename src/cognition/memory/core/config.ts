@@ -12,6 +12,7 @@ import type { RecallCaptureMode } from '../retrieval/recall/capture.js';
 import type { RecallConstants } from '../retrieval/recall/fuse.js';
 import type { InfiniteContextConfig } from '../pipeline/context/types.js';
 import type { ExtractionSetting, PersonaExtractionOptions } from '../extraction/policy.js';
+import type { LocalCrossEncoderDtype } from '../../rag/reranking/providers/LocalCrossEncoderReranker.js';
 
 // ---------------------------------------------------------------------------
 // PAD state (inlined to avoid circular dep with wunderland)
@@ -655,6 +656,16 @@ export interface MemoryRecallConfig {
         maxCandidates?: number;
         /** Maximum passes waiting behind the active pass in Node. Default: 4. */
         maxQueuedPasses?: number;
+        /** Maximum tokens per query and memory pair. Default: 512. */
+        maxSequenceLength?: number;
+        /** Maximum pairs per forward pass. Default: 32. */
+        batchSize?: number;
+        /** Threads per ONNX operator on Node. Unset lets the runtime choose. */
+        intraOpNumThreads?: number;
+        /** ONNX parallel operator thread count on Node. Unset lets the runtime choose. */
+        interOpNumThreads?: number;
+        /** Selects the model file suffix. Omit to use the model's default file. */
+        dtype?: LocalCrossEncoderDtype;
       }
     | {
         kind: 'llm';
