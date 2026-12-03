@@ -61,7 +61,7 @@ import {
   mergeAggregates,
 } from './runtime/usageAccumulator.js';
 import { warnOnDeferredLightweightAgentCapabilities } from './runtime/lightweightAgentDiagnostics.js';
-import type { BaseAgentConfig } from './types.js';
+import type { BaseAgentConfig, MemoryRecallConfig } from './types.js';
 import {
   exportAgentConfig,
   exportAgentConfigJSON,
@@ -773,6 +773,13 @@ export interface Agent {
    * @returns The session object for this ID.
    */
   session(id?: string, options?: AgentSessionOptions): AgentSession;
+  /**
+   * Updates recall settings on the cognitive memory manager shared by this agent's sessions.
+   * Available on the GMI runtime with cognitive memory enabled. Await the update before sending a turn that uses it.
+   * @param recall - Settings to replace on the current manager. Omitted fields keep their values, and the layout is fixed.
+   * @returns A promise that resolves when the configured reranker has settled, including an unavailable model.
+   */
+  applyRecallConfig?(recall: MemoryRecallConfig): Promise<void>;
   /** Returns persisted usage totals for the whole agent or a single session. */
   usage(sessionId?: string): Promise<AgentOSUsageAggregate>;
   /** Releases all in-memory session state held by this agent. */

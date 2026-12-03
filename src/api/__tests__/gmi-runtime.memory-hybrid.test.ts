@@ -533,6 +533,74 @@ describe("agent({ runtime: 'gmi' }) memory.recall.rerank", () => {
     expect(out.block).toContain('XQ7Z');
   });
 
+  it('changes reranking for an open session without discarding its memory or other recall settings', async () => {
+    const k = key();
+    const emb = key();
+    const s = script('openai', k, { replies: Array.from({ length: 5 }, () => reply.text('Noted.')) });
+    script('openai', emb, { replies: [] });
+    vi.stubEnv('OPENAI_API_KEY', emb);
+    const a = agent({
+      runtime: 'gmi',
+      name: 'Shed',
+      provider: 'openai',
+      model: 'stub-model',
+      apiKey: k,
+      fallbackProviders: [],
+      cognition: {
+        memory: { embedding: { provider: 'openai' }, recall: { retrieval: 'hybrid', budget: { totalTokens: 1200 } } },
+        mechanisms: false,
+      },
+    } as unknown as AgentOptions);
+    const invoke = vi.fn(async (system: string, user: string) =>
+      system.includes('relevance scorer')
+        ? JSON.stringify((user.match(/^\[\d+\]/gm) ?? []).map(() => 5))
+        : JSON.stringify([...user.matchAll(/^\[([^\]]+)\]/gm)].map((match) => match[1])),
+    );
+    try {
+      const session = a.session('s');
+      for (const statement of STATEMENTS) await session.send(statement);
+      session.clear();
+
+      const { applyRecallConfig } = a;
+      if (!applyRecallConfig) throw new Error('Expected the cognitive memory agent to expose applyRecallConfig()');
+      await applyRecallConfig({ rerank: { kind: 'llm', model: 'judge-model', invoke, maxCandidates: 1 } });
+      await expect(applyRecallConfig({
+        rerank: {
+          kind: 'local',
+          model: 'fixture/options',
+          revision: 'a'.repeat(40),
+          timeoutMs: 1500,
+          maxCandidates: 1,
+          maxQueuedPasses: 0,
+          maxSequenceLength: 128,
+          batchSize: 0,
+          intraOpNumThreads: 1,
+          interOpNumThreads: 1,
+          dtype: 'q8',
+        },
+      })).rejects.toMatchObject({ option: 'rerank.batchSize', reason: 'invalid_value' });
+
+      const ranked = await session.send('What is the bike shed code?');
+      expect(ranked).toMatchObject({
+        memoryRecall: { retrieval: 'hybrid', budget: { requested: 1200 }, reranker: { provider: 'llm', model: 'judge-model', candidates: 1 } },
+      });
+      expect(invoke).toHaveBeenCalled();
+      expect(memoryBlockOf(s, 3)).toContain('XQ7Z');
+
+      invoke.mockClear();
+      await applyRecallConfig({ rerank: 'none' });
+      session.clear();
+      const unranked = await session.send('What is the bike shed code?');
+      expect(unranked).toMatchObject({
+        memoryRecall: { retrieval: 'hybrid', budget: { requested: 1200 }, reranker: { provider: 'none', reason: 'none_configured' } },
+      });
+      expect(invoke).not.toHaveBeenCalled();
+      expect(memoryBlockOf(s, 4)).toContain('XQ7Z');
+    } finally {
+      await a.close();
+    }
+  });
+
   // The largest timeoutMs the setting takes is a delay a timer keeps: a judge that answers 30 ms into each call of the
   // question's rerank is waited for, by the rerank's own deadline and by the judge's. One past it, which construction
   // refuses above, a Node timer runs after 1 ms and every rerank would end in 'timeout'.
