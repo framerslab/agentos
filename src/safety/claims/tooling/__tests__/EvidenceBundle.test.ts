@@ -45,6 +45,21 @@ describe('evidence bundles', () => {
     expect(await readBackBundle(store, 'evidence', digest)).toMatchObject({ ok: false });
   });
 
+  it('expires a released reference even when its original version is still archived', () => {
+    const digest = sha256Hex('bundle');
+    const active = {
+      bundleDigest: digest, kind: 'serving' as const, receiptDigest: sha256Hex('receipt'),
+      at: '2026-01-01T00:00:00Z', released: null,
+    };
+    const released = { ...active, released: '2026-01-02T00:00:00Z' };
+    const time = new Date('2026-01-04T00:00:00Z');
+    const expired = { retained: false, until: '2026-01-03T00:00:00.000Z' };
+    expect(retentionState([active, released], time, 1).get(digest)).toEqual(expired);
+    expect(retentionState([released, active], time, 1).get(digest)).toEqual(expired);
+    expect(retentionState([active, released, { ...active, at: '2026-01-03T00:00:00Z' }], time, 1).get(digest))
+      .toEqual({ retained: true, until: null });
+  });
+
   it('archives receipts by digest and keeps a bundle while a reference holds it, then for the grace days', async () => {
     const store = new InMemoryEvidenceObjectStore();
     const receipt = { receipt: { schema: 'promotion/v1' }, keyId: 'ci-1', signature: 'x' };

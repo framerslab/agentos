@@ -186,9 +186,10 @@ test('the claims subpaths verify signed evidence read back from a sealed bundle'
   const manifest = bundleManifest({ repository: 'example/repo', commit: tuple.commit, runId: '1', attempt: 1, createdAt: at }, files);
   const { digest } = await sealBundle(store, 'evidence', manifest, files);
   assert.deepEqual(await readBackBundle(store, 'evidence', digest), { ok: true, manifest });
+  const signingKey = privateKey.export({ type: 'pkcs8', format: 'pem' });
   const signed = signReceipt({
     schema: 'activation/v1', bundle: digest, ...tuple, claimIds: ['example'], at, previous: null,
-  }, 'follower', privateKey.export({ type: 'pkcs8', format: 'pem' }));
+  }, 'follower', signingKey);
   const verifier = new EvidenceClaimVerifier({ adapters: [activationAdapter(keys, { ...tuple, bundle: digest })] });
   const claim = {
     claimId: 'example', sentenceDigest: digestOf('Example works'),
@@ -199,6 +200,8 @@ test('the claims subpaths verify signed evidence read back from a sealed bundle'
   ]));
   assert.equal(await check({ signed }), true);
   assert.equal(await check({ signed: { ...signed, receipt: { ...signed.receipt, bundle: digestOf('other') } } }), false);
+  const other = signReceipt({ ...signed.receipt, bundle: digestOf('other') }, 'follower', signingKey);
+  assert.equal(await check({ signed: other }), false);
 
   const entry = manifest.entries[0];
   store.tamper(evidenceKeys.blob('evidence', entry.sha256), Buffer.from('{"passed":false}'));

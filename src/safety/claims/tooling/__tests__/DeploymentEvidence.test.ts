@@ -52,6 +52,14 @@ describe('deployment evidence', () => {
     expect(matchDeploymentChain({ ...base, deployments: [signReceipt(d1, 'box-1', box.priv), signReceipt({ ...d2, bundleDigest: digestOf('different') }, 'box-1', box.priv)], observed: { service: 'web', commit: sha('b'), configurationDigest: 'g' } }).kind).toBe('failed');
     const restored = deployment(sha('a'), receiptDigest(p1), '2026-01-02T00:09:00Z', receiptDigest(d2), 'restored');
     expect(matchDeploymentChain({ ...base, deployments: [signReceipt(d1, 'box-1', box.priv), signReceipt(d2, 'box-1', box.priv), signReceipt(restored, 'box-1', box.priv)], observed: { service: 'web', commit: sha('a'), configurationDigest: 'g' } })).toMatchObject({ kind: 'restored_older', failedTarget: sha('b') });
+    for (const change of [{ configurationDigest: 'changed' }, { routeDigest: 'changed' }]) {
+      const unrecognized = { ...restored, ...change };
+      expect(matchDeploymentChain({
+        ...base,
+        deployments: [signReceipt(d1, 'box-1', box.priv), signReceipt(d2, 'box-1', box.priv), signReceipt(unrecognized, 'box-1', box.priv)],
+        observed: { service: 'web', commit: sha('a'), configurationDigest: unrecognized.configurationDigest, routeDigest: unrecognized.routeDigest },
+      })).toMatchObject({ kind: 'failed' });
+    }
     const broken = deployment(sha('b'), receiptDigest(p2), '2026-01-02T00:05:00Z', 'f'.repeat(64));
     expect(matchDeploymentChain({ ...base, deployments: [signReceipt(d1, 'box-1', box.priv), signReceipt(broken, 'box-1', box.priv)], observed: { service: 'web', commit: sha('b'), configurationDigest: 'g' } })).toMatchObject({ kind: 'failed' });
     expect(matchDeploymentChain({ ...base, deployments: [signReceipt(d1, 'box-1', box.priv)], observed: { service: 'web', commit: sha('c'), configurationDigest: 'g' } })).toEqual({ kind: 'failed', reason: 'the serving release has no deployment receipt' });
