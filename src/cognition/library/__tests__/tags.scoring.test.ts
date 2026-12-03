@@ -178,6 +178,9 @@ describe('the tag suggestion scores', () => {
       { text: 'Another budget.', start: 19, end: 34 },
     ]);
     expect(findQuotes('Budgets and rebudget', ['budget'])).toBeNull();
+    expect(findQuotes("The budget's review", ['budget'])).toBeNull();
+    expect(findQuotes('The cost is 1.2 million.', ['2 million'])).toBeNull();
+    expect(findQuotes('The cost is 1.2 million.', ['1'])).toBeNull();
     expect(findQuotes(text, ['budget', 'absent'])).toBeNull();
     expect(findQuotes(text, ['Cafe s budget'])).toBeNull();
     expect(findQuotes(text, [''])).toBeNull();
@@ -200,6 +203,9 @@ describe('the tag suggestion scores', () => {
     expect(holdsLabel('not approved', ['The budget was approved, but the minutes were not.'])).toBe(false);
     expect(holdsLabel('approved', ['The budget wasn’t approved.'])).toBe(false);
     expect(holdsLabel('phase-3', ['The phase 30 rollout starts today.'])).toBe(false);
+    expect(holdsLabel('2 million', ['The cost is 1.2 million.'])).toBe(false);
+    expect(holdsLabel('1.2 million', ['The cost is 1.2 million.'])).toBe(true);
+    expect(holdsLabel('mars', ['Mar is the abbreviation here.'])).toBe(false);
     expect(holdsLabel('office move', ['The office is busy.', 'Move the archive.'])).toBe(false);
     expect(holdsLabel('---', ['The budget was approved.'])).toBe(false);
   });
