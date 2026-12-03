@@ -1576,8 +1576,8 @@ instance at a time. Within one instance, iterating `processRequest()` for a
 conversation with an open tool-result continuation or resume stream rejects
 with `AgentOSServiceError` and code `SYS_INVALID_STATE`. The runtime refuses the
 turn before acquiring the GMI or recording any part of it. The runtime
-also checks before GMI acquisition and before recording the turn, since a
-continuation may claim the pause during turn setup. A refusal after GMI
+also checks before acquiring or changing the session's GMI and before recording
+the turn, since a continuation may claim the pause during turn setup. A refusal after GMI
 acquisition has started arrives as an `ERROR` chunk with the same code.
 Retry once the continuation stream completes, errors or is closed by its reader. The rule also applies to
 a tool run by the continuation that starts a turn on its own conversation.
