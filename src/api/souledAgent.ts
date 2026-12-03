@@ -2608,6 +2608,8 @@ export async function souledAgent(opts: SouledAgentOptions): Promise<SouledAgent
     });
   }
   const built = (await closingOnThrow(() => agent(agentOptions))) as SouledAgent;
+  // Export reads the host's declaration so it can represent the preset settings as protection markers.
+  Object.defineProperty(built, '__config', { value: opts, enumerable: false, configurable: true });
 
   /**
    * Records where a call sends a person's text when the options do not name it: its own `provider` or `model` (the

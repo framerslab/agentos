@@ -7,6 +7,7 @@
  */
 
 import type { BaseAgentConfig, AgencyStrategy, Agent } from './types.js';
+import { markConfigRoster, markMemoryProtections, markSeatMemoryProtections } from './agentExportMemory.js';
 import { copyExportTree, isSecretName, isWebhookUrlName } from './agentExportRedact.js';
 import { redactUrlForExport } from '../core/llm/providers/url-secrets.js';
 
@@ -64,8 +65,9 @@ export interface ExportAgentConfigOptions {
   /**
    * Default `true`: every secret string (by property name at any depth) becomes `<<REDACTED>>`,
    * URLs lose their credentials, and a class instance becomes `{ '<<instance>>': '<constructor name>' }`.
-   * `false` keeps every string; the object form then keeps instances by reference (JSON and YAML
-   * still carry the marker, because an instance cannot be serialized).
+   * `false` keeps ordinary strings and lets object exports keep ordinary instances by reference.
+   * JSON and YAML represent instances as markers. Memory protection markers apply in every export
+   * form and under either setting.
    */
   redactSecrets?: boolean;
 }
@@ -131,21 +133,23 @@ export function buildExportDocument(
 ): AgentExportConfig {
   const redactSecrets = options?.redactSecrets !== false;
   const copy = (value: unknown) => copyExportTree(value, { redactSecrets, form, redactUrl });
-  const config = copy(extractConfig(agentInstance)) as BaseAgentConfig;
   const agencyFields = extractAgencyFields(agentInstance);
-  const isAgency = !!agencyFields?.agents;
+  const roster = agencyFields?.agents;
+  const markedRoster = roster ? markSeatMemoryProtections(roster) : undefined;
+  const config = markMemoryProtections(extractConfig(agentInstance));
+  const markedConfig = roster ? markConfigRoster(config, markedRoster === roster ? undefined : markedRoster) : config;
 
   const exportConfig: AgentExportConfig = {
     version: '1.0.0',
     exportedAt: new Date().toISOString(),
-    type: isAgency ? 'agency' : 'agent',
-    config,
+    type: roster ? 'agency' : 'agent',
+    config: copy(markedConfig) as BaseAgentConfig,
   };
 
-  if (isAgency && agencyFields) {
+  if (markedRoster && agencyFields) {
     // Copied under its own name, so a seat named like a secret container
     // (`authorization`, `credentials`) is read as a name here too.
-    exportConfig.agents = (copy({ agents: agencyFields.agents }) as { agents: AgentExportConfig['agents'] }).agents;
+    exportConfig.agents = (copy({ agents: markedRoster }) as { agents: AgentExportConfig['agents'] }).agents;
     exportConfig.strategy = agencyFields.strategy;
     exportConfig.adaptive = agencyFields.adaptive;
     exportConfig.maxRounds = agencyFields.maxRounds;
