@@ -142,6 +142,19 @@ describe('memory recall docs', () => {
     expect(rerankRow).toContain("`reranker: { provider: 'none', reason: 'loading' }`");
   });
 
+  it('describes per-turn recall and when it incurs a rerank pass', () => {
+    const turn = 'each user-initiated turn with text when the memory policy allows recall';
+    const inference = 'a configured, available reranker scores eligible candidates';
+    for (const paragraph of [
+      lineOf('docs/text/RERANKING.md', '**What a turn does.**'),
+      lineOf('docs/memory/COGNITIVE_MEMORY.md', '**Rerank.**'),
+      lineOf('docs/getting-started/HIGH_LEVEL_API.md', '| `rerank` |'),
+    ]) {
+      expect(paragraph).toContain(turn);
+      expect(paragraph).toContain(inference);
+    }
+  });
+
   it("names the hybrid exception where docs/GMI.md gives the rerank blend: under 'hybrid' a rerank changes the order and no score", () => {
     // Under retrieval: 'hybrid' the blend orders the reranked cut and each candidate keeps its fused score, so a
     // host that reads retrievalScore after a rerank finds it unchanged.
