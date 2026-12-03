@@ -38,6 +38,7 @@
  */
 
 import YAML from 'yaml';
+import { memoryLog } from '../cognition/memory/log.js';
 
 import { agent as createAgent } from './agent.js';
 import { agency as createAgency } from './agency.js';
@@ -51,11 +52,13 @@ import {
 export { exportAgentConfig, exportAgentConfigJSON };
 export type { AgentExportConfig, ExportAgentConfigOptions, PrebuiltSeatMarker } from './agentExportCore.js';
 import type { AgentExportConfig } from './agentExportCore.js';
+import { holdsPresetMemorySettings, memoryMarkersLeft } from './agentExportMemory.js';
 import { REDACTED, REDACTED_ENCODED, INSTANCE_MARKER_KEY, copyExportTree, isUrlString } from './agentExportRedact.js';
 import { PROVIDER_DEFAULTS } from './runtime/provider-defaults.js';
 import { resolveBaseUrl } from './model.js';
 import { getDefaultProvider } from './runtime/global-default.js';
 import { isAgent } from './runtime/strategies/shared.js';
+import { WikiMemoryError } from './runtime/wikiMemoryError.js';
 
 /**
  * Exports an agent's configuration as a YAML string.
@@ -272,6 +275,8 @@ function restoreDocument(
  * @throws {Error} If the config is invalid, if the roster holds a pre-built
  *   seat, or if a redacted value or instance marker has no entry; the error
  *   lists every such path.
+ * @throws {WikiMemoryError} If a memory protection needs a supplied value or
+ *   the config requires the folder preset's runtime.
  *
  * @example
  * ```ts
@@ -307,7 +312,27 @@ export function importAgent(exportConfig: AgentExportConfig, options: ImportAgen
     setAtPointer(doc as Record<string, unknown>, pointer, value);
     if (typeof value === 'object') supplied.add(value as object);
   }
-  const prebuilt = Object.entries(doc.agents ?? {}).filter(
+  const seats = Object.entries(doc.agents ?? {});
+  const missingProtections = [
+    ...memoryMarkersLeft(doc.config, '/config'),
+    ...seats.flatMap(([name, seat]) => memoryMarkersLeft(seat, `/agents/${escapeToken(name)}`)),
+  ];
+  if (missingProtections.length > 0) {
+    memoryLog.warn('memory.wiki_config_refused', { code: 'WIKI_REQUIRED_VALUE' });
+    throw new WikiMemoryError(
+      'WIKI_REQUIRED_VALUE',
+      `Supply values for ${missingProtections.join(', ')} in options.values to import this configuration.`,
+    );
+  }
+  if (holdsPresetMemorySettings(doc.config) || seats.some(([, seat]) => holdsPresetMemorySettings(seat))) {
+    memoryLog.warn('memory.wiki_config_refused', { code: 'WIKI_RUNTIME_UNSUPPORTED' });
+    throw new WikiMemoryError(
+      'WIKI_RUNTIME_UNSUPPORTED',
+      'Build the folder preset in code to apply its memory settings. The synchronous importer constructs plain agents.',
+    );
+  }
+
+  const prebuilt = seats.filter(
     ([, seat]) => (seat as { prebuilt?: unknown } | null)?.prebuilt === true,
   );
   if (prebuilt.length > 0) {
