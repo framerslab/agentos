@@ -2451,7 +2451,7 @@ const NEVER_A_LEG_MODEL = 'meta-llama/llama-3.1-8b-instruct';
 export function buildPolicyAwareFallbackChain(
   tier: 'safe' | 'standard' | 'mature' | 'private-adult' | undefined,
   excludeProvider?: string,
-  _call?: { toolChoice?: GenerateTextOptions['toolChoice'] },
+  call?: { toolChoice?: GenerateTextOptions['toolChoice'] },
 ): FallbackProviderEntry[] {
   if (tier !== 'mature' && tier !== 'private-adult') {
     return buildFallbackChain(excludeProvider, call);
