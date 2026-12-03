@@ -66,36 +66,47 @@ function memberName(node: ts.Expression): string {
   return ts.isIdentifier(node) ? node.text : '';
 }
 
-it('keeps new storage paths on the shared adapter', () => {
+function violationsInSource(path: string, source: string): string[] {
   const violations: string[] = [];
-  for (const file of sourceFiles('src')) {
-    const path = file.split(/[/\\]/).join(posix.sep);
-    const tree = ts.createSourceFile(path, readFileSync(file, 'utf8'), ts.ScriptTarget.Latest, true);
-    const visit = (node: ts.Node): void => {
-      let moduleName = '';
-      let writeName = '';
-      if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) {
-        moduleName = nameOf(node.moduleSpecifier);
-      } else if (ts.isExternalModuleReference(node)) {
-        moduleName = nameOf(node.expression);
-      } else if (ts.isCallExpression(node)) {
-        if (node.expression.kind === ts.SyntaxKind.ImportKeyword || memberName(node.expression) === 'require') {
-          moduleName = nameOf(node.arguments[0]);
-        }
-        writeName = memberName(node.expression);
-      } else if (ts.isImportSpecifier(node) && ts.isImportDeclaration(node.parent.parent.parent)
-        && /^(?:node:)?fs(?:\/promises)?$/.test(nameOf(node.parent.parent.parent.moduleSpecifier))) {
-        writeName = nameOf(node.propertyName ?? node.name);
+  const tree = ts.createSourceFile(path, source, ts.ScriptTarget.Latest, true);
+  const visit = (node: ts.Node): void => {
+    let moduleName = '';
+    let writeName = '';
+    if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) {
+      moduleName = nameOf(node.moduleSpecifier);
+    } else if (ts.isExternalModuleReference(node)) {
+      moduleName = nameOf(node.expression);
+    } else if (ts.isCallExpression(node)) {
+      if (node.expression.kind === ts.SyntaxKind.ImportKeyword || memberName(node.expression) === 'require') {
+        moduleName = nameOf(node.arguments[0]);
       }
-      if (rawDrivers.test(moduleName) && !driverExceptions.has(path)) violations.push(`${path}: ${moduleName}`);
-      if (fileWrites.test(writeName) && !fileWriteExceptions.has(path)) violations.push(`${path}: ${writeName}`);
-      if ((ts.isIdentifier(node) && node.text === 'indexedDB')
-        || (ts.isElementAccessExpression(node) && memberName(node) === 'indexedDB')) {
-        violations.push(`${path}: indexedDB`);
-      }
-      ts.forEachChild(node, visit);
-    };
-    visit(tree);
-  }
+      writeName = memberName(node.expression);
+    } else if (ts.isImportSpecifier(node) && ts.isImportDeclaration(node.parent.parent.parent)
+      && /^(?:node:)?fs(?:\/promises)?$/.test(nameOf(node.parent.parent.parent.moduleSpecifier))) {
+      writeName = nameOf(node.propertyName ?? node.name);
+    }
+    if (rawDrivers.test(moduleName) && !driverExceptions.has(path)) violations.push(`${path}: ${moduleName}`);
+    if (fileWrites.test(writeName) && !fileWriteExceptions.has(path)) violations.push(`${path}: ${writeName}`);
+    if ((ts.isIdentifier(node) && node.text === 'indexedDB')
+      || (ts.isElementAccessExpression(node) && memberName(node) === 'indexedDB')) {
+      violations.push(`${path}: indexedDB`);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(tree);
+  return violations;
+}
+
+it.each([
+  ['require()', "const { writeFile: persist } = require('node:fs/promises'); persist('state.json', '{}');"],
+  ['dynamic import', "const { writeFile: persist } = await import('node:fs/promises'); await persist('state.json', '{}');"],
+])('reports aliased file writes destructured from %s', (_label, source) => {
+  expect(violationsInSource('src/example.ts', source)).toEqual(['src/example.ts: writeFile']);
+});
+
+it('keeps new storage paths on the shared adapter', () => {
+  const violations = [...sourceFiles('src')].flatMap((file) =>
+    violationsInSource(file.split(/[/\\]/).join(posix.sep), readFileSync(file, 'utf8')),
+  );
   expect([...new Set(violations)].sort()).toEqual([]);
 });
