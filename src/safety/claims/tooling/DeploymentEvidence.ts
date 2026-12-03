@@ -277,6 +277,7 @@ export function matchDeploymentChain(input: ChainInput): ChainVerdict {
       const restored = latest.commit !== effective.pointerAfter
         && deployments.some((entry) => entry.outcome === 'deployed' && entry.promotion === latest.promotion
           && entry.commit === latest.commit && entry.executableDigest === latest.executableDigest
+          && entry.configurationDigest === latest.configurationDigest && entry.routeDigest === latest.routeDigest
           && entry.bundleDigest === latest.bundleDigest && entry.evidenceRunId === latest.evidenceRunId);
       return restored && effective.pointerAfter !== null
         ? { kind: 'restored_older', deployment, failedTarget: effective.pointerAfter }

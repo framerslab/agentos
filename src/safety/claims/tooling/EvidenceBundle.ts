@@ -196,6 +196,7 @@ export interface RetentionReference {
   bundleDigest: string;
   kind: 'serving' | 'rollback';
   receiptDigest: string;
+  /** Opening time, copied unchanged into the archived release record. */
   at: string;
   released: string | null;
 }
@@ -212,11 +213,19 @@ export async function addReference(store: IEvidenceObjectStore, prefix: string, 
 /** Calculates whether each bundle should be kept as of the supplied time. */
 export function retentionState(references: readonly RetentionReference[], now: Date, graceDays: number): Map<string, { retained: boolean; until: string | null }> {
   if (!Number.isFinite(now.getTime()) || !nonnegativeInteger(graceDays)) throw new TypeError('invalid retention time or grace period');
-  const releaseByBundle = new Map<string, number>();
+  const byReference = new Map<string, { bundle: string; releasedAt: number | null }>();
   for (const ref of references) {
-    const release = ref.released === null ? Infinity : Date.parse(ref.released);
-    if (Number.isNaN(release)) throw new TypeError('invalid release time');
-    releaseByBundle.set(ref.bundleDigest, Math.max(release, releaseByBundle.get(ref.bundleDigest) ?? -Infinity));
+    const releasedAt = ref.released === null ? null : Date.parse(ref.released);
+    if (releasedAt !== null && !Number.isFinite(releasedAt)) throw new TypeError('invalid release time');
+    const identity = canonicalJson([ref.bundleDigest, ref.kind, ref.receiptDigest, ref.at]);
+    const prior = byReference.get(identity);
+    if (prior === undefined || (releasedAt !== null && (prior.releasedAt === null || releasedAt > prior.releasedAt))) {
+      byReference.set(identity, { bundle: ref.bundleDigest, releasedAt });
+    }
+  }
+  const releaseByBundle = new Map<string, number>();
+  for (const { bundle, releasedAt } of byReference.values()) {
+    releaseByBundle.set(bundle, Math.max(releasedAt ?? Infinity, releaseByBundle.get(bundle) ?? -Infinity));
   }
   const result = new Map<string, { retained: boolean; until: string | null }>();
   for (const [digest, release] of releaseByBundle) {
