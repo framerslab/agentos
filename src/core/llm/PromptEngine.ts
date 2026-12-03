@@ -40,6 +40,7 @@ import { toolRoundBounds } from '../conversation/toolRounds';
 import { ChatMessage, MessageContent, MessageContentPart } from './providers/IProvider'; // Added MessageContentPart
 import { ITool, JSONSchemaObject } from '../tools/ITool'; // Corrected import path
 import { sha256Hex } from '../utils/sha256';
+import type { MemoryRecallLayout } from '../../cognition/memory/core/config';
 
 /**
  * Text of `value` for a prompt cache key, built by JSON.stringify so each
@@ -116,16 +117,85 @@ interface EngineStatisticsInternal {
  * @implements {IPromptEngine}
  */
 /**
- * The memory block as the prompt sends it: beside a list of retrieved context it is the list's first entry, which the
- * chat template renders with its `Source:` and `Content:` labels, so the labels are counted with it.
+ * The memory block as the prompt sends it. In the note (`'note'`), beside a list of retrieved context it is the list's
+ * first entry, which the chat template renders with its `Source:` and `Content:` labels, so the labels are counted
+ * with it. In a message of its own, it is that message's text ({@link memoryMessageOf}): under `'split'` with the
+ * note's frame line, under the records layouts between the two tags.
  *
  * @param memory - The memory block (`memoryContextText`).
  * @param retrievedContext - The other retrieved context it is sent beside.
+ * @param layout - Where the block is sent (`memoryLayout`); unset is `'note'`.
  * @returns The text to count for the block.
  */
-function memoryTextAsSent(memory: string, retrievedContext: PromptComponents['retrievedContext']): string {
+function memoryTextAsSent(
+  memory: string,
+  retrievedContext: PromptComponents['retrievedContext'],
+  layout: MemoryRecallLayout | undefined = 'note',
+): string {
+  if (layout !== 'note') return memoryMessageOf(memory, layout);
   if (!Array.isArray(retrievedContext)) return memory;
   return `Source: cognitive_memory\nContent: ${memory}${retrievedContext.length > 0 ? '\n\n' : ''}`;
+}
+
+/** What the budget step charges a message besides its text (`calculateTokensForMessages`): the memory message's too. */
+const MEMORY_MESSAGE_OVERHEAD_TOKENS = 5;
+
+/** The tag that opens the memory message under the records layouts, with the newline after it. */
+const MEMORY_RECORDS_OPEN = '<memory>\n';
+/** The tag that closes the memory message under the records layouts, with the newline before it. */
+const MEMORY_RECORDS_CLOSE = '\n</memory>';
+
+/**
+ * Where a prompt's memory block is sent: its `memoryLayout`, `'note'` when unset or not one of the four.
+ *
+ * @param components - The prompt's components.
+ * @returns The layout.
+ */
+function memoryLayoutOf(components: Readonly<PromptComponents>): MemoryRecallLayout {
+  const layout: unknown = components.memoryLayout;
+  return layout === 'split' || layout === 'records' || layout === 'records-dated' ? layout : 'note';
+}
+
+/**
+ * Whether a prompt sends its memory block in the newest user message's note: it has a block and its layout is
+ * `'note'`.
+ *
+ * @param components - The prompt's components.
+ * @returns True when the note carries the block.
+ */
+function memoryInNote(components: Readonly<PromptComponents>): boolean {
+  return Boolean(components.memoryContextText) && memoryLayoutOf(components) === 'note';
+}
+
+/**
+ * The text of the user message that carries the memory block under a layout other than `'note'`: under `'split'` the
+ * note's frame line and the block ({@link applicationNoteOf}), under `'records'` and `'records-dated'` the block
+ * between `<memory>` and `</memory>`, each on a line of its own. The block's own text is sent unchanged.
+ *
+ * @param memory - The memory block.
+ * @param layout - `'split'`, `'records'` or `'records-dated'`.
+ * @returns The message's text.
+ */
+function memoryMessageOf(memory: string, layout: Exclude<MemoryRecallLayout, 'note'>): string {
+  return layout === 'split' ? applicationNoteOf(memory) : `${MEMORY_RECORDS_OPEN}${memory}${MEMORY_RECORDS_CLOSE}`;
+}
+
+/**
+ * Refuses a `memoryLayout` other than `'note'` in a template that sends the memory block in the note alone, so the
+ * setting never reaches a template that would ignore it.
+ *
+ * @param components - The prompt's components.
+ * @param template - The template's name, for the message.
+ * @throws {PromptEngineError} `MEMORY_LAYOUT_UNSUPPORTED`, naming the template and the layout.
+ */
+function refuseMemoryLayout(components: Readonly<PromptComponents>, template: string): void {
+  const layout = components.memoryLayout;
+  if (layout === undefined || layout === 'note') return;
+  throw new PromptEngineError(
+    `Template '${template}' sends the memory block in the application note only; memoryLayout '${String(layout)}' needs the openai_chat template.`,
+    'MEMORY_LAYOUT_UNSUPPORTED',
+    'TemplateApplication',
+  );
 }
 
 /**
@@ -218,8 +288,10 @@ function noteTextOf(components: Readonly<PromptComponents>): string {
  */
 function hostNoteAsSent(note: string, components: Readonly<PromptComponents>): string {
   const other = retrievedContextAsText(components.retrievedContext);
-  const beside = Boolean(components.memoryContextText) || Boolean(other);
-  const between = Boolean(components.memoryContextText) && typeof components.retrievedContext === 'string' && Boolean(other);
+  // A block sent in a message of its own (`memoryLayout` other than 'note') is not beside the host's note.
+  const blockInNote = memoryInNote(components);
+  const beside = blockInNote || Boolean(other);
+  const between = blockInNote && typeof components.retrievedContext === 'string' && Boolean(other);
   if (!beside) return applicationNoteOf(note);
   return between ? `${applicationNoteOf(note)}\n\n---\n\n\n\n---\n\n` : `${applicationNoteOf(note)}\n\n---\n\n`;
 }
@@ -235,7 +307,8 @@ function hostNoteAsSent(note: string, components: Readonly<PromptComponents>): s
  */
 function noteFrameAsSent(components: Readonly<PromptComponents>): string {
   if (hostNoteOf(components)) return '';
-  const sendsNote = Boolean(components.memoryContextText) || Boolean(retrievedContextAsText(components.retrievedContext));
+  // A block sent in a message of its own carries its own frame, if any, and is counted with it (memoryTextAsSent).
+  const sendsNote = memoryInNote(components) || Boolean(retrievedContextAsText(components.retrievedContext));
   return sendsNote ? applicationNoteOf('') : '';
 }
 
@@ -340,6 +413,8 @@ function systemMessagesOf(components: Readonly<PromptComponents>, model: Readonl
 export class PromptEngine implements IPromptEngine {
   /** PromptEngine reads `memoryContextText`: it counts the memory block and never reduces it. */
   public readonly acceptsMemoryContextText = true;
+  /** PromptEngine reads `memoryLayout`: the `openai_chat` template places the memory block by it. */
+  public readonly acceptsMemoryLayout = true;
   private config!: Readonly<PromptEngineConfig>;
   private utilityAI?: IPromptEngineUtilityAI;
   private isInitialized: boolean = false;
@@ -501,16 +576,20 @@ export class PromptEngine implements IPromptEngine {
       result.metadata.contextTokens = contextTokens;
       this.recordPerformanceTimer(timerIdBudget, Date.now() - budgetStart);
 
-      // The memory block goes before the other retrieved context, as the GMI joined them before PromptEngine took the
-      // block on its own, so a prompt nothing was reduced in is the same byte for byte.
-      if (optimizedComponents.memoryContextText) {
-        const memory = optimizedComponents.memoryContextText;
+      // Under 'note' the memory block goes before the other retrieved context, as the GMI joined them before
+      // PromptEngine took the block on its own, so a prompt nothing was reduced in is the same byte for byte. Under any
+      // other layout the block stays apart, and the template sends it as a message of its own.
+      if (memoryInNote(optimizedComponents)) {
+        const memory = optimizedComponents.memoryContextText as string;
         const other = optimizedComponents.retrievedContext;
         optimizedComponents.retrievedContext = Array.isArray(other)
           ? [{ source: 'cognitive_memory', content: memory }, ...other]
           : [memory, other].filter(Boolean).join('\n\n---\n\n');
       }
-      delete optimizedComponents.memoryContextText;
+      if (memoryLayoutOf(optimizedComponents) === 'note' || !optimizedComponents.memoryContextText) {
+        delete optimizedComponents.memoryContextText;
+        delete optimizedComponents.memoryLayout;
+      }
 
 
       const timerIdTemplate = 'templateApplication';
@@ -683,6 +762,9 @@ export class PromptEngine implements IPromptEngine {
       executionContext ? await this.selectContextualElements(executionContext) : [],
       executionContext,
     );
+    // Where the block is sent: under 'note' in the newest user message's note, beside the host's note; under any other
+    // layout in a message of its own, whose wrapper and overhead are counted in the frame's place.
+    const layout = memoryLayoutOf(components);
     const history = components.conversationHistory ?? [];
     let turnStart = this.turnStartOf(history, components.currentTurnMessageCount);
     if (turnStart >= history.length && history.length > 0 && !components.userInput) {
@@ -703,14 +785,24 @@ export class PromptEngine implements IPromptEngine {
       this.toolCallsAsSent(modelTargetInfo.promptFormatType || this.config.defaultTemplateName, modelTargetInfo),
     );
     const hostNote = hostNoteOf(components);
-    const noteBesideBlock = hostNote
-      ? hostNoteAsSent(hostNote, { ...components, memoryContextText: components.memoryContextText || ' ' })
-      : applicationNoteOf('');
+    const withBlock = { ...components, memoryContextText: components.memoryContextText || ' ' };
+    const noteBesideBlock =
+      layout === 'note'
+        ? hostNote
+          ? hostNoteAsSent(hostNote, withBlock)
+          : applicationNoteOf('')
+        : hostNote
+          ? hostNoteAsSent(hostNote, withBlock)
+          : '';
+    // The memory message of a layout other than 'note': its wrapper around the block, and a message's overhead.
+    const memoryMessageTokens =
+      layout === 'note' ? 0 : (await this.estimateTokenCount(memoryMessageOf('', layout), modelTargetInfo.modelId)) + MEMORY_MESSAGE_OVERHEAD_TOKENS;
     // Beside a list, the memory block is sent as the list's first entry, under labels the block's own count leaves out.
     const listLabels = Array.isArray(components.retrievedContext) ? memoryTextAsSent('', components.retrievedContext) : '';
     return (
       partsTokens +
       (await this.estimateTokenCount(noteBesideBlock, modelTargetInfo.modelId)) +
+      memoryMessageTokens +
       (await this.estimateTokenCount(listLabels, modelTargetInfo.modelId)) +
       reservedTokensOf(components)
     );
@@ -1281,7 +1373,7 @@ export class PromptEngine implements IPromptEngine {
     // The memory block counts against the rag share and is never reduced: what the share must lose comes from the
     // other retrieved context alone.
     const memoryTokens = optimized.memoryContextText
-      ? await this.estimateTokenCount(memoryTextAsSent(optimized.memoryContextText, optimized.retrievedContext), modelInfo.modelId)
+      ? await this.estimateTokenCount(memoryTextAsSent(optimized.memoryContextText, optimized.retrievedContext, memoryLayoutOf(optimized)), modelInfo.modelId)
       : 0;
     let otherBefore = 0;
     let otherAfter = 0;
@@ -1409,7 +1501,9 @@ export class PromptEngine implements IPromptEngine {
     // never reduced.
     const hostNote = hostNoteOf(components);
     if (hostNote) total += await this.estimateTokenCount(hostNoteAsSent(hostNote, components), modelId);
-    if(components.memoryContextText) total += await this.estimateTokenCount(memoryTextAsSent(components.memoryContextText, components.retrievedContext), modelId);
+    if(components.memoryContextText) total += await this.estimateTokenCount(memoryTextAsSent(components.memoryContextText, components.retrievedContext, memoryLayoutOf(components)), modelId);
+    // A block sent in a message of its own is one more message, with a message's overhead.
+    if (components.memoryContextText && memoryLayoutOf(components) !== 'note') total += MEMORY_MESSAGE_OVERHEAD_TOKENS;
     if(components.conversationHistory) total += await this.calculateTokensForMessages(components.conversationHistory, modelId, sendsThinking, sendsToolCalls);
     if(components.retrievedContext) {
       const contextStr = typeof components.retrievedContext === 'string' ? components.retrievedContext : components.retrievedContext.map(r => r.content).join('\n');
@@ -1699,8 +1793,9 @@ export class PromptEngine implements IPromptEngine {
       if (userMessageParts.length > 0) {
         messages.push({ role: 'user', content: userMessageParts.length === 1 && userMessageParts[0].type === 'text' ? userMessageParts[0].text! : userMessageParts });
       }
-      // The host's note and the retrieved text (the memory block first, when one was given) go in the newest user
-      // message as a note from the application, in front of the person's words, which are sent exactly as written.
+      // The host's note and the retrieved text (the memory block first, when one was given under 'note') go in the
+      // newest user message as a note from the application, in front of the person's words, which are sent exactly as
+      // written.
       const noteText = noteTextOf(components);
       if (noteText) {
         const note = applicationNoteOf(noteText);
@@ -1712,12 +1807,21 @@ export class PromptEngine implements IPromptEngine {
           messages.push({ role: 'user', content: note });
         }
       }
+      // Under any other layout the memory block is a user message of its own, just before the newest user message (the
+      // person's, with its note), so the system text and the history before it stay as they are. It is never written to
+      // the history.
+      const layout = memoryLayoutOf(components);
+      if (layout !== 'note' && components.memoryContextText) {
+        const at = messages[messages.length - 1]?.role === 'user' ? messages.length - 1 : messages.length;
+        messages.splice(at, 0, { role: 'user', content: memoryMessageOf(components.memoryContextText, layout) });
+      }
       return messages;
     };
   }
 
   private createAnthropicMessagesTemplate(): PromptTemplateFunction {
     return async (components, modelInfo, _selectedElements, _config, _estimateTokenCountFn) => {
+      refuseMemoryLayout(components, 'anthropic_messages');
       const messages: ChatMessage[] = [];
       let systemPrompt = '';
       if (components.systemPrompts && components.systemPrompts.length > 0) {
@@ -1806,6 +1910,7 @@ export class PromptEngine implements IPromptEngine {
 
   private createGenericCompletionTemplate(): PromptTemplateFunction {
     return async (components, _modelInfo, _selectedElements, _config, _estimateTokenCountFn) => {
+      refuseMemoryLayout(components, 'generic_completion');
       let promptString = "";
       if (components.systemPrompts) promptString += components.systemPrompts.map(p=>p.content).join("\n") + "\n\n";
       const history = components.conversationHistory ?? [];

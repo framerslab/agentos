@@ -513,6 +513,9 @@ export interface CognitiveMemoryConfig {
   recall?: ManagerRecallConfig;
 }
 
+/** Where a GMI turn's request puts the memory block ({@link MemoryRecallConfig.layout}). */
+export type MemoryRecallLayout = 'note' | 'split' | 'records' | 'records-dated';
+
 /**
  * The recall settings of `memory.recall` on `agent()` and `gmi()`, of a
  * persona's `cognitiveMemoryConfig.recall`, and of a manager's `recall`.
@@ -579,6 +582,34 @@ export interface MemoryRecallConfig {
    * @default 'cognitive'
    */
   order?: 'cognitive' | 'relevance';
+  /**
+   * Where a GMI turn's request puts the memory block, and how the block reads there. Temporary: it is here to measure
+   * the layouts against each other, and the release after that measurement keeps one and removes the option.
+   *
+   * - `'note'`: in the application note of the person's message, a text part before their words, under the note's
+   *   frame line, the block opening with its usage preamble.
+   * - `'split'`: that same note as a user message of its own, just before the person's message, which then carries
+   *   their words alone.
+   * - `'records'`: a user message of its own just before the person's, the block between `<memory>` and `</memory>`,
+   *   with no frame line and no preamble, each section under its name alone, and every `<` and `>` of a memory line
+   *   written `‹` and `›`. How to read it is a fixed system text (`MEMORY_RECORDS_SYSTEM_TEXT`) on every request of the
+   *   agent, so the system text does not change from turn to turn.
+   * - `'records-dated'`: `'records'`, with each recall section's lines oldest first and newest last (by when each
+   *   memory was filed), the recall sections after the others, and one more sentence in the system text
+   *   (`MEMORY_RECORDS_DATED_SYSTEM_TEXT`).
+   *
+   * Every layout selects the same memory lines for the same budget; the GMI sizes each hop's block beside the parts
+   * that layout's request sends, so where the model's window (not the budget) binds, a layout with more fixed text has
+   * less room. The layout is fixed when the manager is built (`applyRecallConfig()` refuses another). A host's
+   * `applicationNote` and other retrieved text stay in the person's message under the note's frame. The GMI builds
+   * every request with the `openai_chat` template; under a layout other than `'note'` every provider receives two user
+   * messages in a row. A GMI whose prompt engine does not read the block apart and place it by layout
+   * (`acceptsMemoryContextText` and `acceptsMemoryLayout`) refuses a layout other than `'note'`, as does an agent with
+   * no cognitive memory.
+   *
+   * @default 'note'
+   */
+  layout?: MemoryRecallLayout;
   /**
    * Reranks the recalled memories before they are shown. `'none'`: no
    * reranker. `{ kind: 'local' }`: a cross-encoder that runs in this
