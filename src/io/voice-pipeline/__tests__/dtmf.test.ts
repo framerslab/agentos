@@ -1,5 +1,4 @@
 import { describe, expect, it } from 'vitest';
-// @ts-expect-error The tests-only commit precedes the DTMF module.
 import { DTMF_EVENT_CODES, dtmfCode, isDtmfDigit } from '../dtmf.js';
 
 describe('RFC 4733 telephone event codes', () => {
