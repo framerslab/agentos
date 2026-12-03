@@ -51,6 +51,8 @@ The module is `@framers/agentos/cognition/library`; its names are also exported 
 
 Both library entries export `findTagQuotes(text, quotes)`, `tagLabelHeld(label, quotes)` and the `TagQuote` type. Pass the complete source text to `findTagQuotes` to verify the supplied quotes and get their original source offsets. For a new label, pass the verified quote texts to `tagLabelHeld` to check its words and negation. See [Checking evidence](TAG_SUGGESTIONS.md#checking-evidence).
 
+Both entries also export `tagLanguageOf(text)`, which returns the detector's top language code or `und` for undetermined text.
+
 ## Sources
 
 A source is an id unique in the collection (`session:<id>`, `document:<id>`), a kind, a tenant, the access groups that may see it, an optional folder, tags and title, metadata copied onto every passage, and its passages.
