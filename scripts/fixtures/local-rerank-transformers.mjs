@@ -15,7 +15,19 @@ export const AutoTokenizer = {
       holdModel = true;
       throw new Error('fixture tokenizer load failed');
     }
-    return (_queries, { text_pair }) => text_pair;
+    const encode = (query, { text_pair }) =>
+      new Array(3 + query.split(/\s+/).length + text_pair.split(/\s+/).length).fill(1);
+    const tokenize = (queries, { text_pair, max_length, return_tensor }) => {
+      const inputIds = text_pair.map((text, index) => encode(queries[index], { text_pair: text }).slice(0, max_length));
+      if (return_tensor === false) return { input_ids: inputIds };
+      if (modelId === 'fixture/length-aware') {
+        const width = Math.max(...inputIds.map((ids) => ids.length));
+        appendFileSync(`${fixture}.shapes`, JSON.stringify({ rows: text_pair.length, width }) + '\n');
+      }
+      return text_pair;
+    };
+    tokenize.encode = encode;
+    return tokenize;
   },
 };
 export const AutoModelForSequenceClassification = {

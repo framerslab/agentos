@@ -177,3 +177,37 @@ test('a tokenizer failure cannot leave a stuck model load blocking worker replac
     await provider.dispose();
   }
 });
+
+test('the packed worker limits padding for one long candidate and preserves the single-pair ranking', async () => {
+  const modelId = 'fixture/length-aware';
+  const batched = new LocalCrossEncoderReranker({ providerId: 'local', defaultModelId: modelId, maxSequenceLength: 64 });
+  const single = new LocalCrossEncoderReranker({
+    providerId: 'local', defaultModelId: modelId, maxSequenceLength: 64, batchSize: 1,
+  });
+  const input = {
+    query: 'query',
+    documents: [
+      { id: 'long', content: 'word '.repeat(100).trim() },
+      ...Array.from({ length: 17 }, (_, index) => ({
+        id: `short-${index}`,
+        content: index === 8 ? 'best' : 'short note',
+      })),
+    ],
+  };
+  const request = { providerId: 'local', modelId, timeoutMs: 2500 };
+  const recordedShapes = () => readFileSync(`${process.env.RERANK_LOADS}.shapes`, 'utf8').trim().split('\n')
+    .map((line) => JSON.parse(line));
+  try {
+    const result = await batched.rerank(input, request);
+    const shapes = recordedShapes();
+    const baseline = await single.rerank(input, request);
+    assert.deepEqual(result.results, baseline.results);
+    assert.equal(shapes.reduce((sum, { rows }) => sum + rows, 0), input.documents.length);
+    assert.equal(Math.max(...shapes.map(({ width }) => width)), 64);
+    const paddedTokens = shapes.reduce((sum, { rows, width }) => sum + rows * width, 0);
+    assert.ok(paddedTokens < 64 * input.documents.length / 2, `scored ${paddedTokens} padded tokens`);
+    assert.ok(shapes.some(({ rows }) => rows > 1), 'short pairs must still batch together');
+  } finally {
+    await Promise.all([batched.dispose(), single.dispose()]);
+  }
+});

@@ -219,7 +219,8 @@ describe.skipIf(!CACHE_DIR)(`LocalCrossEncoderReranker on the real ${MODEL_ID}`,
       expect(split.results[0].content).toBe(answerNote);
       const metrics = split.diagnostics?.providerMetrics as { pairsScored: number; forwardPasses: number };
       expect(metrics.pairsScored).toBeGreaterThanOrEqual(20 * Math.ceil(1024 / 300));
-      expect(metrics.forwardPasses).toBe(Math.ceil(metrics.pairsScored / 32));
+      expect(metrics.forwardPasses).toBeGreaterThanOrEqual(Math.ceil(metrics.pairsScored / 32));
+      expect(metrics.forwardPasses).toBeLessThan(metrics.pairsScored);
     } finally {
       await whole.dispose();
       await pieces.dispose();
