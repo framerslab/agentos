@@ -1,4 +1,3 @@
-import { access } from 'node:fs/promises';
 import { createPostgresAdapter, resolveStorageAdapter, type StorageAdapter } from '@framers/sql-storage-adapter';
 import { isMissingTableError } from '../../../memory/retrieval/store/missingTable.js';
 import {
@@ -30,15 +29,21 @@ function identifier(name: string): string {
 
 /** Opens a local migration database with the shared SQLite adapter. */
 export async function openSqliteMigrationStorage(filePath: string, readOnly: boolean): Promise<StorageAdapter> {
-  // A source must exist even when the SQLite fallback can create a file.
-  if (readOnly && filePath !== ':memory:') await access(filePath);
+  if (readOnly) {
+    // sql.js saves its database image on close, even after a read-only workload.
+    return resolveStorageAdapter({
+      filePath,
+      priority: ['better-sqlite3'],
+      openOptions: { readOnly: true },
+      quiet: true,
+    });
+  }
   const db = await resolveStorageAdapter({
     filePath,
     priority: ['better-sqlite3', 'sqljs'],
-    openOptions: { readOnly, foreignKeys: readOnly ? undefined : true },
+    openOptions: { foreignKeys: true },
     quiet: true,
   });
-  if (readOnly) return db;
   try {
     await db.exec('PRAGMA journal_mode = WAL');
     return db;

@@ -10,7 +10,7 @@ import { createPostgresAdapter } from '@framers/sql-storage-adapter';
 import { MigrationEngine } from '../MigrationEngine.js';
 import Database from 'better-sqlite3';
 import { randomUUID } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 
@@ -136,6 +136,7 @@ describe('MigrationEngine', () => {
     } finally {
       source.close();
     }
+    const originalFile = readFileSync(from);
 
     await admin.open();
     try {
@@ -144,6 +145,7 @@ describe('MigrationEngine', () => {
       const postgres = { type: 'postgres', connectionString: scopedUrl.toString() } as const;
       const uploaded = await MigrationEngine.migrate({ from: { type: 'sqlite', path: from }, to: postgres, batchSize: 1 });
       expect(uploaded).toMatchObject({ tablesProcessed: ['documents'], totalRows: 2, verified: true, errors: [] });
+      expect(readFileSync(from)).toEqual(originalFile);
       expect(await admin.all(`SELECT * FROM "${schema}".documents ORDER BY id`)).toEqual(input);
 
       const downloaded = await MigrationEngine.migrate({ from: postgres, to: { type: 'sqlite', path: to }, batchSize: 1 });
