@@ -5,6 +5,7 @@ import {
   SCOPE_ID_FORM_KEY,
   scopeIdOfMetadata,
   type BrainScopeIdForm,
+  type ScopeIdFormReader,
 } from '../../../memory/retrieval/store/scopeIdForm.js';
 import type { IMigrationSource, IMigrationTarget } from '../types.js';
 
@@ -29,21 +30,14 @@ function identifier(name: string): string {
 
 /** Opens a local migration database with the shared SQLite adapter. */
 export async function openSqliteMigrationStorage(filePath: string, readOnly: boolean): Promise<StorageAdapter> {
-  if (readOnly) {
-    // sql.js saves its database image on close, even after a read-only workload.
-    return resolveStorageAdapter({
-      filePath,
-      priority: ['better-sqlite3'],
-      openOptions: { readOnly: true },
-      quiet: true,
-    });
-  }
+  // The native adapter preserves read-only opens and journaled batch commits.
   const db = await resolveStorageAdapter({
     filePath,
-    priority: ['better-sqlite3', 'sqljs'],
-    openOptions: { foreignKeys: true },
+    priority: ['better-sqlite3'],
+    openOptions: readOnly ? { readOnly: true } : { foreignKeys: true },
     quiet: true,
   });
+  if (readOnly) return db;
   try {
     await db.exec('PRAGMA journal_mode = WAL');
     return db;
@@ -69,6 +63,7 @@ export async function openPostgresMigrationStorage(connectionString: string, tar
 /** A connection belongs to one migration source or target and opens on first use. */
 class MigrationConnection {
   private connection?: Promise<StorageAdapter>;
+  private postgresSchema?: string;
 
   constructor(private readonly openStorage: () => Promise<StorageAdapter>) {}
 
@@ -80,11 +75,40 @@ class MigrationConnection {
     return this.connection;
   }
 
+  private async schema(db: StorageAdapter): Promise<string> {
+    if (this.postgresSchema === undefined) {
+      const active = await db.get<{ schema: string | null }>('SELECT current_schema() AS schema');
+      if (!active?.schema) throw new Error('The Postgres migration connection has no active schema.');
+      this.postgresSchema = active.schema;
+    }
+    return this.postgresSchema;
+  }
+
+  protected async tableName(db: StorageAdapter, table: string): Promise<string> {
+    const name = identifier(table);
+    return db.kind === 'postgres' ? `${identifier(await this.schema(db))}.${name}` : name;
+  }
+
+  protected async scopeReader(db: StorageAdapter): Promise<ScopeIdFormReader> {
+    if (db.kind !== 'postgres') return db;
+    const prefix = identifier(await this.schema(db));
+    // The scope-ID reader uses only these fixed table names in SELECT statements.
+    const qualify = (sql: string): string => sql.replace(
+      /\bFROM\s+(brain_meta|memory_traces|knowledge_nodes)\b/g,
+      (_match: string, table: string) => `FROM ${prefix}.${identifier(table)}`,
+    );
+    return {
+      get: <T>(sql: string, params?: unknown[]) => db.get<T>(qualify(sql), params),
+      all: <T>(sql: string, params?: unknown[]) => db.all<T>(qualify(sql), params),
+    };
+  }
+
   async close(): Promise<void> {
     if (!this.connection) return;
     const db = await this.connection;
     await db.close();
     this.connection = undefined;
+    this.postgresSchema = undefined;
   }
 }
 
@@ -102,17 +126,32 @@ export class AdapterMigrationSource extends MigrationConnection implements IMigr
 
   async countRows(table: string): Promise<number> {
     const db = await this.storage();
-    const row = await db.get<{ c: number | string }>(`SELECT COUNT(*) AS c FROM ${identifier(table)}`);
+    const row = await db.get<{ c: number | string }>(`SELECT COUNT(*) AS c FROM ${await this.tableName(db, table)}`);
     return Number(row?.c ?? 0);
   }
 
   async readBatch(table: string, offset: number, limit: number): Promise<Record<string, unknown>[]> {
     const db = await this.storage();
-    return db.all<Record<string, unknown>>(`SELECT * FROM ${identifier(table)} LIMIT ? OFFSET ?`, [limit, offset]);
+    const name = await this.tableName(db, table);
+    return db.all<Record<string, unknown>>(`SELECT * FROM ${name} LIMIT ? OFFSET ?`, [limit, offset]);
   }
 
   async scopeIdForms(): Promise<Map<string, BrainScopeIdForm>> {
-    return readScopeIdForms(await this.storage());
+    const db = await this.storage();
+    if (db.kind === 'postgres') {
+      const split = await db.get(`
+        SELECT 1 FROM pg_catalog.pg_class AS marker
+        JOIN pg_catalog.pg_class AS data
+          ON data.oid IN (pg_catalog.to_regclass('memory_traces'), pg_catalog.to_regclass('knowledge_nodes'))
+        JOIN pg_catalog.pg_namespace AS active ON active.nspname = current_schema()
+        WHERE marker.oid = pg_catalog.to_regclass('brain_meta')
+          AND marker.relnamespace <> data.relnamespace
+          AND active.oid IN (marker.relnamespace, data.relnamespace)
+        LIMIT 1
+      `);
+      if (split) throw new Error('scope_id_form: brain_meta and its scope records resolve to different schemas.');
+    }
+    return readScopeIdForms(await this.scopeReader(db));
   }
 }
 
@@ -153,7 +192,7 @@ export class AdapterMigrationTarget extends MigrationConnection implements IMigr
     const columns = Object.entries(sampleRow).map(([name, value]) =>
       `${identifier(name)} ${targetColumnType(db.kind === 'postgres', name, value)}`,
     );
-    await db.exec(`CREATE TABLE IF NOT EXISTS ${identifier(table)} (${columns.join(', ')})`);
+    await db.exec(`CREATE TABLE IF NOT EXISTS ${await this.tableName(db, table)} (${columns.join(', ')})`);
     this.createdTables.add(table);
   }
 
@@ -169,27 +208,30 @@ export class AdapterMigrationTarget extends MigrationConnection implements IMigr
     const verb = postgres ? 'INSERT' : 'INSERT OR REPLACE';
     const conflicts = postgres ? ' ON CONFLICT DO NOTHING' : '';
     const placeholders = columns.map(() => '?').join(', ');
-    const sql = `${verb} INTO ${identifier(table)} (${columns.map(identifier).join(', ')}) VALUES (${placeholders})${conflicts}`;
+    const name = await this.tableName(db, table);
+    const sql = `${verb} INTO ${name} (${columns.map(identifier).join(', ')}) VALUES (${placeholders})${conflicts}`;
     return db.transaction(async (trx) => {
+      let written = 0;
       for (const row of rows) {
         const values = columns.map((column) => {
           const value = fillScopeId && column === 'scope_id' ? scopeIdOfMetadata(row.metadata) : row[column];
           return targetValue(postgres, column, value);
         });
-        await trx.run(sql, values);
+        written += (await trx.run(sql, values)).changes;
       }
-      return rows.length;
+      return postgres ? written : rows.length;
     });
   }
 
   async scopeIdForms(brainIds?: readonly string[]): Promise<Map<string, BrainScopeIdForm>> {
-    return readScopeIdForms(await this.storage(), brainIds);
+    return readScopeIdForms(await this.scopeReader(await this.storage()), brainIds);
   }
 
   async clearScopeIdForm(brainId: string): Promise<void> {
     const db = await this.storage();
     try {
-      await db.run('DELETE FROM brain_meta WHERE brain_id = ? AND key = ?', [brainId, SCOPE_ID_FORM_KEY]);
+      const name = await this.tableName(db, 'brain_meta');
+      await db.run(`DELETE FROM ${name} WHERE brain_id = ? AND key = ?`, [brainId, SCOPE_ID_FORM_KEY]);
     } catch (error) {
       if (!isMissingTableError(error)) throw error;
     }

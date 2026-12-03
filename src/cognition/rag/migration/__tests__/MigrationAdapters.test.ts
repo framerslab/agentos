@@ -24,6 +24,7 @@ const pgQueryResultQueue: Array<{ rows: Record<string, unknown>[] }> = [];
 
 async function queryPostgres(sql: string, params?: unknown[]): Promise<Record<string, unknown>[]> {
   pgQueryCalls.push({ sql, params });
+  if (sql === 'SELECT current_schema() AS schema') return [{ schema: 'public' }];
   return pgQueryResultQueue.shift()?.rows ?? [];
 }
 
