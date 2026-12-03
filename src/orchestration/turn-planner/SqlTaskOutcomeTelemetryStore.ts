@@ -1,21 +1,24 @@
 /**
- * Type-only imports from `@framers/sql-storage-adapter` so this module's
- * top-level evaluation never fails when the optional peer dependency is not
- * installed. Runtime helpers (`resolveStorageAdapter`) are loaded lazily
- * inside {@link SqlTaskOutcomeTelemetryStore.initialize} via a dynamic
- * `import()` — consumers that never construct this class don't pay any cost
- * and don't need the peer.
+ * The storage adapter is loaded when the store first opens so importing the
+ * telemetry module does not load a database backend.
  */
 import type {
   StorageAdapter,
   StorageResolutionOptions,
 } from '@framers/sql-storage-adapter';
 import type { ITaskOutcomeTelemetryStore } from '../../api/runtime/AgentOSOrchestrator.js';
+import { retryLostCreate } from '../../cognition/memory/retrieval/store/migrations/lost-create.js';
 
 type TaskOutcomeKpiWindowEntry = Parameters<ITaskOutcomeTelemetryStore['saveWindow']>[1][number];
 
 const DEFAULT_TABLE_NAME = 'agentos_task_outcome_kpi_windows';
 
+type TelemetryConnection = {
+  adapter: StorageAdapter;
+  upsertWindowSql: string;
+};
+
+/** Adapter resolution options and the SQL table for persisted telemetry windows. */
 export interface SqlTaskOutcomeTelemetryStoreConfig extends StorageResolutionOptions {
   /**
    * SQL table used for persisted KPI windows.
@@ -55,8 +58,7 @@ function sanitizeEntry(raw: any): TaskOutcomeKpiWindowEntry | null {
  * Uses `@framers/sql-storage-adapter` so the same store works across SQLite, Postgres, and WASM adapters.
  */
 export class SqlTaskOutcomeTelemetryStore implements ITaskOutcomeTelemetryStore {
-  private adapter: StorageAdapter | null = null;
-  private initialized = false;
+  private connection: Promise<TelemetryConnection> | null = null;
   private readonly tableName: string;
   private readonly resolutionOptions: StorageResolutionOptions;
 
@@ -67,42 +69,54 @@ export class SqlTaskOutcomeTelemetryStore implements ITaskOutcomeTelemetryStore 
   }
 
   async initialize(): Promise<void> {
-    if (this.initialized) return;
-    // Lazy-load the optional peer dependency. Throwing here (rather than at
-    // module load) means consumers that don't construct this class — i.e.
-    // anyone using `agent()` without the SQL telemetry store — never need
-    // `@framers/sql-storage-adapter` installed.
-    let resolveStorageAdapter: (
-      opts: StorageResolutionOptions,
-    ) => Promise<StorageAdapter>;
+    await this.getConnection();
+  }
+
+  private getConnection(): Promise<TelemetryConnection> {
+    this.connection ??= this.open().catch((error: unknown) => {
+      this.connection = null;
+      throw error;
+    });
+    return this.connection;
+  }
+
+  private async open(): Promise<TelemetryConnection> {
+    let storage: typeof import('@framers/sql-storage-adapter');
     try {
-      ({ resolveStorageAdapter } = (await import(
-        '@framers/sql-storage-adapter'
-      )) as typeof import('@framers/sql-storage-adapter'));
+      storage = await import('@framers/sql-storage-adapter');
     } catch (err) {
       const cause = err instanceof Error ? err.message : String(err);
       throw new Error(
-        'SqlTaskOutcomeTelemetryStore requires the optional peer dependency ' +
-          '`@framers/sql-storage-adapter`. Install it with ' +
-          '`npm install @framers/sql-storage-adapter`. ' +
+        'SqlTaskOutcomeTelemetryStore could not load `@framers/sql-storage-adapter`. ' +
           `Underlying error: ${cause}`,
       );
     }
-    this.adapter = await resolveStorageAdapter(this.resolutionOptions);
-    await this.ensureSchema();
-    this.initialized = true;
+    const adapter = await storage.resolveStorageAdapter(this.resolutionOptions);
+    try {
+      await this.ensureSchema(adapter);
+      const { dialect } = storage.createStorageFeatures(adapter);
+      const upsertWindowSql = dialect.insertOrReplace(
+        this.tableName,
+        ['scope_key', 'entries_json', 'updated_at'],
+        ['?', '?', '?'],
+        'scope_key',
+      );
+      return { adapter, upsertWindowSql };
+    } catch (error) {
+      await adapter.close().catch(() => undefined);
+      throw error;
+    }
   }
 
   async close(): Promise<void> {
-    if (!this.adapter) return;
-    await this.adapter.close();
-    this.adapter = null;
-    this.initialized = false;
+    if (!this.connection) return;
+    const { adapter } = await this.connection;
+    await adapter.close();
+    this.connection = null;
   }
 
   async loadWindows(): Promise<Record<string, TaskOutcomeKpiWindowEntry[]>> {
-    await this.ensureInitialized();
-    const adapter = this.getAdapter();
+    const { adapter } = await this.getConnection();
     const rows = await adapter.all<{ scope_key: string; entries_json: string }>(
       `SELECT scope_key, entries_json FROM ${this.tableName}`,
     );
@@ -127,8 +141,7 @@ export class SqlTaskOutcomeTelemetryStore implements ITaskOutcomeTelemetryStore 
   }
 
   async saveWindow(scopeKey: string, entries: TaskOutcomeKpiWindowEntry[]): Promise<void> {
-    await this.ensureInitialized();
-    const adapter = this.getAdapter();
+    const { adapter, upsertWindowSql } = await this.getConnection();
     const normalizedScopeKey = String(scopeKey ?? '').trim();
     if (!normalizedScopeKey) return;
 
@@ -136,56 +149,33 @@ export class SqlTaskOutcomeTelemetryStore implements ITaskOutcomeTelemetryStore 
       .map((entry) => sanitizeEntry(entry))
       .filter((entry): entry is TaskOutcomeKpiWindowEntry => Boolean(entry));
     const payload = JSON.stringify(sanitizedEntries);
-    const updatedAt = Date.now();
-
-    if (adapter.kind !== 'postgres') {
-      await adapter.run(
-        `INSERT OR REPLACE INTO ${this.tableName} (scope_key, entries_json, updated_at) VALUES (?, ?, ?)`,
-        [normalizedScopeKey, payload, updatedAt],
-      );
-      return;
-    }
-
-    const existing = await adapter.get<{ scope_key: string }>(
-      `SELECT scope_key FROM ${this.tableName} WHERE scope_key = ?`,
-      [normalizedScopeKey],
-    );
-    if (existing) {
-      await adapter.run(
-        `UPDATE ${this.tableName} SET entries_json = ?, updated_at = ? WHERE scope_key = ?`,
-        [payload, updatedAt, normalizedScopeKey],
-      );
-      return;
-    }
-    await adapter.run(
-      `INSERT INTO ${this.tableName} (scope_key, entries_json, updated_at) VALUES (?, ?, ?)`,
-      [normalizedScopeKey, payload, updatedAt],
-    );
+    await adapter.run(upsertWindowSql, [normalizedScopeKey, payload, Date.now()]);
   }
 
-  private async ensureInitialized(): Promise<void> {
-    if (this.initialized) return;
-    await this.initialize();
-  }
-
-  private getAdapter(): StorageAdapter {
-    if (!this.adapter) {
-      throw new Error('SqlTaskOutcomeTelemetryStore is not initialized.');
-    }
-    return this.adapter;
-  }
-
-  private async ensureSchema(): Promise<void> {
-    const adapter = this.getAdapter();
+  private async ensureSchema(adapter: StorageAdapter): Promise<void> {
     const updatedAtIndex = sanitizeTableName(`${this.tableName}_updated_at_idx`);
-    await adapter.exec(`
+    await retryLostCreate(() => adapter.exec(`
       CREATE TABLE IF NOT EXISTS ${this.tableName} (
         scope_key TEXT PRIMARY KEY,
         entries_json TEXT NOT NULL,
-        updated_at INTEGER NOT NULL
+        updated_at BIGINT NOT NULL
+      )
+    `));
+    if (adapter.kind === 'postgres') {
+      // Look up the same relation the unqualified store queries use. Checking the
+      // type first avoids taking an exclusive table lock on every open.
+      const narrowTimestamp = await adapter.get(
+        `SELECT 1 FROM pg_catalog.pg_attribute
+         WHERE attrelid = pg_catalog.to_regclass(?) AND attname = 'updated_at'
+           AND atttypid = 'pg_catalog.int4'::pg_catalog.regtype AND NOT attisdropped`,
+        [this.tableName],
       );
-      CREATE INDEX IF NOT EXISTS ${updatedAtIndex}
-        ON ${this.tableName} (updated_at);
-    `);
+      if (narrowTimestamp) {
+        await adapter.exec(`ALTER TABLE ${this.tableName} ALTER COLUMN updated_at TYPE BIGINT`);
+      }
+    }
+    await retryLostCreate(() => adapter.exec(
+      `CREATE INDEX IF NOT EXISTS ${updatedAtIndex} ON ${this.tableName} (updated_at)`,
+    ));
   }
 }
