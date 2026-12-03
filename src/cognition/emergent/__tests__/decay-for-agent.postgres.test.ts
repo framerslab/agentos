@@ -10,7 +10,7 @@ import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 import { createPostgresAdapter, type StorageAdapter } from '@framers/sql-storage-adapter';
 import { SelfImprovementSessionManager } from '../../../api/runtime/SelfImprovementSessionManager.js';
 import type { ILogger } from '../../../core/logging/ILogger.js';
-import type { PersonalityMutationStore } from '../PersonalityMutationStore.js';
+import { PersonalityMutationStore } from '../PersonalityMutationStore.js';
 
 const url = process.env.AGENTOS_TEST_POSTGRES_URL;
 const run = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
@@ -148,7 +148,8 @@ describe.skipIf(!url)('PersonalityMutationStore.decayForAgent on PostgreSQL', ()
   });
 
   it('decays the agent once for a cycle: the replay is skipped, the next cycle decays again', async () => {
-    const store = await storeWithOneMutation(await openSegment());
+    const db = await openSegment();
+    const store = await storeWithOneMutation(db);
 
     expect(await store.decayForAgent('a1', 0.05, 'day:2026-10-28')).toEqual({ decayed: 1, pruned: 0 });
     expect(await strengthOf(store)).toBeCloseTo(0.95);
@@ -156,6 +157,7 @@ describe.skipIf(!url)('PersonalityMutationStore.decayForAgent on PostgreSQL', ()
     expect(await strengthOf(store)).toBeCloseTo(0.95);
     expect(await store.decayForAgent('a1', 0.05, 'day:2026-10-29')).toEqual({ decayed: 1, pruned: 0 });
     expect(await strengthOf(store)).toBeCloseTo(0.9);
+    expect(await new PersonalityMutationStore(db).loadForAgent('a1')).toEqual(await store.loadForAgent('a1'));
   });
 
   it('a replay in the same millisecond is refused: Date.now() 1793194099407 with the Math.random() draws 0.5 and 0.50006103515625', async () => {
