@@ -65,7 +65,7 @@ export const LISTED_ERROR_TYPES: ReadonlySet<string> = closedList([
   'SttConnectionAuthorizationError', 'ToolTimeoutError', 'TraceMovedError', 'TranscriptReadError',
   'TranslationProviderError', 'UnpricedModelError', 'UnreadableAudioError', 'UnsupportedAudioFormatError',
   'UnsupportedIngestStrategyError', 'UnsupportedMemoryBackendError', 'UnsupportedReadStrategyError',
-  'ValidationError', 'VoiceInterruptError', 'VoicePipelineError',
+  'ValidationError', 'VoiceInterruptError', 'VoicePipelineError', 'WikiMemoryError',
   'CapabilityRefusal', 'DeepLHttpError', 'ImageToVideoNotSupportedError', 'LaunchDeadlineError', 'LaunchEndedError',
   'MusicNotSupportedError', 'OAuthGrantRefused', 'PiecesFailed', 'ProviderStreamError', 'RefusedTraceName',
   'SFXNotSupportedError', 'VoiceStoreConflict',
@@ -122,6 +122,7 @@ export const LISTED_ERROR_CODES: ReadonlySet<string> = closedList([
   'TOOL_EXECUTION_FAILED', 'TOOL_NOT_FOUND', 'TOOL_PARSE_FAILED', 'TOOL_RESULT_LLM_PROCESSING_FAILED',
   'TRANSLATION_EMPTY_OUTPUT', 'TRANSLATION_INCOMPLETE', 'TRANSLATION_REQUEST_FAILED', 'TRANSLATION_TIMEOUT',
   'TRANSLATION_TRUNCATED', 'UNHANDLED_CONSTRUCTION_ERROR', 'UNKNOWN', 'VALIDATION_ERROR', 'VERSION_OUTDATED',
+  'WIKI_REQUIRED_VALUE', 'WIKI_RUNTIME_UNSUPPORTED',
   'IMAGE_LOCAL_FILE_REFUSED', 'IMAGE_URL_REFUSED',
   // The lower-case codes of the library's own classes: a refused or cut capability call, a ceiling the engine cannot
   // build, a content key, a Deepgram usage read and a segmentation request, and the code a provider error is given
