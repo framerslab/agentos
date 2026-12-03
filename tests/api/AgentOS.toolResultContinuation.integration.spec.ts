@@ -113,6 +113,22 @@ async function collectWithin(stream: AsyncIterable<AgentOSResponse>, what: strin
   }
 }
 
+/** Holds the operation that calls wait() until the test releases it. */
+function operationBarrier() {
+  let enter!: () => void;
+  const entered = new Promise<void>((resolve) => { enter = resolve; });
+  let release!: () => void;
+  const released = new Promise<void>((resolve) => { release = resolve; });
+  return {
+    entered,
+    release,
+    async wait() {
+      enter();
+      await released;
+    },
+  };
+}
+
 /** The ids of the calls an assistant message of `messages` names and no tool message after it answers. */
 function unansweredToolCallIds(
   messages: ReadonlyArray<{ role: string; tool_calls?: ReadonlyArray<{ id: string }> | null; tool_call_id?: string | null }>,
@@ -1861,6 +1877,85 @@ describe('AgentOS tool-result continuations', () => {
     } finally {
       await collect(continuation);
     }
+  });
+
+  it.each(['stream setup', 'GMI acquisition'] as const)(
+    'refuses the turn if a continuation takes the pause while the turn waits for %s',
+    async (stage) => {
+      const rt = await runtime(`conv-continuation-wins-${stage}`);
+      const { request } = await rt.pauseOnRead(hostToolGmi({ isFinal: true, responseText: TEXTS.done }));
+      rt.useGmi(replyGmi({ isFinal: true, responseText: TEXTS.reply4 }));
+      const barrier = operationBarrier();
+      const acquisition = vi.mocked(GMIManager.prototype.getOrCreateGMIForSession);
+      if (stage === 'stream setup') {
+        const streamingManager = (rt.agentos as any).streamingManager;
+        const createStream = streamingManager.createStream.bind(streamingManager);
+        vi.spyOn(streamingManager, 'createStream').mockImplementationOnce(async () => {
+          await barrier.wait();
+          return createStream();
+        });
+      } else {
+        const acquire = acquisition.getMockImplementation()!;
+        acquisition.mockImplementationOnce(async (...args) => {
+          await barrier.wait();
+          return acquire(...args);
+        });
+      }
+      const next = collectWithin(
+        rt.agentos.processRequest({ ...rt.input, textInput: TEXTS.question4 }),
+        'the turn waiting for setup',
+      );
+      const continuation = rt.agentos.handleToolResults(request.streamId, [READ_RESULT]);
+      try {
+        await Promise.race([barrier.entered, next.then(() => {
+          throw new Error('The turn ended before reaching the test barrier.');
+        })]);
+        expect((await continuation.next()).done).toBe(false);
+        const acquisitions = acquisition.mock.calls.length;
+        barrier.release();
+        if (stage === 'stream setup') {
+          await expect(next).rejects.toMatchObject({ code: 'SYS_INVALID_STATE' });
+          expect(acquisition).toHaveBeenCalledTimes(acquisitions);
+        } else {
+          const chunks = await next;
+          expect(chunks.at(-1)).toMatchObject({ type: AgentOSResponseChunkType.ERROR, code: 'SYS_INVALID_STATE' });
+        }
+        expect(rt.context.getAllMessages().filter((message) => message.role === 'user').map((message) => message.content))
+          .toEqual([rt.input.textInput]);
+      } finally {
+        barrier.release();
+        await next.catch(() => undefined);
+        await continuation.return();
+      }
+    },
+  );
+
+  it('refuses a new turn after a resume claims the pause and while it waits for its GMI', async () => {
+    const rt = await runtime('conv-turn-during-resume-acquire');
+    const { saved } = await rt.pauseOnRead(hostToolGmi({ isFinal: true, responseText: TEXTS.done }));
+    const barrier = operationBarrier();
+    const acquisition = vi.mocked(GMIManager.prototype.getOrCreateGMIForSession);
+    const acquire = acquisition.getMockImplementation()!;
+    acquisition.mockImplementationOnce(async (...args) => {
+      await barrier.wait();
+      return acquire(...args);
+    });
+    const resuming = collectWithin(rt.agentos.resumeExternalToolRequest(saved, [READ_RESULT]), 'the resume');
+    let resumed: AgentOSResponse[];
+    try {
+      await Promise.race([barrier.entered, resuming.then(() => {
+        throw new Error('The resume ended before reaching the test barrier.');
+      })]);
+      expect(await rt.pending()).toEqual(saved);
+      const acquisitions = acquisition.mock.calls.length;
+      await expect(collect(rt.agentos.processRequest({ ...rt.input, textInput: TEXTS.question4 })))
+        .rejects.toMatchObject({ code: 'SYS_INVALID_STATE' });
+      expect(acquisition).toHaveBeenCalledTimes(acquisitions);
+    } finally {
+      barrier.release();
+      resumed = await resuming;
+    }
+    expect((resumed.at(-1) as AgentOSFinalResponseChunk).finalResponseText).toBe(TEXTS.done);
   });
 
   it('runs a new turn after the tool-result continuation ends with an error', async () => {
