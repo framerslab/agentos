@@ -281,6 +281,33 @@ describe('a carrier-profile Telnyx notify call hung up after its message', () =>
     }
   });
 
+  it('clears a pending local hangup after the call is persisted during the carrier request', async () => {
+    const { manager, fetchMock } = setUp();
+    const store = new InMemoryTelephonyCallStore();
+    let resolveCarrier!: (response: Response) => void;
+    const carrier = new Promise<Response>((resolve) => { resolveCarrier = resolve; });
+    try {
+      const call = await manager.initiateCall({ toNumber: '+15550000002' });
+      fetchMock.mockReturnValueOnce(carrier);
+      const hangup = manager.hangupCall(call.callId);
+      await vi.waitFor(() => expect(actions(fetchMock)).toEqual(['hangup']));
+      expect(await manager.persistCall(call.callId, store)).toMatchObject({
+        state: 'hangup-bot', pendingCarrierHangup: true,
+      });
+
+      resolveCarrier(new Response(null, { status: 204 }));
+      await hangup;
+      const stored = await store.withProvider('telnyx', (tx) => tx.get(call.callId));
+      expect(stored).not.toHaveProperty('pendingCarrierHangup');
+      expect(manager.getCall(call.callId)).not.toHaveProperty('pendingCarrierHangup');
+      await manager.processWebhookDurable('telnyx', signedEvent('call.answered', 'evt-answered'), store);
+      expect(actions(fetchMock)).toEqual(['hangup']);
+    } finally {
+      resolveCarrier(new Response(null, { status: 204 }));
+      manager.dispose();
+    }
+  });
+
   it('reports a refused hangupCall and lets the host retry it by call ID', async () => {
     const { manager, fetchMock } = setUp();
     const store = new InMemoryTelephonyCallStore();
