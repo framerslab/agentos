@@ -130,7 +130,7 @@ describe('PostgresSourceAdapter', () => {
     await adapter.close();
   });
 
-  it('listTables() queries information_schema for public tables', async () => {
+  it('listTables() queries information_schema for tables in the active schema', async () => {
     pgQueryResultQueue.push({
       rows: [
         { table_name: 'memory_traces' },
@@ -150,7 +150,7 @@ describe('PostgresSourceAdapter', () => {
 
     const call = pgQueryCalls.find(c => c.sql.includes('information_schema'));
     expect(call).toBeDefined();
-    expect(call!.sql).toContain("table_schema = 'public'");
+    expect(call!.sql).toContain('table_schema = current_schema()');
   });
 
   it('countRows() returns parsed count', async () => {
