@@ -179,6 +179,10 @@ test('the local reranker runs off-thread from the packed package', { skip: !proc
     mkdirSync(stub, { recursive: true });
     writeFileSync(resolve(stub, 'package.json'), JSON.stringify({ type: 'module', exports: './index.mjs' }));
     copyFileSync(resolve(here, 'fixtures/local-rerank-transformers.mjs'), resolve(stub, 'index.mjs'));
+    const binding = resolve(installed, 'node_modules/onnxruntime-node-rerank');
+    mkdirSync(binding, { recursive: true });
+    writeFileSync(resolve(binding, 'package.json'), JSON.stringify({ type: 'module', exports: './index.mjs' }));
+    writeFileSync(resolve(binding, 'index.mjs'), 'export const fixtureRerankBinding = true;');
     copyFileSync(resolve(here, 'fixtures/local-rerank-consumer.mjs'), resolve(work, 'consumer.mjs'));
     // Start an independent test runner. A nested runner skips its files when it inherits NODE_TEST_CONTEXT.
     const env = { ...process.env, RERANK_LOADS: resolve(work, 'loads.jsonl') };

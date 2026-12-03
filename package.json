@@ -749,7 +749,8 @@
   },
   "optionalDependencies": {
     "@huggingface/transformers": "^3.8.1",
-    "compromise": "^14.15.0"
+    "compromise": "^14.15.0",
+    "onnxruntime-node-rerank": "npm:onnxruntime-node@1.24.3"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",

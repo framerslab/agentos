@@ -1,4 +1,5 @@
 /** Owns one local cross-encoder session. The parent sends at most one pass at a time. */
+import { register } from 'node:module';
 import { parentPort, workerData } from 'node:worker_threads';
 import { LocalCrossEncoderSession } from './LocalCrossEncoderReranker.js';
 import type {
@@ -10,6 +11,9 @@ import type {
 async function serve(): Promise<void> {
   const port = parentPort;
   if (!port) return;
+  // ONNX Runtime 1.21 is unsafe across Node environments. Use the fixed
+  // binding in this thread while leaving the host's Transformers.js intact.
+  register('./localRerankOrtLoader.js', import.meta.url);
   const options = workerData as LocalRerankWorkerOptions;
   const reply = (message: LocalRerankWorkerMessage): void => port.postMessage(message);
   const model = new LocalCrossEncoderSession(options.config, options.cacheSettings);

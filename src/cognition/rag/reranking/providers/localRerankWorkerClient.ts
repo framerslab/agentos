@@ -42,6 +42,7 @@ export type LocalRerankWorkerMessage =
 export class LocalRerankWorkerError extends Error {
   constructor(readonly reason: 'load_failed' | 'worker_exit') {
     super(reason === 'load_failed' ? 'Local cross-encoder worker could not load the model' : 'Local cross-encoder worker exited');
+    this.name = 'LocalRerankWorkerError';
   }
 }
 
