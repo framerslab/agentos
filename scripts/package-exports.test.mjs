@@ -160,3 +160,44 @@ test('the per-trait personality directives resolve at the package root', async (
     [['honesty', true], ['emotionality', false], ['extraversion', false], ['agreeableness', false], ['conscientiousness', false], ['openness', false]],
   );
 });
+
+test('the claims subpaths verify signed evidence read back from a sealed bundle', async () => {
+  const { generateKeyPairSync } = await import('node:crypto');
+  const { EvidenceClaimVerifier, allAuthorized, digestOf } = await import('@framers/agentos/safety/claims');
+  const {
+    activationAdapter, bundleManifest, evidenceKeys, InMemoryEvidenceObjectStore, readBackBundle,
+    sealBundle, signReceipt,
+  } = await import('@framers/agentos/safety/claims/tooling');
+
+  const { privateKey, publicKey } = generateKeyPairSync('ed25519');
+  const keys = new Map([['follower', publicKey.export({ type: 'spki', format: 'pem' })]]);
+  const at = '2026-01-01T00:00:00Z';
+  const tuple = {
+    commit: 'a'.repeat(40), registryDigest: digestOf('registry'), ingressDigest: digestOf('ingress'),
+    configurationDigest: digestOf('configuration'), deployment: digestOf('deployment'),
+  };
+  const files = new Map([
+    ['report.json', { body: Buffer.from('{"passed":true}'), contentType: 'application/json' }],
+  ]);
+  const store = new InMemoryEvidenceObjectStore();
+  const manifest = bundleManifest({ repository: 'example/repo', commit: tuple.commit, runId: '1', attempt: 1, createdAt: at }, files);
+  const { digest } = await sealBundle(store, 'evidence', manifest, files);
+  assert.deepEqual(await readBackBundle(store, 'evidence', digest), { ok: true, manifest });
+  const signed = signReceipt({
+    schema: 'activation/v1', bundle: digest, ...tuple, claimIds: ['example'], at, previous: null,
+  }, 'follower', privateKey.export({ type: 'pkcs8', format: 'pem' }));
+  const verifier = new EvidenceClaimVerifier({ adapters: [activationAdapter(keys, { ...tuple, bundle: digest })] });
+  const claim = {
+    claimId: 'example', sentenceDigest: digestOf('Example works'),
+    requirements: [{ kind: 'activation', ref: 'run' }],
+  };
+  const check = async (payload) => allAuthorized(await verifier.verify([claim], [
+    { kind: 'activation', ref: 'run', digest: digestOf(payload), payload },
+  ]));
+  assert.equal(await check({ signed }), true);
+  assert.equal(await check({ signed: { ...signed, receipt: { ...signed.receipt, bundle: digestOf('other') } } }), false);
+
+  const entry = manifest.entries[0];
+  store.tamper(evidenceKeys.blob('evidence', entry.sha256), Buffer.from('{"passed":false}'));
+  assert.equal((await readBackBundle(store, 'evidence', digest)).ok, false);
+});
