@@ -1463,6 +1463,7 @@ export class AgentOS implements IAgentOS {
         longTermMemoryRetriever: this.config.longTermMemoryRetriever,
         taskOutcomeTelemetryStore: this.config.taskOutcomeTelemetryStore,
         spendMeter: this.config.spendMeter?.meter,
+        assertContinuationIdle: (conversationId) => this.assertContinuationIdle(conversationId),
       };
       this.agentOSOrchestrator = new AgentOSOrchestrator();
       await this.agentOSOrchestrator.initialize(
@@ -2163,15 +2164,7 @@ export class AgentOS implements IAgentOS {
   ): AsyncGenerator<AgentOSResponse, void, undefined> {
     this.ensureInitialized();
     // Match the GMI manager's conversation ID when the caller omits one.
-    const conversationId = input.conversationId || input.sessionId;
-    if (this.runningContinuations.has(conversationId)) {
-      throw new AgentOSServiceError(
-        'A tool-result continuation is running for this conversation. Retry once its stream ends.',
-        GMIErrorCode.INVALID_STATE,
-        undefined,
-        'AgentOS.processRequest'
-      );
-    }
+    this.assertContinuationIdle(input.conversationId || input.sessionId);
     // Authentication and detailed authorization would typically happen here or be delegated.
     // For example:
     // if (!await this.authService.isUserAuthenticated(input.sessionId, input.userId)) {
@@ -2452,6 +2445,13 @@ export class AgentOS implements IAgentOS {
         await this.agentOSOrchestrator.waitForTurnCompletion(streamIdToListen);
       }
     } catch (error: unknown) {
+      if (
+        error instanceof AgentOSServiceError &&
+        error.code === GMIErrorCode.INVALID_STATE &&
+        error.component === 'AgentOS.processRequest'
+      ) {
+        throw error;
+      }
       const serviceError = AgentOSServiceError.wrap(
         error,
         GMIErrorCode.GMI_PROCESSING_ERROR, // Default code for facade-level processing errors
@@ -2561,6 +2561,17 @@ export class AgentOS implements IAgentOS {
         errorMessage,
       },
     ]);
+  }
+
+  private assertContinuationIdle(conversationId: string): void {
+    if (this.runningContinuations.has(conversationId)) {
+      throw new AgentOSServiceError(
+        'A tool-result continuation is running for this conversation. Retry once its stream ends.',
+        GMIErrorCode.INVALID_STATE,
+        undefined,
+        'AgentOS.processRequest'
+      );
+    }
   }
 
   /** Keeps this continuation's entry until its reader and producer have finished. */

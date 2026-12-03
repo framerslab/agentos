@@ -494,7 +494,7 @@ export class ExternalToolResultHandler {
       });
     }
     const takenPause = this.takeStreamPause(agentOSStreamId, streamContext, toolResults);
-    onContinuationTaken?.(takenPause.conversationId);
+    onContinuationTaken?.(streamContext.conversationId);
 
     await this.continueWithToolResults(agentOSStreamId, streamContext, takenPause, toolResults, toolCallGate);
   }
@@ -1099,6 +1099,7 @@ export class ExternalToolResultHandler {
    *
    * @param pendingRequest - The snapshot the host resumes.
    * @param toolResults - The results the resume passes: each must answer a call of the pause, as on the pause's stream.
+   * @param onContinuationTaken - Notifies the reader synchronously when the resume claims its pause.
    * @returns The release, called when the resume ends.
    * @throws {GMIError} `INVALID_STATE` when the pause is not taken: answered on
    *   its stream, dropped after an output guardrail blocked its stream (or being
@@ -1108,6 +1109,7 @@ export class ExternalToolResultHandler {
   async claimPendingExternalToolRequest(
     pendingRequest: AgentOSPendingExternalToolRequest,
     toolResults?: readonly AgentOSToolResultInput[],
+    onContinuationTaken?: (conversationId: string) => void,
   ): Promise<() => void> {
     const conversation = await this.dependencies.conversationManager.getConversation(pendingRequest.conversationId);
     const heldRequest = conversation?.getMetadata(AGENTOS_PENDING_EXTERNAL_TOOL_REQUEST_METADATA_KEY) as
@@ -1134,6 +1136,7 @@ export class ExternalToolResultHandler {
       });
     }
     this.resumingPauses.add(pauseKey);
+    onContinuationTaken?.(pendingRequest.conversationId);
     let released = false;
     return () => {
       if (!released) {
@@ -1199,7 +1202,6 @@ export class ExternalToolResultHandler {
     toolResults: AgentOSToolResultInput[],
     options: AgentOSResumeExternalToolRequestOptions,
     toolCallGate?: GuardrailToolCallGate,
-    onContinuationTaken?: (conversationId: string) => void,
   ): Promise<void> {
     if (!Array.isArray(toolResults) || toolResults.length === 0) {
       throw new GMIError(
@@ -1258,9 +1260,8 @@ export class ExternalToolResultHandler {
       conversationContext,
       toolCallGate,
     );
-    // Take the pause and notify the reader before closing the old stream, which can wait on its clients.
+    // Remove the claimed pause before closing the old stream, which can wait on its clients.
     conversationContext.setMetadata(AGENTOS_PENDING_EXTERNAL_TOOL_REQUEST_METADATA_KEY, undefined);
-    onContinuationTaken?.(conversationContext.sessionId);
     // the pause goes on on this stream, so the stream that stopped for it ends and no result on it continues it again
     await this.endPausedStream(
       pendingRequest.streamId,

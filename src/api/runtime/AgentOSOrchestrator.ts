@@ -529,6 +529,15 @@ export class AgentOSOrchestrator {
   public async orchestrateTurn(input: AgentOSInput, guards: AgentOSOrchestratorGuards = {}): Promise<StreamId> {
     this.ensureInitialized();
     const agentOSStreamId = await this.dependencies.streamingManager.createStream();
+    try {
+      // A continuation can take the pause while the turn waits in the facade or for stream setup.
+      this.dependencies.assertContinuationIdle?.(input.conversationId || input.sessionId);
+    } catch (error) {
+      await this.dependencies.streamingManager
+        .closeStream(agentOSStreamId, 'The conversation is continuing.')
+        .catch(() => undefined);
+      throw error;
+    }
     console.log(
       `AgentOSOrchestrator: Starting turn for AgentOS Stream ${agentOSStreamId}, User ${input.userId}, Session ${input.sessionId}`
     );
@@ -599,7 +608,11 @@ export class AgentOSOrchestrator {
     guards: AgentOSOrchestratorGuards = {}
   ): Promise<StreamId> {
     this.ensureInitialized();
-    const releasePause = await this.toolResultHandler.claimPendingExternalToolRequest(pendingRequest, toolResults);
+    const releasePause = await this.toolResultHandler.claimPendingExternalToolRequest(
+      pendingRequest,
+      toolResults,
+      guards.onContinuationTaken
+    );
     let agentOSStreamId: StreamId;
     try {
       agentOSStreamId = await this.dependencies.streamingManager.createStream();
@@ -629,8 +642,7 @@ export class AgentOSOrchestrator {
           pendingRequest,
           toolResults,
           options,
-          guards.toolCallGate,
-          guards.onContinuationTaken
+          guards.toolCallGate
         );
       } finally {
         releasePause();
@@ -1196,7 +1208,11 @@ export class AgentOSOrchestrator {
       keepStreamContextActive = false;
       errorReportOwed = true;
       recordExceptionOnActiveSpan(error, `Error in orchestrateTurn for stream ${agentOSStreamId}`);
-      const gmiErr =
+      const continuationRefusal =
+        error instanceof GMIError &&
+        error.code === GMIErrorCode.INVALID_STATE &&
+        error.component === 'AgentOS.processRequest';
+      const gmiErr = continuationRefusal ? error :
         GMIError.wrap?.(
           error,
           GMIErrorCode.GMI_PROCESSING_ERROR,
