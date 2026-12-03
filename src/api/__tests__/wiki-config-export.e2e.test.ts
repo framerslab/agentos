@@ -7,9 +7,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import YAML from 'yaml';
 import { resetLoggerFactory, setLogger } from '../../core/logging/loggerFactory.js';
 import { globalLLMProviderHealth } from '../../core/safety/LLMProviderHealthRegistry.js';
-import { exportAgentConfigYAML, importAgentFromJSON } from '../agentExport.js';
+import { agency } from '../agency.js';
+import { agent } from '../agent.js';
+import { exportAgentConfigYAML, importAgent, importAgentFromJSON, importAgentFromYAML } from '../agentExport.js';
 import { exportAgentConfig, exportAgentConfigJSON } from '../agentExportCore.js';
 import { souledAgent, type SouledAgent, type SouledAgentOptions } from '../souledAgent.js';
+import type { Agent } from '../types.js';
 import { script } from './helpers/stubProviders.js';
 
 vi.mock('../../core/llm/providers/implementations/OpenAIProvider', async () => ({
@@ -61,7 +64,7 @@ async function open(options: SouledAgentOptions): Promise<SouledAgent> {
   return handle;
 }
 
-function exportsOf(handle: SouledAgent, redactSecrets: boolean) {
+function exportsOf(handle: Agent, redactSecrets: boolean) {
   const options = { redactSecrets };
   const object = exportAgentConfig(handle, undefined, options);
   const json = exportAgentConfigJSON(handle, undefined, options);
@@ -148,6 +151,85 @@ describe('config export of a protected folder preset', () => {
         expect(config.soulStore).toEqual({ adapter: marker('StorageAdapter') });
         expect(config.tombstoneCopy).toEqual({ adapter: marker('StorageAdapter') });
       }
+    }
+  });
+
+  it('rejects preset settings in the synchronous importer after all marked values are supplied', async () => {
+    const { options, provider } = fixture();
+    const handle = await open(options);
+    const values = { '/config/tombstoneKey': options.tombstoneKey };
+    const callsBeforeImport = provider.seen.length;
+
+    for (const run of [
+      () => importAgent(exportAgentConfig(handle), { values }),
+      () => importAgentFromJSON(exportAgentConfigJSON(handle), { values }),
+      () => importAgentFromYAML(exportAgentConfigYAML(handle), { values }),
+    ]) {
+      expect(run).toThrow(expect.objectContaining({ name: 'WikiMemoryError', code: 'WIKI_RUNTIME_UNSUPPORTED' }));
+    }
+    expect(provider.seen).toHaveLength(callsBeforeImport);
+    expect(logs.filter(({ event }) => event === 'memory.wiki_config_refused').map(({ code }) => code)).toEqual([
+      'WIKI_RUNTIME_UNSUPPORTED', 'WIKI_RUNTIME_UNSUPPORTED', 'WIKI_RUNTIME_UNSUPPORTED',
+    ]);
+  });
+
+  it('writes a marker without invoking the protected accessor or serializing its value', async () => {
+    const { options } = fixture();
+    const handle = await open(options);
+    const serializeKey = vi.fn(() => KEY);
+    const readKey = vi.fn(() => ({ toJSON: serializeKey }));
+    Object.defineProperty(options, 'tombstoneKey', { get: readKey, enumerable: true, configurable: true });
+
+    for (const redactSecrets of [true, false]) {
+      for (const config of exportsOf(handle, redactSecrets).configs) {
+        expect(config.tombstoneKey).toEqual(marker('WikiTombstoneKey'));
+      }
+    }
+    expect(readKey).not.toHaveBeenCalled();
+    expect(serializeKey).not.toHaveBeenCalled();
+  });
+
+  it.each(['value', 'getter'])('protects duplicate roster settings for a %s seat', async (form) => {
+    const { options } = fixture();
+    const seat = { provider: 'openai' as const, model: 'stub-model', apiKey: options.apiKey, tombstoneKey: KEY };
+    const roster = form === 'value' ? { 'fixture/seat': seat } : { get 'fixture/seat'() { return seat; } };
+    const handle = agency({ agents: roster, strategy: 'sequential' });
+    try {
+      const expected = { 'fixture/seat': { tombstoneKey: marker('WikiTombstoneKey') } };
+      const config = exportAgentConfig(handle, undefined, { redactSecrets: false });
+      expect(config.config).toMatchObject({ agents: expected });
+      expect(config.agents).toMatchObject(expected);
+      const json = exportAgentConfigJSON(handle, undefined, { redactSecrets: false });
+      expect(json).not.toContain(KEY);
+      expect(() => importAgentFromJSON(json)).toThrow(expect.objectContaining({
+        code: 'WIKI_REQUIRED_VALUE',
+        message: expect.stringContaining('/agents/fixture~1seat/tombstoneKey'),
+      }));
+    } finally {
+      await handle.close();
+    }
+  });
+
+  it('exports the declared options without tools or providers that the preset constructs', async () => {
+    const { options } = fixture();
+    const handle = await open(options);
+    const { serialized, configs } = exportsOf(handle, false);
+    expect(configs[0]?.memoryProvider).toBeUndefined();
+    for (const value of serialized) expect(value).not.toContain('read_memory_page');
+  });
+
+  it('round-trips an ordinary agent config through the synchronous importer', async () => {
+    const { options } = fixture();
+    const handle = agent({ provider: 'openai', model: 'stub-model', apiKey: options.apiKey, instructions: 'Fixture instruction.' });
+    let imported: Agent | undefined;
+    try {
+      const config = exportAgentConfig(handle, undefined, { redactSecrets: false });
+      imported = importAgent(config);
+      expect(exportAgentConfig(imported, undefined, { redactSecrets: false }).config).toEqual(config.config);
+      expect(logs.filter(({ event }) => event === 'memory.wiki_config_refused')).toEqual([]);
+    } finally {
+      await imported?.close();
+      await handle.close();
     }
   });
 });
