@@ -287,4 +287,15 @@ describe('the tag suggestion scores', () => {
     expect(refusalOf(name.toLowerCase().replace(/ /gu, ''), [fixture.text])).toBe('name');
     expect(refusalOf(name.split(' ')[0].toLowerCase(), [fixture.text])).toBe('name');
   });
+
+  it.each([
+    ['disease', 'diseases', 'health'],
+    ['surgery', 'surgeries', 'health'],
+    ['refugee', 'refugees', 'immigration'],
+    ['wife', 'wives', 'personal'],
+  ])('refuses both %s and %s', async (singular, plural, reason) => {
+    const refusalOf = (await loadEntries()).library.refusalOf as RefusalOf;
+    expect(refusalOf(singular, [])).toBe(reason);
+    expect(refusalOf(plural, [])).toBe(reason);
+  });
 });
