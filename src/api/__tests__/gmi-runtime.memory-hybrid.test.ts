@@ -20,6 +20,7 @@ vi.mock('../../cognition/memory/core/util/crossPlatformCrypto', async (importOri
   return { ...actual, uuid: () => `trace-${String(++ids.next).padStart(4, '0')}` };
 });
 import { agent, type AgentOptions } from '../agent';
+import type { MemoryRecallConfig } from '../types';
 import { reply, script, type ProviderScript } from './helpers/stubProviders';
 import { globalLLMProviderHealth } from '../../core/safety/LLMProviderHealthRegistry';
 import { resetLoggerFactory, setLogger } from '../../core/logging/loggerFactory';
@@ -531,6 +532,74 @@ describe("agent({ runtime: 'gmi' }) memory.recall.rerank", () => {
     expect(record.candidates.some((c) => typeof c.rerankScore === 'number')).toBe(true);
     expect(seen.join('\n')).toContain('XQ7Z');
     expect(out.block).toContain('XQ7Z');
+  });
+
+  it('changes reranking for an open session without discarding its memory or other recall settings', async () => {
+    const k = key();
+    const emb = key();
+    const s = script('openai', k, { replies: Array.from({ length: 5 }, () => reply.text('Noted.')) });
+    script('openai', emb, { replies: [] });
+    vi.stubEnv('OPENAI_API_KEY', emb);
+    const a = agent({
+      runtime: 'gmi',
+      name: 'Shed',
+      provider: 'openai',
+      model: 'stub-model',
+      apiKey: k,
+      fallbackProviders: [],
+      cognition: {
+        memory: { embedding: { provider: 'openai' }, recall: { retrieval: 'hybrid', budget: { totalTokens: 1200 } } },
+        mechanisms: false,
+      },
+    } as unknown as AgentOptions);
+    const invoke = vi.fn(async (system: string, user: string) =>
+      system.includes('relevance scorer')
+        ? JSON.stringify((user.match(/^\[\d+\]/gm) ?? []).map(() => 5))
+        : JSON.stringify([...user.matchAll(/^\[([^\]]+)\]/gm)].map((match) => match[1])),
+    );
+    try {
+      const session = a.session('s');
+      for (const statement of STATEMENTS) await session.send(statement);
+      session.clear();
+
+      expect(a).toHaveProperty('applyRecallConfig', expect.any(Function));
+      const { applyRecallConfig } = a as typeof a & { applyRecallConfig(recall: MemoryRecallConfig): Promise<void> };
+      await applyRecallConfig({ rerank: { kind: 'llm', model: 'judge-model', invoke, maxCandidates: 1 } });
+      await expect(applyRecallConfig({
+        rerank: {
+          kind: 'local',
+          model: 'fixture/options',
+          revision: 'a'.repeat(40),
+          timeoutMs: 1500,
+          maxCandidates: 1,
+          maxQueuedPasses: 0,
+          maxSequenceLength: 128,
+          batchSize: 0,
+          intraOpNumThreads: 1,
+          interOpNumThreads: 1,
+          dtype: 'q8',
+        },
+      })).rejects.toMatchObject({ option: 'rerank.batchSize', reason: 'invalid_value' });
+
+      const ranked = await session.send('What is the bike shed code?');
+      expect(ranked).toMatchObject({
+        memoryRecall: { retrieval: 'hybrid', budget: { requested: 1200 }, reranker: { provider: 'llm', model: 'judge-model', candidates: 1 } },
+      });
+      expect(invoke).toHaveBeenCalled();
+      expect(memoryBlockOf(s, 3)).toContain('XQ7Z');
+
+      invoke.mockClear();
+      await applyRecallConfig({ rerank: 'none' });
+      session.clear();
+      const unranked = await session.send('What is the bike shed code?');
+      expect(unranked).toMatchObject({
+        memoryRecall: { retrieval: 'hybrid', budget: { requested: 1200 }, reranker: { provider: 'none', reason: 'none_configured' } },
+      });
+      expect(invoke).not.toHaveBeenCalled();
+      expect(memoryBlockOf(s, 4)).toContain('XQ7Z');
+    } finally {
+      await a.close();
+    }
   });
 
   // The largest timeoutMs the setting takes is a delay a timer keeps: a judge that answers 30 ms into each call of the
