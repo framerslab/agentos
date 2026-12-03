@@ -10,6 +10,7 @@ The module will live in `src/cognition/library/`, beside the tag grammar (`tags.
 - The scoring harness, [`src/cognition/library/__tests__/tags.scoring.test.ts`](../../src/cognition/library/__tests__/tags.scoring.test.ts), and the CI job "Tag suggestions (fixtures and scores)" that runs it on every pull request and on the release's run. The `quotes` row counts the transcript proposals with verified evidence. It also rejects the two fabricated quotes in the fixtures.
 - The tag grammar, [`src/cognition/library/tags.ts`](../../src/cognition/library/tags.ts), exported from both entries, `@framers/agentos/cognition/library` and `@framers/agentos/cognition/library/browser`. It is described under [The grammar](#the-grammar).
 - The quote and label checks, exported from both entries and described under [Checking evidence](#checking-evidence).
+- The language check, `tagLanguageOf`, exported from both entries and measured on the ten language fixtures.
 
 The steps and checks below are the design each later change builds.
 
@@ -47,6 +48,8 @@ Each check runs in code, after every step, never left to an instruction to a mod
 `findTagQuotes(text, quotes)` accepts one or two quotes with 1 to 25 words each. It finds the earliest whole match of each quote using `foldText`, with word boundaries in spaced scripts. The returned `TagQuote` records hold the original `text` and its half-open UTF-16 `start` and `end` offsets. If any quote fails, the result is `null`.
 
 `tagLabelHeld(label, quotes)` checks a new label against its verified quote texts. One quote must support every word of the label. Words compare in NFC and lower case, with the library's suffix rule available for lowercase English words. Capitalized words and words containing digits require exact word keys. Decimal separators stay with the digits, so `2` cannot serve as evidence from `1.2` or `.2`. If the label or its supporting quote contains a negation, including a contraction such as “wasn’t”, every word of the label must match consecutive quote words, separated only by whitespace or hyphens.
+
+`tagLanguageOf(text)` returns the top language code from `detectLanguageTrigram`, with `und` for undetermined text. The language check permits new tags only for `en`. Text with any other result is eligible for existing vocabulary tags.
 
 ## The browser entry
 
