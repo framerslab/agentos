@@ -27,7 +27,7 @@ import { statSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { LocalCrossEncoderReranker, type LocalCrossEncoderConfig } from '../providers/LocalCrossEncoderReranker';
+import { LocalCrossEncoderReranker, LocalCrossEncoderSession, type LocalCrossEncoderConfig } from '../providers/LocalCrossEncoderReranker';
 import { RerankerService } from '../RerankerService';
 import { RetrievalAugmentor } from '../../RetrievalAugmentor';
 import type { RagRetrievedChunk } from '../../IRetrievalAugmentor';
@@ -162,7 +162,8 @@ describe.skipIf(!CACHE_DIR)(`LocalCrossEncoderReranker on the real ${MODEL_ID}`,
       sessionOptions.push(args[1]);
       return create.apply(this, args);
     };
-    const reranker = new LocalCrossEncoderReranker({
+    // The spy observes session creation in this isolate. The packed consumer tests the Node worker route.
+    const reranker = new LocalCrossEncoderSession({
       providerId: 'local',
       cacheDir: CACHE_DIR,
       intraOpNumThreads: 1,
@@ -294,7 +295,7 @@ describe.skipIf(!CACHE_DIR)(`LocalCrossEncoderReranker on the real ${MODEL_ID}`,
       pieceMaxChars: 300,
     };
     const service = new RerankerService({ config: { providers: [localConfig], defaultProviderId: 'local' } });
-    const reranker = new LocalCrossEncoderReranker(localConfig);
+    const reranker = new LocalCrossEncoderSession(localConfig);
     service.registerProvider(reranker);
     try {
       const reranked = await service.rerankChunks(QUERY, chunks);

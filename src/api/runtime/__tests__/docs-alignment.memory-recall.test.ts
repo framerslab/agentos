@@ -129,16 +129,16 @@ describe('memory recall docs', () => {
 
   it("say a gmi() agent builds its memory manager inside its first session's first turn and has no recallReady(), wherever recallReady() is the warm-up", () => {
     // gmi() and agent({ runtime: 'gmi' }) build the manager on first use (src/api/gmi.ts, memoryForSessions) and
-    // expose no recallReady(): a server that builds an agent per request with rerank { kind: 'local' } loads the model
-    // again for each agent, and each turn whose recall ends before the load records { provider: 'none', reason: 'loading' }.
+    // expose no recallReady(). Matching Node rerankers share a worker, and a turn whose recall ends before the
+    // model has loaded records { provider: 'none', reason: 'loading' }.
     const loadingRow = lineOf('docs/text/RERANKING.md', '| `loading` |');
     expect(loadingRow).toContain('`recallReady()`');
     expect(loadingRow).toContain("A `gmi()` or `agent({ runtime: 'gmi' })` agent builds its manager inside its first session's first turn and has no `recallReady()`");
-    expect(loadingRow).toContain('keeps one agent per process');
+    expect(loadingRow).toContain('Matching Node rerankers share a worker process');
 
     const rerankRow = lineOf('docs/getting-started/HIGH_LEVEL_API.md', '| `rerank` |');
     expect(rerankRow).toContain("The agent builds its memory manager, and starts the local model's load, inside its first session's first turn, and has no `recallReady()`");
-    expect(rerankRow).toContain('keep one agent per process');
+    expect(rerankRow).toContain('Matching Node rerankers share a worker process');
     expect(rerankRow).toContain("`reranker: { provider: 'none', reason: 'loading' }`");
   });
 

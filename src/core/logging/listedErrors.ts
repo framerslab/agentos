@@ -51,7 +51,7 @@ export const LISTED_ERROR_TYPES: ReadonlySet<string> = closedList([
   'ImageUpscaleNotSupportedError', 'ImageVariationNotSupportedError', 'IngestRouterBudgetExceededError',
   'IngestRouterDispatcherMissingError', 'IngestRouterUnknownKindError', 'InvalidAgentWorkspaceIdError',
   'InvalidSegmentationPromptError', 'InvalidToolNameError', 'InvalidWikiPageIdError', 'LLMProviderCircuitOpenError',
-  'LanguageDetectionUnsupportedError', 'LibraryCursorError', 'LibraryPlanStale', 'LlmOutputValidationError', 'LogValidationError',
+  'LanguageDetectionUnsupportedError', 'LibraryCursorError', 'LibraryPlanStale', 'LlmOutputValidationError', 'LocalRerankWorkerError', 'LogValidationError',
   'MemoryRouterAugmentedTableMissingError', 'MemoryRouterBudgetExceededError', 'MemoryRouterDispatcherMissingError',
   'MemoryRouterUnknownCategoryError', 'MissingStageError', 'ModelRouterError', 'NoCapacityError',
   'NoVoiceProvidersAvailableError', 'NotFoundError', 'ObjectGenerationError', 'OllamaProviderError',

@@ -1,9 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -162,6 +162,54 @@ test('the per-trait personality directives resolve at the package root', async (
     root.renderPersonalityDirectives({ honesty: 0.95 }).map((d) => [d.trait, d.line !== null]),
     [['honesty', true], ['emotionality', false], ['extraversion', false], ['agreeableness', false], ['conscientiousness', false], ['openness', false]],
   );
+});
+
+test('the local reranker runs off-thread from the packed package', { skip: !process.env.CI, timeout: 60000 }, () => {
+  // Place the unpacked candidate below the checkout so it can resolve dependencies already installed by CI.
+  // Its own node_modules contains only the stand-in for the optional model backend, including inside the worker.
+  const work = mkdtempSync(resolve(pkgRoot, '.local-rerank-consumer-'));
+  try {
+    const packed = JSON.parse(execFileSync('npm', ['pack', '--ignore-scripts', '--json', '--pack-destination', work], {
+      cwd: pkgRoot, encoding: 'utf8',
+    }));
+    assert.equal(packed.length, 1);
+    // A package scope here prevents Node from resolving AgentOS as the checkout's self-reference.
+    writeFileSync(resolve(work, 'package.json'), JSON.stringify({ name: 'rerank-consumer', private: true, type: 'module' }));
+    const installed = resolve(work, 'node_modules/@framers/agentos');
+    mkdirSync(installed, { recursive: true });
+    execFileSync('tar', ['-xzf', resolve(work, packed[0].filename), '--strip-components=1', '-C', installed]);
+    const stub = resolve(installed, 'node_modules/@huggingface/transformers');
+    mkdirSync(stub, { recursive: true });
+    writeFileSync(resolve(stub, 'package.json'), JSON.stringify({ type: 'module', exports: './index.mjs' }));
+    copyFileSync(resolve(here, 'fixtures/local-rerank-transformers.mjs'), resolve(stub, 'index.mjs'));
+    copyFileSync(resolve(here, 'fixtures/local-rerank-consumer.mjs'), resolve(work, 'consumer.mjs'));
+    // Start an independent test runner. A nested runner skips its files when it inherits NODE_TEST_CONTEXT.
+    const env = { ...process.env, RERANK_LOADS: resolve(work, 'loads.jsonl') };
+    delete env.NODE_TEST_CONTEXT;
+    const result = spawnSync(process.execPath, ['--test', '--test-reporter=tap', 'consumer.mjs'], {
+      cwd: work, encoding: 'utf8', timeout: 15000, env,
+    });
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    assert.match(result.stdout, /^# pass 6$/m);
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
+});
+
+test('a worker loads a native ONNX session alongside the host runtime', { skip: !process.env.CI, timeout: 30000 }, () => {
+  const work = mkdtempSync(resolve(pkgRoot, '.local-rerank-native-'));
+  try {
+    const env = { ...process.env };
+    delete env.NODE_TEST_CONTEXT;
+    const result = spawnSync(process.execPath, [resolve(here, 'fixtures/local-rerank-native-smoke.mjs'), work], {
+      cwd: pkgRoot, encoding: 'utf8', timeout: 15000, env,
+    });
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
 });
 
 test('the claims subpaths verify signed evidence read back from a sealed bundle', async () => {

@@ -1,0 +1,179 @@
+import assert from 'node:assert/strict';
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import { LocalCrossEncoderReranker } from '@framers/agentos/cognition/rag/reranking';
+import { RecallReranker, RERANK_DEFAULTS } from '@framers/agentos/cognition/memory/retrieval/recall/rerank';
+
+assert.equal(
+  import.meta.resolve('@framers/agentos/cognition/rag/reranking'),
+  new URL('./node_modules/@framers/agentos/dist/cognition/rag/reranking/index.js', import.meta.url).href,
+);
+
+const documents = (first) => [
+  { id: 'first', content: first, score: 0.8 },
+  { id: 'second', content: 'best', score: 0.1 },
+];
+const loadLog = (modelId) => readFileSync(process.env.RERANK_LOADS, 'utf8').trim().split('\n')
+  .map((line) => JSON.parse(line)).filter((entry) => entry.modelId === modelId);
+const kept = (reason) => ({ record: { provider: 'none', reason }, scores: new Map() });
+const hold = (stage) => {
+  const gate = `${process.env.RERANK_LOADS}.${stage}`;
+  writeFileSync(gate, '');
+  return () => rmSync(gate, { force: true });
+};
+
+test('a request times out during the cold backend import without starting a pass', async () => {
+  const modelId = 'fixture/cold';
+  const provider = new LocalCrossEncoderReranker({ providerId: 'local', defaultModelId: modelId });
+  const release = hold('import');
+  const run = (timeoutMs) => provider.rerank(
+    { query: 'query', documents: documents('short') },
+    { providerId: 'local', modelId, timeoutMs },
+  );
+  const deadline = run(25).then(() => 'scored', (error) => error.name);
+  try {
+    assert.equal(await Promise.race([deadline, delay(400, 'still waiting')]), 'TimeoutError');
+    assert.equal(existsSync(process.env.RERANK_LOADS), false, 'an expired call must not warm the model');
+    release();
+    assert.deepEqual((await run(2500)).results.map(({ id }) => id), ['second', 'first']);
+  } finally {
+    release();
+    await deadline;
+    await provider.dispose();
+  }
+});
+
+test('a busy shared worker leaves timers and two recall deadlines free to settle and discards its late scores', async () => {
+  const model = 'fixture/timing';
+  const setting = { kind: 'local', model, revision: 'fixture' };
+  const release = hold('inference');
+  const recall = new RecallReranker({ ...setting, timeoutMs: 180 });
+  const second = new RecallReranker({ ...setting, timeoutMs: 60 });
+  const direct = new LocalCrossEncoderReranker({ providerId: 'local', defaultModelId: model, revision: 'fixture' });
+  try {
+    recall.start();
+    second.start();
+    await Promise.all([recall.ready(), second.ready(), direct.initialize()]);
+    const started = performance.now();
+    const tick = delay(20).then(() => performance.now() - started);
+    const first = recall.rerank('query', documents('slow'));
+    await delay(5);
+    const other = second.rerank('query', documents('short'));
+    // A slow result has different ids from the next caller's, even though both use the same model.
+    const fast = direct.rerank(
+      { query: 'query', documents: [{ id: 'only-fast', content: 'best' }] },
+      { providerId: 'local', modelId: model, timeoutMs: 2500 },
+    );
+    assert.ok(await tick < 120, 'a 20 ms timer must fire within 100 ms of its due time during inference');
+    assert.deepEqual(await other, kept('timeout'));
+    assert.ok(performance.now() - started < 160, 'the second recall must settle while the first pass is busy');
+    assert.deepEqual(await first, kept('timeout'));
+    assert.ok(performance.now() - started < 330, 'the first recall must settle at its deadline');
+    assert.deepEqual(await recall.rerank('query', documents('short')), kept('timeout'));
+    assert.deepEqual(await recall.rerank('query', documents('short')), kept('timeout'));
+    assert.deepEqual(await recall.rerank('query', documents('short')), kept('backoff'));
+    release();
+    assert.deepEqual((await fast).results.map(({ id }) => id), ['only-fast']);
+    const loads = loadLog(model);
+    assert.equal(loads.length, 1);
+    assert.notEqual(loads[0].pid, process.pid, 'the packed worker must load and own the model');
+  } finally {
+    release();
+    await Promise.all([recall.dispose(), second.dispose(), direct.dispose()]);
+  }
+});
+
+test('a full queue rejects at once, and an expired waiting call frees its slot', async () => {
+  const modelId = 'fixture/queue';
+  const release = hold('inference');
+  const provider = new LocalCrossEncoderReranker({ providerId: 'local', defaultModelId: modelId, maxQueuedPasses: 1 });
+  const run = (text, timeoutMs) => provider.rerank(
+    { query: 'query', documents: documents(text) },
+    { providerId: 'local', modelId, timeoutMs },
+  );
+  try {
+    await provider.initialize();
+    const active = run('slow', 2500);
+    const queued = run('short', 100);
+    void queued.catch(() => undefined);
+    const started = performance.now();
+    await assert.rejects(run('short', 2500), { name: 'TimeoutError' });
+    assert.ok(performance.now() - started < 90, 'overflow must settle without waiting for a slot');
+    await assert.rejects(queued, { name: 'TimeoutError' });
+    const replacement = run('short', 2500);
+    await delay(120);
+    release();
+    const output = await replacement;
+    assert.deepEqual(output.results.map(({ id }) => id), ['second', 'first']);
+    assert.ok(output.diagnostics.latencyMs >= 100, 'provider latency must include time waiting in the queue');
+    await active;
+  } finally {
+    release();
+    await provider.dispose();
+  }
+});
+
+test('an exhausted deadline never starts a pass on a warm worker', async () => {
+  const modelId = 'fixture/expired';
+  const provider = new LocalCrossEncoderReranker({ providerId: 'local', defaultModelId: modelId });
+  const run = (text, timeoutMs) => provider.rerank(
+    { query: 'query', documents: documents(text) },
+    { providerId: 'local', modelId, timeoutMs },
+  );
+  try {
+    await provider.initialize();
+    const outcome = await run('expired', 0).then(() => 'scored', (error) => error.name);
+    await run('short', 2500);
+    assert.equal(existsSync(`${process.env.RERANK_LOADS}.expired`), false, 'an expired request must not run');
+    assert.equal(outcome, 'TimeoutError');
+  } finally {
+    await provider.dispose();
+  }
+});
+
+test('a worker exit reports an error, backs off and retries on a later recall', async () => {
+  const model = 'fixture/crash';
+  const recall = new RecallReranker({ kind: 'local', model, revision: 'fixture', timeoutMs: 2500 });
+  const now = Date.now;
+  try {
+    recall.start();
+    await recall.ready();
+    assert.deepEqual(await recall.rerank('query', documents('crash')), kept('error'));
+    assert.deepEqual(await recall.rerank('query', documents('short')), kept('error'));
+    assert.deepEqual(await recall.rerank('query', documents('short')), kept('error'));
+    assert.deepEqual(await recall.rerank('query', documents('short')), kept('backoff'));
+    assert.equal(loadLog(model).length, 1, 'the worker must not restart during back-off');
+    const resumedAt = now() + RERANK_DEFAULTS.backoffMs + 1;
+    Date.now = () => resumedAt;
+    assert.equal((await recall.rerank('query', documents('short'))).record.provider, 'local');
+    assert.equal(loadLog(model).length, 2);
+  } finally {
+    Date.now = now;
+    await recall.dispose();
+  }
+});
+
+test('a tokenizer failure cannot leave a stuck model load blocking worker replacement', async () => {
+  const modelId = 'fixture/load-fails';
+  const provider = new LocalCrossEncoderReranker({ providerId: 'local', defaultModelId: modelId });
+  const clearFailure = hold('fail-once');
+  const release = hold('load');
+  const now = Date.now;
+  try {
+    await assert.rejects(provider.initialize(), { name: 'LocalRerankWorkerError', reason: 'load_failed' });
+    const resumedAt = now() + RERANK_DEFAULTS.backoffMs + 1;
+    Date.now = () => resumedAt;
+    const replacement = provider.rerank(
+      { query: 'query', documents: documents('short') },
+      { providerId: 'local', modelId, timeoutMs: 3500 },
+    );
+    assert.deepEqual((await replacement).results.map(({ id }) => id), ['second', 'first']);
+    assert.notEqual(loadLog(modelId)[0].pid, loadLog(modelId)[1].pid);
+  } finally {
+    Date.now = now;
+    release();
+    clearFailure();
+    await provider.dispose();
+  }
+});

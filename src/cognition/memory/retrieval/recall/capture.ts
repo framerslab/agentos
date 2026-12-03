@@ -77,7 +77,7 @@ export interface MemoryRecallCandidate {
 /**
  * The reranker that scored a turn's candidates, or why none did.
  *
- * `provider` is `'local'` for the in-process cross-encoder (`recall.rerank`
+ * `provider` is `'local'` for the local cross-encoder (`recall.rerank`
  * `{ kind: 'local' }`), `'llm'` for the LLM judge over the host's own model
  * call (`{ kind: 'llm' }`), and `'none'` when no rerank scores were applied:
  * `reason` then says why (`none_configured` with no `recall.rerank`;

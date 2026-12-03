@@ -113,6 +113,11 @@ function assertRerankSetting(rerank: unknown, where: string): void {
       `${where}: memory.recall.rerank.revision must be a commit id of the model's repository (40 hexadecimal characters, or 64 for a SHA-256 repository, in lower case). A branch, a tag or a shortened id can name other weights later.`,
     );
   }
+  const queueBound = setting.maxQueuedPasses;
+  if (setting.kind === 'local' && queueBound != null &&
+      !(typeof queueBound === 'number' && Number.isSafeInteger(queueBound) && queueBound >= 0)) {
+    rejectRecallOption('rerank.maxQueuedPasses', 'invalid_value', `${where}: memory.recall.rerank.maxQueuedPasses must be a nonnegative integer.`);
+  }
   if (setting.kind === 'llm' && typeof setting.invoke !== 'function') {
     rejectRecallOption('rerank.invoke', 'invalid_value', `${where}: memory.recall.rerank.invoke must be a function (system, user, model) that returns the model's reply.`);
   }
