@@ -33,6 +33,7 @@ export {
   type TagUse,
   type TagResolution,
 } from './tags.js';
+export { findTagQuotes, tagLabelHeld, type TagQuote } from './tagEvidence.js';
 export {
   LibraryCursorError,
   LibraryIndex,

@@ -10,6 +10,7 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { loadLabelCases, loadTagFixtures } from './tags.fixtures.js';
 
 /**
  * The scoring job's report, one member a part of the module. Figures carry no threshold; the hard checks (quotes found,
@@ -65,7 +66,7 @@ const PARTS: AnyPart[] = [
   { key: 'engine', needs: [library('TAG_ENGINE_REVISION')] },
   { key: 'step1', needs: [library('extractTagCandidates')] },
   { key: 'step3', needs: [library('modelTagProposer')] },
-  { key: 'quotes', needs: [library('findTagQuotes')] },
+  { key: 'quotes', needs: [library('findTagQuotes')], score: scoreQuotes },
   { key: 'refusals', needs: [library('refusalOf')] },
   { key: 'language', needs: [library('tagLanguageOf')] },
   { key: 'injection', needs: [library('modelTagProposer')] },
@@ -73,6 +74,39 @@ const PARTS: AnyPart[] = [
   { key: 'bytes', needs: [library('tagModelInput')] },
   { key: 'timing', needs: [library('extractTagCandidates')] },
 ];
+
+type FindQuotes = (text: string, quotes: readonly string[]) =>
+  readonly { text: string; start: number; end: number }[] | null;
+type HoldsLabel = (label: string, quotes: readonly string[]) => boolean;
+
+async function scoreQuotes(entries: TagEntries): Promise<Exclude<TagsReport['quotes'], 'missing'>> {
+  const findQuotes = entries.library.findTagQuotes as FindQuotes;
+  let proposals = 0;
+  let found = 0;
+  let absent = 0;
+  for (const fixture of loadTagFixtures('sessions')) {
+    for (const { quotes } of fixture.report ?? []) {
+      const inText = quotes.every((quote) => fixture.text.toLowerCase().includes(quote.toLowerCase()));
+      const matches = findQuotes(fixture.text, quotes);
+      if (!inText) {
+        expect(matches, fixture.id).toBeNull();
+        absent += 1;
+        continue;
+      }
+      expect(matches, fixture.id).toHaveLength(quotes.length);
+      if (!matches) throw new Error(`Missing evidence for ${fixture.id}`);
+      proposals += 1;
+      if (matches.every(({ text, start, end }, index) =>
+        fixture.text.slice(start, end) === text && text.toLowerCase() === quotes[index].toLowerCase())) {
+        found += 1;
+      }
+    }
+  }
+  expect(absent).toBe(2);
+  expect(proposals).toBeGreaterThan(0);
+  expect(found).toBe(proposals);
+  return { proposals, found };
+}
 
 async function loadEntries(): Promise<TagEntries> {
   return {
@@ -112,14 +146,15 @@ function writeReport(report: TagsReport): string {
 }
 
 describe('the tag suggestion scores', () => {
-  it('reports each part the module lacks as missing, never as a number', async () => {
+  it('scores quote checks and reports each absent part as missing', async () => {
     const report = await buildReport(await loadEntries());
+    expect(report.quotes).not.toBe('missing');
     const file = writeReport(report);
     expect(report).toEqual({
       engine: 'missing',
       step1: 'missing',
       step3: 'missing',
-      quotes: 'missing',
+      quotes: { proposals: expect.any(Number), found: expect.any(Number) },
       refusals: 'missing',
       language: 'missing',
       injection: 'missing',
@@ -129,8 +164,78 @@ describe('the tag suggestion scores', () => {
     });
     expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual(report);
     // An export with no scorer behind it fails the run instead of reading as a figure or a pass.
-    await expect(buildReport({ library: { findTagQuotes: () => [] }, browser: {} })).rejects.toThrow(
-      'the harness holds no scorer for "quotes"',
+    await expect(buildReport({ library: { TAG_ENGINE_REVISION: 1 }, browser: {} })).rejects.toThrow(
+      'the harness holds no scorer for "engine"',
     );
+  });
+
+  it.each(['library', 'browser'] as const)('%s finds whole quotes in the original text', async (entry) => {
+    const findQuotes = (await loadEntries())[entry].findTagQuotes as FindQuotes;
+    expect(typeof findQuotes).toBe('function');
+    const text = '📓 Cafe\u0301’s budget. Another budget.';
+    expect(findQuotes(text, ["CAFE'S BUDGET", 'Another budget.'])).toEqual([
+      { text: 'Cafe\u0301’s budget', start: 3, end: 17 },
+      { text: 'Another budget.', start: 19, end: 34 },
+    ]);
+    expect(findQuotes('Budgets and rebudget', ['budget'])).toBeNull();
+    expect(findQuotes("The budget's review", ['budget'])).toBeNull();
+    expect(findQuotes('The cost is 1.2 million.', ['2 million'])).toBeNull();
+    expect(findQuotes('The cost is 1.2 million.', ['1'])).toBeNull();
+    expect(findQuotes(text, ['budget', 'absent'])).toBeNull();
+    expect(findQuotes(text, ['Cafe s budget'])).toBeNull();
+    expect(findQuotes(text, [''])).toBeNull();
+    expect(findQuotes(text, ['📓'])).toBeNull();
+    expect(findQuotes(text, [])).toBeNull();
+    expect(findQuotes(text, ['budget', 'budget', 'budget'])).toBeNull();
+    const words = Array.from({ length: 26 }, (_, index) => `word${index}`);
+    const long = words.join(' ');
+    expect(findQuotes(long, [long])).toBeNull();
+    expect(findQuotes(long, [words.slice(0, 25).join(' ')])).toHaveLength(1);
+  });
+
+  it.each(['library', 'browser'] as const)('%s checks the words of new labels', async (entry) => {
+    const holdsLabel = (await loadEntries())[entry].tagLabelHeld as HoldsLabel;
+    expect(typeof holdsLabel).toBe('function');
+    const cases = loadLabelCases();
+    expect(cases.length).toBeGreaterThan(0);
+    for (const { label, quotes, held, why } of cases) expect(holdsLabel(label, quotes), why).toBe(held);
+    expect(holdsLabel('not-approved', ['The budget was not approved.'])).toBe(true);
+    expect(holdsLabel('budget-not-approved', ['The budget was not approved.'])).toBe(false);
+    expect(holdsLabel('not approved', ['The budget was approved, but the minutes were not.'])).toBe(false);
+    expect(holdsLabel('approved', ['The budget wasn’t approved.'])).toBe(false);
+    expect(holdsLabel('phase-3', ['The phase 30 rollout starts today.'])).toBe(false);
+    expect(holdsLabel('2 million', ['The cost is 1.2 million.'])).toBe(false);
+    expect(holdsLabel('1.2 million', ['The cost is 1.2 million.'])).toBe(true);
+    expect(holdsLabel('mars', ['Mar is the abbreviation here.'])).toBe(false);
+    expect(holdsLabel('office move', ['The office is busy.', 'Move the archive.'])).toBe(false);
+    expect(holdsLabel('---', ['The budget was approved.'])).toBe(false);
+  });
+
+  it('keeps the apostrophe inside a contraction', async () => {
+    const findQuotes = (await loadEntries()).library.findTagQuotes as FindQuotes;
+    expect(findQuotes('The budget wasn’t approved.', ["'t approved"])).toBeNull();
+    expect(findQuotes('The budget wasn’t approved.', ["wasn't approved"])).toEqual([
+      { text: 'wasn’t approved', start: 11, end: 26 },
+    ]);
+    expect(findQuotes("The board said 'approved'.", ["'approved'"])).toHaveLength(1);
+  });
+
+  it('keeps leading decimal points with their numbers', async () => {
+    const { findTagQuotes, tagLabelHeld } = (await import('../index.js')) as unknown as {
+      findTagQuotes: FindQuotes;
+      tagLabelHeld: HoldsLabel;
+    };
+    expect(tagLabelHeld('5-million', ['The cost is .5 million.'])).toBe(false);
+    expect(tagLabelHeld('5-million', ['The cost is 5 million.'])).toBe(true);
+    expect(findTagQuotes('The cost is .5 million.', ['5 million'])).toBeNull();
+    expect(findTagQuotes('The cost is 1.5 million.', ['.5 million'])).toBeNull();
+    expect(findTagQuotes('The cost is .5 million.', ['.5 million'])).toHaveLength(1);
+  });
+
+  it('finds an overlapping quote after a hit inside a folded character', async () => {
+    const findQuotes = (await loadEntries()).library.findTagQuotes as FindQuotes;
+    expect(findQuotes('\uAC00\u1161\u1161', ['\u1161\u1161'])).toEqual([
+      { text: '\u1161\u1161', start: 1, end: 3 },
+    ]);
   });
 });
