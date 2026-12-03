@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { resolve, dirname } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 
@@ -193,6 +193,22 @@ test('the local reranker runs off-thread from the packed package', { skip: !proc
     assert.ifError(result.error);
     assert.equal(result.status, 0, result.stdout + result.stderr);
     assert.match(result.stdout, /^# pass 3$/m);
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
+});
+
+test('a worker loads a native ONNX session alongside the host runtime', { skip: !process.env.CI, timeout: 30000 }, () => {
+  const work = mkdtempSync(resolve(pkgRoot, '.local-rerank-native-'));
+  try {
+    const loader = pathToFileURL(resolve(pkgRoot, 'dist/cognition/rag/reranking/providers/localRerankOrtLoader.js'));
+    const env = { ...process.env };
+    delete env.NODE_TEST_CONTEXT;
+    const result = spawnSync(process.execPath, [resolve(here, 'fixtures/local-rerank-native-smoke.mjs'), work, loader.href], {
+      cwd: pkgRoot, encoding: 'utf8', timeout: 15000, env,
+    });
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, result.stdout + result.stderr);
   } finally {
     rmSync(work, { recursive: true, force: true });
   }
