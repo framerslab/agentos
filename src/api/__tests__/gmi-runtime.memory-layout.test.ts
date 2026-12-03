@@ -371,7 +371,10 @@ describe("agent({ runtime: 'gmi' }) memory.recall.layout: the memory block's pla
     const dates = datesOf(recent);
     expect(dates.length).toBeGreaterThan(1);
     expect(dates).toEqual([...dates].sort());
-    expect(recent[recent.length - 1]).toContain(STATEMENTS[2]);
+    // The statements in the order they were filed, the newest last (each turn's reply was filed just after it).
+    const statementLines = recent.filter((line) => STATEMENTS.some((statement) => line.includes(statement)));
+    expect(statementLines.map((line) => STATEMENTS.findIndex((statement) => line.includes(statement)))).toEqual([0, 1, 2].filter((i) => statementLines.some((line) => line.includes(STATEMENTS[i]))));
+    expect(statementLines[statementLines.length - 1]).toContain(STATEMENTS[2]);
     const recordsSections = blockSections(blockOfRecords(records));
     for (const [name, lines] of blockSections(block)) expect([...lines].sort(), name).toEqual([...(recordsSections.get(name) ?? [])].sort());
     expect([...blockSections(block).keys()].sort()).toEqual([...recordsSections.keys()].sort());

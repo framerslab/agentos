@@ -12,7 +12,7 @@
  */
 
 import type { ICognitiveMemoryManager } from '../memory/CognitiveMemoryManager.js';
-import type { ManagerRecallConfig, PADState } from '../memory/core/config.js';
+import type { ManagerRecallConfig, MemoryRecallLayout, PADState } from '../memory/core/config.js';
 import type { MemoryRecallCapture, RecallCaptureMode } from '../memory/retrieval/recall/capture.js';
 import { recallBudgetTokens, type EffectiveRecallBudget } from '../memory/retrieval/recall/budget.js';
 import { recallLog } from '../memory/retrieval/recall/log.js';
@@ -615,6 +615,14 @@ export class CognitiveMemoryBridge {
         entries: entries.map((entry) => ({ ...entry, text: withoutShownTag(entry.text, userId) })),
       }));
     }
+  }
+
+  /**
+   * Where the turn's request sends the memory block: the manager's `recall.layout`, `'note'` when unset or the
+   * manager's settings cannot be read.
+   */
+  public memoryLayout(): MemoryRecallLayout {
+    return this.recallConfig()?.layout ?? 'note';
   }
 
   /** The configured budget of the memory block: the manager's `recall.budget.totalTokens`, 6400 when unset. */

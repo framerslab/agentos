@@ -804,6 +804,27 @@ Every other provider gets one string: the note, a blank line, then the words. A 
 
 PromptEngine's `generic_completion` template, for a host that calls PromptEngine itself, writes the prompt as one string of `role: text` lines and puts the note before `user: <userInput>`. With no `userInput`, a note that holds a host's `applicationNote` goes before the history's newest line when that line is the person's (`user: ...`). A note of retrieved text alone follows the history, and so does any note after another newest line, such as a reply or a tool's result. The stored history is not changed.
 
+### The block's layout (`memory.recall.layout`, temporary)
+
+`memory.recall.layout` on `agent({ runtime: 'gmi' })` and `gmi()` (a manager's `recall.layout`) sets where the request sends the block and how the block reads there. It is temporary: it is here to measure the four layouts against each other on the same turns, and the release after that measurement keeps one layout and removes the setting. Unset is `'note'`, the request described above, byte for byte.
+
+| Layout | Where the block goes | How it reads |
+|---|---|---|
+| `'note'` | The application note of the person's message, a text part before their words | The frame line, the usage preamble, each section under its header with the header's guidance |
+| `'split'` | That same note, as a user message of its own just before the person's message, which then carries their words alone | As `'note'`, byte for byte |
+| `'records'` | A user message of its own just before the person's message, between `<memory>` and `</memory>` | No frame line and no preamble; each section under its name alone (`## Recent Experiences`); every `<` and `>` of a memory line written `‹` and `›`, so the two tags are the message's only ones. How to read it is a fixed system text, `MEMORY_RECORDS_SYSTEM_TEXT` in [`memoryDataBlock.ts`](https://github.com/framerslab/agentos/blob/master/src/api/runtime/memoryDataBlock.ts), sent on every request of the agent after the base prompt and the personality section, so the system text does not change from turn to turn |
+| `'records-dated'` | As `'records'` | As `'records'`, with each recall section (Relevant Memories, Recent Experiences) oldest first and newest last, by when each memory was filed (equal times keep recall rank), the recall sections after the others, and one more sentence in the system text (`MEMORY_RECORDS_DATED_SYSTEM_TEXT`) |
+
+```
+system: <base prompt>\n\n<personality section>\n\n<MEMORY_RECORDS_SYSTEM_TEXT>\n\n<what the turn adds>
+user:   <memory>\n## Recent Experiences\n- (13 days ago, 2026-05-26) They said: ...\n...\n</memory>
+user:   <the person's words>
+```
+
+Every layout shows the same memory lines. The assembler charges the preamble and fills each section on the note's header lengths whether or not it renders them, and the GMI sizes each model hop's block from the parts a `'note'` request sends, so `includedMemoryIds`, `lineOutcomes`, `tokensUsed` and the recall capture's candidates are the same under every layout; what a layout adds beside the block (a second frame line, the records system text) can shorten only the earlier history or the other retrieved context, never the block. A host's `applicationNote` and the other retrieved context stay in the person's message under the note's frame. Under the records layouts the Reminders section is one more section inside the tags, and a turn that recalls nothing sends no memory message (under `'note'` it sends a note holding the preamble alone). The memory message is never written to the history, and a tool continuation sends none, as under `'note'`.
+
+The GMI builds every request with the `openai_chat` template, so under a layout other than `'note'` every provider receives two user messages in a row; the `anthropic_messages` and `generic_completion` templates send the block in the note alone and refuse any other layout (`MEMORY_LAYOUT_UNSUPPORTED`). A GMI whose prompt engine does not declare `acceptsMemoryLayout` refuses a layout other than `'note'` at initialization, as an agent with no cognitive memory refuses the setting (`unsupported_runtime`).
+
 ### A host's note for one reply
 
 A host can add its own text to a reply's note with `applicationNote` on the request it hands `processRequest()`, or on a session turn of the GMI runtime ([On a GMI session](#on-a-gmi-session) below). The host's note comes first in the note: the frame line, the host's note, then `\n\n---\n\n` and the memory block and the other retrieved text, when the turn has them. A turn with a host note and no retrieved text sends the frame line and the host's note alone.

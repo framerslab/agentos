@@ -33,6 +33,7 @@ import { ITool } from '../tools/ITool'; // Corrected import path
 import { VisionInputData, AudioInputData } from '../../cognition/substrate/IGMI';
 import { ConversationMessage as Message } from '../conversation/ConversationMessage'; // Corrected import: Used alias
 import { ChatMessage } from './providers/IProvider'; // Standardized ChatMessage from IProvider
+import type { MemoryRecallLayout } from '../../cognition/memory/core/config';
 
 /**
  * Represents different types of contextual prompt elements that can be dynamically
@@ -179,6 +180,16 @@ export interface PromptComponents {
    * front of `retrievedContext`.
    */
   memoryContextText?: string;
+  /**
+   * Where the `openai_chat` template puts `memoryContextText` (`memory.recall.layout`, which the GMI passes on when the
+   * engine's `acceptsMemoryLayout` is true). Unset or `'note'`: in the application note of the newest user message, as
+   * described above. `'split'`: that note, holding the block alone, as a user message of its own just before the newest
+   * user message. `'records'` and `'records-dated'`: the block between `<memory>` and `</memory>` in a user message of
+   * its own just before the newest user message. Under the last three, a host's note and the other retrieved context
+   * stay in the newest user message's note, and the block is counted as it is sent. The `anthropic_messages` and
+   * `generic_completion` templates send the block in the note alone and refuse any other layout.
+   */
+  memoryLayout?: MemoryRecallLayout;
   /**
    * The host's note for this reply (`AgentOSInput.applicationNote`), set by the GMI on each request of the turn. The
    * templates send it first in the application note of the newest user message, before the memory block and the other
@@ -577,6 +588,13 @@ export interface IPromptEngine {
    * sends the block.
    */
   readonly acceptsMemoryContextText?: boolean;
+
+  /**
+   * True when the engine reads `PromptComponents.memoryLayout` and places the memory block by it, as PromptEngine
+   * does. A GMI whose memory sets `recall.layout` to anything but `'note'` refuses an engine without this flag at
+   * initialization, since such an engine would send the block in the application note whatever the layout said.
+   */
+  readonly acceptsMemoryLayout?: boolean;
 
   /**
    * Initializes the PromptEngine with its configuration and an optional utility AI service.

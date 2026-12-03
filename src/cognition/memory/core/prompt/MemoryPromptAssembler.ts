@@ -62,7 +62,7 @@ import type {
   MemoryTrace,
   ScoredMemoryTrace,
 } from '../types.js';
-import type { HexacoTraits } from '../config.js';
+import type { HexacoTraits, MemoryRecallLayout } from '../config.js';
 import { DEFAULT_BUDGET_ALLOCATION } from '../config.js';
 import {
   asShownInMemoryBlock,
@@ -250,6 +250,18 @@ export interface MemoryAssemblerInput {
   person?: MemoryBlockPerson;
   /** Persistent markdown memory (MEMORY.md contents). */
   persistentMemoryText?: string;
+  /**
+   * How the block is rendered for where the request sends it (`memory.recall.layout`). Unset, `'note'` and `'split'`:
+   * the usage preamble, then each section under its header with the header's guidance in parentheses.
+   * `'records'`: the same lines with no preamble, each section under its name alone, and every `<` and `>` of a line's
+   * text written `‹` and `›`, one character for one, so the request's own tags are its only ones. `'records-dated'`:
+   * the records lines, each recall section (Relevant Memories, Recent Experiences) oldest first by when its memory was
+   * filed (equal times keep recall rank), and the recall sections after every other section. Every layout selects the
+   * same lines, charges the preamble whether or not it renders it and reports the same `includedMemoryIds`,
+   * `lineOutcomes` and `tokensUsed`. The memory manager sets it from its `recall.layout`, and a rendering again of the
+   * same input for a smaller budget keeps it.
+   */
+  layout?: MemoryRecallLayout;
 
   // --- Cognitive Mechanisms (optional) ---
   /** Optional cognitive mechanisms engine for involuntary recall. */
@@ -313,12 +325,30 @@ const RECALL_HEADER = '## Relevant Memories (facts and past events, most relevan
 const PERSISTENT_TRUNCATED_MARKER = '\n<!-- truncated -->';
 const INVOLUNTARY_HEADER = '## Something This Reminds Me Of';
 const INVOLUNTARY_PREFIX = '[spontaneous memory] ';
+/**
+ * A header as the records layouts render it: its name alone, without the guidance in parentheses. The names are the
+ * ones hosts find sections by, so they are the same under every layout.
+ */
+function sectionNameOf(header: string): string {
+  return header.replace(/ \([^\n]*\)$/, '');
+}
+
 const MEMORY_BLOCK_HEADERS = new Set([
   ...Object.values(HEADERS).map((header) => header.trimEnd()),
+  ...Object.values(HEADERS).map((header) => sectionNameOf(header.trimEnd())),
   RECALL_HEADER,
+  sectionNameOf(RECALL_HEADER),
   INVOLUNTARY_HEADER,
   '## How To Use Your Memories',
 ]);
+
+/**
+ * A line's text as the records layouts send it: every `<` written `‹` and every `>` written `›`, one UTF-16 unit for
+ * one, so its length, and the room it was charged, stay the same.
+ */
+function recordsText(text: string): string {
+  return text.replace(/</g, '\u2039').replace(/>/g, '\u203a');
+}
 
 /**
  * Sections are joined with a blank line; each section is charged for the two
@@ -337,6 +367,8 @@ function sectionChars(header: string, lines: readonly string[]): number {
 interface Candidate {
   /** The id of the trace the line shows: a retrieved trace, or the trace a graph association leads to. */
   id?: string;
+  /** When a retrieved trace's memory was filed (its `createdAt`), for `'records-dated'`'s order. */
+  createdAt?: number;
   /** The length of the whole line. */
   length: number;
   /** The whole line. */
@@ -411,10 +443,39 @@ function lineTokens(chars: number): number {
   return Math.ceil((1 + chars) / 4);
 }
 
-/** The section's text: its header, then the lines it shows in rank order; `''` when it shows none. */
-function sectionText(section: Section): string {
-  const lines = section.shown.flatMap((line) => (line ? [line.text] : []));
-  return lines.length === 0 ? '' : `${section.header}\n${lines.join('\n')}`;
+/** How a block renders its sections for its layout ({@link MemoryAssemblerInput.layout}). */
+interface RenderForm {
+  /** The records layouts: names alone, angle brackets written `‹` and `›`. */
+  records: boolean;
+  /** `'records-dated'`: each recall section oldest first. */
+  dated: boolean;
+}
+
+/** The note's form: the headers with their guidance, the lines as given, in rank order. */
+const NOTE_FORM: RenderForm = { records: false, dated: false };
+
+/**
+ * The lines a section shows, in the order its form renders them, each with its candidate: rank order, or, for a recall
+ * section of `'records-dated'` (`sortsByDate`), oldest filed first, equal times (or none) in rank order.
+ */
+function renderedLines(section: Section, sortsByDate: boolean): { candidate: Candidate; text: string }[] {
+  const lines = section.shown.flatMap((line, index) => (line ? [{ candidate: section.candidates[index], text: line.text, index }] : []));
+  if (sortsByDate) {
+    const at = (candidate: Candidate) => (typeof candidate.createdAt === 'number' && Number.isFinite(candidate.createdAt) ? candidate.createdAt : Number.POSITIVE_INFINITY);
+    lines.sort((a, b) => at(a.candidate) - at(b.candidate) || a.index - b.index);
+  }
+  return lines.map(({ candidate, text }) => ({ candidate, text }));
+}
+
+/**
+ * The section's text: its header, then the lines it shows (in rank order, or by date as {@link renderedLines} says);
+ * `''` when it shows none. Under the records form the header is its name alone and each line is written as
+ * {@link recordsText} gives it.
+ */
+function sectionText(section: Section, form: RenderForm = NOTE_FORM, sortsByDate = false): string {
+  const lines = renderedLines(section, form.dated && sortsByDate).map(({ text }) => (form.records ? recordsText(text) : text));
+  if (lines.length === 0) return '';
+  return `${form.records ? sectionNameOf(section.header) : section.header}\n${lines.join('\n')}`;
 }
 
 /**
@@ -719,6 +780,11 @@ function assemble(input: MemoryAssemblerInput, secondPass: boolean): AssembledMe
 
   const budget = Number.isFinite(input.totalTokenBudget) ? Math.max(0, Math.floor(input.totalTokenBudget)) : 0;
   const style = selectFormattingStyle(input.traits);
+  // Only the rendering differs by layout: the selection below runs on the note's preamble and headers under every one.
+  const form: RenderForm = {
+    records: input.layout === 'records' || input.layout === 'records-dated',
+    dated: input.layout === 'records-dated',
+  };
   const now = input.now ?? Date.now();
   const lineOptions: LineOptions = { now, ...(input.person ? { person: input.person } : {}) };
 
@@ -812,6 +878,7 @@ function assemble(input: MemoryAssemblerInput, secondPass: boolean): AssembledMe
   /** A retrieved trace's line in `style`, shown whole or not at all. */
   const traceLine = (trace: ScoredMemoryTrace): Candidate => ({
     id: trace.id,
+    createdAt: trace.createdAt,
     length: memoryTraceLineLength(trace, style, lineOptions),
     whole: () => formatMemoryTrace(trace, style, lineOptions),
   });
@@ -890,34 +957,51 @@ function assemble(input: MemoryAssemblerInput, secondPass: boolean): AssembledMe
     }
   }
 
-  const blocks: string[] = includePreamble ? [preamble] : [];
+  // The records layouts charge the preamble (above) and do not render it, so every layout selects the same lines.
+  const blocks: string[] = includePreamble && !form.records ? [preamble] : [];
   for (const key of BLOCK_ORDER) {
-    const text = sectionText(sections[key]);
-    if (!text) continue;
-    blocks.push(text);
+    if (!sectionText(sections[key])) continue;
     totalTokens += shownTokens(sections[key]);
   }
-  // Ids in the order the sections that hold them appear.
+  // Ids in the order the sections that hold them appear under 'note', whatever the layout renders.
   const includedIds = [...shownIds(sections.semanticRecall), ...shownIds(sections.recentEpisodic)];
   if (involuntary) {
-    blocks.push(involuntary.text);
     totalTokens += involuntary.tokens;
     includedIds.push(involuntary.id);
   }
+  // The involuntary memory's line, as its section renders it.
+  const involuntaryLine = involuntary ? involuntary.text.slice(INVOLUNTARY_HEADER.length + 1) : '';
+  const involuntaryText = involuntary ? `${INVOLUNTARY_HEADER}\n${form.records ? recordsText(involuntaryLine) : involuntaryLine}` : '';
+  /** The recall sections, which `'records-dated'` sorts by date and renders last. */
+  const datedKeys: readonly SectionKey[] = ['semanticRecall', 'recentEpisodic'];
+  // The order the sections render in: the block's order and the involuntary memory last, or, under 'records-dated',
+  // the sections that hold no dated recall first (Persistent Memory, Active Context, Observations, Reminders, Related
+  // Context, the involuntary memory), then the recall sections, so the last lines before the person's message are the
+  // dated recall lines with the newest last.
+  const renderOrder: (SectionKey | 'involuntary')[] = form.dated
+    ? ['persistentMemory', 'workingMemory', 'observationNotes', 'prospectiveAlerts', 'graphAssociations', 'involuntary', ...datedKeys]
+    : [...BLOCK_ORDER, 'involuntary'];
+  for (const key of renderOrder) {
+    const text = key === 'involuntary' ? involuntaryText : sectionText(sections[key], form, datedKeys.includes(key));
+    if (text) blocks.push(text);
+  }
 
   const renderedRecallSections: AssembledMemoryContext['renderedRecallSections'] = input.captureRecallEntries
-    ? MEMORY_LINE_SECTIONS.flatMap((key) => {
-        const { header, shown, candidates } = sections[key];
-        const entries = shown.flatMap((line, index) => line ? [{ id: candidates[index].id, text: line.text }] : []);
-        return entries.length > 0 ? [{ header, entries }] : [];
+    ? renderOrder.flatMap((key) => {
+        if (key === 'involuntary') {
+          return involuntary
+            ? [{ header: INVOLUNTARY_HEADER, entries: [{ id: involuntary.id, text: form.records ? recordsText(involuntaryLine) : involuntaryLine }] }]
+            : [];
+        }
+        if (!(MEMORY_LINE_SECTIONS as readonly SectionKey[]).includes(key)) return [];
+        const section = sections[key];
+        const entries = renderedLines(section, form.dated && datedKeys.includes(key)).map(({ candidate, text }) => ({
+          id: candidate.id,
+          text: form.records ? recordsText(text) : text,
+        }));
+        return entries.length > 0 ? [{ header: form.records ? sectionNameOf(section.header) : section.header, entries }] : [];
       })
     : undefined;
-  if (renderedRecallSections && involuntary) {
-    renderedRecallSections.push({
-      header: INVOLUNTARY_HEADER,
-      entries: [{ id: involuntary.id, text: involuntary.text.slice(INVOLUNTARY_HEADER.length + 1) }],
-    });
-  }
 
   // --- What became of each line that shows a memory ---
   // One entry a trace, in the block's order: under the section that shows it, else under the first section that had

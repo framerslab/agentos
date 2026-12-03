@@ -1356,6 +1356,9 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
       ...(at !== undefined ? { now: at } : {}),
       // Kept too, so a rendering again names a line's speaker as this one does.
       ...(options.person ? { person: { ...options.person } } : {}),
+      // Where the request sends the block (recall.layout); kept, so a rendering again for a smaller budget renders it
+      // the same way. Unset under 'note', so that input is the one built before the setting existed.
+      ...(this.config.recall?.layout && this.config.recall.layout !== 'note' ? { layout: this.config.recall.layout } : {}),
     };
 
     const context = assembleMemoryContext(input);
