@@ -137,7 +137,7 @@ describe('memory recall docs', () => {
     expect(loadingRow).toContain('Matching Node rerankers share a worker process');
 
     const rerankRow = lineOf('docs/getting-started/HIGH_LEVEL_API.md', '| `rerank` |');
-    expect(rerankRow).toContain("The agent builds its memory manager, and starts the local model's load, inside its first session's first turn, and has no `recallReady()`");
+    expect(rerankRow).toContain("the agent starts the local model's load during its first session turn");
     expect(rerankRow).toContain('Matching Node rerankers share a worker process');
     expect(rerankRow).toContain("`reranker: { provider: 'none', reason: 'loading' }`");
   });
