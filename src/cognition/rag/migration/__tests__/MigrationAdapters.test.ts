@@ -2,8 +2,8 @@
  * @fileoverview Unit tests for migration adapters with fully mocked backends.
  *
  * Tests the Postgres, Qdrant, and Pinecone migration adapters without
- * requiring any external services. pg is vi.mock()'d and global fetch is
- * stubbed for Qdrant/Pinecone HTTP adapters.
+ * requiring any external services. The shared Postgres adapter and the
+ * Qdrant/Pinecone HTTP requests are mocked.
  *
  * @module rag/migration/__tests__/MigrationAdapters.test
  */
@@ -15,38 +15,37 @@ import { tmpdir } from 'node:os';
 import Database from 'better-sqlite3';
 
 // ---------------------------------------------------------------------------
-// Mock pg module for Postgres adapters
+// Mock the shared Postgres adapter.
 // ---------------------------------------------------------------------------
 
 const pgQueryCalls: Array<{ sql: string; params?: unknown[] }> = [];
-let pgQueryResult: { rows: any[]; rowCount?: number } = { rows: [], rowCount: 0 };
-const pgQueryResultQueue: Array<{ rows: any[]; rowCount?: number }> = [];
+const pgQueryResultQueue: Array<{ rows: Record<string, unknown>[] }> = [];
 
-const pgMockClient = {
-  query: vi.fn(async (sql: string, params?: unknown[]) => {
-    pgQueryCalls.push({ sql, params });
-    if (pgQueryResultQueue.length > 0) return pgQueryResultQueue.shift()!;
-    return pgQueryResult;
+async function queryPostgres(sql: string, params?: unknown[]): Promise<Record<string, unknown>[]> {
+  pgQueryCalls.push({ sql, params });
+  return pgQueryResultQueue.shift()?.rows ?? [];
+}
+
+const mockTransaction = {
+  run: vi.fn(async (sql: string, params?: unknown[]) => {
+    await queryPostgres(sql, params);
+    return { changes: 1 };
   }),
-  release: vi.fn(),
 };
 
-const pgMockPool = {
-  query: vi.fn(async (sql: string, params?: unknown[]) => {
-    pgQueryCalls.push({ sql, params });
-    if (pgQueryResultQueue.length > 0) return pgQueryResultQueue.shift()!;
-    return pgQueryResult;
-  }),
-  connect: vi.fn(async () => pgMockClient),
-  end: vi.fn(async () => {}),
+const mockPostgresAdapter = {
+  kind: 'postgres',
+  open: vi.fn().mockResolvedValue(undefined),
+  close: vi.fn().mockResolvedValue(undefined),
+  exec: vi.fn(async (sql: string) => { await queryPostgres(sql); }),
+  get: vi.fn(async (sql: string, params?: unknown[]) => (await queryPostgres(sql, params))[0] ?? null),
+  all: vi.fn(queryPostgres),
+  transaction: vi.fn(async (fn: (trx: typeof mockTransaction) => Promise<unknown>) => fn(mockTransaction)),
 };
 
-vi.mock('pg', () => ({
-  default: {
-    Pool: vi.fn(function () {
-      return pgMockPool;
-    }),
-  },
+vi.mock('@framers/sql-storage-adapter', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@framers/sql-storage-adapter')>(),
+  createPostgresAdapter: () => mockPostgresAdapter,
 }));
 
 // ---------------------------------------------------------------------------
@@ -105,10 +104,8 @@ import { PineconeSourceAdapter } from '../adapters/PineconeSourceAdapter.js';
 function resetAll() {
   pgQueryCalls.length = 0;
   pgQueryResultQueue.length = 0;
-  pgQueryResult = { rows: [], rowCount: 0 };
-  pgMockPool.query.mockClear();
-  pgMockClient.query.mockClear();
-  pgMockClient.release.mockClear();
+  mockPostgresAdapter.transaction.mockClear();
+  mockTransaction.run.mockClear();
   fetchCalls.length = 0;
   fetchResponseQueue.length = 0;
   mockFetch.mockClear();
@@ -243,14 +240,11 @@ describe('PostgresTargetAdapter', () => {
       { id: '2', content: 'second' },
     ]);
 
-    const beginIdx = pgQueryCalls.findIndex(c => c.sql === 'BEGIN');
-    const commitIdx = pgQueryCalls.findIndex(c => c.sql === 'COMMIT');
-    expect(beginIdx).toBeGreaterThanOrEqual(0);
-    expect(commitIdx).toBeGreaterThan(beginIdx);
-
-    const inserts = pgQueryCalls.filter(c => c.sql.includes('INSERT INTO'));
-    expect(inserts.length).toBe(2);
-    expect(inserts[0].sql).toContain('ON CONFLICT DO NOTHING');
+    expect(mockPostgresAdapter.transaction).toHaveBeenCalledTimes(1);
+    expect(mockTransaction.run).toHaveBeenCalledTimes(2);
+    expect(mockTransaction.run).toHaveBeenNthCalledWith(
+      1, expect.stringContaining('ON CONFLICT DO NOTHING'), ['1', 'first'],
+    );
   });
 });
 
