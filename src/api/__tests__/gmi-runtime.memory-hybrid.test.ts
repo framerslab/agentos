@@ -12,8 +12,8 @@ import path from 'node:path';
 import pino from 'pino';
 vi.mock('../../core/llm/providers/implementations/OpenAIProvider', async () => ({ OpenAIProvider: (await import('./helpers/stubProviders')).stubProviderClass('openai') }));
 vi.mock('../../core/llm/providers/implementations/AnthropicProvider', async () => ({ AnthropicProvider: (await import('./helpers/stubProviders')).stubProviderClass('anthropic') }));
-// Trace ids from a counter that `turn()` starts again for each agent: the block's Active Context lists the ids of the
-// traces in focus, so two agents fed the same statements send the same block only when their ids match.
+// Trace ids from a counter that `turn()` starts again for each agent, so two agents fed the same statements file the
+// same ids and their blocks can be compared line for line.
 const ids = vi.hoisted(() => ({ next: 0 }));
 vi.mock('../../cognition/memory/core/util/crossPlatformCrypto', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../cognition/memory/core/util/crossPlatformCrypto')>();

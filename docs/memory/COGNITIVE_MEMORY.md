@@ -746,9 +746,6 @@ The assembler selects a formatting style by comparing conscientiousness, opennes
 ## Persistent Memory
 ...
 
-## Active Context (in focus — reference directly)
-- [ACTIVE] mt_1234 (activation: 0.85)
-
 ## Relevant Memories (facts — use as background; answer when they ask)
 ...
 
@@ -779,7 +776,7 @@ The agent's own earlier replies are shown in Recent Experiences, or in the hybri
 
 The preamble's rule on answering from memory is written as a condition: when the person asks about something they told the agent or that happened between them, the model answers from the memories, the newest when two disagree, and says it does not remember only when nothing there answers. On every other turn the memories shape the reply. Neither the preamble nor a section heading forbids listing or naming a memory. Each heading keeps its name, by which code and hosts find the block and its sections (`## How To Use Your Memories`, `## Relevant Memories`, `## Recent Experiences`); the words in its parentheses are guidance to the model. The preamble takes 188 of the assembler's tokens in the structured style, 189 in the narrative and 193 in the emotional.
 
-The preamble appears when the budget has room for it and 100 more tokens. `assembleForPrompt()` never fills the last two sections: it passes no observer notes (their 5% flows to the sections with content), and it passes neither the mechanisms engine nor the trace pool that the involuntary-recall section needs. Both sections appear only when a host calls `assembleMemoryContext()` (from `@framers/agentos/cognition/memory`) itself, with `observationNotes`, or with `mechanismsEngine` and `allTraces`. How each trace line reads depends on the formatting style.
+The preamble appears when the budget has room for it and 100 more tokens. `assembleForPrompt()` shows no Active Context section: working memory holds trace ids and activations without the traces' words, so its listing told the model to reference memories it could not read (through 0.21.8 every block carried six or seven such lines); the traces in focus reach the block through recall, with their text, and Active Context's share of the budget flows to the sections with content. The section appears only when a host calls `assembleMemoryContext()` itself with `workingMemoryText`. `assembleForPrompt()` never fills the last two sections either: it passes no observer notes (their 5% flows to the sections with content), and it passes neither the mechanisms engine nor the trace pool that the involuntary-recall section needs. Both sections appear only when a host calls `assembleMemoryContext()` (from `@framers/agentos/cognition/memory`) itself, with `observationNotes`, or with `mechanismsEngine` and `allTraces`. How each trace line reads depends on the formatting style.
 
 Token estimation uses ~4 chars per token heuristic.
 
