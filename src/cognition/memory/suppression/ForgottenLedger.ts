@@ -58,6 +58,8 @@ export const COPY_MARKER = 'c1:copy';
 export const KEY_MARKER_PREFIX = 'k1:';
 /** Prefix of a keyed tombstone's receipt. The row's value names its key marker. @internal */
 export const KEYED_RECEIPT_PREFIX = 'h1:keyed:';
+/** Prefix of a learned namespace marker, followed by the namespace encoded as lowercase UTF-8 hex. @internal */
+export const NAMESPACE_MARKER_PREFIX = 'n1:';
 /** A deleted trace's marker: this prefix, then the trace's id. No text and no subject goes in. */
 export const DELETED_TRACE_PREFIX = 't1:';
 /**
@@ -97,7 +99,7 @@ export interface ForgottenLedgerOptions {
   copy?: StorageAdapter;
   /** `current` writes; `previous` are read after it. Every key must contain at least one byte. */
   key?: { current: TombstoneKey; previous?: ReadonlyArray<TombstoneKey> };
-  /** The namespaces a check reads: the store-wide `''` always; an agent that runs a learning layer adds the layer's. */
+  /** Learning namespaces to record. Each open reads these and the namespaces recorded in either side, with `''` first. */
   namespaces?: readonly string[];
 }
 
@@ -228,11 +230,32 @@ const identityMismatch = (): ForgottenLedgerError =>
     'ForgottenLedger: the store and copy do not have a checked common identity; restore the current matching copy. No memory is served.',
   );
 
-const stateInvalid = (): ForgottenLedgerError =>
-  new ForgottenLedgerError(
-    'LEDGER_STATE_INVALID',
-    "ForgottenLedger: the ledger's identity or state rows are missing beside each other, malformed, or in conflict between the store and its copy; no row was changed.",
-  );
+const stateInvalid = (
+  reason = "the ledger's identity or state rows are missing beside each other, malformed, or in conflict between the store and its copy",
+): ForgottenLedgerError => new ForgottenLedgerError('LEDGER_STATE_INVALID', `ForgottenLedger: ${reason}; no row was changed.`);
+
+/** Decode every code point, including a leading BOM that is part of the namespace. */
+function decodeNamespace(bytes: ArrayBuffer): string {
+  return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+}
+
+function namespaceMarkerOf(namespace: string): string {
+  const { buffer } = new TextEncoder().encode(namespace);
+  if (decodeNamespace(buffer) !== namespace) throw stateInvalid('a learning namespace contains invalid Unicode');
+  return `${NAMESPACE_MARKER_PREFIX}${hexOf(buffer)}`;
+}
+
+function namespaceFromMarker(hash: string): string {
+  const hex = hash.slice(NAMESPACE_MARKER_PREFIX.length);
+  const invalid = () => stateInvalid('a learning namespace marker must contain lowercase hexadecimal UTF-8 bytes');
+  if (hex.length % 2 !== 0 || /[^0-9a-f]/.test(hex)) throw invalid();
+  const bytes = Uint8Array.from({ length: hex.length / 2 }, (_, index) => Number.parseInt(hex.slice(index * 2, index * 2 + 2), 16));
+  try {
+    return decodeNamespace(bytes.buffer);
+  } catch {
+    throw invalid();
+  }
+}
 
 const unavailable = (): ForgottenLedgerError =>
   new ForgottenLedgerError(
@@ -514,8 +537,6 @@ export class ForgottenLedger {
         throw new ForgottenLedgerError('COPY_UNAVAILABLE', 'ForgottenLedger: the tombstone copy must use a separate database from the primary');
       }
     }
-    const namespaces = [...new Set(['', ...(options.namespaces ?? [])])];
-
     await primary.exec(FORGOTTEN_DDL);
     let copyRows: LedgerRow[] = [];
     if (copy) {
@@ -533,6 +554,25 @@ export class ForgottenLedger {
       }
     }
     const primaryRows = await ForgottenLedger.rowsOf(primary);
+
+    const configuredNamespaces = new Set(options.namespaces);
+    const namespaces = new Set(['', ...configuredNamespaces]);
+    const primaryMarkers = primaryRows.filter(({ hash }) => hash.startsWith(NAMESPACE_MARKER_PREFIX));
+    const copyMarkers = copyRows.filter(({ hash }) => hash.startsWith(NAMESPACE_MARKER_PREFIX));
+    const markers = new Map<string, LedgerRow>();
+    for (const row of [...primaryMarkers, ...copyMarkers]) {
+      namespaces.add(namespaceFromMarker(row.hash));
+      markers.set(row.hash, row);
+    }
+    const markedAt = new Date().toISOString();
+    for (const namespace of configuredNamespaces) {
+      if (namespace === '') continue;
+      const hash = namespaceMarkerOf(namespace);
+      if (!markers.has(hash)) markers.set(hash, { hash, namespace: '', forgotten_at: markedAt });
+    }
+    const storeHas = new Set(primaryMarkers.map(({ hash }) => hash));
+    const copyHas = new Set(copyMarkers.map(({ hash }) => hash));
+    const missingMarkers = [...markers.values()].filter(({ hash }) => !storeHas.has(hash) || (copy !== undefined && !copyHas.has(hash)));
 
     const primaryPaired = primaryRows.some((row) => row.hash === COPY_MARKER);
     const copyPaired = copyRows.some((row) => row.hash === COPY_MARKER);
@@ -557,7 +597,7 @@ export class ForgottenLedger {
 
     // Repair an older copy too: primary tombstones must survive a later restore of the primary. Do this only
     // after both ledgers' markers have been checked, so a refused open still copies nothing.
-    const ledger = new ForgottenLedger(primary, copy, keys, namespaces);
+    const ledger = new ForgottenLedger(primary, copy, keys, [...namespaces]);
     await ledger.settleAtOpen(sideOf(primaryRows));
     if (copy) {
       // The kept corrections' table, in the copy alone, once the open has checked the pair.
@@ -568,6 +608,7 @@ export class ForgottenLedger {
         throw copyUnavailableError();
       }
     }
+    await ledger.writeNamespaceMarkers(missingMarkers);
     return ledger;
   }
 
@@ -628,6 +669,19 @@ export class ForgottenLedger {
       // The store is not filled at an open; it is paired.
       await this.writeStore({ identity: plan.identity, rows: [plan.union.find((row) => row.hash === COPY_MARKER)!] });
     }
+  }
+
+  /** Fill missing namespace markers during open, copy first, without moving the tombstone state mark. */
+  private async writeNamespaceMarkers(rows: readonly LedgerRow[]): Promise<void> {
+    if (rows.length === 0) return;
+    if (this.copy) {
+      await locked('copy', this.copy, async (trx) => {
+        const held = sideOf(await ForgottenLedger.rowsOf(trx));
+        await this.checkHeld(held);
+        for (const row of rows) if (!held.rows.has(row.hash)) await ForgottenLedger.insert(trx, row);
+      });
+    }
+    await this.writeStore({ identity: this.identity, rows, named: true });
   }
 
   /**
