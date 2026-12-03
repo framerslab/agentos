@@ -1016,7 +1016,7 @@ describe('GeminiProvider', () => {
   // -------------------------------------------------------------------------
 
   describe('model introspection', () => {
-    it('lists all known Gemini models', async () => {
+    it('lists available Gemini models', async () => {
       const models = await provider.listAvailableModels();
       expect(models.length).toBeGreaterThanOrEqual(4);
 
@@ -1026,8 +1026,8 @@ describe('GeminiProvider', () => {
       expect(ids).not.toContain('gemini-2.5-flash');
       expect(ids).toContain('gemini-3.8-flash');
       expect(ids).toContain('gemini-2.5-pro');
-      expect(ids).toContain('gemini-2.0-flash');
-      expect(ids).toContain('gemini-1.5-pro');
+      expect(ids).not.toContain('gemini-2.0-flash');
+      expect(ids).not.toContain('gemini-1.5-pro');
     });
 
     it('filters models by capability', async () => {

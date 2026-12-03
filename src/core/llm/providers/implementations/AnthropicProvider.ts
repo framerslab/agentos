@@ -1913,7 +1913,7 @@ export class AnthropicProvider implements IProvider {
   // -------------------------------------------------------------------------
 
   /**
-   * Returns a static catalog of known Anthropic models.
+   * Returns the current Claude model of each tier.
    *
    * Anthropic does not expose a `/models` list endpoint, so this uses a
    * hardcoded catalog that is kept up-to-date with major releases.
@@ -1925,10 +1925,10 @@ export class AnthropicProvider implements IProvider {
     filter?: { capability?: string },
   ): Promise<ModelInfo[]> {
     this.ensureInitialized();
-    if (filter?.capability) {
-      return ANTHROPIC_MODELS.filter(m => m.status !== 'deprecated' && m.capabilities.includes(filter.capability!));
-    }
-    return ANTHROPIC_MODELS.filter(m => m.status !== 'deprecated');
+    const available = ANTHROPIC_MODELS.filter(m => m.recommended && m.status !== 'deprecated');
+    return filter?.capability
+      ? available.filter(m => m.capabilities.includes(filter.capability!))
+      : available;
   }
 
   /**

@@ -18,6 +18,8 @@ import type { ModelInfo } from '../IProvider.js';
  * `longContextFromTokens` tokens pays the long rates for its whole usage.
  */
 export interface AnthropicModelInfo extends ModelInfo {
+  /** This tier's current model, shown in model discovery. */
+  recommended?: boolean;
   /** Prompt size, in tokens, above which the long-context rates apply. */
   longContextFromTokens?: number;
   /** USD per 1M input tokens for a prompt over `longContextFromTokens`. */
@@ -72,6 +74,7 @@ export interface AnthropicCacheCreationBreakdown {
 export const ANTHROPIC_MODELS: AnthropicModelInfo[] = [
   {
     modelId: 'claude-opus-5-5',
+    recommended: true,
     providerId: 'anthropic',
     displayName: 'Claude Opus 5.5',
     description: "Anthropic's recommended starting model for most workloads. Frontier Opus for agents and coding, priced below Claude Opus 5.",
@@ -94,6 +97,7 @@ export const ANTHROPIC_MODELS: AnthropicModelInfo[] = [
     // longest catalog prefix, Claude Fable 5's row: $10 / $50 with cache hits
     // at $1, and a host's spend guard found no price for it at all.
     modelId: 'claude-fable-5-2',
+    recommended: true,
     providerId: 'anthropic',
     displayName: 'Claude Fable 5.2',
     description: "Anthropic's most capable model, for demanding reasoning and long-horizon agentic work. Priced below Claude Fable 5.1.",
@@ -208,6 +212,7 @@ export const ANTHROPIC_MODELS: AnthropicModelInfo[] = [
   },
   {
     modelId: 'claude-sonnet-5-5',
+    recommended: true,
     providerId: 'anthropic',
     displayName: 'Claude Sonnet 5.5',
     description: 'Current Sonnet for everyday coding, agent and enterprise work; adaptive thinking on by default.',
@@ -285,6 +290,7 @@ export const ANTHROPIC_MODELS: AnthropicModelInfo[] = [
     // context and 128K output are the model page's (Claude API reference of
     // 2026-10-06). Adaptive thinking is on by default.
     modelId: 'claude-haiku-5-5',
+    recommended: true,
     providerId: 'anthropic',
     displayName: 'Claude Haiku 5.5',
     description: 'Current Haiku for high-volume, latency-sensitive work; adaptive thinking on by default. Priced by prompt length.',
