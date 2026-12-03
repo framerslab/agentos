@@ -1,5 +1,5 @@
 /**
- * @fileoverview Local cross-encoder reranker run in process through Transformers.js.
+ * @fileoverview Local cross-encoder reranker backed by Transformers.js.
  * Runs reranking models locally without external API calls.
  *
  * @module backend/agentos/rag/reranking/providers/LocalCrossEncoderReranker
@@ -842,7 +842,7 @@ const CACHE_SETTINGS = [
   'useFSCache', 'useFS', 'remoteHost', 'remotePathTemplate',
 ] as const;
 
-/** A local cross-encoder. On Node the model and its inference run in a shared worker thread. */
+/** A local cross-encoder. On Node the model and its inference run in a shared worker process. */
 export class LocalCrossEncoderReranker extends LocalCrossEncoderSession {
   private readonly runInWorker: boolean;
   private readonly maxQueuedPasses: number;

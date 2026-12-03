@@ -612,14 +612,12 @@ export interface MemoryRecallConfig {
   layout?: MemoryRecallLayout;
   /**
    * Reranks the recalled memories before they are shown. `'none'`: no
-   * reranker. `{ kind: 'local' }`: a cross-encoder that runs in this
-   * process, named by `model` (a Hugging Face model id) and a pinned
+   * reranker. `{ kind: 'local' }`: a cross-encoder that scores on the host, named by `model` (a Hugging Face model id) and a pinned
    * `revision`, a whole commit id of the model's repository in lower case
    * (40 hexadecimal characters, or 64 for a SHA-256 repository; a branch,
    * a tag, a shortened id or an upper-case id is refused: the first three
    * can name other weights later, and Transformers.js finds a pinned
-   * revision's cached files under the id as written); the query and the memories never leave the
-   * process. The model's files load through Transformers.js's own cache. `{ kind: 'llm' }`: the host's own
+   * revision's cached files under the id as written); scoring sends the query and memories only to the local worker on Node. The model's files load through Transformers.js's own cache. `{ kind: 'llm' }`: the host's own
    * model call (`invoke(system, user, model)`, called with `model`) scores
    * and ranks them, which sends the query and the first 200 characters of
    * each candidate memory to that model's provider. No remote reranking
@@ -628,12 +626,13 @@ export interface MemoryRecallConfig {
    * A reranker that is loading, unavailable, slow or failing never fails a
    * turn: the order stands and the capture's `reranker` says why. The local
    * model loads when the manager initialises (`recallReady()` resolves when
-   * it has); a load that fails is not retried. `timeoutMs` bounds one
+   * it settles). On Node a later call can retry a worker load after 60
+   * seconds. `timeoutMs` bounds one
    * rerank (default 1500 for `local`, 10000 for `llm`); `maxCandidates` is
    * how many of the best candidates are scored (default 20). Both are
    * positive integers, and `timeoutMs` is at most 2,147,483,647, the longest
    * delay a timer keeps (a timer set past it runs after 1 ms). The local pass
-   * runs in a worker on Node. Waiting for its queue counts toward `timeoutMs`.
+   * runs in a worker process on Node. Waiting for its queue counts toward `timeoutMs`.
    * After three failures or timeouts in a row the rerank is skipped for 60
    * seconds. Under `'dense'` the reranked candidates'
    * scores become `0.7 × retrieval score + 0.3 × rerank score` and order
