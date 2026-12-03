@@ -424,7 +424,9 @@ describe("agent({ runtime: 'gmi' }) memory block in the model request", () => {
   });
 
   it('a turn whose block the second pass fills still sends every memory line the first pass placed, in its section and its order', async () => {
-    // Fourteen long hiking notes are more than the block holds, so the trace sections leave some out in the first pass.
+    // Fourteen long hiking notes are more than the block holds, so the trace sections leave some out in the first pass
+    // (each note is long enough that some are left out under every configuration here, with no Active Context taking
+    // room since the block shows no working-memory ids).
     // A large Related Context share grants that section all its associations need; an association whose trace a trace
     // section already shows is left out, and the room it leaves reaches the second pass, which gives it to the traces.
     const places = ['north ridge', 'cedar lake', 'river bend', 'pine hollow', 'stone bridge', 'fern valley', 'quarry pond', 'old mill', 'red cliffs', 'birch grove', 'salt marsh', 'echo canyon', 'willow creek', 'granite peak'];
@@ -450,7 +452,8 @@ describe("agent({ runtime: 'gmi' }) memory block in the model request", () => {
             `Hiking day ${i + 1} at ${place}: we started the trail at dawn, packed water and a map, ` +
               `talked about the camping plan and the gear list, stopped at the overlook for lunch, ` +
               `counted the switchbacks on the way down, and wrote in the trail journal that ${place} ` +
-              `had the best view of the season and that the hike took most of the day with two long breaks.`,
+              `had the best view of the season and that the hike took most of the day with two long breaks, ` +
+              `and that the descent passed the ranger station, the creek crossing and the old fire road before sunset.`,
           );
         }
         session.clear();
