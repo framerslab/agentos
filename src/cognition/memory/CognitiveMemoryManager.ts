@@ -25,7 +25,7 @@ import type {
   ContentFeatures,
 } from './core/types.js';
 import { DEFAULT_TRUST_POLICY_BY_SOURCE } from './core/types.js';
-import type { CognitiveMemoryConfig, ManagerRecallConfig, PADState, HexacoTraits } from './core/config.js';
+import type { CognitiveMemoryConfig, ManagerRecallConfig, MemoryRecallLayout, PADState, HexacoTraits } from './core/config.js';
 import type {
   ExtractionCallOptions,
   ExtractionObservationOptions,
@@ -281,6 +281,11 @@ export interface ICognitiveMemoryManager {
 
   /** Get the resolved cognitive-memory runtime config. */
   getConfig(): CognitiveMemoryConfig;
+  /**
+   * Where a GMI turn's request puts the block this manager assembles (`recall.layout`), as the manager was built with
+   * it: a later change to the object `getConfig()` returns does not change it.
+   */
+  getMemoryLayout?(): MemoryRecallLayout;
 
   /** Get graph module when enabled. */
   getGraph(): IMemoryGraph | null;
@@ -420,6 +425,8 @@ function generateTraceId(): string {
 
 export class CognitiveMemoryManager implements ICognitiveMemoryManager {
   private config!: CognitiveMemoryConfig;
+  /** The layout the manager was built with (`recall.layout`, `'note'` when unset); fixed for its life. */
+  private builtLayout: MemoryRecallLayout = 'note';
   private store!: MemoryStore;
   private workingMemory!: CognitiveWorkingMemory;
   private featureDetector!: IContentFeatureDetector;
@@ -532,6 +539,7 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
 
   private async initializeResources(config: CognitiveMemoryConfig): Promise<void> {
     this.config = config;
+    this.builtLayout = config.recall?.layout ?? 'note';
 
     // Cognitive Mechanisms (optional — dynamic import to avoid loading when unused)
     if (config.cognitiveMechanisms) {
@@ -1358,7 +1366,7 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
       ...(options.person ? { person: { ...options.person } } : {}),
       // Where the request sends the block (recall.layout); kept, so a rendering again for a smaller budget renders it
       // the same way. Unset under 'note', so that input is the one built before the setting existed.
-      ...(this.config.recall?.layout && this.config.recall.layout !== 'note' ? { layout: this.config.recall.layout } : {}),
+      ...(this.builtLayout !== 'note' ? { layout: this.builtLayout } : {}),
     };
 
     const context = assembleMemoryContext(input);
@@ -1925,6 +1933,11 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
     return this.workingMemory;
   }
 
+  /** @inheritdoc */
+  getMemoryLayout(): MemoryRecallLayout {
+    return this.builtLayout;
+  }
+
   getConfig(): CognitiveMemoryConfig {
     return this.config;
   }
@@ -2089,14 +2102,15 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
     const next: ManagerRecallConfig = { ...this.config.recall, ...recall };
     assertRecallConfig(next, 'CognitiveMemoryManager');
     // The layout is fixed once the manager is built: a GMI checked it against its prompt engine, and a turn's block,
-    // its system text and its request must agree on it.
-    if ((next.layout ?? 'note') !== (this.config.recall?.layout ?? 'note')) {
+    // its system text and its request must agree on it. A call may restate it; the setting keeps the built one.
+    if (recall?.layout != null && recall.layout !== this.builtLayout) {
       rejectRecallOption(
         'layout',
         'conflict',
-        `CognitiveMemoryManager: memory.recall.layout is fixed when the manager is built ('${this.config.recall?.layout ?? 'note'}'); build a manager with '${next.layout}' instead.`,
+        `CognitiveMemoryManager: memory.recall.layout is fixed when the manager is built ('${this.builtLayout}'); build a manager with '${recall.layout}' instead.`,
       );
     }
+    if (this.builtLayout !== 'note' || next.layout !== undefined) next.layout = this.builtLayout;
     this.config.recall = next;
     // The provider is rebuilt only when the call names a rerank: another field leaves the loaded model as it is.
     if (recall != null && 'rerank' in recall) this.recall.configureRerank();

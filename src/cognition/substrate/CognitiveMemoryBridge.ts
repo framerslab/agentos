@@ -618,10 +618,16 @@ export class CognitiveMemoryBridge {
   }
 
   /**
-   * Where the turn's request sends the memory block: the manager's `recall.layout`, `'note'` when unset or the
-   * manager's settings cannot be read.
+   * Where the turn's request sends the memory block: the layout the manager was built with (`getMemoryLayout()`), else
+   * its `recall.layout`, `'note'` when unset or the manager's settings cannot be read.
    */
   public memoryLayout(): MemoryRecallLayout {
+    try {
+      const built = this.cognitiveMemory.getMemoryLayout?.();
+      if (built) return built;
+    } catch {
+      // Read from the settings below.
+    }
     return this.recallConfig()?.layout ?? 'note';
   }
 
