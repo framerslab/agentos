@@ -299,6 +299,7 @@ export class TurnExecutionPipeline {
         input.userApiKeys,
         undefined,
         'id' in organizationResolution ? (organizationResolution.id ?? '') : undefined,
+        () => this.dependencies.assertContinuationIdle?.(input.conversationId || input.sessionId),
       );
     });
     const gmi = gmiResult.gmi;
@@ -435,6 +436,7 @@ export class TurnExecutionPipeline {
     // -------------------------------------------------------------------
     // Phase 7: Organization context + long-term memory policy
     // -------------------------------------------------------------------
+    this.dependencies.assertContinuationIdle?.(conversationContext.sessionId);
     organizationIdForMemory = resolvedOrganizationId;
     let longTermMemoryPolicy: ResolvedLongTermMemoryPolicy | null = null;
 
@@ -480,6 +482,7 @@ export class TurnExecutionPipeline {
     // is answered right after the message that requested it. A turn refused before this point leaves the pause as it
     // was, for its result or a resume.
     await this.endSavedPause?.(conversationContext, agentOSStreamId);
+    this.dependencies.assertContinuationIdle?.(conversationContext.sessionId);
     if (this.config.enableConversationalPersistence && conversationContext) {
       const persistContext = conversationContext;
       try {
