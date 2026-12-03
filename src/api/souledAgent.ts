@@ -18,6 +18,7 @@
  */
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
+import { FOLDER_PRESET_EXPORT } from './agentExportMemory.js';
 import {
   agent,
   loadSoulFromOption,
@@ -2610,6 +2611,7 @@ export async function souledAgent(opts: SouledAgentOptions): Promise<SouledAgent
   const built = (await closingOnThrow(() => agent(agentOptions))) as SouledAgent;
   // Export reads the host's declaration so it can represent the preset settings as protection markers.
   Object.defineProperty(built, '__config', { value: opts, enumerable: false, configurable: true });
+  Object.defineProperty(built, FOLDER_PRESET_EXPORT, { value: true });
 
   /**
    * Records where a call sends a person's text when the options do not name it: its own `provider` or `model` (the

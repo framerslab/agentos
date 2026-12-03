@@ -302,6 +302,7 @@ export function importAgent(exportConfig: AgentExportConfig, options: ImportAgen
     form: 'serialized',
     redactUrl: (url) => url,
   }) as AgentExportConfig & Record<string, unknown>;
+  const requiresFolderPreset = doc.preset === 'souledAgent';
   // Import reads only the roster copy it builds the agency from.
   delete (doc.config as Record<string, unknown>).agents;
   const supplied = new WeakSet<object>();
@@ -324,7 +325,7 @@ export function importAgent(exportConfig: AgentExportConfig, options: ImportAgen
       `Supply values for ${missingProtections.join(', ')} in options.values to import this configuration.`,
     );
   }
-  if (holdsPresetMemorySettings(doc.config) || seats.some(([, seat]) => holdsPresetMemorySettings(seat))) {
+  if (requiresFolderPreset || holdsPresetMemorySettings(doc.config) || seats.some(([, seat]) => holdsPresetMemorySettings(seat))) {
     memoryLog.warn('memory.wiki_config_refused', { code: 'WIKI_RUNTIME_UNSUPPORTED' });
     throw new WikiMemoryError(
       'WIKI_RUNTIME_UNSUPPORTED',

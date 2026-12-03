@@ -1,5 +1,8 @@
 import { INSTANCE_MARKER_KEY } from './agentExportRedact.js';
 
+/** Set on a handle built with the folder preset's wiki lifecycle. */
+export const FOLDER_PRESET_EXPORT = Symbol('folderPresetExport');
+
 type MarkerName = 'WikiTombstoneKey' | 'WikiScreen' | 'WikiMemoryPolicy' | 'WikiUserId' | 'StorageAdapter';
 type Protection = readonly [path: readonly [string] | readonly [string, string], marker: MarkerName];
 
@@ -70,12 +73,14 @@ export function markMemoryProtections<T extends object>(config: T): T {
 }
 
 /** Marks protections on configured seats while preserving the roster's existing shape. */
-export function markSeatMemoryProtections<T extends object>(roster: T, protectedSeats?: object): T {
+export function markSeatMemoryProtections<T extends object>(roster: T, configuredSeats?: object): T {
   let marked: T | undefined;
   for (const [name, entry] of Object.entries(Object.getOwnPropertyDescriptors(roster))) {
+    if (!entry.enumerable) continue;
     if (!('value' in entry)) {
-      const seat = protectedSeats && descriptorOf(protectedSeats, name)?.value;
-      if (memoryMarkersLeft(seat, '').length > 0) put((marked ??= copyOf(roster)), name, seat);
+      // Resolve a seat from the construction snapshot before the export copier can invoke its getter.
+      const seat = configuredSeats && Object.getOwnPropertyDescriptor(configuredSeats, name)?.value;
+      put((marked ??= copyOf(roster)), name, seat);
       continue;
     }
     const { value } = entry;
@@ -86,12 +91,16 @@ export function markSeatMemoryProtections<T extends object>(roster: T, protected
   return marked ?? roster;
 }
 
-/** The main config carries its own copy of the roster, so both export locations need markers. */
-export function markConfigRoster<T extends object>(config: T, protectedSeats?: object): T {
-  const roster = descriptorOf(config, 'agents');
-  if (!roster) return config;
-  const marked = isRecord(roster.value) ? markSeatMemoryProtections(roster.value, protectedSeats) : protectedSeats;
-  if (marked === undefined || marked === roster.value) return config;
+/** Protects the copy of the roster embedded in the main config. */
+export function markConfigRoster<T extends object>(config: T, configuredSeats: object): T {
+  const roster = Object.getOwnPropertyDescriptor(config, 'agents');
+  if (!roster?.enumerable) return config;
+  let marked = configuredSeats;
+  if ('value' in roster) {
+    if (!isRecord(roster.value)) return config;
+    marked = markSeatMemoryProtections(roster.value, configuredSeats);
+    if (marked === roster.value) return config;
+  }
   const copy = copyOf(config);
   put(copy, 'agents', marked);
   return copy;

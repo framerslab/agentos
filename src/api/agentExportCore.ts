@@ -7,7 +7,7 @@
  */
 
 import type { BaseAgentConfig, AgencyStrategy, Agent } from './types.js';
-import { markConfigRoster, markMemoryProtections, markSeatMemoryProtections } from './agentExportMemory.js';
+import { FOLDER_PRESET_EXPORT, markConfigRoster, markMemoryProtections, markSeatMemoryProtections } from './agentExportMemory.js';
 import { copyExportTree, isSecretName, isWebhookUrlName } from './agentExportRedact.js';
 import { redactUrlForExport } from '../core/llm/providers/url-secrets.js';
 
@@ -35,6 +35,9 @@ export interface AgentExportConfig {
    * a multi-agent export that includes a sub-agent roster.
    */
   type: 'agent' | 'agency';
+
+  /** Present for a folder-backed `souledAgent()` configuration. */
+  preset?: 'souledAgent';
 
   /** The full agent configuration. */
   config: BaseAgentConfig;
@@ -137,7 +140,7 @@ export function buildExportDocument(
   const roster = agencyFields?.agents;
   const markedRoster = roster ? markSeatMemoryProtections(roster) : undefined;
   const config = markMemoryProtections(extractConfig(agentInstance));
-  const markedConfig = roster ? markConfigRoster(config, markedRoster === roster ? undefined : markedRoster) : config;
+  const markedConfig = markedRoster ? markConfigRoster(config, markedRoster) : config;
 
   const exportConfig: AgentExportConfig = {
     version: '1.0.0',
@@ -145,6 +148,10 @@ export function buildExportDocument(
     type: roster ? 'agency' : 'agent',
     config: copy(markedConfig) as BaseAgentConfig,
   };
+
+  if (Object.prototype.hasOwnProperty.call(agentInstance, FOLDER_PRESET_EXPORT)) {
+    exportConfig.preset = 'souledAgent';
+  }
 
   if (markedRoster && agencyFields) {
     // Copied under its own name, so a seat named like a secret container
