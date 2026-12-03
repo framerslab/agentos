@@ -173,6 +173,19 @@ describe('config export of a protected folder preset', () => {
     ]);
   });
 
+  it('rejects folder preset exports even when the host uses all default memory settings', async () => {
+    const { options } = fixture();
+    const handle = await open({ ...options, runtime: 'legacy', tombstoneKey: undefined });
+
+    for (const run of [
+      () => importAgent(exportAgentConfig(handle)),
+      () => importAgentFromJSON(exportAgentConfigJSON(handle)),
+      () => importAgentFromYAML(exportAgentConfigYAML(handle)),
+    ]) {
+      expect(run).toThrow(expect.objectContaining({ name: 'WikiMemoryError', code: 'WIKI_RUNTIME_UNSUPPORTED' }));
+    }
+  });
+
   it('writes a marker without invoking the protected accessor or serializing its value', async () => {
     const { options } = fixture();
     const handle = await open(options);
@@ -210,6 +223,37 @@ describe('config export of a protected folder preset', () => {
     }
   });
 
+  it.each(['seat', 'roster'])('exports the constructed roster when the %s accessor changes', async (accessor) => {
+    const { options } = fixture();
+    const configuredSeat = { provider: 'openai' as const, model: 'stub-model', apiKey: options.apiKey };
+    let currentSeat: typeof configuredSeat & { tombstoneKey?: string } = configuredSeat;
+    const readSeat = vi.fn(() => currentSeat);
+    const readRoster = vi.fn(() => ({ support: currentSeat }));
+    const handle = accessor === 'seat'
+      ? agency({ agents: { get support() { return readSeat(); } }, strategy: 'sequential' })
+      : agency({ get agents() { return readRoster(); }, strategy: 'sequential' });
+    try {
+      currentSeat = { ...configuredSeat, tombstoneKey: KEY };
+      readSeat.mockClear();
+      readRoster.mockClear();
+      const unredacted = { redactSecrets: false };
+      const doc = exportAgentConfig(handle, undefined, unredacted);
+      expect(doc.config).toMatchObject({ agents: { support: doc.agents?.support } });
+      const serialized = [
+        JSON.stringify(doc),
+        exportAgentConfigJSON(handle, undefined, unredacted),
+        exportAgentConfigYAML(handle, undefined, unredacted),
+      ];
+      for (const text of serialized) {
+        expect(text.includes(KEY)).toBe(false);
+      }
+      expect(readSeat).not.toHaveBeenCalled();
+      expect(readRoster).not.toHaveBeenCalled();
+    } finally {
+      await handle.close();
+    }
+  });
+
   it('exports the declared options without tools or providers that the preset constructs', async () => {
     const { options } = fixture();
     const handle = await open(options);
@@ -220,7 +264,7 @@ describe('config export of a protected folder preset', () => {
 
   it('round-trips an ordinary agent config through the synchronous importer', async () => {
     const { options } = fixture();
-    const handle = agent({ provider: 'openai', model: 'stub-model', apiKey: options.apiKey, instructions: 'Fixture instruction.' });
+    const handle = agent({ provider: 'openai', model: 'stub-model', apiKey: options.apiKey, soul: directory });
     let imported: Agent | undefined;
     try {
       const config = exportAgentConfig(handle, undefined, { redactSecrets: false });
