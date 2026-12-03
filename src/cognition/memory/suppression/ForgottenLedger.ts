@@ -56,6 +56,8 @@ export const FORGOTTEN_DDL = `CREATE TABLE IF NOT EXISTS agentos_learning_forgot
 export const COPY_MARKER = 'c1:copy';
 /** A key marker: this prefix, then the first 16 hex characters of SHA-256 over the key's bytes. */
 export const KEY_MARKER_PREFIX = 'k1:';
+/** Prefix of a keyed tombstone's receipt. The row's value names its key marker. @internal */
+export const KEYED_RECEIPT_PREFIX = 'h1:keyed:';
 /** A deleted trace's marker: this prefix, then the trace's id. No text and no subject goes in. */
 export const DELETED_TRACE_PREFIX = 't1:';
 /**
@@ -722,21 +724,20 @@ export class ForgottenLedger {
    * With no copy the store's transaction does it all, and `inCopy` does not run.
    */
   private async unite(write?: {
-    tombstone?: LedgerRow;
-    marker?: LedgerRow;
+    tombstone: LedgerRow;
+    markers: readonly LedgerRow[];
     /** A change to the copy's own tables, in the copy's transaction. */
     inCopy?: (trx: StorageAdapter) => Promise<void>;
   }): Promise<{ written: boolean; identity: string; mark: string }> {
     const copy = this.copy;
-    /** The rows a write adds, the key's marker first. */
-    const added = (): LedgerRow[] => (write ? [...(write.marker ? [write.marker] : []), ...(write.tombstone ? [write.tombstone] : [])] : []);
+    const added = write ? [...write.markers, write.tombstone] : [];
     if (!copy) {
       return locked('store', this.primary, async (trx) => {
         const held = sideOf(await ForgottenLedger.rowsOf(trx));
         await this.checkHeld(held);
         let written = false;
         let mark = held.mark!;
-        for (const row of added()) {
+        for (const row of added) {
           if (held.rows.has(row.hash)) continue;
           const inserted = await ForgottenLedger.insert(trx, row);
           if (row === write?.tombstone) written = inserted;
@@ -760,7 +761,7 @@ export class ForgottenLedger {
       let written = false;
       if (write?.tombstone) written = !store.rows.has(write.tombstone.hash) || !held.rows.has(write.tombstone.hash);
       // A row either side already holds keeps its row and its time.
-      for (const row of added()) if (!union.has(row.hash)) union.set(row.hash, row);
+      for (const row of added) if (!union.has(row.hash)) union.set(row.hash, row);
       if (write?.tombstone) mark = nextMark(mark);
       for (const row of markersFirst(union.values())) if (!held.rows.has(row.hash)) await ForgottenLedger.insert(trx, row);
       if (mark !== held.mark) await ForgottenLedger.setMark(trx, held.mark!, mark);
@@ -789,8 +790,9 @@ export class ForgottenLedger {
   }
 
   /**
-   * Writes the tombstone to the copy, then to the primary, each with its key's marker and a new state mark in one
-   * transaction, after uniting the two sides' rows. `written` is false when both held it; the mark rises either way.
+   * Writes the tombstone and state mark in one transaction per side, copy first. A keyed write includes both the
+   * key marker and a receipt linking the tombstone hash to that marker. `written` is false when both sides already
+   * held the tombstone. The state mark advances for every write.
    * Rejects when either side's transaction fails: a caller deletes nothing without the tombstone in both.
    *
    * With `dropCorrectionsOf`, the copy's kept corrections filed under those keys are deleted in the tombstone's own
@@ -817,10 +819,12 @@ export class ForgottenLedger {
     const dropOf = keys === undefined ? undefined : [...new Set(keys as string[])];
     const current = this.keys[0];
     const forgottenAt = new Date().toISOString();
-    // The key's marker goes in with the first tombstone it writes, so no keyed tombstone is without one.
     const marker: LedgerRow | undefined =
       current === undefined ? undefined : { hash: await ForgottenLedger.keyMarker(current), namespace: '', forgotten_at: forgottenAt };
     const tombstone: LedgerRow = { hash: await ForgottenLedger.hash('', who, current), namespace: '', forgotten_at: forgottenAt };
+    const markers: LedgerRow[] = marker
+      ? [marker, { hash: `${KEYED_RECEIPT_PREFIX}${tombstone.hash}`, namespace: '', forgotten_at: marker.hash }]
+      : [];
     let dropped = 0;
     const inCopy =
       dropOf !== undefined && dropOf.length > 0
@@ -828,7 +832,7 @@ export class ForgottenLedger {
             dropped = await deleteKept(trx, 'scope_id', dropOf);
           }
         : undefined;
-    const { written } = await this.step(() => this.unite({ tombstone, marker, inCopy }));
+    const { written } = await this.step(() => this.unite({ tombstone, markers, inCopy }));
     const form = current === undefined ? 'unkeyed' : 'keyed';
     return dropOf === undefined ? { form, written } : { form, written, correctionsDropped: dropped };
   }
