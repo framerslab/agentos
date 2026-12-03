@@ -52,7 +52,7 @@ Each check runs in code, after every step, never left to an instruction to a mod
 
 `tagLanguageOf(text)` returns the top language code from `detectLanguageTrigram`, with `und` for undetermined text. The language check permits new tags only for `en`. Text with any other result is eligible for existing vocabulary tags.
 
-`refusalOf(label, evidence)` returns a `TagRefusal` reason for a proposed new label or `null`. It checks normalized label words and phrases against the sensitive-topic list. It also checks the original capitalization of the evidence for adjacent name words, including words joined by common particles or initials. A label matching a name or one of its parts is refused. This check applies to new labels. A person's own vocabulary can supply existing labels for that person.
+`refusalOf(label, evidence)` returns a `TagRefusal` reason for a proposed new label or `null`. It checks normalized label words and phrases against the sensitive-topic list, including regular plurals and listed irregular forms. It also checks the original capitalization of the evidence for adjacent name words, including words joined by common particles or initials. A label matching a name or one of its parts is refused. This check applies to new labels. A person's own vocabulary can supply existing labels for that person.
 
 ## The browser entry
 
