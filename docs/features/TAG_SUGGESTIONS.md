@@ -7,8 +7,9 @@ The module will live in `src/cognition/library/`, beside the tag grammar (`tags.
 ## What is built
 
 - The fixture texts under [`tests/fixtures/tags/`](../../tests/fixtures/tags/README.md), written for this repository and holding no person's content.
-- The scoring harness, [`src/cognition/library/__tests__/tags.scoring.test.ts`](../../src/cognition/library/__tests__/tags.scoring.test.ts), and the CI job "Tag suggestions (fixtures and scores)" that runs it on every pull request and on the release's run. Every part of the report reads `missing`, since none of the parts it scores exists.
+- The scoring harness, [`src/cognition/library/__tests__/tags.scoring.test.ts`](../../src/cognition/library/__tests__/tags.scoring.test.ts), and the CI job "Tag suggestions (fixtures and scores)" that runs it on every pull request and on the release's run. The `quotes` row counts the transcript proposals with verified evidence. It also rejects the two fabricated quotes in the fixtures.
 - The tag grammar, [`src/cognition/library/tags.ts`](../../src/cognition/library/tags.ts), exported from both entries, `@framers/agentos/cognition/library` and `@framers/agentos/cognition/library/browser`. It is described under [The grammar](#the-grammar).
+- The quote and label checks, exported from both entries and described under [Checking evidence](#checking-evidence).
 
 The steps and checks below are the design each later change builds.
 
@@ -40,6 +41,12 @@ Each check runs in code, after every step, never left to an instruction to a mod
 - **The refusal list and the name check.** A health matter, a belief, a party, a union, an origin, an immigration status, a criminal matter, genetic data, or a person's name is never proposed as a new tag. A label the person typed themselves may be offered back to that person alone, from the vocabulary.
 - **The language check.** A new tag is proposed only for a text the language detector (`detectLanguageTrigram`) calls English; any other text gets existing tags only.
 - **Instructions in the text.** A text can ask a model for a tag. No tag a text asks for is taken from the answer on that ground.
+
+### Checking evidence
+
+`findTagQuotes(text, quotes)` accepts one or two quotes with 1 to 25 words each. It finds the earliest whole match of each quote using `foldText`, with word boundaries in spaced scripts. The returned `TagQuote` records hold the original `text` and its half-open UTF-16 `start` and `end` offsets. If any quote fails, the result is `null`.
+
+`tagLabelHeld(label, quotes)` checks a new label against its verified quote texts. One quote must support every word of the label. Words compare in NFC and lower case, with the library's suffix rule available for lowercase English words. Capitalized words and words containing digits require exact word keys. Separators within numbers stay with the digits, so `2` cannot serve as evidence from `1.2`. A quote containing a negation, including a contraction such as “wasn’t”, supports only a label whose negated wording occurs contiguously in that quote.
 
 ## The browser entry
 
