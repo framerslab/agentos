@@ -35,9 +35,22 @@ async function expectWindowRoundTrip(options: StorageResolutionOptions, legacySc
     const latest = { status: 'success', score: 1, timestamp: timestamp + 1 } as const;
     await store.saveWindow('current', [first]);
     await store.saveWindow('current', [latest]);
+
+    const concurrent = new SqlTaskOutcomeTelemetryStore({ ...options, tableName });
+    try {
+      await concurrent.initialize();
+      await Promise.all([
+        store.saveWindow('contended', [first]),
+        concurrent.saveWindow('contended', [latest]),
+      ]);
+    } finally {
+      await concurrent.close();
+    }
     await store.close();
 
-    expect(await store.loadWindows()).toEqual({
+    const { contended, ...windows } = await store.loadWindows();
+    expect([[first], [latest]]).toContainEqual(contended);
+    expect(windows).toEqual({
       ...(legacySchema ? { existing: legacyEntries } : {}),
       current: [latest],
     });
