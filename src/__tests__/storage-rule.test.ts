@@ -5,6 +5,7 @@ import { expect, it } from 'vitest';
 
 const rawDrivers = /^(?:pg|better-sqlite3|sql\.js|@prisma\/client)(?:\/|$)/;
 const fileWrites = /^(?:(?:writeFile|appendFile)(?:Sync)?|createWriteStream)$/;
+const filesystemModules = /^(?:node:)?fs(?:\/promises)?$/;
 
 // Remove the exception when the path moves onto the adapter.
 const driverExceptions = new Set([
@@ -66,6 +67,18 @@ function memberName(node: ts.Expression): string {
   return ts.isIdentifier(node) ? node.text : '';
 }
 
+function loadedModule(node: ts.Expression | undefined): string {
+  if (!node) return '';
+  if (ts.isAwaitExpression(node) || ts.isParenthesizedExpression(node)) {
+    return loadedModule(node.expression);
+  }
+  if (ts.isCallExpression(node)
+    && (node.expression.kind === ts.SyntaxKind.ImportKeyword || memberName(node.expression) === 'require')) {
+    return nameOf(node.arguments[0]);
+  }
+  return '';
+}
+
 function violationsInSource(path: string, source: string): string[] {
   const violations: string[] = [];
   const tree = ts.createSourceFile(path, source, ts.ScriptTarget.Latest, true);
@@ -77,12 +90,14 @@ function violationsInSource(path: string, source: string): string[] {
     } else if (ts.isExternalModuleReference(node)) {
       moduleName = nameOf(node.expression);
     } else if (ts.isCallExpression(node)) {
-      if (node.expression.kind === ts.SyntaxKind.ImportKeyword || memberName(node.expression) === 'require') {
-        moduleName = nameOf(node.arguments[0]);
-      }
+      moduleName = loadedModule(node);
       writeName = memberName(node.expression);
     } else if (ts.isImportSpecifier(node) && ts.isImportDeclaration(node.parent.parent.parent)
-      && /^(?:node:)?fs(?:\/promises)?$/.test(nameOf(node.parent.parent.parent.moduleSpecifier))) {
+      && filesystemModules.test(nameOf(node.parent.parent.parent.moduleSpecifier))) {
+      writeName = nameOf(node.propertyName ?? node.name);
+    } else if (ts.isBindingElement(node) && ts.isObjectBindingPattern(node.parent)
+      && ts.isVariableDeclaration(node.parent.parent)
+      && filesystemModules.test(loadedModule(node.parent.parent.initializer))) {
       writeName = nameOf(node.propertyName ?? node.name);
     }
     if (rawDrivers.test(moduleName) && !driverExceptions.has(path)) violations.push(`${path}: ${moduleName}`);
