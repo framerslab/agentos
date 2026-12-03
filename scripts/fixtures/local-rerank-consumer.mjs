@@ -49,7 +49,7 @@ test('a busy shared worker leaves timers and two recall deadlines free to settle
     assert.deepEqual((await fast).results.map(({ id }) => id), ['only-fast']);
     const loads = loadLog(model);
     assert.equal(loads.length, 1);
-    assert.ok(loads[0].threadId > 0, 'the packed worker must load and own the model');
+    assert.notEqual(loads[0].pid, process.pid, 'the packed worker must load and own the model');
   } finally {
     await Promise.all([recall.dispose(), second.dispose(), direct.dispose()]);
   }

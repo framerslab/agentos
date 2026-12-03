@@ -1,5 +1,5 @@
 /** Node transport for the local cross-encoder. Imported by the provider in every runtime. */
-import type { Worker } from 'node:worker_threads';
+import type { ChildProcess } from 'node:child_process';
 import { importOptional } from '../../../../core/utils/importOptional.js';
 import type { RerankerDiagnostics } from '../IRerankerService.js';
 import type { LocalCrossEncoderConfig } from './LocalCrossEncoderReranker.js';
@@ -72,8 +72,8 @@ export function acquireLocalRerankWorker(options: LocalRerankWorkerOptions): Loc
 export class LocalRerankWorkerClient {
   private users = 0;
   private nextId = 0;
-  private worker?: Worker;
-  private startup?: Promise<Worker>;
+  private worker?: ChildProcess;
+  private startup?: Promise<ChildProcess>;
   private closing?: Promise<unknown>;
   private failure?: { error: LocalRerankWorkerError; until: number };
   private active?: Request;
@@ -152,13 +152,10 @@ export class LocalRerankWorkerClient {
         return;
       }
       worker.ref();
-      try {
-        worker.postMessage(request.message);
-      } catch {
-        request.finish(new Error('Local cross-encoder could not send the request to its worker'));
-        this.complete();
-        return;
-      }
+      worker.channel?.ref();
+      worker.send(request.message, (error) => {
+        if (error && this.worker === worker) this.fail(new LocalRerankWorkerError('worker_exit'));
+      });
       // The worker owns the text after it is posted. Keep only the request id here.
       request.message.query = '';
       request.message.texts = [];
@@ -174,7 +171,7 @@ export class LocalRerankWorkerClient {
     this.dispatch();
   }
 
-  private getWorker(): Promise<Worker> {
+  private getWorker(): Promise<ChildProcess> {
     if (this.failure && Date.now() < this.failure.until) return Promise.reject(this.failure.error);
     if (this.startup) return this.startup;
     this.failure = undefined;
@@ -187,15 +184,20 @@ export class LocalRerankWorkerClient {
     return startup;
   }
 
-  private async startWorker(): Promise<Worker> {
+  private async startWorker(): Promise<ChildProcess> {
     await this.closing;
-    const { Worker } = await importOptional<typeof import('node:worker_threads')>('node:worker_threads');
+    const { fork } = await importOptional<typeof import('node:child_process')>('node:child_process');
     // TypeScript emits this sibling entry into dist and the package ships all of dist.
     // Source consumers in the test suite also use that built entry.
     const entry = new URL(import.meta.url).pathname.endsWith('.ts')
       ? '../../../../../dist/cognition/rag/reranking/providers/localRerankWorker.js'
       : './localRerankWorker.js';
-    const worker = new Worker(new URL(entry, import.meta.url), { workerData: this.options, execArgv: [] });
+    // A separate process also isolates native libraries already loaded by the host.
+    const worker = fork(new URL(entry, import.meta.url), [], {
+      execArgv: [],
+      serialization: 'advanced',
+      stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
+    });
     this.worker = worker;
     return new Promise((resolve, reject) => {
       let ready = false;
@@ -206,7 +208,7 @@ export class LocalRerankWorkerClient {
         else reject(error);
       };
       worker.on('error', died);
-      worker.on('messageerror', died);
+      worker.on('disconnect', died);
       worker.on('exit', died);
       worker.on('message', (message: LocalRerankWorkerMessage) => {
         if (this.worker !== worker) return;
@@ -226,6 +228,9 @@ export class LocalRerankWorkerClient {
         else request.finish(new Error('Local cross-encoder scoring failed'));
         this.complete();
       });
+      worker.send(this.options, (error) => {
+        if (error) died();
+      });
     });
   }
 
@@ -240,23 +245,29 @@ export class LocalRerankWorkerClient {
   private idle(): void {
     if (this.active) return;
     this.worker?.unref();
+    this.worker?.channel?.unref();
     if (this.users === 0) this.close();
   }
 
   private close(): void {
-    // Pending startup must settle before disposing its thread.
+    // Pending startup must settle before disposing its process.
     if (!this.worker && this.startup && !this.failure) return;
     const worker = this.worker;
     this.worker = undefined;
     this.startup = undefined;
-    if (worker && worker.threadId !== -1) {
+    if (worker?.pid && worker.exitCode === null && worker.signalCode === null) {
       const exited = new Promise<void>((resolve) => {
         worker.once('exit', () => resolve());
         worker.ref();
+        worker.channel?.ref();
         // Let ONNX and other native dependencies release resources before the worker exits.
-        worker.postMessage('dispose');
+        if (worker.connected) {
+          worker.send('dispose', (error) => {
+            if (error) worker.kill();
+          });
+        }
       });
-      const closing = exited.catch(() => worker.terminate()).catch(() => undefined).then(() => {
+      const closing = exited.then(() => {
         if (this.closing !== closing) return;
         this.closing = undefined;
         if (this.users === 0 && !this.startup) this.remove();

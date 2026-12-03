@@ -1,6 +1,4 @@
 /** Owns one local cross-encoder session. The parent sends at most one pass at a time. */
-import { register } from 'node:module';
-import { parentPort, workerData } from 'node:worker_threads';
 import { LocalCrossEncoderSession } from './LocalCrossEncoderReranker.js';
 import type {
   LocalRerankWorkerMessage,
@@ -9,13 +7,16 @@ import type {
 } from './localRerankWorkerClient.js';
 
 async function serve(): Promise<void> {
-  const port = parentPort;
-  if (!port) return;
-  // ONNX Runtime 1.21 is unsafe across Node environments. Use the fixed
-  // binding in this thread while leaving the host's Transformers.js intact.
-  register('./localRerankOrtLoader.js', import.meta.url);
-  const options = workerData as LocalRerankWorkerOptions;
-  const reply = (message: LocalRerankWorkerMessage): void => port.postMessage(message);
+  const send = process.send?.bind(process);
+  if (!send) return;
+  // An idle parent may exit without explicitly disposing the provider.
+  process.once('disconnect', () => process.exit());
+  const options = await new Promise<LocalRerankWorkerOptions>((resolve) => process.once('message', resolve));
+  const reply = (message: LocalRerankWorkerMessage): void => {
+    if (process.connected) send(message, (error) => {
+      if (error && process.connected) process.disconnect?.();
+    });
+  };
   const model = new LocalCrossEncoderSession(options.config, options.cacheSettings);
   const dispose = async (): Promise<void> => {
     try {
@@ -23,7 +24,7 @@ async function serve(): Promise<void> {
     } catch {
       // This worker is closing even if the backend could not dispose its session.
     } finally {
-      port.close();
+      if (process.connected) process.disconnect?.();
     }
   };
   try {
@@ -34,7 +35,7 @@ async function serve(): Promise<void> {
     return;
   }
 
-  port.on('message', async (message: LocalRerankWorkerRequest | 'dispose') => {
+  process.on('message', async (message: LocalRerankWorkerRequest | 'dispose') => {
     if (message === 'dispose') {
       await dispose();
       return;
