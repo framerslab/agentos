@@ -5,6 +5,11 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { LocalCrossEncoderReranker } from '@framers/agentos/cognition/rag/reranking';
 import { RecallReranker, RERANK_DEFAULTS } from '@framers/agentos/cognition/memory/retrieval/recall/rerank';
 
+assert.equal(
+  import.meta.resolve('@framers/agentos/cognition/rag/reranking'),
+  new URL('./node_modules/@framers/agentos/dist/cognition/rag/reranking/index.js', import.meta.url).href,
+);
+
 const documents = (first) => [
   { id: 'first', content: first, score: 0.8 },
   { id: 'second', content: 'best', score: 0.1 },

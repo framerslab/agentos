@@ -170,6 +170,8 @@ test('the local reranker runs off-thread from the packed package', { skip: !proc
       cwd: pkgRoot, encoding: 'utf8',
     }));
     assert.equal(packed.length, 1);
+    // A package scope here prevents Node from resolving AgentOS as the checkout's self-reference.
+    writeFileSync(resolve(work, 'package.json'), JSON.stringify({ name: 'rerank-consumer', private: true, type: 'module' }));
     const installed = resolve(work, 'node_modules/@framers/agentos');
     mkdirSync(installed, { recursive: true });
     execFileSync('tar', ['-xzf', resolve(work, packed[0].filename), '--strip-components=1', '-C', installed]);

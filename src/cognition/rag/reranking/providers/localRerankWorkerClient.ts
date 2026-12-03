@@ -191,7 +191,7 @@ export class LocalRerankWorkerClient {
     const { Worker } = await importOptional<typeof import('node:worker_threads')>('node:worker_threads');
     // TypeScript emits this sibling entry into dist and the package ships all of dist.
     // Source consumers in the test suite also use that built entry.
-    const entry = import.meta.url.endsWith('.ts')
+    const entry = new URL(import.meta.url).pathname.endsWith('.ts')
       ? '../../../../../dist/cognition/rag/reranking/providers/localRerankWorker.js'
       : './localRerankWorker.js';
     const worker = new Worker(new URL(entry, import.meta.url), { workerData: this.options, execArgv: [] });
@@ -248,8 +248,14 @@ export class LocalRerankWorkerClient {
     const worker = this.worker;
     this.worker = undefined;
     this.startup = undefined;
-    if (worker) {
-      const closing = worker.terminate().catch(() => undefined).then(() => {
+    if (worker && worker.threadId !== -1) {
+      const exited = new Promise<void>((resolve) => {
+        worker.once('exit', () => resolve());
+        worker.ref();
+        // Let ONNX and other native dependencies release resources before the worker exits.
+        worker.postMessage('dispose');
+      });
+      const closing = exited.catch(() => worker.terminate()).catch(() => undefined).then(() => {
         if (this.closing !== closing) return;
         this.closing = undefined;
         if (this.users === 0 && !this.startup) this.remove();

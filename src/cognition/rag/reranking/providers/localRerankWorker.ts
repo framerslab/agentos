@@ -13,14 +13,29 @@ async function serve(): Promise<void> {
   const options = workerData as LocalRerankWorkerOptions;
   const reply = (message: LocalRerankWorkerMessage): void => port.postMessage(message);
   const model = new LocalCrossEncoderSession(options.config, options.cacheSettings);
+  const dispose = async (): Promise<void> => {
+    try {
+      await model.dispose();
+    } catch {
+      // This worker is closing even if the backend could not dispose its session.
+    } finally {
+      port.close();
+    }
+  };
   try {
     await model.initialize(options.modelId);
   } catch {
     reply({ kind: 'load_failed' });
+    await dispose();
     return;
   }
 
-  port.on('message', async ({ id, query, texts, topN }: LocalRerankWorkerRequest) => {
+  port.on('message', async (message: LocalRerankWorkerRequest | 'dispose') => {
+    if (message === 'dispose') {
+      await dispose();
+      return;
+    }
+    const { id, query, texts, topN } = message;
     try {
       const output = await model.rerank(
         { query, documents: texts.map((content, index) => ({ id: String(index), content })) },
