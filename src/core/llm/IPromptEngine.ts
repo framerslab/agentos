@@ -591,8 +591,9 @@ export interface IPromptEngine {
 
   /**
    * True when the engine reads `PromptComponents.memoryLayout` and places the memory block by it, as PromptEngine
-   * does. A GMI whose memory sets `recall.layout` to anything but `'note'` refuses an engine without this flag at
-   * initialization, since such an engine would send the block in the application note whatever the layout said.
+   * does. A GMI whose memory sets `recall.layout` to anything but `'note'` refuses an engine without this flag and
+   * `acceptsMemoryContextText` at initialization, since such an engine would send the block in the application note
+   * whatever the layout said. `estimateFixedPromptTokens` counts the memory message's wrapper under that layout.
    */
   readonly acceptsMemoryLayout?: boolean;
 

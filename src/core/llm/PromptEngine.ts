@@ -137,6 +137,9 @@ function memoryTextAsSent(
   return `Source: cognitive_memory\nContent: ${memory}${retrievedContext.length > 0 ? '\n\n' : ''}`;
 }
 
+/** What the budget step charges a message besides its text (`calculateTokensForMessages`): the memory message's too. */
+const MEMORY_MESSAGE_OVERHEAD_TOKENS = 5;
+
 /** The tag that opens the memory message under the records layouts, with the newline after it. */
 const MEMORY_RECORDS_OPEN = '<memory>\n';
 /** The tag that closes the memory message under the records layouts, with the newline before it. */
@@ -759,9 +762,9 @@ export class PromptEngine implements IPromptEngine {
       executionContext ? await this.selectContextualElements(executionContext) : [],
       executionContext,
     );
-    // Counted as under 'note' whatever `memoryLayout` says: the GMI sizes the memory block with this figure, and the
-    // block holds the same lines under every layout.
-    delete components.memoryLayout;
+    // Where the block is sent: under 'note' in the newest user message's note, beside the host's note; under any other
+    // layout in a message of its own, whose wrapper and overhead are counted in the frame's place.
+    const layout = memoryLayoutOf(components);
     const history = components.conversationHistory ?? [];
     let turnStart = this.turnStartOf(history, components.currentTurnMessageCount);
     if (turnStart >= history.length && history.length > 0 && !components.userInput) {
@@ -782,14 +785,24 @@ export class PromptEngine implements IPromptEngine {
       this.toolCallsAsSent(modelTargetInfo.promptFormatType || this.config.defaultTemplateName, modelTargetInfo),
     );
     const hostNote = hostNoteOf(components);
-    const noteBesideBlock = hostNote
-      ? hostNoteAsSent(hostNote, { ...components, memoryContextText: components.memoryContextText || ' ' })
-      : applicationNoteOf('');
+    const withBlock = { ...components, memoryContextText: components.memoryContextText || ' ' };
+    const noteBesideBlock =
+      layout === 'note'
+        ? hostNote
+          ? hostNoteAsSent(hostNote, withBlock)
+          : applicationNoteOf('')
+        : hostNote
+          ? hostNoteAsSent(hostNote, withBlock)
+          : '';
+    // The memory message of a layout other than 'note': its wrapper around the block, and a message's overhead.
+    const memoryMessageTokens =
+      layout === 'note' ? 0 : (await this.estimateTokenCount(memoryMessageOf('', layout), modelTargetInfo.modelId)) + MEMORY_MESSAGE_OVERHEAD_TOKENS;
     // Beside a list, the memory block is sent as the list's first entry, under labels the block's own count leaves out.
     const listLabels = Array.isArray(components.retrievedContext) ? memoryTextAsSent('', components.retrievedContext) : '';
     return (
       partsTokens +
       (await this.estimateTokenCount(noteBesideBlock, modelTargetInfo.modelId)) +
+      memoryMessageTokens +
       (await this.estimateTokenCount(listLabels, modelTargetInfo.modelId)) +
       reservedTokensOf(components)
     );
@@ -1489,6 +1502,8 @@ export class PromptEngine implements IPromptEngine {
     const hostNote = hostNoteOf(components);
     if (hostNote) total += await this.estimateTokenCount(hostNoteAsSent(hostNote, components), modelId);
     if(components.memoryContextText) total += await this.estimateTokenCount(memoryTextAsSent(components.memoryContextText, components.retrievedContext, memoryLayoutOf(components)), modelId);
+    // A block sent in a message of its own is one more message, with a message's overhead.
+    if (components.memoryContextText && memoryLayoutOf(components) !== 'note') total += MEMORY_MESSAGE_OVERHEAD_TOKENS;
     if(components.conversationHistory) total += await this.calculateTokensForMessages(components.conversationHistory, modelId, sendsThinking, sendsToolCalls);
     if(components.retrievedContext) {
       const contextStr = typeof components.retrievedContext === 'string' ? components.retrievedContext : components.retrievedContext.map(r => r.content).join('\n');

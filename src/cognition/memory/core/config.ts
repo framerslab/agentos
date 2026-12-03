@@ -598,11 +598,14 @@ export interface MemoryRecallConfig {
    *   memory was filed), the recall sections after the others, and one more sentence in the system text
    *   (`MEMORY_RECORDS_DATED_SYSTEM_TEXT`).
    *
-   * Every layout shows the same memory lines: the block is selected and sized as under `'note'`. A host's
+   * Every layout selects the same memory lines for the same budget; the GMI sizes each hop's block beside the parts
+   * that layout's request sends, so where the model's window (not the budget) binds, a layout with more fixed text has
+   * less room. The layout is fixed when the manager is built (`applyRecallConfig()` refuses another). A host's
    * `applicationNote` and other retrieved text stay in the person's message under the note's frame. The GMI builds
    * every request with the `openai_chat` template; under a layout other than `'note'` every provider receives two user
-   * messages in a row. A GMI whose prompt engine does not place the block apart (`acceptsMemoryLayout`) refuses a
-   * layout other than `'note'`, as does an agent with no cognitive memory.
+   * messages in a row. A GMI whose prompt engine does not read the block apart and place it by layout
+   * (`acceptsMemoryContextText` and `acceptsMemoryLayout`) refuses a layout other than `'note'`, as does an agent with
+   * no cognitive memory.
    *
    * @default 'note'
    */

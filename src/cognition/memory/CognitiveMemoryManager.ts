@@ -53,7 +53,7 @@ import {
   type RecallCaptureMode,
   type RetrievalRecallReport,
 } from './retrieval/recall/capture.js';
-import { assertRecallConfig } from './retrieval/recall/budget.js';
+import { assertRecallConfig, rejectRecallOption } from './retrieval/recall/budget.js';
 import { dedupeTokens, nearDuplicate } from './retrieval/recall/dedupe.js';
 import { RECALL_CONSTANTS } from './retrieval/recall/fuse.js';
 import { RecallPipeline } from './retrieval/recall/pipeline.js';
@@ -2088,6 +2088,15 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
     assertRecallConfig(recall, 'CognitiveMemoryManager');
     const next: ManagerRecallConfig = { ...this.config.recall, ...recall };
     assertRecallConfig(next, 'CognitiveMemoryManager');
+    // The layout is fixed once the manager is built: a GMI checked it against its prompt engine, and a turn's block,
+    // its system text and its request must agree on it.
+    if ((next.layout ?? 'note') !== (this.config.recall?.layout ?? 'note')) {
+      rejectRecallOption(
+        'layout',
+        'conflict',
+        `CognitiveMemoryManager: memory.recall.layout is fixed when the manager is built ('${this.config.recall?.layout ?? 'note'}'); build a manager with '${next.layout}' instead.`,
+      );
+    }
     this.config.recall = next;
     // The provider is rebuilt only when the call names a rerank: another field leaves the loaded model as it is.
     if (recall != null && 'rerank' in recall) this.recall.configureRerank();
