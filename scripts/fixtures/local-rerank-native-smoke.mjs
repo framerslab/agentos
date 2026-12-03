@@ -1,33 +1,34 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
-import { register } from 'node:module';
-import { resolve } from 'node:path';
-import { isMainThread, Worker, workerData } from 'node:worker_threads';
+import { basename, dirname, resolve } from 'node:path';
+import { env } from '@huggingface/transformers';
+import { LocalCrossEncoderReranker } from '@framers/agentos/cognition/rag/reranking';
 
-if (isMainThread) {
-  const location = process.argv[2];
-  const loader = process.argv[3];
-  mkdirSync(resolve(location, 'onnx'), { recursive: true });
-  writeFileSync(resolve(location, 'config.json'), JSON.stringify({ model_type: 'bert' }));
-  // IR 8, opset 13, one float input and output joined by an Identity node.
-  writeFileSync(
-    resolve(location, 'onnx/model.onnx'),
-    Buffer.from('CAg6PgoQCgF4EgF5IghJZGVudGl0eRIIaWRlbnRpdHlaDwoBeBIKCggIARIECgIIAWIPCgF5EgoKCAgBEgQKAggBQgIQDQ==', 'base64'),
-  );
-  // A host can already have loaded Transformers.js before it warms up the reranker.
-  await import('@huggingface/transformers');
-  const probe = new Worker(new URL(import.meta.url), { workerData: { location, loader }, execArgv: [] });
-  await new Promise((done, fail) => {
-    probe.once('error', fail);
-    probe.once('exit', (code) => code === 0 ? done() : fail(new Error(`Native worker probe exited with code ${code}`)));
-  });
-} else {
-  register(workerData.loader);
-  // Surface the import or model error here. These inputs are entirely synthetic.
-  await import('onnxruntime-node');
-  const { AutoModelForSequenceClassification } = await import('@huggingface/transformers');
-  const model = await AutoModelForSequenceClassification.from_pretrained(workerData.location, {
-    dtype: 'fp32',
-    local_files_only: true,
-  });
-  await model.dispose();
+const location = process.argv[2];
+mkdirSync(resolve(location, 'onnx'), { recursive: true });
+writeFileSync(resolve(location, 'config.json'), JSON.stringify({ model_type: 'bert' }));
+writeFileSync(resolve(location, 'tokenizer_config.json'), JSON.stringify({
+  tokenizer_class: 'BertTokenizer',
+  unk_token: '[UNK]',
+}));
+writeFileSync(resolve(location, 'tokenizer.json'), JSON.stringify({
+  model: { type: 'WordPiece', unk_token: '[UNK]', vocab: { '[UNK]': 0 } },
+}));
+// IR 8, opset 13, one float input and output joined by an Identity node.
+writeFileSync(
+  resolve(location, 'onnx/model.onnx'),
+  Buffer.from('CAg6PgoQCgF4EgF5IghJZGVudGl0eRIIaWRlbnRpdHlaDwoBeBIKCggIARIECgIIAWIPCgF5EgoKCAgBEgQKAggBQgIQDQ==', 'base64'),
+);
+
+// The host has already loaded its native runtime through the Transformers import.
+env.localModelPath = dirname(location);
+const provider = new LocalCrossEncoderReranker({
+  providerId: 'local',
+  defaultModelId: basename(location),
+  localFilesOnly: true,
+  intraOpNumThreads: 1,
+});
+try {
+  await provider.initialize();
+} finally {
+  await provider.dispose();
 }
