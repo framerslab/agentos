@@ -347,6 +347,14 @@ When a consumer emits `'pause'` on the transport, it holds up to two seconds of 
 
 `@framers/agentos/io/hearing/livekit` exports both, with `loadLiveKitRtc()` and the structural types the two accept (`LiveKitRoomLike`, `LiveKitRtcModule` and their parts), which a real rtc-node `Room` and module satisfy as they are, and the publisher's `LiveKitAudioPublisherOptions`, `LiveKitPlayout`, `LIVEKIT_PLAYOUT_ATTRIBUTE`, `isLiveKitSipParticipant()`, `SpeechMark` and `LIVEKIT_SPEECH_MARK_ATTRIBUTES` ([The speech mark](#speaking-in-the-room)); `@framers/agentos/io/voice-pipeline` exports the last two as well. It also exports `LiveKitRoomAudioOutput`, `ROOM_AUDIO_NO_SUBSCRIBER`, `pcmChunks()` and their types ([A room's audio output](#a-rooms-audio-output)).
 
+### Keys pressed in the room
+
+Transports that receive telephone keys emit `dtmf` with a `TransportDtmfEvent`. A LiveKit room event includes `digit`, its RFC 4733 `code`, and `source: 'room'`. The event reaches the transport only for the linked participant, including a SIP caller. Switching participants moves the key listener to the new identity. Closing the transport removes the room listener. Key values can contain PINs and should stay out of logs. [LiveKit DTMF](https://docs.livekit.io/telephony/features/dtmf/)
+
+`LiveKitStreamTransport.sendDtmf(digits)` validates the entire sequence, then publishes one event per key in order using the local participant. It works with or without an audio publisher and requires `@livekit/rtc-node` 1.1.0 or later. Outbound events are published to the room, so use a room scoped to the intended call. An empty sequence sends nothing. A failed publication rejects the request and stops the sequence.
+
+`DTMF_EVENT_CODES`, `dtmfCode()` and `isDtmfDigit()` are available from the voice pipeline's server and browser entries. The accepted keys are `0` through `9`, `*`, `#`, and uppercase `A` through `D`, in code order from 0 through 15. `dtmfCode()` throws a `RangeError` for a value outside that set. [RFC 4733, Table 3](https://www.rfc-editor.org/rfc/rfc4733.html#section-3.2)
+
 ### LiveKit Agents' room options
 
 With `participant` in place of `participantIdentity`, `LiveKitStreamTransport` runs on the defaults of a LiveKit Agents session's room options ([Agent session](https://docs.livekit.io/agents/logic/sessions/), [Text and transcriptions](https://docs.livekit.io/agents/multimodality/text/)), which a page built for LiveKit Agents expects: it links the first participant to join, closes when that participant leaves, takes what they type on `lk.chat` and writes the conversation to `lk.transcription`.
