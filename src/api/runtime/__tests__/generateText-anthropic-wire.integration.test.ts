@@ -1270,6 +1270,19 @@ describe('the Anthropic default models through the public API', () => {
     expect(JSON.stringify(named.system)).toContain('Call the get_weather tool now.');
   });
 
+  it('translates a raw disabled thinking override on the Sonnet 5.5 default', async () => {
+    route({ 'claude-sonnet-5-5': [textTurn('claude-sonnet-5-5', 'Hello.')] });
+    await generateText({
+      provider: 'anthropic',
+      prompt: 'Say hello.',
+      customModelParams: { thinking: { type: 'disabled' }, output_config: { effort: 'max' } },
+      fallbackProviders: [],
+    });
+    const [body] = postedBodies();
+    expect(body.thinking).toEqual({ type: 'between_tools' });
+    expect(body.output_config).toEqual({ effort: 'high' });
+  });
+
   it('sends a legacy thinking budget passed to the default as adaptive thinking, and leaves it alone on Claude Sonnet 4.6', async () => {
     // Claude Sonnet 5.5 answers `thinking: { type: 'enabled', budget_tokens }` with a 400; its migration guide replaces
     // the budget with adaptive thinking and an effort level. Claude Sonnet 4.6 takes the manual form.

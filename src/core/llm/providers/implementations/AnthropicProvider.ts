@@ -2368,6 +2368,18 @@ export class AnthropicProvider implements IProvider {
       }
     }
 
+    // The older Sonnet accepted a raw disabled override. Translate it when
+    // a provider default or fallback now sends that request to Sonnet 5.5.
+    if ((payload.thinking as { type?: unknown } | undefined)?.type === 'disabled') {
+      if (/^claude-sonnet-5-5\b/i.test(wireModelId)) {
+        payload.thinking = { type: 'between_tools' };
+        thinkingOffEffortCap = 'high';
+      } else if (/^claude-opus-5-5\b/i.test(wireModelId)) {
+        delete payload.thinking;
+        payload.output_config = { ...(payload.output_config as object | undefined), effort: 'low' };
+      }
+    }
+
     // A passthrough can also carry the sampling fields the typed options
     // withhold above. The model on the wire answers them with 400, so they go
     // here too: `temperature` and `top_p` on every model that rejects
