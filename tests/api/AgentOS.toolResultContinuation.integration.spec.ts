@@ -2448,6 +2448,51 @@ describe('AgentOS tool-result continuations', () => {
       return { agentos, manager, promptEngine, promptCalls, retrieveContext, ask, pending, pauseNotesTurn };
     }
 
+    it.each([NOTES_PERSONA.id, TRAVEL_PERSONA.id])(
+      'keeps the paused GMI and its conversation metadata when %s access resolves during a continuation',
+      async (selectedPersonaId) => {
+        const rt = await sharedSessionRuntime({}, [REPLIES[0]!, { text: NOTES_REPLY }]);
+        const { request, saved } = await rt.pauseNotesTurn();
+        const gmi = rt.manager.getGMIByInstanceId(saved.gmiInstanceId);
+        expect(gmi).toBeDefined();
+        const context = await rt.agentos.getConversationHistory(NOTES_CONVERSATION, 'user-1');
+        expect(context).not.toBeNull();
+        const access = operationBarrier();
+        vi.spyOn(rt.manager as unknown as { userMeetsPersonaTier(): Promise<boolean> }, 'userMeetsPersonaTier')
+          .mockImplementationOnce(async () => {
+            await access.wait();
+            return true;
+          });
+        const deactivation = vi.spyOn(rt.manager, 'deactivateGMIForSession');
+        const next = collectWithin(rt.agentos.processRequest({
+          userId: 'user-1',
+          sessionId: 'session-shared',
+          conversationId: NOTES_CONVERSATION,
+          selectedPersonaId,
+          textInput: TRAVEL_QUESTION,
+          options: { preferredModelId: 'a-different-model' },
+        }), 'the turn waiting for persona access');
+        const continuing = rt.agentos.handleToolResults(request.streamId, [READ_RESULT]);
+        try {
+          await Promise.race([access.entered, next.then(() => {
+            throw new Error('The turn ended before checking persona access.');
+          })]);
+          expect((await continuing.next()).done).toBe(false);
+
+          access.release();
+          const refused = await next;
+          expect(refused.at(-1)).toMatchObject({ type: AgentOSResponseChunkType.ERROR, code: 'SYS_INVALID_STATE' });
+          expect(deactivation).not.toHaveBeenCalled();
+          expect(rt.manager.getGMIByInstanceId(saved.gmiInstanceId)).toBe(gmi);
+          expect(context?.getMetadata('preferredModelId')).toBeUndefined();
+        } finally {
+          access.release();
+          await next.catch(() => undefined);
+          await continuing.return();
+        }
+      },
+    );
+
     it.each([
       ['on the stream', 'stream'],
       ['resumed from the saved pause', 'resume'],
