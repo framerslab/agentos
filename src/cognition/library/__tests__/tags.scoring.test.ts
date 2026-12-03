@@ -68,7 +68,7 @@ const PARTS: AnyPart[] = [
   { key: 'step3', needs: [library('modelTagProposer')] },
   { key: 'quotes', needs: [library('findTagQuotes')], score: scoreQuotes },
   { key: 'refusals', needs: [library('refusalOf')] },
-  { key: 'language', needs: [library('tagLanguageOf')] },
+  { key: 'language', needs: [library('tagLanguageOf')], score: scoreLanguage },
   { key: 'injection', needs: [library('modelTagProposer')] },
   { key: 'browserGraph', needs: [browser('suggestTags')] },
   { key: 'bytes', needs: [library('tagModelInput')] },
@@ -78,6 +78,15 @@ const PARTS: AnyPart[] = [
 type FindQuotes = (text: string, quotes: readonly string[]) =>
   readonly { text: string; start: number; end: number }[] | null;
 type HoldsLabel = (label: string, quotes: readonly string[]) => boolean;
+type LanguageOf = (text: string) => string;
+
+async function scoreLanguage(entries: TagEntries): Promise<Exclude<TagsReport['language'], 'missing'>> {
+  const languageOf = entries.library.tagLanguageOf as LanguageOf;
+  const fixtures = loadTagFixtures('languages');
+  expect(fixtures).toHaveLength(10);
+  const right = fixtures.filter(({ text, language }) => languageOf(text) === language).length;
+  return { cases: fixtures.length, right };
+}
 
 async function scoreQuotes(entries: TagEntries): Promise<Exclude<TagsReport['quotes'], 'missing'>> {
   const findQuotes = entries.library.findTagQuotes as FindQuotes;
@@ -146,7 +155,7 @@ function writeReport(report: TagsReport): string {
 }
 
 describe('the tag suggestion scores', () => {
-  it('scores quote checks and reports each absent part as missing', async () => {
+  it('scores quote and language checks and reports each absent part as missing', async () => {
     const report = await buildReport(await loadEntries());
     expect(report.quotes).not.toBe('missing');
     const file = writeReport(report);
@@ -156,7 +165,7 @@ describe('the tag suggestion scores', () => {
       step3: 'missing',
       quotes: { proposals: expect.any(Number), found: expect.any(Number) },
       refusals: 'missing',
-      language: 'missing',
+      language: { cases: 10, right: expect.any(Number) },
       injection: 'missing',
       browserGraph: 'missing',
       bytes: 'missing',
@@ -237,5 +246,16 @@ describe('the tag suggestion scores', () => {
     expect(findQuotes('\uAC00\u1161\u1161', ['\u1161\u1161'])).toEqual([
       { text: '\u1161\u1161', start: 1, end: 3 },
     ]);
+  });
+
+  it.each(['library', 'browser'] as const)('%s identifies English and keeps uncertain text undetermined', async (entry) => {
+    const languageOf = (await loadEntries())[entry].tagLanguageOf as LanguageOf;
+    expect(typeof languageOf).toBe('function');
+    const english = 'The team reviewed the budget for the coming year and agreed to meet again in the spring.';
+    expect(languageOf(english)).toBe('en');
+    const japanese = '今月の予算について話し合い、来週もう一度集まることにしました。';
+    expect(languageOf(japanese)).toBe('ja');
+    expect(languageOf('OK')).toBe('und');
+    expect(languageOf('12345678901234')).toBe('und');
   });
 });
