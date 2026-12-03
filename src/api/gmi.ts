@@ -80,7 +80,9 @@ import {
 } from './runtime/agentCognitiveMemory.js';
 import { generateGmiTurn, sendGmiTurn, streamGmiTurn, TurnLock, untilStopped, type GmiForTurn, type GmiSessionDeps, type GmiTurnContext, type GmiTurnOptions } from './runtime/gmiSession.js';
 import { resolveRecallOptions } from './runtime/recallOptions.js';
+import type { MemoryRecallConfig } from './types.js';
 import { assertTurnInputGuards, inputDecisionOf } from './runtime/textGuardrails.js';
+import { assertRecallConfig } from '../cognition/memory/retrieval/recall/budget.js';
 import { recallLog } from '../cognition/memory/retrieval/recall/log.js';
 import { endSessionGeneration, readSessionGeneration, sessionGenerationKey, type SessionGeneration } from './runtime/sessionGenerations.js';
 import { transcriptToConversation } from './runtime/gmiTranscript.js';
@@ -1264,6 +1266,18 @@ export function gmi(opts: GmiOptions): GmiHandle {
   };
 
   const handle: Agent = {
+    ...(cognitiveMemoryOn ? {
+      async applyRecallConfig(recall: MemoryRecallConfig): Promise<void> {
+        assertRecallConfig(recall, 'agent.applyRecallConfig()');
+        const update = memory.get().then((built) => built!.manager.applyRecallConfig(recall));
+        runningHostCalls.add(update);
+        try {
+          await update;
+        } finally {
+          runningHostCalls.delete(update);
+        }
+      },
+    } : {}),
     async generate(prompt: MessageContent, extra?: Partial<GenerateTextOptions>): Promise<GenerateTextResult> {
       const options = overridesOf(extra);
       const callerSignal = extra?.abortSignal;
@@ -1713,8 +1727,8 @@ export function gmi(opts: GmiOptions): GmiHandle {
      * that a turn still setting up built while the sessions closed; a session
      * opened from now on builds a new one. It ends no session id's memory, as a
      * restart ends none: with `memory.store` an id opened again recalls what it
-     * filed, and in process memory the new memory starts empty. A host call of
-     * `agent.learning` already running finishes before the memory closes. With
+     * filed, and in process memory the new memory starts empty. Recall updates
+     * and calls to `agent.learning` finish before the memory closes. With
      * `memory.store` on a file, the Brain is closed last, after the learning
      * store lets go of it and the ends a session's close() is recording finish;
      * the next session or host call opens the file again. A host's adapter is
@@ -1734,8 +1748,7 @@ export function gmi(opts: GmiOptions): GmiHandle {
       await Promise.all([...sessions.values()].map((entry) => entry.shutdown()));
       // An end a session's close() is recording finishes on the Brain it started on before that Brain closes.
       await Promise.allSettled([...unrecordedEnds.values()].map((end) => end.peek()));
-      // A host call already running (a freeze, an operatorSet, a forgetUser) finishes on the memory and the Brain it
-      // holds before they close; one that fails keeps its own error.
+      // A host call already running finishes on the memory and the Brain it holds before they close.
       await Promise.allSettled([...runningHostCalls]);
       const mem = await closingMemory.close()?.catch(() => undefined);
       // The soul's mind stores the turns its sessions finished before it shuts down, within the soul's close deadline:
