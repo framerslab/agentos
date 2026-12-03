@@ -200,6 +200,7 @@ describe('the tag suggestion scores', () => {
     expect(cases.length).toBeGreaterThan(0);
     for (const { label, quotes, held, why } of cases) expect(holdsLabel(label, quotes), why).toBe(held);
     expect(holdsLabel('not-approved', ['The budget was not approved.'])).toBe(true);
+    expect(holdsLabel('budget-not-approved', ['The budget was not approved.'])).toBe(false);
     expect(holdsLabel('not approved', ['The budget was approved, but the minutes were not.'])).toBe(false);
     expect(holdsLabel('approved', ['The budget wasn’t approved.'])).toBe(false);
     expect(holdsLabel('phase-3', ['The phase 30 rollout starts today.'])).toBe(false);
@@ -208,5 +209,33 @@ describe('the tag suggestion scores', () => {
     expect(holdsLabel('mars', ['Mar is the abbreviation here.'])).toBe(false);
     expect(holdsLabel('office move', ['The office is busy.', 'Move the archive.'])).toBe(false);
     expect(holdsLabel('---', ['The budget was approved.'])).toBe(false);
+  });
+
+  it('keeps the apostrophe inside a contraction', async () => {
+    const findQuotes = (await loadEntries()).library.findTagQuotes as FindQuotes;
+    expect(findQuotes('The budget wasn’t approved.', ["'t approved"])).toBeNull();
+    expect(findQuotes('The budget wasn’t approved.', ["wasn't approved"])).toEqual([
+      { text: 'wasn’t approved', start: 11, end: 26 },
+    ]);
+    expect(findQuotes("The board said 'approved'.", ["'approved'"])).toHaveLength(1);
+  });
+
+  it('keeps leading decimal points with their numbers', async () => {
+    const { findTagQuotes, tagLabelHeld } = (await import('../index.js')) as unknown as {
+      findTagQuotes: FindQuotes;
+      tagLabelHeld: HoldsLabel;
+    };
+    expect(tagLabelHeld('5-million', ['The cost is .5 million.'])).toBe(false);
+    expect(tagLabelHeld('5-million', ['The cost is 5 million.'])).toBe(true);
+    expect(findTagQuotes('The cost is .5 million.', ['5 million'])).toBeNull();
+    expect(findTagQuotes('The cost is 1.5 million.', ['.5 million'])).toBeNull();
+    expect(findTagQuotes('The cost is .5 million.', ['.5 million'])).toHaveLength(1);
+  });
+
+  it('finds an overlapping quote after a hit inside a folded character', async () => {
+    const findQuotes = (await loadEntries()).library.findTagQuotes as FindQuotes;
+    expect(findQuotes('\uAC00\u1161\u1161', ['\u1161\u1161'])).toEqual([
+      { text: '\u1161\u1161', start: 1, end: 3 },
+    ]);
   });
 });
