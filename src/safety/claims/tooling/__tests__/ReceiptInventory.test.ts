@@ -1,4 +1,4 @@
-import { generateKeyPairSync } from 'node:crypto';
+import { generateKeyPairSync, sign } from 'node:crypto';
 import { expect, it } from 'vitest';
 import { canonicalJson, sha256Hex } from '../../digest';
 import { archiveReceipt, evidenceKeys, InMemoryEvidenceObjectStore } from '../EvidenceBundle';
@@ -29,10 +29,12 @@ it('refuses wrong object keys, signatures, conflicting envelopes, gaps and equal
   await archiveReceipt(conflict, 'example', a);
   await archiveReceipt(conflict, 'example', signReceipt(first, 'two', priv));
   await expect(readReceiptInventory(conflict, 'example', keys)).rejects.toThrow('receipt_conflict');
-  expect(() => orderedReceiptChain([a, signReceipt({ ...first, at: '2026-01-01T00:02:00Z', previous: 'missing' }, 'one', priv)])).toThrow('receipt_predecessor');
+  expect(() => orderedReceiptChain([a, signReceipt({ ...first, at: '2026-01-01T00:02:00Z', previous: 'f'.repeat(64) }, 'one', priv)])).toThrow('receipt_predecessor');
   expect(() => orderedReceiptChain([a, signReceipt({ ...first, previous: receiptDigest(first) }, 'one', priv)])).toThrow('receipt_order');
   const invalid = new InMemoryEvidenceObjectStore();
-  const bytes = Buffer.from(canonicalJson(signReceipt({ ...first, at: 'invalid' }, 'one', priv)));
+  const envelope = { receipt: { ...first, at: '2026-02-30T00:00:00Z' }, keyId: 'one' };
+  const signature = sign(null, Buffer.from(canonicalJson(envelope)), pair.privateKey).toString('base64');
+  const bytes = Buffer.from(canonicalJson({ ...envelope, signature }));
   await invalid.putIfAbsent(evidenceKeys.receipt('example', sha256Hex(bytes)), bytes);
   await expect(readReceiptInventory(invalid, 'example', keys)).rejects.toThrow('receipt_time');
 });

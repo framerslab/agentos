@@ -450,6 +450,16 @@
       "default": "./dist/safety/validation/index.js",
       "types": "./dist/safety/validation/index.d.ts"
     },
+    "./safety/claims": {
+      "types": "./dist/safety/claims/index.d.ts",
+      "import": "./dist/safety/claims/index.js",
+      "default": "./dist/safety/claims/index.js"
+    },
+    "./safety/claims/tooling": {
+      "types": "./dist/safety/claims/tooling/index.d.ts",
+      "import": "./dist/safety/claims/tooling/index.js",
+      "default": "./dist/safety/claims/tooling/index.js"
+    },
     "./safety/auth": {
       "import": "./dist/safety/auth/index.js",
       "default": "./dist/safety/auth/index.js",
