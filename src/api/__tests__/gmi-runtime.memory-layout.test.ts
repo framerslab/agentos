@@ -393,6 +393,56 @@ describe("agent({ runtime: 'gmi' }) memory.recall.layout: the memory block's pla
   });
 });
 
+describe("agent({ runtime: 'gmi' }) memory.recall.layout where the model's window binds", () => {
+  it("'records' sizes the block beside its own system text, so the request fits a window that leaves little room", async () => {
+    const WINDOW = 8_000;
+    /** PromptEngine's estimate on this model id: four characters a token. */
+    const engineTokensOf = (text: string) => Math.ceil(text.length / 4);
+    const statements = Array.from(
+      { length: 12 },
+      (_, i) => `Harbor ferry note ${i + 1}: the island ferry left pier ${i + 2} at ${6 + i}:15 and the ticket desk opened twenty minutes before the crossing.`,
+    );
+    vi.useFakeTimers({ toFake: ['Date'], shouldAdvanceTime: false });
+    ids.next = 0;
+    const k = key();
+    const emb = key();
+    const s = script('openai', k, { window: WINDOW, replies: [...statements.map(() => reply.text('Noted.')), reply.text('Pier 3.'), reply.text('Pier 3.')] });
+    script('openai', emb, { replies: [] });
+    vi.stubEnv('OPENAI_API_KEY', emb);
+    const a = withMemory(k, 'records');
+    try {
+      const session = a.session('s');
+      for (const [i, statement] of statements.entries()) {
+        vi.setSystemTime(ASK_AT - (statements.length - i) * DAY);
+        await session.send(statement);
+      }
+      vi.setSystemTime(ASK_AT);
+      // A short question first, to read the system text.
+      session.clear();
+      await session.send('Which pier did the island ferry leave from?');
+      const system = systemOf(s.seen[statements.length].messages);
+      expect(count(system, RECORDS_TEXT)).toBe(1);
+      // A question that leaves about 260 tokens of the window beside the system text a 'note' request sends: under the
+      // preamble's cutoff, so a block sized for 'note' would fill that room with memory lines and the records text
+      // would then run the request past the window.
+      const noteSystemTokens = engineTokensOf(without(system, RECORDS_TEXT));
+      const filler = Array.from({ length: 600 }, (_, i) => `Background line ${i}: the island ferry crosses each morning.`).join(' ');
+      const question = `Which pier did the island ferry leave from? ${filler}`.slice(0, (WINDOW - noteSystemTokens - engineTokensOf(`${FRAME}\n`) - 260) * 4);
+      session.clear();
+      const result = await session.send(question);
+      expect(result.text).toBe('Pier 3.');
+      const request = s.seen[statements.length + 1].messages;
+      const sent = request.flatMap(textPartsOf).reduce((sum, text) => sum + engineTokensOf(text), 0);
+      expect(sent, `the request's text, ${request.length} messages`).toBeLessThanOrEqual(WINDOW);
+      const recall = result.memoryRecall!;
+      expect(recall.budget).toMatchObject({ clampReason: 'fixed_prompt' });
+      expect(recall.delivery?.issueCodes ?? []).not.toContain('TOKEN_BUDGET_EXCEEDED_POST_OPT');
+    } finally {
+      await a.close();
+    }
+  });
+});
+
 /** The block of a records request, between its two tags. */
 function blockOfRecords(asked: Asked): string {
   return recordsMessageOf(asked.question).slice('<memory>\n'.length, -'\n</memory>'.length);

@@ -140,6 +140,34 @@ describe('PromptEngine memoryLayout', () => {
     }
   });
 
+  it("counts the memory message as a message of its own in the whole prompt: its text and a message's overhead", async () => {
+    const without = await build({ ...base });
+    const original = (r: { modificationDetails?: { originalEstimatedTokenCount?: number } }) => r.modificationDetails?.originalEstimatedTokenCount ?? NaN;
+    for (const [memoryLayout, sent] of [
+      ['split', `${FRAME}\n${MEMORY}`],
+      ['records', `<memory>\n${MEMORY}\n</memory>`],
+      ['records-dated', `<memory>\n${MEMORY}\n</memory>`],
+    ] as const) {
+      const result = await build({ ...base, memoryContextText: MEMORY, memoryLayout });
+      expect(original(result), memoryLayout).toBe(original(without) + estimate(sent) + 5);
+    }
+  });
+
+  it("counts a layout's own fixed parts for sizing the block: its memory message's wrapper and overhead in place of the note's frame", async () => {
+    const fixed = (components: Record<string, unknown>) => engine.estimateFixedPromptTokens(components as never, MODEL, CONTEXT);
+    const note = await fixed({ ...base });
+    const frame = estimate(`${FRAME}\n`);
+    expect(await fixed({ ...base, memoryLayout: 'note' })).toBe(note);
+    expect(await fixed({ ...base, memoryLayout: 'split' })).toBe(note - frame + estimate(`${FRAME}\n`) + 5);
+    expect(await fixed({ ...base, memoryLayout: 'records' })).toBe(note - frame + estimate('<memory>\n\n</memory>') + 5);
+    expect(await fixed({ ...base, memoryLayout: 'records-dated' })).toBe(note - frame + estimate('<memory>\n\n</memory>') + 5);
+    // Beside a host's note, 'split' sends two frames: the note's in the person's message and its own.
+    const hosted = await fixed({ ...base, applicationNote: HOST_NOTE });
+    expect(await fixed({ ...base, applicationNote: HOST_NOTE, memoryLayout: 'split' })).toBe(
+      hosted - estimate(`${FRAME}\n${HOST_NOTE}\n\n---\n\n`) + estimate(`${FRAME}\n${HOST_NOTE}`) + estimate(`${FRAME}\n`) + 5,
+    );
+  });
+
   it.each(['anthropic_messages', 'generic_completion'])("the %s template refuses a layout other than 'note', naming itself", async (template) => {
     const note = await build({ ...base, memoryContextText: MEMORY, memoryLayout: 'note' }, template);
     expect(note.issues?.filter((issue) => issue.type === 'error')).toEqual([]);

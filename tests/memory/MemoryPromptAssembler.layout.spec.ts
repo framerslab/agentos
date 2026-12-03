@@ -13,6 +13,8 @@ import {
   type MemoryAssemblerInput,
 } from '../../src/cognition/memory/core/prompt/MemoryPromptAssembler.js';
 import type { ScoredMemoryTrace } from '../../src/cognition/memory/core/types.js';
+import { U1, WordHashEmbedder } from './helpers/recallFixtures';
+import { memoryWith, plant } from './helpers/recallMemory';
 
 const DAY_MS = 86_400_000;
 const NOW = Date.UTC(2026, 10, 20, 12, 0, 0);
@@ -238,6 +240,36 @@ describe('assembleMemoryContext layout', () => {
       const ids = new Set(rendered.flatMap(({ entries }) => entries.flatMap(({ id }) => (id === undefined ? [] : [id]))));
       const sent = shownRecallTraceIds(context, [`<memory>\n${context.contextText}\n</memory>`, 'Which pier was the ferry ticket for?']);
       expect([...sent].sort(), layout).toEqual([...ids].sort());
+    }
+  });
+});
+
+describe("a manager's layout", () => {
+  const NEUTRAL = { valence: 0, arousal: 0, dominance: 0 };
+
+  it('renders the block the manager assembles by its recall.layout', async () => {
+    const mem = await memoryWith({ layout: 'records' }, new WordHashEmbedder());
+    try {
+      await plant(mem, 't1', 'The harbor ferry ticket said <b>pier 4</b> for the morning crossing.');
+      const context = await mem.manager.assembleForPrompt('which pier does the harbor ferry leave from', 1600, NEUTRAL, { scopes: U1 });
+      expect(context.contextText).toContain('‹b›pier 4‹/b›');
+      expect(context.contextText).not.toContain(PREAMBLE_HEADING);
+      expect(context.contextText).not.toMatch(/[<>]/);
+    } finally {
+      await mem.close();
+    }
+  });
+
+  it('is fixed once the manager is built: applyRecallConfig refuses another layout and keeps the one it had', async () => {
+    const mem = await memoryWith(undefined, new WordHashEmbedder());
+    try {
+      await expect(mem.manager.applyRecallConfig!({ layout: 'records' } as never)).rejects.toThrow('memory.recall.layout');
+      expect(mem.manager.getConfig().recall?.layout).toBeUndefined();
+      // The layout it has, restated, and any other field still apply.
+      await mem.manager.applyRecallConfig!({ layout: 'note', budget: { totalTokens: 1200 } } as never);
+      expect(mem.manager.getConfig().recall).toMatchObject({ budget: { totalTokens: 1200 } });
+    } finally {
+      await mem.close();
     }
   });
 });
