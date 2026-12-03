@@ -151,6 +151,12 @@ describe('TwilioVoiceProvider', () => {
   // ── hangupCall ─────────────────────────────────────────────────────────
 
   describe('hangupCall()', () => {
+    it('throws when Twilio refuses the hangup', async () => {
+      fetchMock.mockResolvedValue(makeResponse({}, 422));
+
+      await expect(provider.hangupCall({ providerCallId: 'CA999' })).rejects.toThrow('Twilio hangup failed: 422');
+    });
+
     it('should POST Status=completed to /Accounts/{sid}/Calls/{callSid}.json', async () => {
       fetchMock.mockResolvedValue(makeResponse({}));
 
