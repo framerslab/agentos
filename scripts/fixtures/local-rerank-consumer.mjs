@@ -60,11 +60,12 @@ test('a full queue rejects at once, and an expired waiting call frees its slot',
   try {
     await provider.initialize();
     const active = run('slow', 2500);
-    const queued = assert.rejects(run('short', 100), { name: 'TimeoutError' });
+    const queued = run('short', 100);
+    void queued.catch(() => undefined);
     const started = performance.now();
     await assert.rejects(run('short', 2500), { name: 'TimeoutError' });
     assert.ok(performance.now() - started < 90, 'overflow must settle without waiting for a slot');
-    await queued;
+    await assert.rejects(queued, { name: 'TimeoutError' });
     const replacement = run('short', 2500);
     assert.deepEqual((await replacement).results.map(({ id }) => id), ['second', 'first']);
     await active;

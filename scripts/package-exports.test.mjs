@@ -178,10 +178,13 @@ test('the local reranker runs off-thread from the packed package', { skip: !proc
     writeFileSync(resolve(stub, 'package.json'), JSON.stringify({ type: 'module', exports: './index.mjs' }));
     copyFileSync(resolve(here, 'fixtures/local-rerank-transformers.mjs'), resolve(stub, 'index.mjs'));
     copyFileSync(resolve(here, 'fixtures/local-rerank-consumer.mjs'), resolve(work, 'consumer.mjs'));
-    execFileSync(process.execPath, ['--test', 'consumer.mjs'], {
-      cwd: work, stdio: 'inherit', timeout: 15000,
-      env: { ...process.env, RERANK_LOADS: resolve(work, 'loads.jsonl') },
+    // Start an independent test runner. A nested runner skips its files when it inherits NODE_TEST_CONTEXT.
+    const env = { ...process.env, RERANK_LOADS: resolve(work, 'loads.jsonl') };
+    delete env.NODE_TEST_CONTEXT;
+    const output = execFileSync(process.execPath, ['--test', '--test-reporter=tap', 'consumer.mjs'], {
+      cwd: work, encoding: 'utf8', timeout: 15000, env,
     });
+    assert.match(output, /^# pass 3$/m);
   } finally {
     rmSync(work, { recursive: true, force: true });
   }
