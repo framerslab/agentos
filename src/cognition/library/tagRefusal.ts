@@ -35,11 +35,18 @@ const REFUSALS: readonly (readonly [TagRefusal, readonly string[]])[] = [
     'prison sentence', 'incarceration',
   ]],
   ['genetics', ['genetic', 'genetics', 'genetic test', 'dna', 'genome', 'hereditary', 'brca', 'brca1', 'brca2']],
-  ['personal', ['husband', 'wife', 'spouse', 'gay', 'lesbian', 'bisexual', 'sexual orientation', 'gender identity']],
+  ['personal', ['husband', 'wife', 'wives', 'spouse', 'gay', 'lesbian', 'bisexual', 'sexual orientation', 'gender identity']],
 ];
 
+function termKeys(term: string): string[] {
+  const plural = /[^aeiou]y$/u.test(term)
+    ? term.slice(0, -1) + 'ies'
+    : term + (/(?:s|x|ch|sh|z)$/u.test(term) ? 'es' : 's');
+  return [term, plural].map((form) => lexicalTokens(form).map(stemWord).join(''));
+}
+
 const TERM_KEYS = new Map<string, TagRefusal>(
-  REFUSALS.flatMap(([reason, terms]) => terms.map((term) => [lexicalTokens(term).map(stemWord).join(''), reason] as const)),
+  REFUSALS.flatMap(([reason, terms]) => terms.flatMap((term) => termKeys(term).map((key) => [key, reason] as const))),
 );
 
 // Space-separated capitalized words can mark a name. Common particles and middle initials can join them.
