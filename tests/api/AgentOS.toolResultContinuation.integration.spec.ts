@@ -1767,45 +1767,133 @@ describe('AgentOS tool-result continuations', () => {
     expect(messages.findIndex((m) => m.role === 'tool' && m.tool_call_id === WRITE_CALL.id)).toBeLessThan(replyAt);
   });
 
-  it('a new turn that starts while a resume continues the pause leaves the pause to the resume, so its call is answered once', async () => {
-    const rt = await runtime('conv-turn-during-resume');
-    const host = hostToolGmi();
-    const { request, saved } = await rt.pauseOnRead(host);
-    // the resume waits while it closes the stream the pause was saved on, and the conversation's next turn runs meanwhile
-    const streamingManager = (rt.agentos as any).streamingManager;
-    const closeStream = streamingManager.closeStream.bind(streamingManager);
-    let closing!: () => void;
-    const closeStarted = new Promise<void>((resolve) => {
-      closing = resolve;
-    });
-    let release!: () => void;
-    const released = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    vi.spyOn(streamingManager, 'closeStream').mockImplementation(async (...args: unknown[]) => {
-      const [streamId, reason] = args as [string, string | undefined];
-      if (streamId === request.streamId) {
-        closing();
-        await released;
+  it.each(['stream', 'resume'] as const)(
+    'refuses a same-conversation turn during a %s continuation before acquiring its GMI or recording it',
+    async (mode) => {
+      const rt = await runtime(`conv-turn-during-${mode}`);
+      const host = hostToolGmi({ isFinal: true, responseText: TEXTS.done });
+      const { request, saved } = await rt.pauseOnRead(host);
+      let started!: () => void;
+      const continuingStarted = new Promise<void>((resolve) => {
+        started = resolve;
+      });
+      let release!: () => void;
+      const released = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      if (mode === 'resume') {
+        // The resume has taken the pause when it closes the old stream.
+        const streamingManager = (rt.agentos as any).streamingManager;
+        const closeStream = streamingManager.closeStream.bind(streamingManager);
+        vi.spyOn(streamingManager, 'closeStream').mockImplementation(async (...args: unknown[]) => {
+          if (args[0] === request.streamId) {
+            started();
+            await released;
+          }
+          return closeStream(...args);
+        });
+      } else {
+        host.handleToolResult.mockImplementationOnce(async () => {
+          started();
+          await released;
+          return { isFinal: true, responseText: TEXTS.done };
+        });
       }
-      return closeStream(streamId, reason);
-    });
+      const continuing = collectWithin(
+        mode === 'resume'
+          ? rt.agentos.resumeExternalToolRequest(saved, [READ_RESULT])
+          : rt.agentos.handleToolResults(request.streamId, [READ_RESULT]),
+        'the continuation',
+      );
+      const nextInput = { ...rt.input, textInput: TEXTS.question4 };
+      let continued: AgentOSResponse[];
+      try {
+        await Promise.race([continuingStarted, continuing.then(() => {
+          throw new Error('The continuation ended before reaching the test barrier.');
+        })]);
+        const acquisition = vi.mocked(GMIManager.prototype.getOrCreateGMIForSession);
+        const acquisitions = acquisition.mock.calls.length;
+        await expect(collect(rt.agentos.processRequest(nextInput))).rejects.toMatchObject({
+          code: 'SYS_INVALID_STATE',
+          message: expect.stringMatching(/retry.*stream ends/i),
+        });
+        expect(acquisition).toHaveBeenCalledTimes(acquisitions);
+      } finally {
+        release();
+        continued = await continuing;
+      }
 
-    const resuming = collect(rt.agentos.resumeExternalToolRequest(saved, [READ_RESULT]));
-    await closeStarted;
-    const { gmi } = await rt.shippedGmi([{ text: 'Standup moved to 10:00.' }]);
-    rt.useGmi(gmi);
-    const next = await collect(rt.agentos.processRequest({ ...rt.input, textInput: 'When is the standup?' }));
-    release();
-    const resumed = await resuming;
+      expect((continued.at(-1) as AgentOSFinalResponseChunk).finalResponseText).toBe(TEXTS.done);
+      expect(host.handleToolResult).toHaveBeenCalledTimes(1);
+      expect(rt.context.getAllMessages()).toMatchObject([
+        { role: 'user', content: rt.input.textInput },
+        { role: 'assistant', tool_calls: [{ id: READ_CALL.id }] },
+        { role: 'tool', tool_call_id: READ_CALL.id, content: READ_RESULT.toolOutput },
+        { role: 'assistant', content: TEXTS.done },
+      ]);
 
-    expect((next.at(-1) as AgentOSFinalResponseChunk).finalResponseText).toBe('Standup moved to 10:00.');
-    expect(resumed.at(-1)?.type).toBe(AgentOSResponseChunkType.FINAL_RESPONSE);
-    expect(host.handleToolResult).toHaveBeenCalledTimes(1);
-    // the resume took the pause before the turn started, so the turn ended no pause: the call's one answer is its result
-    const answers = answersOf(rt.context, READ_CALL.id);
-    expect(answers).toHaveLength(1);
-    expect(answers[0]?.content).toBe(READ_RESULT.toolOutput);
+      rt.useGmi(replyGmi({ isFinal: true, responseText: TEXTS.reply4 }));
+      const retried = await collect(rt.agentos.processRequest(nextInput));
+      expect((retried.at(-1) as AgentOSFinalResponseChunk).finalResponseText).toBe(TEXTS.reply4);
+    },
+  );
+
+  it('runs a turn on a different conversation while a continuation is open', async () => {
+    const rt = await runtime('conv-continuing');
+    const { request } = await rt.pauseOnRead(hostToolGmi({ isFinal: true, responseText: TEXTS.done }));
+    const continuation = rt.agentos.handleToolResults(request.streamId, [READ_RESULT]);
+    try {
+      const first = await continuation.next();
+      expect(first.done).toBe(false);
+
+      const other = new ConversationContext('conv-other', {});
+      other.setMetadata('userId', rt.input.userId);
+      vi.mocked(GMIManager.prototype.getOrCreateGMIForSession).mockResolvedValueOnce({
+        conversationContext: other,
+        gmi: replyGmi({ isFinal: true, responseText: TEXTS.reply4 }) as unknown as GMI,
+      });
+      const next = await collect(rt.agentos.processRequest({
+        ...rt.input,
+        conversationId: other.sessionId,
+        textInput: TEXTS.question4,
+      }));
+      expect((next.at(-1) as AgentOSFinalResponseChunk).finalResponseText).toBe(TEXTS.reply4);
+    } finally {
+      await collect(continuation);
+    }
+  });
+
+  it('runs a new turn after the tool-result continuation ends with an error', async () => {
+    const rt = await runtime('conv-after-continuation-error');
+    const host = hostToolGmi();
+    const { request } = await rt.pauseOnRead(host);
+    host.handleToolResult.mockRejectedValueOnce(new Error('The continuation failed.'));
+
+    const continued = await collectWithin(rt.agentos.handleToolResults(request.streamId, [READ_RESULT]), 'the failed continuation');
+    expect(continued.at(-1)?.type).toBe(AgentOSResponseChunkType.ERROR);
+
+    rt.useGmi(replyGmi({ isFinal: true, responseText: TEXTS.reply4 }));
+    const next = await collect(rt.agentos.processRequest({ ...rt.input, textInput: TEXTS.question4 }));
+    expect((next.at(-1) as AgentOSFinalResponseChunk).finalResponseText).toBe(TEXTS.reply4);
+  });
+
+  it('runs a new turn after the reader leaves a continuation stream early', async () => {
+    const rt = await runtime('conv-after-abandoned-continuation');
+    const { request } = await rt.pauseOnRead(
+      hostToolGmi({ isFinal: false, responseText: 'I need to write the file.', toolCalls: [WRITE_CALL] }),
+    );
+    const continuation = rt.agentos.handleToolResults(request.streamId, [READ_RESULT]);
+    try {
+      const first = await continuation.next();
+      expect(first.done).toBe(false);
+      expect(await rt.pending()).toMatchObject({ toolCalls: [WRITE_CALL] });
+    } finally {
+      await continuation.return();
+    }
+
+    rt.useGmi(replyGmi({ isFinal: true, responseText: TEXTS.reply4 }));
+    const next = await collect(rt.agentos.processRequest({ ...rt.input, textInput: TEXTS.question4 }));
+    expect((next.at(-1) as AgentOSFinalResponseChunk).finalResponseText).toBe(TEXTS.reply4);
   });
 
   it('a continuation whose taken pause the store refuses to save ends with an error before the GMI takes the results', async () => {
