@@ -260,6 +260,23 @@ describe("a manager's layout", () => {
     }
   });
 
+  it('keeps the layout it was built with when the host changes its config object, through a budget-only update too', async () => {
+    const mem = await memoryWith({ layout: 'records' }, new WordHashEmbedder());
+    try {
+      await plant(mem, 't1', 'The harbor ferry ticket said <b>pier 4</b> for the morning crossing.');
+      mem.manager.getConfig().recall!.layout = 'note';
+      const changed = await mem.manager.assembleForPrompt('which pier does the harbor ferry leave from', 1600, NEUTRAL, { scopes: U1 });
+      expect(changed.contextText).not.toContain(PREAMBLE_HEADING);
+      expect(changed.contextText).toContain('‹b›pier 4‹/b›');
+      await mem.manager.applyRecallConfig!({ budget: { totalTokens: 1200 } });
+      const updated = await mem.manager.assembleForPrompt('which pier does the harbor ferry leave from', 1600, NEUTRAL, { scopes: U1 });
+      expect(updated.contextText).not.toContain(PREAMBLE_HEADING);
+      expect((mem.manager as unknown as { getMemoryLayout?: () => string }).getMemoryLayout?.()).toBe('records');
+    } finally {
+      await mem.close();
+    }
+  });
+
   it('is fixed once the manager is built: applyRecallConfig refuses another layout and keeps the one it had', async () => {
     const mem = await memoryWith(undefined, new WordHashEmbedder());
     try {
