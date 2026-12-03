@@ -6,6 +6,7 @@ import type { LocalCrossEncoderConfig } from './LocalCrossEncoderReranker.js';
 
 /** Delay before another call may start a replacement for a failed worker. @internal */
 export const LOCAL_RERANK_BACKOFF_MS = 60_000;
+const WORKER_SHUTDOWN_GRACE_MS = 1_000;
 
 /** Cache settings that can be copied to the worker's Transformers.js module. @internal */
 export type LocalRerankCacheSettings = Record<string, string | boolean | undefined>;
@@ -46,7 +47,10 @@ export class LocalRerankWorkerError extends Error {
   }
 }
 
-const timeout = (): DOMException => new DOMException('Local cross-encoder request timed out', 'TimeoutError');
+/** A deadline or queue overflow on the local inference path. @internal */
+export function localRerankTimeout(): DOMException {
+  return new DOMException('Local cross-encoder request timed out', 'TimeoutError');
+}
 
 interface Request {
   message: LocalRerankWorkerRequest;
@@ -105,7 +109,8 @@ export class LocalRerankWorkerClient {
     signal?: AbortSignal,
   ): Promise<LocalRerankWorkerScores> {
     if (signal?.aborted) return Promise.reject(signal.reason);
-    if (this.active && this.waiting.length >= bound) return Promise.reject(timeout());
+    if (timeoutMs !== undefined && timeoutMs <= 0) return Promise.reject(localRerankTimeout());
+    if (this.active && this.waiting.length >= bound) return Promise.reject(localRerankTimeout());
 
     return new Promise((resolve, reject) => {
       let timer: ReturnType<typeof setTimeout> | undefined;
@@ -130,7 +135,7 @@ export class LocalRerankWorkerClient {
       const abort = (): void => cancel(signal?.reason);
       signal?.addEventListener('abort', abort, { once: true });
       if (timeoutMs !== undefined) {
-        timer = setTimeout(() => cancel(timeout()), Math.max(1, Math.min(timeoutMs, 2_147_483_647)));
+        timer = setTimeout(() => cancel(localRerankTimeout()), Math.max(1, Math.min(timeoutMs, 2_147_483_647)));
       }
       this.waiting.push(request);
       this.dispatch();
@@ -257,7 +262,12 @@ export class LocalRerankWorkerClient {
     this.startup = undefined;
     if (worker?.pid && worker.exitCode === null && worker.signalCode === null) {
       const exited = new Promise<void>((resolve) => {
-        worker.once('exit', () => resolve());
+        // A failed tokenizer load can leave a model download pending during cleanup.
+        const grace = setTimeout(() => worker.kill('SIGKILL'), WORKER_SHUTDOWN_GRACE_MS);
+        worker.once('exit', () => {
+          clearTimeout(grace);
+          resolve();
+        });
         worker.ref();
         worker.channel?.ref();
         // Let ONNX and other native dependencies release resources before the worker exits.

@@ -15,6 +15,7 @@ import type {
 import { importOptional } from '../../../../core/utils/importOptional.js';
 import {
   acquireLocalRerankWorker,
+  localRerankTimeout,
   type LocalRerankCacheSettings,
   type LocalRerankWorkerClient,
 } from './localRerankWorkerClient.js';
@@ -842,6 +843,34 @@ const CACHE_SETTINGS = [
   'useFSCache', 'useFS', 'remoteHost', 'remotePathTemplate',
 ] as const;
 
+/** Wait for the shared session without holding an expired request until the import finishes. */
+async function waitForLocalRerankSession(
+  session: Promise<LocalRerankWorkerClient>,
+  timeoutMs: number | undefined,
+  signal?: AbortSignal,
+): Promise<LocalRerankWorkerClient> {
+  if (timeoutMs === undefined && !signal) return session;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let abort: (() => void) | undefined;
+  try {
+    return await new Promise<LocalRerankWorkerClient>((resolve, reject) => {
+      session.then(resolve, reject);
+      abort = () => reject(signal?.reason);
+      if (signal?.aborted) {
+        abort();
+        return;
+      }
+      signal?.addEventListener('abort', abort, { once: true });
+      if (timeoutMs !== undefined) {
+        timer = setTimeout(() => reject(localRerankTimeout()), Math.max(1, Math.min(timeoutMs, 2_147_483_647)));
+      }
+    });
+  } finally {
+    if (abort) signal?.removeEventListener('abort', abort);
+    if (timer) clearTimeout(timer);
+  }
+}
+
 /** A local cross-encoder. On Node the model and its inference run in a shared worker process. */
 export class LocalCrossEncoderReranker extends LocalCrossEncoderSession {
   private readonly runInWorker: boolean;
@@ -885,11 +914,13 @@ export class LocalCrossEncoderReranker extends LocalCrossEncoderSession {
   /** Score documents, keeping their metadata on the calling thread. */
   public override async rerank(input: RerankerInput, config: RerankerRequestConfig): Promise<RerankerOutput> {
     if (!this.runInWorker) return super.rerank(input, config);
+    const started = performance.now();
+    const timeoutMs = config.timeoutMs ?? this.config.defaultTimeoutMs;
+    config.signal?.throwIfAborted();
+    if (timeoutMs !== undefined && timeoutMs <= 0) throw localRerankTimeout();
     const modelId = config.modelId || this.config.defaultModelId!;
     const current = this.current ??= { modelId, session: this.acquire(modelId) };
-    const started = performance.now();
-    const session = await current.session;
-    const timeoutMs = config.timeoutMs ?? this.config.defaultTimeoutMs;
+    const session = await waitForLocalRerankSession(current.session, timeoutMs, config.signal);
     const result = await session.rerank(
       { query: input.query, texts: input.documents.map(({ content }) => content), topN: config.topN },
       this.maxQueuedPasses,
@@ -901,7 +932,10 @@ export class LocalCrossEncoderReranker extends LocalCrossEncoderSession {
         const { id, content, originalScore, metadata } = input.documents[index];
         return { id, content, originalScore, metadata, relevanceScore };
       }),
-      diagnostics: result.diagnostics,
+      diagnostics: result.diagnostics && {
+        ...result.diagnostics,
+        latencyMs: Math.round(performance.now() - started),
+      },
     };
   }
 
