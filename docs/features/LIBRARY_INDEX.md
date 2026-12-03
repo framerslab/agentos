@@ -53,6 +53,8 @@ Both library entries export `findTagQuotes(text, quotes)`, `tagLabelHeld(label, 
 
 Both entries also export `tagLanguageOf(text)`, which returns the detector's top language code or `und` for undetermined text.
 
+`refusalOf(label, evidence)` and the `TagRefusal` type are available from both entries. Pass the source evidence with a proposed new label to check it against the sensitive-topic list and names in the evidence.
+
 ## Sources
 
 A source is an id unique in the collection (`session:<id>`, `document:<id>`), a kind, a tenant, the access groups that may see it, an optional folder, tags and title, metadata copied onto every passage, and its passages.
