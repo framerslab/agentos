@@ -227,6 +227,8 @@ export interface CallRecord {
   createdAt: number;
   /** Unix timestamp (ms) when the call reached a terminal state. */
   endedAt?: number;
+  /** The manager ended the call and still needs the carrier to accept its hangup command. */
+  pendingCarrierHangup?: true;
   /** Error message if state is 'error' or 'failed'. */
   errorMessage?: string;
   /** Provider-specific metadata. */

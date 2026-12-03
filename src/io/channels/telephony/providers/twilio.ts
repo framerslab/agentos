@@ -425,7 +425,7 @@ export class TwilioVoiceProvider implements IVoiceCallProvider {
   async hangupCall(input: HangupCallInput): Promise<void> {
     const url = `${this.baseUrl}/Accounts/${this.config.accountSid}/Calls/${input.providerCallId}.json`;
 
-    await this.fetch(url, {
+    const response = await this.fetch(url, {
       method: 'POST',
       headers: {
         Authorization: this.authHeader,
@@ -433,6 +433,7 @@ export class TwilioVoiceProvider implements IVoiceCallProvider {
       },
       body: 'Status=completed',
     });
+    if (!response.ok) throw new Error(`Twilio hangup failed: ${response.status}`);
   }
 
   /** Speaks text using escaped TwiML; raw interpolation is an explicit compatibility option. */
