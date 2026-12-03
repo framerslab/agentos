@@ -69,7 +69,8 @@ export interface LocalCrossEncoderConfig extends RerankerProviderConfig {
    */
   maxSequenceLength?: number;
   /**
-   * Pairs scored in one forward pass of the model.
+   * Maximum pairs scored in one forward pass. Pairs with very different
+   * token lengths go in separate passes.
    * Default: 32
    */
   batchSize?: number;
@@ -377,11 +378,11 @@ interface LoadedCrossEncoder {
  * so the page's bundler takes the package in; the provider then uses only
  * that, and reads 2.x from 3.x by the module's `env.version`.
  *
- * Each batch of up to `batchSize` documents is tokenized as (query,
- * document) pairs, padded and truncated to `maxSequenceLength`, and scored in
- * one forward pass. With `pieceMaxChars`, a long document is split into
- * pieces, every piece is a pair in those batches, and the document scores its
- * best piece's score. A model with one logit (the `cross-encoder/*` and
+ * The reranker takes up to `batchSize` (query, document) pairs at a time and
+ * groups them by truncated token length. Each group is padded to its own
+ * longest pair and scored in one forward pass. With `pieceMaxChars`, a long
+ * document is split into pieces, every piece is a pair, and the document
+ * scores its best piece's score. A model with one logit (the `cross-encoder/*` and
  * `BAAI/bge-reranker-*` models) scores a pair with the sigmoid of that
  * logit; a model with two or more logits scores it with the softmax
  * probability of its relevant class (a label `LABEL_1`, `POSITIVE`,
@@ -670,6 +671,36 @@ export class LocalCrossEncoderSession implements IRerankerProvider {
     return [...LOCAL_RERANKER_MODELS];
   }
 
+  /** Group a window of pairs by truncated token length, with indices in that window. */
+  private groupByTokenLength(loaded: LoadedCrossEncoder, query: string, texts: string[]): number[][] {
+    const indices = texts.map((_, index) => index);
+    // An injected tokenizer can supply only the callable interface used for scoring.
+    if (texts.length < 2 || typeof loaded.tokenizer.encode !== 'function') return [indices];
+    const inputIds: unknown = loaded.tokenizer(new Array(texts.length).fill(query), {
+      text_pair: texts,
+      padding: false,
+      truncation: true,
+      max_length: this.config.maxSequenceLength,
+      return_tensor: false,
+    })?.input_ids;
+    if (!Array.isArray(inputIds) || inputIds.length !== texts.length || !inputIds.every(Array.isArray)) return [indices];
+
+    const lengths = inputIds.map((ids) => ids.length);
+    indices.sort((a, b) => lengths[a] - lengths[b]);
+    const groups: number[][] = [];
+    let group: number[] = [];
+    for (const index of indices) {
+      // Split at a twofold difference in length so nearby lengths can still share a pass.
+      if (group.length > 0 && lengths[index] >= 2 * Math.max(1, lengths[group[0]])) {
+        groups.push(group);
+        group = [];
+      }
+      group.push(index);
+    }
+    groups.push(group);
+    return groups;
+  }
+
   /** Scores for one batch of documents: one forward pass over the (query, document) pairs. */
   private async scoreBatch(loaded: LoadedCrossEncoder, query: string, documents: string[]): Promise<number[]> {
     // Transformers.js takes the second text of each pair as the `text_pair` option.
@@ -756,16 +787,19 @@ export class LocalCrossEncoderSession implements IRerankerProvider {
     const scores: number[] = new Array(input.documents.length).fill(Number.NEGATIVE_INFINITY);
     let forwardPasses = 0;
     let pairsScored = 0;
-    // The batch being filled: pair k's text and the index of its document. Pairs are made as batches fill,
+    // The window being filled: pair k's text and the index of its document. Pairs are made as windows fill,
     // so a long document's pieces never all sit in memory with every other document's.
     let texts: string[] = [];
     let owners: number[] = [];
     const scorePending = async (): Promise<void> => {
-      const batchScores = await this.scoreBatch(loaded, input.query, texts);
-      batchScores.forEach((score, j) => {
-        if (score > scores[owners[j]]) scores[owners[j]] = score;
-      });
-      forwardPasses++;
+      for (const group of this.groupByTokenLength(loaded, input.query, texts)) {
+        const batchScores = await this.scoreBatch(loaded, input.query, group.map((index) => texts[index]));
+        batchScores.forEach((score, j) => {
+          const owner = owners[group[j]];
+          if (score > scores[owner]) scores[owner] = score;
+        });
+        forwardPasses++;
+      }
       pairsScored += texts.length;
       texts = [];
       owners = [];
