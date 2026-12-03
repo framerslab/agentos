@@ -242,6 +242,64 @@ describe('a carrier-profile Telnyx notify call hung up after its message', () =>
     }
   });
 
+  it.each([
+    { failure: 'HTTP 422', respond: () => new Response(null, { status: 422 }), error: 'Telnyx hangup failed: 422' },
+    { failure: 'fetch rejection', respond: () => { throw new Error('carrier unreachable'); }, error: 'carrier unreachable' },
+  ])('retries a pending hangup after $failure when a signed call.speak.ended is redelivered', async ({ respond, error }) => {
+    const first = setUp();
+    const second = setUp();
+    const store = new InMemoryTelephonyCallStore();
+    try {
+      const call = await first.manager.initiateCall({ toNumber: '+15550000002', mode: 'notify', message: MESSAGE });
+      const readCall = () => store.withProvider('telnyx', (tx) => tx.get(call.callId));
+      await first.manager.persistCall(call.callId, store);
+      await first.manager.processWebhookDurable('telnyx', signedEvent('call.answered', 'evt-answered'), store);
+      await vi.waitFor(() => expect(actions(first.fetchMock)).toEqual(['speak']));
+      const spoken = signedEvent('call.speak.ended', 'evt-speak-ended', { client_state: commands(first.fetchMock)[0]?.body.client_state, status: 'completed' });
+      let recordAtHangup: Awaited<ReturnType<typeof readCall>>;
+      first.fetchMock.mockImplementationOnce(async () => {
+        recordAtHangup = await readCall();
+        return respond();
+      });
+
+      await expect(first.manager.processWebhookDurable('telnyx', spoken, store)).rejects.toThrow(error);
+      expect(recordAtHangup).toMatchObject({ state: 'hangup-bot', pendingCarrierHangup: true });
+      expect(actions(first.fetchMock)).toEqual(['speak', 'hangup']);
+      expect(await readCall()).toMatchObject({ state: 'hangup-bot', pendingCarrierHangup: true });
+      expect(first.manager.getCall(call.callId)).toMatchObject({ state: 'hangup-bot', pendingCarrierHangup: true });
+      first.manager.dispose();
+
+      expect(await second.manager.processWebhookDurable('telnyx', spoken, store)).toEqual({ accepted: true, applied: 0 });
+      expect(actions(second.fetchMock)).toEqual(['hangup']);
+      expect(await readCall()).not.toHaveProperty('pendingCarrierHangup');
+      expect(second.manager.getCall(call.callId)).not.toHaveProperty('pendingCarrierHangup');
+      await second.manager.processWebhookDurable('telnyx', spoken, store);
+      expect(actions(second.fetchMock)).toEqual(['hangup']);
+    } finally {
+      first.manager.dispose();
+      second.manager.dispose();
+    }
+  });
+
+  it('reports a refused hangupCall and lets the host retry it by call ID', async () => {
+    const { manager, fetchMock } = setUp();
+    const store = new InMemoryTelephonyCallStore();
+    try {
+      const call = await manager.initiateCall({ toNumber: '+15550000002', mode: 'notify', message: MESSAGE });
+      const readCall = () => store.withProvider('telnyx', (tx) => tx.get(call.callId));
+      await manager.persistCall(call.callId, store);
+      fetchMock.mockResolvedValueOnce(new Response(null, { status: 422 }));
+
+      await expect(manager.hangupCall(call.callId)).rejects.toThrow('Telnyx hangup failed: 422');
+      expect(await readCall()).toMatchObject({ state: 'hangup-bot', pendingCarrierHangup: true });
+      await manager.hangupCall(call.callId);
+      expect(actions(fetchMock)).toEqual(['hangup', 'hangup']);
+      expect(await readCall()).not.toHaveProperty('pendingCarrierHangup');
+    } finally {
+      manager.dispose();
+    }
+  });
+
   it('hangs up on a call.speak.ended redelivered to another manager when the first hangup did not commit', async () => {
     const store = new InMemoryTelephonyCallStore();
     // Fails one transaction, the way a worker that stopped leaves it uncommitted.
@@ -395,23 +453,21 @@ describe('a carrier-profile Telnyx notify call hung up after its message', () =>
     }
   });
 
-  it('writes a hangup Telnyx refuses to the console, and the call stays ended hangup-bot', async () => {
+  it('leaves a refused hangup from processWebhook pending on the ended call', async () => {
     const { manager, fetchMock } = setUp({ eventHandling: 'carrier' });
     const respond = fetchMock.getMockImplementation();
     fetchMock.mockImplementation(async (input, init) => (String(input).endsWith('/actions/hangup')
       ? new Response(JSON.stringify({ errors: [{ title: 'Command refused' }] }), { status: 422, headers: { 'Content-Type': 'application/json' } })
       : respond!(input, init)));
-    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => undefined);
     try {
       const call = await manager.initiateCall({ toNumber: '+15550000002', mode: 'notify', message: MESSAGE });
       manager.processWebhook('telnyx', signedEvent('call.answered', 'evt-answered'));
       await vi.waitFor(() => expect(actions(fetchMock)).toEqual(['speak']));
       manager.processWebhook('telnyx', signedEvent('call.speak.ended', 'evt-speak-ended', { client_state: commands(fetchMock)[0]?.body.client_state, status: 'completed' }));
-      await vi.waitFor(() => expect(consoleError).toHaveBeenCalledWith('[CallManager] Hangup failed:', expect.objectContaining({ message: 'Telnyx hangup failed: 422' })));
+      await settle();
       expect(actions(fetchMock)).toEqual(['speak', 'hangup']);
-      expect(manager.getCall(call.callId)?.state).toBe('hangup-bot');
+      expect(manager.getCall(call.callId)).toMatchObject({ state: 'hangup-bot', pendingCarrierHangup: true });
     } finally {
-      consoleError.mockRestore();
       manager.dispose();
     }
   });
