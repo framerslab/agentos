@@ -245,7 +245,7 @@ function buildToolCallChunkMetadata(
   return metadata;
 }
 
-/** What AgentOS hands a turn, a continuation or a resumed turn from its output guardrails. */
+/** Guardrail and lifecycle options for turns and continuations. */
 export interface AgentOSOrchestratorGuards {
   /**
    * Judges the calls the GMI runs itself before any call of their model step runs: each call alone as a
@@ -260,6 +260,8 @@ export interface AgentOSOrchestratorGuards {
    * the caller retried) leaves the newer reservation to the retry. Read by `orchestrateTurn` alone.
    */
   spendAttempt?: number;
+  /** Called synchronously when a continuation or resume takes its pause. */
+  onContinuationTaken?: (conversationId: string) => void;
 }
 
 type ResolvedAgentOSOrchestratorConfig = Required<
@@ -622,7 +624,14 @@ export class AgentOSOrchestrator {
 
     const run = async () => {
       try {
-        await this.toolResultHandler.resumeToolResultsInternal(agentOSStreamId, pendingRequest, toolResults, options, guards.toolCallGate);
+        await this.toolResultHandler.resumeToolResultsInternal(
+          agentOSStreamId,
+          pendingRequest,
+          toolResults,
+          options,
+          guards.toolCallGate,
+          guards.onContinuationTaken
+        );
       } finally {
         releasePause();
       }
@@ -1331,7 +1340,12 @@ export class AgentOSOrchestrator {
     guards: AgentOSOrchestratorGuards = {}
   ): Promise<void> {
     this.ensureInitialized();
-    return this.toolResultHandler.orchestrateToolResults(agentOSStreamId, toolResults, guards.toolCallGate);
+    return this.toolResultHandler.orchestrateToolResults(
+      agentOSStreamId,
+      toolResults,
+      guards.toolCallGate,
+      guards.onContinuationTaken
+    );
   }
 
   // processGMIOutput, transformAndPushGMIChunk, constructGMITurnInput, and

@@ -606,7 +606,8 @@ describe('AgentOS memory tool auto-registration', () => {
       ],
       {
         organizationId: 'org-resume',
-      }
+      },
+      expect.objectContaining({ onContinuationTaken: expect.any(Function) })
     );
     expect(chunks.map((chunk) => chunk.type)).toEqual([
       AgentOSResponseChunkType.TEXT_DELTA,

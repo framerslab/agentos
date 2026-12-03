@@ -926,6 +926,7 @@ export interface AgentOSRuntimeSnapshot {
  */
 export class AgentOS implements IAgentOS {
   private initialized: boolean = false;
+  private readonly runningContinuations = new Map<string, Set<symbol>>();
   private config!: Readonly<AgentOSConfig>;
   private selfImprovementManager!: SelfImprovementSessionManager;
 
@@ -2153,13 +2154,24 @@ export class AgentOS implements IAgentOS {
    * that yields response chunks. The generator completes when the interaction is finalized
    * or a terminal error occurs.
    * @throws {AgentOSServiceError} If a critical error occurs during setup or if the
-   * service is not initialized. Errors during GMI processing are typically yielded as
-   * `AgentOSErrorChunk`s.
+   * service is not initialized, or a tool-result continuation or resume has an open stream
+   * for the conversation (`SYS_INVALID_STATE`). Errors during GMI processing are typically
+   * yielded as `AgentOSErrorChunk`s.
    */
   public async *processRequest(
     input: AgentOSInput
   ): AsyncGenerator<AgentOSResponse, void, undefined> {
     this.ensureInitialized();
+    // Match the GMI manager's conversation ID when the caller omits one.
+    const conversationId = input.conversationId || input.sessionId;
+    if (this.runningContinuations.has(conversationId)) {
+      throw new AgentOSServiceError(
+        'A tool-result continuation is running for this conversation. Retry once its stream ends.',
+        GMIErrorCode.INVALID_STATE,
+        undefined,
+        'AgentOS.processRequest'
+      );
+    }
     // Authentication and detailed authorization would typically happen here or be delegated.
     // For example:
     // if (!await this.authService.isUserAuthenticated(input.sessionId, input.userId)) {
@@ -2551,6 +2563,20 @@ export class AgentOS implements IAgentOS {
     ]);
   }
 
+  /** Keeps this continuation's entry until its reader and producer have finished. */
+  private markContinuationRunning(conversationId: string): () => void {
+    const token = Symbol();
+    const active = this.runningContinuations.get(conversationId) ?? new Set<symbol>();
+    active.add(token);
+    this.runningContinuations.set(conversationId, active);
+    return () => {
+      const remaining = this.runningContinuations.get(conversationId);
+      if (remaining?.delete(token) && remaining.size === 0) {
+        this.runningContinuations.delete(conversationId);
+      }
+    };
+  }
+
   public async *handleToolResults(
     streamId: StreamId,
     toolResults: AgentOSToolResultInput[]
@@ -2569,6 +2595,7 @@ export class AgentOS implements IAgentOS {
     const bridge = new AsyncStreamClientBridge(
       `client-toolRes-${streamId.substring(0, 8)}-${toolResults[0]!.toolCallId.substring(0, 8)}`
     );
+    let releaseContinuation: (() => void) | undefined;
 
     try {
       console.log(
@@ -2601,11 +2628,12 @@ export class AgentOS implements IAgentOS {
       // and push new chunks to the StreamingManager for the given streamId. The output guards that evaluate tool
       // calls judge each call the continuation runs itself, before it runs.
       const continuationGate = createToolCallGate(continuationServices, continuationContext);
-      if (continuationGate) {
-        await this.agentOSOrchestrator.orchestrateToolResults(streamId, toolResults, { toolCallGate: continuationGate });
-      } else {
-        await this.agentOSOrchestrator.orchestrateToolResults(streamId, toolResults);
-      }
+      await this.agentOSOrchestrator.orchestrateToolResults(streamId, toolResults, {
+        toolCallGate: continuationGate,
+        onContinuationTaken: (conversationId) => {
+          releaseContinuation = this.markContinuationRunning(conversationId);
+        },
+      });
 
       // Yield new chunks received by our bridge client on the same stream, through the same output guards a turn has
       const continuationKey = identity?.conversationId || identity?.sessionId || streamId;
@@ -2651,20 +2679,17 @@ export class AgentOS implements IAgentOS {
       };
       yield errorChunk;
     } finally {
-      console.log(
-        `AgentOS.handleToolResults: Deregistering bridge client ${bridge.id} from stream ${streamId}.`
-      );
-      const activeStreamIds = await this.streamingManager
-        .getActiveStreamIds()
-        .catch(() => [] as string[]);
-      if (activeStreamIds.includes(streamId)) {
-        await this.streamingManager.deregisterClient(streamId, bridge.id).catch((deregError) => {
-          console.error(
-            `AgentOS.handleToolResults: Error deregistering bridge client ${bridge.id}: ${(deregError as Error).message}`
-          );
-        });
+      try {
+        const activeStreamIds = await this.streamingManager.getActiveStreamIds().catch(() => [] as string[]);
+        if (activeStreamIds.includes(streamId)) {
+          await this.streamingManager.deregisterClient(streamId, bridge.id).catch(() => {
+            this.logger.warn('Failed to deregister tool-result bridge client', { bridgeId: bridge.id, streamId });
+          });
+        }
+      } finally {
+        bridge.forceClose();
+        releaseContinuation?.();
       }
-      bridge.forceClose();
     }
   }
 
@@ -2848,7 +2873,8 @@ export class AgentOS implements IAgentOS {
     this.ensureInitialized();
 
     let streamIdToListen: StreamId | undefined;
-    let shouldDeregisterBridge = false;
+    let registeredBridge = false;
+    let releaseContinuation: (() => void) | undefined;
     const bridge = new AsyncStreamClientBridge(
       `client-resumeToolReq-${pendingRequest.conversationId}-${Date.now()}`
     );
@@ -2869,12 +2895,19 @@ export class AgentOS implements IAgentOS {
       const resumeServices = this.getActiveGuardrailServices();
       // the output guards that evaluate tool calls judge each call the resumed turn runs itself, before it runs
       const resumeGate = createToolCallGate(resumeServices, resumeContext);
-      streamIdToListen = resumeGate
-        ? await this.agentOSOrchestrator.orchestrateResumedToolResults(pendingRequest, toolResults, options, {
-            toolCallGate: resumeGate,
-          })
-        : await this.agentOSOrchestrator.orchestrateResumedToolResults(pendingRequest, toolResults, options);
+      streamIdToListen = await this.agentOSOrchestrator.orchestrateResumedToolResults(
+        pendingRequest,
+        toolResults,
+        options,
+        {
+          toolCallGate: resumeGate,
+          onContinuationTaken: (conversationId) => {
+            releaseContinuation = this.markContinuationRunning(conversationId);
+          },
+        }
+      );
       await this.streamingManager.registerClient(streamIdToListen, bridge);
+      registeredBridge = true;
 
       const guardedResume = wrapOutputGuardrails(resumeServices, resumeContext, bridge.consume(), {
         streamId: streamIdToListen,
@@ -2885,7 +2918,6 @@ export class AgentOS implements IAgentOS {
       for await (const chunk of guardedResume) {
         yield chunk;
         if (isActionableToolCallRequestChunk(chunk)) {
-          shouldDeregisterBridge = true;
           break;
         }
         if (chunk.isFinal && chunk.type !== AgentOSResponseChunkType.ERROR) {
@@ -2922,23 +2954,27 @@ export class AgentOS implements IAgentOS {
       };
       yield errorChunk;
     } finally {
-      if (streamIdToListen && shouldDeregisterBridge) {
-        const activeStreamIds = await this.streamingManager
-          .getActiveStreamIds()
-          .catch(() => [] as string[]);
-        if (activeStreamIds.includes(streamIdToListen)) {
-          await this.streamingManager
-            .deregisterClient(streamIdToListen, bridge.id)
-            .catch((deregError) => {
+      try {
+        if (streamIdToListen && registeredBridge) {
+          const activeStreamIds = await this.streamingManager.getActiveStreamIds().catch(() => [] as string[]);
+          if (activeStreamIds.includes(streamIdToListen)) {
+            await this.streamingManager.deregisterClient(streamIdToListen, bridge.id).catch(() => {
               this.logger.warn('Failed to deregister resume bridge client', {
                 bridgeId: bridge.id,
                 streamId: streamIdToListen,
-                error: (deregError as Error).message,
               });
             });
+          }
+        }
+      } finally {
+        bridge.forceClose();
+        try {
+          // A reader can leave while the background resume still has conversation writes to make.
+          if (streamIdToListen) await this.agentOSOrchestrator.waitForTurnCompletion(streamIdToListen);
+        } finally {
+          releaseContinuation?.();
         }
       }
-      bridge.forceClose();
     }
   }
 
@@ -3074,6 +3110,7 @@ export class AgentOS implements IAgentOS {
       console.error(`${serviceError.name}: ${serviceError.message}`, serviceError.toJSON());
       throw serviceError; // Re-throw to indicate shutdown was problematic.
     } finally {
+      this.runningContinuations.clear();
       this.initialized = false; // Mark as uninitialized regardless of shutdown errors.
     }
   }
