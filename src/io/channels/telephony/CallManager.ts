@@ -72,13 +72,18 @@ export interface CallManagerEvent {
 
 export type CallManagerEventHandler = (event: CallManagerEvent) => void | Promise<void>;
 
+interface HangupTarget {
+  providerCallId: CallRecord['providerCallId'];
+  store?: ITelephonyCallStore;
+}
+
 // ============================================================================
 // CallManager
 // ============================================================================
 
 export class CallManager {
   private readonly activeCalls = new Map<CallId, CallRecord>();
-  private readonly hangupsInFlight = new Map<CallId, Promise<void>>();
+  private readonly hangupsInFlight = new Map<CallId, { target: HangupTarget; completion: Promise<void> }>();
   private readonly providerCallIdMap = new Map<string, CallId>();
   private readonly processedEventIds = new Set<string>();
   private readonly providers = new Map<VoiceProviderName, IVoiceCallProvider>();
@@ -236,19 +241,44 @@ export class CallManager {
    * hangup together before the request. `call:ended` is emitted once, after the first attempt finishes.
    * A refused or failed request rejects the promise and leaves the hangup pending. Calling this method again
    * retries the command on the ended call. The pending flag clears after the carrier accepts the command.
+   * Concurrent requests for the same carrier identity share an attempt. A request for a newly bound leg waits
+   * for the active attempt to finish before asking the carrier to hang up that leg.
    * If the initial end fails to commit, the carrier is still asked and the promise rejects with the store error.
    */
   async hangupCall(callId: CallId): Promise<void> {
     const call = this.activeCalls.get(callId);
     if (!call) return;
     const inFlight = this.hangupsInFlight.get(callId);
-    if (inFlight) return inFlight;
+    if (inFlight) {
+      return call.providerCallId === inFlight.target.providerCallId
+        ? inFlight.completion
+        : this.hangupBoundLeg(callId, inFlight.target, inFlight.completion);
+    }
 
-    const store = this.durableStores.get(callId);
-    const attempt = store ? this.hangupDurable(call, store) : this.hangupLocal(call);
-    this.hangupsInFlight.set(callId, attempt);
+    const target: HangupTarget = { providerCallId: call.providerCallId, store: this.durableStores.get(callId) };
+    const completion = this.finishHangup(call, target);
+    this.hangupsInFlight.set(callId, { target, completion });
+    return completion;
+  }
+
+  private async hangupBoundLeg(callId: CallId, target: HangupTarget, completion: Promise<void>): Promise<void> {
+    const outcome = await completion.then(
+      () => ({ accepted: true } as const),
+      (error: unknown) => ({ accepted: false, error } as const),
+    );
+    if (this.disposed) throw new Error('call manager disposed before the carrier hangup');
+    const current = this.activeCalls.get(callId);
+    if (current && current.providerCallId !== target.providerCallId) {
+      if (current.pendingCarrierHangup) await this.hangupCall(callId);
+    } else if (!outcome.accepted) {
+      throw outcome.error;
+    }
+  }
+
+  private async finishHangup(call: CallRecord, target: HangupTarget): Promise<void> {
     try {
-      await attempt;
+      if (target.store) await this.hangupDurable(call, target.store, target);
+      else await this.hangupLocal(call, target);
     } catch (error) {
       try {
         const { createLogger } = await import('../../../core/logging/loggerFactory.js');
@@ -258,11 +288,11 @@ export class CallManager {
       }
       throw error;
     } finally {
-      this.hangupsInFlight.delete(callId);
+      this.hangupsInFlight.delete(call.callId);
     }
   }
 
-  private async hangupLocal(call: CallRecord): Promise<void> {
+  private async hangupLocal(call: CallRecord, target: HangupTarget): Promise<void> {
     const ended = !TERMINAL_CALL_STATES.has(call.state);
     if (!ended && !call.pendingCarrierHangup) return;
     if (ended) this.markHangupPending(call);
@@ -270,9 +300,13 @@ export class CallManager {
       const providerCallId = call.providerCallId;
       if (call.pendingCarrierHangup && providerCallId) {
         await this.requestCarrierHangup(this.getProvider(call.provider), providerCallId);
-        if (call.providerCallId === providerCallId) delete call.pendingCarrierHangup;
+        // A persistence transaction queued during the request may have installed a stored record.
+        await this.durable(async () => {
+          if (target.store) await this.clearStoredHangup(call, target.store, providerCallId);
+          if (call.providerCallId === providerCallId) delete call.pendingCarrierHangup;
+        });
       }
-      if (!call.pendingCarrierHangup) this.finalizeCall(call);
+      if (!target.store && !call.pendingCarrierHangup) this.finalizeCall(call);
     } finally {
       if (ended) this.emit({ type: 'call:ended', callId: call.callId, call });
     }
@@ -642,6 +676,8 @@ export class CallManager {
    * state. A disposed manager takes no record: a transaction in flight at {@link dispose} commits without refilling it.
    */
   private refreshDurable(call: CallRecord, store: ITelephonyCallStore, committed: TranscriptEntry[]): void {
+    const inFlight = this.hangupsInFlight.get(call.callId);
+    if (inFlight) inFlight.target.store = store;
     if (this.disposed) return;
     const unsaved = (this.unsavedSpeech.get(call.callId) ?? []).filter((entry) => !committed.includes(entry));
     if (unsaved.length) this.unsavedSpeech.set(call.callId, unsaved); else this.unsavedSpeech.delete(call.callId);
@@ -670,7 +706,7 @@ export class CallManager {
    * Commits and refreshes the pending hangup before sending it. The provider is resolved before the commit
    * so disposing the manager during that commit does not cancel the request.
    */
-  private async hangupDurable(call: CallRecord, store: ITelephonyCallStore): Promise<void> {
+  private async hangupDurable(call: CallRecord, store: ITelephonyCallStore, target: HangupTarget): Promise<void> {
     const provider = this.getProvider(call.provider);
     const committed = await this.durable(async () => {
       const result = await store.withProvider(call.provider, async (tx) => {
@@ -686,33 +722,37 @@ export class CallManager {
       // A callback committed ahead of this attempt may have bound the current carrier leg.
       const providerCallId = this.activeCalls.get(call.callId)?.providerCallId ?? call.providerCallId;
       if (providerCallId && !TERMINAL_CALL_STATES.has(call.state)) {
+        target.providerCallId = providerCallId;
         await this.requestCarrierHangup(provider, providerCallId).catch(() => undefined);
       }
       throw error;
     });
     let stored = committed.stored;
     const providerCallId = stored.providerCallId;
+    target.providerCallId = providerCallId;
     try {
       if (stored.pendingCarrierHangup && providerCallId) {
         await this.requestCarrierHangup(provider, providerCallId);
-        stored = await this.durable(async () => {
-          const current = await store.withProvider(call.provider, async (tx) => {
-            const record = await tx.get(call.callId);
-            if (!record) throw new Error('unknown durable call');
-            // An accepted request cancellation does not acknowledge a newly bound call leg.
-            if (record.pendingCarrierHangup && record.providerCallId === providerCallId) {
-              delete record.pendingCarrierHangup;
-              await tx.put(record);
-            }
-            return record;
-          });
-          this.refreshDurable(current, store, []);
-          return current;
-        });
+        stored = await this.durable(() => this.clearStoredHangup(call, store, providerCallId));
       }
     } finally {
       if (committed.ended) this.emit({ type: 'call:ended', callId: call.callId, call: structuredClone(stored) });
     }
+  }
+
+  private async clearStoredHangup(call: CallRecord, store: ITelephonyCallStore, providerCallId: string): Promise<CallRecord> {
+    const current = await store.withProvider(call.provider, async (tx) => {
+      const record = await tx.get(call.callId);
+      if (!record) throw new Error('unknown durable call');
+      // An accepted request cancellation does not acknowledge a newly bound call leg.
+      if (record.pendingCarrierHangup && record.providerCallId === providerCallId) {
+        delete record.pendingCarrierHangup;
+        await tx.put(record);
+      }
+      return record;
+    });
+    this.refreshDurable(current, store, []);
+    return current;
   }
   /**
    * Hands a call that has just reached `answered` to its provider's {@link IVoiceCallProvider.onCallAnswered}, with
