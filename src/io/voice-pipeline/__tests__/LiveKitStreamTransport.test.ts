@@ -1653,6 +1653,63 @@ function arrivingStream({ closable = true }: { closable?: boolean } = {}) {
   };
 }
 
+describe('LiveKitStreamTransport DTMF', () => {
+  it('receives keys from the linked participant, including after switching to a SIP caller', async () => {
+    const room = new FakeRoom();
+    room.addParticipant('page');
+    room.addSipCaller('caller');
+    const { transport } = conventions(room, { participant: 'page' });
+    const onDtmf = vi.fn();
+    transport.on('dtmf', onDtmf);
+    try {
+      await settle();
+      room.pressKey('caller', '9');
+      room.pressKey('page', '0');
+      transport.setParticipant('caller');
+      room.pressKey('page', '8');
+      room.pressKey('caller', '#');
+      expect(onDtmf.mock.calls).toEqual([
+        [{ digit: '0', code: 0, source: 'room' }],
+        [{ digit: '#', code: 11, source: 'room' }],
+      ]);
+    } finally {
+      transport.close();
+      await transport.whenClosed();
+    }
+    room.pressKey('caller', '2');
+    expect(onDtmf).toHaveBeenCalledTimes(2);
+    expect(room.listenerCount('dtmfReceived')).toBe(0);
+  });
+
+  it('publishes each key in order and validates the entire sequence before sending', async () => {
+    const room = new FakeRoom();
+    room.addSipCaller('caller');
+    const { transport } = conventions(room, { participant: 'caller' });
+    try {
+      await expect(transport.sendDtmf('1x')).rejects.toThrow(RangeError);
+      expect(room.localParticipant.publishDtmf).not.toHaveBeenCalled();
+      await transport.sendDtmf('12#');
+      expect(room.localParticipant.publishDtmf.mock.calls).toEqual([[1, '1'], [2, '2'], [11, '#']]);
+    } finally {
+      transport.close();
+      await transport.whenClosed();
+    }
+  });
+
+  it('reports the required peer version when the room cannot publish keys', async () => {
+    const room = new FakeRoom();
+    Object.defineProperty(room.localParticipant, 'publishDtmf', { value: undefined });
+    room.addSipCaller('caller');
+    const { transport } = conventions(room, { participant: 'caller' });
+    try {
+      await expect(transport.sendDtmf('1')).rejects.toThrow('@livekit/rtc-node 1.1.0');
+    } finally {
+      transport.close();
+      await transport.whenClosed();
+    }
+  });
+});
+
 describe("LiveKitStreamTransport follows LiveKit Agents' session conventions", () => {
   beforeEach(() => {
     FakeAudioSource.created.length = 0;
