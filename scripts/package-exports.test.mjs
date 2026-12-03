@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
@@ -159,4 +159,30 @@ test('the per-trait personality directives resolve at the package root', async (
     root.renderPersonalityDirectives({ honesty: 0.95 }).map((d) => [d.trait, d.line !== null]),
     [['honesty', true], ['emotionality', false], ['extraversion', false], ['agreeableness', false], ['conscientiousness', false], ['openness', false]],
   );
+});
+
+test('the local reranker runs off-thread from the packed package', { skip: !process.env.CI, timeout: 60000 }, () => {
+  // Place the unpacked candidate below the checkout so it can resolve dependencies already installed by CI.
+  // Its own node_modules contains only the stand-in for the optional model backend, including inside the worker.
+  const work = mkdtempSync(resolve(pkgRoot, '.local-rerank-consumer-'));
+  try {
+    const packed = JSON.parse(execFileSync('npm', ['pack', '--ignore-scripts', '--json', '--pack-destination', work], {
+      cwd: pkgRoot, encoding: 'utf8',
+    }));
+    assert.equal(packed.length, 1);
+    const installed = resolve(work, 'node_modules/@framers/agentos');
+    mkdirSync(installed, { recursive: true });
+    execFileSync('tar', ['-xzf', resolve(work, packed[0].filename), '--strip-components=1', '-C', installed]);
+    const stub = resolve(installed, 'node_modules/@huggingface/transformers');
+    mkdirSync(stub, { recursive: true });
+    writeFileSync(resolve(stub, 'package.json'), JSON.stringify({ type: 'module', exports: './index.mjs' }));
+    copyFileSync(resolve(here, 'fixtures/local-rerank-transformers.mjs'), resolve(stub, 'index.mjs'));
+    copyFileSync(resolve(here, 'fixtures/local-rerank-consumer.mjs'), resolve(work, 'consumer.mjs'));
+    execFileSync(process.execPath, ['--test', 'consumer.mjs'], {
+      cwd: work, stdio: 'inherit', timeout: 15000,
+      env: { ...process.env, RERANK_LOADS: resolve(work, 'loads.jsonl') },
+    });
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
 });
