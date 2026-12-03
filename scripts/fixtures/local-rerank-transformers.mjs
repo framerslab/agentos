@@ -1,16 +1,38 @@
-import { appendFileSync } from 'node:fs';
+import { appendFileSync, existsSync, rmSync } from 'node:fs';
+import { setTimeout as delay } from 'node:timers/promises';
+
+const fixture = process.env.RERANK_LOADS;
+const coldGate = `${fixture}.import`;
+while (existsSync(coldGate)) await delay(10);
+let holdModel = false;
 
 export const env = { version: '3.0.0' };
 export const AutoTokenizer = {
-  from_pretrained: async () => (_queries, { text_pair }) => text_pair,
+  async from_pretrained(modelId) {
+    const failOnce = `${fixture}.fail-once`;
+    if (modelId === 'fixture/load-fails' && existsSync(failOnce)) {
+      rmSync(failOnce);
+      holdModel = true;
+      throw new Error('fixture tokenizer load failed');
+    }
+    return (_queries, { text_pair }) => text_pair;
+  },
 };
 export const AutoModelForSequenceClassification = {
   async from_pretrained(modelId) {
-    appendFileSync(process.env.RERANK_LOADS, JSON.stringify({ modelId, pid: process.pid }) + '\n');
+    appendFileSync(fixture, JSON.stringify({ modelId, pid: process.pid }) + '\n');
+    const stuckLoad = `${fixture}.load`;
+    while (holdModel && existsSync(stuckLoad)) await delay(10);
     return (documents) => {
+      if (documents.includes('expired')) appendFileSync(`${fixture}.expired`, 'started\n');
       if (documents.includes('slow')) {
         // An ONNX forward pass can occupy its JavaScript thread without yielding.
-        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 700);
+        const buffer = new Int32Array(new SharedArrayBuffer(4));
+        const inferenceGate = `${fixture}.inference`;
+        const watchdog = performance.now() + 5000;
+        while (existsSync(inferenceGate) && performance.now() < watchdog) {
+          Atomics.wait(buffer, 0, 0, 10);
+        }
       }
       if (documents.includes('crash') && process.send) process.exit(1);
       return {
