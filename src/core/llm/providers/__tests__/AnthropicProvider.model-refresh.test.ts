@@ -185,13 +185,23 @@ describe('ANTHROPIC_MODELS rows', () => {
     });
   });
 
-  it('keeps the retired Claude 4 snapshots listed as deprecated', async () => {
+  it('keeps retired Claude 4 metadata out of current discovery', async () => {
     // Both ids return HTTP 404 not_found_error (probed 2026-09-29). A deleted
     // row and a row that never existed both read as undefined, so the status
     // is what tells a caller holding one of these ids that it is gone.
+    const available = (await provider.listAvailableModels()).map(model => model.modelId);
     for (const id of ['claude-opus-4-20250514', 'claude-sonnet-4-20250514']) {
+      expect(available).not.toContain(id);
       expect((await provider.getModelInfo(id))?.status).toBe('deprecated');
     }
+  });
+
+  it('keeps Claude Sonnet 4.5, retired on 2026-11-30, listed as deprecated and still priced', async () => {
+    expect(await provider.getModelInfo('claude-sonnet-4-5')).toMatchObject({
+      status: 'deprecated',
+      pricePer1MTokensInput: 3,
+      pricePer1MTokensOutput: 15,
+    });
   });
 });
 

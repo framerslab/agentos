@@ -451,7 +451,7 @@ export interface EmergentPlannerConfig {
    * provider:
    * - `openai`     → `gpt-4o-mini`
    * - `anthropic`  → `claude-haiku-5-5`
-   * - `gemini`     → `gemini-2.5-flash`
+   * - `gemini`     → `gemini-3.8-flash`
    * - `groq`       → `llama-3.3-70b-versatile`
    * - other        → falls back to the agency-level model
    *
@@ -1540,7 +1540,7 @@ export interface BaseAgentConfig {
    * // Cap a roleplay agent at 1024 — short turns, fast feedback.
    * const companion = agent({
    *   provider: 'anthropic',
-   *   model: 'claude-sonnet-4-6',
+   *   model: 'claude-sonnet-5-5',
    *   instructions: 'Reply in character. 2-3 sentences.',
    *   maxTokens: 1024,
    * });
@@ -1549,7 +1549,7 @@ export interface BaseAgentConfig {
    * // output doesn't truncate mid-token. Opus 4.7 supports 32000.
    * const codegen = agent({
    *   provider: 'anthropic',
-   *   model: 'claude-opus-4-7',
+   *   model: 'claude-opus-5-5',
    *   tools: { GenerateCode, RunTests, JudgeOutput },
    *   maxTokens: 16000,
    * });
@@ -1569,7 +1569,7 @@ export interface BaseAgentConfig {
    * ```ts
    * const codegen = agent({
    *   provider: 'anthropic',
-   *   model: 'claude-opus-5',
+   *   model: 'claude-opus-5-5',
    *   tools: { GenerateCode, RunTests, JudgeOutput },
    *   maxTokens: 24000,
    *   thinking: { budgetTokens: 8000 },

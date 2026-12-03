@@ -153,7 +153,7 @@ interface RequestyModelAPIObject {
 }
 
 /** Model-id patterns taken for tool calling and JSON mode when an entry carries no flag. */
-const TOOL_AND_JSON_MODEL_ID_PATTERNS = ['gpt-3.5', 'gpt-4', 'claude-2', 'claude-3', 'gemini', 'mistral', 'llama'];
+const TOOL_AND_JSON_MODEL_ID_PATTERNS = ['gpt-3.5', 'gpt-4', 'gpt-6', 'claude-', 'gemini', 'mistral', 'llama'];
 
 /**
  * A price in USD per token as USD per million tokens, rounded to a millionth

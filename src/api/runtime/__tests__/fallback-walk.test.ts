@@ -52,7 +52,7 @@ describe('resolveFallbackChain', () => {
       `${MAGNUM}(standing)`,
       `${HERMES}(refill)`,
       'gpt-6.2-sol',
-      'openai/gpt-5.6-sol',
+      'openai/gpt-6.2-sol',
       'gemini-3.1-pro-preview',
     ]);
   });
@@ -134,14 +134,14 @@ describe('resolveFallbackChain', () => {
         { provider: 'openrouter', model: `openrouter:${MAGNUM}` },
         { provider: 'openrouter', model: MAGNUM },
         { provider: 'openrouter', model: `openrouter:${HERMES}` },
-        // Sent as `gpt-5.6-sol` (the prefix repeats the provider): the
+        // Sent as `gpt-6.2-sol` (the prefix repeats the provider): the
         // exclusion matches it as written and after its known `openai/` prefix.
-        { provider: 'openai', model: 'openai/gpt-5.6-sol' },
+        { provider: 'openai', model: 'openai/gpt-6.2-sol' },
         { provider: 'openrouter', model: LLAMA },
       ],
       {
         primary: { provider: 'anthropic', model: 'claude-sonnet-5-5' },
-        excludedModelIds: [`openrouter:${MAGNUM}`, HERMES, 'openai/gpt-5.6-sol'],
+        excludedModelIds: [`openrouter:${MAGNUM}`, HERMES, 'openai/gpt-6.2-sol'],
         onSkip: (entry, reason) => skipped.push(`${entry.model}:${reason}`),
       },
     );
@@ -150,7 +150,7 @@ describe('resolveFallbackChain', () => {
       `openrouter:${MAGNUM}:excluded_model`,
       `${MAGNUM}:excluded_model`,
       `openrouter:${HERMES}:excluded_model`,
-      'openai/gpt-5.6-sol:excluded_model',
+      'openai/gpt-6.2-sol:excluded_model',
     ]);
   });
 

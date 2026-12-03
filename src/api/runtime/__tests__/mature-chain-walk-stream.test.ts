@@ -130,7 +130,7 @@ describe('fallback walk on streamText', () => {
       .mockImplementationOnce(serving('from magnum', MAGNUM));
     const a = agent({
       provider: 'openrouter',
-      model: 'openai/gpt-5.6-sol',
+      model: 'openai/gpt-6.2-sol',
       memory: false,
       policyTier: 'mature',
       router: new PolicyAwareRouter(createUncensoredModelCatalog()),
@@ -147,7 +147,7 @@ describe('fallback walk on streamText', () => {
       .mockImplementationOnce(failing(status(503)))
       .mockImplementationOnce(failing(status(503)))
       .mockImplementationOnce(failing(status(503)))
-      .mockImplementationOnce(serving('from the suffix', 'openai/gpt-5.6-sol'));
+      .mockImplementationOnce(serving('from the suffix', 'openai/gpt-6.2-sol'));
     const result = streamText({
       provider: 'openrouter',
       model: LLAMA,
@@ -156,7 +156,7 @@ describe('fallback walk on streamText', () => {
       fallbackProviders: buildPolicyAwareFallbackChain('mature'),
     });
     expect(await drain(result.textStream)).toBe('from the suffix');
-    expect(streamed()).toEqual([LLAMA, MAGNUM, HERMES, 'gpt-6.2-sol', 'openai/gpt-5.6-sol']);
+    expect(streamed()).toEqual([LLAMA, MAGNUM, HERMES, 'gpt-6.2-sol', 'openai/gpt-6.2-sol']);
   });
 
   it('a standing leg that cannot hold a long stream request is replaced by the refill', async () => {

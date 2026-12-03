@@ -10,7 +10,7 @@
  *
  * Usage:
  * ```ts
- * const caller = await buildLlmCaller({ provider: 'claude-code-cli', model: 'claude-opus-4-6' });
+ * const caller = await buildLlmCaller({ provider: 'claude-code-cli', model: 'claude-opus-5-5' });
  * const response = await caller('You are a planner.', 'Research AI papers');
  * ```
  */
@@ -26,7 +26,7 @@ import type { PlannerConfig } from './types.js';
 export interface BuildLlmCallerOptions {
   /** Provider ID: 'openai', 'anthropic', 'claude-code-cli', 'gemini-cli', etc. */
   provider?: string;
-  /** Model ID: 'gpt-4o', 'claude-opus-4-6', 'gemini-2.5-flash', etc. */
+  /** Model ID: 'gpt-4o', 'claude-opus-5-5', 'gemini-3.8-flash', etc. */
   model?: string;
   /** API key override (not needed for CLI providers). */
   apiKey?: string;
@@ -123,14 +123,14 @@ export async function buildLlmCaller(options: BuildLlmCallerOptions = {}): Promi
  * @example
  * ```ts
  * const { plannerCaller, executionCaller } = await buildSplitCallers(
- *   { provider: 'claude-code-cli', model: 'claude-opus-4-6' },   // Strong for planning
+ *   { provider: 'claude-code-cli', model: 'claude-opus-5-5' },   // Strong for planning
  *   { provider: 'openai', model: 'gpt-4o' },                      // Fast for execution
  * );
  *
  * const planner = new MissionPlanner({
  *   llmCaller: executionCaller,
  *   plannerLlmCaller: plannerCaller,
- *   plannerModel: 'claude-opus-4-6',
+ *   plannerModel: 'claude-opus-5-5',
  *   executionModel: 'gpt-4o',
  *   ...
  * });

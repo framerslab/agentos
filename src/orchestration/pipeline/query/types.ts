@@ -861,7 +861,7 @@ const CHEAP_MODELS: Record<string, string> = {
   anthropic: 'claude-haiku-5-5',
   openrouter: 'openai/gpt-4o-mini',
   // gemini-2.0-flash and gemini-2.0-flash-lite are retired (probed 2026-09-29).
-  gemini: 'gemini-2.5-flash-lite',
+  gemini: 'gemini-3.5-flash-lite',
   groq: 'gemma2-9b-it',
   together: 'meta-llama/Llama-3.3-70B-Instruct-Turbo',
   mistral: 'mistral-small-latest',
@@ -869,7 +869,7 @@ const CHEAP_MODELS: Record<string, string> = {
   ollama: 'llama3.2',
   minimax: 'MiniMax-M3.1-Flash',
   'claude-code-cli': 'claude-haiku-5-5',
-  'gemini-cli': 'gemini-2.5-flash-lite',
+  'gemini-cli': 'gemini-3.5-flash-lite',
 };
 
 /** Provider → strong model mapping for T2/T3 deep generation. */
@@ -877,7 +877,7 @@ const STRONG_MODELS: Record<string, string> = {
   openai: 'gpt-4o',
   anthropic: 'claude-sonnet-5-5',
   openrouter: 'openai/gpt-4o',
-  gemini: 'gemini-2.5-flash',
+  gemini: 'gemini-3.8-flash',
   groq: 'llama-3.3-70b-versatile',
   together: 'meta-llama/Llama-3.3-70B-Instruct-Turbo',
   mistral: 'mistral-large-latest',

@@ -1250,17 +1250,16 @@ describe('AnthropicProvider', () => {
   describe('model catalog', () => {
     it('lists known Anthropic models', async () => {
       const models = await provider.listAvailableModels();
-      expect(models.length).toBeGreaterThanOrEqual(3);
-      const ids = models.map(m => m.modelId);
-      expect(ids).toContain('claude-sonnet-4-20250514');
-      expect(ids).toContain('claude-opus-4-20250514');
-      expect(ids).toContain('claude-haiku-4-5-20251001');
+      expect(models.map(m => m.modelId)).toEqual([
+        'claude-opus-5-5',
+        'claude-fable-5-2',
+        'claude-sonnet-5-5',
+        'claude-haiku-5-5',
+      ]);
     });
 
-    it('lists claude-fable-5 with 1M context and $10/$50 pricing', async () => {
-      const fable = (await provider.listAvailableModels()).find(
-        m => m.modelId === 'claude-fable-5',
-      );
+    it('retains claude-fable-5 metadata and $10/$50 historical pricing', async () => {
+      const fable = await provider.getModelInfo('claude-fable-5');
       expect(fable).toBeDefined();
       expect(fable!.contextWindowSize).toBe(1000000);
       expect(fable!.outputTokenLimit).toBe(128000);

@@ -54,7 +54,7 @@ AgentOS abstracts LLM access behind a unified [`IProvider`](https://github.com/f
 |----------|---------|---------------|-----------|--------------|--------|-----------|-----------|
 | **OpenAI** | `OPENAI_API_KEY` | `gpt-4o` | Yes | Yes | Yes | Yes | $2.50 / $10.00 |
 | **Anthropic** | `ANTHROPIC_API_KEY` | `claude-sonnet-5-5` | Yes | Yes | Yes | No | $2.00 / $10.00 |
-| **Gemini** | `GEMINI_API_KEY` | `gemini-2.5-flash` | Yes | Yes | Yes | Yes | $0.30 / $2.50 |
+| **Gemini** | `GEMINI_API_KEY` | `gemini-3.8-flash` | Yes | Yes | Yes | Yes | $0.75 / $3.75 through Dec 31, 2026 |
 | **Groq** | `GROQ_API_KEY` | `llama-3.3-70b-versatile` | Yes | Yes | No | No | Enterprise contracts only |
 | **Together** | `TOGETHER_API_KEY` | `meta-llama/Llama-3.3-70B-Instruct-Turbo` | Yes | Yes | No | No | $1.04 / $1.04 |
 | **Mistral** | `MISTRAL_API_KEY` | `mistral-large-latest` | Yes | Yes | No | Yes | $0.50 / $1.50 |
@@ -248,7 +248,7 @@ Primary provider (e.g., Anthropic)
   ↓ fails with a retryable error
 OpenAI gpt-6.2-sol               (if OPENAI_API_KEY is set)
   ↓ fails
-OpenRouter openai/gpt-5.6-sol    (if OPENROUTER_API_KEY is set)
+OpenRouter openai/gpt-6.2-sol    (if OPENROUTER_API_KEY is set)
   ↓ fails
 Gemini gemini-3.1-pro-preview    (if GEMINI_API_KEY is set)
   ↓ fails
@@ -258,11 +258,11 @@ Error returned to caller
 The auto-built chain ([`buildFallbackChain()`](https://github.com/framerslab/agentos/blob/master/src/api/generateText.ts))
 takes these legs in this order, each when its key is set, and leaves out the
 primary's own provider: OpenAI `gpt-6.2-sol`, Anthropic `claude-sonnet-5-5`
-(effort `low`, 1024 tokens of output headroom; `claude-sonnet-5` for a call
-whose `toolChoice` forces a tool, `'required'` or a named function, since
-Sonnet 5.5 refuses a forced `tool_choice` and would be sent `auto`), OpenRouter
-`openai/gpt-5.6-sol`, and Gemini `gemini-3.1-pro-preview` (effort `low`, 1024
-tokens of output headroom). Every leg runs with prompt caching off
+(effort `low`, 1024 tokens of output headroom), OpenRouter
+`openai/gpt-6.2-sol` (effort `low`), and Gemini `gemini-3.1-pro-preview`
+(effort `low`, 1024 tokens of output headroom).
+Sonnet 5.5 uses `auto` with an instruction for required or named tools.
+Eligible tool schemas use strict validation. Tool invocation is best effort. Every leg runs with prompt caching off
 (`cache: false`). Ollama is not in the auto-built chain; list it in
 `fallbackProviders` to use it. For a call whose policy tier is `mature` or
 `private-adult`, the chain starts with the policy catalog's fallback ladder for
@@ -326,7 +326,7 @@ The list prices of the default text models, in USD per 1M tokens, as each vendor
 | Claude Code CLI | `claude-sonnet-5-5` | 0 | 0 | Uses your existing subscription |
 | Gemini CLI | `gemini-3.5-flash` | 0 | 0 | Uses your existing subscription |
 | OpenRouter | `openai/gpt-4o-mini` | $0.15 | $0.60 | [OpenRouter: GPT-4o-mini](https://openrouter.ai/openai/gpt-4o-mini) |
-| Gemini | `gemini-2.5-flash` | $0.30 ($1.00 for audio) | $2.50, thinking included | [Gemini API pricing](https://ai.google.dev/gemini-api/docs/pricing) |
+| Gemini | `gemini-3.8-flash` | $0.75 through Dec 31, 2026, then $1.50 | $3.75 through Dec 31, 2026, then $7.50, thinking included | [Gemini API pricing](https://ai.google.dev/gemini-api/docs/pricing) |
 | Mistral | `mistral-large-latest` (Mistral Large 3) | $0.50 | $1.50 | [Mistral Large 3](https://docs.mistral.ai/models/mistral-large-3-25-12) |
 | Together | `meta-llama/Llama-3.3-70B-Instruct-Turbo` | $1.04 | $1.04 | [Together AI pricing](https://www.together.ai/pricing) |
 | Anthropic | `claude-sonnet-5-5` | $2.00 | $10.00 | [Anthropic pricing](https://platform.claude.com/docs/en/about-claude/pricing) |
@@ -483,10 +483,8 @@ The key travels in the `x-goog-api-key` header, never in the request URL, so pro
 |-------|---------|--------|-------------|-------|
 | `gemini-3.1-pro-preview` | 1M | Yes | Yes | Most capable ($2/$12 per MTok, $4/$18 once the prompt passes 200K tokens) |
 | `gemini-3.8-flash` | 1M | Yes | Yes | Newest Flash ($0.75/$3.75 per MTok through 2026-12-31, then $1.50/$7.50) |
-| `gemini-3.5-flash-lite` | 1M | Yes | Yes | Low-cost Gemini 3 |
+| `gemini-3.5-flash-lite` | 1M | Yes | Yes | Current Flash-Lite ($0.30/$2.50 per MTok) |
 | `gemini-2.5-pro` | 1M | Yes | Yes | Previous-generation Pro |
-| `gemini-2.5-flash` | 1M | Yes | Yes | Fast, large context |
-| `gemini-2.5-flash-lite` | 1M | Yes | Yes | Cheapest ($0.10/$0.40 per MTok) |
 
 Google has retired `gemini-2.0-flash`, `gemini-2.0-flash-lite` and `gemini-1.5-pro`, and requests for them return HTTP 404. A request for `gemini-3.1-pro-preview` that returns 404 is retried once on `gemini-pro-latest`, within the call's `maxAttempts`: the alias gets the attempts the pinned request left, and with `maxAttempts: 1` the 404 ends the call. On `gemini-3.1-pro-preview`, `effort` sets the thinking level (`low`, `medium` or `high`; `xhigh` and `max` send `high`), and other models keep the API default. A `thinkingConfig` object passed through `customModelParams` takes precedence: `thinkingBudget` on Gemini 2.5, `thinkingLevel` on Gemini 3. With `thinkingConfig.includeThoughts`, the model's thought summaries come back on the provider's message as `reasoningText` (streamed as `reasoningTextDelta` chunks), apart from the answer; no provider sends them back. The shared `thinking` option is Anthropic's and Gemini ignores it. Gemini 3 requires its thought signature back on every tool-call turn; the provider captures and replays it, and sends Google's placeholder when a turn has none, such as a call made by another provider in a fallback chain.
 
@@ -569,7 +567,7 @@ const myAgent = agent({
 Popular OpenRouter models:
 - `openai/gpt-4o`
 - `anthropic/claude-sonnet-5.5`
-- `google/gemini-2.5-flash`
+- `google/gemini-3.8-flash`
 - `meta-llama/llama-3.3-70b-instruct`
 
 `provider: 'openrouter'` without a model uses `openai/gpt-4o-mini`, and so does
@@ -801,22 +799,22 @@ OpenRouter's format there, with the key and base URL a call that names
 OpenRouter is sent with (a `setDefaultProvider()` default that names
 OpenRouter, else `OPENROUTER_API_KEY` and `OPENROUTER_BASE_URL`). A fallback entry whose model id carries
 another provider's prefix (`{ provider: 'anthropic', model:
-'openrouter:anthropic/claude-sonnet-4.5' }`) is sent the format of the provider
+'openrouter:anthropic/claude-sonnet-5.5' }`) is sent the format of the provider
 the prefix names, and `onFallback`, the `llm.fallback_fired` line (its
 `fallbackProvider` and `fallbackModel`) and the leg's hop in
 `result.fallback.hops` name that provider and the model id after the prefix
-(`openrouter`, `anthropic/claude-sonnet-4.5`). An Anthropic entry the
+(`openrouter`, `anthropic/claude-sonnet-5.5`). An Anthropic entry the
 credential layer sends to OpenRouter (`{ provider: 'anthropic', model:
-'claude-sonnet-4-5' }` with no Anthropic key or base URL and
+'claude-sonnet-5-5' }` with no Anthropic key or base URL and
 `OPENROUTER_API_KEY` set) is sent under the slug OpenRouter's model list
 gives it, the version dotted and any `-YYYYMMDD` release date dropped
 (`claude-sonnet-5-5` as `anthropic/claude-sonnet-5.5`,
-`claude-haiku-4-5-20251001` as `anthropic/claude-haiku-4.5`), and is named
-that way, `openrouter` and `anthropic/claude-sonnet-4.5`, in both
+`claude-haiku-5-5` as `anthropic/claude-haiku-5.5`), and is named
+that way, `openrouter` and `anthropic/claude-sonnet-5.5`, in both
 `generateText()` and `streamText()`:
 in `onFallback`, the `llm.fallback_fired`, `llm.fallback_succeeded` and
 `llm.fallback_failed_after_output` lines and the hops; its breaker read is
-OpenRouter's, its capability check judges `anthropic/claude-sonnet-4.5`, and
+OpenRouter's, its capability check judges `anthropic/claude-sonnet-5.5`, and
 an `llm.fallback_skipped` line names the provider and model
 (`fallbackProvider`, `fallbackModel`) the entry would have been sent as. An
 excluded model (`routerParams.excludedModelIds`: a bare id, a
@@ -830,19 +828,19 @@ date and with a Claude version written in dashes, so an exclusion names a model
 by either spelling: `claude-sonnet-5.5` (OpenRouter's) skips
 `{ provider: 'anthropic', model: 'claude-sonnet-5-5' }` sent to Anthropic's own
 API, and `claude-sonnet-5-5` skips `{ provider: 'openrouter', model:
-'anthropic/claude-sonnet-5.5' }`. So `claude-sonnet-4-6` and `anthropic:claude-sonnet-4-6` skip
-`{ provider: 'openrouter', model: 'anthropic/claude-sonnet-4-6' }`, `gpt-4o-mini`
+'anthropic/claude-sonnet-5.5' }`. So `claude-sonnet-5-5` and `anthropic:claude-sonnet-5-5` skip
+`{ provider: 'openrouter', model: 'anthropic/claude-sonnet-5-5' }`, `gpt-4o-mini`
 skips `{ provider: 'openrouter' }` (sent as `openai/gpt-4o-mini`),
-`anthropic/claude-sonnet-4-6` skips an Anthropic entry whether it is sent to
-Anthropic or rerouted to OpenRouter, and `claude-haiku-4-5` skips
-`claude-haiku-4-5-20251001` either way, while
-`openrouter:anthropic/claude-sonnet-4-5` names OpenRouter's slug only and
+`anthropic/claude-sonnet-5-5` skips an Anthropic entry whether it is sent to
+Anthropic or rerouted to OpenRouter, and `claude-haiku-5-5` skips
+`claude-haiku-5-5` either way, while
+`openrouter:anthropic/claude-sonnet-5-5` names OpenRouter's slug only and
 does not skip an entry sent to Anthropic's own API. This holds in
 `generateText()`, `streamText()` and the completion gateway, which all send a
 fallback entry with its own `apiKey` and `baseUrl` when it has them (else the
 environment's) and judge it on the route those give. An entry with its own key
 or base URL whose model prefix names another provider (`provider: 'anthropic'`,
-`model: 'openrouter:anthropic/claude-sonnet-4-5'`) is refused in all three, so
+`model: 'openrouter:anthropic/claude-sonnet-5-5'`) is refused in all three, so
 its credentials never go to the provider the prefix names, and the walk moves
 to the next entry.
 When a leg's own walk serves on a later entry, the outer

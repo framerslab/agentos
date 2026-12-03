@@ -21,7 +21,7 @@ export type JudgeGenerateText = (model: string, prompt: string) => Promise<strin
 
 /** Configuration for {@link EmergentAgentJudge}. */
 export interface EmergentAgentJudgeConfig {
-  /** Model identifier the judge calls (e.g. `'gpt-4o-mini'`, `'claude-haiku-4-5-20251001'`). */
+  /** Model identifier the judge calls (e.g. `'gpt-4o-mini'`, `'claude-haiku-5-5'`). */
   judgeModel: string;
   /** LLM invocation callback the judge uses for its single evaluation call. */
   generateText: JudgeGenerateText;

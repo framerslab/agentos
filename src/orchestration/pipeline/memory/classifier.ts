@@ -279,7 +279,7 @@ export interface LLMMemoryClassifierOptions {
  * import { LLMMemoryClassifier } from '@framers/agentos/memory-router';
  *
  * const classifier = new LLMMemoryClassifier({
- *   llm: createOpenAIClassifierAdapter('gpt-5-mini'),
+ *   llm: createOpenAIClassifierAdapter('gpt-6-luna'),
  * });
  * const { category } = await classifier.classify(
  *   "What's my current job title?",

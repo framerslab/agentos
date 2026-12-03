@@ -188,7 +188,7 @@ const team = agency({
   agents: {
     researcher: { provider: 'anthropic', instructions: 'Find relevant facts.' },                            // -> claude-sonnet-5-5
     writer:     { provider: 'openai',    instructions: 'Summarize clearly.', dependsOn: ['researcher'] },   // -> gpt-4o
-    reviewer:   { provider: 'gemini',    instructions: 'Check accuracy.',    dependsOn: ['writer'] },       // -> gemini-2.5-flash
+    reviewer:   { provider: 'gemini',    instructions: 'Check accuracy.',    dependsOn: ['writer'] },       // -> gemini-3.8-flash
   },
 });
 

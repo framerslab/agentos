@@ -13,7 +13,7 @@ All three classes are exported from `@framers/agentos/memory`. The caller builds
 ```ts
 import { SessionRetriever, SessionSummarizer, SessionSummaryStore } from '@framers/agentos/memory';
 
-const summarizer = new SessionSummarizer({ invoker, modelId: 'gpt-5-mini', cacheDir: './.session-summaries' });
+const summarizer = new SessionSummarizer({ invoker, modelId: 'gpt-6-luna', cacheDir: './.session-summaries' });
 const summaryStore = new SessionSummaryStore({ vectorStore, embeddingManager });
 const mood = { valence: 0, arousal: 0, dominance: 0 };
 

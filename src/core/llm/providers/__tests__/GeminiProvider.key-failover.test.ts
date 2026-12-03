@@ -201,7 +201,7 @@ describe('GeminiProvider key failover', () => {
     vi.advanceTimersByTime(1001);
     await pool.recheck();
     const probe = callsOf()[0];
-    expect(probe.url).toBe('https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent');
+    expect(probe.url).toBe('https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent');
     expect(probe.init.method).toBe('POST');
     expect(keyOf(probe)).toBe('key_alpha_0001');
     expect(JSON.parse(String(probe.init.body))).toMatchObject({ generationConfig: { maxOutputTokens: 1 } });
