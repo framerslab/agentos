@@ -8,10 +8,8 @@
  * strengths; mutations whose strength drops below the 0.1 threshold are
  * pruned automatically.
  *
- * Uses the same {@link IStorageAdapter} interface as EmergentToolRegistry,
- * keeping storage concerns decoupled from a database driver: every statement
- * the store issues runs on SQLite (3.24.0 or later) and on PostgreSQL, so the
- * runtime's storage adapter can be either. A mutation reads back with a number
+ * Uses the runtime's `@framers/sql-storage-adapter` instance. Every statement
+ * runs on SQLite (3.24.0 or later) and PostgreSQL. A mutation reads back with a number
  * in each numeric field on both, `createdAt` among them, although PostgreSQL's
  * driver hands its `created_at` BIGINT over as a string.
  *
@@ -26,7 +24,10 @@
  */
 
 import { randomUUID } from 'node:crypto';
+import type { StorageAdapter } from '@framers/sql-storage-adapter';
 import type { IStorageAdapter } from './EmergentToolRegistry.js';
+
+type PersonalityStorageAdapter = Pick<StorageAdapter, 'run' | 'get' | 'all' | 'exec' | 'transaction'>;
 
 // ============================================================================
 // TYPES
@@ -200,13 +201,11 @@ export class PersonalityMutationStore {
    */
   private guardSchemaReady: Promise<void> | null = null;
 
-  /**
-   * Create a new PersonalityMutationStore.
-   *
-   * @param db - A storage adapter implementing the {@link IStorageAdapter}
-   *   interface. The same adapter used by EmergentToolRegistry can be reused.
-   */
-  constructor(db: IStorageAdapter) {
+  /** @deprecated Pass the shared storage adapter with schema execution and transaction support. */
+  constructor(db: IStorageAdapter);
+  /** @param db - Query, write, schema and transaction methods from the shared storage adapter. */
+  constructor(db: PersonalityStorageAdapter);
+  constructor(db: IStorageAdapter | PersonalityStorageAdapter) {
     this.db = db;
   }
 
