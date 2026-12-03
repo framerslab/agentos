@@ -325,9 +325,12 @@ describe('the forgotten-user ledger', () => {
     const primary = await sqliteAt(path.join(folder(), 'memory.sqlite'));
     const reading = await ForgottenLedger.open({ primary, namespaces: ['A', 'A', ''] });
     expect(reading.namespaces).toEqual(['', 'A']);
-    const plain = await ForgottenLedger.open({ primary });
+    expect((await ForgottenLedger.open({ primary })).namespaces).toEqual(['', 'A']);
+    const unrelated = await sqliteAt(path.join(folder(), 'memory.sqlite'));
+    const plain = await ForgottenLedger.open({ primary: unrelated });
 
     await insertRow(primary, await tombstoneHash('A', 'ana'), 'A');
+    await insertRow(unrelated, await tombstoneHash('A', 'ana'), 'A');
     expect(await reading.isForgotten({ kind: 'user', id: 'ana' })).toBe(true);
     expect(await reading.isForgotten({ kind: 'session', id: 'ana' })).toBe(false);
     // A ledger that does not read namespace A does not read its tombstones.
@@ -335,7 +338,7 @@ describe('the forgotten-user ledger', () => {
     expect(await plain.isForgotten({ kind: 'session', id: 'ana' })).toBe(false);
 
     // The layer's tombstone under the store-wide namespace is read by every ledger.
-    await insertRow(primary, await tombstoneHash('', 'bea'), '');
+    await insertRow(unrelated, await tombstoneHash('', 'bea'), '');
     expect(await plain.isForgotten({ kind: 'user', id: 'bea' })).toBe(true);
     expect(await plain.isForgotten({ kind: 'session', id: 'bea' })).toBe(false);
   });
@@ -1362,6 +1365,121 @@ describe("the tombstone copy's file", () => {
   });
 });
 
+describe('ledger receipts and learning namespaces', () => {
+  const receiptOf = (hash: string): string => `h1:keyed:${hash}`;
+  const namespaceMarkerOf = (namespace: string): string => `n1:${Buffer.from(namespace, 'utf8').toString('hex')}`;
+
+  it('records one receipt per keyed tombstone on each side', async () => {
+    const pair = await openPair(folder());
+    const ledger = await ForgottenLedger.open({ ...pair, key: { current: 'k-one' } });
+    const receipt = receiptOf(await ForgottenLedger.hash('', ALICE, 'k-one'));
+    await ledger.markForgotten(ALICE);
+    await ledger.markForgotten(ALICE);
+
+    for (const side of [pair.primary, pair.copy]) {
+      expect(await markersOf(side, 'h1:')).toEqual([receipt]);
+      expect(await valueOf(side, receipt)).toBe(markerOf('k-one'));
+    }
+  });
+
+  it('names the writing key across rotation', async () => {
+    const dir = folder();
+    let pair = await openPair(dir);
+    const first = await ForgottenLedger.open({ ...pair, key: { current: 'k-one' } });
+    await first.markForgotten(ALICE);
+    await closePair(pair);
+
+    pair = await openPair(dir);
+    const rotated = await ForgottenLedger.open({ ...pair, key: { current: 'k-two', previous: ['k-one'] } });
+    await rotated.markForgotten(BOB);
+    const firstReceipt = receiptOf(await ForgottenLedger.hash('', ALICE, 'k-one'));
+    const newReceipt = receiptOf(await ForgottenLedger.hash('', BOB, 'k-two'));
+    for (const side of [pair.primary, pair.copy]) {
+      expect(await valueOf(side, firstReceipt)).toBe(markerOf('k-one'));
+      expect(await valueOf(side, newReceipt)).toBe(markerOf('k-two'));
+    }
+  });
+
+  it('adds a receipt when the same key writes a receiptless tombstone again', async () => {
+    const pair = await openPair(folder());
+    const ledger = await ForgottenLedger.open({ ...pair, key: { current: 'k-one' } });
+    const hash = await ForgottenLedger.hash('', ALICE, 'k-one');
+    for (const side of [pair.primary, pair.copy]) {
+      await insertRow(side, markerOf('k-one'), '');
+      await insertRow(side, hash, '');
+    }
+
+    expect(await ledger.markForgotten(ALICE)).toEqual({ form: 'keyed', written: false });
+    for (const side of [pair.primary, pair.copy]) {
+      expect(await valueOf(side, receiptOf(hash))).toBe(markerOf('k-one'));
+    }
+  });
+
+  it('leaves unkeyed rows without receipts and supports a keyed store without a copy', async () => {
+    const pair = await openPair(folder());
+    const unkeyed = await ForgottenLedger.open(pair);
+    await unkeyed.markForgotten(ALICE);
+    for (const side of [pair.primary, pair.copy]) expect(await markersOf(side, 'h1:')).toEqual([]);
+
+    const primary = await sqliteAt(path.join(folder(), 'memory.sqlite'));
+    const keyed = await ForgottenLedger.open({ primary, key: { current: 'k-one' } });
+    await keyed.markForgotten(BOB);
+    const receipt = receiptOf(await ForgottenLedger.hash('', BOB, 'k-one'));
+    expect(await markersOf(primary, 'h1:')).toEqual([receipt]);
+    expect(await valueOf(primary, receipt)).toBe(markerOf('k-one'));
+  });
+
+  it('recognizes learning tombstones after reopening with a different namespace', async () => {
+    const dir = folder();
+    const originalNamespace = '\uFEFFcafé';
+    let pair = await openPair(dir);
+    await ForgottenLedger.open({ ...pair, namespaces: [originalNamespace] });
+    for (const side of [pair.primary, pair.copy]) {
+      expect(await markersOf(side, 'n1:')).toEqual([namespaceMarkerOf(originalNamespace)]);
+    }
+    await insertRow(pair.primary, await tombstoneHash(originalNamespace, ALICE.id), originalNamespace);
+    await closePair(pair);
+
+    pair = await openPair(dir);
+    const reopened = await ForgottenLedger.open({ ...pair, namespaces: ['another'] });
+    expect(reopened.namespaces).toEqual(['', 'another', originalNamespace]);
+    expect(await reopened.isForgotten(ALICE)).toBe(true);
+    expect(await reopened.isForgotten({ kind: 'session', id: ALICE.id })).toBe(false);
+  });
+
+  it('reads and reconciles a namespace recorded only in the copy without moving the state mark', async () => {
+    const pair = await openPair(folder());
+    await ForgottenLedger.open(pair);
+    const before = await stateOf(pair.primary);
+    const marker = namespaceMarkerOf('copy-only');
+    await insertRow(pair.copy, marker, '');
+
+    expect((await ForgottenLedger.open(pair)).namespaces).toEqual(['', 'copy-only']);
+    expect(await markersOf(pair.primary, 'n1:')).toEqual([marker]);
+    expect(await stateOf(pair.primary)).toBe(before);
+    expect(await stateOf(pair.copy)).toBe(before);
+  });
+
+  it.each(['n1:4A', 'n1:a', 'n1:ff', 'n1:zz'])('rejects an invalid namespace marker (%s) before copying any rows', async (marker) => {
+    const pair = await openPair(folder());
+    await writeOldLedger(pair.primary, [[marker, '']]);
+    const before = await everyRowOf(pair.primary);
+
+    await expect(ForgottenLedger.open(pair)).rejects.toMatchObject({ code: 'LEDGER_STATE_INVALID' });
+    expect(await everyRowOf(pair.primary)).toEqual(before);
+    expect(await everyRowOf(pair.copy)).toEqual([]);
+    expect(refusals()).toHaveLength(1);
+  });
+
+  it('excludes metadata rows from tombstone counts', async () => {
+    const pair = await openPair(folder());
+    const ledger = await ForgottenLedger.open({ ...pair, key: { current: 'k-one' }, namespaces: ['ns-a'] });
+    await ledger.markForgotten(ALICE);
+    expect(await ledger.size()).toBe(1);
+    expect(await ledger.countNotOf(ALICE)).toBe(0);
+  });
+});
+
 describe("the learning layer's route", () => {
   const ANA: NamespacedUser = { namespace: 'A', userId: 'ana' };
 
@@ -1647,6 +1765,17 @@ describe.skipIf(!POSTGRES_URL)('the forgotten-user ledger with the store on Post
 
   it('advances on every tombstone with the store on Postgres', async () => {
     await advancesOnEveryTombstone({ primary: await openPostgres(), copy: await sqliteAt(path.join(folder(), 'forgotten.sqlite')) });
+  });
+
+  it('records keyed provenance in both the PostgreSQL primary and the SQLite copy', async () => {
+    const pair: Pair = { primary: await openPostgres(), copy: await sqliteAt(path.join(folder(), 'forgotten.sqlite')) };
+    const ledger = await ForgottenLedger.open({ ...pair, key: { current: 'k-one' } });
+    await ledger.markForgotten(ALICE);
+    const receipt = `h1:keyed:${await ForgottenLedger.hash('', ALICE, 'k-one')}`;
+    for (const side of [pair.primary, pair.copy]) {
+      expect(await markersOf(side, 'h1:')).toEqual([receipt]);
+      expect(await valueOf(side, receipt)).toBe(markerOf('k-one'));
+    }
   });
 
   it('two writers on one store and copy lose no tombstone and never lower the mark', async () => {
