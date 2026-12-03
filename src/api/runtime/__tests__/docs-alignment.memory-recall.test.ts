@@ -127,13 +127,13 @@ describe('memory recall docs', () => {
     expect(hybrid.filter((line) => line.startsWith('- (')).sort()).toEqual([...lines].sort());
   });
 
-  it("say a gmi() agent builds its memory manager inside its first session's first turn and has no recallReady(), wherever recallReady() is the warm-up", () => {
-    // gmi() and agent({ runtime: 'gmi' }) build the manager on first use (src/api/gmi.ts, memoryForSessions) and
-    // expose no recallReady(). Matching Node rerankers share a worker, and a turn whose recall ends before the
-    // model has loaded records { provider: 'none', reason: 'loading' }.
+  it('describes on-demand memory startup and explicit reranker warm-up on a GMI agent', () => {
+    // The first session turn or a host recall update opens the shared manager. Turns can record loading while
+    // the model starts, and the host update waits for the load to settle.
     const loadingRow = lineOf('docs/text/RERANKING.md', '| `loading` |');
     expect(loadingRow).toContain('`recallReady()`');
-    expect(loadingRow).toContain("A `gmi()` or `agent({ runtime: 'gmi' })` agent builds its manager inside its first session's first turn and has no `recallReady()`");
+    expect(loadingRow).toContain('the first session turn opens the manager on demand');
+    expect(loadingRow).toContain('An earlier `agent.applyRecallConfig()` call can open it and wait for the load to settle');
     expect(loadingRow).toContain('Matching Node rerankers share a worker process');
 
     const rerankRow = lineOf('docs/getting-started/HIGH_LEVEL_API.md', '| `rerank` |');

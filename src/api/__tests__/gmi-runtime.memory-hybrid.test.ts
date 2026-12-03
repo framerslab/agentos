@@ -20,7 +20,6 @@ vi.mock('../../cognition/memory/core/util/crossPlatformCrypto', async (importOri
   return { ...actual, uuid: () => `trace-${String(++ids.next).padStart(4, '0')}` };
 });
 import { agent, type AgentOptions } from '../agent';
-import type { MemoryRecallConfig } from '../types';
 import { reply, script, type ProviderScript } from './helpers/stubProviders';
 import { globalLLMProviderHealth } from '../../core/safety/LLMProviderHealthRegistry';
 import { resetLoggerFactory, setLogger } from '../../core/logging/loggerFactory';
@@ -562,8 +561,8 @@ describe("agent({ runtime: 'gmi' }) memory.recall.rerank", () => {
       for (const statement of STATEMENTS) await session.send(statement);
       session.clear();
 
-      expect(a).toHaveProperty('applyRecallConfig', expect.any(Function));
-      const { applyRecallConfig } = a as typeof a & { applyRecallConfig(recall: MemoryRecallConfig): Promise<void> };
+      const { applyRecallConfig } = a;
+      if (!applyRecallConfig) throw new Error('Expected the cognitive memory agent to expose applyRecallConfig()');
       await applyRecallConfig({ rerank: { kind: 'llm', model: 'judge-model', invoke, maxCandidates: 1 } });
       await expect(applyRecallConfig({
         rerank: {
