@@ -46,7 +46,7 @@ Each check runs in code, after every step, never left to an instruction to a mod
 
 `findTagQuotes(text, quotes)` accepts one or two quotes with 1 to 25 words each. It finds the earliest whole match of each quote using `foldText`, with word boundaries in spaced scripts. The returned `TagQuote` records hold the original `text` and its half-open UTF-16 `start` and `end` offsets. If any quote fails, the result is `null`.
 
-`tagLabelHeld(label, quotes)` checks a new label against its verified quote texts. One quote must support every word of the label. Words compare in NFC and lower case, with the library's suffix rule available for lowercase English words. Capitalized words and words containing digits require exact word keys. Separators within numbers stay with the digits, so `2` cannot serve as evidence from `1.2`. A quote containing a negation, including a contraction such as “wasn’t”, supports only a label whose negated wording occurs contiguously in that quote.
+`tagLabelHeld(label, quotes)` checks a new label against its verified quote texts. One quote must support every word of the label. Words compare in NFC and lower case, with the library's suffix rule available for lowercase English words. Capitalized words and words containing digits require exact word keys. Decimal separators stay with the digits, so `2` cannot serve as evidence from `1.2` or `.2`. If the label or its supporting quote contains a negation, including a contraction such as “wasn’t”, every word of the label must match consecutive quote words, separated only by whitespace or hyphens.
 
 ## The browser entry
 
