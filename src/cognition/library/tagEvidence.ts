@@ -14,23 +14,29 @@ const WORD_CHAR = /[\p{L}\p{N}]/u;
 const DIGIT = /\p{Nd}/u;
 const WORD = new RegExp(WORD_PATTERN, 'u');
 const LABEL_WORD = new RegExp(
-  WORD_PATTERN + "(?:(?:['’]|(?<=\\p{Nd})[.,](?=\\p{Nd}))" + WORD_PATTERN + ')*',
+  '(?:[.,](?=\\p{Nd}))?' + WORD_PATTERN + "(?:(?:['’]|(?<=\\p{Nd})[.,](?=\\p{Nd}))" + WORD_PATTERN + ')*',
   'gu',
 );
 
-function needsWordBoundary(edge: string | undefined): boolean {
-  return edge !== undefined && WORD_CHAR.test(edge) && !isUnspacedScript(edge);
+function needsWordBoundary(edge: string): boolean {
+  return WORD_CHAR.test(edge) && !isUnspacedScript(edge);
 }
 
 function quotePattern(folded: string): RegExp {
   const escaped = folded.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
   const first = folded.match(/^./su)?.[0] ?? '';
   const last = folded.match(/.$/su)?.[0] ?? '';
-  const before = needsWordBoundary(first) ? "(?<![\\p{L}\\p{N}])(?<![\\p{L}\\p{N}]')" : '';
-  const after = needsWordBoundary(last) ? "(?![\\p{L}\\p{N}]|'[\\p{L}\\p{N}])" : '';
-  const beforeNumber = DIGIT.test(first) ? '(?<!\\p{Nd}[.,])' : '';
-  const afterNumber = DIGIT.test(last) ? '(?![.,]\\p{Nd})' : '';
-  return new RegExp(before + beforeNumber + escaped + afterNumber + after, 'gu');
+  const startsWord = needsWordBoundary(first);
+  const endsWord = needsWordBoundary(last);
+  const beforeWord = startsWord || /^'[\p{L}\p{N}]/u.test(folded) ? '(?<![\\p{L}\\p{N}])' : '';
+  const afterWord = endsWord || /[\p{L}\p{N}]'$/u.test(folded) ? '(?![\\p{L}\\p{N}])' : '';
+  const beforeApostrophe = startsWord ? "(?<![\\p{L}\\p{N}]')" : '';
+  const afterApostrophe = endsWord ? "(?!'[\\p{L}\\p{N}])" : '';
+  const beforeNumber = DIGIT.test(first) ? '(?<![.,])' : /^[.,]\p{Nd}/u.test(folded) ? '(?<!\\p{Nd})' : '';
+  const afterNumber = DIGIT.test(last) ? '(?![.,]\\p{Nd})' : /\p{Nd}[.,]$/u.test(folded) ? '(?!\\p{Nd})' : '';
+  // A rejected hit can overlap the next hit, which may begin at a valid source boundary.
+  return new RegExp('(?=' + beforeWord + beforeApostrophe + beforeNumber + escaped
+    + afterNumber + afterApostrophe + afterWord + ')', 'gu');
 }
 
 /**
@@ -99,7 +105,8 @@ function holdsNegatedLabel(label: readonly LabelWord[], words: readonly LabelWor
 
 /**
  * Checks whether a new label is supported by one of its verified quotes. Words may use the library's English
- * inflection rule. A quote with negation only supports a label whose negated wording occurs in sequence.
+ * inflection rule. When either the label or its supporting quote contains negation, all words of the label must
+ * match consecutive words of that quote, separated only by whitespace or hyphens.
  */
 export function tagLabelHeld(label: string, quotes: readonly string[]): boolean {
   const wanted = labelWords(label);
