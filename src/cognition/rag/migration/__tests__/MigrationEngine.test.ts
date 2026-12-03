@@ -6,11 +6,15 @@
  * Postgres and Qdrant migrations are conditional on availability.
  */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { createPostgresAdapter } from '@framers/sql-storage-adapter';
 import { MigrationEngine } from '../MigrationEngine.js';
 import Database from 'better-sqlite3';
+import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+
+const postgresUrl = process.env.AGENTOS_TEST_POSTGRES_URL;
 
 describe('MigrationEngine', () => {
   let tmpDir: string;
@@ -111,6 +115,52 @@ describe('MigrationEngine', () => {
     expect(result.tablesProcessed).toContain('memory_traces');
     expect(progressCalled).toBe(true);
     expect(result.verified).toBe(true);
+  });
+
+  it.skipIf(!postgresUrl)('round-trips batched SQLite rows through a dedicated Postgres schema', async () => {
+    const schema = `agentos_migration_${randomUUID().replaceAll('-', '')}`;
+    const scopedUrl = new URL(postgresUrl!);
+    scopedUrl.searchParams.set('options', `-c search_path=${schema}`);
+    const admin = createPostgresAdapter({ connectionString: postgresUrl! });
+    const from = join(tmpDir, 'round-trip-source.sqlite');
+    const to = join(tmpDir, 'round-trip-target.sqlite');
+    const input = [
+      { id: 'a', score: 1.25, payload: Buffer.from([0, 17, 255]) },
+      { id: 'b', score: 2.5, payload: Buffer.from([9, 0, 64]) },
+    ];
+    const source = new Database(from);
+    try {
+      source.exec('CREATE TABLE documents (id TEXT PRIMARY KEY, score REAL, payload BLOB)');
+      const insert = source.prepare('INSERT INTO documents VALUES (?, ?, ?)');
+      for (const row of input) insert.run(row.id, row.score, row.payload);
+    } finally {
+      source.close();
+    }
+
+    await admin.open();
+    try {
+      await admin.exec(`CREATE SCHEMA "${schema}"`);
+      await admin.exec('CREATE EXTENSION IF NOT EXISTS vector');
+      const postgres = { type: 'postgres', connectionString: scopedUrl.toString() } as const;
+      const uploaded = await MigrationEngine.migrate({ from: { type: 'sqlite', path: from }, to: postgres, batchSize: 1 });
+      expect(uploaded).toMatchObject({ tablesProcessed: ['documents'], totalRows: 2, verified: true, errors: [] });
+      expect(await admin.all(`SELECT * FROM "${schema}".documents ORDER BY id`)).toEqual(input);
+
+      const downloaded = await MigrationEngine.migrate({ from: postgres, to: { type: 'sqlite', path: to }, batchSize: 1 });
+      expect(downloaded).toMatchObject({ tablesProcessed: ['documents'], totalRows: 2, verified: true, errors: [] });
+      const target = new Database(to, { readonly: true });
+      try {
+        expect(target.prepare('SELECT * FROM documents ORDER BY id').all()).toEqual(input);
+      } finally {
+        target.close();
+      }
+    } finally {
+      try {
+        await admin.exec(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
+      } finally {
+        await admin.close();
+      }
+    }
   });
 
   it('handles empty source gracefully', async () => {
