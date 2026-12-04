@@ -385,10 +385,25 @@
       "import": "./dist/io/voice/index.js",
       "default": "./dist/io/voice/index.js"
     },
+    "./io/voice-platform": {
+      "types": "./dist/io/voice-platform/index.d.ts",
+      "import": "./dist/io/voice-platform/index.js",
+      "default": "./dist/io/voice-platform/index.js"
+    },
+    "./io/voice-platform/contracts": {
+      "types": "./dist/io/voice-platform/contracts/index.d.ts",
+      "import": "./dist/io/voice-platform/contracts/index.js",
+      "default": "./dist/io/voice-platform/contracts/index.js"
+    },
     "./io/voice-pipeline/browser": {
       "import": "./dist/io/voice-pipeline/browser.js",
       "default": "./dist/io/voice-pipeline/browser.js",
       "types": "./dist/io/voice-pipeline/browser.d.ts"
+    },
+    "./io/voice-pipeline/livekit": {
+      "types": "./dist/io/voice-pipeline/livekit.d.ts",
+      "import": "./dist/io/voice-pipeline/livekit.js",
+      "default": "./dist/io/voice-pipeline/livekit.js"
     },
     "./io/voice-pipeline/loader": {
       "import": "./dist/io/voice-pipeline/providerLoader.js",
@@ -661,21 +676,6 @@
       "import": "./dist/*.js",
       "default": "./dist/*.js",
       "types": "./dist/*.d.ts"
-    },
-    "./*/*": {
-      "import": "./dist/*/*.js",
-      "default": "./dist/*/*.js",
-      "types": "./dist/*/*.d.ts"
-    },
-    "./*/*/*": {
-      "import": "./dist/*/*/*.js",
-      "default": "./dist/*/*/*.js",
-      "types": "./dist/*/*/*.d.ts"
-    },
-    "./*/*/*/*": {
-      "import": "./dist/*/*/*/*.js",
-      "default": "./dist/*/*/*/*.js",
-      "types": "./dist/*/*/*/*.d.ts"
     }
   },
   "files": [

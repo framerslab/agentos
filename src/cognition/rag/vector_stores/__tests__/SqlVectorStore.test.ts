@@ -47,12 +47,13 @@ describe('SqlVectorStore HNSW integration', () => {
   it('uses database search without opening a disk sidecar for an in-memory store', async () => {
     const factory = vi.fn(() => new MockHnswIndexSidecar());
 
-    await store.initialize({
+    const config: SqlVectorStoreConfig = {
       id: 'memory-test',
       type: 'sql',
       hnswThreshold: 1,
       hnswSidecarFactory: factory as unknown as SqlVectorStoreConfig['hnswSidecarFactory'],
-    });
+    };
+    await store.initialize(config);
     await store.createCollection('in-memory', 2);
     await store.upsert('in-memory', [{ id: 'doc', embedding: [1, 0], textContent: 'fixture' }]);
 

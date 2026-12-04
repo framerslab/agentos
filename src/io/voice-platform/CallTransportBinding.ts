@@ -86,6 +86,7 @@ export class CallTransportBinding extends EventEmitter implements IPlaybackTrans
   async reattach(input: CallAttachment): Promise<void> {
     if (this.busy || this.detaching) throw new Error('binding busy');
     if (this.terminal || input.participantId !== this.options.participantId || input.transportEpoch <= this.current.transportEpoch || input.physical.state !== 'open') throw new Error('attachment refused');
+    if (input.physical.playbackUnavailableReason) throw new Error(input.physical.playbackUnavailableReason);
     this.busy = true; let consumed = false;
     try {
       const credential = await this.options.credentials.consumeMedia(this.options.scopeId, this.options.callId, input.token, input.origin, input.transportEpoch); consumed = true;
