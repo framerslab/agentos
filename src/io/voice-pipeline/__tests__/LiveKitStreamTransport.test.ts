@@ -1737,7 +1737,10 @@ describe('LiveKitStreamTransport DTMF', () => {
     const { transport } = conventions(room, { participant: 'caller' });
     let releaseFirst!: () => void;
     const firstKey = new Promise<void>((resolve) => { releaseFirst = resolve; });
-    room.localParticipant.publishDtmf.mockImplementationOnce(async () => { await firstKey; });
+    room.localParticipant.publishDtmf.mockImplementationOnce(async () => {
+      await firstKey;
+      return undefined;
+    });
 
     const firstSequence = transport.sendDtmf('12');
     const secondSequence = transport.sendDtmf('34');
