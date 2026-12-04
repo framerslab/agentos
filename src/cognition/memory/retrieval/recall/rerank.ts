@@ -150,6 +150,8 @@ export class RecallReranker {
   private readonly provider: RecallRerankProvider;
   private state: 'idle' | 'loading' | 'ready' | 'unavailable' = 'idle';
   private settled: Promise<void> = Promise.resolve();
+  private loading: Promise<void> = Promise.resolve();
+  private resolveReady?: () => void;
   private disposed = false;
   private failures = 0;
   private backoffUntil = 0;
@@ -193,9 +195,12 @@ export class RecallReranker {
       this.state = 'unavailable';
       this.logUnavailable(reason);
     };
-    this.settled = (async () => {
+    this.settled = new Promise<void>((resolve) => { this.resolveReady = resolve; });
+    this.loading = (async () => {
       try {
-        if (!(await this.provider.isAvailable())) {
+        const available = await this.provider.isAvailable();
+        if (this.disposed) return;
+        if (!available) {
           unavailable('missing_dependency');
           return;
         }
@@ -209,7 +214,10 @@ export class RecallReranker {
           unavailable(isMissingDependency(error) ? 'missing_dependency' : 'load_failed');
         }
       }
-    })();
+    })().finally(() => {
+      this.resolveReady?.();
+      this.resolveReady = undefined;
+    });
   }
 
   private logUnavailable(reason: 'missing_dependency' | 'load_failed'): void {
@@ -218,7 +226,7 @@ export class RecallReranker {
     );
   }
 
-  /** Resolves when the load has settled, loaded or not. For a deploy step that warms the model, and for tests. */
+  /** Resolves when the load settles or this reranker is stopped. For deploy warm-up and tests. */
   ready(): Promise<void> {
     return this.settled;
   }
@@ -232,12 +240,13 @@ export class RecallReranker {
     if (this.disposed) return;
     this.disposed = true;
     this.state = 'unavailable';
+    this.resolveReady?.();
     for (const [signal, stop] of this.running) {
       signal.abort();
       stop();
     }
     try {
-      await this.settled;
+      await this.loading;
       await this.provider.dispose?.();
     } catch {
       // A model that fails to release is nothing a turn can act on.

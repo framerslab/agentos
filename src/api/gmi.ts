@@ -1269,13 +1269,12 @@ export function gmi(opts: GmiOptions): GmiHandle {
     ...(cognitiveMemoryOn ? {
       async applyRecallConfig(recall: MemoryRecallConfig): Promise<void> {
         assertRecallConfig(recall, 'agent.applyRecallConfig()');
-        const update = memory.get().then((built) => built!.manager.applyRecallConfig(recall));
-        runningHostCalls.add(update);
-        try {
-          await update;
-        } finally {
-          runningHostCalls.delete(update);
-        }
+        // The manager writes the settings synchronously before awaiting its reranker. Close waits for
+        // the write on this memory generation, then its disposal can settle the readiness wait.
+        const configured = memory.get().then((built) => ({ ready: built!.manager.applyRecallConfig(recall) }));
+        runningHostCalls.add(configured);
+        const { ready } = await configured.finally(() => { runningHostCalls.delete(configured); });
+        await ready;
       },
     } : {}),
     async generate(prompt: MessageContent, extra?: Partial<GenerateTextOptions>): Promise<GenerateTextResult> {
@@ -1727,8 +1726,8 @@ export function gmi(opts: GmiOptions): GmiHandle {
      * that a turn still setting up built while the sessions closed; a session
      * opened from now on builds a new one. It ends no session id's memory, as a
      * restart ends none: with `memory.store` an id opened again recalls what it
-     * filed, and in process memory the new memory starts empty. Recall updates
-     * and calls to `agent.learning` finish before the memory closes. With
+     * filed, and in process memory the new memory starts empty. Recall configuration
+     * writes and calls to `agent.learning` finish before the memory closes. With
      * `memory.store` on a file, the Brain is closed last, after the learning
      * store lets go of it and the ends a session's close() is recording finish;
      * the next session or host call opens the file again. A host's adapter is

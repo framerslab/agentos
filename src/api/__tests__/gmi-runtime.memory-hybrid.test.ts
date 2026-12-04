@@ -23,6 +23,7 @@ import { agent, type AgentOptions } from '../agent';
 import { reply, script, type ProviderScript } from './helpers/stubProviders';
 import { globalLLMProviderHealth } from '../../core/safety/LLMProviderHealthRegistry';
 import { resetLoggerFactory, setLogger } from '../../core/logging/loggerFactory';
+import { LocalCrossEncoderReranker } from '../../cognition/rag/reranking/providers/LocalCrossEncoderReranker.js';
 import { resetRecallLogOnce } from '../../cognition/memory/retrieval/recall/log';
 import type { ChatMessage } from '../../core/llm/providers/IProvider';
 
@@ -598,6 +599,51 @@ describe("agent({ runtime: 'gmi' }) memory.recall.rerank", () => {
       expect(memoryBlockOf(s, 4)).toContain('XQ7Z');
     } finally {
       await a.close();
+    }
+  });
+
+  it.each(['close', 'replace'] as const)('settles a recall update during a stalled model load on %s', async (operation) => {
+    const k = key();
+    const emb = key();
+    script('openai', k, { replies: [] });
+    script('openai', emb, { replies: [] });
+    vi.stubEnv('OPENAI_API_KEY', emb);
+    const a = agent({
+      runtime: 'gmi',
+      name: 'Shed',
+      provider: 'openai',
+      model: 'stub-model',
+      apiKey: k,
+      fallbackProviders: [],
+      cognition: { memory: { embedding: { provider: 'openai' } }, mechanisms: false },
+    } as unknown as AgentOptions);
+    const { applyRecallConfig } = a;
+    if (!applyRecallConfig) throw new Error('Expected the cognitive memory agent to expose applyRecallConfig()');
+
+    let releaseLoad!: () => void;
+    const stalled = new Promise<void>((resolve) => { releaseLoad = resolve; });
+    vi.spyOn(LocalCrossEncoderReranker.prototype, 'isAvailable').mockResolvedValue(true);
+    const initialize = vi.spyOn(LocalCrossEncoderReranker.prototype, 'initialize').mockReturnValue(stalled);
+    const model = 'fixture/stalled';
+    const updated = vi.fn();
+    const update = applyRecallConfig({ rerank: { kind: 'local', model, revision: 'a'.repeat(40) } }).then(updated);
+    void update.catch(() => undefined);
+    let stopped: Promise<void> | undefined;
+    try {
+      await vi.waitFor(() => expect(initialize).toHaveBeenCalledWith(model));
+      expect(updated).not.toHaveBeenCalled();
+      const stop = operation === 'close' ? a.close() : applyRecallConfig({ rerank: 'none' });
+      const finished = vi.fn();
+      stopped = stop.then(finished);
+      void stopped.catch(() => undefined);
+      await vi.waitFor(() => {
+        expect(finished, 'shutdown or replacement must finish while the model is loading').toHaveBeenCalled();
+        expect(updated, 'the abandoned recall update must settle').toHaveBeenCalled();
+      }, { timeout: 1000 });
+    } finally {
+      releaseLoad();
+      await Promise.allSettled([update, stopped]);
+      if (operation !== 'close' || !stopped) await a.close();
     }
   });
 

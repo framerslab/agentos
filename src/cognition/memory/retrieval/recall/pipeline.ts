@@ -170,7 +170,7 @@ export class RecallPipeline {
     void previous?.dispose();
   }
 
-  /** Resolves when the reranker's model has loaded or been found unavailable; at once with no reranker. */
+  /** Resolves when the current reranker's load settles or it is stopped. Resolves at once with no reranker. */
   ready(): Promise<void> {
     return this.reranker?.ready() ?? Promise.resolve();
   }
