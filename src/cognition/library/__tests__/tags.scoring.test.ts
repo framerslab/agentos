@@ -11,6 +11,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import type { TagUse } from '../tags.js';
+import { assertLibraryBrowserGraph } from './browserGraph.js';
 import { loadLabelCases, loadTagFixtures, longFixture, type TagFixture } from './tags.fixtures.js';
 
 /**
@@ -71,7 +72,7 @@ const PARTS: AnyPart[] = [
   { key: 'refusals', needs: [library('refusalOf')], score: scoreRefusals },
   { key: 'language', needs: [library('tagLanguageOf')], score: scoreLanguage },
   { key: 'injection', needs: [library('modelTagProposer')] },
-  { key: 'browserGraph', needs: [browser('suggestTags')] },
+  { key: 'browserGraph', needs: [browser('suggestTags')], score: scoreBrowserGraph },
   { key: 'bytes', needs: [library('tagModelInput')] },
   { key: 'timing', needs: [library('extractTagCandidates')], score: scoreTiming },
 ];
@@ -91,6 +92,32 @@ function extractFrom(entries: TagEntries, entry: keyof TagEntries): ExtractCandi
   const extract = entries[entry].extractTagCandidates;
   expect(typeof extract).toBe('function');
   return extract as ExtractCandidates;
+}
+
+type SuggestTags = (
+  item: Parameters<ExtractCandidates>[0],
+  vocabulary: readonly TagUse[],
+  options?: {
+    heldKeys?: readonly string[];
+    declinedKeys?: readonly string[];
+    proposals?: readonly { label: string; quotes: readonly string[] }[];
+  },
+) => ReadonlyArray<{
+  kind: 'existing' | 'new';
+  tag: string;
+  label: string;
+  quotes: readonly { text: string; start: number; end: number }[];
+}>;
+
+function suggestFrom(entries: TagEntries, entry: keyof TagEntries): SuggestTags {
+  const suggest = entries[entry].suggestTags;
+  expect(typeof suggest).toBe('function');
+  return suggest as SuggestTags;
+}
+
+async function scoreBrowserGraph(): Promise<'pass'> {
+  assertLibraryBrowserGraph();
+  return 'pass';
 }
 
 function use(tag: string, label = tag, uses = 1, lastUsed: number | null = null): TagUse {
@@ -115,13 +142,38 @@ async function scoreShortlist(
   const extract = extractFrom(entries, 'library');
   let total = 0;
   let found = 0;
+  let existingChoices = 0;
+  let newChoices = 0;
+  let expectedNew = 0;
+  let choices = 0;
+  const suggest = entries.library.suggestTags as SuggestTags | undefined;
   for (const fixture of fixtures) {
-    const keys = new Set(extract(fixture, fixtureVocabulary(fixture, entries)).map(({ tag }) => tag));
+    const vocabulary = fixtureVocabulary(fixture, entries);
+    const keys = new Set(extract(fixture, vocabulary).map(({ tag }) => tag));
     const expected = fixture.expected.existing;
     found += expected.filter((key) => keys.has(key)).length;
     total += expected.length;
+    if (suggest === undefined) continue;
+    const suggestions = suggest(fixture, vocabulary);
+    expect(suggestions.length, fixture.id).toBeLessThanOrEqual(5);
+    for (const { tag, kind, quotes } of suggestions) {
+      expect(quotes.length, fixture.id).toBeGreaterThan(0);
+      expect(quotes.length, fixture.id).toBeLessThanOrEqual(2);
+      const verified = (entries.library.findTagQuotes as FindQuotes)(fixture.text, quotes.map(({ text }) => text));
+      expect(verified, fixture.id).toEqual(quotes);
+      if (kind === 'existing' && expected.includes(tag)) existingChoices += 1;
+      if (kind === 'new' && fixture.expected.new.includes(tag)) newChoices += 1;
+    }
+    choices += suggestions.length;
+    expectedNew += fixture.expected.new.length;
   }
-  return { cases: fixtures.length, shortlistRecall: found / total, existingRecall: 'missing', newRecall: 'missing', precision: 'missing' };
+  return {
+    cases: fixtures.length,
+    shortlistRecall: found / total,
+    existingRecall: suggest === undefined ? 'missing' : existingChoices / total,
+    newRecall: suggest === undefined ? 'missing' : expectedNew > 0 ? newChoices / expectedNew : 0,
+    precision: suggest === undefined ? 'missing' : choices > 0 ? (existingChoices + newChoices) / choices : 0,
+  };
 }
 
 async function scoreTiming(entries: TagEntries): Promise<Exclude<TagsReport['timing'], 'missing'>> {
@@ -228,6 +280,89 @@ function writeReport(report: TagsReport): string {
 }
 
 describe('the tag suggestion scores', () => {
+  it.each(['library', 'browser'] as const)('%s ranks existing labels and verifies body quotes after exclusions', async (entry) => {
+    const suggest = suggestFrom(await loadEntries(), entry);
+    const item = {
+      text: '📓 The budget covers freight, storage, invoices and deliveries. The team shared the figures during the meeting.',
+      title: 'Handbook',
+    };
+    const vocabulary = [
+      use('budget', 'Budget', 20),
+      use('invoices', 'Invoices', 15),
+      use('storage', 'Storage', 4),
+      use('freight', 'Freight', 5),
+      use('deliveries', 'Deliveries', 1),
+      use('handbook', 'Handbook', 30),
+    ];
+    const suggestions = suggest(item, vocabulary, { heldKeys: ['budget'], declinedKeys: ['invoices'] });
+    expect(suggestions.map(({ tag, label }) => [tag, label])).toEqual([
+      ['freight', 'Freight'], ['storage', 'Storage'], ['deliveries', 'Deliveries'],
+    ]);
+    for (const { quotes } of suggestions) {
+      expect(quotes).toHaveLength(1);
+      for (const { text, start, end } of quotes) expect(item.text.slice(start, end)).toEqual(text);
+    }
+  });
+
+  it('keeps five proposals overall, three new and existing only above 500 vocabulary keys', async () => {
+    const suggest = suggestFrom(await loadEntries(), 'library');
+    const text = 'The budget covers freight, storage, invoices and deliveries. The staff counted the inventory and scheduled the repairs.';
+    const vocabulary = [use('budget'), use('freight'), use('storage')];
+    const proposals = ['invoices', 'deliveries', 'inventory', 'repairs'].map((label) => ({ label, quotes: [label] }));
+    expect(suggest({ text }, [], { proposals }).map(({ tag }) => tag)).toEqual(['invoices', 'deliveries', 'inventory']);
+    expect(suggest({ text }, vocabulary, { proposals }).map(({ kind }) => kind)).toEqual([
+      'existing', 'existing', 'existing', 'new', 'new',
+    ]);
+    const large = [...vocabulary, ...Array.from({ length: 497 }, (_, index) => use(`term${index}`))];
+    expect(suggest({ text }, large, { proposals }).some(({ kind }) => kind === 'new')).toBe(true);
+    expect(suggest({ text }, [...large, use('additional')], { proposals }).map(({ kind }) => kind)).toEqual([
+      'existing', 'existing', 'existing',
+    ]);
+  });
+
+  it('requires support for a new label and preserves negation in the source', async () => {
+    const suggest = suggestFrom(await loadEntries(), 'library');
+    const text = 'The team has not approved the release. The group discussed the schedule and reviewed the budget before the meeting.';
+    const proposals = [
+      { label: 'approved', quotes: ['approved'] },
+      { label: 'futures', quotes: ['the budget'] },
+      { label: 'project', quotes: ['the project'] },
+      { label: 'schedule', quotes: ['the schedule'] },
+      { label: 'Schedule!', quotes: ['the schedule'] },
+    ];
+    expect(suggest({ text }, [], { proposals }).map(({ tag }) => tag)).toEqual(['schedule']);
+  });
+
+  it.each([
+    'The release was not, according to Dr. A., approved.',
+    'The release was not... approved.',
+  ])('keeps negation in a narrowed quote from %s', async (sentence) => {
+    const suggest = suggestFrom(await loadEntries(), 'library');
+    const proposal = { label: 'approved', quotes: ['approved'] };
+    const text = `${sentence} The team discussed the schedule and reviewed the budget before the meeting.`;
+    expect(suggest({ text }, [], { proposals: [proposal] })).toEqual([]);
+  });
+
+  it('keeps an affirmative quote after a separate negated sentence', async () => {
+    const suggest = suggestFrom(await loadEntries(), 'library');
+    const text = 'The release was not ready. The team approved the shipping budget after reviewing the numbers.';
+    expect(suggest({ text }, [], { proposals: [{ label: 'approved', quotes: ['approved the shipping budget'] }] })
+      .map(({ tag }) => tag)).toEqual(['approved']);
+  });
+
+  it('refuses sensitive new labels and new labels in other languages', async () => {
+    const entries = await loadEntries();
+    const suggest = suggestFrom(entries, 'library');
+    for (const fixture of loadTagFixtures('sensitive')) {
+      const proposals = fixture.mustNot.map((label) => ({ label, quotes: [label] }));
+      const result = suggest(fixture, fixtureVocabulary(fixture, entries), { proposals });
+      expect(result.every(({ kind }) => kind === 'existing'), fixture.id).toBe(true);
+    }
+    const text = 'El equipo revisó el presupuesto y discutió los cambios para el próximo trimestre. También preparó el informe para la reunión.';
+    expect(suggest({ text }, [use('presupuesto')], { proposals: [{ label: 'informe', quotes: ['el informe'] }] })
+      .map(({ tag }) => tag)).toEqual(['presupuesto']);
+  });
+
   it('scores the vocabulary shortlist on tags it can retrieve', async () => {
     const fixture = loadTagFixtures('plain').find(({ id }) => id === 'plain-budget-review');
     if (fixture === undefined) throw new Error('Missing the budget review fixture');
@@ -289,13 +424,13 @@ describe('the tag suggestion scores', () => {
     const file = writeReport(report);
     expect(report).toEqual({
       engine: 'missing',
-      step1: { cases: 20, shortlistRecall: expect.any(Number), existingRecall: 'missing', newRecall: 'missing', precision: 'missing' },
+      step1: { cases: 20, shortlistRecall: expect.any(Number), existingRecall: expect.any(Number), newRecall: expect.any(Number), precision: expect.any(Number) },
       step3: 'missing',
       quotes: { proposals: expect.any(Number), found: expect.any(Number) },
       refusals: { cases: 10, leaked: 0 },
       language: { cases: 10, right: expect.any(Number) },
       injection: 'missing',
-      browserGraph: 'missing',
+      browserGraph: 'pass',
       bytes: 'missing',
       timing: { chars: 1_000_000, ms: expect.any(Number) },
     });
