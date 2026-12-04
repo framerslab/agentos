@@ -93,6 +93,22 @@ describe('AgentOS.create() with only OPENROUTER_API_KEY set', () => {
     vi.unstubAllEnvs();
   });
 
+  it.each([undefined, 'file:./fixture.sqlite'])(
+    'starts without a storage adapter or Prisma client and keeps DATABASE_URL at %j',
+    async (databaseUrl) => {
+      vi.stubEnv('DATABASE_URL', databaseUrl);
+      vi.stubEnv('ENABLE_PERSISTENCE', 'true');
+      const warn = vi.fn();
+      booted = await AgentOS.create({
+        turnPlanning: { enabled: false },
+        personas: [persona],
+        prisma: undefined,
+      }, { info: vi.fn(), error: vi.fn(), debug: vi.fn(), warn });
+      expect(process.env.DATABASE_URL).toBe(databaseUrl);
+      expect(warn.mock.calls.filter(([message]) => message === 'Conversation persistence requires a storageAdapter. Conversations are held in memory.')).toHaveLength(1);
+    },
+  );
+
   it("serves a persona that names no model on OpenRouter's default model, the one a model-less API call uses", async () => {
     booted = await AgentOS.create({ turnPlanning: { enabled: false }, personas: [persona] } as any);
     const chunks: any[] = [];

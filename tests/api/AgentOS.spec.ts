@@ -65,7 +65,6 @@ function createConfig(overrides: Partial<AgentOSConfig> = {}): AgentOSConfig {
 
 describe('AgentOS memory tool auto-registration', () => {
   const originalEnv = { ...process.env };
-  const createdPrismaClients: Array<{ $disconnect?: () => Promise<unknown> }> = [];
   const tempDirs: string[] = [];
   let agentOSOrchestratorInitializeSpy: ReturnType<typeof vi.spyOn>;
 
@@ -82,17 +81,12 @@ describe('AgentOS memory tool auto-registration', () => {
     vi.spyOn(AgentOSOrchestrator.prototype, 'shutdown').mockResolvedValue(undefined);
   });
 
-  afterEach(async () => {
+  afterEach(() => {
     process.env = { ...originalEnv };
     vi.restoreAllMocks();
     for (const dir of tempDirs.splice(0)) {
       rmSync(dir, { recursive: true, force: true });
     }
-    await Promise.allSettled(
-      createdPrismaClients.splice(0).map(async (prisma) => {
-        await prisma.$disconnect?.();
-      })
-    );
   });
 
   async function createTempMemory(selfImprove = true): Promise<Memory> {
@@ -309,9 +303,7 @@ describe('AgentOS memory tool auto-registration', () => {
         },
       },
     });
-    createdPrismaClients.push(config.prisma as any);
-
-    expect(process.env.DATABASE_URL).toBe('file:./test.db');
+    expect(process.env.DATABASE_URL).toBeUndefined();
 
     await agentos.initialize(config);
 

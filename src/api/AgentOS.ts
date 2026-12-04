@@ -594,23 +594,8 @@ export interface AgentOSConfig {
   modelProviderManagerConfig: AIModelProviderManagerConfig;
   /** The default Persona ID to use if none is specified in an interaction. */
   defaultPersonaId: string;
-  /** An instance of the Prisma client for database interactions.
-   *
-   * **Optional when `storageAdapter` is provided:**
-   * - If `storageAdapter` is provided, Prisma is only used for server-side features (auth, subscriptions).
-   * - If `storageAdapter` is omitted, Prisma is required for all database operations.
-   *
-   * **Client-side usage:**
-   * ```typescript
-   * const storage = await createAgentOSStorage({ platform: 'web' });
-   * await agentos.initialize({
-   *   storageAdapter: storage.getAdapter(),
-   *   prisma: mockPrisma,  // Stub for compatibility (can be minimal mock)
-   *   // ...
-   * });
-   * ```
-   */
-  prisma: PrismaClient;
+  /** @deprecated Accepted for compatibility. Configure a storageAdapter for durable conversations. */
+  prisma?: PrismaClient;
   /** Optional authentication service implementing `IAuthService`. Provide via the auth extension or your own adapter. */
   authService?: IAuthService;
   /** Optional subscription service implementing `ISubscriptionService`. Provide via the auth extension or your own adapter. */
@@ -950,7 +935,7 @@ export class AgentOS implements IAgentOS {
   private authService?: IAuthService;
 
   private subscriptionService?: ISubscriptionService;
-  private prisma!: PrismaClient;
+  private warnedAboutMissingStorageAdapter = false;
   /** Where `AgentOS.create()` took the persistence setting from; unset on a direct `initialize()`. */
   private persistenceFrom?: 'host' | 'environment' | 'default';
 
@@ -965,7 +950,7 @@ export class AgentOS implements IAgentOS {
    * default configuration in a single call.
    *
    * The factory uses {@link createAgentOSConfig} under the hood, which reads
-   * from the standard environment (`DATABASE_URL`, provider API keys, etc.)
+   * from the standard environment (provider API keys and runtime settings)
    * and wires up sane defaults for every sub-system. Overrides replace
    * generated fields one level deep. When the host's `orchestratorConfig`
    * omits `enableConversationalPersistence`, that field keeps the generated
@@ -1002,7 +987,7 @@ export class AgentOS implements IAgentOS {
    * ```ts
    * import { AgentOS } from '@framers/agentos';
    *
-   * // Defaults — reads DATABASE_URL + provider keys from env.
+   * // Read provider keys and runtime settings from the environment.
    * const os = await AgentOS.create();
    *
    * // With tracing turned on.
@@ -1141,17 +1126,7 @@ export class AgentOS implements IAgentOS {
     // Assign core services from configuration
     this.authService = this.config.authService;
     this.subscriptionService = this.config.subscriptionService;
-    this.prisma = this.config.prisma; // Optional - only needed for auth/subscriptions
     this.guardrailService = this.config.guardrailService;
-
-    // Validate that either storageAdapter or prisma is provided
-    if (!this.config.storageAdapter && !this.config.prisma) {
-      throw new AgentOSServiceError(
-        'Either storageAdapter or prisma must be provided. Use storageAdapter for client-side (IndexedDB/SQLite) or prisma for server-side (PostgreSQL).',
-        GMIErrorCode.CONFIGURATION_ERROR,
-        'AgentOS.initialize'
-      );
-    }
 
     this.logger.info('AgentOS initialization sequence started');
 
@@ -1210,6 +1185,15 @@ export class AgentOS implements IAgentOS {
     );
 
     let storageAdapter = this.config.storageAdapter;
+    let conversationConfig = this.config.conversationManagerConfig;
+    if (!storageAdapter) {
+      const persistRequested = conversationConfig?.persistenceEnabled ?? this.conversationalPersistenceOn();
+      if (persistRequested && !this.warnedAboutMissingStorageAdapter) {
+        this.logger.warn('Conversation persistence requires a storageAdapter. Conversations are held in memory.');
+        this.warnedAboutMissingStorageAdapter = true;
+      }
+      conversationConfig = { ...conversationConfig, persistenceEnabled: false };
+    }
     let provenancePolicy: StoragePolicyConfig | undefined;
     if (storageAdapter) {
       try {
@@ -1403,7 +1387,7 @@ export class AgentOS implements IAgentOS {
         },
       } : undefined;
       await this.conversationManager.initialize(
-        this.config.conversationManagerConfig,
+        conversationConfig,
         this.utilityAIService,
         storageAdapter,
         schema,
@@ -1550,10 +1534,6 @@ export class AgentOS implements IAgentOS {
         if (!config[key]) {
           missingParams.push(String(key));
         }
-      }
-      // Either storageAdapter or prisma must be provided
-      if (!config.storageAdapter && !config.prisma) {
-        missingParams.push('storageAdapter or prisma (at least one required)');
       }
       if (config.memoryTools && config.memoryTools.enabled !== false) {
         if (
@@ -3123,7 +3103,7 @@ export class AgentOS implements IAgentOS {
         console.log('AgentOS: ExtensionManager shut down.');
       }
       // Standalone memory closers are handled by ragMemoryInitializer.shutdown() above.
-      // Other services like authService, subscriptionService, prisma might not have explicit async shutdown methods
+      // Authentication and subscription services may provide their own shutdown methods
       // if they manage connections passively or are handled by process exit.
 
       console.log('AgentOS Service: Graceful shutdown completed successfully.');

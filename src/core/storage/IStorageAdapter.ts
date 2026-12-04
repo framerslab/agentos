@@ -226,6 +226,7 @@ export interface IMessageQueryOptions {
  * // Query messages
  * const messages = await storage.getMessages('conv-123', { limit: 10 });
  * ```
+ * @deprecated Use a shared StorageAdapter.
  */
 export interface IStorageAdapter {
   /**
