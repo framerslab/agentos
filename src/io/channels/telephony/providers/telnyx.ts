@@ -66,6 +66,7 @@
  * | `call.hangup`                    | `originator_cancel`       | `call-hangup-user`   |
  * | `call.hangup`                    | (anything else)           | `call-completed`     |
  * | `call.dtmf.received`             | --                        | `call-dtmf`          |
+ * | `call.gather.ended`              | --                        | `call-gather-result` |
  * | `call.machine.detection.ended`   | result=`machine`          | `call-voicemail`     |
  * | `call.machine.detection.ended`   | result=`human`            | (no event)           |
  *
@@ -98,6 +99,8 @@ import type {
 } from '../types.js';
 
 import { stableCarrierEvents, callbackOccurrence } from '../CarrierEventIdentity.js';
+import { normalizeGatherInput } from '../gatherResult.js';
+import { isDtmfDigit } from '../../../voice-pipeline/dtmf.js';
 import type { ILogger } from '../../../../core/logging/ILogger.js';
 
 // ============================================================================
@@ -188,6 +191,17 @@ interface TelnyxWebhookPayload {
       [key: string]: unknown;
     };
   };
+}
+
+function readTelnyxWebhook(body: WebhookContext['body']): TelnyxWebhookPayload | undefined {
+  try {
+    const parsed = JSON.parse(body.toString()) as TelnyxWebhookPayload;
+    const payload = parsed?.data?.payload;
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return undefined;
+    return parsed;
+  } catch {
+    return undefined;
+  }
 }
 
 // ============================================================================
@@ -352,8 +366,7 @@ export class TelnyxVoiceProvider implements IVoiceCallProvider {
    *
    * 1. If no public key is configured, refuse the webhook in either profile,
    *    unless the provider was constructed with `allowUnverifiedWebhooks`
-   *    and no key, for local development: then skip verification and return
-   *    `valid: true`.
+   *    and no key, for local development. Gather completion always requires a key.
    * 2. Extract the `Telnyx-Timestamp` and `Telnyx-Signature-Ed25519` headers
    *    (or their `X-` prefixed forms).
    * 3. Decode the signature from base64 into a raw byte Buffer.
@@ -366,14 +379,18 @@ export class TelnyxVoiceProvider implements IVoiceCallProvider {
    * @param ctx - Raw webhook request context.
    * @returns Verification result. Without a public key it is `{ valid: false }`
    *   in either profile, or `{ valid: true }` when the provider was
-   *   constructed with `allowUnverifiedWebhooks` and no key.
+   *   constructed with `allowUnverifiedWebhooks` and no key and the event is
+   *   outside the gather completion path.
    */
   verifyWebhook(ctx: WebhookContext): WebhookVerificationResult {
     // Nothing can be verified without a public key: refuse the webhook in
     // either profile, unless the host opted in for local development when it
     // constructed the provider.
     if (!this.config.publicKey) {
-      return this.acceptsUnverifiedWebhooks ? { valid: true } : { valid: false, error: NO_PUBLIC_KEY_ERROR };
+      if (this.acceptsUnverifiedWebhooks && readTelnyxWebhook(ctx.body)?.data.event_type !== 'call.gather.ended') {
+        return { valid: true };
+      }
+      return { valid: false, error: NO_PUBLIC_KEY_ERROR };
     }
 
     const timestamp = ctx.headers['telnyx-timestamp'] ?? ctx.headers['x-telnyx-timestamp'];
@@ -436,19 +453,14 @@ export class TelnyxVoiceProvider implements IVoiceCallProvider {
    * events. In carrier mode each event carries a stable id from
    * {@link stableCarrierEvents}; a DTMF event's occurrence is the webhook's
    * `data.id`, else its `data.occurred_at`, else the callback URL's `event_key`.
+   * Gather completion uses an occurrence in the signed body.
    *
    * @param ctx - Raw webhook request context.
    * @returns Parsed result containing zero or more normalized events.
    */
   parseWebhookEvent(ctx: WebhookContext): WebhookParseResult {
-    let parsed: TelnyxWebhookPayload;
-    try {
-      parsed = JSON.parse(ctx.body.toString()) as TelnyxWebhookPayload;
-    } catch {
-      return { events: [] };
-    }
-
-    if (!parsed || typeof parsed !== 'object' || !parsed.data || typeof parsed.data !== 'object' || !parsed.data.payload || typeof parsed.data.payload !== 'object' || Array.isArray(parsed.data.payload)) return { events: [] };
+    const parsed = readTelnyxWebhook(ctx.body);
+    if (!parsed) return { events: [] };
 
     const { event_type, payload } = parsed.data;
     const providerCallId = payload.call_control_id ?? '';
@@ -481,8 +493,17 @@ export class TelnyxVoiceProvider implements IVoiceCallProvider {
 
       case 'call.dtmf.received': {
         // Webhook DTMF is handled here; media-stream DTMF is handled by the corresponding carrier parser.
-        const digit = (payload.digit as string | undefined) ?? '';
-        events.push({ ...base(), kind: 'call-dtmf', digit });
+        if (typeof payload.digit === 'string' && isDtmfDigit(payload.digit)) {
+          events.push({ ...base(), kind: 'call-dtmf', digit: payload.digit });
+        }
+        break;
+      }
+
+      case 'call.gather.ended': {
+        if (typeof providerCallId !== 'string' || !providerCallId) break;
+        const result = normalizeGatherInput(payload.digits);
+        const status = typeof payload.status === 'string' && payload.status ? { status: payload.status } : {};
+        events.push({ ...base(), kind: 'call-gather-result', ...result, ...status });
         break;
       }
 
@@ -507,7 +528,9 @@ export class TelnyxVoiceProvider implements IVoiceCallProvider {
 
     if (this.config.protocol !== 'carrier') return { events };
     if (typeof providerCallId !== 'string' || !providerCallId) return { events: [] };
-    const occurrence = typeof parsed.data.id === 'string' ? parsed.data.id : typeof parsed.data.occurred_at === 'string' ? parsed.data.occurred_at : callbackOccurrence(ctx.url);
+    const { id, occurred_at: occurredAt } = parsed.data;
+    const signedOccurrence = typeof id === 'string' && id ? id : typeof occurredAt === 'string' && occurredAt ? occurredAt : undefined;
+    const occurrence = signedOccurrence ?? (event_type === 'call.gather.ended' ? undefined : callbackOccurrence(ctx.url));
     return { events: stableCarrierEvents(events, { provider: this.name, account: this.config.connectionId, occurrence }) };
   }
 

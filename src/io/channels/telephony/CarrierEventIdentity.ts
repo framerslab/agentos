@@ -7,7 +7,8 @@ export function stableCarrierEvents(events: NormalizedCallEvent[], context: Carr
   return events.map((event) => {
     if (!event.providerCallId || !context.account) throw new Error('carrier identity missing');
     if (event.kind === 'call-dtmf' && !context.occurrence) throw new Error('DTMF occurrence identity required');
-    const occurrence = event.kind === 'call-dtmf' ? context.occurrence : '';
+    if (event.kind === 'call-gather-result' && !context.occurrence) throw new Error('Gather occurrence identity required');
+    const occurrence = event.kind === 'call-dtmf' || event.kind === 'call-gather-result' ? context.occurrence : '';
     const digest = createHash('sha256').update(JSON.stringify([context.provider, context.account, event.providerCallId, event.kind, occurrence])).digest('hex');
     return { ...event, provider: context.provider, providerRequestId: context.requestId, eventId: `${context.provider}:v1:${digest}` };
   });
