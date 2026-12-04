@@ -602,19 +602,28 @@ export class Memory {
     // installed or no embeddings exist.
     this._initPromise = this._initPromise.then(async () => {
       const sqlitePath = this._config.path;
-      if (!sqlitePath || sqlitePath === ':memory:') return;
       let sidecar: import('../../retrieval/store/HnswSidecar.js').HnswSidecar | undefined;
       try {
         const { HnswSidecar, legacyHnswIds } = await import('../../retrieval/store/HnswSidecar.js');
         const dims = this._config.embeddings?.dimensions ?? 1536;
-        sidecar = new HnswSidecar({
-          sqlitePath,
-          dimensions: dims,
-          brainId: this._brain.brainId,
-          tablePrefix: this._brain.tablePrefix,
-        });
+        if (this._config.persistHnswInAdapter) {
+          const { SqlHnswIndexStorage } = await import('../../../rag/vector-search/SqlHnswIndexStorage.js');
+          const key = JSON.stringify([this._brain.tablePrefix, this._brain.brainId, dims]);
+          sidecar = new HnswSidecar({
+            dimensions: dims,
+            snapshotStorage: new SqlHnswIndexStorage(this._brain.adapter, 'brain', key),
+          });
+        } else {
+          if (!sqlitePath || sqlitePath === ':memory:') return;
+          sidecar = new HnswSidecar({
+            sqlitePath,
+            dimensions: dims,
+            brainId: this._brain.brainId,
+            tablePrefix: this._brain.tablePrefix,
+          });
+        }
         await sidecar.init();
-        if (!sidecar.isActive && this._brain.tablePrefix === '') {
+        if (sqlitePath && sqlitePath !== ':memory:' && !sidecar.isActive && this._brain.tablePrefix === '') {
           const ids = await legacyHnswIds(sqlitePath);
           if (ids.length > 0) {
             const vectors = (await this._ownEmbeddedTraces()).filter(({ embedding }) => embedding.length === dims);

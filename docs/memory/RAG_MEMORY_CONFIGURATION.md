@@ -496,6 +496,8 @@ console.log(result.augmentedContext);
 
 Collection and document timestamps are stored as 64-bit milliseconds. Opening the store widens 32-bit PostgreSQL timestamp columns in the current schema and preserves their existing values.
 
+Set `persistHnswInAdapter: true` to store the binary HNSW index and its label map in one row of `agentos_rag_hnsw`. The row is scoped to the store's table prefix and collection. Deleting the collection also deletes its snapshot. SQL snapshot mode takes precedence over `hnswIndexPath`.
+
 ### Qdrant Provider (Remote or Self-Hosted)
 
 [`QdrantVectorStore`](https://github.com/framerslab/agentos/blob/master/src/cognition/rag/vector_stores/QdrantVectorStore.ts) lets you point AgentOS at a Qdrant instance (local Docker or managed cloud) without changing any higher-level RAG code.

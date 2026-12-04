@@ -66,6 +66,7 @@ import { initializeStorageTables } from '../../../core/storage/tableInitializati
 import { uuidv4 } from '../../../core/utils/uuid.js';
 import { getNaturalStopWords } from '../../nlp/filters/StopWordFilter.js';
 import type { HnswIndexSidecar } from '../vector-search/HnswIndexSidecar.js';
+import { SqlHnswIndexStorage } from '../vector-search/SqlHnswIndexStorage.js';
 
 // ============================================================================
 // Configuration Types
@@ -141,6 +142,9 @@ export interface SqlVectorStoreConfig extends VectorStoreProviderConfig {
 
   /** Base path for per-collection HNSW files when the adapter has no file path. */
   hnswIndexPath?: string;
+
+  /** Persist derived HNSW indexes in the SQL adapter. Takes precedence over the file path. */
+  persistHnswInAdapter?: boolean;
 
   /**
    * Optional custom HNSW sidecar factory.
@@ -484,6 +488,7 @@ export class SqlVectorStore implements IVectorStore {
       await sidecar.shutdown();
       this.sidecars.delete(collectionName);
     }
+    await this.snapshotStorage(collectionName)?.clear();
 
     console.log(`SqlVectorStore (ID: ${this.providerId}): Collection '${collectionName}' deleted.`);
   }
@@ -1345,8 +1350,9 @@ export class SqlVectorStore implements IVectorStore {
       return existing;
     }
 
-    const indexPath = this.getSidecarIndexPath(collection.name);
-    if (!indexPath) return null;
+    const snapshotStorage = this.snapshotStorage(collection.name);
+    const indexPath = snapshotStorage ? undefined : this.getSidecarIndexPath(collection.name);
+    if (!snapshotStorage && !indexPath) return null;
 
     const sidecar = this.config.hnswSidecarFactory
       ? this.config.hnswSidecarFactory()
@@ -1360,7 +1366,7 @@ export class SqlVectorStore implements IVectorStore {
     }
 
     await sidecar.initialize({
-      indexPath,
+      ...(snapshotStorage ? { snapshotStorage } : { indexPath: indexPath! }),
       dimensions: this.config.hnswDimensions ?? collection.dimension,
       metric: collection.similarityMetric,
       activationThreshold: this.config.hnswThreshold ?? 1000,
@@ -1373,6 +1379,11 @@ export class SqlVectorStore implements IVectorStore {
 
     this.sidecars.set(collection.name, sidecar);
     return sidecar;
+  }
+
+  private snapshotStorage(collectionName: string): SqlHnswIndexStorage | undefined {
+    if (!this.config.persistHnswInAdapter) return undefined;
+    return new SqlHnswIndexStorage(this.adapter, 'rag', JSON.stringify([this.tablePrefix, collectionName]));
   }
 
   /**

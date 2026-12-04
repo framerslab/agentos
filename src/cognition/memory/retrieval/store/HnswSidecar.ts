@@ -16,6 +16,7 @@ import { existsSync, rmSync, unlinkSync } from 'node:fs';
 import { access, readFile } from 'node:fs/promises';
 import { basename, join, dirname } from 'node:path';
 import { HnswIndexSidecar } from '../../../rag/vector-search/HnswIndexSidecar.js';
+import type { SqlHnswIndexStorage } from '../../../rag/vector-search/SqlHnswIndexStorage.js';
 
 // ---------------------------------------------------------------------------
 // Types (kept for backward compatibility)
@@ -46,6 +47,10 @@ export interface HnswSidecarConfig {
   /** HNSW efSearch (query quality). @default 50 */
   efSearch?: number;
 }
+
+type SqlSidecarConfig = Omit<HnswSidecarConfig, 'sqlitePath' | 'brainId' | 'tablePrefix'> & {
+  snapshotStorage: SqlHnswIndexStorage;
+};
 
 /** Result from a KNN query. */
 export interface HnswQueryResult {
@@ -111,11 +116,10 @@ export async function legacyHnswIds(sqlitePath: string): Promise<string[]> {
  */
 export class HnswSidecar {
   private _delegate: HnswIndexSidecar;
-  private readonly _indexPath: string;
-  private readonly _mapPath: string;
-  private readonly _config: Required<Omit<HnswSidecarConfig, 'brainId' | 'tablePrefix'>>;
+  private readonly storage: { indexPath: string; mapPath: string } | { snapshotStorage: SqlHnswIndexStorage };
+  private readonly _config: Required<Omit<SqlSidecarConfig, 'snapshotStorage'>>;
 
-  constructor(config: HnswSidecarConfig) {
+  constructor(config: HnswSidecarConfig | SqlSidecarConfig) {
     this._config = {
       autoThreshold: 1000,
       m: 16,
@@ -123,8 +127,12 @@ export class HnswSidecar {
       efSearch: 50,
       ...config,
     };
-    this._indexPath = hnswIndexPath(config);
-    this._mapPath = this._indexPath + '.map.json';
+    if ('snapshotStorage' in config) {
+      this.storage = { snapshotStorage: config.snapshotStorage };
+    } else {
+      const indexPath = hnswIndexPath(config);
+      this.storage = { indexPath, mapPath: indexPath + '.map.json' };
+    }
     this._delegate = new HnswIndexSidecar();
   }
 
@@ -148,7 +156,7 @@ export class HnswSidecar {
    */
   async init(): Promise<void> {
     await this._delegate.initialize({
-      indexPath: this._indexPath,
+      ...this.storage,
       dimensions: this._config.dimensions,
       metric: 'cosine',
       activationThreshold: this._config.autoThreshold,
@@ -257,8 +265,13 @@ export class HnswSidecar {
     const filtered = data.filter((item) => item.embedding.length === dim);
     // Keep the initialized delegate if removal fails, so later adds and threshold rebuilds still work. The caller
     // receives the failure and can retry erasure once the file is writable.
-    rmSync(this._indexPath, { force: true });
-    rmSync(this._mapPath, { force: true });
+    if ('snapshotStorage' in this.storage) {
+      await this._delegate.save();
+      await this.storage.snapshotStorage.clear();
+    } else {
+      rmSync(this.storage.indexPath, { force: true });
+      rmSync(this.storage.mapPath, { force: true });
+    }
     this._delegate = new HnswIndexSidecar();
     await this.init();
     if (filtered.length === 0) return { vectors: 0 };
@@ -303,10 +316,15 @@ export class HnswSidecar {
    * Delete index files from disk and deactivate.
    */
   destroy(): void {
+    if ('snapshotStorage' in this.storage) {
+      const { snapshotStorage } = this.storage;
+      void this._delegate.shutdown().then(() => snapshotStorage.clear()).catch(() => undefined);
+      return;
+    }
     void this._delegate.shutdown();
     try {
-      if (existsSync(this._indexPath)) unlinkSync(this._indexPath);
-      if (existsSync(this._mapPath)) unlinkSync(this._mapPath);
+      if (existsSync(this.storage.indexPath)) unlinkSync(this.storage.indexPath);
+      if (existsSync(this.storage.mapPath)) unlinkSync(this.storage.mapPath);
     } catch {
       // Best effort cleanup
     }
