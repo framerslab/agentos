@@ -324,7 +324,21 @@ async function protectsPrefixedBrain(adapter: StorageAdapter): Promise<void> {
   expect(await adapter.get(`SELECT 1 AS n FROM ${old.tables.memory_traces} WHERE brain_id = ? LIMIT 1`, [old.brainId])).toEqual({ n: 1 });
 }
 
+async function refusesCustomPrefix(adapter: StorageAdapter): Promise<void> {
+  await Brain.openWithAdapter(adapter, { brainId: 'original', tablePrefix: 'tenant_' });
+  const statements = recordingStatements(adapter);
+  await expect(open('new-agent', {
+    soulStore: { adapter: statements.adapter },
+    tombstoneCopy: copyAt('new-agent'),
+  })).rejects.toThrow(ANOTHER_AGENT);
+  expect(statements.written).toEqual([]);
+  expect(fs.existsSync(copyAt('new-agent').path)).toBe(false);
+}
+
 describe(`a souled agent's store on the host's adapter, on runtime ${RUNTIME}`, () => {
+  it('refuses another agent’s custom-prefix Brain before writing on SQLite', async () => {
+    await refusesCustomPrefix(await sqliteAdapter());
+  });
   it('protects and reopens the prefixed store on the host’s adapter', async () => {
     await protectsPrefixedBrain(await sqliteAdapter());
   });
@@ -614,6 +628,9 @@ describe(`a souled agent's store on the host's adapter, on runtime ${RUNTIME}`, 
 });
 
 describe.skipIf(!POSTGRES_URL)(`a souled agent's store on a PostgreSQL adapter, on runtime ${RUNTIME}`, () => {
+  it('refuses another agent’s custom-prefix Brain before writing on PostgreSQL', async () => {
+    await refusesCustomPrefix(await postgresAdapter(newSchema()));
+  });
   it('protects and reopens the prefixed store on the host’s adapter', async () => {
     await protectsPrefixedBrain(await postgresAdapter(newSchema()));
   });

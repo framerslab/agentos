@@ -19,8 +19,7 @@
 
 import type { StorageAdapter, StorageFeatures } from '@framers/sql-storage-adapter';
 import { initializeStorageTables } from '../../../core/storage/tableInitialization.js';
-import { createLogger } from '../../../core/logging/loggerFactory.js';
-import { brainTableNames, hasBrainMarker } from '../retrieval/store/brain-tables.js';
+import { brainTableNames, resolveBrainTablePrefix } from '../retrieval/store/brain-tables.js';
 import { retryLostCreate } from '../retrieval/store/migrations/lost-create.js';
 import { sha256 } from '../core/util/crossPlatformCrypto.js';
 import type {
@@ -196,29 +195,13 @@ export class SqlStorageMemoryArchive implements IMemoryArchive {
    */
   async initialize(): Promise<void> {
     await initializeStorageTables(this.adapter, async () => {
-      let prefix = this.options.tablePrefix;
-      if (prefix == null) {
-        const prefixed = archiveTables('agentos_brain_');
-        const [hasPrefixed, hasLegacy] = await Promise.all([
-          this.hasTableFamily(prefixed),
-          this.hasTableFamily(archiveTables('')),
-        ]);
-        if (hasPrefixed && hasLegacy) throw new Error('Both prefixed and unprefixed archive tables exist. Set tablePrefix explicitly.');
-        prefix = hasPrefixed ? 'agentos_brain_' : '';
-        if (hasLegacy) {
-          createLogger('SqlStorageMemoryArchive').info('Using existing unprefixed archive tables.');
-        }
-      }
+      const prefix = await resolveBrainTablePrefix(this.adapter, this.options.tablePrefix);
       this.tables = archiveTables(prefix);
       for (const statement of archiveSchemaSql(prefix)) {
         await retryLostCreate(() => this.adapter.exec(statement));
       }
       await widenArchiveTimestamps(this.adapter, prefix);
     });
-  }
-
-  private async hasTableFamily(tables: ReturnType<typeof archiveTables>): Promise<boolean> {
-    return (await hasBrainMarker(this.adapter, tables.traces)) || (await hasBrainMarker(this.adapter, tables.access));
   }
 
   /**

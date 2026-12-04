@@ -103,8 +103,8 @@ describe('MigrationEngine', () => {
         INSERT INTO memory_traces VALUES ('host');
         CREATE TABLE agentos_brain_brain_meta (brain_id TEXT, key TEXT, value TEXT);
         INSERT INTO agentos_brain_brain_meta VALUES ('brain', 'schema_version', '3');
-        CREATE TABLE agentos_brain_memory_traces (brain_id TEXT, id TEXT, content TEXT);
-        INSERT INTO agentos_brain_memory_traces VALUES ('brain', 'trace', 'source');
+        CREATE TABLE agentos_brain_memory_traces (brain_id TEXT, id TEXT, content TEXT, scope TEXT, scope_id TEXT, metadata TEXT);
+        INSERT INTO agentos_brain_memory_traces VALUES ('brain', 'trace', 'source', 'user', 'fixture', '{}');
       `);
     } finally {
       db.close();

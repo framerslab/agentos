@@ -5,7 +5,7 @@ import { memoryLog } from '../../cognition/memory/log.js';
 import { attachMemoryWiki } from '../../cognition/memory/io/attachMemoryWiki.js';
 import { Memory } from '../../cognition/memory/io/facade/Memory.js';
 import { serializeTransactionsOn } from '../../cognition/memory/retrieval/store/adapterTransactionLock.js';
-import { brainTableNames, hasBrainMarker, resolveBrainTablePrefix, type BrainTableNames } from '../../cognition/memory/retrieval/store/brain-tables.js';
+import { brainTableNames, findBrainOwnershipTables, hasBrainMarker, resolveBrainTablePrefix, type BrainTableNames } from '../../cognition/memory/retrieval/store/brain-tables.js';
 import { copyUnavailableError, type ForgottenLedgerOptions } from '../../cognition/memory/suppression/ForgottenLedger.js';
 import { openForgottenCopy } from '../../cognition/memory/suppression/forgottenCopy.js';
 import { errorFields } from '../../core/logging/events.js';
@@ -31,19 +31,10 @@ async function hasTableOfItsOwn(adapter: StorageAdapter, table: string): Promise
   return hasBrainMarker(adapter, table).catch(() => false);
 }
 
-/**
- * Whether the database behind `adapter` holds a row of another brain than `brainId`, in a table every open makes.
- *
- * @param beforeOpen - The read before this agent's Brain has opened: a table the database does not have yet in the
- *   Brain's own place ({@link hasTableOfItsOwn}), or has in an older shape that cannot be read, counts as holding no
- *   such row. The read after the open decides, and its errors are thrown.
- */
-async function holdsAnotherBrain(adapter: StorageAdapter, tables: BrainTableNames, brainId: string, beforeOpen = false): Promise<boolean> {
-  for (const name of BRAIN_TABLES) {
-    const table = tables[name];
-    if (beforeOpen && !(await hasTableOfItsOwn(adapter, table))) continue;
-    const row = adapter.get(`SELECT 1 AS n FROM ${table} WHERE brain_id <> ? LIMIT 1`, [brainId]);
-    if ((await (beforeOpen ? row.catch(() => null) : row)) != null) return true;
+/** Whether any Brain family in this database or schema contains rows owned by another agent. */
+async function holdsAnotherBrain(adapter: StorageAdapter, brainId: string): Promise<boolean> {
+  for (const { qualifiedName } of await findBrainOwnershipTables(adapter, BRAIN_TABLES)) {
+    if ((await adapter.get(`SELECT 1 AS n FROM ${qualifiedName} WHERE brain_id <> ? LIMIT 1`, [brainId])) != null) return true;
   }
   return false;
 }
@@ -124,9 +115,9 @@ export async function openFolderWiki(options: FolderWikiOptions): Promise<WikiMe
     await assertBigintReadsAsNumbers(hostAdapter, "souledAgent: soulStore's PostgreSQL adapter");
     // One agent a database: the tombstone ledger is database-wide. Another agent's database is refused here, before
     // this agent's Brain makes or migrates a table in it.
+    if (await holdsAnotherBrain(hostAdapter, agentId)) throw new Error(SOUL_STORE_HOLDS_ANOTHER_AGENT);
     tablePrefix = await resolveBrainTablePrefix(hostAdapter);
     hostTables = brainTableNames(tablePrefix);
-    if (await holdsAnotherBrain(hostAdapter, hostTables, agentId, true)) throw new Error(SOUL_STORE_HOLDS_ANOTHER_AGENT);
     seededBefore = await brainIsSeeded(hostAdapter, hostTables.brain_meta, agentId);
     // The agent's transactions on a PostgreSQL adapter run one at a time from here on, the open's migrations included.
     serializeTransactionsOn(hostAdapter);
@@ -174,8 +165,8 @@ export async function openFolderWiki(options: FolderWikiOptions): Promise<WikiMe
           // before the open. The Brain's open has seeded this agent's own brain_meta rows before this reads, so the
           // one that reads second finds the other's. It runs before the ledger opens, so a refused agent never
           // touches the other agent's tombstones.
-          beforeLedger: async (brain) => {
-            if (await holdsAnotherBrain(hostAdapter, brain.tables, agentId)) {
+          beforeLedger: async () => {
+            if (await holdsAnotherBrain(hostAdapter, agentId)) {
               refusal.anotherAgent = true;
               throw new Error(SOUL_STORE_HOLDS_ANOTHER_AGENT);
             }

@@ -134,9 +134,18 @@ async function exerciseArchiveFirst(db: StorageAdapter): Promise<void> {
   expect(await reopened.list()).toEqual([]);
 }
 
+async function exerciseArchiveMetadata(db: StorageAdapter): Promise<void> {
+  await db.exec('CREATE TABLE agentos_brain_brain_meta (brain_id TEXT, key TEXT, value TEXT)');
+  const archive = new SqlStorageMemoryArchive(db, createStorageFeatures(db), 'archive-metadata');
+  await archive.initialize();
+  expect(await db.all('SELECT trace_id FROM agentos_brain_archived_traces')).toEqual([]);
+  await expect(db.get('SELECT trace_id FROM archived_traces')).rejects.toThrow();
+}
+
 const scenarios = [
   { behavior: 'isolates tables and exports portable names', exercise: exercisePrefix },
   { behavior: 'reopens a family first created by the archive', exercise: exerciseArchiveFirst },
+  { behavior: 'opens the archive in the namespace of a Brain metadata marker', exercise: exerciseArchiveMetadata },
 ];
 
 it.each(scenarios)('$behavior on SQLite', async ({ exercise }) => {

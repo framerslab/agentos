@@ -15,10 +15,10 @@ it('detects and reopens the archive namespace in an IndexedDB-backed SQLite data
   const first = new IndexedDbAdapter(options);
   await first.open();
   try {
-    const archive = new SqlStorageMemoryArchive(first, createStorageFeatures(first), 'browser-brain', {
-      tablePrefix: 'agentos_brain_',
-    });
+    await first.exec('CREATE TABLE agentos_brain_brain_meta (brain_id TEXT, key TEXT, value TEXT)');
+    const archive = new SqlStorageMemoryArchive(first, createStorageFeatures(first), 'browser-brain');
     await archive.initialize();
+    expect(await first.all('SELECT trace_id FROM agentos_brain_archived_traces')).toEqual([]);
     const verbatimContent = 'Archive fixture.';
     await archive.store({
       traceId: 'fixture',
