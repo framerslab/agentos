@@ -391,8 +391,18 @@ export class CallManager {
     // Parse events
     const { events } = provider.parseWebhookEvent(ctx);
 
-    for (const event of events) {
-      this.processNormalizedEvent({ ...event, provider: providerName });
+    // Apply both views of a gathered key before an input handler can end the call.
+    const inputNotifications: CallManagerEvent[] | undefined =
+      events.some((event) => event.kind === 'call-gather-result')
+      && events.some((event) => event.kind === 'call-dtmf') ? [] : undefined;
+    try {
+      for (const event of events) {
+        const normalized = { ...event, provider: providerName };
+        if (inputNotifications) this.applyNormalizedEvent(normalized, inputNotifications);
+        else this.processNormalizedEvent(normalized);
+      }
+    } finally {
+      inputNotifications?.forEach((notification) => this.emit(notification));
     }
   }
 
@@ -414,6 +424,10 @@ export class CallManager {
    * Processing continues without waiting for either attempt.
    */
   processNormalizedEvent(event: NormalizedCallEvent): void {
+    this.applyNormalizedEvent(event);
+  }
+
+  private applyNormalizedEvent(event: NormalizedCallEvent, inputNotifications?: CallManagerEvent[]): void {
     if (this.config.eventHandling === 'carrier') {
       const call = [...this.activeCalls.values()].find((candidate) => (!event.provider || candidate.provider === event.provider) && (candidate.providerCallId === event.providerCallId || (event.providerRequestId !== undefined && candidate.providerRequestId === event.providerRequestId)));
       if (!call) return;
@@ -424,7 +438,13 @@ export class CallManager {
       }
       const spoken = this.isNotifyMessageSpoken(call, event);
       const notifications = this.applyCarrierEvent(call, event);
-      for (const notification of notifications) this.emit(notification);
+      for (const notification of notifications) {
+        if (notification.type === 'call:dtmf' || notification.type === 'call:gather') {
+          this.emitInput(notification, inputNotifications);
+        } else {
+          this.emit(notification);
+        }
+      }
       if (notifications.some((notification) => notification.type === 'call:answered')) this.setUpAnsweredCall(call);
       if (spoken) this.hangUpFromWebhook(call.callId);
       return;
@@ -566,17 +586,20 @@ export class CallManager {
         // The `durationMs` field is set only when the provider's message carries
         // one: Twilio's documented media-stream `dtmf` message does not, and
         // Telnyx and Plivo webhooks omit it.
-        this.emit({
+        this.emitInput({
           type: 'call:dtmf',
           callId: call.callId,
           call,
           data: { digit: event.digit, durationMs: event.durationMs },
-        });
+        }, inputNotifications);
         break;
 
       case 'call-gather-result':
         if (!TERMINAL_CALL_STATES.has(call.state)) {
-          this.emit({ type: 'call:gather', callId: call.callId, call, data: recordGatherResult(call, event) });
+          this.emitInput(
+            { type: 'call:gather', callId: call.callId, call, data: recordGatherResult(call, event) },
+            inputNotifications,
+          );
         }
         break;
 
@@ -585,6 +608,11 @@ export class CallManager {
         if (call.mode === 'notify') this.hangUpFromWebhook(call.callId);
         break;
     }
+  }
+
+  private emitInput(notification: CallManagerEvent, inputNotifications?: CallManagerEvent[]): void {
+    if (inputNotifications) inputNotifications.push(notification);
+    else this.emit(notification);
   }
 
   /** A matched end event acknowledges a pending local hangup without changing the call's outcome. */
