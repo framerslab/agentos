@@ -1,17 +1,22 @@
 import { EventEmitter, once } from 'node:events';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const { loadModel, disposeModel, waitForBackend } = vi.hoisted(() => ({
+const { loadModel, disposeModel, waitForBackend, stat, fork, env } = vi.hoisted(() => ({
   loadModel: vi.fn(),
   disposeModel: vi.fn(),
   waitForBackend: vi.fn(),
+  stat: vi.fn(),
+  fork: vi.fn(),
+  env: { version: '3.8.1', allowRemoteModels: false, useCustomCache: false },
 }));
 
 vi.mock('../../../../core/utils/importOptional.js', () => ({
-  importOptional: async () => {
+  importOptional: async (specifier: string) => {
+    if (specifier === 'node:fs/promises') return { stat };
+    if (specifier === 'node:child_process') return { fork };
     await waitForBackend();
     return {
-      env: { version: '3.8.1', allowRemoteModels: false },
+      env,
       AutoTokenizer: {
         from_pretrained: async () => (_query: string[], options: { text_pair: string[] }) => options.text_pair,
       },
@@ -157,5 +162,126 @@ describe('local rerank worker IPC entry', () => {
     worker.send({ id: 4, query: 'query', texts: ['best'] });
     await closed;
     expect(worker.exit).toHaveBeenCalledOnce();
+  });
+});
+
+describe('local rerank parent transport', () => {
+  const input = { query: 'query', documents: [{ id: 'one', content: 'best' }] };
+  const request = { providerId: 'local' as const, modelId: options.modelId };
+
+  function childProcess() {
+    const child = Object.assign(new EventEmitter(), {
+      pid: 123,
+      connected: true,
+      exitCode: null as number | null,
+      signalCode: null,
+      stderr: Object.assign(new EventEmitter(), { unref: vi.fn() }),
+      channel: { ref: vi.fn(), unref: vi.fn() },
+      send: vi.fn(),
+      ref: vi.fn(),
+      unref: vi.fn(),
+      kill: vi.fn(),
+    });
+    fork.mockReturnValue(child);
+    return child;
+  }
+
+  async function provider() {
+    const { LocalCrossEncoderReranker } = await import('../providers/LocalCrossEncoderReranker.js');
+    return new LocalCrossEncoderReranker({ providerId: 'local', defaultModelId: options.modelId });
+  }
+
+  beforeEach(() => {
+    vi.resetModules();
+    env.useCustomCache = false;
+    waitForBackend.mockReset();
+    fork.mockReset();
+    stat.mockReset().mockResolvedValue({ isFile: () => true });
+    loadModel.mockReset().mockResolvedValue(() => ({ logits: { dims: [1, 1], data: [4] } }));
+  });
+
+  it.each(['entry unavailable', 'fork refused'] as const)('scores on the host when the %s', async (failure) => {
+    const { resetLoggerFactory, setLoggerFactory } = await import('../../../../core/logging/loggerFactory.js');
+    const warn = vi.fn();
+    setLoggerFactory(() => ({ info: vi.fn(), warn, error: vi.fn() }));
+    if (failure === 'entry unavailable') stat.mockResolvedValue({ isFile: () => false });
+    else fork.mockImplementation(() => { throw new Error('fixture fork refusal'); });
+    const first = await provider();
+    const second = await provider();
+    try {
+      // Warm-up and lazy scoring both recover from the same unavailable transport.
+      await first.initialize();
+      expect((await second.rerank(input, request)).results[0].id).toBe('one');
+      expect((await first.rerank(input, request)).results[0].id).toBe('one');
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(stat).toHaveBeenCalledOnce();
+      expect(fork).toHaveBeenCalledTimes(failure === 'fork refused' ? 1 : 0);
+    } finally {
+      resetLoggerFactory();
+      await Promise.all([first.dispose(), second.dispose()]);
+    }
+  });
+
+  it('keeps a lazy local load in the host when its custom cache is enabled', async () => {
+    env.useCustomCache = true;
+    const reranker = await provider();
+    try {
+      expect((await reranker.rerank(input, request)).results[0].id).toBe('one');
+      expect(loadModel).toHaveBeenCalledOnce();
+      expect(fork).not.toHaveBeenCalled();
+    } finally {
+      await reranker.dispose();
+    }
+  });
+
+  it('reports startup exit codes without passing raw child output to the logger', async () => {
+    const { resetLoggerFactory, setLoggerFactory } = await import('../../../../core/logging/loggerFactory.js');
+    const warn = vi.fn();
+    setLoggerFactory(() => ({ info: vi.fn(), warn, error: vi.fn() }));
+    const child = childProcess();
+    const reranker = await provider();
+    const loading = expect(reranker.initialize()).rejects.toMatchObject({ reason: 'load_failed' });
+    try {
+      await vi.waitFor(() => expect(child.send).toHaveBeenCalledOnce());
+      child.stderr.emit('data', Buffer.from('private fixture words ERR_MODULE_'));
+      child.stderr.emit('data', Buffer.from('NOT_FOUND other fixture words'));
+      child.exitCode = 1;
+      child.emit('exit', 1, null);
+      child.emit('close', 1, null);
+      await loading;
+      expect(warn.mock.calls).toEqual([
+        ['Local reranker worker exited during startup', { code: 1, signal: null, diagnostic: 'ERR_MODULE_NOT_FOUND' }],
+      ]);
+    } finally {
+      resetLoggerFactory();
+      await reranker.dispose();
+    }
+  });
+
+  it('closes a warm worker after its last owner stays away for the idle grace', async () => {
+    const child = childProcess();
+    const first = await provider();
+    const replacement = await provider();
+    try {
+      const loading = first.initialize();
+      await vi.waitFor(() => expect(child.send).toHaveBeenCalledOnce());
+      child.emit('message', { kind: 'ready' });
+      await loading;
+
+      vi.useFakeTimers();
+      await first.dispose();
+      await replacement.initialize();
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(fork).toHaveBeenCalledOnce();
+      expect(child.send).toHaveBeenCalledOnce();
+      await replacement.dispose();
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(child.send).toHaveBeenLastCalledWith('dispose', expect.any(Function));
+      child.exitCode = 0;
+      child.emit('exit', 0, null);
+    } finally {
+      vi.useRealTimers();
+      await Promise.all([first.dispose(), replacement.dispose()]);
+    }
   });
 });

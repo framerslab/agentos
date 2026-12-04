@@ -326,14 +326,17 @@ test('a cold rerank finishes before disposal and keeps its worker shared', async
 
 test('the unpacked package scores in process when the worker entry is missing', async () => {
   const modelId = 'fixture/missing-worker';
+  const loadedId = 'fixture/retained-worker';
   const worker = new URL('./node_modules/@framers/agentos/dist/cognition/rag/reranking/providers/localRerankWorker.js', import.meta.url);
-  rmSync(worker);
+  const loaded = new LocalCrossEncoderReranker({ providerId: 'local', defaultModelId: loadedId });
   const provider = new LocalCrossEncoderReranker({ providerId: 'local', defaultModelId: modelId });
   const run = (content) => provider.rerank(
     { query: 'query', documents: documents(content) },
     { providerId: 'local', modelId, timeoutMs: 2500 },
   );
   try {
+    await loaded.initialize();
+    rmSync(worker);
     const result = await run('short');
     assert.deepEqual(result.results.map(({ id }) => id), ['second', 'first']);
     assert.equal(loadLog(modelId)[0].pid, process.pid);
@@ -347,7 +350,17 @@ test('the unpacked package scores in process when the worker entry is missing', 
       release();
       await Promise.all([scored, disposed]);
     }
+
+    await assert.rejects(loaded.initialize('fixture/replacement-refused'), /fixture host replacement failed/);
+    const retained = await loaded.rerank(
+      { query: 'query', documents: documents('short') },
+      { providerId: 'local', modelId: loadedId, timeoutMs: 2500 },
+    );
+    assert.deepEqual(retained.results.map(({ id }) => id), ['second', 'first']);
+    const loads = loadLog(loadedId);
+    assert.equal(loads.length, 1, 'a failed host replacement must keep the worker model');
+    assert.notEqual(loads[0].pid, process.pid);
   } finally {
-    await provider.dispose();
+    await Promise.all([provider.dispose(), loaded.dispose()]);
   }
 });
