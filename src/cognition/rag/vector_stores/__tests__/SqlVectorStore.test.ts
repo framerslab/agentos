@@ -60,24 +60,37 @@ describe('SqlVectorStore HNSW integration', () => {
     expect(factory).not.toHaveBeenCalled();
   });
 
-  it.skipIf(!postgresUrl)('uses database search without opening a disk sidecar on Postgres', async () => {
+  it.skipIf(!postgresUrl).each(['fresh schema', 'legacy integer timestamps'] as const)('uses database search on PostgreSQL with %s', async (schema) => {
     const segment = `rag_sidecar_${randomUUID().replaceAll('-', '')}`;
-    const adapter = createPostgresAdapter({ connectionString: postgresUrl!, segment, typeParsers: { int8: 'number' } });
+    const adapter = createPostgresAdapter({ connectionString: postgresUrl!, segment });
     const admin = createPostgresAdapter({ connectionString: postgresUrl! });
     const factory = vi.fn(() => new MockHnswIndexSidecar());
+    const config: SqlVectorStoreConfig = {
+      id: 'postgres-test',
+      type: 'sql',
+      adapter,
+      hnswThreshold: 1,
+      hnswSidecarFactory: factory as unknown as SqlVectorStoreConfig['hnswSidecarFactory'],
+    };
     await adapter.open();
     try {
-      await store.initialize({
-        id: 'postgres-test',
-        type: 'sql',
-        adapter,
-        hnswThreshold: 1,
-        hnswSidecarFactory: factory as unknown as SqlVectorStoreConfig['hnswSidecarFactory'],
-      });
+      await store.initialize(config);
+      if (schema === 'legacy integer timestamps') {
+        await store.shutdown();
+        for (const table of ['agentos_rag_collections', 'agentos_rag_documents']) {
+          await adapter.exec(`ALTER TABLE ${table} ALTER COLUMN created_at TYPE INTEGER, ALTER COLUMN updated_at TYPE INTEGER`);
+        }
+        await adapter.run('INSERT INTO agentos_rag_collections (name, dimension, created_at, updated_at) VALUES (?, ?, ?, ?)', [
+          'legacy', 2, 10, 11,
+        ]);
+        await store.initialize(config);
+        expect(await store.getStats('legacy')).toMatchObject({ createdAt: 10, updatedAt: 11 });
+      }
       await store.createCollection('without-file', 2);
       await store.upsert('without-file', [{ id: 'doc', embedding: [1, 0], textContent: 'fixture' }]);
 
       expect((await store.query('without-file', [1, 0], { topK: 1 })).documents[0]?.id).toBe('doc');
+      expect((await store.getStats('without-file')).updatedAt).toBeGreaterThan(2_147_483_647);
       expect(factory).not.toHaveBeenCalled();
     } finally {
       await store.shutdown();

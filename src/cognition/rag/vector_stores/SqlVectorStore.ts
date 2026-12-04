@@ -62,6 +62,7 @@ import {
   MetadataScalarValue,
 } from '../IVectorStore.js';
 import { GMIError, GMIErrorCode } from '../../../core/utils/errors.js';
+import { initializeStorageTables } from '../../../core/storage/tableInitialization.js';
 import { uuidv4 } from '../../../core/utils/uuid.js';
 import { getNaturalStopWords } from '../../nlp/filters/StopWordFilter.js';
 import type { HnswIndexSidecar } from '../vector-search/HnswIndexSidecar.js';
@@ -291,7 +292,7 @@ export class SqlVectorStore implements IVectorStore {
     this.features = createStorageFeatures(this.adapter);
 
     // Create schema
-    await this.createSchema();
+    await initializeStorageTables(this.adapter, () => this.createSchema());
 
     // Store pipeline reference
     this.pipeline = this.config.pipeline;
@@ -314,8 +315,8 @@ export class SqlVectorStore implements IVectorStore {
         dimension INTEGER NOT NULL,
         similarity_metric TEXT NOT NULL DEFAULT 'cosine',
         document_count INTEGER NOT NULL DEFAULT 0,
-        created_at INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL
+        created_at BIGINT NOT NULL,
+        updated_at BIGINT NOT NULL
       );
     `);
 
@@ -327,8 +328,8 @@ export class SqlVectorStore implements IVectorStore {
         embedding_blob TEXT NOT NULL,
         text_content TEXT,
         metadata_json TEXT,
-        created_at INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL,
+        created_at BIGINT NOT NULL,
+        updated_at BIGINT NOT NULL,
         PRIMARY KEY (collection_name, id),
         FOREIGN KEY (collection_name) REFERENCES ${this.tablePrefix}collections(name) ON DELETE CASCADE
       );
@@ -339,6 +340,8 @@ export class SqlVectorStore implements IVectorStore {
       CREATE INDEX IF NOT EXISTS idx_${this.tablePrefix}docs_updated 
         ON ${this.tablePrefix}documents(updated_at);
     `);
+
+    await this.widenPostgresTimestamps();
 
     // Full-text search index
     if (this.config.enableFullTextSearch !== false) {
@@ -355,6 +358,26 @@ export class SqlVectorStore implements IVectorStore {
       } catch (error: any) {
         console.warn(`SqlVectorStore (ID: ${this.providerId}): search index not available: ${error.message}`);
       }
+    }
+  }
+
+  private async widenPostgresTimestamps(): Promise<void> {
+    if (this.features.dialect.name !== 'postgres') return;
+    const collections = `${this.tablePrefix}collections`.toLowerCase();
+    const documents = `${this.tablePrefix}documents`.toLowerCase();
+    const narrow = await this.adapter.all<{ table_schema: string; table_name: string; column_name: string }>(
+      `SELECT table_schema, table_name, column_name FROM information_schema.columns
+       WHERE table_schema = current_schema() AND data_type = 'integer'
+         AND table_name IN (?, ?) AND column_name IN ('created_at', 'updated_at')`,
+      [collections, documents],
+    );
+    for (const tableName of [collections, documents]) {
+      const columns = narrow.filter((column) => column.table_name === tableName);
+      if (columns.length === 0) continue;
+      const quote = (name: string) => `"${name.replaceAll('"', '""')}"`;
+      const table = `${quote(columns[0]!.table_schema)}.${quote(tableName)}`;
+      const changes = columns.map(({ column_name }) => `ALTER COLUMN ${quote(column_name)} TYPE BIGINT`);
+      await this.adapter.exec(`ALTER TABLE ${table} ${changes.join(', ')}`);
     }
   }
 
@@ -488,8 +511,8 @@ export class SqlVectorStore implements IVectorStore {
       dimension: row.dimension,
       similarityMetric: row.similarity_metric as 'cosine' | 'euclidean' | 'dotproduct',
       documentCount: row.document_count,
-      createdAt: row.created_at,
-      updatedAt: row.updated_at,
+      createdAt: Number(row.created_at),
+      updatedAt: Number(row.updated_at),
     };
   }
 
