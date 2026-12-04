@@ -36,7 +36,7 @@ console.log(await assistant.usage()); // every call this agent made
 // { promptTokens, completionTokens, totalTokens, costUSD, calls }
 ```
 
-To keep usage events across restarts, pass a `SqlUsageLedger` over a SQLite or PostgreSQL adapter to `usageLedger: { ledger }`. Agent and session totals read their events from the ledger. Each independent usage history has its own SQLite database or PostgreSQL schema.
+To keep usage events across restarts, pass a `SqlUsageLedger` over a SQLite or PostgreSQL adapter to `usageLedger: { ledger }`. Agent and session totals read their events from the agent's configured ledger. The database filters totals by session and persona before decoding the events. Each independent usage history has its own SQLite database or PostgreSQL schema. A per-call ledger override keeps that call in the selected ledger, and the call result includes its own usage.
 
 ```typescript
 import { SqlUsageLedger, importUsageLedgerJsonl } from '@framers/agentos';
@@ -44,7 +44,7 @@ const ledger = new SqlUsageLedger(adapter);
 await importUsageLedgerJsonl('./usage.jsonl', ledger);
 ```
 
-The import copies valid events, preserves the original file, and skips events already imported from the same source path and line. The JSONL options remain available for existing file ledgers and are deprecated:
+The import reads the append-only source one line at a time and keeps the source file. The real path and physical line identify each entry. Repeating the import skips copied positions even if their lines have been edited. Identical events on different lines remain separate. Existing callers can still use the deprecated JSONL options.
 
 ```typescript
 const assistant = agent({
@@ -57,7 +57,7 @@ const assistant = agent({
 
 `generateText()` and `streamText()` take the same `usageLedger` option. Setting `AGENTOS_USAGE_LEDGER_PATH` makes every helper call write to that file without a code change. With `enabled: true`, `usage()` returns the ledger's totals instead of the in-memory tally: a session's total covers the events recorded under its session id, and the agent's total covers every event in the file. Set `enabled: true` whenever a ledger path is in effect, by option or by environment variable, so the in-memory tally and the ledger are not added together.
 
-[`getRecordedAgentOSUsage()`](https://github.com/framerslab/agentos/blob/master/src/api/runtime/usageLedger.ts) reads the same file outside an agent, and `readRecordedAgentOSUsageEvents()` returns the individual events, each with its provider, model, source and session id.
+Pass an explicit ledger to `getRecordedAgentOSUsage({ ledger })` to read its totals outside an agent, including totals for a ledger selected on an individual call. The reader also accepts a JSONL path. `readRecordedAgentOSUsageEvents()` returns the individual events, each with its provider, model, source and session id.
 
 ## Limit one call
 

@@ -621,7 +621,7 @@ export class Memory {
           });
         }
         await sidecar.init();
-        if (sqlitePath && sqlitePath !== ':memory:' && !sidecar.isActive && this._brain.tablePrefix === '') {
+        if (!this._config.persistHnswInAdapter && sqlitePath && !sidecar.isActive && this._brain.tablePrefix === '') {
           const ids = await legacyHnswIds(sqlitePath);
           if (ids.length > 0) {
             const vectors = (await this._ownEmbeddedTraces()).filter(({ embedding }) => embedding.length === dims);
@@ -636,8 +636,11 @@ export class Memory {
         return;
       }
       this._hnswSidecar = sidecar ?? null;
-      if (!sidecar?.isActive) return;
       try {
+        if (sidecar.needsRebuild) {
+          await sidecar.rewrite(await this._ownEmbeddedTraces());
+        }
+        if (!sidecar.isActive) return;
         // The database is authoritative: an index loaded from its files is brought up to date with it before recall
         // uses it, including a small store whose index was built explicitly.
         await this._checkLoadedVectorIndex(sidecar);
@@ -2115,9 +2118,9 @@ export class Memory {
     return this._onePageWriteAtATime(scopeId, () => this._writePageRow(scopeId, page));
   }
 
-  /** Marks the folder as the source of operator pages for this agent. @internal */
-  useFolderWikiPages(agentId: string): void {
-    this._folderWikiAgents.add(agentId);
+  /** Records that the attached wiki supplies this agent's operator pages. @internal */
+  useFolderWikiPages(agentId: string, source: 'folder' | 'adapter' = 'folder'): void {
+    this._attachedOperatorWikis.set(agentId, source);
   }
 
   /** Writes and indexes a host-authored operator page. */
@@ -2136,8 +2139,10 @@ export class Memory {
 
   /** Provides the row-backed operator source to the wiki attachment. @internal */
   operatorWikiStore(agentId: string): OperatorWikiStore {
-    if (this._folderWikiAgents.has(agentId)) {
-      throw new WikiMemoryError('WIKI_STORE_INVALID', 'The workspace folder owns this agent’s operator pages');
+    const attached = this._attachedOperatorWikis.get(agentId);
+    if (attached) {
+      const source = attached === 'folder' ? 'workspace folder' : 'attached wiki';
+      throw new WikiMemoryError('WIKI_STORE_INVALID', `The ${source} owns this agent’s operator pages`);
     }
     const scope = conversationScopeKey(agentId, { kind: 'operator' });
     const chunker = new SemanticChunker();
@@ -2562,7 +2567,7 @@ export class Memory {
 
   /** The wiki attached by the agent at boot: a page store per conversation scope, and the compiler. */
   private _wiki?: AttachedWiki;
-  private readonly _folderWikiAgents = new Set<string>();
+  private readonly _attachedOperatorWikis = new Map<string, 'folder' | 'adapter'>();
 
   /**
    * Attach a wiki: a page store per conversation scope, a compiler, and its two optional hooks. Called by the

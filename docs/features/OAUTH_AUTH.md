@@ -103,7 +103,11 @@ interface OpenAIOAuthFlowOptions {
 
 `createSqlTokenStore(adapter, { namespace, keys, table })` stores refreshable OAuth grants in a SQLite or Postgres table whose values are sealed. Supply a stable namespace for the account and the active sealing key, plus any read keys needed to open earlier grants. The optional table defaults to `agentos_oauth_tokens`.
 
+`load(providerId)` returns `null` when the namespace has no grant for the provider or the grant has been cleared.
+
 Give the returned store to the flow as `tokenStore`. To move grants from a file store, call `importFileTokens(directory, store)` before starting the flow on the destination. It verifies each copied grant, keeps the source files, and skips providers that already have a destination entry.
+
+When provider IDs contain characters that the file store replaces with underscores, pass their original IDs in `importFileTokens(directory, store, { providerIds })`. The import copies only those providers and uses the original IDs as SQL keys. It refuses a list with two distinct IDs for the same file before copying any grant.
 
 ## FileTokenStore
 

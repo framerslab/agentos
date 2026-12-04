@@ -73,6 +73,8 @@ export interface AgentOSUsageRecordInput {
 // eslint-disable-next-line @typescript-eslint/no-empty-object-type
 interface ReadAgentOSUsageOptions extends Pick<AgentOSUsageLedgerOptions, 'enabled' | 'path' | 'sessionId' | 'personaId' | 'ledger'> {}
 
+type UsageScope = Pick<AgentOSUsageLedgerOptions, 'sessionId' | 'personaId'>;
+
 /** Append-only usage events on a caller's shared SQLite or Postgres adapter. */
 export class SqlUsageLedger {
   private opening?: Promise<void>;
@@ -84,8 +86,13 @@ export class SqlUsageLedger {
       CREATE TABLE IF NOT EXISTS agentos_usage_events (
         id TEXT PRIMARY KEY,
         recorded_at TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        persona_id TEXT,
         event_json TEXT NOT NULL
-      )
+      );
+      CREATE INDEX IF NOT EXISTS idx_agentos_usage_recorded ON agentos_usage_events (recorded_at, id);
+      CREATE INDEX IF NOT EXISTS idx_agentos_usage_session ON agentos_usage_events (session_id, recorded_at, id);
+      CREATE INDEX IF NOT EXISTS idx_agentos_usage_persona ON agentos_usage_events (persona_id, recorded_at, id);
     `)).catch((error: unknown) => {
       this.opening = undefined;
       throw error;
@@ -97,16 +104,30 @@ export class SqlUsageLedger {
   async append(event: AgentOSUsageEvent, id: string = randomUUID()): Promise<boolean> {
     await this.open();
     const result = await this.adapter.run(
-      'INSERT INTO agentos_usage_events (id, recorded_at, event_json) VALUES (?, ?, ?) ON CONFLICT (id) DO NOTHING',
-      [id, event.recordedAt, JSON.stringify(event)],
+      `INSERT INTO agentos_usage_events (id, recorded_at, session_id, persona_id, event_json)
+       VALUES (?, ?, ?, ?, ?) ON CONFLICT (id) DO NOTHING`,
+      [id, event.recordedAt, event.sessionId, event.personaId ?? null, JSON.stringify(event)],
     );
     return result.changes > 0;
   }
 
-  /** Reads the full usage history in timestamp order. */
-  async readAll(): Promise<AgentOSUsageEvent[]> {
+  /** Reads usage history in timestamp order, optionally scoped to a session or persona. */
+  async readAll(scope: UsageScope = {}): Promise<AgentOSUsageEvent[]> {
     await this.open();
-    const rows = await this.adapter.all<{ event_json: string }>('SELECT event_json FROM agentos_usage_events ORDER BY recorded_at, id');
+    const predicates: string[] = [];
+    const params: string[] = [];
+    if (scope.sessionId) {
+      predicates.push('session_id = ?');
+      params.push(scope.sessionId);
+    }
+    if (scope.personaId) {
+      predicates.push('persona_id = ?');
+      params.push(scope.personaId);
+    }
+    const where = predicates.length ? ` WHERE ${predicates.join(' AND ')}` : '';
+    const rows = await this.adapter.all<{ event_json: string }>(
+      `SELECT event_json FROM agentos_usage_events${where} ORDER BY recorded_at, id`, params,
+    );
     return rows.map((row) => JSON.parse(row.event_json) as AgentOSUsageEvent);
   }
 
@@ -121,6 +142,7 @@ function readUsageEvent(line: string): AgentOSUsageEvent | undefined {
   try {
     const event = JSON.parse(line) as AgentOSUsageEvent | null;
     if (!event || typeof event.sessionId !== 'string' || typeof event.recordedAt !== 'string') return undefined;
+    if (event.personaId !== undefined && typeof event.personaId !== 'string') return undefined;
     if (![event.promptTokens, event.completionTokens, event.totalTokens].every(Number.isFinite)) return undefined;
     if (event.costUSD !== undefined && !Number.isFinite(event.costUSD)) return undefined;
     return event;
@@ -135,19 +157,29 @@ export async function importUsageLedgerJsonl(
   ledger: SqlUsageLedger,
 ): Promise<{ imported: number; skipped: number }> {
   const source = await fs.realpath(file);
-  const lines = (await fs.readFile(source, 'utf8')).split('\n');
+  const handle = await fs.open(source, 'r');
+  const lines = handle.readLines({ encoding: 'utf8', autoClose: false });
   const result = { imported: 0, skipped: 0 };
-  for (const [index, raw] of lines.entries()) {
-    const line = raw.trim();
-    if (!line) continue;
-    const event = readUsageEvent(line);
-    if (!event) {
-      result.skipped++;
-      continue;
+  try {
+    let lineNumber = 0;
+    for await (const raw of lines) {
+      lineNumber++;
+      const line = raw.trim();
+      if (!line) continue;
+      const event = readUsageEvent(line);
+      if (!event) {
+        result.skipped++;
+        continue;
+      }
+      // The source is append-only. File identity and physical line position preserve repeated identical events
+      // while preventing a retry or an edit of an already imported line from counting that position twice.
+      const id = sha256Hex(JSON.stringify([source, lineNumber]));
+      if (await ledger.append(event, id)) result.imported++;
+      else result.skipped++;
     }
-    const id = sha256Hex(JSON.stringify([source, index, line]));
-    if (await ledger.append(event, id)) result.imported++;
-    else result.skipped++;
+  } finally {
+    lines.close();
+    await handle.close();
   }
   return result;
 }
@@ -294,6 +326,9 @@ export async function recordAgentOSUsage(input: AgentOSUsageRecordInput): Promis
 }
 
 export async function getRecordedAgentOSUsage(options?: ReadAgentOSUsageOptions): Promise<AgentOSUsageAggregate> {
+  if (options?.ledger) {
+    return toAggregate(await options.ledger.readAll(options), options.sessionId, options.personaId);
+  }
   const events = await readRecordedAgentOSUsageEvents(options);
   const filtered = events.filter((event) => {
     if (options?.sessionId && event.sessionId !== options.sessionId) return false;

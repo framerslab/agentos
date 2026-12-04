@@ -141,6 +141,10 @@ export class HnswSidecar {
     return this._delegate.isActive();
   }
 
+  get needsRebuild(): boolean {
+    return this._delegate.needsRebuild();
+  }
+
   /** Number of vectors currently indexed. */
   get size(): number {
     return this._delegate.getStats().vectorCount;
@@ -266,12 +270,12 @@ export class HnswSidecar {
     // Keep the initialized delegate if removal fails, so later adds and threshold rebuilds still work. The caller
     // receives the failure and can retry erasure once the file is writable.
     if ('snapshotStorage' in this.storage) {
-      await this._delegate.save();
       await this.storage.snapshotStorage.clear();
     } else {
       rmSync(this.storage.indexPath, { force: true });
       rmSync(this.storage.mapPath, { force: true });
     }
+    this._delegate.discard();
     this._delegate = new HnswIndexSidecar();
     await this.init();
     if (filtered.length === 0) return { vectors: 0 };
@@ -312,16 +316,12 @@ export class HnswSidecar {
     void this._delegate.save();
   }
 
-  /**
-   * Delete index files from disk and deactivate.
-   */
-  destroy(): void {
+  /** Deactivates the index and removes its files or returns the pending SQL erasure. */
+  destroy(): void | Promise<void> {
+    this._delegate.discard();
     if ('snapshotStorage' in this.storage) {
-      const { snapshotStorage } = this.storage;
-      void this._delegate.shutdown().then(() => snapshotStorage.clear()).catch(() => undefined);
-      return;
+      return this.storage.snapshotStorage.clear();
     }
-    void this._delegate.shutdown();
     try {
       if (existsSync(this.storage.indexPath)) unlinkSync(this.storage.indexPath);
       if (existsSync(this.storage.mapPath)) unlinkSync(this.storage.mapPath);
