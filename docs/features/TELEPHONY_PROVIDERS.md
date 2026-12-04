@@ -294,6 +294,8 @@ flowchart TD
 4. `MediaStreamParser.formatOutgoing()` wraps it in the provider envelope (e.g., Twilio JSON).
 5. The formatted payload is sent over the WebSocket.
 
+Carrier streams can supply playback to a voice call profile. Each sequenced chunk is followed by a carrier checkpoint. The call advances when the carrier echoes that checkpoint. See [Carrier protocol profile](#carrier-protocol-profile).
+
 ---
 
 ## CallManager configuration
@@ -344,6 +346,8 @@ All three carrier profiles use PCMU at 8 kHz mono. Plivo XML explicitly requests
 Carrier output accepts raw or WAV-wrapped PCM16 mono at 8, 16, 24 or 48 kHz. Chunks must contain an integral number of 8 kHz destination samples and last 20 ms to two seconds. WAV callers set `container: 'wav'`. MP3, Opus, malformed WAV and inconsistent metadata are rejected before output. Conversion to PCMU happens once. A chunk that carries a `generation` is played one at a time: a second `sendAudio` before the first completes fails explicitly, and so do an older generation and, once a generation was sent, a chunk without one; await `sendAudio` before producing another chunk. A producer that sends no generation may send without waiting, as `VoicePipelineOrchestrator` without a call profile does: each chunk is written in the order sent, followed by its checkpoint, while the chunks before it play, and at most 196608 bytes of PCMU wait unwritten. Either way, a send's completion means the corresponding carrier playback checkpoint returned, not merely that a socket write completed. Interruption clears the carrier queue and rejects every chunk not yet played; the chunks sent after it play. Checkpoints returned after a clear do not count as played. Other pipeline JSON remains local.
 
 The stream adapters are direct-carrier transports. The hosted web-call and room transports have their own authority and generation contracts. A successful fixture does not certify live carrier latency, phone audio quality or SIP behavior. Verify those against the deployment's selected carriers before advertising phone support.
+
+Call profiles use carrier mode with `TelephonyStreamTransport`. A direct call profile waits for the authorized start through `readyForPlayback()` before entering listening. A refused start reports a transport failure before closing the session. The call profile supplies a sequence on every output chunk. `waitForPlayback(generation, sequence, signal)` returns the source sample count and rate after the matching checkpoint. The transport also accepts generation-bearing sends without a sequence and completes those sends on their carrier checkpoints. The transport retains the latest 2,048 sequenced receipts in the current generation and clears them on an interruption or generation change. `clearPlayback(generation)` discards unplayed audio and writes the carrier clear, ignoring late calls for older generations. `waitForPlayout(signal)` waits for admitted audio, including chunks sent during the wait. A successful clear drains discarded audio from the wait while the discarded sends reject. A failed clear rejects the playout wait. Legacy mode refuses call-profile admission with a carrier-mode error.
 
 ---
 
