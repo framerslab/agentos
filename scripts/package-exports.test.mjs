@@ -36,6 +36,41 @@ test('package exports only point at shipped files', () => {
   assert.deepEqual(missing, []);
 });
 
+test('every export key has at most one wildcard', () => {
+  const invalid = Object.keys(pkg.exports).filter((key) => (key.match(/\*/g) ?? []).length > 1);
+  assert.deepEqual(invalid, []);
+});
+
+test('the documented voice modules import by package name', async () => {
+  const modules = [
+    ['io/voice-platform', [
+      'VoiceSessionFactory', 'CallCredentials', 'sealedVoiceCredentials', 'CallTransportBinding',
+      'WebSocketCallServer', 'VoiceCallManager', 'CallMinuteMeter', 'SlotLimiter', 'ScopedVoiceMemory',
+      'ReasoningProviderResolver', 'captureVoiceScope', 'VoiceToolRegistry', 'InMemoryVoiceStore', 'SqlVoiceStore',
+    ]],
+    ['io/voice-platform/contracts', ['ReasoningConfigSchema', 'buildVoicePlatformOpenApi']],
+    ['io/voice-pipeline/livekit', [
+      'LiveKitStreamTransport', 'LIVEKIT_TRANSPORT_DEFAULT_TOPIC', 'LiveKitAudioPublisher',
+      'loadLiveKitPublishingRtc', 'LiveKitRoomAudioSource', 'loadLiveKitRtc',
+    ]],
+    ['io/hearing/livekit', ['LiveKitStreamTransport', 'LiveKitTranscriptionOutput', 'LiveKitRoomAudioSource']],
+    ['io/voice-pipeline', ['VoicePipelineOrchestrator']],
+    ['io/voice-pipeline/browser', ['isClientTextInputMessage']],
+    ['io/speech', ['SpeechRuntime']],
+    ['io/channels/telephony', ['CallManager']],
+  ];
+  for (const [subpath, names] of modules) {
+    const entry = await import(`@framers/agentos/${subpath}`);
+    for (const name of names) {
+      assert.ok(Object.hasOwn(entry, name), `${subpath} exports ${name}`);
+    }
+  }
+
+  const livekit = await import('@framers/agentos/io/voice-pipeline/livekit');
+  const hearing = await import('@framers/agentos/io/hearing/livekit');
+  assert.equal(livekit.LiveKitStreamTransport, hearing.LiveKitStreamTransport);
+});
+
 /**
  * Errors a NodeNext consumer that checks every declaration (no skipLibCheck) meets in a dependency's own
  * declarations, which this package cannot change: each names the file it sits in and its error code.
@@ -65,6 +100,9 @@ test('the built declarations resolve their own relative imports under NodeNext',
         "import type { EvidenceRecord } from '@framers/agentos/safety/claims';",
         "import type { BundleManifest, SignedReceipt, ActivationReceipt } from '@framers/agentos/safety/claims/tooling';",
         "import type { VoiceProviderLoaderEntry } from '@framers/agentos/io/voice-pipeline/loader';",
+        "export type { VoiceScopeContext, VoiceStore } from '@framers/agentos/io/voice-platform';",
+        "export type { VoiceCall } from '@framers/agentos/io/voice-platform/contracts';",
+        "export type { LiveKitStreamTransportOptions } from '@framers/agentos/io/voice-pipeline/livekit';",
         'export type ClaimEvidenceConsumer = EvidenceRecord<BundleManifest | SignedReceipt<ActivationReceipt>>;',
         'type IsAny<T> = 0 extends 1 & T ? true : false;',
         "export const userContextIsTyped: IsAny<ToolExecutionContext['userContext']> = false;",
