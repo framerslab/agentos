@@ -749,8 +749,8 @@ export interface StreamingSTTSession extends EventEmitterLike {
 /**
  * Factory interface for streaming speech-to-text providers.
  *
- * Implementations are registered via the `EXTENSION_KIND_STREAMING_STT`
- * extension kind and resolved by the voice pipeline at session creation time.
+ * The provider loader resolves catalogue IDs to built-in or registered factories.
+ * Packs register factories under the `EXTENSION_KIND_STREAMING_STT` extension kind.
  *
  * See {@link StreamingSTTSession} for the session interface returned by `startSession()`.
  */
@@ -1805,16 +1805,14 @@ export interface VoiceTurnMetadata {
  */
 export interface VoicePipelineConfig {
   /**
-   * Identifier of the streaming STT provider to use (must be registered via
-   * `EXTENSION_KIND_STREAMING_STT`).
-   * Examples: `'deepgram'`, `'whisper-live'`, `'whisper-chunked'`.
+   * Catalogue ID for streaming STT, for example `deepgram-streaming` or `whisper-chunked`.
+   * Resolve the ID with `resolveStreamingProvider` to supply a factory to the orchestrator.
    */
   stt: string;
 
   /**
-   * Identifier of the streaming TTS provider to use (must be registered via
-   * `EXTENSION_KIND_STREAMING_TTS`).
-   * Examples: `'openai'`, `'elevenlabs'`, `'cartesia'`.
+   * Catalogue ID for streaming TTS, for example `openai-realtime` or `elevenlabs-streaming-tts`.
+   * Resolve the ID with `resolveStreamingProvider` to supply a factory to the orchestrator.
    */
   tts: string;
 

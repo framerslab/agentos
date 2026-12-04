@@ -1,6 +1,8 @@
 import { extractTagCandidates, type TagCandidateInput, type TagCandidateOptions } from './tagCandidates.js';
 import { findTagQuotes, tagLabelHeld, type TagQuote } from './tagEvidence.js';
+import { extractTagKeywords } from './tagKeywords.js';
 import { tagLanguageOf } from './tagLanguage.js';
+import { extractTagPhrases } from './tagPhrases.js';
 import { refusalOf } from './tagRefusal.js';
 import { preferredTagOrder, resolveTag, TAG_SUGGESTIONS_MAX, type TagResolution, type TagUse } from './tags.js';
 
@@ -18,7 +20,7 @@ export interface TagSuggestionOptions extends TagCandidateOptions {
   heldKeys?: readonly string[];
   /** Canonical keys a person declined for this item. */
   declinedKeys?: readonly string[];
-  /** Additional proposals in preference order. Each is verified against the source. */
+  /** Supplied proposals in preference order. When omitted, the suggester derives phrase and keyword proposals. */
   proposals?: readonly TagProposal[];
 }
 
@@ -38,6 +40,8 @@ interface ResolvedProposal {
   resolution: TagResolution;
   quotes: readonly string[];
 }
+
+type TagExclusions = Pick<TagSuggestionOptions, 'heldKeys' | 'declinedKeys'>;
 
 const NEW_TAG_LIMIT = 3;
 const NEW_VOCABULARY_LIMIT = 500;
@@ -75,13 +79,50 @@ export function suggestTags(
   vocabulary: readonly TagUse[],
   options: TagSuggestionOptions = {},
 ): TagSuggestion[] {
+  const proposals = options.proposals ?? (new Set(vocabulary.map(({ tag }) => tag)).size <= NEW_VOCABULARY_LIMIT
+    ? bodyProposals(item, options)
+    : []);
+  const pending = [
+    ...extractTagCandidates(item, vocabulary, options)
+      .map(({ span, ...resolution }) => ({ resolution, quotes: [span.text] })),
+    ...resolveProposals(proposals, vocabulary),
+  ];
+  return rankTagProposals(item.text, vocabulary, options, pending);
+}
+
+function bodyProposals(item: TagCandidateInput, options: TagCandidateOptions): TagProposal[] {
+  const phrases = extractTagPhrases(item, options);
+  const keywords = extractTagKeywords(item, options);
+  const mixed = phrases.flatMap((phrase, index) => index < keywords.length ? [phrase, keywords[index]] : [phrase]);
+  return mixed.concat(keywords.slice(phrases.length));
+}
+
+function resolveProposals(proposals: readonly TagProposal[], vocabulary: readonly TagUse[]): ResolvedProposal[] {
+  return proposals.flatMap(({ label, quotes }) => {
+    const resolution = resolveTag(label, vocabulary);
+    return resolution === null ? [] : [{ resolution, quotes }];
+  });
+}
+
+/** Checks supplied proposals with a rule for their verified quote contexts. Used by the model proposer. */
+export function suggestProvidedTags(
+  text: string,
+  vocabulary: readonly TagUse[],
+  proposals: readonly TagProposal[],
+  options: TagExclusions,
+  allowsContext: (context: string) => boolean,
+): TagSuggestion[] {
+  return rankTagProposals(text, vocabulary, options, resolveProposals(proposals, vocabulary), allowsContext);
+}
+
+function rankTagProposals(
+  text: string,
+  vocabulary: readonly TagUse[],
+  options: TagExclusions,
+  pending: ResolvedProposal[],
+  allowsContext?: (context: string) => boolean,
+): TagSuggestion[] {
   const excluded = new Set([...(options.heldKeys ?? []), ...(options.declinedKeys ?? [])]);
-  const pending: ResolvedProposal[] = extractTagCandidates(item, vocabulary, options)
-    .map(({ span, ...resolution }) => ({ resolution, quotes: [span.text] }));
-  for (const proposal of options.proposals ?? []) {
-    const resolution = resolveTag(proposal.label, vocabulary);
-    if (resolution !== null) pending.push({ resolution, quotes: proposal.quotes });
-  }
 
   const ordered = [...vocabulary].sort(preferredTagOrder);
   const rank = new Map(ordered.map(({ tag }, index) => [tag, index]));
@@ -91,17 +132,18 @@ export function suggestTags(
 
   const allowNew = rank.size <= NEW_VOCABULARY_LIMIT
     && pending.some(({ resolution }) => resolution.kind === 'new')
-    && tagLanguageOf(item.text) === 'en';
+    && tagLanguageOf(text) === 'en';
   let newCount = 0;
   const result: TagSuggestion[] = [];
   for (const { resolution: { kind, tag, label }, quotes: requested } of pending) {
     if (excluded.has(tag) || (kind === 'new' && (!allowNew || newCount >= NEW_TAG_LIMIT))) continue;
-    const quotes = findTagQuotes(item.text, requested);
+    const quotes = findTagQuotes(text, requested);
     if (quotes === null) continue;
+    if (allowsContext && quotes.some((quote) => !allowsContext(quoteContext(text, quote)))) continue;
     if (kind === 'new') {
       if (!quotes.some((quote) => tagLabelHeld(label, [quote.text])
-        && tagLabelHeld(label, [quoteContext(item.text, quote)]))) continue;
-      if (refusalOf(label, [item.text]) !== null) continue;
+        && tagLabelHeld(label, [quoteContext(text, quote)]))) continue;
+      if (refusalOf(label, [text]) !== null) continue;
       newCount += 1;
     } else {
       const row = rows.get(tag);

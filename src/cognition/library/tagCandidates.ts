@@ -1,5 +1,5 @@
 import { resolveTag, tagKey, TAG_MAX_CHARS, type TagResolution, type TagUse } from './tags.js';
-import { isUnspacedScript, stemWord, tagSegments } from './tokens.js';
+import { isUnspacedScript, stemWord, tagSegments, type TagSegment } from './tokens.js';
 
 /** The text and optional metadata fields read for vocabulary candidates. */
 export interface TagCandidateInput {
@@ -37,6 +37,18 @@ const DEFAULT_MAX_CHARS = 100_000;
 const CACHE_LIMIT = 8192;
 const JOINABLE_GAP = /^[\t\p{Zs}_\p{Pd}]*$/u;
 const MATCH_ORDER = { key: 0, stem: 1, edit: 2 } as const;
+
+/** Scans a bounded NFC prefix and leaves out a trailing segment that may be cut. */
+export function scanTagSource(
+  value: string,
+  maxChars = DEFAULT_MAX_CHARS,
+): { text: string; segments: TagSegment[]; consumed: number } {
+  const prefix = value.slice(0, Math.max(0, maxChars));
+  const text = prefix.replace(/[\uD800-\uDBFF]$/u, '').normalize('NFC');
+  const segments = tagSegments(text, { wordSegmenter: null });
+  if (prefix.length < value.length && segments.at(-1)?.end === text.length) segments.pop();
+  return { text, segments, consumed: prefix.length };
+}
 
 function* sources(item: TagCandidateInput): Iterable<Source> {
   yield { field: 'text', value: item.text };
@@ -108,12 +120,8 @@ export function extractTagCandidates(
   // Repeated phrases only run the resolver once. Bound the cache for long texts with many distinct words.
   const cache = new Map<string, CandidateResolution | null>();
   for (const { value, ...field } of sources(item)) {
-    const prefix = value.slice(0, remaining);
-    const text = prefix.replace(/[\uD800-\uDBFF]$/u, '').normalize('NFC');
-    remaining -= prefix.length;
-    const segments = tagSegments(text, { wordSegmenter: null });
-    // The cut may fall inside a word. Skip that final segment without looking beyond the budget.
-    if (prefix.length < value.length && segments.at(-1)?.end === text.length) segments.pop();
+    const { text, segments, consumed } = scanTagSource(value, remaining);
+    remaining -= consumed;
 
     for (let first = 0; first < segments.length; first += 1) {
       const { start } = segments[first];

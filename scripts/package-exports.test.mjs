@@ -64,10 +64,12 @@ test('the built declarations resolve their own relative imports under NodeNext',
         "import type { LearningStore as LearningStoreAtSubpath, LedgerEntry } from '@framers/agentos/cognition/learning';",
         "import type { EvidenceRecord } from '@framers/agentos/safety/claims';",
         "import type { BundleManifest, SignedReceipt, ActivationReceipt } from '@framers/agentos/safety/claims/tooling';",
+        "import type { VoiceProviderLoaderEntry } from '@framers/agentos/io/voice-pipeline/loader';",
         'export type ClaimEvidenceConsumer = EvidenceRecord<BundleManifest | SignedReceipt<ActivationReceipt>>;',
         'type IsAny<T> = 0 extends 1 & T ? true : false;',
         "export const userContextIsTyped: IsAny<ToolExecutionContext['userContext']> = false;",
         'export type Config = EmergentConfig;',
+        'export type VoiceLoaderFactory = VoiceProviderLoaderEntry["create"];',
         // The learning layer's types at the root are the subpath's own.
         'export const storeIsTyped: IsAny<LearningStore> = false;',
         'export const sameStore: [LearningStore] extends [LearningStoreAtSubpath] ? true : false = true;',
@@ -129,6 +131,21 @@ test('the speech module resolves at its public subpath, Deepgram pre-recorded tr
   // Both keys set: OpenAI registers first, so only the preferred order puts Deepgram ahead of it.
   const runtime = speech.createSpeechRuntimeFromEnv({ OPENAI_API_KEY: 'sk-exports-check', DEEPGRAM_API_KEY: 'dg-exports-check' });
   assert.equal(runtime.getSTT({ preferredIds: ['deepgram-batch', 'openai-whisper'] })?.id, 'deepgram-batch');
+});
+
+test('a consumer can select a local streaming provider from the loader entry', async () => {
+  assert.deepEqual(pkg.exports['./io/voice-pipeline/loader'], {
+    import: './dist/io/voice-pipeline/providerLoader.js',
+    default: './dist/io/voice-pipeline/providerLoader.js',
+    types: './dist/io/voice-pipeline/providerLoader.d.ts',
+  });
+  const { resolveStreamingProvider } = await import('@framers/agentos/io/voice-pipeline/loader');
+  const provider = { providerId: 'fixture-local', startSession() {} };
+  const row = { id: 'fixture-local', kind: 'tts', local: true, async load() { return {}; }, create: () => provider };
+  const result = await resolveStreamingProvider({ kind: 'tts' }, {}, {
+    env: {}, registry: new Map([[row.id, row]]),
+  });
+  assert.equal(result.provider, provider);
 });
 
 test('the learning module resolves at its own subpath, as the emergent module does', async () => {

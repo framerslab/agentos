@@ -14,24 +14,12 @@
  * and reads no environment.
  */
 
-import {
-  DeepgramStreamingSTT,
-  type DeepgramStreamingSTTConfig,
-} from './providers/DeepgramStreamingSTT.js';
-import {
-  ElevenLabsStreamingSTT,
-  type ElevenLabsStreamingSTTConfig,
-} from './providers/ElevenLabsStreamingSTT.js';
-import {
-  OpenAIRealtimeTranscriptionSTT,
-  type OpenAIRealtimeTranscriptionSTTConfig,
-} from './providers/OpenAIRealtimeTranscriptionSTT.js';
-import { ElevenLabsStreamingTTS } from './providers/ElevenLabsStreamingTTS.js';
+import type { DeepgramStreamingSTTConfig } from './providers/DeepgramStreamingSTT.js';
+import type { ElevenLabsStreamingSTTConfig } from './providers/ElevenLabsStreamingSTT.js';
+import type { OpenAIRealtimeTranscriptionSTTConfig } from './providers/OpenAIRealtimeTranscriptionSTT.js';
 import { deepgramKeyPoolFromEnv } from './providers/deepgramKeyPool.js';
-import { DeepgramAuraStreamingTTS } from './providers/DeepgramAuraStreamingTTS.js';
-import { OpenAIRealtimeTTS } from './providers/OpenAIRealtimeTTS.js';
-import { CartesiaStreamingTTS } from './providers/CartesiaStreamingTTS.js';
-import { HumeStreamingTTS } from './providers/HumeStreamingTTS.js';
+import { VOICE_PROVIDER_TABLE, type ModuleImporter, type VoiceProviderLoaderEntry } from './providerLoader.js';
+import { lazyStreamingSTT, lazyStreamingTTS } from './lazyStreamingProviders.js';
 import {
   StreamingSTTChain,
   type StreamingSTTChainOptions,
@@ -59,7 +47,14 @@ export class NoVoiceProvidersAvailableError extends Error {
   }
 }
 
-export interface VoiceProviderEnvConfig {
+interface LazyEnvConfig {
+  /** Optional module resolver used when a streaming provider first opens. */
+  importer?: ModuleImporter;
+  /** Explicitly registered local providers to add to the available chains. */
+  registry?: ReadonlyMap<string, VoiceProviderLoaderEntry>;
+}
+
+export interface VoiceProviderEnvConfig extends LazyEnvConfig {
   /** Environment source. Defaults to process.env. */
   env?: Record<string, string | undefined>;
   /** Prefer streaming-class providers for first-try. Default true. */
@@ -120,6 +115,17 @@ export interface VoiceProviderBundle {
 /** The STT keys the constructors read, in the order their providers are tried. */
 const STT_ENV_KEYS = ['DEEPGRAM_API_KEY', 'ELEVENLABS_API_KEY', 'OPENAI_API_KEY'];
 
+function coreRow(id: string): VoiceProviderLoaderEntry {
+  const entry = VOICE_PROVIDER_TABLE.get(id);
+  if (!entry) throw new Error('Core voice provider entry is missing');
+  return entry;
+}
+
+function localRows(config: LazyEnvConfig, kind: VoiceProviderLoaderEntry['kind']): VoiceProviderLoaderEntry[] {
+  return [...(config.registry?.values() ?? [])]
+    .filter((entry) => entry.local && entry.kind === kind && entry.availableByDefault?.() !== false);
+}
+
 /**
  * Streaming STT providers for the keys present in `env`. OpenAI Realtime
  * transcription is tried after Deepgram and ElevenLabs (priority 30, unless
@@ -128,30 +134,36 @@ const STT_ENV_KEYS = ['DEEPGRAM_API_KEY', 'ELEVENLABS_API_KEY', 'OPENAI_API_KEY'
  */
 function sttProvidersFromEnv(
   env: Record<string, string | undefined>,
-  openaiRealtime: Omit<OpenAIRealtimeTranscriptionSTTConfig, 'apiKey'> = {}
+  config: SttProviderEnvConfig,
 ): Array<IStreamingSTT & HealthyProvider> {
   const providers: Array<IStreamingSTT & HealthyProvider> = [];
   const deepgramKey = env['DEEPGRAM_API_KEY'];
   const elevenLabsKey = env['ELEVENLABS_API_KEY'];
   const openaiKey = env['OPENAI_API_KEY'];
   if (deepgramKey) {
-    providers.push(new DeepgramStreamingSTT({
+    providers.push(lazyStreamingSTT(coreRow('deepgram-streaming'), {
       apiKey: deepgramKey,
       keyPool: deepgramKeyPoolFromEnv(env),
       priority: 10,
-    }));
+    }, config.importer));
   }
   if (elevenLabsKey) {
-    providers.push(new ElevenLabsStreamingSTT({
+    providers.push(lazyStreamingSTT(coreRow('elevenlabs-streaming-stt'), {
       apiKey: elevenLabsKey,
       keyPool: keyPoolStrategyFromEnv('elevenlabs', env),
       priority: 20,
-    }));
+    }, config.importer));
   }
   if (openaiKey) {
     providers.push(
-      new OpenAIRealtimeTranscriptionSTT({ priority: 30, ...openaiRealtime, apiKey: openaiKey })
+      lazyStreamingSTT(coreRow('openai-realtime-transcription'), {
+        priority: 30, ...config.openaiRealtime, apiKey: openaiKey,
+      }, config.importer),
     );
+  }
+  for (const entry of localRows(config, 'stt')) {
+    if (providers.some((provider) => provider.providerId === (entry.providerId ?? entry.id))) continue;
+    providers.push(lazyStreamingSTT(entry, {}, config.importer));
   }
   return providers;
 }
@@ -200,7 +212,7 @@ export function createVoiceProvidersFromEnv(
     cooldownMs: 60_000,
   });
 
-  const sttProviders = sttProvidersFromEnv(env, config.openaiRealtime);
+  const sttProviders = sttProvidersFromEnv(env, config);
 
   // Deepgram Aura is the default first-try TTS (priority 5). An explicit
   // 'elevenlabs' preference drops Aura behind ElevenLabs streaming (15 > 10).
@@ -208,25 +220,25 @@ export function createVoiceProvidersFromEnv(
   const ttsProviders: Array<IStreamingTTS & HealthyProvider> = [];
   if (deepgramKey) {
     ttsProviders.push(
-      new DeepgramAuraStreamingTTS({
+      lazyStreamingTTS(coreRow('deepgram-aura'), {
         apiKey: deepgramKey,
         keyPool: deepgramKeyPoolFromEnv(env),
         priority: prefersDeepgram ? 5 : 15,
-      })
+      }, config.importer),
     );
   }
   if (elevenLabsKey) {
     ttsProviders.push(
-      new ElevenLabsStreamingTTS({
+      lazyStreamingTTS(coreRow('elevenlabs-streaming-tts'), {
         apiKey: elevenLabsKey,
         keyPool: keyPoolStrategyFromEnv('elevenlabs', env),
         priority: 10,
-      })
+      }, config.importer),
     );
   }
   if (openaiKey) {
     ttsProviders.push(
-      new OpenAIRealtimeTTS({ apiKey: openaiKey, priority: 20 })
+      lazyStreamingTTS(coreRow('openai-realtime'), { apiKey: openaiKey, priority: 20 }, config.importer),
     );
   }
 
@@ -238,12 +250,12 @@ export function createVoiceProvidersFromEnv(
     // Cartesia has no vendor-default voice — without a voice id the provider
     // cannot synthesize, so it only joins the chain when one is configured.
     ttsProviders.push(
-      new CartesiaStreamingTTS({
+      lazyStreamingTTS(coreRow('cartesia-sonic-stream'), {
         apiKey: cartesiaKey,
         keyPool: keyPoolStrategyFromEnv('cartesia', env),
         voiceId: cartesiaVoiceId,
         priority: config.ttsPreference === 'cartesia' ? 4 : 12,
-      })
+      }, config.importer),
     );
   }
   // Hume ends its TTS API on 13 November 2026 (the speech retirement register,
@@ -251,11 +263,15 @@ export function createVoiceProvidersFromEnv(
   // it joins, as the first try, only when the caller names it.
   if (humeKey && config.ttsPreference === 'hume') {
     ttsProviders.push(
-      new HumeStreamingTTS({
+      lazyStreamingTTS(coreRow('hume-octave-stream'), {
         apiKey: humeKey,
         priority: 4,
-      })
+      }, config.importer),
     );
+  }
+  for (const entry of localRows(config, 'tts')) {
+    if (ttsProviders.some((provider) => provider.providerId === (entry.providerId ?? entry.id))) continue;
+    ttsProviders.push(lazyStreamingTTS(entry, {}, config.importer));
   }
 
   if (sttProviders.length === 0 || ttsProviders.length === 0) {
@@ -288,7 +304,7 @@ export function createVoiceProvidersFromEnv(
 }
 
 /** Configuration for {@link createSttChainFromEnv}. */
-export interface SttProviderEnvConfig {
+export interface SttProviderEnvConfig extends LazyEnvConfig {
   /** Environment source. Defaults to process.env. */
   env?: Record<string, string | undefined>;
   /**
@@ -338,7 +354,7 @@ export interface SttProviderBundle {
  */
 export function createSttChainFromEnv(config: SttProviderEnvConfig = {}): SttProviderBundle {
   const env = config.env ?? (globalThis.process?.env as Record<string, string | undefined>) ?? {};
-  const sttProviders = sttProvidersFromEnv(env, config.openaiRealtime);
+  const sttProviders = sttProvidersFromEnv(env, config);
   if (sttProviders.length === 0) {
     throw new NoVoiceProvidersAvailableError([...STT_ENV_KEYS]);
   }
@@ -430,15 +446,15 @@ export function createSttChain(
     switch (vendor) {
       case 'openai': {
         if (!options.openai) throw new RangeError('createSttChain: an openai entry needs options.openai');
-        return new OpenAIRealtimeTranscriptionSTT({ ...options.openai, model, priority });
+        return lazyStreamingSTT(coreRow('openai-realtime-transcription'), { ...options.openai, model, priority });
       }
       case 'deepgram': {
         if (!options.deepgram) throw new RangeError('createSttChain: a deepgram entry needs options.deepgram');
-        return new DeepgramStreamingSTT({ ...options.deepgram, model, priority });
+        return lazyStreamingSTT(coreRow('deepgram-streaming'), { ...options.deepgram, model, priority });
       }
       case 'elevenlabs': {
         if (!options.elevenlabs) throw new RangeError('createSttChain: an elevenlabs entry needs options.elevenlabs');
-        return new ElevenLabsStreamingSTT({ ...options.elevenlabs, model, priority });
+        return lazyStreamingSTT(coreRow('elevenlabs-streaming-stt'), { ...options.elevenlabs, model, priority });
       }
     }
   });

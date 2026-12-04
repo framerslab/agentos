@@ -9,18 +9,10 @@ import { findSpeechProviderCatalogEntry, getSpeechProviderCatalog } from './prov
 import { SpeechProviderRegistry } from './SpeechProviderRegistry.js';
 import { SpeechProviderResolver } from './SpeechProviderResolver.js';
 import { SpeechSession } from './SpeechSession.js';
-import { AssemblyAISTTProvider } from '../hearing/providers/AssemblyAISTTProvider.js';
-import { AzureSpeechSTTProvider } from '../hearing/providers/AzureSpeechSTTProvider.js';
+import { lazySpeechToTextProvider, lazyTextToSpeechProvider } from './lazyProviders.js';
 import { BuiltInAdaptiveVadProvider } from '../hearing/providers/BuiltInAdaptiveVadProvider.js';
 import { keyPoolStrategyFromEnv } from '../../core/providers/ApiKeyPool.js';
 import { deepgramKeyPoolFromEnv } from '../voice-pipeline/providers/deepgramKeyPool.js';
-import { DeepgramBatchSTTProvider } from '../hearing/providers/DeepgramBatchSTTProvider.js';
-import { AzureSpeechTTSProvider } from './providers/AzureSpeechTTSProvider.js';
-import { DeepgramTextToSpeechProvider } from './providers/DeepgramTextToSpeechProvider.js';
-import { ElevenLabsTextToSpeechProvider } from './providers/ElevenLabsTextToSpeechProvider.js';
-import { OpenAITextToSpeechProvider } from './providers/OpenAITextToSpeechProvider.js';
-import { MiniMaxTextToSpeechProvider } from './providers/MiniMaxTextToSpeechProvider.js';
-import { OpenAIWhisperSpeechToTextProvider } from '../hearing/providers/OpenAIWhisperSpeechToTextProvider.js';
 import type {
   ProviderRequirements,
   SpeechProviderCatalogEntry,
@@ -70,93 +62,122 @@ export class SpeechRuntime {
     this.registerProviderInResolver(vadProvider, 'vad');
 
     if (config.autoRegisterFromEnv !== false) {
+      const importer = config.importer;
+      const fetchImpl = globalThis.fetch;
+      const implementation = <Module, Provider>(
+        specifier: string,
+        load: () => Promise<Module>,
+        create: (module: Module) => Provider,
+      ) => async () => create(importer ? await importer(specifier) as Module : await load());
+
       const openaiApiKey = env['OPENAI_API_KEY'];
       if (openaiApiKey) {
-        const stt = new OpenAIWhisperSpeechToTextProvider({
+        const sttOptions = {
           apiKey: openaiApiKey,
-          // With WHISPER_MODEL_DEFAULT unset or empty, calls run on
-          // gpt-transcribe. A call that asks for verbose_json, srt or vtt runs
-          // on whisper-1 unless WHISPER_MODEL_DEFAULT names a model that serves
-          // those formats; OpenAI's gpt- transcription models do not.
+          // The provider selects whisper-1 for timestamped formats when the
+          // host leaves the transcription model unset.
           model: env['WHISPER_MODEL_DEFAULT'] || undefined,
-        });
-        this.registry.registerSttProvider(stt);
-        this.registerProviderInResolver(stt, 'stt');
+          fetchImpl,
+        };
+        this.registerSttProvider(lazySpeechToTextProvider('openai-whisper', implementation(
+          '../hearing/providers/OpenAIWhisperSpeechToTextProvider.js',
+          () => import('../hearing/providers/OpenAIWhisperSpeechToTextProvider.js'),
+          ({ OpenAIWhisperSpeechToTextProvider }) => new OpenAIWhisperSpeechToTextProvider(sttOptions),
+        )));
 
-        const tts = new OpenAITextToSpeechProvider({
+        const ttsOptions = {
           apiKey: openaiApiKey,
-          // tts-1 stays the default. OpenAI removes tts-1, tts-1-hd and the
-          // gpt-4o-mini-tts snapshots on 2027-01-06 and names
-          // gpt-realtime-2.1-mini as their replacement, but that model runs
-          // only on the Realtime API, and this provider calls /v1/audio/speech.
+          // This provider uses the speech endpoint. Realtime synthesis is a separate provider.
           model: env['OPENAI_TTS_DEFAULT_MODEL'] ?? 'tts-1',
           voice: env['OPENAI_TTS_DEFAULT_VOICE'] ?? 'nova',
-        });
-        this.registry.registerTtsProvider(tts);
-        this.registerProviderInResolver(tts, 'tts');
+          fetchImpl,
+        };
+        this.registerTtsProvider(lazyTextToSpeechProvider('openai-tts', implementation(
+          './providers/OpenAITextToSpeechProvider.js',
+          () => import('./providers/OpenAITextToSpeechProvider.js'),
+          ({ OpenAITextToSpeechProvider }) => new OpenAITextToSpeechProvider(ttsOptions),
+        ), true));
       }
 
       const elevenLabsApiKey = env['ELEVENLABS_API_KEY'];
       if (elevenLabsApiKey) {
-        const tts = new ElevenLabsTextToSpeechProvider({
+        const options = {
           apiKey: elevenLabsApiKey,
           keyPool: keyPoolStrategyFromEnv('elevenlabs', env),
           model: env['ELEVENLABS_TTS_MODEL'] ?? 'eleven_multilingual_v2',
           voiceId: env['ELEVENLABS_VOICE_ID'],
-        });
-        this.registry.registerTtsProvider(tts);
-        this.registerProviderInResolver(tts, 'tts');
+          fetchImpl,
+        };
+        this.registerTtsProvider(lazyTextToSpeechProvider('elevenlabs', implementation(
+          './providers/ElevenLabsTextToSpeechProvider.js',
+          () => import('./providers/ElevenLabsTextToSpeechProvider.js'),
+          ({ ElevenLabsTextToSpeechProvider }) => new ElevenLabsTextToSpeechProvider(options),
+        ), true));
       }
 
-      // The other core catalog providers, built under their catalog ids when
+      // The other core catalog providers, registered under their catalog ids when
       // their keys are set. They register after OpenAI and ElevenLabs, so with
       // no preferred provider those stay the defaults.
       const deepgramApiKey = env['DEEPGRAM_API_KEY'];
       if (deepgramApiKey) {
-        const keyPool = deepgramKeyPoolFromEnv(env);
-        const stt = new DeepgramBatchSTTProvider({ apiKey: deepgramApiKey, keyPool });
-        this.registry.registerSttProvider(stt);
-        this.registerProviderInResolver(stt, 'stt');
-
-        const tts = new DeepgramTextToSpeechProvider({ apiKey: deepgramApiKey, keyPool });
-        this.registry.registerTtsProvider(tts);
-        this.registerProviderInResolver(tts, 'tts');
+        const options = { apiKey: deepgramApiKey, keyPool: deepgramKeyPoolFromEnv(env), fetchImpl };
+        this.registerSttProvider(lazySpeechToTextProvider('deepgram-batch', implementation(
+          '../hearing/providers/DeepgramBatchSTTProvider.js',
+          () => import('../hearing/providers/DeepgramBatchSTTProvider.js'),
+          ({ DeepgramBatchSTTProvider }) => new DeepgramBatchSTTProvider(options),
+        ), 'Deepgram (Batch)'));
+        this.registerTtsProvider(lazyTextToSpeechProvider('deepgram-aura', implementation(
+          './providers/DeepgramTextToSpeechProvider.js',
+          () => import('./providers/DeepgramTextToSpeechProvider.js'),
+          ({ DeepgramTextToSpeechProvider }) => new DeepgramTextToSpeechProvider(options),
+        ), true));
       }
 
       const assemblyAiApiKey = env['ASSEMBLYAI_API_KEY'];
       if (assemblyAiApiKey) {
-        const stt = new AssemblyAISTTProvider({ apiKey: assemblyAiApiKey });
-        this.registry.registerSttProvider(stt);
-        this.registerProviderInResolver(stt, 'stt');
+        this.registerSttProvider(lazySpeechToTextProvider('assemblyai', implementation(
+          '../hearing/providers/AssemblyAISTTProvider.js',
+          () => import('../hearing/providers/AssemblyAISTTProvider.js'),
+          ({ AssemblyAISTTProvider }) => new AssemblyAISTTProvider({ apiKey: assemblyAiApiKey, fetchImpl }),
+        )));
       }
 
       const azureSpeechKey = env['AZURE_SPEECH_KEY'];
       const azureSpeechRegion = env['AZURE_SPEECH_REGION'];
       if (azureSpeechKey && azureSpeechRegion) {
-        const stt = new AzureSpeechSTTProvider({ key: azureSpeechKey, region: azureSpeechRegion });
-        this.registry.registerSttProvider(stt);
-        this.registerProviderInResolver(stt, 'stt');
-
-        const tts = new AzureSpeechTTSProvider({ key: azureSpeechKey, region: azureSpeechRegion });
-        this.registry.registerTtsProvider(tts);
-        this.registerProviderInResolver(tts, 'tts');
+        const options = { key: azureSpeechKey, region: azureSpeechRegion, fetchImpl };
+        this.registerSttProvider(lazySpeechToTextProvider('azure-speech-stt', implementation(
+          '../hearing/providers/AzureSpeechSTTProvider.js',
+          () => import('../hearing/providers/AzureSpeechSTTProvider.js'),
+          ({ AzureSpeechSTTProvider }) => new AzureSpeechSTTProvider(options),
+        ), 'Azure Speech (STT)'));
+        this.registerTtsProvider(lazyTextToSpeechProvider('azure-speech-tts', implementation(
+          './providers/AzureSpeechTTSProvider.js',
+          () => import('./providers/AzureSpeechTTSProvider.js'),
+          ({ AzureSpeechTTSProvider }) => new AzureSpeechTTSProvider(options),
+        ), true, 'Azure Speech (TTS)'));
       }
 
       const miniMaxApiKey = env['MINIMAX_API_KEY'];
       if (miniMaxApiKey) {
-        const tts = new MiniMaxTextToSpeechProvider({
+        const region: 'china' | 'global' = env['MINIMAX_REGION'] === 'china' ? 'china' : 'global';
+        const options = {
           apiKey: miniMaxApiKey,
-          region: env['MINIMAX_REGION'] === 'china' ? 'china' : 'global',
+          region,
           model: env['MINIMAX_TTS_MODEL'] ?? 'speech-2.8-hd',
           voice: env['MINIMAX_TTS_VOICE'],
+          fetchImpl,
           // The hosts URL output may be downloaded from, comma-separated.
           audioUrlHosts: env['MINIMAX_TTS_AUDIO_URL_HOSTS']
             ?.split(',')
             .map((host) => host.trim())
             .filter(Boolean),
-        });
-        this.registry.registerTtsProvider(tts);
-        this.registerProviderInResolver(tts, 'tts');
+        };
+        this.registerTtsProvider(lazyTextToSpeechProvider('minimax-tts', implementation(
+          './providers/MiniMaxTextToSpeechProvider.js',
+          () => import('./providers/MiniMaxTextToSpeechProvider.js'),
+          ({ MiniMaxTextToSpeechProvider }) => new MiniMaxTextToSpeechProvider(options),
+        ), false));
       }
     }
   }
