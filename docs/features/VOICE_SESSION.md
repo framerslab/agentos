@@ -27,7 +27,7 @@ The native LiveKit peer is required only for the LiveKit transport. Give `partic
 ## Browser, phone and CLI connections
 
 - Pass `{ kind: 'websocket', socket }` for the server's accepted browser WebSocket. The default wire input is 16 kHz mono Float32 PCM. Use `config.inboundEncoding: 'linear16'` for signed 16-bit PCM input. A host with an existing WebRTC signaling flow can pass `{ kind: 'webrtc', peerConnection }`.
-- Pass `{ kind: 'telephony', socket, carrier, authorizeStart }` for a verified carrier media upgrade. Use its `authorizeStart` callback to bind the start message to the already authenticated call. The session handles media for the admitted stream. The application owns webhook verification, admissions and carrier call control.
+- Pass `{ kind: 'telephony', socket, carrier, authorizeStart }` for a verified carrier media upgrade. Use its `authorizeStart` callback to bind the start message to the already authenticated call. The session can admit the start while speech providers open. Recognition begins when the session is listening. The application owns webhook verification, admissions and carrier call control.
 - Pass `{ kind: 'transport', transport }` to supply an `IStreamTransport` from a CLI or other host.
 
 ## Provider and turn options
@@ -50,7 +50,7 @@ When the configured providers cannot be resolved, selection tries the local defa
 - `say(text, { allowInterruptions })` speaks a host prompt while the session is listening and waits for playback to finish or be interrupted. An explicit `false` holds the floor through playback. A failed synthesis rejects the prompt promise.
 - `interrupt()` sends the transport's cancel control for active playback.
 - `commitUserTurn()` submits the finalized words accumulated for the current turn while the session listens.
-- `clearUserTurn()` drops the pending turn.
+- `clearUserTurn()` drops the pending turn. If that speech had paused a reply, playback resumes, and recognition waits for a fresh start when it discarded speech in progress.
 - `setAudioEnabled(false)` pauses recognition of transport audio and reports the listening agent as idle. Set it to `true` to accept audio again.
 - `close(reason?)` stops the session and releases its transport. Use the session's typed events to track speech, transcripts, conversation items and session errors.
 

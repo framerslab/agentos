@@ -73,7 +73,10 @@ export interface TTSProviderFailoverEvent {
 
 /** Health, replay and explicit selection controls. */
 export interface StreamingTTSChainOptions {
-  /** When false, discard a reply that emitted audio before switching providers for the next reply. */
+  /**
+   * When false, discard a reply that emitted audio before switching providers for the next reply.
+   * A provider close after a completed flush or an explicit cancel ends the facade.
+   */
   allowReplayAfterAudio?: boolean;
   /** Skips providers it reports unavailable; failed openings and failed sessions are recorded to it. */
   breaker?: CircuitBreaker;
@@ -486,7 +489,7 @@ export class StreamingTTSChain implements IStreamingTTS {
           passOver(new Error('provider closed'));
           return;
         }
-        if ((flushed || cancelled) && this.opts.allowReplayAfterAudio !== false) {
+        if (flushed || cancelled) {
           current = undefined;
           finish();
         } else begin(new Error('provider closed'));

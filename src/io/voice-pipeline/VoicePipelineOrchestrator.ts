@@ -1583,10 +1583,10 @@ export class VoicePipelineOrchestrator extends EventEmitter {
    */
   private _replyDone(parts: ReplyParts): void {
     const reply = this._currentReply;
-    this._watchSend(() => parts.transport.sendControl({ type: 'agent_done', text: reply.discarded ? '' : this.text, durationMs: this.playedMs }));
     // A reply whose playout wait failed, or that a pause held on a transport that discards what its track held, joins as
     // a cut one does: which of its words were heard is not known.
     const heard = !reply.playoutFailed && !reply.discarded;
+    this._watchSend(() => parts.transport.sendControl({ type: 'agent_done', text: heard ? this.text : '', durationMs: this.playedMs }));
     if (this.text) this.events.emit('conversation_item_added', { item: { role: 'assistant', text: this.text, playedText: heard ? this.text : '', interrupted: !heard }, createdAt: Date.now() });
     // A listener may have stopped the session.
     if (this.current !== 'speaking') return;
@@ -2723,11 +2723,19 @@ export class VoicePipelineOrchestrator extends EventEmitter {
     this.dropClientTurn?.();
     this.turnLanguage = undefined;
     this.endpoint?.reset();
+    if (this.events.user === 'speaking') this.events.userTo('listening');
+    const open = this.interruption;
+    if (open && this.replyParts) {
+      open.told.length = 0;
+      open.finals = open.segments;
+      open.lingering = false;
+      this._resumeReply(open, this.replyParts);
+    }
   }
 
   private acceptRecognition(item?: string, starts = false): boolean {
     if (!this.audioEnabled || this.discardRecognition || (item !== undefined && this.clearedRecognitionItems.has(item))) return false;
-    if (starts || item !== undefined) this.waitForSpeechStart = false;
+    if (starts) this.waitForSpeechStart = false;
     if (this.waitForSpeechStart) return false;
     if (item !== undefined) {
       this.heardRecognitionItems.add(item);

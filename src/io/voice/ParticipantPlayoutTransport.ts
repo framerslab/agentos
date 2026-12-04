@@ -14,6 +14,7 @@ export class ParticipantPlayoutTransport extends LiveKitStreamTransport {
   private pendingChunks = 0;
   private controller = new AbortController();
   private tail: Promise<void> = Promise.resolve();
+  private controlBarrier?: Promise<void>;
   private failed = false;
 
   /** Creates a playback identity owned by this room transport. */
@@ -69,18 +70,26 @@ export class ParticipantPlayoutTransport extends LiveKitStreamTransport {
   override async sendControl(message: ServerTextMessage): Promise<void> {
     const waitsForReceipt = this.playout === 'participant';
     if (message.type !== 'barge_in' || (message.action.type !== 'cancel' && !(waitsForReceipt && message.action.type === 'pause'))) {
+      if (this.controlBarrier) await this.controlBarrier;
       return super.sendControl(message);
     }
     const generation = { ...this.fence };
     this.controller.abort();
     this.controller = new AbortController();
     this.failed = false;
+    const beforeControl = this.controlBarrier;
     const clear = waitsForReceipt ? super.clearPlayback(generation) : super.sendControl(message);
     this.fence.inferenceGeneration++;
-    const cleared = Promise.all([this.tail, clear]).then(async () => {
+    const cleared = Promise.all([this.tail, clear, beforeControl]).then(async () => {
       if (waitsForReceipt) await super.sendControl(message);
     });
-    this.tail = cleared.catch(() => {});
-    await cleared;
+    const barrier = cleared.catch(() => {});
+    this.controlBarrier = barrier;
+    this.tail = barrier;
+    try {
+      await cleared;
+    } finally {
+      if (this.controlBarrier === barrier) this.controlBarrier = undefined;
+    }
   }
 }

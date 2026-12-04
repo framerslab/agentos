@@ -1,7 +1,7 @@
 import { EventEmitter } from 'node:events';
 import { describe, expect, it, vi } from 'vitest';
 import { createVoiceSession, registerVoiceProvider } from '../index.js';
-import { agent } from '../../../api/agent.js';
+import { agent, type AgentOptions } from '../../../api/agent.js';
 import type { VoiceConfig } from '../../../api/types.js';
 import { VoicePipelineOrchestrator } from '../../voice-pipeline/VoicePipelineOrchestrator.js';
 import { HardCutBargeinHandler } from '../../voice-pipeline/HardCutBargeinHandler.js';
@@ -116,6 +116,37 @@ describe('createVoiceSession', () => {
     } finally { f.unregister(); }
   });
 
+  it('sends pause before resume when a participant clear takes time', async () => {
+    FakeAudioSource.created.length = 0;
+    const f = fixture();
+    const room = new FakeRoom();
+    room.join('listener', PARTICIPANT_KIND_STANDARD);
+    try {
+      const session = await createVoiceSession({
+        ...f.config, transport: { kind: 'livekit', room, playout: 'participant' },
+        importer: async () => ({ ...fakeRtc(), ...fakePublishingRtc() }),
+      });
+      try {
+        const prompt = session.say('menu');
+        const messages = () => room.sentOn('agentos.voice').map(({ text }) => JSON.parse(text));
+        await vi.waitFor(() => expect(messages().some(message => message.type === 'audio')).toBe(true));
+        const pause = session.transport.sendControl({ type: 'barge_in', action: { type: 'pause', fadeMs: 100 } });
+        const resume = session.transport.sendControl({ type: 'barge_in', action: { type: 'resume' } });
+        const clear = () => messages().find((message) => message.type === 'clear');
+        await vi.waitFor(() => expect(clear()).toBeDefined());
+        const { generation, clearId } = clear();
+        const receipt = JSON.stringify({ type: 'cleared', generation, clearId });
+        room.textHandlers.get('agentos.voice')!({
+          readAll: async () => receipt,
+          async *[Symbol.asyncIterator]() { yield receipt; },
+        }, { identity: 'listener' });
+        await Promise.all([pause, resume, prompt]);
+        const actions = messages().filter(message => message.type === 'barge_in').map(message => message.action.type);
+        expect(actions).toEqual(['pause', 'resume']);
+      } finally { await session.close(); }
+    } finally { f.unregister(); }
+  });
+
   it('plays a standalone prompt and keeps its floor until the transport reports playout', async () => {
     const f = fixture();
     let played!: () => void;
@@ -201,7 +232,8 @@ describe('createVoiceSession', () => {
       create: () => ({ providerId: 'deepgram-streaming', isStreaming: true, startSession: configured }),
     });
     const voice: VoiceConfig = { enabled: true, stt: 'deepgram', tts: 'fixture-tts' };
-    const a = agent({ voice });
+    const options: AgentOptions = { voice };
+    const a = agent(options);
     const transport = Object.assign(new EventEmitter(), {
       id: 'voice-ids', state: 'open' as const, sendAudio: vi.fn(async () => {}),
       sendControl: vi.fn(async () => {}), close: vi.fn(),
@@ -456,6 +488,90 @@ describe('createVoiceSession', () => {
         f.stt.emit('transcript', { text: 'new words', itemId: 'fresh', isFinal: true, confidence: 1, words: [] });
         session.commitUserTurn();
         expect(f.agent.sendText).toHaveBeenCalledWith('new words', expect.any(Object));
+      } finally { await session.close(); }
+    } finally { f.unregister(); }
+  });
+
+  it('fences an anonymous interruption and resumes the held reply when the host clears the turn', async () => {
+    vi.useFakeTimers();
+    const f = fixture();
+    const transport = Object.assign(new EventEmitter(), {
+      id: 'interrupted-turn', state: 'open' as const, sendAudio: vi.fn(async () => {}),
+      sendControl: vi.fn(async () => {}), close: vi.fn(),
+    }) satisfies IStreamTransport;
+    vi.spyOn(f.tts, 'flush').mockResolvedValueOnce(undefined);
+    try {
+      const session = await createVoiceSession({
+        ...f.config, transport: { kind: 'transport', transport }, turnHandling: { turnDetection: 'manual' },
+      });
+      try {
+        const states = vi.fn();
+        session.on('user_state_changed', states);
+        const prompt = session.say('menu');
+        f.stt.emit('speech_start');
+        await vi.advanceTimersByTimeAsync(200);
+        expect(transport.sendControl).toHaveBeenCalledWith(expect.objectContaining({ action: expect.objectContaining({ type: 'pause' }) }));
+        session.clearUserTurn();
+        expect(states).toHaveBeenLastCalledWith(expect.objectContaining({ newState: 'listening' }));
+        transport.emit('audio', { samples: new Float32Array(160), sampleRate: 16000, timestamp: 0 });
+        f.stt.emit('transcript', { text: 'old words', itemId: 'first-result', isFinal: true, confidence: 1, words: [] });
+        f.stt.emit('speech_end');
+        await vi.advanceTimersByTimeAsync(2200);
+        expect(transport.sendControl).toHaveBeenCalledWith(expect.objectContaining({ action: { type: 'resume' } }));
+        expect(transport.sendControl).not.toHaveBeenCalledWith(expect.objectContaining({ action: { type: 'cancel' } }));
+        f.tts.emit('flush_complete');
+        await prompt;
+        session.commitUserTurn();
+        expect(f.agent.sendText).not.toHaveBeenCalled();
+      } finally { await session.close(); }
+    } finally { f.unregister(); vi.useRealTimers(); }
+  });
+
+  it('admits a start before a slow recognition session opens', async () => {
+    vi.useFakeTimers();
+    const f = fixture();
+    let ready!: () => void;
+    const blocked = new Promise<void>(resolve => { ready = resolve; });
+    const startSession = vi.fn(async () => { await blocked; return f.stt; });
+    const unregister = registerVoiceProvider({
+      id: 'slow-stt', kind: 'stt', local: true, load: async () => ({}),
+      create: () => ({ providerId: 'slow-stt', isStreaming: true, startSession }),
+    });
+    const authorizeStart = vi.fn(() => true);
+    const socket = Object.assign(new EventEmitter(), { readyState: 1, send: vi.fn(), close: vi.fn() });
+    try {
+      const opening = createVoiceSession({
+        ...f.config, stt: ['slow-stt'], transport: { kind: 'telephony', socket, carrier: 'twilio', authorizeStart },
+      });
+      void opening.catch(() => {});
+      await vi.waitFor(() => expect(startSession).toHaveBeenCalledOnce());
+      socket.emit('message', JSON.stringify({
+        event: 'start', streamSid: 'early-carrier', start: {
+          callSid: 'test-call', mediaFormat: { encoding: 'audio/x-mulaw', sampleRate: 8000, channels: 1 },
+        },
+      }));
+      await vi.advanceTimersByTimeAsync(11000);
+      ready();
+      const session = await opening;
+      try {
+        expect(authorizeStart).toHaveBeenCalledOnce();
+        expect(session.transport.state).toBe('open');
+      } finally { await session.close(); }
+    } finally { ready(); unregister(); f.unregister(); vi.useRealTimers(); }
+  });
+
+  it('only finalizes text that playout can vouch for', async () => {
+    const f = fixture();
+    const transport = Object.assign(new EventEmitter(), {
+      id: 'failed-playout', state: 'open' as const, sendAudio: vi.fn(async () => {}),
+      sendControl: vi.fn(async () => {}), close: vi.fn(),
+      waitForPlayout: async () => { throw new Error('Fixture receipt timed out'); },
+    }) satisfies IStreamTransport;
+    try {
+      const session = await createVoiceSession({ ...f.config, transport: { kind: 'transport', transport } });
+      try {
+        await session.say('menu');
+        expect(transport.sendControl).toHaveBeenCalledWith(expect.objectContaining({ type: 'agent_done', text: '' }));
       } finally { await session.close(); }
     } finally { f.unregister(); }
   });

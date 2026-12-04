@@ -1259,7 +1259,7 @@ export function agent(opts: AgentOptions & { runtime?: 'legacy'; voice: { enable
 /** Creates an agent with a voice method when its supplied configuration enables voice. */
 export function agent(opts: AgentOptions & { runtime?: 'legacy'; voice: { enabled: boolean; session?: undefined } }): AgentWithOptionalVoiceSession;
 /** Creates an agent, optionally with a configured scoped voice session factory. */
-export function agent(opts: AgentOptions): Agent;
+export function agent(opts: AgentOptions): AgentWithOptionalVoiceSession;
 export function agent(opts: AgentOptions): Agent {
   if (opts.voice?.session) {
     const keys = Object.keys(opts.voice);

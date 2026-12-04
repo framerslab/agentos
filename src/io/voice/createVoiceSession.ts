@@ -264,10 +264,11 @@ async function startVoiceSession(config: VoiceSessionConfig, replayCarrier?: () 
   const transport = await openTransport(config.transport, { ...config, logger });
   try {
     if (transport.state === 'closed' || transport.state === 'closing') throw new Error('Voice transport closed during startup');
-    const session = await pipeline.startSession(transport, config.agent, {
+    const opening = pipeline.startSession(transport, config.agent, {
       streamingSTT: recognition, streamingTTS: synthesis, endpointDetector: endpoint, bargeinHandler,
     });
     replayCarrier?.();
+    const session = await opening;
     if (session.state === 'closed') throw new Error('Voice transport closed during startup');
     return Object.assign(session, {
       say: (text: string, options?: { allowInterruptions?: boolean }) => pipeline.say(text, options),
