@@ -2,7 +2,7 @@ import { readdir } from 'node:fs/promises';
 import { isDeepStrictEqual } from 'node:util';
 import type { StorageAdapter } from '@framers/sql-storage-adapter';
 import { createSqlKeyValueStore, namespaced } from '@framers/sql-storage-adapter/kv';
-import { FileTokenStore } from './FileTokenStore.js';
+import { FileTokenStore, fileTokenName } from './FileTokenStore.js';
 import { SealedTokenStore, type SealingKeys } from './SealedTokenStore.js';
 
 /** Selects the sealed grant table and the account namespace within it. */
@@ -24,17 +24,34 @@ export async function createSqlTokenStore(adapter: StorageAdapter, options: SqlT
   return new SealedTokenStore(namespaced(values, `oauth/${encodeURIComponent(options.namespace)}/`), options.keys, options);
 }
 
-/** Copies and verifies refreshable grants before the destination store is used by an OAuth flow. */
+/**
+ * Copies and verifies refreshable grants before the destination store is used by an OAuth flow.
+ * Supply original provider IDs when their file names lose characters during sanitization.
+ */
 export async function importFileTokens(
   directory: string,
   store: SealedTokenStore,
+  options: { providerIds?: readonly string[] } = {},
 ): Promise<{ imported: number; skipped: number }> {
+  const providers = new Map<string, string>();
+  for (const id of options.providerIds ?? []) {
+    const name = fileTokenName(id);
+    const existing = providers.get(name);
+    if (existing !== undefined && existing !== id) {
+      throw new Error('Provider IDs share a legacy grant filename.');
+    }
+    providers.set(name, id);
+  }
   const files = await readdir(directory, { withFileTypes: true });
   const source = new FileTokenStore(directory);
   const result = { imported: 0, skipped: 0 };
   for (const file of files) {
     if (!file.isFile() || !/^[A-Za-z0-9_-]+\.json$/.test(file.name)) continue;
-    const provider = file.name.slice(0, -5);
+    const provider = options.providerIds === undefined ? file.name.slice(0, -5) : providers.get(file.name);
+    if (provider === undefined) {
+      result.skipped++;
+      continue;
+    }
     const token = await source.load(provider);
     if (!token?.refreshToken || await store.load(provider)) {
       result.skipped++;

@@ -44,7 +44,7 @@ const result = await retriever.retrieve(
 `invoker` is a function `(system, user) => Promise<{ text, tokensIn, tokensOut, model }>` that calls your summarization model. The summarizer returns the summary only; storing it, and prepending it to the session's chunks before embedding if you want contextual embeddings, is up to the caller.
 
 
-The `cache` option accepts a key-value store, including one over a SQLite or Postgres adapter. Summary text is keyed by a hash of the input text, model and template version. `cacheDir` remains available for file-backed caches and is deprecated. A supplied `cache` takes precedence.
+The `cache` option accepts a key-value store, including one over a SQLite or Postgres adapter. Summary text is keyed by a hash of the input text, model and template version. `cacheDir` remains available for file-backed caches and is deprecated. A supplied `cache` takes precedence. Cache failures still allow a generated summary to reach the caller. Warnings include recognized error types and codes and exclude input, paths, and driver messages.
 
 ## Two-stage flow
 

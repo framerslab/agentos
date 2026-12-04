@@ -105,6 +105,8 @@ interface OpenAIOAuthFlowOptions {
 
 Give the returned store to the flow as `tokenStore`. To move grants from a file store, call `importFileTokens(directory, store)` before starting the flow on the destination. It verifies each copied grant, keeps the source files, and skips providers that already have a destination entry.
 
+When provider IDs contain characters that the file store replaces with underscores, pass their original IDs in `importFileTokens(directory, store, { providerIds })`. The import copies only those providers and uses the original IDs as SQL keys. It refuses a list with two distinct IDs for the same file before copying any grant.
+
 ## FileTokenStore
 
 The file-backed store is deprecated. OAuth flows accept a SQL token store through their `tokenStore` option.
