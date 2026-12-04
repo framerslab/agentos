@@ -601,17 +601,27 @@ export class Memory {
     // available. Falls back to FTS5-only recall if hnswlib-node is not
     // installed or no embeddings exist.
     this._initPromise = this._initPromise.then(async () => {
+      const sqlitePath = this._config.path;
+      if (!sqlitePath || sqlitePath === ':memory:') return;
       let sidecar: import('../../retrieval/store/HnswSidecar.js').HnswSidecar | undefined;
       try {
-        const { HnswSidecar } = await import('../../retrieval/store/HnswSidecar.js');
+        const { HnswSidecar, legacyHnswIds } = await import('../../retrieval/store/HnswSidecar.js');
         const dims = this._config.embeddings?.dimensions ?? 1536;
         sidecar = new HnswSidecar({
-          sqlitePath: this._config.path!,
+          sqlitePath,
           dimensions: dims,
           brainId: this._brain.brainId,
           tablePrefix: this._brain.tablePrefix,
         });
         await sidecar.init();
+        if (!sidecar.isActive && this._brain.tablePrefix === '') {
+          const ids = await legacyHnswIds(sqlitePath);
+          if (ids.length > 0) {
+            const vectors = (await this._ownEmbeddedTraces()).filter(({ embedding }) => embedding.length === dims);
+            const ownIds = new Set(vectors.map(({ id }) => id));
+            if (ids.every((id) => ownIds.has(id))) await sidecar.rebuildFromData(vectors);
+          }
+        }
       } catch {
         // hnswlib-node not installed or init failed — HNSW stays null.
         // Recall will use FTS5 only (still works, just O(n) for vectors).

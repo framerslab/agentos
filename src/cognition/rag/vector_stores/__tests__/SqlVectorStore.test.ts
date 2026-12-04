@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { createStorageFeatures } from '@framers/sql-storage-adapter';
+import { randomUUID } from 'node:crypto';
+import { createPostgresAdapter, createStorageFeatures } from '@framers/sql-storage-adapter';
 
 type SidecarItem = { id: string; embedding: number[] };
 
@@ -29,6 +30,8 @@ class MockHnswIndexSidecar {
 
 import { SqlVectorStore, type SqlVectorStoreConfig } from '../SqlVectorStore';
 
+const postgresUrl = process.env.AGENTOS_TEST_POSTGRES_URL;
+
 describe('SqlVectorStore HNSW integration', () => {
   let store: SqlVectorStore;
 
@@ -41,6 +44,53 @@ describe('SqlVectorStore HNSW integration', () => {
     await store.shutdown();
   });
 
+  it('uses database search without opening a disk sidecar for an in-memory store', async () => {
+    const factory = vi.fn(() => new MockHnswIndexSidecar());
+
+    await store.initialize({
+      id: 'memory-test',
+      type: 'sql',
+      hnswThreshold: 1,
+      hnswSidecarFactory: factory as unknown as SqlVectorStoreConfig['hnswSidecarFactory'],
+    });
+    await store.createCollection('in-memory', 2);
+    await store.upsert('in-memory', [{ id: 'doc', embedding: [1, 0], textContent: 'fixture' }]);
+
+    expect((await store.query('in-memory', [1, 0], { topK: 1 })).documents[0]?.id).toBe('doc');
+    expect(factory).not.toHaveBeenCalled();
+  });
+
+  it.skipIf(!postgresUrl)('uses database search without opening a disk sidecar on Postgres', async () => {
+    const segment = `rag_sidecar_${randomUUID().replaceAll('-', '')}`;
+    const adapter = createPostgresAdapter({ connectionString: postgresUrl!, segment, typeParsers: { int8: 'number' } });
+    const admin = createPostgresAdapter({ connectionString: postgresUrl! });
+    const factory = vi.fn(() => new MockHnswIndexSidecar());
+    await adapter.open();
+    try {
+      await store.initialize({
+        id: 'postgres-test',
+        type: 'sql',
+        adapter,
+        hnswThreshold: 1,
+        hnswSidecarFactory: factory as unknown as SqlVectorStoreConfig['hnswSidecarFactory'],
+      });
+      await store.createCollection('without-file', 2);
+      await store.upsert('without-file', [{ id: 'doc', embedding: [1, 0], textContent: 'fixture' }]);
+
+      expect((await store.query('without-file', [1, 0], { topK: 1 })).documents[0]?.id).toBe('doc');
+      expect(factory).not.toHaveBeenCalled();
+    } finally {
+      await store.shutdown();
+      await adapter.close();
+      await admin.open();
+      try {
+        await admin.exec(`DROP SCHEMA IF EXISTS "${segment}" CASCADE`);
+      } finally {
+        await admin.close();
+      }
+    }
+  });
+
   it('keeps separate HNSW sidecars per collection', async () => {
     const alphaSidecar = new MockHnswIndexSidecar();
     const betaSidecar = new MockHnswIndexSidecar();
@@ -51,6 +101,7 @@ describe('SqlVectorStore HNSW integration', () => {
     const config: SqlVectorStoreConfig = {
       id: 'sql-vector-store-test',
       type: 'sql',
+      hnswIndexPath: 'test-vectors',
       hnswThreshold: 1,
       hnswSidecarFactory: hnswSidecarFactory as unknown as SqlVectorStoreConfig['hnswSidecarFactory'],
     };
@@ -100,6 +151,7 @@ describe('SqlVectorStore HNSW integration', () => {
     const config: SqlVectorStoreConfig = {
       id: 'sql-vector-store-test',
       type: 'sql',
+      hnswIndexPath: 'test-vectors',
       hnswThreshold: 1,
       hnswSidecarFactory: hnswSidecarFactory as unknown as SqlVectorStoreConfig['hnswSidecarFactory'],
     };

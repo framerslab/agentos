@@ -13,6 +13,7 @@
 
 import { createHash } from 'node:crypto';
 import { existsSync, rmSync, unlinkSync } from 'node:fs';
+import { access, readFile } from 'node:fs/promises';
 import { basename, join, dirname } from 'node:path';
 import { HnswIndexSidecar } from '../../../rag/vector-search/HnswIndexSidecar.js';
 
@@ -77,6 +78,24 @@ export function hnswIndexPath(config: Pick<HnswSidecarConfig, 'sqlitePath' | 'br
     .digest('hex')
     .slice(0, 32);
   return join(directory, `${databaseFile.replace(/[^A-Za-z0-9._-]/g, '_')}.${digest}.hnsw`);
+}
+
+/** Reads the ids in an older directory-wide index, when both cache files exist. */
+export async function legacyHnswIds(sqlitePath: string): Promise<string[]> {
+  const index = hnswIndexPath({ sqlitePath });
+  try {
+    await access(index);
+    const map = JSON.parse(await readFile(`${index}.map.json`, 'utf8')) as { entries?: unknown };
+    if (!Array.isArray(map.entries)) return [];
+    const ids: string[] = [];
+    for (const entry of map.entries) {
+      if (!Array.isArray(entry) || typeof entry[0] !== 'number' || typeof entry[1] !== 'string') return [];
+      ids.push(entry[1]);
+    }
+    return ids;
+  } catch {
+    return [];
+  }
 }
 
 // ---------------------------------------------------------------------------

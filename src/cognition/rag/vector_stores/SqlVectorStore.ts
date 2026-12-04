@@ -138,6 +138,9 @@ export interface SqlVectorStoreConfig extends VectorStoreProviderConfig {
    */
   hnswDimensions?: number;
 
+  /** Base path for per-collection HNSW files when the adapter has no file path. */
+  hnswIndexPath?: string;
+
   /**
    * Optional custom HNSW sidecar factory.
    * Primarily useful for tests or advanced hosts that need to provide their
@@ -1319,6 +1322,9 @@ export class SqlVectorStore implements IVectorStore {
       return existing;
     }
 
+    const indexPath = this.getSidecarIndexPath(collection.name);
+    if (!indexPath) return null;
+
     const sidecar = this.config.hnswSidecarFactory
       ? this.config.hnswSidecarFactory()
       : await (async () => {
@@ -1331,7 +1337,7 @@ export class SqlVectorStore implements IVectorStore {
     }
 
     await sidecar.initialize({
-      indexPath: this.getSidecarIndexPath(collection.name),
+      indexPath,
       dimensions: this.config.hnswDimensions ?? collection.dimension,
       metric: collection.similarityMetric,
       activationThreshold: this.config.hnswThreshold ?? 1000,
@@ -1349,16 +1355,17 @@ export class SqlVectorStore implements IVectorStore {
   /**
    * Derive a stable per-collection sidecar path from the configured SQL store.
    */
-  private getSidecarIndexPath(collectionName: string): string {
+  private getSidecarIndexPath(collectionName: string): string | undefined {
     const storageConfig = this.config.storage as
       | { filePath?: string; database?: string }
       | undefined;
-    const storagePath = storageConfig?.filePath ?? storageConfig?.database;
+    const storagePath = this.config.hnswIndexPath
+      ?? (this.adapter.kind.includes('postgres') ? undefined : storageConfig?.filePath ?? storageConfig?.database);
     const safeCollectionName = collectionName.replace(/[^a-z0-9._-]+/gi, '_');
 
-    return storagePath
+    return storagePath && storagePath !== ':memory:'
       ? `${storagePath}.${safeCollectionName}.hnsw`
-      : `/tmp/agentos-rag-${this.providerId}-${safeCollectionName}.hnsw`;
+      : undefined;
   }
 
   /**

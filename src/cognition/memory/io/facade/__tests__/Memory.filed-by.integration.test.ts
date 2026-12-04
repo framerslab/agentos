@@ -326,6 +326,23 @@ describe("a recall for the soul's side", () => {
 });
 
 describe("the facade's vector index", () => {
+  it.each([true, false])('rebuilds a legacy index only when its labels belong to this brain (%s)', async (belongs) => {
+    const { memory, file } = await openFacade('sqlite');
+    const trace = await memory.remember('fixture');
+    await closeFacade(memory);
+
+    const legacy = new HnswSidecar({ sqlitePath: file, dimensions: DIM });
+    await legacy.init();
+    const label = belongs ? trace.id : 'different-store';
+    await legacy.rebuildFromData([{ id: label, embedding: wordVector('fixture') }]);
+
+    const reopened = await openFacade('sqlite', { file });
+    const { mapFile } = indexFilesOf(reopened);
+    expect(fs.existsSync(mapFile)).toBe(belongs);
+    if (belongs) expect(idsIn(mapFile)).toEqual([trace.id]);
+    expect(idsIn(`${hnswIndexPath({ sqlitePath: file })}.map.json`)).toEqual([label]);
+  });
+
   it("never takes a mind-filed vector when a deletion writes it again", async () => {
     const facade = await openFacade('sqlite', { ledger: true });
     const { memory, brain } = facade;
