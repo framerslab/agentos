@@ -211,12 +211,13 @@ export type LocalRerankerModel = (typeof LOCAL_RERANKER_MODELS)[number];
  * time on a 2-vCPU x86 host. It loads and runs on ARM hosts too; the
  * repository's `onnx/model_qint8_arm64.onnx` (the same bytes as
  * `model_qint8_avx512`) is the file quantized for ARM, which
- * `modelFileName` can name. The MiniLM L12 model selects its repository's
+ * `modelFileName` can name. Both MiniLM L12 IDs select their repository's
  * `onnx/model_quint8_avx2.onnx` by default as well.
  */
 export const LOCAL_RERANKER_DEFAULT_WEIGHTS: Readonly<Record<string, string>> = Object.freeze({
   'cross-encoder/ms-marco-MiniLM-L-6-v2': 'model_quint8_avx2',
   'cross-encoder/ms-marco-MiniLM-L6-v2': 'model_quint8_avx2',
+  'cross-encoder/ms-marco-MiniLM-L-12-v2': 'model_quint8_avx2',
   'cross-encoder/ms-marco-MiniLM-L12-v2': 'model_quint8_avx2',
 });
 
