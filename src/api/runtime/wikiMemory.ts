@@ -507,6 +507,7 @@ interface ResolveWikiMemoryInput {
 
 interface ResolvedWikiMemory {
   build<A extends Agent>(buildAgent: (options: AgentOptions) => A | Promise<A>): Promise<A & WikiMemoryHandle>;
+  /** Abandons startup and closes the store once any build in progress has settled. */
   close(): Promise<void>;
 }
 
@@ -520,6 +521,10 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
   const { memory } = store;
   const forgotten = memory.forgotten as ForgottenLedger;
   let storeClosed = false;
+  let closeRequested = false;
+  const assertBuilding = (): void => {
+    if (closeRequested || storeClosed) throw new Error('souledAgent: the memory store is closing');
+  };
   const legacyGmi: { connection?: LegacyGmiMemory; store?: LegacyGmiStore } = {};
   const closeStore = (): Promise<void> => {
     storeClosed = true;
@@ -1709,6 +1714,7 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
   // says so. Nothing is refused, so options a host spreads into a souled agent still construct.
   if (rest.memoryProvider !== undefined) soulLog.warn('soul.memory_provider_replaced', { option: 'memoryProvider' });
   const build = async <A extends Agent>(buildAgent: (options: AgentOptions) => A | Promise<A>): Promise<A & WikiMemoryHandle> => {
+    assertBuilding();
     const agentOptions: AgentOptions = {
       ...rest,
       ...(budget ? { budget } : {}),
@@ -2684,6 +2690,7 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
     // before a deletion, and a deletion that did not finish, hold nothing of a forgotten subject once this returns. A
     // ledger whose copy cannot be read fails the open, and no memory is served.
     try {
+      assertBuilding();
       const passed = legacyGmi.connection;
       if (passed) {
         const { brain } = await passed.open();
@@ -2695,6 +2702,7 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
         );
         memoryLog.info('memory.legacy_gmi_store', { traces: Number(count?.traces ?? 0), call: 'copyLegacyGmiMemory' });
       }
+      assertBuilding();
       await applyTombstones();
       // The checks of who the store holds read it once the tombstones are applied: a forgotten subject a restore put
       // back is deleted again first, and counts for neither.
@@ -2738,6 +2746,7 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
       if (retention === undefined && subjects.size > 1) throw new Error(RETENTION_REQUIRED);
       assertSubjectAllowed(subjects.size);
       noteUnkeyed(subjects.size);
+      assertBuilding();
     } catch (err) {
       await originalClose().catch(() => undefined);
       await closeStore().catch(() => undefined);
@@ -2747,5 +2756,20 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
     return built as A & WikiMemoryHandle;
   };
 
-  return { build, close: closeStore };
+  let startup: Promise<unknown> | undefined;
+  return {
+    build: (buildAgent) => {
+      // Publish the startup promise before the factory callback can run.
+      const pending = Promise.resolve().then(() => build(buildAgent)).finally(() => {
+        if (startup === pending) startup = undefined;
+      });
+      startup = pending;
+      return pending;
+    },
+    close: async () => {
+      closeRequested = true;
+      await startup?.catch(() => undefined);
+      await closeStore();
+    },
+  };
 }

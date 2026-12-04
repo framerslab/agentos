@@ -39,16 +39,20 @@ it('closes an agent built during shutdown without replaying tombstones', async (
         forgetUserMemory, reapplyTombstones, correctSubjectMemory, exportSubjectMemory,
       },
     });
+    let startBuild!: () => void;
+    const started = new Promise<void>((resolve) => { startBuild = resolve; });
     let finishBuild!: () => void;
     const building = new Promise<void>((resolve) => { finishBuild = resolve; });
     let closeAgent!: ReturnType<typeof vi.spyOn>;
     const opened = resolved.build(async (options) => {
       const built = agent({ ...options, runtime: 'legacy' });
       closeAgent = vi.spyOn(built, 'close');
+      startBuild();
       await building;
       return built;
     });
     const rejected = expect(opened).rejects.toThrow('souledAgent: the memory store is closing');
+    await Promise.race([started, opened]);
     const closing = resolved.close();
     finishBuild();
     await Promise.all([closing, rejected]);
