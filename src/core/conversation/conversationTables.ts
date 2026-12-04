@@ -71,11 +71,15 @@ export async function resolveConversationTablePrefix(adapter: StorageAdapter): P
 async function hasConversationMarker(adapter: StorageAdapter, table: string): Promise<boolean> {
   if (isPostgresAdapter(adapter)) {
     return Boolean(await adapter.get(
-      `SELECT 1 FROM information_schema.columns
-       WHERE table_schema = current_schema() AND table_name = ? AND column_name = 'gmi_instance_id'`,
+      `SELECT 1 FROM information_schema.columns AS c
+       JOIN information_schema.tables AS t USING (table_schema, table_name)
+       WHERE c.table_schema = current_schema() AND c.table_name = ? AND c.column_name = 'gmi_instance_id'
+         AND t.table_type = 'BASE TABLE'`,
       [table],
     ));
   }
+  const nativeTable = await adapter.get("SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = ? COLLATE NOCASE", [table]);
+  if (!nativeTable) return false;
   const columns = await adapter.all<{ name: string }>(`PRAGMA main.table_info(${table})`);
   return columns.some(({ name }) => name === 'gmi_instance_id');
 }

@@ -307,6 +307,17 @@ function runPersistenceSuite(label: string, openDatabase: OpenDatabase): void {
       expect((await legacy.getConversation('shared-id'))?.getAllMessages().map((message) => message.content)).toEqual(['legacy message']);
     });
 
+    it('keeps legacy conversations when the prefixed name belongs to a view', async () => {
+      const { db } = await open();
+      const legacy = await managerOn(db, { tablePrefix: '' });
+      const conversation = await legacy.getOrCreateConversationContext('legacy-id', 'u-1');
+      await legacy.saveConversation(conversation);
+      await db.exec('CREATE VIEW agentos_conversations AS SELECT CAST(NULL AS TEXT) AS gmi_instance_id');
+
+      const reopened = await managerOn(db);
+      expect((await reopened.getConversation('legacy-id'))?.sessionId).toBe('legacy-id');
+    });
+
     it('refuses a tablePrefix that is not a plain name, naming the option', async () => {
       const { db } = await open();
       for (const tablePrefix of ['agentos-', '1st_', 'a b', 'x'.repeat(33)]) {
