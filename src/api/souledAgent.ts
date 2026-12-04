@@ -307,9 +307,9 @@ export interface SouledAgentOptions extends AgentOptions {
   screen?: (text: string, context: MemoryHookContext & { stage: 'file' | 'compile' }) => Promise<string | null>;
   /**
    * How long conversation traces, and the pages compiled from them, are kept. Required once the store holds, or would
-   * hold, the memory of a second user or session: a session that names no user is a subject of its own, so a product
+   * hold, the memory of a second user or session under this agent ID: a session that names no user is a subject of its own, so a product
    * that opens one anonymous session a visitor chooses a period. One stable `userId`, or `sharedMemory`, is one subject
-   * and needs none. Expired memory is deleted by `close()` and by `agent.sweepRetention()`.
+   * and needs none. `close()` and `agent.sweepRetention()` delete expired memory under this agent ID.
    */
   retention?: MemoryRetention;
   /**
@@ -317,7 +317,7 @@ export interface SouledAgentOptions extends AgentOptions {
    * matched by hashing a guessed id. After a rotation the previous keys are still needed to check the old tombstones.
    * A store whose tombstones are keyed does not open without it.
    *
-   * Required once the store holds, or would hold, the memory of a second user or session, while its ledger holds no
+   * Required once the store holds, or would hold, the memory of a second user or session under this agent ID, while its ledger holds no
    * tombstone: the open of such a store, and the second subject's session, are refused without it. A ledger that
    * already holds unkeyed tombstones lets the second subject in, and one `memory.tombstones_unkeyed` line an open
    * says so. One stable `userId`, or `sharedMemory`, is one subject and needs none.

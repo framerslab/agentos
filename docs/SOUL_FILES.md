@@ -425,6 +425,8 @@ The exceptions:
 - A soul that fails to load throws `SoulLoadError` when the agent is built, unless it is given as `{ path, optional: true }` or `{ content, optional: true }`.
 - On the full runtime, the trait paragraph from the `hexaco:` scores reaches the prompt with or without a learning layer; with one, the layer prepares it each turn ([GMI.md](./GMI.md#learning)).
 
+`sweepRetention()` and the sweep at close use the current agent ID's conversation scopes. Startup also uses those scopes when counting subjects and checking `sharedMemory`. To keep the same scopes when renaming a soul, set `agentId` in `SOUL.md` to its existing ID before the rename. `forgetUser()` reaches a person's scopes under the other IDs in the store.
+
 For retention, restore procedures and the stores a deletion reaches, see [Your Duties as the Controller](./safety/MEMORY_HOST_DUTIES.md).
 
 ## Loading Order at Agent Boot
