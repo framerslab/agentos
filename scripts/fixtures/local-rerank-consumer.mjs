@@ -330,13 +330,24 @@ test('the unpacked package scores in process when the worker entry is missing', 
   const worker = new URL('./node_modules/@framers/agentos/dist/cognition/rag/reranking/providers/localRerankWorker.js', import.meta.url);
   rmSync(worker);
   const provider = new LocalCrossEncoderReranker({ providerId: 'local', defaultModelId: modelId });
+  const run = (content) => provider.rerank(
+    { query: 'query', documents: documents(content) },
+    { providerId: 'local', modelId, timeoutMs: 2500 },
+  );
   try {
-    const result = await provider.rerank(
-      { query: 'query', documents: documents('short') },
-      { providerId: 'local', modelId, timeoutMs: 2500 },
-    );
+    const result = await run('short');
     assert.deepEqual(result.results.map(({ id }) => id), ['second', 'first']);
     assert.equal(loadLog(modelId)[0].pid, process.pid);
+
+    const release = hold('host-inference');
+    const scored = run('hold-host');
+    const disposed = provider.dispose();
+    try {
+      assert.equal(await Promise.race([disposed.then(() => 'disposed'), delay(50, 'pending')]), 'pending');
+    } finally {
+      release();
+      await Promise.all([scored, disposed]);
+    }
   } finally {
     await provider.dispose();
   }

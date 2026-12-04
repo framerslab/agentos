@@ -17,7 +17,7 @@ import { importOptional } from '../../../../core/utils/importOptional.js';
 import {
   acquireLocalRerankWorker,
   localRerankTimeout,
-  LocalRerankWorkerUnavailableError,
+  LocalRerankWorkerError,
   type LocalRerankCacheSettings,
   type LocalRerankWorkerClient,
 } from './localRerankWorkerClient.js';
@@ -949,7 +949,7 @@ export class LocalCrossEncoderReranker extends LocalCrossEncoderSession {
           if (session) await session.ready();
           else await super.initialize(target);
         } catch (error) {
-          if (!(error instanceof LocalRerankWorkerUnavailableError)) throw error;
+          if (!(error instanceof LocalRerankWorkerError) || error.reason !== 'worker_unavailable') throw error;
           this.useHostProcess();
           await super.initialize(target);
         }
@@ -964,8 +964,9 @@ export class LocalCrossEncoderReranker extends LocalCrossEncoderSession {
 
   /** Score documents, keeping their metadata on the calling thread. */
   public override rerank(input: RerankerInput, config: RerankerRequestConfig): Promise<RerankerOutput> {
-    if (!this.runInWorker || this.fallback) return super.rerank(input, config);
-    const call = this.score(input, config);
+    if (!this.runInWorker) return super.rerank(input, config);
+    if (this.fallback) this.current ??= this.lease(config.modelId || this.config.defaultModelId!);
+    const call = this.fallback ? super.rerank(input, config) : this.score(input, config);
     const lease = this.current;
     if (lease) {
       lease.calls.add(call);
@@ -993,7 +994,7 @@ export class LocalCrossEncoderReranker extends LocalCrossEncoderSession {
         config.signal,
       );
     } catch (error) {
-      if (!(error instanceof LocalRerankWorkerUnavailableError)) throw error;
+      if (!(error instanceof LocalRerankWorkerError) || error.reason !== 'worker_unavailable') throw error;
       this.useHostProcess();
       return super.rerank(input, config);
     }
@@ -1027,7 +1028,8 @@ export class LocalCrossEncoderReranker extends LocalCrossEncoderSession {
   }
 
   private lease(modelId: string): LocalRerankLease {
-    return { modelId, session: this.acquire(modelId), calls: new Set() };
+    const session = this.fallback ? Promise.resolve(undefined) : this.acquire(modelId);
+    return { modelId, session, calls: new Set() };
   }
 
   private async release(lease: LocalRerankLease): Promise<void> {
