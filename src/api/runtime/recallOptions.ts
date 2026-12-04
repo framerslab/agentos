@@ -48,7 +48,7 @@ export interface RecallOptionsInput {
  *   `memoryProvider.getContext` reads it (with one, `generate()` and `stream()` still hand it to the provider).
  * - Without it (the default runtime, or a GMI agent whose memory is off), `budget.totalTokens` is the provider's
  *   `tokenBudget` when `memoryProviderOptions.tokenBudget` is unset, two different values are refused (`conflict`), and
- *   all `capture` modes (including `'metadata+text'`), `retrieval`, `order`, `layout` and `rerank` are refused
+ *   all `capture` modes (including `'metadata+text'`), `retrieval`, `order` and `rerank` are refused
  *   (`unsupported_runtime`).
  *   With no `memoryProvider.getContext` to read it, a set `budget.totalTokens` is reported in `ignored` (`recall_budget`).
  * - Either way, a value of the wrong kind, or a setting or a budget that is not an object, is refused (`invalid_value`),
@@ -86,14 +86,6 @@ export function resolveRecallOptions(o: RecallOptionsInput): ResolvedRecallOptio
       'order',
       'unsupported_runtime',
       `${o.where}: memory.recall.order needs cognitive memory, which runs on runtime: 'gmi' (or gmi()) with memory on; this agent's memory comes from memoryProvider.`,
-    );
-  }
-  // Any value, the default included: no cognitive memory block runs for it to place.
-  if (recall?.layout != null) {
-    rejectRecallOption(
-      'layout',
-      'unsupported_runtime',
-      `${o.where}: memory.recall.layout needs cognitive memory, which runs on runtime: 'gmi' (or gmi()) with memory on; this agent's memory comes from memoryProvider.`,
     );
   }
   // Any value, the default included: the field has no meaning without the cognitive recall it orders.

@@ -72,7 +72,6 @@ export type {
   MemoryGraphConfig,
   ConsolidationConfig,
   MemoryRecallConfig,
-  MemoryRecallLayout,
   ManagerRecallConfig,
 } from './core/config.js';
 export {

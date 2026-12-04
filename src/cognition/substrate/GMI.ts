@@ -61,7 +61,7 @@ import type { CompletionAttempt, CompletionOutcome, CompletionResolution, Comple
 import { checkStructuredReply, resolveStructuredReply, STRUCTURED_REPLY_REFUSED_ISSUE, structuredRepairMessage, StructuredReplyConfigError, type StructuredReplyOutput } from '../../api/runtime/structuredReply.js';
 import type { AgencyLaunchFrame } from '../../api/runtime/agencyLaunch/types';
 import { hostApplicationNote } from '../../api/runtime/applicationNote.js';
-import { MEMORY_RECORDS_DATED_SYSTEM_TEXT, MEMORY_RECORDS_SYSTEM_TEXT, recallTextParts } from '../../api/runtime/memoryDataBlock.js';
+import { recallTextParts } from '../../api/runtime/memoryDataBlock.js';
 
 import { AIModelProviderManager } from '../../core/llm/providers/AIModelProviderManager';
 import { IUtilityAI, SummarizationOptions } from '../nlp/ai_utilities/IUtilityAI';
@@ -73,11 +73,10 @@ import { ConversationMessage, MessageRole } from '../../core/conversation/Conver
 import { GMIError, GMIErrorCode, createGMIErrorFromError } from '../../core/utils/errors.js';
 import type { ICognitiveMemoryManager } from '../memory/CognitiveMemoryManager.js';
 import type { AssembledMemoryContext } from '../memory/core/types.js';
-import type { MemoryRecallLayout } from '../memory/core/config.js';
 import { shownRecallTraceIds } from '../memory/core/prompt/MemoryPromptAssembler.js';
 import type { MemoryShownItem } from '../../api/runtime/memoryWriteRecord.js';
 import type { MemoryRecallCapture } from '../memory/retrieval/recall/capture.js';
-import { effectiveRecallBudget, estimateMemoryTokens, rejectRecallOption } from '../memory/retrieval/recall/budget.js';
+import { effectiveRecallBudget, estimateMemoryTokens } from '../memory/retrieval/recall/budget.js';
 import { ConversationHistoryManager } from './ConversationHistoryManager';
 import { scopeIdOf, taggedScopeId } from '../learning/scopes.js';
 import { CognitiveMemoryBridge, captureWithoutBlock, type CognitiveMemoryTurnLearning, type CognitiveMemoryTurnScope } from './CognitiveMemoryBridge';
@@ -95,32 +94,6 @@ import { SOUL_TURN_NOTHING, type SoulTurnAnswer, type SoulTurnMemory } from './s
 
 const DEFAULT_MAX_CONVERSATION_HISTORY_TURNS = 20;
 const DEFAULT_SELF_REFLECTION_INTERVAL_TURNS = 5;
-/**
- * The priority of the records system text (`memory.recall.layout` `'records'` or `'records-dated'`): after a string or
- * template base prompt (1) and the personality section (2), before every entry a turn adds (50 and up).
- */
-const MEMORY_RECORDS_PROMPT_PRIORITY = 3;
-
-/**
- * Why a GMI cannot place its memory block by `layout` on `engine`, or undefined when it can. `'note'` runs on any engine.
- * Any other layout needs an engine that reads the block on its own (`acceptsMemoryContextText`) and places it by layout
- * (`acceptsMemoryLayout`): with either alone the block would reach the application note whatever the layout said.
- *
- * @param engine - The GMI's prompt engine.
- * @param layout - The memory's `recall.layout`.
- * @returns The refusal's message, or undefined.
- */
-export function memoryLayoutEngineProblem(
-  engine: Pick<IPromptEngine, 'acceptsMemoryContextText' | 'acceptsMemoryLayout'>,
-  layout: MemoryRecallLayout,
-): string | undefined {
-  if (layout === 'note' || (engine.acceptsMemoryContextText === true && engine.acceptsMemoryLayout === true)) return undefined;
-  return (
-    `GMI: memory.recall.layout '${layout}' needs a prompt engine that reads the memory block on its own and places it by ` +
-    "layout (acceptsMemoryContextText and acceptsMemoryLayout, as PromptEngine has); this GMI's engine would send the " +
-    'block in the application note.'
-  );
-}
 /**
  * A text of 1,000 of the memory assembler's tokens (4,000 characters). The prompt engine's count of it, over 1,000, is
  * how many tokens the engine counts for one of a memory block's own on a model: 1.053 for PromptEngine on a model id it
@@ -676,10 +649,6 @@ export class GMI implements IGMI {
         (type, message, details) => this.addTraceEntry(type as ReasoningEntryType, message, details),
         () => this.turnWithholdsUserId,
       );
-      // A layout other than 'note' needs an engine that sends the block where the layout says; any other engine would
-      // send it in the application note whatever the setting said. The manager keeps the layout it was built with.
-      const layoutProblem = memoryLayoutEngineProblem(this.promptEngine, this.memoryBridge.memoryLayout());
-      if (layoutProblem) rejectRecallOption('layout', 'unsupported_runtime', layoutProblem);
     } else {
       this.memoryBridge = null;
     }
@@ -2396,17 +2365,6 @@ export class GMI implements IGMI {
             stability: entry.source === 'gmi:personality' ? ('persona' as const) : ('conversation' as const),
           })),
         ];
-        // Under a records layout of the memory block, how to read the block is a fixed system text on every request of
-        // the agent, a turn that recalls nothing included: after the base prompt (priority 1) and the personality section
-        // (2), before what the turn adds and the hard limits, so the system text stays the same from turn to turn and
-        // sits in the fixed run a cache marker covers.
-        const memoryLayout = this.memoryBridge?.memoryLayout() ?? 'note';
-        const recordsSystemText =
-          memoryLayout === 'records' ? MEMORY_RECORDS_SYSTEM_TEXT : memoryLayout === 'records-dated' ? MEMORY_RECORDS_DATED_SYSTEM_TEXT : undefined;
-        const recordsEntry = recordsSystemText
-          ? { content: recordsSystemText, priority: MEMORY_RECORDS_PROMPT_PRIORITY, stability: 'persona' as const }
-          : undefined;
-        if (recordsEntry) systemPrompts.push(recordsEntry);
         const rollingSummaryText = typeof turnInput.metadata?.rollingSummary?.text === 'string'
           ? turnInput.metadata.rollingSummary.text.trim()
           : '';
@@ -2703,11 +2661,7 @@ export class GMI implements IGMI {
           const longTermMemoryTokens = estimateMemoryTokens(injectedLongTermMemoryContext);
           if (assembledMemoryContext && this.memoryBridge) {
             const hop = resolution?.hop ?? 0;
-            // Sized from the parts this layout's request sends: the records system text and the memory message's own
-            // wrapper are counted, so the request fits where the window binds. Where the configured budget is the
-            // smaller bound, every layout shows the lines 'note' shows.
-            const sizingComponents: PromptComponents = memoryLayout !== 'note' ? { ...promptComponents, memoryLayout } : promptComponents;
-            const fixedParts = await this.fixedPromptPartsOf(sizingComponents, modelTargetInfo, promptExecContext, hopReservedTokens);
+            const fixedParts = await this.fixedPromptPartsOf(promptComponents, modelTargetInfo, promptExecContext, hopReservedTokens);
             const hopBudget = effectiveRecallBudget({
               totalTokens: this.memoryBridge.budgetTokens(),
               contextTokens: modelTargetInfo.optimalContextTokens || modelTargetInfo.maxContextTokens,
@@ -2730,7 +2684,7 @@ export class GMI implements IGMI {
             ...(systemCacheMarker ? { systemCacheMarker } : {}),
             ...(hopMemoryText
               ? this.promptEngine.acceptsMemoryContextText === true
-                ? { memoryContextText: hopMemoryText, ...(memoryLayout !== 'note' ? { memoryLayout } : {}) }
+                ? { memoryContextText: hopMemoryText }
                 : { retrievedContext: [hopMemoryText, promptComponents.retrievedContext].filter(Boolean).join("\n\n---\n\n") }
               : {}),
             ...(hopMemoryContext ? { assembledMemoryContext: hopMemoryContext } : {}),

@@ -498,9 +498,8 @@ describe.each(ENGINES)("agent({ runtime: 'gmi' }) memory.recall over a durable s
   });
 });
 
-it('the public option holds the six fields and nothing else', () => {
-  // Required<> makes a missing field a compile error, and the object literal an unknown one. `layout` is temporary: the
-  // release after its measurement removes it.
-  const recall: Required<MemoryRecallConfig> = { budget: { totalTokens: 1600 }, retrieval: 'dense', order: 'cognitive', layout: 'note', rerank: 'none', capture: 'metadata' };
-  expect(Object.keys(recall).sort()).toEqual(['budget', 'capture', 'layout', 'order', 'rerank', 'retrieval']);
+it('the public option holds the five fields and nothing else', () => {
+  // Required<> makes a missing field a compile error, and the object literal an unknown one.
+  const recall: Required<MemoryRecallConfig> = { budget: { totalTokens: 1600 }, retrieval: 'dense', order: 'cognitive', rerank: 'none', capture: 'metadata' };
+  expect(Object.keys(recall).sort()).toEqual(['budget', 'capture', 'order', 'rerank', 'retrieval']);
 });

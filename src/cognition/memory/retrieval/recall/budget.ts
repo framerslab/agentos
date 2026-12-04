@@ -21,7 +21,6 @@ export const DEFAULT_RECALL_BUDGET_TOKENS = 6400;
 const CAPTURE_MODES: readonly unknown[] = ['off', 'metadata', 'metadata+stream', 'metadata+text'];
 const RETRIEVAL_MODES: readonly unknown[] = ['dense', 'hybrid'];
 const ORDERS: readonly unknown[] = ['cognitive', 'relevance'];
-const LAYOUTS: readonly unknown[] = ['note', 'split', 'records', 'records-dated'];
 /** The hybrid recall's constants that count candidates, so must be whole numbers from 1 to {@link MAX_RECALL_COUNT}. */
 const COUNT_CONSTANTS: readonly string[] = ['topK', 'recentTopK', 'overFetch'];
 /** The names of the hybrid recall's constants (`RECALL_CONSTANTS`). */
@@ -34,7 +33,7 @@ export type RecallOptionRejection = 'conflict' | 'unsupported_provider' | 'unsup
 
 /**
  * A recall setting refused at construction. `option` is the field under `memory.recall` (`budget.totalTokens`,
- * `budget`, `capture`, `retrieval`, `order`, `layout`, `rerank` and its fields such as `rerank.revision`, a manager's
+ * `budget`, `capture`, `retrieval`, `order`, `rerank` and its fields such as `rerank.revision`, a manager's
  * `constants`), or `recall` for the setting itself.
  */
 export class RecallOptionError extends Error {
@@ -162,7 +161,7 @@ function assertRerankSetting(rerank: unknown, where: string): void {
 
 /**
  * Checks a recall setting's values: the setting and its `budget` objects, `budget.totalTokens` an integer of at least
- * 0, `capture` one of its four modes, `retrieval` `'dense'` or `'hybrid'`, `order` `'cognitive'` or `'relevance'`, `layout` one of its four layouts, `rerank` `'none'` or a `local` or `llm`
+ * 0, `capture` one of its four modes, `retrieval` `'dense'` or `'hybrid'`, `order` `'cognitive'` or `'relevance'`, `rerank` `'none'` or a `local` or `llm`
  * setting with its fields (a non-blank `model`; `local`'s `revision`, a whole commit id in lower case; `llm`'s `invoke`;
  * `timeoutMs` and `maxCandidates` positive integers, `timeoutMs` at most 2,147,483,647), and a manager's `constants` an object of the hybrid recall's constants by name,
  * each a finite number of at least 0, `topK`, `recentTopK` and `overFetch` integers from 1 to 1,000, and
@@ -177,7 +176,7 @@ export function assertRecallConfig(recall: ManagerRecallConfig | null | undefine
   if (recall == null) return;
   // A JavaScript caller's `recall: 'off'` or `budget: 2400` would otherwise read as unset and build on the defaults.
   if (!isSettingsObject(recall)) {
-    rejectRecallOption('recall', 'invalid_value', `${where}: memory.recall must be an object ({ budget?, capture?, retrieval?, order?, layout?, rerank? }).`);
+    rejectRecallOption('recall', 'invalid_value', `${where}: memory.recall must be an object ({ budget?, capture?, retrieval?, order?, rerank? }).`);
   }
   const budget: unknown = recall.budget;
   if (budget != null && !isSettingsObject(budget)) {
@@ -195,9 +194,6 @@ export function assertRecallConfig(recall: ManagerRecallConfig | null | undefine
   }
   if (recall.order != null && !ORDERS.includes(recall.order)) {
     rejectRecallOption('order', 'invalid_value', `${where}: memory.recall.order must be 'cognitive' or 'relevance'.`);
-  }
-  if (recall.layout != null && !LAYOUTS.includes(recall.layout)) {
-    rejectRecallOption('layout', 'invalid_value', `${where}: memory.recall.layout must be 'note', 'split', 'records' or 'records-dated'.`);
   }
   assertRerankSetting(recall.rerank, where);
   const memoryQuestion: unknown = recall.memoryQuestion;

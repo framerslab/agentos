@@ -5,9 +5,8 @@
  * memory manager run; only the provider classes are stubbed (helpers/stubProviders.ts), and the OpenAI stub embeds
  * with a deterministic word hash. A spy on the real memory assembler keeps the block each turn assembled.
  *
- * The person's words reach the model exactly as written. The memory block travels before them in the same message,
- * as a note opened by one fixed frame line: a text part of its own on a provider whose adapter sends text parts on
- * as parts (OpenAI here), and the first paragraphs of one string on a provider that takes one string (Groq here).
+ * The person's words reach the model as written. The framed memory block travels in a user message
+ * of its own immediately before the person's message on both OpenAI and Groq.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 vi.mock('../../core/llm/providers/implementations/OpenAIProvider', async () => ({ OpenAIProvider: (await import('./helpers/stubProviders')).stubProviderClass('openai') }));
@@ -64,6 +63,7 @@ interface Turn {
   block: string;
   /** The newest user message of the greeting's request. */
   newest: ChatMessage;
+  memory: ChatMessage;
   /** The greeting turn's `memoryRecall.delivery`. */
   delivery: unknown;
 }
@@ -88,9 +88,9 @@ async function greet(provider: string): Promise<Turn> {
     expect(block.startsWith(PREAMBLE_HEADING), `the block:\n${block}`).toBe(true);
     expect(block, 'the block holds the recalled statement').toContain('bothering Tess');
     const users = s.seen[1].messages.filter((message) => message.role === 'user');
-    expect(users.length, 'user messages in the greeting request').toBeGreaterThan(0);
+    expect(users, 'user messages in the greeting request').toHaveLength(2);
     const delivery: unknown = result.memoryRecall?.delivery;
-    return { s, block, newest: users[users.length - 1], delivery };
+    return { s, block, newest: users[1], memory: users[0], delivery };
   } finally {
     await a.close();
   }
@@ -113,13 +113,10 @@ describe("agent({ runtime: 'gmi' }) newest user message with a memory block: a p
     expect(parts[parts.length - 1], `the newest user message: ${JSON.stringify(newest.content)}`).toEqual({ type: 'text', text: WORDS });
   });
 
-  it('carries the memory block whole, as the assembler returned it, in a text part before the words', async () => {
-    const { newest, block } = await greet('openai');
-    expect(Array.isArray(newest.content), `the newest user message: ${JSON.stringify(newest.content)}`).toBe(true);
-    expect(newest.content).toEqual([
-      { type: 'text', text: `${FRAME}\n${block}` },
-      { type: 'text', text: WORDS },
-    ]);
+  it('carries the complete block as its own user message', async () => {
+    const { newest, memory, block } = await greet('openai');
+    expect(memory.content).toBe(`${FRAME}\n${block}`);
+    expect(newest.content).toBe(WORDS);
   });
 
   it('holds neither label of the old wrapper anywhere in the request', async () => {
@@ -149,9 +146,10 @@ describe("agent({ runtime: 'gmi' }) newest user message with a memory block: a p
 });
 
 describe("agent({ runtime: 'gmi' }) newest user message with a memory block: a provider that takes one string", () => {
-  it('is one string: the frame line, the block whole, a blank line, then the words with no label', async () => {
-    const { newest, block } = await greet('groq');
-    expect(newest.content).toBe(`${FRAME}\n${block}\n\n${WORDS}`);
+  it('carries the memory block and the words in separate user messages', async () => {
+    const { newest, memory, block } = await greet('groq');
+    expect(memory.content).toBe(`${FRAME}\n${block}`);
+    expect(newest.content).toBe(WORDS);
   });
 
   it('holds neither label of the old wrapper anywhere in the request', async () => {
