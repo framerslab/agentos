@@ -37,7 +37,12 @@ async function roundTrip(adapter: StorageAdapter): Promise<void> {
   await first.rebuildFromData([{ id: 'trace-1', embedding: [1, 0] }]);
   await first.shutdown();
 
-  expect(await storage.read()).toMatchObject({ labelMap: expect.stringContaining('trace-1') });
+  expect((await storage.read()).snapshot).toMatchObject({ labelMap: expect.stringContaining('trace-1') });
+  const mismatched = new HnswIndexSidecar();
+  await mismatched.initialize({ ...config, dimensions: 3 });
+  expect(mismatched.isActive()).toBe(false);
+  await mismatched.shutdown();
+
   const reopened = new HnswIndexSidecar();
   await reopened.initialize({ ...config, snapshotStorage: new SqlHnswIndexStorage(adapter, 'rag', 'collection') });
   expect(reopened.isActive()).toBe(true);
@@ -63,7 +68,7 @@ async function exerciseStoreSnapshots(adapter: StorageAdapter): Promise<void> {
     ]);
     await memory.deleteTraces([trace.id]);
     await memory.finishErasure();
-    expect(await adapter.all('SELECT index_key FROM agentos_brain_hnsw')).toEqual([]);
+    expect(await adapter.all('SELECT index_bytes, label_map FROM agentos_brain_hnsw')).toEqual([{ index_bytes: null, label_map: null }]);
   } finally {
     await memory.close();
   }
@@ -87,7 +92,7 @@ async function exerciseStoreSnapshots(adapter: StorageAdapter): Promise<void> {
   try {
     expect((await reopened.query('fixture', [1, 0], { topK: 1 })).documents[0]?.id).toBe('doc-fixture');
     await reopened.deleteCollection('fixture');
-    expect(await adapter.all('SELECT index_key FROM agentos_rag_hnsw')).toEqual([]);
+    expect(await adapter.all('SELECT index_bytes FROM agentos_rag_hnsw WHERE label_map IS NOT NULL')).toEqual([]);
   } finally {
     await reopened.shutdown();
   }

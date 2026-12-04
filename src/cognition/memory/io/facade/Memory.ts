@@ -608,7 +608,7 @@ export class Memory {
         const dims = this._config.embeddings?.dimensions ?? 1536;
         if (this._config.persistHnswInAdapter) {
           const { SqlHnswIndexStorage } = await import('../../../rag/vector-search/SqlHnswIndexStorage.js');
-          const key = JSON.stringify([this._brain.tablePrefix, this._brain.brainId, dims]);
+          const key = JSON.stringify([this._brain.tablePrefix, this._brain.brainId]);
           sidecar = new HnswSidecar({
             dimensions: dims,
             snapshotStorage: new SqlHnswIndexStorage(this._brain.adapter, 'brain', key),

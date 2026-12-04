@@ -82,6 +82,7 @@ export class HnswIndexSidecar {
   private dirty: boolean = false;
   private revision = 0;
   private saving?: Promise<void>;
+  private snapshotGeneration?: string;
   /** Whether hnswlib-node was successfully imported. */
   private hnswAvailable: boolean = false;
 
@@ -93,6 +94,7 @@ export class HnswIndexSidecar {
    * If an existing index file is found, it's loaded from disk.
    */
   async initialize(config: SidecarConfig): Promise<void> {
+    this.snapshotGeneration = undefined;
     this.config = {
       ...config,
       activationThreshold: config.activationThreshold ?? DEFAULTS.activationThreshold,
@@ -332,19 +334,22 @@ export class HnswIndexSidecar {
     const index = this.index;
     if (!index || !this.dirty) return;
     const revision = this.revision;
+    const { snapshotStorage, indexPath } = this.config;
     const labelMap = JSON.stringify({
       nextLabel: this.nextLabel,
       capacity: this.capacity,
+      ...(snapshotStorage ? { dimensions: this.config.dimensions } : {}),
       entries: Array.from(this.labelToId.entries()),
     });
-    const { snapshotStorage, indexPath } = this.config;
 
     try {
       if (snapshotStorage) {
+        const generation = this.snapshotGeneration;
+        if (generation === undefined) return;
         await withTemporaryIndex(async (file) => {
           await index.writeIndex(file);
           const bytes = await fs.readFile(file);
-          if (revision === this.revision) await snapshotStorage.write({ bytes, labelMap });
+          if (revision === this.revision) await snapshotStorage.write(generation, { bytes, labelMap });
         });
       } else if (indexPath) {
         await index.writeIndex(indexPath);
@@ -384,8 +389,9 @@ export class HnswIndexSidecar {
 
     try {
       if (snapshotStorage) {
-        const snapshot = await snapshotStorage.read();
-        if (!snapshot) return false;
+        const { generation, snapshot } = await snapshotStorage.read();
+        this.snapshotGeneration = generation;
+        if (!snapshot || JSON.parse(snapshot.labelMap).dimensions !== this.config.dimensions) return false;
         await withTemporaryIndex(async (file) => {
           await fs.writeFile(file, snapshot.bytes);
           await readIndex(file, snapshot.labelMap);

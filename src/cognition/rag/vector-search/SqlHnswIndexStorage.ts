@@ -1,5 +1,7 @@
 import type { StorageAdapter } from '@framers/sql-storage-adapter';
 import { initializeStorageTables } from '../../../core/storage/tableInitialization.js';
+import { sha256Hex } from '../../../core/utils/sha256.js';
+import { uuidv4 } from '../../../core/utils/uuid.js';
 import { retryLostCreate } from '../../memory/retrieval/store/migrations/lost-create.js';
 
 /** A binary index and its matching label map. The indexed vector rows remain authoritative. */
@@ -11,14 +13,16 @@ export interface HnswIndexSnapshot {
 /** Store one derived HNSW index in the caller's SQLite database or PostgreSQL schema. */
 export class SqlHnswIndexStorage {
   private readonly table: 'agentos_brain_hnsw' | 'agentos_rag_hnsw';
+  private readonly key: string;
   private opening?: Promise<void>;
 
   constructor(
     private readonly adapter: StorageAdapter,
     family: 'brain' | 'rag',
-    private readonly key: string,
+    key: string,
   ) {
     this.table = family === 'brain' ? 'agentos_brain_hnsw' : 'agentos_rag_hnsw';
+    this.key = sha256Hex(key);
   }
 
   private ensureTable(): Promise<void> {
@@ -26,8 +30,10 @@ export class SqlHnswIndexStorage {
     this.opening ??= initializeStorageTables(this.adapter, () => retryLostCreate(() => this.adapter.exec(`
       CREATE TABLE IF NOT EXISTS ${this.table} (
         index_key TEXT PRIMARY KEY,
-        index_bytes ${bytesType} NOT NULL,
-        label_map TEXT NOT NULL
+        generation TEXT NOT NULL,
+        index_bytes ${bytesType},
+        label_map TEXT,
+        CHECK ((index_bytes IS NULL) = (label_map IS NULL))
       )
     `))).catch((error: unknown) => {
       this.opening = undefined;
@@ -36,26 +42,38 @@ export class SqlHnswIndexStorage {
     return this.opening;
   }
 
-  async read(): Promise<HnswIndexSnapshot | null> {
+  async read(): Promise<{ generation: string; snapshot: HnswIndexSnapshot | null }> {
     await this.ensureTable();
-    const row = await this.adapter.get<{ index_bytes: Uint8Array; label_map: string }>(
-      `SELECT index_bytes, label_map FROM ${this.table} WHERE index_key = ?`,
+    const row = await this.adapter.get<{ generation: string; index_bytes: Uint8Array | null; label_map: string | null }>(
+      `SELECT generation, index_bytes, label_map FROM ${this.table} WHERE index_key = ?`,
       [this.key],
     );
-    return row ? { bytes: row.index_bytes, labelMap: row.label_map } : null;
+    return {
+      generation: row?.generation ?? 'initial',
+      snapshot: row?.index_bytes != null && row.label_map != null
+        ? { bytes: row.index_bytes, labelMap: row.label_map }
+        : null,
+    };
   }
 
-  async write(snapshot: HnswIndexSnapshot): Promise<void> {
+  /** A writer can replace only a snapshot in the generation it opened. */
+  async write(generation: string, snapshot: HnswIndexSnapshot): Promise<void> {
     await this.ensureTable();
     await this.adapter.run(
-      `INSERT INTO ${this.table} (index_key, index_bytes, label_map) VALUES (?, ?, ?)
-       ON CONFLICT (index_key) DO UPDATE SET index_bytes = excluded.index_bytes, label_map = excluded.label_map`,
-      [this.key, snapshot.bytes, snapshot.labelMap],
+      `INSERT INTO ${this.table} (index_key, generation, index_bytes, label_map) VALUES (?, ?, ?, ?)
+       ON CONFLICT (index_key) DO UPDATE SET index_bytes = excluded.index_bytes, label_map = excluded.label_map
+       WHERE ${this.table}.generation = excluded.generation`,
+      [this.key, generation, snapshot.bytes, snapshot.labelMap],
     );
   }
 
+  /** Removes the payload and invalidates saves from sidecars opened before removal. */
   async clear(): Promise<void> {
     await this.ensureTable();
-    await this.adapter.run(`DELETE FROM ${this.table} WHERE index_key = ?`, [this.key]);
+    await this.adapter.run(
+      `INSERT INTO ${this.table} (index_key, generation) VALUES (?, ?)
+       ON CONFLICT (index_key) DO UPDATE SET generation = excluded.generation, index_bytes = NULL, label_map = NULL`,
+      [this.key, uuidv4()],
+    );
   }
 }
