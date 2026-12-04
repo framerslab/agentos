@@ -30,7 +30,12 @@ describe('SpeechRuntime', () => {
       expect(runtime.getSTT()?.id).toBe('openai-whisper');
       expect(importer).not.toHaveBeenCalled();
       const session = runtime.createSession();
-      await expect(session.transcribeAudio(Buffer.from('fixture'))).resolves.toMatchObject({ text: 'fixture transcript' });
+      const transcript = vi.fn();
+      session.on('transcript_final', transcript);
+      await session.transcribeAudio(Buffer.from('fixture'));
+      expect(transcript).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        result: expect.objectContaining({ text: 'fixture transcript' }),
+      }));
       expect(importer).toHaveBeenCalledExactlyOnceWith('../hearing/providers/OpenAIWhisperSpeechToTextProvider.js');
       expect(transcribe).toHaveBeenCalledOnce();
     } finally {
@@ -249,6 +254,9 @@ describe('SpeechRuntime providers built from the environment', () => {
     for (const id of ids) {
       expect(runtime.getProvider(id)?.id).toBe(id);
     }
+    expect(runtime.getProvider('deepgram-batch')?.displayName).toBe('Deepgram (Batch)');
+    expect(runtime.getProvider('azure-speech-stt')?.displayName).toBe('Azure Speech (STT)');
+    expect(runtime.getProvider('azure-speech-tts')?.displayName).toBe('Azure Speech (TTS)');
     expect(runtime.resolver.resolveSTT({ preferredIds: ['assemblyai'] }).id).toBe('assemblyai');
     expect(runtime.resolver.resolveTTS({ preferredIds: ['azure-speech-tts'] }).id).toBe('azure-speech-tts');
   });
