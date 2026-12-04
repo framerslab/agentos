@@ -385,6 +385,46 @@ describe('carrier gather callbacks', () => {
     }
   });
 
+  it.each(['legacy', 'carrier'] as const)(
+    'delivers the single-key gather when its key handler ends the call in %s mode',
+    async (mode) => {
+      const manager = new CallManager({
+        provider: { provider: 'mock' },
+        inboundPolicy: 'open',
+        eventHandling: mode,
+      });
+      manager.registerProvider(new TwilioVoiceProvider({
+        accountSid: 'account',
+        authToken: 'fixture',
+        protocol: mode,
+        fetchImpl: vi.fn<typeof fetch>(async () => new Response('{}')),
+      }));
+      const call = manager.handleInboundCall({
+        provider: 'twilio', providerCallId: 'leg', fromNumber: '+15550000001', toNumber: '+15550000002',
+      })!;
+      const received = vi.fn();
+      let hangup: Promise<void> | undefined;
+      manager.on((event) => {
+        if (event.type === 'call:dtmf') hangup = manager.hangupCall(call.callId);
+        if (event.type === 'call:dtmf' || event.type === 'call:gather') received(event.type, event.data);
+      });
+
+      try {
+        const body = 'CallSid=leg&Digits=1';
+        manager.processWebhook('twilio', {
+          ...context, body, headers: { 'x-twilio-signature': twilioSig('fixture', callback, body) },
+        });
+        expect(received.mock.calls).toEqual([
+          ['call:dtmf', { digit: '1' }],
+          ['call:gather', { input: 'dtmf', digits: '1' }],
+        ]);
+      } finally {
+        await hangup;
+        manager.dispose();
+      }
+    },
+  );
+
   it.each(['legacy', 'carrier', 'durable'] as const)(
     'delivers signed gathers without changing the call state or storing caller input in %s mode',
     async (mode) => {
