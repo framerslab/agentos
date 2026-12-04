@@ -251,6 +251,24 @@ describe("agent({ runtime: 'gmi' }) memory.recall.layout: the memory block's pla
     expect(systemOf(note.question)).not.toContain(RECORDS_TEXT);
   });
 
+  it.each(['send', 'stream'] as const)(
+    'places recalled memory in its own message by default through %s',
+    async (method) => {
+      const { question, assembly, history } = await ask(undefined, { method });
+      expect(question.map((message) => message.role)).toEqual(['system', 'user', 'user']);
+      expect(assembly.includedMemoryIds.length).toBeGreaterThan(0);
+      expect(question[1].content).toBe(`${FRAME}\n${assembly.block}`);
+      expect(question[2].content).toBe(QUESTION);
+      expect(JSON.stringify(history)).not.toContain(FRAME);
+    },
+  );
+
+  it('uses the same provider request when a JavaScript caller passes a retired layout key', async () => {
+    const current = await ask(undefined);
+    const retired = await ask('records');
+    expect(retired.requests).toEqual(current.requests);
+  });
+
   it("'split' sends the same note as a user message of its own before the person's words, which go alone", async () => {
     const note = await ask('note');
     const split = await ask('split');
