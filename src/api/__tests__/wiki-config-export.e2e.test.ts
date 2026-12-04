@@ -209,17 +209,19 @@ describe('config export of a protected folder preset', () => {
 
   it('writes a marker without invoking the protected accessor or serializing its value', async () => {
     const { options } = fixture();
-    const handle = await open(options);
     const serializeKey = vi.fn(() => KEY);
-    const readKey = vi.fn(() => ({ toJSON: serializeKey }));
+    const key = Object.assign(new TextEncoder().encode(KEY), { toJSON: serializeKey });
+    const readKey = vi.fn(() => key);
     Object.defineProperty(options, 'tombstoneKey', { get: readKey, enumerable: true, configurable: true });
+    const handle = await open(options);
 
     for (const redactSecrets of [true, false]) {
       for (const config of exportsOf(handle, redactSecrets).configs) {
         expect(config.tombstoneKey).toEqual(marker('WikiTombstoneKey'));
       }
     }
-    expect(readKey).not.toHaveBeenCalled();
+    // Construction reads the key once to open the ledger. Capturing and exporting its marker do not read it.
+    expect(readKey).toHaveBeenCalledTimes(1);
     expect(serializeKey).not.toHaveBeenCalled();
   });
 
