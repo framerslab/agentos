@@ -15,7 +15,7 @@ import { SlotLimiter } from '../SlotLimiter.js';
 import { SpeechProviderResolver } from '../../speech/SpeechProviderResolver.js';
 import { VoiceAdapterManifestSchema, type ScopedVoiceAdapter } from '../../speech/VoiceAdapter.js';
 import { defaultCapabilities } from '../../voice-pipeline/HealthyProvider.js';
-import { VoiceSessionFactory } from '../VoiceSessionFactory.js';
+import { VoiceSessionFactory, type StartVoiceSession } from '../VoiceSessionFactory.js';
 import { VoiceToolRegistry } from '../reasoning/tools.js';
 import type { AudioIdentity, EncodedAudioChunk, IPlaybackTransport, ScopedTranscriptEvent, ScopedStreamingSTTSession, ScopedAudioFrame, StreamingTTSConfig, StreamingTTSSession } from '../../voice-pipeline/types.js';
 /** Builds every detector and provider from descriptors; no network or model process runs in this fixture. */
@@ -92,8 +92,8 @@ export async function factoryFixture(synthesisLimits = { maxTextCharacters: 8192
     now, synthesisLimits, authorizeMedia: async () => {}, onInterrupted: async () => {}, network: {} });
   const request = { scope, agent, funding: { kind: 'local' as const }, slot: { scopeId: scope.scopeId, callId: scope.callId, hostId: 'host-a', holder: 'worker-a', ttlMs: 15000,
     capacity: { version: 'fixture-bench', validUntil: now() + 60000, scopeSlots: 1, hostSlots: 1 } } };
-  const attach = async (media?: IPlaybackTransport) => {
-    const runtime = await factory.startSession(request);
+  const attach = async (media?: IPlaybackTransport, prepared: StartVoiceSession = request) => {
+    const runtime = await factory.startSession(prepared);
     hooks.abortModelAndTools = () => runtime.abortModelAndTools(); hooks.cancelTts = () => runtime.cancelTts();
     hooks.clearPlayback = () => runtime.clearPlayback(); hooks.drainTranscripts = (c) => runtime.drainTranscripts(c.signal);
     hooks.releaseMedia = () => runtime.releaseMedia(); hooks.confirmStopped = () => runtime.confirmStopped(); hooks.releaseSlots = () => runtime.releaseSlots();
