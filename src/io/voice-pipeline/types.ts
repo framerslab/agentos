@@ -1011,6 +1011,9 @@ export interface IEndpointDetector extends EventEmitterLike {
    */
   pushTranscript(event: TranscriptEvent): void;
 
+  /** Handles a client's finalized snapshot of the entire pending turn, when the detector distinguishes snapshots. */
+  pushCumulativeTranscript?(event: TranscriptEvent): void;
+
   /**
    * Reset all internal state (timers, partial transcripts) without destroying
    * the detector instance. Called at the start of each new turn, and with
