@@ -74,8 +74,11 @@ describe('registered speech adapters in a funded carrier profile', () => {
     await once(server, 'listening');
     const sttOpens = vi.fn();
     const ttsOpens = vi.fn();
-    const drainedAudioMs: number[] = [];
+    const drainedAudioMs = new Map<string, number>();
+    const spokenCharacters = new Map<string, number>();
     server.on('connection', (socket, request) => {
+      const attemptId = request.headers['x-request-id'];
+      if (typeof attemptId !== 'string') { socket.terminate(); return; }
       const recognition = request.url?.startsWith('/v1/listen?') === true;
       if (recognition) sttOpens();
       else ttsOpens();
@@ -91,11 +94,13 @@ describe('registered speech adapters in a funded carrier profile', () => {
           }
           return;
         }
-        const type = JSON.parse(data.toString()).type;
+        const { type, text } = JSON.parse(data.toString());
         if (type === 'CloseStream') {
-          drainedAudioMs.push(Math.ceil(audioBytes / 32_000 * 1000));
+          drainedAudioMs.set(attemptId, Math.ceil(audioBytes / 32_000 * 1000));
           socket.send(JSON.stringify({ type: 'Metadata', duration: audioBytes / 32_000 }));
           socket.close(1000);
+        } else if (type === 'Speak') {
+          spokenCharacters.set(attemptId, (spokenCharacters.get(attemptId) ?? 0) + text.length);
         } else if (type === 'Flush') {
           socket.send(Buffer.alloc(640));
           socket.send(JSON.stringify({ type: 'Flushed', sequence_id: 0 }));
@@ -147,13 +152,18 @@ describe('registered speech adapters in a funded carrier profile', () => {
       for (let step = 0; step < 10; step += 1) await f.manager.advance(request.scope.scopeId, request.scope.callId);
       expect(runtime.released).toBe(true);
       const recorded = await ledger.withTransaction((tx) => tx.listAttempts(holdId));
-      expect(recorded.length).toBeGreaterThanOrEqual(4);
+      expect(recorded).toHaveLength(5);
       expect(recorded.every((attempt) => attempt.state === 'recorded' && attempt.final)).toBe(true);
-      const usage = recorded.map(attemptUsageOf);
-      expect(drainedAudioMs).toHaveLength(3);
-      expect(drainedAudioMs[1]).toBeGreaterThan(0);
-      expect(usage.flatMap((amount) => amount.recognition_audio_ms ?? [])).toEqual(drainedAudioMs);
-      expect(usage.flatMap((amount) => amount.synthesis_accepted_character ?? [])).toEqual([5]);
+      const usage = new Map(recorded.map((attempt) => [attempt.attemptId, attemptUsageOf(attempt)]));
+      expect(drainedAudioMs.size).toBe(3);
+      expect([...drainedAudioMs.values()][1]).toBeGreaterThan(0);
+      for (const [attemptId, durationMs] of drainedAudioMs) {
+        expect(usage.get(attemptId)?.recognition_audio_ms).toBe(durationMs);
+      }
+      expect([...spokenCharacters.values()]).toEqual([5]);
+      for (const [attemptId, characters] of spokenCharacters) {
+        expect(usage.get(attemptId)?.synthesis_accepted_character).toBe(characters);
+      }
     } finally {
       transport.close();
       for (const client of server.clients) client.terminate();
