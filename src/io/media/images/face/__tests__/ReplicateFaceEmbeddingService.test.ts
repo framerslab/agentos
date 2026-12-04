@@ -4,7 +4,10 @@ import { ReplicateFaceEmbeddingService } from '../ReplicateFaceEmbeddingService.
 const PINNED_VERSION = '8ad7f30d9d568d40ba58be9970a9f453d05fd68d7d8e003d74bf11ebe6eee73f';
 
 describe('ReplicateFaceEmbeddingService prediction contract', () => {
-  afterEach(() => vi.unstubAllGlobals());
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
 
   it.each([
     { name: 'default', config: {} },
@@ -37,5 +40,38 @@ describe('ReplicateFaceEmbeddingService prediction contract', () => {
       boundingBox: { x: 10, y: 20, width: 60, height: 80 },
       confidence: 0.9,
     });
+  });
+
+  it('keeps the request and face-array response for a custom version', async () => {
+    const image = 'https://example.test/portrait.jpg';
+    const modelId = 'custom-version';
+    const vector = Array.from({ length: 512 }, (_, index) => (index - 256) / 512);
+    const fetchPrediction = vi.fn().mockResolvedValue(Response.json({
+      status: 'succeeded',
+      output: [{ embedding: vector }],
+    }));
+    vi.stubGlobal('fetch', fetchPrediction);
+
+    const service = new ReplicateFaceEmbeddingService({ apiKey: 'test-token', modelId });
+    const result = await service.extractEmbedding(image);
+
+    expect(fetchPrediction).toHaveBeenCalledTimes(1);
+    const [, request] = fetchPrediction.mock.calls[0];
+    expect(JSON.parse(request.body)).toEqual({
+      version: modelId,
+      input: { image, return_embedding: true },
+    });
+    expect(result.vector).toEqual(vector);
+  });
+
+  it('returns the unavailable marker when prediction creation fails', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(null, { status: 503 })));
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+    const service = new ReplicateFaceEmbeddingService({ apiKey: 'test-token' });
+    const result = await service.extractEmbedding('https://example.test/portrait.jpg');
+
+    expect(result.confidence).toBe(0);
+    expect(result.vector).toEqual([1, ...Array<number>(511).fill(0)]);
   });
 });
