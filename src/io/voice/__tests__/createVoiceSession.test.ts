@@ -6,6 +6,7 @@ import { VoicePipelineOrchestrator } from '../../voice-pipeline/VoicePipelineOrc
 import { HardCutBargeinHandler } from '../../voice-pipeline/HardCutBargeinHandler.js';
 import { ManualEndpointDetector } from '../ManualEndpointDetector.js';
 import type { IStreamTransport, StreamingSTTSession, StreamingTTSSession } from '../../voice-pipeline/types.js';
+import type { RTCDataChannelLike, RTCPeerConnectionLike } from '../../voice-pipeline/WebRTCStreamTransport.js';
 import {
   FakeAudioSource, FakeAudioStream, FakePublication, FakeRoom, FakeTrack, PARTICIPANT_KIND_STANDARD,
   capturedSamples, fakePublishingRtc, fakeRtc, rtcFrame,
@@ -80,6 +81,36 @@ describe('createVoiceSession', () => {
         expect(session.state).toBe('listening');
         room.leave('caller');
         await vi.waitFor(() => expect(session.state).toBe('closed'));
+      } finally { await session.close(); }
+    } finally { f.unregister(); }
+  });
+
+  it('waits for the linked participant receipt when explicit room playout requests it', async () => {
+    FakeAudioSource.created.length = 0;
+    const f = fixture();
+    const room = new FakeRoom();
+    room.join('listener', PARTICIPANT_KIND_STANDARD);
+    try {
+      const session = await createVoiceSession({
+        ...f.config, transport: { kind: 'livekit', room, playout: 'participant' },
+        importer: async () => ({ ...fakeRtc(), ...fakePublishingRtc() }),
+      });
+      try {
+        const prompt = session.say('wait for receipt');
+        const announcement = () => room.sentOn('agentos.voice')
+          .map(({ text }) => JSON.parse(text))
+          .find((message) => message.type === 'audio');
+        await vi.waitFor(() => expect(announcement()).toBeDefined());
+        const { generation, sequence, sampleRate, samples } = announcement();
+        FakeAudioSource.created[0]!.playOut();
+        expect(session.state).toBe('speaking');
+        const receipt = JSON.stringify({ type: 'playback', generation, sequence, sampleRate, playedSamples: samples });
+        room.textHandlers.get('agentos.voice')!({
+          readAll: async () => receipt,
+          async *[Symbol.asyncIterator]() { yield receipt; },
+        }, { identity: 'listener' });
+        await prompt;
+        expect(session.state).toBe('listening');
       } finally { await session.close(); }
     } finally { f.unregister(); }
   });
@@ -190,6 +221,201 @@ describe('createVoiceSession', () => {
     try {
       const session = await createVoiceSession({ ...f.config, stt: ['unavailable-test-stt'], transport: { kind: 'transport', transport } });
       try { expect(f.sttLoad).toHaveBeenCalledOnce(); } finally { await session.close(); }
+    } finally { f.unregister(); }
+  });
+
+  it('commits each client transcript line once under manual turn handling', async () => {
+    const f = fixture();
+    const transport = Object.assign(new EventEmitter(), {
+      id: 'client-lines', state: 'open' as const, sendAudio: vi.fn(async () => {}),
+      sendControl: vi.fn(async () => {}), close: vi.fn(),
+    }) satisfies IStreamTransport;
+    try {
+      const session = await createVoiceSession({
+        ...f.config, transport: { kind: 'transport', transport }, turnHandling: { turnDetection: 'manual' },
+      });
+      try {
+        const transcribed = vi.fn();
+        session.on('user_input_transcribed', transcribed);
+        transport.emit('message', { type: 'transcript', itemId: 'first', text: 'hello', isFinal: true });
+        transport.emit('message', { type: 'transcript', itemId: 'second', text: 'world', isFinal: true });
+        await vi.waitFor(() => expect(transcribed).toHaveBeenCalledTimes(2));
+        session.commitUserTurn();
+        expect(f.agent.sendText).toHaveBeenCalledWith('hello world', expect.any(Object));
+      } finally { await session.close(); }
+    } finally { f.unregister(); }
+  });
+
+  it('waits for the matching finals when two keyed recognition items end before either final', async () => {
+    const f = fixture();
+    const transport = Object.assign(new EventEmitter(), {
+      id: 'keyed', state: 'open' as const, sendAudio: vi.fn(async () => {}),
+      sendControl: vi.fn(async () => {}), close: vi.fn(),
+    }) satisfies IStreamTransport;
+    try {
+      const session = await createVoiceSession({
+        ...f.config, transport: { kind: 'transport', transport }, turnHandling: { turnDetection: 'stt' },
+      });
+      try {
+        f.stt.emit('speech_end', { itemId: 'first' });
+        f.stt.emit('speech_end', { itemId: 'second' });
+        f.stt.emit('transcript', { text: 'world', isFinal: true, confidence: 1, words: [], itemId: 'second' });
+        expect(f.agent.sendText).not.toHaveBeenCalled();
+        f.stt.emit('transcript', { text: 'hello', isFinal: true, confidence: 1, words: [], itemId: 'first' });
+        await vi.waitFor(() => expect(f.agent.sendText).toHaveBeenCalledWith('hello world', expect.any(Object)));
+      } finally { await session.close(); }
+    } finally { f.unregister(); }
+  });
+
+  it('tries separately configured models that share one provider ID', async () => {
+    const f = fixture();
+    const opened: unknown[] = [];
+    const unregister = registerVoiceProvider({
+      id: 'model-choice', kind: 'stt', local: true, load: async () => ({}),
+      create: (_module, { model }) => ({
+        providerId: 'same-provider', isStreaming: true,
+        async startSession() {
+          opened.push(model);
+          if (model === 'unavailable') throw new Error('fixture unavailable');
+          return f.stt;
+        },
+      }),
+    });
+    const transport = Object.assign(new EventEmitter(), {
+      id: 'model-choice', state: 'open' as const, sendAudio: vi.fn(async () => {}),
+      sendControl: vi.fn(async () => {}), close: vi.fn(),
+    }) satisfies IStreamTransport;
+    try {
+      const session = await createVoiceSession({
+        ...f.config, stt: ['model-choice:unavailable', 'model-choice:backup'], transport: { kind: 'transport', transport },
+      });
+      try { expect(opened).toEqual(['unavailable', 'backup']); } finally { await session.close(); }
+    } finally { unregister(); f.unregister(); }
+  });
+
+  it('uses heuristic detection with one warning when the semantic module is absent', async () => {
+    const f = fixture();
+    const warn = vi.fn();
+    const sendControl = vi.fn(async () => {});
+    const transport = Object.assign(new EventEmitter(), {
+      id: 'endpoint', state: 'open' as const, sendAudio: vi.fn(async () => {}),
+      sendControl, close: vi.fn(),
+    }) satisfies IStreamTransport;
+    const importer = vi.fn(async () => { throw new Error('module unavailable'); });
+    try {
+      const session = await createVoiceSession({
+        ...f.config, logger: { info: vi.fn(), warn, error: vi.fn() }, importer,
+        transport: { kind: 'transport', transport },
+        turnHandling: { turnDetection: 'semantic', classifyEndpoint: async () => 'COMPLETE' },
+      });
+      try {
+        f.stt.emit('speech_start');
+        transcript(f.stt, 'A complete choice.');
+        f.stt.emit('speech_end');
+        await vi.waitFor(() => expect(f.agent.sendText).toHaveBeenCalledWith('A complete choice.', expect.any(Object)));
+        expect(importer.mock.calls).toEqual([['@framers/agentos-ext-endpoint-semantic']]);
+        expect(warn.mock.calls).toEqual([['Semantic endpoint unavailable, using heuristic detection']]);
+      } finally { await session.close(); }
+    } finally { f.unregister(); }
+  });
+
+  it('cuts a partially emitted reply and uses the backup only for the next prompt', async () => {
+    const f = fixture();
+    const backupTokens: string[] = [];
+    const backup = Object.assign(new EventEmitter(), {
+      pushTokens: (text: string) => backupTokens.push(text),
+      cancel: vi.fn(), close: vi.fn(),
+      flush: async () => { backup.emit('flush_complete'); },
+    });
+    const unregister = registerVoiceProvider({
+      id: 'fixture-tts-backup', kind: 'tts', local: true, load: async () => ({}),
+      create: () => ({ providerId: 'fixture-tts-backup', startSession: async () => backup }),
+    });
+    const transport = Object.assign(new EventEmitter(), {
+      id: 'synthesis', state: 'open' as const, playbackFormat: 'pcm' as const,
+      sendAudio: vi.fn(async () => {}), sendControl: vi.fn(async () => {}), close: vi.fn(),
+    }) satisfies IStreamTransport;
+    vi.spyOn(f.tts, 'flush').mockImplementationOnce(async () => {
+      f.tts.emit('audio', { data: new Uint8Array(320), format: 'pcm', durationMs: 10, sampleRate: 16000 });
+      f.tts.emit('error', new Error('fixture voice provider failed'));
+    });
+    try {
+      const session = await createVoiceSession({
+        ...f.config, tts: ['fixture-tts', 'fixture-tts-backup'], transport: { kind: 'transport', transport },
+      });
+      try {
+        const errors = vi.fn();
+        session.on('session_error', errors);
+        await session.say('partially played');
+        expect(errors).toHaveBeenCalledWith(expect.objectContaining({ source: 'tts', recoverable: true }));
+        expect(transport.sendAudio).toHaveBeenCalledOnce();
+        expect(backupTokens).toEqual([]);
+        await session.say('new prompt');
+        expect(backupTokens).toEqual(['new prompt']);
+      } finally { await session.close(); }
+    } finally { unregister(); f.unregister(); }
+  });
+
+  it('admits a carrier media stream before recognizing audio and writing a reply', async () => {
+    const f = fixture();
+    const send = vi.fn((_data: unknown, callback?: () => void) => callback?.());
+    const socket = Object.assign(new EventEmitter(), { readyState: 1, send, close: vi.fn() });
+    const authorizeStart = vi.fn(({ callSid }: { callSid: string }) => callSid === 'test-call');
+    const streamSid = 'test-stream';
+    const media = {
+      event: 'media', streamSid, media: { track: 'inbound', payload: Buffer.alloc(80, 255).toString('base64') },
+    };
+    try {
+      const session = await createVoiceSession({
+        ...f.config, transport: { kind: 'telephony', socket, carrier: 'twilio', authorizeStart },
+        turnHandling: { turnDetection: 'manual' },
+      });
+      try {
+        socket.emit('message', JSON.stringify(media));
+        expect(f.stt.pushAudio).not.toHaveBeenCalled();
+        socket.emit('message', JSON.stringify({
+          event: 'start', streamSid, start: {
+            callSid: 'test-call', mediaFormat: { encoding: 'audio/x-mulaw', sampleRate: 8000, channels: 1 },
+          },
+        }));
+        expect(authorizeStart).toHaveBeenCalledOnce();
+        socket.emit('message', JSON.stringify(media));
+        await vi.waitFor(() => expect(f.stt.pushAudio).toHaveBeenCalledOnce());
+        transcript(f.stt, 'keypad menu');
+        session.commitUserTurn();
+        await vi.waitFor(() => expect(send.mock.calls.some(([data]) => typeof data === 'string' && JSON.parse(data).event === 'media')).toBe(true));
+      } finally { await session.close(); }
+    } finally { f.unregister(); }
+  });
+
+  it('opens an injected WebRTC peer and runs an audio turn on the created channels', async () => {
+    const f = fixture();
+    const channels = new Map<string, RTCDataChannelLike>();
+    const peer: RTCPeerConnectionLike = {
+      connectionState: 'connected', addIceCandidate: async () => {}, close: vi.fn(),
+      onicecandidate: null, onconnectionstatechange: null, ondatachannel: null,
+      createDataChannel(label) {
+        const channel = {
+          label, readyState: 'open', binaryType: '', send: vi.fn(), close: vi.fn(),
+          onopen: null, onclose: null, onerror: null, onmessage: null,
+        };
+        channels.set(label, channel);
+        return channel;
+      },
+    };
+    try {
+      const session = await createVoiceSession({
+        ...f.config, transport: { kind: 'webrtc', peerConnection: peer }, turnHandling: { turnDetection: 'manual' },
+      });
+      try {
+        const audio = channels.get('audio')!;
+        audio.onmessage?.({ data: new Float32Array(160).buffer });
+        await vi.waitFor(() => expect(f.stt.pushAudio).toHaveBeenCalledOnce());
+        transcript(f.stt, 'room menu');
+        session.commitUserTurn();
+        await vi.waitFor(() => expect(audio.send).toHaveBeenCalledOnce());
+      } finally { await session.close(); }
+      expect(peer.close).toHaveBeenCalledOnce();
     } finally { f.unregister(); }
   });
 });

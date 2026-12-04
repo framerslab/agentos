@@ -534,6 +534,8 @@ export interface TranscriptWord {
  * ```
  */
 export interface TranscriptEvent {
+  /** The text replaces the accumulated client finals for the current turn. */
+  cumulative?: boolean;
   /**
    * Full transcript text for the current utterance hypothesis.
    */

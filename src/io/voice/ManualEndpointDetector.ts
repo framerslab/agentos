@@ -1,9 +1,13 @@
 import { VoiceEventEmitter } from '../voice-pipeline/VoiceEventEmitter.js';
 import type { EndpointAgentContext, IEndpointDetector, TranscriptEvent, TurnCompleteEvent, VadEvent } from '../voice-pipeline/types.js';
 
+const CLIENT_TURN = Symbol('client turn');
+
 /** Holds final transcripts for explicit commit, or delegates automatic endpoint detection. */
 export class ManualEndpointDetector extends VoiceEventEmitter implements IEndpointDetector {
-  private finals = new Map<string | number, TranscriptEvent>();
+  private finals = new Map<string | number | symbol, TranscriptEvent>();
+  private endedItems = new Set<string>();
+  private speaking = false;
   private sequence = 0;
   private characters = 0;
   private start?: number;
@@ -52,20 +56,26 @@ export class ManualEndpointDetector extends VoiceEventEmitter implements IEndpoi
     if (event.type !== 'silence') this.lastEdge = event;
     if (event.type === 'speech_start') {
       this.start ??= event.timestamp;
-      this.ended = undefined;
+      this.speaking = true;
     }
     if (typeof this.detection !== 'string') {
       this.detection.pushVadEvent(event);
-    } else if (this.detection === 'stt' && event.type === 'speech_end' && event.source === 'stt') {
-      this.ended = event.timestamp;
-      if (!event.itemId || this.finals.has(event.itemId)) this.complete('silence_timeout');
+    } else if (this.detection === 'stt' && event.type === 'speech_end') {
+      if (event.source === 'stt') {
+        this.speaking = false;
+        this.ended = event.timestamp;
+        if (event.itemId && this.endedItems.size < 256) this.endedItems.add(event.itemId);
+        this.completeProviderTurn();
+      } else if (this.ended !== undefined && !this.speaking) {
+        this.complete('silence_timeout');
+      }
     }
   }
 
   /** Tracks finalized recognition for manual commit. */
   pushTranscript(event: TranscriptEvent): void {
-    const key = event.itemId ?? this.sequence++;
-    if (event.isFinal && event.text.trim()) {
+    const key = event.cumulative ? CLIENT_TURN : event.itemId ?? this.sequence++;
+    if (event.isFinal && (event.text.trim() || event.itemId !== undefined)) {
       const length = this.characters - (this.finals.get(key)?.text.length ?? 0) + event.text.length;
       if (length <= 16384 && (this.finals.size < 256 || this.finals.has(key))) {
         this.characters = length;
@@ -74,8 +84,8 @@ export class ManualEndpointDetector extends VoiceEventEmitter implements IEndpoi
     }
     if (typeof this.detection !== 'string') {
       this.detection.pushTranscript(event);
-    } else if (this.detection === 'stt' && this.ended !== undefined && event.isFinal) {
-      this.complete('silence_timeout');
+    } else if (this.detection === 'stt' && event.isFinal) {
+      this.completeProviderTurn();
     }
   }
 
@@ -101,7 +111,14 @@ export class ManualEndpointDetector extends VoiceEventEmitter implements IEndpoi
   }
 
   private transcript(): string {
-    return Array.from(this.finals.values(), ({ text }) => text.trim()).join(' ');
+    const ordered = [...this.endedItems, ...Array.from(this.finals.keys()).filter(key => typeof key !== 'string' || !this.endedItems.has(key))];
+    return ordered.map(key => this.finals.get(key)?.text.trim()).filter(Boolean).join(' ');
+  }
+
+  private completeProviderTurn(): void {
+    if (this.ended === undefined || this.speaking) return;
+    if (Array.from(this.endedItems).some(key => !this.finals.has(key))) return;
+    this.complete('silence_timeout');
   }
 
   private complete(reason: TurnCompleteEvent['reason']): void {
@@ -116,6 +133,8 @@ export class ManualEndpointDetector extends VoiceEventEmitter implements IEndpoi
 
   private resetPending(): void {
     this.finals.clear();
+    this.endedItems.clear();
+    this.speaking = false;
     this.characters = 0;
     this.start = undefined;
     this.ended = undefined;

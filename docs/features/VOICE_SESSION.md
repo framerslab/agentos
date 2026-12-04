@@ -22,7 +22,7 @@ session.once('close', () => { void conversation.close(); });
 await session.say('How can I help?');
 ```
 
-The Native LiveKit peer is required only for the LiveKit transport. Give `participant` to link a specific identity, or `closeOnDisconnect: false` to keep the transport open for a participant rejoining under the same identity.
+The native LiveKit peer is required only for the LiveKit transport. Give `participant` to link a specific identity, or `closeOnDisconnect: false` to keep the transport open for a participant rejoining under the same identity. Set `playout: 'participant'` when the linked client handles playback receipts on the room's `agentos.voice` topic. The session waits for both the native queue and the linked client's receipt.
 
 ## Browser, phone and CLI connections
 
@@ -36,7 +36,7 @@ The Native LiveKit peer is required only for the LiveKit transport. Give `partic
 | --- | --- |
 | `stt`, `tts` | Ordered streaming catalogue or host provider IDs, with an optional `:model` suffix. Explicit local entries follow remote entries. Omitted lists select a platform-local provider for the respective direction. |
 | `voice`, `language` | Synthesis voice ID and BCP-47 language. The language is supplied to recognition and synthesis. |
-| `turnHandling.turnDetection` | `heuristic` uses speech edges and recognized words. `acoustic` uses silence timing. `stt` follows the recognition provider's speech end. `manual` waits for `commitUserTurn()`. `semantic` uses a configured endpoint detector or logs the fallback to heuristic detection. |
+| `turnHandling.turnDetection` | `heuristic` uses speech edges and recognized words. `acoustic` uses silence timing. `stt` follows the recognition provider's speech end. `manual` waits for `commitUserTurn()`. `semantic` uses a configured endpoint detector or the optional pack with `classifyEndpoint`. The session logs a fallback to heuristic detection when no detector can load or the supplied classifier rejects. |
 | `turnHandling.endpointing` | Silence bounds for classical endpointing. |
 | `turnHandling.interruption` | `soft-fade` by default, or `hard-cut` or `off`. |
 | `extensionManager`, `importer`, `logger` | Optional extension registry, module importer and library logger. |

@@ -1731,7 +1731,7 @@ export class VoicePipelineOrchestrator extends EventEmitter {
     }
     try {
       this.stt = await streamingSTT.startSession({ language: this.config.language, providerOptions: this.config.sttOptions });
-      if (this.state === 'closed') {
+      if ((this.current as PipelineState) === 'closed') {
         this.stt.close();
         throw new Error('session closed during start');
       }
@@ -2206,6 +2206,7 @@ export class VoicePipelineOrchestrator extends EventEmitter {
             // A turn's text stops growing at CLIENT_TURN_MAX_TEXT: later finals are left out.
             if (lines.finals.join(' ').length < CLIENT_TURN_MAX_TEXT) lines.finals.push(text);
             event.text = lines.finals.join(' ').slice(0, CLIENT_TURN_MAX_TEXT);
+            event.cumulative = true;
           }
           // The text is the turn's, or a lone backchannel's, not the line's: with the line's itemId, a detector
           // that keeps finals per item would join the turn's lines a second time.

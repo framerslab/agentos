@@ -1,4 +1,3 @@
-import { randomUUID } from 'node:crypto';
 import { createLogger } from '../../core/logging/loggerFactory.js';
 import { EXTENSION_KIND_ENDPOINT_DETECTOR } from '../../extensions/types.js';
 import { AcousticEndpointDetector } from '../voice-pipeline/AcousticEndpointDetector.js';
@@ -26,17 +25,20 @@ async function openTransport(config: VoiceTransportConfig, options: VoiceSession
         import('../hearing/LiveKitRoomAudioSource.js'),
       ]);
       const rtc = await loadLiveKitRtc(options.importer);
-      const callId = config.playout === 'participant' ? randomUUID() : undefined;
-      return new LiveKitStreamTransport({
+      const transportOptions = {
         room: config.room, sampleRate: 16000, participant: config.participant ?? 'first',
         closeOnDisconnect: config.closeOnDisconnect, textInput: config.textInput,
         transcriptionOutput: config.transcriptionOutput, rtc, logger: options.logger,
         publisher: {
-          playout: config.playout ?? 'native', sampleRate: 48000, maxBytes: 1_048_576,
+          playout: config.playout ?? 'native', sampleRate: 48000 as const, maxBytes: 1_048_576,
           maxDurationMs: 2000, receiptTimeoutMs: 5000,
-          ...(callId ? { scopeId: callId, callId, generation: () => ({ workerGeneration: 1, inferenceGeneration: 1, transportEpoch: 1 }) } : {}),
         },
-      });
+      };
+      if (config.playout === 'participant') {
+        const { ParticipantPlayoutTransport } = await import('./ParticipantPlayoutTransport.js');
+        return new ParticipantPlayoutTransport(transportOptions);
+      }
+      return new LiveKitStreamTransport(transportOptions);
     }
     case 'websocket': {
       const { WebSocketStreamTransport } = await import('../voice-pipeline/WebSocketStreamTransport.js');
@@ -74,11 +76,15 @@ async function speechProviders(kind: 'stt' | 'tts', ids: readonly string[] | und
   const isLocal = (id: string) => id === 'auto' || (context.registry?.get(id) ?? VOICE_PROVIDER_TABLE.get(id) ?? findSpeechProviderCatalogEntry(id))?.local === true;
   const ordered = [...choices.filter(({ id }) => !isLocal(id)), ...choices.filter(({ id }) => isLocal(id))];
   const selected: Awaited<ReturnType<typeof resolveStreamingProvider>>[] = [];
+  const seen = new Set<string>();
   const errors: VoiceProviderUnavailableError[] = [];
   for (const { id, model } of ordered) {
+    const key = JSON.stringify([id, model]);
+    if (seen.has(key)) continue;
+    seen.add(key);
     try {
       const result = await resolveStreamingProvider({ kind, id }, model ? { model } : {}, { ...context, fallbackToLocal: false });
-      if (!selected.some(({ provider }) => provider.providerId === result.provider.providerId)) selected.push(result);
+      selected.push(result);
     } catch (error) {
       if (!(error instanceof VoiceProviderUnavailableError)) throw error;
       errors.push(error);
@@ -157,7 +163,7 @@ async function makeEndpoint(config: VoiceSessionConfig): Promise<ManualEndpointD
 }
 
 function makeBargein(config?: VoiceTurnHandling['interruption']): IBargeinHandler {
-  if (config?.mode === 'off') return { handleBargein: () => ({ type: 'ignore' }) };
+  if (config?.mode === 'off') return { mode: 'soft-fade', handleBargein: () => ({ type: 'ignore' }) };
   if (config?.mode === 'hard-cut') return new HardCutBargeinHandler({ minSpeechMs: config.minSpeechMs });
   return new SoftFadeBargeinHandler({ ignoreMs: config?.minSpeechMs });
 }
