@@ -10,7 +10,7 @@
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { resolveStorageAdapter } from '@framers/sql-storage-adapter';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import Database from 'better-sqlite3';
@@ -109,6 +109,7 @@ import { PineconeSourceAdapter } from '../adapters/PineconeSourceAdapter.js';
 // ---------------------------------------------------------------------------
 
 function resetAll() {
+  vi.mocked(resolveStorageAdapter).mockClear();
   pgQueryCalls.length = 0;
   pgQueryResultQueue.length = 0;
   mockPostgresAdapter.transaction.mockClear();
@@ -372,6 +373,7 @@ describe('QdrantSourceAdapter', () => {
     db.exec(`INSERT INTO documents (id, title) VALUES ('doc-1', 'hello')`);
     db.close();
 
+    const originalBytes = readFileSync(sidecarPath);
     const sidecarAdapter = new QdrantSourceAdapter('http://localhost:6333', 'test-key', sidecarPath);
 
     try {
@@ -386,6 +388,13 @@ describe('QdrantSourceAdapter', () => {
       expect(await sidecarAdapter.readBatch('documents', 0, 10)).toEqual([
         { id: 'doc-1', title: 'hello' },
       ]);
+      expect(resolveStorageAdapter).toHaveBeenCalledWith(expect.objectContaining({
+        filePath: sidecarPath,
+        priority: ['better-sqlite3'],
+        openOptions: { readOnly: true },
+      }));
+      await sidecarAdapter.close();
+      expect(readFileSync(sidecarPath)).toEqual(originalBytes);
     } finally {
       await sidecarAdapter.close();
       rmSync(tempDir, { recursive: true, force: true });
@@ -485,6 +494,11 @@ describe('QdrantTargetAdapter', () => {
         { id: 'doc-1', title: 'hello', metadata: { source: 'test' }, isActive: true },
       ]);
       expect(count).toBe(1);
+      expect(resolveStorageAdapter).toHaveBeenCalledWith(expect.objectContaining({
+        filePath: sidecarPath,
+        priority: ['better-sqlite3'],
+      }));
+      await sidecarAdapter.close();
 
       const db = new Database(sidecarPath, { readonly: true });
       const rows = db.prepare('SELECT * FROM documents').all() as Array<Record<string, unknown>>;

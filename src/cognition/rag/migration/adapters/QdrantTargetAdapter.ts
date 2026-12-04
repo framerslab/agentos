@@ -8,21 +8,18 @@
  */
 
 import type { IMigrationTarget } from '../types.js';
-import Database from 'better-sqlite3';
-import { SCOPE_ID_FORM_KEY, type BrainScopeIdForm } from '../../../memory/retrieval/store/scopeIdForm.js';
-import { isMissingTableError } from '../../../memory/retrieval/store/missingTable.js';
-import { sidecarScopeIdForms } from './sidecarScopeIdForms.js';
+import type { BrainScopeIdForm } from '../../../memory/retrieval/store/scopeIdForm.js';
+import { QdrantSidecarTarget } from './sidecarScopeIdForms.js';
 
 /** Tables that go into Qdrant as point collections. */
 const QDRANT_COLLECTIONS = new Set(['memory_traces', 'document_chunks']);
 
 export class QdrantTargetAdapter implements IMigrationTarget {
   private createdCollections = new Set<string>();
-  private createdSidecarTables = new Set<string>();
-  private sidecarDb: Database.Database | null = null; // For non-vector tables
+  private readonly sidecar?: QdrantSidecarTarget;
 
   /**
-   * These brains as the sidecar holds them, with their scope-id forms ({@link sidecarScopeIdForms}); set only with a
+   * These brains as the sidecar holds them, with their scope-id forms; set only with a
    * sidecar, since a target with none cannot report the form of what it holds.
    */
   readonly scopeIdForms?: (brainIds?: readonly string[]) => Promise<Map<string, BrainScopeIdForm>>;
@@ -41,19 +38,10 @@ export class QdrantTargetAdapter implements IMigrationTarget {
     sidecarPath?: string,
   ) {
     if (sidecarPath) {
-      const sidecar = new Database(sidecarPath);
-      sidecar.pragma('journal_mode = WAL');
-      sidecar.pragma('foreign_keys = ON');
-      this.sidecarDb = sidecar;
-      this.scopeIdForms = (brainIds) => sidecarScopeIdForms(sidecar, brainIds);
-      this.clearScopeIdForm = async (brainId) => {
-        try {
-          sidecar.prepare('DELETE FROM brain_meta WHERE brain_id = ? AND key = ?').run(brainId, SCOPE_ID_FORM_KEY);
-        } catch (error) {
-          // A sidecar with no brain_meta holds no record; any other failure leaves the record and fails the migration.
-          if (!isMissingTableError(error)) throw error;
-        }
-      };
+      const sidecar = new QdrantSidecarTarget(sidecarPath);
+      this.sidecar = sidecar;
+      this.scopeIdForms = (brainIds) => sidecar.scopeIdForms(brainIds);
+      this.clearScopeIdForm = (brainId) => sidecar.clearScopeIdForm(brainId);
     }
   }
 
@@ -97,22 +85,10 @@ export class QdrantTargetAdapter implements IMigrationTarget {
       return;
     }
 
-    if (!this.sidecarDb) {
+    if (!this.sidecar) {
       throw new Error(`Qdrant target requires sidecarPath to migrate non-vector table '${table}'.`);
     }
-    if (this.createdSidecarTables.has(table)) return;
-
-    const columns = Object.keys(sampleRow);
-    const colDefs = columns.map((col) => {
-      const val = sampleRow[col];
-      if (val instanceof Buffer || val instanceof Uint8Array) return `"${col}" BLOB`;
-      if (typeof val === 'number') return `"${col}" ${Number.isInteger(val) ? 'INTEGER' : 'REAL'}`;
-      if (typeof val === 'boolean') return `"${col}" INTEGER`;
-      return `"${col}" TEXT`;
-    }).join(', ');
-
-    this.sidecarDb.exec(`CREATE TABLE IF NOT EXISTS "${table}" (${colDefs})`);
-    this.createdSidecarTables.add(table);
+    await this.sidecar.ensureTable(table, sampleRow);
   }
 
   /**
@@ -154,42 +130,15 @@ export class QdrantTargetAdapter implements IMigrationTarget {
       return res.ok ? points.length : 0;
     }
 
-    if (!this.sidecarDb) {
+    if (!this.sidecar) {
       throw new Error(`Qdrant target requires sidecarPath to migrate non-vector table '${table}'.`);
     }
 
-    const columns = Object.keys(rows[0]);
-    const quotedCols = columns.map((c) => `"${c}"`).join(', ');
-    const placeholders = columns.map(() => '?').join(', ');
-    const stmt = this.sidecarDb.prepare(
-      `INSERT OR REPLACE INTO "${table}" (${quotedCols}) VALUES (${placeholders})`,
-    );
-
-    const tx = this.sidecarDb.transaction((batch: Record<string, unknown>[]) => {
-      let count = 0;
-      for (const row of batch) {
-        const values = columns.map((column) => {
-          const value = row[column];
-          if (typeof value === 'boolean') return value ? 1 : 0;
-          if (typeof value === 'object' && value !== null && !(value instanceof Buffer) && !(value instanceof Uint8Array)) {
-            return JSON.stringify(value);
-          }
-          return value;
-        });
-        stmt.run(...values);
-        count++;
-      }
-      return count;
-    });
-
-    return tx(rows);
+    return this.sidecar.writeBatch(table, rows);
   }
 
   /** Close connections. */
   async close(): Promise<void> {
-    if (this.sidecarDb) {
-      this.sidecarDb.close();
-      this.sidecarDb = null;
-    }
+    await this.sidecar?.close();
   }
 }
