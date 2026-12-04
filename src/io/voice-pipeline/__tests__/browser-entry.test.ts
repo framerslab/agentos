@@ -163,9 +163,11 @@ describe.skipIf(!inCI && !existsSync(contractsEntry))('the browser entry of voic
   });
 });
 
-describe.skipIf(!inCI && !existsSync(entry))('the LiveKit transport package entry', () => {
+const livekitEntry = path.join(distRoot, 'io', 'voice-pipeline', 'livekit.js');
+
+describe.skipIf(!inCI && !existsSync(livekitEntry))('the LiveKit transport package entry', () => {
   it('loads the room transport without a static native SDK import', () => {
-    const livekitEntry = path.join(distRoot, 'io', 'voice-pipeline', 'livekit.js');
+    expect(existsSync(livekitEntry), `${fromDist(livekitEntry)} is not built`).toBe(true);
     const graph = walk(livekitEntry, false);
     const imports = [...graph.values()].flat();
     expect(imports).not.toContain('@livekit/rtc-node');
