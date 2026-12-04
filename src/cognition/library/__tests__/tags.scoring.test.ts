@@ -65,7 +65,7 @@ const browser = (name: string) => ({ entry: 'browser' as const, name });
  * `missing` in the expectation below with its figures and its hard check.
  */
 const PARTS: AnyPart[] = [
-  { key: 'engine', needs: [library('TAG_ENGINE_REVISION')] },
+  { key: 'engine', needs: [library('TAG_ENGINE_REVISION')], score: scoreEngine },
   { key: 'step1', needs: [library('extractTagCandidates')], score: scoreShortlist },
   { key: 'step3', needs: [library('modelTagProposer')], score: scoreModel },
   { key: 'quotes', needs: [library('findTagQuotes')], score: scoreQuotes },
@@ -119,6 +119,13 @@ function suggestFrom(entries: TagEntries, entry: keyof TagEntries): SuggestTags 
 type ExtractKeywords = (
   item: Parameters<SuggestTags>[0], options?: { maxChars?: number },
 ) => ReadonlyArray<{ label: string; quotes: readonly string[] }>;
+
+async function scoreEngine(entries: TagEntries): Promise<number> {
+  const revision = entries.library.TAG_ENGINE_REVISION;
+  expect(Number.isInteger(revision)).toBe(true);
+  expect(entries.browser.TAG_ENGINE_REVISION).toBe(revision);
+  return revision as number;
+}
 
 type ModelProposer = (call: (input: string) => unknown) => (
   ...args: Parameters<SuggestTags>
@@ -204,6 +211,7 @@ async function scoreShortlist(
   let choices = 0;
   const suggest = entries.library.suggestTags as SuggestTags | undefined;
   const extractKeywords = entries.library.extractTagKeywords as ExtractKeywords | undefined;
+  const extractPhrases = entries.library.extractTagPhrases as ExtractKeywords | undefined;
   const tagKey = entries.library.tagKey as (label: string) => string | null;
   for (const fixture of fixtures) {
     const vocabulary = fixtureVocabulary(fixture, entries);
@@ -212,7 +220,8 @@ async function scoreShortlist(
     const shortlistExpected = [...expected];
     existingTotal += expected.length;
     if (extractKeywords) {
-      for (const { label } of extractKeywords(fixture)) {
+      const proposals = [...extractKeywords(fixture), ...(extractPhrases?.(fixture) ?? [])];
+      for (const { label } of proposals) {
         const key = tagKey(label);
         if (key !== null) keys.add(key);
       }
@@ -253,6 +262,8 @@ async function scoreTiming(entries: TagEntries): Promise<Exclude<TagsReport['tim
   extract({ text }, unique, { maxChars: chars });
   const extractKeywords = entries.library.extractTagKeywords as ExtractKeywords | undefined;
   extractKeywords?.({ text }, { maxChars: chars });
+  const extractPhrases = entries.library.extractTagPhrases as ExtractKeywords | undefined;
+  extractPhrases?.({ text }, { maxChars: chars });
   return { chars, ms: performance.now() - start };
 }
 
@@ -323,9 +334,9 @@ async function loadEntries(): Promise<TagEntries> {
  *
  * @throws When an entry exports what a part needs and the harness holds no scorer for that part.
  */
-async function buildReport(entries: TagEntries): Promise<TagsReport> {
+async function buildReport(entries: TagEntries, parts: readonly AnyPart[] = PARTS): Promise<TagsReport> {
   const report: Partial<Record<keyof TagsReport, unknown>> = {};
-  for (const part of PARTS) {
+  for (const part of parts) {
     const present = part.needs.filter((need) => entries[need.entry][need.name] !== undefined);
     if (present.length < part.needs.length) {
       report[part.key] = 'missing';
@@ -349,6 +360,26 @@ function writeReport(report: TagsReport): string {
 }
 
 describe('the tag suggestion scores', () => {
+  it.each(['library', 'browser'] as const)('%s ranks connected phrases and suggests them with original quotes', async (entry) => {
+    const entries = await loadEntries();
+    const extract = entries[entry].extractTagPhrases as ExtractKeywords;
+    expect(typeof extract).toBe('function');
+    const text = 'The painted tiles are on the wall. The rollback rehearsals are in the release checklist. The release rehearsals are for the rollback plan. The team reviewed the schedule afterwards.';
+    const phrases = extract({ text });
+    expect(phrases).toEqual(expect.arrayContaining([
+      { label: 'painted-tiles', quotes: ['painted tiles'] },
+      { label: 'rollback-rehearsals', quotes: ['rollback rehearsals'] },
+    ]));
+    expect(phrases.findIndex(({ label }) => label === 'rollback-rehearsals'))
+      .toBeLessThan(phrases.findIndex(({ label }) => label === 'painted-tiles'));
+    const suggest = suggestFrom(entries, entry);
+    const grounded = suggest({ text }, []);
+    expect(grounded.some(({ quotes }) => quotes.some(({ text: quote, start, end }) =>
+      quote.includes(' ') && text.slice(start, end) === quote))).toBe(true);
+    expect(extract({ text }, { maxChars: text.indexOf('The rollback') })
+      .some(({ label }) => label === 'rollback-rehearsals')).toBe(false);
+  });
+
   it.each(['library', 'browser'] as const)('%s extracts and suggests statistically ranked body keywords', async (entry) => {
     const entries = await loadEntries();
     const extract = entries[entry].extractTagKeywords as ExtractKeywords;
@@ -485,7 +516,10 @@ describe('the tag suggestion scores', () => {
     const fixture = loadTagFixtures('plain').find(({ id }) => id === 'plain-budget-review');
     if (fixture === undefined) throw new Error('Missing the budget review fixture');
     const entries = await loadEntries();
-    const vocabularyOnly = { ...entries, library: { ...entries.library, extractTagKeywords: undefined } };
+    const vocabularyOnly = {
+      ...entries,
+      library: { ...entries.library, extractTagKeywords: undefined, extractTagPhrases: undefined },
+    };
     const report = await scoreShortlist(vocabularyOnly, [{
       ...fixture,
       expected: { existing: ['budget'], new: ['hiring'] },
@@ -543,7 +577,7 @@ describe('the tag suggestion scores', () => {
     expect(report.quotes).not.toBe('missing');
     const file = writeReport(report);
     expect(report).toEqual({
-      engine: 'missing',
+      engine: 1,
       step1: { cases: 20, shortlistRecall: expect.any(Number), existingRecall: expect.any(Number), newRecall: expect.any(Number), precision: expect.any(Number) },
       step3: 'missing',
       quotes: { proposals: expect.any(Number), found: expect.any(Number) },
@@ -556,7 +590,9 @@ describe('the tag suggestion scores', () => {
     });
     expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual(report);
     // An export with no scorer behind it fails the run instead of reading as a figure or a pass.
-    await expect(buildReport({ library: { TAG_ENGINE_REVISION: 1 }, browser: {} })).rejects.toThrow(
+    await expect(buildReport({ library: { TAG_ENGINE_REVISION: 1 }, browser: {} }, [
+      { key: 'engine', needs: [library('TAG_ENGINE_REVISION')] },
+    ])).rejects.toThrow(
       'the harness holds no scorer for "engine"',
     );
   });
