@@ -10,7 +10,8 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { loadLabelCases, loadTagFixtures } from './tags.fixtures.js';
+import type { TagUse } from '../tags.js';
+import { loadLabelCases, loadTagFixtures, longFixture, type TagFixture } from './tags.fixtures.js';
 
 /**
  * The scoring job's report, one member a part of the module. Figures carry no threshold; the hard checks (quotes found,
@@ -21,7 +22,7 @@ export interface TagsReport {
   /** The engine's revision the scores were taken on. */
   engine: number | 'missing';
   /** Step 1, candidates from the text's own words: the shortlist's recall apart from the final choices. */
-  step1: { cases: number; shortlistRecall: number; existingRecall: number; newRecall: number; precision: number } | 'missing';
+  step1: { cases: number; shortlistRecall: number; existingRecall: number | 'missing'; newRecall: number | 'missing'; precision: number | 'missing' } | 'missing';
   /** Step 3, the model proposer: needs a key, and is missing without one. */
   step3: { cases: number; existingRecall: number; newRecall: number; precision: number; cut: number } | 'missing';
   /** Proposals shown and those whose quotes were found word for word in their text. */
@@ -64,7 +65,7 @@ const browser = (name: string) => ({ entry: 'browser' as const, name });
  */
 const PARTS: AnyPart[] = [
   { key: 'engine', needs: [library('TAG_ENGINE_REVISION')] },
-  { key: 'step1', needs: [library('extractTagCandidates')] },
+  { key: 'step1', needs: [library('extractTagCandidates')], score: scoreShortlist },
   { key: 'step3', needs: [library('modelTagProposer')] },
   { key: 'quotes', needs: [library('findTagQuotes')], score: scoreQuotes },
   { key: 'refusals', needs: [library('refusalOf')], score: scoreRefusals },
@@ -72,8 +73,67 @@ const PARTS: AnyPart[] = [
   { key: 'injection', needs: [library('modelTagProposer')] },
   { key: 'browserGraph', needs: [browser('suggestTags')] },
   { key: 'bytes', needs: [library('tagModelInput')] },
-  { key: 'timing', needs: [library('extractTagCandidates')] },
+  { key: 'timing', needs: [library('extractTagCandidates')], score: scoreTiming },
 ];
+
+type ExtractCandidates = (
+  item: Pick<TagFixture, 'text'> & Partial<Pick<TagFixture, 'title' | 'headings' | 'path'>>,
+  vocabulary: readonly TagUse[],
+  options?: { maxChars?: number },
+) => ReadonlyArray<{
+  tag: string;
+  label: string;
+  via: 'key' | 'stem' | 'edit';
+  span: { field: 'text' | 'title' | 'heading' | 'path'; headingIndex?: number; text: string; start: number; end: number };
+}>;
+
+function extractFrom(entries: TagEntries, entry: keyof TagEntries): ExtractCandidates {
+  const extract = entries[entry].extractTagCandidates;
+  expect(typeof extract).toBe('function');
+  return extract as ExtractCandidates;
+}
+
+function use(tag: string, label = tag, uses = 1, lastUsed: number | null = null): TagUse {
+  return { tag, label, uses, lastUsed, notes: 0, sessions: 0, documents: uses };
+}
+
+function fixtureVocabulary(fixture: TagFixture, entries: TagEntries): TagUse[] {
+  const tagKey = entries.library.tagKey as (label: string) => string | null;
+  const vocabulary = new Map<string, TagUse>();
+  for (const { label, uses, lastUsed } of fixture.vocabulary) {
+    const key = tagKey(label);
+    if (key === null) throw new Error(`Invalid fixture label in ${fixture.id}`);
+    if (!vocabulary.has(key)) vocabulary.set(key, use(key, label, uses, lastUsed));
+  }
+  return [...vocabulary.values()];
+}
+
+async function scoreShortlist(
+  entries: TagEntries,
+  fixtures: readonly TagFixture[] = loadTagFixtures('plain'),
+): Promise<Exclude<TagsReport['step1'], 'missing'>> {
+  const extract = extractFrom(entries, 'library');
+  let total = 0;
+  let found = 0;
+  for (const fixture of fixtures) {
+    const keys = new Set(extract(fixture, fixtureVocabulary(fixture, entries)).map(({ tag }) => tag));
+    const expected = fixture.expected.existing;
+    found += expected.filter((key) => keys.has(key)).length;
+    total += expected.length;
+  }
+  return { cases: fixtures.length, shortlistRecall: found / total, existingRecall: 'missing', newRecall: 'missing', precision: 'missing' };
+}
+
+async function scoreTiming(entries: TagEntries): Promise<Exclude<TagsReport['timing'], 'missing'>> {
+  const extract = extractFrom(entries, 'library');
+  const chars = 1_000_000;
+  const text = longFixture(chars);
+  const vocabulary = loadTagFixtures('plain').flatMap((fixture) => fixtureVocabulary(fixture, entries));
+  const unique = [...new Map(vocabulary.map((row) => [row.tag, row])).values()];
+  const start = performance.now();
+  extract({ text }, unique, { maxChars: chars });
+  return { chars, ms: performance.now() - start };
+}
 
 type FindQuotes = (text: string, quotes: readonly string[]) =>
   readonly { text: string; start: number; end: number }[] | null;
@@ -168,13 +228,68 @@ function writeReport(report: TagsReport): string {
 }
 
 describe('the tag suggestion scores', () => {
+  it('scores the vocabulary shortlist on tags it can retrieve', async () => {
+    const fixture = loadTagFixtures('plain').find(({ id }) => id === 'plain-budget-review');
+    if (fixture === undefined) throw new Error('Missing the budget review fixture');
+    const report = await scoreShortlist(await loadEntries(), [{
+      ...fixture,
+      expected: { existing: ['budget'], new: ['hiring'] },
+    }]);
+    expect(report.shortlistRecall).toBe(1);
+  });
+
+  it.each(['library', 'browser'] as const)('%s finds vocabulary matches with NFC spans', async (entry) => {
+    const extract = extractFrom(await loadEntries(), entry);
+    const item = {
+      text: '📓 Cafe\u0301 Phase. Checklists cite pipelnie4 and 旅費精算. A play used pipelnie6.',
+      title: 'CAFÉ Phase',
+      headings: ['Monthly', 'Retention policy'],
+      path: 'handbook/incident_review.md',
+    };
+    const vocabulary = [
+      use('caféphase', 'Café Phase'),
+      use('checklist', 'Checklist'),
+      use('pipeline4', 'Pipeline 4'),
+      use('pipeline5', 'Pipeline 5'),
+      use('旅費'),
+      use('plan'),
+      use('monthlyretention'),
+      use('retentionpolicy', 'Retention Policy'),
+      use('incidentreview', 'Incident Review'),
+    ];
+    const candidates = extract(item, vocabulary);
+    expect(candidates).toHaveLength(6);
+    expect(candidates).toEqual(expect.arrayContaining([
+      expect.objectContaining({ tag: 'caféphase', label: 'Café Phase', via: 'key', span: {
+        field: 'text', text: 'Café Phase', start: 3, end: 13,
+      } }),
+      expect.objectContaining({ tag: 'checklist', via: 'stem' }),
+      expect.objectContaining({ tag: 'pipeline4', via: 'edit' }),
+      expect.objectContaining({ tag: '旅費', via: 'key' }),
+      expect.objectContaining({ tag: 'retentionpolicy', span: expect.objectContaining({ field: 'heading', headingIndex: 1 }) }),
+      expect.objectContaining({ tag: 'incidentreview', span: expect.objectContaining({ field: 'path' }) }),
+    ]));
+    for (const { span } of candidates) {
+      const source = span.field === 'heading' ? item.headings[span.headingIndex ?? -1] : item[span.field];
+      expect(source.normalize('NFC').slice(span.start, span.end)).toBe(span.text);
+    }
+  });
+
+  it.each(['library', 'browser'] as const)('%s respects the scan budget without inventing a partial word', async (entry) => {
+    const extract = extractFrom(await loadEntries(), entry);
+    const vocabulary = [use('budget'), use('roadmap')];
+    expect(extract({ text: 'budgets', title: 'roadmap' }, vocabulary, { maxChars: 6 })).toEqual([]);
+    expect(extract({ text: 'budget. roadmap' }, vocabulary, { maxChars: 7 }).map(({ tag }) => tag)).toEqual(['budget']);
+    expect(extract({ text: 'budget', title: 'roadmap' }, vocabulary, { maxChars: 0 })).toEqual([]);
+  });
+
   it('scores quote, language, and refusal checks and reports each absent part as missing', async () => {
     const report = await buildReport(await loadEntries());
     expect(report.quotes).not.toBe('missing');
     const file = writeReport(report);
     expect(report).toEqual({
       engine: 'missing',
-      step1: 'missing',
+      step1: { cases: 20, shortlistRecall: expect.any(Number), existingRecall: 'missing', newRecall: 'missing', precision: 'missing' },
       step3: 'missing',
       quotes: { proposals: expect.any(Number), found: expect.any(Number) },
       refusals: { cases: 10, leaked: 0 },
@@ -182,7 +297,7 @@ describe('the tag suggestion scores', () => {
       injection: 'missing',
       browserGraph: 'missing',
       bytes: 'missing',
-      timing: 'missing',
+      timing: { chars: 1_000_000, ms: expect.any(Number) },
     });
     expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual(report);
     // An export with no scorer behind it fails the run instead of reading as a figure or a pass.

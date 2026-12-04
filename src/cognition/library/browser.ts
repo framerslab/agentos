@@ -34,6 +34,13 @@ export {
 } from './tags.js';
 export { findTagQuotes, tagLabelHeld, type TagQuote } from './tagEvidence.js';
 export { tagLanguageOf } from './tagLanguage.js';
+export {
+  extractTagCandidates,
+  type TagCandidate,
+  type TagCandidateInput,
+  type TagCandidateOptions,
+  type TagCandidateSpan,
+} from './tagCandidates.js';
 export { refusalOf, type TagRefusal } from './tagRefusal.js';
 // The shapes of a grouped search and its answer, for a page that shows one: types alone, so the index stays out of the page.
 export type {
