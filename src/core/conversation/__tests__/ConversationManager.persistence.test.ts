@@ -289,6 +289,24 @@ function runPersistenceSuite(label: string, openDatabase: OpenDatabase): void {
       expect(await (await managerOn(db, { tablePrefix: 'agentos_' })).getConversation('conv-beside')).toBeNull();
     });
 
+    it('opens existing agentos-prefixed tables when tablePrefix is omitted', async () => {
+      const { db } = await open();
+      const scoped = await managerOn(db, { tablePrefix: 'agentos_' });
+      const current = await scoped.getOrCreateConversationContext('shared-id', 'u-1');
+      current.addMessage({ role: MessageRole.USER, content: 'prefixed message' });
+      await scoped.saveConversation(current);
+
+      const reopened = await (await managerOn(db)).getConversation('shared-id');
+      expect(reopened?.getAllMessages().map((message) => message.content)).toEqual(['prefixed message']);
+
+      const legacy = await managerOn(db, { tablePrefix: '' });
+      const old = await legacy.getOrCreateConversationContext('shared-id', 'u-1');
+      old.addMessage({ role: MessageRole.USER, content: 'legacy message' });
+      await legacy.saveConversation(old);
+      await expect(managerOn(db)).rejects.toThrow('Set conversationManagerConfig.tablePrefix explicitly');
+      expect((await legacy.getConversation('shared-id'))?.getAllMessages().map((message) => message.content)).toEqual(['legacy message']);
+    });
+
     it('refuses a tablePrefix that is not a plain name, naming the option', async () => {
       const { db } = await open();
       for (const tablePrefix of ['agentos-', '1st_', 'a b', 'x'.repeat(33)]) {

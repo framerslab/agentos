@@ -25,6 +25,7 @@
 
 import { randomUUID } from 'node:crypto';
 import type { StorageAdapter } from '@framers/sql-storage-adapter';
+import { createLogger } from '../../core/logging/loggerFactory.js';
 import type { IStorageAdapter } from './EmergentToolRegistry.js';
 
 type PersonalityStorageAdapter = Pick<StorageAdapter, 'run' | 'get' | 'all' | 'exec' | 'transaction'>;
@@ -32,6 +33,19 @@ type PersonalityStorageAdapter = Pick<StorageAdapter, 'run' | 'get' | 'all' | 'e
 // ============================================================================
 // TYPES
 // ============================================================================
+
+/** Table names used by the mutation store on shared databases. */
+export interface PersonalityMutationStoreOptions {
+  /** Prefix for the mutation and decay tables. Omit to detect existing agentos_ tables. Set when both names exist. */
+  tablePrefix?: string;
+}
+
+function personalityTableNames(prefix: string) {
+  if (prefix && !/^[A-Za-z_][A-Za-z0-9_]{0,31}$/.test(prefix)) {
+    throw new Error('PersonalityMutationStore tablePrefix must be an identifier prefix of at most 32 characters.');
+  }
+  return { mutations: `${prefix}personality_mutations`, decayCycles: `${prefix}personality_decay_cycles` };
+}
 
 /**
  * A single persisted personality mutation record.
@@ -186,6 +200,8 @@ function toMutation(row: Record<string, unknown>): PersonalityMutation {
 export class PersonalityMutationStore {
   /** The underlying storage adapter, on SQLite or PostgreSQL. */
   private readonly db: IStorageAdapter;
+  private readonly requestedPrefix: string | undefined;
+  private tables: ReturnType<typeof personalityTableNames>;
 
   /**
    * Cached schema initialization promise.
@@ -202,11 +218,24 @@ export class PersonalityMutationStore {
   private guardSchemaReady: Promise<void> | null = null;
 
   /** @deprecated Pass the shared storage adapter with schema execution and transaction support. */
-  constructor(db: IStorageAdapter);
+  constructor(db: IStorageAdapter, options?: PersonalityMutationStoreOptions);
   /** @param db - Query, write, schema and transaction methods from the shared storage adapter. */
-  constructor(db: PersonalityStorageAdapter);
-  constructor(db: IStorageAdapter | PersonalityStorageAdapter) {
+  constructor(db: PersonalityStorageAdapter, options?: PersonalityMutationStoreOptions);
+  constructor(db: IStorageAdapter | PersonalityStorageAdapter, options: PersonalityMutationStoreOptions = {}) {
     this.db = db;
+    this.requestedPrefix = options.tablePrefix;
+    this.tables = personalityTableNames(options.tablePrefix ?? '');
+  }
+
+  private async hasMutationTable(table: string): Promise<boolean> {
+    if (!('kind' in this.db)) return false;
+    if (String(this.db.kind).includes('postgres')) {
+      return Boolean(await this.db.get(
+        "SELECT 1 FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = ? AND table_type = 'BASE TABLE'",
+        [table],
+      ));
+    }
+    return Boolean(await this.db.get("SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = ? COLLATE NOCASE", [table]));
   }
 
   // --------------------------------------------------------------------------
@@ -231,8 +260,23 @@ export class PersonalityMutationStore {
   private async ensureSchema(): Promise<void> {
     if (!this.schemaReady) {
       const ready = (async () => {
+        if (this.requestedPrefix === undefined) {
+          const prefixed = personalityTableNames('agentos_');
+          const legacy = personalityTableNames('');
+          const [hasPrefixed, hasLegacy] = await Promise.all([
+            this.hasMutationTable(prefixed.mutations),
+            this.hasMutationTable(legacy.mutations),
+          ]);
+          if (hasPrefixed && hasLegacy) {
+            throw new Error('Both prefixed and unprefixed personality mutation tables exist. Set tablePrefix explicitly.');
+          }
+          this.tables = hasPrefixed ? prefixed : legacy;
+          if (hasLegacy) {
+            createLogger('PersonalityMutationStore').info('Using existing unprefixed personality mutation tables.');
+          }
+        }
         const ddl = `
-          CREATE TABLE IF NOT EXISTS personality_mutations (
+          CREATE TABLE IF NOT EXISTS ${this.tables.mutations} (
             id TEXT PRIMARY KEY,
             agent_id TEXT NOT NULL,
             trait TEXT NOT NULL,
@@ -243,9 +287,9 @@ export class PersonalityMutationStore {
             strength REAL NOT NULL DEFAULT 1.0,
             created_at BIGINT NOT NULL
           );
-          CREATE INDEX IF NOT EXISTS idx_personality_mutations_agent
-            ON personality_mutations(agent_id, trait);
-          CREATE TABLE IF NOT EXISTS personality_decay_cycles (
+          CREATE INDEX IF NOT EXISTS idx_${this.tables.mutations}_agent
+            ON ${this.tables.mutations}(agent_id, trait);
+          CREATE TABLE IF NOT EXISTS ${this.tables.decayCycles} (
             agent_id TEXT NOT NULL,
             cycle_id TEXT NOT NULL,
             applied_at BIGINT NOT NULL,
@@ -295,7 +339,7 @@ export class PersonalityMutationStore {
   /** True when the guard table has the `owner_token` column. */
   private async hasOwnerTokenColumn(): Promise<boolean> {
     try {
-      await this.db.get('SELECT owner_token FROM personality_decay_cycles LIMIT 0');
+      await this.db.get(`SELECT owner_token FROM ${this.tables.decayCycles} LIMIT 0`);
       return true;
     } catch {
       return false;
@@ -315,7 +359,7 @@ export class PersonalityMutationStore {
   private async addOwnerTokenColumn(): Promise<void> {
     if (await this.hasOwnerTokenColumn()) return;
     try {
-      await this.db.run('ALTER TABLE personality_decay_cycles ADD COLUMN owner_token TEXT');
+      await this.db.run(`ALTER TABLE ${this.tables.decayCycles} ADD COLUMN owner_token TEXT`);
     } catch (error) {
       if (!(await this.hasOwnerTokenColumn())) throw error;
     }
@@ -341,7 +385,7 @@ export class PersonalityMutationStore {
     const id = `pm_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 
     await this.db.run(
-      `INSERT INTO personality_mutations
+      `INSERT INTO ${this.tables.mutations}
         (id, agent_id, trait, delta, reasoning, baseline_value, mutated_value, strength, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, 1.0, ?)`,
       [
@@ -376,7 +420,7 @@ export class PersonalityMutationStore {
     await this.ensureSchema();
 
     const rows = await this.db.all(
-      'SELECT * FROM personality_mutations WHERE agent_id = ? AND strength > 0.1 ORDER BY created_at DESC',
+      `SELECT * FROM ${this.tables.mutations} WHERE agent_id = ? AND strength > 0.1 ORDER BY created_at DESC`,
       [agentId],
     );
 
@@ -436,7 +480,7 @@ export class PersonalityMutationStore {
     await this.ensureSchema();
 
     const all = await this.db.all(
-      'SELECT id, strength FROM personality_mutations WHERE strength > 0.1',
+      `SELECT id, strength FROM ${this.tables.mutations} WHERE strength > 0.1`,
       [],
     );
 
@@ -447,11 +491,11 @@ export class PersonalityMutationStore {
       const newStrength = readNumber(row.strength) - rate;
 
       if (newStrength <= 0.1) {
-        await this.db.run('DELETE FROM personality_mutations WHERE id = ?', [row.id]);
+        await this.db.run(`DELETE FROM ${this.tables.mutations} WHERE id = ?`, [row.id]);
         pruned++;
       } else {
         await this.db.run(
-          'UPDATE personality_mutations SET strength = ? WHERE id = ?',
+          `UPDATE ${this.tables.mutations} SET strength = ? WHERE id = ?`,
           [newStrength, row.id],
         );
         decayed++;
@@ -521,40 +565,40 @@ export class PersonalityMutationStore {
       // `INSERT OR IGNORE` is a syntax error on PostgreSQL.
       const token = randomUUID();
       await tx.run(
-        `INSERT INTO personality_decay_cycles (agent_id, cycle_id, applied_at, owner_token)
+        `INSERT INTO ${this.tables.decayCycles} (agent_id, cycle_id, applied_at, owner_token)
          VALUES (?, ?, ?, ?)
          ON CONFLICT (agent_id, cycle_id) DO NOTHING`,
         [agentId, cycleId, Date.now(), token],
       );
       // A guard row an earlier release wrote has no owner_token (NULL).
       const guard = (await tx.get(
-        'SELECT owner_token FROM personality_decay_cycles WHERE agent_id = ? AND cycle_id = ?',
+        `SELECT owner_token FROM ${this.tables.decayCycles} WHERE agent_id = ? AND cycle_id = ?`,
         [agentId, cycleId],
       )) as { owner_token?: string | null } | null | undefined;
       if (guard?.owner_token !== token) return { decayed: 0, pruned: 0, skipped: true };
 
       const stale = (await tx.all(
-        'SELECT id FROM personality_mutations WHERE agent_id = ? AND strength <= 0.1',
+        `SELECT id FROM ${this.tables.mutations} WHERE agent_id = ? AND strength <= 0.1`,
         [agentId],
       )) as Array<{ id: string }>;
       for (const row of stale) {
-        await tx.run('DELETE FROM personality_mutations WHERE id = ?', [row.id]);
+        await tx.run(`DELETE FROM ${this.tables.mutations} WHERE id = ?`, [row.id]);
       }
       let pruned = stale.length;
 
       const rows = (await tx.all(
-        'SELECT id, strength FROM personality_mutations WHERE agent_id = ?',
+        `SELECT id, strength FROM ${this.tables.mutations} WHERE agent_id = ?`,
         [agentId],
       )) as Array<{ id: string; strength: unknown }>;
       let decayed = 0;
       for (const row of rows) {
         const newStrength = readNumber(row.strength) - rate;
         if (newStrength <= 0.1) {
-          await tx.run('DELETE FROM personality_mutations WHERE id = ?', [row.id]);
+          await tx.run(`DELETE FROM ${this.tables.mutations} WHERE id = ?`, [row.id]);
           pruned++;
         } else {
           await tx.run(
-            'UPDATE personality_mutations SET strength = ? WHERE id = ?',
+            `UPDATE ${this.tables.mutations} SET strength = ? WHERE id = ?`,
             [newStrength, row.id],
           );
           decayed++;

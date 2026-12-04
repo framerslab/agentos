@@ -21,6 +21,7 @@ import type { StorageAdapter } from '@framers/sql-storage-adapter';
 import {
   ConversationTableConflictError,
   conversationTableNames,
+  resolveConversationTablePrefix,
   ensureConversationTables,
   isPostgresAdapter,
   type ConversationTableNames,
@@ -65,8 +66,9 @@ export interface ConversationManagerConfig {
   appendOnlyPersistence?: boolean;
   /**
    * A prefix for the names of the two tables conversations are persisted in: `<prefix>conversations` and
-   * `<prefix>conversation_messages`, and their indexes. Unset or empty keeps `conversations` and
-   * `conversation_messages`. Set one where the storage adapter holds another component's table of either name: a
+   * `<prefix>conversation_messages`, and their indexes. An empty prefix selects the unprefixed tables. Omit the
+   * option to detect an existing `agentos_` table or use the unprefixed names. Set it explicitly if both exist.
+   * Set one where the storage adapter holds another component's table of either name: a
    * memory Brain on the same database makes a `conversations` table of its own, with other columns, and
    * `SqlStorageAdapter` makes one too. Letters, digits and underscores, starting with a letter or an underscore, at
    * most 32 characters (`'agentos_'`, for one). Changing it on a database that holds conversations leaves them in the
@@ -194,6 +196,10 @@ export class ConversationManager {
     // Initialize schema if persistence is enabled
     if (this.config.persistenceEnabled && this.storageAdapter) {
       try {
+        if (config.tablePrefix === undefined) {
+          this.config.tablePrefix = await resolveConversationTablePrefix(this.storageAdapter);
+          this.tables = conversationTableNames(this.config.tablePrefix);
+        }
         const { addedColumns, widenedColumns } = await ensureConversationTables(this.storageAdapter, this.tables);
         if (addedColumns.length > 0 || widenedColumns > 0) {
           createLogger('ConversationManager').info('Brought the conversation tables up to date', {
@@ -203,6 +209,7 @@ export class ConversationManager {
         }
         console.log(`ConversationManager (ID: ${this.managerId}): Schema initialized.`);
       } catch (error: any) {
+        if (error instanceof GMIError && error.code === GMIErrorCode.CONFIGURATION_ERROR) throw error;
         if (error instanceof ConversationTableConflictError) {
           throw new GMIError(error.message, GMIErrorCode.CONFIGURATION_ERROR, { table: error.table });
         }

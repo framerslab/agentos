@@ -88,7 +88,7 @@ import {
   ConversationManager,
   ConversationManagerConfig,
 } from '../core/conversation/ConversationManager';
-import { conversationTableNames, type ConversationTableNames } from '../core/conversation/conversationTables';
+import { conversationTableNames, resolveConversationTablePrefix, type ConversationTableNames } from '../core/conversation/conversationTables';
 import { isTableProtected } from '../safety/provenance/enforcement/ProvenanceStorageHooks.js';
 import type { StoragePolicyConfig } from '../safety/provenance/types.js';
 import { ConversationContext } from '../core/conversation/ConversationContext';
@@ -1215,7 +1215,11 @@ export class AgentOS implements IAgentOS {
     );
 
     let storageAdapter = this.config.storageAdapter;
+    let conversationConfig = this.config.conversationManagerConfig;
     if (storageAdapter) {
+      if (conversationConfig?.persistenceEnabled !== false && conversationConfig?.tablePrefix === undefined) {
+        conversationConfig = { ...conversationConfig, tablePrefix: await resolveConversationTablePrefix(storageAdapter) };
+      }
       let provenancePolicy: StoragePolicyConfig | undefined;
       try {
         const provenanceDescriptor = this.extensionManager
@@ -1236,10 +1240,10 @@ export class AgentOS implements IAgentOS {
       }
       // The policy names its tables exactly: under a prefix the conversation tables would lose the protection it gives
       // them by their default names, so the runtime does not start.
-      const unprotected = provenancePolicy ? conversationTablesLeftUnprotected(provenancePolicy, this.config.conversationManagerConfig) : [];
+      const unprotected = provenancePolicy ? conversationTablesLeftUnprotected(provenancePolicy, conversationConfig) : [];
       if (provenancePolicy && unprotected.length > 0) {
         throw new AgentOSServiceError(
-          `The provenance storage policy (mode '${provenancePolicy.mode}') protects the conversation tables by their default names, and conversationManagerConfig.tablePrefix keeps them as ${unprotected.join(', ')}: add ${unprotected.join(', ')} to the policy's storagePolicy.protectedTables, or set no prefix.`,
+          `The provenance storage policy (mode '${provenancePolicy.mode}') protects the conversation tables by their default names, and conversationManagerConfig.tablePrefix keeps them as ${unprotected.join(', ')}: add ${unprotected.join(', ')} to the policy's storagePolicy.protectedTables, or set conversationManagerConfig.tablePrefix to the empty string.`,
           GMIErrorCode.CONFIGURATION_ERROR,
           { unprotectedTables: unprotected },
           'AgentOS.initialize',
@@ -1403,7 +1407,7 @@ export class AgentOS implements IAgentOS {
       // Initialize Conversation Manager
       this.conversationManager = new ConversationManager();
       await this.conversationManager.initialize(
-        this.config.conversationManagerConfig,
+        conversationConfig,
         this.utilityAIService, // General IUtilityAI for conversation tasks
         storageAdapter // Use storageAdapter instead of Prisma
       );

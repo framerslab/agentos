@@ -8,6 +8,8 @@
  */
 
 import type { StorageAdapter } from '@framers/sql-storage-adapter';
+import { createLogger } from '../logging/index.js';
+import { GMIError, GMIErrorCode } from '../utils/errors.js';
 
 /** The names of the two tables `ConversationManager` keeps conversations and their messages in. */
 export interface ConversationTableNames {
@@ -45,6 +47,37 @@ export function conversationTableNames(tablePrefix: string = ''): ConversationTa
     );
   }
   return { conversations: `${tablePrefix}conversations`, messages: `${tablePrefix}conversation_messages` };
+}
+
+/** Selects an existing ConversationManager table prefix in the active database scope. */
+export async function resolveConversationTablePrefix(adapter: StorageAdapter): Promise<string> {
+  const [prefixed, legacy] = await Promise.all([
+    hasConversationMarker(adapter, conversationTableNames('agentos_').conversations),
+    hasConversationMarker(adapter, conversationTableNames().conversations),
+  ]);
+  if (prefixed && legacy) {
+    throw new GMIError(
+      'Both prefixed and unprefixed conversation tables exist. Set conversationManagerConfig.tablePrefix explicitly.',
+      GMIErrorCode.CONFIGURATION_ERROR,
+    );
+  }
+  if (prefixed) return 'agentos_';
+  if (legacy) {
+    createLogger('ConversationManager').info('Using existing unprefixed conversation tables.');
+  }
+  return '';
+}
+
+async function hasConversationMarker(adapter: StorageAdapter, table: string): Promise<boolean> {
+  if (isPostgresAdapter(adapter)) {
+    return Boolean(await adapter.get(
+      `SELECT 1 FROM information_schema.columns
+       WHERE table_schema = current_schema() AND table_name = ? AND column_name = 'gmi_instance_id'`,
+      [table],
+    ));
+  }
+  const columns = await adapter.all<{ name: string }>(`PRAGMA main.table_info(${table})`);
+  return columns.some(({ name }) => name === 'gmi_instance_id');
 }
 
 /**
