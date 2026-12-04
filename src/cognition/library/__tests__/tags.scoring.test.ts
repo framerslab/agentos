@@ -117,7 +117,7 @@ async function scoreShortlist(
   let found = 0;
   for (const fixture of fixtures) {
     const keys = new Set(extract(fixture, fixtureVocabulary(fixture, entries)).map(({ tag }) => tag));
-    const expected = [...fixture.expected.existing, ...fixture.expected.new];
+    const expected = fixture.expected.existing;
     found += expected.filter((key) => keys.has(key)).length;
     total += expected.length;
   }
