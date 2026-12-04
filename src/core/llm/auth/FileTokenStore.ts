@@ -10,6 +10,7 @@ import { join } from 'node:path';
 import { homedir } from 'node:os';
 import type { IOAuthTokenStore, OAuthTokenSet } from './types.js';
 
+/** @deprecated Use createSqlTokenStore to store OAuth grants on a SQL adapter. */
 export class FileTokenStore implements IOAuthTokenStore {
   private readonly baseDir: string;
 

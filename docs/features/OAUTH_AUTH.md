@@ -99,7 +99,15 @@ interface OpenAIOAuthFlowOptions {
 }
 ```
 
+## SQL token storage
+
+`createSqlTokenStore(adapter, { namespace, keys, table })` stores refreshable OAuth grants in a SQLite or Postgres table whose values are sealed. Supply a stable namespace for the account and the active sealing key, plus any read keys needed to open earlier grants. The optional table defaults to `agentos_oauth_tokens`.
+
+Give the returned store to the flow as `tokenStore`. To move grants from a file store, call `importFileTokens(directory, store)` before starting the flow on the destination. It verifies each copied grant, keeps the source files, and skips providers that already have a destination entry.
+
 ## FileTokenStore
+
+The file-backed store is deprecated. OAuth flows accept a SQL token store through their `tokenStore` option.
 
 Stores tokens as JSON files at `~/.wunderland/auth/{providerId}.json` with `0o600` permissions.
 
