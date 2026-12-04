@@ -1,6 +1,7 @@
 export * from './types.js';
 export * from './audio.js';
 export * from './providerCatalog.js';
+export * from './probe.js';
 export * from './SpeechProviderRegistry.js';
 export * from './SpeechProviderResolver.js';
 export * from './FallbackProxy.js';

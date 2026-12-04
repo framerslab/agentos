@@ -65,7 +65,7 @@ export const LISTED_ERROR_TYPES: ReadonlySet<string> = closedList([
   'SttConnectionAuthorizationError', 'ToolTimeoutError', 'TraceMovedError', 'TranscriptReadError',
   'TranslationProviderError', 'UnpricedModelError', 'UnreadableAudioError', 'UnsupportedAudioFormatError',
   'UnsupportedIngestStrategyError', 'UnsupportedMemoryBackendError', 'UnsupportedReadStrategyError',
-  'ValidationError', 'VoiceInterruptError', 'VoicePipelineError', 'WikiMemoryError',
+  'ValidationError', 'VoiceInterruptError', 'VoicePipelineError', 'VoiceProviderUnavailableError', 'WikiMemoryError',
   'CapabilityRefusal', 'DeepLHttpError', 'ImageToVideoNotSupportedError', 'LaunchDeadlineError', 'LaunchEndedError',
   'MusicNotSupportedError', 'OAuthGrantRefused', 'PiecesFailed', 'ProviderStreamError', 'RefusedTraceName',
   'SFXNotSupportedError', 'VoiceStoreConflict',

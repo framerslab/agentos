@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest';
+import { EventEmitter } from 'node:events';
 import type { IncomingMessage } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import {
@@ -75,6 +76,33 @@ describe('createVoiceProvidersFromEnv', () => {
     expect(() => createVoiceProvidersFromEnv({ env: {} })).toThrow(
       NoVoiceProvidersAvailableError
     );
+  });
+
+  it('opens both chains with registered local providers and no keys', async () => {
+    const sttSession = Object.assign(new EventEmitter(), { close: vi.fn() });
+    const ttsSession = Object.assign(new EventEmitter(), { close: vi.fn() });
+    const recognition = {
+      id: 'local-stt', kind: 'stt' as const, local: true,
+      load: vi.fn(async () => ({})),
+      create: () => ({ providerId: 'local-stt', isStreaming: true, startSession: vi.fn().mockResolvedValue(sttSession) }),
+    };
+    const synthesis = {
+      id: 'local-tts', kind: 'tts' as const, local: true,
+      load: vi.fn(async () => ({})),
+      create: () => ({ providerId: 'local-tts', startSession: vi.fn().mockResolvedValue(ttsSession) }),
+    };
+    const { stt, tts } = createVoiceProvidersFromEnv({
+      env: {}, enableMidUtteranceFailover: false, enableMidSynthesisFailover: false,
+      registry: new Map<string, typeof recognition | typeof synthesis>([[recognition.id, recognition], [synthesis.id, synthesis]]),
+    });
+
+    expect(recognition.load).not.toHaveBeenCalled();
+    expect(synthesis.load).not.toHaveBeenCalled();
+    await expect(stt.startSession()).resolves.toBe(sttSession);
+    await expect(tts.startSession()).resolves.toBe(ttsSession);
+    expect(recognition.load).toHaveBeenCalledOnce();
+    expect(synthesis.load).toHaveBeenCalledOnce();
+    await Promise.all([sttSession.close(), ttsSession.close()]);
   });
 
   it('NoVoiceProvidersAvailableError names every checked env var', () => {
@@ -241,14 +269,18 @@ describe('cartesia + hume env wiring', () => {
 
 describe('OpenAI Realtime transcription in the voice bundle', () => {
   it('joins the STT chain after the incumbents when OPENAI_API_KEY is set', () => {
+    const importer = vi.fn();
     const { stt } = createVoiceProvidersFromEnv({
       env: { DEEPGRAM_API_KEY: 'dg', ELEVENLABS_API_KEY: 'el', OPENAI_API_KEY: 'op' },
+      importer,
     });
     expect(stt.providers.map((p) => p.providerId)).toEqual([
       'deepgram-streaming',
       'elevenlabs-streaming-stt',
       'openai-realtime-transcription',
     ]);
+    expect(stt.providers.map((provider) => provider.isStreaming)).toEqual([true, true, true]);
+    expect(importer).not.toHaveBeenCalled();
   });
 
   it('builds a voice bundle from OPENAI_API_KEY alone', () => {
@@ -259,6 +291,48 @@ describe('OpenAI Realtime transcription in the voice bundle', () => {
 });
 
 describe('createSttChainFromEnv', () => {
+  it('uses the fallback when a configured local provider is missing a peer', async () => {
+    const session = Object.assign(new EventEmitter(), { close: vi.fn() });
+    const load = vi.fn(async () => ({}));
+    const create = vi.fn(() => ({ providerId: 'local-stt', isStreaming: false, startSession: vi.fn().mockResolvedValue(session) }));
+    const preferred = { id: 'preferred-stt', kind: 'stt' as const, local: true, priority: 5, peers: ['example-peer'], load, create };
+    const fallback = { id: 'fallback-stt', kind: 'stt' as const, local: true, priority: 10, load, create };
+    const importer = vi.fn().mockRejectedValue(new Error('Missing peer'));
+    const { stt } = createSttChainFromEnv({
+      env: {}, importer, registry: new Map([[preferred.id, preferred], [fallback.id, fallback]]),
+    });
+
+    expect(importer).not.toHaveBeenCalled();
+    await expect(stt.startSession()).resolves.toBe(session);
+    expect(importer).toHaveBeenCalledExactlyOnceWith('example-peer');
+    expect(load).toHaveBeenCalledOnce();
+    expect(create).toHaveBeenCalledOnce();
+    await session.close();
+  });
+
+  it('returns a synchronous local chain and shares and retries the first provider load', async () => {
+    const sessions = [new EventEmitter(), new EventEmitter()].map((session) => Object.assign(session, { close: vi.fn() }));
+    const startSession = vi.fn().mockResolvedValueOnce(sessions[0]).mockResolvedValueOnce(sessions[1]);
+    const load = vi.fn().mockRejectedValueOnce(new Error('fixture load failed')).mockResolvedValue({});
+    const local = {
+      id: 'fixture-local-stt', kind: 'stt' as const, local: true, load,
+      create: vi.fn(() => ({ providerId: 'fixture-local-stt', isStreaming: false, startSession })),
+    };
+    const config = { env: {}, registry: new Map([[local.id, local]]) };
+
+    const { stt } = createSttChainFromEnv(config);
+    expect(stt.providers[0]?.providerId).toBe(local.id);
+    expect(load).not.toHaveBeenCalled();
+    await expect(stt.startSession()).rejects.toThrow();
+    expect(startSession).not.toHaveBeenCalled();
+
+    const opened = await Promise.all([stt.startSession(), stt.startSession()]);
+    expect(opened).toEqual(sessions);
+    expect(load).toHaveBeenCalledTimes(2);
+    expect(local.create).toHaveBeenCalledOnce();
+    for (const session of opened) await session.close();
+  });
+
   it('builds an STT chain with no TTS key', () => {
     const { stt } = createSttChainFromEnv({ env: { OPENAI_API_KEY: 'op' } });
     expect(stt.providers.map((p) => p.providerId)).toEqual(['openai-realtime-transcription']);
@@ -306,7 +380,7 @@ describe('createSttChainFromEnv', () => {
 });
 
 describe('createSttChain from entries', () => {
-  it('keeps the entries in order as the chain tries them, each with its vendor and model', () => {
+  it('exposes provider IDs and priorities before the entries open', () => {
     const chain = createSttChain(['openai:gpt-4o-transcribe', 'openai:gpt-4o-mini-transcribe', 'deepgram:nova-3'], {
       openai: { apiKey: 'sk-test-not-a-real-key' },
       deepgram: { apiKey: 'dg-test' },
@@ -315,11 +389,6 @@ describe('createSttChain from entries', () => {
       ['openai-realtime-transcription', 10],
       ['openai-realtime-transcription', 20],
       ['deepgram-streaming', 30],
-    ]);
-    expect(chain.providers.map((provider) => (provider as unknown as { config: { model?: string } }).config.model)).toEqual([
-      'gpt-4o-transcribe',
-      'gpt-4o-mini-transcribe',
-      'nova-3',
     ]);
   });
 

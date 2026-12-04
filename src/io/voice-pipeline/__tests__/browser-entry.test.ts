@@ -39,22 +39,22 @@ const SPECIFIER_PATTERNS = [
 ];
 
 /** The specifiers a built module imports. */
-function specifiersOf(source: string): string[] {
+function specifiersOf(source: string, followDynamic: boolean): string[] {
   const found: string[] = [];
-  for (const pattern of SPECIFIER_PATTERNS) {
+  for (const pattern of followDynamic ? SPECIFIER_PATTERNS : SPECIFIER_PATTERNS.slice(0, 2)) {
     for (const match of source.matchAll(pattern)) found.push(match[1]);
   }
   return found;
 }
 
 /** Every module reachable from `start` by relative specifiers, with what each imports. */
-function walk(start: string): Map<string, string[]> {
+function walk(start: string, followDynamic = true): Map<string, string[]> {
   const graph = new Map<string, string[]>();
   const queue = [start];
   while (queue.length > 0) {
     const file = queue.shift() as string;
     if (graph.has(file)) continue;
-    const specifiers = specifiersOf(readFileSync(file, 'utf8'));
+    const specifiers = specifiersOf(readFileSync(file, 'utf8'), followDynamic);
     graph.set(file, specifiers);
     for (const specifier of specifiers) {
       if (specifier.startsWith('./') || specifier.startsWith('../')) {
@@ -69,6 +69,20 @@ function walk(start: string): Map<string, string[]> {
 function fromDist(file: string): string {
   return path.relative(distRoot, file).split(path.sep).join('/');
 }
+
+describe.skipIf(!inCI && !existsSync(entry))('streaming provider import boundaries', () => {
+  it('keeps provider implementations out of the loader and env constructors static graphs', () => {
+    const modules = ['providerLoader.js', 'env-constructor.js'];
+    for (const module of modules) {
+      const pathToModule = path.join(distRoot, 'io', 'voice-pipeline', module);
+      expect(existsSync(pathToModule), `${module} is shipped`).toBe(true);
+      const implementations = [...walk(pathToModule, false).keys()].map(fromDist).filter((file) =>
+        /\/providers\/(?:\w+Streaming(?:STT|TTS)|MoonshineBrowserSTT|OpenAIRealtimeTTS|OpenAIRealtimeTranscriptionSTT)\.js$/.test(file),
+      );
+      expect(implementations, module).toEqual([]);
+    }
+  });
+});
 
 describe.skipIf(!inCI && !existsSync(entry))('the browser entry of the voice pipeline', () => {
   it("imports only the library's own modules, so no Node built-in and no package", () => {
