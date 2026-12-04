@@ -707,10 +707,12 @@ const PROVIDER_API_ROOTS: Record<string, readonly string[]> = {
  * or the URL does not parse.
  */
 function normalizedBaseUrl(url: string): string | undefined {
-  const trimmed = url.trim().replace(/\/+$/, '');
-  if (!trimmed) return undefined;
+  const trimmed = url.trim();
+  let end = trimmed.length;
+  while (end > 0 && trimmed[end - 1] === '/') end -= 1;
+  if (end === 0) return undefined;
   try {
-    return new URL(trimmed).href;
+    return new URL(trimmed.slice(0, end)).href;
   } catch {
     return undefined;
   }

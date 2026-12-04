@@ -700,6 +700,32 @@ describe.each(RUNTIMES)('with %s', (_name, runtime) => {
     const stateIn = (file: string): bigint =>
       BigInt(`0x${rows<{ forgotten_at: string }>(file, "SELECT forgotten_at FROM agentos_learning_forgotten WHERE hash = 's1:state'")[0]?.forgotten_at ?? ''}`);
 
+    if (!('runtime' in runtime)) {
+      it('reapplies a learning namespace tombstone after reopening without learning', async () => {
+        const { a } = await open({ learning: { agentKey: 'aria-1', namespace: 'fixture-team' } });
+        await turn(a, 's1', 'ana', 'I keep a garden.');
+        const subject = { kind: 'user', id: 'ana' } as const;
+        expect(saidOf(keyOf(subject))).toHaveLength(2);
+        await a.close();
+
+        const hash = await tombstoneHash('fixture-team', subject.id);
+        const db = new Database(storeFile(), { fileMustExist: true });
+        try {
+          db.prepare('INSERT INTO agentos_learning_forgotten (hash, namespace, forgotten_at) VALUES (?, ?, ?)')
+            .run(hash, 'fixture-team', new Date().toISOString());
+        } finally {
+          db.close();
+        }
+        expect(ledgerRows()).not.toContain(await ForgottenLedger.hash('', subject, SUITE_KEY));
+
+        events.length = 0;
+        const { a: reopened } = await open();
+        expect(await reopened.memory!.forgotten!.isForgotten(subject)).toBe(true);
+        expect(tracesOf(keyOf(subject))).toEqual([]);
+        expect(lines('memory.tombstone_reapplied')).toHaveLength(1);
+      });
+    }
+
     it('cleans a store put back from before the deletion, at the next open', async () => {
       // Unkeyed tombstones: a ledger that already holds one lets a second user in with no key.
       const { a } = await open({ tombstoneKey: undefined });
@@ -1026,6 +1052,40 @@ describe.each(RUNTIMES)('with %s', (_name, runtime) => {
       const { a: renamed } = await open({ retention: undefined });
       expect(renamed.session('s1', { userId: 'alice' }).id).toBe('s1');
       expect(() => renamed.session('s2', { userId: 'bob' })).toThrow(NEEDED);
+    });
+
+    it('sweeps the current agent while keeping scopes under an earlier id and another agent id', async () => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      const start = Date.now();
+      const retention = { traces: { days: 1 } };
+      const { a } = await open({ retention });
+      await turn(a, 's1', 'alice', 'I keep a garden.');
+      const otherKey = conversationScopeKey('other-agent', { kind: 'user', id: 'carol' });
+      await a.memory!.remember('A fixture about bees.', { type: 'episodic', scope: 'conversation', scopeId: otherKey });
+      await a.close();
+
+      fs.writeFileSync(path.join(dir, 'SOUL.md'), '---\nname: Aria\nagentId: aria-2\n---\nYou are Aria.');
+      const { a: renamed } = await open({ retention });
+      const currentKey = conversationScopeKey('aria-2', bob);
+      await renamed.session('s2', { userId: bob.id }).send('I keep a canary.');
+      await vi.waitFor(() => expect(saidOf(currentKey)).toHaveLength(2));
+
+      at(start + 2 * DAY);
+      expect(await renamed.sweepRetention!()).toEqual({ traces: 2, pages: 0, scopes: 1 });
+      expect(saidOf(currentKey)).toEqual([]);
+      expect(saidOf(keyOf(alice))).toHaveLength(2);
+      expect(tracesOf(otherKey)).toHaveLength(1);
+    });
+
+    it('opens with shared memory beside another agent’s user in the same store', async () => {
+      const { a } = await open();
+      const otherKey = conversationScopeKey('other-agent', { kind: 'user', id: 'carol' });
+      await a.memory!.remember('A fixture about bees.', { type: 'episodic', scope: 'conversation', scopeId: otherKey });
+      await a.close();
+
+      const { a: shared } = await open({ sharedMemory: { as: 'me', reason: 'one-persons-machine' } });
+      expect(shared.session('s1').id).toBe('s1');
+      expect(tracesOf(otherKey)).toHaveLength(1);
     });
 
     it('refuses a period that is not a positive number', async () => {
