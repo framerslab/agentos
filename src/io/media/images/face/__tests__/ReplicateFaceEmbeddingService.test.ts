@@ -42,13 +42,14 @@ describe('ReplicateFaceEmbeddingService prediction contract', () => {
     });
   });
 
-  it('keeps the request and face-array response for a custom version', async () => {
+  it.each(['object', 'array'])('keeps the custom-version request and face %s response', async (shape) => {
     const image = 'https://example.test/portrait.jpg';
     const modelId = 'custom-version';
     const vector = Array.from({ length: 512 }, (_, index) => (index - 256) / 512);
+    const face = { embedding: vector };
     const fetchPrediction = vi.fn().mockResolvedValue(Response.json({
       status: 'succeeded',
-      output: [{ embedding: vector }],
+      output: shape === 'object' ? face : [face],
     }));
     vi.stubGlobal('fetch', fetchPrediction);
 
