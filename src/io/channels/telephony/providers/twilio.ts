@@ -42,7 +42,7 @@
  * | `busy`              | `call-busy`          |
  * | `no-answer`         | `call-no-answer`     |
  * | `canceled`          | `call-hangup-user`   |
- * | (+ `Digits` param)  | `call-dtmf`          |
+ * | Gather action       | `call-gather-result` and `call-dtmf` for a single key |
  *
  * @module @framers/agentos/voice/providers/twilio
  */
@@ -67,6 +67,7 @@ import type {
 } from '../types.js';
 
 import { stableCarrierEvents, callbackOccurrence } from '../CarrierEventIdentity.js';
+import { isGatherCallback, normalizeGatherInput } from '../gatherResult.js';
 import { escapeXml } from '../telephony-audio.js';
 
 // ============================================================================
@@ -111,7 +112,7 @@ function signaturesMatch(expected: string, received: string): boolean {
 }
 
 /** The form fields that decide which call event a webhook produces and, in carrier mode, its occurrence. */
-const TWILIO_EVENT_FIELDS = ['CallSid', 'CallStatus', 'Digits', 'SequenceNumber', 'Timestamp'];
+const TWILIO_EVENT_FIELDS = ['CallSid', 'CallStatus', 'Digits', 'SpeechResult', 'Confidence', 'SequenceNumber', 'Timestamp'];
 
 /**
  * A form field's value when it has exactly one. The signed string sorts a
@@ -290,14 +291,15 @@ export class TwilioVoiceProvider implements IVoiceCallProvider {
    * Parse a Twilio webhook body into normalized {@link NormalizedCallEvent}s.
    *
    * Twilio sends webhooks with a form-encoded body containing `CallSid`,
-   * `CallStatus`, and optionally `Digits` (for DTMF input from `<Gather>`).
-   * Each webhook may produce one or two events (status + optional DTMF).
+   * `CallStatus` and the `Digits` or `SpeechResult` from a gather. A
+   * single gathered key also produces a separate `call-dtmf`.
    *
    * In carrier mode a request other than POST yields no events (Twilio signs
    * a GET by its URL alone, so a body there carries nothing Twilio signed),
    * and each event carries a stable id from {@link stableCarrierEvents}: a
-   * DTMF event's occurrence is the signed `SequenceNumber` or `Timestamp`,
-   * else the callback URL's `event_key`, and a DTMF event with none throws.
+   * repeatable input event's occurrence is the signed `SequenceNumber` or
+   * `Timestamp`, else the callback URL's `event_key`. Input without an
+   * occurrence throws.
    *
    * @param ctx - Raw webhook request context.
    * @returns Parsed result containing zero or more normalized events.
@@ -308,6 +310,7 @@ export class TwilioVoiceProvider implements IVoiceCallProvider {
     const callSid = singleTwilioField(params, 'CallSid') ?? '';
     const callStatus = singleTwilioField(params, 'CallStatus') ?? '';
     const digits = singleTwilioField(params, 'Digits');
+    const speech = singleTwilioField(params, 'SpeechResult');
 
     const timestamp = Date.now();
     const events: NormalizedCallEvent[] = [];
@@ -350,14 +353,10 @@ export class TwilioVoiceProvider implements IVoiceCallProvider {
         break;
     }
 
-    // DTMF digit input (from <Gather> TwiML verb callback).
-    // This can co-occur with a CallStatus update in the same webhook.
-    if (digits != null && digits !== '') {
-      events.push({
-        ...base(),
-        kind: 'call-dtmf',
-        digit: digits,
-      });
+    if (callSid && (digits !== undefined || speech !== undefined || isGatherCallback(ctx.url))) {
+      const result = normalizeGatherInput(digits, speech, singleTwilioField(params, 'Confidence'));
+      if (result.digits?.length === 1) events.push({ ...base(), kind: 'call-dtmf', digit: result.digits });
+      events.push({ ...base(), kind: 'call-gather-result', ...result });
     }
 
     if (this.config.protocol !== 'carrier') return { events };

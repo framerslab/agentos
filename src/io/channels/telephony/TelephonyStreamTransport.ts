@@ -10,6 +10,7 @@ import { EventEmitter } from 'node:events';
 import { randomUUID } from 'node:crypto';
 import type { MediaStreamParser, MediaStreamIncoming } from './MediaStreamParser.js';
 import { convertPcmToMulaw8k, convertMulawToPcm16 } from './telephony-audio.js';
+import { dtmfCode, isDtmfDigit, type TransportDtmfEvent } from '../../voice-pipeline/dtmf.js';
 import type {
   AudioFrame,
   EncodedAudioChunk,
@@ -398,7 +399,10 @@ interface QueuedCarrierOutput {
 }
 /** Most PCMU bytes of chunks without a generation that wait unwritten: 24.576 seconds at 8 kHz. */
 const MAX_QUEUED_CARRIER_BYTES = 196608;
-/** Opt-in carrier transport; the no-option construction retains the original transport behavior. */
+/**
+ * Opt-in carrier transport with legacy compatibility construction.
+ * Both profiles emit `dtmf` with a {@link TransportDtmfEvent} for each received key.
+ */
 export class TelephonyStreamTransport extends EventEmitter implements IStreamTransport {
   /** Stable connection identifier. */
   readonly id: string;
@@ -432,7 +436,8 @@ export class TelephonyStreamTransport extends EventEmitter implements IStreamTra
     super(); this.ws = ws as TelephonySocket; this.rate = config.outputSampleRate ?? 16000; this.timeoutMs = config.playbackTimeoutMs ?? 10000;
     if (config.protocol !== 'carrier') {
       this.legacy = new LegacyTelephonyStreamTransport(ws, parser, config); this.id = this.legacy.id;
-      for (const event of ['audio', 'dtmf', 'mark', 'close', 'error']) this.legacy.on(event, (...args: unknown[]) => this.emit(event, ...args));
+      for (const event of ['audio', 'mark', 'close', 'error']) this.legacy.on(event, (...args: unknown[]) => this.emit(event, ...args));
+      this.legacy.on('dtmf', ({ digit, durationMs }: { digit: string; durationMs?: number }) => this.emitDtmf(digit, durationMs));
       return;
     }
     this.id = randomUUID();
@@ -448,6 +453,18 @@ export class TelephonyStreamTransport extends EventEmitter implements IStreamTra
   }
   /** The physical transport state, with start authority required before carrier mode opens. */
   get state(): 'connecting' | 'open' | 'closing' | 'closed' { return this.legacy?.state ?? this.current; }
+
+  private emitDtmf(digit: string, durationMs?: number): void {
+    if (!isDtmfDigit(digit)) return;
+    const event: TransportDtmfEvent = {
+      digit,
+      code: dtmfCode(digit),
+      source: 'stream',
+      ...(durationMs === undefined ? {} : { durationMs }),
+    };
+    this.emit('dtmf', event);
+  }
+
   private receive(frame: MediaStreamIncoming): void {
     if (frame.type === 'start') {
       if (this.current !== 'connecting' || this.config.authorizeStart!(frame) !== true) throw new Error('carrier start refused');
@@ -455,7 +472,7 @@ export class TelephonyStreamTransport extends EventEmitter implements IStreamTra
     }
     if (this.current !== 'open' || frame.streamSid !== this.streamSid) return;
     if (frame.type === 'stop') { this.close(); return; }
-    if (frame.type === 'dtmf') { this.emit('dtmf', { digit: frame.digit, durationMs: frame.durationMs }); return; }
+    if (frame.type === 'dtmf') { this.emitDtmf(frame.digit, frame.durationMs); return; }
     if (frame.type === 'mark') {
       const p = this.pending?.name === frame.name ? this.pending : this.unplayed.find((u) => u.name === frame.name);
       if (!p || p.epoch !== this.epoch) return;

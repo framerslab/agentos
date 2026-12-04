@@ -67,7 +67,7 @@
  * | `busy`              | `call-busy`          |
  * | `no-answer`         | `call-no-answer`     |
  * | `failed`            | `call-failed`        |
- * | (+ `Digits` param)  | `call-dtmf`          |
+ * | Input action        | `call-gather-result` and `call-dtmf` for a single key |
  *
  * @module @framers/agentos/voice/providers/plivo
  */
@@ -90,6 +90,7 @@ import type {
 } from '../types.js';
 
 import { stableCarrierEvents, callbackOccurrence } from '../CarrierEventIdentity.js';
+import { isGatherCallback, normalizeGatherInput } from '../gatherResult.js';
 
 // ============================================================================
 // Config
@@ -412,7 +413,10 @@ function readPlivoRequest(ctx: WebhookContext): PlivoRequestContent {
 }
 
 /** The fields that decide which call event a callback produces, its request and, in carrier mode, its occurrence. */
-const PLIVO_EVENT_FIELDS = ['CallUUID', 'call_uuid', 'CallStatus', 'call_status', 'Digits', 'RequestUUID', 'request_uuid', 'Timestamp', 'SequenceNumber', 'Event'];
+const PLIVO_EVENT_FIELDS = [
+  'CallUUID', 'call_uuid', 'CallStatus', 'call_status', 'Digits', 'InputType', 'Speech',
+  'SpeechConfidenceScore', 'RequestUUID', 'request_uuid', 'Timestamp', 'SequenceNumber', 'Event',
+];
 
 /**
  * The fields events are read from. For a JSON body only {@link PLIVO_EVENT_FIELDS}
@@ -847,8 +851,8 @@ export class PlivoVoiceProvider implements IVoiceCallProvider {
    *
    * In carrier mode each event carries a stable id from
    * {@link stableCarrierEvents} and the callback's `RequestUUID`; a DTMF
-   * event's occurrence is the signed `SequenceNumber` or `Timestamp`, else
-   * the callback URL's `event_key`, and a DTMF event with none throws.
+   * input event's occurrence is the signed `SequenceNumber` or `Timestamp`,
+   * else the callback URL's `event_key`. Input without an occurrence throws.
    *
    * @param ctx - Raw webhook request context.
    * @returns Parsed result containing zero or more normalized events.
@@ -867,6 +871,8 @@ export class PlivoVoiceProvider implements IVoiceCallProvider {
     const callUuid = field('CallUUID') ?? field('call_uuid') ?? '';
     const callStatus = field('CallStatus') ?? field('call_status') ?? '';
     const digits = field('Digits');
+    const speech = field('Speech');
+    const inputType = field('InputType');
 
     const timestamp = Date.now();
     const events: NormalizedCallEvent[] = [];
@@ -903,9 +909,14 @@ export class PlivoVoiceProvider implements IVoiceCallProvider {
         break;
     }
 
-    // DTMF digit input (from <GetDigits> XML element callback).
-    if (digits != null && digits !== '') {
-      events.push({ ...base(), kind: 'call-dtmf', digit: digits });
+    if (callUuid && (digits !== undefined || speech !== undefined || inputType !== undefined || isGatherCallback(ctx.url))) {
+      const result = normalizeGatherInput(
+        inputType === 'speech' ? undefined : digits,
+        inputType === 'dtmf' ? undefined : speech,
+        field('SpeechConfidenceScore'),
+      );
+      if (result.digits?.length === 1) events.push({ ...base(), kind: 'call-dtmf', digit: result.digits });
+      events.push({ ...base(), kind: 'call-gather-result', ...result });
     }
 
     if (this.config.protocol !== 'carrier') return { events };

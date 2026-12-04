@@ -175,7 +175,7 @@ All three providers sign their webhook payloads:
 | Telnyx | Ed25519 over the timestamp and the raw body; a timestamp more than 300 seconds old is rejected | `telnyx-signature-ed25519`, `telnyx-timestamp` |
 | Plivo | HMAC-SHA256 (V3) over the URL, its query, the sorted form params and the nonce | `x-plivo-signature-v3` or `x-plivo-signature-ma-v3`, `x-plivo-signature-v3-nonce` |
 
-`CallManager.processWebhook()` verifies before parsing: it calls the provider's `verifyWebhook()` before it parses any event, and drops a webhook that fails. A Telnyx provider without `publicKey` refuses every webhook, in the legacy and carrier profiles alike. For local development without a key, construct it with `allowUnverifiedWebhooks: true`: it then accepts every webhook unverified, so anyone who can reach the webhook URL can post call events to `CallManager`, and it logs one warning, to the `logger` it is given or else through `createLogger` from `@framers/agentos/logging`; when that write fails, the warning goes to the console instead. Whether it accepts webhooks unverified is decided when it is constructed: setting the flag, or removing `publicKey`, on its config object afterwards does not open the webhook. With `publicKey` set, the key is checked whatever the flag says. `webhookToleranceSec` (300 by default, 0 turns it off) sets the timestamp window. Use `processWebhookDurable` and a persisted admitted call for restart-safe processing ([Callback identity and persistence](#callback-identity-and-persistence)). Authentication, call admission and callback retention remain host responsibilities.
+`CallManager.processWebhook()` verifies the signature before applying any event. Telnyx's legacy and carrier profiles require `publicKey` by default. For local development, `allowUnverifiedWebhooks: true` permits other events without a key and writes a warning through the supplied `logger` or the library logger, with the console as a fallback. The provider fixes that opt-in at construction. A `call.gather.ended` webhook always requires a valid signature. With `publicKey` set, signature verification applies to every webhook. `webhookToleranceSec` defaults to 300 seconds. Set it to zero to disable the timestamp window. Use `processWebhookDurable` and a persisted admitted call for restart-safe processing ([Callback identity and persistence](#callback-identity-and-persistence)). The host configures authentication, call admission and callback retention.
 
 ### Provider console settings
 
@@ -221,22 +221,29 @@ if (record) {
 
 ## DTMF Handling
 
-Key presses reach `CallManager` as `call-dtmf` webhook events (Twilio `<Gather>`, Telnyx call events, Plivo `<GetDigits>`) and come out as `call:dtmf`:
+Use `call:dtmf` for an individual key delivered by webhook. The event's `digit` is one of the sixteen RFC 4733 keys. Use `call:gather` for the completed input collected by a carrier. Its `CallGatherResult` payload has `input: 'dtmf' | 'speech' | 'none'` and carries the applicable `digits`, `speech`, `confidence` or `status` fields.
 
 ```typescript
+import type { CallGatherResult } from '@framers/agentos/io/channels/telephony';
+
 manager.on((event) => {
-  if (event.type === 'call:dtmf') {
-    const { digit, durationMs } = event.data as { digit: string; durationMs?: number };
-    console.log(`Caller pressed: ${digit}`);
-  }
+  if (event.type !== 'call:gather') return;
+  const result = event.data as CallGatherResult;
+  // Use the result to choose the next step of the call.
 });
 ```
 
-A DTMF event does not change call state. All three carrier-profile parsers emit stream DTMF. Legacy parsers retain their earlier behavior: the Twilio parser reports key presses in both profiles, and the Telnyx and Plivo parsers report them only when constructed with `{ protocol: 'carrier' }`. On a media stream, [`TelephonyStreamTransport`](https://github.com/framerslab/agentos/blob/master/src/io/channels/telephony/TelephonyStreamTransport.ts) also emits `dtmf` for each key press its parser reports, with `durationMs` when the message carries a duration. Choose either the authenticated stream or verified webhook path for each IVR action so a physical key press is not handled twice across delivery channels. A duration absent from the carrier message remains absent, and the Telnyx and Plivo webhooks carry no duration.
+- Twilio reads `Digits` or `SpeechResult` with optional `Confidence` from the [Gather action](https://www.twilio.com/docs/voice/twiml/gather). To receive an empty gather, set `actionOnEmptyResult="true"` and include `gather=1` on the action URL.
+- Plivo reads `InputType`, `Digits`, `Speech` and optional `SpeechConfidenceScore` from the [GetInput action](https://www.plivo.com/docs/voice/xml/input). GetDigits actions provide `Digits`. An input action with empty input fields, or with `gather=1` on its URL, can report an empty result.
+- Telnyx reads `digits` and `status` from [`call.gather.ended`](https://developers.telnyx.com/api-reference/callbacks/call-gather-ended). The result carries the carrier's status unchanged and reports `input: 'none'` when there are no valid keys. The carrier sends individual keys as `call.dtmf.received`.
+
+Twilio and Plivo also emit `call:dtmf` when the gather contains exactly one key. When a callback carries both input events, the manager applies both before calling the input handlers. A handler that ends the call can still receive the gather result for that callback. A complete multi-key entry is available on `call:gather`. These input events leave the call lifecycle in its current state. The call record's `inputs` counts gathers that collected keys or speech. Gather content is delivered to the handler and stays out of the call record and diagnostic logs.
+
+On a media stream, `TelephonyStreamTransport` emits `dtmf` for each key its parser reports. The event carries the key, its RFC 4733 `code`, `source: 'stream'` and the duration in milliseconds when the carrier supplies it. Twilio supports stream keys in both profiles. Telnyx and Plivo support them in the carrier profile. Choose one input path per IVR action.
 
 ```typescript
-transport.on('dtmf', ({ digit, durationMs }) => {
-  // a key press during a Twilio media stream
+transport.on('dtmf', ({ digit, code, source, durationMs }) => {
+  // Use the media-stream key to route the call.
 });
 ```
 
@@ -342,7 +349,7 @@ The stream adapters are direct-carrier transports. The hosted web-call and room 
 
 ## Callback identity and persistence
 
-Provider `protocol: 'carrier'` enables stable callback ids and advertises `webhookIdentity: 'stable-v1'`. A lifecycle fact is identified by provider, account, call and event kind. Repeatable DTMF needs an occurrence id: a provider event id or signed sequence/timestamp, or a distinct `event_key` in each Gather/GetDigits callback URL. If the provider gives no such field, generate that callback occurrence key on the host before issuing the gather operation. Reuse it for retries of that operation and rotate it for the next operation. A missing occurrence id is an error. Retry signature nonces and callback receipt times are not event identities. Choose one DTMF delivery channel for each action.
+Provider `protocol: 'carrier'` enables stable callback ids and advertises `webhookIdentity: 'stable-v1'`. A lifecycle fact is identified by provider, account, call and event kind. Repeatable key and gather events also require an occurrence id. Twilio and Plivo use a signed sequence or timestamp, or a distinct `event_key` in each gather action URL. Give each gather operation its own callback key and reuse it for retries. Telnyx gather completion uses the event id or timestamp from its signed body. A missing occurrence id is an error. The durable manager commits each gather occurrence once with the call record before notifying handlers.
 
 Use `CallManager.persistCall` to persist admitted call identity before acknowledging callbacks. Use `processWebhookDurable` with an `ITelephonyCallStore` for restart-safe callbacks. It verifies the provider request first and commits call state, aliases and processed event ids together. The PostgreSQL adapter exports `telephonyCallStoreDdl` for the host migration and uses provider-partition locks. Give each carrier account a separate configured storage namespace. The memory adapter is only for a single process and tests. `InMemoryTelephonyCallStore`, `SqlTelephonyCallStore` and `telephonyCallStoreDdl` are imported from `@framers/agentos/io/channels/telephony/TelephonyCallStore`.
 

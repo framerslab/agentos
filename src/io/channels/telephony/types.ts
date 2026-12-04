@@ -219,6 +219,8 @@ export interface CallRecord {
   seedId?: string;
   /** Conversation transcript. */
   transcript: TranscriptEntry[];
+  /** Number of gathers that collected input. An absent count is zero. */
+  inputs?: number;
   /** IDs of webhook events already processed (idempotency). */
   processedEventIds: string[];
   /** Stream SID for media streams (Twilio-specific). */
@@ -264,6 +266,7 @@ export type NormalizedCallEvent =
   | NormalizedSpeechStart
   | NormalizedMediaStreamConnected
   | NormalizedDtmfReceived
+  | NormalizedCallGatherResult
   | NormalizedNotifyMessageSpoken;
 
 /**
@@ -369,13 +372,6 @@ export interface NormalizedMediaStreamConnected extends NormalizedEventBase {
  * All three carriers have webhook and media-stream DTMF paths. A webhook
  * occurrence identity and a media-stream sequence belong to their own
  * delivery channels; hosts choose one input path for an IVR action.
- *
- * @example
- * ```typescript
- * if (event.kind === 'call-dtmf') {
- *   console.log(`User pressed ${event.digit} for ${event.durationMs}ms`);
- * }
- * ```
  */
 export interface NormalizedDtmfReceived extends NormalizedEventBase {
   kind: 'call-dtmf';
@@ -394,6 +390,25 @@ export interface NormalizedDtmfReceived extends NormalizedEventBase {
    * payloads typically omit it.
    */
   durationMs?: number;
+}
+
+/** The payload of a `call:gather` notification. Treat keys and speech as caller content. */
+export interface CallGatherResult {
+  /** The input the gather collected, or `none` for an empty gather. */
+  input: 'dtmf' | 'speech' | 'none';
+  /** The sequence of keys reported by the carrier. */
+  digits?: string;
+  /** The carrier's recognized speech. */
+  speech?: string;
+  /** Speech recognition confidence between zero and one, when supplied. */
+  confidence?: number;
+  /** Carrier-specific gather outcome, when supplied. */
+  status?: string;
+}
+
+/** A verified call webhook can report a completed gather independently of individual keys. */
+export interface NormalizedCallGatherResult extends NormalizedEventBase, CallGatherResult {
+  kind: 'call-gather-result';
 }
 
 /**
