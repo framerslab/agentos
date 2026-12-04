@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createPostgresAdapter, resolveStorageAdapter, type StorageAdapter } from '@framers/sql-storage-adapter';
+import { resetLoggerFactory, setLoggerFactory } from '../../../../core/logging/loggerFactory.js';
 import { PostgresVectorStore } from '../PostgresVectorStore.js';
 
 const url = process.env.AGENTOS_TEST_POSTGRES_URL;
@@ -66,6 +67,62 @@ describe.skipIf(!url)('adapter-backed Postgres vectors', () => {
     expect(await store.updateMetadata('chunks', { sourceId: 'a' }, { label: 'kept' }))
       .toEqual({ updatedCount: 1 });
     expect(await store.delete('chunks', ['a', 'b'])).toEqual({ deletedCount: 2 });
+  });
+
+  it('uses an owned connection-string adapter for vector reads and transactions', async () => {
+    const ownStore = new PostgresVectorStore({ ...config, connectionString: url, poolSize: 2 });
+    try {
+      await Promise.all([ownStore.initialize(), ownStore.initialize()]);
+      await ownStore.upsert('chunks', [doc('owned')]);
+      const matches = await ownStore.lexicalSearch('chunks', 'budget', { includeTextContent: true });
+      expect(matches.documents.map((row) => row.id)).toContain('owned');
+      await expect(db.transaction((tx) => ownStore.withStorageTransaction(tx, async () => {})))
+        .rejects.toThrow('vector_adapter_required');
+      await ownStore.delete('chunks', ['owned']);
+      expect(await ownStore.fetchByIds('chunks', ['owned'])).toEqual([]);
+    } finally {
+      await ownStore.close();
+    }
+    expect(await observer.get('SELECT 1 AS ok')).toEqual({ ok: 1 });
+  });
+
+  it('initializes after an overlapping close on an unopened connection-string store', async () => {
+    const ownStore = new PostgresVectorStore({ ...config, connectionString: url });
+    try {
+      await expect(Promise.all([ownStore.close(), ownStore.initialize()])).resolves.toEqual([undefined, undefined]);
+      expect(await ownStore.healthCheck()).toBe(true);
+    } finally {
+      await ownStore.close();
+    }
+  });
+
+  it('rolls back earlier writes when a connection-string upsert fails partway', async () => {
+    const ownStore = new PostgresVectorStore({ ...config, connectionString: url });
+    try {
+      await expect(ownStore.upsert('chunks', [doc('rollback-valid'), { ...doc('rollback-invalid'), embedding: [1, 0] }]))
+        .rejects.toThrow(/expected 3 dimensions/i);
+      expect(await observer.get(`SELECT id FROM "${prefix}chunks" WHERE id = ?`, ['rollback-valid'])).toBeNull();
+    } finally {
+      await ownStore.close();
+    }
+  });
+
+  it('warns once per empty-prefix store, including after reopening', async () => {
+    const warn = vi.fn();
+    setLoggerFactory(() => ({ info: vi.fn(), error: vi.fn(), warn }));
+    const ownStore = new PostgresVectorStore({ ...config, connectionString: url, tablePrefix: '' });
+    const secondStore = new PostgresVectorStore({ ...config, connectionString: url, tablePrefix: '' });
+    try {
+      await ownStore.initialize();
+      await ownStore.close();
+      await ownStore.initialize();
+      expect(warn).toHaveBeenCalledExactlyOnceWith('PostgresVectorStore uses unprefixed tables. Set tablePrefix to separate its tables.');
+      await secondStore.initialize();
+      expect(warn).toHaveBeenCalledTimes(2);
+    } finally {
+      await Promise.all([ownStore.close(), secondStore.close()]);
+      resetLoggerFactory();
+    }
   });
 
   it('rolls back vector and host writes together without exposing uncommitted rows', async () => {

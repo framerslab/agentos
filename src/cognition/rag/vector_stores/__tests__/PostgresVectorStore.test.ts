@@ -1,17 +1,19 @@
 /**
- * @fileoverview Unit tests for PostgresVectorStore with fully mocked pg module.
+ * @fileoverview Unit tests for PostgresVectorStore with a caller-supplied pool.
  *
  * These tests verify the SQL generation and parameter handling of every public
- * method WITHOUT requiring a running Postgres instance. The pg module is
- * replaced by vi.mock() stubs that record calls and return canned results.
+ * method without requiring a running Postgres instance. A stub pool records
+ * calls and returns canned results.
  *
  * @module rag/vector_stores/__tests__/PostgresVectorStore.test
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { PostgresVectorStore } from '../PostgresVectorStore.js';
+import type { PostgresVectorStoreConfig } from '../PostgresVectorStore.js';
 
 // ---------------------------------------------------------------------------
-// Mock pg module — must be declared before importing the class under test.
+// Stub pool supplied through the public configuration.
 // ---------------------------------------------------------------------------
 
 /** Captured SQL statements + params from pool.query() calls. */
@@ -47,21 +49,6 @@ const mockPool = {
   end: vi.fn(async () => {}),
 };
 
-vi.mock('pg', () => ({
-  default: {
-    Pool: vi.fn(function () {
-      return mockPool;
-    }),
-  },
-}));
-
-// ---------------------------------------------------------------------------
-// Import class under test after mocks are installed.
-// ---------------------------------------------------------------------------
-
-import { PostgresVectorStore } from '../PostgresVectorStore.js';
-import type { PostgresVectorStoreConfig } from '../PostgresVectorStore.js';
-
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
@@ -70,7 +57,7 @@ function makeConfig(overrides?: Partial<PostgresVectorStoreConfig>): PostgresVec
   return {
     id: 'test-pg',
     type: 'postgres',
-    connectionString: 'postgresql://test:test@localhost:5432/testdb',
+    pool: mockPool,
     poolSize: 2,
     defaultDimension: 4,
     similarityMetric: 'cosine',
@@ -783,7 +770,7 @@ describe('PostgresVectorStore', () => {
   // =========================================================================
 
   describe('scoped retrieval (many tenants in one collection)', () => {
-    const base = { id: 'pg', type: 'postgres' as const, connectionString: 'postgres://test' };
+    const base = { id: 'pg', type: 'postgres' as const, pool: mockPool };
 
     it('runs no DDL when manageSchema is false, and reads no collections table', async () => {
       const store = new PostgresVectorStore({ ...base, manageSchema: false, similarityMetric: 'cosine' });
@@ -1053,7 +1040,7 @@ describe('PostgresVectorStore', () => {
   // =========================================================================
 
   describe('vectors read only when asked for', () => {
-    const base = { id: 'pg', type: 'postgres' as const, connectionString: 'postgres://test', manageSchema: false };
+    const base = { id: 'pg', type: 'postgres' as const, pool: mockPool, manageSchema: false };
     /** One row as pg answers it, with every column any of the statements below can name. */
     const row = {
       id: 'r1', embedding: '[0.5,0.25]', metadata_json: { sourceId: 's1' }, text_content: 'budget review',

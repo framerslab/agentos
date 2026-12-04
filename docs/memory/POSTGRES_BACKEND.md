@@ -73,6 +73,8 @@ const store = new PostgresVectorStore({
 await store.initialize();
 ```
 
+With a `connectionString`, the store owns a shared Postgres storage adapter. `poolSize` limits its connection pool, and `close()` closes it. Initialization requested during a close waits for that close to finish before opening a new connection. Set `tablePrefix` to separate the store's tables in a shared database. A store with an empty prefix logs one warning.
+
 ### Configuration options
 
 | Option | Type | Default | Description |

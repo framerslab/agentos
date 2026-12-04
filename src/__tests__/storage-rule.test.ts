@@ -7,11 +7,6 @@ const rawDrivers = /^(?:pg|better-sqlite3|sql\.js|@prisma\/client)(?:\/|$)/;
 const fileWrites = /^(?:(?:writeFile|appendFile)(?:Sync)?|createWriteStream)$/;
 const filesystemModules = /^(?:node:)?fs(?:\/promises)?$/;
 
-// Remove the exception when the path moves onto the adapter.
-const driverExceptions = new Set([
-  'src/cognition/rag/vector_stores/PostgresVectorStore.ts',
-]);
-
 const fileWriteExceptions = new Set([
   // Persistent files still tracked by the storage audit.
   'src/api/runtime/usageLedger.ts',
@@ -92,7 +87,7 @@ function violationsInSource(path: string, source: string): string[] {
       && filesystemModules.test(loadedModule(node.parent.parent.initializer))) {
       writeName = nameOf(node.propertyName ?? node.name);
     }
-    if (rawDrivers.test(moduleName) && !driverExceptions.has(path)) violations.push(`${path}: ${moduleName}`);
+    if (rawDrivers.test(moduleName)) violations.push(`${path}: ${moduleName}`);
     if (fileWrites.test(writeName) && !fileWriteExceptions.has(path)) violations.push(`${path}: ${writeName}`);
     if ((ts.isIdentifier(node) && node.text === 'indexedDB')
       || (ts.isElementAccessExpression(node) && memberName(node) === 'indexedDB')) {
