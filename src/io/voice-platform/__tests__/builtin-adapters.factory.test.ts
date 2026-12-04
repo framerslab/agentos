@@ -68,7 +68,7 @@ describe('classical scoped adapters', () => {
 });
 
 describe('registered speech adapters in a funded carrier profile', () => {
-  it('plays a recognized turn, fences an interruption and settles the stopped call', async () => {
+  it('plays a recognized turn, fences an interruption and records final attempt usage', async () => {
     const { WebSocketServer } = await import('ws') as unknown as { WebSocketServer: typeof WebSocket.Server };
     const server = new WebSocketServer({ host: '127.0.0.1', port: 0 });
     await once(server, 'listening');
