@@ -3,7 +3,7 @@
  * @module agentos/io/hearing/pieces/wav
  */
 
-import { UnreadableAudioError } from './read.js';
+import { UnreadableAudioError } from './UnreadableAudioError.js';
 
 /** A WAVE recording's rate, channel count and samples, one array per channel. */
 export interface WavPcm {

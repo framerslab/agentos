@@ -82,6 +82,16 @@ describe.skipIf(!inCI && !existsSync(entry))('streaming provider import boundari
       expect(implementations, module).toEqual([]);
     }
   });
+
+  it('keeps built-in adapters and PCM playback independent of codec packages and vendor providers', () => {
+    for (const relative of ['io/voice-platform/adapters/index.js', 'io/voice-pipeline/pullStreamingTTS.js']) {
+      const built = path.join(distRoot, relative);
+      expect(existsSync(built), `${relative} is shipped`).toBe(true);
+      const graph = walk(built, false);
+      expect([...graph.values()].flat(), relative).not.toContain('mediabunny');
+      expect([...graph.keys()].map(fromDist).filter((file) => file.startsWith('io/voice-pipeline/providers/')), relative).toEqual([]);
+    }
+  });
 });
 
 describe.skipIf(!inCI && !existsSync(entry))('the browser entry of the voice pipeline', () => {
