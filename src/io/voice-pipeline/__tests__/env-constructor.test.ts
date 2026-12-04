@@ -242,14 +242,18 @@ describe('cartesia + hume env wiring', () => {
 
 describe('OpenAI Realtime transcription in the voice bundle', () => {
   it('joins the STT chain after the incumbents when OPENAI_API_KEY is set', () => {
+    const importer = vi.fn();
     const { stt } = createVoiceProvidersFromEnv({
       env: { DEEPGRAM_API_KEY: 'dg', ELEVENLABS_API_KEY: 'el', OPENAI_API_KEY: 'op' },
+      importer,
     });
     expect(stt.providers.map((p) => p.providerId)).toEqual([
       'deepgram-streaming',
       'elevenlabs-streaming-stt',
       'openai-realtime-transcription',
     ]);
+    expect(stt.providers.map((provider) => provider.isStreaming)).toEqual([true, true, true]);
+    expect(importer).not.toHaveBeenCalled();
   });
 
   it('builds a voice bundle from OPENAI_API_KEY alone', () => {
@@ -260,6 +264,25 @@ describe('OpenAI Realtime transcription in the voice bundle', () => {
 });
 
 describe('createSttChainFromEnv', () => {
+  it('uses the fallback when a configured local provider is missing a peer', async () => {
+    const session = Object.assign(new EventEmitter(), { close: vi.fn() });
+    const load = vi.fn(async () => ({}));
+    const create = vi.fn(() => ({ providerId: 'local-stt', isStreaming: false, startSession: vi.fn().mockResolvedValue(session) }));
+    const preferred = { id: 'preferred-stt', kind: 'stt' as const, local: true, priority: 5, peers: ['example-peer'], load, create };
+    const fallback = { id: 'fallback-stt', kind: 'stt' as const, local: true, priority: 10, load, create };
+    const importer = vi.fn().mockRejectedValue(new Error('Missing peer'));
+    const { stt } = createSttChainFromEnv({
+      env: {}, importer, registry: new Map([[preferred.id, preferred], [fallback.id, fallback]]),
+    });
+
+    expect(importer).not.toHaveBeenCalled();
+    await expect(stt.startSession()).resolves.toBe(session);
+    expect(importer).toHaveBeenCalledExactlyOnceWith('example-peer');
+    expect(load).toHaveBeenCalledOnce();
+    expect(create).toHaveBeenCalledOnce();
+    await session.close();
+  });
+
   it('returns a synchronous local chain and shares and retries the first provider load', async () => {
     const sessions = [new EventEmitter(), new EventEmitter()].map((session) => Object.assign(session, { close: vi.fn() }));
     const startSession = vi.fn().mockResolvedValueOnce(sessions[0]).mockResolvedValueOnce(sessions[1]);
