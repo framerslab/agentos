@@ -1,4 +1,5 @@
 import type { ITool, ToolExecutionResult, ToolExecutionContext, JSONSchemaObject } from '../../../../core/tools/ITool.js';
+import type { KeyValueStore } from '@framers/sql-storage-adapter/kv';
 import type { MarkdownWorkingMemory } from './MarkdownWorkingMemory.js';
 
 interface UpdateInput {
@@ -37,10 +38,10 @@ export class UpdateWorkingMemoryTool implements ITool<UpdateInput, UpdateOutput>
     required: ['content'],
   };
 
-  constructor(private readonly memory: MarkdownWorkingMemory) {}
+  constructor(private readonly memory: MarkdownWorkingMemory<string | KeyValueStore>) {}
 
   async execute(args: UpdateInput, _context: ToolExecutionContext): Promise<ToolExecutionResult<UpdateOutput>> {
-    const result = this.memory.write(args.content);
+    const result = await this.memory.write(args.content);
     if (!result.success) {
       return { success: false, error: result.error ?? 'Failed to write working memory' };
     }

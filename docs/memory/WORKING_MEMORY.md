@@ -1,10 +1,23 @@
 # Persistent Markdown Working Memory
 
-> A human-readable `.md` file that persists across conversations — inspired by Mastra's agent notepad pattern. Complements the [Baddeley cognitive working memory](https://github.com/framerslab/agentos/blob/master/src/cognition/memory/core/working/CognitiveWorkingMemory.ts) with durable, editable state.
+> Human-readable Markdown that persists across conversations. Complements the [Baddeley cognitive working memory](https://github.com/framerslab/agentos/blob/master/src/cognition/memory/core/working/CognitiveWorkingMemory.ts) with durable, editable state.
 
-Implementation lives at [`src/cognition/memory/core/working/`](https://github.com/framerslab/agentos/tree/master/src/cognition/memory/core/working): [`MarkdownWorkingMemory`](https://github.com/framerslab/agentos/blob/master/src/cognition/memory/core/working/MarkdownWorkingMemory.ts) owns the file, [`ReadWorkingMemoryTool`](https://github.com/framerslab/agentos/blob/master/src/cognition/memory/core/working/ReadWorkingMemoryTool.ts) and [`UpdateWorkingMemoryTool`](https://github.com/framerslab/agentos/blob/master/src/cognition/memory/core/working/UpdateWorkingMemoryTool.ts) expose it as agent tools, and [`MemoryPromptAssembler`](https://github.com/framerslab/agentos/blob/master/src/cognition/memory/core/prompt/MemoryPromptAssembler.ts) puts its contents into the memory section of each prompt under a `## Persistent Memory` heading.
+Implementation lives at [`src/cognition/memory/core/working/`](https://github.com/framerslab/agentos/tree/master/src/cognition/memory/core/working): [`MarkdownWorkingMemory`](https://github.com/framerslab/agentos/blob/master/src/cognition/memory/core/working/MarkdownWorkingMemory.ts) owns the Markdown value, [`ReadWorkingMemoryTool`](https://github.com/framerslab/agentos/blob/master/src/cognition/memory/core/working/ReadWorkingMemoryTool.ts) and [`UpdateWorkingMemoryTool`](https://github.com/framerslab/agentos/blob/master/src/cognition/memory/core/working/UpdateWorkingMemoryTool.ts) expose it as agent tools, and [`MemoryPromptAssembler`](https://github.com/framerslab/agentos/blob/master/src/cognition/memory/core/prompt/MemoryPromptAssembler.ts) puts its contents into the memory section of each prompt under a `## Persistent Memory` heading.
 
 ---
+
+For SQL persistence, pass a key-value store from `@framers/sql-storage-adapter/kv` and a key.
+
+```typescript
+import { createSqlKeyValueStore } from '@framers/sql-storage-adapter/kv';
+import { MarkdownWorkingMemory } from '@framers/agentos/memory';
+
+const store = await createSqlKeyValueStore(adapter, { table: 'agentos_working_memory' });
+const notes = new MarkdownWorkingMemory(store, 'agent/aria');
+const text = await notes.read();
+```
+
+The key holds the complete Markdown string. An absent key reads as the template without creating a row. Writes replace the value and apply the same token limit as file-backed working memory. `await notes.importMarkdown(path)` copies a file into the store. `await notes.exportMarkdown(path)` writes a copy to a new file. Both working-memory tools accept this instance. Pass it as `persistentMemory` to `CognitiveMemoryManager` to use the stored text in prompts. The deprecated file constructor keeps synchronous reads and writes.
 
 ## Overview
 
