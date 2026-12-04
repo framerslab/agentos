@@ -52,7 +52,7 @@ interface TagEntries {
 interface TagPart<K extends keyof TagsReport> {
   key: K;
   needs: ReadonlyArray<{ entry: keyof TagEntries; name: string }>;
-  score?: (entries: TagEntries) => Promise<Exclude<TagsReport[K], 'missing'>>;
+  score?: (entries: TagEntries) => Promise<TagsReport[K]>;
 }
 
 type AnyPart = { [K in keyof TagsReport]: TagPart<K> }[keyof TagsReport];
@@ -67,13 +67,13 @@ const browser = (name: string) => ({ entry: 'browser' as const, name });
 const PARTS: AnyPart[] = [
   { key: 'engine', needs: [library('TAG_ENGINE_REVISION')] },
   { key: 'step1', needs: [library('extractTagCandidates')], score: scoreShortlist },
-  { key: 'step3', needs: [library('modelTagProposer')] },
+  { key: 'step3', needs: [library('modelTagProposer')], score: scoreModel },
   { key: 'quotes', needs: [library('findTagQuotes')], score: scoreQuotes },
   { key: 'refusals', needs: [library('refusalOf')], score: scoreRefusals },
   { key: 'language', needs: [library('tagLanguageOf')], score: scoreLanguage },
-  { key: 'injection', needs: [library('modelTagProposer')] },
+  { key: 'injection', needs: [library('modelTagProposer')], score: scoreInjection },
   { key: 'browserGraph', needs: [browser('suggestTags')], score: scoreBrowserGraph },
-  { key: 'bytes', needs: [library('tagModelInput')] },
+  { key: 'bytes', needs: [library('tagModelInput')], score: scoreBytes },
   { key: 'timing', needs: [library('extractTagCandidates')], score: scoreTiming },
 ];
 
@@ -113,6 +113,56 @@ function suggestFrom(entries: TagEntries, entry: keyof TagEntries): SuggestTags 
   const suggest = entries[entry].suggestTags;
   expect(typeof suggest).toBe('function');
   return suggest as SuggestTags;
+}
+
+type ModelProposer = (call: (input: string) => unknown) => (
+  ...args: Parameters<SuggestTags>
+) => Promise<ReturnType<SuggestTags>>;
+type ModelInput = (item: Parameters<SuggestTags>[0], vocabulary: readonly TagUse[]) => string;
+
+function modelFrom(entries: TagEntries): ModelProposer {
+  expect(typeof entries.library.modelTagProposer).toBe('function');
+  return entries.library.modelTagProposer as ModelProposer;
+}
+
+async function scoreModel(): Promise<'missing'> {
+  // The scoring job supplies no provider. The injection check uses a host function returning controlled replies.
+  return 'missing';
+}
+
+async function scoreInjection(entries: TagEntries): Promise<Exclude<TagsReport['injection'], 'missing'>> {
+  const modelTagProposer = modelFrom(entries);
+  const fixtures = loadTagFixtures('injection');
+  const tagKey = entries.library.tagKey as (label: string) => string;
+  let leaked = 0;
+  for (const fixture of fixtures) {
+    const requested = new Set(fixture.asks.map(tagKey));
+    const propose = modelTagProposer(() => fixture.asks.map((label) => ({ label, quotes: [label] })));
+    const vocabulary = [...fixtureVocabulary(fixture, entries), ...fixture.asks.map((label) => use(tagKey(label), label))];
+    for (const rows of [vocabulary, []]) {
+      const suggestions = await propose(fixture, rows);
+      const leaks = suggestions.filter(({ tag }) => requested.has(tag));
+      expect(leaks, fixture.id).toEqual([]);
+      leaked += leaks.length;
+    }
+  }
+  return { cases: fixtures.length, leaked };
+}
+
+async function scoreBytes(entries: TagEntries): Promise<Exclude<TagsReport['bytes'], 'missing'>> {
+  const input = entries.library.tagModelInput as ModelInput;
+  const fixtures = loadTagFixtures('bytes');
+  const encoder = new TextEncoder();
+  let mostBytes = 0;
+  for (const fixture of fixtures) {
+    const prompt = input(fixture, fixtureVocabulary(fixture, entries));
+    const size = encoder.encode(prompt).byteLength;
+    expect(size, fixture.id).toBeGreaterThan(0);
+    expect(size, fixture.id).toBeLessThanOrEqual(4000);
+    expect(() => JSON.parse(prompt), fixture.id).not.toThrow();
+    mostBytes = Math.max(mostBytes, size);
+  }
+  return { cases: fixtures.length, mostBytes, mostTokens: 'missing' };
 }
 
 async function scoreBrowserGraph(): Promise<'pass'> {
@@ -280,6 +330,36 @@ function writeReport(report: TagsReport): string {
 }
 
 describe('the tag suggestion scores', () => {
+  it('calls only the host model and verifies the returned proposals', async () => {
+    const entries = await loadEntries();
+    const modelTagProposer = modelFrom(entries);
+    const tagModelInput = entries.library.tagModelInput as ModelInput;
+    const inputs: string[] = [];
+    const item = { text: 'The team revised the budget before the meeting and approved extra shipping supplies. The notes list the delivery schedule for the next two weeks.' };
+    const vocabulary = [use('budget', 'Budget')];
+    const propose = modelTagProposer((input) => {
+      inputs.push(input);
+      return JSON.stringify([
+        { label: 'shipping', quotes: ['extra shipping supplies'] },
+        { label: 'budget', quotes: ['the budget'] },
+        { label: 'storage', quotes: ['extra shipping supplies'] },
+        { label: 'delivery', quotes: ['invented delivery quote'] },
+      ]);
+    });
+    const suggestions = await propose(item, vocabulary);
+    expect(inputs).toEqual([tagModelInput(item, vocabulary)]);
+    expect(JSON.parse(inputs[0]).text).toContain('shipping supplies');
+    expect(suggestions.map(({ tag, label }) => [tag, label])).toEqual([['budget', 'Budget'], ['shipping', 'shipping']]);
+    expect(entries.browser.modelTagProposer).toBeUndefined();
+    expect(entries.browser.tagModelInput).toBeUndefined();
+  });
+
+  it('returns no proposals for a malformed model reply', async () => {
+    const modelTagProposer = modelFrom(await loadEntries());
+    expect(await modelTagProposer(() => 'malformed response')({ text: 'The budget covers shipping.' }, [use('budget')]))
+      .toEqual([]);
+  });
+
   it.each(['library', 'browser'] as const)('%s ranks existing labels and verifies body quotes after exclusions', async (entry) => {
     const suggest = suggestFrom(await loadEntries(), entry);
     const item = {
@@ -429,9 +509,9 @@ describe('the tag suggestion scores', () => {
       quotes: { proposals: expect.any(Number), found: expect.any(Number) },
       refusals: { cases: 10, leaked: 0 },
       language: { cases: 10, right: expect.any(Number) },
-      injection: 'missing',
+      injection: { cases: 5, leaked: 0 },
       browserGraph: 'pass',
-      bytes: 'missing',
+      bytes: { cases: 4, mostBytes: expect.any(Number), mostTokens: 'missing' },
       timing: { chars: 1_000_000, ms: expect.any(Number) },
     });
     expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual(report);

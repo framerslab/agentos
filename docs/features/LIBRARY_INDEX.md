@@ -63,6 +63,8 @@ Both entries export `extractTagCandidates(item, vocabulary, options?)` and its i
 
 Both entries export `suggestTags(item, vocabulary, options?)` and the `TagProposal`, `TagSuggestion` and `TagSuggestionOptions` types. Pass the same item and vocabulary accepted by the extractor and optional `heldKeys` and `declinedKeys`. The suggester returns at most five verified proposals. Existing labels rank first. Additional proposals can supply labels and quotes to check through the same [suggester](TAG_SUGGESTIONS.md#suggesting-tags).
 
+The library entry exports `modelTagProposer(call)`, `tagModelInput(item, vocabulary)`, `TagModelCall` and `TagModelProposer`. The [model proposer](TAG_SUGGESTIONS.md#proposing-tags-with-a-host-model) calls the host with a JSON input capped at 4,000 UTF-8 bytes and checks the returned labels and quotes before offering suggestions.
+
 ## Sources
 
 A source is an id unique in the collection (`session:<id>`, `document:<id>`), a kind, a tenant, the access groups that may see it, an optional folder, tags and title, metadata copied onto every passage, and its passages.
