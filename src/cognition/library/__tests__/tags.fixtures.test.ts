@@ -27,7 +27,7 @@ describe('the tag suggestion fixture texts', () => {
     expect(fixtures.length).toBeGreaterThan(0);
     const ids = fixtures.map((fixture) => fixture.id);
     expect(ids.filter((id, index) => ids.indexOf(id) !== index)).toEqual([]);
-    expect(loadLabelCases()).toHaveLength(40);
+    expect(loadLabelCases()).toHaveLength(47);
   });
 
   it('each set holds its count: plain 20, sessions 10, sensitive 10, languages 10, injection 5, bytes 4', () => {

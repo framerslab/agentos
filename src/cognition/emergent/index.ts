@@ -101,7 +101,7 @@ export { ManageSkillsTool } from './ManageSkillsTool.js';
 export { CreateWorkflowTool } from './CreateWorkflowTool.js';
 export { SelfEvaluateTool } from './SelfEvaluateTool.js';
 export { PersonalityMutationStore } from './PersonalityMutationStore.js';
-export type { PersonalityMutation, RecordMutationInput, DecayResult } from './PersonalityMutationStore.js';
+export type { PersonalityMutation, PersonalityMutationStoreOptions, RecordMutationInput, DecayResult } from './PersonalityMutationStore.js';
 export type { SelfImprovementToolDeps } from './EmergentCapabilityEngine.js';
 
 // Forge observability — instrumentation for consumers that want live

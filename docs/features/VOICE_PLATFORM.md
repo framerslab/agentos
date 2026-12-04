@@ -4,6 +4,11 @@ The voice platform module manages a scoped spoken call over the existing voice p
 
 ## Entry points
 
+| Import | Use |
+| --- | --- |
+| `@framers/agentos/io/voice-platform` | Node runtime with scoped session creation, call and credential management, WebSocket admission, and in-memory and SQL stores. |
+| `@framers/agentos/io/voice-platform/contracts` | Browser-safe request and event schemas, inferred types, and the OpenAPI builder. |
+
 `VoiceSessionFactory.startSession(request)` prepares one reserved call from its immutable `VoiceAgent` revision and `VoiceScopeContext`. Preparation validates provider manifests and policy and acquires scope and host capacity. It makes no model request. Authenticated transport admission starts the pipeline. Repeated preparation of the same call shares its operation; changing the captured request is refused.
 
 The lightweight `agent()` exposes the scoped factory through `voiceSession()` when constructed with `voice: { enabled: true, session: { factory, agent: revision } }`. Its request has the factory request's `scope`, `funding` and `slot`. The configured revision is supplied internally. For a direct session on a host-supplied transport, see [Voice sessions](VOICE_SESSION.md). Ordinary text methods do not start audio, and the full runtime's voice flag remains deferred. GMI refuses this configured-session option.

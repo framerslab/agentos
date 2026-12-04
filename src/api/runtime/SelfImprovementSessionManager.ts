@@ -359,14 +359,16 @@ export class SelfImprovementSessionManager {
    *
    * @param storageAdapter - Optional storage adapter for the personality mutation store.
    * @param accessors      - Lazy runtime service accessors.
+   * @param personalityTablePrefix - Prefix for the persistent mutation and decay guard tables.
    * @returns Assembled `SelfImprovementToolDeps`, or `undefined` when no
    *          storage adapter or accessors are available.
    */
   public buildToolDeps(
     storageAdapter: StorageAdapter | undefined,
     accessors: SelfImprovementRuntimeAccessors,
+    personalityTablePrefix?: string,
   ): SelfImprovementToolDeps {
-    const mutationStore = storageAdapter ? new PersonalityMutationStore(storageAdapter) : undefined;
+    const mutationStore = storageAdapter ? new PersonalityMutationStore(storageAdapter, { tablePrefix: personalityTablePrefix }) : undefined;
 
     return {
       // --- Personality (HEXACO) ---

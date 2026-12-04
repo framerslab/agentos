@@ -18,9 +18,11 @@ import { uuidv4 } from '../utils/uuid.js';
 import { GMIError, GMIErrorCode } from '../utils/errors.js';
 import { createLogger } from '../logging/index.js';
 import type { StorageAdapter } from '@framers/sql-storage-adapter';
+import { initializeStorageTables } from '../storage/tableInitialization.js';
 import {
   ConversationTableConflictError,
   conversationTableNames,
+  resolveConversationTablePrefix,
   ensureConversationTables,
   isPostgresAdapter,
   type ConversationTableNames,
@@ -65,8 +67,9 @@ export interface ConversationManagerConfig {
   appendOnlyPersistence?: boolean;
   /**
    * A prefix for the names of the two tables conversations are persisted in: `<prefix>conversations` and
-   * `<prefix>conversation_messages`, and their indexes. Unset or empty keeps `conversations` and
-   * `conversation_messages`. Set one where the storage adapter holds another component's table of either name: a
+   * `<prefix>conversation_messages`, and their indexes. An empty prefix selects the unprefixed tables. Omit the
+   * option to detect an existing `agentos_` table or use the unprefixed names. Set it explicitly if both exist.
+   * Set one where the storage adapter holds another component's table of either name: a
    * memory Brain on the same database makes a `conversations` table of its own, with other columns, and
    * `SqlStorageAdapter` makes one too. Letters, digits and underscores, starting with a letter or an underscore, at
    * most 32 characters (`'agentos_'`, for one). Changing it on a database that holds conversations leaves them in the
@@ -153,6 +156,7 @@ export class ConversationManager {
    * used by ConversationContext instances for features like summarization.
    * @param {StorageAdapter} [storageAdapter] - Optional storage adapter for database persistence.
    * Required if `config.persistenceEnabled` is true.
+   * @param schema - The unwrapped adapter for schema coordination and a check of the chosen names before creation.
    * @returns {Promise<void>} A promise that resolves when initialization is complete.
    * @throws {GMIError} If configuration is invalid or dependencies are missing when required:
    * `CONFIGURATION_ERROR` (`SYS_CONFIGURATION_ERROR`) for a `tablePrefix` that is not a plain name, or for a table of
@@ -162,7 +166,8 @@ export class ConversationManager {
   public async initialize(
     config: ConversationManagerConfig,
     utilityAIService?: IUtilityAI,
-    storageAdapter?: StorageAdapter
+    storageAdapter?: StorageAdapter,
+    schema?: { adapter: StorageAdapter; beforeCreate?: (tables: ConversationTableNames) => void },
   ): Promise<void> {
     if (this.initialized) {
       console.warn(`ConversationManager (ID: ${this.managerId}) already initialized. Consider if re-initialization is intended and its effects on state.`);
@@ -193,8 +198,16 @@ export class ConversationManager {
 
     // Initialize schema if persistence is enabled
     if (this.config.persistenceEnabled && this.storageAdapter) {
+      const adapter = this.storageAdapter;
       try {
-        const { addedColumns, widenedColumns } = await ensureConversationTables(this.storageAdapter, this.tables);
+        const { addedColumns, widenedColumns } = await initializeStorageTables(schema?.adapter ?? adapter, async () => {
+          if (config.tablePrefix == null) {
+            this.config.tablePrefix = await resolveConversationTablePrefix(adapter);
+            this.tables = conversationTableNames(this.config.tablePrefix);
+          }
+          schema?.beforeCreate?.(this.tables);
+          return ensureConversationTables(adapter, this.tables);
+        });
         if (addedColumns.length > 0 || widenedColumns > 0) {
           createLogger('ConversationManager').info('Brought the conversation tables up to date', {
             addedColumns: addedColumns.join(','),
@@ -203,6 +216,7 @@ export class ConversationManager {
         }
         console.log(`ConversationManager (ID: ${this.managerId}): Schema initialized.`);
       } catch (error: any) {
+        if (error instanceof GMIError && error.code === GMIErrorCode.CONFIGURATION_ERROR) throw error;
         if (error instanceof ConversationTableConflictError) {
           throw new GMIError(error.message, GMIErrorCode.CONFIGURATION_ERROR, { table: error.table });
         }

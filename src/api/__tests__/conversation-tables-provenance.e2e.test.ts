@@ -36,6 +36,7 @@ import { resolveStorageAdapter, type StorageAdapter } from '@framers/sql-storage
 import { AgentOS } from '../AgentOS';
 import { createAgentOSConfig } from '../../core/config/AgentOSConfig';
 import { MessageRole } from '../../core/conversation/ConversationMessage';
+import { conversationTableNames, ensureConversationTables } from '../../core/conversation/conversationTables';
 import { GMIErrorCode } from '../../core/utils/errors';
 import { createProvenancePack } from '../../extensions/packs/provenance-pack';
 import { profiles } from '../../safety/provenance/config/PolicyProfiles';
@@ -68,10 +69,15 @@ const sealed = (protectedTables?: string[]): ProvenanceSystemConfig =>
   });
 
 /** The full runtime on a fresh SQLite file, with the provenance pack on it and the conversations append-only. */
-async function bootSealed(policy: ProvenanceSystemConfig, tablePrefix?: string): Promise<AgentOS> {
+async function bootSealed(
+  policy: ProvenanceSystemConfig,
+  tablePrefix?: string | null,
+  seedPrefixedTables = false,
+): Promise<AgentOS> {
   dir = fs.mkdtempSync(path.join(os.tmpdir(), 'conversation-provenance-e2e-'));
   const db = await resolveStorageAdapter({ filePath: path.join(dir, 'one.sqlite'), priority: ['better-sqlite3', 'sqljs'], quiet: true });
   adapter = db;
+  if (seedPrefixedTables) await ensureConversationTables(db, conversationTableNames('agentos_'));
   const base = await createAgentOSConfig();
   booted = await AgentOS.create({
     modelProviderManagerConfig: { providers: [{ providerId: 'openai', enabled: true, isDefault: true, config: { apiKey: 'test' } }] },
@@ -98,6 +104,13 @@ describe("a sealed provenance policy and the runtime's conversation tables under
     vi.spyOn(console, 'log').mockImplementation(() => undefined);
     vi.spyOn(console, 'error').mockImplementation(() => undefined);
     await expect(bootSealed(sealed(), 'agentos_')).rejects.toMatchObject({
+      code: GMIErrorCode.CONFIGURATION_ERROR,
+      message: expect.stringMatching(/agentos_conversations, agentos_conversation_messages[\s\S]*protectedTables/),
+    });
+  });
+
+  it.each([undefined, null])('checks provenance on detected conversation tables with prefix %s', async (tablePrefix) => {
+    await expect(bootSealed(sealed(), tablePrefix, true)).rejects.toMatchObject({
       code: GMIErrorCode.CONFIGURATION_ERROR,
       message: expect.stringMatching(/agentos_conversations, agentos_conversation_messages[\s\S]*protectedTables/),
     });
