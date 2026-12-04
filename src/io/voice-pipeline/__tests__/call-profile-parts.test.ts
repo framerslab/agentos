@@ -57,6 +57,31 @@ describe('call-profile parts', () => {
     } finally { session.close(); }
   });
 
+  it('reports final recognition usage when replaced sockets finish closing', async () => {
+    let connectionIndex = 0;
+    const provider = scopeStreamingSTT({ providerId: 'fixture', isStreaming: true, async startSession() {
+      const index = ++connectionIndex;
+      const native = Object.assign(new EventEmitter(), {
+        pushAudio() {}, flush: async () => {}, close() {
+          queueMicrotask(() => {
+            native.emit('usage', { providerId: 'fixture', connectionIndex: index, audioSeconds: index, final: true });
+            native.emit('close');
+          });
+        },
+      });
+      return native;
+    } });
+    const recognizer = await provider.startSession({ call: first });
+    const usage = vi.fn();
+    recognizer.on('usage', usage);
+    await recognizer.reset(second);
+    recognizer.close();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(usage.mock.calls.map(([event]) => [event.connectionIndex, event.audioSeconds, event.final])).toEqual([
+      [1, 1, true], [2, 2, true],
+    ]);
+  });
+
   it.each(['completed', 'cancelled'] as const)('emits final %s usage from admitted text and generated samples', async (status) => {
     const native: StreamingTTSSession = Object.assign(new EventEmitter(), {
       pushTokens(text: string) { native.emit('audio', { audio: Buffer.alloc(640), format: 'pcm', sampleRate: 16000, durationMs: 20, text }); },

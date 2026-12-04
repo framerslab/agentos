@@ -2,7 +2,7 @@ import { EventEmitter } from 'node:events';
 import {
   copyAudioIdentity, sameVoiceGeneration,
   type AudioFrame, type AudioIdentity, type IStreamingSTT, type ScopedAudioFrame,
-  type ScopedStreamingSTTSession, type StreamingSTTConfig, type StreamingSTTSession, type TranscriptEvent,
+  type ScopedStreamingSTTSession, type StreamingSTTConfig, type StreamingSTTSession, type StreamingSTTUsageEvent, type TranscriptEvent,
 } from './types.js';
 
 /** Recognition provider whose sessions expose the scoped input contract. */
@@ -75,7 +75,7 @@ class ScopedRecognition extends EventEmitter implements ScopedStreamingSTTSessio
       entry.ended = true;
       this.emit('close');
     };
-    const forward = new Map(['speech_start', 'speech_end', 'usage', 'stt:gap'].map((name) => [name, (...args: unknown[]) => {
+    const forward = new Map(['speech_start', 'speech_end', 'stt:gap'].map((name) => [name, (...args: unknown[]) => {
       if (this.active === entry) this.emit(name, ...args);
     }] as const));
     const entry = { native, identity, ended: false, detach: () => {
@@ -89,6 +89,10 @@ class ScopedRecognition extends EventEmitter implements ScopedStreamingSTTSessio
     native.on('transcript', transcript);
     native.on('error', error);
     native.on('close', close);
+    // A replaced stream can report its last metered work as its socket closes.
+    const usage = (event: StreamingSTTUsageEvent) => this.emit('usage', event);
+    native.on('usage', usage);
+    native.once('close', () => native.off('usage', usage));
     for (const [name, listener] of forward) native.on(name, listener);
   }
 
