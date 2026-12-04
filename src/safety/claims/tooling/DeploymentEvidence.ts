@@ -255,8 +255,9 @@ function checkedChain<R extends Receipt>(input: readonly SignedReceipt<R>[], sch
     const result = verifyAndRead(envelope, keys);
     if (!result.ok || result.signed.receipt.schema !== schema) throw new Error('receipt_signature');
     const signed = result.signed as SignedReceipt<R>;
+    if (!select(signed.receipt)) continue;
     if (!result.bound) unboundSigners.add(signed.keyId);
-    if (select(signed.receipt)) selected.push(signed);
+    selected.push(signed);
   }
   return { receipts: orderedReceiptChain(selected).map(({ receipt }) => receipt), unboundSigners };
 }

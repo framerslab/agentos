@@ -133,6 +133,9 @@ describe('deployment evidence', () => {
 
     it('verifies a valid chain with plain and with bound keys', async () => {
       const valid = { service: 'web', pointer: 'ready', promotions: realPromotions, deployments: realDeployments, observed: { service: 'web', commit: sha('b'), configurationDigest: 'g' } };
+      // The follower key signing a promotion of another pointer leaves this pointer's chain to CI alone.
+      const otherPointer = signReceipt({ ...promotion(sha('c'), '2026-01-01T00:00:00Z', null), pointer: 'other' }, 'box-1', box.priv);
+      expect(matchDeploymentChain({ ...valid, promotions: [...realPromotions, otherPointer], keys })).toMatchObject({ kind: 'serving_target', promotion: receiptDigest(p2) });
       for (const pinned of [keys, bound] as ReceiptKeys[]) {
         expect(matchDeploymentChain({ ...valid, keys: pinned })).toMatchObject({ kind: 'serving_target', promotion: receiptDigest(p2) });
         const adapter = deploymentAdapter(pinned, { service: 'web', pointer: 'ready', observed: valid.observed, promotionHead: receiptDigest(p2), deploymentHead: receiptDigest(d2) });
