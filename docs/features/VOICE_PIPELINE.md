@@ -151,7 +151,7 @@ Pass `{ kind: 'stt' }` or `{ kind: 'tts' }` to select a local provider. Host row
 
 Providers supplied by a catalogue pack use `context.extensionManager` to load the pack and find its streaming registration. If selection fails, `VoiceProviderUnavailableError.install` lists missing configuration and dependency names. The [speech provider table](./SPEECH_PROVIDERS.md#provider-table) lists the core and pack entries.
 
-`createVoiceProvidersFromEnv()` and `createSttChainFromEnv()` return their chains synchronously. Their provider IDs, priorities and capabilities are available on construction. A provider implementation loads when a session first opens or the host explicitly calls its health check. Concurrent requests share the load for that configured provider. A failed load can be retried. The builders can include host-registered local rows through the `registry` option.
+`createVoiceProvidersFromEnv()` and `createSttChainFromEnv()` return their chains synchronously. Their provider IDs, priorities and capabilities are available on construction. A provider checks its declared peers and loads its implementation when a session first opens or the host explicitly calls its health check. Concurrent requests share the load for that configured provider. A failed load can be retried. The builders can include host-registered local rows through the `registry` option.
 
 ## Components
 
