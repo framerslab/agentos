@@ -421,13 +421,15 @@ describe('the write barrier of a SQLite store', () => {
   if (PASS === 'native') {
     it(gateTitle('B6', 'leases through hard links to one native SQLite file share a write barrier'), async () => {
       const { adapter, file } = await sqlite();
-      await adapter.exec('CREATE TABLE proof_file (value TEXT)');
+      const first = await lease(adapter);
+      // Finish the first connection's WAL work before the alias opens with its own sidecar paths.
+      await flush(adapter);
+      await adapter.exec('PRAGMA journal_mode = DELETE');
       const alias = path.join(path.dirname(file), 'alias.sqlite');
       fs.linkSync(file, alias);
       const linked = await resolveStorageAdapter({ filePath: alias, priority: ['better-sqlite3'], quiet: true });
       adapters.push(linked);
       assertBackend(linked);
-      const first = await lease(adapter);
       const second = await lease(linked);
 
       let release!: () => void;
