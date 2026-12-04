@@ -2,6 +2,8 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import pino from 'pino';
+import { resetLoggerFactory, setLogger } from '../../../../core/logging/loggerFactory.js';
 import { attachMemoryWiki } from '../attachMemoryWiki.js';
 import { Memory } from '../facade/Memory.js';
 import { ReadMemoryPageTool } from '../tools/ReadMemoryPageTool.js';
@@ -269,7 +271,8 @@ describe('a compile goes on past a page the file system will not take', () => {
       selfImprove: false,
       decay: false,
     });
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const logged: Array<Record<string, unknown>> = [];
+    setLogger(pino({ level: 'debug', base: undefined }, { write(line: string) { logged.push(JSON.parse(line)); } }));
     try {
       // A folder where the catalog, index.md, goes: the attach cannot refresh it, and a subject's page needs none.
       fs.rmSync(path.join(memoryDir, 'index.md'));
@@ -297,11 +300,12 @@ describe('a compile goes on past a page the file system will not take', () => {
       // The operator's own page is indexed under the operator's key.
       const operator = await memory.recentTraces(0, { limit: 50, scope: 'conversation', scopeId: conversationScopeKey('a1', { kind: 'operator' }) });
       expect(operator.some((t) => t.tags.includes('page:page') && t.content.includes('Inside the wiki.'))).toBe(true);
-      // The attach went on past an index.md it could not refresh, and said so once.
-      const refused = warn.mock.calls.map((call) => String(call[0])).filter((line) => line.includes('index.md could not be refreshed'));
-      expect(refused).toHaveLength(1);
+      // The attach went on past an index.md it could not refresh, and said so once, with no path or page id.
+      const skipped = logged.filter((line) => line.event === 'memory.wiki_step_skipped');
+      expect(skipped).toEqual([expect.objectContaining({ step: 'index' })]);
+      expect(JSON.stringify(skipped)).not.toContain(memoryDir);
     } finally {
-      warn.mockRestore();
+      resetLoggerFactory();
       await memory.close();
     }
   });

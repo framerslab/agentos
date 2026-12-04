@@ -1434,12 +1434,13 @@ describe.each(runtimes)('pages through the tool, on the whole path, on %s', (_na
   });
 
   it('a user reads their own page through the tool, and another user gets not-found', async () => {
-    // The page is compiled from alice's own turn, on close.
+    // The page is compiled from alice's own turn, on close, into the page of the day the turn was stored.
+    const page = dailyPage();
     const first = await openedWith(runtime, [reply.text('Hello.'), reply.text(OWL_PAGE)]);
     await say(first.a, ALICE, 'My owl is named Wexford.');
     await first.a.close();
 
-    const { a, s } = await openedWith(runtime, [...readsPage({ id: 'concepts/notes' }, 'c1'), ...readsPage({ id: 'concepts/notes' }, 'c2')]);
+    const { a, s } = await openedWith(runtime, [...readsPage({ id: page }, 'c1'), ...readsPage({ id: page }, 'c2')]);
     try {
       await say(a, ALICE, 'Open my notes.');
       expect(toolAnswerIn(lastCall(s))).toContain(OWL_PAGE);

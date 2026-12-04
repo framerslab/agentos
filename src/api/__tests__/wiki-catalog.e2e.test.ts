@@ -4,7 +4,6 @@ import * as path from 'node:path';
 import pino from 'pino';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { conversationScopeKey } from '../../cognition/memory/retrieval/store/conversationScopeKey.js';
-import type { WikiPage } from '../../cognition/substrate/memory/wiki/types.js';
 import { resetLoggerFactory, setLogger } from '../../core/logging/loggerFactory.js';
 import { globalLLMProviderHealth } from '../../core/safety/LLMProviderHealthRegistry.js';
 import { souledAgent, type SouledAgent, type SouledAgentOptions } from '../souledAgent.js';
@@ -95,7 +94,10 @@ describe('the wiki page catalog', () => {
     await agent.session('first-session', { userId: 'subject-1' }).send('Hello.');
     const text = JSON.stringify(calls.seen[0].messages);
     expect(text).not.toContain('notes/tea');
-    expect(text).not.toContain('<memory_recall>');
+    // The system prompt's line that explains the block names its tag; no message carries a block.
+    expect(calls.seen[0].messages.filter(({ content }) =>
+      typeof content === 'string' && content.startsWith('<memory_recall>'))).toEqual([]);
+    expect(text).not.toContain('<memory_recall>{');
   });
 
   it('cuts a limited catalog by whole entries and reports the count', async () => {
@@ -207,10 +209,7 @@ describe('daily wiki pages', () => {
 
 it('refuses host row writes when the folder owns the operator pages', async () => {
   const { agent } = await open({ runtime: 'legacy' });
-  const memory = agent.memory! as typeof agent.memory & {
-    writeOperatorPage(agentId: string, page: WikiPage): Promise<void>;
-  };
-  await expect(Promise.resolve().then(() => memory.writeOperatorPage(AGENT_ID, {
+  await expect(agent.memory!.writeOperatorPage(AGENT_ID, {
     id: 'notes/operator-fixture',
     type: 'concept',
     summary: 'Fixture summary',
@@ -218,7 +217,8 @@ it('refuses host row writes when the folder owns the operator pages', async () =
     updated: '',
     sources: [],
     links: [],
-  }))).rejects.toMatchObject({ code: 'WIKI_STORE_INVALID' });
+  })).rejects.toMatchObject({ code: 'WIKI_STORE_INVALID' });
+  expect(await agent.memory!.listPageRows(operatorKey)).toEqual([]);
 });
 
 it('reserves the page ID of the migrated operator notes', async () => {

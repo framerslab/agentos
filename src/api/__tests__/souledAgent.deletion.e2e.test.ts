@@ -1182,6 +1182,8 @@ describe.each(RUNTIMES)('with %s', (_name, runtime) => {
 
     it('rebuilds a page from the traces that survive, in one model call', async () => {
       vi.useFakeTimers({ toFake: ['Date'] });
+      // Both turns fall on one UTC day, so they compile into one daily page whatever time the suite runs.
+      at(Date.UTC(2026, 0, 10, 1));
       const start = Date.now();
       const { a, s } = await open({ retention: { traces: { days: 1 }, pages: 'rebuild' } });
       await turn(a, 's1', 'alice', 'My canary is LARK-7.');

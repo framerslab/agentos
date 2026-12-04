@@ -99,8 +99,13 @@ describe.each(RUNTIMES)('with %s', (_name, runtime) => {
       const system = provider.seen[0]?.messages.find((message) => message.role === 'system')?.content;
       const store = path.join(dir, 'memory', '.store');
       const files = fs.readdirSync(store).sort();
+      // The catalog rides in the turn's memory block: the system prompt holds the folder's text and no index section.
+      expect(String(system)).toContain('You are Aria.');
+      expect(String(system)).toContain('Use short sentences.');
+      expect(String(system)).not.toContain('Long-Term Memory (index)');
+      expect(JSON.stringify(provider.seen[0]?.messages.filter((message) => message.role !== 'system'))).toContain('notes/tea');
       expect(createHash('sha256').update(String(system)).digest('hex'))
-        .toBe('cf18ee92fce3d0f13c1453a37996a4798dfe5993f15dce8af07293c727b53984');
+        .toBe('7be6def29d9f8d91ba5cf18821dd78e1a0adcdc92c69d7ea4e86c6b76ca3355b');
       expect(files).toEqual(['.gitignore', 'forgotten.sqlite', 'memory.sqlite']);
       expect(fs.readFileSync(page, 'utf8')).toBe(operatorPage);
 
