@@ -133,20 +133,19 @@ function holdsNegatedLabel(label: readonly LabelWord[], words: readonly LabelWor
 
 /**
  * Checks whether a new label is supported by one of its verified quotes. Words may use the library's English
- * inflection rule. An affirmative label needs a clause without negation; a comma or semicolon followed by "but"
- * separates clauses. A negated label must match consecutive words of the quote, separated only by whitespace or hyphens.
+ * inflection rule. For affirmative labels, a comma or semicolon followed by "but" limits the scope of any negation
+ * in the quote. A negated label must match consecutive words of the quote, separated only by whitespace or hyphens.
  */
 export function tagLabelHeld(label: string, quotes: readonly string[]): boolean {
   const wanted = labelWords(label);
   if (wanted.length === 0) return false;
   const negated = wanted.some(isNegation);
   return quotes.some((quote) => {
-    if (negated) return holdsNegatedLabel(wanted, labelWords(quote), quote);
-    return quote.split(/[,;]\s+but\s+/iu).some((clause) => {
-      const words = labelWords(clause);
-      return !words.some(isNegation) && wanted.every(({ key, stem }) =>
-        words.some((word) => word.key === key || (stem !== '' && word.stem === stem)),
-      );
-    });
+    const words = labelWords(quote);
+    if (negated) return holdsNegatedLabel(wanted, words, quote);
+    const clauses = words.some(isNegation) ? quote.split(/[,;]\s+but\s+/iu).map(labelWords) : [words];
+    return clauses.some((clause) => !clause.some(isNegation) && wanted.every(({ key, stem }) =>
+      clause.some((word) => word.key === key || (stem !== '' && word.stem === stem)),
+    ));
   });
 }

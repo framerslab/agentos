@@ -508,6 +508,10 @@ describe('the tag suggestion scores', () => {
     const proposeLabels = propose(() => ['approved', 'schedule'].map((label) => ({ label, quotes: [sentence] })));
     const text = `${sentence} The team will meet on Monday to go over the details.`;
     expect((await proposeLabels({ text }, [])).map(({ tag }) => tag)).toEqual(['schedule']);
+
+    const affirmative = 'The staff reviewed the budget, but the schedule is still open.';
+    const across = propose(() => [{ label: 'budget schedule', quotes: [affirmative] }]);
+    expect((await across({ text: affirmative }, [])).map(({ label }) => label)).toEqual(['budget-schedule']);
   });
 
   it('distinguishes the nouns cant and wont from apostrophe-less negation', async () => {
