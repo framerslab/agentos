@@ -338,6 +338,7 @@ describe("the facade's vector index", () => {
     await legacy.rebuildFromData([{ id: label, embedding: wordVector('fixture') }]);
 
     const reopened = await openFacade('sqlite', { file });
+    await reopened.memory.health();
     const { mapFile } = indexFilesOf(reopened);
     expect(fs.existsSync(mapFile)).toBe(belongs);
     if (belongs) expect(idsIn(mapFile)).toEqual([trace.id]);
@@ -355,6 +356,7 @@ describe("the facade's vector index", () => {
     const rebuild = vi.spyOn(HnswSidecar.prototype, 'rebuildFromData');
 
     const [first, second] = await Promise.all([openFacade('sqlite', { file }), openFacade('sqlite', { file })]);
+    await Promise.all([first.memory.health(), second.memory.health()]);
     expect(rebuild).toHaveBeenCalledTimes(1);
     expect(sidecarOf(first.memory).ids()).toEqual([trace.id]);
     expect(sidecarOf(second.memory).ids()).toEqual([trace.id]);
@@ -372,6 +374,7 @@ describe("the facade's vector index", () => {
     const scan = vi.spyOn(Brain.prototype, 'all');
 
     const reopened = await openFacade('sqlite', { file });
+    await reopened.memory.health();
     expect(scan.mock.calls.some(([sql]) => sql.includes('SELECT id, embedding FROM'))).toBe(false);
     expect(fs.existsSync(indexFilesOf(reopened).mapFile)).toBe(false);
   });
