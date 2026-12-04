@@ -1,0 +1,123 @@
+/**
+ * @module memory/suppression/backendAdmission
+ *
+ * The checks a database passes before per-user wiki memory writes to it: which backend an adapter is, whether that
+ * backend is admitted, and SQLite's `secure_delete` set and read back on every connection wiki memory uses, a
+ * connection the host passes and a {@link SqlLearningStore}'s included. A check that fails refuses with
+ * `WikiMemoryError('WIKI_BACKEND_UNPROVED')` and one `memory.wiki_refused` line, before any write.
+ */
+import { createStorageFeatures, type StorageAdapter } from '@framers/sql-storage-adapter';
+import { WikiMemoryError } from '../../../api/runtime/wikiMemoryError.js';
+import { SqlLearningStore } from '../../learning/store/SqlLearningStore.js';
+import type { LearningStore } from '../../learning/store/LearningStore.js';
+import { memoryLog } from '../log.js';
+
+/** The backends a full proof run can admit. */
+export type WikiBackend = 'native-sqlite' | 'sqljs-node-single' | 'postgres';
+
+/**
+ * The backends admitted for per-user wiki memory. A backend is listed only once every proof of it passes in CI; none
+ * is listed yet.
+ */
+export const ADMITTED_WIKI_BACKENDS: readonly WikiBackend[] = Object.freeze([]);
+
+/** What an admitted adapter is, as {@link admitWikiBackend} found it. */
+export interface BackendAdmission {
+  backend: WikiBackend;
+  ownership: 'owned' | 'borrowed';
+  /** How a write is ordered against a deletion: an in-process lock on one handle, or a table lock in the write's transaction. */
+  barrier: 'in-process' | 'table-lock';
+}
+
+/** Refuses with `WIKI_BACKEND_UNPROVED` and writes its one line. */
+function unproved(message: string): never {
+  memoryLog.warn('memory.wiki_refused', { code: 'WIKI_BACKEND_UNPROVED' });
+  throw new WikiMemoryError('WIKI_BACKEND_UNPROVED', message);
+}
+
+/** Whether this code runs in Node, where a sql.js adapter can keep its image in a file. */
+function runsInNode(): boolean {
+  return typeof process !== 'undefined' && typeof process.versions?.node === 'string';
+}
+
+/**
+ * Turns SQLite's `secure_delete` on for an adapter's connection and reads it back: a deleted row's bytes are then
+ * overwritten in the page its delete writes. No-op on PostgreSQL, whose dialect has no such setting.
+ *
+ * @throws {WikiMemoryError} `WIKI_BACKEND_UNPROVED` when the pragma cannot be set or does not read back as on.
+ * @internal
+ */
+export async function ensureSecureDelete(adapter: StorageAdapter): Promise<void> {
+  const statement = createStorageFeatures(adapter).dialect.pragma('secure_delete', 'ON');
+  if (statement === null) return;
+  let value: unknown;
+  try {
+    await adapter.exec(statement);
+    const row = await adapter.get<Record<string, unknown>>('PRAGMA secure_delete');
+    value = row === null ? undefined : Object.values(row)[0];
+  } catch {
+    unproved('wiki memory could not turn on secure_delete for a SQLite connection; pass an adapter that accepts PRAGMA secure_delete = ON');
+  }
+  if (Number(value) !== 1) {
+    unproved('wiki memory could not turn on secure_delete for a SQLite connection: it does not read back as on; pass an adapter that keeps PRAGMA secure_delete = ON');
+  }
+}
+
+/**
+ * The backend an adapter is, read from its kind and, for sql.js, its file persistence: `better-sqlite3` is
+ * `native-sqlite`, a sql.js adapter that keeps its image in a file in Node is `sqljs-node-single`, and an adapter
+ * whose kind names PostgreSQL is `postgres`. Nothing else is guessed.
+ *
+ * @throws {WikiMemoryError} `WIKI_BACKEND_UNPROVED` for any other adapter: an IndexedDB adapter, a sql.js adapter
+ *   outside Node, or a kind this check does not know.
+ */
+export async function classifyBackend(adapter: StorageAdapter): Promise<WikiBackend> {
+  const kind = typeof adapter?.kind === 'string' ? adapter.kind : '';
+  if (kind === 'better-sqlite3') return 'native-sqlite';
+  if (kind === 'sqljs' && adapter.capabilities?.has('persistence') && runsInNode()) return 'sqljs-node-single';
+  if (kind.includes('postgres')) return 'postgres';
+  return unproved('wiki memory cannot prove deletion on this storage adapter; use better-sqlite3, sql.js in Node or PostgreSQL');
+}
+
+/**
+ * Admits an adapter for per-user wiki memory: its backend named and admitted, with transactions, and `secure_delete`
+ * read back on SQLite. The copy's adapter is admitted as a pair with the store's.
+ *
+ * @throws {WikiMemoryError} `WIKI_BACKEND_UNPROVED`, with one `memory.wiki_refused` line, before any write: no backend
+ *   is admitted yet.
+ */
+export async function admitWikiBackend(
+  adapter: StorageAdapter,
+  ownership: 'owned' | 'borrowed',
+  copy?: StorageAdapter,
+): Promise<BackendAdmission> {
+  const backend = await classifyBackend(adapter);
+  const copyBackend = copy === undefined ? undefined : await classifyBackend(copy);
+  for (const each of copyBackend === undefined ? [backend] : [backend, copyBackend]) {
+    if (!ADMITTED_WIKI_BACKENDS.includes(each)) {
+      unproved(`per-user wiki memory is not admitted on the ${each} backend yet`);
+    }
+  }
+  for (const each of copy === undefined ? [adapter] : [adapter, copy]) {
+    if (!each.capabilities.has('transactions')) unproved('wiki memory needs a storage adapter with transactions');
+    await ensureSecureDelete(each);
+  }
+  return { backend, ownership, barrier: backend === 'postgres' ? 'table-lock' : 'in-process' };
+}
+
+/**
+ * The adapter of a host's learning store, checked: a {@link SqlLearningStore} gets `secure_delete` set and read back
+ * on its adapter, so a forgotten learner's deleted rows leave no bytes behind.
+ *
+ * @returns The store's adapter; `undefined` when the host passed no store.
+ * @throws {WikiMemoryError} `WIKI_BACKEND_UNPROVED` for any other store, whose deletes cannot be proved.
+ */
+export async function checkLearningStoreReachable(store: LearningStore | undefined): Promise<StorageAdapter | undefined> {
+  if (store === undefined) return undefined;
+  if (!(store instanceof SqlLearningStore)) {
+    unproved('wiki memory can prove deletion only in a SqlLearningStore; pass learning.store as a SqlLearningStore');
+  }
+  const adapter = store.storageAdapter;
+  await ensureSecureDelete(adapter);
+  return adapter;
+}

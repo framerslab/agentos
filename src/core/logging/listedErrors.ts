@@ -123,6 +123,7 @@ export const LISTED_ERROR_CODES: ReadonlySet<string> = closedList([
   'TRANSLATION_TRUNCATED', 'UNHANDLED_CONSTRUCTION_ERROR', 'UNKNOWN', 'VALIDATION_ERROR', 'VERSION_OUTDATED',
   'WIKI_REQUIRED_VALUE', 'WIKI_RUNTIME_UNSUPPORTED',
   'WIKI_BRAIN_ID_REQUIRED', 'WIKI_BRAIN_COLLISION', 'WIKI_BRAIN_STRANDED', 'WIKI_STORE_INVALID',
+  'WIKI_BACKEND_UNPROVED',
   'IMAGE_LOCAL_FILE_REFUSED', 'IMAGE_URL_REFUSED',
   // The lower-case codes of the library's own classes: a refused or cut capability call, a ceiling the engine cannot
   // build, a content key, a Deepgram usage read and a segmentation request, and the code a provider error is given

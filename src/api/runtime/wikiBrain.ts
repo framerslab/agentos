@@ -9,6 +9,7 @@ import {
   CONVERSATION_SCOPE,
   parseConversationScopeKey,
 } from '../../cognition/memory/retrieval/store/conversationScopeKey.js';
+import { ensureSecureDelete } from '../../cognition/memory/suppression/backendAdmission.js';
 import { valid } from '../../core/logging/events.js';
 import { WikiMemoryError, type WikiMemoryErrorCode } from './wikiMemoryError.js';
 
@@ -244,6 +245,8 @@ async function leaseBorrowed(adapter: StorageAdapter, input: WikiStoreInput): Pr
     const others = await adaptersForFile(resource.file);
     if (others.some((other) => adapter.kind === 'sqljs' || other.adapter.kind === 'sqljs')) refuseSqlJsFile();
   }
+  // After the refusals, which write nothing: a sql.js adapter saves its whole image after any statement.
+  await ensureSecureDelete(adapter);
   serializeTransactionsOn(adapter);
   return leaseViews({ adapter, key: keyOf(adapter), file: resource?.file, users: 0, closing: false }, input);
 }
@@ -277,6 +280,7 @@ async function leaseOwned(dbPath: string, input: WikiStoreInput): Promise<WikiSt
         return lease;
       }
     }
+    await ensureSecureDelete(adapter);
     const connection = {
       adapter, key: resource?.key ?? keyOf(adapter), file: resource?.file, openedPath, users: 0, closing: false,
     };
