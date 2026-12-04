@@ -332,7 +332,7 @@ describe('a carrier-profile Telnyx notify call hung up after its message', () =>
       first.manager.dispose();
 
       // Call the public entry point with the store even on a build that still ignores that argument.
-      await Reflect.apply(second.manager.hangupCall, second.manager, [call.callId, store]);
+      await second.manager.hangupCall(call.callId, store);
       expect(actions(second.fetchMock)).toEqual(['hangup']);
       const stored = await store.withProvider('telnyx', (tx) => tx.get(call.callId));
       expect(stored).toMatchObject({ state: 'hangup-bot' });
