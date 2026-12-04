@@ -168,6 +168,7 @@ export { AdaptiveVadSession } from './AdaptiveVadSession.js';
 export { defaultAudioEndpoint, type DefaultAudioEndpoint } from './defaultAudioEndpoint.js';
 export { scopeStreamingSTT, type ScopedStreamingSTTProvider } from './scopeStreamingSTT.js';
 export { pullStreamingTTS, type PullStreamingTTSProvider, type PullStreamingTTSSession } from './pullStreamingTTS.js';
+export type { StreamingSocketFactory } from './providers/streamingSocket.js';
 
 // WebSocket-based transport implementation
 export { WebSocketStreamTransport } from './WebSocketStreamTransport.js';

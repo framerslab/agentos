@@ -70,6 +70,7 @@
 
 import { EventEmitter } from 'node:events';
 import WebSocket from 'ws';
+import { discardStreamingSocket, type StreamingSocketFactory } from './streamingSocket.js';
 import type {
   IStreamingTTS,
   StreamingTTSSession,
@@ -102,6 +103,8 @@ const STALE_FINAL_MS = 5_000;
  * Configuration for the {@link ElevenLabsStreamingTTS} provider.
  */
 export interface ElevenLabsStreamingTTSConfig {
+  /** Optional connecting socket factory. It supplies its own upgrade authentication. */
+  socketFactory?: StreamingSocketFactory;
   /** ElevenLabs API key. */
   apiKey: string;
   /** Pool strategy options. When omitted, the pool reads the process environment. */
@@ -238,7 +241,7 @@ class ElevenLabsStreamingTTSSession extends EventEmitter implements StreamingTTS
    * not open within eight seconds. The socket becomes the session's current one
    * as it is created.
    */
-  private open(): Promise<WebSocket> {
+  private async open(): Promise<WebSocket> {
     const voiceId = this.sessionConfig.voice ?? this.config.voiceId ?? 'EXAVITQu4vr4xnSDxMaL';
     const model = this.config.model ?? 'eleven_multilingual_v2';
 
@@ -252,17 +255,15 @@ class ElevenLabsStreamingTTSSession extends EventEmitter implements StreamingTTS
     });
 
     const url = `${wsBase}/text-to-speech/${voiceId}/multi-stream-input?${params.toString()}`;
-
+    const ws = this.config.socketFactory ? await this.config.socketFactory(url) : new WebSocket(url, {
+      headers: { 'xi-api-key': this.config.apiKey },
+    });
+    if (this.closed) { discardStreamingSocket(ws); throw new Error('elevenlabs streaming session closed'); }
     return new Promise<WebSocket>((resolve, reject) => {
       let settled = false;
       /** The error the socket reported after it opened; the close that follows it names it. */
       let failure: Error | undefined;
       const at = Date.now();
-      const ws = new WebSocket(url, {
-        headers: {
-          'xi-api-key': this.config.apiKey,
-        },
-      });
       this.ws = ws;
       // A socket that does not open in time is given up: closed, and no longer the session's, so what it reports
       // later is ignored.
