@@ -782,7 +782,7 @@ Token estimation uses ~4 chars per token heuristic.
 
 ### Where the block goes in the request
 
-PromptEngine sends the GMI's cognitive memory block in a user message immediately before the current user message. The memory message starts with the fixed `APPLICATION_NOTE_FRAME` in [`PromptEngine.ts`](https://github.com/framerslab/agentos/blob/master/src/core/llm/PromptEngine.ts), followed by the rendered block:
+PromptEngine puts the GMI's cognitive memory block in a user message before the current user message. If the turn also has a `memoryProvider` recall block, that message comes between the cognitive memory and the current user message. The memory message starts with the fixed `APPLICATION_NOTE_FRAME` in [`PromptEngine.ts`](https://github.com/framerslab/agentos/blob/master/src/core/llm/PromptEngine.ts), followed by the rendered block:
 
 ```json
 [
@@ -859,7 +859,7 @@ await session.send("Hey Tess! Slow afternoon at work so I'm bothering you.", {
 });
 ```
 
-The rules above hold for it. Every request of the turn (each step of its tool loop and each fallback hop) carries the note in its newest user message. The first request and its fallback hops open that message with the frame line and the note, then the person's words. When the turn recalls cognitive memory, its memory message comes immediately before that user message. A request after a tool's result carries the frame line and the note alone, as a user message of its own after that result, since the memory block rides the turn's first request only. A `memoryProvider`'s `<memory_recall>` message stays a user message of its own, right before the turn's own message on each request, in front of the note's message on the first. The session's `messages()` and the traces the turn files hold the person's words without the note, and a later turn's request holds them the same way. It is never charged to the memory block's share and never cut, and a blank note sends nothing. A note larger than a fallback model's context is that provider's refusal, so size it for the smallest model the turn may reach.
+The rules above hold for it. Every request of the turn (each step of its tool loop and each fallback hop) carries the note in its newest user message. The first request and its fallback hops open that message with the frame line and the note, then the person's words. Cognitive memory precedes the current user message on the first request and its fallback hops. A `memoryProvider` places its `<memory_recall>` user message right before the turn's own message on each request. On a first request carrying both sources, the order is cognitive memory, provider recall, then the current user message with its host note. After a tool result, the host's note follows that result in a user message of its own. The session's `messages()` and the traces the turn files hold the person's words without the note, and a later turn's request holds them the same way. It is never charged to the memory block's share and never cut, and a blank note sends nothing. A note larger than a fallback model's context is that provider's refusal, so size it for the smallest model the turn may reach.
 
 One rule differs from `processRequest()`. The session's input guards (`guards` with `stages: ['input']`) judge the person's words and leave the note alone, since it is the host's own text.
 
