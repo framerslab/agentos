@@ -1,11 +1,12 @@
 import { createPostgresAdapter, resolveStorageAdapter, type StorageAdapter } from '@framers/sql-storage-adapter';
+import { brainTableNames, resolveBrainTablePrefix, type BrainTableNames } from '../../../memory/retrieval/store/brain-tables.js';
 import { isMissingTableError } from '../../../memory/retrieval/store/missingTable.js';
 import {
   readScopeIdForms,
   SCOPE_ID_FORM_KEY,
   scopeIdOfMetadata,
   type BrainScopeIdForm,
-  type ScopeIdFormReader,
+  type ScopeIdFormTables,
 } from '../../../memory/retrieval/store/scopeIdForm.js';
 import type { IMigrationSource, IMigrationTarget } from '../types.js';
 
@@ -22,7 +23,7 @@ const MIGRATION_TABLES = [
   'retrieval_feedback',
   'conversations',
   'messages',
-];
+] as const;
 
 function identifier(name: string): string {
   return `"${name.replaceAll('"', '""')}"`;
@@ -64,8 +65,9 @@ export async function openPostgresMigrationStorage(connectionString: string, tar
 class MigrationConnection {
   private connection?: Promise<StorageAdapter>;
   private postgresSchema?: string;
+  private resolvedTables?: BrainTableNames;
 
-  constructor(private readonly openStorage: () => Promise<StorageAdapter>) {}
+  constructor(private readonly openStorage: () => Promise<StorageAdapter>, private readonly tablePrefix?: string) {}
 
   protected storage(): Promise<StorageAdapter> {
     this.connection ??= this.openStorage().catch((error: unknown) => {
@@ -84,22 +86,29 @@ class MigrationConnection {
     return this.postgresSchema;
   }
 
+  protected async tables(db: StorageAdapter): Promise<BrainTableNames> {
+    this.resolvedTables ??= brainTableNames(await resolveBrainTablePrefix(db, this.tablePrefix));
+    return this.resolvedTables;
+  }
+
+  protected async physicalName(db: StorageAdapter, table: string): Promise<string> {
+    const names = await this.tables(db);
+    return Object.prototype.hasOwnProperty.call(names, table) ? names[table as keyof BrainTableNames] : table;
+  }
+
   protected async tableName(db: StorageAdapter, table: string): Promise<string> {
-    const name = identifier(table);
+    const name = identifier(await this.physicalName(db, table));
     return db.kind === 'postgres' ? `${identifier(await this.schema(db))}.${name}` : name;
   }
 
-  protected async scopeReader(db: StorageAdapter): Promise<ScopeIdFormReader> {
-    if (db.kind !== 'postgres') return db;
-    const prefix = identifier(await this.schema(db));
-    // The scope-ID reader uses only these fixed table names in SELECT statements.
-    const qualify = (sql: string): string => sql.replace(
-      /\bFROM\s+(brain_meta|memory_traces|knowledge_nodes)\b/g,
-      (_match: string, table: string) => `FROM ${prefix}.${identifier(table)}`,
-    );
+  protected async scopeTables(db: StorageAdapter): Promise<ScopeIdFormTables> {
+    const names = await this.tables(db);
+    if (db.kind !== 'postgres') return names;
+    const schema = identifier(await this.schema(db));
     return {
-      get: <T>(sql: string, params?: unknown[]) => db.get<T>(qualify(sql), params),
-      all: <T>(sql: string, params?: unknown[]) => db.all<T>(qualify(sql), params),
+      brain_meta: `${schema}.${identifier(names.brain_meta)}`,
+      memory_traces: `${schema}.${identifier(names.memory_traces)}`,
+      knowledge_nodes: `${schema}.${identifier(names.knowledge_nodes)}`,
     };
   }
 
@@ -109,6 +118,7 @@ class MigrationConnection {
     await db.close();
     this.connection = undefined;
     this.postgresSchema = undefined;
+    this.resolvedTables = undefined;
   }
 }
 
@@ -121,7 +131,8 @@ export class AdapterMigrationSource extends MigrationConnection implements IMigr
          WHERE table_schema = current_schema() AND table_type = 'BASE TABLE'`
       : "SELECT name AS table_name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'";
     const tables = new Set((await db.all<{ table_name: string }>(sql)).map((row) => row.table_name));
-    return MIGRATION_TABLES.filter((table) => tables.has(table));
+    const names = await this.tables(db);
+    return MIGRATION_TABLES.filter((table) => tables.has(names[table]));
   }
 
   async countRows(table: string): Promise<number> {
@@ -139,19 +150,20 @@ export class AdapterMigrationSource extends MigrationConnection implements IMigr
   async scopeIdForms(): Promise<Map<string, BrainScopeIdForm>> {
     const db = await this.storage();
     if (db.kind === 'postgres') {
+      const names = await this.tables(db);
       const split = await db.get(`
         SELECT 1 FROM pg_catalog.pg_class AS marker
         JOIN pg_catalog.pg_class AS data
-          ON data.oid IN (pg_catalog.to_regclass('memory_traces'), pg_catalog.to_regclass('knowledge_nodes'))
+          ON data.oid IN (pg_catalog.to_regclass(?), pg_catalog.to_regclass(?))
         JOIN pg_catalog.pg_namespace AS active ON active.nspname = current_schema()
-        WHERE marker.oid = pg_catalog.to_regclass('brain_meta')
+        WHERE marker.oid = pg_catalog.to_regclass(?)
           AND marker.relnamespace <> data.relnamespace
           AND active.oid IN (marker.relnamespace, data.relnamespace)
         LIMIT 1
-      `);
+      `, [names.memory_traces, names.knowledge_nodes, names.brain_meta]);
       if (split) throw new Error('scope_id_form: brain_meta and its scope records resolve to different schemas.');
     }
-    return readScopeIdForms(await this.scopeReader(db));
+    return readScopeIdForms(db, undefined, await this.scopeTables(db));
   }
 }
 
@@ -224,7 +236,8 @@ export class AdapterMigrationTarget extends MigrationConnection implements IMigr
   }
 
   async scopeIdForms(brainIds?: readonly string[]): Promise<Map<string, BrainScopeIdForm>> {
-    return readScopeIdForms(await this.scopeReader(await this.storage()), brainIds);
+    const db = await this.storage();
+    return readScopeIdForms(db, brainIds, await this.scopeTables(db));
   }
 
   async clearScopeIdForm(brainId: string): Promise<void> {
@@ -240,12 +253,13 @@ export class AdapterMigrationTarget extends MigrationConnection implements IMigr
   private async hasColumn(db: StorageAdapter, table: string, column: string): Promise<boolean> {
     let columns = this.columnsOf.get(table);
     if (!columns) {
+      const name = await this.physicalName(db, table);
       const rows = db.kind === 'postgres'
         ? await db.all<{ name: string }>(
           'SELECT column_name AS name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = ?',
-          [table],
+          [name],
         )
-        : await db.all<{ name: string }>(`PRAGMA table_info(${identifier(table)})`);
+        : await db.all<{ name: string }>(`PRAGMA main.table_info(${identifier(name)})`);
       columns = new Set(rows.map((row) => row.name));
       this.columnsOf.set(table, columns);
     }

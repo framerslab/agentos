@@ -284,11 +284,11 @@ export class MemorySearchTool implements ITool<MemorySearchInput, MemorySearchOu
       // `?`, bound after the filters. The index keeps its own name in the
       // join: FTS4's offsets(memory_traces_fts) takes the table's hidden
       // column, which carries the table's name and no alias.
-      const order = fts.relevanceOrder('memory_traces_fts', '?');
+      const order = fts.relevanceOrder(this.brain.tables.memory_traces_fts, '?');
       const sql = `
         SELECT mt.id, mt.content, mt.type, mt.scope, mt.strength, mt.tags
-        FROM ${fts.joinClause('memory_traces', 'mt', 'memory_traces_fts', 'memory_traces_fts')}
-        WHERE ${fts.matchClause('memory_traces_fts', '?')}
+        FROM ${fts.joinClause(this.brain.tables.memory_traces, 'mt', this.brain.tables.memory_traces_fts, this.brain.tables.memory_traces_fts)}
+        WHERE ${fts.matchClause(this.brain.tables.memory_traces_fts, '?')}
           AND mt.deleted = 0
           ${extraWhere}
         ORDER BY ${order}

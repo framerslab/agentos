@@ -17,6 +17,7 @@
 
 import type { StorageAdapter, StorageFeatures } from '@framers/sql-storage-adapter';
 import { PORTABLE_TABLES } from '../portable-tables.js';
+import { brainIndexName, brainTableNames, type BrainTableNames } from '../brain-tables.js';
 import type { Migration } from './types.js';
 
 interface TableSpec {
@@ -44,15 +45,17 @@ interface TableSpec {
  * The 14 tables that gain `brain_id` in v2. Order matters for FK resolution:
  * documents must exist before document_chunks; conversations before messages.
  */
-const V2_TABLES: TableSpec[] = [
+function v2TableSpecs(tables: BrainTableNames = brainTableNames()): TableSpec[] {
+  const prefix = tables.brain_meta.slice(0, -'brain_meta'.length);
+  return [
   {
-    name: 'brain_meta',
+    name: tables.brain_meta,
     columnsDdl: 'brain_id TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL',
     primaryKey: ['brain_id', 'key'],
     indexes: [],
   },
   {
-    name: 'memory_traces',
+    name: tables.memory_traces,
     columnsDdl: `
       brain_id        TEXT    NOT NULL,
       id              TEXT    NOT NULL,
@@ -71,14 +74,14 @@ const V2_TABLES: TableSpec[] = [
     `,
     primaryKey: ['brain_id', 'id'],
     indexes: [
-      `CREATE INDEX IF NOT EXISTS idx_memory_traces_brain_type
-         ON memory_traces (brain_id, type, created_at DESC)`,
-      `CREATE INDEX IF NOT EXISTS idx_memory_traces_brain_scope
-         ON memory_traces (brain_id, scope)`,
+      `CREATE INDEX IF NOT EXISTS ${brainIndexName(prefix, 'memory_traces_brain_type')}
+         ON ${tables.memory_traces} (brain_id, type, created_at DESC)`,
+      `CREATE INDEX IF NOT EXISTS ${brainIndexName(prefix, 'memory_traces_brain_scope')}
+         ON ${tables.memory_traces} (brain_id, scope)`,
     ],
   },
   {
-    name: 'knowledge_nodes',
+    name: tables.knowledge_nodes,
     columnsDdl: `
       brain_id   TEXT    NOT NULL,
       id         TEXT    NOT NULL,
@@ -92,12 +95,12 @@ const V2_TABLES: TableSpec[] = [
     `,
     primaryKey: ['brain_id', 'id'],
     indexes: [
-      `CREATE INDEX IF NOT EXISTS idx_knowledge_nodes_brain_type
-         ON knowledge_nodes (brain_id, type)`,
+      `CREATE INDEX IF NOT EXISTS ${brainIndexName(prefix, 'knowledge_nodes_brain_type')}
+         ON ${tables.knowledge_nodes} (brain_id, type)`,
     ],
   },
   {
-    name: 'knowledge_edges',
+    name: tables.knowledge_edges,
     columnsDdl: `
       brain_id      TEXT    NOT NULL,
       id            TEXT    NOT NULL,
@@ -111,18 +114,18 @@ const V2_TABLES: TableSpec[] = [
     `,
     primaryKey: ['brain_id', 'id'],
     foreignKeys: [
-      'FOREIGN KEY (brain_id, source_id) REFERENCES knowledge_nodes(brain_id, id)',
-      'FOREIGN KEY (brain_id, target_id) REFERENCES knowledge_nodes(brain_id, id)',
+      `FOREIGN KEY (brain_id, source_id) REFERENCES ${tables.knowledge_nodes}(brain_id, id)`,
+      `FOREIGN KEY (brain_id, target_id) REFERENCES ${tables.knowledge_nodes}(brain_id, id)`,
     ],
     indexes: [
-      `CREATE INDEX IF NOT EXISTS idx_knowledge_edges_brain_source
-         ON knowledge_edges (brain_id, source_id)`,
-      `CREATE INDEX IF NOT EXISTS idx_knowledge_edges_brain_target
-         ON knowledge_edges (brain_id, target_id)`,
+      `CREATE INDEX IF NOT EXISTS ${brainIndexName(prefix, 'knowledge_edges_brain_source')}
+         ON ${tables.knowledge_edges} (brain_id, source_id)`,
+      `CREATE INDEX IF NOT EXISTS ${brainIndexName(prefix, 'knowledge_edges_brain_target')}
+         ON ${tables.knowledge_edges} (brain_id, target_id)`,
     ],
   },
   {
-    name: 'documents',
+    name: tables.documents,
     columnsDdl: `
       brain_id     TEXT    NOT NULL,
       id           TEXT    NOT NULL,
@@ -138,7 +141,7 @@ const V2_TABLES: TableSpec[] = [
     indexes: [],
   },
   {
-    name: 'document_chunks',
+    name: tables.document_chunks,
     columnsDdl: `
       brain_id     TEXT    NOT NULL,
       id           TEXT    NOT NULL,
@@ -151,16 +154,16 @@ const V2_TABLES: TableSpec[] = [
     `,
     primaryKey: ['brain_id', 'id'],
     foreignKeys: [
-      'FOREIGN KEY (brain_id, document_id) REFERENCES documents(brain_id, id)',
-      'FOREIGN KEY (brain_id, trace_id) REFERENCES memory_traces(brain_id, id)',
+      `FOREIGN KEY (brain_id, document_id) REFERENCES ${tables.documents}(brain_id, id)`,
+      `FOREIGN KEY (brain_id, trace_id) REFERENCES ${tables.memory_traces}(brain_id, id)`,
     ],
     indexes: [
-      `CREATE INDEX IF NOT EXISTS idx_document_chunks_brain_document
-         ON document_chunks (brain_id, document_id, chunk_index)`,
+      `CREATE INDEX IF NOT EXISTS ${brainIndexName(prefix, 'document_chunks_brain_document')}
+         ON ${tables.document_chunks} (brain_id, document_id, chunk_index)`,
     ],
   },
   {
-    name: 'document_images',
+    name: tables.document_images,
     columnsDdl: `
       brain_id    TEXT    NOT NULL,
       id          TEXT    NOT NULL,
@@ -174,13 +177,13 @@ const V2_TABLES: TableSpec[] = [
     `,
     primaryKey: ['brain_id', 'id'],
     foreignKeys: [
-      'FOREIGN KEY (brain_id, document_id) REFERENCES documents(brain_id, id)',
-      'FOREIGN KEY (brain_id, chunk_id) REFERENCES document_chunks(brain_id, id)',
+      `FOREIGN KEY (brain_id, document_id) REFERENCES ${tables.documents}(brain_id, id)`,
+      `FOREIGN KEY (brain_id, chunk_id) REFERENCES ${tables.document_chunks}(brain_id, id)`,
     ],
     indexes: [],
   },
   {
-    name: 'consolidation_log',
+    name: tables.consolidation_log,
     columnsDdl: `
       id          INTEGER PRIMARY KEY AUTOINCREMENT,
       brain_id    TEXT    NOT NULL,
@@ -194,12 +197,12 @@ const V2_TABLES: TableSpec[] = [
     primaryKey: [], // AUTOINCREMENT id is global; brain_id scopes via index
     autoincrementId: true,
     indexes: [
-      `CREATE INDEX IF NOT EXISTS idx_consolidation_log_brain_time
-         ON consolidation_log (brain_id, ran_at DESC)`,
+      `CREATE INDEX IF NOT EXISTS ${brainIndexName(prefix, 'consolidation_log_brain_time')}
+         ON ${tables.consolidation_log} (brain_id, ran_at DESC)`,
     ],
   },
   {
-    name: 'retrieval_feedback',
+    name: tables.retrieval_feedback,
     columnsDdl: `
       id         INTEGER PRIMARY KEY AUTOINCREMENT,
       brain_id   TEXT    NOT NULL,
@@ -211,15 +214,15 @@ const V2_TABLES: TableSpec[] = [
     primaryKey: [],
     autoincrementId: true,
     foreignKeys: [
-      'FOREIGN KEY (brain_id, trace_id) REFERENCES memory_traces(brain_id, id)',
+      `FOREIGN KEY (brain_id, trace_id) REFERENCES ${tables.memory_traces}(brain_id, id)`,
     ],
     indexes: [
-      `CREATE INDEX IF NOT EXISTS idx_retrieval_feedback_brain_trace
-         ON retrieval_feedback (brain_id, trace_id, created_at DESC)`,
+      `CREATE INDEX IF NOT EXISTS ${brainIndexName(prefix, 'retrieval_feedback_brain_trace')}
+         ON ${tables.retrieval_feedback} (brain_id, trace_id, created_at DESC)`,
     ],
   },
   {
-    name: 'conversations',
+    name: tables.conversations,
     columnsDdl: `
       brain_id   TEXT    NOT NULL,
       id         TEXT    NOT NULL,
@@ -232,7 +235,7 @@ const V2_TABLES: TableSpec[] = [
     indexes: [],
   },
   {
-    name: 'messages',
+    name: tables.messages,
     columnsDdl: `
       brain_id        TEXT    NOT NULL,
       id              TEXT    NOT NULL,
@@ -244,15 +247,15 @@ const V2_TABLES: TableSpec[] = [
     `,
     primaryKey: ['brain_id', 'id'],
     foreignKeys: [
-      'FOREIGN KEY (brain_id, conversation_id) REFERENCES conversations(brain_id, id)',
+      `FOREIGN KEY (brain_id, conversation_id) REFERENCES ${tables.conversations}(brain_id, id)`,
     ],
     indexes: [
-      `CREATE INDEX IF NOT EXISTS idx_messages_brain_conversation
-         ON messages (brain_id, conversation_id, created_at)`,
+      `CREATE INDEX IF NOT EXISTS ${brainIndexName(prefix, 'messages_brain_conversation')}
+         ON ${tables.messages} (brain_id, conversation_id, created_at)`,
     ],
   },
   {
-    name: 'prospective_items',
+    name: tables.prospective_items,
     columnsDdl: `
       brain_id             TEXT    NOT NULL,
       id                   TEXT    NOT NULL,
@@ -273,7 +276,7 @@ const V2_TABLES: TableSpec[] = [
     indexes: [],
   },
   {
-    name: 'archived_traces',
+    name: tables.archived_traces,
     columnsDdl: `
       brain_id         TEXT    NOT NULL,
       trace_id         TEXT    NOT NULL,
@@ -300,14 +303,14 @@ const V2_TABLES: TableSpec[] = [
     // run a separate UPDATE statement after migration.
     brainIdSourceColumn: 'agent_id',
     indexes: [
-      `CREATE INDEX IF NOT EXISTS idx_archived_traces_brain_time
-         ON archived_traces (brain_id, archived_at)`,
-      `CREATE INDEX IF NOT EXISTS idx_archived_traces_brain_reason
-         ON archived_traces (brain_id, archive_reason)`,
+      `CREATE INDEX IF NOT EXISTS ${brainIndexName(prefix, 'archived_traces_brain_time')}
+         ON ${tables.archived_traces} (brain_id, archived_at)`,
+      `CREATE INDEX IF NOT EXISTS ${brainIndexName(prefix, 'archived_traces_brain_reason')}
+         ON ${tables.archived_traces} (brain_id, archive_reason)`,
     ],
   },
   {
-    name: 'archive_access_log',
+    name: tables.archive_access_log,
     columnsDdl: `
       brain_id        TEXT    NOT NULL,
       trace_id        TEXT    NOT NULL,
@@ -316,11 +319,14 @@ const V2_TABLES: TableSpec[] = [
     `,
     primaryKey: ['brain_id', 'trace_id', 'accessed_at'],
     indexes: [
-      `CREATE INDEX IF NOT EXISTS idx_archive_access_recency
-         ON archive_access_log (brain_id, trace_id, accessed_at DESC)`,
+      `CREATE INDEX IF NOT EXISTS ${brainIndexName(prefix, 'archive_access_recency')}
+         ON ${tables.archive_access_log} (brain_id, trace_id, accessed_at DESC)`,
     ],
   },
-];
+  ];
+}
+
+const V2_TABLES = v2TableSpecs();
 
 // Sanity check: V2_TABLES names must exactly equal PORTABLE_TABLES order.
 // Failing this assertion means the migration order would not match the
@@ -351,14 +357,15 @@ export async function migrateV1ToV2(
   adapter: StorageAdapter,
   features: StorageFeatures,
   brainId: string,
+  tables: BrainTableNames = brainTableNames(),
 ): Promise<{ migrated: boolean }> {
   const isPostgres = adapter.kind.includes('postgres');
 
   // Detect v2 schema via brain_meta column existence.
   // If brain_meta does not exist yet, this is a fresh database; no migration needed.
   const brainMetaExists = isPostgres
-    ? await postgresTableExists(adapter, 'brain_meta')
-    : await sqliteTableExists(adapter, 'brain_meta');
+    ? await postgresTableExists(adapter, tables.brain_meta)
+    : await sqliteTableExists(adapter, tables.brain_meta);
 
   if (!brainMetaExists) {
     // Fresh database; the upcoming _initSchema() call creates v2 directly.
@@ -366,15 +373,15 @@ export async function migrateV1ToV2(
   }
 
   const hasBrainId = isPostgres
-    ? await postgresHasColumn(adapter, 'brain_meta', 'brain_id')
-    : await sqliteHasColumn(adapter, 'brain_meta', 'brain_id');
+    ? await postgresHasColumn(adapter, tables.brain_meta, 'brain_id')
+    : await sqliteHasColumn(adapter, tables.brain_meta, 'brain_id');
 
   if (hasBrainId) {
     return { migrated: false };
   }
 
   // Run migration. SQLite uses recreate-table dance; Postgres uses ALTER.
-  for (const table of V2_TABLES) {
+  for (const table of v2TableSpecs(tables)) {
     const exists = isPostgres
       ? await postgresTableExists(adapter, table.name)
       : await sqliteTableExists(adapter, table.name);
@@ -556,15 +563,15 @@ async function migratePostgresTable(
  */
 export const v1ToV2: Migration = {
   version: 2,
-  up: async (adapter, _features, brainId) => {
+  up: async (adapter, _features, brainId, tables = brainTableNames()) => {
     // The runner already detected that schema_version < 2 (or null=fresh; in
     // the fresh case the runner would have skipped this migration entirely).
     // We still defensively check brain_meta column existence so a partial v1
     // schema doesn't blow up the migration.
     const isPostgres = adapter.kind.includes('postgres');
     const hasBrainId = isPostgres
-      ? await postgresHasColumn(adapter, 'brain_meta', 'brain_id')
-      : await sqliteHasColumn(adapter, 'brain_meta', 'brain_id');
+      ? await postgresHasColumn(adapter, tables.brain_meta, 'brain_id')
+      : await sqliteHasColumn(adapter, tables.brain_meta, 'brain_id');
 
     if (hasBrainId) {
       // Schema is already at v2 column shape; runner's version filter caught
@@ -572,7 +579,7 @@ export const v1ToV2: Migration = {
       return;
     }
 
-    for (const table of V2_TABLES) {
+    for (const table of v2TableSpecs(tables)) {
       const exists = isPostgres
         ? await postgresTableExists(adapter, table.name)
         : await sqliteTableExists(adapter, table.name);

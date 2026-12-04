@@ -143,12 +143,12 @@ export class CsvImporter {
 
     const brainId = this.brain.brainId;
     const checkSql = `SELECT id
-       FROM memory_traces
+       FROM ${this.brain.tables.memory_traces}
        WHERE brain_id = ? AND scope = ? AND scope_id = ?
          AND ${duplicateTraceCondition(this.brain)}
        LIMIT 1`;
 
-    const insertSql = `INSERT INTO memory_traces
+    const insertSql = `INSERT INTO ${this.brain.tables.memory_traces}
          (brain_id, id, type, scope, content, embedding, strength, created_at, last_accessed,
           retrieval_count, tags, emotions, metadata, deleted, scope_id)
        VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, '{}', ?, ?, ?)`;
@@ -157,7 +157,7 @@ export class CsvImporter {
       // A plain source: into a Brain that holds the encoded form its ids are encoded as they are written.
       const encodePlainIds = (await importScopeIdFormDecision(trx, this.brain, { encoded: false })).action === 'encode';
       // A trace an older release wrote holds scope_id '': filed under its scope id first, it is found there.
-      if (options?.dedup ?? true) await fillScopeIds(trx, brainId);
+      if (options?.dedup ?? true) await fillScopeIds(trx, brainId, this.brain.tables);
       // The live rows first, so of two rows of one text, the forgotten one is the duplicate of the live one, never the reverse.
       for (const row of liveRecordsFirst(dataRows, (candidate) => deletedOf(candidate) !== 0)) {
         try {
@@ -250,7 +250,7 @@ export class CsvImporter {
     preferredId: string,
   ): Promise<string> {
     const existing = await trx.get<{ id: string }>(
-      'SELECT id FROM memory_traces WHERE brain_id = ? AND id = ? LIMIT 1',
+      `SELECT id FROM ${this.brain.tables.memory_traces} WHERE brain_id = ? AND id = ? LIMIT 1`,
       [this.brain.brainId, preferredId],
     );
     return existing ? `mt_${uuidv4()}` : preferredId;

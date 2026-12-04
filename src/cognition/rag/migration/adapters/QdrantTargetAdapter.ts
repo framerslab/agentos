@@ -36,9 +36,10 @@ export class QdrantTargetAdapter implements IMigrationTarget {
     private readonly url: string,
     private readonly apiKey?: string,
     sidecarPath?: string,
+    tablePrefix?: string,
   ) {
     if (sidecarPath) {
-      const sidecar = new QdrantSidecarTarget(sidecarPath);
+      const sidecar = new QdrantSidecarTarget(sidecarPath, tablePrefix);
       this.sidecar = sidecar;
       this.scopeIdForms = (brainIds) => sidecar.scopeIdForms(brainIds);
       this.clearScopeIdForm = (brainId) => sidecar.clearScopeIdForm(brainId);

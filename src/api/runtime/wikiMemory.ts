@@ -879,7 +879,7 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
    * The archive on the soul's Brain is available for exports and deletion on either runtime. With no manager live, deletion
    * drops originals by trace id without building a manager or calling its embedding provider.
    */
-  const mindArchive = new SqlStorageMemoryArchive(soulBrain.adapter, soulBrain.features, soulBrain.brainId);
+  const mindArchive = new SqlStorageMemoryArchive(soulBrain.adapter, soulBrain.features, soulBrain.brainId, { tablePrefix: soulBrain.tablePrefix });
   await closingOnThrow(() => mindArchive.initialize());
   /** The managers of the soul's mind open in this process: the ones `gmi()` built on {@link soulBrain}, until it shuts each down. */
   const mindManagers = new Set<ICognitiveMemoryManager>();
@@ -926,8 +926,8 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
   const namedForNextCompile = async (scopeId: string, traceId: string): Promise<void> => {
     const row = await soulBrain.get<{ compiled_at: number | string | null; created_at: number | string }>(
       `SELECT s.compiled_at AS compiled_at, t.created_at AS created_at
-         FROM memory_scopes s
-         JOIN memory_traces t ON t.brain_id = s.brain_id AND t.scope = s.scope AND t.scope_id = s.scope_id
+         FROM ${soulBrain.tables.memory_scopes} s
+         JOIN ${soulBrain.tables.memory_traces} t ON t.brain_id = s.brain_id AND t.scope = s.scope AND t.scope_id = s.scope_id
         WHERE s.brain_id = ? AND s.scope = ? AND s.scope_id = ? AND t.id = ?`,
       [soulBrain.brainId, 'conversation', scopeId, traceId],
     );
@@ -987,7 +987,7 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
               async (text, policy) => {
                 // The key's registry row, before the trace and again after it, as the store's own writes keep it: a
                 // deletion of the key that ran meanwhile took the row away.
-                await ensureScopeRow(soulBrain, soulBrain.brainId, scopeId, Date.now());
+                await ensureScopeRow(soulBrain, soulBrain.brainId, scopeId, Date.now(), soulBrain.tables);
                 const trace = await write({
                   text,
                   stamp: stampOf(policy),
@@ -997,7 +997,7 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
                 // The trace is stored: what follows keeps it within reach, and a failure of it is counted as the mind's
                 // and never undoes the write, so the tombstone is still read again once the trace is stored.
                 try {
-                  await ensureScopeRow(soulBrain, soulBrain.brainId, scopeId, Date.now());
+                  await ensureScopeRow(soulBrain, soulBrain.brainId, scopeId, Date.now(), soulBrain.tables);
                   await namedForNextCompile(scopeId, trace.id);
                 } catch (err) {
                   reportMindWriteFailure(mindFailures, err);
@@ -2531,7 +2531,7 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
             const prior = await soulBrain.get<{
               scope: string; scope_id: string; deleted: number; metadata: string; created_at: number;
             }>(
-              'SELECT scope, scope_id, deleted, metadata, created_at FROM memory_traces WHERE brain_id = ? AND id = ?',
+              `SELECT scope, scope_id, deleted, metadata, created_at FROM ${soulBrain.tables.memory_traces} WHERE brain_id = ? AND id = ?`,
               [soulBrain.brainId, row.id],
             );
             const copied = prior && prior.scope === 'conversation' && prior.scope_id === scopeId &&
@@ -2726,7 +2726,7 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
         legacyGmi.store = { brain, namespace: learningConfig?.namespace ?? '', deleteTraces: passed.deleteTraces };
         built.copyLegacyGmiMemory = legacyGmiCopyOf(legacyGmi.store);
         const count = await brain.get<{ traces: number | string }>(
-          'SELECT COUNT(*) AS traces FROM memory_traces WHERE brain_id = ? AND deleted = 0',
+          `SELECT COUNT(*) AS traces FROM ${brain.tables.memory_traces} WHERE brain_id = ? AND deleted = 0`,
           [brain.brainId],
         );
         memoryLog.info('memory.legacy_gmi_store', { traces: Number(count?.traces ?? 0), call: 'copyLegacyGmiMemory' });

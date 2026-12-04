@@ -231,7 +231,7 @@ export class JsonExporter {
 
     // Collect brain_meta as a plain object for the `meta` field.
     const metaRows = await source.all<{ key: string; value: string }>(
-      'SELECT key, value FROM brain_meta WHERE brain_id = ?',
+      `SELECT key, value FROM ${this.brain.tables.brain_meta} WHERE brain_id = ?`,
       [brainId],
     );
     const meta: Record<string, string> = {};
@@ -241,47 +241,47 @@ export class JsonExporter {
     meta['exported_at'] = String(Date.now());
 
     // ---- memory_traces ----
-    const rawTraces = await source.all<TraceRow>('SELECT * FROM memory_traces WHERE brain_id = ?', [brainId]);
+    const rawTraces = await source.all<TraceRow>(`SELECT * FROM ${this.brain.tables.memory_traces} WHERE brain_id = ?`, [brainId]);
     const traces = rawTraces.map((row) => this._serializeTrace(row, includeEmbeddings));
 
     // ---- knowledge_nodes ----
-    const rawNodes = await source.all<NodeRow>('SELECT * FROM knowledge_nodes WHERE brain_id = ?', [brainId]);
+    const rawNodes = await source.all<NodeRow>(`SELECT * FROM ${this.brain.tables.knowledge_nodes} WHERE brain_id = ?`, [brainId]);
     const nodes = rawNodes.map((row) => this._serializeNode(row, includeEmbeddings));
 
     // ---- knowledge_edges ----
-    const edges = await source.all<EdgeRow>('SELECT * FROM knowledge_edges WHERE brain_id = ?', [brainId]);
+    const edges = await source.all<EdgeRow>(`SELECT * FROM ${this.brain.tables.knowledge_edges} WHERE brain_id = ?`, [brainId]);
 
     // ---- documents ----
-    const documents = await source.all<DocumentRow>('SELECT * FROM documents WHERE brain_id = ?', [brainId]);
+    const documents = await source.all<DocumentRow>(`SELECT * FROM ${this.brain.tables.documents} WHERE brain_id = ?`, [brainId]);
 
     // ---- document_chunks ----
-    const rawChunks = await source.all<DocumentChunkRow>('SELECT * FROM document_chunks WHERE brain_id = ?', [brainId]);
+    const rawChunks = await source.all<DocumentChunkRow>(`SELECT * FROM ${this.brain.tables.document_chunks} WHERE brain_id = ?`, [brainId]);
     const chunks = rawChunks.map((row) => this._serializeChunk(row, includeEmbeddings));
 
     // ---- document_images ----
-    const rawImages = await source.all<DocumentImageRow>('SELECT * FROM document_images WHERE brain_id = ?', [brainId]);
+    const rawImages = await source.all<DocumentImageRow>(`SELECT * FROM ${this.brain.tables.document_images} WHERE brain_id = ?`, [brainId]);
     const images = rawImages.map((row) => this._serializeImage(row, includeEmbeddings));
 
     // ---- conversations ----
     const conversations: ConversationRow[] = includeConversations
-      ? await source.all<ConversationRow>('SELECT * FROM conversations WHERE brain_id = ?', [brainId])
+      ? await source.all<ConversationRow>(`SELECT * FROM ${this.brain.tables.conversations} WHERE brain_id = ?`, [brainId])
       : [];
 
     // ---- messages ----
     const messages: MessageRow[] = includeConversations
-      ? await source.all<MessageRow>('SELECT * FROM messages WHERE brain_id = ?', [brainId])
+      ? await source.all<MessageRow>(`SELECT * FROM ${this.brain.tables.messages} WHERE brain_id = ?`, [brainId])
       : [];
 
     // ---- memory_scopes, memory_pages ----
     // The registry of conversation scopes and each subject's wiki pages: a page's row lists its chunks among the
     // traces, so a restore without the rows would leave chunks no row lists.
     const scopes = await source.all<Record<string, unknown>>(
-      'SELECT scope, scope_id, kind, agent_id, created_at, compiled_at FROM memory_scopes WHERE brain_id = ?',
+      `SELECT scope, scope_id, kind, agent_id, created_at, compiled_at FROM ${this.brain.tables.memory_scopes} WHERE brain_id = ?`,
       [brainId],
     );
     const pages = await source.all<Record<string, unknown>>(
       `SELECT scope, scope_id, page_id, content, content_hash, chunk_ids, updated_at
-         FROM memory_pages WHERE brain_id = ?`,
+         FROM ${this.brain.tables.memory_pages} WHERE brain_id = ?`,
       [brainId],
     );
 
@@ -289,7 +289,7 @@ export class JsonExporter {
     // The owner of each agent's older memory: without it an import withholds that memory again, and a deletion of the
     // owner would not reach it.
     const legacyOwners = await source.all<Record<string, unknown>>(
-      'SELECT agent_id, owner_key, attributed_at FROM memory_legacy_owner WHERE brain_id = ?',
+      `SELECT agent_id, owner_key, attributed_at FROM ${this.brain.tables.memory_legacy_owner} WHERE brain_id = ?`,
       [brainId],
     );
 

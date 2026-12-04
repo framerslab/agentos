@@ -74,8 +74,8 @@ export async function endSessionGeneration(brain: Brain, sessionId: string, name
   const key = sessionGenerationKey(sessionId, namespace);
   const next = JSON.stringify({ generation: ended.generation + 1, suffix: randomUUID() });
   if (ended.record === undefined) {
-    await brain.run(brain.features.dialect.insertOrIgnore('brain_meta', ['brain_id', 'key', 'value'], ['?', '?', '?']), [brain.brainId, key, next]);
+    await brain.run(brain.features.dialect.insertOrIgnore(brain.tables.brain_meta, ['brain_id', 'key', 'value'], ['?', '?', '?']), [brain.brainId, key, next]);
     return;
   }
-  await brain.run('UPDATE brain_meta SET value = ? WHERE brain_id = ? AND key = ? AND value = ?', [next, brain.brainId, key, ended.record]);
+  await brain.run(`UPDATE ${brain.tables.brain_meta} SET value = ? WHERE brain_id = ? AND key = ? AND value = ?`, [next, brain.brainId, key, ended.record]);
 }
