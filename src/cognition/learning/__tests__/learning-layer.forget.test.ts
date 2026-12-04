@@ -125,6 +125,8 @@ const ledgerIdOf = (result: ProposalResult): string => {
 
 async function forgetFromCustomPrefix(adapter: StorageAdapter): Promise<void> {
   await Brain.openWithAdapter(adapter, { brainId: 'other-brain', tablePrefix: '' });
+  await adapter.exec('CREATE TABLE host_memory_traces (brain_id TEXT, value TEXT)');
+  await adapter.run('INSERT INTO host_memory_traces VALUES (?, ?)', ['tools-brain', 'fixture host row']);
   const memory = await Memory.createWithAdapter(adapter, {
     brainId: 'tools-brain', tablePrefix: 'tenant_', selfImprove: false, leaveAdapterOpen: true,
   });
@@ -153,6 +155,7 @@ async function forgetFromCustomPrefix(adapter: StorageAdapter): Promise<void> {
     store: 'brain tools-brain on the host\'s storage adapter', reached: true, deleted: 1,
   }));
   expect(await adapter.all('SELECT content FROM tenant_memory_traces WHERE deleted = 0')).toEqual([]);
+  expect(await adapter.all('SELECT value FROM host_memory_traces')).toEqual([{ value: 'fixture host row' }]);
   expect(await store.sessionRowsOf('A', '42')).toEqual([]);
 }
 
