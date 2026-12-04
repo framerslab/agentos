@@ -15,21 +15,7 @@ function localRow(id = 'fixture-local') {
   };
 }
 
-// Resolve the feature at runtime so the tests-only revision reaches the test runner.
-const loader = () => vi.importActual<{
-  resolveStreamingProvider(
-    id: string | { kind: 'stt' | 'tts'; id?: 'auto' },
-    options: Record<string, unknown>,
-    context: {
-      env: Record<string, string | undefined>;
-      importer?: ModuleImporter;
-      registry?: ReadonlyMap<string, ReturnType<typeof localRow>>;
-      extensionManager?: ExtensionManager;
-      logger?: Logger;
-      fallbackToLocal?: boolean;
-    },
-  ): Promise<unknown>;
-}>('../providerLoader.js');
+const loader = () => vi.importActual<typeof import('../providerLoader.js')>('../providerLoader.js');
 
 describe('catalogue streaming provider loader', () => {
   it('imports one provider module for the requested catalogue id', async () => {
@@ -102,6 +88,71 @@ describe('catalogue streaming provider loader', () => {
       env: {}, registry: new Map([[local.id, local]]),
     })).resolves.toMatchObject({ id: local.id, kind: 'stt', provider: { providerId: local.id } });
     expect(local.create).toHaveBeenCalledOnce();
+  });
+
+  it('selects the browser default only after its peer resolves', async () => {
+    const { resolveStreamingProvider } = await loader();
+    const peer = '@moonshine-ai/moonshine-wasm';
+    const implementation = './providers/MoonshineBrowserSTT.js';
+    const importer = vi.fn<ModuleImporter>(async (specifier) => {
+      if (specifier === peer) return {};
+      expect(specifier).toBe(implementation);
+      return import('../providers/MoonshineBrowserSTT.js');
+    });
+    vi.stubGlobal('window', {});
+    try {
+      await expect(resolveStreamingProvider(undefined, {}, { env: {}, importer })).resolves.toMatchObject({
+        kind: 'stt', id: 'moonshine-browser', provider: { providerId: 'moonshine-browser' },
+      });
+      expect(importer.mock.calls).toEqual([[peer], [implementation]]);
+
+      importer.mockClear().mockRejectedValue(new Error('Missing browser peer'));
+      await expect(resolveStreamingProvider(undefined, {}, { env: {}, importer })).rejects.toMatchObject({
+        requested: 'auto', tried: [{ id: 'moonshine-browser', reason: 'probe-failed' }], install: [peer],
+      });
+      expect(importer).toHaveBeenCalledExactlyOnceWith(peer);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('keeps resolving local providers when a pack and the first local module fail', async () => {
+    const { resolveStreamingProvider } = await loader();
+    const manager = new ExtensionManager();
+    vi.spyOn(manager, 'loadPackFromPackage').mockResolvedValue({
+      loaded: false, skipped: false, reason: 'failed', error: new Error('Pack rejected'), sourceName: 'fixture',
+    });
+    const broken = localRow('broken-local');
+    broken.load.mockRejectedValue(new Error('Module rejected'));
+    const fallback = localRow('working-local');
+    const registry = new Map([[broken.id, broken], [fallback.id, fallback]]);
+    const logger: Logger = { info: vi.fn(() => { throw new Error('Logger rejected'); }), warn: vi.fn(), error: vi.fn() };
+    try {
+      await expect(resolveStreamingProvider('whisper-chunked', { apiKey: 'fixture' }, {
+        env: {}, registry, extensionManager: manager, logger,
+      })).resolves.toMatchObject({
+        kind: 'stt', id: fallback.id, fellBackFrom: { id: 'whisper-chunked', reason: 'load-failed' },
+      });
+      expect(broken.create).not.toHaveBeenCalled();
+      expect(fallback.create).toHaveBeenCalledExactlyOnceWith({}, {});
+      expect(logger.info).toHaveBeenCalledExactlyOnceWith('Streaming provider fallback', {
+        requested: 'whisper-chunked', selected: fallback.id, reason: 'load-failed',
+      });
+    } finally {
+      await manager.shutdown();
+    }
+  });
+
+  it('accepts an explicit synthesis key and voice without loading any recognition provider', async () => {
+    const { resolveStreamingProvider } = await loader();
+    const importer = vi.fn<ModuleImporter>(async (specifier) => {
+      expect(specifier).toBe('./providers/CartesiaStreamingTTS.js');
+      return import('../providers/CartesiaStreamingTTS.js');
+    });
+    await expect(resolveStreamingProvider('cartesia-sonic-stream', { apiKey: 'fixture', voiceId: 'fixture-voice' }, {
+      env: {}, importer,
+    })).resolves.toMatchObject({ kind: 'tts', provider: { providerId: 'cartesia-sonic-stream' } });
+    expect(importer).toHaveBeenCalledOnce();
   });
 });
 

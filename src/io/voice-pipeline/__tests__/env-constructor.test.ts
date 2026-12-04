@@ -78,6 +78,33 @@ describe('createVoiceProvidersFromEnv', () => {
     );
   });
 
+  it('opens both chains with registered local providers and no keys', async () => {
+    const sttSession = Object.assign(new EventEmitter(), { close: vi.fn() });
+    const ttsSession = Object.assign(new EventEmitter(), { close: vi.fn() });
+    const recognition = {
+      id: 'local-stt', kind: 'stt' as const, local: true,
+      load: vi.fn(async () => ({})),
+      create: () => ({ providerId: 'local-stt', isStreaming: true, startSession: vi.fn().mockResolvedValue(sttSession) }),
+    };
+    const synthesis = {
+      id: 'local-tts', kind: 'tts' as const, local: true,
+      load: vi.fn(async () => ({})),
+      create: () => ({ providerId: 'local-tts', startSession: vi.fn().mockResolvedValue(ttsSession) }),
+    };
+    const { stt, tts } = createVoiceProvidersFromEnv({
+      env: {}, enableMidUtteranceFailover: false, enableMidSynthesisFailover: false,
+      registry: new Map<string, typeof recognition | typeof synthesis>([[recognition.id, recognition], [synthesis.id, synthesis]]),
+    });
+
+    expect(recognition.load).not.toHaveBeenCalled();
+    expect(synthesis.load).not.toHaveBeenCalled();
+    await expect(stt.startSession()).resolves.toBe(sttSession);
+    await expect(tts.startSession()).resolves.toBe(ttsSession);
+    expect(recognition.load).toHaveBeenCalledOnce();
+    expect(synthesis.load).toHaveBeenCalledOnce();
+    await Promise.all([sttSession.close(), ttsSession.close()]);
+  });
+
   it('NoVoiceProvidersAvailableError names every checked env var', () => {
     try {
       createVoiceProvidersFromEnv({ env: {} });

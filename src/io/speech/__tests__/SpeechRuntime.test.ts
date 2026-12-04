@@ -61,6 +61,35 @@ describe('SpeechRuntime', () => {
     expect(runtime.getProvider('minimax-tts')).toBeDefined();
   });
 
+  it('lists voices through the configured batch providers', async () => {
+    const fetchImpl = vi.fn(async () => Response.json([{
+      ShortName: 'en-US-FixtureNeural', DisplayName: 'Fixture', LocaleName: 'en-US',
+    }]));
+    vi.stubGlobal('fetch', fetchImpl);
+    try {
+      const registry = new SpeechRuntime({ env: {
+        OPENAI_API_KEY: 'fixture', DEEPGRAM_API_KEY: 'fixture',
+        AZURE_SPEECH_KEY: 'fixture', AZURE_SPEECH_REGION: 'eastus',
+      } }).getProviderRegistry();
+      expect(fetchImpl).not.toHaveBeenCalled();
+      await expect(registry.getTtsProvider('openai-tts')?.listAvailableVoices?.()).resolves.toContainEqual(
+        expect.objectContaining({ id: 'nova' }),
+      );
+      await expect(registry.getTtsProvider('deepgram-aura')?.listAvailableVoices?.()).resolves.toContainEqual(
+        expect.objectContaining({ id: 'aura-2-thalia-en' }),
+      );
+      expect(fetchImpl).not.toHaveBeenCalled();
+      await expect(registry.getTtsProvider('azure-speech-tts')?.listAvailableVoices?.()).resolves.toEqual([
+        expect.objectContaining({ id: 'en-US-FixtureNeural', provider: 'azure-speech-tts' }),
+      ]);
+      expect(fetchImpl).toHaveBeenCalledExactlyOnceWith(
+        'https://eastus.tts.speech.microsoft.com/cognitiveservices/voices/list', expect.any(Object),
+      );
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('should hydrate speech providers from the extension manager', async () => {
     const manager = new ExtensionManager();
     // Register a test TTS provider descriptor via the extension system
