@@ -141,6 +141,12 @@ export class HnswSidecar {
     return this._delegate.isActive();
   }
 
+  /** Whether the native index codec is available to load or build the cache. */
+  get isAvailable(): boolean {
+    return this._delegate.isAvailable();
+  }
+
+  /** Whether an existing SQL snapshot needs repair from the live vectors. */
   get needsRebuild(): boolean {
     return this._delegate.needsRebuild();
   }

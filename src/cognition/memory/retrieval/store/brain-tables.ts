@@ -50,31 +50,50 @@ async function hasBrainTableFamily(adapter: StorageAdapter, prefix: string): Pro
     || (await hasBrainMarker(adapter, tables.archive_access_log));
 }
 
+// Use columns present in both old and new schemas. A name and brain_id alone can belong to a host's table.
+const OWNERSHIP_COLUMNS = {
+  brain_meta: ['brain_id', 'key', 'value'],
+  memory_traces: ['brain_id', 'id', 'type', 'scope', 'content', 'created_at'],
+  memory_scopes: ['brain_id', 'scope', 'scope_id', 'kind', 'agent_id', 'created_at'],
+} as const;
+
 /** Catalog entries for Brain ownership checks, including explicitly named table families. */
 export async function findBrainOwnershipTables(
   adapter: StorageAdapter,
-  markers: readonly ('brain_meta' | 'memory_traces' | 'memory_scopes')[],
+  markers: readonly (keyof typeof OWNERSHIP_COLUMNS)[],
 ): Promise<{ prefix: string; qualifiedName: string }[]> {
   const postgres = adapter.kind.includes('postgres');
-  const tables = await adapter.all<{ name: string; schema_name: string }>(
+  const columns = await adapter.all<{ name: string; schema_name: string; column_name: string }>(
     postgres
-      ? `SELECT t.table_name AS name, t.table_schema AS schema_name
+      ? `SELECT t.table_name AS name, t.table_schema AS schema_name, c.column_name
          FROM information_schema.tables AS t
          JOIN information_schema.columns AS c USING (table_catalog, table_schema, table_name)
-         WHERE t.table_schema = current_schema() AND t.table_type = 'BASE TABLE' AND c.column_name = 'brain_id'`
-      : `SELECT t.name, 'main' AS schema_name FROM main.sqlite_master AS t
+         WHERE t.table_schema = current_schema() AND t.table_type = 'BASE TABLE'
+           AND (t.table_name LIKE '%brain_meta' OR t.table_name LIKE '%memory_traces' OR t.table_name LIKE '%memory_scopes')`
+      : `SELECT t.name, 'main' AS schema_name, lower(c.name) AS column_name FROM main.sqlite_master AS t
          JOIN pragma_table_info(t.name, 'main') AS c
-         WHERE t.type = 'table' AND c.name = 'brain_id' COLLATE NOCASE`,
+         WHERE t.type = 'table'
+           AND (t.name LIKE '%brain_meta' OR t.name LIKE '%memory_traces' OR t.name LIKE '%memory_scopes')`,
   );
+  const tables = new Map<string, { schema: string; columns: Set<string> }>();
+  for (const { name, schema_name, column_name } of columns) {
+    let table = tables.get(name);
+    if (!table) {
+      table = { schema: schema_name, columns: new Set() };
+      tables.set(name, table);
+    }
+    table.columns.add(column_name);
+  }
   const found: { prefix: string; qualifiedName: string }[] = [];
-  for (const { name, schema_name } of tables) {
+  for (const [name, table] of tables) {
     const normalized = name.toLowerCase();
     if (postgres && name !== normalized) continue;
     const marker = markers.find((suffix) => normalized.endsWith(suffix));
     if (!marker) continue;
     const prefix = normalized.slice(0, -marker.length);
     if (prefix !== '' && !BRAIN_PREFIX.test(prefix)) continue;
-    const schema = schema_name.replaceAll('"', '""');
+    if (!OWNERSHIP_COLUMNS[marker].every((column) => table.columns.has(column))) continue;
+    const schema = table.schema.replaceAll('"', '""');
     found.push({ prefix, qualifiedName: `"${schema}"."${name}"` });
   }
   return found;
