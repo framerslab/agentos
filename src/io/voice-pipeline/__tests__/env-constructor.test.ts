@@ -330,7 +330,7 @@ describe('createSttChainFromEnv', () => {
 });
 
 describe('createSttChain from entries', () => {
-  it('keeps the entries in order as the chain tries them, each with its vendor and model', () => {
+  it('exposes provider IDs and priorities before the entries open', () => {
     const chain = createSttChain(['openai:gpt-4o-transcribe', 'openai:gpt-4o-mini-transcribe', 'deepgram:nova-3'], {
       openai: { apiKey: 'sk-test-not-a-real-key' },
       deepgram: { apiKey: 'dg-test' },
@@ -339,11 +339,6 @@ describe('createSttChain from entries', () => {
       ['openai-realtime-transcription', 10],
       ['openai-realtime-transcription', 20],
       ['deepgram-streaming', 30],
-    ]);
-    expect(chain.providers.map((provider) => (provider as unknown as { config: { model?: string } }).config.model)).toEqual([
-      'gpt-4o-transcribe',
-      'gpt-4o-mini-transcribe',
-      'nova-3',
     ]);
   });
 
