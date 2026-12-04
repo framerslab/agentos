@@ -42,6 +42,8 @@ export interface SelfImprovementConfig {
    * values during consolidation cycles.
    */
   personality: {
+    /** Table prefix for the persisted mutation and decay-cycle rows. */
+    tablePrefix?: string;
     /**
      * Maximum absolute delta per trait per session.
      *

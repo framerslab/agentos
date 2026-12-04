@@ -71,7 +71,7 @@ const sealed = (protectedTables?: string[]): ProvenanceSystemConfig =>
 /** The full runtime on a fresh SQLite file, with the provenance pack on it and the conversations append-only. */
 async function bootSealed(
   policy: ProvenanceSystemConfig,
-  tablePrefix?: string,
+  tablePrefix?: string | null,
   seedPrefixedTables = false,
 ): Promise<AgentOS> {
   dir = fs.mkdtempSync(path.join(os.tmpdir(), 'conversation-provenance-e2e-'));
@@ -109,8 +109,8 @@ describe("a sealed provenance policy and the runtime's conversation tables under
     });
   });
 
-  it('checks the protection of detected prefixed tables before starting the runtime', async () => {
-    await expect(bootSealed(sealed(), undefined, true)).rejects.toMatchObject({
+  it.each([undefined, null])('checks provenance on detected conversation tables with prefix %s', async (tablePrefix) => {
+    await expect(bootSealed(sealed(), tablePrefix, true)).rejects.toMatchObject({
       code: GMIErrorCode.CONFIGURATION_ERROR,
       message: expect.stringMatching(/agentos_conversations, agentos_conversation_messages[\s\S]*protectedTables/),
     });

@@ -26,6 +26,8 @@
 import { randomUUID } from 'node:crypto';
 import type { StorageAdapter } from '@framers/sql-storage-adapter';
 import { createLogger } from '../../core/logging/loggerFactory.js';
+import { initializeStorageTables } from '../../core/storage/tableInitialization.js';
+import { isMissingTableError } from '../memory/retrieval/store/missingTable.js';
 import type { IStorageAdapter } from './EmergentToolRegistry.js';
 
 type PersonalityStorageAdapter = Pick<StorageAdapter, 'run' | 'get' | 'all' | 'exec' | 'transaction'>;
@@ -41,7 +43,7 @@ export interface PersonalityMutationStoreOptions {
 }
 
 function personalityTableNames(prefix: string) {
-  if (prefix && !/^[A-Za-z_][A-Za-z0-9_]{0,31}$/.test(prefix)) {
+  if (typeof prefix !== 'string' || (prefix !== '' && !/^[A-Za-z_][A-Za-z0-9_]{0,31}$/.test(prefix))) {
     throw new Error('PersonalityMutationStore tablePrefix must be an identifier prefix of at most 32 characters.');
   }
   return { mutations: `${prefix}personality_mutations`, decayCycles: `${prefix}personality_decay_cycles` };
@@ -223,12 +225,20 @@ export class PersonalityMutationStore {
   constructor(db: PersonalityStorageAdapter, options?: PersonalityMutationStoreOptions);
   constructor(db: IStorageAdapter | PersonalityStorageAdapter, options: PersonalityMutationStoreOptions = {}) {
     this.db = db;
-    this.requestedPrefix = options.tablePrefix;
+    this.requestedPrefix = options.tablePrefix ?? undefined;
     this.tables = personalityTableNames(options.tablePrefix ?? '');
   }
 
-  private async hasMutationTable(table: string): Promise<boolean> {
-    if (!('kind' in this.db)) return false;
+  private async hasTable(table: string): Promise<boolean> {
+    if (!('kind' in this.db)) {
+      try {
+        const row = await this.db.get<{ present: number }>(`SELECT 1 AS present FROM (SELECT COUNT(*) FROM ${table} WHERE 1 = 0) AS marker`);
+        return row?.present === 1;
+      } catch (error) {
+        if (isMissingTableError(error)) return false;
+        throw error;
+      }
+    }
     if (String(this.db.kind).includes('postgres')) {
       return Boolean(await this.db.get(
         "SELECT 1 FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = ? AND table_type = 'BASE TABLE'",
@@ -236,6 +246,10 @@ export class PersonalityMutationStore {
       ));
     }
     return Boolean(await this.db.get("SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = ? COLLATE NOCASE", [table]));
+  }
+
+  private async hasTableFamily(names: ReturnType<typeof personalityTableNames>): Promise<boolean> {
+    return (await this.hasTable(names.mutations)) || (await this.hasTable(names.decayCycles));
   }
 
   // --------------------------------------------------------------------------
@@ -259,13 +273,13 @@ export class PersonalityMutationStore {
    */
   private async ensureSchema(): Promise<void> {
     if (!this.schemaReady) {
-      const ready = (async () => {
+      const ready = initializeStorageTables(this.db, async () => {
         if (this.requestedPrefix === undefined) {
           const prefixed = personalityTableNames('agentos_');
           const legacy = personalityTableNames('');
           const [hasPrefixed, hasLegacy] = await Promise.all([
-            this.hasMutationTable(prefixed.mutations),
-            this.hasMutationTable(legacy.mutations),
+            this.hasTableFamily(prefixed),
+            this.hasTableFamily(legacy),
           ]);
           if (hasPrefixed && hasLegacy) {
             throw new Error('Both prefixed and unprefixed personality mutation tables exist. Set tablePrefix explicitly.');
@@ -306,7 +320,7 @@ export class PersonalityMutationStore {
             await this.db.run(stmt);
           }
         }
-      })();
+      });
       this.schemaReady = ready;
       // A failed attempt is not kept: every call after it would fail with it.
       ready.catch(() => {

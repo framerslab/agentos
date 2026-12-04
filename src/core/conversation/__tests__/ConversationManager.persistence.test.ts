@@ -9,7 +9,7 @@
  * under `tablePrefix`, and without one it refuses the database.
  */
 
-import { afterAll, afterEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 import { createPostgresAdapter, resolveStorageAdapter, type StorageAdapter } from '@framers/sql-storage-adapter';
 import { ConversationContext } from '../ConversationContext.js';
 import { ConversationManager, type ConversationManagerConfig } from '../ConversationManager.js';
@@ -298,6 +298,8 @@ function runPersistenceSuite(label: string, openDatabase: OpenDatabase): void {
 
       const reopened = await (await managerOn(db)).getConversation('shared-id');
       expect(reopened?.getAllMessages().map((message) => message.content)).toEqual(['prefixed message']);
+      const fromJson = await managerOn(db, JSON.parse('{"tablePrefix":null}'));
+      expect((await fromJson.getConversation('shared-id'))?.sessionId).toBe('shared-id');
 
       const legacy = await managerOn(db, { tablePrefix: '' });
       const old = await legacy.getOrCreateConversationContext('shared-id', 'u-1');
@@ -316,6 +318,38 @@ function runPersistenceSuite(label: string, openDatabase: OpenDatabase): void {
 
       const reopened = await managerOn(db);
       expect((await reopened.getConversation('legacy-id'))?.sessionId).toBe('legacy-id');
+    });
+
+    it('detects the family after an explicit initialization on the same adapter finishes', async () => {
+      const { db } = await open();
+      const exec = db.exec.bind(db);
+      let enter!: () => void;
+      let release!: () => void;
+      const entered = new Promise<void>((resolve) => { enter = resolve; });
+      const hold = new Promise<void>((resolve) => { release = resolve; });
+      const schema = vi.spyOn(db, 'exec').mockImplementationOnce(async (sql) => {
+        enter();
+        await hold;
+        await exec(sql);
+      });
+      const reads = vi.spyOn(db, 'get');
+      const creating = managerOn(db, { tablePrefix: 'agentos_' });
+      await entered;
+      const readsBefore = reads.mock.calls.length;
+      const detecting = managerOn(db);
+      await Promise.resolve();
+      const searchedBeforeCreation = reads.mock.calls.length !== readsBefore;
+      release();
+      try {
+        const [explicit, implicit] = await Promise.all([creating, detecting]);
+        const context = await explicit.getOrCreateConversationContext('same-family', 'u-1');
+        await explicit.saveConversation(context);
+        expect(searchedBeforeCreation).toBe(false);
+        expect((await implicit.getConversation('same-family'))?.sessionId).toBe('same-family');
+      } finally {
+        schema.mockRestore();
+        reads.mockRestore();
+      }
     });
 
     it('refuses a tablePrefix that is not a plain name, naming the option', async () => {

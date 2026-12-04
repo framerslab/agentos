@@ -18,6 +18,7 @@ import { uuidv4 } from '../utils/uuid.js';
 import { GMIError, GMIErrorCode } from '../utils/errors.js';
 import { createLogger } from '../logging/index.js';
 import type { StorageAdapter } from '@framers/sql-storage-adapter';
+import { initializeStorageTables } from '../storage/tableInitialization.js';
 import {
   ConversationTableConflictError,
   conversationTableNames,
@@ -155,6 +156,7 @@ export class ConversationManager {
    * used by ConversationContext instances for features like summarization.
    * @param {StorageAdapter} [storageAdapter] - Optional storage adapter for database persistence.
    * Required if `config.persistenceEnabled` is true.
+   * @param schema - The unwrapped adapter for schema coordination and a check of the chosen names before creation.
    * @returns {Promise<void>} A promise that resolves when initialization is complete.
    * @throws {GMIError} If configuration is invalid or dependencies are missing when required:
    * `CONFIGURATION_ERROR` (`SYS_CONFIGURATION_ERROR`) for a `tablePrefix` that is not a plain name, or for a table of
@@ -164,7 +166,8 @@ export class ConversationManager {
   public async initialize(
     config: ConversationManagerConfig,
     utilityAIService?: IUtilityAI,
-    storageAdapter?: StorageAdapter
+    storageAdapter?: StorageAdapter,
+    schema?: { adapter: StorageAdapter; beforeCreate?: (tables: ConversationTableNames) => void },
   ): Promise<void> {
     if (this.initialized) {
       console.warn(`ConversationManager (ID: ${this.managerId}) already initialized. Consider if re-initialization is intended and its effects on state.`);
@@ -195,12 +198,16 @@ export class ConversationManager {
 
     // Initialize schema if persistence is enabled
     if (this.config.persistenceEnabled && this.storageAdapter) {
+      const adapter = this.storageAdapter;
       try {
-        if (config.tablePrefix === undefined) {
-          this.config.tablePrefix = await resolveConversationTablePrefix(this.storageAdapter);
-          this.tables = conversationTableNames(this.config.tablePrefix);
-        }
-        const { addedColumns, widenedColumns } = await ensureConversationTables(this.storageAdapter, this.tables);
+        const { addedColumns, widenedColumns } = await initializeStorageTables(schema?.adapter ?? adapter, async () => {
+          if (config.tablePrefix == null) {
+            this.config.tablePrefix = await resolveConversationTablePrefix(adapter);
+            this.tables = conversationTableNames(this.config.tablePrefix);
+          }
+          schema?.beforeCreate?.(this.tables);
+          return ensureConversationTables(adapter, this.tables);
+        });
         if (addedColumns.length > 0 || widenedColumns > 0) {
           createLogger('ConversationManager').info('Brought the conversation tables up to date', {
             addedColumns: addedColumns.join(','),
