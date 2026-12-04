@@ -777,7 +777,7 @@ export interface Agent {
    * Updates recall settings on the cognitive memory manager shared by this agent's sessions.
    * Available on the GMI runtime with cognitive memory enabled. Await the update before sending a turn that uses it.
    * @param recall - Settings to replace on the current manager. Omitted fields keep their values, and the layout is fixed.
-   * @returns A promise that resolves when the configured reranker has settled, including an unavailable model.
+   * @returns A promise that resolves when the configured reranker's load settles or it is stopped.
    */
   applyRecallConfig?(recall: MemoryRecallConfig): Promise<void>;
   /** Returns persisted usage totals for the whole agent or a single session. */

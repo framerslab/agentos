@@ -347,7 +347,7 @@ export interface ICognitiveMemoryManager {
    * ones it holds: for a host or a bench that is handed a manager it did
    * not construct. The values are checked as at construction. A `rerank`
    * builds that provider and starts its load, and the call resolves when
-   * the load has settled (loaded or unavailable); until then turns run
+   * the load has settled or that reranker is stopped. While it loads, turns run
    * unreranked, reason `loading`. This is the only way to change `rerank`
    * on a built manager: its provider is built once.
    *
@@ -2114,6 +2114,8 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
     this.config.recall = next;
     // The provider is rebuilt only when the call names a rerank: another field leaves the loaded model as it is.
     if (recall != null && 'rerank' in recall) this.recall.configureRerank();
+    // GMI shutdown waits for the synchronous configuration write above, then
+    // disposing the reranker can settle this readiness wait.
     await this.recall.ready();
   }
 
