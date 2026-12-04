@@ -765,6 +765,15 @@ export class Memory {
   }
 
   /**
+   * Builds a facade over a Brain whose adapter is owned by the caller.
+   * Closing the facade and a refused ledger open both leave the adapter open.
+   * @internal
+   */
+  static async fromBrain(brain: Brain, options: Omit<MemoryConfig, 'store' | 'path'> = {}): Promise<Memory> {
+    return Memory._initialize(brain, { ...options, store: 'sqlite' }, true);
+  }
+
+  /**
    * Internal common initialization path for all three factories.
    * Wires the Memory facade around an already-opened Brain, and opens the
    * forgotten-user ledger over the Brain's adapter when the config asks for one.

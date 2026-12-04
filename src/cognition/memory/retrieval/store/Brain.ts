@@ -422,6 +422,20 @@ async function sqliteCoordinationIdentity(
   ]);
 }
 
+/** The on-disk SQLite resource, independent of the Brain that uses it. @internal */
+export async function sqliteResourceIdentity(
+  adapter: StorageAdapter,
+  dbPath: string,
+): Promise<{ key: string; file: string } | null> {
+  if (adapter.kind !== 'better-sqlite3' && adapter.kind !== 'sqljs') return null;
+  if (adapter.kind === 'sqljs' && (dbPath === ':memory:' || dbPath.startsWith('file::memory:'))) return null;
+  const opened = await inspectSqliteOpenedResource(adapter, dbPath);
+  if (opened.isUriMemory || !opened.identityKnown || opened.filename === '') return null;
+  const resourcePath = opened.filename ?? dbPath;
+  const file = await fs.realpath(resourcePath).catch(() => path.resolve(resourcePath));
+  return { file, key: JSON.stringify(['sqlite-resource', adapter.kind, file, opened.uriParameters]) };
+}
+
 async function inspectSqliteOpenedResource(
   adapter: StorageAdapter,
   dbPath: string,
@@ -1047,6 +1061,15 @@ export class Brain {
       priority: opts.priority ?? ['better-sqlite3', 'sqljs', 'indexeddb'],
       quiet: true,
     });
+    return Brain.openSqliteOnAdapter(adapter, dbPath, opts);
+  }
+
+  /** Applies the SQLite file defaults to a view on an already opened path adapter. @internal */
+  static async openSqliteOnAdapter(
+    adapter: StorageAdapter,
+    dbPath: string,
+    opts: { brainId?: string; coordinationToken?: object } = {},
+  ): Promise<Brain> {
     const openedResource = await inspectSqliteOpenedResource(adapter, dbPath);
     const brainId = opts.brainId ?? deriveBrainIdFromPath(dbPath, openedResource);
     const usesFileIdentity =
