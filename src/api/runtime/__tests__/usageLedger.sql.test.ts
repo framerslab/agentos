@@ -23,7 +23,7 @@ const url = process.env.AGENTOS_TEST_POSTGRES_URL;
 async function agentTotals(ledger: SqlUsageLedger): Promise<void> {
   for (const runtime of ['legacy', 'gmi'] as const) {
     const apiKey = `test-usage-${randomUUID()}`;
-    script('openai', apiKey, { replies: [reply.text('A fixture response.')] });
+    script('openai', apiKey, { whole: runtime === 'legacy', replies: [reply.text('A fixture response.')] });
     const instance = agent({
       runtime, provider: 'openai', model: 'stub-model', apiKey, fallbackProviders: [], usageLedger: { ledger },
     } as unknown as AgentOptions);
@@ -73,6 +73,7 @@ async function exercise(adapter: StorageAdapter) {
     expect((await getRecordedAgentOSUsage(reopened)).costUSD).toBeCloseTo(0.07);
     await clearRecordedAgentOSUsage(reopened);
     expect(await getRecordedAgentOSUsage(reopened)).toMatchObject({ calls: 0, totalTokens: 0, costUSD: 0 });
+    await adapter.run('DELETE FROM agentos_usage_events WHERE id = ?', ['unrelated']);
     await agentTotals(ledger);
   } finally {
     await rm(dir, { recursive: true, force: true });
