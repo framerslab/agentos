@@ -730,7 +730,6 @@ export class JsonImporter {
       n.id,
       (traceId) => context.sourceTraceIds.has(traceId) && !context.filedTraceIds.has(traceId),
       this.brain.tables,
-      this.brain.tables,
     );
     if (take.action === 'skip') {
       if (n.id !== undefined) context.skippedNodeIds.add(n.id);
