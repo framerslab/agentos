@@ -79,6 +79,22 @@ export interface SignedReceipt<R extends Receipt = Receipt> {
   signature: string;
 }
 
+/** The schema a receipt names. */
+export type ReceiptSchema = Receipt['schema'];
+
+/** A pinned Ed25519 SPKI PEM public key bound to the receipt schemas it may sign. */
+export interface PinnedReceiptKey {
+  publicKey: string;
+  schemas: readonly ReceiptSchema[];
+}
+
+/**
+ * Pinned public keys by key id. A {@link PinnedReceiptKey} verifies only the schemas it names; a bare PEM string is an
+ * unbound key that verifies any schema, and `matchDeploymentChain` refuses an unbound key that signs both promotion
+ * and deployment receipts.
+ */
+export type ReceiptKeys = ReadonlyMap<string, string | PinnedReceiptKey>;
+
 /** The canonical SHA-256 digest used in receipt predecessor and cross-chain links. */
 export function receiptDigest(receipt: Receipt): string {
   return digestOf(receipt);
@@ -137,9 +153,21 @@ export function signReceipt<R extends Receipt>(receipt: R, keyId: string, privat
 }
 
 type ReceiptFailure = { ok: false; reason: string };
-type CheckedReceipt = { ok: true; digest: string; signed: SignedReceipt } | ReceiptFailure;
+/** `signer` is the verifying public key itself (SPKI DER, base64), the same under every key id that pins it. */
+type CheckedReceipt = { ok: true; digest: string; signed: SignedReceipt; bound: boolean; signer: string } | ReceiptFailure;
 
-function verifyAndRead(value: unknown, keys: ReadonlyMap<string, string>): CheckedReceipt {
+function pinnedKey(keys: ReceiptKeys, keyId: string, schema: ReceiptSchema): { pem: string; bound: boolean } | string {
+  const entry: unknown = keys.get(keyId);
+  if (entry === undefined) return 'the signing key is not pinned';
+  if (typeof entry === 'string') return { pem: entry, bound: false };
+  if (!isObject(entry)) return 'the pinned key cannot be read';
+  const { publicKey, schemas } = entry;
+  if (typeof publicKey !== 'string' || !Array.isArray(schemas)) return 'the pinned key cannot be read';
+  if (!schemas.includes(schema)) return 'the signing key is not pinned for this receipt type';
+  return { pem: publicKey, bound: true };
+}
+
+function verifyAndRead(value: unknown, keys: ReceiptKeys): CheckedReceipt {
   try {
     // Consume the same plain data that was verified, even when the caller supplied getters.
     const signed: unknown = JSON.parse(canonicalJson(value));
@@ -148,25 +176,26 @@ function verifyAndRead(value: unknown, keys: ReadonlyMap<string, string>): Check
       return { ok: false, reason: 'invalid receipt envelope' };
     }
     if (!Number.isFinite(timeMs(signed.receipt.at))) return { ok: false, reason: 'receipt_time' };
-    const pem = keys.get(signed.keyId);
-    if (pem === undefined) return { ok: false, reason: 'the signing key is not pinned' };
+    const pinned = pinnedKey(keys, signed.keyId, signed.receipt.schema);
+    if (typeof pinned === 'string') return { ok: false, reason: pinned };
     const signature = Buffer.from(signed.signature, 'base64');
     if (signature.length !== 64 || signature.toString('base64') !== signed.signature) {
       return { ok: false, reason: 'invalid receipt signature encoding' };
     }
-    const key = createPublicKey({ key: pem, format: 'pem', type: 'spki' });
+    const key = createPublicKey({ key: pinned.pem, format: 'pem', type: 'spki' });
     if (key.asymmetricKeyType !== 'ed25519' || !verify(null, signingBytes(signed.receipt, signed.keyId), key, signature)) {
       return { ok: false, reason: 'the signature does not match the receipt' };
     }
     const { receipt, keyId } = signed;
-    return { ok: true, digest: receiptDigest(receipt), signed: { receipt, keyId, signature: signed.signature } };
+    return { ok: true, digest: receiptDigest(receipt), signed: { receipt, keyId, signature: signed.signature }, bound: pinned.bound,
+      signer: key.export({ type: 'spki', format: 'der' }).toString('base64') };
   } catch {
     return { ok: false, reason: 'the receipt or key cannot be read' };
   }
 }
 
-/** Verifies a receipt against the caller's pinned Ed25519 SPKI public keys. */
-export function verifySignedReceipt(signed: unknown, keys: ReadonlyMap<string, string>): { ok: true; digest: string } | ReceiptFailure {
+/** Verifies a receipt against the caller's pinned Ed25519 SPKI public keys and, for a bound key, its schemas. */
+export function verifySignedReceipt(signed: unknown, keys: ReceiptKeys): { ok: true; digest: string } | ReceiptFailure {
   const checked = verifyAndRead(signed, keys);
   return checked.ok ? { ok: true, digest: checked.digest } : checked;
 }
@@ -214,26 +243,33 @@ export interface DeploymentExpectation {
   observed: ObservedRelease;
   /** Digest of the intended promotion, or the latest effective promotion when omitted. */
   target?: string;
+  /** Digest of the last promotion receipt for the pointer in the host's own inventory; the chain must end there. */
+  promotionHead?: string;
+  /** Digest of the last deployment receipt for the service in the host's own inventory; the chain must end there. */
+  deploymentHead?: string;
 }
 
 /** Signed evidence and the trusted context in which to compare it. */
 export interface ChainInput extends DeploymentExpectation {
   promotions: readonly SignedReceipt<PromotionReceipt>[];
   deployments: readonly SignedReceipt<DeploymentReceipt>[];
-  keys: ReadonlyMap<string, string>;
+  keys: ReceiptKeys;
 }
 
 const failed = (reason: string): ChainVerdict => ({ kind: 'failed', reason });
 
-function checkedChain<R extends Receipt>(input: readonly SignedReceipt<R>[], schema: R['schema'], keys: ReadonlyMap<string, string>, select: (receipt: R) => boolean): R[] {
+function checkedChain<R extends Receipt>(input: readonly SignedReceipt<R>[], schema: R['schema'], keys: ReceiptKeys, select: (receipt: R) => boolean): { receipts: R[]; unboundSigners: Set<string> } {
   const selected: SignedReceipt<R>[] = [];
+  const unboundSigners = new Set<string>();
   for (const envelope of input) {
     const result = verifyAndRead(envelope, keys);
     if (!result.ok || result.signed.receipt.schema !== schema) throw new Error('receipt_signature');
     const signed = result.signed as SignedReceipt<R>;
-    if (select(signed.receipt)) selected.push(signed);
+    if (!select(signed.receipt)) continue;
+    if (!result.bound) unboundSigners.add(result.signer);
+    selected.push(signed);
   }
-  return orderedReceiptChain(selected).map(({ receipt }) => receipt);
+  return { receipts: orderedReceiptChain(selected).map(({ receipt }) => receipt), unboundSigners };
 }
 
 function activatesPointer(receipt: PromotionReceipt): boolean {
@@ -248,8 +284,22 @@ function effectivePromotion(receipt: PromotionReceipt): boolean {
 /** Verifies chain integrity and compares the signed deployment with the observed release. */
 export function matchDeploymentChain(input: ChainInput): ChainVerdict {
   try {
-    const promotions = checkedChain(input.promotions, 'promotion/v1', input.keys, (p) => p.pointer === input.pointer);
-    const deployments = checkedChain(input.deployments, 'deployment/v1', input.keys, (d) => d.service === input.service);
+    const promotionChain = checkedChain(input.promotions, 'promotion/v1', input.keys, (p) => p.pointer === input.pointer);
+    const deploymentChain = checkedChain(input.deployments, 'deployment/v1', input.keys, (d) => d.service === input.service);
+    // An unbound key that signs on both sides, under one key id or several, lets one signer such as the follower
+    // promote what it deploys.
+    if ([...promotionChain.unboundSigners].some((signer) => deploymentChain.unboundSigners.has(signer))) {
+      return failed('one unbound key signs both promotions and deployments');
+    }
+    const promotions = promotionChain.receipts;
+    const deployments = deploymentChain.receipts;
+    const head = (chain: readonly Receipt[]) => { const last = chain.at(-1); return last === undefined ? undefined : receiptDigest(last); };
+    if (input.promotionHead !== undefined && head(promotions) !== input.promotionHead) {
+      return failed('the promotion chain does not end at its pinned head');
+    }
+    if (input.deploymentHead !== undefined && head(deployments) !== input.deploymentHead) {
+      return failed('the deployment chain does not end at its pinned head');
+    }
     if (new Set(promotions.map((p) => p.repository)).size > 1) return failed('the pointer chain mixes repositories');
     if (promotions.some((p) => p.outcome !== 'refused' && !effectivePromotion(p))) {
       return failed('the promotion chain has an invalid pointer outcome');
@@ -297,12 +347,21 @@ export function matchDeploymentChain(input: ChainInput): ChainVerdict {
   }
 }
 
-/** Checks deployment evidence against the host's observation and intended promotion. */
-export function deploymentAdapter(keys: ReadonlyMap<string, string>, expected: DeploymentExpectation): EvidenceAdapter {
+/**
+ * Checks deployment evidence against the host's observation and intended promotion. The chains come from the evidence
+ * record, so the host pins where they end: a check with neither `target` nor `promotionHead` is contradicted, because
+ * a replayed or trimmed record could otherwise present an older promotion as the latest.
+ */
+export function deploymentAdapter(keys: ReceiptKeys, expected: DeploymentExpectation): EvidenceAdapter {
   return {
     kind: 'deployment',
     check: async (record) => {
-      const { promotions, deployments } = record.payload as Pick<ChainInput, 'promotions' | 'deployments'>;
+      if (!present(expected.target) && !present(expected.promotionHead)) {
+        return { verdict: 'contradicted', basis: 'deterministic', detail: 'unpinned_head' };
+      }
+      const payload: Record<string, unknown> = isObject(record.payload) ? record.payload : {};
+      const promotions = Array.isArray(payload.promotions) ? payload.promotions as SignedReceipt<PromotionReceipt>[] : [];
+      const deployments = Array.isArray(payload.deployments) ? payload.deployments as SignedReceipt<DeploymentReceipt>[] : [];
       const result = matchDeploymentChain({ ...expected, keys, promotions, deployments });
       const supported = result.kind === 'serving_target' || result.kind === 'superseded';
       return { verdict: supported ? 'supported' : 'contradicted', basis: 'deterministic', detail: result.kind };
@@ -321,7 +380,7 @@ export interface ActivationExpectation {
 }
 
 /** Checks an activation signature, binding to the host's running tuple, bundle and claim id. */
-export function activationAdapter(keys: ReadonlyMap<string, string>, expected: ActivationExpectation): EvidenceAdapter {
+export function activationAdapter(keys: ReceiptKeys, expected: ActivationExpectation): EvidenceAdapter {
   return {
     kind: 'activation',
     check: async (record, claim) => {
