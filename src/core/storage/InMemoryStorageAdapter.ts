@@ -87,6 +87,7 @@ function copyMessage(message: IConversationMessage): IConversationMessage {
  * // No cleanup needed for tests
  * await storage.close();
  * ```
+ * @deprecated Use a shared StorageAdapter.
  */
 export class InMemoryStorageAdapter implements IStorageAdapter {
   private conversations: Map<string, IConversation> = new Map();

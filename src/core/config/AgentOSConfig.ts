@@ -9,7 +9,6 @@
  * @module backend/agentos/config/AgentOSConfig
  */
 
-import { PrismaClient } from '../storage/prismaClient.js';
 import type { AgentOSConfig } from '../../api/AgentOS.js';
 import type { ExternalToolRegistry } from '../../api/runtime/externalToolRegistry.js';
 import type { AdaptableToolInput } from '../../api/runtime/toolAdapter.js';
@@ -43,8 +42,8 @@ import { GMIError, GMIErrorCode } from '../utils/errors.js';
  * Defines expected environment variables with their types and defaults.
  */
 export interface EnvironmentConfig {
-  // Database
-  DATABASE_URL: string;
+  /** Optional database URL for consumers that configure their own adapter. */
+  DATABASE_URL?: string;
 
   // OAuth Configuration
   GOOGLE_CLIENT_ID?: string;
@@ -95,11 +94,6 @@ export interface ConfigValidationResult {
 export function validateEnvironmentConfig(env: Partial<EnvironmentConfig>): ConfigValidationResult {
   const errors: string[] = [];
   const warnings: string[] = [];
-
-  // Required variables
-  if (!env.DATABASE_URL) {
-    errors.push('Missing required environment variable: DATABASE_URL');
-  }
 
   // Warnings for missing optional but recommended variables
   if (
@@ -154,16 +148,6 @@ export function getEnvironmentConfig(): EnvironmentConfig {
     MAX_CONCURRENT_STREAMS: process.env.MAX_CONCURRENT_STREAMS || '1000',
     MAX_TOOL_CALL_ITERATIONS: process.env.MAX_TOOL_CALL_ITERATIONS || '5',
   };
-
-  // If DATABASE_URL isn't set, fall back to a local SQLite file so the
-  // out-of-the-box `AgentOS.create()` factory works in scratch / scripting
-  // contexts without forcing the user to wire a database first. Production
-  // deployments should still set DATABASE_URL explicitly; this default only
-  // kicks in when nothing else has been configured.
-  if (!env.DATABASE_URL) {
-    env.DATABASE_URL = 'file:./agentos.sqlite';
-    process.env.DATABASE_URL = env.DATABASE_URL;
-  }
 
   const validation = validateEnvironmentConfig(env);
 
@@ -442,10 +426,6 @@ export async function createAgentOSConfig(
     // Load and validate environment
     const env = getEnvironmentConfig();
 
-    // Create Prisma client
-    const prisma = new PrismaClient();
-    console.log('AgentOS Config: Prisma client stub initialized');
-
     const defaultPersonaId = env.DEFAULT_PERSONA_ID || 'v_researcher';
 
     // Create and initialize services
@@ -579,7 +559,6 @@ export async function createAgentOSConfig(
       streamingManagerConfig,
       modelProviderManagerConfig,
       defaultPersonaId,
-      prisma,
       utilityAIService,
       turnPlanning,
       extensionSecrets: Object.keys(extensionSecrets).length ? extensionSecrets : undefined,
@@ -621,10 +600,5 @@ export async function createAgentOSConfig(
 export async function createTestAgentOSConfig(
   options: CreateAgentOSConfigOptions = {}
 ): Promise<AgentOSConfig> {
-  // Set minimal test environment
-  if (!process.env.DATABASE_URL) {
-    process.env.DATABASE_URL = 'file:./test.db';
-  }
-
   return createAgentOSConfig(options);
 }

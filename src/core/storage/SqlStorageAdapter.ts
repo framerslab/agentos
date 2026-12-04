@@ -139,6 +139,7 @@ export interface AgentOsSqlStorageConfig extends StorageResolutionOptions {
  * });
  * await pgStorage.initialize();
  * ```
+ * @deprecated Use a shared StorageAdapter.
  */
 export class SqlStorageAdapter implements IStorageAdapter {
   private adapter!: StorageAdapter;
