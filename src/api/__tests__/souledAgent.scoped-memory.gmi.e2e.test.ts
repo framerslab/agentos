@@ -82,7 +82,10 @@ const OPERATOR = conversationScopeKey('aria-1', { kind: 'operator' });
 let dir: string;
 /** Every line the library logged in the test, parsed. */
 let events: Array<Record<string, unknown>>;
+/** The UTC day a case began on, read before it stores anything: the day of the page its turns compile into. */
+let today = '';
 beforeEach(() => {
+  today = new Date().toISOString().slice(0, 10);
   globalLLMProviderHealth.reset();
   dir = fs.mkdtempSync(path.join(os.tmpdir(), 'souled-scoped-memory-'));
   fs.writeFileSync(path.join(dir, 'SOUL.md'), '---\nname: Aria\nagentId: aria-1\n---\nYou are Aria.');
@@ -729,7 +732,7 @@ async function withStore<T>(read: (memory: Memory, brain: Brain) => Promise<T>, 
 /** The text of every model call that merged traces into a wiki page. */
 const mergesOf = (s: ProviderScript): string[] => s.seen.filter(isMerge).map((call) => JSON.stringify(call.messages));
 
-const dailyPage = () => 'log/' + new Date().toISOString().slice(0, 10);
+const dailyPage = () => 'log/' + today;
 
 describe.each(runtimes)('the wiki compiled per subject, on %s', (_name, runtime) => {
   beforeEach(() => {
@@ -1435,12 +1438,11 @@ describe.each(runtimes)('pages through the tool, on the whole path, on %s', (_na
 
   it('a user reads their own page through the tool, and another user gets not-found', async () => {
     // The page is compiled from alice's own turn, on close, into the page of the day the turn was stored.
-    const page = dailyPage();
     const first = await openedWith(runtime, [reply.text('Hello.'), reply.text(OWL_PAGE)]);
     await say(first.a, ALICE, 'My owl is named Wexford.');
     await first.a.close();
 
-    const { a, s } = await openedWith(runtime, [...readsPage({ id: page }, 'c1'), ...readsPage({ id: page }, 'c2')]);
+    const { a, s } = await openedWith(runtime, [...readsPage({ id: dailyPage() }, 'c1'), ...readsPage({ id: dailyPage() }, 'c2')]);
     try {
       await say(a, ALICE, 'Open my notes.');
       expect(toolAnswerIn(lastCall(s))).toContain(OWL_PAGE);

@@ -64,6 +64,7 @@ const opened: SouledAgent[] = [];
 /** Every line the library logged in the test, parsed. */
 let events: Array<Record<string, unknown>>;
 beforeEach(() => {
+  today = new Date().toISOString().slice(0, 10);
   globalLLMProviderHealth.reset();
   dir = fs.mkdtempSync(path.join(os.tmpdir(), 'souled-deletion-e2e-'));
   fs.writeFileSync(path.join(dir, 'SOUL.md'), '---\nname: Aria\nagentId: aria-1\n---\nYou are Aria.');
@@ -196,7 +197,9 @@ const toolAnswerIn = (call: ProviderScript['seen'][number]): string =>
     .map((m) => (typeof m.content === 'string' ? m.content : JSON.stringify(m.content)))
     .join('\n');
 
-const dailyPage = () => 'log/' + new Date().toISOString().slice(0, 10);
+/** The UTC day a case began on, read before it stores anything: the day of the page its turns compile into. */
+let today = '';
+const dailyPage = () => 'log/' + today;
 
 describe.each(RUNTIMES)('with %s', (_name, runtime) => {
   beforeAll(() => {

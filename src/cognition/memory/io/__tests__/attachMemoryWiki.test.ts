@@ -76,9 +76,11 @@ describe('attachMemoryWiki', () => {
       const agentId = 'a1';
       const subject = conversationScopeKey(agentId, { kind: 'user', id: 'ana' });
       const { storeFor } = await attachMemoryWiki({ memory, memoryDir, agentId, llm: async () => 'merged body', chunk: (t) => [{ text: t }] });
-      await memory.remember('Johnny likes green tea', { type: 'episodic', scope: 'conversation', scopeId: subject });
+      // The page's day is the trace's stored UTC day, so it is named from the time the trace is stored with.
+      const storedAt = Date.now();
+      await memory.remember('Johnny likes green tea', { type: 'episodic', scope: 'conversation', scopeId: subject, createdAt: storedAt });
 
-      const day = 'log/' + new Date().toISOString().slice(0, 10);
+      const day = 'log/' + new Date(storedAt).toISOString().slice(0, 10);
       const before = Date.now();
       await memory.compileWiki();
       const after = Date.now();

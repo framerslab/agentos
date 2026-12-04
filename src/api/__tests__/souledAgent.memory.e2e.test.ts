@@ -43,7 +43,10 @@ const stubbed = (apiKey: string, extra: Partial<AgentOptions> = {}) =>
   ({ provider: 'openai', model: 'stub-model', apiKey, fallbackProviders: [], ...RUNTIME, ...extra }) as unknown as AgentOptions;
 
 let dir: string;
+/** The UTC day a case began on, read before it stores anything: the day of the page its turns compile into. */
+let today = '';
 beforeEach(() => {
+  today = new Date().toISOString().slice(0, 10);
   globalLLMProviderHealth.reset();
   dir = fs.mkdtempSync(path.join(os.tmpdir(), 'souled-memory-e2e-'));
   fs.writeFileSync(path.join(dir, 'SOUL.md'), '---\nname: Aria\nagentId: aria-1\n---\nYou are Aria.');
@@ -56,7 +59,7 @@ afterEach(() => {
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-const dayOf = () => new Date().toISOString().slice(0, 10);
+const dayOf = () => today;
 const dailyPage = () => 'log/' + dayOf();
 
 /** The key the turns of the session `s`, which names no user, are filed under. */
@@ -65,8 +68,8 @@ const SESSION_S = conversationScopeKey('aria-1', { kind: 'session', id: 's' });
 const USER_U1 = conversationScopeKey('aria-1', { kind: 'user', id: 'u1' });
 
 /**
- * The row of a subject's page `concepts/notes` in the store of the test's folder, read once its agent has closed the
- * store; null when the subject has no such page.
+ * The row of a subject's daily page in the store of the test's folder, read once its agent has closed the store; null
+ * when the subject has no such page.
  */
 async function pageRowOf(scopeId: string) {
   const memory = await Memory.createSqlite(path.join(dir, 'memory', '.store', 'memory.sqlite'), { graph: true, selfImprove: true });
