@@ -257,6 +257,7 @@ export class TurnExecutionPipeline {
   async prepareTurn(
     agentOSStreamId: StreamId,
     input: AgentOSInput,
+    onPersonaRefresh?: () => void,
   ): Promise<PreparedTurnContext> {
     // -------------------------------------------------------------------
     // Phase 1: Validate input
@@ -300,6 +301,7 @@ export class TurnExecutionPipeline {
         undefined,
         'id' in organizationResolution ? (organizationResolution.id ?? '') : undefined,
         () => this.dependencies.assertContinuationIdle?.(input.conversationId || input.sessionId),
+        onPersonaRefresh,
       );
     });
     const gmi = gmiResult.gmi;

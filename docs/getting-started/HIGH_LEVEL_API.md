@@ -1593,15 +1593,21 @@ pause at the same time both resume it, and the later save overwrites the
 earlier one. A deployment that runs several instances over one conversation
 store sends each conversation's turns, tool results and resumes to one
 instance at a time. Within one instance, iterating `processRequest()` for a
-conversation with an open tool-result continuation or resume stream rejects
-with `AgentOSServiceError` and code `SYS_INVALID_STATE`. The runtime refuses the
-turn before acquiring the GMI or recording any part of it. The runtime
-also checks before acquiring or changing the session's GMI and before recording
-the turn, since a continuation may claim the pause during turn setup. A refusal after GMI
-acquisition has started arrives as an `ERROR` chunk with the same code.
-Retry once the continuation stream completes, errors or is closed by its reader. The rule also applies to
-a tool run by the continuation that starts a turn on its own conversation.
-The runtime has no nested turn queue. Other conversations can accept turns.
+conversation while its continuation or resume is producing output rejects with
+`AgentOSServiceError` and code `SYS_INVALID_STATE`. The runtime also checks during
+turn setup. A refusal during GMI acquisition or later setup arrives as an
+`ERROR` chunk with the same code and leaves the task outcome window and alerts
+untouched.
+
+Retry when the continuation finishes producing output. This includes a
+continuation that saves another pause for the host. The host can start a new
+turn while a tool from that pause runs, and the new turn ends the pause.
+Reader lifetime does not affect this rule.
+
+A turn claims the conversation just before it starts a persona refresh. If a
+continuation has already claimed the pause, the turn is refused before
+shutdown. If the refresh starts first, a competing continuation returns
+`SYS_INVALID_STATE` and leaves the pause for the turn to end during setup.
 
 `AgentOSConfig.learning` turns on the runtime's learning layer: every GMI sends its persona's personality section as a system prompt of its own on every turn, each session is bound to its user under the turn's resolved organization, and `AgentOS.getLearningLayer()` returns the layer (`undefined` while learning is off), which carries the operator's calls (`freeze`, `unfreeze`, `suspend`, `unsuspend`, `operatorSet`, `revert`, `exportLearnedState`, `importLearnedState` and `forgetUser`). [Learning](../GMI.md#learning) has the rules.
 
