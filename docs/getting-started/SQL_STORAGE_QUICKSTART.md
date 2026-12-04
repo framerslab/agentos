@@ -318,7 +318,7 @@ await MigrationEngine.migrate({
 
 `QdrantSetup.detect(config?)` and `PostgresSetup.detect(config?)` (from `@framers/agentos/cognition/rag`) find or start a local backend and return `{ status, url, containerName, source, error }`:
 
-1. With `config.url`, or else `QDRANT_URL` / `DATABASE_URL`, set, the helper checks that backend and returns its URL when it answers. Postgres setup checks for pgvector through the shared Postgres adapter and installs the extension when it is missing. The database role must have permission to install it.
+1. With `config.url`, or else `QDRANT_URL` / `DATABASE_URL`, set, the helper checks that backend and returns its URL when it answers. Postgres setup checks for pgvector through the shared Postgres adapter and installs the extension when it is missing. If the server is reachable but the role cannot install the extension, setup returns a pgvector setup error.
 2. Otherwise, with Docker available, a stopped container named `wunderland-qdrant` or `wunderland-postgres` is started, or a new one is pulled and run (`qdrant/qdrant:latest`, `postgres:16`; `imageTag` changes the tag).
 3. The helper waits for the backend to answer, polling every 500 ms for Qdrant.
 

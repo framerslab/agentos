@@ -23,12 +23,22 @@ const DEFAULT_PASSWORD = 'wunderland';
 /** Default database name. */
 const DEFAULT_DB = 'agent_memory';
 
+class VectorExtensionSetupError extends Error {
+  constructor(cause: unknown) {
+    super(cause instanceof Error ? cause.message : String(cause), { cause });
+  }
+}
+
 async function ensureVectorExtension(connectionString: string): Promise<void> {
   const db = createPostgresAdapter({ connectionString });
   try {
     await db.open();
-    const installed = await db.get("SELECT extname FROM pg_extension WHERE extname = 'vector'");
-    if (!installed) await db.exec('CREATE EXTENSION IF NOT EXISTS vector');
+    try {
+      const installed = await db.get("SELECT extname FROM pg_extension WHERE extname = 'vector'");
+      if (!installed) await db.exec('CREATE EXTENSION IF NOT EXISTS vector');
+    } catch (error) {
+      throw new VectorExtensionSetupError(error);
+    }
   } finally {
     await db.close();
   }
@@ -54,10 +64,13 @@ export class PostgresSetup {
         const isCloud = /neon|supabase|rds\.amazonaws|aiven/i.test(connStr);
         return { status: 'running', url: connStr, source: isCloud ? 'cloud' : 'manual' };
       } catch (err) {
+        const message = err instanceof VectorExtensionSetupError
+          ? 'Postgres is reachable but pgvector setup failed'
+          : 'Cannot connect to Postgres';
         return {
           status: 'error',
           url: connStr,
-          error: `Cannot connect to Postgres: ${err instanceof Error ? err.message : String(err)}`,
+          error: `${message}: ${err instanceof Error ? err.message : String(err)}`,
         };
       }
     }

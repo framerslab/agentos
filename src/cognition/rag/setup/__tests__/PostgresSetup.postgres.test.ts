@@ -19,11 +19,19 @@ it.skipIf(!postgresUrl)('installs pgvector on an explicit database and detects i
     try {
       await database.open();
       expect(await database.all(vectorExtension)).toEqual([]);
+
+      const readOnlyUrl = new URL(url);
+      readOnlyUrl.searchParams.set('options', '-c default_transaction_read_only=on');
+      expect(await PostgresSetup.detect({ url: readOnlyUrl.toString() })).toMatchObject({
+        status: 'error',
+        error: expect.stringMatching(/^Postgres is reachable but pgvector setup failed:/),
+      });
+      expect(await database.all(vectorExtension)).toEqual([]);
+
       expect(await PostgresSetup.detect({ url: url.toString() })).toMatchObject({ status: 'running' });
       expect(await database.all(vectorExtension)).toEqual([{ extname: 'vector' }]);
 
-      url.searchParams.set('options', '-c default_transaction_read_only=on');
-      expect(await PostgresSetup.detect({ url: url.toString() })).toMatchObject({ status: 'running' });
+      expect(await PostgresSetup.detect({ url: readOnlyUrl.toString() })).toMatchObject({ status: 'running' });
     } finally {
       await database.close();
       await admin.exec(`DROP DATABASE "${name}"`);
