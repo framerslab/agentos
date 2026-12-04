@@ -12,6 +12,7 @@
 import * as fs from 'fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { errorFields } from '../../../core/logging/events.js';
 import { createLogger } from '../../../core/logging/loggerFactory.js';
 import type { SqlHnswIndexStorage } from './SqlHnswIndexStorage.js';
 import type {
@@ -83,6 +84,7 @@ export class HnswIndexSidecar {
   private revision = 0;
   private saving?: Promise<void>;
   private snapshotGeneration?: string;
+  private unreadableSnapshot = false;
   /** Whether hnswlib-node was successfully imported. */
   private hnswAvailable: boolean = false;
 
@@ -95,6 +97,7 @@ export class HnswIndexSidecar {
    */
   async initialize(config: SidecarConfig): Promise<void> {
     this.snapshotGeneration = undefined;
+    this.unreadableSnapshot = false;
     this.config = {
       ...config,
       activationThreshold: config.activationThreshold ?? DEFAULTS.activationThreshold,
@@ -111,13 +114,20 @@ export class HnswIndexSidecar {
       return;
     }
 
-    /* Try loading existing index from disk */
+    /* Try loading the configured file or database snapshot. */
     await this.load();
   }
 
   /** Persist and release the index. */
   async shutdown(): Promise<void> {
     if (this.dirty) await this.save();
+    this.discard();
+  }
+
+  /** Releases the index without persisting its vectors. */
+  discard(): void {
+    this.revision++;
+    this.dirty = false;
     this.index = null;
     this.labelToId.clear();
     this.idToLabel.clear();
@@ -140,6 +150,23 @@ export class HnswIndexSidecar {
   /** Whether the index holds changes its last save did not write. */
   hasUnsavedChanges(): boolean {
     return this.dirty;
+  }
+
+  /** Whether a stored snapshot requires a rebuild from the authoritative rows. */
+  needsRebuild(): boolean {
+    return this.unreadableSnapshot;
+  }
+
+  /** Checks for erasure by another instance without reading the binary payload. */
+  async isCurrent(): Promise<boolean> {
+    const storage = this.config.snapshotStorage;
+    if (!storage) return true;
+    try {
+      return this.snapshotGeneration === await storage.readGeneration();
+    } catch (error) {
+      createLogger('HnswIndexSidecar').warn('Could not check the derived HNSW index generation.', errorFields(error));
+      return false;
+    }
   }
 
   /** The ids of the vectors the index holds, a removed one left out. */
@@ -346,18 +373,20 @@ export class HnswIndexSidecar {
       if (snapshotStorage) {
         const generation = this.snapshotGeneration;
         if (generation === undefined) return;
-        await withTemporaryIndex(async (file) => {
+        const written = await withTemporaryIndex(async (file) => {
           await index.writeIndex(file);
           const bytes = await fs.readFile(file);
-          if (revision === this.revision) await snapshotStorage.write(generation, { bytes, labelMap });
+          if (revision !== this.revision) return false;
+          return snapshotStorage.write(generation, { bytes, labelMap });
         });
+        if (!written) return;
       } else if (indexPath) {
         await index.writeIndex(indexPath);
         await fs.writeFile(`${indexPath}.map.json`, labelMap, 'utf8');
       }
       if (revision === this.revision) this.dirty = false;
-    } catch {
-      createLogger('HnswIndexSidecar').warn('Could not save the derived HNSW index.');
+    } catch (error) {
+      createLogger('HnswIndexSidecar').warn('Could not save the derived HNSW index.', errorFields(error));
     }
   }
 
@@ -391,11 +420,14 @@ export class HnswIndexSidecar {
       if (snapshotStorage) {
         const { generation, snapshot } = await snapshotStorage.read();
         this.snapshotGeneration = generation;
-        if (!snapshot || JSON.parse(snapshot.labelMap).dimensions !== this.config.dimensions) return false;
+        if (!snapshot) return false;
+        this.unreadableSnapshot = true;
+        if (JSON.parse(snapshot.labelMap).dimensions !== this.config.dimensions) return false;
         await withTemporaryIndex(async (file) => {
           await fs.writeFile(file, snapshot.bytes);
           await readIndex(file, snapshot.labelMap);
         });
+        this.unreadableSnapshot = false;
       } else if (indexPath) {
         await fs.access(indexPath);
         const labelMap = await fs.readFile(`${indexPath}.map.json`, 'utf8');
@@ -406,7 +438,7 @@ export class HnswIndexSidecar {
       return true;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
-        createLogger('HnswIndexSidecar').warn('Could not load the derived HNSW index.');
+        createLogger('HnswIndexSidecar').warn('Could not load the derived HNSW index.', errorFields(error));
       }
       return false;
     }

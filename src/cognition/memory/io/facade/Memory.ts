@@ -621,7 +621,7 @@ export class Memory {
           });
         }
         await sidecar.init();
-        if (sqlitePath && sqlitePath !== ':memory:' && !sidecar.isActive && this._brain.tablePrefix === '') {
+        if (!this._config.persistHnswInAdapter && sqlitePath && !sidecar.isActive && this._brain.tablePrefix === '') {
           const ids = await legacyHnswIds(sqlitePath);
           if (ids.length > 0) {
             const vectors = (await this._ownEmbeddedTraces()).filter(({ embedding }) => embedding.length === dims);
@@ -636,8 +636,11 @@ export class Memory {
         return;
       }
       this._hnswSidecar = sidecar ?? null;
-      if (!sidecar?.isActive) return;
       try {
+        if (sidecar.needsRebuild) {
+          await sidecar.rewrite(await this._ownEmbeddedTraces());
+        }
+        if (!sidecar.isActive) return;
         // The database is authoritative: an index loaded from its files is brought up to date with it before recall
         // uses it, including a small store whose index was built explicitly.
         await this._checkLoadedVectorIndex(sidecar);

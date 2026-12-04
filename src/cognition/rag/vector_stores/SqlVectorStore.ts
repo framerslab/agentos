@@ -239,6 +239,7 @@ export class SqlVectorStore implements IVectorStore {
 
   /** Per-collection HNSW sidecars for accelerated vector search. */
   private sidecars: Map<string, HnswIndexSidecar> = new Map();
+  private openingSidecars = new Map<string, Promise<HnswIndexSidecar | null>>();
 
   /** Cached HNSW sidecar constructor when the dependency is available. */
   private hnswSidecarClass: (new () => HnswIndexSidecar) | null | undefined;
@@ -483,12 +484,15 @@ export class SqlVectorStore implements IVectorStore {
       [collectionName]
     );
 
-    const sidecar = this.sidecars.get(collectionName);
+    const snapshotStorage = this.snapshotStorage(collectionName);
+    if (this.config.persistHnswInAdapter) await snapshotStorage.clear();
+    else await snapshotStorage.clearIfPresent();
+    const sidecar = await this.openingSidecars.get(collectionName) ?? this.sidecars.get(collectionName);
     if (sidecar) {
-      await sidecar.shutdown();
+      if (this.config.persistHnswInAdapter) sidecar.discard();
+      else await sidecar.shutdown();
       this.sidecars.delete(collectionName);
     }
-    await this.snapshotStorage(collectionName).clearIfPresent();
 
     console.log(`SqlVectorStore (ID: ${this.providerId}): Collection '${collectionName}' deleted.`);
   }
@@ -721,7 +725,8 @@ export class SqlVectorStore implements IVectorStore {
           (options?.filter !== undefined || options?.minSimilarityScore !== undefined)
           && results.length < topK;
 
-        if (results.length > 0 && !requiresExactFallback) {
+        if (results.length > 0 && !requiresExactFallback
+          && (!this.config.persistHnswInAdapter || await sidecar.isCurrent())) {
           return {
             documents: results,
             queryId: `sql-hnsw-query-${uuidv4()}`,
@@ -1345,9 +1350,23 @@ export class SqlVectorStore implements IVectorStore {
    * stay isolated between collections.
    */
   private async getOrCreateSidecar(collection: CollectionMetadata): Promise<HnswIndexSidecar | null> {
+    const opening = this.openingSidecars.get(collection.name);
+    if (opening) return opening;
+    const pending = this.openSidecar(collection);
+    this.openingSidecars.set(collection.name, pending);
+    try {
+      return await pending;
+    } finally {
+      this.openingSidecars.delete(collection.name);
+    }
+  }
+
+  private async openSidecar(collection: CollectionMetadata): Promise<HnswIndexSidecar | null> {
     const existing = this.sidecars.get(collection.name);
     if (existing) {
-      return existing;
+      if (!this.config.persistHnswInAdapter || await existing.isCurrent()) return existing;
+      existing.discard();
+      this.sidecars.delete(collection.name);
     }
 
     const snapshotStorage = this.config.persistHnswInAdapter ? this.snapshotStorage(collection.name) : undefined;

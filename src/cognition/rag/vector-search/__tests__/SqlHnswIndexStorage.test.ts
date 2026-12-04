@@ -10,7 +10,7 @@ async function roundTrip(adapter: StorageAdapter): Promise<void> {
   const other = new SqlHnswIndexStorage(adapter, 'brain', 'docs');
   const snapshot = { bytes: Uint8Array.of(0, 1, 255), labelMap: '{"entries":[[0,"doc-1"]]}' };
   const opened = await first.read();
-  await first.write(opened.generation, snapshot);
+  expect(await first.write(opened.generation, snapshot)).toBe(true);
   expect((await other.read()).snapshot).toBeNull();
 
   const reopened = new SqlHnswIndexStorage(adapter, 'rag', 'docs');
@@ -26,7 +26,7 @@ async function roundTrip(adapter: StorageAdapter): Promise<void> {
   const { snapshot: last } = await first.read();
   expect(last?.bytes[0]).toBe(JSON.parse(last!.labelMap).item);
   await first.clear();
-  await reopened.write(generation, snapshot);
+  expect(await reopened.write(generation, snapshot)).toBe(false);
   const afterErase = await new SqlHnswIndexStorage(adapter, 'rag', 'docs').read();
   expect(afterErase.snapshot).toBeNull();
   expect(afterErase.generation).not.toBe(generation);

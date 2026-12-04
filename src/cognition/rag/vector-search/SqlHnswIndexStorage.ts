@@ -43,6 +43,7 @@ export class SqlHnswIndexStorage {
     return this.opening;
   }
 
+  /** Reads the generation and optional payload. An absent row has generation `initial`. */
   async read(): Promise<{ generation: string; snapshot: HnswIndexSnapshot | null }> {
     await this.ensureTable();
     const row = await this.adapter.get<{ generation: string; index_bytes: Uint8Array | null; label_map: string | null }>(
@@ -57,15 +58,26 @@ export class SqlHnswIndexStorage {
     };
   }
 
-  /** A writer can replace only a snapshot in the generation it opened. */
-  async write(generation: string, snapshot: HnswIndexSnapshot): Promise<void> {
+  /** Reads only the generation, returning `initial` for an absent row. */
+  async readGeneration(): Promise<string> {
     await this.ensureTable();
-    await this.adapter.run(
+    const row = await this.adapter.get<{ generation: string }>(
+      `SELECT generation FROM ${this.table} WHERE index_key = ?`,
+      [this.key],
+    );
+    return row?.generation ?? 'initial';
+  }
+
+  /** Returns whether the snapshot was written to the generation the writer opened. */
+  async write(generation: string, snapshot: HnswIndexSnapshot): Promise<boolean> {
+    await this.ensureTable();
+    const result = await this.adapter.run(
       `INSERT INTO ${this.table} (index_key, generation, index_bytes, label_map) VALUES (?, ?, ?, ?)
        ON CONFLICT (index_key) DO UPDATE SET index_bytes = excluded.index_bytes, label_map = excluded.label_map
        WHERE ${this.table}.generation = excluded.generation`,
       [this.key, generation, snapshot.bytes, snapshot.labelMap],
     );
+    return result.changes > 0;
   }
 
   /** Removes the payload and invalidates saves from sidecars opened before removal. */
@@ -78,6 +90,7 @@ export class SqlHnswIndexStorage {
     );
   }
 
+  /** Clears the key when the snapshot table exists, returning whether that table was found. */
   async clearIfPresent(): Promise<boolean> {
     if (!await hasBrainMarker(this.adapter, this.table)) return false;
     await this.clear();
