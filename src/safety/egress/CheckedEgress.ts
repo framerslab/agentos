@@ -271,6 +271,8 @@ export interface CheckedWebSocketInput {
   lookup?: AddressLookup;
   /** Cancels both a pending upgrade and the resulting connection. */
   signal?: AbortSignal;
+  /** Optional supplier stop handshake on an open socket, within the one-second shutdown deadline. */
+  drainOnAbort?: () => Promise<void>;
 }
 
 /** The Node WebSocket returned after destination checks, while its upgrade is still in progress. */
@@ -298,9 +300,28 @@ export async function checkedWebSocket(input: CheckedWebSocketInput): Promise<Ch
   });
   // Opening and cancellation can fail before the caller has attached its protocol listeners.
   socket.on('error', () => {});
-  const abort = () => socket.terminate();
+  const abortUpgrade = () => { if (socket.readyState === Socket.CONNECTING) socket.terminate(); };
+  const removeUpgradeDeadline = () => deadline.removeEventListener('abort', abortUpgrade);
+  deadline.addEventListener('abort', abortUpgrade, { once: true });
+  socket.once('open', removeUpgradeDeadline);
+  socket.once('close', removeUpgradeDeadline);
+  if (deadline.aborted) abortUpgrade();
+  let shutdown: ReturnType<typeof setTimeout> | undefined;
+  const abort = () => {
+    if (socket.readyState === Socket.CONNECTING) { socket.terminate(); return; }
+    if (socket.readyState === Socket.CLOSED) return;
+    shutdown = setTimeout(() => socket.terminate(), Math.min(input.policy.timeoutMs, 1000));
+    shutdown.unref();
+    if (socket.readyState !== Socket.OPEN) return;
+    const close = () => { if (socket.readyState === Socket.OPEN) socket.close(1000); };
+    if (input.drainOnAbort) void Promise.resolve().then(input.drainOnAbort).then(close, close);
+    else close();
+  };
   input.signal?.addEventListener('abort', abort, { once: true });
-  socket.once('close', () => input.signal?.removeEventListener('abort', abort));
+  socket.once('close', () => {
+    clearTimeout(shutdown);
+    input.signal?.removeEventListener('abort', abort);
+  });
   if (input.signal?.aborted) abort();
   return socket;
 }

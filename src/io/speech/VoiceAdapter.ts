@@ -53,7 +53,8 @@ export interface VoiceAdapterRequest {
   request(path: string, body: string): Promise<CheckedResponse>;
   stream(path: string, body: string): Promise<CheckedStreamResponse>;
   /** Opens the attempt's one checked connection using its fixed origin and scoped credential. */
-  socket(path: string, protocols?: string | string[], authorization?: VoiceSocketAuthorization): Promise<CheckedWebSocket>;
+  socket(path: string, protocols?: string | string[], authorization?: VoiceSocketAuthorization,
+    drainOnAbort?: () => Promise<void>): Promise<CheckedWebSocket>;
   /** Reports actual supplier work without treating unknown priced units as free. */
   reportUsage(component: Omit<SupplierUsageComponent, 'providerId' | 'attemptId' | 'generation'>): Promise<void>;
 }
@@ -95,7 +96,7 @@ export class VoiceAdapterRuntime {
     };
     const request: VoiceAdapterRequest = {
       grant, signal, request: async (path, body) => checkedRequest(await input(path, body)), stream: async (path, body) => checkedStream(await input(path, body)),
-      socket: async (path, protocols, authorization = 'bearer') => {
+      socket: async (path, protocols, authorization = 'bearer', drainOnAbort) => {
         claimConnection();
         if (!this.network.origin || path.startsWith('//') || !/^\/[A-Za-z0-9/_-]*(?:\?[^#\s\\]*)?$/.test(path)) throw new Error('adapter path refused');
         const target = new URL(this.network.origin + path);
@@ -107,7 +108,7 @@ export class VoiceAdapterRuntime {
           if (authorization === 'xi-api-key' || authorization === 'x-api-key') headers[authorization] = key;
           else headers.authorization = `${authorization === 'token' ? 'Token' : 'Bearer'} ${key}`;
         }
-        return checkedWebSocket({ url: target.href, protocols, policy, signal, headers, lookup: this.network.lookup });
+        return checkedWebSocket({ url: target.href, protocols, policy, signal, headers, lookup: this.network.lookup, drainOnAbort });
       },
       reportUsage: async (component) => {
         if (!live) throw new Error('supplier report after request lifetime');

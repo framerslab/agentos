@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { createServer, type Server } from 'node:http';
 import { once } from 'node:events';
 import type WebSocket from 'ws';
@@ -26,17 +26,26 @@ describe('checkedWebSocket', () => {
     await once(server, 'listening');
     const port = (server.address() as { port: number }).port;
     const controller = new AbortController();
+    let finishDrain!: () => void;
+    const drain = new Promise<void>((resolve) => { finishDrain = resolve; });
+    const drainOnAbort = vi.fn(() => drain);
     try {
       const connected = once(server, 'connection');
       const socket = await checkedWebSocket({ url: `ws://speech.example.test:${port}/voice`, lookup: resolvesTo('127.0.0.1'),
-        policy: localEgressPolicy(), signal: controller.signal, headers: { 'x-fixture': 'scoped' } });
+        policy: localEgressPolicy(), signal: controller.signal, headers: { 'x-fixture': 'scoped' }, drainOnAbort });
+      if (socket.readyState !== socket.OPEN) await once(socket, 'open');
       const [, request] = await connected;
       expect(request.url).toBe('/voice');
       expect(request.headers['x-fixture']).toBe('scoped');
       const closed = new Promise<void>((resolve) => socket.once('close', () => resolve()));
       controller.abort();
+      await Promise.resolve();
+      expect(drainOnAbort).toHaveBeenCalledOnce();
+      expect(socket.readyState).toBe(socket.OPEN);
+      finishDrain();
       await closed;
     } finally {
+      finishDrain();
       controller.abort();
       for (const client of server.clients) client.terminate();
       await new Promise<void>((resolve) => server.close(() => resolve()));
@@ -63,6 +72,30 @@ describe('checkedWebSocket', () => {
       await expect(once(socket, 'open')).rejects.toThrow('Unexpected server response: 302');
       expect(paths).toEqual(['/voice']);
     } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('bounds an upgrade whose headers continue arriving without completing', async () => {
+    const server = createServer();
+    server.on('upgrade', (_request, socket) => {
+      socket.write('HTTP/1.1 101 Switching Protocols\r\n');
+      const trickle = setInterval(() => socket.write('X-Test: fragment\r\n'), 5);
+      socket.once('close', () => clearInterval(trickle));
+      socket.on('error', () => {});
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const controller = new AbortController();
+    try {
+      const port = (server.address() as { port: number }).port;
+      const socket = await checkedWebSocket({ url: `ws://127.0.0.1:${port}/voice`, policy: localEgressPolicy({ timeoutMs: 100 }),
+        signal: controller.signal });
+      const closed = vi.fn();
+      socket.on('close', closed);
+      await vi.waitFor(() => expect(closed).toHaveBeenCalledOnce(), { timeout: 350 });
+    } finally {
+      controller.abort();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
