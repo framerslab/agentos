@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { createServer, type Server } from 'node:http';
 import { once } from 'node:events';
-import { WebSocketServer } from 'ws';
+import WebSocket from 'ws';
 import { isPublicAddress } from '../addresses.js';
 import {
   checkDestination,
@@ -21,7 +21,7 @@ const resolvesTo = (...addresses: string[]) => async () => addresses.map((addres
 
 describe('checkedWebSocket', () => {
   it('opens through the pinned destination and aborts an upgraded socket', async () => {
-    const server = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+    const server = new WebSocket.Server({ host: '127.0.0.1', port: 0 });
     await once(server, 'listening');
     const port = (server.address() as { port: number }).port;
     const controller = new AbortController();

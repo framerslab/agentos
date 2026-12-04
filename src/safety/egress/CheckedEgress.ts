@@ -295,7 +295,7 @@ export async function checkedWebSocket(input: CheckedWebSocketInput): Promise<Ch
     ...connectionOptions(destination, 'GET', headers, input.policy.timeoutMs), headers,
     followRedirects: false, handshakeTimeout: input.policy.timeoutMs,
     maxPayload: input.policy.maxResponseBytes, perMessageDeflate: false,
-  } as WebSocket.ClientOptions);
+  });
   // Opening and cancellation can fail before the caller has attached its protocol listeners.
   socket.on('error', () => {});
   const abort = () => socket.terminate();
