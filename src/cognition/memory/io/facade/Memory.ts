@@ -533,7 +533,7 @@ export class Memory {
    * owed a checkpoint while deletes were made after the last checkpoint that emptied it; on SQLite the full-text index
    * is owed a rebuild while deletes were made after the last rebuild that succeeded.
    */
-  private readonly _erasureOwed = { vectorIndex: false, deletes: 0, checkpointed: 0, fullTextRebuilt: 0 };
+  private readonly _erasureOwed = { vectorIndex: false, deletes: 0, checkpointed: 0, fullTextRebuilt: 0, snapshotErased: 0 };
 
   /** Optional embedding function for vector search (set via config.embed). */
   private readonly _embed: ((text: string) => Promise<number[]>) | null;
@@ -607,11 +607,9 @@ export class Memory {
         const { HnswSidecar, legacyHnswIds } = await import('../../retrieval/store/HnswSidecar.js');
         const dims = this._config.embeddings?.dimensions ?? 1536;
         if (this._config.persistHnswInAdapter) {
-          const { SqlHnswIndexStorage } = await import('../../../rag/vector-search/SqlHnswIndexStorage.js');
-          const key = JSON.stringify([this._brain.tablePrefix, this._brain.brainId]);
           sidecar = new HnswSidecar({
             dimensions: dims,
-            snapshotStorage: new SqlHnswIndexStorage(this._brain.adapter, 'brain', key),
+            snapshotStorage: await this._sqlHnswStorage(),
           });
         } else {
           if (!sqlitePath || sqlitePath === ':memory:') return;
@@ -1688,6 +1686,12 @@ export class Memory {
     });
   }
 
+  private async _sqlHnswStorage() {
+    const { SqlHnswIndexStorage } = await import('../../../rag/vector-search/SqlHnswIndexStorage.js');
+    const key = JSON.stringify([this._brain.tablePrefix, this._brain.brainId]);
+    return new SqlHnswIndexStorage(this._brain.adapter, 'brain', key);
+  }
+
   /**
    * Moves the store's write-ahead log into its file and empties the log. A row deleted for good is overwritten in the
    * page the delete wrote, and the log still holds the pages written before it until a checkpoint: a person's deletion
@@ -1740,6 +1744,15 @@ export class Memory {
       failure = error;
     }
     let vectorIndex: 'rewritten' | 'not owed' = 'not owed';
+    const deletes = this._erasureOwed.deletes;
+    if (deletes > this._erasureOwed.snapshotErased && (!this._config.persistHnswInAdapter || !this._hnswSidecar)) {
+      try {
+        if (await (await this._sqlHnswStorage()).clearIfPresent()) vectorIndex = 'rewritten';
+        this._erasureOwed.snapshotErased = deletes;
+      } catch (error) {
+        failure ??= error;
+      }
+    }
     if (this._erasureOwed.vectorIndex) {
       try {
         await this.rebuildVectorIndex();

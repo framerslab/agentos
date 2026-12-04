@@ -488,7 +488,7 @@ export class SqlVectorStore implements IVectorStore {
       await sidecar.shutdown();
       this.sidecars.delete(collectionName);
     }
-    await this.snapshotStorage(collectionName)?.clear();
+    await this.snapshotStorage(collectionName).clearIfPresent();
 
     console.log(`SqlVectorStore (ID: ${this.providerId}): Collection '${collectionName}' deleted.`);
   }
@@ -1350,7 +1350,7 @@ export class SqlVectorStore implements IVectorStore {
       return existing;
     }
 
-    const snapshotStorage = this.snapshotStorage(collection.name);
+    const snapshotStorage = this.config.persistHnswInAdapter ? this.snapshotStorage(collection.name) : undefined;
     const indexPath = snapshotStorage ? undefined : this.getSidecarIndexPath(collection.name);
     if (!snapshotStorage && !indexPath) return null;
 
@@ -1381,8 +1381,7 @@ export class SqlVectorStore implements IVectorStore {
     return sidecar;
   }
 
-  private snapshotStorage(collectionName: string): SqlHnswIndexStorage | undefined {
-    if (!this.config.persistHnswInAdapter) return undefined;
+  private snapshotStorage(collectionName: string): SqlHnswIndexStorage {
     return new SqlHnswIndexStorage(this.adapter, 'rag', JSON.stringify([this.tablePrefix, collectionName]));
   }
 

@@ -52,14 +52,15 @@ async function roundTrip(adapter: StorageAdapter): Promise<void> {
 }
 
 async function exerciseStoreSnapshots(adapter: StorageAdapter): Promise<void> {
-  const memory = await Memory.createWithAdapter(adapter, {
+  const memoryOptions = {
     brainId: 'fixture-brain',
     selfImprove: false,
     leaveAdapterOpen: true,
     persistHnswInAdapter: true,
     embed: async () => [1, 0],
     embeddings: { provider: 'fixture', dimensions: 2 },
-  });
+  } as const;
+  const memory = await Memory.createWithAdapter(adapter, memoryOptions);
   try {
     const trace = await memory.remember('A fixture trace.', { scopeId: 'fixture' });
     expect(await memory.rebuildVectorIndex()).toEqual({ vectors: 1 });
@@ -69,6 +70,17 @@ async function exerciseStoreSnapshots(adapter: StorageAdapter): Promise<void> {
     await memory.deleteTraces([trace.id]);
     await memory.finishErasure();
     expect(await adapter.all('SELECT index_bytes, label_map FROM agentos_brain_hnsw')).toEqual([{ index_bytes: null, label_map: null }]);
+
+    const later = await memory.remember('Another fixture trace.', { scopeId: 'fixture' });
+    await memory.rebuildVectorIndex();
+    const eraser = await Memory.createWithAdapter(adapter, { ...memoryOptions, persistHnswInAdapter: false });
+    try {
+      await eraser.deleteTraces([later.id]);
+      await eraser.finishErasure();
+      expect(await adapter.all('SELECT index_bytes, label_map FROM agentos_brain_hnsw')).toEqual([{ index_bytes: null, label_map: null }]);
+    } finally {
+      await eraser.close();
+    }
   } finally {
     await memory.close();
   }
@@ -91,7 +103,13 @@ async function exerciseStoreSnapshots(adapter: StorageAdapter): Promise<void> {
   await reopened.initialize(config);
   try {
     expect((await reopened.query('fixture', [1, 0], { topK: 1 })).documents[0]?.id).toBe('doc-fixture');
-    await reopened.deleteCollection('fixture');
+    const eraser = new SqlVectorStore();
+    await eraser.initialize({ ...config, persistHnswInAdapter: false });
+    try {
+      await eraser.deleteCollection('fixture');
+    } finally {
+      await eraser.shutdown();
+    }
     expect(await adapter.all('SELECT index_bytes FROM agentos_rag_hnsw WHERE label_map IS NOT NULL')).toEqual([]);
   } finally {
     await reopened.shutdown();

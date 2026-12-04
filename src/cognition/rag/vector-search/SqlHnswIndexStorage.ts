@@ -2,6 +2,7 @@ import type { StorageAdapter } from '@framers/sql-storage-adapter';
 import { initializeStorageTables } from '../../../core/storage/tableInitialization.js';
 import { sha256Hex } from '../../../core/utils/sha256.js';
 import { uuidv4 } from '../../../core/utils/uuid.js';
+import { hasBrainMarker } from '../../memory/retrieval/store/brain-tables.js';
 import { retryLostCreate } from '../../memory/retrieval/store/migrations/lost-create.js';
 
 /** A binary index and its matching label map. The indexed vector rows remain authoritative. */
@@ -75,5 +76,11 @@ export class SqlHnswIndexStorage {
        ON CONFLICT (index_key) DO UPDATE SET generation = excluded.generation, index_bytes = NULL, label_map = NULL`,
       [this.key, uuidv4()],
     );
+  }
+
+  async clearIfPresent(): Promise<boolean> {
+    if (!await hasBrainMarker(this.adapter, this.table)) return false;
+    await this.clear();
+    return true;
   }
 }
