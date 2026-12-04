@@ -506,6 +506,7 @@ interface ResolveWikiMemoryInput {
 }
 
 interface ResolvedWikiMemory {
+  /** Builds the single agent that owns this provider and its store lifecycle. */
   build<A extends Agent>(buildAgent: (options: AgentOptions) => A | Promise<A>): Promise<A & WikiMemoryHandle>;
   /** Abandons startup and closes the store once any build in progress has settled. */
   close(): Promise<void>;
@@ -2756,12 +2757,16 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
     return built as A & WikiMemoryHandle;
   };
 
-  let startup: Promise<unknown> | undefined;
+  // Undefined before the build, null once it settles. The provider and store belong to one agent.
+  let startup: Promise<unknown> | null | undefined;
   return {
     build: (buildAgent) => {
+      if (startup !== undefined) {
+        return Promise.reject(new Error('souledAgent: the wiki memory resolver builds one agent'));
+      }
       // Publish the startup promise before the factory callback can run.
       const pending = Promise.resolve().then(() => build(buildAgent)).finally(() => {
-        if (startup === pending) startup = undefined;
+        startup = null;
       });
       startup = pending;
       return pending;
