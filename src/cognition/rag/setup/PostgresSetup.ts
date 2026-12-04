@@ -25,7 +25,7 @@ const DEFAULT_DB = 'agent_memory';
 
 class VectorExtensionSetupError extends Error {
   constructor(cause: unknown) {
-    super(cause instanceof Error ? cause.message : String(cause), { cause });
+    super(cause instanceof Error ? cause.message : String(cause));
   }
 }
 
