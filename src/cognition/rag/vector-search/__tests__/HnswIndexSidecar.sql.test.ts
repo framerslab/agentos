@@ -144,7 +144,8 @@ async function exerciseStoreSnapshots(adapter: StorageAdapter): Promise<void> {
   try {
     expect((await reopened.query('fixture', [1, 0], { topK: 1 })).documents[0]?.id).toBe('doc-fixture');
     const eraser = new SqlVectorStore();
-    await eraser.initialize({ ...config, persistHnswInAdapter: false });
+    const eraserConfig: SqlVectorStoreConfig = { ...config, persistHnswInAdapter: false };
+    await eraser.initialize(eraserConfig);
     try {
       await eraser.deleteCollection('fixture');
     } finally {
