@@ -108,9 +108,11 @@ function fixtureVocabulary(fixture: TagFixture, entries: TagEntries): TagUse[] {
   return [...vocabulary.values()];
 }
 
-async function scoreShortlist(entries: TagEntries): Promise<Exclude<TagsReport['step1'], 'missing'>> {
+async function scoreShortlist(
+  entries: TagEntries,
+  fixtures: readonly TagFixture[] = loadTagFixtures('plain'),
+): Promise<Exclude<TagsReport['step1'], 'missing'>> {
   const extract = extractFrom(entries, 'library');
-  const fixtures = loadTagFixtures('plain');
   let total = 0;
   let found = 0;
   for (const fixture of fixtures) {
@@ -226,6 +228,16 @@ function writeReport(report: TagsReport): string {
 }
 
 describe('the tag suggestion scores', () => {
+  it('scores the vocabulary shortlist on tags it can retrieve', async () => {
+    const fixture = loadTagFixtures('plain').find(({ id }) => id === 'plain-budget-review');
+    if (fixture === undefined) throw new Error('Missing the budget review fixture');
+    const report = await scoreShortlist(await loadEntries(), [{
+      ...fixture,
+      expected: { existing: ['budget'], new: ['hiring'] },
+    }]);
+    expect(report.shortlistRecall).toBe(1);
+  });
+
   it.each(['library', 'browser'] as const)('%s finds vocabulary matches with NFC spans', async (entry) => {
     const extract = extractFrom(await loadEntries(), entry);
     const item = {
