@@ -65,6 +65,10 @@ describe('carrier playback and start authority', () => {
       const sending = expect(transport.sendAudio(first)).rejects.toThrow('carrier playback cleared');
       const waiting = expect(transport.waitForPlayback(generation, 1, signal)).rejects.toThrow('carrier playback cleared');
       await vi.waitFor(() => expect(marks(ws.sent)).toHaveLength(1));
+      const malformed = { ...generation, workerGeneration: Number.NaN };
+      await expect(transport.waitForPlayback(malformed, 1, signal)).rejects.toThrow('invalid generation');
+      await expect(transport.clearPlayback(malformed)).rejects.toThrow('invalid generation');
+      expect(ws.sent.map(({ event }) => event)).toEqual(['media', 'mark']);
       await Promise.all([transport.clearPlayback(generation), transport.clearPlayback(generation), sending, waiting]);
       await acknowledge(ws);
       await expect(transport.waitForPlayback(generation, 1, signal)).rejects.toThrow('carrier playback cleared');
@@ -75,6 +79,35 @@ describe('carrier playback and start authority', () => {
       await nextSend;
       expect(ws.sent.filter((message) => message.event === 'clear')).toHaveLength(1);
       await expect(transport.waitForPlayback(next, 1, signal)).resolves.toMatchObject({ generation: next });
+    } finally { transport.close(); }
+  });
+
+  it('ignores a matching checkpoint until the mark has been written to the socket', async () => {
+    const ws = new CarrierSocket();
+    const write = ws.send.bind(ws);
+    let release!: () => void;
+    ws.send = (data, callback) => {
+      if (JSON.parse(data.toString()).event === 'media') {
+        write(data);
+        release = () => callback?.();
+      } else write(data, callback);
+    };
+    const transport = new TelephonyStreamTransport(ws, new TwilioMediaStreamParser({ protocol: 'carrier' }), {
+      protocol: 'carrier', authorizeStart: () => true,
+    });
+    ws.emit('message', startFrame());
+    try {
+      const audio = { ...audioChunk(), sequence: 1 };
+      const sent = transport.sendAudio(audio);
+      const heard = vi.fn();
+      const waiting = transport.waitForPlayback(audio.generation!, 1, new AbortController().signal).then(heard);
+      ws.emit('message', '{"event":"mark","streamSid":"s","mark":{"name":"audio-0-1"}}');
+      await settle();
+      expect(heard).not.toHaveBeenCalled();
+      release();
+      await acknowledge(ws);
+      await Promise.all([sent, waiting]);
+      expect(heard).toHaveBeenCalledOnce();
     } finally { transport.close(); }
   });
 
