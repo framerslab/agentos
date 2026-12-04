@@ -1,10 +1,11 @@
-import { describe, expect, it, vi } from 'vitest';
-import { agent } from '../agent.js';
+import { describe, expect, expectTypeOf, it, vi } from 'vitest';
+import { agent, type Agent } from '../agent.js';
 import { factoryFixture } from '../../io/voice-platform/__tests__/factoryFixtures.js';
 describe('explicit agent voice session', () => {
   it('delegates configuration to exactly the direct factory and hides runtime wiring from export configuration', async () => {
     const f = await factoryFixture(); const start = vi.spyOn(f.factory, 'startSession');
     const a = agent({ voice: { enabled: true, session: { factory: f.factory, agent: f.request.agent } } });
+    expectTypeOf(a).toEqualTypeOf<Agent>();
     const { agent: _revision, ...request } = f.request; const runtime = await a.voiceSession!(request);
     expect(start).toHaveBeenCalledOnce(); expect(start.mock.calls[0]![0].agent.agentId).toBe(f.request.agent.agentId);
     expect((a as unknown as { __config: { voice: unknown } }).__config.voice).toEqual({ enabled: true });

@@ -1683,6 +1683,7 @@ export class VoicePipelineOrchestrator extends EventEmitter {
     }
     if (!streamingSTT || !streamingTTS) throw new Error('Speech providers are required');
     if (this.state !== 'idle') throw new Error('Session closed during start');
+    if (transport.state === 'closing' || transport.state === 'closed') throw new Error('Transport closed during start');
     if (overrides.callProfile) {
       const call = new CallPipelineRuntime(this.config, transport, agent, streamingSTT, streamingTTS, overrides.callProfile, (err, what, target, warnUnheard, withText) => this._reportError(err, what, target, warnUnheard, withText));
       this.call = call;

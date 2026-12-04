@@ -274,6 +274,37 @@ describe('createVoiceSession', () => {
     } finally { f.unregister(); }
   });
 
+  it('refuses a WebSocket closed while the orchestrator resolves its providers', async () => {
+    const f = fixture();
+    const socket = Object.assign(new EventEmitter(), {
+      readyState: 1, send: vi.fn((_data: unknown, done?: () => void) => done?.()), close: vi.fn(),
+    });
+    const { WebSocketStreamTransport } = await import('../../voice-pipeline/WebSocketStreamTransport.js');
+    const { snapshotVoiceProviders } = await import('../registry.js');
+    const transport = new WebSocketStreamTransport(socket, { sampleRate: 16000 });
+    const pipeline = new VoicePipelineOrchestrator({ stt: 'fixture-stt', tts: 'fixture-tts' });
+    let releaseProvider!: (module: object) => void;
+    const provider = new Promise<object>((resolve) => { releaseProvider = resolve; });
+    f.sttLoad.mockReturnValueOnce(provider);
+    try {
+      const opening = pipeline.startSession(transport, f.agent, {
+        providerContext: { registry: snapshotVoiceProviders() },
+        endpointDetector: new ManualEndpointDetector(), bargeinHandler: new HardCutBargeinHandler(),
+      });
+      await vi.waitFor(() => expect(f.sttLoad).toHaveBeenCalledOnce());
+      socket.readyState = 3;
+      socket.emit('close');
+      releaseProvider({});
+      await expect(opening).rejects.toThrow('Transport closed during start');
+      expect(pipeline.state).toBe('idle');
+      expect(f.stt.close).not.toHaveBeenCalled();
+    } finally {
+      releaseProvider({});
+      await pipeline.stopSession();
+      f.unregister();
+    }
+  });
+
   it('uses a local provider when a named provider is unavailable', async () => {
     const f = fixture();
     const transport = Object.assign(new EventEmitter(), {
@@ -381,7 +412,7 @@ describe('createVoiceSession', () => {
     } finally { f.unregister(); }
   });
 
-  it('passes the in-progress turn to the heuristic detector when its semantic classifier rejects', async () => {
+  it('passes a short listening turn to the heuristic detector when its semantic classifier rejects', async () => {
     const f = fixture();
     const warn = vi.fn();
     const classifyEndpoint = vi.fn(async () => { throw new Error('Fixture classifier unavailable'); });
@@ -402,9 +433,9 @@ describe('createVoiceSession', () => {
       });
       try {
         f.stt.emit('speech_start');
-        transcript(f.stt, 'Hand off this turn.');
+        transcript(f.stt, 'okay');
         f.stt.emit('speech_end');
-        await vi.waitFor(() => expect(f.agent.sendText).toHaveBeenCalledWith('Hand off this turn.', expect.any(Object)));
+        await vi.waitFor(() => expect(f.agent.sendText).toHaveBeenCalledWith('okay', expect.any(Object)));
         expect(classifyEndpoint).toHaveBeenCalledOnce();
         expect(warn).toHaveBeenCalledExactlyOnceWith('Semantic endpoint unavailable, using heuristic detection');
         expect(reset).toHaveBeenCalledTimes(2);

@@ -387,14 +387,14 @@ export class StreamingTTSChain implements IStreamingTTS {
     const ended = waitSignal();
     const untilSwitchEnds = (): Promise<void> => ended.until(() => switching);
     const cutPartialReply = (): void => {
-      epoch++;
+      const cut = ++epoch;
       tokens = [];
       characters = 0;
       emittedAudio = false;
       const warning = new Error('Partial synthesis was cut before provider failover');
       warning.name = 'PartialSynthesisError';
       facade.emit('warning', warning);
-      if (!closed && !cancelled) facade.emit('flush_complete');
+      if (!closed && !cancelled && epoch === cut) facade.emit('flush_complete');
     };
     const finish = (): void => {
       if (closed) return;

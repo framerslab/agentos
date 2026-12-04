@@ -54,4 +54,4 @@ When the configured providers cannot be resolved, selection tries the local defa
 - `setAudioEnabled(false)` pauses recognition of transport audio and reports the listening agent as idle. Set it to `true` to accept audio again.
 - `close(reason?)` stops the session and releases its transport. Use the session's typed events to track speech, transcripts, conversation items and session errors.
 
-An agent created with `voice: { enabled: true }` can also open this session through `agent.voiceSession({ transport })`. The agent's configured speech IDs, voice, language and turn settings supply defaults. Use `voice.session` with the scoped factory for calls that need scope, budgets and reconnection. See [Voice platform runtime](VOICE_PLATFORM.md).
+An agent created with `voice: { enabled: true }` can also open this session through `agent.voiceSession({ transport })`. The agent's configured speech IDs, voice, language and turn settings supply defaults. For calls that need scope, budgets and reconnection, configure `voice.session` with a scoped factory and pass a scoped call request to `agent.voiceSession`. See [Voice platform runtime](VOICE_PLATFORM.md).

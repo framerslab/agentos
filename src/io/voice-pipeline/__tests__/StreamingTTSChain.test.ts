@@ -1199,6 +1199,30 @@ describe('StreamingTTSChain: a backup that fails as it takes over, and flush acr
   });
 
   describe('a strict policy and audio', () => {
+    it('keeps a replacement prompt open when its predecessor is cancelled in a failover warning', async () => {
+      const active = pushSession();
+      const backup = pushSession();
+      const chain = new StreamingTTSChain([provider('a', 10, active).tts, provider('b', 20, backup).tts], {
+        enableMidSynthesisFailover: true, allowReplayAfterAudio: false,
+      });
+      const session = await chain.startSession();
+      const completed = vi.fn();
+      session.on('flush_complete', completed);
+      session.on('warning', () => {
+        session.cancel();
+        session.pushTokens('Replacement.');
+      });
+      try {
+        session.pushTokens('First.');
+        active.emit('audio', chunk(1));
+        active.emit('error', new Error('fixture connection closed'));
+        await vi.waitFor(() => expect(backup.pushTokens).toHaveBeenCalledExactlyOnceWith('Replacement.'));
+        expect(completed).not.toHaveBeenCalled();
+        backup.emit('flush_complete');
+        expect(completed).toHaveBeenCalledOnce();
+      } finally { session.close(); }
+    });
+
     it('does not open a backup when synthesis closes after a completed reply with replay disabled', async () => {
       const active = pushSession();
       const backup = provider('b', 20, pushSession());

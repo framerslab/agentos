@@ -13,6 +13,7 @@ export class ManualEndpointDetector extends VoiceEventEmitter implements IEndpoi
   private start?: number;
   private ended?: number;
   private lastEdge?: VadEvent;
+  private agentContext?: EndpointAgentContext;
 
   /** Optionally follows a transcriber's end-of-speech edge or a configured detector. */
   constructor(private detection: 'manual' | 'stt' | IEndpointDetector = 'manual') {
@@ -42,6 +43,7 @@ export class ManualEndpointDetector extends VoiceEventEmitter implements IEndpoi
     this.detection = fallback;
     if (typeof previous !== 'string') previous.reset();
     this.attach();
+    if (this.agentContext) fallback.setAgentContext?.(this.agentContext);
     for (const result of this.finals.values()) fallback.pushTranscript(result);
     if (this.lastEdge) fallback.pushVadEvent(this.lastEdge);
   }
@@ -100,6 +102,7 @@ export class ManualEndpointDetector extends VoiceEventEmitter implements IEndpoi
   /** Clears pending recognition and resets the automatic detector. */
   reset(scope?: 'turn' | 'session'): void {
     this.resetPending();
+    if (scope === 'session') this.agentContext = undefined;
     if (typeof this.detection !== 'string') this.detection.reset(scope);
   }
 
@@ -110,6 +113,7 @@ export class ManualEndpointDetector extends VoiceEventEmitter implements IEndpoi
 
   /** Forwards floor changes to the automatic detector. */
   setAgentContext(context: EndpointAgentContext): void {
+    this.agentContext = context;
     if (typeof this.detection !== 'string') this.detection.setAgentContext?.(context);
   }
 

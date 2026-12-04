@@ -1258,7 +1258,9 @@ async function generateWithValidation(
 export function agent(opts: AgentOptions & { runtime?: 'legacy'; voice: { enabled: true; session?: undefined } }): AgentWithVoiceSession;
 /** Creates an agent with a voice method when its supplied configuration enables voice. */
 export function agent(opts: AgentOptions & { runtime?: 'legacy'; voice: { enabled: boolean; session?: undefined } }): AgentWithOptionalVoiceSession;
-/** Creates an agent, optionally with a configured scoped voice session factory. */
+/** Creates an agent whose voice method opens a scoped call through the configured factory. */
+export function agent(opts: AgentOptions & { voice: { session: { factory: VoiceSessionFactory; agent: VoiceAgent } } }): Agent;
+/** Creates an agent with a voice method when its supplied configuration enables voice. */
 export function agent(opts: AgentOptions): AgentWithOptionalVoiceSession;
 export function agent(opts: AgentOptions): Agent {
   if (opts.voice?.session) {
