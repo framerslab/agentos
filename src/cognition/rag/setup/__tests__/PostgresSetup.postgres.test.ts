@@ -15,6 +15,10 @@ it.skipIf(!postgresUrl)('installs pgvector on an explicit database and detects i
 
   await admin.open();
   try {
+    expect(await PostgresSetup.detect({ url: url.toString() })).toMatchObject({
+      status: 'error',
+      error: expect.stringMatching(/^Cannot connect to Postgres:/),
+    });
     await admin.exec(`CREATE DATABASE "${name}" TEMPLATE template0`);
     try {
       await database.open();

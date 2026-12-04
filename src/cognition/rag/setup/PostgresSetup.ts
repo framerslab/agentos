@@ -23,22 +23,13 @@ const DEFAULT_PASSWORD = 'wunderland';
 /** Default database name. */
 const DEFAULT_DB = 'agent_memory';
 
-class VectorExtensionSetupError extends Error {
-  constructor(cause: unknown) {
-    super(cause instanceof Error ? cause.message : String(cause));
-  }
-}
-
-async function ensureVectorExtension(connectionString: string): Promise<void> {
+async function ensureVectorExtension(connectionString: string, onConnected?: () => void): Promise<void> {
   const db = createPostgresAdapter({ connectionString });
   try {
     await db.open();
-    try {
-      const installed = await db.get("SELECT extname FROM pg_extension WHERE extname = 'vector'");
-      if (!installed) await db.exec('CREATE EXTENSION IF NOT EXISTS vector');
-    } catch (error) {
-      throw new VectorExtensionSetupError(error);
-    }
+    onConnected?.();
+    const installed = await db.get("SELECT extname FROM pg_extension WHERE extname = 'vector'");
+    if (!installed) await db.exec('CREATE EXTENSION IF NOT EXISTS vector');
   } finally {
     await db.close();
   }
@@ -57,14 +48,15 @@ export class PostgresSetup {
     // ── Step 1: Check explicit connection string or env var ──
     const connStr = config?.url ?? process.env.DATABASE_URL;
     if (connStr) {
+      let connected = false;
       try {
-        await ensureVectorExtension(connStr);
+        await ensureVectorExtension(connStr, () => { connected = true; });
 
         // Detect cloud providers from connection string.
         const isCloud = /neon|supabase|rds\.amazonaws|aiven/i.test(connStr);
         return { status: 'running', url: connStr, source: isCloud ? 'cloud' : 'manual' };
       } catch (err) {
-        const message = err instanceof VectorExtensionSetupError
+        const message = connected
           ? 'Postgres is reachable but pgvector setup failed'
           : 'Cannot connect to Postgres';
         return {
