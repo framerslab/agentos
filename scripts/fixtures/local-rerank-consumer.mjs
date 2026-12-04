@@ -239,21 +239,22 @@ test('recall forwards local inference options to the packed worker', async () =>
   }
 });
 
-test('recall loads the L12 model’s named 8-bit file with an unset dtype', async () => {
-  const model = 'cross-encoder/ms-marco-MiniLM-L12-v2';
-  const reranker = new RecallReranker({ kind: 'local', model, revision: 'a'.repeat(40), dtype: null });
-  try {
-    reranker.start();
-    await reranker.ready();
-    const output = await reranker.rerank('query', documents('short'));
-    assert.equal(output.record.provider, 'local');
-    const [load] = loadLog(model);
-    assert.equal(load.modelFileName, 'model_quint8_avx2');
-    assert.equal(load.dtype, 'fp32');
-  } finally {
-    await reranker.dispose();
-  }
-});
+for (const model of ['cross-encoder/ms-marco-MiniLM-L12-v2', 'cross-encoder/ms-marco-MiniLM-L-12-v2']) {
+  test(`recall loads the named 8-bit file for ${model} with an unset dtype`, async () => {
+    const reranker = new RecallReranker({ kind: 'local', model, revision: 'a'.repeat(40) });
+    try {
+      reranker.start();
+      await reranker.ready();
+      const output = await reranker.rerank('query', documents('short'));
+      assert.equal(output.record.provider, 'local');
+      const [load] = loadLog(model);
+      assert.equal(load.modelFileName, 'model_quint8_avx2');
+      assert.equal(load.dtype, 'fp32');
+    } finally {
+      await reranker.dispose();
+    }
+  });
+}
 
 
 test('a recall replacement with the same model reuses the loaded worker', async () => {

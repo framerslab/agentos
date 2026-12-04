@@ -191,7 +191,7 @@ test('the local reranker runs off-thread from the packed package', { skip: !proc
     });
     assert.ifError(result.error);
     assert.equal(result.status, 0, result.stdout + result.stderr);
-    assert.match(result.stdout, /^# pass 13$/m);
+    assert.match(result.stdout, /^# pass 14$/m);
   } finally {
     rmSync(work, { recursive: true, force: true });
   }
