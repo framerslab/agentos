@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { ExtensionManager } from '../../../extensions/ExtensionManager.js';
 import { EXTENSION_KIND_STREAMING_STT } from '../../../extensions/types.js';
 import { findSpeechProviderCatalogEntry } from '../../speech/providerCatalog.js';
+import { fakeMoonshine } from './moonshine-fakes.js';
 
 type ModuleImporter = (specifier: string) => Promise<unknown>;
 
@@ -51,6 +52,27 @@ describe('catalogue streaming provider loader', () => {
       })).resolves.toMatchObject({ id: 'whisper-chunked', kind: 'stt', provider });
       expect(load).toHaveBeenCalledOnce();
       expect(load.mock.calls[0]?.[0]).toBe('@framers/agentos-ext-streaming-stt-whisper');
+    } finally {
+      await manager.shutdown();
+    }
+  });
+
+  it('reuses a matching active pack provider without loading its package', async () => {
+    const { resolveStreamingProvider } = await loader();
+    const manager = new ExtensionManager();
+    const provider = { providerId: 'whisper-chunked', isStreaming: false, startSession: vi.fn() };
+    await manager.loadPackFromFactory({
+      name: 'fixture-pack',
+      descriptors: [{ id: 'fixture-stt', kind: EXTENSION_KIND_STREAMING_STT, payload: provider }],
+    });
+    const load = vi.spyOn(manager, 'loadPackFromPackage').mockResolvedValue({
+      loaded: false, skipped: false, reason: 'failed', error: new Error('Missing package'), sourceName: 'fixture',
+    });
+    try {
+      await expect(resolveStreamingProvider('whisper-chunked', {}, {
+        env: { OPENAI_API_KEY: 'fixture' }, extensionManager: manager,
+      })).resolves.toMatchObject({ id: 'whisper-chunked', kind: 'stt', provider });
+      expect(load).not.toHaveBeenCalled();
     } finally {
       await manager.shutdown();
     }
@@ -112,6 +134,24 @@ describe('catalogue streaming provider loader', () => {
       expect(importer).toHaveBeenCalledExactlyOnceWith(peer);
     } finally {
       vi.unstubAllGlobals();
+    }
+  });
+
+  it('opens a browser STT session with a host-supplied implementation and no peer import', async () => {
+    const { resolveStreamingProvider } = await loader();
+    const importer = vi.fn<ModuleImporter>(async (specifier) => {
+      if (specifier !== './providers/MoonshineBrowserSTT.js') throw new Error('Missing package');
+      return import('../providers/MoonshineBrowserSTT.js');
+    });
+    const selection = await resolveStreamingProvider('moonshine-browser', {
+      moonshine: fakeMoonshine(), model: 'moonshine-small', thread: 'calling',
+    }, { env: {}, importer });
+    const session = await selection.provider.startSession();
+    try {
+      expect(selection.id).toBe('moonshine-browser');
+      expect(importer).toHaveBeenCalledExactlyOnceWith('./providers/MoonshineBrowserSTT.js');
+    } finally {
+      await session.close();
     }
   });
 
