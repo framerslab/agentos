@@ -360,6 +360,22 @@ test('the unpacked package scores in process when the worker entry is missing', 
     const loads = loadLog(loadedId);
     assert.equal(loads.length, 1, 'a failed host replacement must keep the worker model');
     assert.notEqual(loads[0].pid, process.pid);
+
+    const blockedId = 'fixture/blocked-host-load';
+    const blocked = new LocalCrossEncoderReranker({ providerId: 'local', defaultModelId: blockedId });
+    const releaseLoad = hold('host-load');
+    const outcome = blocked.rerank(
+      { query: 'query', documents: documents('expired') },
+      { providerId: 'local', modelId: blockedId, timeoutMs: 100 },
+    ).then(() => 'scored', (error) => error.name);
+    try {
+      assert.equal(await Promise.race([outcome, delay(500, 'pending')]), 'TimeoutError');
+    } finally {
+      releaseLoad();
+      await outcome;
+      await blocked.dispose();
+    }
+    assert.equal(existsSync(`${process.env.RERANK_LOADS}.expired`), false, 'an expired host request must not score after loading');
   } finally {
     await Promise.all([provider.dispose(), loaded.dispose()]);
   }
