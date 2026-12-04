@@ -23,7 +23,8 @@ interface Term {
 const KEYWORD_LIMIT = 40;
 const SENTENCE_GAP = /[.!?]\s|[。！？\r\n\u2028\u2029]/u;
 
-function wordSentences(text: string, segments: readonly TagSegment[]): TagSegment[][] {
+/** Groups bounded source words by sentence and line boundaries for keyword and phrase ranking. */
+export function tagWordSentences(text: string, segments: readonly TagSegment[]): TagSegment[][] {
   const sentences: TagSegment[][] = [];
   let sentence: TagSegment[] = [];
   let end = 0;
@@ -39,6 +40,14 @@ function wordSentences(text: string, segments: readonly TagSegment[]): TagSegmen
   return sentences;
 }
 
+/** Normalized content word shared by the local rankings, or null for an ineligible term. */
+export function tagKeywordLabel(word: TagSegment): string | null {
+  const key = tagKey(word.text);
+  if (word.unspaced || key === null || Array.from(key).length < 3 || !/^\p{L}/u.test(key)
+    || ENGLISH_STOP_WORDS.has(key)) return null;
+  return key;
+}
+
 function noteNeighbor(neighbors: Neighbors, word: TagSegment | undefined): void {
   if (!word) return;
   neighbors.distinct.add(word.text.toLowerCase());
@@ -49,9 +58,8 @@ function collectTerms(sentences: readonly TagSegment[][]): Map<string, Term> {
   const terms = new Map<string, Term>();
   for (const [position, sentence] of sentences.entries()) {
     for (const [index, word] of sentence.entries()) {
-      const key = tagKey(word.text);
-      if (word.unspaced || key === null || Array.from(key).length < 3 || !/^\p{L}/u.test(key)
-        || ENGLISH_STOP_WORDS.has(key)) continue;
+      const key = tagKeywordLabel(word);
+      if (key === null) continue;
       let term = terms.get(key);
       if (term === undefined) {
         term = {
@@ -84,7 +92,7 @@ function diversity(neighbors: Neighbors): number {
 export function extractTagKeywords(item: TagCandidateInput, options: TagCandidateOptions = {}): TagProposal[] {
   if (tagLanguageOf(item.text) !== 'en') return [];
   const { text, segments } = scanTagSource(item.text, options.maxChars);
-  const sentences = wordSentences(text, segments);
+  const sentences = tagWordSentences(text, segments);
   const terms = collectTerms(sentences);
   if (terms.size === 0) return [];
 

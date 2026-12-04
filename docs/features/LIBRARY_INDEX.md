@@ -61,7 +61,7 @@ Both entries export `extractTagCandidates(item, vocabulary, options?)` and its i
 
 ### Tag suggestions
 
-Both entries export `suggestTags(item, vocabulary, options?)` and the `TagProposal`, `TagSuggestion` and `TagSuggestionOptions` types. Pass the same item and vocabulary accepted by the extractor and optional `heldKeys` and `declinedKeys`. The suggester returns at most five verified proposals. Existing labels rank first. Pass `proposals` to supply labels and quotes in place of the [locally ranked keywords](TAG_SUGGESTIONS.md#ranking-keywords-from-one-document) from `extractTagKeywords`.
+Both entries export `suggestTags(item, vocabulary, options?)` and the `TagProposal`, `TagSuggestion` and `TagSuggestionOptions` types. Pass the same item and vocabulary accepted by the extractor and optional `heldKeys` and `declinedKeys`. The suggester returns at most five verified proposals. Existing labels rank first. Pass `proposals` to supply labels and quotes in place of the candidates from `extractTagKeywords` and [`extractTagPhrases`](TAG_SUGGESTIONS.md#ranking-phrases). `TAG_ENGINE_REVISION` identifies the engine used to produce the fixture scores.
 
 The library entry exports `modelTagProposer(call)`, `tagModelInput(item, vocabulary)`, `TagModelCall` and `TagModelProposer`. The [model proposer](TAG_SUGGESTIONS.md#proposing-tags-with-a-host-model) calls the host with a JSON input capped at 4,000 UTF-8 bytes and checks the returned labels and quotes before offering suggestions.
 
