@@ -1,5 +1,5 @@
 import { once } from 'node:events';
-import WebSocket from 'ws';
+import type WebSocket from 'ws';
 import { describe, expect, it, vi } from 'vitest';
 import { checkedWebSocket, localEgressPolicy } from '../../../safety/egress/CheckedEgress.js';
 import { CartesiaStreamingTTS } from '../providers/CartesiaStreamingTTS.js';
@@ -14,7 +14,8 @@ const providers = [CartesiaStreamingTTS, DeepgramAuraStreamingTTS, ElevenLabsStr
 
 describe('streaming provider socket injection', () => {
   it.each(providers.map((Provider) => [Provider.name, Provider] as const))('%s opens on the supplied connection', async (_name, Provider) => {
-    const server = new WebSocket.Server({ host: '127.0.0.1', port: 0 });
+    const { WebSocketServer } = await import('ws') as unknown as { WebSocketServer: typeof WebSocket.Server };
+    const server = new WebSocketServer({ host: '127.0.0.1', port: 0 });
     server.on('connection', (socket) => {
       socket.on('message', (raw: Buffer) => {
         const message: { type?: string } = JSON.parse(raw.toString());
