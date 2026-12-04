@@ -113,8 +113,10 @@ describe('PromptEngine memoryContextText', () => {
     const withMemory = await build({ ...base, memoryContextText: MEMORY }, baseModelInfo);
     const withoutMemory = await build(base, baseModelInfo);
     const memoryTextTokens = await engine.estimateTokenCount(`${APPLICATION_NOTE_FRAME}\n${MEMORY}`, baseModelInfo.modelId);
+    const tokensWithoutMemory = withoutMemory.modificationDetails?.originalEstimatedTokenCount;
+    expect(tokensWithoutMemory).toBeTypeOf('number');
     expect(withMemory.modificationDetails?.originalEstimatedTokenCount).toBe(
-      withoutMemory.modificationDetails!.originalEstimatedTokenCount + memoryTextTokens + 5,
+      (tokensWithoutMemory ?? 0) + memoryTextTokens + 5,
     );
     expect(contextTokens(withMemory)).toMatchObject({ otherBefore: 0, otherAfter: 0 });
   });
