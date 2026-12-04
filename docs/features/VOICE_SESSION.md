@@ -47,7 +47,7 @@ When the configured providers cannot be resolved, selection tries the local defa
 
 ## Turn and playback controls
 
-- `say(text, { allowInterruptions })` speaks a host prompt while the session is listening and waits for playback to finish or be interrupted. An explicit `false` holds the floor through playback.
+- `say(text, { allowInterruptions })` speaks a host prompt while the session is listening and waits for playback to finish or be interrupted. An explicit `false` holds the floor through playback. A failed synthesis rejects the prompt promise.
 - `interrupt()` sends the transport's cancel control for active playback.
 - `commitUserTurn()` submits the finalized words accumulated for the current turn while the session listens.
 - `clearUserTurn()` drops the pending turn.

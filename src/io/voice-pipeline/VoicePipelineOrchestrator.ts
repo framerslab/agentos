@@ -607,6 +607,8 @@ interface ClientLines {
 
 /** What a session without a call profile keeps of the reply being spoken. */
 interface ReplyRecord {
+  /** The failure of an active host prompt. */
+  failure?: Error;
   /** Whether a refused chunk of the reply has been reported; the rest of its refusals are not. */
   audioRefusalReported: boolean;
   /**
@@ -858,6 +860,10 @@ export class VoicePipelineOrchestrator extends EventEmitter {
   private opening = false;
   private audioEnabled = true;
   private discardRecognition = false;
+  private waitForSpeechStart = false;
+  private recognitionSpeaking = false;
+  private readonly heardRecognitionItems = new Set<string>();
+  private readonly clearedRecognitionItems = new Set<string>();
   private replyParts?: ReplyParts;
   private protectedPrompt?: ReplyRecord;
   private dropClientTurn?: () => void;
@@ -1830,7 +1836,7 @@ export class VoicePipelineOrchestrator extends EventEmitter {
       this.supervise(() => stt.pushAudio(frame), 'stt');
     });
     stt.on('transcript', (event: TranscriptEvent) => {
-      if (this.current === 'closed' || this.discardRecognition || this.protectedPrompt === this._currentReply) return;
+      if (this.current === 'closed' || this.protectedPrompt === this._currentReply || !this.acceptRecognition(event.itemId)) return;
       this._transcribed({ text: event.text, isFinal: event.isFinal, confidence: event.confidence, language: event.language, itemId: event.itemId, speakerId: speakerOf(event.words) });
       if ((this.current as PipelineState) === 'closed') return;
       this.supervise(() => speech.tell(() => endpoint.pushTranscript(event)), 'endpoint');
@@ -1882,6 +1888,7 @@ export class VoicePipelineOrchestrator extends EventEmitter {
       if (this.current === 'closed') return;
       if (this.current === 'speaking') this._currentReply.discarded = true;
       const error = this._reportError(warning, 'a TTS warning');
+      if (error.name === 'PartialSynthesisError') this._currentReply.failure = error;
       this._sessionError(error, true, 'tts');
       if (error.name === 'PartialSynthesisError' && this.current === 'speaking') {
         void this._cancelReply(parts, { type: 'cancel' });
@@ -1901,10 +1908,16 @@ export class VoicePipelineOrchestrator extends EventEmitter {
     });
     // Each edge carries the item the transcriber named for it, so the detector pairs a speech end with that item's final.
     stt.on('speech_start', (edge?: unknown) => {
-      if (!this.discardRecognition) this.supervise(() => speech.start(speechEdgeItem(edge)));
+      const item = speechEdgeItem(edge);
+      if (!this.acceptRecognition(item, true)) return;
+      this.recognitionSpeaking = true;
+      this.supervise(() => speech.start(item));
     });
     stt.on('speech_end', (edge?: unknown) => {
-      if (!this.discardRecognition) this.supervise(() => speech.end(speechEdgeItem(edge)));
+      const item = speechEdgeItem(edge);
+      if (!this.acceptRecognition(item)) return;
+      this.recognitionSpeaking = false;
+      this.supervise(() => speech.end(item));
     });
     this._wireClientTranscripts(transport, endpoint, speech, parts);
     const publicSession = Object.assign(new EventEmitter(), { sessionId: randomUUID(), transport, close: (reason?: string) => this.stopSession(reason) });
@@ -2661,9 +2674,13 @@ export class VoicePipelineOrchestrator extends EventEmitter {
     this.text = text;
     this.playedMs = 0;
     let settle!: () => void;
-    const finished = new Promise<void>(resolve => { settle = resolve; });
+    let fail!: (error: Error) => void;
+    const finished = new Promise<void>((resolve, reject) => { settle = resolve; fail = reject; });
     const changed = ({ to }: { to: PipelineState }) => {
-      if (to === 'listening' || to === 'closed') settle();
+      if (to !== 'listening' && to !== 'closed') return;
+      const failure = reply.failure ?? (to === 'closed' ? this.failure : undefined);
+      if (failure) fail(failure);
+      else settle();
     };
     this.on('state_changed', changed);
     try {
@@ -2673,9 +2690,10 @@ export class VoicePipelineOrchestrator extends EventEmitter {
       this.events.agentTo('speaking');
       if (this.state !== 'speaking' || this._currentReply !== reply) return;
       this._watchSend(() => parts.transport.sendControl({ type: 'agent_speaking', text: '' }));
-      const synthesis = this.pushToTTS(text).catch((error: unknown) => {
-        if (this.state === 'speaking' && this._currentReply === reply) this._cancelReply(parts, { type: 'cancel' });
-        throw error;
+      const synthesis = this.pushToTTS(text).catch(() => {
+        reply.failure ??= new Error('Voice prompt synthesis failed');
+        if (this.state === 'speaking' && this._currentReply === reply) void this._cancelReply(parts, { type: 'cancel' });
+        throw reply.failure;
       });
       await Promise.race([synthesis.then(() => finished), finished]);
     } finally {
@@ -2693,9 +2711,27 @@ export class VoicePipelineOrchestrator extends EventEmitter {
   /** Drops the detector's pending turn and any pending client transcript lines. */
   clearUserTurn(): void {
     this.discardRecognition = true;
+    this.waitForSpeechStart ||= this.recognitionSpeaking;
+    this.recognitionSpeaking = false;
+    for (const item of this.heardRecognitionItems) {
+      this.clearedRecognitionItems.add(item);
+      if (this.clearedRecognitionItems.size > 256) this.clearedRecognitionItems.delete(this.clearedRecognitionItems.values().next().value!);
+    }
+    this.heardRecognitionItems.clear();
     this.dropClientTurn?.();
     this.turnLanguage = undefined;
     this.endpoint?.reset();
+  }
+
+  private acceptRecognition(item?: string, starts = false): boolean {
+    if (!this.audioEnabled || this.discardRecognition || (item !== undefined && this.clearedRecognitionItems.has(item))) return false;
+    if (starts || item !== undefined) this.waitForSpeechStart = false;
+    if (this.waitForSpeechStart) return false;
+    if (item !== undefined) {
+      this.heardRecognitionItems.add(item);
+      if (this.heardRecognitionItems.size > 256) this.heardRecognitionItems.delete(this.heardRecognitionItems.values().next().value!);
+    }
+    return true;
   }
 
   /** Announces a successful recognition failover without forwarding provider error text. */

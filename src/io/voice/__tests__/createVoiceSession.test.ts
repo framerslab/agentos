@@ -2,6 +2,7 @@ import { EventEmitter } from 'node:events';
 import { describe, expect, it, vi } from 'vitest';
 import { createVoiceSession, registerVoiceProvider } from '../index.js';
 import { agent } from '../../../api/agent.js';
+import type { VoiceConfig } from '../../../api/types.js';
 import { VoicePipelineOrchestrator } from '../../voice-pipeline/VoicePipelineOrchestrator.js';
 import { HardCutBargeinHandler } from '../../voice-pipeline/HardCutBargeinHandler.js';
 import { ManualEndpointDetector } from '../ManualEndpointDetector.js';
@@ -22,7 +23,7 @@ function fixture() {
   const tts = Object.assign(new EventEmitter(), {
     pushTokens: (text: string) => sends.push(text),
     flush: async () => {
-      tts.emit('audio', { data: new Uint8Array(320), format: 'pcm', durationMs: 10, sampleRate: 16000 });
+      tts.emit('audio', { audio: Buffer.alloc(320), format: 'pcm', durationMs: 10, sampleRate: 16000, text: '' });
       tts.emit('flush_complete');
     },
     cancel: vi.fn(),
@@ -192,6 +193,28 @@ describe('createVoiceSession', () => {
     } finally { await a.close(); f.unregister(); }
   });
 
+  it('opens a typed agent configuration using the documented streaming equivalent of a legacy ID', async () => {
+    const f = fixture();
+    const configured = vi.fn(async () => f.stt);
+    const unregister = registerVoiceProvider({
+      id: 'deepgram-streaming', kind: 'stt', local: true, load: async () => ({}),
+      create: () => ({ providerId: 'deepgram-streaming', isStreaming: true, startSession: configured }),
+    });
+    const voice: VoiceConfig = { enabled: true, stt: 'deepgram', tts: 'fixture-tts' };
+    const a = agent({ voice });
+    const transport = Object.assign(new EventEmitter(), {
+      id: 'voice-ids', state: 'open' as const, sendAudio: vi.fn(async () => {}),
+      sendControl: vi.fn(async () => {}), close: vi.fn(),
+    }) satisfies IStreamTransport;
+    try {
+      const session = await a.voiceSession!({ transport: { kind: 'transport', transport } });
+      try {
+        expect(configured).toHaveBeenCalledOnce();
+        expect(f.sttLoad).not.toHaveBeenCalled();
+      } finally { await session.close(); }
+    } finally { await a.close(); unregister(); f.unregister(); }
+  });
+
   it('resolves the orchestrator configuration IDs when provider instances are omitted', async () => {
     const f = fixture();
     const socket = Object.assign(new EventEmitter(), {
@@ -336,7 +359,7 @@ describe('createVoiceSession', () => {
       sendAudio: vi.fn(async () => {}), sendControl: vi.fn(async () => {}), close: vi.fn(),
     }) satisfies IStreamTransport;
     vi.spyOn(f.tts, 'flush').mockImplementationOnce(async () => {
-      f.tts.emit('audio', { data: new Uint8Array(320), format: 'pcm', durationMs: 10, sampleRate: 16000 });
+      f.tts.emit('audio', { audio: Buffer.alloc(320), format: 'pcm', durationMs: 10, sampleRate: 16000, text: '' });
       f.tts.emit('error', new Error('fixture voice provider failed'));
     });
     try {
@@ -346,7 +369,7 @@ describe('createVoiceSession', () => {
       try {
         const errors = vi.fn();
         session.on('session_error', errors);
-        await session.say('partially played');
+        await expect(session.say('partially played')).rejects.toThrow('Partial synthesis');
         expect(errors).toHaveBeenCalledWith(expect.objectContaining({ source: 'tts', recoverable: true }));
         expect(transport.sendAudio).toHaveBeenCalledOnce();
         expect(backupTokens).toEqual([]);
@@ -384,6 +407,55 @@ describe('createVoiceSession', () => {
         transcript(f.stt, 'keypad menu');
         session.commitUserTurn();
         await vi.waitFor(() => expect(send.mock.calls.some(([data]) => typeof data === 'string' && JSON.parse(data).event === 'media')).toBe(true));
+      } finally { await session.close(); }
+    } finally { f.unregister(); }
+  });
+
+  it('retains a carrier start frame delivered while provider selection is pending', async () => {
+    const f = fixture();
+    let ready!: () => void;
+    const loading = new Promise<void>(resolve => { ready = resolve; });
+    f.sttLoad.mockImplementationOnce(async () => { await loading; return {}; });
+    const authorizeStart = vi.fn(() => true);
+    const socket = Object.assign(new EventEmitter(), { readyState: 1, send: vi.fn(), close: vi.fn() });
+    const streamSid = 'early-carrier';
+    try {
+      const opening = createVoiceSession({
+        ...f.config, transport: { kind: 'telephony', socket, carrier: 'twilio', authorizeStart },
+      });
+      socket.emit('message', JSON.stringify({
+        event: 'start', streamSid, start: {
+          callSid: 'test-call', mediaFormat: { encoding: 'audio/x-mulaw', sampleRate: 8000, channels: 1 },
+        },
+      }));
+      ready();
+      const session = await opening;
+      try {
+        expect(authorizeStart).toHaveBeenCalledOnce();
+        expect(session.transport.state).toBe('open');
+      } finally { await session.close(); }
+    } finally { ready(); f.unregister(); }
+  });
+
+  it('ignores the cleared recognition item after a fresh audio frame arrives', async () => {
+    const f = fixture();
+    const transport = Object.assign(new EventEmitter(), {
+      id: 'clear-turn', state: 'open' as const, sendAudio: vi.fn(async () => {}),
+      sendControl: vi.fn(async () => {}), close: vi.fn(),
+    }) satisfies IStreamTransport;
+    try {
+      const session = await createVoiceSession({
+        ...f.config, transport: { kind: 'transport', transport }, turnHandling: { turnDetection: 'manual' },
+      });
+      try {
+        f.stt.emit('speech_start', { itemId: 'cleared' });
+        session.clearUserTurn();
+        transport.emit('audio', { samples: new Float32Array(160), sampleRate: 16000, timestamp: 0 });
+        f.stt.emit('transcript', { text: 'old words', itemId: 'cleared', isFinal: true, confidence: 1, words: [] });
+        f.stt.emit('speech_start', { itemId: 'fresh' });
+        f.stt.emit('transcript', { text: 'new words', itemId: 'fresh', isFinal: true, confidence: 1, words: [] });
+        session.commitUserTurn();
+        expect(f.agent.sendText).toHaveBeenCalledWith('new words', expect.any(Object));
       } finally { await session.close(); }
     } finally { f.unregister(); }
   });

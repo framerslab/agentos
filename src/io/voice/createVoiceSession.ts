@@ -11,9 +11,63 @@ import { StreamingTTSChain } from '../voice-pipeline/providers/StreamingTTSChain
 import { resolveStreamingProvider, VOICE_PROVIDER_TABLE, VoiceProviderUnavailableError, type ResolveStreamingProviderContext } from '../voice-pipeline/providerLoader.js';
 import { findSpeechProviderCatalogEntry } from '../speech/providerCatalog.js';
 import type { IBargeinHandler, IEndpointDetector, IStreamTransport } from '../voice-pipeline/types.js';
+import type { WebSocketLike } from '../voice-pipeline/WebSocketStreamTransport.js';
 import { ManualEndpointDetector } from './ManualEndpointDetector.js';
 import { snapshotVoiceProviders } from './registry.js';
 import type { VoiceSession, VoiceSessionConfig, VoiceTransportConfig, VoiceTurnHandling } from './types.js';
+
+/** Retains the first carrier messages while the selected providers open. */
+function prepareCarrierSocket(raw: WebSocketLike) {
+  const frames: Array<Buffer | string> = [];
+  let size = 0;
+  let live = false;
+  let closed = raw.readyState >= 2;
+  const socket = Object.assign(new EventEmitter(), {
+    readyState: raw.readyState,
+    send: (frame: Buffer | string, callback?: (error?: Error) => void) => raw.send(frame, callback),
+    close: (code?: number, reason?: string) => {
+      release();
+      raw.close(code, reason);
+    },
+  });
+  Object.defineProperties(socket, {
+    readyState: { get: () => raw.readyState },
+    bufferedAmount: { get: () => (raw as WebSocketLike & { bufferedAmount?: number }).bufferedAmount },
+  });
+  function onMessage(frame: Buffer | string): void {
+    if (live) {
+      socket.emit('message', frame);
+    } else if (!closed && (typeof frame === 'string' || Buffer.isBuffer(frame))) {
+      const bytes = Buffer.byteLength(frame);
+      if (frames.length < 8 && size + bytes <= 262144) {
+        size += bytes;
+        frames.push(frame);
+      }
+    }
+  }
+  function onClose(): void {
+    closed = true;
+    release();
+    if (live) socket.emit('close');
+  }
+  function onError(): void {
+    closed = true;
+    if (live) socket.emit('error', new Error('Carrier media socket failed'));
+  }
+  function release(): void {
+    raw.off('message', onMessage).off('close', onClose).off('error', onError);
+  }
+  raw.on('message', onMessage).on('close', onClose).on('error', onError);
+  return {
+    socket,
+    release,
+    replay() {
+      live = true;
+      if (closed) socket.emit('close');
+      else for (const frame of frames.splice(0)) socket.emit('message', frame);
+    },
+  };
+}
 
 async function openTransport(config: VoiceTransportConfig, options: VoiceSessionConfig): Promise<IStreamTransport> {
   switch (config.kind) {
@@ -47,6 +101,9 @@ async function openTransport(config: VoiceTransportConfig, options: VoiceSession
     case 'webrtc': {
       const { WebRTCStreamTransport } = await import('../voice-pipeline/WebRTCStreamTransport.js');
       const transport = new WebRTCStreamTransport(config.peerConnection, config.config ?? { sampleRate: 16000 });
+      transport.on('audio_frame', frame => transport.emit('audio', frame));
+      transport.on('control', message => transport.emit('message', message));
+      transport.on('disconnected', () => transport.emit('close'));
       try {
         await transport.initialize();
         return transport;
@@ -174,6 +231,19 @@ function priority(index: number) {
 
 /** Opens a voice session with the selected room or media transport and typed turn events. */
 export async function createVoiceSession(config: VoiceSessionConfig): Promise<VoiceSession> {
+  const carrier = config.transport.kind === 'telephony' ? prepareCarrierSocket(config.transport.socket) : undefined;
+  try {
+    const transport = carrier && config.transport.kind === 'telephony'
+      ? { ...config.transport, socket: carrier.socket }
+      : config.transport;
+    return await startVoiceSession({ ...config, transport }, carrier?.replay);
+  } catch (error) {
+    carrier?.release();
+    throw error;
+  }
+}
+
+async function startVoiceSession(config: VoiceSessionConfig, replayCarrier?: () => void): Promise<VoiceSession> {
   const logger = config.logger ?? createLogger('voice-session');
   const context = { extensionManager: config.extensionManager, importer: config.importer, logger, registry: snapshotVoiceProviders() };
   const [stt, tts, endpoint] = await Promise.all([
@@ -198,6 +268,8 @@ export async function createVoiceSession(config: VoiceSessionConfig): Promise<Vo
     const session = await pipeline.startSession(transport, config.agent, {
       streamingSTT: recognition, streamingTTS: synthesis, endpointDetector: endpoint, bargeinHandler,
     });
+    replayCarrier?.();
+    if (session.state === 'closed') throw new Error('Voice transport closed during startup');
     return Object.assign(session, {
       say: (text: string, options?: { allowInterruptions?: boolean }) => pipeline.say(text, options),
       interrupt: () => pipeline.interrupt(),
@@ -210,3 +282,4 @@ export async function createVoiceSession(config: VoiceSessionConfig): Promise<Vo
     throw error;
   }
 }
+import { EventEmitter } from 'node:events';

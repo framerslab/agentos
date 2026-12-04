@@ -813,11 +813,34 @@ export interface Agent {
   voiceSession?(request: Omit<StartVoiceSession, 'agent'>): Promise<ManagedVoiceSession>;
 }
 
-/** Agent with voice enabled for a host-supplied transport. */
-export interface AgentWithVoiceSession extends Omit<Agent, 'voiceSession'> {
+/** Requests accepted by a configured agent's voice session method. */
+export interface AgentVoiceSessionMethod {
   /** Opens a voice session using this agent for the conversation. */
-  voiceSession(request: Omit<VoiceSessionConfig, 'agent'>): Promise<VoiceSession>;
+  (request: Omit<VoiceSessionConfig, 'agent'>): Promise<VoiceSession>;
+  /** A scoped request requires a configured scoped factory. */
+  (request: Omit<StartVoiceSession, 'agent'>): Promise<ManagedVoiceSession>;
 }
+
+/** Agent with voice settings supplied by the host. */
+export interface AgentWithOptionalVoiceSession extends Agent {
+  /** Opens the session when voice is enabled. */
+  voiceSession?: AgentVoiceSessionMethod;
+}
+
+/** Agent with voice enabled for a host-supplied transport. */
+export interface AgentWithVoiceSession extends AgentWithOptionalVoiceSession {
+  /** Opens a voice session using this agent for the conversation. */
+  voiceSession: AgentVoiceSessionMethod;
+}
+
+const VOICE_RECOGNITION_IDS = new Map([
+  ['deepgram', 'deepgram-streaming'],
+  ['whisper', 'whisper-chunked'],
+]);
+const VOICE_SYNTHESIS_IDS = new Map([
+  ['elevenlabs', 'elevenlabs-streaming-tts'],
+  ['openai-tts', 'openai-realtime'],
+]);
 
 function mergeUsageLedgerOptions(
   ...parts: Array<AgentOSUsageLedgerOptions | undefined>
@@ -1214,8 +1237,8 @@ async function generateWithValidation(
  * these options, and the construction checks and diagnostics of that path.
  *
  * @param opts - Agent configuration. Deferred fields are reported at construction.
- *   Voice is applied only through an explicit `voice.session` binding and the
- *   returned `voiceSession()` method. Ordinary generate/stream/session calls
+ *   Voice is opened explicitly with `voiceSession()`, using either a supplied
+ *   transport or a configured scoped factory. Ordinary generate/stream/session calls
  *   remain text calls. The full runtime does not apply the voice flag.
  * @returns An {@link Agent} instance with `generate`, `stream`, `session`, and `close` methods.
  * @throws {Error} With `runtime: 'gmi'`, at construction, naming an option the GMI path
@@ -1233,9 +1256,11 @@ async function generateWithValidation(
  * @category Core
  */
 export function agent(opts: AgentOptions & { runtime?: 'legacy'; voice: { enabled: true; session?: undefined } }): AgentWithVoiceSession;
+/** Creates an agent with a voice method when its supplied configuration enables voice. */
+export function agent(opts: AgentOptions & { runtime?: 'legacy'; voice: { enabled: boolean; session?: undefined } }): AgentWithOptionalVoiceSession;
 /** Creates an agent, optionally with a configured scoped voice session factory. */
 export function agent(opts: AgentOptions): Agent;
-export function agent(opts: AgentOptions): Agent | AgentWithVoiceSession {
+export function agent(opts: AgentOptions): Agent {
   if (opts.voice?.session) {
     const keys = Object.keys(opts.voice);
     if (opts.runtime === 'gmi' || opts.voice.enabled !== true || keys.some((key) => !['enabled', 'session'].includes(key)) || Object.keys(opts.voice.session).some((key) => !['factory', 'agent'].includes(key))) throw new Error('configured voice fields refused');
@@ -1985,37 +2010,43 @@ export function agent(opts: AgentOptions): Agent | AgentWithVoiceSession {
   });
 
   if (!voiceConfig || voiceConfig.session) return agentInstance;
-  return Object.assign(agentInstance, {
-    async voiceSession(request: Omit<VoiceSessionConfig, 'agent'>): Promise<VoiceSession> {
-      if (voiceConfig.transport === 'telephony' && request.transport.kind !== 'telephony' && request.transport.kind !== 'livekit' && request.transport.kind !== 'transport') {
-        throw new Error('Voice session requires a phone-capable transport');
-      }
-      const { createVoiceSession } = await import('../io/voice/index.js');
-      const { AgentSessionVoiceAdapter } = await import('../io/voice-pipeline/providers/AgentSessionVoiceAdapter.js');
-      const session = agentInstance.session();
-      const turnDetection = voiceConfig.endpointing;
-      const interruption = voiceConfig.bargeIn === 'disabled' ? 'off' : voiceConfig.bargeIn;
-      try {
-        const voice = await createVoiceSession({
-          stt: voiceConfig.stt ? [voiceConfig.stt] : undefined,
-          tts: voiceConfig.tts ? [voiceConfig.tts] : undefined,
-          voice: voiceConfig.ttsVoice,
-          language: voiceConfig.language,
-          ...request,
-          turnHandling: {
-            turnDetection: turnDetection === 'acoustic' || turnDetection === 'stt' || turnDetection === 'manual' || turnDetection === 'semantic'
-              ? turnDetection : 'heuristic',
-            interruption: interruption === 'hard-cut' || interruption === 'off' ? { mode: interruption } : undefined,
-            ...request.turnHandling,
-          },
-          agent: new AgentSessionVoiceAdapter(session),
-        });
-        voice.once('close', () => { void session.close(); });
-        return voice;
-      } catch (error) {
-        await session.close();
-        throw error;
-      }
-    },
-  });
+  const defaults = voiceConfig;
+  function openVoiceSession(request: Omit<VoiceSessionConfig, 'agent'>): Promise<VoiceSession>;
+  function openVoiceSession(request: Omit<StartVoiceSession, 'agent'>): Promise<ManagedVoiceSession>;
+  async function openVoiceSession(request: Omit<VoiceSessionConfig, 'agent'> | Omit<StartVoiceSession, 'agent'>): Promise<VoiceSession | ManagedVoiceSession> {
+    if (!('transport' in request)) throw new Error('Scoped voice sessions require a configured factory');
+    if (!request.transport) throw new Error('Voice session transport is required');
+    if (defaults.transport === 'telephony' && request.transport.kind !== 'telephony' && request.transport.kind !== 'livekit' && request.transport.kind !== 'transport') {
+      throw new Error('Voice session requires a phone-capable transport');
+    }
+    const { createVoiceSession } = await import('../io/voice/index.js');
+    const { AgentSessionVoiceAdapter } = await import('../io/voice-pipeline/providers/AgentSessionVoiceAdapter.js');
+    const session = agentInstance.session();
+    const turnDetection = defaults.endpointing;
+    const interruption = defaults.bargeIn === 'disabled' ? 'off' : defaults.bargeIn;
+    try {
+      const voice = await createVoiceSession({
+        stt: defaults.stt ? [VOICE_RECOGNITION_IDS.get(defaults.stt) ?? defaults.stt] : undefined,
+        tts: defaults.tts ? [VOICE_SYNTHESIS_IDS.get(defaults.tts) ?? defaults.tts] : undefined,
+        voice: defaults.ttsVoice,
+        language: defaults.language,
+        ...request,
+        turnHandling: {
+          turnDetection: turnDetection === 'acoustic' || turnDetection === 'stt' || turnDetection === 'manual' || turnDetection === 'semantic'
+            ? turnDetection : 'heuristic',
+          interruption: interruption === 'hard-cut' || interruption === 'off' ? { mode: interruption } : undefined,
+          ...request.turnHandling,
+        },
+        agent: new AgentSessionVoiceAdapter(session),
+      });
+      if (voice.state === 'closed') await session.close();
+      else voice.once('close', () => { void session.close(); });
+      return voice;
+    } catch (error) {
+      await session.close();
+      throw error;
+    }
+  }
+  agentInstance.voiceSession = openVoiceSession;
+  return agentInstance;
 }

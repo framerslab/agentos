@@ -29,7 +29,7 @@ export class ParticipantPlayoutTransport extends LiveKitStreamTransport {
   /** Backpressures the room publisher with one outstanding receipt at a time. */
   override sendAudio(chunk: EncodedAudioChunk): Promise<void> {
     if (this.state !== 'open') return Promise.reject(new Error('Room playback is closed'));
-    const bytes = chunk.data.byteLength;
+    const bytes = chunk.audio.byteLength;
     if (this.pendingChunks >= MAX_PENDING_CHUNKS || this.pendingBytes + bytes > MAX_PENDING_BYTES) {
       this.failed = true;
       return Promise.reject(new Error('Room playback queue is full'));
