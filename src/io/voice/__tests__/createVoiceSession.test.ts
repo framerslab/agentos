@@ -6,7 +6,7 @@ import type { VoiceConfig } from '../../../api/types.js';
 import { VoicePipelineOrchestrator } from '../../voice-pipeline/VoicePipelineOrchestrator.js';
 import { HardCutBargeinHandler } from '../../voice-pipeline/HardCutBargeinHandler.js';
 import { ManualEndpointDetector } from '../ManualEndpointDetector.js';
-import type { IStreamTransport, StreamingSTTSession, StreamingTTSSession } from '../../voice-pipeline/types.js';
+import type { IStreamTransport, StreamingSTTSession, StreamingTTSSession, VadEvent } from '../../voice-pipeline/types.js';
 import type { RTCDataChannelLike, RTCPeerConnectionLike } from '../../voice-pipeline/WebRTCStreamTransport.js';
 import {
   FakeAudioSource, FakeAudioStream, FakePublication, FakeRoom, FakeTrack, PARTICIPANT_KIND_STANDARD,
@@ -46,6 +46,13 @@ function fixture() {
 
 function transcript(stt: StreamingSTTSession, text: string) {
   stt.emit('transcript', { text, isFinal: true, confidence: 1, words: [] });
+}
+
+function loopbackTransport(id: string) {
+  return Object.assign(new EventEmitter(), {
+    id, state: 'open' as const, sendAudio: vi.fn(async () => {}),
+    sendControl: vi.fn(async () => {}), close: vi.fn(),
+  }) satisfies IStreamTransport;
 }
 
 describe('createVoiceSession', () => {
@@ -374,6 +381,115 @@ describe('createVoiceSession', () => {
     } finally { f.unregister(); }
   });
 
+  it('passes the in-progress turn to the heuristic detector when its semantic classifier rejects', async () => {
+    const f = fixture();
+    const warn = vi.fn();
+    const classifyEndpoint = vi.fn(async () => { throw new Error('Fixture classifier unavailable'); });
+    const reset = vi.fn();
+    const importer = vi.fn(async () => ({
+      createSemanticEndpointDetector: (classify: (prompt: string) => Promise<string>) => Object.assign(new EventEmitter(), {
+        mode: 'semantic',
+        pushVadEvent: (event: VadEvent) => { if (event.type === 'speech_end') void classify('fixture prompt'); },
+        pushTranscript: vi.fn(),
+        reset,
+      }),
+    }));
+    try {
+      const session = await createVoiceSession({
+        ...f.config, logger: { info: vi.fn(), warn, error: vi.fn() }, importer,
+        transport: { kind: 'transport', transport: loopbackTransport('semantic') },
+        turnHandling: { turnDetection: 'semantic', classifyEndpoint },
+      });
+      try {
+        f.stt.emit('speech_start');
+        transcript(f.stt, 'Hand off this turn.');
+        f.stt.emit('speech_end');
+        await vi.waitFor(() => expect(f.agent.sendText).toHaveBeenCalledWith('Hand off this turn.', expect.any(Object)));
+        expect(classifyEndpoint).toHaveBeenCalledOnce();
+        expect(warn).toHaveBeenCalledExactlyOnceWith('Semantic endpoint unavailable, using heuristic detection');
+        expect(reset).toHaveBeenCalledTimes(2);
+      } finally { await session.close(); }
+    } finally { f.unregister(); }
+  });
+
+  it('reports a recoverable session error when recognition switches to a local backup', async () => {
+    const f = fixture();
+    const backup = Object.assign(new EventEmitter(), { pushAudio: vi.fn(async () => {}), flush: vi.fn(), close: vi.fn() });
+    const unregister = registerVoiceProvider({
+      id: 'local-stt-backup', kind: 'stt', local: true, load: async () => ({}),
+      create: () => ({ providerId: 'local-stt-backup', isStreaming: true, startSession: async () => backup }),
+    });
+    const transport = loopbackTransport('recognition-failover');
+    try {
+      const session = await createVoiceSession({
+        ...f.config, stt: ['fixture-stt', 'local-stt-backup'], transport: { kind: 'transport', transport },
+        turnHandling: { turnDetection: 'stt' },
+      });
+      try {
+        const errors = vi.fn();
+        session.on('session_error', errors);
+        f.stt.emit('error', new Error('Fixture recognizer failed'));
+        await vi.waitFor(() => expect(errors).toHaveBeenCalledWith(expect.objectContaining({ source: 'stt', recoverable: true })));
+        transport.emit('audio', { samples: new Float32Array(320), sampleRate: 16000, timestamp: 0 });
+        await vi.waitFor(() => expect(backup.pushAudio).toHaveBeenCalledOnce());
+        backup.emit('speech_start');
+        backup.emit('transcript', { text: 'backup turn', isFinal: true, words: [], confidence: 1 });
+        backup.emit('speech_end');
+        await vi.waitFor(() => expect(f.agent.sendText).toHaveBeenCalledWith('backup turn', expect.any(Object)));
+      } finally { await session.close(); }
+    } finally { unregister(); f.unregister(); }
+  });
+
+  it('uses the configured acoustic silence window to finish a recognized turn', async () => {
+    vi.useFakeTimers();
+    const f = fixture();
+    try {
+      const session = await createVoiceSession({
+        ...f.config, transport: { kind: 'transport', transport: loopbackTransport('acoustic') },
+        turnHandling: { turnDetection: 'acoustic', endpointing: { minSilenceMs: 50, maxSilenceMs: 200 } },
+      });
+      try {
+        f.stt.emit('speech_start');
+        await vi.advanceTimersByTimeAsync(100);
+        transcript(f.stt, 'acoustic turn');
+        f.stt.emit('speech_end');
+        await vi.advanceTimersByTimeAsync(100);
+        expect(f.agent.sendText).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(400);
+        expect(f.agent.sendText).toHaveBeenCalledWith('acoustic turn', expect.objectContaining({ endpointReason: 'silence_timeout' }));
+      } finally { await session.close(); }
+    } finally { f.unregister(); vi.useRealTimers(); }
+  });
+
+  it('selects defaults after unavailable alternatives and reports missing local synthesis', async () => {
+    const f = fixture();
+    const info = vi.fn();
+    const transport = loopbackTransport('provider-fallback');
+    try {
+      const session = await createVoiceSession({
+        ...f.config, stt: ['unavailable-first', 'unavailable-second', 'unavailable-second'], tts: undefined,
+        logger: { info, warn: vi.fn(), error: vi.fn() }, transport: { kind: 'transport', transport },
+      });
+      try {
+        expect(f.sttLoad).toHaveBeenCalledOnce();
+        expect(f.ttsLoad).toHaveBeenCalledOnce();
+        expect(info).toHaveBeenCalledExactlyOnceWith('Streaming provider fallback');
+      } finally { await session.close(); }
+    } finally { f.unregister(); }
+    const unregister = registerVoiceProvider({
+      id: 'only-stt', kind: 'stt', local: true, load: async () => ({}),
+      create: () => ({ providerId: 'only-stt', isStreaming: true, startSession: async () => f.stt }),
+    });
+    try {
+      await expect(createVoiceSession({
+        agent: f.agent, stt: ['only-stt'], tts: ['missing-tts-a', 'missing-tts-b'], transport: { kind: 'transport', transport },
+      })).rejects.toMatchObject({
+        name: 'VoiceProviderUnavailableError', kind: 'tts',
+        tried: expect.arrayContaining([expect.objectContaining({ id: 'missing-tts-a' }), expect.objectContaining({ id: 'missing-tts-b' })]),
+      });
+    } finally { unregister(); }
+  });
+
   it('cuts a partially emitted reply and uses the backup only for the next prompt', async () => {
     const f = fixture();
     const backupTokens: string[] = [];
@@ -411,34 +527,34 @@ describe('createVoiceSession', () => {
     } finally { unregister(); f.unregister(); }
   });
 
-  it('admits a carrier media stream before recognizing audio and writing a reply', async () => {
+  it.each([
+    ['twilio', 'streamSid', { callSid: 'test-call', mediaFormat: { encoding: 'audio/x-mulaw', sampleRate: 8000, channels: 1 } }, 'media'],
+    ['telnyx', 'stream_id', { call_control_id: 'test-call', media_format: { encoding: 'PCMU', sample_rate: 8000, channels: 1 } }, 'media'],
+    ['plivo', 'streamId', { callId: 'test-call', mediaFormat: { encoding: 'audio/x-mulaw', sampleRate: 8000 } }, 'playAudio'],
+  ] as const)('admits a %s stream before recognizing audio and writing a reply', async (carrier, streamKey, start, outgoing) => {
     const f = fixture();
     const send = vi.fn((_data: unknown, callback?: () => void) => callback?.());
     const socket = Object.assign(new EventEmitter(), { readyState: 1, send, close: vi.fn() });
     const authorizeStart = vi.fn(({ callSid }: { callSid: string }) => callSid === 'test-call');
-    const streamSid = 'test-stream';
+    const stream = { [streamKey]: 'test-stream' };
     const media = {
-      event: 'media', streamSid, media: { track: 'inbound', payload: Buffer.alloc(80, 255).toString('base64') },
+      event: 'media', ...stream, media: { track: 'inbound', payload: Buffer.alloc(80, 255).toString('base64') },
     };
     try {
       const session = await createVoiceSession({
-        ...f.config, transport: { kind: 'telephony', socket, carrier: 'twilio', authorizeStart },
+        ...f.config, transport: { kind: 'telephony', socket, carrier, authorizeStart },
         turnHandling: { turnDetection: 'manual' },
       });
       try {
         socket.emit('message', JSON.stringify(media));
         expect(f.stt.pushAudio).not.toHaveBeenCalled();
-        socket.emit('message', JSON.stringify({
-          event: 'start', streamSid, start: {
-            callSid: 'test-call', mediaFormat: { encoding: 'audio/x-mulaw', sampleRate: 8000, channels: 1 },
-          },
-        }));
+        socket.emit('message', JSON.stringify({ event: 'start', ...stream, start }));
         expect(authorizeStart).toHaveBeenCalledOnce();
         socket.emit('message', JSON.stringify(media));
         await vi.waitFor(() => expect(f.stt.pushAudio).toHaveBeenCalledOnce());
         transcript(f.stt, 'keypad menu');
         session.commitUserTurn();
-        await vi.waitFor(() => expect(send.mock.calls.some(([data]) => typeof data === 'string' && JSON.parse(data).event === 'media')).toBe(true));
+        await vi.waitFor(() => expect(send.mock.calls.some(([data]) => typeof data === 'string' && JSON.parse(data).event === outgoing)).toBe(true));
       } finally { await session.close(); }
     } finally { f.unregister(); }
   });
@@ -558,6 +674,53 @@ describe('createVoiceSession', () => {
         expect(session.transport.state).toBe('open');
       } finally { await session.close(); }
     } finally { ready(); unregister(); f.unregister(); vi.useRealTimers(); }
+  });
+
+  it('closes a recognizer that finishes opening after its carrier socket disconnects', async () => {
+    const f = fixture();
+    let finish!: () => void;
+    const delayed = new Promise<void>(resolve => { finish = resolve; });
+    const startSession = vi.fn(async () => { await delayed; return f.stt; });
+    const unregister = registerVoiceProvider({
+      id: 'disconnect-stt', kind: 'stt', local: true, load: async () => ({}),
+      create: () => ({ providerId: 'disconnect-stt', isStreaming: true, startSession }),
+    });
+    const authorizeStart = vi.fn(() => true);
+    const socket = Object.assign(new EventEmitter(), { readyState: 1, send: vi.fn(), close: vi.fn() });
+    try {
+      const opening = createVoiceSession({
+        ...f.config, stt: ['disconnect-stt'], transport: { kind: 'telephony', socket, carrier: 'twilio', authorizeStart },
+      });
+      const rejected = expect(opening).rejects.toThrow('session closed during start');
+      await vi.waitFor(() => expect(startSession).toHaveBeenCalledOnce());
+      socket.emit('close');
+      finish();
+      await rejected;
+      expect(f.stt.close).toHaveBeenCalledOnce();
+      expect(authorizeStart).not.toHaveBeenCalled();
+      expect(socket.listenerCount('message')).toBe(0);
+    } finally { finish(); unregister(); f.unregister(); }
+  });
+
+  it('rejects a carrier start denied by the host without admitting audio', async () => {
+    const f = fixture();
+    const authorizeStart = vi.fn(() => false);
+    const socket = Object.assign(new EventEmitter(), { readyState: 1, send: vi.fn(), close: vi.fn() });
+    try {
+      const opening = createVoiceSession({
+        ...f.config, transport: { kind: 'telephony', socket, carrier: 'twilio', authorizeStart },
+      });
+      const rejected = expect(opening).rejects.toThrow(/session closed during start/i);
+      socket.emit('message', JSON.stringify({
+        event: 'start', streamSid: 'denied', start: {
+          callSid: 'test-call', mediaFormat: { encoding: 'audio/x-mulaw', sampleRate: 8000, channels: 1 },
+        },
+      }));
+      await rejected;
+      expect(authorizeStart).toHaveBeenCalledOnce();
+      expect(f.stt.pushAudio).not.toHaveBeenCalled();
+      expect(socket.close).toHaveBeenCalledWith(1011, 'carrier stream failed');
+    } finally { f.unregister(); }
   });
 
   it('only finalizes text that playout can vouch for', async () => {

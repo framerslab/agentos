@@ -1,3 +1,4 @@
+import { EventEmitter } from 'node:events';
 import { createLogger } from '../../core/logging/loggerFactory.js';
 import { EXTENSION_KIND_ENDPOINT_DETECTOR } from '../../extensions/types.js';
 import { AcousticEndpointDetector } from '../voice-pipeline/AcousticEndpointDetector.js';
@@ -282,4 +283,3 @@ async function startVoiceSession(config: VoiceSessionConfig, replayCarrier?: () 
     throw error;
   }
 }
-import { EventEmitter } from 'node:events';
