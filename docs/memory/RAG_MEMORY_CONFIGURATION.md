@@ -492,6 +492,8 @@ console.log(result.augmentedContext);
 
 [`PostgresVectorStore`](https://github.com/framerslab/agentos/blob/master/src/cognition/rag/vector_stores/PostgresVectorStore.ts) has no manager type; construct it directly (see [Postgres Backend](./POSTGRES_BACKEND.md)). Any other `type` throws.
 
+File persistence failures in `InMemoryVectorStore` log the error type and supported filesystem codes without logging the path or exception message.
+
 `SqlVectorStore` uses the SQLite file as the base for per-collection HNSW files. With an in-memory or remote database it searches SQL rows directly. Set `hnswIndexPath` to supply an explicit base path for the local index files.
 
 Collection and document timestamps are stored as 64-bit milliseconds. Opening the store widens 32-bit PostgreSQL timestamp columns in the current schema and preserves their existing values.

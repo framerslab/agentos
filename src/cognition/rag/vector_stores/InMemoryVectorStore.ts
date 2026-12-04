@@ -43,12 +43,24 @@ import {
 } from '../IVectorStore';
 import { InMemoryVectorStoreConfig } from '../../../core/config/VectorStoreConfiguration';
 import { contentSafeConsole } from '../../../core/logging/contentSafeConsole.js';
+import { errorFields } from '../../../core/logging/events.js';
 import { GMIError } from '../../../core/utils/errors.js'; // Assuming a GMIError utility
 import { uuidv4 } from '../../../core/utils/uuid';
 
 // Node.js built-in modules for optional file persistence
 import * as fs from 'fs/promises';
 import * as path from 'path';
+
+const PERSISTENCE_ERROR_CODES = new Set([
+  'EACCES', 'EIO', 'EISDIR', 'ENOENT', 'ENOSPC', 'ENOTDIR', 'EPERM', 'EROFS',
+]);
+
+function persistenceErrorFields(error: unknown): { type: string; code: string } {
+  const fields = errorFields(error);
+  const code = (error as NodeJS.ErrnoException | null)?.code;
+  if (typeof code === 'string' && PERSISTENCE_ERROR_CODES.has(code)) return { ...fields, code };
+  return fields;
+}
 
 /**
  * Represents a single collection within the in-memory store.
@@ -116,11 +128,12 @@ export class InMemoryVectorStore implements IVectorStore {
       try {
         await this.loadFromFile(this.config.persistPath);
         contentSafeConsole.info('Loaded persisted in-memory vectors.');
-      } catch (error: any) {
-        if (error.code === 'ENOENT') {
+      } catch (error) {
+        const fields = persistenceErrorFields(error);
+        if (fields.code === 'ENOENT') {
           contentSafeConsole.info('The vector persistence file is absent. Starting with an empty store.');
         } else {
-          contentSafeConsole.warn('Could not load persisted vectors. Starting with an empty store.');
+          contentSafeConsole.warn('Could not load persisted vectors. Starting with an empty store.', fields);
         }
       }
     }
@@ -536,8 +549,8 @@ export class InMemoryVectorStore implements IVectorStore {
       try {
         await this.saveToFile(this.config.persistPath);
         contentSafeConsole.info('Saved in-memory vectors on shutdown.');
-      } catch {
-        contentSafeConsole.error('Could not save in-memory vectors on shutdown.');
+      } catch (error) {
+        contentSafeConsole.error('Could not save in-memory vectors on shutdown.', persistenceErrorFields(error));
       }
     }
     this.collections.clear();

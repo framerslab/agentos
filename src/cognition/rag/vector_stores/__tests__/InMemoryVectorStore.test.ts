@@ -75,6 +75,30 @@ describe('InMemoryVectorStore.scanByMetadata', () => {
 
 
 describe('InMemoryVectorStore file persistence', () => {
+  it('reports a filesystem failure without logging the persistence path', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'vector-save-failure-'));
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      const store = new InMemoryVectorStore();
+      await store.initialize({ id: 'failed-file', type: 'in_memory', persistPath: dir });
+      await store.createCollection('docs', 2);
+      await store.shutdown();
+
+      expect(warn).toHaveBeenCalledWith(
+        'Could not load persisted vectors. Starting with an empty store.', { type: 'Error', code: 'EISDIR' },
+      );
+      expect(error).toHaveBeenCalledWith(
+        'Could not save in-memory vectors on shutdown.', { type: 'Error', code: 'EISDIR' },
+      );
+      expect(JSON.stringify([...warn.mock.calls, ...error.mock.calls])).not.toContain(dir);
+    } finally {
+      error.mockRestore();
+      warn.mockRestore();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   it('persists and reloads a collection while warning once for the configured instance', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'vector-store-'));
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
