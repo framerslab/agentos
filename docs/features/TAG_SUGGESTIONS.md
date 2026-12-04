@@ -14,6 +14,7 @@ The module will live in `src/cognition/library/`, beside the tag grammar (`tags.
 - The refusal list and name check, `refusalOf`, exported from both entries and checked on the ten sensitive fixtures.
 - Vocabulary candidates, `extractTagCandidates`, exported from both entries and measured for shortlist recall and scan time.
 - The suggester, `suggestTags`, exported from both entries and measured for final-choice recall and precision.
+- The library model proposer, `modelTagProposer`, with byte-limit and instruction checks in the scoring job.
 
 The steps and checks below are the design each later change builds.
 
@@ -52,6 +53,14 @@ Existing tags rank first by use count, then most recent use and key order. An ex
 
 The limit is five suggestions in total, including at most three new labels. A vocabulary larger than 500 keys or a text the detector does not call English is eligible for existing tags. The function only reads the inputs supplied for the call.
 
+### Proposing tags with a host model
+
+`modelTagProposer(call)` binds a callable supplied by the host. The returned function accepts the item, its vocabulary and optional held and declined keys. It calls the host once with the JSON string produced by `tagModelInput(item, vocabulary)`. The model receives a prefix of the body and the labels that fit, ordered by vocabulary use. The whole input fits in 4,000 UTF-8 bytes, including instructions, JSON syntax and escaped text. Encoded vocabulary labels and their separators take at most 1,000 of those bytes.
+
+The call can return a JSON array or its decoded value. Each proposal supplies a label and one or two literal body quotes. The proposer considers at most 25 entries and skips malformed proposals. An invalid response returns an empty list. Errors from the host call reach the caller.
+
+Proposals use the same evidence, ranking, refusal and language checks as `suggestTags`. The proposer also rejects quotes in a sentence that matches common instructions to tag the item or override the selection rules. It verifies evidence against the original body text and returns the same `TagSuggestion` shape.
+
 ## The checks every proposal passes
 
 Each check runs in code, after every step, never left to an instruction to a model.
@@ -74,7 +83,7 @@ Each check runs in code, after every step, never left to an instruction to a mod
 
 ## The browser entry
 
-`@framers/agentos/cognition/library/browser` exports the grammar, evidence checks, vocabulary extractor and suggester. The scoring job walks the browser entry's import graph and checks that it reaches no network or Node module.
+`@framers/agentos/cognition/library/browser` exports the grammar, evidence checks, vocabulary extractor and suggester. The model proposer and its input builder are exported by the library entry. The scoring job walks the browser entry's import graph and checks that it reaches no network or Node module.
 
 ## The fixture set
 
