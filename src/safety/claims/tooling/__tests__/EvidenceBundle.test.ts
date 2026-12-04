@@ -1,5 +1,7 @@
+import { generateKeyPairSync } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import { sha256Hex } from '../../digest';
+import { signReceipt, type PromotionReceipt } from '../DeploymentEvidence';
 import { addReference, archiveReceipt, bundleManifest, InMemoryEvidenceObjectStore, readBackBundle, retentionState, sealBundle } from '../EvidenceBundle';
 
 const files = new Map([
@@ -62,14 +64,35 @@ describe('evidence bundles', () => {
 
   it('archives receipts by digest and keeps a bundle while a reference holds it, then for the grace days', async () => {
     const store = new InMemoryEvidenceObjectStore();
-    const receipt = { receipt: { schema: 'promotion/v1' }, keyId: 'ci-1', signature: 'x' };
-    const key = await archiveReceipt(store, 'evidence', receipt);
-    expect(key).toMatch(/^evidence\/receipts\/[0-9a-f]{64}\.json$/);
+    const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+    const keys = new Map([['ci-1', publicKey.export({ type: 'spki', format: 'pem' }).toString()]]);
+    const promotion: PromotionReceipt = {
+      schema: 'promotion/v1', repository: 'example/repo', workflow: 'promote', runId: '1', attempt: 1, upstream: { workflow: 'images', runId: '1' },
+      targetSha: 'a'.repeat(40), evidenceRunId: '9', bundleDigest: 'b'.repeat(64), pointer: 'ready', pointerBefore: null, pointerAfter: 'a'.repeat(40),
+      outcome: 'advanced', artifactDigest: 'a'.repeat(64), at: '2026-01-01T00:00:00Z', previous: null,
+    };
+    const key = await archiveReceipt(store, 'evidence', signReceipt(promotion, 'ci-1', privateKey.export({ type: 'pkcs8', format: 'pem' }).toString()), keys);
+    expect(key).toMatch(/^evidence\/receipts\/promotion-v1\/[0-9a-f]{64}\/[0-9a-f]{64}\.json$/);
+    await expect(archiveReceipt(store, 'evidence', { receipt: { schema: 'promotion/v1' }, keyId: 'ci-1', signature: 'x' })).rejects.toThrow('invalid receipt envelope');
     const digest = 'b'.repeat(64);
     await addReference(store, 'evidence', { bundleDigest: digest, kind: 'serving', receiptDigest: sha256Hex('r'), at: '2026-01-01T00:00:00Z', released: null });
     expect(retentionState([{ bundleDigest: digest, kind: 'serving', receiptDigest: 'r', at: '2026-01-01T00:00:00Z', released: null }], new Date('2027-01-01T00:00:00Z'), 90).get(digest)).toEqual({ retained: true, until: null });
     const released = [{ bundleDigest: digest, kind: 'rollback' as const, receiptDigest: 'r', at: '2026-01-01T00:00:00Z', released: '2026-02-01T00:00:00Z' }];
     expect(retentionState(released, new Date('2026-03-01T00:00:00Z'), 90).get(digest)).toEqual({ retained: true, until: '2026-05-02T00:00:00.000Z' });
     expect(retentionState(released, new Date('2026-06-01T00:00:00Z'), 90).get(digest)).toEqual({ retained: false, until: '2026-05-02T00:00:00.000Z' });
+  });
+
+  it('refuses a reference or a time that retention cannot read the same way on every host', async () => {
+    const store = new InMemoryEvidenceObjectStore();
+    const reference = { bundleDigest: 'b'.repeat(64), kind: 'serving' as const, receiptDigest: sha256Hex('r'), at: '2026-01-01T00:00:00Z', released: null };
+    await expect(addReference(store, 'evidence', { ...reference, released: 'pending' })).rejects.toThrow('invalid retention reference');
+    await expect(addReference(store, 'evidence', { ...reference, released: '2026-01-02T00:00:00' })).rejects.toThrow('invalid retention reference');
+    await expect(addReference(store, 'evidence', { ...reference, bundleDigest: '../other' })).rejects.toThrow('invalid retention reference');
+    expect(await store.list('evidence/')).toEqual([]);
+    await addReference(store, 'evidence', { ...reference, released: '2026-01-02T00:00:00Z' });
+    // Without an offset, Date.parse reads local time, so the verdict would depend on the host's time zone.
+    expect(() => retentionState([{ ...reference, released: '2026-01-02T00:00:00' }], new Date('2026-01-03T04:00:00Z'), 1)).toThrow('invalid release time');
+    expect(() => retentionState([{ ...reference, released: '1' }], new Date('2026-01-03T04:00:00Z'), 1)).toThrow('invalid release time');
+    expect(() => retentionState([{ ...reference, at: '2026-01-01' }], new Date('2026-01-03T04:00:00Z'), 1)).toThrow('invalid reference time');
   });
 });

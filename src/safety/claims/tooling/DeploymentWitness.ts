@@ -37,22 +37,60 @@ export function intendedDeploymentProblems(actual: IntendedDeployment, claimId: 
   return problems;
 }
 
-/** Collects claims from verified activations for the observed tuple, one receipt per bundle. */
+/**
+ * Collects the active claims from verified activations for the observed tuple. Activations link to their predecessor;
+ * a predecessor outside the set starts a chain, and each chain's newest activation (its head) decides which bundle and
+ * claims it keeps active, so an activation that drops a claim retires it. Activations that differ only in `at` and
+ * `previous` and share a predecessor, as a retried job writes them, count as one. Two different successors of one
+ * activation throw `activation_chain`; two heads that name one bundle with different claims throw `activation_shape`.
+ */
 export function verifiedActiveClaims(receipts: readonly SignedReceipt<ActivationReceipt>[], keys: ReceiptKeys, expected: DeploymentTuple): { claimIds: string[]; bundles: string[]; tupleDigest: string } {
-  const claimIds = new Set<string>();
-  const bundles = new Set<string>();
+  const byDigest = new Map<string, ActivationReceipt>();
   for (const signed of receipts) {
     const snapshot = JSON.parse(canonicalJson(signed)) as SignedReceipt<ActivationReceipt>;
-    if (!verifySignedReceipt(snapshot, keys).ok) throw new Error('activation_signature');
+    const checked = verifySignedReceipt(snapshot, keys);
+    if (!checked.ok) throw new Error('activation_signature');
     const { receipt } = snapshot;
-    if (receipt.schema !== 'activation/v1' || bundles.has(receipt.bundle)) throw new Error('activation_shape');
+    if (receipt.schema !== 'activation/v1') throw new Error('activation_shape');
     if (tupleFields.some((field) => !present(expected[field]) || receipt[field] !== expected[field])) {
       throw new Error('activation_tuple');
     }
-    for (const id of receipt.claimIds) claimIds.add(id);
-    bundles.add(receipt.bundle);
+    byDigest.set(checked.digest, receipt);
   }
-  return { claimIds: [...claimIds].sort(), bundles: [...bundles].sort(), tupleDigest: digestOf(expected) };
+  const successors = new Map<string, string[]>();
+  const roots: string[] = [];
+  for (const [digest, receipt] of byDigest) {
+    if (receipt.previous !== null && byDigest.has(receipt.previous)) {
+      successors.set(receipt.previous, [...(successors.get(receipt.previous) ?? []), digest]);
+    } else {
+      roots.push(digest);
+    }
+  }
+  const identity = (digest: string): string => {
+    const receipt = byDigest.get(digest) as ActivationReceipt;
+    return canonicalJson([receipt.bundle, [...receipt.claimIds].sort()]);
+  };
+  const heads = new Map<string, readonly string[]>();
+  // Each entry is a set of siblings; roots may differ, a later set must collapse to one activation.
+  const pending: { siblings: string[]; root: boolean }[] = [{ siblings: roots, root: true }];
+  for (let step = pending.pop(); step !== undefined; step = pending.pop()) {
+    const groups = new Map<string, string[]>();
+    for (const digest of step.siblings) groups.set(identity(digest), [...(groups.get(identity(digest)) ?? []), digest]);
+    if (!step.root && groups.size > 1) throw new Error('activation_chain');
+    for (const group of groups.values()) {
+      const next = group.flatMap((digest) => successors.get(digest) ?? []);
+      if (next.length > 0) {
+        pending.push({ siblings: next, root: false });
+        continue;
+      }
+      const { bundle, claimIds } = byDigest.get(group[0]) as ActivationReceipt;
+      const prior = heads.get(bundle);
+      if (prior !== undefined && canonicalJson([...prior].sort()) !== canonicalJson([...claimIds].sort())) throw new Error('activation_shape');
+      heads.set(bundle, claimIds);
+    }
+  }
+  const claimIds = new Set([...heads.values()].flat());
+  return { claimIds: [...claimIds].sort(), bundles: [...heads.keys()].sort(), tupleDigest: digestOf(expected) };
 }
 
 /** The host's safe configuration projection and the process that emitted it. */

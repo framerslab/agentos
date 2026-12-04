@@ -5,10 +5,13 @@
  * its SHA-256, size and type; files are stored once under `<prefix>/blobs/<sha256>` and the manifest under
  * `<prefix>/bundles/<digest>.json`; sealing reads every object back and refuses one whose bytes are not the sealed
  * bytes. Receipts and retention references are separate immutable objects that name the sealed digest, so adding them
- * never changes it. Retention is computed, never enforced here: a bundle is kept while any serving or rollback
+ * never changes it. Receipts are stored by chain (`<prefix>/receipts/<schema>/<namespace>/`), and each predecessor is
+ * claimed once under `<prefix>/chains/` before its successor is written, so a chain cannot fork in the store. Retention is computed, never enforced here: a bundle is kept while any serving or rollback
  * reference holds it and for the grace days after the last one is released; an addition cancels the expiry.
  */
 import { canonicalJson, digestOf, sha256Hex } from '../digest';
+import { receiptDigest, receiptNamespace, verifySignedReceipt, type ReceiptKeys, type ReceiptNamespace } from './DeploymentEvidence';
+import { readEnvelope, utcTimeMs } from './ReceiptShape';
 
 /** One file of a bundle. */
 export interface BundleEntry {
@@ -70,11 +73,19 @@ export interface BundleFile {
   contentType: string;
 }
 
-/** The object keys. */
+const chainPath = (namespace: ReceiptNamespace): string => `${namespace.schema.replace('/', '-')}/${sha256Hex(namespace.name)}`;
+
+/** The object keys. A receipt key without a namespace is the flat layout, which the readers still accept. */
 export const evidenceKeys = {
   blob: (prefix: string, sha256: string): string => `${prefix}/blobs/${sha256}`,
   bundle: (prefix: string, digest: string): string => `${prefix}/bundles/${digest}.json`,
-  receipt: (prefix: string, digest: string): string => `${prefix}/receipts/${digest}.json`,
+  receipt: (prefix: string, digest: string, namespace?: ReceiptNamespace): string =>
+    namespace === undefined ? `${prefix}/receipts/${digest}.json` : `${prefix}/receipts/${chainPath(namespace)}/${digest}.json`,
+  /** The folder holding one chain's receipts. */
+  receiptChain: (prefix: string, namespace: ReceiptNamespace): string => `${prefix}/receipts/${chainPath(namespace)}/`,
+  /** The claim that names the one successor of a predecessor (`root` for the first receipt) in a chain. */
+  chainLink: (prefix: string, namespace: ReceiptNamespace, previous: string | null): string =>
+    `${prefix}/chains/${chainPath(namespace)}/${previous ?? 'root'}`,
   reference: (prefix: string, bundleDigest: string, digest: string): string => `${prefix}/references/${bundleDigest}/${digest}.json`,
 };
 
@@ -183,10 +194,29 @@ export async function readBackBundle(store: IEvidenceObjectStore, prefix: string
   }
 }
 
-/** Archives a signed envelope by its canonical digest and verifies the stored bytes. */
-export async function archiveReceipt(store: IEvidenceObjectStore, prefix: string, signed: unknown): Promise<string> {
-  const body = Buffer.from(canonicalJson(signed));
-  const key = evidenceKeys.receipt(prefix, sha256Hex(body));
+/**
+ * Archives a signed envelope in its chain by its canonical digest and verifies the stored bytes. The envelope must be
+ * well formed, and with `keys` its signature must verify, so nothing is written that `readReceiptInventory` refuses.
+ * Before writing, it claims the receipt's predecessor in the chain; when another receipt already holds that claim it
+ * throws `receipt_fork` and writes nothing, and the writer reads the new head and signs again. A retry of the same
+ * receipt reuses its claim.
+ */
+export async function archiveReceipt(store: IEvidenceObjectStore, prefix: string, signed: unknown, keys?: ReceiptKeys): Promise<string> {
+  const envelope = readEnvelope(signed);
+  if (typeof envelope === 'string') throw new Error(`archiveReceipt: ${envelope}`);
+  if (keys !== undefined) {
+    const verified = verifySignedReceipt(envelope, keys);
+    if (!verified.ok) throw new Error(`archiveReceipt: ${verified.reason}`);
+  }
+  const namespace = receiptNamespace(envelope.receipt);
+  const digest = receiptDigest(envelope.receipt);
+  const link = evidenceKeys.chainLink(prefix, namespace, envelope.receipt.previous);
+  await store.putIfAbsent(link, Buffer.from(digest), 'text/plain');
+  const claimed = await store.get(link);
+  if (claimed === null) throw new Error('archiveReceipt: the chain claim cannot be read');
+  if (Buffer.from(claimed).toString('utf8') !== digest) throw new Error('receipt_fork');
+  const body = Buffer.from(canonicalJson(envelope));
+  const key = evidenceKeys.receipt(prefix, sha256Hex(body), namespace);
   if (!await putAndRead(store, key, body, 'application/json')) throw new Error('archiveReceipt: the stored bytes do not match');
   return key;
 }
@@ -201,21 +231,37 @@ export interface RetentionReference {
   released: string | null;
 }
 
-/** Writes and verifies an immutable retention reference beside its bundle. */
+const REFERENCE_FIELDS = ['at', 'bundleDigest', 'kind', 'receiptDigest', 'released'];
+
+function isRetentionReference(value: unknown): value is RetentionReference {
+  return isObject(value) && Object.keys(value).sort().join() === REFERENCE_FIELDS.join()
+    && isDigest(value.bundleDigest) && isDigest(value.receiptDigest)
+    && (value.kind === 'serving' || value.kind === 'rollback')
+    && Number.isFinite(utcTimeMs(value.at))
+    && (value.released === null || Number.isFinite(utcTimeMs(value.released)));
+}
+
+/**
+ * Writes and verifies an immutable retention reference beside its bundle. The digests must be SHA-256 hex and both
+ * times UTC (`YYYY-MM-DDTHH:MM:SS[.sss]Z`), so `retentionState` can read every reference written here.
+ */
 export async function addReference(store: IEvidenceObjectStore, prefix: string, reference: RetentionReference): Promise<string> {
-  const body = Buffer.from(canonicalJson(reference));
+  const snapshot: unknown = JSON.parse(canonicalJson(reference));
+  if (!isRetentionReference(snapshot)) throw new TypeError('addReference: invalid retention reference');
+  const body = Buffer.from(canonicalJson(snapshot));
   const digest = sha256Hex(body);
-  const key = evidenceKeys.reference(prefix, reference.bundleDigest, digest);
+  const key = evidenceKeys.reference(prefix, snapshot.bundleDigest, digest);
   if (!await putAndRead(store, key, body, 'application/json')) throw new Error('addReference: the stored bytes do not match');
   return key;
 }
 
-/** Calculates whether each bundle should be kept as of the supplied time. */
+/** Calculates whether each bundle should be kept as of the supplied time; both times of a reference must be UTC. */
 export function retentionState(references: readonly RetentionReference[], now: Date, graceDays: number): Map<string, { retained: boolean; until: string | null }> {
   if (!Number.isFinite(now.getTime()) || !nonnegativeInteger(graceDays)) throw new TypeError('invalid retention time or grace period');
   const byReference = new Map<string, { bundle: string; releasedAt: number | null }>();
   for (const ref of references) {
-    const releasedAt = ref.released === null ? null : Date.parse(ref.released);
+    if (!Number.isFinite(utcTimeMs(ref.at))) throw new TypeError('invalid reference time');
+    const releasedAt = ref.released === null ? null : utcTimeMs(ref.released);
     if (releasedAt !== null && !Number.isFinite(releasedAt)) throw new TypeError('invalid release time');
     const identity = canonicalJson([ref.bundleDigest, ref.kind, ref.receiptDigest, ref.at]);
     const prior = byReference.get(identity);

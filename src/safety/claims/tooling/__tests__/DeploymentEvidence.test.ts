@@ -65,6 +65,10 @@ describe('deployment evidence', () => {
         observed: { service: 'web', commit: sha('a'), configurationDigest: unrecognized.configurationDigest, routeDigest: unrecognized.routeDigest },
       })).toMatchObject({ kind: 'failed' });
     }
+    // A failed deployment and its restoration written in the same second.
+    const failedRollout = deployment(sha('b'), receiptDigest(p2), '2026-01-02T00:05:00Z', receiptDigest(d1), 'failed');
+    const sameSecond = deployment(sha('a'), receiptDigest(p1), '2026-01-02T00:05:00Z', receiptDigest(failedRollout), 'restored');
+    expect(matchDeploymentChain({ ...base, deployments: [signReceipt(d1, 'box-1', box.priv), signReceipt(failedRollout, 'box-1', box.priv), signReceipt(sameSecond, 'box-1', box.priv)], observed: { service: 'web', commit: sha('a'), configurationDigest: 'g' } })).toMatchObject({ kind: 'restored_older', failedTarget: sha('b') });
     const broken = deployment(sha('b'), receiptDigest(p2), '2026-01-02T00:05:00Z', 'f'.repeat(64));
     expect(matchDeploymentChain({ ...base, deployments: [signReceipt(d1, 'box-1', box.priv), signReceipt(broken, 'box-1', box.priv)], observed: { service: 'web', commit: sha('b'), configurationDigest: 'g' } })).toMatchObject({ kind: 'failed' });
     expect(matchDeploymentChain({ ...base, deployments: [signReceipt(d1, 'box-1', box.priv)], observed: { service: 'web', commit: sha('c'), configurationDigest: 'g' } })).toEqual({ kind: 'failed', reason: 'the serving release has no deployment receipt' });
@@ -147,6 +151,7 @@ describe('deployment evidence', () => {
       expect(() => verifiedActiveClaims([byPromoter], bound, tuple)).toThrow('activation_signature');
       expect(verifiedActiveClaims([signReceipt(activation, 'box-1', box.priv)], bound, tuple).claimIds).toEqual(['example-feature.primary']);
       const store = new InMemoryEvidenceObjectStore();
+      await expect(archiveReceipt(store, 'example', byPromoter, bound)).rejects.toThrow('the signing key is not pinned for this receipt type');
       await archiveReceipt(store, 'example', byPromoter);
       await expect(readReceiptInventory(store, 'example', bound)).rejects.toThrow('receipt_signature:the signing key is not pinned for this receipt type');
     });
