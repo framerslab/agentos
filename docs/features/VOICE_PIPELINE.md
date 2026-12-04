@@ -365,7 +365,9 @@ The source opens rtc-node's `AudioStream` on the participant's microphone track 
 
 When a consumer emits `'pause'` on the transport, it holds up to two seconds of audio (`bufferMs`, default `2000`, a finite number of zero or more; the constructor throws otherwise), drops the oldest frames beyond that limit, and on `'resume'` reports any dropped audio as `'gap'` with `{ droppedMs, reason: 'paused' }` before emitting the held frames in order. A consumer that pauses again while the held frames are emitted stops them there, and the rest stay held for the next `'resume'`. `close()` drops what the transport held: a closed transport emits no held audio and no gap.
 
-`@framers/agentos/io/hearing/livekit` exports both, with `loadLiveKitRtc()` and the structural types the two accept (`LiveKitRoomLike`, `LiveKitRtcModule` and their parts), which a real rtc-node `Room` and module satisfy as they are, and the publisher's `LiveKitAudioPublisherOptions`, `LiveKitPlayout`, `LIVEKIT_PLAYOUT_ATTRIBUTE`, `isLiveKitSipParticipant()`, `SpeechMark` and `LIVEKIT_SPEECH_MARK_ATTRIBUTES` ([The speech mark](#speaking-in-the-room)); `@framers/agentos/io/voice-pipeline` exports the last two as well. It also exports `LiveKitRoomAudioOutput`, `ROOM_AUDIO_NO_SUBSCRIBER`, `pcmChunks()` and their types ([A room's audio output](#a-rooms-audio-output)).
+`@framers/agentos/io/voice-pipeline/livekit` is the Node entry for `LiveKitStreamTransport`, `LiveKitAudioPublisher`, `LiveKitRoomAudioSource`, their option types and the RTC loaders. The transport and publisher load the optional `@livekit/rtc-node` SDK on demand or use a host-supplied SDK. The structural types `LiveKitRoomLike` and `LiveKitRtcModule` accept a real rtc-node room and module. The entry also exports `isLiveKitSipParticipant()`, `LIVEKIT_PLAYOUT_ATTRIBUTE`, and the [speech mark](#speaking-in-the-room) type and attributes.
+
+The hearing entry `@framers/agentos/io/hearing/livekit` also exposes the transport and audio source, along with transcription, translation and [room audio output](#a-rooms-audio-output).
 
 ### Keys pressed in the room
 
@@ -381,7 +383,7 @@ With `participant` in place of `participantIdentity`, `LiveKitStreamTransport` r
 
 ```typescript
 import * as rtc from '@livekit/rtc-node';
-import { LiveKitStreamTransport } from '@framers/agentos/io/hearing/livekit';
+import { LiveKitStreamTransport } from '@framers/agentos/io/voice-pipeline/livekit';
 
 const transport = new LiveKitStreamTransport({
   room, // a connected rtc-node Room the agent joined
@@ -430,7 +432,7 @@ A phone caller on a call profile:
 
 ```typescript
 import * as rtc from '@livekit/rtc-node';
-import { LiveKitStreamTransport, isLiveKitSipParticipant } from '@framers/agentos/io/hearing/livekit';
+import { LiveKitStreamTransport, isLiveKitSipParticipant } from '@framers/agentos/io/voice-pipeline/livekit';
 
 // The participant LiveKit SIP created for the caller.
 const caller = [...room.remoteParticipants.values()].find((participant) => isLiveKitSipParticipant(participant))!;

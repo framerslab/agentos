@@ -6,12 +6,17 @@ import { createPostgresAdapter, createStorageFeatures, resolveStorageAdapter, ty
 import { expect, it, vi } from 'vitest';
 import { Memory } from '../../../io/facade/Memory.js';
 import { SqlStorageMemoryArchive } from '../../../archive/SqlStorageMemoryArchive.js';
+import { JsonExporter } from '../../../io/JsonExporter.js';
+import { JsonImporter } from '../../../io/JsonImporter.js';
 import { sha256 } from '../../../core/util/crossPlatformCrypto.js';
 import { brainOf } from '../../../io/facade/handedBrain.js';
 import { Brain } from '../Brain.js';
+import { hasBrainMarker } from '../brain-tables.js';
 import { conversationScopeKey } from '../conversationScopeKey.js';
 import { SqlKnowledgeGraph } from '../SqlKnowledgeGraph.js';
 import { memoryGraphEdgesAmong, SqlMemoryGraph } from '../SqlMemoryGraph.js';
+import { MemoryStore } from '../MemoryStore.js';
+import { InMemoryVectorStore } from '../../../../rag/vector_stores/InMemoryVectorStore.js';
 
 const postgresUrl = process.env.AGENTOS_TEST_POSTGRES_URL;
 const tablePrefix = 'agentos_brain_';
@@ -102,6 +107,22 @@ async function exercisePrefix(db: StorageAdapter): Promise<void> {
     };
     await new SqlMemoryGraph(brain).addEdge(edge);
     expect(await memoryGraphEdgesAmong(brain, [trace.id, wikiTrace.id])).toEqual([edge]);
+    const graph = new SqlKnowledgeGraph(brain);
+    for (const [direction, start, target] of [
+      ['outgoing', trace.id, wikiTrace.id],
+      ['incoming', wikiTrace.id, trace.id],
+      ['both', trace.id, wikiTrace.id],
+    ] as const) {
+      const traversed = await graph.traverse(start, { direction, maxDepth: 1 });
+      expect(traversed.levels[1]?.entities.map(({ id }) => id)).toEqual([target]);
+    }
+    const entity = await memory.addEntity({ id: 'fixture-concept', label: 'Fixture concept' });
+    const jsonTarget = await Brain.openWithAdapter(db, { brainId: 'json-copy', tablePrefix: 'json_' });
+    const result = await new JsonImporter(jsonTarget).importFromString(await new JsonExporter(brain).exportToString());
+    expect(result.errors).toEqual([]);
+    expect(await db.all('SELECT id FROM json_memory_traces ORDER BY id')).toEqual([trace.id, wikiTrace.id].sort().map((id) => ({ id })));
+    expect(await new SqlKnowledgeGraph(jsonTarget).getEntity(entity.id)).toMatchObject({ label: 'Fixture concept' });
+    expect(await db.all('SELECT source_id, target_id FROM json_knowledge_edges')).toEqual([{ source_id: trace.id, target_id: wikiTrace.id }]);
     const compiledIds: string[] = [];
     memory.attachWiki({
       validateStoredDay: true,
@@ -139,13 +160,44 @@ async function exerciseArchiveMetadata(db: StorageAdapter): Promise<void> {
   const archive = new SqlStorageMemoryArchive(db, createStorageFeatures(db), 'archive-metadata');
   await archive.initialize();
   expect(await db.all('SELECT trace_id FROM agentos_brain_archived_traces')).toEqual([]);
-  await expect(db.get('SELECT trace_id FROM archived_traces')).rejects.toThrow();
+  expect(await hasBrainMarker(db, 'archived_traces')).toBe(false);
+}
+
+async function exerciseTraceStore(db: StorageAdapter): Promise<void> {
+  const memory = await Memory.createWithAdapter(db, {
+    brainId: 'trace-store', tablePrefix, graph: false, selfImprove: false, leaveAdapterOpen: true,
+  });
+  const brain = brainOf(memory);
+  const vectorStore = new InMemoryVectorStore();
+  await vectorStore.initialize({ id: 'prefix-trace-store', type: 'in_memory' });
+  const store = new MemoryStore({
+    vectorStore,
+    knowledgeGraph: new SqlKnowledgeGraph(brain),
+    embeddingManager: { generateEmbeddings: async () => ({ embeddings: [[1, 0, 0]] }) } as never,
+    collectionPrefix: 'prefix-traces',
+  });
+  store.setBrain(brain);
+  const indexMatches = () => db.all('SELECT rowid FROM agentos_brain_memory_traces_fts WHERE agentos_brain_memory_traces_fts MATCH ?', ['fixtureword']);
+  try {
+    const trace = await memory.remember('fixtureword');
+    await store.store({ ...trace, id: 'store-trace' });
+    expect(await memory.readTrace('store-trace')).toMatchObject({ content: 'fixtureword' });
+    if (brain.features.dialect.name === 'sqlite') expect(await indexMatches()).toHaveLength(2);
+    expect(await store.deleteTraces(['store-trace'])).toBe(1);
+    expect(await memory.readTrace('store-trace')).toBeUndefined();
+    if (brain.features.dialect.name === 'sqlite') expect(await indexMatches()).toHaveLength(1);
+  } finally {
+    store.dispose();
+    await vectorStore.shutdown();
+    await memory.close();
+  }
 }
 
 const scenarios = [
   { behavior: 'isolates tables and exports portable names', exercise: exercisePrefix },
   { behavior: 'reopens a family first created by the archive', exercise: exerciseArchiveFirst },
   { behavior: 'opens the archive in the namespace of a Brain metadata marker', exercise: exerciseArchiveMetadata },
+  { behavior: 'stores and deletes traces in a prefixed Brain', exercise: exerciseTraceStore },
 ];
 
 it.each(scenarios)('$behavior on SQLite', async ({ exercise }) => {
