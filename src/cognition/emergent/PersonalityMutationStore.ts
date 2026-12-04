@@ -232,8 +232,8 @@ export class PersonalityMutationStore {
   private async hasTable(table: string): Promise<boolean> {
     if (!('kind' in this.db)) {
       try {
-        const row = await this.db.get<{ present: number }>(`SELECT 1 AS present FROM (SELECT COUNT(*) FROM ${table} WHERE 1 = 0) AS marker`);
-        return row?.present === 1;
+        const row = await this.db.get(`SELECT 1 AS present FROM (SELECT COUNT(*) FROM ${table} WHERE 1 = 0) AS marker`);
+        return row !== null && typeof row === 'object' && 'present' in row && row.present === 1;
       } catch (error) {
         if (isMissingTableError(error)) return false;
         throw error;
