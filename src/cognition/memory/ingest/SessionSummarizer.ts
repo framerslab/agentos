@@ -57,6 +57,7 @@
  */
 
 import type { KeyValueStore } from '@framers/sql-storage-adapter/kv';
+import { errorFields } from '../../../core/logging/events.js';
 import { createLogger } from '../../../core/logging/loggerFactory.js';
 import { promises as fs } from 'node:fs';
 import { createHash } from 'node:crypto';
@@ -200,8 +201,8 @@ export class SessionSummarizer {
           this.stats.hits += 1;
           return cached;
         }
-      } catch {
-        createLogger('SessionSummarizer').warn('Could not read the session summary cache.');
+      } catch (error) {
+        createLogger('SessionSummarizer').warn('Could not read the session summary cache.', errorFields(error));
       }
     } else if (this.opts.cacheDir) {
       const cachePath = path.join(this.opts.cacheDir, `${cacheKey}.txt`);
@@ -229,8 +230,8 @@ export class SessionSummarizer {
       try {
         await this.opts.cache.set(cacheKey, summary);
         this.stats.writes += 1;
-      } catch {
-        createLogger('SessionSummarizer').warn('Could not write the session summary cache.');
+      } catch (error) {
+        createLogger('SessionSummarizer').warn('Could not write the session summary cache.', errorFields(error));
       }
     } else if (this.opts.cacheDir) {
       try {
@@ -243,7 +244,7 @@ export class SessionSummarizer {
         // EEXIST means another writer got there first — their content is
         // valid. Any other error is logged but non-fatal.
         if (code !== 'EEXIST') {
-          createLogger('SessionSummarizer').warn('Could not write the session summary cache.');
+          createLogger('SessionSummarizer').warn('Could not write the session summary cache.', errorFields(err));
         }
       }
     }

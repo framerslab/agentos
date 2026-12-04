@@ -2,6 +2,8 @@ import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import type { KeyValueStore } from '@framers/sql-storage-adapter/kv';
+import { errorFields } from '../../../../core/logging/events.js';
+import { createLogger } from '../../../../core/logging/loggerFactory.js';
 
 const DEFAULT_TEMPLATE = `# Working Memory
 
@@ -88,7 +90,10 @@ export class MarkdownWorkingMemory<Backend extends string | KeyValueStore = stri
     if ('store' in this.storage) {
       return this.storage.store.set(this.storage.key, content).then(
         () => result,
-        () => ({ success: false, truncated: false, tokensUsed: 0, error: 'Could not save working memory.' }),
+        (error: unknown) => {
+          createLogger('MarkdownWorkingMemory').warn('Could not save working memory.', errorFields(error));
+          return { success: false, truncated: false, tokensUsed: 0, error: 'Could not save working memory.' };
+        },
       );
     }
     try {
@@ -103,12 +108,14 @@ export class MarkdownWorkingMemory<Backend extends string | KeyValueStore = stri
 
   /** Copies a Markdown file into working memory, applying the normal token limit. */
   async importMarkdown(filePath: string): Promise<WriteResult> {
-    return this.write(await readFile(filePath, 'utf8'));
+    return Promise.resolve<WriteResult>(this.write(await readFile(filePath, 'utf8')));
   }
 
   /** Writes a copy of the current Markdown to a new file. */
   async exportMarkdown(filePath: string): Promise<void> {
-    const content = await this.read();
+    const content = 'filePath' in this.storage
+      ? await readFile(this.storage.filePath, 'utf8')
+      : await this.read();
     await mkdir(dirname(filePath), { recursive: true });
     await writeFile(filePath, content, { encoding: 'utf8', flag: 'wx' });
   }
