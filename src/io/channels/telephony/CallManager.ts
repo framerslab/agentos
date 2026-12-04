@@ -13,9 +13,11 @@
  */
 
 import { randomUUID } from 'node:crypto';
+import { createLogger } from '../../../core/logging/loggerFactory.js';
 import type { IVoiceCallProvider, InitiateCallInput } from './IVoiceCallProvider.js';
 import type {
   CallDirection,
+  CallGatherResult,
   CallId,
   CallMode,
   CallRecord,
@@ -61,6 +63,7 @@ export type CallManagerEventType =
   | 'call:transcript'
   | 'call:speech-start'
   | 'call:dtmf'
+  | 'call:gather'
   | 'media:connected';
 
 export interface CallManagerEvent {
@@ -71,6 +74,20 @@ export interface CallManagerEvent {
 }
 
 export type CallManagerEventHandler = (event: CallManagerEvent) => void | Promise<void>;
+
+function logCallDiagnostic(level: 'warn' | 'error', message: string): void {
+  try {
+    createLogger('CallManager')[level](message);
+  } catch {
+    // A host logger failure leaves callback processing and sibling handlers running.
+  }
+}
+
+function recordGatherResult(call: CallRecord, result: CallGatherResult): CallGatherResult {
+  const { input, digits, speech, confidence, status } = result;
+  if (input !== 'none') call.inputs = (call.inputs ?? 0) + 1;
+  return { input, digits, speech, confidence, status };
+}
 
 interface HangupTarget {
   providerCallId: CallRecord['providerCallId'];
@@ -138,12 +155,12 @@ export class CallManager {
       try {
         const result = handler(event);
         if (result instanceof Promise) {
-          result.catch((err) => {
-            console.error('[CallManager] Event handler error:', err);
+          result.catch(() => {
+            logCallDiagnostic('error', 'Call event handler failed');
           });
         }
-      } catch (err) {
-        console.error('[CallManager] Event handler error:', err);
+      } catch {
+        logCallDiagnostic('error', 'Call event handler failed');
       }
     }
   }
@@ -363,14 +380,14 @@ export class CallManager {
   processWebhook(providerName: VoiceProviderName, ctx: WebhookContext): void {
     const provider = this.providers.get(providerName);
     if (!provider) {
-      console.warn(`[CallManager] Unknown provider: ${providerName}`);
+      logCallDiagnostic('warn', 'Unknown voice provider');
       return;
     }
 
     // Verify webhook signature
     const verification = provider.verifyWebhook(ctx);
     if (!verification.valid) {
-      console.warn(`[CallManager] Webhook verification failed: ${verification.error}`);
+      logCallDiagnostic('warn', 'Webhook verification failed');
       return;
     }
 
@@ -428,9 +445,7 @@ export class CallManager {
 
     if (!call) {
       // Could be an inbound call — create record if policy allows
-      console.warn(
-        `[CallManager] Event for unknown call: ${event.providerCallId} (kind: ${event.kind})`,
-      );
+      logCallDiagnostic('warn', 'Event for unknown call');
       return;
     }
 
@@ -562,6 +577,12 @@ export class CallManager {
         });
         break;
 
+      case 'call-gather-result':
+        if (!TERMINAL_CALL_STATES.has(call.state)) {
+          this.emit({ type: 'call:gather', callId: call.callId, call, data: recordGatherResult(call, event) });
+        }
+        break;
+
       case 'notify-message-spoken':
         // The carrier has spoken a notify call's message to the end: the call has done its work.
         if (call.mode === 'notify') this.hangUpFromWebhook(call.callId);
@@ -615,6 +636,7 @@ export class CallManager {
       case 'speech-start': emit('call:speech-start'); break;
       case 'media-stream-connected': call.streamSid = event.streamSid; emit('media:connected', { streamSid: event.streamSid }); break;
       case 'call-dtmf': emit('call:dtmf', { digit: event.digit, durationMs: event.durationMs }); break;
+      case 'call-gather-result': emit('call:gather', recordGatherResult(call, event)); break;
     }
     return out;
   }
