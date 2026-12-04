@@ -137,6 +137,8 @@ export const AGENTOS_EVENTS = {
   'memory.tombstones_unkeyed': {},
   // A forgotten-user ledger refused to open, or refused a call on an open handle: its tombstone copy is missing or is another store's, a key it needs was not given, its identity or state rows are damaged, or the adapter has no transactions or the runtime no secure random source. Written once, where the refusal is thrown, with the error's listed type and code.
   'memory.ledger_refused': { type: 'word', code: 'word' },
+  // A config import refused missing memory protection values or settings it cannot apply.
+  'memory.wiki_config_refused': { code: { enum: ['WIKI_REQUIRED_VALUE', 'WIKI_RUNTIME_UNSUPPORTED'] } },
   // A retention sweep ran over at least one subject with a period: the traces it deleted for good, the pages compiled from them that it deleted, and the subjects it removed from the registry because nothing of them was left.
   'memory.retention_swept': { traces: 'int', pages: 'int', scopes: 'int' },
   // A rewrite of the vector index, or a checkpoint of the store's write-ahead log, that deletes for good left owed failed where no report names it: in a correction, in a re-application of the tombstones, or at an open whose check of the index file found a trace that is gone. The deleted vectors or bytes stay in the files until the next deletion, sweep or re-application of the tombstones runs it. Also written when a re-application could not list the people of a passed GMI store or delete there the traces the ledger records as deleted (counted in memory.tombstone_reapplied's legacyFailures); the next one tries again. Written once a failure, with the error's listed type and code.

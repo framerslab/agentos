@@ -203,14 +203,18 @@ console.log(Object.keys(teamDoc.agents ?? {})); // [ 'researcher', 'writer' ]
    roster.
 4. Puts each `values` entry at its path. An entry of `undefined` or `null`
    puts nothing back.
-5. Throws if a roster seat still reads `{ prebuilt: true }`.
-6. Fills each redacted value that has a non-empty string in `secrets`, drops
+5. Checks memory protections. `WikiMemoryError` with `WIKI_REQUIRED_VALUE`
+   lists the pointers that still hold a protection marker. Once all required
+   values are present, `WIKI_RUNTIME_UNSUPPORTED` reports a configuration that
+   requires the folder preset. Both errors are raised before construction.
+6. Throws if a roster seat still reads `{ prebuilt: true }`.
+7. Fills each redacted value that has a non-empty string in `secrets`, drops
    a redacted key beside a model provider agentos knows, and drops such a
    provider's redacted `baseUrl` when the importing process supplies a URL
    of its own. A roster seat's own key and URL are never dropped. It
    collects every value it cannot restore and, if any remain, throws one
    error that lists every path.
-7. Calls `agency()` with the config plus `agents`, `strategy`, `adaptive` and
+8. Calls `agency()` with the config plus `agents`, `strategy`, `adaptive` and
    `maxRounds` when `type` is `'agency'`, or `agent()` with the config.
 
 The new instance holds the restored config, so a later export writes it,
@@ -581,9 +585,9 @@ an array is written as `null`, so every later item keeps its index and
 
 ### Exporting Without Redaction
 
-`{ redactSecrets: false }` writes every string as it is: keys, tokens, and
-URLs with their credentials. Treat the output as a secret, for example in an
-encrypted backup pipeline.
+`{ redactSecrets: false }` preserves ordinary keys, tokens, and URL credentials.
+Treat this output as a secret, including in an encrypted backup pipeline. Memory
+protections use markers in both redaction modes.
 
 - The object form copies plain objects and arrays, keeps functions, and
   keeps class instances by reference: `doc.config.router` is the agent's own
@@ -603,6 +607,31 @@ writeFileSync('./assistant.secret.json', exportAgentConfigJSON(assistant, undefi
   mode: 0o600,
 });
 ```
+
+### Memory protections
+
+Object, JSON, and YAML config exports identify a folder preset with
+`preset: 'souledAgent'`, including when it uses default memory settings. The
+preset records its declared protections as `{ "<<instance>>": "<marker>" }` when
+it is built. The same marker rules apply to configured agency seats. A roster or
+seat declared through a getter exports the seat configuration captured at
+construction.
+
+| Setting | Marker |
+| --- | --- |
+| `tombstoneKey`, including current and previous keys | `WikiTombstoneKey` |
+| `screen` | `WikiScreen` |
+| `memoryPolicy` | `WikiMemoryPolicy` |
+| `sharedMemory.as` and `legacyMemory.attributeTo` | `WikiUserId` |
+| `soulStore.adapter` and `tombstoneCopy.adapter` | `StorageAdapter` |
+
+Use the JSON pointers in `WIKI_REQUIRED_VALUE` to identify entries for
+`options.values`, such as `/config/tombstoneKey` or `/agents/support/tombstoneKey`.
+The synchronous importer refuses folder preset configurations with
+`WIKI_RUNTIME_UNSUPPORTED` before opening storage. Construct the folder preset in
+code and provide its hooks, adapters, and tombstone keys through the host. Keep
+current and previous tombstone keys in your credential store. Export from the
+live protected preset to record its protection markers.
 
 ---
 
