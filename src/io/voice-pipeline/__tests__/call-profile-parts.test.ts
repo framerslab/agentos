@@ -104,17 +104,29 @@ describe('call-profile parts', () => {
   });
 
   it('labels speech and silence from the actual frame geometry after a reset', async () => {
+    const vad = new AdaptiveVadSession({ energySmoothingFrames: 1, minSpeechDurationMs: 20, maxSilenceDurationMsInSpeech: 1 });
+    const output = vi.fn();
+    vad.on('vad', output);
+    try {
+      await vad.pushAudio(frame(first, 1, 0.25));
+      await vad.pushAudio(frame(first, 2, 0));
+      await vad.pushAudio(frame(first, 3, 0));
+      await vad.reset(second);
+      await vad.pushAudio(frame(second, 4, 0.25, 160));
+      expect(output.mock.calls.map(([event]) => [event.type, event.turnId, event.sequence, event.durationMs])).toEqual([
+        ['speech_start', 'first', 1, 20], ['silence', 'first', 2, 20], ['speech_end', 'first', 3, 20], ['silence', 'second', 4, 10],
+      ]);
+    } finally { await vad.dispose(); }
+  });
+
+  it('classifies a brief loud frame without starting an endpoint turn', async () => {
     const vad = new AdaptiveVadSession({ energySmoothingFrames: 1 });
     const output = vi.fn();
     vad.on('vad', output);
     try {
       await vad.pushAudio(frame(first, 1, 0.25));
       await vad.pushAudio(frame(first, 2, 0));
-      await vad.reset(second);
-      await vad.pushAudio(frame(second, 3, 0.25, 160));
-      expect(output.mock.calls.map(([event]) => [event.type, event.turnId, event.sequence, event.durationMs])).toEqual([
-        ['speech_start', 'first', 1, 20], ['speech_end', 'first', 2, 20], ['speech_start', 'second', 3, 10],
-      ]);
+      expect(output.mock.calls.map(([event]) => [event.type, event.speech])).toEqual([['silence', true], ['silence', false]]);
     } finally { await vad.dispose(); }
   });
 });

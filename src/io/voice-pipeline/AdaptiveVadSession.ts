@@ -11,6 +11,7 @@ export class AdaptiveVadSession extends EventEmitter implements IVadSession {
   private calibrator?: EnvironmentalCalibrator;
   private durationMs = 0;
   private sampleRate = 0;
+  private frameClockMs = Date.now();
   private speech = false;
   private fenced = false;
   private disposed = false;
@@ -34,10 +35,12 @@ export class AdaptiveVadSession extends EventEmitter implements IVadSession {
       this.calibrator.initializeForPcm();
       this.detector = new AdaptiveVAD(this.options, this.calibrator, durationMs);
     }
-    const { isSpeech, frameEnergy } = this.detector.processFrame(frame.samples);
+    this.frameClockMs += durationMs;
+    const { isSpeech, frameEnergy } = this.detector.processFrame(frame.samples, this.frameClockMs);
     if (!isSpeech) this.calibrator!.continuousAdaptation(frame.samples);
-    const type = isSpeech ? 'speech_start' : this.speech ? 'speech_end' : 'silence';
-    this.speech = isSpeech;
+    const committed = this.detector.getCurrentState().isSpeaking;
+    const type = committed === this.speech ? 'silence' : committed ? 'speech_start' : 'speech_end';
+    this.speech = committed;
     const event: VadFrameEvent = { ...identity, type, speech: isSpeech, energyLevel: frameEnergy, timestamp: Date.now(),
       source: 'vad', sequence: frame.sequence, durationMs };
     this.emit('vad', event);
@@ -51,6 +54,7 @@ export class AdaptiveVadSession extends EventEmitter implements IVadSession {
     this.identity = copyAudioIdentity(identity);
     this.fenced = false;
     this.speech = false;
+    this.frameClockMs = Date.now();
     this.releaseDetector();
   }
 

@@ -32,9 +32,9 @@ describe('classical scoped adapters', () => {
     try {
       const { runtime } = await f.attach(transport);
       f.recognize();
-      for (let index = 1; index <= 8; index += 1) {
+      for (let index = 1; index <= 32; index += 1) {
         receive({ event: 'media', media: { chunk: index, timestamp: (index - 1) * 20,
-          payload: Buffer.alloc(160, index <= 4 ? 0x80 : 0xff).toString('base64') } });
+          payload: Buffer.alloc(160, index <= 6 ? 0x80 : 0xff).toString('base64') } });
       }
       const marks = () => sent.filter(({ event }) => event === 'mark');
       await vi.waitFor(() => expect(marks()).toHaveLength(1), { timeout: 3000 });
@@ -42,9 +42,21 @@ describe('classical scoped adapters', () => {
       expect(runtime.orchestrator.state).toBe('speaking');
       receive({ event: 'mark', mark: marks()[0]?.mark });
       await vi.waitFor(() => expect(runtime.orchestrator.state).toBe('listening'));
+
+      const prompt = Promise.allSettled([runtime.orchestrator.pushToTTS('fixture prompt')]);
+      await vi.waitFor(() => expect(marks()).toHaveLength(2));
+      for (let index = 33; index <= 38; index += 1) {
+        receive({ event: 'media', media: { chunk: index, timestamp: (index - 1) * 20,
+          payload: Buffer.alloc(160, 0x80).toString('base64') } });
+      }
+      await vi.waitFor(() => expect(sent.filter(({ event }) => event === 'clear')).toHaveLength(1));
+      receive({ event: 'mark', mark: marks()[1]?.mark });
+      await prompt;
+      await vi.waitFor(() => expect(runtime.orchestrator.state).toBe('listening'));
+
       await f.manager.requestEnd('scope-a', 'call-a', 'client_stop');
       for (let step = 0; step < 10; step += 1) await f.manager.advance('scope-a', 'call-a');
       expect(runtime.released).toBe(true);
     } finally { transport.close(); }
-  });
+  }, 10_000);
 });

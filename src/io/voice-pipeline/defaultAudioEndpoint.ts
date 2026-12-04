@@ -21,9 +21,11 @@ export function defaultAudioEndpoint(initial: AudioIdentity, options: HeuristicE
     },
     async pushVadEvent(event: Parameters<IAudioEndpointDetector['pushVadEvent']>[0]) {
       if (fenced || event.scopeId !== identity.scopeId || event.callId !== identity.callId || event.turnId !== identity.turnId ||
-        !sameVoiceGeneration(event.generation, identity.generation) || event.speech === speaking) return;
-      speaking = event.speech;
-      await pushVadEvent({ ...event, type: speaking ? 'speech_start' : 'speech_end' });
+        !sameVoiceGeneration(event.generation, identity.generation) || event.type === 'silence') return;
+      const started = event.type === 'speech_start';
+      if (started === speaking) return;
+      speaking = started;
+      await pushVadEvent(event);
     },
     async pushTranscript(event: Parameters<IAudioEndpointDetector['pushTranscript']>[0]) {
       if (!fenced) await pushTranscript(event);
