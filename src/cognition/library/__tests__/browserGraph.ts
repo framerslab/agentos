@@ -4,7 +4,9 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { expect } from 'vitest';
 
+/** The directory containing the library's browser graph tests. */
 const here = dirname(fileURLToPath(import.meta.url));
+/** The library's browser entry source file. */
 const ENTRY = resolve(here, '../browser.ts');
 /** The page's storage, which the entry re-exports whole. */
 const STORAGE_INDEX = resolve(here, '../../../core/storage/browser/index.ts');
