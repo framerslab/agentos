@@ -11,6 +11,7 @@
  */
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 vi.mock('../../core/llm/providers/implementations/OpenAIProvider', async () => ({ OpenAIProvider: (await import('./helpers/stubProviders')).stubProviderClass('openai') }));
+import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -98,8 +99,9 @@ describe.each(RUNTIMES)('with %s', (_name, runtime) => {
       const system = provider.seen[0]?.messages.find((message) => message.role === 'system')?.content;
       const store = path.join(dir, 'memory', '.store');
       const files = fs.readdirSync(store).sort();
-      expect(system).toContain('You are Aria.');
-      expect(files).toEqual(expect.arrayContaining(['.gitignore', 'forgotten.sqlite', 'memory.sqlite']));
+      expect(createHash('sha256').update(String(system)).digest('hex'))
+        .toBe('cf18ee92fce3d0f13c1453a37996a4798dfe5993f15dce8af07293c727b53984');
+      expect(files).toEqual(['.gitignore', 'forgotten.sqlite', 'memory.sqlite']);
       expect(fs.readFileSync(page, 'utf8')).toBe(operatorPage);
 
       const db = new Database(path.join(store, 'memory.sqlite'), { readonly: true, fileMustExist: true });
@@ -116,7 +118,6 @@ describe.each(RUNTIMES)('with %s', (_name, runtime) => {
         db.close();
       }
 
-      console.info('Folder preset fixture', JSON.stringify({ runtime: _name, system, files }));
     } finally {
       vi.useRealTimers();
     }
