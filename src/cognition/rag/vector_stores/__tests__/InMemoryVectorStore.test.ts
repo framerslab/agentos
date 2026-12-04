@@ -81,7 +81,10 @@ describe('InMemoryVectorStore file persistence', () => {
     const error = vi.spyOn(console, 'error').mockImplementation(() => undefined);
     try {
       const store = new InMemoryVectorStore();
-      await store.initialize({ id: 'failed-file', type: 'in_memory', persistPath: dir });
+      const config: InMemoryVectorStoreConfig = {
+        id: 'failed-file', type: 'in_memory', persistPath: dir,
+      };
+      await store.initialize(config);
       await store.createCollection('docs', 2);
       await store.shutdown();
 
