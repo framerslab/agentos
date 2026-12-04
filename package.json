@@ -385,6 +385,11 @@
       "default": "./dist/io/voice-pipeline/browser.js",
       "types": "./dist/io/voice-pipeline/browser.d.ts"
     },
+    "./io/voice-pipeline/loader": {
+      "import": "./dist/io/voice-pipeline/providerLoader.js",
+      "default": "./dist/io/voice-pipeline/providerLoader.js",
+      "types": "./dist/io/voice-pipeline/providerLoader.d.ts"
+    },
     "./io/voice-pipeline/providers": {
       "import": "./dist/io/voice-pipeline/providers/index.js",
       "default": "./dist/io/voice-pipeline/providers/index.js",
