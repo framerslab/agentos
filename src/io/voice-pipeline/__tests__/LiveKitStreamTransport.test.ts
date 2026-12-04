@@ -1654,6 +1654,28 @@ function arrivingStream({ closable = true }: { closable?: boolean } = {}) {
 }
 
 describe('LiveKitStreamTransport DTMF', () => {
+  it('receives a key as soon as the transport opens without an injected RTC module', async () => {
+    vi.doMock('@livekit/rtc-node', () => fakeRtc());
+    try {
+      const room = new FakeRoom();
+      room.addSipCaller('caller');
+      const transport = new LiveKitStreamTransport({ room, participant: 'caller', sampleRate: 16_000 });
+      const onDtmf = vi.fn();
+      transport.on('dtmf', onDtmf);
+      try {
+        expect(transport.state).toBe('open');
+        room.pressKey('caller', '1');
+        expect(onDtmf.mock.calls).toEqual([[{ digit: '1', code: 1, source: 'room' }]]);
+      } finally {
+        transport.close();
+        await transport.whenClosed();
+      }
+      expect(room.listenerCount('dtmfReceived')).toBe(0);
+    } finally {
+      vi.doUnmock('@livekit/rtc-node');
+    }
+  });
+
   it('receives keys from the linked participant, including after switching to a SIP caller', async () => {
     const room = new FakeRoom();
     room.addParticipant('page');
