@@ -22,7 +22,7 @@ const page: WikiPage = {
   id: 'concepts/fixtures',
   type: 'concept',
   summary: 'Fixture',
-  body: 'Reference notes.',
+  body: 'Reference notes.\n',
   updated: '2026-01-01T00:00:00.000Z',
   sources: [],
   links: [],
@@ -60,6 +60,7 @@ async function roundTrip(adapter: StorageAdapter): Promise<void> {
     await reopened.exportToFolder(target);
     await reopened.exportToFolder(target);
     const exported = new WikiMemoryStore({ memoryDir: target, agentId: 'current', port });
+    expect(await readFile(join(target, page.id + '.md'), 'utf8')).toBe(original);
     expect(await exported.readPage(page.id)).toMatchObject(page);
     const rows = await createSqlKeyValueStore(adapter, { table: 'agentos_wiki_pages' });
     await rows.set('current/concepts/broken', '---\nsummary: [\n---\nBroken front matter.');
@@ -69,14 +70,14 @@ async function roundTrip(adapter: StorageAdapter): Promise<void> {
     await file.writePage({ ...page, id: 'concepts/another' });
     await reopened.writePage({ ...page, body: 'An edited note.' });
     await expect(reopened.importFromFolder(source)).rejects.toThrow('already exists with different content');
-    expect(await reopened.readPage(page.id)).toMatchObject({ body: 'An edited note.' });
+    expect(await reopened.readPage(page.id)).toMatchObject({ body: 'An edited note.\n' });
     expect(await reopened.readPage('concepts/another')).toBeNull();
     await expect(reopened.exportToFolder(target)).rejects.toMatchObject({ code: 'EEXIST' });
     expect(await exported.readPage(page.id)).toMatchObject(page);
     await separate.writePage({ ...page, body: 'An independent note.' });
     expect(await reopened.deletePage(page.id)).toBe(true);
     expect(await reopened.readPage(page.id)).toBeNull();
-    expect(await separate.readPage(page.id)).toMatchObject({ body: 'An independent note.' });
+    expect(await separate.readPage(page.id)).toMatchObject({ body: 'An independent note.\n' });
 
     const memory = await Memory.createWithAdapter(adapter, { brainId: 'wiki-attachment', selfImprove: false, leaveAdapterOpen: true });
     try {
