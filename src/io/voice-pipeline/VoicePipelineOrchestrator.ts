@@ -1666,7 +1666,8 @@ export class VoicePipelineOrchestrator extends EventEmitter {
   async startSession(transport: IStreamTransport, agent: IVoicePipelineAgentSession, overrides: VoicePipelineOverrides = {}): Promise<VoicePipelineSession> {
     if (this.current !== 'idle' || this.transport || this.opening) throw new Error('Cannot start session: expected idle');
     let { streamingSTT, streamingTTS } = overrides;
-    if (!streamingSTT || !streamingTTS) {
+    const discoversProviders = !streamingSTT || !streamingTTS;
+    if (discoversProviders) {
       this.opening = true;
       try {
         const { resolveStreamingProvider } = await import('./providerLoader.js');
@@ -1683,7 +1684,7 @@ export class VoicePipelineOrchestrator extends EventEmitter {
     }
     if (!streamingSTT || !streamingTTS) throw new Error('Speech providers are required');
     if (this.state !== 'idle') throw new Error('Session closed during start');
-    if (transport.state === 'closing' || transport.state === 'closed') throw new Error('Transport closed during start');
+    if (discoversProviders && (transport.state === 'closing' || transport.state === 'closed')) throw new Error('Transport closed during start');
     if (overrides.callProfile) {
       const call = new CallPipelineRuntime(this.config, transport, agent, streamingSTT, streamingTTS, overrides.callProfile, (err, what, target, warnUnheard, withText) => this._reportError(err, what, target, warnUnheard, withText));
       this.call = call;

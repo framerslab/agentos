@@ -429,7 +429,7 @@ describe('createVoiceSession', () => {
       const session = await createVoiceSession({
         ...f.config, logger: { info: vi.fn(), warn, error: vi.fn() }, importer,
         transport: { kind: 'transport', transport: loopbackTransport('semantic') },
-        turnHandling: { turnDetection: 'semantic', classifyEndpoint },
+        turnHandling: { turnDetection: 'semantic', classifyEndpoint, endpointing: { maxSilenceMs: 10 } },
       });
       try {
         f.stt.emit('speech_start');
