@@ -611,10 +611,11 @@ writeFileSync('./assistant.secret.json', exportAgentConfigJSON(assistant, undefi
 ### Memory protections
 
 Object, JSON, and YAML config exports identify a folder preset with
-`preset: 'souledAgent'`, including when it uses default memory settings. They
-represent its declared protections with `{ "<<instance>>": "<marker>" }`. The
-same marker rules apply to configured agency seats. A roster or seat declared
-through a getter exports the seat configuration captured at construction.
+`preset: 'souledAgent'`, including when it uses default memory settings. The
+preset records its declared protections as `{ "<<instance>>": "<marker>" }` when
+it is built. The same marker rules apply to configured agency seats. A roster or
+seat declared through a getter exports the seat configuration captured at
+construction.
 
 | Setting | Marker |
 | --- | --- |
