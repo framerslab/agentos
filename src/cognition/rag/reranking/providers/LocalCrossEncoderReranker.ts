@@ -12,10 +12,12 @@ import type {
   RerankerRequestConfig,
   RerankerProviderConfig,
 } from '../IRerankerService';
+import { createLogger } from '../../../../core/logging/loggerFactory.js';
 import { importOptional } from '../../../../core/utils/importOptional.js';
 import {
   acquireLocalRerankWorker,
   localRerankTimeout,
+  LocalRerankWorkerError,
   type LocalRerankCacheSettings,
   type LocalRerankWorkerClient,
 } from './localRerankWorkerClient.js';
@@ -876,21 +878,31 @@ const useNodeWorker = typeof process !== 'undefined' && !!process.versions?.node
 const DEFAULT_MAX_QUEUED_PASSES = 4;
 const CACHE_SETTINGS = [
   'cacheDir', 'localModelPath', 'allowRemoteModels', 'allowLocalModels',
-  'useFSCache', 'useFS', 'remoteHost', 'remotePathTemplate',
+  'useFSCache', 'useFS', 'remoteHost', 'remotePathTemplate', 'useCustomCache',
 ] as const;
 
-/** Wait for the shared session without holding an expired request until the import finishes. */
-async function waitForLocalRerankSession(
-  session: Promise<LocalRerankWorkerClient>,
+interface LocalRerankLease {
+  modelId: string;
+  session: Promise<LocalRerankWorkerClient | undefined>;
+  calls: Set<Promise<RerankerOutput>>;
+  host?: LocalCrossEncoderSession;
+  superseded?: boolean;
+}
+
+let warnedWorkerUnavailable = false;
+
+/** Stop waiting at the caller's deadline or signal, leaving the underlying work to settle. */
+async function waitForLocalRerank<T>(
+  work: Promise<T>,
   timeoutMs: number | undefined,
   signal?: AbortSignal,
-): Promise<LocalRerankWorkerClient> {
-  if (timeoutMs === undefined && !signal) return session;
+): Promise<T> {
+  if (timeoutMs === undefined && !signal) return work;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let abort: (() => void) | undefined;
   try {
-    return await new Promise<LocalRerankWorkerClient>((resolve, reject) => {
-      session.then(resolve, reject);
+    return await new Promise<T>((resolve, reject) => {
+      work.then(resolve, reject);
       abort = () => reject(signal?.reason);
       if (signal?.aborted) {
         abort();
@@ -907,11 +919,11 @@ async function waitForLocalRerankSession(
   }
 }
 
-/** A local cross-encoder. On Node the model and its inference run in a shared worker process. */
+/** A local cross-encoder. On Node it uses a shared worker when the host can run it. */
 export class LocalCrossEncoderReranker extends LocalCrossEncoderSession {
   private readonly runInWorker: boolean;
   private readonly maxQueuedPasses: number;
-  private current?: { modelId: string; session: Promise<LocalRerankWorkerClient> };
+  private current?: LocalRerankLease;
   private changes: Promise<void> = Promise.resolve();
 
   constructor(config: LocalCrossEncoderConfig) {
@@ -929,40 +941,85 @@ export class LocalCrossEncoderReranker extends LocalCrossEncoderSession {
     const target = modelId || this.config.defaultModelId!;
     return this.change(async () => {
       const previous = this.current;
-      if (previous?.modelId === target) {
-        await (await previous.session).ready();
-        return;
-      }
-      const next = { modelId: target, session: this.acquire(target) };
+      const next = previous?.modelId === target ? previous : this.lease(target);
       if (!previous) this.current = next;
-      const session = await next.session;
       try {
-        await session.ready();
+        const session = await next.session;
+        if (session && !next.host) {
+          await session.ready().catch((error: unknown) => {
+            if (!(error instanceof LocalRerankWorkerError) || error.reason !== 'worker_unavailable') throw error;
+            return this.initializeInHost(next, true);
+          });
+        } else {
+          await this.initializeInHost(next);
+        }
       } catch (error) {
-        if (previous) void session.release();
+        if (previous && next !== previous) void this.release(next);
         throw error;
       }
       this.current = next;
-      if (previous) void (await previous.session).release();
+      if (previous && next !== previous) {
+        previous.superseded = true;
+        void this.release(previous);
+      }
     });
   }
 
   /** Score documents, keeping their metadata on the calling thread. */
-  public override async rerank(input: RerankerInput, config: RerankerRequestConfig): Promise<RerankerOutput> {
+  public override rerank(input: RerankerInput, config: RerankerRequestConfig): Promise<RerankerOutput> {
     if (!this.runInWorker) return super.rerank(input, config);
+    const call = this.score(input, config);
+    if (this.current) this.track(this.current, call);
+    return call;
+  }
+
+  private async score(input: RerankerInput, config: RerankerRequestConfig): Promise<RerankerOutput> {
     const started = performance.now();
     const timeoutMs = config.timeoutMs ?? this.config.defaultTimeoutMs;
-    config.signal?.throwIfAborted();
-    if (timeoutMs !== undefined && timeoutMs <= 0) throw localRerankTimeout();
+    const remaining = (): number | undefined => {
+      config.signal?.throwIfAborted();
+      if (timeoutMs === undefined) return undefined;
+      const remainingMs = timeoutMs - (performance.now() - started);
+      if (remainingMs <= 0) throw localRerankTimeout();
+      return remainingMs;
+    };
+    remaining();
     const modelId = config.modelId || this.config.defaultModelId!;
-    const current = this.current ??= { modelId, session: this.acquire(modelId) };
-    const session = await waitForLocalRerankSession(current.session, timeoutMs, config.signal);
-    const result = await session.rerank(
-      { query: input.query, texts: input.documents.map(({ content }) => content), topN: config.topN },
-      this.maxQueuedPasses,
-      timeoutMs === undefined ? undefined : timeoutMs - (performance.now() - started),
-      config.signal,
-    );
+    const current = this.current ??= this.lease(modelId);
+    const scoreInHost = (workerUnavailable = false): Promise<RerankerOutput> => {
+      const remainingMs = remaining();
+      if (current.superseded) throw new LocalRerankWorkerError('worker_unavailable');
+      let abandoned: unknown;
+      const work = (async () => {
+        const host = await this.initializeInHost(current, workerUnavailable);
+        if (abandoned !== undefined) throw abandoned;
+        remaining();
+        const output = await host.rerank(input, config);
+        remaining();
+        if (output.diagnostics) output.diagnostics.latencyMs = Math.round(performance.now() - started);
+        return output;
+      })();
+      this.track(current, work);
+      return waitForLocalRerank(work, remainingMs, config.signal).catch((error: unknown) => {
+        abandoned = error;
+        throw error;
+      });
+    };
+    if (current.host) return scoreInHost();
+    const session = await waitForLocalRerank(current.session, remaining(), config.signal);
+    if (!session) return scoreInHost();
+    let result;
+    try {
+      result = await session.rerank(
+        { query: input.query, texts: input.documents.map(({ content }) => content), topN: config.topN },
+        this.maxQueuedPasses,
+        remaining(),
+        config.signal,
+      );
+    } catch (error) {
+      if (!(error instanceof LocalRerankWorkerError) || error.reason !== 'worker_unavailable') throw error;
+      return scoreInHost(true);
+    }
     return {
       results: result.scores.map(({ index, relevanceScore }) => {
         const { id, content, originalScore, metadata } = input.documents[index];
@@ -981,7 +1038,7 @@ export class LocalCrossEncoderReranker extends LocalCrossEncoderSession {
     return this.change(async () => {
       const current = this.current;
       this.current = undefined;
-      if (current) await (await current.session).release();
+      if (current) await this.release(current);
     });
   }
 
@@ -991,7 +1048,38 @@ export class LocalCrossEncoderReranker extends LocalCrossEncoderSession {
     return run;
   }
 
-  private async acquire(modelId: string): Promise<LocalRerankWorkerClient> {
+  private lease(modelId: string): LocalRerankLease {
+    return { modelId, session: this.acquire(modelId), calls: new Set() };
+  }
+
+  private track(lease: LocalRerankLease, call: Promise<RerankerOutput>): void {
+    lease.calls.add(call);
+    const finished = () => { lease.calls.delete(call); };
+    void call.then(finished, finished);
+  }
+
+  private async release(lease: LocalRerankLease): Promise<void> {
+    // A call waiting for the worker may start a host load before it settles.
+    while (lease.calls.size) await Promise.allSettled(lease.calls);
+    try {
+      await (await lease.session)?.release();
+    } finally {
+      await lease.host?.dispose();
+    }
+  }
+
+  private async initializeInHost(lease: LocalRerankLease, workerUnavailable = false): Promise<LocalCrossEncoderSession> {
+    // A host load only changes the model on its own lease.
+    const host = lease.host ??= new LocalCrossEncoderSession(this.config);
+    await host.initialize(lease.modelId);
+    if (workerUnavailable && !warnedWorkerUnavailable) {
+      warnedWorkerUnavailable = true;
+      createLogger('rag.reranking.local').warn('Local reranker worker unavailable; scoring in the host process');
+    }
+    return host;
+  }
+
+  private async acquire(modelId: string): Promise<LocalRerankWorkerClient | undefined> {
     const {
       providerId, revision, device, maxSequenceLength, batchSize, cacheDir, localFilesOnly,
       modelFileName, dtype, intraOpNumThreads, interOpNumThreads, pieceMaxChars,
@@ -999,6 +1087,10 @@ export class LocalCrossEncoderReranker extends LocalCrossEncoderSession {
     // Keep the host's Transformers.js cache and offline settings. The model
     // itself is loaded by the worker, which has its own module globals.
     const transformers = await importOptional(TRANSFORMERS).catch(() => importOptional(TRANSFORMERS_V2)).catch(() => undefined);
+    if (transformers?.env?.useCustomCache === true) {
+      // Cache objects and their methods belong to the host's runtime.
+      return undefined;
+    }
     const cacheSettings: LocalRerankCacheSettings = {};
     for (const setting of CACHE_SETTINGS) {
       const value: unknown = transformers?.env?.[setting];

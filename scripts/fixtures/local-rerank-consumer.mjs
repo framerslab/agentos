@@ -254,3 +254,129 @@ test('recall loads the L12 model’s named 8-bit file with an unset dtype', asyn
     await reranker.dispose();
   }
 });
+
+
+test('a recall replacement with the same model reuses the loaded worker', async () => {
+  const model = 'fixture/replacement';
+  const settings = { kind: 'local', model, revision: 'fixture' };
+  const first = new RecallReranker(settings);
+  const replacement = new RecallReranker({ ...settings, timeoutMs: 2500 });
+  try {
+    first.start();
+    await first.ready();
+    replacement.start();
+    const disposed = first.dispose();
+    await replacement.ready();
+    assert.equal((await replacement.rerank('query', documents('short'))).record.provider, 'local');
+    await disposed;
+    assert.equal(loadLog(model).length, 1, 'the replacement must keep the loaded model');
+  } finally {
+    await Promise.all([first.dispose(), replacement.dispose()]);
+  }
+});
+
+test('local recall uses the host custom cache when remote models are disabled', async () => {
+  const model = 'fixture/custom-cache';
+  const { env } = await import('./node_modules/@framers/agentos/node_modules/@huggingface/transformers/index.mjs');
+  const saved = { allowRemoteModels: env.allowRemoteModels, useCustomCache: env.useCustomCache, customCache: env.customCache };
+  let cacheReads = 0;
+  Object.assign(env, {
+    allowRemoteModels: false,
+    useCustomCache: true,
+    customCache: { async match() { cacheReads += 1; return new Response('fixture'); } },
+  });
+  const recall = new RecallReranker({ kind: 'local', model, revision: 'fixture' });
+  try {
+    recall.start();
+    await recall.ready();
+    assert.equal((await recall.rerank('query', documents('short'))).record.provider, 'local');
+    assert.equal(cacheReads, 1);
+    assert.equal(loadLog(model)[0].pid, process.pid);
+  } finally {
+    await recall.dispose();
+    Object.assign(env, saved);
+  }
+});
+
+test('a cold rerank finishes before disposal and keeps its worker shared', async () => {
+  const modelId = 'fixture/dispose-race';
+  const create = () => new LocalCrossEncoderReranker({ providerId: 'local', defaultModelId: modelId });
+  const first = create();
+  const second = create();
+  const third = create();
+  const events = [];
+  const scored = first.rerank(
+    { query: 'query', documents: documents('short') },
+    { providerId: 'local', modelId, timeoutMs: 3500 },
+  ).then((output) => {
+    events.push('scored');
+    return output;
+  });
+  const disposed = first.dispose().then(() => events.push('disposed'));
+  try {
+    await Promise.all([scored, disposed, second.initialize()]);
+    await third.initialize();
+    assert.deepEqual((await scored).results.map(({ id }) => id), ['second', 'first']);
+    assert.deepEqual(events, ['scored', 'disposed']);
+    assert.equal(loadLog(modelId).length, 1, 'all three providers must reuse one model load');
+  } finally {
+    await Promise.all([first.dispose(), second.dispose(), third.dispose()]);
+  }
+});
+
+test('the unpacked package scores in process when the worker entry is missing', async () => {
+  const modelId = 'fixture/missing-worker';
+  const loadedId = 'fixture/retained-worker';
+  const worker = new URL('./node_modules/@framers/agentos/dist/cognition/rag/reranking/providers/localRerankWorker.js', import.meta.url);
+  const loaded = new LocalCrossEncoderReranker({ providerId: 'local', defaultModelId: loadedId });
+  const provider = new LocalCrossEncoderReranker({ providerId: 'local', defaultModelId: modelId });
+  const run = (content) => provider.rerank(
+    { query: 'query', documents: documents(content) },
+    { providerId: 'local', modelId, timeoutMs: 2500 },
+  );
+  try {
+    await loaded.initialize();
+    rmSync(worker);
+    const result = await run('short');
+    assert.deepEqual(result.results.map(({ id }) => id), ['second', 'first']);
+    assert.equal(loadLog(modelId)[0].pid, process.pid);
+
+    const release = hold('host-inference');
+    const scored = run('hold-host');
+    const disposed = provider.dispose();
+    try {
+      assert.equal(await Promise.race([disposed.then(() => 'disposed'), delay(50, 'pending')]), 'pending');
+    } finally {
+      release();
+      await Promise.all([scored, disposed]);
+    }
+
+    await assert.rejects(loaded.initialize('fixture/replacement-refused'), /fixture host replacement failed/);
+    const retained = await loaded.rerank(
+      { query: 'query', documents: documents('short') },
+      { providerId: 'local', modelId: loadedId, timeoutMs: 2500 },
+    );
+    assert.deepEqual(retained.results.map(({ id }) => id), ['second', 'first']);
+    const loads = loadLog(loadedId);
+    assert.equal(loads.length, 1, 'a failed host replacement must keep the worker model');
+    assert.notEqual(loads[0].pid, process.pid);
+
+    const blockedId = 'fixture/blocked-host-load';
+    const blocked = new LocalCrossEncoderReranker({ providerId: 'local', defaultModelId: blockedId });
+    const releaseLoad = hold('host-load');
+    const outcome = blocked.rerank(
+      { query: 'query', documents: documents('expired') },
+      { providerId: 'local', modelId: blockedId, timeoutMs: 100 },
+    ).then(() => 'scored', (error) => error.name);
+    try {
+      assert.equal(await Promise.race([outcome, delay(500, 'pending')]), 'TimeoutError');
+    } finally {
+      releaseLoad();
+      await outcome;
+      await blocked.dispose();
+    }
+    assert.equal(existsSync(`${process.env.RERANK_LOADS}.expired`), false, 'an expired host request must not score after loading');
+  } finally {
+    await Promise.all([provider.dispose(), loaded.dispose()]);
+  }
+});

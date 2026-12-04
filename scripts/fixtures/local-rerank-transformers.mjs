@@ -33,12 +33,23 @@ export const AutoTokenizer = {
 };
 export const AutoModelForSequenceClassification = {
   async from_pretrained(modelId, options) {
+    if (modelId === 'fixture/replacement-refused') throw new Error('fixture host replacement failed');
+    if (modelId === 'fixture/blocked-host-load') {
+      while (existsSync(`${fixture}.host-load`)) await delay(10);
+    }
+    if (modelId === 'fixture/custom-cache') {
+      const cached = env.useCustomCache && await env.customCache?.match(modelId);
+      if (!cached || env.allowRemoteModels !== false) throw new Error('fixture model requires the offline custom cache');
+    }
     const { model_file_name: modelFileName, dtype, session_options: sessionOptions } = options;
     appendFileSync(fixture, JSON.stringify({ modelId, pid: process.pid, modelFileName, dtype, sessionOptions }) + '\n');
     const stuckLoad = `${fixture}.load`;
     while (holdModel && existsSync(stuckLoad)) await delay(10);
-    return (documents) => {
+    return async (documents) => {
       if (documents.includes('expired')) appendFileSync(`${fixture}.expired`, 'started\n');
+      if (documents.includes('hold-host')) {
+        while (existsSync(`${fixture}.host-inference`)) await delay(10);
+      }
       if (documents.includes('slow')) {
         // An ONNX forward pass can occupy its JavaScript thread without yielding.
         const buffer = new Int32Array(new SharedArrayBuffer(4));
