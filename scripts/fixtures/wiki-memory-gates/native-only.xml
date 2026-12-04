@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<testsuites name="vitest tests" tests="3" failures="0" errors="0">
+  <testsuite name="native-only" tests="3" failures="0" errors="0" skipped="0">
+    <testcase classname="native-only" name="[B3 native] a" time="0.001"></testcase>
+    <testcase classname="native-only" name="[B5 native] b" time="0.001"></testcase>
+    <testcase classname="native-only" name="[B6 native] c" time="0.001"></testcase>
+  </testsuite>
+</testsuites>

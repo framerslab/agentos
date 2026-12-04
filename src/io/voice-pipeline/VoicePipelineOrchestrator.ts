@@ -1294,7 +1294,7 @@ export class VoicePipelineOrchestrator extends EventEmitter {
           open.holding = true;
           // A transport that plays the audio itself discards what its track held at the pause (a speaking
           // LiveKitStreamTransport's publisher does): which of the reply's words were heard is not known from here.
-          if (typeof parts.transport.waitForPlayout === 'function' && this._currentReply.audioSent) this._currentReply.discarded = true;
+          if (!parts.transport.playbackUnavailableReason && typeof parts.transport.waitForPlayout === 'function' && this._currentReply.audioSent) this._currentReply.discarded = true;
           this._watchSend(() => parts.transport.sendControl({ type: 'barge_in', action }));
           this._bargedIn(open, action);
         }
@@ -1517,7 +1517,7 @@ export class VoicePipelineOrchestrator extends EventEmitter {
     };
     let playout: Promise<void> | undefined;
     try {
-      playout = parts.transport.waitForPlayout?.(wait.signal);
+      if (!parts.transport.playbackUnavailableReason) playout = parts.transport.waitForPlayout?.(wait.signal);
     } catch (err) {
       playout = Promise.reject(err);
     }
@@ -1730,7 +1730,7 @@ export class VoicePipelineOrchestrator extends EventEmitter {
     // A track published as the session starts has its subscriber before the first reply plays. Not waited for: a
     // failure fails the first reply's send, which reports it.
     const playback = transport as Partial<IPlaybackTransport>;
-    if (typeof playback.readyForPlayback === 'function') {
+    if (!transport.playbackUnavailableReason && typeof playback.readyForPlayback === 'function') {
       try {
         void Promise.resolve(playback.readyForPlayback()).catch(() => {});
       } catch {
@@ -2872,6 +2872,7 @@ class CallPipelineRuntime extends EventEmitter implements VoicePipelineSession {
     if (!Number.isFinite(abortGraceMs) || abortGraceMs < 0) throw new Error('invalid call profile');
     this.abortGraceMs = abortGraceMs;
     const playback = transport as Partial<IPlaybackTransport>;
+    if (playback.playbackUnavailableReason) throw new Error(playback.playbackUnavailableReason);
     if (!playback.waitForPlayback || !playback.clearPlayback) throw new Error('acknowledged playback required');
   }
 
@@ -2995,12 +2996,33 @@ class CallPipelineRuntime extends EventEmitter implements VoicePipelineSession {
   async start(): Promise<void> {
     this.watch(this.profile.vadSession, 'vad');
     this.watch(this.profile.audioEndpointDetector, 'endpoint');
-    this.transport.on('error', () => this.fail('transport_failure', 'transport'));
+    const playback = this.transport as IPlaybackTransport;
+    let ready = !playback.readyForPlayback;
+    let failedDuringReadiness = false;
+    this.transport.on('error', () => {
+      if (!ready) failedDuringReadiness = true;
+      else this.fail('transport_failure', 'transport');
+    });
     this.transport.on('close', () => {
+      // The readiness barrier reports startup failure before closing the call.
+      if (!ready) { failedDuringReadiness = true; return; }
       if (this.current === 'closed') return;
       if (this.profile.managerOwned) this.fail('transport_failure', 'transport');
       else void this.close('transport_closed').catch(() => this.profile.onFailure('cleanup_incomplete'));
     });
+    try {
+      await playback.readyForPlayback?.();
+      if (failedDuringReadiness) throw new Error('transport closed during playback setup');
+      ready = true;
+    } catch (error) {
+      this.fail('transport_failure', 'transport');
+      await this.close('transport_failure');
+      throw error;
+    }
+    if (this.stopping) {
+      await this.close();
+      throw new Error('session closed during start');
+    }
     try {
       const stt = await this.sttProvider.startSession({ language: this.config.language, providerOptions: this.config.sttOptions, call: this.identity });
       this.watch(stt, 'stt');
