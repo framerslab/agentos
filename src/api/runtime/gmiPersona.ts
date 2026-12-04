@@ -106,7 +106,7 @@ export function agentStableIdOf(opts: Partial<AgentOptions>, soul: LoadedSoul | 
  *
  * @param soul - The soul loaded from `opts.soul`, or `null` for none.
  */
-function basePrompt(
+export function basePrompt(
   opts: AgentOptions,
   leaveOutPersonality: boolean,
   soul: LoadedSoul | null,

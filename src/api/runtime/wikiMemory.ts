@@ -71,6 +71,8 @@ import { shareRouteObserver } from './routeObserver.js';
 import type { embeddingRouteOf, openAgentMemoryBrain } from './agentCognitiveMemory.js';
 import { soulLog } from '../../cognition/substrate/personas/soulLog.js';
 import type { AgentOSUsageLedgerOptions } from './usageLedger.js';
+import { shareWikiPrompt } from './wikiPrompt.js';
+import { shareRecallCatalog } from './memoryDataBlock.js';
 
 /** One of a deletion's four parts, as its report lists it. */
 type DeletionPart = ForgetMemoryReport['parts'][number];
@@ -1358,8 +1360,11 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
       // Two reads, each of one key, by equality: the turn's own subject, and the operator's pages. Nothing a caller
       // passes widens them. A turn with no subject, one whose id no key can be built from, and one whose account
       // keeps no memory (or whose policy hook failed) read the operator's pages alone.
+      const budget = options?.tokenBudget ?? DEFAULT_MEMORY_TOKEN_BUDGET;
+      if (budget <= 0) return null;
       const context = options?.context;
       const subject = context ? turnSubjectOf(context) : undefined;
+      let catalog: Awaited<ReturnType<AttachMemoryWikiResult['catalogFor']>> | undefined;
       // A forgotten subject is recalled nothing: neither their memory nor the operator's pages.
       if (subject && (await forgotten.isForgotten(subject))) return null;
       // A turn that names its time recalls at it: each row's access is recorded then, and its age measured from it.
@@ -1377,6 +1382,7 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
         if (scopeId !== undefined) {
           const policy = await turnPolicyOf(context, subject, scopeId, 'recall');
           if (policy !== 'failed' && policy.longTerm !== 'off') {
+            if (!mindRecalls) catalog = await catalogFor(subject);
             // On a session turn the soul's mind recalls what it filed itself: the provider reads the rest of the key.
             // A one-shot call, which the mind does not serve, reads the key whole.
             const side = mindRecalls && context.call === 'session' ? { filedBy: 'soul' as const } : {};
@@ -1391,6 +1397,7 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
           }
         }
       }
+      if (!mindRecalls && catalog === undefined) catalog = await catalogFor();
       const shared = await memory.recall(text, { scope: 'conversation', scopeId: operatorKey, limit: RECALL_LIMIT, ...recallAt });
       // Best match first across the two reads; a score that is not a number ranks last.
       const rank = (score: number): number => (Number.isFinite(score) ? score : 0);
@@ -1416,9 +1423,22 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
           };
         }),
       );
-      const kept = fitRecallLines(lines, options?.tokenBudget ?? DEFAULT_MEMORY_TOKEN_BUDGET);
-      if (kept.length === 0) return null;
-      return {
+      const entries = catalog ? [...catalog.operator, ...catalog.own] : [];
+      const catalogEntries: typeof entries = [];
+      let remaining = budget;
+      for (const { id, summary } of entries) {
+        const entry = { id, summary: onOneLine(summary) };
+        const cost = estimateTokens(JSON.stringify(entry));
+        if (cost > remaining) break;
+        remaining -= cost;
+        catalogEntries.push(entry);
+      }
+      if (catalogEntries.length < entries.length) {
+        memoryLog.warn('memory.wiki_catalog_truncated', { count: entries.length - catalogEntries.length });
+      }
+      const kept = fitRecallLines(lines, remaining);
+      if (kept.length === 0 && catalogEntries.length === 0) return null;
+      const result = {
         contextText: kept.map((line) => `${line.prefix}${line.content}`).join('\n'),
         // The same lines as records, with trace ids for the host. A line whose label was dropped keeps no label fields.
         items: kept.map((line) => ({
@@ -1429,6 +1449,8 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
           text: line.content,
         })),
       };
+      shareRecallCatalog(result, catalogEntries);
+      return result;
     },
   };
 
@@ -1677,7 +1699,8 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
 
   const chunker = new SemanticChunker();
   const priorTools = rest.tools;
-  const { tools: augmentedTools, store: operatorPages, storeFor: pagesOf } = await closingOnThrow(() => store.attach({
+  const { tools: augmentedTools, store: operatorPages, storeFor: pagesOf, catalogFor, operatorIndex } =
+    await closingOnThrow(() => store.attach({
     agentId,
     llm,
     chunk: (t) => chunker.chunk(t).map((c) => ({ text: c.text })),
@@ -1726,6 +1749,7 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
       memoryProvider: provider,
       tools,
     };
+    shareWikiPrompt(agentOptions, { recallCatalog: !mindRecalls, readOperatorIndex: operatorIndex });
     /**
      * The embedding the GMI runtime's cognitive memory was built with, as its build told it; noted again at each call, so
      * a write of it that failed is tried again without resolving the default provider again.

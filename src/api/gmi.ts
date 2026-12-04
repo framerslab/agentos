@@ -63,7 +63,8 @@ import { withMembers } from './runtime/withMembers.js';
 import { LAUNCH_AGENCY_TOOL_NAME, MIN_LAUNCH_TOKENS, resolveLaunchLimits, type AgencyLaunchFrame, type CallerTurnContext, type ToolCallHook } from './runtime/agencyLaunch/types.js';
 import { createGmiLaunchTool } from './runtime/agencyLaunch/gmiLaunchTool.js';
 import { resolveCognition, type ResolvedCognition } from './runtime/gmiCognition.js';
-import { agentStableIdOf, personaFromAgentOptions, stablePersonaIdOf } from './runtime/gmiPersona.js';
+import { agentStableIdOf, basePrompt, personaFromAgentOptions, stablePersonaIdOf } from './runtime/gmiPersona.js';
+import { shareWikiPrompt, wikiPromptOf } from './runtime/wikiPrompt.js';
 import { memoryHookContextOf, namedSessionUser, sessionTurnTimeOf } from './runtime/memorySubject.js';
 import { warnSoulBesideSystemBlocks, withOneSoulWarning } from './runtime/soulLoadWarning.js';
 import { soulLog } from '../cognition/substrate/personas/soulLog.js';
@@ -819,6 +820,20 @@ export function gmi(opts: GmiOptions): GmiHandle {
     return { persona, lightPersona, promptEngine, utilityAI, tools: orchestrator };
   });
 
+  const wikiPrompt = wikiPromptOf(opts);
+  const refreshWikiPrompt = async (s: Shared): Promise<void> => {
+    if (!wikiPrompt || wikiPrompt.recallCatalog || opts.systemBlocks) return;
+    const index = await wikiPrompt.readOperatorIndex();
+    if (wikiPrompt.operatorIndex === index) return;
+    wikiPrompt.operatorIndex = index;
+    const render = (persona: IPersonaDefinition, profile: ResolvedCognition) => {
+      const hasTraits = Object.keys(persona.personalityTraits ?? {}).length > 0;
+      persona.baseSystemPrompt = basePrompt(opts, profile.learning !== undefined || hasTraits, soul);
+    };
+    render(s.persona, cognition);
+    render(s.lightPersona, lightCognition);
+  };
+
   /**
    * One cognitive memory for the sessions that use it, built on first use.
    * `close()` hands back the build it kept, if any; a build asked for after
@@ -1232,13 +1247,17 @@ export function gmi(opts: GmiOptions): GmiHandle {
       // generate() and stream() keep no history and run the light profile whatever the agent's.
       gmiFor: async () => {
         const s = await shared.get();
+        await refreshWikiPrompt(s);
         // A call whose model's `provider:` prefix names another provider does not inherit the agent's.
         const callProvider =
           extra?.provider ??
           (extra?.model && opts.provider && modelNamesAnotherProvider(opts.provider, extra.model) ? undefined : opts.provider);
-        const persona = extra && (extra.model || extra.provider)
-          ? personaFromAgentOptions({ ...opts, model: extra.model ?? opts.model, provider: callProvider }, lightCognition, tools, soul)
-          : s.lightPersona;
+        let persona = s.lightPersona;
+        if (extra && (extra.model || extra.provider)) {
+          const callOptions = { ...opts, model: extra.model ?? opts.model, provider: callProvider };
+          if (wikiPrompt) shareWikiPrompt(callOptions, wikiPrompt);
+          persona = personaFromAgentOptions(callOptions, lightCognition, tools, soul);
+        }
         // A call has no user of its own, so no learner; with learning on its GMI sends the personality section.
         const learner = await learnerSessionFor(callId, persona.id, undefined);
         try {
@@ -1424,6 +1443,7 @@ export function gmi(opts: GmiOptions): GmiHandle {
       const gmiFor = (closedAtCall: boolean) => async (): Promise<GmiForTurn> => {
         if (closedAtCall) throw new Error(`gmi(): session '${sessionId}' is closed; agent.session('${sessionId}') opens a new one.`);
         const memoryScope = turnMemoryScope(await memoryScopeIdOf());
+        if (!seat && wikiPrompt && !wikiPrompt.recallCatalog) await refreshWikiPrompt(await shared.get());
         if (!history) return { ...forOneTurn(await buildSessionGmi(`gmi-${memoryScope.sessionId}-${randomUUID()}`)), memoryScope };
         ownBuilt = await own.get();
         if (forgetOwed) {

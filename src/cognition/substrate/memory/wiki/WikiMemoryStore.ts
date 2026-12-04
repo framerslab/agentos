@@ -3,14 +3,16 @@ import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { readFileOutsideLinks } from '../../../../core/utils/linkFreeWrite.js';
+import { WikiMemoryError } from '../../../../api/runtime/wikiMemoryError.js';
 import { CONVERSATION_SCOPE, conversationScopeKey } from '../../../memory/retrieval/store/conversationScopeKey.js';
 import { originOfPage, pageOriginOf, parsePage, serializePage, renderCatalog } from './WikiPageCodec.js';
 import { isWikiPageId, resolveWikiPagePath } from './WikiPageId.js';
-import { migratedBlockOf, withMigratedText } from './migrateMemoryMd.js';
+import { MIGRATED_END_MARKER, MIGRATED_START_MARKER, migratedBlockOf, withMigratedText } from './wikiCatalogText.js';
 import type { WikiPage, WikiPageOrigin, WikiPageStorePort, MetaIndex, IndexResult } from './types.js';
 
 /** The `keyVersion` of a `.meta/index.json` whose pages' chunks are filed under the operator's conversation key. */
 const META_KEY_VERSION = 'c1';
+const MIGRATED_PAGE_ID = 'operator/memory-md';
 
 /** One entry of a folder's listing: its name, and whether it is a folder. `fs.Dirent` has this shape. */
 export interface WikiFolderEntry {
@@ -159,6 +161,7 @@ export interface WikiMemoryStoreOptions {
   memoryDir: string;
   port: MemoryIndexPort;
   agentId: string;
+  managedCompilation?: boolean;
 }
 
 /**
@@ -171,11 +174,13 @@ export class WikiMemoryStore implements WikiPageStorePort {
   private readonly memoryDir: string;
   private readonly port: MemoryIndexPort;
   private readonly agentId: string;
+  private readonly managedCompilation: boolean;
 
   constructor(opts: WikiMemoryStoreOptions) {
     this.memoryDir = opts.memoryDir;
     this.port = opts.port;
     this.agentId = opts.agentId;
+    this.managedCompilation = opts.managedCompilation === true;
   }
 
   /**
@@ -196,7 +201,35 @@ export class WikiMemoryStore implements WikiPageStorePort {
       const page = await this.readPage(id);
       if (page) pages.push(page);
     }
+    if (this.managedCompilation) {
+      const migrated = await this.migratedPage();
+      if (migrated) pages.push(migrated);
+    }
     return pages;
+  }
+
+  /** Refuses a file at the ID used for the read-only view of migrated notes. */
+  async checkManagedPageIds(): Promise<void> {
+    if (!this.managedCompilation) return;
+    try {
+      await fs.lstat(this.pagePath(MIGRATED_PAGE_ID));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+      throw error;
+    }
+    throw new WikiMemoryError('WIKI_STORE_INVALID', 'The managed wiki reserves operator/memory-md for migrated notes');
+  }
+
+  private async migratedPage(): Promise<WikiPage | null> {
+    await this.checkManagedPageIds();
+    const index = await readFileOutsideLinks(this.memoryDir, 'index.md');
+    const block = index !== null && typeof index === 'object' ? migratedBlockOf(index.text) : null;
+    if (!block) return null;
+    const body = block.slice(MIGRATED_START_MARKER.length, -MIGRATED_END_MARKER.length).trim();
+    return {
+      id: MIGRATED_PAGE_ID, type: 'concept', summary: 'Operator notes from MEMORY.md',
+      body, updated: '', sources: [], links: [], origin: 'operator',
+    };
   }
 
   /**
@@ -205,6 +238,7 @@ export class WikiMemoryStore implements WikiPageStorePort {
    * @throws InvalidWikiPageIdError when the id is refused (see `isWikiPageId`); nothing is read.
    */
   async readPage(id: string): Promise<WikiPage | null> {
+    if (this.managedCompilation && id === MIGRATED_PAGE_ID) return this.migratedPage();
     const file = this.pagePath(id);
     try {
       const raw = await fs.readFile(file, 'utf8');
@@ -221,6 +255,9 @@ export class WikiMemoryStore implements WikiPageStorePort {
    * @throws InvalidWikiPageIdError when the page's id is refused (see `isWikiPageId`); nothing is written.
    */
   async writePage(page: WikiPage): Promise<void> {
+    if (this.managedCompilation && page.id === MIGRATED_PAGE_ID) {
+      throw new WikiMemoryError('WIKI_STORE_INVALID', 'The migrated operator notes are read-only');
+    }
     const file = this.pagePath(page.id);
     await fs.mkdir(path.dirname(file), { recursive: true });
     await fs.writeFile(file, serializePage(page));
@@ -298,6 +335,7 @@ export class WikiMemoryStore implements WikiPageStorePort {
    * @throws InvalidWikiPageIdError when the id is refused (see `isWikiPageId`); nothing is deleted.
    */
   async deletePage(id: string): Promise<boolean> {
+    if (this.managedCompilation && id === MIGRATED_PAGE_ID) return false;
     const file = this.pagePath(id);
     let hadFile = true;
     try {
@@ -353,7 +391,18 @@ export class WikiMemoryStore implements WikiPageStorePort {
    * the chunks its entries name, which no turn of this agent reads, are deleted.
    */
   async index(opts?: { force?: boolean }): Promise<IndexResult> {
-    const pages = (await this.load()).filter((page) => originOfPage(page) === 'operator');
+    return this.indexPages(await this.load(), opts?.force);
+  }
+
+  /** Reads one view of the folder and updates the chunks from the same page contents. */
+  async refreshForRead(): Promise<WikiPage[]> {
+    const pages = await this.load();
+    await this.indexPages(pages);
+    return pages;
+  }
+
+  private async indexPages(snapshot: WikiPage[], force = false): Promise<IndexResult> {
+    const pages = snapshot.filter((page) => originOfPage(page) === 'operator');
     const { meta, stale } = await this.currentMeta();
     const result: IndexResult = { indexed: [], skipped: [], removed: [] };
     if (stale.length > 0) {
@@ -364,7 +413,7 @@ export class WikiMemoryStore implements WikiPageStorePort {
     for (const page of pages) {
       const hash = createHash('sha256').update(page.body).digest('hex');
       const prior = meta.pages[page.id];
-      if (!opts?.force && prior && prior.hash === hash) {
+      if (!force && prior && prior.hash === hash) {
         result.skipped.push(page.id);
         continue;
       }

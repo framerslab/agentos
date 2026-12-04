@@ -289,10 +289,10 @@ describe.each(RUNTIMES)('with %s', (_name, runtime) => {
         // What the user said is folded into that user's page, which is a row of the store and in no catalog.
         const user = conversationScopeKey('aria-1', { kind: 'user', id: 'u1' });
         await a.memory!.remember(said, { type: 'episodic', scope: 'conversation', scopeId: user });
-        expect((await a.memory!.compileWiki()).pagesWritten).toEqual(['concepts/notes']);
+        expect((await a.memory!.compileWiki()).pagesWritten).toEqual(['log/' + new Date().toISOString().slice(0, 10)]);
         await new Promise((resolve) => setTimeout(resolve, 5));
         await a.memory!.remember('Johnny likes oolong too', { type: 'episodic', scope: 'conversation', scopeId: user });
-        expect((await a.memory!.compileWiki()).pagesWritten).toEqual(['concepts/notes']);
+        expect((await a.memory!.compileWiki()).pagesWritten).toEqual(['log/' + new Date().toISOString().slice(0, 10)]);
       } finally {
         await a.close();
       }

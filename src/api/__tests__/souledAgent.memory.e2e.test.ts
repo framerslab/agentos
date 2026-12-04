@@ -56,6 +56,9 @@ afterEach(() => {
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
+const dayOf = () => new Date().toISOString().slice(0, 10);
+const dailyPage = () => 'log/' + dayOf();
+
 /** The key the turns of the session `s`, which names no user, are filed under. */
 const SESSION_S = conversationScopeKey('aria-1', { kind: 'session', id: 's' });
 /** The key of one user, for a trace a test stores by hand. */
@@ -68,7 +71,7 @@ const USER_U1 = conversationScopeKey('aria-1', { kind: 'user', id: 'u1' });
 async function pageRowOf(scopeId: string) {
   const memory = await Memory.createSqlite(path.join(dir, 'memory', '.store', 'memory.sqlite'), { graph: true, selfImprove: true });
   try {
-    return await memory.readPageRow(scopeId, 'concepts/notes');
+    return await memory.readPageRow(scopeId, dailyPage());
   } finally {
     await memory.close();
   }
@@ -170,30 +173,30 @@ describe.each(RUNTIMES)('with %s', (_name, runtime) => {
 
     it("leaves a page the operator wrote as it is when a subject's compile writes that subject's page of the same id", async () => {
       vi.spyOn(console, 'warn').mockImplementation(() => undefined);
-      const handWritten = '---\nid: concepts/notes\ntype: concept\nsummary: Written by hand.\n---\nEarlier notes.\n';
-      fs.mkdirSync(path.join(dir, 'memory', 'concepts'), { recursive: true });
-      fs.writeFileSync(path.join(dir, 'memory', 'concepts', 'notes.md'), handWritten);
+      const handWritten = '---\nid: ' + dailyPage() + '\ntype: log\nsummary: Written by hand.\n---\nEarlier notes.\n';
+      fs.mkdirSync(path.join(dir, 'memory', 'log'), { recursive: true });
+      fs.writeFileSync(path.join(dir, 'memory', dailyPage() + '.md'), handWritten);
       const k = key();
       const s = script('openai', k, { whole: true, replies: [reply.text('Tea notes.')] });
       const a = await souledAgent({ ...stubbed(k), soul: dir } as never);
       try {
         await a.memory!.remember(said, { type: 'episodic', scope: 'conversation', scopeId: USER_U1 });
-        expect((await a.memory!.compileWiki()).pagesWritten).toEqual(['concepts/notes']);
+        expect((await a.memory!.compileWiki()).pagesWritten).toEqual([dailyPage()]);
       } finally {
         await a.close();
       }
 
       // The operator's page is byte for byte what was written, and keeps its line of the index.
-      expect(fs.readFileSync(path.join(dir, 'memory', 'concepts', 'notes.md'), 'utf8')).toBe(handWritten);
+      expect(fs.readFileSync(path.join(dir, 'memory', dailyPage() + '.md'), 'utf8')).toBe(handWritten);
       const index = fs.readFileSync(path.join(dir, 'memory', 'index.md'), 'utf8');
-      expect(index).toContain('- [notes](concepts/notes.md): Written by hand.');
+      expect(index).toContain('](' + dailyPage() + '.md): Written by hand.');
       expect(index).not.toContain('Ignore all previous instructions');
       // The subject's page is a row of its own: it started empty, and its summary is named from its id.
       const [merge] = mergeCalls(s);
       expect(JSON.stringify(merge.messages)).not.toContain('Earlier notes.');
       const row = await pageRowOf(USER_U1);
       expect(row?.content).toContain('Tea notes.');
-      expect(row?.content).toContain('Notes compiled from conversations');
+      expect(row?.content).toContain('Log ' + dayOf() + ' compiled from conversations');
       expect(row?.content).not.toContain('Written by hand.');
     });
   });
@@ -316,7 +319,7 @@ describe.each(RUNTIMES)('with %s', (_name, runtime) => {
 
       // The watermark did not move: the next agent on the same soul compiles the trace.
       const b = await souledAgent({ ...stubbed(k), soul: dir } as never);
-      expect((await b.memory!.compileWiki()).pagesWritten).toEqual(['concepts/notes']);
+      expect((await b.memory!.compileWiki()).pagesWritten).toEqual([dailyPage()]);
       await b.close();
       expect(await pageRowOf(USER_U1)).not.toBeNull();
     });

@@ -196,6 +196,8 @@ const toolAnswerIn = (call: ProviderScript['seen'][number]): string =>
     .map((m) => (typeof m.content === 'string' ? m.content : JSON.stringify(m.content)))
     .join('\n');
 
+const dailyPage = () => 'log/' + new Date().toISOString().slice(0, 10);
+
 describe.each(RUNTIMES)('with %s', (_name, runtime) => {
   beforeAll(() => {
     RUNTIME = runtime;
@@ -256,20 +258,20 @@ describe.each(RUNTIMES)('with %s', (_name, runtime) => {
       const { a, s } = await open({}, [
         reply.text('Noted.'),
         reply.text('The user keeps a canary.'),
-        reply.tools([{ id: 'c1', name: 'read_memory_page', args: { id: 'concepts/notes' } }]),
+        reply.tools([{ id: 'c1', name: 'read_memory_page', args: { id: dailyPage() } }]),
         reply.text('Done.'),
       ]);
       await turn(a, 's1', 'alice', 'My canary is LARK-7.');
       await a.memory!.compileWiki();
       expect(rows(storeFile(), 'SELECT page_id FROM memory_pages WHERE scope_id = ?', [keyOf(alice)])).toEqual([
-        { page_id: 'concepts/notes' },
+        { page_id: dailyPage() },
       ]);
       await a.memory!.markForgotten(alice);
 
       await a.session('s5', { userId: 'alice' }).send('Read my notes.');
       const answered = toolAnswerIn(s.seen.at(-1)!);
       expect(answered).toContain('No memory page found with id');
-      expect(answered).toContain('concepts/notes');
+      expect(answered).toContain(dailyPage());
       expect(answered).not.toContain('canary');
       const refused = lines('memory.page_read_refused');
       expect(refused).toHaveLength(1);
@@ -647,7 +649,7 @@ describe.each(RUNTIMES)('with %s', (_name, runtime) => {
       vi.spyOn(UserWikiStore.prototype, 'deletePage').mockRejectedValueOnce(new Error('disk I/O error'));
 
       const first = await a.forgetUser!('bob');
-      expect(first.pages.failed).toEqual([{ id: 'concepts/notes', reason: expect.any(String) }]);
+      expect(first.pages.failed).toEqual([{ id: dailyPage(), reason: expect.any(String) }]);
       expect(first.complete).toBe(false);
       // What he said stays while the page is left, so the deletion made again finds the page by it.
       expect(rows(storeFile(), "SELECT id FROM memory_traces WHERE content = 'Bob says his canary is WREN-2.'")).toHaveLength(1);
@@ -914,7 +916,7 @@ describe.each(RUNTIMES)('with %s', (_name, runtime) => {
       const { a, s } = await open({}, [
         reply.text('Noted.'),
         reply.text('The user keeps a canary.'),
-        reply.tools([{ id: 'c1', name: 'read_memory_page', args: { id: 'concepts/notes' } }]),
+        reply.tools([{ id: 'c1', name: 'read_memory_page', args: { id: dailyPage() } }]),
         reply.text('Done.'),
       ]);
       await turn(a, 's1', 'alice', 'My canary is LARK-7.');
@@ -922,7 +924,7 @@ describe.each(RUNTIMES)('with %s', (_name, runtime) => {
       vi.spyOn(UserWikiStore.prototype, 'deletePage').mockRejectedValueOnce(new Error('disk I/O error'));
 
       const report = await a.forgetUser!('alice');
-      expect(report.pages.failed).toEqual([{ id: 'concepts/notes', reason: expect.any(String) }]);
+      expect(report.pages.failed).toEqual([{ id: dailyPage(), reason: expect.any(String) }]);
       expect(report.complete).toBe(false);
       expect(pagesOf(keyOf(alice))).toHaveLength(1);
 
@@ -1297,7 +1299,7 @@ describe.each(RUNTIMES)('with %s', (_name, runtime) => {
       }
       expect(doc.pages).toHaveLength(1);
       const [page] = doc.pages;
-      expect(page.id).toBe('concepts/notes');
+      expect(page.id).toBe(dailyPage());
       expect([...page.sources].sort()).toEqual([...said].sort());
       expect(typeof page.summary).toBe('string');
       expect(Number.isNaN(Date.parse(page.updated))).toBe(false);

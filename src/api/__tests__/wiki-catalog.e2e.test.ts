@@ -102,8 +102,12 @@ describe('the wiki page catalog', () => {
     for (let i = 0; i < 8; i += 1) operatorPage('notes/topic-' + i, 'Reference notes for one topic');
     const { agent, calls } = await open({ runtime: 'legacy', compile: false, memoryProviderOptions: { tokenBudget: 85 } });
     await agent.session('first-session', { userId: 'subject-1' }).send('Hello.');
-    const text = JSON.stringify(calls.seen[0].messages);
-    const shown = new Set(text.match(/notes\/topic-[0-7]/g) ?? []);
+    const recall = calls.seen[0].messages.find(({ content }) =>
+      typeof content === 'string' && content.startsWith('<memory_recall>'))?.content as string;
+    const { catalog } = JSON.parse(recall.slice('<memory_recall>'.length, -'</memory_recall>'.length)) as {
+      catalog: Array<{ id: string; summary: string }>;
+    };
+    const shown = new Set(catalog.map(({ id }) => id));
     expect(shown.size).toBeGreaterThan(0);
     expect(shown.size).toBeLessThan(8);
     expect(events.filter(({ event }) => event === 'memory.wiki_catalog_truncated')).toEqual([
@@ -149,6 +153,7 @@ describe('daily wiki pages', () => {
     const session = agent.session('first-session', { userId: 'subject-1' });
     await session.send('Yesterday’s fixture.', { at: dayOne });
     await session.send('Today’s fixture.', { at: dayTwo });
+    await vi.waitFor(async () => expect(await agent.memory!.countScope('conversation', scopeOf('subject-1'))).toBeGreaterThanOrEqual(4));
 
     await agent.memory!.compileWiki();
     const own = await agent.memory!.listPageRows(scopeOf('subject-1'));
@@ -166,6 +171,9 @@ describe('daily wiki pages', () => {
     });
     await agent.session('first-session', { userId: 'subject-1' }).send('First subject.', { at: dayTwo });
     await agent.session('second-session', { userId: 'subject-2' }).send('Second subject.', { at: dayTwo });
+    for (const id of ['subject-1', 'subject-2']) {
+      await vi.waitFor(async () => expect(await agent.memory!.countScope('conversation', scopeOf(id))).toBeGreaterThanOrEqual(2));
+    }
     await agent.memory!.compileWiki();
     for (const id of ['subject-1', 'subject-2']) {
       const pages = await agent.memory!.listPageRows(scopeOf(id));
@@ -184,11 +192,11 @@ describe('daily wiki pages', () => {
 
   it('merges one daily page in each batch when a day has more than 500 traces', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });
-    vi.setSystemTime(dayTwo);
+    vi.setSystemTime(dayTwo + 1_000);
     const { agent, calls } = await open({ runtime: 'legacy' }, [reply.text('First batch.'), reply.text('Second batch.')]);
     for (let i = 0; i < 501; i += 1) {
       await agent.memory!.remember('Fixture trace ' + i, {
-        scope: 'conversation', scopeId: scopeOf('subject-1'), type: 'episodic',
+        scope: 'conversation', scopeId: scopeOf('subject-1'), type: 'episodic', createdAt: dayTwo + i,
       });
     }
     await agent.memory!.compileWiki();

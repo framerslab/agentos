@@ -78,15 +78,16 @@ describe('attachMemoryWiki', () => {
       const { storeFor } = await attachMemoryWiki({ memory, memoryDir, agentId, llm: async () => 'merged body', chunk: (t) => [{ text: t }] });
       await memory.remember('Johnny likes green tea', { type: 'episodic', scope: 'conversation', scopeId: subject });
 
+      const day = 'log/' + new Date().toISOString().slice(0, 10);
       const before = Date.now();
       await memory.compileWiki();
       const after = Date.now();
 
       // The page is the subject's own: a row of the store, read through the store of the subject's scope.
-      const page = await storeFor(subject).readPage('concepts/notes');
+      const page = await storeFor(subject).readPage(day);
       expect(page?.body.trim()).toBe('merged body');
       expect(fs.existsSync(path.join(memoryDir, 'concepts', 'notes.md'))).toBe(false);
-      const row = await memory.readPageRow(subject, 'concepts/notes');
+      const row = await memory.readPageRow(subject, day);
       const updated = /^updated: ['"]?([^'"\n]+)['"]?$/m.exec(row!.content)?.[1];
       expect(updated).toBeDefined();
       const at = Date.parse(updated!);

@@ -35,7 +35,7 @@ import type { SessionHistoryBuffer, SessionTurnWriter } from '../sessionHistory.
 import type { SessionTranscriptMessage } from '../sessionTranscript.js';
 import type { AgentMemoryProvider, AgentOptions, MemoryHookContext } from '../agent.js';
 import { recallForTurn } from './memoryProviderHooks.js';
-import { memoryItemsOf, renderMemoryRecallBlock, shownMemoryRecallItems, type MemoryRecallItem } from './memoryDataBlock.js';
+import { memoryItemsOf, recallCatalogOf, renderMemoryRecallBlock, shownMemoryRecallItems, type MemoryRecallItem } from './memoryDataBlock.js';
 import type { AgentOSUsageLedgerOptions } from './usageLedger.js';
 import type { LateAttemptUsage } from './completionGateway.js';
 import { costOfUsageUSD, type SpendBudget } from './spendBudget.js';
@@ -634,7 +634,8 @@ export async function* runGmiTurn(
       }), turn.abortSignal);
     }
     const items = memoryItemsOf(recalled);
-    const memoryContext = items.length > 0 ? renderMemoryRecallBlock(items) : undefined;
+    const catalog = recallCatalogOf(recalled);
+    const memoryContext = items.length > 0 || catalog.length > 0 ? renderMemoryRecallBlock(items, catalog) : undefined;
     // A fallback hop replaces the failed hop's items. Each finished step keeps the items its serving hop was sent.
     let providerShownInStep: MemoryRecallItem[] = [];
     const providerShownInTurn = new Set<MemoryRecallItem>();
