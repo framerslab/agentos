@@ -248,7 +248,8 @@ async function leaseBorrowed(adapter: StorageAdapter, input: WikiStoreInput): Pr
   // After the refusals, which write nothing: a sql.js adapter saves its whole image after any statement.
   await ensureSecureDelete(adapter);
   serializeTransactionsOn(adapter);
-  return leaseViews({ adapter, key: keyOf(adapter), file: resource?.file, users: 0, closing: false }, input);
+  // Two native connections to one file are one physical store: they share its key, and with it one write barrier.
+  return leaseViews({ adapter, key: resource?.key ?? keyOf(adapter), file: resource?.file, users: 0, closing: false }, input);
 }
 
 async function leaseOwned(dbPath: string, input: WikiStoreInput): Promise<WikiStoreLease> {

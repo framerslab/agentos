@@ -418,13 +418,20 @@ describe('the write barrier of a SQLite store', () => {
   });
 
   it(gateTitle('B6', 'two leases of one store share its barrier, and another store never shares its lock'), async () => {
-    const { adapter } = await sqlite();
+    const { adapter, file } = await sqlite();
     const one = await lease(adapter, 'wiki-1');
     const two = await lease(adapter, 'wiki-2');
     expect(two.key).toBe(one.key);
     const { adapter: otherAdapter } = await sqlite('other.sqlite');
     const other = await lease(otherAdapter);
     expect(other.key).not.toBe(one.key);
+    if (PASS === 'native') {
+      // A second native connection to the same file is the same store: its lease shares the key, and the barrier.
+      const secondHandle = await resolveStorageAdapter({ filePath: file, priority: ['better-sqlite3'], quiet: true });
+      adapters.push(secondHandle);
+      assertBackend(secondHandle);
+      expect((await lease(secondHandle)).key).toBe(one.key);
+    }
 
     let open!: () => void;
     const gate = new Promise<void>((resolve) => {
