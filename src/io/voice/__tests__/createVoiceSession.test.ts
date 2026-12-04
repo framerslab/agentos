@@ -561,19 +561,43 @@ describe('createVoiceSession', () => {
   });
 
   it('only finalizes text that playout can vouch for', async () => {
+    vi.useFakeTimers();
+    FakeAudioSource.created.length = 0;
     const f = fixture();
-    const transport = Object.assign(new EventEmitter(), {
-      id: 'failed-playout', state: 'open' as const, sendAudio: vi.fn(async () => {}),
-      sendControl: vi.fn(async () => {}), close: vi.fn(),
-      waitForPlayout: async () => { throw new Error('Fixture receipt timed out'); },
-    }) satisfies IStreamTransport;
+    const room = new FakeRoom();
+    room.join('listener', PARTICIPANT_KIND_STANDARD);
+    vi.spyOn(f.tts, 'flush').mockImplementationOnce(async () => {
+      for (const [segmentId, text, start, end] of [['first', 'menu', 0, 4], ['second', ' later', 4, 10]] as const) {
+        f.tts.emit('audio', {
+          audio: Buffer.alloc(640), format: 'pcm', durationMs: 20, sampleRate: 16000, text,
+          textBoundary: { segmentId, start, end, text, final: true },
+        });
+      }
+      f.tts.emit('flush_complete');
+    });
     try {
-      const session = await createVoiceSession({ ...f.config, transport: { kind: 'transport', transport } });
+      const session = await createVoiceSession({
+        ...f.config, transport: { kind: 'livekit', room, playout: 'participant' },
+        importer: async () => ({ ...fakeRtc(), ...fakePublishingRtc() }),
+      });
       try {
-        await session.say('menu');
-        expect(transport.sendControl).toHaveBeenCalledWith(expect.objectContaining({ type: 'agent_done', text: '' }));
+        const prompt = session.say('menu later');
+        const audio = () => room.sentOn('agentos.voice').map(({ text }) => JSON.parse(text)).filter(message => message.type === 'audio');
+        await vi.waitFor(() => expect(capturedSamples()).toBeGreaterThan(0));
+        const { generation, sequence, sampleRate, samples } = audio()[0];
+        const receipt = JSON.stringify({ type: 'playback', generation, sequence, sampleRate, playedSamples: samples });
+        room.textHandlers.get('agentos.voice')!({
+          readAll: async () => receipt,
+          async *[Symbol.asyncIterator]() { yield receipt; },
+        }, { identity: 'listener' });
+        FakeAudioSource.created[0]!.playOut();
+        await vi.waitFor(() => expect(audio()).toHaveLength(2));
+        await vi.advanceTimersByTimeAsync(5500);
+        await prompt;
+        const finals = room.sentOn('lk.transcription').filter(message => message.attributes?.['lk.transcription_final'] === 'true');
+        expect(finals.map(({ text }) => text)).toEqual(['menu']);
       } finally { await session.close(); }
-    } finally { f.unregister(); }
+    } finally { f.unregister(); vi.useRealTimers(); }
   });
 
   it('opens an injected WebRTC peer and runs an audio turn on the created channels', async () => {

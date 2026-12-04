@@ -58,10 +58,11 @@ export class ParticipantPlayoutTransport extends LiveKitStreamTransport {
   }
 
   /** Waits for the last queued packet and its acknowledgement. */
-  override async waitForPlayout(): Promise<void> {
+  override async waitForPlayout(signal?: AbortSignal): Promise<void> {
     await this.tail;
     if (this.failed) {
       this.failed = false;
+      if (!signal?.aborted) this.markPlayoutFailed();
       throw new Error('Room playback did not finish');
     }
   }

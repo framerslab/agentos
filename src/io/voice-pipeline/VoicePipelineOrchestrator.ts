@@ -1583,10 +1583,10 @@ export class VoicePipelineOrchestrator extends EventEmitter {
    */
   private _replyDone(parts: ReplyParts): void {
     const reply = this._currentReply;
+    this._watchSend(() => parts.transport.sendControl({ type: 'agent_done', text: reply.discarded ? '' : this.text, durationMs: this.playedMs }));
     // A reply whose playout wait failed, or that a pause held on a transport that discards what its track held, joins as
     // a cut one does: which of its words were heard is not known.
     const heard = !reply.playoutFailed && !reply.discarded;
-    this._watchSend(() => parts.transport.sendControl({ type: 'agent_done', text: heard ? this.text : '', durationMs: this.playedMs }));
     if (this.text) this.events.emit('conversation_item_added', { item: { role: 'assistant', text: this.text, playedText: heard ? this.text : '', interrupted: !heard }, createdAt: Date.now() });
     // A listener may have stopped the session.
     if (this.current !== 'speaking') return;

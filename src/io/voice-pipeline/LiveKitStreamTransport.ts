@@ -699,6 +699,11 @@ export class LiveKitStreamTransport extends EventEmitter implements IPlaybackTra
     try { await this.publisher?.waitForPlayout(signal); } catch (error) { if (line && !signal?.aborted) line.playoutFailed = true; throw error; }
     if (line && this.publisher?.playout !== 'participant') this.acknowledge(line, sent);
   }
+
+  /** Keeps the active reply's transcription at the prefix the participant acknowledged. */
+  protected markPlayoutFailed(): void {
+    if (this.agentLine) this.agentLine.playoutFailed = true;
+  }
   /**
    * Discards only this physical path's queued output; a closed path must finish native cleanup. The clear cuts the
    * reply: the agent's line ends with the text proven played.
