@@ -33,7 +33,6 @@ import { ITool } from '../tools/ITool'; // Corrected import path
 import { VisionInputData, AudioInputData } from '../../cognition/substrate/IGMI';
 import { ConversationMessage as Message } from '../conversation/ConversationMessage'; // Corrected import: Used alias
 import { ChatMessage } from './providers/IProvider'; // Standardized ChatMessage from IProvider
-import type { MemoryRecallLayout } from '../../cognition/memory/core/config';
 
 /**
  * Represents different types of contextual prompt elements that can be dynamically
@@ -174,26 +173,17 @@ export interface PromptComponents {
   /**
    * The turn's cognitive memory block, set by the GMI: the text of the rendering the serving model's budget allows.
    * PromptEngine counts it into the prompt's tokens and never summarises or truncates it; when the prompt must be
-   * reduced, only `retrievedContext` is. After the budget step it is placed before `retrievedContext`, joined to it
-   * with `\n\n---\n\n` (as the first entry, with `source: 'cognitive_memory'`, when `retrievedContext` is a list).
+   * reduced, only `retrievedContext` is. With `assembledMemoryContext` the built-in chat templates send the block in
+   * a framed user message immediately before the current user message. Other builds receive the block at the front
+   * of `retrievedContext`.
    * The GMI sets it only on an engine whose `acceptsMemoryContextText` is true; on any other it joins the block in
    * front of `retrievedContext`.
    */
   memoryContextText?: string;
   /**
-   * Where the `openai_chat` template puts `memoryContextText` (`memory.recall.layout`, which the GMI passes on when the
-   * engine's `acceptsMemoryLayout` is true). Unset or `'note'`: in the application note of the newest user message, as
-   * described above. `'split'`: that note, holding the block alone, as a user message of its own just before the newest
-   * user message. `'records'` and `'records-dated'`: the block between `<memory>` and `</memory>` in a user message of
-   * its own just before the newest user message. Under the last three, a host's note and the other retrieved context
-   * stay in the newest user message's note, and the block is counted as it is sent. The `anthropic_messages` and
-   * `generic_completion` templates send the block in the note alone and refuse any other layout.
-   */
-  memoryLayout?: MemoryRecallLayout;
-  /**
    * The host's note for this reply (`AgentOSInput.applicationNote`), set by the GMI on each request of the turn. The
-   * templates send it first in the application note of the newest user message, before the memory block and the other
-   * retrieved context, joined to them with `\n\n---\n\n`. PromptEngine counts it into the prompt's tokens with the
+   * templates send it first in the application note of the newest user message, before the other
+   * retrieved context, joined to it with `\n\n---\n\n`. PromptEngine counts it into the prompt's tokens with the
    * user's message, never into the retrieved context's share, and never summarises, truncates or drops it. An engine
    * that does not read it sends no host note.
    */
@@ -210,7 +200,7 @@ export interface PromptComponents {
    * nothing.
    */
   reservedTokens?: number;
-  /** Assembled cognitive memory context (personality-affected, token-budgeted). Not read by PromptEngine: the GMI passes its text as `memoryContextText`. */
+  /** Assembled cognitive memory context (personality-affected, token-budgeted). The GMI passes its rendered text as `memoryContextText`. */
   assembledMemoryContext?: import('../../cognition/memory/core/types.js').AssembledMemoryContext;
   /** Task-specific data or parameters that need to be included in the prompt. */
   taskSpecificData?: Record<string, unknown>;
@@ -588,14 +578,6 @@ export interface IPromptEngine {
    * sends the block.
    */
   readonly acceptsMemoryContextText?: boolean;
-
-  /**
-   * True when the engine reads `PromptComponents.memoryLayout` and places the memory block by it, as PromptEngine
-   * does. A GMI whose memory sets `recall.layout` to anything but `'note'` refuses an engine without this flag and
-   * `acceptsMemoryContextText` at initialization, since such an engine would send the block in the application note
-   * whatever the layout said. `estimateFixedPromptTokens` counts the memory message's wrapper under that layout.
-   */
-  readonly acceptsMemoryLayout?: boolean;
 
   /**
    * Initializes the PromptEngine with its configuration and an optional utility AI service.

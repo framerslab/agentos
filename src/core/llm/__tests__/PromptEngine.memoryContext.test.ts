@@ -7,7 +7,8 @@
  */
 import { beforeEach, describe, expect, it } from 'vitest';
 
-import { PromptEngine } from '../PromptEngine';
+import { APPLICATION_NOTE_FRAME, PromptEngine } from '../PromptEngine';
+import { DEFAULT_BUDGET_ALLOCATION } from '../../../cognition/memory/core/config';
 import type { ModelTargetInfo, PromptExecutionContext } from '../IPromptEngine';
 
 const baseModelInfo: ModelTargetInfo = {
@@ -47,6 +48,12 @@ const SMALL: ModelTargetInfo = { ...baseModelInfo, maxContextTokens: 4000, optim
 const MEMORY =
   '## How To Use Your Memories\nUse them.\n\n## Relevant Memories\n' +
   Array.from({ length: 12 }, (_, i) => `- [episodic] The island ferry leaves pier ${i + 3} at ${6 + i}:15.`).join('\n');
+const assembledMemoryContext = {
+  contextText: MEMORY,
+  tokensUsed: Math.ceil(MEMORY.length / 4),
+  allocation: DEFAULT_BUDGET_ALLOCATION,
+  includedMemoryIds: [],
+};
 const RAG_SHORT = 'Source A: the ferry timetable changes on the first of the month.';
 const RAG_LONG = Array.from(
   { length: 200 },
@@ -106,6 +113,36 @@ describe('PromptEngine memoryContextText', () => {
     const joined = await build({ ...base, retrievedContext: MEMORY }, baseModelInfo);
     expect(JSON.stringify(split.prompt)).toBe(JSON.stringify(joined.prompt));
     expect(contextTokens(split)).toMatchObject({ otherBefore: 0, otherAfter: 0 });
+  });
+
+  it('puts framed memory before the user message, with other context still attached to the question', async () => {
+    const result = await build({ ...base, memoryContextText: MEMORY, assembledMemoryContext, retrievedContext: RAG_SHORT }, baseModelInfo);
+    expect(result.prompt).toEqual([
+      { role: 'system', content: 'Base instructions' },
+      { role: 'user', content: `${APPLICATION_NOTE_FRAME}\n${MEMORY}` },
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: `${APPLICATION_NOTE_FRAME}\n${RAG_SHORT}` },
+          { type: 'text', text: base.userInput },
+        ],
+      },
+    ]);
+    expect(result.wasTruncatedOrSummarized).toBe(false);
+    expect(contextTokens(result).otherAfter).toBe(contextTokens(result).otherBefore);
+    expect(contextTokens(result).memory).toBeGreaterThan(0);
+  });
+
+  it('charges the memory frame and its additional message overhead to the prompt', async () => {
+    const withMemory = await build({ ...base, memoryContextText: MEMORY, assembledMemoryContext }, baseModelInfo);
+    const withoutMemory = await build(base, baseModelInfo);
+    const memoryTextTokens = await engine.estimateTokenCount(`${APPLICATION_NOTE_FRAME}\n${MEMORY}`, baseModelInfo.modelId);
+    const tokensWithoutMemory = withoutMemory.modificationDetails?.originalEstimatedTokenCount;
+    expect(tokensWithoutMemory).toBeTypeOf('number');
+    expect(withMemory.modificationDetails?.originalEstimatedTokenCount).toBe(
+      (tokensWithoutMemory ?? 0) + memoryTextTokens + 5,
+    );
+    expect(contextTokens(withMemory)).toMatchObject({ otherBefore: 0, otherAfter: 0 });
   });
 
   it('over the retrieved-context share, the memory text is unchanged and first and only the other context is reduced', async () => {
