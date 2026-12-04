@@ -73,6 +73,8 @@ export interface TTSProviderFailoverEvent {
 
 /** Health, replay and explicit selection controls. */
 export interface StreamingTTSChainOptions {
+  /** When false, discard a reply that emitted audio before switching providers for the next reply. */
+  allowReplayAfterAudio?: boolean;
   /** Skips providers it reports unavailable; failed openings and failed sessions are recorded to it. */
   breaker?: CircuitBreaker;
   /** Receives the chain's `provider_selected`, `provider_failed`, `provider_failover` and `provider_unavailable` events. */
@@ -381,6 +383,16 @@ export class StreamingTTSChain implements IStreamingTTS {
     // caller waits on the switch only until then; the switch discards a backup that opens later.
     const ended = waitSignal();
     const untilSwitchEnds = (): Promise<void> => ended.until(() => switching);
+    const cutPartialReply = (): void => {
+      epoch++;
+      tokens = [];
+      characters = 0;
+      emittedAudio = false;
+      const warning = new Error('Partial synthesis was cut before provider failover');
+      warning.name = 'PartialSynthesisError';
+      facade.emit('warning', warning);
+      if (!closed && !cancelled) facade.emit('flush_complete');
+    };
     const finish = (): void => {
       if (closed) return;
       closed = true;
@@ -474,7 +486,7 @@ export class StreamingTTSChain implements IStreamingTTS {
           passOver(new Error('provider closed'));
           return;
         }
-        if (flushed || cancelled) {
+        if ((flushed || cancelled) && this.opts.allowReplayAfterAudio !== false) {
           current = undefined;
           finish();
         } else begin(new Error('provider closed'));
@@ -489,7 +501,8 @@ export class StreamingTTSChain implements IStreamingTTS {
       const failure = VoicePipelineError.classifyError(error, { kind: 'tts', provider: from.providerId });
       const failures = [failure];
       this.opts.breaker?.recordFailure(from.providerId, failure.errorClass);
-      if (this.policy.mode !== 'legacy' && emittedAudio) throw new Error('partial synthesis cannot be replayed');
+      if (emittedAudio && this.opts.allowReplayAfterAudio === false) cutPartialReply();
+      else if (this.policy.mode !== 'legacy' && emittedAudio) throw new Error('partial synthesis cannot be replayed');
       const started = Date.now();
       const old = current;
       current = undefined;
@@ -562,7 +575,8 @@ export class StreamingTTSChain implements IStreamingTTS {
           lost = undefined;
           current = undefined;
           discard(next);
-          if (this.policy.mode !== 'legacy' && emittedAudio) throw new Error('partial synthesis cannot be replayed');
+          if (emittedAudio && this.opts.allowReplayAfterAudio === false) cutPartialReply();
+          else if (this.policy.mode !== 'legacy' && emittedAudio) throw new Error('partial synthesis cannot be replayed');
           continue;
         }
         this.activeProviderId = backup.providerId;

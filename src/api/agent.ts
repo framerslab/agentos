@@ -90,6 +90,7 @@ import type { CognitionConfig, CognitionProfile } from './runtime/gmiCognition.j
 import { gmi } from './gmi.js';
 import { agentStableIdOf } from './runtime/gmiPersona.js';
 import type { VoiceSessionFactory, StartVoiceSession, ManagedVoiceSession } from '../io/voice-platform/VoiceSessionFactory.js';
+import type { VoiceSession, VoiceSessionConfig } from '../io/voice/types.js';
 import type { VoiceAgent } from '../io/voice-platform/contracts/index.js';
 
 /** Who a memory hook serves: filled by the runtime on every call of `getContext` and `observe`. */
@@ -808,8 +809,14 @@ export interface Agent {
   getAvatarBindings(): import('./types').AvatarBindingInputs & Record<string, unknown>;
   /** Inject game-specific binding overrides (healthBand, combatMode, etc.). */
   setAvatarBindingOverrides(overrides: Record<string, unknown>): void;
-  /** Prepares the configured scoped voice call; present only with voice.session. */
+  /** Prepares the configured scoped voice call when given a voice.session factory. */
   voiceSession?(request: Omit<StartVoiceSession, 'agent'>): Promise<ManagedVoiceSession>;
+}
+
+/** Agent with voice enabled for a host-supplied transport. */
+export interface AgentWithVoiceSession extends Omit<Agent, 'voiceSession'> {
+  /** Opens a voice session using this agent for the conversation. */
+  voiceSession(request: Omit<VoiceSessionConfig, 'agent'>): Promise<VoiceSession>;
 }
 
 function mergeUsageLedgerOptions(
@@ -1225,7 +1232,10 @@ async function generateWithValidation(
  *
  * @category Core
  */
-export function agent(opts: AgentOptions): Agent {
+export function agent(opts: AgentOptions & { runtime?: 'legacy'; voice: { enabled: true; session?: undefined } }): AgentWithVoiceSession;
+/** Creates an agent, optionally with a configured scoped voice session factory. */
+export function agent(opts: AgentOptions): Agent;
+export function agent(opts: AgentOptions): Agent | AgentWithVoiceSession {
   if (opts.voice?.session) {
     const keys = Object.keys(opts.voice);
     if (opts.runtime === 'gmi' || opts.voice.enabled !== true || keys.some((key) => !['enabled', 'session'].includes(key)) || Object.keys(opts.voice.session).some((key) => !['factory', 'agent'].includes(key))) throw new Error('configured voice fields refused');
@@ -1284,7 +1294,17 @@ export function agent(opts: AgentOptions): Agent {
   // costs a session records from outside AgentOS.
   const agentBudget = asSpendBudget(opts.budget);
   let avatarBindingOverrides: Record<string, unknown> = {};
-  warnOnDeferredLightweightAgentCapabilities(opts.voice?.session ? { ...opts, voice: undefined } : opts);
+  const voiceConfig = opts.voice?.enabled ? { ...opts.voice } : undefined;
+  warnOnDeferredLightweightAgentCapabilities({ ...opts, voice: undefined });
+  if (voiceConfig && !voiceConfig.session) {
+    const unsupported = [
+      ...(voiceConfig.diarization ? ['diarization'] : []),
+      ...(voiceConfig.telephony ? ['telephony'] : []),
+      ...(voiceConfig.endpointing && !['heuristic', 'acoustic', 'stt', 'manual', 'semantic'].includes(voiceConfig.endpointing) ? ['endpointing'] : []),
+      ...(voiceConfig.bargeIn && !['soft-fade', 'hard-cut', 'off', 'disabled'].includes(voiceConfig.bargeIn) ? ['bargeIn'] : []),
+    ];
+    if (unsupported.length) createLogger('api').warn(`Voice session settings not applied: ${unsupported.join(', ')}`);
+  }
 
   /*
    * The cognitive mechanisms run inside a CognitiveMemoryManager, which this
@@ -1964,5 +1984,38 @@ export function agent(opts: AgentOptions): Agent {
     configurable: true,
   });
 
-  return agentInstance;
+  if (!voiceConfig || voiceConfig.session) return agentInstance;
+  return Object.assign(agentInstance, {
+    async voiceSession(request: Omit<VoiceSessionConfig, 'agent'>): Promise<VoiceSession> {
+      if (voiceConfig.transport === 'telephony' && request.transport.kind !== 'telephony' && request.transport.kind !== 'livekit' && request.transport.kind !== 'transport') {
+        throw new Error('Voice session requires a phone-capable transport');
+      }
+      const { createVoiceSession } = await import('../io/voice/index.js');
+      const { AgentSessionVoiceAdapter } = await import('../io/voice-pipeline/providers/AgentSessionVoiceAdapter.js');
+      const session = agentInstance.session();
+      const turnDetection = voiceConfig.endpointing;
+      const interruption = voiceConfig.bargeIn === 'disabled' ? 'off' : voiceConfig.bargeIn;
+      try {
+        const voice = await createVoiceSession({
+          stt: voiceConfig.stt ? [voiceConfig.stt] : undefined,
+          tts: voiceConfig.tts ? [voiceConfig.tts] : undefined,
+          voice: voiceConfig.ttsVoice,
+          language: voiceConfig.language,
+          ...request,
+          turnHandling: {
+            turnDetection: turnDetection === 'acoustic' || turnDetection === 'stt' || turnDetection === 'manual' || turnDetection === 'semantic'
+              ? turnDetection : 'heuristic',
+            interruption: interruption === 'hard-cut' || interruption === 'off' ? { mode: interruption } : undefined,
+            ...request.turnHandling,
+          },
+          agent: new AgentSessionVoiceAdapter(session),
+        });
+        voice.once('close', () => { void session.close(); });
+        return voice;
+      } catch (error) {
+        await session.close();
+        throw error;
+      }
+    },
+  });
 }

@@ -380,6 +380,11 @@
       "default": "./dist/io/voice-pipeline/index.js",
       "types": "./dist/io/voice-pipeline/index.d.ts"
     },
+    "./io/voice": {
+      "types": "./dist/io/voice/index.d.ts",
+      "import": "./dist/io/voice/index.js",
+      "default": "./dist/io/voice/index.js"
+    },
     "./io/voice-pipeline/browser": {
       "import": "./dist/io/voice-pipeline/browser.js",
       "default": "./dist/io/voice-pipeline/browser.js",

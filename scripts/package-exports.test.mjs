@@ -148,6 +148,12 @@ test('a consumer can select a local streaming provider from the loader entry', a
   assert.equal(result.provider, provider);
 });
 
+test('the voice session entry resolves independently from optional transport peers', async () => {
+  const voice = await import('@framers/agentos/io/voice');
+  assert.equal(typeof voice.createVoiceSession, 'function');
+  assert.equal(typeof voice.registerVoiceProvider, 'function');
+});
+
 test('the learning module resolves at its own subpath, as the emergent module does', async () => {
   assert.deepEqual(pkg.exports['./cognition/learning'], {
     import: './dist/cognition/learning/index.js',
