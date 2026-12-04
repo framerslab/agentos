@@ -171,7 +171,7 @@ describe('local rerank parent transport', () => {
 
   function childProcess() {
     const child = Object.assign(new EventEmitter(), {
-      pid: 123,
+      pid: 123 as number | undefined,
       connected: true,
       exitCode: null as number | null,
       signalCode: null,
@@ -256,6 +256,67 @@ describe('local rerank parent transport', () => {
       resetLoggerFactory();
       await reranker.dispose();
     }
+  });
+
+  it('keeps a newer worker selected when a superseded worker cannot start', async () => {
+    const superseded = childProcess();
+    superseded.pid = undefined;
+    const selected = childProcess();
+    fork.mockReturnValueOnce(superseded);
+    const reranker = await provider();
+    const old = reranker.rerank(input, request);
+    void old.catch(() => undefined);
+    try {
+      await vi.waitFor(() => expect(superseded.send).toHaveBeenCalledOnce());
+      const updating = reranker.initialize('fixture/new-model');
+      await vi.waitFor(() => expect(selected.send).toHaveBeenCalledOnce());
+      selected.emit('message', { kind: 'ready' });
+      await updating;
+
+      superseded.emit('error', new Error('fixture spawn failure'));
+      await expect(old).rejects.toMatchObject({ reason: 'worker_unavailable' });
+      selected.send.mockImplementation(({ id }: { id: number }) => {
+        queueMicrotask(() => selected.emit('message', {
+          kind: 'result', id, value: { scores: [{ index: 0, relevanceScore: 0.4 }] },
+        }));
+      });
+      expect((await reranker.rerank(input, request)).results[0].relevanceScore).toBe(0.4);
+      expect(loadModel).not.toHaveBeenCalled();
+    } finally {
+      selected.exitCode = 0;
+      selected.emit('exit', 0, null);
+      await reranker.dispose();
+    }
+  });
+
+  it.each(['deadline', 'abort'] as const)('honors a caller %s during host model loading', async (stop) => {
+    stat.mockResolvedValue({ isFile: () => false });
+    vi.useFakeTimers();
+    const reranker = await provider();
+    const controller = new AbortController();
+    const inference = vi.fn(() => ({ logits: { dims: [1, 1], data: [4] } }));
+    let releaseLoad!: (model: typeof inference) => void;
+    loadModel.mockReturnValueOnce(new Promise((resolve) => { releaseLoad = resolve; }));
+    const finished = vi.fn();
+    const call = reranker.rerank(input, { ...request, signal: controller.signal, timeoutMs: 2000 })
+      .then(() => finished('scored'), (error: Error) => finished(error.name));
+    const disposed = vi.fn();
+    let close: Promise<unknown> | undefined;
+    try {
+      await vi.waitFor(() => expect(loadModel).toHaveBeenCalledOnce());
+      if (stop === 'abort') controller.abort();
+      else await vi.advanceTimersByTimeAsync(2000);
+      await vi.waitFor(() => expect(finished).toHaveBeenCalledWith(stop === 'abort' ? 'AbortError' : 'TimeoutError'));
+      close = reranker.dispose().then(disposed);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(disposed).not.toHaveBeenCalled();
+    } finally {
+      releaseLoad(inference);
+      await call;
+      await (close ?? reranker.dispose());
+      vi.useRealTimers();
+    }
+    expect(inference).not.toHaveBeenCalled();
   });
 
   it('closes a warm worker after its last owner stays away for the idle grace', async () => {

@@ -886,22 +886,24 @@ interface LocalRerankLease {
   modelId: string;
   session: Promise<LocalRerankWorkerClient | undefined>;
   calls: Set<Promise<RerankerOutput>>;
+  host?: LocalCrossEncoderSession;
+  superseded?: boolean;
 }
 
 let warnedWorkerUnavailable = false;
 
-/** Wait for the shared session without holding an expired request until the import finishes. */
-async function waitForLocalRerankSession(
-  session: Promise<LocalRerankWorkerClient | undefined>,
+/** Stop waiting at the caller's deadline or signal, leaving the underlying work to settle. */
+async function waitForLocalRerank<T>(
+  work: Promise<T>,
   timeoutMs: number | undefined,
   signal?: AbortSignal,
-): Promise<LocalRerankWorkerClient | undefined> {
-  if (timeoutMs === undefined && !signal) return session;
+): Promise<T> {
+  if (timeoutMs === undefined && !signal) return work;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let abort: (() => void) | undefined;
   try {
-    return await new Promise<LocalRerankWorkerClient | undefined>((resolve, reject) => {
-      session.then(resolve, reject);
+    return await new Promise<T>((resolve, reject) => {
+      work.then(resolve, reject);
       abort = () => reject(signal?.reason);
       if (signal?.aborted) {
         abort();
@@ -923,7 +925,6 @@ export class LocalCrossEncoderReranker extends LocalCrossEncoderSession {
   private readonly runInWorker: boolean;
   private readonly maxQueuedPasses: number;
   private current?: LocalRerankLease;
-  private fallback = false;
   private changes: Promise<void> = Promise.resolve();
 
   constructor(config: LocalCrossEncoderConfig) {
@@ -937,7 +938,7 @@ export class LocalCrossEncoderReranker extends LocalCrossEncoderSession {
 
   /** Load a model, sharing the load with other providers using the same model and options. */
   public override async initialize(modelId?: string): Promise<void> {
-    if (!this.runInWorker || this.fallback) return super.initialize(modelId);
+    if (!this.runInWorker) return super.initialize(modelId);
     const target = modelId || this.config.defaultModelId!;
     return this.change(async () => {
       const previous = this.current;
@@ -945,58 +946,75 @@ export class LocalCrossEncoderReranker extends LocalCrossEncoderSession {
       if (!previous) this.current = next;
       try {
         const session = await next.session;
-        if (session) {
+        if (session && !next.host) {
           await session.ready().catch((error: unknown) => {
             if (!(error instanceof LocalRerankWorkerError) || error.reason !== 'worker_unavailable') throw error;
-            return this.initializeInHost(target, true);
+            return this.initializeInHost(next, true);
           });
         } else {
-          await this.initializeInHost(target);
+          await this.initializeInHost(next);
         }
       } catch (error) {
         if (previous && next !== previous) void this.release(next);
         throw error;
       }
       this.current = next;
-      if (previous && next !== previous) void this.release(previous);
+      if (previous && next !== previous) {
+        previous.superseded = true;
+        void this.release(previous);
+      }
     });
   }
 
   /** Score documents, keeping their metadata on the calling thread. */
   public override rerank(input: RerankerInput, config: RerankerRequestConfig): Promise<RerankerOutput> {
     if (!this.runInWorker) return super.rerank(input, config);
-    if (this.fallback) this.current ??= this.lease(config.modelId || this.config.defaultModelId!);
-    const call = this.fallback ? super.rerank(input, config) : this.score(input, config);
-    const lease = this.current;
-    if (lease) {
-      lease.calls.add(call);
-      const finished = () => { lease.calls.delete(call); };
-      void call.then(finished, finished);
-    }
+    const call = this.score(input, config);
+    if (this.current) this.track(this.current, call);
     return call;
   }
 
   private async score(input: RerankerInput, config: RerankerRequestConfig): Promise<RerankerOutput> {
     const started = performance.now();
     const timeoutMs = config.timeoutMs ?? this.config.defaultTimeoutMs;
-    config.signal?.throwIfAborted();
-    if (timeoutMs !== undefined && timeoutMs <= 0) throw localRerankTimeout();
+    const remaining = (): number | undefined => {
+      config.signal?.throwIfAborted();
+      if (timeoutMs === undefined) return undefined;
+      const remainingMs = timeoutMs - (performance.now() - started);
+      if (remainingMs <= 0) throw localRerankTimeout();
+      return remainingMs;
+    };
+    remaining();
     const modelId = config.modelId || this.config.defaultModelId!;
     const current = this.current ??= this.lease(modelId);
-    const session = await waitForLocalRerankSession(current.session, timeoutMs, config.signal);
-    const scoreInHost = async (workerUnavailable = false): Promise<RerankerOutput> => {
-      await this.initializeInHost(current.modelId, workerUnavailable);
-      const output = await super.rerank(input, config);
-      if (output.diagnostics) output.diagnostics.latencyMs = Math.round(performance.now() - started);
-      return output;
+    const scoreInHost = (workerUnavailable = false): Promise<RerankerOutput> => {
+      const remainingMs = remaining();
+      if (current.superseded) throw new LocalRerankWorkerError('worker_unavailable');
+      let abandoned: unknown;
+      const work = (async () => {
+        const host = await this.initializeInHost(current, workerUnavailable);
+        if (abandoned !== undefined) throw abandoned;
+        remaining();
+        const output = await host.rerank(input, config);
+        remaining();
+        if (output.diagnostics) output.diagnostics.latencyMs = Math.round(performance.now() - started);
+        return output;
+      })();
+      this.track(current, work);
+      return waitForLocalRerank(work, remainingMs, config.signal).catch((error: unknown) => {
+        abandoned = error;
+        throw error;
+      });
     };
+    if (current.host) return scoreInHost();
+    const session = await waitForLocalRerank(current.session, remaining(), config.signal);
     if (!session) return scoreInHost();
     let result;
     try {
       result = await session.rerank(
         { query: input.query, texts: input.documents.map(({ content }) => content), topN: config.topN },
         this.maxQueuedPasses,
-        timeoutMs === undefined ? undefined : timeoutMs - (performance.now() - started),
+        remaining(),
         config.signal,
       );
     } catch (error) {
@@ -1022,7 +1040,6 @@ export class LocalCrossEncoderReranker extends LocalCrossEncoderSession {
       const current = this.current;
       this.current = undefined;
       if (current) await this.release(current);
-      if (this.fallback) await super.dispose();
     });
   }
 
@@ -1033,23 +1050,34 @@ export class LocalCrossEncoderReranker extends LocalCrossEncoderSession {
   }
 
   private lease(modelId: string): LocalRerankLease {
-    const session = this.fallback ? Promise.resolve(undefined) : this.acquire(modelId);
-    return { modelId, session, calls: new Set() };
+    return { modelId, session: this.acquire(modelId), calls: new Set() };
+  }
+
+  private track(lease: LocalRerankLease, call: Promise<RerankerOutput>): void {
+    lease.calls.add(call);
+    const finished = () => { lease.calls.delete(call); };
+    void call.then(finished, finished);
   }
 
   private async release(lease: LocalRerankLease): Promise<void> {
-    await Promise.allSettled(lease.calls);
-    await (await lease.session)?.release();
+    // A call waiting for the worker may start a host load before it settles.
+    while (lease.calls.size) await Promise.allSettled(lease.calls);
+    try {
+      await (await lease.session)?.release();
+    } finally {
+      await lease.host?.dispose();
+    }
   }
 
-  private async initializeInHost(modelId: string, workerUnavailable = false): Promise<void> {
-    // Keep any existing worker model available until the host model is loaded.
-    await super.initialize(modelId);
-    this.fallback = true;
+  private async initializeInHost(lease: LocalRerankLease, workerUnavailable = false): Promise<LocalCrossEncoderSession> {
+    // A host load only changes the model on its own lease.
+    const host = lease.host ??= new LocalCrossEncoderSession(this.config);
+    await host.initialize(lease.modelId);
     if (workerUnavailable && !warnedWorkerUnavailable) {
       warnedWorkerUnavailable = true;
       createLogger('rag.reranking.local').warn('Local reranker worker unavailable; scoring in the host process');
     }
+    return host;
   }
 
   private async acquire(modelId: string): Promise<LocalRerankWorkerClient | undefined> {
