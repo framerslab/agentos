@@ -29,29 +29,32 @@ export class InMemoryTelephonyCallStore implements ITelephonyCallStore {
   }
 }
 function tablePrefix(prefix: string): string { if (!/^[a-z][a-z0-9_]{0,39}$/.test(prefix)) throw new Error('invalid carrier table prefix'); return prefix; }
-/** PostgreSQL DDL; an account uses its own configured namespace and never a browser-selected prefix. */
+/** SQLite and PostgreSQL DDL for one configured account namespace. */
 export function telephonyCallStoreDdl(prefix = 'telephony'): string {
   const p = tablePrefix(prefix);
   return `CREATE TABLE IF NOT EXISTS ${p}_anchors (provider TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS ${p}_calls (provider TEXT NOT NULL, call_id TEXT NOT NULL, record_json TEXT NOT NULL, PRIMARY KEY (provider, call_id));
 CREATE TABLE IF NOT EXISTS ${p}_aliases (provider TEXT NOT NULL, alias TEXT NOT NULL, call_id TEXT NOT NULL, PRIMARY KEY (provider, alias));`;
 }
-/** PostgreSQL state and alias store; transaction callbacks contain no external side effects. */
+/** SQL state and alias store; transaction callbacks contain no external side effects. */
 export class SqlTelephonyCallStore implements ITelephonyCallStore {
   private readonly prefix: string;
-  /** Uses the host's existing PostgreSQL adapter and an already migrated account namespace. */
+  /** Uses the host's SQLite or PostgreSQL adapter and an already migrated account namespace. */
   constructor(private readonly db: StorageAdapter, prefix = 'telephony') {
     this.prefix = tablePrefix(prefix);
     if (this.prefix === 'telephony') {
       contentSafeConsole.warn('SqlTelephonyCallStore uses the default table prefix. Set a prefix to separate its tables.');
     }
   }
-  /** The anchor serializes first-row creation, alias binding, state and event-id commits across clients. */
+  /** Serializes provider state and alias changes inside a single adapter transaction. */
   async withProvider<T>(provider: VoiceProviderName, work: (tx: TelephonyCallTransaction) => Promise<T>): Promise<T> {
     identifier(provider); const p = this.prefix;
     return this.db.transaction(async (db) => {
       await db.run(`INSERT INTO ${p}_anchors (provider) VALUES (?) ON CONFLICT (provider) DO NOTHING`, [provider]);
-      await db.get(`SELECT provider FROM ${p}_anchors WHERE provider = ? FOR UPDATE`, [provider]);
+      // SQLite takes its write lock on the insert. PostgreSQL locks the provider row.
+      if (this.db.kind.includes('postgres')) {
+        await db.get(`SELECT provider FROM ${p}_anchors WHERE provider = ? FOR UPDATE`, [provider]);
+      }
       const get = async (id: string): Promise<CallRecord | undefined> => {
         const row = await db.get<{ record_json: string }>(`SELECT record_json FROM ${p}_calls WHERE provider = ? AND call_id = ?`, [provider, id]);
         if (!row) return undefined; const call = JSON.parse(row.record_json) as CallRecord; validate(call, provider); return call;
