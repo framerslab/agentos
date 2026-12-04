@@ -1,8 +1,13 @@
-import { ReasoningProviderResolver, type RegisteredReasoningEndpoint, type ReasoningResolverOptions } from '../../src/io/voice-platform/ReasoningProviderResolver.js';
-import { captureVoiceScope, type VoiceScopeContext } from '../../src/io/voice-platform/VoiceScopeContext.js';
-import { VoiceToolRegistry } from '../../src/io/voice-platform/reasoning/tools.js';
-import { ReasoningConfigSchema, type ReasoningConfig } from '../../src/io/voice-platform/contracts/index.js';
-import { CountingAttemptBudget, type IAttemptAuthorizer } from '../../src/safety/runtime/ModelAttemptBudget.js';
+import {
+  ReasoningProviderResolver,
+  VoiceToolRegistry,
+  captureVoiceScope,
+  type RegisteredReasoningEndpoint,
+  type ReasoningResolverOptions,
+  type VoiceScopeContext,
+} from '@framers/agentos/io/voice-platform';
+import { ReasoningConfigSchema, type ReasoningConfig } from '@framers/agentos/io/voice-platform/contracts';
+import { CountingAttemptBudget, type IAttemptAuthorizer } from '@framers/agentos/safety/runtime/ModelAttemptBudget';
 /** Explicit local endpoint registration. The caller supplies the tokenizer and native-stop acknowledgement. */
 export interface LocalEndpointExample extends Omit<ReasoningResolverOptions, 'registry'> {
   scope: VoiceScopeContext; endpoint: RegisteredReasoningEndpoint; limits: ReasoningConfig['attemptLimits'];

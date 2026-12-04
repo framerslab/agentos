@@ -1,5 +1,26 @@
+import { EventEmitter } from 'node:events';
 import { describe, expect, it, vi } from 'vitest';
 import { physicalTransport, transportFixture } from './transportFixtures.js';
+import { TelephonyStreamTransport } from '../../channels/telephony/TelephonyStreamTransport.js';
+import { TwilioMediaStreamParser } from '../../channels/telephony/parsers/TwilioMediaStreamParser.js';
+
+it('refuses legacy phone media before consuming the call credential', async () => {
+  const f = await transportFixture();
+  const credential = await f.grant();
+  const socket = Object.assign(new EventEmitter(), { send() {}, close() {} });
+  const legacy = new TelephonyStreamTransport(socket, new TwilioMediaStreamParser());
+  socket.emit('message', '{"event":"start","streamSid":"s","start":{"callSid":"c"}}');
+  const request = {
+    token: credential.token, origin: f.seed.clientOrigin, transportEpoch: credential.transportEpoch,
+    participantId: f.seed.participantId, transport: 'websocket' as const,
+  };
+  try {
+    await expect(f.binding.reattach({ ...request, physical: legacy })).rejects.toThrow('carrier mode required');
+    expect(f.runtime.state).toBe('idle');
+    await f.binding.reattach({ ...request, physical: physicalTransport().transport });
+    expect(f.runtime.state).toBe('listening');
+  } finally { await f.runtime.stopSession(); }
+});
 
 describe('logical call transport', () => {
   for (const phase of ['recognition', 'reasoning', 'playback'] as const) it(`reattaches during ${phase} with one conversation, unchanged limits and one settlement`, async () => {
