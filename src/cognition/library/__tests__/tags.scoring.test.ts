@@ -333,6 +333,23 @@ describe('the tag suggestion scores', () => {
     expect(suggest({ text }, [], { proposals }).map(({ tag }) => tag)).toEqual(['schedule']);
   });
 
+  it.each([
+    'The release was not, according to Dr. A., approved.',
+    'The release was not... approved.',
+  ])('keeps negation in a narrowed quote from %s', async (sentence) => {
+    const suggest = suggestFrom(await loadEntries(), 'library');
+    const proposal = { label: 'approved', quotes: ['approved'] };
+    const text = `${sentence} The team discussed the schedule and reviewed the budget before the meeting.`;
+    expect(suggest({ text }, [], { proposals: [proposal] })).toEqual([]);
+  });
+
+  it('keeps an affirmative quote after a separate negated sentence', async () => {
+    const suggest = suggestFrom(await loadEntries(), 'library');
+    const text = 'The release was not ready. The team approved the shipping budget after reviewing the numbers.';
+    expect(suggest({ text }, [], { proposals: [{ label: 'approved', quotes: ['approved the shipping budget'] }] })
+      .map(({ tag }) => tag)).toEqual(['approved']);
+  });
+
   it('refuses sensitive new labels and new labels in other languages', async () => {
     const entries = await loadEntries();
     const suggest = suggestFrom(entries, 'library');
