@@ -125,7 +125,7 @@ export class SpeechRuntime {
           '../hearing/providers/DeepgramBatchSTTProvider.js',
           () => import('../hearing/providers/DeepgramBatchSTTProvider.js'),
           ({ DeepgramBatchSTTProvider }) => new DeepgramBatchSTTProvider(options),
-        )));
+        ), 'Deepgram (Batch)'));
         this.registerTtsProvider(lazyTextToSpeechProvider('deepgram-aura', implementation(
           './providers/DeepgramTextToSpeechProvider.js',
           () => import('./providers/DeepgramTextToSpeechProvider.js'),
@@ -150,12 +150,12 @@ export class SpeechRuntime {
           '../hearing/providers/AzureSpeechSTTProvider.js',
           () => import('../hearing/providers/AzureSpeechSTTProvider.js'),
           ({ AzureSpeechSTTProvider }) => new AzureSpeechSTTProvider(options),
-        )));
+        ), 'Azure Speech (STT)'));
         this.registerTtsProvider(lazyTextToSpeechProvider('azure-speech-tts', implementation(
           './providers/AzureSpeechTTSProvider.js',
           () => import('./providers/AzureSpeechTTSProvider.js'),
           ({ AzureSpeechTTSProvider }) => new AzureSpeechTTSProvider(options),
-        ), true));
+        ), true, 'Azure Speech (TTS)'));
       }
 
       const miniMaxApiKey = env['MINIMAX_API_KEY'];

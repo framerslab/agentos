@@ -10,20 +10,20 @@ export function lazyProvider<T>(build: () => Promise<T>): () => Promise<T> {
   });
 }
 
-function metadata(id: string) {
-  const entry = findSpeechProviderCatalogEntry(id);
-  const label = entry?.label ?? id;
-  return { id, displayName: label, getProviderName: () => label, supportsStreaming: entry?.streaming ?? false };
+function metadata(id: string, supportsStreaming: boolean, displayName = findSpeechProviderCatalogEntry(id)?.label ?? id) {
+  return { id, displayName, getProviderName: () => displayName, supportsStreaming };
 }
 
 /** Registers stable batch STT metadata while deferring construction until transcription. */
 export function lazySpeechToTextProvider(
   id: string,
   build: () => Promise<SpeechToTextProvider>,
+  displayName?: string,
 ): SpeechToTextProvider {
   const load = lazyProvider(build);
   return {
-    ...metadata(id),
+    // These built-in STT implementations upload audio for batch transcription.
+    ...metadata(id, false, displayName),
     async transcribe(audio, options) {
       return (await load()).transcribe(audio, options);
     },
@@ -35,10 +35,11 @@ export function lazyTextToSpeechProvider(
   id: string,
   build: () => Promise<TextToSpeechProvider>,
   listsVoices: boolean,
+  displayName?: string,
 ): TextToSpeechProvider {
   const load = lazyProvider(build);
   const proxy: TextToSpeechProvider = {
-    ...metadata(id),
+    ...metadata(id, true, displayName),
     async synthesize(text, options) {
       return (await load()).synthesize(text, options);
     },
