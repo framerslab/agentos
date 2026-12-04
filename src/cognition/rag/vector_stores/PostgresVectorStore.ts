@@ -341,6 +341,7 @@ export class PostgresVectorStore implements IVectorStore {
   private isInitialized = false;
   private ownedAdapter?: StorageAdapter;
   private initializing?: Promise<void>;
+  private closing?: Promise<void>;
   private warnedAboutPrefix = false;
   /**
    * Set on a view of a caller's transaction when its callback ends; the view then runs no statement again (see
@@ -443,6 +444,7 @@ export class PostgresVectorStore implements IVectorStore {
    */
   async initialize(): Promise<void> {
     if (this.borrowedEnded) throw new Error('vector_transaction_closed');
+    while (this.closing) await this.closing;
     if (this.isInitialized) return;
     this.initializing ??= this.open().finally(() => { this.initializing = undefined; });
     await this.initializing;
@@ -492,11 +494,19 @@ export class PostgresVectorStore implements IVectorStore {
 
   /** Close the adapter the store opened. Caller-supplied connections stay open. */
   async close(): Promise<void> {
+    this.closing ??= this.closeConnection().finally(() => { this.closing = undefined; });
+    await this.closing;
+  }
+
+  private async closeConnection(): Promise<void> {
     await this.initializing?.catch(() => undefined);
-    await this.ownedAdapter?.close();
-    this.ownedAdapter = undefined;
-    this.pool = null;
-    this.isInitialized = false;
+    try {
+      await this.ownedAdapter?.close();
+    } finally {
+      this.ownedAdapter = undefined;
+      this.pool = null;
+      this.isInitialized = false;
+    }
   }
 
   /** Gracefully shut down the store (alias for close). */
@@ -1728,7 +1738,7 @@ export class PostgresVectorStore implements IVectorStore {
 
   /** Ensure the store is initialized before any operation. */
   private async _ensureInit(): Promise<void> {
-    if (!this.isInitialized) await this.initialize();
+    if (this.closing || !this.isInitialized) await this.initialize();
   }
 
   /**

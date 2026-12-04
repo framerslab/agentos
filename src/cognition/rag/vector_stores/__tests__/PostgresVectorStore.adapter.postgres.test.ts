@@ -86,17 +86,41 @@ describe.skipIf(!url)('adapter-backed Postgres vectors', () => {
     expect(await observer.get('SELECT 1 AS ok')).toEqual({ ok: 1 });
   });
 
+  it('initializes after an overlapping close on an unopened connection-string store', async () => {
+    const ownStore = new PostgresVectorStore({ ...config, connectionString: url });
+    try {
+      await expect(Promise.all([ownStore.close(), ownStore.initialize()])).resolves.toEqual([undefined, undefined]);
+      expect(await ownStore.healthCheck()).toBe(true);
+    } finally {
+      await ownStore.close();
+    }
+  });
+
+  it('rolls back earlier writes when a connection-string upsert fails partway', async () => {
+    const ownStore = new PostgresVectorStore({ ...config, connectionString: url });
+    try {
+      await expect(ownStore.upsert('chunks', [doc('rollback-valid'), { ...doc('rollback-invalid'), embedding: [1, 0] }]))
+        .rejects.toThrow(/expected 3 dimensions/i);
+      expect(await observer.get(`SELECT id FROM "${prefix}chunks" WHERE id = ?`, ['rollback-valid'])).toBeNull();
+    } finally {
+      await ownStore.close();
+    }
+  });
+
   it('warns once per empty-prefix store, including after reopening', async () => {
     const warn = vi.fn();
     setLoggerFactory(() => ({ info: vi.fn(), error: vi.fn(), warn }));
     const ownStore = new PostgresVectorStore({ ...config, connectionString: url, tablePrefix: '' });
+    const secondStore = new PostgresVectorStore({ ...config, connectionString: url, tablePrefix: '' });
     try {
       await ownStore.initialize();
       await ownStore.close();
       await ownStore.initialize();
       expect(warn).toHaveBeenCalledExactlyOnceWith('PostgresVectorStore uses unprefixed tables. Set tablePrefix to separate its tables.');
+      await secondStore.initialize();
+      expect(warn).toHaveBeenCalledTimes(2);
     } finally {
-      await ownStore.close();
+      await Promise.all([ownStore.close(), secondStore.close()]);
       resetLoggerFactory();
     }
   });
