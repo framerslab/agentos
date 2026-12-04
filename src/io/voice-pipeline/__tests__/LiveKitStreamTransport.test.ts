@@ -1730,6 +1730,30 @@ describe('LiveKitStreamTransport DTMF', () => {
       await transport.whenClosed();
     }
   });
+
+  it('keeps concurrent key sequences contiguous while publication waits', async () => {
+    const room = new FakeRoom();
+    room.addSipCaller('caller');
+    const { transport } = conventions(room, { participant: 'caller' });
+    let releaseFirst!: () => void;
+    const firstKey = new Promise<void>((resolve) => { releaseFirst = resolve; });
+    room.localParticipant.publishDtmf.mockImplementationOnce(async () => { await firstKey; });
+
+    const firstSequence = transport.sendDtmf('12');
+    const secondSequence = transport.sendDtmf('34');
+    try {
+      await settle();
+      expect(room.localParticipant.publishDtmf.mock.calls).toEqual([[1, '1']]);
+      releaseFirst();
+      await Promise.all([firstSequence, secondSequence]);
+      expect(room.localParticipant.publishDtmf.mock.calls).toEqual([[1, '1'], [2, '2'], [3, '3'], [4, '4']]);
+    } finally {
+      releaseFirst();
+      await Promise.allSettled([firstSequence, secondSequence]);
+      transport.close();
+      await transport.whenClosed();
+    }
+  });
 });
 
 describe("LiveKitStreamTransport follows LiveKit Agents' session conventions", () => {
