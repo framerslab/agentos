@@ -46,8 +46,8 @@ CREATE TABLE IF NOT EXISTS archived_traces (
   emotional_context TEXT   NOT NULL DEFAULT '{}',
   entities         TEXT    NOT NULL DEFAULT '[]',
   tags             TEXT    NOT NULL DEFAULT '[]',
-  created_at       INTEGER NOT NULL,
-  archived_at      INTEGER NOT NULL,
+  created_at       BIGINT NOT NULL,
+  archived_at      BIGINT NOT NULL,
   archive_reason   TEXT    NOT NULL,
   byte_size        INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (brain_id, trace_id)
@@ -80,7 +80,7 @@ export const DDL_ARCHIVE_ACCESS_LOG = `
 CREATE TABLE IF NOT EXISTS archive_access_log (
   brain_id        TEXT    NOT NULL,
   trace_id        TEXT    NOT NULL,
-  accessed_at     INTEGER NOT NULL,
+  accessed_at     BIGINT NOT NULL,
   request_context TEXT,
   PRIMARY KEY (brain_id, trace_id, accessed_at)
 );
@@ -94,6 +94,22 @@ export const DDL_ARCHIVE_ACCESS_LOG_IDX = `
 CREATE INDEX IF NOT EXISTS idx_archive_access_recency
   ON archive_access_log (brain_id, trace_id, accessed_at DESC);
 `;
+
+/** Upgrades each legacy Postgres archive table in one rewrite, if it still has narrow timestamp columns. */
+async function widenArchiveTimestamps(adapter: StorageAdapter): Promise<void> {
+  if (!adapter.kind.includes('postgres')) return;
+  const columns = await adapter.all<{ table_name: string; column_name: string }>(
+    `SELECT table_name, column_name FROM information_schema.columns
+     WHERE table_schema = current_schema() AND data_type = 'integer'
+       AND ((table_name = 'archived_traces' AND column_name IN ('created_at', 'archived_at'))
+         OR (table_name = 'archive_access_log' AND column_name = 'accessed_at'))`,
+  );
+  for (const table of ['archived_traces', 'archive_access_log']) {
+    const changes = columns.filter(({ table_name }) => table_name === table)
+      .map(({ column_name }) => `ALTER COLUMN ${column_name} TYPE BIGINT`);
+    if (changes.length > 0) await adapter.exec(`ALTER TABLE ${table} ${changes.join(', ')}`);
+  }
+}
 
 // ---------------------------------------------------------------------------
 // Row shapes
@@ -110,14 +126,14 @@ interface ArchivedTraceRow {
   entities: string;
   tags: string;
   created_at: number;
-  archived_at: number;
+  archived_at: number | string | bigint;
   archive_reason: string;
-  byte_size: number;
+  byte_size: number | string | bigint;
 }
 
 /** @internal */
 interface AccessLogRow {
-  accessed_at: number;
+  accessed_at: number | string | bigint;
 }
 
 // ---------------------------------------------------------------------------
@@ -171,6 +187,7 @@ export class SqlStorageMemoryArchive implements IMemoryArchive {
     await this.adapter.exec(DDL_ARCHIVED_TRACES_IDX_REASON);
     await this.adapter.exec(DDL_ARCHIVE_ACCESS_LOG);
     await this.adapter.exec(DDL_ARCHIVE_ACCESS_LOG_IDX);
+    await widenArchiveTimestamps(this.adapter);
   }
 
   /**
@@ -244,9 +261,10 @@ export class SqlStorageMemoryArchive implements IMemoryArchive {
       return null;
     }
 
-    // Write access log entry for retention awareness
+    // Keep one access record per trace and millisecond without failing duplicate reads.
     await this.adapter.run(
-      'INSERT INTO archive_access_log (brain_id, trace_id, accessed_at, request_context) VALUES (?, ?, ?, ?)',
+      `INSERT INTO archive_access_log (brain_id, trace_id, accessed_at, request_context) VALUES (?, ?, ?, ?)
+       ON CONFLICT (brain_id, trace_id, accessed_at) DO NOTHING`,
       [this.brainId, traceId, Date.now(), requestContext ?? null],
     );
 
@@ -254,7 +272,7 @@ export class SqlStorageMemoryArchive implements IMemoryArchive {
       traceId,
       verbatimContent: row.verbatim_content,
       contentHash: row.content_hash,
-      archivedAt: row.archived_at,
+      archivedAt: Number(row.archived_at),
       archiveReason: row.archive_reason as ArchivedTrace['archiveReason'],
     };
   }
@@ -306,9 +324,9 @@ export class SqlStorageMemoryArchive implements IMemoryArchive {
     const rows = await this.adapter.all<{
       trace_id: string;
       agent_id: string;
-      archived_at: number;
+      archived_at: number | string | bigint;
       archive_reason: string;
-      byte_size: number;
+      byte_size: number | string | bigint;
     }>(
       `SELECT trace_id, agent_id, archived_at, archive_reason, byte_size
        FROM archived_traces ${where}
@@ -319,9 +337,9 @@ export class SqlStorageMemoryArchive implements IMemoryArchive {
     return rows.map((r) => ({
       traceId: r.trace_id,
       agentId: r.agent_id,
-      archivedAt: r.archived_at,
+      archivedAt: Number(r.archived_at),
       archiveReason: r.archive_reason as ArchivedTrace['archiveReason'],
-      byteSize: r.byte_size,
+      byteSize: Number(r.byte_size),
     }));
   }
 
@@ -336,6 +354,6 @@ export class SqlStorageMemoryArchive implements IMemoryArchive {
       'SELECT accessed_at FROM archive_access_log WHERE brain_id = ? AND trace_id = ? ORDER BY accessed_at DESC LIMIT 1',
       [this.brainId, traceId],
     );
-    return row?.accessed_at ?? null;
+    return row ? Number(row.accessed_at) : null;
   }
 }

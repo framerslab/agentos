@@ -102,6 +102,11 @@ An FTS5 index over `content` and `tags`, with `memory_traces` as its external co
 
 The full DDL is in [`Brain.ts`](https://github.com/framerslab/agentos/blob/master/src/cognition/memory/retrieval/store/Brain.ts) and, for the archive tables, [`SqlStorageMemoryArchive.ts`](https://github.com/framerslab/agentos/blob/master/src/cognition/memory/archive/SqlStorageMemoryArchive.ts). On Postgres, `INTEGER` columns become `BIGINT`, `BLOB` becomes `BYTEA`, and autoincrement keys become identity columns. `Memory.createPostgres()` and `Brain.openPostgres()` read `BIGINT` back as numbers, as SQLite returns its integers. A brain on a Postgres adapter you build yourself (`Memory.createWithAdapter()`, `Brain.openWithAdapter()`) reads them the same way only when the adapter is opened with `typeParsers: { int8: 'number' }` (`createPostgresAdapter` from `@framers/sql-storage-adapter`); with pg's default, a trace's retrieval count and times load as strings.
 
+
+### Archive tables
+
+`SqlStorageMemoryArchive` stores creation and access times in Unix milliseconds on SQLite and Postgres and returns timestamps as numbers. Opening an archive with legacy Postgres `INTEGER` timestamp columns widens them to `BIGINT` in one rewrite per affected table. Postgres holds an exclusive table lock during that rewrite. Multiple reads of a trace in one millisecond share one access-log record.
+
 ---
 
 ## Full-text recall
