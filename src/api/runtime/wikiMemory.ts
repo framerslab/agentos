@@ -2350,6 +2350,7 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
       if (retention === undefined) return { traces: 0, pages: 0, scopes: 0 };
       return sweepRetention({
         memory,
+        agentId,
         wiki: { storeFor: pagesOf },
         retention,
         daysFor: (scopeId) => policyDays.get(scopeId),
@@ -2697,9 +2698,10 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
       await applyTombstones();
       // The checks of who the store holds read it once the tombstones are applied: a forgotten subject a restore put
       // back is deleted again first, and counts for neither.
+      const scopes = (await memory.listScopes()).filter((row) => row.agentId === agentId);
       if (sharedUser !== undefined) {
         // One person's memory: a store that holds another user's, or a session's, is not opened as theirs.
-        const others = (await memory.listScopes()).filter((row) => {
+        const others = scopes.filter((row) => {
           if (row.kind === 'operator') return false;
           const subject = parseConversationScopeKey(row.scopeId)?.subject;
           return !(subject?.kind === 'user' && subject.id === sharedUser);
@@ -2710,7 +2712,7 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
           );
         }
       }
-      for (const row of await memory.listScopes()) {
+      for (const row of scopes) {
         if (row.kind !== 'user' && row.kind !== 'session') continue;
         const key = ownKeyOf(row.scopeId);
         if (key !== undefined) subjects.add(key);

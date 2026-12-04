@@ -20,6 +20,8 @@ export type RetentionPeriod = { days: number } | 'until-deletion';
 export interface RetentionSweepOptions {
   /** The store. */
   memory: Memory;
+  /** Restricts the sweep to conversation scopes for this agent ID. */
+  agentId?: string;
   /** The page store of one subject, by its conversation key. */
   wiki: { storeFor(scopeId: string): SubjectPages };
   retention: {
@@ -180,6 +182,7 @@ export async function sweepRetention(options: RetentionSweepOptions): Promise<{ 
   try {
     // Each scope is swept on its own: one that fails leaves the scopes after it to this sweep, not to the next.
     for (const row of await memory.listScopes({ scope: CONVERSATION_SCOPE })) {
+      if (options.agentId !== undefined && row.agentId !== options.agentId) continue;
       try {
         await sweepOne(row);
       } catch (error) {
