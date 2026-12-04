@@ -404,6 +404,7 @@ export class LiveKitStreamTransport extends EventEmitter implements IPlaybackTra
   private readonly topic: string;
   private readonly source: LiveKitRoomAudioSource;
   private readonly roomDtmfEvent: string;
+  private dtmfSends: Promise<void> = Promise.resolve();
   private readonly publisher?: LiveKitAudioPublisher;
   private readonly bufferMs: number;
   private paused = false;
@@ -539,7 +540,7 @@ export class LiveKitStreamTransport extends EventEmitter implements IPlaybackTra
   get participantIdentity(): string | undefined { return this.linked; }
 
   /**
-   * Publishes keys to the room in order using the local participant.
+   * Publishes keys to the room in order using the local participant. Each sequence finishes before the next begins.
    * @throws {RangeError} If any character is not a telephone key. Validation precedes publication.
    * @throws {Error} If the transport closes, the peer lacks DTMF support, or publication fails.
    */
@@ -547,18 +548,23 @@ export class LiveKitStreamTransport extends EventEmitter implements IPlaybackTra
     const keys = Array.from(digits, (digit) => ({ digit, code: dtmfCode(digit) }));
     if (keys.length === 0) return;
     const { room } = this.options;
-    const participant = room.localParticipant;
-    if (!participant?.publishDtmf) {
-      throw new Error('LiveKit DTMF publishing requires @livekit/rtc-node 1.1.0 or later');
-    }
-    for (const { code, digit } of keys) {
-      if (this._state !== 'open' || !room.isConnected) throw new Error('transport closed');
-      try {
-        await participant.publishDtmf(code, digit);
-      } catch {
-        throw new Error('LiveKit DTMF publication failed');
+    if (this._state !== 'open' || !room.isConnected) throw new Error('transport closed');
+    const sending = this.dtmfSends.then(async () => {
+      const participant = room.localParticipant;
+      if (!participant?.publishDtmf) {
+        throw new Error('LiveKit DTMF publishing requires @livekit/rtc-node 1.1.0 or later');
       }
-    }
+      for (const { code, digit } of keys) {
+        if (this._state !== 'open' || !room.isConnected) throw new Error('transport closed');
+        try {
+          await participant.publishDtmf(code, digit);
+        } catch {
+          throw new Error('LiveKit DTMF publication failed');
+        }
+      }
+    });
+    this.dtmfSends = sending.catch(() => {});
+    await sending;
   }
 
   private readonly onDtmf = (code: number, digit: string, participant?: LiveKitParticipantLike): void => {
