@@ -1,0 +1,470 @@
+/**
+ * @file wiki.sqlite.e2e.test.ts
+ * The SQLite proofs of per-user wiki memory, on real files through the library's own calls. The suite runs in two
+ * passes of the `Wiki memory / SQLite` job: `native` (better-sqlite3, which Test & Lint runs too) and
+ * `sqljs-node-single` (the native binding hidden, so every open falls back to sql.js). Each proof case is titled with
+ * its proof and the pass (`[B5 native] ...`) and checks the adapter it writes through.
+ *
+ * - B5: a SQLite connection wiki memory uses gets `secure_delete` set and read back before any content write, and a
+ *   connection that does not keep it is refused before any write; a checkpoint another reader holds is reported
+ *   unreached (sql.js has no write-ahead log to hold).
+ * - B3: a person's deletion over a borrowed connection leaves none of their words in the file's bytes; a host's
+ *   SqlLearningStore gets `secure_delete` through its adapter and a forgotten learner's row leaves no bytes behind,
+ *   while any other learning store is refused.
+ * - B6: the write barrier: shared holders run together, an exclusive holder runs alone, two leases of one store share
+ *   one barrier, another store never shares its lock, and a holder that awaits a ledger step returns.
+ * - The copy opener's adapter form reads no file and never closes the adapter, a copy write that fails writes nothing
+ *   to the store, and the store's own adapter is refused as its copy.
+ * - The backend of an adapter is named from its kind, and no backend is admitted yet.
+ *
+ * A file's bytes are read only after the adapter has flushed to it: the native pass checkpoints the write-ahead log,
+ * and sql.js saves its image after every statement outside a transaction.
+ */
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs')>();
+  const existsSync = vi.fn(actual.existsSync);
+  return { ...actual, existsSync, default: { ...actual, existsSync } };
+});
+
+import * as fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import pino from 'pino';
+import { resolveStorageAdapter, type StorageAdapter } from '@framers/sql-storage-adapter';
+import { openWikiStore, type WikiStoreLease } from '../../../../api/runtime/wikiBrain.js';
+import { resetLoggerFactory, setLogger } from '../../../../core/logging/loggerFactory.js';
+import { InMemoryLearningStore } from '../../../learning/store/InMemoryLearningStore.js';
+import { SqlLearningStore } from '../../../learning/store/SqlLearningStore.js';
+import { Memory } from '../../io/facade/Memory.js';
+import { forgetUserMemory } from '../../io/forgetUserMemory.js';
+import { conversationScopeKey } from '../../retrieval/store/conversationScopeKey.js';
+import {
+  ADMITTED_WIKI_BACKENDS,
+  admitWikiBackend,
+  checkLearningStoreReachable,
+  classifyBackend,
+  ensureSecureDelete,
+} from '../backendAdmission.js';
+import { ForgottenLedger, type SuppressionSubject } from '../ForgottenLedger.js';
+import { openForgottenCopy } from '../forgottenCopy.js';
+import { writeBarrierFor } from '../writeBarrier.js';
+import { assertBackend, assertPassReady, gateTitle, PASS, SQLITE_KIND } from './helpers/backendPass.js';
+
+const AGENT = 'agent-1';
+const ALICE: SuppressionSubject = { kind: 'user', id: 'alice' };
+const aliceKey = conversationScopeKey(AGENT, { kind: 'user', id: 'alice' });
+const bobKey = conversationScopeKey(AGENT, { kind: 'user', id: 'bob' });
+
+const dirs: string[] = [];
+const adapters: StorageAdapter[] = [];
+const leases: WikiStoreLease[] = [];
+const memories: Memory[] = [];
+let events: Array<Record<string, unknown>>;
+
+beforeAll(assertPassReady);
+
+beforeEach(() => {
+  events = [];
+  setLogger(pino({ level: 'debug', base: undefined }, { write(line: string) { events.push(JSON.parse(line)); } }));
+});
+
+afterEach(async () => {
+  resetLoggerFactory();
+  while (memories.length) await memories.pop()!.close().catch(() => undefined);
+  while (leases.length) await leases.pop()!.close().catch(() => undefined);
+  while (adapters.length) await adapters.pop()!.close().catch(() => undefined);
+  while (dirs.length) fs.rmSync(dirs.pop()!, { recursive: true, force: true });
+});
+
+/** A new folder of this case's own, removed after it. */
+function folder(): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wiki-sqlite-'));
+  dirs.push(dir);
+  return dir;
+}
+
+/** A SQLite connection on a file of the case's own, opened as the library opens one: better-sqlite3, else sql.js. */
+async function sqlite(name = 'host.sqlite'): Promise<{ adapter: StorageAdapter; file: string }> {
+  const file = path.join(folder(), name);
+  const adapter = await resolveStorageAdapter({ filePath: file, priority: ['better-sqlite3', 'sqljs'], quiet: true });
+  adapters.push(adapter);
+  assertBackend(adapter);
+  return { adapter, file };
+}
+
+/** A lease of a connection the case holds, closed after it. */
+async function lease(adapter: StorageAdapter, wikiBrainId = 'wiki-1'): Promise<WikiStoreLease> {
+  const leased = await openWikiStore({ store: { adapter }, wikiBrainId });
+  leases.push(leased);
+  return leased;
+}
+
+/** What `PRAGMA secure_delete` answers on a connection: 0 off, 1 on. */
+async function secureDeleteOf(adapter: StorageAdapter): Promise<number> {
+  const row = await adapter.get<Record<string, unknown>>('PRAGMA secure_delete');
+  return Number(Object.values(row!)[0]);
+}
+
+/** Moves what a native connection holds in its write-ahead log into the file; sql.js has saved its image already. */
+async function flush(adapter: StorageAdapter): Promise<void> {
+  if (adapter.kind === 'better-sqlite3') await adapter.get('PRAGMA wal_checkpoint(TRUNCATE)');
+}
+
+/** Whether the bytes of the file, or of its write-ahead log, hold `text`. */
+function bytesHold(file: string, text: string): boolean {
+  const holds = (one: string): boolean => fs.existsSync(one) && fs.readFileSync(one).includes(text);
+  return holds(file) || holds(`${file}-wal`);
+}
+
+/** The adapter with one of its methods replaced, every other call passed through to it. */
+function withMethod<K extends keyof StorageAdapter>(adapter: StorageAdapter, name: K, replaced: StorageAdapter[K]): StorageAdapter {
+  return new Proxy(adapter, {
+    get(target, prop) {
+      if (prop === name) return replaced;
+      const value = Reflect.get(target, prop, target);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+}
+
+/** An adapter that is nothing but a kind and capabilities, for the checks that read no more. */
+function shaped(kind: string, capabilities: string[] = ['transactions', 'persistence']): StorageAdapter {
+  return { kind, capabilities: new Set(capabilities) } as unknown as StorageAdapter;
+}
+
+const refusals = () => events.filter(({ event }) => event === 'memory.wiki_refused');
+
+/** The facade a deletion runs on: the lease's wiki Brain over the case's own connection, with a tombstone copy. */
+async function facadeOn(leased: WikiStoreLease): Promise<Memory> {
+  const { adapter: copy } = await sqlite('copy.sqlite');
+  const memory = await Memory.fromBrain(leased.wikiBrain, {
+    graph: false,
+    selfImprove: false,
+    decay: false,
+    forgotten: { copy: (await openForgottenCopy({ adapter: copy })).adapter },
+  });
+  memories.push(memory);
+  return memory;
+}
+
+/** Deletes alice for good: the store's own pass, with no pages of hers. */
+const forgetAlice = (memory: Memory) =>
+  forgetUserMemory({
+    memory,
+    wiki: { storeFor: () => ({ listPages: async () => [], deletePage: async () => undefined }) },
+    subject: ALICE,
+    agentId: AGENT,
+  });
+
+describe('secure deletion on a SQLite connection wiki memory uses', () => {
+  it(gateTitle('B5', 'a borrowed SQLite connection gets secure_delete set and read back before any content write'), async () => {
+    const { adapter } = await sqlite();
+    await adapter.exec('PRAGMA secure_delete = OFF');
+    expect(await secureDeleteOf(adapter)).toBe(0);
+
+    await ensureSecureDelete(adapter);
+    expect(await secureDeleteOf(adapter)).toBe(1);
+
+    // A lease of the connection sets it too, before its first Brain view writes a table.
+    await adapter.exec('PRAGMA secure_delete = OFF');
+    const leased = await lease(adapter);
+    expect(leased.ownership).toBe('borrowed');
+    expect(await secureDeleteOf(adapter)).toBe(1);
+    expect(refusals()).toEqual([]);
+  });
+
+  it(gateTitle('B5', 'a connection that does not keep secure_delete on is refused before any write'), async () => {
+    const { adapter } = await sqlite();
+    const refusing = withMethod(adapter, 'exec', async (script: string) => {
+      if (/secure_delete/i.test(script)) throw new Error('the pragma is not accepted here');
+      return adapter.exec(script);
+    });
+    const ignoring = withMethod(adapter, 'get', (async (statement: string, parameters?: unknown) =>
+      /^PRAGMA secure_delete$/i.test(statement.trim())
+        ? { secure_delete: 0 }
+        : adapter.get(statement, parameters as never)) as unknown as StorageAdapter['get']);
+
+    await expect(ensureSecureDelete(refusing)).rejects.toMatchObject({ name: 'WikiMemoryError', code: 'WIKI_BACKEND_UNPROVED' });
+    await expect(ensureSecureDelete(ignoring)).rejects.toMatchObject({ code: 'WIKI_BACKEND_UNPROVED' });
+    await expect(openWikiStore({ store: { adapter: refusing }, wikiBrainId: 'wiki-1' })).rejects.toMatchObject({
+      code: 'WIKI_BACKEND_UNPROVED',
+    });
+    await expect(openForgottenCopy({ adapter: ignoring })).rejects.toMatchObject({ code: 'WIKI_BACKEND_UNPROVED' });
+
+    // The lease wrote nothing: the file holds no table.
+    expect(await adapter.all("SELECT name FROM sqlite_master WHERE type = 'table'")).toEqual([]);
+    expect(refusals()).toEqual(Array(4).fill(expect.objectContaining({ code: 'WIKI_BACKEND_UNPROVED' })));
+    expect(JSON.stringify(refusals())).not.toContain('host.sqlite');
+  });
+
+  it(
+    PASS === 'native'
+      ? gateTitle('B5', 'a checkpoint another reader holds is reported unreached, and the deletion incomplete')
+      : gateTitle('B5', 'sql.js has no write-ahead log to checkpoint, and the deletion completes'),
+    async () => {
+      const { adapter, file } = await sqlite();
+      if (PASS === 'native') {
+        await adapter.exec('PRAGMA journal_mode = WAL');
+        // The checkpoint answers busy at once rather than waiting for the reader.
+        await adapter.exec('PRAGMA busy_timeout = 0');
+      }
+      const memory = await facadeOn(await lease(adapter));
+      await memory.remember('Alice keeps the code QZXV-2210.', { scope: 'conversation', scopeId: aliceKey });
+
+      if (PASS === 'native') {
+        const reader = await resolveStorageAdapter({ filePath: file, priority: ['better-sqlite3'], quiet: true });
+        adapters.push(reader);
+        assertBackend(reader);
+        await reader.exec('BEGIN');
+        await reader.get('SELECT count(*) AS n FROM memory_traces');
+        try {
+          const report = await forgetAlice(memory);
+          expect(report.stores).toContainEqual(expect.objectContaining({ store: 'write-ahead log', reached: false }));
+          expect(report.parts).toContainEqual(expect.objectContaining({ part: 'store', reached: false }));
+          expect(report.complete).toBe(false);
+        } finally {
+          await reader.exec('ROLLBACK');
+        }
+        return;
+      }
+
+      assertBackend(adapter);
+      expect(adapter.capabilities.has('wal')).toBe(false);
+      const mode = await adapter.get<Record<string, unknown>>('PRAGMA journal_mode');
+      expect(String(Object.values(mode!)[0]).toLowerCase()).not.toBe('wal');
+      const report = await forgetAlice(memory);
+      expect(report.stores.filter(({ store }) => store === 'write-ahead log')).not.toContainEqual(
+        expect.objectContaining({ reached: false }),
+      );
+      expect(report.complete).toBe(true);
+    },
+  );
+});
+
+describe("a person's deletion on a SQLite connection", () => {
+  it(gateTitle('B3', "a deletion over a borrowed connection leaves none of the person's words in the file"), async () => {
+    const { adapter, file } = await sqlite();
+    const memory = await facadeOn(await lease(adapter));
+    await memory.remember('Alice keeps the code QZXV-7731.', { scope: 'conversation', scopeId: aliceKey });
+    await memory.remember('Bob keeps a copper kettle.', { scope: 'conversation', scopeId: bobKey });
+    await flush(adapter);
+    // The file is the one the connection writes: both people's words are in it.
+    expect(bytesHold(file, 'QZXV-7731')).toBe(true);
+    expect(bytesHold(file, 'copper kettle')).toBe(true);
+
+    const report = await forgetAlice(memory);
+
+    expect(report.complete).toBe(true);
+    expect(await adapter.all("SELECT id FROM memory_traces WHERE content LIKE '%QZXV-7731%'")).toEqual([]);
+    expect(await memory.recall('QZXV', { scope: 'conversation', scopeId: aliceKey })).toEqual([]);
+    expect(await memory.isForgotten(ALICE)).toBe(true);
+    await flush(adapter);
+    expect(bytesHold(file, 'QZXV-7731')).toBe(false);
+    expect(bytesHold(file, 'copper kettle')).toBe(true);
+  });
+
+  it(gateTitle('B3', "a host's SqlLearningStore deletes a forgotten learner's row with no bytes left behind"), async () => {
+    const { adapter, file } = await sqlite('learning.sqlite');
+    await adapter.exec('PRAGMA secure_delete = OFF');
+    const store = new SqlLearningStore({ adapter });
+
+    expect(await checkLearningStoreReachable(store)).toBe(adapter);
+    expect(await secureDeleteOf(adapter)).toBe(1);
+
+    await store.putSessionRow({
+      namespace: 'learning-1',
+      agentKey: AGENT,
+      sessionId: 'session-QZXV-4410',
+      userId: 'alice',
+      kind: 'learner',
+      personaId: 'persona-1',
+      conversationIds: [],
+      brainIds: [],
+      startedAt: '2026-01-01T00:00:00.000Z',
+      version: 1,
+    });
+    await flush(adapter);
+    expect(bytesHold(file, 'QZXV-4410')).toBe(true);
+
+    expect((await store.deleteUserRows('learning-1', 'alice')).sessions).toBe(1);
+    await flush(adapter);
+    expect(bytesHold(file, 'QZXV-4410')).toBe(false);
+
+    // No store passed: nothing to check. A store whose deletes cannot be proved is refused.
+    expect(await checkLearningStoreReachable(undefined)).toBeUndefined();
+    await expect(checkLearningStoreReachable(new InMemoryLearningStore())).rejects.toMatchObject({
+      code: 'WIKI_BACKEND_UNPROVED',
+    });
+    expect(refusals()).toEqual([expect.objectContaining({ code: 'WIKI_BACKEND_UNPROVED' })]);
+  });
+});
+
+describe('the tombstone copy opened from an adapter', () => {
+  it('reads no file, never closes the adapter, and writes nothing to the store when the copy refuses a write', async () => {
+    const { adapter: primary } = await sqlite('primary.sqlite');
+    const { adapter: held } = await sqlite('copy.sqlite');
+    await held.exec('PRAGMA secure_delete = OFF');
+    const existsSync = vi.mocked(fs.existsSync);
+
+    existsSync.mockClear();
+    const copy = await openForgottenCopy({ adapter: held });
+    expect(existsSync).not.toHaveBeenCalled();
+    expect(copy).toEqual({ adapter: held, owned: false });
+    expect(await secureDeleteOf(held)).toBe(1);
+
+    // The path form reads the file system and gives its caller the adapter to close.
+    const ownedPath = path.join(folder(), 'owned.sqlite');
+    const owned = await openForgottenCopy({ path: ownedPath });
+    adapters.push(owned.adapter);
+    expect(existsSync).toHaveBeenCalledWith(ownedPath);
+    expect(owned).toMatchObject({ owned: true, existed: false });
+
+    // A copy whose write fails: the store, written after its copy, is left as it was.
+    let refuse = false;
+    const flaky = withMethod(held, 'transaction', (<T>(fn: (trx: StorageAdapter) => Promise<T>) =>
+      refuse ? Promise.reject(new Error('the copy is held')) : held.transaction(fn)) as unknown as StorageAdapter['transaction']);
+    const ledger = await ForgottenLedger.open({ primary, copy: (await openForgottenCopy({ adapter: flaky })).adapter });
+    const before = await primary.all('SELECT hash FROM agentos_learning_forgotten ORDER BY hash');
+    refuse = true;
+    await expect(ledger.markForgotten(ALICE)).rejects.toThrow();
+    expect(await primary.all('SELECT hash FROM agentos_learning_forgotten ORDER BY hash')).toEqual(before);
+
+    // Neither opener closed the adapter it was given.
+    expect(await held.get('SELECT 1 AS one')).toEqual({ one: 1 });
+
+    // The store's own adapter is no copy of it.
+    const same = await openForgottenCopy({ adapter: primary });
+    await expect(ForgottenLedger.open({ primary, copy: same.adapter })).rejects.toMatchObject({ code: 'COPY_UNAVAILABLE' });
+  });
+});
+
+describe('the backend of an adapter', () => {
+  it('names a SQLite adapter by its kind, refuses one it cannot prove, and admits no backend yet', async () => {
+    const { adapter } = await sqlite();
+    expect(adapter.kind).toBe(SQLITE_KIND);
+    expect(await classifyBackend(adapter)).toBe(PASS === 'sqljs-node-single' ? 'sqljs-node-single' : 'native-sqlite');
+
+    expect(await classifyBackend(shaped('better-sqlite3'))).toBe('native-sqlite');
+    expect(await classifyBackend(shaped('sqljs'))).toBe('sqljs-node-single');
+    expect(await classifyBackend(shaped('postgres'))).toBe('postgres');
+    for (const unproved of [shaped('indexeddb'), shaped('sqljs', ['transactions']), shaped('capacitor'), shaped('a-new-kind')]) {
+      await expect(classifyBackend(unproved)).rejects.toMatchObject({ code: 'WIKI_BACKEND_UNPROVED' });
+    }
+
+    expect(ADMITTED_WIKI_BACKENDS).toEqual([]);
+    await expect(admitWikiBackend(adapter, 'borrowed')).rejects.toMatchObject({ code: 'WIKI_BACKEND_UNPROVED' });
+    expect(refusals()).toHaveLength(5);
+    // Refused before any write.
+    expect(await adapter.all("SELECT name FROM sqlite_master WHERE type = 'table'")).toEqual([]);
+  });
+
+  it('refuses a second sql.js handle to a file a lease holds', async () => {
+    const file = path.join(folder(), 'leased.sqlite');
+    const leased = await openWikiStore({ store: { path: file }, wikiBrainId: 'wiki-1' });
+    assertBackend(leased.adapter);
+    const second = await resolveStorageAdapter({ filePath: file, priority: ['sqljs'], quiet: true });
+    try {
+      await expect(openWikiStore({ store: { adapter: second }, wikiBrainId: 'wiki-1' })).rejects.toMatchObject({
+        code: 'WIKI_STORE_INVALID',
+      });
+    } finally {
+      await leased.close();
+      await second.close();
+    }
+  });
+});
+
+describe('the write barrier of a SQLite store', () => {
+  /** Lets every callback the event loop has queued run. */
+  const settle = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+  it(gateTitle('B6', 'shared holders run together and an exclusive holder runs alone, before the holders after it'), async () => {
+    const { adapter } = await sqlite();
+    const leased = await lease(adapter);
+    assertBackend(leased.adapter);
+    const barrier = writeBarrierFor(leased);
+    const order: string[] = [];
+    let open!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      open = resolve;
+    });
+
+    const first = barrier.shared(async (db) => {
+      expect(db).toBe(adapter);
+      order.push('shared 1 in');
+      await gate;
+      order.push('shared 1 out');
+    });
+    const second = barrier.shared(async () => {
+      order.push('shared 2 in');
+      await gate;
+      order.push('shared 2 out');
+    });
+    const alone = barrier.exclusive(async () => {
+      order.push('exclusive');
+    });
+    const later = barrier.shared(async () => {
+      order.push('shared 3');
+    });
+    await settle();
+    // The exclusive holder waits for both, and the shared holder after it waits for it.
+    expect(order).toEqual(['shared 1 in', 'shared 2 in']);
+
+    open();
+    await Promise.all([first, second, alone, later]);
+    expect(order).toEqual(['shared 1 in', 'shared 2 in', 'shared 1 out', 'shared 2 out', 'exclusive', 'shared 3']);
+  });
+
+  it(gateTitle('B6', 'two leases of one store share its barrier, and another store never shares its lock'), async () => {
+    const { adapter } = await sqlite();
+    const one = await lease(adapter, 'wiki-1');
+    const two = await lease(adapter, 'wiki-2');
+    expect(two.key).toBe(one.key);
+    const { adapter: otherAdapter } = await sqlite('other.sqlite');
+    const other = await lease(otherAdapter);
+    expect(other.key).not.toBe(one.key);
+
+    let open!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      open = resolve;
+    });
+    let done = false;
+    const held = writeBarrierFor(one).exclusive(async () => {
+      await gate;
+      done = true;
+    });
+    // The other store's exclusive holder runs while this store's waits.
+    await expect(writeBarrierFor(other).exclusive(async () => 'ran')).resolves.toBe('ran');
+    const twin = writeBarrierFor(two).shared(async () => done);
+    await settle();
+    open();
+    expect(await twin).toBe(true);
+    await held;
+  });
+
+  it(gateTitle('B6', 'a holder that awaits a ledger step inside exclusive() returns'), async () => {
+    const { adapter } = await sqlite();
+    const leased = await lease(adapter);
+    const { adapter: held } = await sqlite('copy.sqlite');
+    const ledger = await ForgottenLedger.open({ primary: adapter, copy: (await openForgottenCopy({ adapter: held })).adapter });
+    const barrier = writeBarrierFor(leased);
+
+    await expect(barrier.exclusive(async () => (await ledger.markForgotten(ALICE)).written)).resolves.toBe(true);
+    expect(await ledger.isForgotten(ALICE)).toBe(true);
+    // The barrier is free again.
+    await expect(barrier.shared(async () => 'free')).resolves.toBe('free');
+  });
+
+  it('refuses a PostgreSQL store, whose barrier is a table lock', () => {
+    let thrown: unknown;
+    try {
+      writeBarrierFor({ key: 'postgres-store', adapter: shaped('postgres') });
+    } catch (error) {
+      thrown = error;
+    }
+    expect(thrown).toMatchObject({ code: 'WIKI_BACKEND_UNPROVED' });
+    expect(refusals()).toHaveLength(1);
+  });
+});

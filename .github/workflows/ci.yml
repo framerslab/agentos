@@ -636,6 +636,15 @@ jobs:
           src/cognition/emergent/__tests__/adapt-personality.test.ts
           src/cognition/rag/__tests__/neo4j-graphrag-export.test.ts
 
+  # The backend proofs of per-user wiki memory (.github/workflows/wiki-memory.yml): its checks are "Wiki memory /
+  # SQLite" and, from the PostgreSQL proofs on, "Wiki memory / PostgreSQL". The release's suite runs it too.
+  wiki-memory:
+    name: Wiki memory
+    if: github.event_name != 'push' || github.ref != 'refs/heads/master'
+    uses: ./.github/workflows/wiki-memory.yml
+    permissions:
+      contents: read
+
   # Scores the tag suggestion module on the fixture texts under tests/fixtures/tags and reports each figure; a part the
   # module does not hold reads "missing". The hard checks (quotes found, nothing refused proposed, no asked tag in an
   # answer, the browser entry's import graph, the model input's bytes) fail this job; the scores carry no threshold.
