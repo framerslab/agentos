@@ -13,8 +13,11 @@ export interface TagQuote {
 const WORD_CHAR = /[\p{L}\p{N}]/u;
 const DIGIT = /\p{Nd}/u;
 const WORD = new RegExp(WORD_PATTERN, 'u');
+const NUMBER_JOIN = '[.,/:−-]';
+const NUMBER_SIGN = '(?<![\\p{L}\\p{N}\\p{M}])[−-]';
 const LABEL_WORD = new RegExp(
-  '(?:[.,](?=\\p{Nd}))?' + WORD_PATTERN + "(?:(?:['’]|(?<=\\p{Nd})[.,](?=\\p{Nd}))" + WORD_PATTERN + ')*',
+  `(?:(?:[.,]|${NUMBER_SIGN})(?=\\p{Nd}))?${WORD_PATTERN}`
+  + `(?:(?:['’‘ʼ\`]|(?<=\\p{Nd})${NUMBER_JOIN}(?=\\p{Nd}))${WORD_PATTERN})*`,
   'gu',
 );
 
@@ -32,8 +35,12 @@ function quotePattern(folded: string): RegExp {
   const afterWord = endsWord || /[\p{L}\p{N}]'$/u.test(folded) ? '(?![\\p{L}\\p{N}])' : '';
   const beforeApostrophe = startsWord ? "(?<![\\p{L}\\p{N}]')" : '';
   const afterApostrophe = endsWord ? "(?!'[\\p{L}\\p{N}])" : '';
-  const beforeNumber = DIGIT.test(first) ? '(?<![.,])' : /^[.,]\p{Nd}/u.test(folded) ? '(?<!\\p{Nd})' : '';
-  const afterNumber = DIGIT.test(last) ? '(?![.,]\\p{Nd})' : /\p{Nd}[.,]$/u.test(folded) ? '(?!\\p{Nd})' : '';
+  const beforeNumber = DIGIT.test(first)
+    ? `(?<![.,])(?<!\\p{Nd}${NUMBER_JOIN})(?<!${NUMBER_SIGN})`
+    : /^[.,/:−-]\p{Nd}/u.test(folded) ? '(?<!\\p{Nd})' : '';
+  const afterNumber = DIGIT.test(last)
+    ? `(?!${NUMBER_JOIN}\\p{Nd})`
+    : /\p{Nd}[.,/:−-]$/u.test(folded) ? '(?!\\p{Nd})' : '';
   // A rejected hit can overlap the next hit, which may begin at a valid source boundary.
   return new RegExp('(?=' + beforeWord + beforeApostrophe + beforeNumber + escaped
     + afterNumber + afterApostrophe + afterWord + ')', 'gu');
@@ -70,7 +77,12 @@ export function findTagQuotes(text: string, quotes: readonly string[]): TagQuote
 
 const NEGATION = new Set([
   'no', 'not', 'never', 'none', 'neither', 'nor', 'nothing', 'nobody', 'nowhere', 'without', 'cannot',
+  'aint', 'arent', 'cant', 'couldnt', 'didnt', 'doesnt', 'dont', 'hadnt', 'hasnt', 'havent', 'isnt',
+  'mightnt', 'mustnt', 'neednt', 'oughtnt', 'shant', 'shouldnt', 'wasnt', 'werent', 'wont', 'wouldnt',
 ]);
+
+// These words have their own meanings. They can still match inflections such as evening/evenings.
+const UNSUFFIXED_LABEL_WORDS = new Set(['news', 'evening']);
 
 interface LabelWord {
   key: string;
@@ -86,9 +98,9 @@ function isNegation(word: LabelWord): boolean {
 function labelWords(text: string): LabelWord[] {
   return Array.from(text.matchAll(LABEL_WORD), (match) => {
     const word = match[0];
-    const key = word.normalize('NFC').toLowerCase().replace(/’/gu, "'");
+    const key = word.normalize('NFC').toLowerCase().replace(/[’‘ʼ`]/gu, "'");
     // Match inflections for ordinary English words only. Capitalized words and identifiers require exact keys.
-    const stem = /^[a-z]+$/u.test(word) ? stemWord(key) : '';
+    const stem = /^[a-z]+$/u.test(word) ? (UNSUFFIXED_LABEL_WORDS.has(key) ? key : stemWord(key)) : '';
     const start = match.index ?? 0;
     return { key, stem, start, end: start + word.length };
   });
