@@ -260,13 +260,13 @@ function assertPageOwnerKey(scopeId: string): void {
 }
 
 /** Writes a page row the scope holds no row of that page id for; a row another writer added first is left as it is. */
-const INSERT_NEW_PAGE_ROW = `INSERT INTO memory_pages
+const insertNewPageRow = (table: string): string => `INSERT INTO ${table}
        (brain_id, scope, scope_id, page_id, content, content_hash, chunk_ids, updated_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT (brain_id, scope, scope_id, page_id) DO NOTHING`;
 
 /** Replaces a page row only while it holds the text and the chunk list it was read with. */
-const REPLACE_READ_PAGE_ROW = `UPDATE memory_pages
+const replaceReadPageRow = (table: string): string => `UPDATE ${table}
         SET content = ?, content_hash = ?, chunk_ids = ?, updated_at = ?
       WHERE brain_id = ? AND scope = ? AND scope_id = ? AND page_id = ? AND content = ? AND chunk_ids = ?`;
 
@@ -294,7 +294,7 @@ export async function listNamedMemoryUsers(
   const users = new Set<string>();
   if (!options?.onlyLearningTables) {
     const named = await brain.all<{ user_id: unknown }>(
-      `SELECT DISTINCT ${brain.features.dialect.jsonExtract('metadata', '$.turnUserId')} AS user_id FROM memory_traces WHERE brain_id = ?`,
+      `SELECT DISTINCT ${brain.features.dialect.jsonExtract('metadata', '$.turnUserId')} AS user_id FROM ${brain.tables.memory_traces} WHERE brain_id = ?`,
       [brain.brainId],
     );
     for (const { user_id: id } of named) {
@@ -417,7 +417,7 @@ export async function readStoredTraceRefs(
   for (let offset = 0; offset < ids.length; offset += 400) {
     const slice = ids.slice(offset, offset + 400);
     const rows = await brain.all<{ id: string; scope: string; scope_id: string | null; deleted: number | boolean | string; tags: string }>(
-      `SELECT id, scope, scope_id, deleted, tags FROM memory_traces WHERE brain_id = ? AND id IN (${slice.map(() => '?').join(', ')})`,
+      `SELECT id, scope, scope_id, deleted, tags FROM ${brain.tables.memory_traces} WHERE brain_id = ? AND id IN (${slice.map(() => '?').join(', ')})`,
       [brain.brainId, ...slice],
     );
     for (const row of rows) {
@@ -468,9 +468,9 @@ function nextTraceId(): string {
   return `mt_${uuid()}`;
 }
 
-function isFtsUnavailableError(error: unknown): boolean {
+function isFtsUnavailableError(error: unknown, table: string): boolean {
   const message = error instanceof Error ? error.message : String(error);
-  return message.includes('no such module: fts5') || message.includes('no such table: memory_traces_fts');
+  return message.includes('no such module: fts5') || message.includes(`no such table: ${table}`);
 }
 
 /**
@@ -609,6 +609,7 @@ export class Memory {
           sqlitePath: this._config.path!,
           dimensions: dims,
           brainId: this._brain.brainId,
+          tablePrefix: this._brain.tablePrefix,
         });
         await sidecar.init();
       } catch {
@@ -720,6 +721,7 @@ export class Memory {
     const brain = await Brain.openSqlite(resolvedPath, {
       brainId: mergedOpts.brainId,
       priority: mergedOpts.priority,
+      tablePrefix: mergedOpts.tablePrefix,
     });
     return Memory._initialize(brain, { ...mergedOpts, store: 'sqlite', path: resolvedPath });
   }
@@ -743,6 +745,7 @@ export class Memory {
     const brain = await Brain.openPostgres(connectionString, {
       brainId: opts.brainId,
       poolSize: opts.poolSize,
+      tablePrefix: opts.tablePrefix,
     });
     return Memory._initialize(brain, { ...opts, store: 'sqlite' });
   }
@@ -767,7 +770,7 @@ export class Memory {
     } = {},
   ): Promise<Memory> {
     const { leaveAdapterOpen = false, beforeLedger, ...config } = opts;
-    const brain = await Brain.openWithAdapter(adapter, { brainId: config.brainId });
+    const brain = await Brain.openWithAdapter(adapter, { brainId: config.brainId, tablePrefix: config.tablePrefix });
     return Memory._initialize(brain, { ...config, store: 'sqlite' }, leaveAdapterOpen, beforeLedger);
   }
 
@@ -892,7 +895,7 @@ export class Memory {
       : await this._findExistingTraceByHash(contentHash, type, scope, scopeId, turnUserId, asChunk);
     if (existing) {
       // The text is stored already; its scope's registry row is written when it is missing.
-      if (conversation) await ensureScopeRow(this._brain, this._brain.brainId, scopeId, Date.now());
+      if (conversation) await ensureScopeRow(this._brain, this._brain.brainId, scopeId, Date.now(), this._brain.tables);
       return this._buildTrace(existing);
     }
 
@@ -950,13 +953,13 @@ export class Memory {
         const brainId = this._brain.brainId;
         const row = newRow;
         await this._brain.transaction(async (trx) => {
-          await ensureScopeRow(trx, brainId, scopeId, now);
+          await ensureScopeRow(trx, brainId, scopeId, now, this._brain.tables);
           await this._insertTraceRow(trx, row);
         });
       } else {
         // No transaction to hold the two: the registry row first, so a failure between them leaves a row with no
         // trace and never a trace with no row.
-        await ensureScopeRow(this._brain, this._brain.brainId, scopeId, now);
+        await ensureScopeRow(this._brain, this._brain.brainId, scopeId, now, this._brain.tables);
         await this._insertTraceRow(this._brain, newRow);
       }
     } finally {
@@ -964,7 +967,7 @@ export class Memory {
     }
     // A delete of the scope that read its traces before this one was stored, and removed the registry row meanwhile,
     // left the trace with no row: the row is written again, which a row already there leaves as it is.
-    if (conversation) await ensureScopeRow(this._brain, this._brain.brainId, scopeId, now);
+    if (conversation) await ensureScopeRow(this._brain, this._brain.brainId, scopeId, now, this._brain.tables);
 
     // The full-text entry, the memory-graph node and the vector index entry.
     await this._afterTraceInsert(newRow);
@@ -1098,12 +1101,12 @@ export class Memory {
         // the join: FTS4's rank, offsets(memory_traces_fts), takes the
         // table's hidden column, which carries the table's name and no alias.
         const { fts: ftsHelper } = this._brain.features;
-        const rankA = ftsHelper.rankExpression('memory_traces_fts', '?');
+        const rankA = ftsHelper.rankExpression(this._brain.tables.memory_traces_fts, '?');
         const rankBindingsA = bindingsFor(rankA, ftsQuery);
         const ftsSql = `
           SELECT t.*, ${rankA} as rank
-          FROM ${ftsHelper.joinClause('memory_traces', 't', 'memory_traces_fts', 'memory_traces_fts')}
-          WHERE ${ftsHelper.matchClause('memory_traces_fts', '?')}
+          FROM ${ftsHelper.joinClause(this._brain.tables.memory_traces, 't', this._brain.tables.memory_traces_fts, this._brain.tables.memory_traces_fts)}
+          WHERE ${ftsHelper.matchClause(this._brain.tables.memory_traces_fts, '?')}
           AND ${filters}
           ORDER BY abs(${rankA}) DESC
           LIMIT ?
@@ -1115,7 +1118,7 @@ export class Memory {
             [...rankBindingsA, ftsQuery, ...params, ...rankBindingsA, candidateLimit],
           );
         } catch (error) {
-          if (!isFtsUnavailableError(error)) {
+          if (!isFtsUnavailableError(error, this._brain.tables.memory_traces_fts)) {
             throw error;
           }
         }
@@ -1125,7 +1128,7 @@ export class Memory {
         // halves pass the recall's filters, this brain's id first, before they rank.
         const candidateIds = [...new Set([...hnswCandidates.map(c => c.id), ...ftsRows.map(r => r.id)])];
         const candidateRows = await this._brain.all<FtsJoinRow>(
-          `SELECT t.*, 0.0 as rank FROM memory_traces t
+          `SELECT t.*, 0.0 as rank FROM ${this._brain.tables.memory_traces} t
            WHERE ${filters} AND t.id IN (${candidateIds.map(() => '?').join(',')})`,
           [...params, ...candidateIds],
         );
@@ -1185,12 +1188,12 @@ export class Memory {
     // the query text as in path A: through its own `?` on Postgres, not at
     // all on SQLite; and the index keeps its own name in the join, as there.
     const { fts: ftsB } = this._brain.features;
-    const rankB = ftsB.rankExpression('memory_traces_fts', '?');
+    const rankB = ftsB.rankExpression(this._brain.tables.memory_traces_fts, '?');
     const rankBindingsB = bindingsFor(rankB, ftsQuery);
     const sql = `
       SELECT t.*, ${rankB} as rank
-      FROM ${ftsB.joinClause('memory_traces', 't', 'memory_traces_fts', 'memory_traces_fts')}
-      WHERE ${ftsB.matchClause('memory_traces_fts', '?')}
+      FROM ${ftsB.joinClause(this._brain.tables.memory_traces, 't', this._brain.tables.memory_traces_fts, this._brain.tables.memory_traces_fts)}
+      WHERE ${ftsB.matchClause(this._brain.tables.memory_traces_fts, '?')}
       AND ${filters}
       ORDER BY (t.strength * abs(${rankB})) DESC
       LIMIT ?
@@ -1203,7 +1206,7 @@ export class Memory {
         [...rankBindingsB, ftsQuery, ...params, ...rankBindingsB, candidateLimit],
       );
     } catch (error) {
-      if (!isFtsUnavailableError(error)) {
+      if (!isFtsUnavailableError(error, this._brain.tables.memory_traces_fts)) {
         throw error;
       }
       rows = await this._recallWithoutFts(query, filters, params, candidateLimit);
@@ -1244,7 +1247,7 @@ export class Memory {
     await this._initPromise;
 
     await this._brain.run(
-      'UPDATE memory_traces SET deleted = 1 WHERE brain_id = ? AND id = ?',
+      `UPDATE ${this._brain.tables.memory_traces} SET deleted = 1 WHERE brain_id = ? AND id = ?`,
       [this._brain.brainId, traceId],
     );
     await this.deleteGraphCopies([traceId]);
@@ -1311,9 +1314,9 @@ export class Memory {
 
   /** {@link deleteScope}, its arguments checked. */
   private async _deleteScope(scope: string, scopeId: string, only: string | undefined): Promise<{ deleted: number }> {
-    await fillScopeIds(this._brain.adapter, this._brain.brainId);
+    await fillScopeIds(this._brain.adapter, this._brain.brainId, this._brain.tables);
     const rows = await this._brain.all<{ id: string; metadata: string | null }>(
-      'SELECT id, metadata FROM memory_traces WHERE brain_id = ? AND scope = ? AND scope_id = ?',
+      `SELECT id, metadata FROM ${this._brain.tables.memory_traces} WHERE brain_id = ? AND scope = ? AND scope_id = ?`,
       [this._brain.brainId, scope, scopeId],
     );
     const ids = rows
@@ -1328,14 +1331,14 @@ export class Memory {
     // made once the pages are deleted. A trace stored under the scope after the rows above were read keeps the row too.
     if (only === undefined && scope === CONVERSATION_SCOPE) {
       await this._brain.run(
-        `DELETE FROM memory_scopes
+        `DELETE FROM ${this._brain.tables.memory_scopes}
           WHERE brain_id = ? AND scope = ? AND scope_id = ?
             AND NOT EXISTS (
-              SELECT 1 FROM memory_pages p
-               WHERE p.brain_id = memory_scopes.brain_id AND p.scope = memory_scopes.scope AND p.scope_id = memory_scopes.scope_id)
+              SELECT 1 FROM ${this._brain.tables.memory_pages} p
+               WHERE p.brain_id = ${this._brain.tables.memory_scopes}.brain_id AND p.scope = ${this._brain.tables.memory_scopes}.scope AND p.scope_id = ${this._brain.tables.memory_scopes}.scope_id)
             AND NOT EXISTS (
-              SELECT 1 FROM memory_traces t
-               WHERE t.brain_id = memory_scopes.brain_id AND t.scope = memory_scopes.scope AND t.scope_id = memory_scopes.scope_id)`,
+              SELECT 1 FROM ${this._brain.tables.memory_traces} t
+               WHERE t.brain_id = ${this._brain.tables.memory_scopes}.brain_id AND t.scope = ${this._brain.tables.memory_scopes}.scope AND t.scope_id = ${this._brain.tables.memory_scopes}.scope_id)`,
         [this._brain.brainId, scope, scopeId],
       );
     }
@@ -1372,7 +1375,7 @@ export class Memory {
     await this._knowledgeGraph.deleteMemories({ traceIds: ids });
     // The chunks go while their rows still name the traces: once a trace is gone its chunk names nothing.
     if (options.documentChunks === 'delete') await this._deleteDocumentChunksOf(ids);
-    const deleted = await deleteTraceRows(this._brain, this._brain.brainId, ids);
+    const deleted = await deleteTraceRows(this._brain, this._brain.brainId, ids, this._brain.tables);
     if (deleted > 0) this._erasureOwed.deletes += 1;
     for (const id of ids) {
       try {
@@ -1409,7 +1412,7 @@ export class Memory {
       const rebuild = this._brain.fullTextRebuild();
       await this._brain.run(rebuild.sql, rebuild.params);
     } catch (error) {
-      if (!isFtsUnavailableError(error)) throw error;
+      if (!isFtsUnavailableError(error, this._brain.tables.memory_traces_fts)) throw error;
     }
     this._erasureOwed.fullTextRebuilt = Math.max(this._erasureOwed.fullTextRebuilt, before);
   }
@@ -1446,9 +1449,9 @@ export class Memory {
       throw new TypeError('Memory.tracesStoredBefore: scopeId must be a non-empty string');
     }
     await this._initPromise;
-    await fillScopeIds(this._brain.adapter, this._brain.brainId);
+    await fillScopeIds(this._brain.adapter, this._brain.brainId, this._brain.tables);
     const rows = await this._brain.all<{ id: string; tags: string }>(
-      'SELECT id, tags FROM memory_traces WHERE brain_id = ? AND scope = ? AND scope_id = ? AND created_at < ?',
+      `SELECT id, tags FROM ${this._brain.tables.memory_traces} WHERE brain_id = ? AND scope = ? AND scope_id = ? AND created_at < ?`,
       [this._brain.brainId, scope, scopeId, beforeMs],
     );
     return rows.filter((row) => !isPageChunkTags(row.tags)).map((row) => row.id);
@@ -1472,7 +1475,7 @@ export class Memory {
     for (let offset = 0; offset < ids.length; offset += 400) {
       const slice = ids.slice(offset, offset + 400);
       const rows = await this._brain.all<{ id: string; tags: string }>(
-        `SELECT id, tags FROM memory_traces
+        `SELECT id, tags FROM ${this._brain.tables.memory_traces}
           WHERE brain_id = ? AND scope = ? AND scope_id = ? AND deleted = 0 AND id IN (${slice.map(() => '?').join(', ')})`,
         [this._brain.brainId, scope, scopeId, ...slice],
       );
@@ -1565,7 +1568,7 @@ export class Memory {
       for (let offset = 0; offset < traceIds.length; offset += 400) {
         const slice = traceIds.slice(offset, offset + 400);
         const chunks = await trx.all<{ id: string; document_id: string }>(
-          `SELECT id, document_id FROM document_chunks WHERE brain_id = ? AND trace_id IN (${slice.map(() => '?').join(', ')})`,
+          `SELECT id, document_id FROM ${this._brain.tables.document_chunks} WHERE brain_id = ? AND trace_id IN (${slice.map(() => '?').join(', ')})`,
           [brainId, ...slice],
         );
         for (const chunk of chunks) {
@@ -1577,17 +1580,17 @@ export class Memory {
         const slice = chunkIds.slice(offset, offset + 400);
         const placeholders = slice.map(() => '?').join(', ');
         const params = [brainId, ...slice];
-        await trx.run(`DELETE FROM document_images WHERE brain_id = ? AND chunk_id IN (${placeholders})`, params);
-        await trx.run(`DELETE FROM document_chunks WHERE brain_id = ? AND id IN (${placeholders})`, params);
+        await trx.run(`DELETE FROM ${this._brain.tables.document_images} WHERE brain_id = ? AND chunk_id IN (${placeholders})`, params);
+        await trx.run(`DELETE FROM ${this._brain.tables.document_chunks} WHERE brain_id = ? AND id IN (${placeholders})`, params);
       }
       for (const documentId of documentIds) {
         const left = await trx.get<{ n: number | string }>(
-          'SELECT count(*) AS n FROM document_chunks WHERE brain_id = ? AND document_id = ?',
+          `SELECT count(*) AS n FROM ${this._brain.tables.document_chunks} WHERE brain_id = ? AND document_id = ?`,
           [brainId, documentId],
         );
         if (Number(left?.n ?? 0) > 0) continue;
-        await trx.run('DELETE FROM document_images WHERE brain_id = ? AND document_id = ?', [brainId, documentId]);
-        await trx.run('DELETE FROM documents WHERE brain_id = ? AND id = ?', [brainId, documentId]);
+        await trx.run(`DELETE FROM ${this._brain.tables.document_images} WHERE brain_id = ? AND document_id = ?`, [brainId, documentId]);
+        await trx.run(`DELETE FROM ${this._brain.tables.documents} WHERE brain_id = ? AND id = ?`, [brainId, documentId]);
       }
     };
     if (this._brain.adapter.capabilities?.has?.('transactions') === true) await this._brain.transaction(deletes);
@@ -1625,7 +1628,7 @@ export class Memory {
     }
     await this._initPromise;
     const rows = await this._brain.all<{ id: string; scope: string; scope_id: string | null }>(
-      `SELECT id, scope, scope_id FROM memory_traces
+      `SELECT id, scope, scope_id FROM ${this._brain.tables.memory_traces}
         WHERE brain_id = ? AND CAST(${this._brain.features.dialect.jsonExtract('metadata', '$.turnUserId')} AS TEXT) = ?`,
       [this._brain.brainId, userId],
     );
@@ -1791,7 +1794,7 @@ export class Memory {
     const hold = (subject: SuppressionSubject): void => {
       held.set(`${subject.kind}\u0000${subject.id}`, subject);
     };
-    for (const table of ['memory_scopes', 'memory_traces', 'memory_pages']) {
+    for (const table of [this._brain.tables.memory_scopes, this._brain.tables.memory_traces, this._brain.tables.memory_pages]) {
       const rows = await this._brain.all<{ scope_id: string | null }>(
         `SELECT DISTINCT scope_id FROM ${table} WHERE brain_id = ? AND scope = ?`,
         [brainId, CONVERSATION_SCOPE],
@@ -1802,7 +1805,7 @@ export class Memory {
       }
     }
     // The owner of older memory: a forgotten owner's attributed memory is deleted again after a restore.
-    const owners = await this._brain.all<{ owner_key: string }>('SELECT owner_key FROM memory_legacy_owner WHERE brain_id = ?', [brainId]);
+    const owners = await this._brain.all<{ owner_key: string }>(`SELECT owner_key FROM ${this._brain.tables.memory_legacy_owner} WHERE brain_id = ?`, [brainId]);
     for (const row of owners) {
       const subject = parseConversationScopeKey(row.owner_key)?.subject;
       if (subject && subject.kind !== 'operator') hold({ kind: subject.kind, id: subject.id });
@@ -1818,7 +1821,7 @@ export class Memory {
   async legacyOwner(agentId: string): Promise<string | undefined> {
     await this._initPromise;
     const row = await this._brain.get<{ owner_key: string }>(
-      'SELECT owner_key FROM memory_legacy_owner WHERE brain_id = ? AND agent_id = ?',
+      `SELECT owner_key FROM ${this._brain.tables.memory_legacy_owner} WHERE brain_id = ? AND agent_id = ?`,
       [this._brain.brainId, agentId],
     );
     return typeof row?.owner_key === 'string' ? row.owner_key : undefined;
@@ -1834,7 +1837,7 @@ export class Memory {
     }
     await this._initPromise;
     await this._brain.run(
-      `INSERT INTO memory_legacy_owner (brain_id, agent_id, owner_key, attributed_at) VALUES (?, ?, ?, ?)
+      `INSERT INTO ${this._brain.tables.memory_legacy_owner} (brain_id, agent_id, owner_key, attributed_at) VALUES (?, ?, ?, ?)
        ON CONFLICT (brain_id, agent_id) DO NOTHING`,
       [this._brain.brainId, agentId, ownerKey, Date.now()],
     );
@@ -1843,7 +1846,7 @@ export class Memory {
   /** Removes the attribution of the agent's older memory: the owner's deletion does, once that memory is gone. */
   async clearLegacyOwner(agentId: string): Promise<void> {
     await this._initPromise;
-    await this._brain.run('DELETE FROM memory_legacy_owner WHERE brain_id = ? AND agent_id = ?', [this._brain.brainId, agentId]);
+    await this._brain.run(`DELETE FROM ${this._brain.tables.memory_legacy_owner} WHERE brain_id = ? AND agent_id = ?`, [this._brain.brainId, agentId]);
   }
 
   /**
@@ -1870,10 +1873,10 @@ export class Memory {
     await this._brain.transaction(async (trx) => {
       let snapshot = before;
       if (before.scopeIdForm === 'plain') {
-        if (dialect.name === 'postgres') await takeScopeIdFormLock(trx, brainId);
-        if (await holdsEncodedScopeIdForm(trx, brainId)) snapshot = snapshotInEncodedForm(before);
+        if (dialect.name === 'postgres') await takeScopeIdFormLock(trx, brainId, this._brain.tables.brain_meta);
+        if (await holdsEncodedScopeIdForm(trx, brainId, this._brain.tables.brain_meta)) snapshot = snapshotInEncodedForm(before);
       }
-      await writeTraceSnapshot(trx, dialect.insertOrReplace.bind(dialect), brainId, snapshot);
+      await writeTraceSnapshot(trx, dialect.insertOrReplace.bind(dialect), brainId, snapshot, this._brain.tables);
     });
     if (dialect.name === 'postgres') {
       // The index is the row's own `_tsv` column, which the upsert leaves as it was: re-index the restored row alone.
@@ -1921,7 +1924,7 @@ export class Memory {
     const brainId = this._brain.brainId;
     const marked = await this._brain.transaction(async (trx) => {
       const row = await trx.get<{ tags: string | null; metadata: string | null }>(
-        'SELECT tags, metadata FROM memory_traces WHERE brain_id = ? AND id = ? AND deleted = 0',
+        `SELECT tags, metadata FROM ${this._brain.tables.memory_traces} WHERE brain_id = ? AND id = ? AND deleted = 0`,
         [brainId, traceId],
       );
       if (!row) return undefined;
@@ -1939,7 +1942,7 @@ export class Memory {
         : [];
       metadata.corrects = [...new Set([...earlier, ...corrects])];
       const { changes } = await trx.run(
-        'UPDATE memory_traces SET tags = ?, metadata = ? WHERE brain_id = ? AND id = ? AND deleted = 0',
+        `UPDATE ${this._brain.tables.memory_traces} SET tags = ?, metadata = ? WHERE brain_id = ? AND id = ? AND deleted = 0`,
         [JSON.stringify(tagAdded ? [...tags, 'correction'] : tags), JSON.stringify(metadata), brainId, traceId],
       );
       return changes > 0 ? { tagAdded } : undefined;
@@ -1967,7 +1970,7 @@ export class Memory {
   async countScope(scope: string, scopeId: string, options: { includeDeleted?: boolean } = {}): Promise<number> {
     await this._initPromise;
     const row = await this._brain.get<{ n: number | string }>(
-      `SELECT count(*) AS n FROM memory_traces WHERE brain_id = ? AND scope = ? AND scope_id = ?${options.includeDeleted ? '' : ' AND deleted = 0'}`,
+      `SELECT count(*) AS n FROM ${this._brain.tables.memory_traces} WHERE brain_id = ? AND scope = ? AND scope_id = ?${options.includeDeleted ? '' : ' AND deleted = 0'}`,
       [this._brain.brainId, scope, scopeId],
     );
     return Number(row?.n ?? 0);
@@ -1999,7 +2002,7 @@ export class Memory {
       compiled_at: number | string | null;
     }>(
       `SELECT scope_id, kind, agent_id, created_at, compiled_at
-         FROM memory_scopes
+         FROM ${this._brain.tables.memory_scopes}
         WHERE ${conditions.join(' AND ')}
         ORDER BY scope_id`,
       params,
@@ -2025,7 +2028,7 @@ export class Memory {
     await this._initPromise;
     const row = await this._brain.get<PageRowRecord>(
       `SELECT page_id, content, content_hash, chunk_ids, updated_at
-         FROM memory_pages
+         FROM ${this._brain.tables.memory_pages}
         WHERE brain_id = ? AND scope = ? AND scope_id = ? AND page_id = ?`,
       [this._brain.brainId, CONVERSATION_SCOPE, scopeId, pageId],
     );
@@ -2037,7 +2040,7 @@ export class Memory {
     await this._initPromise;
     const rows = await this._brain.all<PageRowRecord>(
       `SELECT page_id, content, content_hash, chunk_ids, updated_at
-         FROM memory_pages
+         FROM ${this._brain.tables.memory_pages}
         WHERE brain_id = ? AND scope = ? AND scope_id = ?`,
       [this._brain.brainId, CONVERSATION_SCOPE, scopeId],
     );
@@ -2191,7 +2194,7 @@ export class Memory {
   private async _readPageRecord(scopeId: string, pageId: string): Promise<PageRowRecord | null> {
     const row = await this._brain.get<PageRowRecord>(
       `SELECT page_id, content, content_hash, chunk_ids, updated_at
-         FROM memory_pages
+         FROM ${this._brain.tables.memory_pages}
         WHERE brain_id = ? AND scope = ? AND scope_id = ? AND page_id = ?`,
       [this._brain.brainId, CONVERSATION_SCOPE, scopeId, pageId],
     );
@@ -2241,7 +2244,7 @@ export class Memory {
     const replace = async (db: Pick<StorageAdapter, 'run'>, chunkIds: readonly string[]): Promise<void> => {
       const listed = JSON.stringify(chunkIds);
       const result = prior
-        ? await db.run(REPLACE_READ_PAGE_ROW, [
+        ? await db.run(replaceReadPageRow(this._brain.tables.memory_pages), [
             page.content,
             page.contentHash,
             listed,
@@ -2253,7 +2256,7 @@ export class Memory {
             prior.content,
             prior.chunk_ids,
           ])
-        : await db.run(INSERT_NEW_PAGE_ROW, [
+        : await db.run(insertNewPageRow(this._brain.tables.memory_pages), [
             brainId,
             CONVERSATION_SCOPE,
             scopeId,
@@ -2270,7 +2273,7 @@ export class Memory {
     const unchanged = page.keepChunksIfUnchanged === true && prior !== null && prior.content_hash === page.contentHash;
     if (page.chunks === undefined || unchanged) {
       const keep = async (db: Pick<StorageAdapter, 'run'>): Promise<void> => {
-        await ensureScopeRow(db, brainId, scopeId, now);
+        await ensureScopeRow(db, brainId, scopeId, now, this._brain.tables);
         await replace(db, old);
       };
       try {
@@ -2311,11 +2314,11 @@ export class Memory {
     /** Whether the row lists this attempt's chunks: from then on they are the page's, whatever fails after. */
     let listed = false;
     const write = async (db: Pick<StorageAdapter, 'run'>): Promise<void> => {
-      await ensureScopeRow(db, brainId, scopeId, now);
+      await ensureScopeRow(db, brainId, scopeId, now, this._brain.tables);
       for (const row of rows) await this._insertTraceRow(db, row);
       await replace(db, chunkIds);
       listed = true;
-      await deleteTraceRows(db, brainId, old);
+      await deleteTraceRows(db, brainId, old, this._brain.tables);
     };
     try {
       if (transactions) await this._brain.transaction(write);
@@ -2324,8 +2327,8 @@ export class Memory {
       // A transaction took this attempt's chunks back with it. Without one, the chunks the row does not list are
       // deleted here: before the write reads the row again, and before a failure is thrown, so none stays unlisted.
       if (!transactions && !listed) {
-        if (error instanceof PageRowChangedError) await deleteTraceRows(this._brain, brainId, chunkIds);
-        else await deleteTraceRows(this._brain, brainId, chunkIds).catch(() => undefined);
+        if (error instanceof PageRowChangedError) await deleteTraceRows(this._brain, brainId, chunkIds, this._brain.tables);
+        else await deleteTraceRows(this._brain, brainId, chunkIds, this._brain.tables).catch(() => undefined);
       }
       if (!(error instanceof PageRowChangedError)) throw error;
       return null;
@@ -2382,7 +2385,7 @@ export class Memory {
         if (!record) break;
         chunks += (await this.deleteTraces(pageRowOf(record).chunkIds)).deleted;
         const result = await this._brain.run(
-          `DELETE FROM memory_pages
+          `DELETE FROM ${this._brain.tables.memory_pages}
             WHERE brain_id = ? AND scope = ? AND scope_id = ? AND page_id = ? AND content = ? AND chunk_ids = ?`,
           [this._brain.brainId, CONVERSATION_SCOPE, scopeId, id, record.content, record.chunk_ids],
         );
@@ -2420,7 +2423,7 @@ export class Memory {
       params.push(scopeId);
     }
     const row = await this._brain.get<{ found: number | string }>(
-      `SELECT 1 AS found FROM memory_pages WHERE ${conditions.join(' AND ')} LIMIT 1`,
+      `SELECT 1 AS found FROM ${this._brain.tables.memory_pages} WHERE ${conditions.join(' AND ')} LIMIT 1`,
       params,
     );
     return row !== undefined && row !== null;
@@ -2464,7 +2467,7 @@ export class Memory {
     const rows = await this._brain.all<TraceRow>(
       `SELECT id, type, scope, content, embedding, strength, created_at,
               last_accessed, retrieval_count, tags, emotions, metadata, deleted
-       FROM memory_traces
+       FROM ${this._brain.tables.memory_traces}
        WHERE ${conditions.join(' AND ')}
        ORDER BY created_at ${direction}
        LIMIT ?`,
@@ -2490,7 +2493,7 @@ export class Memory {
     const where = 'brain_id = ? AND scope = ? AND scope_id = ?';
     const key = [this._brain.brainId, CONVERSATION_SCOPE, scopeId];
     for (let attempt = 0; attempt < REBUILD_SOURCES_ATTEMPTS; attempt += 1) {
-      const row = await this._brain.get<{ rebuild_sources: string | null }>(`SELECT rebuild_sources FROM memory_scopes WHERE ${where}`, key);
+      const row = await this._brain.get<{ rebuild_sources: string | null }>(`SELECT rebuild_sources FROM ${this._brain.tables.memory_scopes} WHERE ${where}`, key);
       if (!row) return;
       const read = row.rebuild_sources ?? null;
       const held = rebuildSourceIds(read);
@@ -2498,8 +2501,8 @@ export class Memory {
       const listed = [...new Set([...held, ...ids])];
       const written = await this._brain.run(
         read === null
-          ? `UPDATE memory_scopes SET rebuild_sources = ? WHERE ${where} AND rebuild_sources IS NULL`
-          : `UPDATE memory_scopes SET rebuild_sources = ? WHERE ${where} AND rebuild_sources = ?`,
+          ? `UPDATE ${this._brain.tables.memory_scopes} SET rebuild_sources = ? WHERE ${where} AND rebuild_sources IS NULL`
+          : `UPDATE ${this._brain.tables.memory_scopes} SET rebuild_sources = ? WHERE ${where} AND rebuild_sources = ?`,
         read === null ? [JSON.stringify(listed), ...key] : [JSON.stringify(listed), ...key, read],
       );
       if (written.changes > 0) return;
@@ -2516,7 +2519,7 @@ export class Memory {
       const rows = await this._brain.all<TraceRow>(
         `SELECT id, type, scope, content, embedding, strength, created_at,
                 last_accessed, retrieval_count, tags, emotions, metadata, deleted
-           FROM memory_traces
+           FROM ${this._brain.tables.memory_traces}
           WHERE brain_id = ? AND deleted = 0 AND scope = ? AND scope_id = ? AND id IN (${slice.map(() => '?').join(', ')})`,
         [this._brain.brainId, CONVERSATION_SCOPE, scopeId, ...slice],
       );
@@ -2609,10 +2612,10 @@ export class Memory {
     if (scopes === undefined) {
       const rows = await this._brain.all<Row>(
         `SELECT s.scope_id AS scope_id, s.compiled_at AS compiled_at
-           FROM memory_scopes s
+           FROM ${this._brain.tables.memory_scopes} s
           WHERE s.brain_id = ? AND s.scope = ? AND s.kind IN ('user', 'session')
             AND (s.rebuild_sources IS NOT NULL OR EXISTS (
-              SELECT 1 FROM memory_traces t
+              SELECT 1 FROM ${this._brain.tables.memory_traces} t
                WHERE t.brain_id = s.brain_id AND t.scope = s.scope AND t.scope_id = s.scope_id
                  AND t.deleted = 0 AND (t.created_at > COALESCE(s.compiled_at, 0)
                    ${validateStoredDay ? 'OR t.created_at IS NULL' : ''})))
@@ -2625,7 +2628,7 @@ export class Memory {
     for (const scopeId of new Set(scopes)) {
       if (typeof scopeId !== 'string' || scopeId === '') continue;
       const row = await this._brain.get<Row>(
-        `SELECT scope_id, compiled_at FROM memory_scopes
+        `SELECT scope_id, compiled_at FROM ${this._brain.tables.memory_scopes}
           WHERE brain_id = ? AND scope = ? AND scope_id = ? AND kind IN ('user', 'session')`,
         [brainId, CONVERSATION_SCOPE, scopeId],
       );
@@ -2674,7 +2677,7 @@ export class Memory {
   ): Promise<MemoryTrace[]> {
     const select = `SELECT id, type, scope, content, embedding, strength, created_at,
               last_accessed, retrieval_count, tags, emotions, metadata, deleted
-         FROM memory_traces
+         FROM ${this._brain.tables.memory_traces}
         WHERE brain_id = ? AND deleted = 0 AND scope = ? AND scope_id = ?`;
     const base = [this._brain.brainId, CONVERSATION_SCOPE, scopeId];
     const rows =
@@ -2718,7 +2721,7 @@ export class Memory {
     // The watermark is read here, in the scope's turn: a compile that waited for another compile of the scope starts
     // where that one left it, and sends none of the same traces to the model again. A scope deleted meanwhile is done.
     const current = await this._brain.get<{ compiled_at: number | string | null; rebuild_sources: string | null }>(
-      `SELECT compiled_at, rebuild_sources FROM memory_scopes WHERE brain_id = ? AND scope = ? AND scope_id = ?`,
+      `SELECT compiled_at, rebuild_sources FROM ${this._brain.tables.memory_scopes} WHERE brain_id = ? AND scope = ? AND scope_id = ?`,
       [this._brain.brainId, CONVERSATION_SCOPE, scopeId],
     );
     if (!current) return undefined;
@@ -2774,7 +2777,7 @@ export class Memory {
         // The listed traces are compiled: the list is cleared while it still holds what was read, so ids another
         // writer added meanwhile wait for the next compile.
         await this._brain.run(
-          `UPDATE memory_scopes SET rebuild_sources = NULL
+          `UPDATE ${this._brain.tables.memory_scopes} SET rebuild_sources = NULL
             WHERE brain_id = ? AND scope = ? AND scope_id = ? AND rebuild_sources = ?`,
           [this._brain.brainId, CONVERSATION_SCOPE, scopeId, listed],
         );
@@ -2788,7 +2791,7 @@ export class Memory {
       const newest = batch.reduce((latest, trace) => Math.max(latest, Number(trace.createdAt)), sinceMs);
       const compiledIds = new Set(batch.map((trace) => trace.id));
       const stored = await this._brain.all<{ id: string; created_at: number | string; tags: string }>(
-        `SELECT id, created_at, tags FROM memory_traces
+        `SELECT id, created_at, tags FROM ${this._brain.tables.memory_traces}
           WHERE brain_id = ? AND deleted = 0 AND scope = ? AND scope_id = ? AND created_at > ? AND created_at <= ?`,
         [this._brain.brainId, CONVERSATION_SCOPE, scopeId, sinceMs, newest],
       );
@@ -2799,7 +2802,7 @@ export class Memory {
       // Moved only from the value this compile started from: an import that moved it back meanwhile keeps its value,
       // and the compile of this scope stops here.
       const moved = await this._brain.run(
-        `UPDATE memory_scopes SET compiled_at = ?
+        `UPDATE ${this._brain.tables.memory_scopes} SET compiled_at = ?
           WHERE brain_id = ? AND scope = ? AND scope_id = ? AND COALESCE(compiled_at, 0) = ?`,
         [watermark, this._brain.brainId, CONVERSATION_SCOPE, scopeId, sinceMs],
       );
@@ -3075,14 +3078,14 @@ export class Memory {
       const row = await this._brain.get<TraceRow>(
         `SELECT id, type, scope, content, embedding, strength, created_at,
                 last_accessed, retrieval_count, tags, emotions, metadata, deleted
-         FROM memory_traces
+         FROM ${this._brain.tables.memory_traces}
          WHERE brain_id = ? AND id = ?
          LIMIT 1`,
         [brainId, traceId],
       );
 
       await this._brain.run(
-        `INSERT INTO retrieval_feedback (brain_id, trace_id, signal, query, created_at)
+        `INSERT INTO ${this._brain.tables.retrieval_feedback} (brain_id, trace_id, signal, query, created_at)
          VALUES (?, ?, ?, ?, ?)`,
         [brainId, traceId, signal, query ?? null, now],
       );
@@ -3100,7 +3103,7 @@ export class Memory {
           }),
         );
         await this._brain.run(
-          `UPDATE memory_traces
+          `UPDATE ${this._brain.tables.memory_traces}
            SET strength = ?, last_accessed = ?, retrieval_count = ?, metadata = ?
            WHERE brain_id = ? AND id = ?`,
           [
@@ -3128,7 +3131,7 @@ export class Memory {
         }),
       );
       await this._brain.run(
-        `UPDATE memory_traces
+        `UPDATE ${this._brain.tables.memory_traces}
          SET strength = ?, last_accessed = ?, metadata = ?
          WHERE brain_id = ? AND id = ?`,
         [penalty.encodingStrength, penalty.lastAccessedAt, metadata, brainId, traceId],
@@ -3284,7 +3287,7 @@ export class Memory {
       }
       await this._rebuildHnswIndex();
       // An importer writes trace rows itself: a conversation scope it filed gets its registry row here.
-      await registerUnregisteredConversationScopes(this._brain, this._brain.brainId);
+      await registerUnregisteredConversationScopes(this._brain, this._brain.brainId, this._brain.tables);
     }
 
     return result;
@@ -3322,7 +3325,7 @@ export class Memory {
       await this._rebuildFtsIndex();
       await this._rebuildHnswIndex();
       // An importer writes trace rows itself: a conversation scope it filed gets its registry row here.
-      await registerUnregisteredConversationScopes(this._brain, this._brain.brainId);
+      await registerUnregisteredConversationScopes(this._brain, this._brain.brainId, this._brain.tables);
     }
 
     return result;
@@ -3407,48 +3410,48 @@ export class Memory {
 
     // Total traces (active + deleted).
     const totalRow = await this._brain.get<{ cnt: number | string }>(
-      'SELECT COUNT(*) AS cnt FROM memory_traces WHERE brain_id = ?',
+      `SELECT COUNT(*) AS cnt FROM ${this._brain.tables.memory_traces} WHERE brain_id = ?`,
       [brainId],
     );
     const totalTraces = Number(totalRow?.cnt ?? 0);
 
     // Active traces (not deleted).
     const activeRow = await this._brain.get<{ cnt: number | string }>(
-      'SELECT COUNT(*) AS cnt FROM memory_traces WHERE brain_id = ? AND deleted = 0',
+      `SELECT COUNT(*) AS cnt FROM ${this._brain.tables.memory_traces} WHERE brain_id = ? AND deleted = 0`,
       [brainId],
     );
     const activeTraces = Number(activeRow?.cnt ?? 0);
 
     // Average strength of active traces.
     const avgRow = await this._brain.get<{ avg_s: number | null }>(
-      'SELECT AVG(strength) AS avg_s FROM memory_traces WHERE brain_id = ? AND deleted = 0',
+      `SELECT AVG(strength) AS avg_s FROM ${this._brain.tables.memory_traces} WHERE brain_id = ? AND deleted = 0`,
       [brainId],
     );
     const avgStrength = Number(avgRow?.avg_s ?? 0);
 
     // Weakest active trace.
     const weakRow = await this._brain.get<{ min_s: number | null }>(
-      'SELECT MIN(strength) AS min_s FROM memory_traces WHERE brain_id = ? AND deleted = 0',
+      `SELECT MIN(strength) AS min_s FROM ${this._brain.tables.memory_traces} WHERE brain_id = ? AND deleted = 0`,
       [brainId],
     );
     const weakestTraceStrength = Number(weakRow?.min_s ?? 0);
 
     // Knowledge graph counts.
     const nodesRow = await this._brain.get<{ cnt: number | string }>(
-      'SELECT COUNT(*) AS cnt FROM knowledge_nodes WHERE brain_id = ?',
+      `SELECT COUNT(*) AS cnt FROM ${this._brain.tables.knowledge_nodes} WHERE brain_id = ?`,
       [brainId],
     );
     const graphNodes = Number(nodesRow?.cnt ?? 0);
 
     const edgesRow = await this._brain.get<{ cnt: number | string }>(
-      'SELECT COUNT(*) AS cnt FROM knowledge_edges WHERE brain_id = ?',
+      `SELECT COUNT(*) AS cnt FROM ${this._brain.tables.knowledge_edges} WHERE brain_id = ?`,
       [brainId],
     );
     const graphEdges = Number(edgesRow?.cnt ?? 0);
 
     // Last consolidation timestamp.
     const lastConsolRow = await this._brain.get<{ ran_at: number | string }>(
-      'SELECT ran_at FROM consolidation_log WHERE brain_id = ? ORDER BY ran_at DESC LIMIT 1',
+      `SELECT ran_at FROM ${this._brain.tables.consolidation_log} WHERE brain_id = ? ORDER BY ran_at DESC LIMIT 1`,
       [brainId],
     );
     const lastConsolidation = lastConsolRow
@@ -3457,7 +3460,7 @@ export class Memory {
 
     // Traces per type.
     const typeRows = await this._brain.all<{ type: string; cnt: number | string }>(
-      'SELECT type, COUNT(*) AS cnt FROM memory_traces WHERE brain_id = ? AND deleted = 0 GROUP BY type',
+      `SELECT type, COUNT(*) AS cnt FROM ${this._brain.tables.memory_traces} WHERE brain_id = ? AND deleted = 0 GROUP BY type`,
       [brainId],
     );
     const tracesPerType: Record<string, number> = {};
@@ -3467,7 +3470,7 @@ export class Memory {
 
     // Traces per scope.
     const scopeRows = await this._brain.all<{ scope: string; cnt: number | string }>(
-      'SELECT scope, COUNT(*) AS cnt FROM memory_traces WHERE brain_id = ? AND deleted = 0 GROUP BY scope',
+      `SELECT scope, COUNT(*) AS cnt FROM ${this._brain.tables.memory_traces} WHERE brain_id = ? AND deleted = 0 GROUP BY scope`,
       [brainId],
     );
     const tracesPerScope: Record<string, number> = {};
@@ -3477,7 +3480,7 @@ export class Memory {
 
     // Documents ingested.
     const docsRow = await this._brain.get<{ cnt: number | string }>(
-      'SELECT COUNT(*) AS cnt FROM documents WHERE brain_id = ?',
+      `SELECT COUNT(*) AS cnt FROM ${this._brain.tables.documents} WHERE brain_id = ?`,
       [brainId],
     );
     const documentsIngested = Number(docsRow?.cnt ?? 0);
@@ -3622,14 +3625,11 @@ export class Memory {
    */
   private async _afterTraceInsert(row: NewTraceRow): Promise<void> {
     // Sync FTS index. The external-content FTS table needs explicit insert.
-    const { fts } = this._brain.features;
     try {
-      await this._brain.run(
-        fts.syncInsert('memory_traces_fts', '(SELECT rowid FROM memory_traces WHERE id = ?)', ['content', 'tags']),
-        [row.id, row.content, row.tags],
-      );
+      const write = this._brain.fullTextSyncForTrace(row.id, row.content, row.tags);
+      await this._brain.run(write.sql, write.params);
     } catch (error) {
-      if (!isFtsUnavailableError(error)) {
+      if (!isFtsUnavailableError(error, this._brain.tables.memory_traces_fts)) {
         throw error;
       }
     }
@@ -3646,7 +3646,7 @@ export class Memory {
     }
 
     // Add to HNSW sidecar if embeddings exist for this trace.
-    // The embedding is stored in the memory_traces table; if it's non-null,
+    // The embedding is stored in the ${this._brain.tables.memory_traces} table; if it's non-null,
     // also index it in the HNSW sidecar for fast ANN recall. The sidecar is
     // this brain's: its threshold counts this brain's traces and its rebuild
     // reads this brain's embeddings. The row is written first and the index
@@ -3658,7 +3658,7 @@ export class Memory {
         // A trace whose metadata names a souled agent's mind as its filer keeps its vector out of this index.
         const own = this._ownVectorCondition();
         const stored = await this._brain.get<{ embedding: Buffer | null }>(
-          `SELECT embedding FROM memory_traces WHERE brain_id = ? AND id = ? AND ${own.sql}`,
+          `SELECT embedding FROM ${this._brain.tables.memory_traces} WHERE brain_id = ? AND id = ? AND ${own.sql}`,
           [this._brain.brainId, row.id, ...own.params],
         );
         if (stored?.embedding && stored.embedding.length > 0) {
@@ -3669,7 +3669,7 @@ export class Memory {
             ? JSON.parse(stored.embedding as unknown as string) as number[]
             : blobCodec.decode(stored.embedding);
           const countRow = await this._brain.get<{ c: number }>(
-            'SELECT COUNT(*) as c FROM memory_traces WHERE brain_id = ? AND deleted = 0',
+            `SELECT COUNT(*) as c FROM ${this._brain.tables.memory_traces} WHERE brain_id = ? AND deleted = 0`,
             [this._brain.brainId],
           );
           const count = countRow?.c ?? 0;
@@ -3691,7 +3691,7 @@ export class Memory {
    */
   private async _insertTraceRow(db: Pick<StorageAdapter, 'run'>, row: NewTraceRow): Promise<void> {
     await db.run(
-      `INSERT INTO memory_traces
+      `INSERT INTO ${this._brain.tables.memory_traces}
          (brain_id, id, type, scope, content, embedding, strength, created_at,
           last_accessed, retrieval_count, tags, emotions, metadata, deleted, scope_id)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, ?, ?, ?, 0, ?)`,
@@ -3743,7 +3743,7 @@ export class Memory {
       const rows = await this._brain.all<TraceRow>(
         `SELECT id, type, scope, content, embedding, strength, created_at,
                 last_accessed, retrieval_count, tags, emotions, metadata, deleted
-         FROM memory_traces
+         FROM ${this._brain.tables.memory_traces}
          WHERE brain_id = ?
            AND deleted = 0
            AND type = ?
@@ -3809,7 +3809,7 @@ export class Memory {
         const lastAccessedAsRead =
           row.last_accessed === null || row.last_accessed === undefined ? null : Number(row.last_accessed);
         const result = await trx.run(
-          `UPDATE memory_traces
+          `UPDATE ${this._brain.tables.memory_traces}
            SET strength = ?, last_accessed = ?, retrieval_count = ?, metadata = ?
            WHERE brain_id = ? AND id = ? AND retrieval_count = ?
              AND ${lastAccessedAsRead === null ? 'last_accessed IS NULL' : 'last_accessed = ?'}`,
@@ -3844,7 +3844,7 @@ export class Memory {
           // The stored row no longer holds what this recall read: another recall recorded an access to it meanwhile,
           // or it is gone. The access is recorded again, on the row as the store holds it now.
           const stored = await trx.get<Pick<TraceRow, 'strength' | 'last_accessed' | 'retrieval_count' | 'metadata'>>(
-            'SELECT strength, last_accessed, retrieval_count, metadata FROM memory_traces WHERE brain_id = ? AND id = ?',
+            `SELECT strength, last_accessed, retrieval_count, metadata FROM ${this._brain.tables.memory_traces} WHERE brain_id = ? AND id = ?`,
             [brainId, row.id],
           );
           if (!stored) {
@@ -3869,7 +3869,7 @@ export class Memory {
   }
 
   /**
-   * Persist one loaded document into the documents/chunks/traces tables.
+   * Persist one loaded document into the ${this._brain.tables.documents}/chunks/traces tables.
    *
    * Document-level dedup is keyed by `documents.content_hash`, so re-ingesting
    * the same source content is idempotent.
@@ -3887,7 +3887,7 @@ export class Memory {
     const brainId = this._brain.brainId;
     const contentHash = await sha256(doc.content);
     const existingDoc = await this._brain.get<{ id: string }>(
-      `SELECT id FROM documents WHERE brain_id = ? AND content_hash = ? LIMIT 1`,
+      `SELECT id FROM ${this._brain.tables.documents} WHERE brain_id = ? AND content_hash = ? LIMIT 1`,
       [brainId, contentHash],
     );
 
@@ -3899,7 +3899,7 @@ export class Memory {
     const docId = `doc_${uuid()}`;
 
     await this._brain.run(
-      `INSERT INTO documents
+      `INSERT INTO ${this._brain.tables.documents}
          (brain_id, id, path, format, title, content_hash, chunk_count, metadata, ingested_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
@@ -3921,7 +3921,7 @@ export class Memory {
       const createdAt = Date.now();
 
       await this._brain.run(
-        `INSERT INTO memory_traces
+        `INSERT INTO ${this._brain.tables.memory_traces}
            (brain_id, id, type, scope, content, embedding, strength, created_at,
             last_accessed, retrieval_count, tags, emotions, metadata, deleted, scope_id)
          VALUES (?, ?, 'semantic', 'user', ?, NULL, 1.0, ?, NULL, 0, '[]', '{}', ?, 0, '')`,
@@ -3942,11 +3942,9 @@ export class Memory {
         ],
       );
 
-      await this._brain.run(
-        this._brain.features.fts.syncInsert('memory_traces_fts', '(SELECT rowid FROM memory_traces WHERE id = ?)', ['content', 'tags']),
-        [traceId, chunk.content, '[]'],
-      ).catch((error) => {
-        if (!isFtsUnavailableError(error)) {
+      const indexWrite = this._brain.fullTextSyncForTrace(traceId, chunk.content, '[]');
+      await this._brain.run(indexWrite.sql, indexWrite.params).catch((error) => {
+        if (!isFtsUnavailableError(error, this._brain.tables.memory_traces_fts)) {
           throw error;
         }
       });
@@ -3962,7 +3960,7 @@ export class Memory {
       }
 
       await this._brain.run(
-        `INSERT INTO document_chunks (brain_id, id, document_id, trace_id, content, chunk_index, page_number, embedding)
+        `INSERT INTO ${this._brain.tables.document_chunks} (brain_id, id, document_id, trace_id, content, chunk_index, page_number, embedding)
          VALUES (?, ?, ?, ?, ?, ?, ?, NULL)`,
         [
           brainId,
@@ -4026,7 +4024,7 @@ export class Memory {
 
     const sql = `
       SELECT t.*, (${scoreExpression}) as rank
-      FROM memory_traces t
+      FROM ${this._brain.tables.memory_traces} t
       WHERE ${filters}
       AND (${matchExpression})
       ORDER BY (t.strength * (${scoreExpression})) DESC, t.created_at DESC
@@ -4071,7 +4069,7 @@ export class Memory {
   private async _checkLoadedVectorIndex(sidecar: import('../../retrieval/store/HnswSidecar.js').HnswSidecar): Promise<void> {
     const own = this._ownVectorCondition();
     const rows = await this._brain.all<{ id: string }>(
-      `SELECT id FROM memory_traces WHERE brain_id = ? AND deleted = 0 AND embedding IS NOT NULL AND ${own.sql}`,
+      `SELECT id FROM ${this._brain.tables.memory_traces} WHERE brain_id = ? AND deleted = 0 AND embedding IS NOT NULL AND ${own.sql}`,
       [this._brain.brainId, ...own.params],
     );
     const live = new Set(rows.map((row) => row.id));
@@ -4089,7 +4087,7 @@ export class Memory {
       items.push(
         ...this._decodedEmbeddings(
           await this._brain.all<{ id: string; embedding: Uint8Array | string | null }>(
-            `SELECT id, embedding FROM memory_traces
+            `SELECT id, embedding FROM ${this._brain.tables.memory_traces}
               WHERE brain_id = ? AND deleted = 0 AND embedding IS NOT NULL AND ${own.sql}
                 AND id IN (${slice.map(() => '?').join(', ')})`,
             [this._brain.brainId, ...own.params, ...slice],
@@ -4109,7 +4107,7 @@ export class Memory {
   private async _ownEmbeddedTraces(): Promise<{ id: string; embedding: number[] }[]> {
     const own = this._ownVectorCondition();
     const rows = await this._brain.all<{ id: string; embedding: Uint8Array | string | null }>(
-      `SELECT id, embedding FROM memory_traces WHERE brain_id = ? AND deleted = 0 AND embedding IS NOT NULL AND ${own.sql}`,
+      `SELECT id, embedding FROM ${this._brain.tables.memory_traces} WHERE brain_id = ? AND deleted = 0 AND embedding IS NOT NULL AND ${own.sql}`,
       [this._brain.brainId, ...own.params],
     );
     return this._decodedEmbeddings(rows);

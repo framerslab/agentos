@@ -10,6 +10,7 @@
  * @module agentos/memory/store/MemoryStore
  */
 
+import { brainTableNames, type BrainTableNames } from './brain-tables.js';
 import type {
   IVectorStore,
   VectorDocument,
@@ -385,9 +386,9 @@ function hydrationOrder(brain: import('./Brain.js').Brain): string {
 }
 
 /** The live row of one trace, read again where a write may have run since the first read. */
-const LIVE_TRACE_ROW_SQL = `SELECT id, type, scope, content, embedding, strength, created_at,
+const liveTraceRowSql = (table: string): string => `SELECT id, type, scope, content, embedding, strength, created_at,
         last_accessed, retrieval_count, tags, emotions, metadata, deleted, scope_id
-   FROM memory_traces
+   FROM ${table}
   WHERE brain_id = ? AND id = ? AND deleted = 0`;
 
 /** Parse a JSON string and return `undefined` on any failure. */
@@ -1109,23 +1110,12 @@ async function syncTraceFullTextIndex(
   trace: MemoryTrace,
 ): Promise<void> {
   try {
-    if (brain.features.dialect.name === 'postgres') {
-      const rebuild = brain.fullTextRebuild();
-      await brain.run(`${rebuild.sql} AND id = ?`, [...rebuild.params, trace.id]);
-      return;
-    }
-    await brain.run(
-      brain.features.fts.syncInsert(
-        'memory_traces_fts',
-        '(SELECT rowid FROM memory_traces WHERE brain_id = ? AND id = ?)',
-        ['content', 'tags'],
-      ),
-      [brain.brainId, trace.id, trace.content, JSON.stringify(trace.tags)],
-    );
+    const write = brain.fullTextSyncForTrace(trace.id, trace.content, JSON.stringify(trace.tags));
+    await brain.run(write.sql, write.params);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     // A database the index was never created in has nothing to sync.
-    if (fullTextIndexMissing(message)) {
+    if (fullTextIndexMissing(message, brain.tables.memory_traces_fts)) {
       return;
     }
     console.warn(`[MemoryStore] full-text index sync failed for trace ${trace.id}: ${message}`);
@@ -1138,8 +1128,8 @@ async function syncTraceFullTextIndex(
  * 0.7.5 and later), every other SQLite adapter FTS5; a SQLite build without
  * the module has none.
  */
-function fullTextIndexMissing(message: string): boolean {
-  return message.includes('no such module: fts5') || message.includes('no such table: memory_traces_fts');
+function fullTextIndexMissing(message: string, table: string): boolean {
+  return message.includes('no such module: fts5') || message.includes(`no such table: ${table}`);
 }
 
 /**
@@ -1157,7 +1147,7 @@ async function traceRowHeld(
 ): Promise<boolean> {
   try {
     const row = await brain.get<{ held: number }>(
-      'SELECT 1 AS held FROM memory_traces WHERE brain_id = ? AND id = ?',
+      `SELECT 1 AS held FROM ${brain.tables.memory_traces} WHERE brain_id = ? AND id = ?`,
       [brain.brainId, traceId],
     );
     return row !== null && row !== undefined;
@@ -1194,7 +1184,7 @@ async function moveTraceToFreshRowid(
   traceId: string,
 ): Promise<void> {
   await brain.run(
-    `UPDATE memory_traces SET rowid = (SELECT max(rowid) + 1 FROM memory_traces)
+    `UPDATE ${brain.tables.memory_traces} SET rowid = (SELECT max(rowid) + 1 FROM ${brain.tables.memory_traces})
       WHERE brain_id = ? AND id = ?`,
     [brain.brainId, traceId],
   );
@@ -1232,7 +1222,7 @@ async function indexStoredTrace(
         await brain.run(rebuild.sql, rebuild.params);
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
-        outcome = fullTextIndexMissing(message)
+        outcome = fullTextIndexMissing(message, brain.tables.memory_traces_fts)
           ? 'the database has no full-text index to rebuild'
           : `the full-text index rebuild failed too, so its old words match until a later rebuild: ${message}`;
       }
@@ -1257,7 +1247,13 @@ export function isQueryEmbeddingFailure(error: unknown): boolean {
   return typeof error === 'object' && error !== null && queryEmbeddingFailures.has(error);
 }
 
+const DEFAULT_BRAIN_TABLES = brainTableNames();
+
 export class MemoryStore {
+  private get tables(): BrainTableNames {
+    return this.brain?.tables ?? DEFAULT_BRAIN_TABLES;
+  }
+
   /** Max traces hydrated from the Brain per instance (most-recent first); bounds the per-request load. */
   private static readonly HYDRATION_LIMIT = 1000;
   private config: MemoryStoreConfig;
@@ -1627,7 +1623,7 @@ export class MemoryStore {
         const rows = await brain.all<MemoryTraceRow>(
           `SELECT id, type, scope, content, embedding, strength, created_at,
                   last_accessed, retrieval_count, tags, emotions, metadata, deleted, scope_id
-             FROM memory_traces
+             FROM ${brain.tables.memory_traces}
             WHERE brain_id = ? AND id IN (${placeholders})`,
           [brain.brainId, ...chunk],
         );
@@ -1874,7 +1870,7 @@ export class MemoryStore {
         try {
           await withTraceOperation(namespace, id, 'normal', async ({ blockedByDelete }) => {
             if (blockedByDelete) return;
-            const current = await brain.get<MemoryTraceRow>(LIVE_TRACE_ROW_SQL, [brain.brainId, id]);
+            const current = await brain.get<MemoryTraceRow>(liveTraceRowSql(this.tables.memory_traces), [brain.brainId, id]);
             const trace = served(id);
             if (!current || !trace || rowFiledElsewhere(current, trace.scope, trace.scopeId)) return;
             if (mindOnly && !isMindRow(current)) return;
@@ -1933,7 +1929,7 @@ export class MemoryStore {
           let current: MemoryTraceRow | null = row;
           const now = hydrationEpochs(namespace);
           if (now.deletes !== epochs.deletes || now.refiles !== epochs.refiles) {
-            current = await brain.get<MemoryTraceRow>(LIVE_TRACE_ROW_SQL, [brain.brainId, row.id]);
+            current = await brain.get<MemoryTraceRow>(liveTraceRowSql(this.tables.memory_traces), [brain.brainId, row.id]);
           }
           if (current && (!mindOnly || isMindRow(current))) traces.set(row.id, this.rowToTrace(current));
         });
@@ -2010,7 +2006,7 @@ export class MemoryStore {
       const rows = await brain.all<MemoryTraceRow>(
         `SELECT id, type, scope, content, embedding, strength, created_at,
                 last_accessed, retrieval_count, tags, emotions, metadata, scope_id
-           FROM memory_traces
+           FROM ${brain.tables.memory_traces}
           WHERE brain_id = ? AND deleted = 0${filed ? ` AND ${filed.sql}` : ''}
           ${hydrationOrder(brain)}
           LIMIT ?`,
@@ -2065,7 +2061,7 @@ export class MemoryStore {
             const fresh = await brain.get<MemoryTraceRow>(
               `SELECT id, type, scope, content, embedding, strength, created_at,
                       last_accessed, retrieval_count, tags, emotions, metadata, scope_id
-                 FROM memory_traces
+                 FROM ${brain.tables.memory_traces}
                 WHERE brain_id = ? AND id = ? AND deleted = 0`,
               [brain.brainId, traceId],
             );
@@ -2828,7 +2824,7 @@ export class MemoryStore {
     // (a replay, through a store whose cache did not see another writer's later access) never moves it back.
     const writeColumns = () =>
       brain.run(
-        `UPDATE memory_traces SET ${LATER_LAST_ACCESSED}, retrieval_count = ?, strength = ? WHERE brain_id = ? AND id = ? AND deleted = 0`,
+        `UPDATE ${brain.tables.memory_traces} SET ${LATER_LAST_ACCESSED}, retrieval_count = ?, strength = ? WHERE brain_id = ? AND id = ? AND deleted = 0`,
         [trace.lastAccessedAt, trace.lastAccessedAt, trace.retrievalCount, trace.encodingStrength, brain.brainId, trace.id],
       );
     if (!this.persistsAccessState) {
@@ -2840,7 +2836,7 @@ export class MemoryStore {
     const accesses = Number.isFinite(made) && made > 1 ? made : 1;
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const row = await brain.get<{ metadata: string | null }>(
-        'SELECT metadata FROM memory_traces WHERE brain_id = ? AND id = ? AND deleted = 0',
+        `SELECT metadata FROM ${this.tables.memory_traces} WHERE brain_id = ? AND id = ? AND deleted = 0`,
         [brain.brainId, trace.id],
       );
       if (!row) return;
@@ -2850,7 +2846,7 @@ export class MemoryStore {
       const held = rowDecayState(meta, true);
       if (!sameDecayState(held, synced)) {
         const heldColumns = await brain.get<AccessColumns>(
-          'SELECT strength, retrieval_count, last_accessed, created_at FROM memory_traces WHERE brain_id = ? AND id = ? AND deleted = 0',
+          `SELECT strength, retrieval_count, last_accessed, created_at FROM ${this.tables.memory_traces} WHERE brain_id = ? AND id = ? AND deleted = 0`,
           [brain.brainId, trace.id],
         );
         if (!heldColumns) return;
@@ -2860,12 +2856,12 @@ export class MemoryStore {
       const columns = [written.lastAccessedAt, written.lastAccessedAt, written.retrievalCount, written.encodingStrength];
       const result = row.metadata === null
         ? await brain.run(
-            `UPDATE memory_traces SET ${LATER_LAST_ACCESSED}, retrieval_count = ?, strength = ?, metadata = ?
+            `UPDATE ${brain.tables.memory_traces} SET ${LATER_LAST_ACCESSED}, retrieval_count = ?, strength = ?, metadata = ?
               WHERE brain_id = ? AND id = ? AND deleted = 0 AND metadata IS NULL`,
             [...columns, next, brain.brainId, trace.id],
           )
         : await brain.run(
-            `UPDATE memory_traces SET ${LATER_LAST_ACCESSED}, retrieval_count = ?, strength = ?, metadata = ?
+            `UPDATE ${brain.tables.memory_traces} SET ${LATER_LAST_ACCESSED}, retrieval_count = ?, strength = ?, metadata = ?
               WHERE brain_id = ? AND id = ? AND deleted = 0 AND metadata = ?`,
             [...columns, next, brain.brainId, trace.id, row.metadata],
           );
@@ -3035,7 +3031,7 @@ export class MemoryStore {
     const rows = await brain.all<MemoryTraceRow>(
       `SELECT id, type, scope, content, embedding, strength, created_at,
               last_accessed, retrieval_count, tags, emotions, metadata, scope_id
-         FROM memory_traces
+         FROM ${brain.tables.memory_traces}
         WHERE brain_id = ? AND scope = ? AND scope_id = ? AND deleted = 0${filed ? ` AND ${filed.sql}` : ''}
         ${hydrationOrder(brain)}
         LIMIT ?`,
@@ -3319,7 +3315,7 @@ export class MemoryStore {
       read = await brain.get<MemoryTraceRow & { scope_id: string | null }>(
         `SELECT id, type, scope, content, embedding, strength, created_at,
                 last_accessed, retrieval_count, tags, emotions, metadata, deleted, scope_id
-           FROM memory_traces
+           FROM ${brain.tables.memory_traces}
           WHERE brain_id = ? AND id = ?`,
         [brain.brainId, traceId],
       );
@@ -3351,7 +3347,7 @@ export class MemoryStore {
         // Another writer moved the row meanwhile: to the new id, a move of this scope, which this one finishes; to
         // another scope or a third id, a move this one leaves. A row deleted meanwhile was deleted for good.
         const moved = await brain.get<{ scope: string; scope_id: string | null }>(
-          'SELECT scope, scope_id FROM memory_traces WHERE brain_id = ? AND id = ?',
+          `SELECT scope, scope_id FROM ${this.tables.memory_traces} WHERE brain_id = ? AND id = ?`,
           [brain.brainId, traceId],
         );
         if (!moved || moved.scope !== scope || (moved.scope_id ?? '') !== toScopeId) return false;
@@ -3407,13 +3403,13 @@ export class MemoryStore {
       const next = parseTraceMetadata(current);
       next.scopeId = toScopeId;
       const result = await brain.run(
-        `UPDATE memory_traces SET scope_id = ?, metadata = ?
+        `UPDATE ${brain.tables.memory_traces} SET scope_id = ?, metadata = ?
           WHERE brain_id = ? AND id = ? AND scope = ? AND scope_id = ? AND ${current === null ? 'metadata IS NULL' : 'metadata = ?'}`,
         [toScopeId, JSON.stringify(next), brain.brainId, traceId, scope, fromScopeId, ...(current === null ? [] : [current])],
       );
       if (result.changes > 0) return true;
       const reread = await brain.get<{ scope: string; scope_id: string | null; metadata: string | null }>(
-        'SELECT scope, scope_id, metadata FROM memory_traces WHERE brain_id = ? AND id = ?',
+        `SELECT scope, scope_id, metadata FROM ${this.tables.memory_traces} WHERE brain_id = ? AND id = ?`,
         [brain.brainId, traceId],
       );
       if (!reread || reread.scope !== scope || (reread.scope_id ?? '') !== fromScopeId) return false;
@@ -3628,7 +3624,7 @@ export class MemoryStore {
         const row = await brain.get<MemoryTraceRow>(
           `SELECT id, type, scope, content, embedding, strength, created_at,
                   last_accessed, retrieval_count, tags, emotions, metadata, deleted, scope_id
-             FROM memory_traces
+             FROM ${brain.tables.memory_traces}
             WHERE brain_id = ? AND id = ?`,
           [brain.brainId, traceId],
         );
@@ -3662,7 +3658,7 @@ export class MemoryStore {
     if (brain) {
       try {
         const result = await brain.run(
-          'UPDATE memory_traces SET deleted = 1 WHERE brain_id = ? AND id = ?',
+          `UPDATE ${this.tables.memory_traces} SET deleted = 1 WHERE brain_id = ? AND id = ?`,
           [brain.brainId, traceId],
         );
         if (result.changes > 0) {
@@ -3746,7 +3742,7 @@ export class MemoryStore {
         for (let offset = 0; offset < ids.length; offset += 400) {
           const chunk = ids.slice(offset, offset + 400);
           const found = await brain.all<Pick<MemoryTraceRow, 'id' | 'scope' | 'scope_id' | 'metadata'>>(
-            `SELECT id, scope, scope_id, metadata FROM memory_traces WHERE brain_id = ? AND id IN (${chunk.map(() => '?').join(', ')})`,
+            `SELECT id, scope, scope_id, metadata FROM ${brain.tables.memory_traces} WHERE brain_id = ? AND id IN (${chunk.map(() => '?').join(', ')})`,
             [brain.brainId, ...chunk],
           );
           for (const row of found) {
@@ -3799,7 +3795,7 @@ export class MemoryStore {
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error);
           // A database the index was never created in has nothing to rebuild.
-          if (!fullTextIndexMissing(message)) {
+          if (!fullTextIndexMissing(message, brain.tables.memory_traces_fts)) {
             console.warn(
               `[MemoryStore] full-text index rebuild after deleting ${rowIds.length} traces failed; ` +
                 `their words stay in the index until the Brain next opens and repairs it: ${message}`,
@@ -3917,9 +3913,9 @@ export class MemoryStore {
     }
     const brain = this.brain;
     if (brain) {
-      await fillScopeIds(brain.adapter, brain.brainId);
+      await fillScopeIds(brain.adapter, brain.brainId, this.tables);
       const rows = await brain.all<{ id: string; metadata?: string | null }>(
-        `SELECT id${turnUserId === undefined ? '' : ', metadata'} FROM memory_traces WHERE brain_id = ? AND scope = ? AND scope_id = ?`,
+        `SELECT id${turnUserId === undefined ? '' : ', metadata'} FROM ${brain.tables.memory_traces} WHERE brain_id = ? AND scope = ? AND scope_id = ?`,
         [brain.brainId, scope, scopeId],
       );
       if (!options.heldWhereverFiled) {

@@ -15,6 +15,7 @@
  * @module memory/io/importScope
  */
 
+import { brainTableNames, type BrainTableNames } from '../retrieval/store/brain-tables.js';
 import type { Brain } from '../retrieval/store/Brain.js';
 
 /**
@@ -163,14 +164,15 @@ export async function memoryGraphNodeImport(
   brainId: string,
   nodeId: unknown,
   unfiled: (traceId: string) => boolean,
+  tables: BrainTableNames = brainTableNames(),
 ): Promise<MemoryGraphNodeImport> {
   if (typeof nodeId !== 'string' || unfiled(nodeId)) return { action: 'skip' };
-  const trace = await trx.get<{ id: string }>('SELECT id FROM memory_traces WHERE brain_id = ? AND id = ? LIMIT 1', [
+  const trace = await trx.get<{ id: string }>(`SELECT id FROM ${tables.memory_traces} WHERE brain_id = ? AND id = ? LIMIT 1`, [
     brainId,
     nodeId,
   ]);
   if (!trace) return { action: 'skip' };
-  const held = await trx.get<{ type: string }>('SELECT type FROM knowledge_nodes WHERE brain_id = ? AND id = ? LIMIT 1', [
+  const held = await trx.get<{ type: string }>(`SELECT type FROM ${tables.knowledge_nodes} WHERE brain_id = ? AND id = ? LIMIT 1`, [
     brainId,
     nodeId,
   ]);

@@ -93,6 +93,36 @@ describe('MigrationEngine', () => {
     dst.close();
   });
 
+  it('migrates the selected SQLite table family without reading a host table', async () => {
+    const path = join(tmpDir, 'prefixed-source.sqlite');
+    const targetPath = join(tmpDir, 'prefixed-target.sqlite');
+    const db = new Database(path);
+    try {
+      db.exec(`
+        CREATE TABLE memory_traces (note TEXT);
+        INSERT INTO memory_traces VALUES ('host');
+        CREATE TABLE agentos_brain_brain_meta (brain_id TEXT, key TEXT, value TEXT);
+        INSERT INTO agentos_brain_brain_meta VALUES ('brain', 'schema_version', '3');
+        CREATE TABLE agentos_brain_memory_traces (brain_id TEXT, id TEXT, content TEXT);
+        INSERT INTO agentos_brain_memory_traces VALUES ('brain', 'trace', 'source');
+      `);
+    } finally {
+      db.close();
+    }
+
+    const result = await MigrationEngine.migrate({
+      from: { type: 'sqlite', path },
+      to: { type: 'sqlite', path: targetPath, tablePrefix: 'target_' },
+    });
+    expect(result).toMatchObject({ tablesProcessed: ['brain_meta', 'memory_traces'], totalRows: 2, verified: true, errors: [] });
+    const target = new Database(targetPath, { readonly: true });
+    try {
+      expect(target.prepare('SELECT content FROM target_memory_traces').all()).toEqual([{ content: 'source' }]);
+    } finally {
+      target.close();
+    }
+  });
+
   it('supports dry run without writing', async () => {
     // Create source with one row.
     const srcPath = join(tmpDir, 'source.sqlite');
@@ -142,13 +172,13 @@ describe('MigrationEngine', () => {
     try {
       await admin.exec(`CREATE SCHEMA "${schema}"`);
       await admin.exec('CREATE EXTENSION IF NOT EXISTS vector');
-      await admin.exec(`CREATE TABLE "${schema}".documents (id TEXT PRIMARY KEY, score DOUBLE PRECISION, payload BYTEA)`);
-      await admin.run(`INSERT INTO "${schema}".documents VALUES (?, ?, ?)`, ['a', input[0].score, input[0].payload]);
-      const postgres = { type: 'postgres', connectionString: scopedUrl.toString() } as const;
+      await admin.exec(`CREATE TABLE "${schema}".copy_documents (id TEXT PRIMARY KEY, score DOUBLE PRECISION, payload BYTEA)`);
+      await admin.run(`INSERT INTO "${schema}".copy_documents VALUES (?, ?, ?)`, ['a', input[0].score, input[0].payload]);
+      const postgres = { type: 'postgres', connectionString: scopedUrl.toString(), tablePrefix: 'copy_' } as const;
       const uploaded = await MigrationEngine.migrate({ from: { type: 'sqlite', path: from }, to: postgres, batchSize: 1 });
       expect(uploaded).toMatchObject({ tablesProcessed: ['documents'], totalRows: 1, verified: true, errors: [] });
       expect(readFileSync(from)).toEqual(originalFile);
-      expect(await admin.all(`SELECT * FROM "${schema}".documents ORDER BY id`)).toEqual(input);
+      expect(await admin.all(`SELECT * FROM "${schema}".copy_documents ORDER BY id`)).toEqual(input);
 
       const downloaded = await MigrationEngine.migrate({ from: postgres, to: { type: 'sqlite', path: to }, batchSize: 1 });
       expect(downloaded).toMatchObject({ tablesProcessed: ['documents'], totalRows: 2, verified: true, errors: [] });

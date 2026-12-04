@@ -36,12 +36,16 @@ const tmp = await Memory.createSqlite();                  // brain-<random>.sqli
 
 ## Tables
 
-`Brain` creates 16 tables and the full-text index. Every table has a `brain_id` column, and the primary keys include it:
+Pass `tablePrefix` to `Brain.openSqlite()`, `Brain.openPostgres()`, `Brain.openWithAdapter()`, or the corresponding `Memory` factory to place the Brain tables, archive, graphs and indexes in one namespace. For example, `agentos_brain_` gives a trace table named `agentos_brain_memory_traces`. A prefix is empty or up to 32 letters, digits and underscores starting with a letter or underscore. Names are folded to lowercase.
+
+An omitted prefix opens an existing `agentos_brain_` family in the database's active schema, or uses the unprefixed names. If both families exist, pass the prefix explicitly. Brain instances share the discovery and creation order when they open on the same adapter. A portable SQLite export writes the standard unprefixed names, so a Brain can import the file into any configured prefix. For RAG migrations, set `from.tablePrefix` or `to.tablePrefix` to select a family on that endpoint.
+
+`Brain` creates 17 tables and a full-text index. Stored rows carry a `brain_id`:
 
 | Category | Tables |
 |---|---|
 | Memory traces | `memory_traces` · `memory_traces_fts` (FTS5 index) |
-| Conversation scopes | `memory_scopes` · `memory_pages` |
+| Conversation scopes | `memory_scopes` · `memory_pages` · `memory_legacy_owner` |
 | Knowledge graph | `knowledge_nodes` · `knowledge_edges` |
 | Documents | `documents` · `document_chunks` · `document_images` |
 | Conversations | `conversations` · `messages` |
@@ -100,7 +104,7 @@ An FTS5 index over `content` and `tags`, with `memory_traces` as its external co
 | `prospective_items` | Reminders: trigger type, time, event or cue, importance, triggered and recurring flags |
 | `archived_traces`, `archive_access_log` | Verbatim content kept by the memory archive, and its rehydration log |
 
-The full DDL is in [`Brain.ts`](https://github.com/framerslab/agentos/blob/master/src/cognition/memory/retrieval/store/Brain.ts) and, for the archive tables, [`SqlStorageMemoryArchive.ts`](https://github.com/framerslab/agentos/blob/master/src/cognition/memory/archive/SqlStorageMemoryArchive.ts). On Postgres, `INTEGER` columns become `BIGINT`, `BLOB` becomes `BYTEA`, and autoincrement keys become identity columns. `Memory.createPostgres()` and `Brain.openPostgres()` read `BIGINT` back as numbers, as SQLite returns its integers. A brain on a Postgres adapter you build yourself (`Memory.createWithAdapter()`, `Brain.openWithAdapter()`) reads them the same way only when the adapter is opened with `typeParsers: { int8: 'number' }` (`createPostgresAdapter` from `@framers/sql-storage-adapter`); with pg's default, a trace's retrieval count and times load as strings.
+On Postgres, `INTEGER` columns become `BIGINT`, `BLOB` becomes `BYTEA`, and autoincrement keys become identity columns. `Memory.createPostgres()` and `Brain.openPostgres()` read `BIGINT` back as numbers, as SQLite returns its integers. A brain on a Postgres adapter you build yourself (`Memory.createWithAdapter()`, `Brain.openWithAdapter()`) reads them as numbers with `typeParsers: { int8: 'number' }` on `createPostgresAdapter`. [Brain DDL](https://github.com/framerslab/agentos/blob/master/src/cognition/memory/retrieval/store/brain-schema.ts) · [Archive DDL](https://github.com/framerslab/agentos/blob/master/src/cognition/memory/archive/SqlStorageMemoryArchive.ts)
 
 
 ### Archive tables

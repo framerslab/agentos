@@ -2,7 +2,7 @@ import { AdapterMigrationTarget, openPostgresMigrationStorage } from './AdapterM
 
 /** Writes migration batches to Postgres with support for pgvector columns. */
 export class PostgresTargetAdapter extends AdapterMigrationTarget {
-  constructor(connectionString: string) {
-    super(() => openPostgresMigrationStorage(connectionString, true));
+  constructor(connectionString: string, tablePrefix?: string) {
+    super(() => openPostgresMigrationStorage(connectionString, true), tablePrefix);
   }
 }

@@ -181,7 +181,7 @@ export class ChatGptImporter {
     }
 
     // A trace an older release wrote holds scope_id '': filed under its scope id first, it is not read as ''.
-    if (options?.dedup ?? true) await fillScopeIds(this.brain.adapter, this.brain.brainId);
+    if (options?.dedup ?? true) await fillScopeIds(this.brain.adapter, this.brain.brainId, this.brain.tables);
 
     // ---- Process each conversation ----
     for (const convo of conversations) {
@@ -345,7 +345,7 @@ export class ChatGptImporter {
     const conversationId = named ?? `cv_${uuidv4()}`;
     await this.brain.run(
       insertUnlessHeld(
-        'conversations',
+        this.brain.tables.conversations,
         ['brain_id', 'id', 'title', 'created_at', 'updated_at', 'metadata'],
         ['?', '?', '?', '?', '?', '?'],
       ),
@@ -360,7 +360,7 @@ export class ChatGptImporter {
     );
     if (named !== undefined) {
       await this.brain.run(
-        'UPDATE conversations SET updated_at = ?, title = ? WHERE brain_id = ? AND id = ? AND updated_at < ?',
+        `UPDATE ${this.brain.tables.conversations} SET updated_at = ?, title = ? WHERE brain_id = ? AND id = ? AND updated_at < ?`,
         [updatedAt, title, brainId, conversationId, updatedAt],
       );
     }
@@ -403,7 +403,7 @@ export class ChatGptImporter {
     // Dedup check.
     if (dedup) {
       const existing = await this.brain.get<{ id: string }>(
-        `SELECT id FROM memory_traces
+        `SELECT id FROM ${this.brain.tables.memory_traces}
           WHERE brain_id = ? AND scope = 'user' AND scope_id = ''
             AND ${duplicateTraceCondition(this.brain)}
           LIMIT 1`,
@@ -419,7 +419,7 @@ export class ChatGptImporter {
     try {
       const written = await this.brain.run(
         insertUnlessHeld(
-          'memory_traces',
+          this.brain.tables.memory_traces,
           [
             'brain_id', 'id', 'type', 'scope', 'content', 'embedding', 'strength', 'created_at', 'last_accessed',
             'retrieval_count', 'tags', 'emotions', 'metadata', 'deleted', 'scope_id',

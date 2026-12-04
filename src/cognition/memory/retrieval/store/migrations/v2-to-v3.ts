@@ -27,6 +27,7 @@
  * @module memory/retrieval/store/migrations/v2-to-v3
  */
 import type { StorageAdapter, StorageFeatures } from '@framers/sql-storage-adapter';
+import { brainIndexName, brainTableNames, type BrainTableNames } from '../brain-tables.js';
 import { scopeIdOfMetadata } from '../tracePersistence.js';
 import type { Migration } from './types.js';
 
@@ -57,7 +58,7 @@ export async function postgresIndexExists(adapter: StorageAdapter, index: string
         WHERE i.relname = ? AND i.relkind IN ('i', 'I')
           AND i.relnamespace = (SELECT t.relnamespace FROM pg_class t WHERE t.oid = to_regclass(?))
      ) AS found`,
-    [index, table],
+    [index.toLowerCase(), table],
   );
   return row?.found === true;
 }
@@ -66,18 +67,18 @@ async function tableExists(adapter: StorageAdapter, table: string): Promise<bool
   if (isPostgres(adapter)) {
     const row = await adapter.get<{ exists: boolean }>(
       `SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = $1) AS exists`,
-      [table],
+      [table.toLowerCase()],
     );
     return row?.exists === true;
   }
-  return Boolean(await adapter.get<{ name: string }>(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`, [table]));
+  return Boolean(await adapter.get<{ name: string }>(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ? COLLATE NOCASE`, [table]));
 }
 
 async function hasColumn(adapter: StorageAdapter, table: string, column: string): Promise<boolean> {
   if (isPostgres(adapter)) {
     const row = await adapter.get<{ exists: boolean }>(
       `SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1 AND column_name = $2) AS exists`,
-      [table, column],
+      [table.toLowerCase(), column],
     );
     return row?.exists === true;
   }
@@ -127,16 +128,19 @@ const NAMES_SCOPE_ID = namesScopeId('metadata');
  *
  * @param postgres - Whether the index is made on Postgres.
  */
-function unfiledScopeIdIndexDdl(postgres: boolean): string {
+function unfiledScopeIdIndexDdl(postgres: boolean, name: string, table: string): string {
   const rows = postgres ? `scope_id = ''` : `scope_id = '' AND (${NAMES_SCOPE_ID})`;
-  return `CREATE INDEX IF NOT EXISTS idx_memory_traces_unfiled_scope_id ON memory_traces (brain_id, id) WHERE ${rows}`;
+  return `CREATE INDEX IF NOT EXISTS ${name} ON ${table} (brain_id, id) WHERE ${rows}`;
 }
 
 /** The indexes {@link ensureScopeIdColumn} gives `memory_traces` on `adapter`, each with its name. */
-function scopeIdIndexes(adapter: StorageAdapter): ReadonlyArray<{ name: string; ddl: string }> {
+function scopeIdIndexes(adapter: StorageAdapter, table: string): ReadonlyArray<{ name: string; ddl: string }> {
+  const prefix = table.slice(0, -'memory_traces'.length);
+  const scopeIndex = brainIndexName(prefix, 'memory_traces_brain_scope_id');
+  const unfiledIndex = brainIndexName(prefix, 'memory_traces_unfiled_scope_id');
   return [
-    { name: 'idx_memory_traces_brain_scope_id', ddl: SCOPE_ID_INDEX_DDL },
-    { name: 'idx_memory_traces_unfiled_scope_id', ddl: unfiledScopeIdIndexDdl(isPostgres(adapter)) },
+    { name: scopeIndex, ddl: `CREATE INDEX IF NOT EXISTS ${scopeIndex} ON ${table} (brain_id, scope, scope_id, created_at)` },
+    { name: unfiledIndex, ddl: unfiledScopeIdIndexDdl(isPostgres(adapter), unfiledIndex, table) },
   ];
 }
 
@@ -148,14 +152,19 @@ function scopeIdIndexes(adapter: StorageAdapter): ReadonlyArray<{ name: string; 
  * @param named - Read only the rows whose metadata text can name a scope id other than `''`, through the partial index
  *   of the rows that hold `''` ({@link unfiledScopeIdIndexDdl}) where the table has it.
  */
-async function backfill(adapter: Pick<StorageAdapter, 'all' | 'run'>, brainId: string, named = false): Promise<void> {
+async function backfill(
+  adapter: Pick<StorageAdapter, 'all' | 'run'>,
+  brainId: string,
+  table: string,
+  named = false,
+): Promise<void> {
   const filter = named ? ` AND (${NAMES_SCOPE_ID})` : '';
   // The first page starts at '' itself: an id can be the empty string (the JSON importer keeps a record's id "").
   let afterId: string | null = null;
   for (;;) {
     // Typed here: the cursor below is read in this statement and set from these rows.
     const rows: Array<{ id: string; metadata: string | null }> = await adapter.all<{ id: string; metadata: string | null }>(
-      `SELECT id, metadata FROM memory_traces
+      `SELECT id, metadata FROM ${table}
         WHERE brain_id = ? AND scope_id = '' AND id ${afterId === null ? '>=' : '>'} ?${filter}
         ORDER BY id LIMIT ${PAGE}`,
       [brainId, afterId ?? ''],
@@ -167,7 +176,7 @@ async function backfill(adapter: Pick<StorageAdapter, 'all' | 'run'>, brainId: s
     }
     if (filled.length > 0) {
       await adapter.run(
-        `UPDATE memory_traces SET scope_id = CASE id ${filled.map(() => 'WHEN ? THEN ?').join(' ')} END
+        `UPDATE ${table} SET scope_id = CASE id ${filled.map(() => 'WHEN ? THEN ?').join(' ')} END
           WHERE brain_id = ? AND scope_id = '' AND id IN (${filled.map(() => '?').join(', ')})`,
         [...filled.flat(), brainId, ...filled.map(([id]) => id)],
       );
@@ -193,17 +202,21 @@ async function backfill(adapter: Pick<StorageAdapter, 'all' | 'run'>, brainId: s
  * @param adapter - The store, or the transaction an import runs in.
  * @param brainId - The brain whose traces are filed.
  */
-export async function fillScopeIds(adapter: Pick<StorageAdapter, 'all' | 'run'>, brainId: string): Promise<void> {
-  await backfill(adapter, brainId, true);
+export async function fillScopeIds(
+  adapter: Pick<StorageAdapter, 'all' | 'run'>,
+  brainId: string,
+  tables: BrainTableNames = brainTableNames(),
+): Promise<void> {
+  await backfill(adapter, brainId, tables.memory_traces, true);
 }
 
 /**
  * Fills `scope_id` for every brain the table holds, one brain at a time: a brain with rows and no `brain_meta` row
  * runs no migration of its own, so the step that adds the column fills it.
  */
-async function backfillEveryBrain(adapter: StorageAdapter): Promise<void> {
-  const brains = await adapter.all<{ brain_id: string }>('SELECT DISTINCT brain_id FROM memory_traces');
-  for (const { brain_id: brainId } of brains) await backfill(adapter, brainId);
+async function backfillEveryBrain(adapter: StorageAdapter, table: string): Promise<void> {
+  const brains = await adapter.all<{ brain_id: string }>(`SELECT DISTINCT brain_id FROM ${table}`);
+  for (const { brain_id: brainId } of brains) await backfill(adapter, brainId, table);
 }
 
 /**
@@ -213,13 +226,13 @@ async function backfillEveryBrain(adapter: StorageAdapter): Promise<void> {
  * again. A SQLite migration runs under `BEGIN IMMEDIATE`, where no other connection can add the column between its look
  * and its ALTER; an open's schema step runs outside it.
  */
-async function addScopeIdColumn(adapter: StorageAdapter): Promise<void> {
+async function addScopeIdColumn(adapter: StorageAdapter, table: string): Promise<void> {
   const ifNotExists = isPostgres(adapter) ? 'IF NOT EXISTS ' : '';
   try {
-    await adapter.exec(`ALTER TABLE memory_traces ADD COLUMN ${ifNotExists}scope_id TEXT NOT NULL DEFAULT ''`);
+    await adapter.exec(`ALTER TABLE ${table} ADD COLUMN ${ifNotExists}scope_id TEXT NOT NULL DEFAULT ''`);
   } catch (error) {
     // A failed statement aborts a Postgres transaction, so only SQLite looks again.
-    if (isPostgres(adapter) || !(await hasColumn(adapter, 'memory_traces', 'scope_id'))) throw error;
+    if (isPostgres(adapter) || !(await hasColumn(adapter, table, 'scope_id'))) throw error;
   }
 }
 
@@ -236,18 +249,22 @@ async function addScopeIdColumn(adapter: StorageAdapter): Promise<void> {
  *   looks for the column under the table's lock (Postgres) or `BEGIN IMMEDIATE` (SQLite) before it calls this, so
  *   another connection never adds the column first there.
  */
-export async function ensureScopeIdColumn(adapter: StorageAdapter): Promise<boolean> {
-  if (!(await tableExists(adapter, 'memory_traces'))) return false;
+export async function ensureScopeIdColumn(
+  adapter: StorageAdapter,
+  tables: BrainTableNames = brainTableNames(),
+): Promise<boolean> {
+  const table = tables.memory_traces;
+  if (!(await tableExists(adapter, table))) return false;
   let added = false;
-  if (!(await hasColumn(adapter, 'memory_traces', 'scope_id'))) {
-    await addScopeIdColumn(adapter);
-    await backfillEveryBrain(adapter);
+  if (!(await hasColumn(adapter, table, 'scope_id'))) {
+    await addScopeIdColumn(adapter, table);
+    await backfillEveryBrain(adapter, table);
     added = true;
   }
   // Postgres takes the table's SHARE lock before it checks IF NOT EXISTS, so an existing index is skipped by name:
   // otherwise every open would wait for a long write transaction on memory_traces and hold up the writers behind it.
-  for (const { name, ddl } of scopeIdIndexes(adapter)) {
-    if (isPostgres(adapter) && (await postgresIndexExists(adapter, name, 'memory_traces'))) continue;
+  for (const { name, ddl } of scopeIdIndexes(adapter, table)) {
+    if (isPostgres(adapter) && (await postgresIndexExists(adapter, name, table))) continue;
     await adapter.exec(ddl);
   }
   return added;
@@ -272,16 +289,17 @@ export async function ensureScopeIdColumn(adapter: StorageAdapter): Promise<bool
  */
 export const v2ToV3: Migration = {
   version: 3,
-  async up(adapter: StorageAdapter, _features: StorageFeatures, _brainId: string): Promise<void> {
+  async up(adapter: StorageAdapter, _features: StorageFeatures, _brainId: string, tables = brainTableNames()): Promise<void> {
+    const table = tables.memory_traces;
     // A file with no `memory_traces` gets the table, with the column, from the schema step that follows.
-    if (!(await tableExists(adapter, 'memory_traces'))) return;
-    if (await hasColumn(adapter, 'memory_traces', 'scope_id')) return;
+    if (!(await tableExists(adapter, table))) return;
+    if (await hasColumn(adapter, table, 'scope_id')) return;
     if (isPostgres(adapter)) {
       // The lock the ALTER would take, taken before the look that decides whether this migration adds the column.
-      await adapter.exec('LOCK TABLE memory_traces IN ACCESS EXCLUSIVE MODE');
-      if (await hasColumn(adapter, 'memory_traces', 'scope_id')) return;
+      await adapter.exec(`LOCK TABLE ${table} IN ACCESS EXCLUSIVE MODE`);
+      if (await hasColumn(adapter, table, 'scope_id')) return;
     }
     // Adding the column fills every brain's rows, this brain's among them.
-    await ensureScopeIdColumn(adapter);
+    await ensureScopeIdColumn(adapter, tables);
   },
 };

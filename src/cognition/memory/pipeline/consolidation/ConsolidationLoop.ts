@@ -240,7 +240,7 @@ export class ConsolidationLoop {
     const rows = await this.brain.all<TraceRow>(
       `SELECT id, type, scope, content, embedding, strength, created_at,
               last_accessed, retrieval_count, tags, emotions, metadata, deleted
-       FROM memory_traces
+       FROM ${this.brain.tables.memory_traces}
        WHERE brain_id = ? AND deleted = 0 AND ${OUTSIDE_CONVERSATIONS}`,
       [brainId, CONVERSATION_SCOPE],
     );
@@ -252,7 +252,7 @@ export class ConsolidationLoop {
       const strength = computeCurrentStrength(trace, now);
       if (strength < threshold) {
         await this.brain.run(
-          `UPDATE memory_traces SET deleted = 1 WHERE brain_id = ? AND id = ?`,
+          `UPDATE ${this.brain.tables.memory_traces} SET deleted = 1 WHERE brain_id = ? AND id = ?`,
           [brainId, row.id],
         );
         pruned++;
@@ -285,7 +285,7 @@ export class ConsolidationLoop {
     const rows = await this.brain.all<TraceRow>(
       `SELECT id, type, scope, content, embedding, strength, created_at,
               last_accessed, retrieval_count, tags, emotions, metadata, deleted
-       FROM memory_traces
+       FROM ${this.brain.tables.memory_traces}
        WHERE brain_id = ? AND deleted = 0 AND ${OUTSIDE_CONVERSATIONS}`,
       [this.brain.brainId, CONVERSATION_SCOPE],
     );
@@ -406,7 +406,7 @@ export class ConsolidationLoop {
 
     // Update survivor.
     await this.brain.run(
-      `UPDATE memory_traces
+      `UPDATE ${this.brain.tables.memory_traces}
        SET tags = ?, emotions = ?, strength = ?, retrieval_count = ?, last_accessed = ?, metadata = ?
        WHERE brain_id = ? AND id = ?`,
       [
@@ -423,7 +423,7 @@ export class ConsolidationLoop {
 
     // Soft-delete loser.
     await this.brain.run(
-      `UPDATE memory_traces SET deleted = 1 WHERE brain_id = ? AND id = ?`,
+      `UPDATE ${this.brain.tables.memory_traces} SET deleted = 1 WHERE brain_id = ? AND id = ?`,
       [this.brain.brainId, loser.id],
     );
 
@@ -445,7 +445,7 @@ export class ConsolidationLoop {
     const brainId = this.brain.brainId;
     // Find all queries where at least 2 traces were 'used'.
     const queryRows = await this.brain.all<{ query: string }>(
-      `SELECT query FROM retrieval_feedback
+      `SELECT query FROM ${this.brain.tables.retrieval_feedback}
        WHERE brain_id = ? AND signal = 'used' AND query IS NOT NULL
        GROUP BY query
        HAVING COUNT(DISTINCT trace_id) >= 2`,
@@ -456,7 +456,7 @@ export class ConsolidationLoop {
 
     for (const { query } of queryRows) {
       const traceRows = await this.brain.all<FeedbackCoUsageRow>(
-        `SELECT DISTINCT trace_id, query FROM retrieval_feedback
+        `SELECT DISTINCT trace_id, query FROM ${this.brain.tables.retrieval_feedback}
          WHERE brain_id = ? AND signal = 'used' AND query = ?`,
         [brainId, query],
       );
@@ -516,7 +516,7 @@ export class ConsolidationLoop {
       for (const memberId of cluster.memberIds) {
         // A conversation trace is one subject's: its words never go into an insight filed for everyone.
         const row = await this.brain.get<{ content: string }>(
-          `SELECT content FROM memory_traces WHERE brain_id = ? AND id = ? AND deleted = 0 AND ${OUTSIDE_CONVERSATIONS}`,
+          `SELECT content FROM ${this.brain.tables.memory_traces} WHERE brain_id = ? AND id = ? AND deleted = 0 AND ${OUTSIDE_CONVERSATIONS}`,
           [this.brain.brainId, memberId, CONVERSATION_SCOPE],
         );
         if (row) contents.push(row.content);
@@ -537,7 +537,7 @@ export class ConsolidationLoop {
         const id = `insight_${now}_${derived}`;
 
         await this.brain.run(
-          `INSERT INTO memory_traces
+          `INSERT INTO ${this.brain.tables.memory_traces}
              (brain_id, id, type, scope, content, strength, created_at, retrieval_count, tags, emotions, metadata, deleted)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           [
@@ -585,7 +585,7 @@ export class ConsolidationLoop {
 
     const brainId = this.brain.brainId;
     const rows = await this.brain.all<{ id: string }>(
-      `SELECT id FROM memory_traces
+      `SELECT id FROM ${this.brain.tables.memory_traces}
        WHERE brain_id = ? AND deleted = 0
          AND type = 'episodic'
          AND created_at < ?
@@ -598,7 +598,7 @@ export class ConsolidationLoop {
 
     for (const row of rows) {
       await this.brain.run(
-        `UPDATE memory_traces SET type = 'semantic' WHERE brain_id = ? AND id = ?`,
+        `UPDATE ${this.brain.tables.memory_traces} SET type = 'semantic' WHERE brain_id = ? AND id = ?`,
         [brainId, row.id],
       );
     }
@@ -669,7 +669,7 @@ export class ConsolidationLoop {
 
     // Log the consolidation run.
     await this.brain.run(
-      `INSERT INTO consolidation_log (brain_id, ran_at, pruned, merged, derived, compacted, duration_ms)
+      `INSERT INTO ${this.brain.tables.consolidation_log} (brain_id, ran_at, pruned, merged, derived, compacted, duration_ms)
        VALUES (?, ?, ?, ?, ?, ?, ?)`,
       [this.brain.brainId, Date.now(), pruned, merged, derived, compacted, durationMs],
     );

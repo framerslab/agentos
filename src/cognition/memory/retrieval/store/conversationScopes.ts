@@ -4,6 +4,7 @@
  * @module memory/retrieval/store/conversationScopes
  */
 import type { StorageAdapter } from '@framers/sql-storage-adapter';
+import { brainTableNames, type BrainTableNames } from './brain-tables.js';
 import { CONVERSATION_SCOPE, parseConversationScopeKey } from './conversationScopeKey.js';
 
 /**
@@ -18,11 +19,12 @@ export async function ensureScopeRow(
   brainId: string,
   scopeId: string,
   now: number,
+  tables: BrainTableNames = brainTableNames(),
 ): Promise<void> {
   const parsed = parseConversationScopeKey(scopeId);
   if (!parsed) throw new TypeError("a trace of the 'conversation' scope needs a scope id conversationScopeKey() built");
   await db.run(
-    `INSERT INTO memory_scopes (brain_id, scope, scope_id, kind, agent_id, created_at)
+    `INSERT INTO ${tables.memory_scopes} (brain_id, scope, scope_id, kind, agent_id, created_at)
      VALUES (?, ?, ?, ?, ?, ?)
      ON CONFLICT (brain_id, scope, scope_id) DO NOTHING`,
     [brainId, CONVERSATION_SCOPE, scopeId, parsed.subject.kind, parsed.agentId, now],
@@ -38,13 +40,14 @@ export async function ensureScopeRow(
 export async function registerUnregisteredConversationScopes(
   db: Pick<StorageAdapter, 'run' | 'all'>,
   brainId: string,
+  tables: BrainTableNames = brainTableNames(),
 ): Promise<number> {
   const rows = await db.all<{ scope_id: string; first_at: number | string }>(
     `SELECT t.scope_id AS scope_id, MIN(t.created_at) AS first_at
-       FROM memory_traces t
+       FROM ${tables.memory_traces} t
       WHERE t.brain_id = ? AND t.scope = ?
         AND NOT EXISTS (
-          SELECT 1 FROM memory_scopes s
+          SELECT 1 FROM ${tables.memory_scopes} s
            WHERE s.brain_id = t.brain_id AND s.scope = t.scope AND s.scope_id = t.scope_id)
       GROUP BY t.scope_id`,
     [brainId, CONVERSATION_SCOPE],
@@ -52,7 +55,7 @@ export async function registerUnregisteredConversationScopes(
   let added = 0;
   for (const row of rows) {
     if (!parseConversationScopeKey(row.scope_id)) continue;
-    await ensureScopeRow(db, brainId, row.scope_id, Number(row.first_at));
+    await ensureScopeRow(db, brainId, row.scope_id, Number(row.first_at), tables);
     added += 1;
   }
   return added;
@@ -83,6 +86,7 @@ export async function reopenCompiledScopes(
   brainId: string,
   held: ReadonlySet<string>,
   stored: Iterable<{ scope?: unknown; scope_id?: unknown; created_at?: unknown; tags?: unknown }>,
+  tables: BrainTableNames = brainTableNames(),
 ): Promise<void> {
   const oldest = new Map<string, number>();
   for (const row of stored) {
@@ -95,7 +99,7 @@ export async function reopenCompiledScopes(
   }
   for (const [scopeId, at] of oldest) {
     await db.run(
-      `UPDATE memory_scopes SET compiled_at = ?
+      `UPDATE ${tables.memory_scopes} SET compiled_at = ?
         WHERE brain_id = ? AND scope = ? AND scope_id = ? AND compiled_at IS NOT NULL AND compiled_at >= ?`,
       [at - 1, brainId, CONVERSATION_SCOPE, scopeId, at],
     );

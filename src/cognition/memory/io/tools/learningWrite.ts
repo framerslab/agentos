@@ -149,7 +149,7 @@ export async function reachTraces(
   const snapshots: TraceSnapshot[] = [];
   let otherUser = false;
   for (const traceId of [...new Set(traceIds)]) {
-    const snapshot = await readTraceSnapshot(brain, brain.brainId, traceId);
+    const snapshot = await readTraceSnapshot(brain, brain.brainId, traceId, brain.tables);
     if (!snapshot || snapshot.deleted === 1) continue;
     const reach = reachOf(snapshot, turn);
     if (reach === 'own') snapshots.push(snapshot);
@@ -210,7 +210,7 @@ async function deleteForGood(brain: Brain, writeBack: MemoryToolWriteBack | unde
     return;
   }
   await brain.transaction(async (trx) => {
-    await deleteTraceRows(trx, brain.brainId, traceIds);
+    await deleteTraceRows(trx, brain.brainId, traceIds, brain.tables);
     const rebuild = brain.fullTextRebuild();
     await trx.run(rebuild.sql, rebuild.params);
   });
@@ -227,10 +227,10 @@ async function restoreSnapshot(brain: Brain, writeBack: MemoryToolWriteBack | un
     // `Memory.restoreTrace` writes it.
     let restored = snapshot;
     if (snapshot.scopeIdForm === 'plain') {
-      if (dialect.name === 'postgres') await takeScopeIdFormLock(trx, brain.brainId);
-      if (await holdsEncodedScopeIdForm(trx, brain.brainId)) restored = snapshotInEncodedForm(snapshot);
+      if (dialect.name === 'postgres') await takeScopeIdFormLock(trx, brain.brainId, brain.tables.brain_meta);
+      if (await holdsEncodedScopeIdForm(trx, brain.brainId, brain.tables.brain_meta)) restored = snapshotInEncodedForm(snapshot);
     }
-    await writeTraceSnapshot(trx, dialect.insertOrReplace.bind(dialect), brain.brainId, restored);
+    await writeTraceSnapshot(trx, dialect.insertOrReplace.bind(dialect), brain.brainId, restored, brain.tables);
     const rebuild = brain.fullTextRebuild();
     await trx.run(rebuild.sql, rebuild.params);
   });

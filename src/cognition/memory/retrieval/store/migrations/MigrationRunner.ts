@@ -26,6 +26,7 @@
  */
 
 import type { StorageAdapter, StorageFeatures } from '@framers/sql-storage-adapter';
+import { brainTableNames, type BrainTableNames } from '../brain-tables.js';
 import { withAdapterTransactionLock } from '../adapterTransactionLock.js';
 import { retryLostCreate } from './lost-create.js';
 import type { Migration } from './types.js';
@@ -47,18 +48,22 @@ export class MigrationRunner {
     features: StorageFeatures,
     brainId: string,
     migrations: Migration[],
+    tables: BrainTableNames = brainTableNames(),
   ): Promise<{ applied: number[] }> {
     const isPostgres = adapter.kind.includes('postgres');
 
     if (isPostgres) {
+      const lock = tables.brain_meta === 'brain_meta'
+        ? `agentos_brain:${brainId}`
+        : JSON.stringify(['agentos_brain', tables.brain_meta, brainId]);
       return retryLostCreate(() =>
         withAdapterTransactionLock(adapter, () =>
           adapter.transaction(async (trx) => {
             await trx.run(
               `SELECT pg_advisory_xact_lock(hashtext($1))`,
-              [`agentos_brain:${brainId}`],
+              [lock],
             );
-            return MigrationRunner._runMigrations(trx, features, brainId, migrations);
+            return MigrationRunner._runMigrations(trx, features, brainId, migrations, tables);
           }),
         ),
       );
@@ -67,7 +72,7 @@ export class MigrationRunner {
     // SQLite path: explicit BEGIN IMMEDIATE for single-connection serialization.
     await adapter.exec('BEGIN IMMEDIATE');
     try {
-      const result = await MigrationRunner._runMigrations(adapter, features, brainId, migrations);
+      const result = await MigrationRunner._runMigrations(adapter, features, brainId, migrations, tables);
       await adapter.exec('COMMIT');
       return result;
     } catch (err) {
@@ -95,8 +100,9 @@ export class MigrationRunner {
     features: StorageFeatures,
     brainId: string,
     migrations: Migration[],
+    tables: BrainTableNames,
   ): Promise<{ applied: number[] }> {
-    const current = await MigrationRunner._readSchemaVersion(adapter, brainId);
+    const current = await MigrationRunner._readSchemaVersion(adapter, brainId, tables.brain_meta);
 
     // Fresh database: brain_meta does not exist yet. Skip migrations entirely;
     // the upcoming _initSchema call creates the latest schema directly.
@@ -107,8 +113,8 @@ export class MigrationRunner {
     const applied: number[] = [];
 
     for (const migration of pending) {
-      await migration.up(adapter, features, brainId);
-      await MigrationRunner._writeSchemaVersion(adapter, features, brainId, migration.version);
+      await migration.up(adapter, features, brainId, tables);
+      await MigrationRunner._writeSchemaVersion(adapter, features, brainId, migration.version, tables.brain_meta);
       applied.push(migration.version);
     }
     return { applied };
@@ -125,29 +131,30 @@ export class MigrationRunner {
   private static async _readSchemaVersion(
     adapter: StorageAdapter,
     brainId: string,
+    metaTable: string,
   ): Promise<number | null> {
     const isPostgres = adapter.kind.includes('postgres');
     const brainMetaExists = isPostgres
-      ? await MigrationRunner._postgresTableExists(adapter, 'brain_meta')
-      : await MigrationRunner._sqliteTableExists(adapter, 'brain_meta');
+      ? await MigrationRunner._postgresTableExists(adapter, metaTable)
+      : await MigrationRunner._sqliteTableExists(adapter, metaTable);
     if (!brainMetaExists) return null;
 
     const hasBrainIdCol = isPostgres
-      ? await MigrationRunner._postgresHasColumn(adapter, 'brain_meta', 'brain_id')
-      : await MigrationRunner._sqliteHasColumn(adapter, 'brain_meta', 'brain_id');
+      ? await MigrationRunner._postgresHasColumn(adapter, metaTable, 'brain_id')
+      : await MigrationRunner._sqliteHasColumn(adapter, metaTable, 'brain_id');
 
     if (!hasBrainIdCol) {
       // v1 schema: brain_meta has key/value only. v1ToV2 migration will add
       // brain_id and namespace existing rows. Read the unscoped schema_version.
       const row = await adapter.get<{ value: string }>(
-        `SELECT value FROM brain_meta WHERE key = ?`,
+        `SELECT value FROM ${metaTable} WHERE key = ?`,
         ['schema_version'],
       );
       return row ? parseInt(row.value, 10) : null;
     }
 
     const row = await adapter.get<{ value: string }>(
-      `SELECT value FROM brain_meta WHERE brain_id = ? AND key = ?`,
+      `SELECT value FROM ${metaTable} WHERE brain_id = ? AND key = ?`,
       [brainId, 'schema_version'],
     );
     return row ? parseInt(row.value, 10) : null;
@@ -162,10 +169,11 @@ export class MigrationRunner {
     features: StorageFeatures,
     brainId: string,
     version: number,
+    metaTable: string,
   ): Promise<void> {
     await adapter.run(
       features.dialect.insertOrReplace(
-        'brain_meta',
+        metaTable,
         ['brain_id', 'key', 'value'],
         ['?', '?', '?'],
         'brain_id, key',
@@ -180,7 +188,7 @@ export class MigrationRunner {
   ): Promise<boolean> {
     const row = await adapter.get<{ name: string }>(
       `SELECT name FROM sqlite_master WHERE type='table' AND name=?`,
-      [table],
+      [table.toLowerCase()],
     );
     return Boolean(row);
   }
@@ -211,7 +219,7 @@ export class MigrationRunner {
             AND table_name = $1
             AND column_name = $2
        ) AS exists`,
-      [table, column],
+      [table.toLowerCase(), column],
     );
     return row?.exists ?? false;
   }
@@ -225,7 +233,7 @@ export class MigrationRunner {
          SELECT 1 FROM information_schema.tables
           WHERE table_schema = current_schema() AND table_name = $1
        ) AS exists`,
-      [table],
+      [table.toLowerCase()],
     );
     return row?.exists ?? false;
   }

@@ -17,6 +17,7 @@
  */
 import type { StorageAdapter } from '@framers/sql-storage-adapter';
 import type { ICognitiveMemoryManager } from '../memory/CognitiveMemoryManager.js';
+import { brainTableNames, resolveBrainTablePrefix } from '../memory/retrieval/store/brain-tables.js';
 import type { TraceSnapshot } from '../memory/retrieval/store/tracePersistence.js';
 import type { ForgottenLedger } from '../memory/suppression/ForgottenLedger.js';
 import { learnerTombstones, type LearnerTombstones } from '../memory/suppression/learnerTombstones.js';
@@ -98,19 +99,25 @@ const UNREACHED_STORES: ReadonlyArray<{ store: string; reason: string }> = [
   { store: "an organization scope a host's policy shares", reason: "it is the organization's, which the host's shareWithOrganization policy files into" },
 ];
 
+type BrainReader = {
+  brainId: string;
+  tables?: { memory_traces: string };
+  get<T>(sql: string, params?: unknown[]): Promise<T | null | undefined>;
+};
+
 /** A Brain-like reader: a count over one brain's traces. */
-async function countOn(db: { get<T>(sql: string, params?: unknown[]): Promise<T | null | undefined> }, brainId: string, scope: string, scopeId: string): Promise<number> {
+async function countOn(db: BrainReader, scope: string, scopeId: string): Promise<number> {
   const row = await db.get<{ n: number | string }>(
-    'SELECT count(*) AS n FROM memory_traces WHERE brain_id = ? AND scope = ? AND scope_id = ? AND deleted = 0',
-    [brainId, scope, scopeId],
+    `SELECT count(*) AS n FROM ${db.tables?.memory_traces ?? 'memory_traces'} WHERE brain_id = ? AND scope = ? AND scope_id = ? AND deleted = 0`,
+    [db.brainId, scope, scopeId],
   );
   return Number(row?.n ?? 0);
 }
 
 /** A memory manager's Brain, when it has one. */
-function brainOfManager(manager: ICognitiveMemoryManager): { brainId: string; get<T>(sql: string, params?: unknown[]): Promise<T | null | undefined> } | undefined {
+function brainOfManager(manager: ICognitiveMemoryManager): BrainReader | undefined {
   try {
-    const brain = (manager.getStore?.() as { getBrain?: () => { brainId: string; get<T>(sql: string, params?: unknown[]): Promise<T | null> } | null } | undefined)?.getBrain?.();
+    const brain = (manager.getStore?.() as { getBrain?: () => BrainReader | null } | undefined)?.getBrain?.();
     return brain ?? undefined;
   } catch {
     return undefined;
@@ -1116,10 +1123,12 @@ class LearningLayer implements LearningLayerHandle, LearnerSessionHost {
     const unreached = (reason: string, failed = false) => ({ entry: { store: `brain ${brainId}`, reached: false as const, reason }, failed });
     if (!adapter) return unreached('no memory manager or facade of it is alive here, and the layer has no storage adapter to open it on');
     try {
-      const held = await adapter.get<{ id: string }>('SELECT id FROM memory_traces WHERE brain_id = ? LIMIT 1', [brainId]);
+      const tablePrefix = await resolveBrainTablePrefix(adapter);
+      const table = brainTableNames(tablePrefix).memory_traces;
+      const held = await adapter.get<{ id: string }>(`SELECT id FROM ${table} WHERE brain_id = ? LIMIT 1`, [brainId]);
       if (!held) return unreached("no memory manager or facade of it is alive here, and the host's storage adapter holds none of its traces");
       const { Memory } = await import('../memory/io/facade/Memory.js');
-      const facade = await Memory.createWithAdapter(adapter, { brainId, selfImprove: false });
+      const facade = await Memory.createWithAdapter(adapter, { brainId, tablePrefix, selfImprove: false });
       let deleted = 0;
       for (const target of targets) {
         deleted += (await facade.deleteScope(target.scope, target.scopeId, target.turnUserId ? { turnUserId: target.turnUserId } : {})).deleted;
@@ -1146,7 +1155,7 @@ class LearningLayer implements LearningLayerHandle, LearnerSessionHost {
     for (const manager of this.liveManagers()) {
       const brain = brainOfManager(manager);
       if (!brain) continue;
-      for (const { scope, scopeId, label } of scopes) await tally(countOn(brain, brain.brainId, scope, scopeId), label);
+      for (const { scope, scopeId, label } of scopes) await tally(countOn(brain, scope, scopeId), label);
     }
     for (const facade of this.facadeList) {
       if (typeof facade.countScope !== 'function') continue;

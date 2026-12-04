@@ -384,16 +384,16 @@ export class JsonImporter {
       await this._importMeta(trx, payload.meta);
       if (decision.action === 'record') await writeScopeIdFormRecord(trx, this.brain);
       // A trace an older release wrote holds scope_id '': filed under its scope id first, it is found there.
-      if (context.dedup) await fillScopeIds(trx, this.brain.brainId);
+      if (context.dedup) await fillScopeIds(trx, this.brain.brainId, this.brain.tables);
       // A page this brain already holds is kept: the file's page of that scope and id is left out, its chunks with it.
       // The chunks of a page that comes in are written as traces of their own.
       const brainId = this.brain.brainId;
-      const split = await splitImportedPages(trx, brainId, conversationPagesOf(Array.isArray(payload.pages) ? payload.pages : []));
+      const split = await splitImportedPages(trx, brainId, conversationPagesOf(Array.isArray(payload.pages) ? payload.pages : []), this.brain.tables);
       result.skipped += split.kept;
       context.pageChunks = split.chunksIn;
       // The scopes this brain registered before the import: a message stored under one of them older than its compile
       // is read by its next compile.
-      const held = await registeredConversationScopes(trx, brainId);
+      const held = await registeredConversationScopes(trx, brainId, this.brain.tables);
       const traces =
         split.chunksLeftOut.size > 0
           ? payload.traces.filter((t) => !(t !== null && typeof t === 'object' && typeof t.id === 'string' && split.chunksLeftOut.has(t.id)))
@@ -410,6 +410,7 @@ export class JsonImporter {
           stored: context.storedTraces,
         },
         result.errors,
+        this.brain.tables,
       );
       // The owner of each agent's older memory, where this brain records none: an owner it records is never moved.
       await mergeImportedLegacyOwners(
@@ -417,11 +418,12 @@ export class JsonImporter {
         brainId,
         Array.isArray(payload.legacyOwners) ? payload.legacyOwners : [],
         result.errors,
+        this.brain.tables,
       );
       const memoryNodes = await this._importNodes(trx, payload.nodes ?? [], result, context);
       await this._importEdges(trx, payload.edges ?? [], result, context);
       // A trace's copy is found by its trace's key: one written under another node id gets the key here.
-      if (memoryNodes > 0) await keyTraceCopies(trx, this.brain.brainId);
+      if (memoryNodes > 0) await keyTraceCopies(trx, this.brain.brainId, undefined, this.brain.tables);
       await this._importDocuments(trx, payload.documents ?? [], result, context);
       await this._importChunks(trx, payload.chunks ?? [], result, context);
       await this._importImages(trx, payload.images ?? [], result, context);
@@ -461,7 +463,7 @@ export class JsonImporter {
     if (!meta) return;
     const { dialect } = this.brain.features;
     const upsertSql = dialect.insertOrReplace(
-      'brain_meta',
+      this.brain.tables.brain_meta,
       ['brain_id', 'key', 'value'],
       ['?', '?', '?'],
       'brain_id, key',
@@ -497,7 +499,7 @@ export class JsonImporter {
     const brainId = this.brain.brainId;
     // A chunk of a wiki page is its page's: a message of the same text is not one with it, or the page's next rewrite,
     // which deletes its chunks, would take what a person said. The tags are a JSON array in text, tested below.
-    const checkSql = `SELECT id, tags FROM memory_traces
+    const checkSql = `SELECT id, tags FROM ${this.brain.tables.memory_traces}
        WHERE brain_id = ? AND scope = ? AND scope_id = ?
          AND ${duplicateTraceCondition(this.brain)}
        LIMIT 50 OFFSET ?`;
@@ -510,7 +512,7 @@ export class JsonImporter {
       }
     };
 
-    const insertSql = `INSERT INTO memory_traces
+    const insertSql = `INSERT INTO ${this.brain.tables.memory_traces}
          (brain_id, id, type, scope, content, embedding, strength, created_at, last_accessed,
           retrieval_count, tags, emotions, metadata, deleted, scope_id)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
@@ -627,10 +629,10 @@ export class JsonImporter {
     let memoryNodes = 0;
     const { dialect } = this.brain.features;
     const brainId = this.brain.brainId;
-    const checkSql = `SELECT id FROM knowledge_nodes WHERE brain_id = ? AND ${dialect.jsonExtract('properties', '$.import_hash')} = ? LIMIT 1`;
+    const checkSql = `SELECT id FROM ${this.brain.tables.knowledge_nodes} WHERE brain_id = ? AND ${dialect.jsonExtract('properties', '$.import_hash')} = ? LIMIT 1`;
 
     const insertSql = dialect.insertOrIgnore(
-      'knowledge_nodes',
+      this.brain.tables.knowledge_nodes,
       ['brain_id', 'id', 'type', 'label', 'properties', 'embedding', 'confidence', 'source', 'created_at'],
       ['?', '?', '?', '?', '?', '?', '?', '?', '?'],
     );
@@ -727,6 +729,7 @@ export class JsonImporter {
       this.brain.brainId,
       n.id,
       (traceId) => context.sourceTraceIds.has(traceId) && !context.filedTraceIds.has(traceId),
+      this.brain.tables,
     );
     if (take.action === 'skip') {
       if (n.id !== undefined) context.skippedNodeIds.add(n.id);
@@ -780,10 +783,10 @@ export class JsonImporter {
   ): Promise<void> {
     const { dialect } = this.brain.features;
     const brainId = this.brain.brainId;
-    const checkSql = `SELECT id FROM knowledge_edges WHERE brain_id = ? AND ${dialect.jsonExtract('metadata', '$.import_hash')} = ? LIMIT 1`;
+    const checkSql = `SELECT id FROM ${this.brain.tables.knowledge_edges} WHERE brain_id = ? AND ${dialect.jsonExtract('metadata', '$.import_hash')} = ? LIMIT 1`;
 
     const insertSql = dialect.insertOrIgnore(
-      'knowledge_edges',
+      this.brain.tables.knowledge_edges,
       ['brain_id', 'id', 'source_id', 'target_id', 'type', 'weight', 'bidirectional', 'metadata', 'created_at'],
       ['?', '?', '?', '?', '?', '?', '?', '?', '?'],
     );
@@ -855,9 +858,9 @@ export class JsonImporter {
   ): Promise<void> {
     const { dialect } = this.brain.features;
     const brainId = this.brain.brainId;
-    const checkSql = 'SELECT id FROM documents WHERE brain_id = ? AND id = ? LIMIT 1';
+    const checkSql = `SELECT id FROM ${this.brain.tables.documents} WHERE brain_id = ? AND id = ? LIMIT 1`;
     const upsertSql = dialect.insertOrReplace(
-      'documents',
+      this.brain.tables.documents,
       ['brain_id', 'id', 'path', 'format', 'title', 'content_hash', 'chunk_count', 'metadata', 'ingested_at'],
       ['?', '?', '?', '?', '?', '?', '?', '?', '?'],
       'brain_id, id',
@@ -903,8 +906,8 @@ export class JsonImporter {
     context: ImportContext,
   ): Promise<void> {
     const brainId = this.brain.brainId;
-    const checkSql = 'SELECT id FROM document_chunks WHERE brain_id = ? AND id = ? LIMIT 1';
-    const insertSql = `INSERT INTO document_chunks
+    const checkSql = `SELECT id FROM ${this.brain.tables.document_chunks} WHERE brain_id = ? AND id = ? LIMIT 1`;
+    const insertSql = `INSERT INTO ${this.brain.tables.document_chunks}
          (brain_id, id, document_id, trace_id, content, chunk_index, page_number, embedding)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`;
 
@@ -964,8 +967,8 @@ export class JsonImporter {
     context: ImportContext,
   ): Promise<void> {
     const brainId = this.brain.brainId;
-    const checkSql = 'SELECT id FROM document_images WHERE brain_id = ? AND id = ? LIMIT 1';
-    const insertSql = `INSERT INTO document_images
+    const checkSql = `SELECT id FROM ${this.brain.tables.document_images} WHERE brain_id = ? AND id = ? LIMIT 1`;
+    const insertSql = `INSERT INTO ${this.brain.tables.document_images}
          (brain_id, id, document_id, chunk_id, data, mime_type, caption, page_number, embedding)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`;
 
@@ -1027,9 +1030,9 @@ export class JsonImporter {
   ): Promise<void> {
     const { dialect } = this.brain.features;
     const brainId = this.brain.brainId;
-    const checkSql = 'SELECT id FROM conversations WHERE brain_id = ? AND id = ? LIMIT 1';
+    const checkSql = `SELECT id FROM ${this.brain.tables.conversations} WHERE brain_id = ? AND id = ? LIMIT 1`;
     const upsertSql = dialect.insertOrReplace(
-      'conversations',
+      this.brain.tables.conversations,
       ['brain_id', 'id', 'title', 'created_at', 'updated_at', 'metadata'],
       ['?', '?', '?', '?', '?', '?'],
       'brain_id, id',
@@ -1073,8 +1076,8 @@ export class JsonImporter {
     context: ImportContext,
   ): Promise<void> {
     const brainId = this.brain.brainId;
-    const checkSql = 'SELECT id FROM messages WHERE brain_id = ? AND id = ? LIMIT 1';
-    const insertSql = `INSERT INTO messages
+    const checkSql = `SELECT id FROM ${this.brain.tables.messages} WHERE brain_id = ? AND id = ? LIMIT 1`;
+    const insertSql = `INSERT INTO ${this.brain.tables.messages}
          (brain_id, id, conversation_id, role, content, created_at, metadata)
        VALUES (?, ?, ?, ?, ?, ?, ?)`;
 

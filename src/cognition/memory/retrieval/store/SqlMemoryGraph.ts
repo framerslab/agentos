@@ -31,6 +31,7 @@
  * @module memory/store/SqlMemoryGraph
  */
 
+import { brainTableNames, type BrainTableNames } from './brain-tables.js';
 import { sha256 } from '../../core/util/crossPlatformCrypto.js';
 import type { Brain } from './Brain.js';
 import type {
@@ -116,6 +117,7 @@ const MEMORY_EDGE_TYPES_SQL = `'SHARED_ENTITY','TEMPORAL_SEQUENCE','SAME_TOPIC',
  * ```
  */
 export class SqlMemoryGraph implements IMemoryGraph {
+  private readonly tables: BrainTableNames;
   /**
    * In-memory node index: maps memoryId → MemoryGraphNodeMeta.
    *
@@ -141,10 +143,12 @@ export class SqlMemoryGraph implements IMemoryGraph {
 
   /**
    * @param brain - The shared Brain connection for this agent.
-   *   The `knowledge_nodes` and `knowledge_edges` tables must already exist
+   *   The this.tables.knowledge_nodes and this.tables.knowledge_edges tables must already exist
    *   (Brain creates them in its constructor).
    */
-  constructor(private readonly brain: Brain) {}
+  constructor(private readonly brain: Brain) {
+    this.tables = brain.tables ?? brainTableNames();
+  }
 
   // ---------------------------------------------------------------------------
   // Lifecycle
@@ -162,7 +166,7 @@ export class SqlMemoryGraph implements IMemoryGraph {
 
     // Load all memory graph nodes.
     const nodeRows = await this.brain.all<NodeRow>(
-      `SELECT id, properties FROM knowledge_nodes WHERE brain_id = ? AND type = ?`,
+      `SELECT id, properties FROM ${this.tables.knowledge_nodes} WHERE brain_id = ? AND type = ?`,
       [this.brain.brainId, NODE_TYPE],
     );
 
@@ -182,7 +186,7 @@ export class SqlMemoryGraph implements IMemoryGraph {
     // we can filter by the set of known types.
     const edgeRows = await this.brain.all<EdgeRow>(
       `SELECT id, source_id, target_id, type, weight, created_at
-       FROM knowledge_edges
+       FROM ${this.tables.knowledge_edges}
        WHERE brain_id = ? AND type IN (${MEMORY_EDGE_TYPES_SQL})`,
       [this.brain.brainId],
     );
@@ -216,7 +220,7 @@ export class SqlMemoryGraph implements IMemoryGraph {
   /**
    * Add a memory node to the graph.
    *
-   * The node is persisted to `knowledge_nodes` (type = 'memory_graph') with
+   * The node is persisted to this.tables.knowledge_nodes (type = 'memory_graph') with
    * the metadata serialised into the `properties` JSON column. If a node with
    * the same `memoryId` already exists it is silently replaced (upsert).
    *
@@ -229,7 +233,7 @@ export class SqlMemoryGraph implements IMemoryGraph {
     const { dialect } = this.brain.features;
     await this.brain.run(
       dialect.insertOrReplace(
-        'knowledge_nodes',
+        this.tables.knowledge_nodes,
         ['brain_id', 'id', 'type', 'label', 'properties', 'confidence', 'source', 'created_at'],
         ['?', '?', '?', '?', '?', '?', '?', '?'],
         'brain_id, id',
@@ -267,10 +271,10 @@ export class SqlMemoryGraph implements IMemoryGraph {
     // Delete incident edges first: foreign keys are on, and an edge that names
     // the node would refuse its delete.
     await this.brain.run(
-      `DELETE FROM knowledge_edges
+      `DELETE FROM ${this.tables.knowledge_edges}
         WHERE brain_id = ? AND (source_id = ? OR target_id = ?)
           AND (type IN (${MEMORY_EDGE_TYPES_SQL})
-               OR EXISTS (SELECT 1 FROM knowledge_nodes WHERE brain_id = ? AND id = ? AND type = ?))`,
+               OR EXISTS (SELECT 1 FROM ${this.tables.knowledge_nodes} WHERE brain_id = ? AND id = ? AND type = ?))`,
       [this.brain.brainId, memoryId, memoryId, this.brain.brainId, memoryId, NODE_TYPE],
     );
     for (const [key, edge] of this._edges) {
@@ -281,7 +285,7 @@ export class SqlMemoryGraph implements IMemoryGraph {
 
     // Now delete the node itself.
     await this.brain.run(
-      `DELETE FROM knowledge_nodes WHERE brain_id = ? AND id = ? AND type = ?`,
+      `DELETE FROM ${this.tables.knowledge_nodes} WHERE brain_id = ? AND id = ? AND type = ?`,
       [this.brain.brainId, memoryId, NODE_TYPE],
     );
 
@@ -321,7 +325,7 @@ export class SqlMemoryGraph implements IMemoryGraph {
     const { dialect } = this.brain.features;
     await this.brain.run(
       dialect.insertOrReplace(
-        'knowledge_edges',
+        this.tables.knowledge_edges,
         ['brain_id', 'id', 'source_id', 'target_id', 'type', 'weight', 'bidirectional', 'metadata', 'created_at'],
         ['?', '?', '?', '?', '?', '?', '0', "'{}'", '?'],
         'brain_id, id',
@@ -367,7 +371,7 @@ export class SqlMemoryGraph implements IMemoryGraph {
     const edgeId = await this._edgeId(sourceId, targetId);
 
     await this.brain.run(
-      `DELETE FROM knowledge_edges WHERE brain_id = ? AND id = ?`,
+      `DELETE FROM ${this.tables.knowledge_edges} WHERE brain_id = ? AND id = ?`,
       [this.brain.brainId, edgeId],
     );
 
@@ -555,7 +559,7 @@ export class SqlMemoryGraph implements IMemoryGraph {
           // Update SQLite row weight in-place.
           const edgeId = await this._edgeId(sourceId, targetId);
           await this.brain.run(
-            `UPDATE knowledge_edges SET weight = ? WHERE brain_id = ? AND id = ?`,
+            `UPDATE ${this.tables.knowledge_edges} SET weight = ? WHERE brain_id = ? AND id = ?`,
             [newWeight, this.brain.brainId, edgeId],
           );
         } else {
@@ -753,14 +757,14 @@ export class SqlMemoryGraph implements IMemoryGraph {
     const brainId = this.brain.brainId;
     // Delete all knowledge_edges whose type is a MemoryEdgeType value.
     await this.brain.run(
-      `DELETE FROM knowledge_edges
+      `DELETE FROM ${this.tables.knowledge_edges}
        WHERE brain_id = ? AND type IN (${MEMORY_EDGE_TYPES_SQL})`,
       [brainId],
     );
 
     // Delete all memory_graph nodes.
     await this.brain.run(
-      `DELETE FROM knowledge_nodes WHERE brain_id = ? AND type = ?`,
+      `DELETE FROM ${this.tables.knowledge_nodes} WHERE brain_id = ? AND type = ?`,
       [brainId, NODE_TYPE],
     );
 
@@ -809,7 +813,7 @@ export async function memoryGraphEdgesAmong(brain: Brain, memoryIds: readonly st
     const chunk = ids.slice(offset, offset + EDGE_READ_BATCH);
     const rows = await brain.all<EdgeRow>(
       `SELECT id, source_id, target_id, type, weight, created_at
-         FROM knowledge_edges
+         FROM ${this.tables.knowledge_edges}
         WHERE brain_id = ? AND type IN (${MEMORY_EDGE_TYPES_SQL}) AND source_id IN (${chunk.map(() => '?').join(', ')})`,
       [brain.brainId, ...chunk],
     );

@@ -239,7 +239,7 @@ export class MemoryMergeTool implements ITool<MemoryMergeInput, MemoryMergeOutpu
       let rows = (
         await this.brain.all<TraceRow>(
           `SELECT id, content, retrieval_count, tags, metadata, last_accessed, created_at
-           FROM memory_traces
+           FROM ${this.brain.tables.memory_traces}
            WHERE brain_id = ? AND id IN (${placeholders}) AND deleted = 0`,
           [brainId, ...traceIds],
         )
@@ -324,7 +324,7 @@ export class MemoryMergeTool implements ITool<MemoryMergeInput, MemoryMergeOutpu
         await this.brain.transaction(async (trx) => {
           const survivorGuard = guardOf(survivor.id);
           const updated = await trx.run(
-            `UPDATE memory_traces
+            `UPDATE ${this.brain.tables.memory_traces}
              SET content = ?, embedding = NULL, tags = ?, metadata = ?, retrieval_count = ?, last_accessed = ?
              WHERE brain_id = ? AND id = ?${survivorGuard.sql}`,
             [finalContent, finalTags, mergedMetadata, mergedRetrievalCount, mergedLastAccessed, brainId, survivor.id, ...survivorGuard.params],
@@ -334,7 +334,7 @@ export class MemoryMergeTool implements ITool<MemoryMergeInput, MemoryMergeOutpu
           for (const id of merged) {
             const guard = guardOf(id);
             const gone = await trx.run(
-              `UPDATE memory_traces SET deleted = 1 WHERE brain_id = ? AND id = ?${guard.sql}`,
+              `UPDATE ${this.brain.tables.memory_traces} SET deleted = 1 WHERE brain_id = ? AND id = ?${guard.sql}`,
               [brainId, id, ...guard.params],
             );
             if (turn && gone.changes === 0) throw new TraceMovedError(id);

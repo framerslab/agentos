@@ -158,7 +158,7 @@ export class MarkdownExporter {
       () => brainHoldsScopeIdFormRecord(this.brain),
       () =>
         this.brain.all<TraceRow & { metadata: string | null }>(
-          `SELECT id, type, scope, content, strength, created_at, tags, scope_id, metadata FROM memory_traces
+          `SELECT id, type, scope, content, strength, created_at, tags, scope_id, metadata FROM ${this.brain.tables.memory_traces}
            WHERE brain_id = ? AND deleted = 0 ORDER BY created_at, id`,
           [this.brain.brainId],
         ),

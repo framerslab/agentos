@@ -11,6 +11,7 @@
  * @module memory/store/tracePersistence
  */
 
+import { brainTableNames, type BrainTableNames } from './brain-tables.js';
 import { sha256 } from '../../core/util/crossPlatformCrypto.js';
 
 /**
@@ -269,8 +270,12 @@ export const SCOPE_ID_FORM_KEY = 'scope_id_form';
 export const ENCODED_SCOPE_ID_FORM = 'encoded';
 
 /** Whether a brain holds the record of the encoded scope-id form ({@link SCOPE_ID_FORM_KEY} in `brain_meta`). */
-export async function holdsEncodedScopeIdForm(db: Pick<SnapshotDb, 'get'>, brainId: string): Promise<boolean> {
-  const record = await db.get<{ value: string }>('SELECT value FROM brain_meta WHERE brain_id = ? AND key = ?', [
+export async function holdsEncodedScopeIdForm(
+  db: Pick<SnapshotDb, 'get'>,
+  brainId: string,
+  metaTable = 'brain_meta',
+): Promise<boolean> {
+  const record = await db.get<{ value: string }>(`SELECT value FROM ${metaTable} WHERE brain_id = ? AND key = ?`, [
     brainId,
     SCOPE_ID_FORM_KEY,
   ]);
@@ -308,6 +313,7 @@ export interface TraceSnapshot {
 
 /** The two calls of a storage adapter, a Brain or a transaction the snapshot helpers use. */
 export interface SnapshotDb {
+  tables?: BrainTableNames;
   get<T>(sql: string, params?: unknown[]): Promise<T | null | undefined>;
   run(sql: string, params?: unknown[]): Promise<{ changes: number }>;
 }
@@ -320,16 +326,21 @@ export interface SnapshotDb {
  *
  * @returns How many trace rows it deleted.
  */
-export async function deleteTraceRows(db: Pick<SnapshotDb, 'run'>, brainId: string, traceIds: readonly string[]): Promise<number> {
+export async function deleteTraceRows(
+  db: Pick<SnapshotDb, 'run' | 'tables'>,
+  brainId: string,
+  traceIds: readonly string[],
+  tables: BrainTableNames = db.tables ?? brainTableNames(),
+): Promise<number> {
   const ids = [...new Set(traceIds)];
   let deleted = 0;
   for (let offset = 0; offset < ids.length; offset += 400) {
     const chunk = ids.slice(offset, offset + 400);
     const placeholders = chunk.map(() => '?').join(', ');
     const params = [brainId, ...chunk];
-    await db.run(`DELETE FROM retrieval_feedback WHERE brain_id = ? AND trace_id IN (${placeholders})`, params);
-    await db.run(`UPDATE document_chunks SET trace_id = NULL WHERE brain_id = ? AND trace_id IN (${placeholders})`, params);
-    deleted += (await db.run(`DELETE FROM memory_traces WHERE brain_id = ? AND id IN (${placeholders})`, params)).changes;
+    await db.run(`DELETE FROM ${tables.retrieval_feedback} WHERE brain_id = ? AND trace_id IN (${placeholders})`, params);
+    await db.run(`UPDATE ${tables.document_chunks} SET trace_id = NULL WHERE brain_id = ? AND trace_id IN (${placeholders})`, params);
+    deleted += (await db.run(`DELETE FROM ${tables.memory_traces} WHERE brain_id = ? AND id IN (${placeholders})`, params)).changes;
   }
   return deleted;
 }
@@ -346,20 +357,25 @@ const SNAPSHOT_FORM_READS = 3;
  *
  * @throws When the brain's form changed under each of three reads of the row.
  */
-export async function readTraceSnapshot(db: SnapshotDb, brainId: string, traceId: string): Promise<TraceSnapshot | undefined> {
+export async function readTraceSnapshot(
+  db: SnapshotDb,
+  brainId: string,
+  traceId: string,
+  tables: BrainTableNames = db.tables ?? brainTableNames(),
+): Promise<TraceSnapshot | undefined> {
   for (let read = 0; read < SNAPSHOT_FORM_READS; read += 1) {
-    const encoded = await holdsEncodedScopeIdForm(db, brainId);
+    const encoded = await holdsEncodedScopeIdForm(db, brainId, tables.brain_meta);
     const row = await db.get<{
       id: string; type: string; scope: string; scope_id: string | null; content: string; strength: number;
       created_at: number; last_accessed: number | null; retrieval_count: number; tags: string; emotions: string;
       metadata: string; deleted: number;
     }>(
       `SELECT id, type, scope, scope_id, content, strength, created_at, last_accessed, retrieval_count, tags, emotions, metadata, deleted
-         FROM memory_traces WHERE brain_id = ? AND id = ?`,
+         FROM ${tables.memory_traces} WHERE brain_id = ? AND id = ?`,
       [brainId, traceId],
     );
     if (!row) return undefined;
-    if (!encoded && (await holdsEncodedScopeIdForm(db, brainId))) continue;
+    if (!encoded && (await holdsEncodedScopeIdForm(db, brainId, tables.brain_meta))) continue;
     return {
       id: row.id,
       type: row.type,
@@ -396,14 +412,15 @@ export async function writeTraceSnapshot(
   insertOrReplace: (table: string, columns: string[], values: string[], conflict: string) => string,
   brainId: string,
   snapshot: TraceSnapshot,
+  tables: BrainTableNames = db.tables ?? brainTableNames(),
 ): Promise<void> {
   const current = await db.get<{ content: string; embedding: unknown }>(
-    'SELECT content, embedding FROM memory_traces WHERE brain_id = ? AND id = ?',
+    `SELECT content, embedding FROM ${tables.memory_traces} WHERE brain_id = ? AND id = ?`,
     [brainId, snapshot.id],
   );
   const embedding = current && current.content === snapshot.content ? current.embedding ?? null : null;
   const columns = ['brain_id', 'id', 'type', 'scope', 'content', 'embedding', 'strength', 'created_at', 'last_accessed', 'retrieval_count', 'tags', 'emotions', 'metadata', 'deleted', 'scope_id'];
-  const sql = insertOrReplace('memory_traces', columns, columns.map((column) => (column === 'deleted' ? '0' : '?')), 'brain_id, id');
+  const sql = insertOrReplace(tables.memory_traces, columns, columns.map((column) => (column === 'deleted' ? '0' : '?')), 'brain_id, id');
   await db.run(sql, [
     brainId, snapshot.id, snapshot.type, snapshot.scope, snapshot.content, embedding, snapshot.strength,
     snapshot.createdAt, snapshot.lastAccessed, snapshot.retrievalCount, snapshot.tags, snapshot.emotions,
