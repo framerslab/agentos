@@ -14,31 +14,48 @@ import { credentialsGoWith, modelNamesAnotherProvider } from '../credentialOwner
 import { openFolderWiki } from '../wikiFolder.js';
 import { resolveWikiMemory } from '../wikiMemory.js';
 
-it('closes an agent built during shutdown without replaying tombstones', async () => {
+async function withFolderResolver(
+  run: (
+    resolved: Awaited<ReturnType<typeof resolveWikiMemory>>,
+    store: Awaited<ReturnType<typeof openFolderWiki>>,
+  ) => Promise<void>,
+): Promise<void> {
   const memoryDir = await mkdtemp(join(tmpdir(), 'wiki-memory-lifecycle-'));
   const agentId = 'wiki-lifecycle';
   try {
     const store = await openFolderWiki({ memoryDir, agentId, namespaces: [] });
+    try {
+      const resolved = await resolveWikiMemory({
+        agentId,
+        operatorKey: conversationScopeKey(agentId, { kind: 'operator' }),
+        agentOptions: { runtime: 'legacy', provider: 'openai', model: 'test-model', apiKey: 'test-key' },
+        settings: { compile: false },
+        store,
+        waitMs: 100,
+        budget: undefined,
+        ledger: undefined,
+        mind: undefined,
+        learningConfig: undefined,
+        anonymousUserIds: undefined,
+        cognitiveMemoryOf: () => false,
+        model: { generateText, resolveModelOption, resolveProviderRoute, credentialsGoWith, modelNamesAnotherProvider, embeddingRouteOf },
+        operations: {
+          openAgentMemoryBrain, listNamedMemoryUsers, readStoredTraceRefs,
+          forgetUserMemory, reapplyTombstones, correctSubjectMemory, exportSubjectMemory,
+        },
+      });
+      await run(resolved, store);
+    } finally {
+      await store.close();
+    }
+  } finally {
+    await rm(memoryDir, { recursive: true, force: true });
+  }
+}
+
+it('closes an agent built during shutdown without replaying tombstones', async () => {
+  await withFolderResolver(async (resolved, store) => {
     const replay = vi.spyOn(store.memory.forgotten!, 'reconcile');
-    const resolved = await resolveWikiMemory({
-      agentId,
-      operatorKey: conversationScopeKey(agentId, { kind: 'operator' }),
-      agentOptions: { runtime: 'legacy', provider: 'openai', model: 'test-model', apiKey: 'test-key' },
-      settings: { compile: false },
-      store,
-      waitMs: 100,
-      budget: undefined,
-      ledger: undefined,
-      mind: undefined,
-      learningConfig: undefined,
-      anonymousUserIds: undefined,
-      cognitiveMemoryOf: () => false,
-      model: { generateText, resolveModelOption, resolveProviderRoute, credentialsGoWith, modelNamesAnotherProvider, embeddingRouteOf },
-      operations: {
-        openAgentMemoryBrain, listNamedMemoryUsers, readStoredTraceRefs,
-        forgetUserMemory, reapplyTombstones, correctSubjectMemory, exportSubjectMemory,
-      },
-    });
     let startBuild!: () => void;
     const started = new Promise<void>((resolve) => { startBuild = resolve; });
     let finishBuild!: () => void;
@@ -58,7 +75,27 @@ it('closes an agent built during shutdown without replaying tombstones', async (
     await Promise.all([closing, rejected]);
     expect(replay).not.toHaveBeenCalled();
     expect(closeAgent).toHaveBeenCalledTimes(1);
-  } finally {
-    await rm(memoryDir, { recursive: true, force: true });
-  }
+  });
+});
+
+it('refuses a second agent build on a resolver whose first build is pending', async () => {
+  await withFolderResolver(async (resolved) => {
+    let finishBuild!: () => void;
+    const building = new Promise<void>((resolve) => { finishBuild = resolve; });
+    const first = resolved.build(async (options) => {
+      await building;
+      return agent({ ...options, runtime: 'legacy' });
+    });
+    const duplicateFactory = vi.fn(agent);
+    const second = resolved.build(duplicateFactory);
+    try {
+      await expect(second).rejects.toThrow('souledAgent: the wiki memory resolver builds one agent');
+      expect(duplicateFactory).not.toHaveBeenCalled();
+    } finally {
+      const settled = Promise.allSettled([first, second]);
+      const closing = resolved.close();
+      finishBuild();
+      await Promise.all([settled, closing]);
+    }
+  });
 });
