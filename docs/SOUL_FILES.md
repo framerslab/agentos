@@ -108,11 +108,19 @@ alone: the operator's, and the pages an earlier version compiled. Each refusal w
 one `memory.page_read_refused` log line that carries its reason (`other_user`,
 `no_user`, `legacy` or `caller_filter`) and no id.
 
-The traces a `souledAgent`'s own observer stores carry no entities, so the default
-clusterer merges them into the page `concepts/notes`: one such page a subject, since
-the clusterer runs over one subject's traces at a time. Entity pages come from traces
-stored with entities through `agent.memory.remember()` under a subject's key, or
-from a clusterer passed to `attachMemoryWiki()`.
+The observer's conversation traces compile into `log/YYYY-MM-DD` using their stored
+UTC date. Each user and each session has its own pages. Traces filed with an entity
+through `agent.memory.remember()` under a subject's key compile into an entity page.
+Apply your own screening to those direct writes. Existing `concepts/notes` pages
+remain readable. Use daily page IDs or the catalog to find new material.
+
+A wiki-only turn receives the current catalog as data in its recall block. The
+catalog uses that turn's memory token budget and drops whole entries when space is
+limited. A cognitive-memory turn reads the current operator index in its fixed
+system prompt and lists its own pages through `read_memory_page({ list: true })`.
+The page tool also reads the current operator pages. Managed compilation presents
+migrated `MEMORY.md` text as the read-only operator page `operator/memory-md`.
+That ID is reserved when managed compilation is active.
 
 Each trace the observer stores records who spoke it in the trace's metadata
 (`speaker: 'user'` or `speaker: 'assistant'`), outside its text and its tags, which
@@ -126,17 +134,17 @@ else now, which is also when its recall's access is recorded. A trace dated at o
 before its key's last wiki compile is read by the key's next compile, and one dated
 after a compile began waits for a compile that begins after its time.
 A chunk of a wiki page has the speaker `note` and its page id
-(`"speaker":"note","page":"concepts/notes"`), and is dated when its page was written,
+(`"speaker":"note","page":"log/2026-10-14"`), and is dated when its page was written,
 its age measured from now whatever `at` the turn names; a trace stored before speakers were
 recorded carries the date alone. A trace's text is a JSON string with each run of
 whitespace, line breaks included, sent as `^`, so what someone said can never open a
 record of its own. The block keeps to the turn's memory token budget, whole traces
-first; when even the first trace's label is larger than the budget, its record is the
-trace's text alone.
+after the catalog; when the available space cannot hold a trace's label, its record
+can carry the trace's text alone.
 
 A page the compiler creates gets a summary named from its page id, never copied from
-a trace: `concepts/notes` is `Notes compiled from conversations`, and
-`entities/johnny` is `Notes on johnny compiled from conversations`. A page that has a
+a trace. For example, `log/2026-10-14` has the summary `Log 2026-10-14 compiled from
+conversations`. A page that has a
 summary keeps it, whoever wrote it, and a compile rewrites no existing summary.
 
 The pages `index.md` lists are the operator's: markdown files written by hand under
@@ -298,6 +306,9 @@ refresh running at that moment can then read it half written. A symbolic link at
 leaves the link's target as it is. An `index.md` the wiki cannot read for any
 other reason is left as it is: the page write that would refresh it fails. A
 compile writes each subject's pages as rows of the store and refreshes no catalog.
+When `index.md` cannot be written as the agent starts, the start goes on and
+writes one `memory.wiki_step_skipped` log line with `step: 'index'` and the
+error's type and code.
 
 ## SOUL.md Format
 

@@ -91,6 +91,7 @@ import { gmi } from './gmi.js';
 import { agentStableIdOf } from './runtime/gmiPersona.js';
 import type { VoiceSessionFactory, StartVoiceSession, ManagedVoiceSession } from '../io/voice-platform/VoiceSessionFactory.js';
 import type { VoiceAgent } from '../io/voice-platform/contracts/index.js';
+import { wikiPromptOf } from './runtime/wikiPrompt.js';
 
 /** Who a memory hook serves: filled by the runtime on every call of `getContext` and `observe`. */
 export interface MemoryHookContext {
@@ -855,20 +856,18 @@ export function buildSystemPrompt(
     if (loaded.styleContent) {
       sections.push(`## Style\n\n${loaded.styleContent}`);
     }
-    // The memory wiki's index.md catalog. The agent reads it to know what it
-    // remembers, then pulls full pages via the read_memory_page tool. Skip the
-    // empty catalog (a bare "# Memory Index") so agents with no memory yet keep
-    // a clean prompt.
-    // The loader leaves out the end marker of text migrated from a legacy MEMORY.md, the wiki's own bookkeeping.
-    const wikiIndex = loaded.wikiIndex ?? '';
-    if (wikiIndex && wikiIndex !== '# Memory Index') {
-      sections.push(
-        '## Long-Term Memory (index)\n\n' +
-          'You maintain a memory wiki. This is its index. ' +
-          'Use the `read_memory_page` tool to open any page by id.\n\n' +
-          wikiIndex,
-      );
-    }
+  }
+
+  // Wiki-only turns take the catalog in their memory block. A cognitive turn can replace the operator index alone.
+  const wiki = wikiPromptOf(opts);
+  const wikiIndex = wiki?.recallCatalog ? '' : wiki?.operatorIndex ?? loaded?.wikiIndex ?? '';
+  if (wikiIndex && wikiIndex !== '# Memory Index') {
+    sections.push(
+      '## Long-Term Memory (index)\n\n' +
+        'You maintain a memory wiki. This is its index. ' +
+        'Use the `read_memory_page` tool to open any page by id.\n\n' +
+        wikiIndex,
+    );
   }
 
   if (opts.instructions?.trim()) {

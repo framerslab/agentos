@@ -149,6 +149,7 @@ export class ReadMemoryPageTool implements ITool<ReadMemoryPageInput, ReadMemory
         page = await this.port.readPage(id, asker);
       } catch (err) {
         if (!(err instanceof InvalidWikiPageIdError)) throw err;
+        memoryLog.warn('memory.page_read_refused', { reason: 'invalid_id' });
         return { success: false, error: err.message, details: { code: err.code, problem: err.problem } };
       }
       if (!page) {

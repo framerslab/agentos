@@ -83,13 +83,18 @@ import {
 } from '../../retrieval/store/tracePersistence.js';
 import { fillScopeIds } from '../../retrieval/store/migrations/v2-to-v3.js';
 import { ForgottenLedger, type SuppressionSubject } from '../../suppression/ForgottenLedger.js';
-import { CONVERSATION_SCOPE, parseConversationScopeKey } from '../../retrieval/store/conversationScopeKey.js';
+import { CONVERSATION_SCOPE, conversationScopeKey, parseConversationScopeKey } from '../../retrieval/store/conversationScopeKey.js';
 import { notFiledByMindCondition } from '../../retrieval/store/mindFiled.js';
 import { listSqlLearningUserIds } from '../../../learning/store/SqlLearningStore.js';
 import { ensureScopeRow, registerUnregisteredConversationScopes } from '../../retrieval/store/conversationScopes.js';
 import { memoryLog } from '../../log.js';
 import { errorFields } from '../../../../core/logging/events.js';
 import { assertWikiPageId } from '../../../substrate/memory/wiki/WikiPageId.js';
+import { OperatorWikiStore } from '../../../substrate/memory/wiki/OperatorWikiStore.js';
+import { wikiUtcDay } from '../../../substrate/memory/wiki/WikiCompiler.js';
+import type { WikiPage } from '../../../substrate/memory/wiki/types.js';
+import { SemanticChunker } from '../../../rag/chunking/SemanticChunker.js';
+import { WikiMemoryError } from '../../../../api/runtime/wikiMemoryError.js';
 import { refileBrainScopeIds, snapshotInEncodedForm, takeScopeIdFormLock } from '../../retrieval/store/scopeIdForm.js';
 import { SqlKnowledgeGraph } from '../../retrieval/store/SqlKnowledgeGraph.js';
 import { SqlMemoryGraph } from '../../retrieval/store/SqlMemoryGraph.js';
@@ -120,10 +125,12 @@ import {
 // ---------------------------------------------------------------------------
 
 /** Why a scope's wiki compile did not run in a call, as its `memory.compile_skipped` line says it. */
-export type CompileSkipReason = 'budget' | 'policy_raw' | 'screen_failed' | 'forgotten' | 'minor_no_compile';
+export type CompileSkipReason = 'budget' | 'policy_raw' | 'screen_failed' | 'forgotten' | 'minor_no_compile' | 'invalid_page';
 
 /** What {@link Memory.attachWiki} takes: a page store per conversation scope, a compiler, and two optional hooks. */
 export interface AttachedWiki {
+  /** Daily grouping requires a valid stored date before moving a scope's watermark. */
+  validateStoredDay?: boolean;
   /** The page store of one conversation scope: a user's or a session's key. */
   storeFor(scopeId: string): WikiCompilerStorePort;
   compiler: {
@@ -2073,6 +2080,50 @@ export class Memory {
     return this._onePageWriteAtATime(scopeId, () => this._writePageRow(scopeId, page));
   }
 
+  /** Marks the folder as the source of operator pages for this agent. @internal */
+  useFolderWikiPages(agentId: string): void {
+    this._folderWikiAgents.add(agentId);
+  }
+
+  /** Writes and indexes a host-authored operator page. */
+  async writeOperatorPage(agentId: string, page: WikiPage): Promise<void> {
+    this._refuseOnceClosed();
+    await this._initPromise;
+    await this.operatorWikiStore(agentId).writePage(page);
+  }
+
+  /** Deletes a host-authored operator page and its indexed chunks. */
+  async deleteOperatorPage(agentId: string, pageId: string): Promise<boolean> {
+    this._refuseOnceClosed();
+    await this._initPromise;
+    return this.operatorWikiStore(agentId).deletePage(pageId);
+  }
+
+  /** Provides the row-backed operator source to the wiki attachment. @internal */
+  operatorWikiStore(agentId: string): OperatorWikiStore {
+    if (this._folderWikiAgents.has(agentId)) {
+      throw new WikiMemoryError('WIKI_STORE_INVALID', 'The workspace folder owns this agent’s operator pages');
+    }
+    const scope = conversationScopeKey(agentId, { kind: 'operator' });
+    const chunker = new SemanticChunker();
+    return new OperatorWikiStore(scope, {
+      readPageRow: (key, id) => this.readPageRow(key, id),
+      listPageRows: (key) => this.listPageRows(key),
+      writePageRow: (key, page) => {
+        this._refuseOnceClosed();
+        return this._onePageWriteAtATime(key, () => this._writePageRow(key, page));
+      },
+      deletePageRows: (key, id) => {
+        this._refuseOnceClosed();
+        return this._onePageWriteAtATime(key, () => this._deletePageRows(key, id));
+      },
+      reindexPageRow: (key, id, chunksOf) => {
+        this._refuseOnceClosed();
+        return this._reindexPageRow(key, id, chunksOf);
+      },
+    }, (body) => chunker.chunk(body).map(({ text }) => ({ text })));
+  }
+
   /**
    * Files a page's chunks again from the text its row holds when the write runs, and keeps that text: a page another
    * write changed after a caller listed it is chunked as it is now, and never written back as it was listed. The old
@@ -2090,6 +2141,15 @@ export class Memory {
     chunksOf: (content: string) => ReadonlyArray<MemoryPageChunk> | null,
   ): Promise<{ chunkIds: string[]; removed: string[] } | null> {
     assertPageOwnerKey(scopeId);
+    return this._reindexPageRow(scopeId, pageId, chunksOf);
+  }
+
+  /** {@link reindexPageRow} for any conversation key, the operator's included. */
+  private async _reindexPageRow(
+    scopeId: string,
+    pageId: string,
+    chunksOf: (content: string) => ReadonlyArray<MemoryPageChunk> | null,
+  ): Promise<{ chunkIds: string[]; removed: string[] } | null> {
     assertWikiPageId(pageId);
     await this._initPromise;
     return this._onePageWriteAtATime(scopeId, async () => {
@@ -2248,20 +2308,26 @@ export class Memory {
     // An old chunk's knowledge-graph copy holds its text and is found by the chunk's id alone: the copies go first,
     // and a graph that cannot delete them fails the call with every row as it was.
     if (old.length > 0) await this._knowledgeGraph.deleteMemories({ traceIds: old });
+    /** Whether the row lists this attempt's chunks: from then on they are the page's, whatever fails after. */
+    let listed = false;
     const write = async (db: Pick<StorageAdapter, 'run'>): Promise<void> => {
       await ensureScopeRow(db, brainId, scopeId, now);
       for (const row of rows) await this._insertTraceRow(db, row);
       await replace(db, chunkIds);
+      listed = true;
       await deleteTraceRows(db, brainId, old);
     };
     try {
       if (transactions) await this._brain.transaction(write);
       else await write(this._brain);
     } catch (error) {
+      // A transaction took this attempt's chunks back with it. Without one, the chunks the row does not list are
+      // deleted here: before the write reads the row again, and before a failure is thrown, so none stays unlisted.
+      if (!transactions && !listed) {
+        if (error instanceof PageRowChangedError) await deleteTraceRows(this._brain, brainId, chunkIds);
+        else await deleteTraceRows(this._brain, brainId, chunkIds).catch(() => undefined);
+      }
       if (!(error instanceof PageRowChangedError)) throw error;
-      // The row changed after it was read. A transaction took this attempt's chunks back with it; without one, they
-      // are deleted here, before the write reads the row again.
-      if (!transactions) await deleteTraceRows(this._brain, brainId, chunkIds);
       return null;
     }
 
@@ -2461,6 +2527,7 @@ export class Memory {
 
   /** The wiki attached by the agent at boot: a page store per conversation scope, and the compiler. */
   private _wiki?: AttachedWiki;
+  private readonly _folderWikiAgents = new Set<string>();
 
   /**
    * Attach a wiki: a page store per conversation scope, a compiler, and its two optional hooks. Called by the
@@ -2505,7 +2572,7 @@ export class Memory {
     const skipped = new Set<CompileSkipReason>();
     let failed = false;
     let failure: unknown;
-    for (const target of await this._scopesToCompile(opts?.scopes)) {
+    for (const target of await this._scopesToCompile(opts?.scopes, wiki.validateStoredDay)) {
       try {
         const compileScope = () =>
           this._oneScopeChangeAtATime(target.scopeId, () => this._compileScope(wiki, target, reason, aggregate));
@@ -2531,7 +2598,10 @@ export class Memory {
    * named, every one that holds a live trace newer than its watermark or names traces a page is to be rebuilt from
    * (`rebuild_sources`). A scope is matched by equality on its id.
    */
-  private async _scopesToCompile(scopes: readonly string[] | undefined): Promise<Array<{ scopeId: string; compiledAt: number }>> {
+  private async _scopesToCompile(
+    scopes: readonly string[] | undefined,
+    validateStoredDay = false,
+  ): Promise<Array<{ scopeId: string; compiledAt: number }>> {
     const brainId = this._brain.brainId;
     type Row = { scope_id: string; compiled_at: number | string | null };
     // A BIGINT column can come back as text (Postgres): the watermark is read through Number().
@@ -2544,7 +2614,8 @@ export class Memory {
             AND (s.rebuild_sources IS NOT NULL OR EXISTS (
               SELECT 1 FROM memory_traces t
                WHERE t.brain_id = s.brain_id AND t.scope = s.scope AND t.scope_id = s.scope_id
-                 AND t.deleted = 0 AND t.created_at > COALESCE(s.compiled_at, 0)))
+                 AND t.deleted = 0 AND (t.created_at > COALESCE(s.compiled_at, 0)
+                   ${validateStoredDay ? 'OR t.created_at IS NULL' : ''})))
           ORDER BY s.scope_id`,
         [brainId, CONVERSATION_SCOPE],
       );
@@ -2651,6 +2722,11 @@ export class Memory {
       [this._brain.brainId, CONVERSATION_SCOPE, scopeId],
     );
     if (!current) return undefined;
+    if (wiki.validateStoredDay && await this._brain.get(
+      `SELECT 1 FROM memory_traces WHERE brain_id = ? AND scope = ? AND scope_id = ?
+        AND deleted = 0 AND created_at IS NULL LIMIT 1`,
+      [this._brain.brainId, CONVERSATION_SCOPE, scopeId],
+    )) return 'invalid_page';
     const store = wiki.storeFor(scopeId);
     let sinceMs = current.compiled_at === null || current.compiled_at === undefined ? 0 : Number(current.compiled_at);
     // The traces a deleted page is to be rebuilt from: read by id, beside the traces after the watermark, in the
@@ -2680,6 +2756,7 @@ export class Memory {
         );
       }
       if (traces.length > 0) {
+        if (wiki.validateStoredDay && traces.some((trace) => wikiUtcDay(trace.createdAt) === undefined)) return 'invalid_page';
         let llm: ((prompt: string) => Promise<string>) | undefined;
         if (wiki.beforeScopeCompile) {
           const answer = await wiki.beforeScopeCompile(scopeId, traces);

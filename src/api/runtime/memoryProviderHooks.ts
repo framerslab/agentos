@@ -18,7 +18,7 @@ import type { GenerateTextOptions, GenerationHookContext } from '../generateText
 import type { AgentMemoryProvider, MemoryHookContext } from '../agent.js';
 import { listedErrorFields } from '../../core/logging/events.js';
 import { memoryLog } from '../../cognition/memory/log.js';
-import { memoryItemsOf, renderMemoryRecallBlock } from './memoryDataBlock.js';
+import { memoryItemsOf, recallCatalogOf, renderMemoryRecallBlock } from './memoryDataBlock.js';
 
 /** Timeout applied to memory.getContext calls to prevent hangs. */
 export const MEMORY_TIMEOUT_MS = 5000;
@@ -165,10 +165,12 @@ export function applyMemoryProvider(
     ctx: GenerationHookContext,
   ): Promise<GenerationHookContext | void> => {
     recalled ??= recallForTurn(provider, guarded ? { ...turn, userText: sentTurnText(ctx) ?? turn.userText } : turn, hookOptions);
-    const items = memoryItemsOf(await recalled);
+    const result = await recalled;
+    const items = memoryItemsOf(result);
+    const catalog = recallCatalogOf(result);
     let nextCtx: GenerationHookContext = ctx;
-    if (items.length > 0) {
-      block ??= renderMemoryRecallBlock(items);
+    if (items.length > 0 || catalog.length > 0) {
+      block ??= renderMemoryRecallBlock(items, catalog);
       // Recalled text is data in a user-role message right before the turn's own user message, never a system
       // message: the system prefix and the earlier turns stay as they were, so a cached prefix is still read. The
       // turn's message is the last user message of the call's first request; its distance from the leading system
