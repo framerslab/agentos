@@ -14,6 +14,7 @@ vi.mock('../../core/llm/providers/implementations/OpenAIProvider', async () => (
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import Database from 'better-sqlite3';
 import pino from 'pino';
 import { agent, buildSystemPrompt, type AgentOptions } from '../agent';
 import { souledAgent } from '../souledAgent';
@@ -68,6 +69,57 @@ const recallLines = (call: ProviderScript['seen'][number]): string[] => {
 describe.each(RUNTIMES)('with %s', (_name, runtime) => {
   beforeAll(() => {
     RUNTIME = runtime;
+  });
+
+  it('keeps the folder prompt, stored turn, operator page, and memory methods together', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(Date.UTC(2026, 0, 1));
+    try {
+      fs.writeFileSync(path.join(dir, 'STYLE.md'), 'Use short sentences.\n');
+      const notes = path.join(dir, 'memory', 'notes');
+      fs.mkdirSync(notes, { recursive: true });
+      const page = path.join(notes, 'tea.md');
+      const operatorPage = '# Tea\n\nSteep for three minutes.\n';
+      fs.writeFileSync(page, operatorPage);
+
+      const apiKey = key();
+      const provider = script('openai', apiKey, { whole: true, replies: [reply.text('Noted.'), reply.text('Noted.')] });
+      const preset = await souledAgent({ ...stubbed(apiKey), soul: dir });
+      try {
+        expect(await preset.session('s1', { userId: 'u1' }).send('I keep a tea journal.')).toMatchObject({ text: 'Noted.' });
+        expect(preset).toMatchObject({
+          forgetUser: expect.any(Function), applyTombstones: expect.any(Function),
+          exportUserMemory: expect.any(Function), correctUserMemory: expect.any(Function), sweepRetention: expect.any(Function),
+        });
+      } finally {
+        await preset.close();
+      }
+
+      const system = provider.seen[0]?.messages.find((message) => message.role === 'system')?.content;
+      const store = path.join(dir, 'memory', '.store');
+      const files = fs.readdirSync(store).sort();
+      expect(system).toContain('You are Aria.');
+      expect(files).toEqual(expect.arrayContaining(['.gitignore', 'forgotten.sqlite', 'memory.sqlite']));
+      expect(fs.readFileSync(page, 'utf8')).toBe(operatorPage);
+
+      const db = new Database(path.join(store, 'memory.sqlite'), { readonly: true, fileMustExist: true });
+      try {
+        const scopeId = conversationScopeKey('aria-1', { kind: 'user', id: 'u1' });
+        const rows = db.prepare('SELECT content, metadata FROM memory_traces WHERE scope_id = ? ORDER BY content').all(scopeId) as
+          Array<{ content: string; metadata: string }>;
+        const turns = rows.map((row) => ({ content: row.content, speaker: JSON.parse(row.metadata ?? '{}')?.speaker }));
+        expect(turns).toEqual(expect.arrayContaining([
+          { content: 'I keep a tea journal.', speaker: 'user' },
+          { content: 'Noted.', speaker: 'assistant' },
+        ]));
+      } finally {
+        db.close();
+      }
+
+      console.info('Folder preset fixture', JSON.stringify({ runtime: _name, system, files }));
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   describe('a soul given optional: true that fails to load', () => {
