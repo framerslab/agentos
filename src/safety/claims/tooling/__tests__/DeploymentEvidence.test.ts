@@ -124,6 +124,10 @@ describe('deployment evidence', () => {
         expect(result.verdict).toBe('contradicted');
       }
       expect(matchDeploymentChain({ ...forged, keys })).toEqual({ kind: 'failed', reason: 'one unbound key signs both promotions and deployments' });
+      // The follower's public key pinned again under a second id signs the promotion.
+      const aliased = new Map([...keys, ['box-alias', box.pub]]);
+      const viaAlias = { ...forged, promotions: [...realPromotions, signReceipt(forgedPromotion, 'box-alias', box.priv)] };
+      expect(matchDeploymentChain({ ...viaAlias, keys: aliased })).toEqual({ kind: 'failed', reason: 'one unbound key signs both promotions and deployments' });
       expect(verifySignedReceipt(signReceipt(forgedPromotion, 'box-1', box.priv), bound)).toEqual({ ok: false, reason: 'the signing key is not pinned for this receipt type' });
     });
 

@@ -153,7 +153,8 @@ export function signReceipt<R extends Receipt>(receipt: R, keyId: string, privat
 }
 
 type ReceiptFailure = { ok: false; reason: string };
-type CheckedReceipt = { ok: true; digest: string; signed: SignedReceipt; bound: boolean } | ReceiptFailure;
+/** `signer` is the verifying public key itself (SPKI DER, base64), the same under every key id that pins it. */
+type CheckedReceipt = { ok: true; digest: string; signed: SignedReceipt; bound: boolean; signer: string } | ReceiptFailure;
 
 function pinnedKey(keys: ReceiptKeys, keyId: string, schema: ReceiptSchema): { pem: string; bound: boolean } | string {
   const entry: unknown = keys.get(keyId);
@@ -186,7 +187,8 @@ function verifyAndRead(value: unknown, keys: ReceiptKeys): CheckedReceipt {
       return { ok: false, reason: 'the signature does not match the receipt' };
     }
     const { receipt, keyId } = signed;
-    return { ok: true, digest: receiptDigest(receipt), signed: { receipt, keyId, signature: signed.signature }, bound: pinned.bound };
+    return { ok: true, digest: receiptDigest(receipt), signed: { receipt, keyId, signature: signed.signature }, bound: pinned.bound,
+      signer: key.export({ type: 'spki', format: 'der' }).toString('base64') };
   } catch {
     return { ok: false, reason: 'the receipt or key cannot be read' };
   }
@@ -264,7 +266,7 @@ function checkedChain<R extends Receipt>(input: readonly SignedReceipt<R>[], sch
     if (!result.ok || result.signed.receipt.schema !== schema) throw new Error('receipt_signature');
     const signed = result.signed as SignedReceipt<R>;
     if (!select(signed.receipt)) continue;
-    if (!result.bound) unboundSigners.add(signed.keyId);
+    if (!result.bound) unboundSigners.add(result.signer);
     selected.push(signed);
   }
   return { receipts: orderedReceiptChain(selected).map(({ receipt }) => receipt), unboundSigners };
@@ -284,8 +286,9 @@ export function matchDeploymentChain(input: ChainInput): ChainVerdict {
   try {
     const promotionChain = checkedChain(input.promotions, 'promotion/v1', input.keys, (p) => p.pointer === input.pointer);
     const deploymentChain = checkedChain(input.deployments, 'deployment/v1', input.keys, (d) => d.service === input.service);
-    // An unbound key that signs on both sides lets one signer, such as the follower, promote what it deploys.
-    if ([...promotionChain.unboundSigners].some((keyId) => deploymentChain.unboundSigners.has(keyId))) {
+    // An unbound key that signs on both sides, under one key id or several, lets one signer such as the follower
+    // promote what it deploys.
+    if ([...promotionChain.unboundSigners].some((signer) => deploymentChain.unboundSigners.has(signer))) {
       return failed('one unbound key signs both promotions and deployments');
     }
     const promotions = promotionChain.receipts;
