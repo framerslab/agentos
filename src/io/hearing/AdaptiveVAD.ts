@@ -269,7 +269,7 @@ export class AdaptiveVAD extends EventEmitter {
 
   private handleNoVoiceActivity(result: VADResult, timestampMs: number): void {
     this.consecutiveSilenceFrames++;
-    // Don't reset consecutiveSpeechFrames immediately, allow for maxSilenceDurationMsInSpeech for pauses
+    if (!this.isCurrentlySpeaking) this.consecutiveSpeechFrames = 0;
 
     if (this.isCurrentlySpeaking) {
       // Was speaking, now detected silence. Could be a pause or end of speech.

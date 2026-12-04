@@ -104,7 +104,7 @@
 
 import { EventEmitter } from 'node:events';
 import WebSocket from 'ws';
-import { discardStreamingSocket, type StreamingSocketFactory } from './streamingSocket.js';
+import { awaitStreamingSocketFactory, discardStreamingSocket, type StreamingSocketFactory } from './streamingSocket.js';
 import type {
   IStreamingTTS,
   StreamingTTSSession,
@@ -350,7 +350,9 @@ class DeepgramAuraStreamingTTSSession extends EventEmitter implements StreamingT
     if (this.encoding === 'linear16') params.set('sample_rate', String(this.sampleRate));
     if (this.mipOptOut) params.set('mip_opt_out', 'true');
     const url = `${wsBase}?${params.toString()}`;
-    const ws = this.config.socketFactory ? await this.config.socketFactory(url) : new WebSocket(url, {
+    const deadline = Date.now() + CONNECT_TIMEOUT_MS;
+    const timeout = new Error(`deepgram aura ws connect timed out after ${CONNECT_TIMEOUT_MS}ms`);
+    const ws = this.config.socketFactory ? await awaitStreamingSocketFactory(this.config.socketFactory, url, deadline, timeout) : new WebSocket(url, {
       headers: { Authorization: `Token ${apiKey}` },
     });
     if (this.closed) { discardStreamingSocket(ws); throw new Error('deepgram aura session closed'); }
@@ -362,9 +364,7 @@ class DeepgramAuraStreamingTTSSession extends EventEmitter implements StreamingT
       this.ready = false;
       this.nextFlushId = 0;
       this.unanswered.length = 0;
-      const timer = setTimeout(() => {
-        giveUp(new Error(`deepgram aura ws connect timed out after ${CONNECT_TIMEOUT_MS}ms`));
-      }, CONNECT_TIMEOUT_MS);
+      const timer = setTimeout(() => giveUp(timeout), Math.max(0, deadline - Date.now()));
       const giveUp = (err: Error): void => {
         if (settled) return;
         settled = true;

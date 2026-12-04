@@ -1,4 +1,4 @@
-import { once } from 'node:events';
+import { EventEmitter, once } from 'node:events';
 import type WebSocket from 'ws';
 import { describe, expect, it, vi } from 'vitest';
 import { checkedWebSocket, localEgressPolicy } from '../../../safety/egress/CheckedEgress.js';
@@ -13,6 +13,61 @@ const providers = [CartesiaStreamingTTS, DeepgramAuraStreamingTTS, ElevenLabsStr
   HumeStreamingTTS, OpenAIRealtimeTranscriptionSTT] as const;
 
 describe('streaming provider socket injection', () => {
+  it.each([DeepgramAuraStreamingTTS, ElevenLabsStreamingTTS].map((Provider) => [Provider.name, Provider] as const))(
+    '%s bounds an unresolved socket factory and discards its late socket', async (_name, Provider) => {
+      vi.useFakeTimers();
+      try {
+        const late = socketFixture();
+        let supply!: (socket: WebSocket) => void;
+        const socketFactory = () => new Promise<WebSocket>((resolve) => { supply = resolve; });
+        const opening = new Provider({ apiKey: 'fixture', socketFactory }).startSession();
+        const rejected = expect(opening).rejects.toThrow('connect timed out');
+        await vi.advanceTimersByTimeAsync(0);
+        await vi.advanceTimersByTimeAsync(8000);
+        await rejected;
+        supply(late);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(late.terminate).toHaveBeenCalledOnce();
+      } finally { vi.useRealTimers(); }
+    },
+  );
+
+  it('discards a cancelled ElevenLabs reconnect without replacing the next reply socket', async () => {
+    const first = socketFixture();
+    const late = socketFixture();
+    const next = socketFixture();
+    let supplyLate!: (socket: WebSocket) => void;
+    const socketFactory = vi.fn<StreamingSocketFactory>()
+      .mockReturnValueOnce(first)
+      .mockImplementationOnce(() => new Promise((resolve) => { supplyLate = resolve; }))
+      .mockReturnValueOnce(next);
+    const opening = new ElevenLabsStreamingTTS({ apiKey: 'fixture', socketFactory }).startSession();
+    await vi.waitFor(() => expect(first.listenerCount('open')).toBe(1));
+    first.readyState = first.OPEN;
+    first.emit('open');
+    const session = await opening;
+    try {
+      session.cancel();
+      session.pushTokens('First fixture.');
+      const interrupted = session.flush();
+      await vi.waitFor(() => expect(socketFactory).toHaveBeenCalledTimes(2));
+      session.cancel();
+      await interrupted;
+
+      session.pushTokens('Second fixture.');
+      const reply = session.flush();
+      await vi.waitFor(() => expect(next.listenerCount('open')).toBe(1));
+      next.readyState = next.OPEN;
+      next.emit('open');
+      await vi.waitFor(() => expect(next.send).toHaveBeenCalledTimes(3));
+      supplyLate(late);
+      await vi.waitFor(() => expect(late.terminate).toHaveBeenCalledOnce());
+      const closing = JSON.parse(next.send.mock.calls[2]![0]);
+      next.emit('message', JSON.stringify({ contextId: closing.context_id, isFinal: true }));
+      await reply;
+    } finally { session.close(); }
+  });
+
   it.each(providers.map((Provider) => [Provider.name, Provider] as const))('%s opens on the supplied connection', async (_name, Provider) => {
     const { WebSocketServer } = await import('ws') as unknown as { WebSocketServer: typeof WebSocket.Server };
     const server = new WebSocketServer({ host: '127.0.0.1', port: 0 });
@@ -40,3 +95,9 @@ describe('streaming provider socket injection', () => {
     }
   });
 });
+
+function socketFixture() {
+  return Object.assign(new EventEmitter(), {
+    OPEN: 1, readyState: 0, send: vi.fn<(message: string) => void>(), close: vi.fn(), terminate: vi.fn(),
+  }) as unknown as WebSocket & { send: ReturnType<typeof vi.fn<(message: string) => void>> };
+}

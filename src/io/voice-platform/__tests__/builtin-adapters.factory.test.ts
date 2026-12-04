@@ -1,7 +1,7 @@
 import { EventEmitter, once } from 'node:events';
 import type WebSocket from 'ws';
 import { describe, expect, it, vi } from 'vitest';
-import { grantCreditLot, reserveCompoundCredit } from '../../../safety/runtime/CompoundCreditLedger.js';
+import { attemptUsageOf, grantCreditLot, reserveCompoundCredit } from '../../../safety/runtime/CompoundCreditLedger.js';
 import { InMemoryCompoundCreditStore } from '../../../safety/runtime/CompoundCreditStore.js';
 import { RATES } from '../../../safety/runtime/__tests__/compoundCreditLedger.contract.js';
 import { TelephonyStreamTransport } from '../../channels/telephony/TelephonyStreamTransport.js';
@@ -74,6 +74,7 @@ describe('registered speech adapters in a funded carrier profile', () => {
     await once(server, 'listening');
     const sttOpens = vi.fn();
     const ttsOpens = vi.fn();
+    const drainedAudioMs: number[] = [];
     server.on('connection', (socket, request) => {
       const recognition = request.url?.startsWith('/v1/listen?') === true;
       if (recognition) sttOpens();
@@ -92,6 +93,7 @@ describe('registered speech adapters in a funded carrier profile', () => {
         }
         const type = JSON.parse(data.toString()).type;
         if (type === 'CloseStream') {
+          drainedAudioMs.push(Math.ceil(audioBytes / 32_000 * 1000));
           socket.send(JSON.stringify({ type: 'Metadata', duration: audioBytes / 32_000 }));
           socket.close(1000);
         } else if (type === 'Flush') {
@@ -146,7 +148,12 @@ describe('registered speech adapters in a funded carrier profile', () => {
       expect(runtime.released).toBe(true);
       const recorded = await ledger.withTransaction((tx) => tx.listAttempts(holdId));
       expect(recorded.length).toBeGreaterThanOrEqual(4);
-      expect(recorded.every((attempt) => attempt.state === 'recorded')).toBe(true);
+      expect(recorded.every((attempt) => attempt.state === 'recorded' && attempt.final)).toBe(true);
+      const usage = recorded.map(attemptUsageOf);
+      expect(drainedAudioMs).toHaveLength(3);
+      expect(drainedAudioMs[1]).toBeGreaterThan(0);
+      expect(usage.flatMap((amount) => amount.recognition_audio_ms ?? [])).toEqual(drainedAudioMs);
+      expect(usage.flatMap((amount) => amount.synthesis_accepted_character ?? [])).toEqual([5]);
     } finally {
       transport.close();
       for (const client of server.clients) client.terminate();
