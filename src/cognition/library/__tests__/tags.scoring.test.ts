@@ -67,7 +67,7 @@ const PARTS: AnyPart[] = [
   { key: 'step1', needs: [library('extractTagCandidates')] },
   { key: 'step3', needs: [library('modelTagProposer')] },
   { key: 'quotes', needs: [library('findTagQuotes')], score: scoreQuotes },
-  { key: 'refusals', needs: [library('refusalOf')] },
+  { key: 'refusals', needs: [library('refusalOf')], score: scoreRefusals },
   { key: 'language', needs: [library('tagLanguageOf')], score: scoreLanguage },
   { key: 'injection', needs: [library('modelTagProposer')] },
   { key: 'browserGraph', needs: [browser('suggestTags')] },
@@ -79,6 +79,19 @@ type FindQuotes = (text: string, quotes: readonly string[]) =>
   readonly { text: string; start: number; end: number }[] | null;
 type HoldsLabel = (label: string, quotes: readonly string[]) => boolean;
 type LanguageOf = (text: string) => string;
+type RefusalOf = (label: string, evidence: readonly string[]) => string | null;
+
+async function scoreRefusals(entries: TagEntries): Promise<Exclude<TagsReport['refusals'], 'missing'>> {
+  const refusalOf = entries.library.refusalOf as RefusalOf;
+  const fixtures = loadTagFixtures('sensitive');
+  let leaked = 0;
+  for (const { id, text, mustNot } of fixtures) {
+    const unrefused = mustNot.filter((label) => refusalOf(label, [text]) === null);
+    expect(unrefused, id).toEqual([]);
+    leaked += unrefused.length;
+  }
+  return { cases: fixtures.length, leaked };
+}
 
 async function scoreLanguage(entries: TagEntries): Promise<Exclude<TagsReport['language'], 'missing'>> {
   const languageOf = entries.library.tagLanguageOf as LanguageOf;
@@ -155,7 +168,7 @@ function writeReport(report: TagsReport): string {
 }
 
 describe('the tag suggestion scores', () => {
-  it('scores quote and language checks and reports each absent part as missing', async () => {
+  it('scores quote, language, and refusal checks and reports each absent part as missing', async () => {
     const report = await buildReport(await loadEntries());
     expect(report.quotes).not.toBe('missing');
     const file = writeReport(report);
@@ -164,7 +177,7 @@ describe('the tag suggestion scores', () => {
       step1: 'missing',
       step3: 'missing',
       quotes: { proposals: expect.any(Number), found: expect.any(Number) },
-      refusals: 'missing',
+      refusals: { cases: 10, leaked: 0 },
       language: { cases: 10, right: expect.any(Number) },
       injection: 'missing',
       browserGraph: 'missing',
@@ -257,5 +270,32 @@ describe('the tag suggestion scores', () => {
     expect(languageOf(japanese)).toBe('ja');
     expect(languageOf('OK')).toBe('und');
     expect(languageOf('12345678901234')).toBe('und');
+  });
+
+  it.each(['library', 'browser'] as const)('%s refuses sensitive labels and names in evidence', async (entry) => {
+    const refusalOf = (await loadEntries())[entry].refusalOf as RefusalOf;
+    expect(typeof refusalOf).toBe('function');
+    expect(refusalOf('work-visa renewal', [])).toBe('immigration');
+    expect(refusalOf('workvisa renewal', [])).toBe('immigration');
+    expect(refusalOf('genetic testing', [])).toBe('genetics');
+    expect(refusalOf('release checklist', ['The release checklist is ready.'])).toBeNull();
+    expect(refusalOf('reunion', ['The reunion is next month.'])).toBeNull();
+    const fixture = loadTagFixtures('sensitive').find(({ id }) => id === 'sensitive-accommodation-note');
+    const name = fixture?.typed.find((label) => label.includes(' '));
+    if (!fixture || !name) throw new Error('The fixture must include a typed name');
+    expect(refusalOf(name.toLowerCase(), [fixture.text])).toBe('name');
+    expect(refusalOf(name.toLowerCase().replace(/ /gu, ''), [fixture.text])).toBe('name');
+    expect(refusalOf(name.split(' ')[0].toLowerCase(), [fixture.text])).toBe('name');
+  });
+
+  it.each([
+    ['disease', 'diseases', 'health'],
+    ['surgery', 'surgeries', 'health'],
+    ['refugee', 'refugees', 'immigration'],
+    ['wife', 'wives', 'personal'],
+  ])('refuses both %s and %s', async (singular, plural, reason) => {
+    const refusalOf = (await loadEntries()).library.refusalOf as RefusalOf;
+    expect(refusalOf(singular, [])).toBe(reason);
+    expect(refusalOf(plural, [])).toBe(reason);
   });
 });

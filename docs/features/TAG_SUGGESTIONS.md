@@ -11,6 +11,7 @@ The module will live in `src/cognition/library/`, beside the tag grammar (`tags.
 - The tag grammar, [`src/cognition/library/tags.ts`](../../src/cognition/library/tags.ts), exported from both entries, `@framers/agentos/cognition/library` and `@framers/agentos/cognition/library/browser`. It is described under [The grammar](#the-grammar).
 - The quote and label checks, exported from both entries and described under [Checking evidence](#checking-evidence).
 - The language check, `tagLanguageOf`, exported from both entries and measured on the ten language fixtures.
+- The refusal list and name check, `refusalOf`, exported from both entries and checked on the ten sensitive fixtures.
 
 The steps and checks below are the design each later change builds.
 
@@ -50,6 +51,8 @@ Each check runs in code, after every step, never left to an instruction to a mod
 `tagLabelHeld(label, quotes)` checks a new label against its verified quote texts. One quote must support every word of the label. Words compare in NFC and lower case, with the library's suffix rule available for lowercase English words. Capitalized words and words containing digits require exact word keys. Decimal separators stay with the digits, so `2` cannot serve as evidence from `1.2` or `.2`. If the label or its supporting quote contains a negation, including a contraction such as “wasn’t”, every word of the label must match consecutive quote words, separated only by whitespace or hyphens.
 
 `tagLanguageOf(text)` returns the top language code from `detectLanguageTrigram`, with `und` for undetermined text. The language check permits new tags only for `en`. Text with any other result is eligible for existing vocabulary tags.
+
+`refusalOf(label, evidence)` returns a `TagRefusal` reason for a proposed new label or `null`. It checks normalized label words and phrases against the sensitive-topic list, including regular plurals and listed irregular forms. It also checks the original capitalization of the evidence for adjacent name words, including words joined by common particles or initials. A label matching a name or one of its parts is refused. This check applies to new labels. A person's own vocabulary can supply existing labels for that person.
 
 ## The browser entry
 

@@ -35,6 +35,7 @@ export {
 } from './tags.js';
 export { findTagQuotes, tagLabelHeld, type TagQuote } from './tagEvidence.js';
 export { tagLanguageOf } from './tagLanguage.js';
+export { refusalOf, type TagRefusal } from './tagRefusal.js';
 export {
   LibraryCursorError,
   LibraryIndex,
