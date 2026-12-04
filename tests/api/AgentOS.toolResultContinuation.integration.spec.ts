@@ -1945,7 +1945,7 @@ describe('AgentOS tool-result continuations', () => {
           const chunks = await next;
           expect(chunks.at(-1)).toMatchObject({ type: AgentOSResponseChunkType.ERROR, code: 'SYS_INVALID_STATE' });
         }
-        expect(kpi.getCurrentKpi({})).toEqual(before);
+        expect(kpi.getCurrentKpi({})).toEqual({ ...before, timestamp: expect.any(String) });
         expect(store.saveWindow).toHaveBeenCalledTimes(writes);
         expect(rt.context.getAllMessages().filter((message) => message.role === 'user').map((message) => message.content))
           .toEqual([rt.input.textInput, rt.input.textInput]);

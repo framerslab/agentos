@@ -150,4 +150,6 @@ export interface AgentOSOrchestratorDependencies {
   spendMeter?: ISpendMeter;
   /** Refuses a new turn while a continuation owns the conversation. */
   assertContinuationIdle?: (conversationId: string) => void;
+  /** Claims the conversation before a turn shuts down its session's GMI. Returns the setup release. */
+  holdPersonaRefresh?: (conversationId: string) => () => void;
 }
