@@ -79,6 +79,11 @@ function violationsInSource(path: string, source: string): string[] {
     } else if (ts.isCallExpression(node)) {
       moduleName = loadedModule(node);
       writeName = memberName(node.expression);
+      if (path === 'src/cognition/rag/vector_stores/PostgresVectorStore.ts'
+        && ts.isPropertyAccessExpression(node.expression)
+        && node.expression.name.text === 'connect') {
+        violations.push(`${path}: direct pool checkout`);
+      }
     } else if (ts.isImportSpecifier(node) && ts.isImportDeclaration(node.parent.parent.parent)
       && filesystemModules.test(nameOf(node.parent.parent.parent.moduleSpecifier))) {
       writeName = nameOf(node.propertyName ?? node.name);

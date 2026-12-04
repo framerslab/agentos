@@ -84,7 +84,7 @@ export interface PostgresVectorStoreConfig extends VectorStoreProviderConfig {
   type: 'postgres';
   /** Postgres connection string. Required unless `pool` or `adapter` is given. */
   connectionString?: string;
-  /** A pool the caller owns. The store opens none of its own, and `close()` leaves this one open. */
+  /** @deprecated Pass a shared adapter. The pool stays open when this store closes. */
   pool?: PgPoolLike;
   /**
    * Open PostgreSQL adapter owned by the caller; exclusive with pool/connectionString. The store opens no pool of
@@ -455,7 +455,11 @@ export class PostgresVectorStore implements IVectorStore {
       if (this.config.pool || this.config.connectionString) throw new Error('vector_connection_ambiguous');
       this.pool = adapterExecutor(this.config.adapter);
     } else if (this.config.pool) {
-      this.pool = this.config.pool;
+      const pool = this.config.pool;
+      const borrowed = pool.end
+        ? pool as Required<PgPoolLike>
+        : { query: pool.query.bind(pool), connect: pool.connect.bind(pool), async end() {} };
+      this.ownedAdapter = createPostgresAdapter({ pool: borrowed, ownsPool: false });
     } else {
       if (!this.config.connectionString) throw new Error('PostgresVectorStore needs a connectionString or a pool.');
       this.ownedAdapter = createPostgresAdapter({
@@ -1790,35 +1794,12 @@ export class PostgresVectorStore implements IVectorStore {
     return settings;
   }
 
-  /**
-   * One transaction using the configured adapter or the existing pool path. On a view of a caller's transaction
-   * the adapter's `transaction` runs `work` on that same transaction, which commits when the caller's does.
-   */
+  /** Run through the selected adapter or an already open transaction. */
   private async _transaction<T>(work: (sql: VectorSqlExecutor) => Promise<T>): Promise<T> {
     if (this.boundSql) return work(this.boundSql);
     const adapter = this.config.adapter ?? this.ownedAdapter;
-    if (adapter) return adapter.transaction((tx) => work(adapterExecutor(tx)));
-    const client = await this.pool.connect();
-    try {
-      await client.query('BEGIN');
-      const result = await work({
-        async query(sql, params = []) {
-          const result = await client.query(sql, params);
-          return { rows: result.rows, rowCount: result.rowCount ?? 0 };
-        },
-      });
-      await client.query('COMMIT');
-      return result;
-    } catch (error) {
-      try {
-        await client.query('ROLLBACK');
-      } catch {
-        // Preserve the operation failure if the connection was lost.
-      }
-      throw error;
-    } finally {
-      client.release();
-    }
+    if (!adapter) throw new Error('PostgresVectorStore has no open storage adapter.');
+    return adapter.transaction((tx) => work(adapterExecutor(tx)));
   }
 
   /**
