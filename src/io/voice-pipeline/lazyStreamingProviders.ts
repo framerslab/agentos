@@ -13,7 +13,7 @@ function lazyImplementation<Provider extends IStreamingSTT | IStreamingTTS>(
   const load = lazyProvider(async () => {
     let provider: Provider;
     try {
-      if (entry.peers?.length) {
+      if (entry.peers?.length && entry.usesDeclaredPeers?.(options) !== false) {
         const probe = await probeSpeechProvider({
           id: entry.id, kind: entry.kind, label: entry.id, description: '',
           local: entry.local, envVars: [], peers: entry.peers,

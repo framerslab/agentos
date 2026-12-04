@@ -31,6 +31,8 @@ export interface VoiceProviderLoaderEntry {
   local: boolean;
   /** Optional dependencies the provider needs on this host. */
   peers?: readonly string[];
+  /** Whether the options require the declared peers. Defaults to true. */
+  usesDeclaredPeers?(options: Record<string, unknown>): boolean;
   /** Runtime provider ID, when it differs from the catalogue ID. */
   providerId?: string;
   /** Default priority for a synchronous chain. */
@@ -47,7 +49,8 @@ export interface VoiceProviderLoaderEntry {
   create(module: unknown, options: Record<string, unknown>): StreamingProvider;
 }
 
-type CoreMetadata = Pick<VoiceProviderLoaderEntry, 'providerId' | 'priority' | 'capabilities' | 'availableByDefault'>;
+type CoreMetadata = Pick<VoiceProviderLoaderEntry,
+  'providerId' | 'priority' | 'capabilities' | 'availableByDefault' | 'usesDeclaredPeers'>;
 
 function coreEntry<Module, Options>(
   id: string,
@@ -87,7 +90,12 @@ const coreEntries = [
     (module, options: OpenAIRealtimeTranscriptionSTTConfig) => new module.OpenAIRealtimeTranscriptionSTT(options),
   ),
   coreEntry(
-    'moonshine-browser', 'stt', { priority: 0, capabilities: { languages: ['en'], costTier: 'cheap' }, availableByDefault: () => 'window' in globalThis },
+    'moonshine-browser', 'stt', {
+      priority: 0,
+      capabilities: { languages: ['en'], costTier: 'cheap' },
+      availableByDefault: () => 'window' in globalThis,
+      usesDeclaredPeers: (options) => options.moonshine == null,
+    },
     './providers/MoonshineBrowserSTT.js', () => import('./providers/MoonshineBrowserSTT.js'),
     (module, options: MoonshineBrowserSTTConfig) => new module.MoonshineBrowserSTT(options),
   ),
@@ -180,11 +188,15 @@ async function fromPack(
   id: string,
   options: Record<string, unknown>,
 ): Promise<StreamingProvider | undefined> {
+  const extensionKind = kind === 'stt' ? EXTENSION_KIND_STREAMING_STT : EXTENSION_KIND_STREAMING_TTS;
+  const registry = manager.getRegistry<StreamingProvider>(extensionKind);
+  const findActive = () => registry.listActive()
+    .find(({ payload }) => payload?.providerId === id && typeof payload.startSession === 'function')?.payload;
+  const active = findActive();
+  if (active) return active;
   const result = await manager.loadPackFromPackage(packageName, options);
   if (!result.loaded && !(result.skipped && result.reason === 'already_loaded')) return undefined;
-  const extensionKind = kind === 'stt' ? EXTENSION_KIND_STREAMING_STT : EXTENSION_KIND_STREAMING_TTS;
-  return manager.getRegistry<StreamingProvider>(extensionKind).listActive()
-    .find(({ payload }) => payload?.providerId === id && typeof payload.startSession === 'function')?.payload;
+  return findActive();
 }
 
 async function tryProvider(
@@ -216,7 +228,8 @@ async function tryProvider(
   const probe = await probeSpeechProvider({
     id, kind, label: catalogue?.label ?? id, description: catalogue?.description ?? '',
     local: row?.local ?? false, envVars, available: hostRow ? true : catalogue?.available,
-    peers: row?.peers ?? catalogue?.peers, binaries: catalogue?.binaries,
+    peers: row?.usesDeclaredPeers?.(options) === false ? [] : row?.peers ?? catalogue?.peers,
+    binaries: catalogue?.binaries,
   }, { env: configuredEnv, importer: context.importer, which: context.which });
   if (!probe.usable) {
     return { reason: 'probe-failed', install: [...probe.missing.packages, ...probe.missing.binaries] };
