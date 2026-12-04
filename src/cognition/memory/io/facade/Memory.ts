@@ -2117,6 +2117,10 @@ export class Memory {
         this._refuseOnceClosed();
         return this._onePageWriteAtATime(key, () => this._deletePageRows(key, id));
       },
+      reindexPageRow: (key, id, chunksOf) => {
+        this._refuseOnceClosed();
+        return this._reindexPageRow(key, id, chunksOf);
+      },
     }, (body) => chunker.chunk(body).map(({ text }) => ({ text })));
   }
 
@@ -2137,6 +2141,15 @@ export class Memory {
     chunksOf: (content: string) => ReadonlyArray<MemoryPageChunk> | null,
   ): Promise<{ chunkIds: string[]; removed: string[] } | null> {
     assertPageOwnerKey(scopeId);
+    return this._reindexPageRow(scopeId, pageId, chunksOf);
+  }
+
+  /** {@link reindexPageRow} for any conversation key, the operator's included. */
+  private async _reindexPageRow(
+    scopeId: string,
+    pageId: string,
+    chunksOf: (content: string) => ReadonlyArray<MemoryPageChunk> | null,
+  ): Promise<{ chunkIds: string[]; removed: string[] } | null> {
     assertWikiPageId(pageId);
     await this._initPromise;
     return this._onePageWriteAtATime(scopeId, async () => {

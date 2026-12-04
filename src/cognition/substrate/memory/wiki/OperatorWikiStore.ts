@@ -7,7 +7,8 @@ import { assertWikiPageId } from './WikiPageId.js';
 import type { UserWikiPagesPort } from './UserWikiStore.js';
 import type { IndexResult, WikiPage, WikiPageStorePort } from './types.js';
 
-type OperatorPages = Pick<UserWikiPagesPort, 'readPageRow' | 'listPageRows' | 'writePageRow' | 'deletePageRows'>;
+type OperatorPages = Pick<UserWikiPagesPort, 'readPageRow' | 'listPageRows' | 'writePageRow' | 'deletePageRows' | 'reindexPageRow'>;
+type PageChunk = { text: string; type: 'episodic' | 'semantic'; entities?: readonly string[] };
 
 /** An operator's pages and their indexed chunks in the operator's own conversation scope. */
 export class OperatorWikiStore implements WikiPageStorePort {
@@ -50,11 +51,7 @@ export class OperatorWikiStore implements WikiPageStorePort {
       pageId: page.id,
       content: serializePage(authored),
       contentHash: await sha256(page.body),
-      chunks: this.chunk(page.body).map(({ text }) => ({
-        text,
-        type: page.type === 'log' ? 'episodic' : 'semantic',
-        entities: page.links,
-      })),
+      chunks: this.chunksOf(page),
       keepChunksIfUnchanged: true,
     });
   }
@@ -64,8 +61,39 @@ export class OperatorWikiStore implements WikiPageStorePort {
     return (await this.pages.deletePageRows(this.scopeId, id)).pages > 0;
   }
 
-  async index(): Promise<IndexResult> {
-    return { indexed: [], skipped: (await this.pages.listPageRows(this.scopeId)).map(({ pageId }) => pageId), removed: [] };
+  /**
+   * The pages' chunks are filed with each write, so a plain call files nothing and lists every page as skipped. With
+   * `force`, each page's chunks are filed again from its stored row; a page whose row is gone or does not parse is
+   * listed as skipped.
+   */
+  async index(opts?: { force?: boolean }): Promise<IndexResult> {
+    const result: IndexResult = { indexed: [], skipped: [], removed: [] };
+    const rows = await this.pages.listPageRows(this.scopeId);
+    if (!opts?.force) {
+      result.skipped.push(...rows.map(({ pageId }) => pageId));
+      return result;
+    }
+    for (const row of rows) {
+      const written = await this.pages.reindexPageRow(this.scopeId, row.pageId, (content) => {
+        const page = this.parse(row.pageId, content);
+        return page ? this.chunksOf(page) : null;
+      });
+      if (!written) {
+        result.skipped.push(row.pageId);
+        continue;
+      }
+      result.indexed.push(row.pageId);
+      result.removed.push(...written.removed);
+    }
+    return result;
+  }
+
+  private chunksOf(page: WikiPage): PageChunk[] {
+    return this.chunk(page.body).map(({ text }) => ({
+      text,
+      type: page.type === 'log' ? 'episodic' : 'semantic',
+      entities: page.links,
+    }));
   }
 
   private parse(id: string, content: string): WikiPage | null {
