@@ -48,7 +48,7 @@ The extractor keeps one span per key. A body span takes precedence over a metada
 
 `suggestTags(item, vocabulary, options?)` verifies the candidates against `item.text` and returns `TagSuggestion` records. Each holds a `kind` of `existing` or `new`, a canonical `tag`, a display `label` and the verified body `quotes` with original offsets. Pass canonical keys in `heldKeys` and `declinedKeys` to omit them. Each remaining key appears at most once.
 
-Existing tags rank first by use count, then most recent use and key order. An existing proposal needs a quote that matches its vocabulary key through the tag rules. A host can also pass `proposals`, each with a label and one or two body quotes. New proposals retain the order supplied by the host. In addition to checking the quoted words, the suggester reads their surrounding sentence for negation and checks the body for names.
+Existing tags rank first by use count, then most recent use and key order. An existing proposal needs a quote that matches its vocabulary key through the tag rules. A host can also pass `proposals`, each with a label and one or two body quotes. New proposals retain the order supplied by the host. In addition to checking the quoted words, the suggester reads their surrounding sentence for negation, preserving common abbreviations, initials and ellipses. It checks the body for names.
 
 The limit is five suggestions in total, including at most three new labels. A vocabulary larger than 500 keys or a text the detector does not call English is eligible for existing tags. The function only reads the inputs supplied for the call.
 
