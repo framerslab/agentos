@@ -13,10 +13,13 @@ export interface TagQuote {
 const WORD_CHAR = /[\p{L}\p{N}]/u;
 const DIGIT = /\p{Nd}/u;
 const WORD = new RegExp(WORD_PATTERN, 'u');
+// These separators bind digits inside decimals, fractions, times and ranges.
 const NUMBER_JOIN = '[.,/:−-]';
-const NUMBER_SIGN = '(?<![\\p{L}\\p{N}\\p{M}])[−-]';
+const BEFORE_SIGN = '(?<![\\p{L}\\p{N}\\p{M}])';
+// A leading minus can precede a decimal point. A word-number hyphen, as in phase-3, is a separator.
+const NUMBER_SIGN = `${BEFORE_SIGN}[−-]`;
 const LABEL_WORD = new RegExp(
-  `(?:(?:[.,]|${NUMBER_SIGN})(?=\\p{Nd}))?${WORD_PATTERN}`
+  `(?:(?:[.,]|${NUMBER_SIGN}[.,]?)(?=\\p{Nd}))?${WORD_PATTERN}`
   + `(?:(?:['’‘ʼ\`]|(?<=\\p{Nd})${NUMBER_JOIN}(?=\\p{Nd}))${WORD_PATTERN})*`,
   'gu',
 );
@@ -35,9 +38,17 @@ function quotePattern(folded: string): RegExp {
   const afterWord = endsWord || /[\p{L}\p{N}]'$/u.test(folded) ? '(?![\\p{L}\\p{N}])' : '';
   const beforeApostrophe = startsWord ? "(?<![\\p{L}\\p{N}]')" : '';
   const afterApostrophe = endsWord ? "(?!'[\\p{L}\\p{N}])" : '';
-  const beforeNumber = DIGIT.test(first)
-    ? `(?<![.,])(?<!\\p{Nd}${NUMBER_JOIN})(?<!${NUMBER_SIGN})`
-    : /^[.,/:−-]\p{Nd}/u.test(folded) ? '(?<!\\p{Nd})' : '';
+  // A quote must neither drop a decimal point or sign nor turn a word-number hyphen into a sign.
+  let beforeNumber = '';
+  if (DIGIT.test(first)) {
+    beforeNumber = `(?<![.,])(?<!\\p{Nd}${NUMBER_JOIN})(?<!${NUMBER_SIGN})`;
+  } else if (/^[−-][.,]?\p{Nd}/u.test(folded)) {
+    beforeNumber = BEFORE_SIGN;
+  } else if (/^[.,]\p{Nd}/u.test(folded)) {
+    beforeNumber = `(?<!\\p{Nd})(?<!${NUMBER_SIGN})`;
+  } else if (/^[/:]\p{Nd}/u.test(folded)) {
+    beforeNumber = '(?<!\\p{Nd})';
+  }
   const afterNumber = DIGIT.test(last)
     ? `(?!${NUMBER_JOIN}\\p{Nd})`
     : /\p{Nd}[.,/:−-]$/u.test(folded) ? '(?!\\p{Nd})' : '';
@@ -91,7 +102,12 @@ interface LabelWord {
   end: number;
 }
 
-function isNegation(word: LabelWord): boolean {
+function isNegation(word: LabelWord, index: number, words: readonly LabelWord[]): boolean {
+  if (word.key === 'cant' || word.key === 'wont') {
+    // A noun use can follow an article or possessive, as in "the cant" or "his wont".
+    const before = words[index - 1]?.key ?? '';
+    if (/^(?:a|an|the|my|your|his|her|its|our|their)$/u.test(before) || before.endsWith("'s")) return false;
+  }
   return NEGATION.has(word.key) || word.key.endsWith("n't");
 }
 
@@ -117,18 +133,20 @@ function holdsNegatedLabel(label: readonly LabelWord[], words: readonly LabelWor
 
 /**
  * Checks whether a new label is supported by one of its verified quotes. Words may use the library's English
- * inflection rule. When either the label or its supporting quote contains negation, all words of the label must
- * match consecutive words of that quote, separated only by whitespace or hyphens.
+ * inflection rule. An affirmative label needs a clause without negation; a comma or semicolon followed by "but"
+ * separates clauses. A negated label must match consecutive words of the quote, separated only by whitespace or hyphens.
  */
 export function tagLabelHeld(label: string, quotes: readonly string[]): boolean {
   const wanted = labelWords(label);
   if (wanted.length === 0) return false;
   const negated = wanted.some(isNegation);
   return quotes.some((quote) => {
-    const words = labelWords(quote);
-    if (negated) return holdsNegatedLabel(wanted, words, quote);
-    return !words.some(isNegation) && wanted.every(({ key, stem }) =>
-      words.some((word) => word.key === key || (stem !== '' && word.stem === stem)),
-    );
+    if (negated) return holdsNegatedLabel(wanted, labelWords(quote), quote);
+    return quote.split(/[,;]\s+but\s+/iu).some((clause) => {
+      const words = labelWords(clause);
+      return !words.some(isNegation) && wanted.every(({ key, stem }) =>
+        words.some((word) => word.key === key || (stem !== '' && word.stem === stem)),
+      );
+    });
   });
 }

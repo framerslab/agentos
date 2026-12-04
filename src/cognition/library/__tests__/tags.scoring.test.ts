@@ -502,6 +502,22 @@ describe('the tag suggestion scores', () => {
     expect((await propose(() => proposals)({ text }, [])).map(({ tag }) => tag)).toEqual(['schedule']);
   });
 
+  it('keeps a supported proposal from an affirmative but-clause', async () => {
+    const propose = modelFrom(await loadEntries());
+    const sentence = 'The budget wasnt approved, but the schedule is final.';
+    const proposeLabels = propose(() => ['approved', 'schedule'].map((label) => ({ label, quotes: [sentence] })));
+    const text = `${sentence} The team will meet on Monday to go over the details.`;
+    expect((await proposeLabels({ text }, [])).map(({ tag }) => tag)).toEqual(['schedule']);
+  });
+
+  it('distinguishes the nouns cant and wont from apostrophe-less negation', async () => {
+    const holdsLabel = (await loadEntries()).library.tagLabelHeld as HoldsLabel;
+    expect(holdsLabel('roof repair', ['The cant of the roof requires repair.'])).toBe(true);
+    expect(holdsLabel('routine', ['It was his wont to follow routine.'])).toBe(true);
+    expect(holdsLabel('repair', ['The team cant repair the roof.'])).toBe(false);
+    expect(holdsLabel('routine', ['The team wont follow the routine.'])).toBe(false);
+  });
+
   it('keeps an affirmative quote after a separate negated sentence', async () => {
     const suggest = suggestFrom(await loadEntries(), 'library');
     const text = 'The release was not ready. The team approved the shipping budget after reviewing the numbers.';
@@ -676,14 +692,22 @@ describe('the tag suggestion scores', () => {
       ['The freezer runs at -18 degrees.', '-18 degrees', '-1', '18 degrees'],
       ['The freezer runs at −18 degrees.', '−18 degrees', '−1', '18 degrees'],
       ['The estimate is 2-4 weeks.', '2-4 weeks', '2-', '4 weeks'],
+      ['The measurement is -.5 meters.', '-.5 meters', '-.', '.5 meters'],
+      ['The measurement is −.5 meters.', '−.5 meters', '−.', '.5 meters'],
     ]) {
       expect(findTagQuotes(source, [before]), before).toBeNull();
       expect(findTagQuotes(source, [after]), after).toBeNull();
-      expect(findTagQuotes(source, [number]), number).toHaveLength(1);
+      const start = source.indexOf(number);
+      expect(findTagQuotes(source, [number]), number).toEqual([
+        { text: number, start, end: start + number.length },
+      ]);
       expect(tagLabelHeld(after, [source]), after).toBe(false);
       expect(tagLabelHeld(number, [source]), number).toBe(true);
     }
-    expect(findTagQuotes('Check phase-3 readiness.', ['3 readiness'])).toHaveLength(1);
+    expect(findTagQuotes('Check phase-3 readiness.', ['-3 readiness'])).toBeNull();
+    expect(findTagQuotes('Check phase-3 readiness.', ['3 readiness'])).toEqual([
+      { text: '3 readiness', start: 12, end: 23 },
+    ]);
   });
 
   it('finds an overlapping quote after a hit inside a folded character', async () => {
