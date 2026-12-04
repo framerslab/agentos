@@ -41,6 +41,7 @@ export {
   type TagCandidateOptions,
   type TagCandidateSpan,
 } from './tagCandidates.js';
+export { suggestTags, type TagProposal, type TagSuggestion, type TagSuggestionOptions } from './tagSuggestions.js';
 export { refusalOf, type TagRefusal } from './tagRefusal.js';
 // The shapes of a grouped search and its answer, for a page that shows one: types alone, so the index stays out of the page.
 export type {

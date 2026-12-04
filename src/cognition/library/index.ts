@@ -42,6 +42,7 @@ export {
   type TagCandidateOptions,
   type TagCandidateSpan,
 } from './tagCandidates.js';
+export { suggestTags, type TagProposal, type TagSuggestion, type TagSuggestionOptions } from './tagSuggestions.js';
 export { refusalOf, type TagRefusal } from './tagRefusal.js';
 export {
   LibraryCursorError,
