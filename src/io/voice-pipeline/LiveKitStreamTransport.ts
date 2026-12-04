@@ -403,6 +403,7 @@ export class LiveKitStreamTransport extends EventEmitter implements IPlaybackTra
   private _state: 'connecting' | 'open' | 'closing' | 'closed' = 'open';
   private readonly topic: string;
   private readonly source: LiveKitRoomAudioSource;
+  private readonly roomDtmfEvent: string;
   private readonly publisher?: LiveKitAudioPublisher;
   private readonly bufferMs: number;
   private paused = false;
@@ -488,8 +489,7 @@ export class LiveKitStreamTransport extends EventEmitter implements IPlaybackTra
     // The source checks the options before the topic is taken, so a refused
     // option leaves the topic free; until it is read, the source holds nothing.
     this.source = new LiveKitRoomAudioSource({ room: options.room, participantIdentity: this.linked,
-      sampleRate: options.sampleRate, frameSizeMs: options.frameSizeMs, rtc: options.rtc, strictMono: !!options.publisher,
-      onDtmf: this.onDtmf });
+      sampleRate: options.sampleRate, frameSizeMs: options.frameSizeMs, rtc: options.rtc, strictMono: !!options.publisher });
     if (options.publisher) {
       this.playbackFormat = 'pcm';
       this.publisher = new LiveKitAudioPublisher(options.publisher, options.room.localParticipant, (message) => this.sendWire(message), {
@@ -530,6 +530,9 @@ export class LiveKitStreamTransport extends EventEmitter implements IPlaybackTra
     if (this.closeOnDeparture) options.room.on('participantDisconnected', this.participantDisconnected);
     // 'first' with nobody of a linked kind in the room links the first of them to join.
     if (options.participant === FIRST && this.linked === undefined) { this.waitingForFirst = true; options.room.on('participantConnected', this.participantConnected); }
+    // Start receiving keys while the audio source loads the optional RTC module.
+    this.roomDtmfEvent = options.rtc?.RoomEvent.DtmfReceived ?? 'dtmfReceived';
+    options.room.on(this.roomDtmfEvent, this.onDtmf);
     this.inputPump = this.pump();
   }
   /** Identity of the linked participant, or `undefined` while `'first'` waits for one to join. */
@@ -559,7 +562,7 @@ export class LiveKitStreamTransport extends EventEmitter implements IPlaybackTra
   }
 
   private readonly onDtmf = (code: number, digit: string, participant?: LiveKitParticipantLike): void => {
-    if (this._state !== 'open' || !participant || participant.identity !== this.linked) return;
+    if (this._state !== 'open' || !this.options.room.isConnected || !participant || participant.identity !== this.linked) return;
     if (!isDtmfDigit(digit) || DTMF_EVENT_CODES[digit] !== code) return;
     const event: TransportDtmfEvent = { digit, code, source: 'room' };
     this.emit('dtmf', event);
@@ -943,6 +946,7 @@ export class LiveKitStreamTransport extends EventEmitter implements IPlaybackTra
     // Only a topic the transport holds is let go: a room that already handled the text-input topic keeps its handler.
     if (this.textInputTopic !== undefined) this.options.room.unregisterTextStreamHandler(this.textInputTopic);
     if (this.closeOnDeparture) this.options.room.off('participantDisconnected', this.participantDisconnected);
+    this.options.room.off(this.roomDtmfEvent, this.onDtmf);
     this.stopWaitingForFirst();
     // what a pause held goes with the transport: a resume after the close emits none of it, and no gap; so do the
     // messages held while nobody was linked

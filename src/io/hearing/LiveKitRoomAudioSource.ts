@@ -210,8 +210,6 @@ export interface LiveKitRoomAudioSourceOptions {
    * both; this module imports it on first use when omitted.
    */
   rtc?: LiveKitRtcModule;
-  /** Receives room telephone events while the audio source is listening, if the RTC module supports them. */
-  onDtmf?: (code: number, digit: string, participant?: LiveKitParticipantLike) => void;
   /** Call-profile boundary: the native stream must return the requested mono rate without another conversion stage. */
   strictMono?: boolean;
 }
@@ -346,9 +344,6 @@ export class LiveKitRoomAudioSource implements AsyncIterable<AudioFrame> {
     if (this.rtc && this.listening) {
       this.options.room.off(this.rtc.RoomEvent.TrackSubscribed, this.onTrackSubscribed);
       this.options.room.off(this.rtc.RoomEvent.Disconnected, this.onDisconnected);
-      if (this.rtc.RoomEvent.DtmfReceived && this.options.onDtmf) {
-        this.options.room.off(this.rtc.RoomEvent.DtmfReceived, this.options.onDtmf);
-      }
     }
     const reader = this.reader; this.reader = undefined; this.readingTrack = undefined;
     this.closing = Promise.all([this.released, Promise.resolve().then(() => reader?.cancel())]).then(() => {});
@@ -399,9 +394,6 @@ export class LiveKitRoomAudioSource implements AsyncIterable<AudioFrame> {
       this.listening = true;
       this.options.room.on(this.rtc.RoomEvent.TrackSubscribed, this.onTrackSubscribed);
       this.options.room.on(this.rtc.RoomEvent.Disconnected, this.onDisconnected);
-      if (this.rtc.RoomEvent.DtmfReceived && this.options.onDtmf) {
-        this.options.room.on(this.rtc.RoomEvent.DtmfReceived, this.options.onDtmf);
-      }
       // The room emits 'disconnected' once: a disconnect before these listeners
       // existed (before the first read, or during the import) is read here.
       if (!this.options.room.isConnected) this.close();
