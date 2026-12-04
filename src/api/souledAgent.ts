@@ -18,7 +18,7 @@
  */
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
-import { FOLDER_PRESET_EXPORT } from './agentExportMemory.js';
+import { FOLDER_PRESET_EXPORT, markMemoryProtections } from './agentExportMemory.js';
 import {
   agent,
   loadSoulFromOption,
@@ -1255,6 +1255,8 @@ export async function souledAgent(opts: SouledAgentOptions): Promise<SouledAgent
 
   /** The key the operator's own pages are indexed under; an id no key can be built from is refused before any store is made. */
   const operatorKey = conversationScopeKey(agentId, { kind: 'operator' });
+  // Capture the declared protections before the caller can edit the options during an asynchronous open.
+  const exportConfig = markMemoryProtections(opts);
 
   // The operator's pages under memory/ are markdown files; what people said to the agent lives in the store.
   const storeDir = path.join(loaded.memoryDir, '.store');
@@ -2609,8 +2611,7 @@ export async function souledAgent(opts: SouledAgentOptions): Promise<SouledAgent
     });
   }
   const built = (await closingOnThrow(() => agent(agentOptions))) as SouledAgent;
-  // Export reads the host's declaration so it can represent the preset settings as protection markers.
-  Object.defineProperty(built, '__config', { value: opts, enumerable: false, configurable: true });
+  Object.defineProperty(built, '__config', { value: exportConfig, enumerable: false, configurable: true });
   Object.defineProperty(built, FOLDER_PRESET_EXPORT, { value: true });
 
   /**
