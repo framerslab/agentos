@@ -7,7 +7,7 @@
  *
  * - B5: a SQLite connection wiki memory uses gets `secure_delete` set and read back before any content write, and a
  *   connection that does not keep it is refused before any write; a checkpoint another reader holds is reported
- *   unreached (sql.js has no write-ahead log to hold).
+ *   unreached (sql.js keeps one handle to its file, so no reader holds it).
  * - B3: a person's deletion over a borrowed connection leaves none of their words in the file's bytes; a host's
  *   SqlLearningStore gets `secure_delete` through its adapter and a forgotten learner's row leaves no bytes behind,
  *   while any other learning store is refused.
@@ -202,7 +202,7 @@ describe('secure deletion on a SQLite connection wiki memory uses', () => {
   it(
     PASS === 'native'
       ? gateTitle('B5', 'a checkpoint another reader holds is reported unreached, and the deletion incomplete')
-      : gateTitle('B5', 'sql.js has no write-ahead log to checkpoint, and the deletion completes'),
+      : gateTitle('B5', 'sql.js keeps one handle, so no reader holds its checkpoint, and the deletion completes'),
     async () => {
       const { adapter, file } = await sqlite();
       if (PASS === 'native') {
@@ -231,9 +231,9 @@ describe('secure deletion on a SQLite connection wiki memory uses', () => {
       }
 
       assertBackend(adapter);
+      // sql.js offers no second connection to the file: its image is the one this adapter saves.
       expect(adapter.capabilities.has('wal')).toBe(false);
-      const mode = await adapter.get<Record<string, unknown>>('PRAGMA journal_mode');
-      expect(String(Object.values(mode!)[0]).toLowerCase()).not.toBe('wal');
+      expect(adapter.capabilities.has('concurrent')).toBe(false);
       const report = await forgetAlice(memory);
       expect(report.stores.filter(({ store }) => store === 'write-ahead log')).not.toContainEqual(
         expect.objectContaining({ reached: false }),

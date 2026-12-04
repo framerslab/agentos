@@ -51,7 +51,7 @@ jobs:
 
       # The library's SQLite opens fall back to sql.js when better-sqlite3's native binding does not load. The suite
       # fails, rather than skips, when the binding still loads.
-      # Every compiled module of the package, wherever its build or a prebuilt download put it.
+      # Every compiled module of the package: its build's, and the prebuilt ones under prebuilds/.
       - name: Hide the native SQLite binding
         run: |
           find node_modules/.pnpm -path '*/node_modules/better-sqlite3/*' -name '*.node' -print -exec mv {} {}.hidden \;
