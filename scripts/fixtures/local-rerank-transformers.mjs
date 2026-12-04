@@ -33,6 +33,7 @@ export const AutoTokenizer = {
 };
 export const AutoModelForSequenceClassification = {
   async from_pretrained(modelId, options) {
+    if (modelId === 'fixture/replacement-refused') throw new Error('fixture host replacement failed');
     if (modelId === 'fixture/custom-cache') {
       const cached = env.useCustomCache && await env.customCache?.match(modelId);
       if (!cached || env.allowRemoteModels !== false) throw new Error('fixture model requires the offline custom cache');
