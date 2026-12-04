@@ -1,0 +1,85 @@
+name: Wiki memory
+
+# The backend proofs of per-user wiki memory, called from ci.yml on every pull request, every dispatch and the daily
+# release's suite. Each pass runs the same files against one backend and fails on a skipped case, a failed case, or a
+# missing proof case (.github/wiki-memory-gates.json, checked by scripts/wiki-memory-gates.mjs).
+on:
+  workflow_call: {}
+
+permissions:
+  contents: read
+
+jobs:
+  wiki-sqlite:
+    name: SQLite
+    runs-on: ubuntu-latest
+    env:
+      WIKI_SQLITE_FILES: src/cognition/memory/suppression/__tests__/wiki.sqlite.e2e.test.ts
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+
+      # The script is checked before it judges anything: a report that holds another backend's proof cases alone
+      # must fail it.
+      - name: The gate script refuses another backend's cases
+        run: |
+          if node scripts/wiki-memory-gates.mjs scripts/fixtures/wiki-memory-gates/native-only.xml sqljs-node-single; then
+            echo "::error::the gate script accepted native cases for the sql.js pass"; exit 1
+          fi
+
+      # A pass the gate file does not name has no proofs to check: the script must refuse it, never report it green.
+      - name: The gate script refuses a pass with no configured proofs
+        run: |
+          if node scripts/wiki-memory-gates.mjs scripts/fixtures/wiki-memory-gates/native-only.xml postgres; then
+            echo "::error::the gate script accepted a pass the gate file does not name"; exit 1
+          fi
+
+      - name: Install PNPM
+        uses: pnpm/action-setup@v6
+        with:
+          version: 10
+
+      - name: Install dependencies
+        run: pnpm install
+
+      - name: Native SQLite pass
+        env:
+          AGENTOS_WIKI_PASS: native
+        run: pnpm exec vitest run $WIKI_SQLITE_FILES --reporter=default --reporter=junit --outputFile.junit=reports/sqlite-native.xml
+
+      - name: Native SQLite proof cases
+        run: node scripts/wiki-memory-gates.mjs reports/sqlite-native.xml native
+
+      # The library's SQLite opens fall back to sql.js when better-sqlite3's native binding does not load. The suite
+      # fails, rather than skips, when the binding still loads.
+      # Every compiled module of the package: its build's, and the prebuilt ones under prebuilds/.
+      - name: Hide the native SQLite binding
+        run: |
+          find node_modules/.pnpm -path '*/node_modules/better-sqlite3/*' -name '*.node' -print -exec mv {} {}.hidden \;
+          if find node_modules/.pnpm -path '*/node_modules/better-sqlite3/*' -name '*.node' | grep -q .; then
+            echo "::error::the native SQLite binding is still in place"; exit 1
+          fi
+
+      - name: sql.js pass
+        env:
+          AGENTOS_WIKI_PASS: sqljs-node-single
+        run: pnpm exec vitest run $WIKI_SQLITE_FILES --reporter=default --reporter=junit --outputFile.junit=reports/sqlite-sqljs.xml
+
+      - name: sql.js proof cases
+        run: node scripts/wiki-memory-gates.mjs reports/sqlite-sqljs.xml sqljs-node-single
+
+      - name: Keep the reports
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: wiki-memory-sqlite
+          path: reports/
+          if-no-files-found: ignore
+          retention-days: 14
+          overwrite: true

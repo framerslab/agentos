@@ -4,6 +4,11 @@ The voice platform module manages a scoped spoken call over the existing voice p
 
 ## Entry points
 
+| Import | Use |
+| --- | --- |
+| `@framers/agentos/io/voice-platform` | Node runtime with scoped session creation, call and credential management, WebSocket admission, and in-memory and SQL stores. |
+| `@framers/agentos/io/voice-platform/contracts` | Browser-safe request and event schemas, inferred types, and the OpenAPI builder. |
+
 `VoiceSessionFactory.startSession(request)` prepares one reserved call from its immutable `VoiceAgent` revision and `VoiceScopeContext`. Preparation validates provider manifests and policy and acquires scope and host capacity. It makes no model request. Authenticated transport admission starts the pipeline. Repeated preparation of the same call shares its operation; changing the captured request is refused.
 
 The lightweight `agent()` exposes the scoped factory through `voiceSession()` when constructed with `voice: { enabled: true, session: { factory, agent: revision } }`. Its request has the factory request's `scope`, `funding` and `slot`. The configured revision is supplied internally. For a direct session on a host-supplied transport, see [Voice sessions](VOICE_SESSION.md). Ordinary text methods do not start audio, and the full runtime's voice flag remains deferred. GMI refuses this configured-session option.
@@ -35,6 +40,8 @@ Memory adapters require scope and call identity on reads and writes. Conversatio
 The call profile requires awaited synthesis output. The playback queue counts decoded bytes and duration, including in-flight output, within its configured two-second ceiling. A successful socket send is not playback acknowledgement. Synthesis `flush_complete` does not end speaking until that generation's acknowledged queue drains. Interruption cancels model and tool work, cancels synthesis and clears playback before an old completion can affect the new generation.
 
 `LiveKitStreamTransport` keeps listen-only construction. Speaking construction explicitly supplies its outbound publisher, which owns one track, conversion and acknowledged native cleanup. In native playout, the default, the track acknowledges each chunk by playing it out, so a phone caller bridged by LiveKit SIP or a plain LiveKit page hears the call and a clear needs no answer; participant playout keeps the receipt protocol for a page that asks for it ([Speaking in the room](VOICE_PIPELINE.md#speaking-in-the-room)). Raw PCM16 and declared WAV PCM16 are accepted at the publishing boundary; unsupported compression is refused, not interpreted as samples.
+
+Direct Twilio, Telnyx and Plivo streams can run the call profile with `TelephonyStreamTransport` in carrier mode. An authorized start makes the stream ready. Echoed checkpoints acknowledge its sequenced PCM, and the transport clears pending audio by generation during interruption. See [Carrier protocol profile](TELEPHONY_PROVIDERS.md#carrier-protocol-profile).
 
 ## Money and cleanup
 

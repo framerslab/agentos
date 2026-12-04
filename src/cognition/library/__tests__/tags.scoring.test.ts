@@ -492,6 +492,36 @@ describe('the tag suggestion scores', () => {
     expect(suggest({ text }, [], { proposals: [proposal] })).toEqual([]);
   });
 
+  it('rejects supplied proposals that omit an apostrophe-less negation', async () => {
+    const propose = modelFrom(await loadEntries());
+    const proposals = [
+      { label: 'budget approved', quotes: ['budget wasnt approved'] },
+      { label: 'schedule', quotes: ['the schedule'] },
+    ];
+    const text = 'The budget wasnt approved. The team discussed the schedule before the meeting.';
+    expect((await propose(() => proposals)({ text }, [])).map(({ tag }) => tag)).toEqual(['schedule']);
+  });
+
+  it('keeps a supported proposal from an affirmative but-clause', async () => {
+    const propose = modelFrom(await loadEntries());
+    const sentence = 'The budget wasnt approved, but the schedule is final.';
+    const proposeLabels = propose(() => ['approved', 'schedule'].map((label) => ({ label, quotes: [sentence] })));
+    const text = `${sentence} The team will meet on Monday to go over the details.`;
+    expect((await proposeLabels({ text }, [])).map(({ tag }) => tag)).toEqual(['schedule']);
+
+    const affirmative = 'The staff reviewed the budget, but the schedule is still open.';
+    const across = propose(() => [{ label: 'budget schedule', quotes: [affirmative] }]);
+    expect((await across({ text: affirmative }, [])).map(({ label }) => label)).toEqual(['budget-schedule']);
+  });
+
+  it('distinguishes the nouns cant and wont from apostrophe-less negation', async () => {
+    const holdsLabel = (await loadEntries()).library.tagLabelHeld as HoldsLabel;
+    expect(holdsLabel('roof repair', ['The cant of the roof requires repair.'])).toBe(true);
+    expect(holdsLabel('routine', ['It was his wont to follow routine.'])).toBe(true);
+    expect(holdsLabel('repair', ['The team cant repair the roof.'])).toBe(false);
+    expect(holdsLabel('routine', ['The team wont follow the routine.'])).toBe(false);
+  });
+
   it('keeps an affirmative quote after a separate negated sentence', async () => {
     const suggest = suggestFrom(await loadEntries(), 'library');
     const text = 'The release was not ready. The team approved the shipping budget after reviewing the numbers.';
@@ -630,7 +660,9 @@ describe('the tag suggestion scores', () => {
     expect(holdsLabel('not-approved', ['The budget was not approved.'])).toBe(true);
     expect(holdsLabel('budget-not-approved', ['The budget was not approved.'])).toBe(false);
     expect(holdsLabel('not approved', ['The budget was approved, but the minutes were not.'])).toBe(false);
-    expect(holdsLabel('approved', ['The budget wasn’t approved.'])).toBe(false);
+    for (const contraction of ["wasn't", 'wasn’t', 'wasn‘t', 'wasnʼt', 'wasn`t']) {
+      expect(holdsLabel('approved', [`The budget ${contraction} approved.`]), contraction).toBe(false);
+    }
     expect(holdsLabel('phase-3', ['The phase 30 rollout starts today.'])).toBe(false);
     expect(holdsLabel('2 million', ['The cost is 1.2 million.'])).toBe(false);
     expect(holdsLabel('1.2 million', ['The cost is 1.2 million.'])).toBe(true);
@@ -648,7 +680,7 @@ describe('the tag suggestion scores', () => {
     expect(findQuotes("The board said 'approved'.", ["'approved'"])).toHaveLength(1);
   });
 
-  it('keeps leading decimal points with their numbers', async () => {
+  it('keeps numeric punctuation with its digits', async () => {
     const { findTagQuotes, tagLabelHeld } = (await import('../index.js')) as unknown as {
       findTagQuotes: FindQuotes;
       tagLabelHeld: HoldsLabel;
@@ -658,6 +690,28 @@ describe('the tag suggestion scores', () => {
     expect(findTagQuotes('The cost is .5 million.', ['5 million'])).toBeNull();
     expect(findTagQuotes('The cost is 1.5 million.', ['.5 million'])).toBeNull();
     expect(findTagQuotes('The cost is .5 million.', ['.5 million'])).toHaveLength(1);
+    for (const [source, number, before, after] of [
+      ['Add 1/2 cup sugar.', '1/2 cup sugar', '1', '2 cup sugar'],
+      ['The clocks show 3:30 pm.', '3:30 pm', '3', '30 pm'],
+      ['The freezer runs at -18 degrees.', '-18 degrees', '-1', '18 degrees'],
+      ['The freezer runs at −18 degrees.', '−18 degrees', '−1', '18 degrees'],
+      ['The estimate is 2-4 weeks.', '2-4 weeks', '2-', '4 weeks'],
+      ['The measurement is -.5 meters.', '-.5 meters', '-.', '.5 meters'],
+      ['The measurement is −.5 meters.', '−.5 meters', '−.', '.5 meters'],
+    ]) {
+      expect(findTagQuotes(source, [before]), before).toBeNull();
+      expect(findTagQuotes(source, [after]), after).toBeNull();
+      const start = source.indexOf(number);
+      expect(findTagQuotes(source, [number]), number).toEqual([
+        { text: number, start, end: start + number.length },
+      ]);
+      expect(tagLabelHeld(after, [source]), after).toBe(false);
+      expect(tagLabelHeld(number, [source]), number).toBe(true);
+    }
+    expect(findTagQuotes('Check phase-3 readiness.', ['-3 readiness'])).toBeNull();
+    expect(findTagQuotes('Check phase-3 readiness.', ['3 readiness'])).toEqual([
+      { text: '3 readiness', start: 12, end: 23 },
+    ]);
   });
 
   it('finds an overlapping quote after a hit inside a folded character', async () => {

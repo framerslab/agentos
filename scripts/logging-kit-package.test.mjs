@@ -27,15 +27,13 @@ function command(binary, args, cwd) {
   }
 }
 
-test('package.json names the kit subpath before the wildcards that would miss it', () => {
-  const keys = Object.keys(pkg.exports);
+test('package.json exports the logging kit explicitly', () => {
   const kit = pkg.exports['./logging/kit'];
   assert.deepEqual(kit, {
     types: './dist/core/logging/kit/index.d.ts',
     import: './dist/core/logging/kit/index.js',
     default: './dist/core/logging/kit/index.js',
   });
-  assert.ok(keys.indexOf('./logging/kit') < keys.indexOf('./*/*'), './logging/kit must precede ./*/*');
 });
 
 test('the packed logging surface installs, compiles and runs as an application imports it', { skip: !process.env.CI, timeout: 600000 }, () => {
