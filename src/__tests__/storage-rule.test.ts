@@ -9,7 +9,6 @@ const filesystemModules = /^(?:node:)?fs(?:\/promises)?$/;
 
 // Remove the exception when the path moves onto the adapter.
 const driverExceptions = new Set([
-  'src/cognition/rag/vector_stores/PostgresVectorStore.ts',
 ]);
 
 const fileWriteExceptions = new Set([
