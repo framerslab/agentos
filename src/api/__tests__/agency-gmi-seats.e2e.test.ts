@@ -202,7 +202,7 @@ describe('agency() seats served by GMIs', () => {
     const users = s.seen[3].messages.filter((message) => message.role === 'user');
     expect(users.at(-2)?.content).toEqual(expect.stringContaining(`${APPLICATION_NOTE_FRAME}\n`));
     expect(users.at(-2)?.content).toEqual(expect.stringContaining('CANARY-TWO-4410'));
-    expect(users.at(-1)?.content).toBe('Which vault word did I give you?');
+    expect(users.at(-1)?.content).toBe('Your role in this team: helper.\n\nWhich vault word did I give you?');
 
     // A memory tool never runs in a seat.
     expect(() => sessionSeat(member, { tools: ['memory_add'] })).toThrow(TypeError);
