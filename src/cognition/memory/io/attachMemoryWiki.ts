@@ -412,16 +412,16 @@ function pagePortOf(
       const { key, own } = ownPages(asker.subject);
       const served = opts.ownPagesServed ? await opts.ownPagesServed(key) : true;
       const legacy = served && (await ownsLegacy(key)) ? shared.filter((page) => originOfPage(page) === 'compiled') : [];
-      let ownPages: WikiPage[] = [];
+      let pages: WikiPage[] = [];
       if (served) {
         try {
-          ownPages = await own.listPages();
+          pages = await own.listPages();
         } catch (error) {
           memoryLog.warn('memory.wiki_step_skipped', { step: 'catalog', ...errorFields(error) });
         }
       }
       return [
-        ...ownPages.map((page) => ({ id: page.id, summary: page.summary, owner: 'own' as const })),
+        ...pages.map((page) => ({ id: page.id, summary: page.summary, owner: 'own' as const })),
         ...legacy.map((page) => ({ id: page.id, summary: page.summary, owner: 'own' as const })),
         ...shared
           .filter((page) => originOfPage(page) === 'operator')
