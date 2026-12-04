@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { checkedRequest, checkedStream, hostedEgressPolicy, localEgressPolicy, type CheckedResponse, type CheckedStreamResponse } from '../../safety/egress/CheckedEgress.js';
+import { checkedRequest, checkedStream, checkedWebSocket, hostedEgressPolicy, localEgressPolicy, type CheckedResponse, type CheckedStreamResponse, type CheckedWebSocket } from '../../safety/egress/CheckedEgress.js';
 import type { IAttemptAuthorizer, AttemptGrant } from '../../safety/runtime/ModelAttemptBudget.js';
 import type { AttemptPurpose } from '../../safety/runtime/CompoundCreditStore.js';
 import { captureVoiceScope, requireVoiceScope, type VoiceScopeContext } from '../voice-platform/VoiceScopeContext.js';
@@ -52,9 +52,13 @@ export interface VoiceAdapterRequest {
   grant: AttemptGrant; signal: AbortSignal;
   request(path: string, body: string): Promise<CheckedResponse>;
   stream(path: string, body: string): Promise<CheckedStreamResponse>;
+  /** Opens the attempt's one checked connection using its fixed origin and scoped credential. */
+  socket(path: string, protocols?: string | string[], authorization?: VoiceSocketAuthorization): Promise<CheckedWebSocket>;
   /** Reports actual supplier work without treating unknown priced units as free. */
   reportUsage(component: Omit<SupplierUsageComponent, 'providerId' | 'attemptId' | 'generation'>): Promise<void>;
 }
+/** Credential header conventions for checked speech upgrades. */
+export type VoiceSocketAuthorization = 'bearer' | 'token' | 'xi-api-key' | 'x-api-key';
 /** Fixed-origin provider connection settings and the scoped cumulative supplier sink. */
 export interface VoiceAdapterNetwork extends VoiceNetworkDependencies { origin?: string; credentialRef?: string; onSupplierUsage?: VoiceSupplierUsageSink }
 /** The single call-scoped boundary below a pack's request/retry loop. */
@@ -73,16 +77,38 @@ export class VoiceAdapterRuntime {
     const permission = this.scope.policy.providers.find((p) => p.providerId === this.providerId)!;
     if (this.blocked(identity.generation)) throw new Error('adapter generation fenced'); const abort = new AbortController(); this.controllers.set(abort, { ...identity.generation }); let grant: AttemptGrant; try { grant = await this.budget.authorize({ purpose, rateVersion: permission.priceVersion }); abort.signal.throwIfAborted(); this.scope.signal.throwIfAborted(); } catch (error) { this.controllers.delete(abort); throw error; }
     const signal = AbortSignal.any([this.scope.signal, abort.signal]); let live = true; let usedConnection = false;
-    const input = async (path: string, body: string) => {
+    const claimConnection = () => {
       if (!live || usedConnection) throw new Error('one connection per attempt'); usedConnection = true; signal.throwIfAborted();
-      if (!this.network.origin || !/^\/[A-Za-z0-9/_-]*$/.test(path) || path.includes('//') || Buffer.byteLength(body) > 1048576) throw new Error('adapter path refused');
+    };
+    const credential = async () => {
       const key = this.network.credentialRef ? await this.scope.credentials.resolve({ scopeId: this.scope.scopeId, callId: this.scope.callId, providerId: this.providerId, purpose: this.purpose, credentialRef: this.network.credentialRef, signal }) : undefined;
       if (this.network.credentialRef && !key) throw new Error('adapter credential missing');
+      return key;
+    };
+    const policy = (this.scope.policy.mode === 'hosted' ? hostedEgressPolicy : localEgressPolicy)({ timeoutMs: 60000, maxResponseBytes: 1048576 });
+    const input = async (path: string, body: string) => {
+      claimConnection();
+      if (!this.network.origin || !/^\/[A-Za-z0-9/_-]*$/.test(path) || path.includes('//') || Buffer.byteLength(body) > 1048576) throw new Error('adapter path refused');
+      const key = await credential();
       return { url: this.network.origin + path, method: 'POST' as const, body, signal, headers: { 'content-type': 'application/json', 'x-request-id': grant.attemptId, ...(key ? { authorization: `Bearer ${key}` } : {}) },
-        policy: (this.scope.policy.mode === 'hosted' ? hostedEgressPolicy : localEgressPolicy)({ timeoutMs: 60000, maxResponseBytes: 1048576 }), lookup: this.network.lookup, connector: this.network.connector };
+        policy, lookup: this.network.lookup, connector: this.network.connector };
     };
     const request: VoiceAdapterRequest = {
       grant, signal, request: async (path, body) => checkedRequest(await input(path, body)), stream: async (path, body) => checkedStream(await input(path, body)),
+      socket: async (path, protocols, authorization = 'bearer') => {
+        claimConnection();
+        if (!this.network.origin || path.startsWith('//') || !/^\/[A-Za-z0-9/_-]*(?:\?[^#\s\\]*)?$/.test(path)) throw new Error('adapter path refused');
+        const target = new URL(this.network.origin + path);
+        if (target.protocol !== 'http:' && target.protocol !== 'https:') throw new Error('adapter origin refused');
+        target.protocol = target.protocol === 'https:' ? 'wss:' : 'ws:';
+        const key = await credential();
+        const headers: Record<string, string> = { 'x-request-id': grant.attemptId };
+        if (key) {
+          if (authorization === 'xi-api-key' || authorization === 'x-api-key') headers[authorization] = key;
+          else headers.authorization = `${authorization === 'token' ? 'Token' : 'Bearer'} ${key}`;
+        }
+        return checkedWebSocket({ url: target.href, protocols, policy, signal, headers, lookup: this.network.lookup });
+      },
       reportUsage: async (component) => {
         if (!live) throw new Error('supplier report after request lifetime');
         const value = SupplierUsageComponentSchema.parse({ ...component, providerId: this.providerId, attemptId: grant.attemptId, generation: identity.generation.inferenceGeneration });

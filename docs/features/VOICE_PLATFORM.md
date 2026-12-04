@@ -31,6 +31,19 @@ Policy explicitly selects `local`, `hosted` or `provider`, with fallback `none` 
 
 Memory adapters require scope and call identity on reads and writes. Conversation memory belongs to one call; cross-call retrieval is not enabled by these entry points. Shared model weights do not share prompts, credentials or inference state.
 
+### Built-in adapters
+
+Import `adaptiveVadSessionAdapter` and `heuristicAudioEndpointAdapter` from `@framers/agentos/io/voice-platform/adapters`, and register the returned descriptors with `SpeechProviderResolver.registerVoiceAdapter()`. Both accept a list of configured call languages and default to `en`.
+
+| Provider ID | Model | Kind | Locality | Network |
+| --- | --- | --- | --- | --- |
+| `agentos-adaptive-vad` | `adaptive-vad`, revision `v1` | `vad-session` | Local | None |
+| `agentos-heuristic-endpoint` | `heuristic-endpoint`, revision `v1` | `audio-endpoint` | Local | None |
+
+The adaptive VAD classifies each PCM frame and initializes its noise floor in process. The endpoint uses voice activity edges, final transcripts and a silence timeout. Fencing drops detector state for the specified generation. A new generation starts from a reset detector.
+
+Inside `VoiceAdapterRuntime.run()`, `request.socket(path, protocols)` uses the same one-connection allowance as `request()` and `stream()`. It upgrades the registered HTTP origin to WebSocket and resolves the registered credential through the call scope. The hosted policy requires WSS on port 443 with a public destination, pins the checked address, and disables redirects. The egress policy limits handshake time and incoming message size. Aborting the attempt closes its socket.
+
 ## Connection and playback
 
 `VoiceCallManager` persists the call timeline and exactly one terminal event. `CallMinuteMeter` reports quantities and contains no price. A transport loss detaches the physical connection; a new authenticated epoch may reattach the same conversation within its bounds. A reconnect creates no fresh attempt allowance, reservation or duration budget. Stale worker, inference or transport generations cannot publish output. `CallTransportBinding`, the call's logical transport, hands the call the client's `mute` and `unmute` controls and its typed text (`text_input`, which the call takes as a user turn, as `LiveKitStreamTransport` sends one for each `lk.chat` text of its linked participant and `WebSocketCallServer` one for each `text_input` frame; the call drops one `isClientTextInputMessage()` refuses and reports it, naming the reason and never the text, as it does without a binding ([WebSocket messages](VOICE_PIPELINE.md#websocket-messages)), and goes on), ends the call on the client's `stop`, and ends it as a transport failure on any other client message.

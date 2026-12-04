@@ -17,9 +17,10 @@ import { VoiceAdapterManifestSchema, type ScopedVoiceAdapter } from '../../speec
 import { defaultCapabilities } from '../../voice-pipeline/HealthyProvider.js';
 import { VoiceSessionFactory } from '../VoiceSessionFactory.js';
 import { VoiceToolRegistry } from '../reasoning/tools.js';
-import type { AudioIdentity, EncodedAudioChunk, ScopedTranscriptEvent, ScopedStreamingSTTSession, ScopedAudioFrame, StreamingTTSConfig, StreamingTTSSession } from '../../voice-pipeline/types.js';
+import type { AudioIdentity, EncodedAudioChunk, IPlaybackTransport, ScopedTranscriptEvent, ScopedStreamingSTTSession, ScopedAudioFrame, StreamingTTSConfig, StreamingTTSSession } from '../../voice-pipeline/types.js';
 /** Builds every detector and provider from descriptors; no network or model process runs in this fixture. */
-export async function factoryFixture(synthesisLimits = { maxTextCharacters: 8192, maxSynthesisRequests: 96 }) {
+export async function factoryFixture(synthesisLimits = { maxTextCharacters: 8192, maxSynthesisRequests: 96 },
+  detectors?: { vad: ScopedVoiceAdapter<'vad-session'>; endpoint: ScopedVoiceAdapter<'audio-endpoint'> }) {
   const reasoning = reasoningFixture(); const scope = reasoning.scope; const store = new InMemoryVoiceStore();
   const browser = browserIdentity(); const seed = storedCall(); const now = () => Date.now();
   seed.call.createdAt = now(); seed.acknowledgedAt = now(); seed.call.state = 'connecting';
@@ -84,14 +85,14 @@ export async function factoryFixture(synthesisLimits = { maxTextCharacters: 8192
         cancel() { if (!closed) usage('cancelled'); closed = true; }, close() { closed = true; },
       }); ttsSessions.push(session); return session;
     } }, fence, dispose }) },
-    { voiceAdapterVersion: 1, kind: 'vad-session', manifest: manifest('vad', false), options: z.strictObject({}), create: async () => ({ value: vad, fence, dispose }) },
-    { voiceAdapterVersion: 1, kind: 'audio-endpoint', manifest: manifest('endpoint', false), options: z.strictObject({}), create: async () => ({ value: endpoint, fence, dispose }) },
+    detectors?.vad ?? { voiceAdapterVersion: 1, kind: 'vad-session', manifest: manifest('vad', false), options: z.strictObject({}), create: async () => ({ value: vad, fence, dispose }) },
+    detectors?.endpoint ?? { voiceAdapterVersion: 1, kind: 'audio-endpoint', manifest: manifest('endpoint', false), options: z.strictObject({}), create: async () => ({ value: endpoint, fence, dispose }) },
   ]; for (const descriptor of descriptors) speech.registerVoiceAdapter(descriptor);
   const factory = new VoiceSessionFactory({ store, manager, limiter, credentials, speech, reasoning: reasoning.resolver, options: { read: async () => ({}) }, tools: new VoiceToolRegistry([]),
     now, synthesisLimits, authorizeMedia: async () => {}, onInterrupted: async () => {}, network: {} });
   const request = { scope, agent, funding: { kind: 'local' as const }, slot: { scopeId: scope.scopeId, callId: scope.callId, hostId: 'host-a', holder: 'worker-a', ttlMs: 15000,
     capacity: { version: 'fixture-bench', validUntil: now() + 60000, scopeSlots: 1, hostSlots: 1 } } };
-  const attach = async () => {
+  const attach = async (media?: IPlaybackTransport) => {
     const runtime = await factory.startSession(request);
     hooks.abortModelAndTools = () => runtime.abortModelAndTools(); hooks.cancelTts = () => runtime.cancelTts();
     hooks.clearPlayback = () => runtime.clearPlayback(); hooks.drainTranscripts = (c) => runtime.drainTranscripts(c.signal);
@@ -100,7 +101,7 @@ export async function factoryFixture(synthesisLimits = { maxTextCharacters: 8192
     const requestHash = exchangeRequestHash(scope.callId, grant.grantId, 'exchange-a', seed.clientOrigin);
     const connection = await credentials.exchange(scope.scopeId, scope.callId, grant.token, seed.clientOrigin, { exchangeKey: 'exchange-a', requestHash,
       proof: browser.proof({ operation: 'connect', callId: scope.callId, credentialId: grant.grantId, origin: seed.clientOrigin, operationKey: 'exchange-a', requestHash, issuedAt: now(), nonce: 'nonce-a' }) });
-    const physical = physicalTransport(); await runtime.binding.reattach({ token: connection.token, origin: seed.clientOrigin, transportEpoch: connection.transportEpoch, participantId: seed.participantId, transport: 'websocket', physical: physical.transport });
+    const physical = physicalTransport(); await runtime.binding.reattach({ token: connection.token, origin: seed.clientOrigin, transportEpoch: connection.transportEpoch, participantId: seed.participantId, transport: 'websocket', physical: media ?? physical.transport });
     return { runtime, physical: physical.transport, acknowledge: physical.acknowledge };
   };
   return { factory, request, store, manager, limiter, speech, vad, endpoint, stt, frames, attach, fence, dispose, reasoning, hooks, recognitionAdapter, recognitionSessions, ttsSessions,

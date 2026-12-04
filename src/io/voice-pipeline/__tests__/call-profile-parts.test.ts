@@ -1,0 +1,79 @@
+import { EventEmitter } from 'node:events';
+import { describe, expect, it, vi } from 'vitest';
+import { AdaptiveVadSession } from '../AdaptiveVadSession.js';
+import { scopeStreamingSTT } from '../scopeStreamingSTT.js';
+import { pullStreamingTTS } from '../pullStreamingTTS.js';
+import type { AudioIdentity, ScopedAudioFrame, StreamingSTTSession, StreamingTTSSession } from '../types.js';
+
+const first: AudioIdentity = { scopeId: 'scope', callId: 'call', turnId: 'first',
+  generation: { workerGeneration: 1, inferenceGeneration: 1, transportEpoch: 1 } };
+const second: AudioIdentity = { ...first, turnId: 'second', generation: { ...first.generation, inferenceGeneration: 2 } };
+const frame = (identity: AudioIdentity, sequence: number, level: number, samples = 320): ScopedAudioFrame => ({
+  ...identity, sequence, sampleRate: 16000, channels: 1, samples: new Float32Array(samples).fill(level),
+  timestamp: sequence * 20,
+});
+
+describe('call-profile parts', () => {
+  it('stamps recognition with admitted identity and discards results from a flushed session', async () => {
+    const opened: StreamingSTTSession[] = [];
+    const provider = scopeStreamingSTT({ providerId: 'fixture', isStreaming: true, async startSession() {
+      const native = Object.assign(new EventEmitter(), {
+        pushAudio: vi.fn(), flush: vi.fn(async () => { native.emit('transcript', { text: 'old final', isFinal: true }); }), close: vi.fn(),
+      });
+      opened.push(native);
+      return native;
+    } });
+    const recognizer = await provider.startSession({ call: first });
+    const transcript = vi.fn();
+    recognizer.on('transcript', transcript);
+    try {
+      await recognizer.pushAudioScoped(frame(first, 1, 0));
+      opened[0]!.emit('transcript', { text: 'initial', isFinal: true });
+      await recognizer.reset(second);
+      opened[0]!.emit('transcript', { text: 'late', isFinal: true });
+      await recognizer.pushAudioScoped(frame(second, 2, 0));
+      opened[1]!.emit('transcript', { text: 'current', isFinal: true });
+      expect(opened[0]!.flush).toHaveBeenCalledOnce();
+      expect(opened[0]!.close).toHaveBeenCalledOnce();
+      expect(transcript.mock.calls.map(([event]) => [event.text, event.turnId, event.generation])).toEqual([
+        ['initial', first.turnId, first.generation], ['current', second.turnId, second.generation],
+      ]);
+    } finally { recognizer.close(); }
+  });
+
+  it.each(['completed', 'cancelled'] as const)('emits final %s usage from admitted text and generated samples', async (status) => {
+    const native: StreamingTTSSession = Object.assign(new EventEmitter(), {
+      pushTokens(text: string) { native.emit('audio', { audio: Buffer.alloc(640), format: 'pcm', sampleRate: 16000, durationMs: 20, text }); },
+      flush: async () => {}, cancel: vi.fn(), close: vi.fn(),
+    });
+    const provider = pullStreamingTTS({ providerId: 'fixture', startSession: async () => native });
+    const synthesis = await provider.startSession({ call: { ...first, requestId: 'request' } });
+    const usage = vi.fn();
+    const sink = vi.fn(async () => {});
+    synthesis.on('usage', usage);
+    synthesis.setAudioSink(sink);
+    try {
+      await synthesis.writeTokens('hello');
+      if (status === 'completed') await synthesis.flush();
+      else synthesis.cancel();
+      expect(sink).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ format: 'pcm', scopeId: first.scopeId, generation: first.generation }));
+      expect(usage).toHaveBeenLastCalledWith(expect.objectContaining({ requestId: 'request', acceptedCharacters: 5,
+        generatedSamples: 320, sampleRate: 16000, status, final: true }));
+    } finally { synthesis.close(); }
+  });
+
+  it('labels speech and silence from the actual frame geometry after a reset', async () => {
+    const vad = new AdaptiveVadSession({ energySmoothingFrames: 1 });
+    const output = vi.fn();
+    vad.on('vad', output);
+    try {
+      await vad.pushAudio(frame(first, 1, 0.25));
+      await vad.pushAudio(frame(first, 2, 0));
+      await vad.reset(second);
+      await vad.pushAudio(frame(second, 3, 0.25, 160));
+      expect(output.mock.calls.map(([event]) => [event.type, event.turnId, event.sequence, event.durationMs])).toEqual([
+        ['speech_start', 'first', 1, 20], ['speech_end', 'first', 2, 20], ['speech_start', 'second', 3, 10],
+      ]);
+    } finally { await vad.dispose(); }
+  });
+});

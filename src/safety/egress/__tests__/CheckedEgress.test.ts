@@ -1,11 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import { createServer, type Server } from 'node:http';
 import { once } from 'node:events';
+import { WebSocketServer } from 'ws';
 import { isPublicAddress } from '../addresses.js';
 import {
   checkDestination,
   checkedRequest,
   checkedStream,
+  checkedWebSocket,
   connectionOptions,
   EgressRefusedError,
   hostedEgressPolicy,
@@ -16,6 +18,54 @@ import {
 const PUBLIC_V4 = '142.250.0.1';
 const PUBLIC_V6 = '2606:4700::1111';
 const resolvesTo = (...addresses: string[]) => async () => addresses.map((address) => ({ address, family: address.includes(':') ? 6 : 4 }));
+
+describe('checkedWebSocket', () => {
+  it('opens through the pinned destination and aborts an upgraded socket', async () => {
+    const server = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+    await once(server, 'listening');
+    const port = (server.address() as { port: number }).port;
+    const controller = new AbortController();
+    try {
+      const connected = once(server, 'connection');
+      const socket = await checkedWebSocket({ url: `ws://speech.example.test:${port}/voice`, lookup: resolvesTo('127.0.0.1'),
+        policy: localEgressPolicy(), signal: controller.signal, headers: { 'x-fixture': 'scoped' } });
+      const [, request] = await connected;
+      expect(request.url).toBe('/voice');
+      expect(request.headers['x-fixture']).toBe('scoped');
+      const closed = new Promise<void>((resolve) => socket.once('close', () => resolve()));
+      controller.abort();
+      await closed;
+    } finally {
+      controller.abort();
+      for (const client of server.clients) client.terminate();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('refuses a private hosted destination before opening a socket', async () => {
+    await expect(checkedWebSocket({ url: 'wss://speech.example.test/voice', policy: hostedEgressPolicy(),
+      lookup: resolvesTo(PUBLIC_V4, '127.0.0.1') })).rejects.toMatchObject({ reason: 'private_address' });
+  });
+
+  it('does not follow a redirect from the WebSocket handshake', async () => {
+    const paths: Array<string | undefined> = [];
+    const server = createServer((request, response) => {
+      paths.push(request.url);
+      response.writeHead(302, { location: '/target' });
+      response.end();
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    try {
+      const port = (server.address() as { port: number }).port;
+      const socket = await checkedWebSocket({ url: `ws://127.0.0.1:${port}/voice`, policy: localEgressPolicy() });
+      await expect(once(socket, 'open')).rejects.toThrow('Unexpected server response: 302');
+      expect(paths).toEqual(['/voice']);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+});
 
 describe('isPublicAddress', () => {
   it('refuses every special-purpose block of both families, mapped and translated forms included', () => {

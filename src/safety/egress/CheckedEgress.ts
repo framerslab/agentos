@@ -14,6 +14,7 @@ import { lookup as dnsLookup } from 'node:dns';
 import { request as httpRequest, type IncomingHttpHeaders, type IncomingMessage, type RequestOptions } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { BlockList, isIP, type LookupFunction } from 'node:net';
+import type WebSocket from 'ws';
 import { nat64PrefixesFrom, type Nat64Prefix } from '../../io/media/images/networkAddress.js';
 import { isPublicAddress } from './addresses.js';
 
@@ -259,6 +260,49 @@ export interface CheckedStreamResponse {
   status: number;
   headers: IncomingHttpHeaders | Record<string, string>;
   body: AsyncIterable<Buffer>;
+}
+
+/** A WebSocket upgrade checked against the same destination rules as HTTP egress. */
+export interface CheckedWebSocketInput {
+  url: string;
+  policy: EgressPolicy;
+  headers?: Record<string, string>;
+  protocols?: string | string[];
+  lookup?: AddressLookup;
+  /** Cancels both a pending upgrade and the resulting connection. */
+  signal?: AbortSignal;
+}
+
+/** The Node WebSocket returned after destination checks, while its upgrade is still in progress. */
+export type CheckedWebSocket = WebSocket;
+
+/** Opens a pinned WebSocket with bounded handshake and message size and with redirects disabled. */
+export async function checkedWebSocket(input: CheckedWebSocketInput): Promise<CheckedWebSocket> {
+  if (!Number.isSafeInteger(input.policy.maxResponseBytes) || input.policy.maxResponseBytes < 1) throw new EgressRefusedError('too_large');
+  let target: URL;
+  try { target = new URL(input.url); }
+  catch { throw new EgressRefusedError('scheme'); }
+  if (!['wss:', 'ws:'].includes(target.protocol) || target.hash) throw new EgressRefusedError('scheme');
+  const httpTarget = new URL(target.href);
+  httpTarget.protocol = target.protocol === 'wss:' ? 'https:' : 'http:';
+  const deadline = AbortSignal.timeout(input.policy.timeoutMs);
+  const signal = input.signal ? AbortSignal.any([deadline, input.signal]) : deadline;
+  const destination = await checkDestination(httpTarget, input.policy, input.lookup, signal);
+  const { default: Socket } = await waitStage(() => import('ws'), signal);
+  if (signal.aborted) throw stopReason(signal);
+  const headers = { ...input.headers };
+  const socket = new Socket(target, input.protocols ?? [], {
+    ...connectionOptions(destination, 'GET', headers, input.policy.timeoutMs), headers,
+    followRedirects: false, handshakeTimeout: input.policy.timeoutMs,
+    maxPayload: input.policy.maxResponseBytes, perMessageDeflate: false,
+  } as WebSocket.ClientOptions);
+  // Opening and cancellation can fail before the caller has attached its protocol listeners.
+  socket.on('error', () => {});
+  const abort = () => socket.terminate();
+  input.signal?.addEventListener('abort', abort, { once: true });
+  socket.once('close', () => input.signal?.removeEventListener('abort', abort));
+  if (input.signal?.aborted) abort();
+  return socket;
 }
 
 /** Opens a checked connection and applies the redirect rule and the deadline; the body is bounded by the caller. */

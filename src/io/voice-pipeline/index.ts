@@ -164,6 +164,10 @@ export { SoftFadeBargeinHandler } from './SoftFadeBargeinHandler.js';
 // Concrete endpoint detector implementations
 export { HeuristicEndpointDetector } from './HeuristicEndpointDetector.js';
 export { AcousticEndpointDetector } from './AcousticEndpointDetector.js';
+export { AdaptiveVadSession } from './AdaptiveVadSession.js';
+export { defaultAudioEndpoint, type DefaultAudioEndpoint } from './defaultAudioEndpoint.js';
+export { scopeStreamingSTT, type ScopedStreamingSTTProvider } from './scopeStreamingSTT.js';
+export { pullStreamingTTS, type PullStreamingTTSProvider, type PullStreamingTTSSession } from './pullStreamingTTS.js';
 
 // WebSocket-based transport implementation
 export { WebSocketStreamTransport } from './WebSocketStreamTransport.js';
