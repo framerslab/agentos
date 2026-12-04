@@ -188,12 +188,18 @@ One row an agent at most: the user a souled agent's `legacyMemory` attributed th
 
 ### `memory_pages`
 
+Conversation pages use the key of a user or session. A host using row-backed
+operator pages calls `memory.writeOperatorPage(agentId, page)` and
+`memory.deleteOperatorPage(agentId, pageId)`. The rows use the agent's operator
+key and stay outside personal export, deletion and retention. The folder preset
+takes operator pages from its workspace and refuses those two row operations.
+
 ```sql
 CREATE TABLE IF NOT EXISTS memory_pages (
   brain_id     TEXT   NOT NULL,
   scope        TEXT   NOT NULL,   -- 'conversation'
   scope_id     TEXT   NOT NULL,   -- the subject's key, kept as given
-  page_id      TEXT   NOT NULL,   -- e.g. concepts/notes
+  page_id      TEXT   NOT NULL,   -- e.g. log/2026-10-14
   content      TEXT   NOT NULL,   -- the page: front matter (summary, updated, sources), then the body
   content_hash TEXT   NOT NULL,   -- SHA-256 of the body, hex
   chunk_ids    TEXT   NOT NULL,   -- JSON array: the ids of the page's chunks in memory_traces
