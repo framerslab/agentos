@@ -257,15 +257,25 @@ export async function attachWikiWithOperatorPages<S extends OperatorPageSource>(
     catalogFor: async (subject) => {
       const operator: CatalogEntry[] = [];
       const own: CatalogEntry[] = [];
-      if (!subject) {
+      const operatorPages = async (): Promise<void> => {
         for (const page of await refreshPages()) {
           if (originOfPage(page) === 'operator') operator.push({ id: page.id, summary: page.summary });
         }
-      } else {
-        for (const { id, summary, owner } of await port.listPages({ subject })) {
-          (owner === 'operator' ? operator : own).push({ id, summary });
-        }
+      };
+      if (!subject) {
+        await operatorPages();
+        return { operator, own };
       }
+      let listed: Awaited<ReturnType<ReadMemoryPagePort['listPages']>>;
+      try {
+        listed = await port.listPages({ subject });
+      } catch (error) {
+        // A subject's listing that fails gives the turn the operator's pages alone, never another subject's.
+        memoryLog.warn('memory.wiki_step_skipped', { step: 'catalog', ...errorFields(error) });
+        await operatorPages();
+        return { operator, own };
+      }
+      for (const { id, summary, owner } of listed) (owner === 'operator' ? operator : own).push({ id, summary });
       return { operator, own };
     },
     operatorIndex: async () => renderCatalog(await refreshPages()).trim(),
