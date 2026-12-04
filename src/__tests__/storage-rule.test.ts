@@ -9,12 +9,8 @@ const filesystemModules = /^(?:node:)?fs(?:\/promises)?$/;
 
 // Remove the exception when the path moves onto the adapter.
 const driverExceptions = new Set([
-  'src/cognition/rag/migration/adapters/PostgresSourceAdapter.ts',
-  'src/cognition/rag/migration/adapters/PostgresTargetAdapter.ts',
   'src/cognition/rag/migration/adapters/QdrantSourceAdapter.ts',
   'src/cognition/rag/migration/adapters/QdrantTargetAdapter.ts',
-  'src/cognition/rag/migration/adapters/SqliteSourceAdapter.ts',
-  'src/cognition/rag/migration/adapters/SqliteTargetAdapter.ts',
   'src/cognition/rag/migration/adapters/sidecarScopeIdForms.ts',
   'src/cognition/rag/setup/PostgresSetup.ts',
   'src/cognition/rag/vector_stores/PostgresVectorStore.ts',

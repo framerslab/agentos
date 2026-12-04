@@ -257,6 +257,12 @@ A brain is one `brain.sqlite` file. With the optional `hnswlib-node` package ins
 
 [`MigrationEngine.migrate()`](https://github.com/framerslab/agentos/blob/master/src/cognition/rag/migration/MigrationEngine.ts) (from `@framers/agentos/cognition/rag`) copies a brain's tables from one backend to another:
 
+SQLite and Postgres migrations read and write through `@framers/sql-storage-adapter`.
+Migration files use the native SQLite adapter, with source files opened read-only.
+Postgres discovery, scope-ID checks and row access use the connection's active schema.
+A Postgres source whose scope-ID marker and data resolve to different schemas is refused.
+Each target batch uses one transaction. Postgres counts rows inserted after conflict handling.
+
 ```typescript
 import { MigrationEngine } from '@framers/agentos/cognition/rag';
 
