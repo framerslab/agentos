@@ -75,6 +75,8 @@ export { withAdapterTransactionLock };
  */
 const SCOPE_ID_FORM_PASSES = 3;
 
+const BRAIN_COPY_TABLES = [...PORTABLE_TABLES, ...CONVERSATION_SCOPE_TABLES, LEGACY_OWNER_TABLE] as const;
+
 /**
  * Thrown inside a copy (`exportToSqlite`'s read of this brain, `importFromSqlite`'s transaction) when the scope-id
  * form record of the brain it reads changed while it read the rows: the copy is made again, and after the last pass
@@ -1432,7 +1434,7 @@ export class Brain {
             const encoded = await readScopeIdFormRecord(source, this.#brainId, this.tables);
             // The portable tables, then the registry of conversation scopes and each subject's wiki pages, so a
             // subject's pages and its compile watermark travel with its traces, and the owner of older memory.
-            for (const table of [...PORTABLE_TABLES, ...CONVERSATION_SCOPE_TABLES, LEGACY_OWNER_TABLE]) {
+            for (const table of BRAIN_COPY_TABLES) {
               const rows = await source.all<Record<string, unknown>>(
                 `SELECT * FROM ${this.tables[table]} WHERE brain_id = ?`,
                 [this.#brainId],
@@ -1722,7 +1724,7 @@ export class Brain {
       // Wipe existing rows for the receiving brainId in every portable table, the conversation scopes' two and the
       // owners of older memory among them: a page row left behind would list chunks the wipe deleted.
       // Order matters: child tables before parent tables to satisfy FKs.
-      for (const table of [...PORTABLE_TABLES, ...CONVERSATION_SCOPE_TABLES, LEGACY_OWNER_TABLE].reverse()) {
+      for (const table of [...BRAIN_COPY_TABLES].reverse()) {
         await trx.run(`DELETE FROM ${this.tables[table]} WHERE brain_id = ?`, [this.#brainId]);
       }
     }

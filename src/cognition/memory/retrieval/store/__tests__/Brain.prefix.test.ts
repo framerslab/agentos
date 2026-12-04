@@ -11,6 +11,7 @@ import { brainOf } from '../../../io/facade/handedBrain.js';
 import { Brain } from '../Brain.js';
 import { conversationScopeKey } from '../conversationScopeKey.js';
 import { SqlKnowledgeGraph } from '../SqlKnowledgeGraph.js';
+import { memoryGraphEdgesAmong, SqlMemoryGraph } from '../SqlMemoryGraph.js';
 
 const postgresUrl = process.env.AGENTOS_TEST_POSTGRES_URL;
 const tablePrefix = 'agentos_brain_';
@@ -92,6 +93,15 @@ async function exercisePrefix(db: StorageAdapter): Promise<void> {
     await expect(Brain.openWithAdapter(db, { brainId: brain.brainId })).resolves.toMatchObject({ tablePrefix });
     const scopeId = conversationScopeKey('fixture-agent', { kind: 'user', id: 'fixture-subject' });
     const wikiTrace = await memory.remember('An operator-approved note.', { scope: 'conversation', scopeId });
+    const edge = {
+      sourceId: trace.id,
+      targetId: wikiTrace.id,
+      type: 'SAME_TOPIC' as const,
+      weight: 0.5,
+      createdAt: Date.now(),
+    };
+    await new SqlMemoryGraph(brain).addEdge(edge);
+    expect(await memoryGraphEdgesAmong(brain, [trace.id, wikiTrace.id])).toEqual([edge]);
     const compiledIds: string[] = [];
     memory.attachWiki({
       validateStoredDay: true,

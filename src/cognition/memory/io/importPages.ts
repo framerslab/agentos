@@ -7,8 +7,7 @@
  * - A page the brain already holds, by scope and page id, is kept: the source's page is skipped, and so are its
  *   chunks, which no row here would list. Any other page comes in with its chunks, which are written as traces of
  *   their own, never merged into a trace the brain holds, and the row lists the ids they were written under.
- * - A message the import { brainTableNames, type BrainTableNames } from '../retrieval/store/brain-tables.js';
-import stores under a scope the brain had compiled past its time moves that scope's watermark back
+ * - A message the import stores under a scope the brain had compiled past its time moves that scope's watermark back
  *   to just before it.
  * - The owner of an agent's older memory comes in where the brain records no owner for that agent; an owner the
  *   brain records is never moved.
@@ -16,6 +15,7 @@ import stores under a scope the brain had compiled past its time moves that scop
  * @module memory/io/importPages
  */
 import type { Brain } from '../retrieval/store/Brain.js';
+import { brainTableNames, type BrainTableNames } from '../retrieval/store/brain-tables.js';
 import { CONVERSATION_SCOPE, parseConversationScopeKey } from '../retrieval/store/conversationScopeKey.js';
 import { reopenCompiledScopes } from '../retrieval/store/conversationScopes.js';
 

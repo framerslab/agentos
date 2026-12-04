@@ -143,7 +143,7 @@ export class SqlMemoryGraph implements IMemoryGraph {
 
   /**
    * @param brain - The shared Brain connection for this agent.
-   *   The this.tables.knowledge_nodes and this.tables.knowledge_edges tables must already exist
+   *   The Brain's knowledge-node and knowledge-edge tables must already exist
    *   (Brain creates them in its constructor).
    */
   constructor(private readonly brain: Brain) {
@@ -220,7 +220,7 @@ export class SqlMemoryGraph implements IMemoryGraph {
   /**
    * Add a memory node to the graph.
    *
-   * The node is persisted to this.tables.knowledge_nodes (type = 'memory_graph') with
+   * The node is persisted to the Brain's knowledge-node table (type = 'memory_graph') with
    * the metadata serialised into the `properties` JSON column. If a node with
    * the same `memoryId` already exists it is silently replaced (upsert).
    *
@@ -806,6 +806,7 @@ const EDGE_READ_BATCH = 400;
  * @param memoryIds - The trace ids whose edges among themselves are read.
  */
 export async function memoryGraphEdgesAmong(brain: Brain, memoryIds: readonly string[]): Promise<MemoryEdge[]> {
+  const { knowledge_edges: edgeTable } = brain.tables ?? brainTableNames();
   const ids = [...new Set(memoryIds)];
   const among = new Set(ids);
   const edges: MemoryEdge[] = [];
@@ -813,7 +814,7 @@ export async function memoryGraphEdgesAmong(brain: Brain, memoryIds: readonly st
     const chunk = ids.slice(offset, offset + EDGE_READ_BATCH);
     const rows = await brain.all<EdgeRow>(
       `SELECT id, source_id, target_id, type, weight, created_at
-         FROM ${this.tables.knowledge_edges}
+         FROM ${edgeTable}
         WHERE brain_id = ? AND type IN (${MEMORY_EDGE_TYPES_SQL}) AND source_id IN (${chunk.map(() => '?').join(', ')})`,
       [brain.brainId, ...chunk],
     );
