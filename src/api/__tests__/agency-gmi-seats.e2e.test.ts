@@ -197,12 +197,12 @@ describe('agency() seats served by GMIs', () => {
     const recalled = JSON.stringify(s.seen[2].messages);
     expect(recalled).toContain('CANARY-ONE-7731');
     expect(recalled).not.toContain('CANARY-TWO-4410');
-    // The seat recalls its own words: its turn assembles memory under its own scope, and the recalled text leads its user
-    // message, apart from the history its session keeps.
+    // The seat recalls its own words in a separate message, under its own memory scope.
     await seat.generate('Which vault word did I give you?');
-    const seatRecall = lastUserText(s.seen[3]);
-    expect(seatRecall.startsWith(`${APPLICATION_NOTE_FRAME}\n`)).toBe(true);
-    expect(seatRecall).toContain('CANARY-TWO-4410');
+    const users = s.seen[3].messages.filter((message) => message.role === 'user');
+    expect(users.at(-2)?.content).toEqual(expect.stringContaining(`${APPLICATION_NOTE_FRAME}\n`));
+    expect(users.at(-2)?.content).toEqual(expect.stringContaining('CANARY-TWO-4410'));
+    expect(users.at(-1)?.content).toBe('Which vault word did I give you?');
 
     // A memory tool never runs in a seat.
     expect(() => sessionSeat(member, { tools: ['memory_add'] })).toThrow(TypeError);

@@ -2,11 +2,13 @@
  * PromptEngine's `memoryContextText`: the cognitive memory block the GMI hands
  * in beside `retrievedContext`. PromptEngine counts it into the prompt's tokens
  * and never summarises or truncates it; only the other retrieved context is
- * reduced, to what the retrieved-context share leaves beside the block.
+ * reduced, to what the retrieved-context share leaves beside the block. With
+ * nothing to reduce, the prompt is the one the GMI's own join gave.
  */
 import { beforeEach, describe, expect, it } from 'vitest';
 
 import { APPLICATION_NOTE_FRAME, PromptEngine } from '../PromptEngine';
+import { DEFAULT_BUDGET_ALLOCATION } from '../../../cognition/memory/core/config';
 import type { ModelTargetInfo, PromptExecutionContext } from '../IPromptEngine';
 
 const baseModelInfo: ModelTargetInfo = {
@@ -46,6 +48,12 @@ const SMALL: ModelTargetInfo = { ...baseModelInfo, maxContextTokens: 4000, optim
 const MEMORY =
   '## How To Use Your Memories\nUse them.\n\n## Relevant Memories\n' +
   Array.from({ length: 12 }, (_, i) => `- [episodic] The island ferry leaves pier ${i + 3} at ${6 + i}:15.`).join('\n');
+const assembledMemoryContext = {
+  contextText: MEMORY,
+  tokensUsed: Math.ceil(MEMORY.length / 4),
+  allocation: DEFAULT_BUDGET_ALLOCATION,
+  includedMemoryIds: [],
+};
 const RAG_SHORT = 'Source A: the ferry timetable changes on the first of the month.';
 const RAG_LONG = Array.from(
   { length: 200 },
@@ -91,8 +99,24 @@ describe('PromptEngine memoryContextText', () => {
     });
   });
 
+  it("with nothing to reduce, the prompt is byte-identical to today's join of memory and retrieved context", async () => {
+    const split = await build({ ...base, memoryContextText: MEMORY, retrievedContext: RAG_SHORT }, baseModelInfo);
+    const joined = await build({ ...base, retrievedContext: [MEMORY, RAG_SHORT].join('\n\n---\n\n') }, baseModelInfo);
+    expect(JSON.stringify(split.prompt)).toBe(JSON.stringify(joined.prompt));
+    expect(split.wasTruncatedOrSummarized).toBe(false);
+    expect(contextTokens(split).otherAfter).toBe(contextTokens(split).otherBefore);
+    expect(contextTokens(split).memory).toBeGreaterThan(0);
+  });
+
+  it('memory with no other context is the prompt the same text gives as retrievedContext', async () => {
+    const split = await build({ ...base, memoryContextText: MEMORY }, baseModelInfo);
+    const joined = await build({ ...base, retrievedContext: MEMORY }, baseModelInfo);
+    expect(JSON.stringify(split.prompt)).toBe(JSON.stringify(joined.prompt));
+    expect(contextTokens(split)).toMatchObject({ otherBefore: 0, otherAfter: 0 });
+  });
+
   it('puts framed memory before the user message, with other context still attached to the question', async () => {
-    const result = await build({ ...base, memoryContextText: MEMORY, retrievedContext: RAG_SHORT }, baseModelInfo);
+    const result = await build({ ...base, memoryContextText: MEMORY, assembledMemoryContext, retrievedContext: RAG_SHORT }, baseModelInfo);
     expect(result.prompt).toEqual([
       { role: 'system', content: 'Base instructions' },
       { role: 'user', content: `${APPLICATION_NOTE_FRAME}\n${MEMORY}` },
@@ -110,7 +134,7 @@ describe('PromptEngine memoryContextText', () => {
   });
 
   it('charges the memory frame and its additional message overhead to the prompt', async () => {
-    const withMemory = await build({ ...base, memoryContextText: MEMORY }, baseModelInfo);
+    const withMemory = await build({ ...base, memoryContextText: MEMORY, assembledMemoryContext }, baseModelInfo);
     const withoutMemory = await build(base, baseModelInfo);
     const memoryTextTokens = await engine.estimateTokenCount(`${APPLICATION_NOTE_FRAME}\n${MEMORY}`, baseModelInfo.modelId);
     const tokensWithoutMemory = withoutMemory.modificationDetails?.originalEstimatedTokenCount;
@@ -172,10 +196,8 @@ describe('PromptEngine memoryContextText', () => {
     const questionTokens = await engine.estimateTokenCount(userInput, SMALL.modelId);
     expect(fixed).toBeGreaterThan(questionTokens);
     expect(fixed).toBeLessThan(questionTokens + 100);
-    // Other retrieved text contributes only the frame of its own note to this reservation.
-    const withoutContext = await engine.estimateFixedPromptTokens({ ...base, userInput }, SMALL, baseExecutionContext);
-    const frameTokens = await engine.estimateTokenCount(`${APPLICATION_NOTE_FRAME}\n`, SMALL.modelId);
-    expect(fixed).toBe(withoutContext + frameTokens);
+    // The same count with no history and no other context: neither is a fixed part.
+    expect(await engine.estimateFixedPromptTokens({ ...base, userInput } as never, SMALL, baseExecutionContext)).toBe(fixed);
 
     const room = 4000 - fixed;
     expect(room).toBeGreaterThan(400);
@@ -206,7 +228,7 @@ describe('PromptEngine memoryContextText', () => {
     expect(await count({ ...system, conversationHistory: turn, currentTurnMessageCount: 1 })).toBe(withTurn);
     // Each tool counts 50, as in the budget step.
     expect(await count({ ...system, conversationHistory: turn, currentTurnMessageCount: 1, tools: [{ name: 'lookup' }, { name: 'route' }] })).toBe(withTurn + 100);
-    // The host's note adds its own frame and text.
+    // The host's note counts with its frame line and the separator after it, in place of the frame line alone.
     const withNote = await count({ ...system, conversationHistory: turn, currentTurnMessageCount: 1, applicationNote: 'The harbor is closed on Mondays.' });
     expect(withNote).toBeGreaterThan(withTurn);
   });
@@ -231,8 +253,7 @@ describe('PromptEngine memoryContextText', () => {
     // Fits the share beside the bare memory text, not beside the labelled entry the template renders.
     const content = 'r'.repeat(Math.floor(room * 3.8));
     expect(await engine.estimateTokenCount(content, SMALL.modelId)).toBeLessThanOrEqual(room);
-    const model = { ...SMALL, promptFormatType: 'anthropic_messages' };
-    const r = await build({ ...base, memoryContextText: MEMORY, retrievedContext: [{ source: 'timetable', content }] }, model);
+    const r = await build({ ...base, memoryContextText: MEMORY, retrievedContext: [{ source: 'timetable', content }] });
     const labelled = await engine.estimateTokenCount(`Source: cognitive_memory\nContent: ${MEMORY}\n\n`, SMALL.modelId);
     const t = contextTokens(r);
     expect(t.memory).toBe(labelled);
@@ -250,14 +271,13 @@ describe('PromptEngine memoryContextText', () => {
       userInput: 'Which crossing suits a morning ferry? '.repeat(330),
       applicationNote: 'The harbor office is closed on Mondays.',
     };
-    const model = { ...SMALL, promptFormatType: 'anthropic_messages' };
-    const count = (c: Record<string, unknown>) => engine.estimateFixedPromptTokens(c as never, model, baseExecutionContext);
+    const count = (c: Record<string, unknown>) => engine.estimateFixedPromptTokens(c as never, SMALL, baseExecutionContext);
     const fixed = await count({ ...components, retrievedContext: [] });
     const room = 4000 - fixed;
     expect(room).toBeGreaterThan(400);
     // A text PromptEngine counts as `tokens` on this model (3.8 characters a token).
     const memoryOf = (tokens: number) => 'm'.repeat(Math.floor(tokens * 3.8));
-    const fits = await build({ ...components, retrievedContext: [], memoryContextText: memoryOf(room) }, model);
+    const fits = await build({ ...components, retrievedContext: [], memoryContextText: memoryOf(room) });
     expect(JSON.stringify(fits.prompt)).toContain(`Source: cognitive_memory\\nContent: ${memoryOf(room)}`);
     expect(fits.issues?.map((issue) => issue.code) ?? []).not.toContain('TOKEN_BUDGET_EXCEEDED_POST_OPT');
 

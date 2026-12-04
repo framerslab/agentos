@@ -97,9 +97,6 @@ async function greet(provider: string): Promise<Turn> {
 }
 
 /** The text parts of a message's content; none when the content is one string. */
-const textPartsOf = (message: ChatMessage): Array<{ type: string; text?: unknown }> =>
-  Array.isArray(message.content) ? message.content.filter((part) => part.type === 'text') : [];
-
 beforeEach(() => globalLLMProviderHealth.reset());
 afterEach(() => {
   vi.restoreAllMocks();
@@ -107,12 +104,6 @@ afterEach(() => {
 });
 
 describe("agent({ runtime: 'gmi' }) newest user message with a memory block: a provider that takes text parts", () => {
-  it("ends with a text part that is the person's words, byte for byte", async () => {
-    const { newest } = await greet('openai');
-    const parts = textPartsOf(newest);
-    expect(parts[parts.length - 1], `the newest user message: ${JSON.stringify(newest.content)}`).toEqual({ type: 'text', text: WORDS });
-  });
-
   it('carries the complete block as its own user message', async () => {
     const { newest, memory, block } = await greet('openai');
     expect(memory.content).toBe(`${FRAME}\n${block}`);

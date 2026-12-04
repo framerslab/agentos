@@ -265,7 +265,7 @@ describe('GMI Anthropic wire', () => {
     expect(body.system[0].cache_control).toEqual({ type: 'ephemeral' });
     expect(systemTextOf([{ role: 'system', content: body.system }])).toContain('Policy');
   });
-  it("sends the memory block as a text block of its own before the person's words, which arrive untouched", async () => {
+  it("sends the framed memory and the person's words in consecutive user messages", async () => {
     const embeddingKey = `embedding-${++serial}`; script('openai', embeddingKey, { replies: [] });
     vi.stubEnv('OPENAI_API_KEY', embeddingKey);
     const a = make({ cognition: { memory: { embedding: { provider: 'openai' } }, mechanisms: false }, cache: { tail: false } });
@@ -277,10 +277,10 @@ describe('GMI Anthropic wire', () => {
     const block = capture.assemblies.at(-1)!;
     expect(block.contextText.length).toBeGreaterThan(0);
     const body = bodies.at(-1)!;
-    const newest = body.messages.filter((message: any) => message.role === 'user').at(-1);
-    expect(newest.content).toEqual([
-      { type: 'text', text: `${FRAME}\n${block.contextText}` },
-      { type: 'text', text: words },
+    const users = body.messages.filter((message: Json) => message.role === 'user');
+    expect(users).toEqual([
+      { role: 'user', content: `${FRAME}\n${block.contextText}` },
+      { role: 'user', content: words },
     ]);
     expect(JSON.stringify(body)).not.toContain('User Query:');
     expect(JSON.stringify(body)).not.toContain('Context:\\n');
