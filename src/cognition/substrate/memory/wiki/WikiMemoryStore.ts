@@ -1,12 +1,15 @@
-/** @fileoverview Markdown-first wiki store: owns memory/, indexes pages into the memory store. */
+/** @fileoverview Stores operator wiki pages and indexes them for recall. */
 import * as fs from 'node:fs/promises';
+import type { StorageAdapter } from '@framers/sql-storage-adapter';
+import { createSqlKeyValueStore, namespaced, type KeyValueStore } from '@framers/sql-storage-adapter/kv';
 import * as path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
-import { readFileOutsideLinks } from '../../../../core/utils/linkFreeWrite.js';
+import { makeFoldersOutsideLinks, readFileOutsideLinks } from '../../../../core/utils/linkFreeWrite.js';
 import { WikiMemoryError } from '../../../../api/runtime/wikiMemoryError.js';
 import { CONVERSATION_SCOPE, conversationScopeKey } from '../../../memory/retrieval/store/conversationScopeKey.js';
+import { withAdapterTransactionLock } from '../../../memory/retrieval/store/adapterTransactionLock.js';
 import { originOfPage, pageOriginOf, parsePage, serializePage, renderCatalog } from './WikiPageCodec.js';
-import { isWikiPageId, resolveWikiPagePath } from './WikiPageId.js';
+import { assertWikiPageId, isWikiPageId, resolveWikiPagePath } from './WikiPageId.js';
 import { MIGRATED_END_MARKER, MIGRATED_START_MARKER, migratedBlockOf, withMigratedText } from './wikiCatalogText.js';
 import type { WikiPage, WikiPageOrigin, WikiPageStorePort, MetaIndex, IndexResult } from './types.js';
 
@@ -158,7 +161,10 @@ export interface MemoryIndexPort {
 }
 
 export interface WikiMemoryStoreOptions {
-  memoryDir: string;
+  /** @deprecated Use adapter for storage and importFromFolder to copy Markdown. */
+  memoryDir?: string;
+  /** Caller-owned adapter for operator pages and index metadata. */
+  adapter?: StorageAdapter;
   port: MemoryIndexPort;
   agentId: string;
   managedCompilation?: boolean;
@@ -171,16 +177,107 @@ export interface WikiMemoryStoreOptions {
  * it is and is not listed in `index.md` and not indexed: see {@link WikiMemoryStore.withheldPages}.
  */
 export class WikiMemoryStore implements WikiPageStorePort {
-  private readonly memoryDir: string;
+  private readonly folder?: string;
+  private readonly adapter?: StorageAdapter;
+  private sqlStores?: Promise<{ pages: KeyValueStore; meta: KeyValueStore }>;
   private readonly port: MemoryIndexPort;
   private readonly agentId: string;
   private readonly managedCompilation: boolean;
 
   constructor(opts: WikiMemoryStoreOptions) {
-    this.memoryDir = opts.memoryDir;
+    if (opts.adapter === undefined && opts.memoryDir === undefined) {
+      throw new TypeError('WikiMemoryStore requires an adapter or a folder.');
+    }
+    this.adapter = opts.adapter;
+    this.folder = opts.memoryDir;
     this.port = opts.port;
     this.agentId = opts.agentId;
     this.managedCompilation = opts.managedCompilation === true;
+  }
+
+  private get memoryDir(): string {
+    if (this.folder === undefined) throw new TypeError('No folder is configured for this wiki.');
+    return this.folder;
+  }
+
+  private async openStores(adapter: StorageAdapter): Promise<{ pages: KeyValueStore; meta: KeyValueStore }> {
+    const prefix = `${encodeURIComponent(this.agentId)}/`;
+    const pages = await createSqlKeyValueStore(adapter, { table: 'agentos_wiki_pages' });
+    const meta = await createSqlKeyValueStore(adapter, { table: 'agentos_wiki_meta' });
+    return { pages: namespaced(pages, prefix), meta: namespaced(meta, prefix) };
+  }
+
+  private stores(adapter: StorageAdapter): Promise<{ pages: KeyValueStore; meta: KeyValueStore }> {
+    this.sqlStores ??= this.openStores(adapter).catch((error: unknown) => {
+      this.sqlStores = undefined;
+      throw error;
+    });
+    return this.sqlStores;
+  }
+
+  /** Copies operator pages and migrated notes before opening this database wiki for edits. */
+  async importFromFolder(folder: string): Promise<void> {
+    const { adapter } = this;
+    if (!adapter) throw new TypeError('A wiki adapter is required for import.');
+    const source = new WikiMemoryStore({ memoryDir: folder, agentId: this.agentId, port: this.port, managedCompilation: this.managedCompilation });
+    const input = new Map<string, string>();
+    for (const id of await source.listPageIds()) {
+      const read = await readFileOutsideLinks(folder, `${id}.md`);
+      if (!read || typeof read !== 'object' || pageOriginOf(read.text) !== 'operator') continue;
+      if (id === MIGRATED_PAGE_ID && this.managedCompilation) continue;
+      input.set(id, read.text);
+    }
+    const index = await readFileOutsideLinks(folder, 'index.md');
+    const migrated = index && typeof index === 'object' ? migratedBlockOf(index.text) : null;
+    await this.stores(adapter);
+    await withAdapterTransactionLock(adapter, () => adapter.transaction(async (tx) => {
+      const { pages, meta } = await this.openStores(tx);
+      for (const [id, text] of input) {
+        const held = await pages.get<string>(id);
+        if (held === text) continue;
+        if (held !== undefined) throw new Error('A wiki page already exists with different content.');
+        await pages.set(id, text);
+        if (await pages.get(id) !== text) throw new Error('Could not verify a copied wiki page.');
+      }
+      if (migrated !== null) {
+        const held = await meta.get<string>('migrated');
+        if (held !== undefined && held !== migrated) throw new Error('Migrated wiki notes already exist with different content.');
+        if (held === undefined) await meta.set('migrated', migrated);
+      }
+    }));
+  }
+
+  /** Writes a copy of the operator's pages and the generated catalog into a folder. */
+  async exportToFolder(folder: string): Promise<void> {
+    const { adapter } = this;
+    if (!adapter) throw new TypeError('A wiki adapter is required for export.');
+    const { pages, meta } = await this.stores(adapter);
+    await fs.mkdir(folder, { recursive: true });
+    const exported: WikiPage[] = [];
+    for (const id of await this.listPageIds()) {
+      const raw = await pages.get<string>(id);
+      if (raw === undefined || pageOriginOf(raw) !== 'operator') continue;
+      if (id === MIGRATED_PAGE_ID && this.managedCompilation) continue;
+      await this.exportFile(folder, `${id}.md`, raw);
+      exported.push(parsePage(id, raw));
+    }
+    const migrated = await meta.get<string>('migrated');
+    const index = renderCatalog(exported);
+    await this.exportFile(folder, 'index.md', migrated === undefined ? index : withMigratedText(index, migrated));
+  }
+
+  private async exportFile(folder: string, relative: string, text: string): Promise<void> {
+    const parent = path.dirname(relative);
+    if (parent !== '.' && !(await makeFoldersOutsideLinks(folder, parent))) {
+      throw new Error('The export cannot write through a linked folder.');
+    }
+    try {
+      await fs.writeFile(path.join(folder, relative), text, { flag: 'wx' });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      const existing = await readFileOutsideLinks(folder, relative);
+      if (!existing || typeof existing !== 'object' || existing.text !== text) throw error;
+    }
   }
 
   /**
@@ -211,6 +308,11 @@ export class WikiMemoryStore implements WikiPageStorePort {
   /** Refuses a file at the ID used for the read-only view of migrated notes. */
   async checkManagedPageIds(): Promise<void> {
     if (!this.managedCompilation) return;
+    if (this.adapter) {
+      const { pages } = await this.stores(this.adapter);
+      if (await pages.get(MIGRATED_PAGE_ID) === undefined) return;
+      throw new WikiMemoryError('WIKI_STORE_INVALID', 'The managed wiki reserves operator/memory-md for migrated notes');
+    }
     try {
       await fs.lstat(this.pagePath(MIGRATED_PAGE_ID));
     } catch (error) {
@@ -222,8 +324,10 @@ export class WikiMemoryStore implements WikiPageStorePort {
 
   private async migratedPage(): Promise<WikiPage | null> {
     await this.checkManagedPageIds();
-    const index = await readFileOutsideLinks(this.memoryDir, 'index.md');
-    const block = index !== null && typeof index === 'object' ? migratedBlockOf(index.text) : null;
+    const index = this.adapter ? undefined : await readFileOutsideLinks(this.memoryDir, 'index.md');
+    const block = this.adapter
+      ? await (await this.stores(this.adapter)).meta.get<string>('migrated')
+      : index && typeof index === 'object' ? migratedBlockOf(index.text) : null;
     if (!block) return null;
     const body = block.slice(MIGRATED_START_MARKER.length, -MIGRATED_END_MARKER.length).trim();
     return {
@@ -239,6 +343,11 @@ export class WikiMemoryStore implements WikiPageStorePort {
    */
   async readPage(id: string): Promise<WikiPage | null> {
     if (this.managedCompilation && id === MIGRATED_PAGE_ID) return this.migratedPage();
+    if (this.adapter) {
+      assertWikiPageId(id);
+      const raw = await (await this.stores(this.adapter)).pages.get<string>(id);
+      return raw === undefined ? null : parsePage(id, raw);
+    }
     const file = this.pagePath(id);
     try {
       const raw = await fs.readFile(file, 'utf8');
@@ -258,6 +367,11 @@ export class WikiMemoryStore implements WikiPageStorePort {
     if (this.managedCompilation && page.id === MIGRATED_PAGE_ID) {
       throw new WikiMemoryError('WIKI_STORE_INVALID', 'The migrated operator notes are read-only');
     }
+    if (this.adapter) {
+      assertWikiPageId(page.id);
+      await (await this.stores(this.adapter)).pages.set(page.id, serializePage(page));
+      return;
+    }
     const file = this.pagePath(page.id);
     await fs.mkdir(path.dirname(file), { recursive: true });
     await fs.writeFile(file, serializePage(page));
@@ -265,6 +379,7 @@ export class WikiMemoryStore implements WikiPageStorePort {
   }
 
   async getCatalog(): Promise<string> {
+    if (this.adapter) return renderCatalog(await this.load());
     try {
       return await fs.readFile(path.join(this.memoryDir, 'index.md'), 'utf8');
     } catch {
@@ -281,6 +396,7 @@ export class WikiMemoryStore implements WikiPageStorePort {
    *   replaced by a catalog without its migrated text.
    */
   async refreshCatalog(): Promise<void> {
+    if (this.adapter) return;
     const pages = await this.load();
     const indexPath = path.join(this.memoryDir, 'index.md');
     const read = await readFileOutsideLinks(this.memoryDir, 'index.md');
@@ -293,6 +409,7 @@ export class WikiMemoryStore implements WikiPageStorePort {
 
   /** The page ids under memory/ (see `listWikiPageIds`). */
   private async listPageIds(): Promise<string[]> {
+    if (this.adapter) return (await (await this.stores(this.adapter)).pages.keys('')).filter(isWikiPageId);
     return listWikiPageIds(this.memoryDir, (dir) => fs.readdir(dir, { withFileTypes: true }));
   }
 
@@ -303,6 +420,11 @@ export class WikiMemoryStore implements WikiPageStorePort {
    * @throws InvalidWikiPageIdError when the id is refused (see `isWikiPageId`); nothing is read.
    */
   async pageOrigin(id: string): Promise<WikiPageOrigin | null> {
+    if (this.adapter) {
+      assertWikiPageId(id);
+      const raw = await (await this.stores(this.adapter)).pages.get<string>(id);
+      return raw === undefined ? null : pageOriginOf(raw);
+    }
     const file = this.pagePath(id);
     let raw: string;
     try {
@@ -336,13 +458,20 @@ export class WikiMemoryStore implements WikiPageStorePort {
    */
   async deletePage(id: string): Promise<boolean> {
     if (this.managedCompilation && id === MIGRATED_PAGE_ID) return false;
-    const file = this.pagePath(id);
     let hadFile = true;
-    try {
-      await fs.rm(file);
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
-      hadFile = false;
+    if (this.adapter) {
+      assertWikiPageId(id);
+      const { pages } = await this.stores(this.adapter);
+      hadFile = await pages.get(id) !== undefined;
+      await pages.delete(id);
+    } else {
+      const file = this.pagePath(id);
+      try {
+        await fs.rm(file);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+        hadFile = false;
+      }
     }
     const meta = await this.readMeta();
     const entry = meta.keyVersion === META_KEY_VERSION ? meta.pages[id] : undefined;
@@ -362,10 +491,14 @@ export class WikiMemoryStore implements WikiPageStorePort {
    */
   protected async readMeta(): Promise<MetaIndex> {
     let parsed: unknown = null;
-    try {
-      parsed = JSON.parse(await fs.readFile(path.join(this.memoryDir, '.meta', 'index.json'), 'utf8'));
-    } catch {
-      // No index yet, or one that does not parse: start from an empty one.
+    if (this.adapter) {
+      parsed = await (await this.stores(this.adapter)).meta.get('index');
+    } else {
+      try {
+        parsed = JSON.parse(await fs.readFile(path.join(this.memoryDir, '.meta', 'index.json'), 'utf8'));
+      } catch {
+        // No index yet, or one that does not parse: start from an empty one.
+      }
     }
     const meta: Partial<MetaIndex> =
       parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as Partial<MetaIndex>) : {};
@@ -373,6 +506,10 @@ export class WikiMemoryStore implements WikiPageStorePort {
   }
 
   protected async writeMeta(meta: MetaIndex): Promise<void> {
+    if (this.adapter) {
+      await (await this.stores(this.adapter)).meta.set('index', meta);
+      return;
+    }
     const metaDir = path.join(this.memoryDir, '.meta');
     await fs.mkdir(metaDir, { recursive: true });
     await fs.writeFile(path.join(metaDir, 'index.json'), JSON.stringify(meta, null, 2));
@@ -487,11 +624,16 @@ export class WikiMemoryStore implements WikiPageStorePort {
 
   /** Read the last-compile watermark (ISO8601) from `.meta/index.json`. */
   async readMetaWatermark(): Promise<string | null> {
+    if (this.adapter) return (await (await this.stores(this.adapter)).meta.get<string>('watermark')) ?? null;
     return (await this.readMeta()).lastCompiledAt;
   }
 
   /** Advance the last-compile watermark in `.meta/index.json`. */
   async writeMetaWatermark(iso: string): Promise<void> {
+    if (this.adapter) {
+      await (await this.stores(this.adapter)).meta.set('watermark', iso);
+      return;
+    }
     const meta = await this.readMeta();
     meta.lastCompiledAt = iso;
     await this.writeMeta(meta);

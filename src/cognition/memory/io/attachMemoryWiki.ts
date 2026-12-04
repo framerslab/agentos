@@ -1,4 +1,5 @@
 /** @fileoverview Wire a markdown memory wiki onto a Memory facade + soul workspace. */
+import type { StorageAdapter } from '@framers/sql-storage-adapter';
 import { WikiMemoryError } from '../../../api/runtime/wikiMemoryError.js';
 import { errorFields } from '../../../core/logging/events.js';
 import { WriteChains } from '../../learning/writeChains.js';
@@ -49,7 +50,9 @@ export interface WikiAttachableMemory extends UserWikiPagesPort {
 
 export interface AttachMemoryWikiOptions {
   memory: WikiAttachableMemory;
-  memoryDir: string;
+  memoryDir?: string;
+  /** Adapter for operator wiki pages. The caller owns the adapter. */
+  operatorAdapter?: StorageAdapter;
   agentId: string;
   /** LLM merge caller for the compiler (caller supplies its configured model). */
   llm: (prompt: string) => Promise<string>;
@@ -116,7 +119,7 @@ export interface CatalogEntry {
 }
 
 type CatalogSubject = { kind: 'user' | 'session'; id: string };
-type AttachmentOptions = Omit<AttachMemoryWikiOptions, 'memoryDir'>;
+type AttachmentOptions = Omit<AttachMemoryWikiOptions, 'memoryDir' | 'operatorAdapter'>;
 interface OperatorPageSource extends WikiPageStorePort {
   load(): Promise<WikiPage[]>;
   refreshForRead?(): Promise<WikiPage[]>;
@@ -186,6 +189,7 @@ export async function attachMemoryWiki(opts: AttachMemoryWikiOptions): Promise<A
   const { WikiMemoryStore } = await import('../../substrate/memory/wiki/WikiMemoryStore.js');
   const store = new WikiMemoryStore({
     memoryDir: opts.memoryDir,
+    adapter: opts.operatorAdapter,
     agentId: opts.agentId,
     managedCompilation: opts.compile !== false,
     port: {
@@ -203,7 +207,7 @@ export async function attachMemoryWiki(opts: AttachMemoryWikiOptions): Promise<A
     throw error;
   }
   const attached = await attachWikiWithOperatorPages(opts, store);
-  opts.memory.useFolderWikiPages?.(opts.agentId);
+  if (!opts.operatorAdapter) opts.memory.useFolderWikiPages?.(opts.agentId);
   return attached;
 }
 
