@@ -45,6 +45,7 @@ import type { MemoryConfig } from '../types.js';
 import { createProviderManager, resolveModelOption, resolveProvider, type ParsedModel, type ResolvedProvider } from '../model.js';
 import { GEMINI_DEFAULT_EMBEDDING_MODEL, PROVIDER_DEFAULTS } from './provider-defaults.js';
 import { getDefaultProvider } from './global-default.js';
+import type { WikiStoreLease } from './wikiBrain.js';
 
 /**
  * Output sizes of the embedding models agentos knows, as each returns them when
@@ -314,10 +315,21 @@ export interface AgentMemoryBrain {
  *
  * @param store - `memory.store`, checked by {@link assertMemoryStore}.
  * @param agentKey - `learning.agentKey`, else the soul's id.
+ * @param lease - The wiki store lease when both Brains share one opened adapter.
  * @throws {Error} Naming `memory.store`, when the store does not open or its PostgreSQL adapter reads BIGINT as text.
  */
-export async function openAgentMemoryBrain(store: NonNullable<MemoryConfig['store']>, agentKey: string): Promise<AgentMemoryBrain> {
+export async function openAgentMemoryBrain(
+  store: NonNullable<MemoryConfig['store']>,
+  agentKey: string,
+  lease?: WikiStoreLease,
+): Promise<AgentMemoryBrain> {
   try {
+    if (lease) {
+      const brain = lease.cognitiveBrain;
+      if (!brain) throw new Error('the wiki store lease has no cognitive Brain');
+      await assertBigintReadsAsNumbers(lease.adapter, 'its PostgreSQL adapter');
+      return { brain, close: async () => undefined };
+    }
     if ('path' in store) {
       const brain = await Brain.openSqlite(store.path, { brainId: agentKey });
       return { brain, close: () => brain.close() };
