@@ -439,9 +439,13 @@ describe('carrier gather callbacks', () => {
         expect(record).toMatchObject({ state: 'ringing', inputs: 2, transcript: [] });
         expect(JSON.stringify(record)).not.toContain('Store no words');
         expect(JSON.stringify(record)).not.toContain('"8462"');
-        expect(warn.mock.calls).toEqual(
-          mode === 'durable' ? [] : [['Webhook verification failed'], ['Webhook verification failed']],
-        );
+        if (mode === 'durable') {
+          expect(warn).not.toHaveBeenCalled();
+        } else {
+          await vi.waitFor(() => expect(warn.mock.calls).toEqual([
+            ['Webhook verification failed'], ['Webhook verification failed'],
+          ]));
+        }
       } finally {
         resetLoggerFactory();
         manager.dispose();
@@ -572,7 +576,7 @@ describe('CallManager + TwilioVoiceProvider integration', () => {
     expect(stateHistory).toContain('call:ended');
   });
 
-  it('should reject a webhook with an invalid signature and log a warning', () => {
+  it('should reject a webhook with an invalid signature and log a warning', async () => {
     const badCtx = {
       method: 'POST' as const,
       url: WEBHOOK_URL,
@@ -584,7 +588,7 @@ describe('CallManager + TwilioVoiceProvider integration', () => {
     const warnSpy = captureCallWarnings();
     try {
       manager.processWebhook('twilio', badCtx);
-      expect(warnSpy).toHaveBeenCalledExactlyOnceWith('Webhook verification failed');
+      await vi.waitFor(() => expect(warnSpy).toHaveBeenCalledExactlyOnceWith('Webhook verification failed'));
     } finally {
       resetLoggerFactory();
     }
@@ -658,7 +662,7 @@ describe('CallManager + TelnyxVoiceProvider without a public key', () => {
       expect(events).not.toContain('call:dtmf');
       expect(events).not.toContain('call:ended');
       expect(call.state).toBe('initiated');
-      expect(warnSpy).toHaveBeenCalledWith('Webhook verification failed');
+      await vi.waitFor(() => expect(warnSpy).toHaveBeenCalledWith('Webhook verification failed'));
     } finally {
       resetLoggerFactory();
     }
@@ -701,7 +705,7 @@ describe('CallManager + TelnyxVoiceProvider without a public key', () => {
       expect(events).not.toContain('call:dtmf');
       expect(events).not.toContain('call:ended');
       expect(call.state).toBe('initiated');
-      expect(warnSpy).toHaveBeenCalledWith('Webhook verification failed');
+      await vi.waitFor(() => expect(warnSpy).toHaveBeenCalledWith('Webhook verification failed'));
     } finally {
       resetLoggerFactory();
     }

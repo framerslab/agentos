@@ -52,8 +52,8 @@
  *
  * When no public key is configured, every webhook is refused in either
  * profile, unless the provider is constructed with
- * `allowUnverifiedWebhooks: true` for local development: it then accepts
- * every webhook unverified and logs one warning.
+ * `allowUnverifiedWebhooks: true` for local development. The option logs a
+ * warning and permits unverified events outside the gather completion path.
  *
  * ## Event mapping table (hangup_cause)
  *
@@ -122,14 +122,14 @@ export interface TelnyxVoiceProviderConfig {
    * Without it, {@link TelnyxVoiceProvider.verifyWebhook} refuses every
    * webhook in either profile, unless the provider was constructed with
    * {@link TelnyxVoiceProviderConfig.allowUnverifiedWebhooks} set and no key.
+   * Gather completion always requires verification.
    */
   publicKey?: string;
   /**
-   * Accepts every webhook without verifying it when no `publicKey` is set.
-   * For local development only: an unverified webhook can press keys in a
-   * call or end it. Only `true` turns it on, in either profile, and the
-   * provider then logs one warning when it is constructed. A configured
-   * `publicKey` is checked whatever this says.
+   * Permits unverified webhooks outside the gather completion path when no
+   * `publicKey` is set. Use this option only for local development. The
+   * provider logs one warning at construction when the option is enabled.
+   * A configured `publicKey` is checked in either profile.
    *
    * It is read once, when the provider is constructed: setting it, or
    * removing `publicKey`, on this object afterwards does not open the
@@ -234,9 +234,8 @@ const UNVERIFIED_WEBHOOKS_WARNING =
 
 /**
  * Writes {@link UNVERIFIED_WEBHOOKS_WARNING} to the host's logger or, without
- * one, to the library's `createLogger`. The logging module is imported here
- * rather than at the top of the file, so the telephony entry loads pino and
- * OpenTelemetry only when this warning is written. If the host's logger
+ * one, to the library's `createLogger`. The logging module is imported when
+ * a diagnostic is written to keep the telephony entry lean. If the host's logger
  * throws, or that import or the write fails, the warning goes to the console
  * instead of being lost, and the provider is still constructed.
  *
@@ -345,7 +344,7 @@ export class TelnyxVoiceProvider implements IVoiceCallProvider {
   /**
    * @param config - Telnyx credentials and optional overrides. With
    *   `allowUnverifiedWebhooks: true` and no `publicKey`, the provider logs
-   *   one warning and accepts webhooks unverified. That is decided here,
+   *   one warning and permits unverified events outside gather completion. That is decided here,
    *   once: a later change to `config` does not open the webhook.
    */
   constructor(config: TelnyxVoiceProviderConfig) {

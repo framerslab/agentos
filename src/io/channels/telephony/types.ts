@@ -372,7 +372,6 @@ export interface NormalizedMediaStreamConnected extends NormalizedEventBase {
  * All three carriers have webhook and media-stream DTMF paths. A webhook
  * occurrence identity and a media-stream sequence belong to their own
  * delivery channels; hosts choose one input path for an IVR action.
- *
  */
 export interface NormalizedDtmfReceived extends NormalizedEventBase {
   kind: 'call-dtmf';

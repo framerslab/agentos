@@ -13,7 +13,6 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import { createLogger } from '../../../core/logging/loggerFactory.js';
 import type { IVoiceCallProvider, InitiateCallInput } from './IVoiceCallProvider.js';
 import type {
   CallDirection,
@@ -76,11 +75,9 @@ export interface CallManagerEvent {
 export type CallManagerEventHandler = (event: CallManagerEvent) => void | Promise<void>;
 
 function logCallDiagnostic(level: 'warn' | 'error', message: string): void {
-  try {
-    createLogger('CallManager')[level](message);
-  } catch {
-    // A host logger failure leaves callback processing and sibling handlers running.
-  }
+  void import('../../../core/logging/loggerFactory.js')
+    .then(({ createLogger }) => createLogger('CallManager')[level](message))
+    .catch(() => { /* A host logger failure must leave callback processing and sibling handlers running. */ });
 }
 
 function recordGatherResult(call: CallRecord, result: CallGatherResult): CallGatherResult {
