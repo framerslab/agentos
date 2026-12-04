@@ -55,6 +55,10 @@ Both entries also export `tagLanguageOf(text)`, which returns the detector's top
 
 `refusalOf(label, evidence)` and the `TagRefusal` type are available from both entries. Pass the source evidence with a proposed new label to check it against the sensitive-topic list and names in the evidence.
 
+### Vocabulary candidates
+
+Both entries export `extractTagCandidates(item, vocabulary, options?)` and its input, options, candidate and span types. It reads bounded prefixes of `text`, `title`, `headings` and `path` and returns existing vocabulary labels with the key, stem or one-edit match that found them. Each half-open span uses UTF-16 offsets into the NFC form of its named field. Use the complete body text when verifying a proposal's quote.
+
 ## Sources
 
 A source is an id unique in the collection (`session:<id>`, `document:<id>`), a kind, a tenant, the access groups that may see it, an optional folder, tags and title, metadata copied onto every passage, and its passages.
