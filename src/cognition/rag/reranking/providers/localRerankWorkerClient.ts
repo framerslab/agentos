@@ -42,16 +42,17 @@ export type LocalRerankWorkerMessage =
   | { kind: 'result'; id: number; value: LocalRerankWorkerScores }
   | { kind: 'error'; id: number };
 
-/** A failed worker load or exit. @internal */
+/** An unavailable worker, a failed model load or an unexpected worker exit. @internal */
 export class LocalRerankWorkerError extends Error {
-  constructor(readonly reason: 'load_failed' | 'worker_exit') {
-    super(reason === 'load_failed' ? 'Local cross-encoder worker could not load the model' : 'Local cross-encoder worker exited');
+  constructor(readonly reason: 'worker_unavailable' | 'load_failed' | 'worker_exit') {
+    super({
+      worker_unavailable: 'Local cross-encoder worker could not start',
+      load_failed: 'Local cross-encoder worker could not load the model',
+      worker_exit: 'Local cross-encoder worker exited',
+    }[reason]);
     this.name = 'LocalRerankWorkerError';
   }
 }
-
-/** The host cannot launch the worker entry. @internal */
-export class LocalRerankWorkerUnavailableError extends LocalRerankWorkerError {}
 
 /** A deadline or queue overflow on the local inference path. @internal */
 export function localRerankTimeout(): DOMException {
@@ -214,7 +215,7 @@ export class LocalRerankWorkerClient {
         : './localRerankWorker.js', url);
       const { stat } = await importOptional<typeof import('node:fs/promises')>('node:fs/promises');
       if (entry.protocol !== 'file:' || !(await stat(entry)).isFile()) {
-        throw new LocalRerankWorkerUnavailableError('load_failed');
+        throw new LocalRerankWorkerError('worker_unavailable');
       }
       const { fork } = await importOptional<typeof import('node:child_process')>('node:child_process');
       // A separate process also isolates native libraries already loaded by the host.
@@ -224,7 +225,7 @@ export class LocalRerankWorkerClient {
         stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
       });
     } catch {
-      throw new LocalRerankWorkerUnavailableError('load_failed');
+      throw new LocalRerankWorkerError('worker_unavailable');
     }
     this.worker = worker;
     return new Promise((resolve, reject) => {
@@ -246,7 +247,7 @@ export class LocalRerankWorkerClient {
       const died = (): void => {
         if (this.worker !== worker) return;
         const error = !ready && !worker.pid
-          ? new LocalRerankWorkerUnavailableError('load_failed')
+          ? new LocalRerankWorkerError('worker_unavailable')
           : new LocalRerankWorkerError(ready ? 'worker_exit' : 'load_failed');
         if (ready) this.fail(error);
         else reject(error);
