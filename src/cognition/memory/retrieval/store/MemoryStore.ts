@@ -2303,7 +2303,7 @@ export class MemoryStore {
         // filled by the sync below; an open fills one the sync left null.
         const tsv = dialect.name === 'postgres';
         const insertSql = dialect.insertOrReplace(
-          'memory_traces',
+          brain.tables.memory_traces,
           ['brain_id', 'id', 'type', 'scope', 'content', 'embedding', 'strength', 'created_at', 'last_accessed', 'retrieval_count', 'tags', 'emotions', 'metadata', 'deleted', 'scope_id', ...(tsv ? ['_tsv'] : [])],
           ['?', '?', '?', '?', '?', '?', '?', '?', '?', '?', '?', '?', '?', '0', '?', ...(tsv ? ['NULL'] : [])],
           'brain_id, id',
@@ -3791,7 +3791,8 @@ export class MemoryStore {
       await deleteTraceRows(brain, brain.brainId, rowIds);
       if (brain.features.dialect.name !== 'postgres') {
         try {
-          await brain.exec(brain.features.fts.rebuildCommand('memory_traces_fts'));
+          const rebuild = brain.fullTextRebuild();
+          await brain.run(rebuild.sql, rebuild.params);
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error);
           // A database the index was never created in has nothing to rebuild.

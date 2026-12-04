@@ -570,7 +570,7 @@ export class JsonImporter {
 
         const id = await this._resolveUniqueId(
           trx,
-          'memory_traces',
+          this.brain.tables.memory_traces,
           sourceId ?? `mt_${uuidv4()}`,
           'mt_',
         );
@@ -677,7 +677,7 @@ export class JsonImporter {
 
         const id = await this._resolveUniqueId(
           trx,
-          'knowledge_nodes',
+          this.brain.tables.knowledge_nodes,
           sourceId ?? `kn_${uuidv4()}`,
           'kn_',
         );
@@ -729,6 +729,7 @@ export class JsonImporter {
       this.brain.brainId,
       n.id,
       (traceId) => context.sourceTraceIds.has(traceId) && !context.filedTraceIds.has(traceId),
+      this.brain.tables,
       this.brain.tables,
     );
     if (take.action === 'skip') {
@@ -823,7 +824,7 @@ export class JsonImporter {
           brainId,
           await this._resolveUniqueId(
             trx,
-            'knowledge_edges',
+            this.brain.tables.knowledge_edges,
             e.id ?? `ke_${uuidv4()}`,
             'ke_',
           ),
