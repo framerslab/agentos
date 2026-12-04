@@ -945,13 +945,13 @@ export class LocalCrossEncoderReranker extends LocalCrossEncoderSession {
       if (!previous) this.current = next;
       try {
         const session = await next.session;
-        try {
-          if (session) await session.ready();
-          else await super.initialize(target);
-        } catch (error) {
-          if (!(error instanceof LocalRerankWorkerError) || error.reason !== 'worker_unavailable') throw error;
-          this.useHostProcess();
-          await super.initialize(target);
+        if (session) {
+          await session.ready().catch((error: unknown) => {
+            if (!(error instanceof LocalRerankWorkerError) || error.reason !== 'worker_unavailable') throw error;
+            return this.initializeInHost(target, true);
+          });
+        } else {
+          await this.initializeInHost(target);
         }
       } catch (error) {
         if (previous && next !== previous) void this.release(next);
@@ -984,7 +984,13 @@ export class LocalCrossEncoderReranker extends LocalCrossEncoderSession {
     const modelId = config.modelId || this.config.defaultModelId!;
     const current = this.current ??= this.lease(modelId);
     const session = await waitForLocalRerankSession(current.session, timeoutMs, config.signal);
-    if (!session) return super.rerank(input, config);
+    const scoreInHost = async (workerUnavailable = false): Promise<RerankerOutput> => {
+      await this.initializeInHost(current.modelId, workerUnavailable);
+      const output = await super.rerank(input, config);
+      if (output.diagnostics) output.diagnostics.latencyMs = Math.round(performance.now() - started);
+      return output;
+    };
+    if (!session) return scoreInHost();
     let result;
     try {
       result = await session.rerank(
@@ -995,8 +1001,7 @@ export class LocalCrossEncoderReranker extends LocalCrossEncoderSession {
       );
     } catch (error) {
       if (!(error instanceof LocalRerankWorkerError) || error.reason !== 'worker_unavailable') throw error;
-      this.useHostProcess();
-      return super.rerank(input, config);
+      return scoreInHost(true);
     }
     return {
       results: result.scores.map(({ index, relevanceScore }) => {
@@ -1037,9 +1042,11 @@ export class LocalCrossEncoderReranker extends LocalCrossEncoderSession {
     await (await lease.session)?.release();
   }
 
-  private useHostProcess(): void {
+  private async initializeInHost(modelId: string, workerUnavailable = false): Promise<void> {
+    // Keep any existing worker model available until the host model is loaded.
+    await super.initialize(modelId);
     this.fallback = true;
-    if (!warnedWorkerUnavailable) {
+    if (workerUnavailable && !warnedWorkerUnavailable) {
       warnedWorkerUnavailable = true;
       createLogger('rag.reranking.local').warn('Local reranker worker unavailable; scoring in the host process');
     }
@@ -1055,7 +1062,6 @@ export class LocalCrossEncoderReranker extends LocalCrossEncoderSession {
     const transformers = await importOptional(TRANSFORMERS).catch(() => importOptional(TRANSFORMERS_V2)).catch(() => undefined);
     if (transformers?.env?.useCustomCache === true) {
       // Cache objects and their methods belong to the host's runtime.
-      this.fallback = true;
       return undefined;
     }
     const cacheSettings: LocalRerankCacheSettings = {};
