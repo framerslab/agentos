@@ -1,4 +1,5 @@
 import { lazyProvider } from '../speech/lazyProviders.js';
+import { probeSpeechProvider } from '../speech/probe.js';
 import { defaultCapabilities, type HealthyProvider, type HealthCheckResult, type ProviderCapabilities } from './HealthyProvider.js';
 import type { ModuleImporter, VoiceProviderLoaderEntry } from './providerLoader.js';
 import type { IStreamingSTT, IStreamingTTS } from './types.js';
@@ -12,6 +13,13 @@ function lazyImplementation<Provider extends IStreamingSTT | IStreamingTTS>(
   const load = lazyProvider(async () => {
     let provider: Provider;
     try {
+      if (entry.peers?.length) {
+        const probe = await probeSpeechProvider({
+          id: entry.id, kind: entry.kind, label: entry.id, description: '',
+          local: entry.local, envVars: [], peers: entry.peers,
+        }, { importer });
+        if (!probe.usable) throw new Error('Voice provider dependency is unavailable');
+      }
       provider = entry.create(await entry.load(importer), options) as Provider;
       if (typeof provider?.startSession !== 'function') throw new TypeError('Streaming session factory required');
     } catch {
@@ -48,7 +56,7 @@ export function lazyStreamingSTT(
   const { load, current, metadata } = lazyImplementation<IStreamingSTT>(entry, options, importer);
   return {
     ...metadata,
-    get isStreaming() { return current()?.isStreaming ?? false; },
+    get isStreaming() { return current()?.isStreaming ?? entry.isStreaming ?? false; },
     async startSession(config) {
       return (await load()).startSession(config);
     },

@@ -35,6 +35,8 @@ export interface VoiceProviderLoaderEntry {
   providerId?: string;
   /** Default priority for a synchronous chain. */
   priority?: number;
+  /** Streaming behavior for synchronous STT inspection before the implementation loads. */
+  isStreaming?: boolean;
   /** Capabilities available before importing the provider. */
   capabilities?: Partial<ProviderCapabilities>;
   /** Whether the current platform can select this row as a local default. */
@@ -60,6 +62,7 @@ function coreEntry<Module, Options>(
     id,
     kind,
     ...metadata,
+    ...(kind === 'stt' ? { isStreaming: true } : {}),
     local: entry?.local === true,
     peers: entry?.peers,
     load: (importer) => importer ? importer(specifier) : load(),
