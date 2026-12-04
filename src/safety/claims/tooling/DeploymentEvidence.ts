@@ -11,6 +11,7 @@
 import { createPrivateKey, createPublicKey, sign, verify } from 'node:crypto';
 import { canonicalJson, digestOf } from '../digest';
 import type { EvidenceAdapter } from '../types';
+import { isObject, isReceipt, present, readEnvelope, utcTimeMs } from './ReceiptShape';
 
 /** What a promotion did to its pointer. */
 export type PromotionOutcome = 'advanced' | 'already_current' | 'superseded' | 'refused';
@@ -100,41 +101,31 @@ export function receiptDigest(receipt: Receipt): string {
   return digestOf(receipt);
 }
 
-const present = (value: unknown): value is string => typeof value === 'string' && value.trim().length > 0;
-const isDigest = (value: unknown): value is string => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
-const isObject = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
-const hasStrings = (record: Record<string, unknown>, fields: readonly string[]): boolean => fields.every((field) => present(record[field]));
+/** The chain a receipt belongs to: its schema and the pointer, service or running tuple it is about. */
+export interface ReceiptNamespace {
+  schema: ReceiptSchema;
+  name: string;
+}
 
-function isReceipt(value: unknown): value is Receipt {
-  if (!isObject(value) || !present(value.at) || !(value.previous === null || isDigest(value.previous))) return false;
-  switch (value.schema) {
+/**
+ * Names a receipt's chain: a promotion's pointer, a deployment's service, or for an activation the digest of its
+ * running tuple (commit, registry, ingress, configuration and deployment), which `verifiedActiveClaims` returns as
+ * `tupleDigest`.
+ */
+export function receiptNamespace(receipt: Receipt): ReceiptNamespace {
+  switch (receipt.schema) {
     case 'promotion/v1':
-      return hasStrings(value, ['repository', 'workflow', 'runId', 'targetSha', 'evidenceRunId', 'bundleDigest', 'pointer', 'artifactDigest'])
-        && typeof value.attempt === 'number' && Number.isSafeInteger(value.attempt) && value.attempt > 0
-        && isObject(value.upstream) && hasStrings(value.upstream, ['workflow', 'runId'])
-        && (value.pointerBefore === null || present(value.pointerBefore))
-        && (value.pointerAfter === null || present(value.pointerAfter))
-        && (value.outcome === 'advanced' || value.outcome === 'already_current' || value.outcome === 'superseded' || value.outcome === 'refused');
+      return { schema: receipt.schema, name: receipt.pointer };
     case 'deployment/v1':
-      return hasStrings(value, ['service', 'commit', 'executableDigest', 'configurationDigest', 'routeDigest', 'promotion', 'bundleDigest', 'evidenceRunId'])
-        && (value.processId === undefined || present(value.processId))
-        && (value.generation === undefined || present(value.generation))
-        && (value.outcome === 'deployed' || value.outcome === 'restored' || value.outcome === 'failed');
-    case 'activation/v1':
-      return hasStrings(value, ['bundle', 'commit', 'registryDigest', 'ingressDigest', 'configurationDigest', 'deployment'])
-        && Array.isArray(value.claimIds) && value.claimIds.length > 0 && value.claimIds.every(present)
-        && new Set(value.claimIds).size === value.claimIds.length;
-    default:
-      return false;
+      return { schema: receipt.schema, name: receipt.service };
+    case 'activation/v1': {
+      const { commit, registryDigest, ingressDigest, configurationDigest, deployment } = receipt;
+      return { schema: receipt.schema, name: digestOf({ commit, registryDigest, ingressDigest, configurationDigest, deployment }) };
+    }
   }
 }
 
-function timeMs(at: string): number {
-  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/.test(at)) return NaN;
-  const ms = Date.parse(at);
-  if (!Number.isFinite(ms) || new Date(ms).toISOString().slice(0, 19) !== at.slice(0, 19)) return NaN;
-  return ms;
-}
+const timeMs = utcTimeMs;
 
 function signingBytes(receipt: Receipt, keyId: string): Buffer {
   return Buffer.from(canonicalJson({ keyId, receipt }));
@@ -169,13 +160,8 @@ function pinnedKey(keys: ReceiptKeys, keyId: string, schema: ReceiptSchema): { p
 
 function verifyAndRead(value: unknown, keys: ReceiptKeys): CheckedReceipt {
   try {
-    // Consume the same plain data that was verified, even when the caller supplied getters.
-    const signed: unknown = JSON.parse(canonicalJson(value));
-    if (!isObject(signed) || Object.keys(signed).length !== 3 || !isReceipt(signed.receipt)
-      || !present(signed.keyId) || typeof signed.signature !== 'string' || signed.signature.length !== 88) {
-      return { ok: false, reason: 'invalid receipt envelope' };
-    }
-    if (!Number.isFinite(timeMs(signed.receipt.at))) return { ok: false, reason: 'receipt_time' };
+    const signed = readEnvelope(value);
+    if (typeof signed === 'string') return { ok: false, reason: signed };
     const pinned = pinnedKey(keys, signed.keyId, signed.receipt.schema);
     if (typeof pinned === 'string') return { ok: false, reason: pinned };
     const signature = Buffer.from(signed.signature, 'base64');
@@ -200,22 +186,28 @@ export function verifySignedReceipt(signed: unknown, keys: ReceiptKeys): { ok: t
   return checked.ok ? { ok: true, digest: checked.digest } : checked;
 }
 
-/** Orders a verified chain and requires a root, distinct instants and every predecessor. */
+/**
+ * Orders a verified chain by walking its predecessor links from the one root. Every receipt must be reached, and a
+ * receipt with two successors is a fork. The signed links fix the order, so the `at` times of two linked receipts
+ * may be equal or out of order, as a coarse or skewed clock writes them.
+ */
 export function orderedReceiptChain<R extends Receipt>(receipts: readonly SignedReceipt<R>[]): SignedReceipt<R>[] {
-  const entries = receipts.map((signed) => {
-    const at = timeMs(signed.receipt.at);
-    if (!Number.isFinite(at)) throw new Error('receipt_time');
-    return { signed, at };
-  }).sort((a, b) => a.at - b.at);
-  let previous: string | null = null;
-  let priorTime = -Infinity;
-  for (const { signed, at } of entries) {
-    if (at <= priorTime) throw new Error('receipt_order');
-    if (signed.receipt.previous !== previous) throw new Error('receipt_predecessor');
-    priorTime = at;
-    previous = receiptDigest(signed.receipt);
+  const successors = new Map<string | null, SignedReceipt<R>[]>();
+  for (const signed of receipts) {
+    if (!Number.isFinite(timeMs(signed.receipt.at))) throw new Error('receipt_time');
+    const siblings = successors.get(signed.receipt.previous) ?? [];
+    siblings.push(signed);
+    successors.set(signed.receipt.previous, siblings);
   }
-  return entries.map(({ signed }) => signed);
+  const chain: SignedReceipt<R>[] = [];
+  let previous: string | null = null;
+  for (let next = successors.get(previous); next !== undefined && chain.length < receipts.length; next = successors.get(previous)) {
+    if (next.length > 1) throw new Error('receipt_fork');
+    chain.push(next[0]);
+    previous = receiptDigest(next[0].receipt);
+  }
+  if (chain.length !== receipts.length) throw new Error('receipt_predecessor');
+  return chain;
 }
 
 /** Release identity measured by a service observer. */
@@ -319,8 +311,10 @@ export function matchDeploymentChain(input: ChainInput): ChainVerdict {
     if (latest.outcome === 'failed') return failed('the latest deployment failed');
     const followed = byDigest.get(latest.promotion);
     if (!followed || !activatesPointer(followed) || latest.commit !== followed.pointerAfter
-      || latest.bundleDigest !== followed.bundleDigest || latest.evidenceRunId !== followed.evidenceRunId
-      || timeMs(latest.at) < timeMs(followed.at)) return failed('the deployment does not match its promotion');
+      || latest.bundleDigest !== followed.bundleDigest || latest.evidenceRunId !== followed.evidenceRunId) {
+      // The deployment names its promotion's digest, so it was signed after it whatever the two clocks read.
+      return failed('the deployment does not match its promotion');
+    }
 
     const deployment = receiptDigest(latest);
     if (latest.outcome === 'restored') {
@@ -337,7 +331,7 @@ export function matchDeploymentChain(input: ChainInput): ChainVerdict {
       && followed.bundleDigest === effective.bundleDigest && followed.evidenceRunId === effective.evidenceRunId)) {
       return { kind: 'serving_target', promotion: receiptDigest(effective), deployment };
     }
-    if (timeMs(followed.at) > timeMs(effective.at)
+    if (promotions.indexOf(followed) > promotions.indexOf(effective)
       || (effective.outcome === 'superseded' && followed.pointerAfter === effective.pointerAfter)) {
       return { kind: 'superseded', newer: latest.promotion, deployment };
     }

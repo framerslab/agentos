@@ -17,5 +17,5 @@ export * from './PersistenceEvidence';
 export * from './AnalyticsTransportVerifier';
 export * from './DeploymentEvidence';
 export * from './EvidenceBundle';
-export { readReceiptInventory } from './ReceiptInventory';
+export { migrateFlatReceipts, readReceiptInventory, type ReceiptInventoryOptions } from './ReceiptInventory';
 export * from './DeploymentWitness';

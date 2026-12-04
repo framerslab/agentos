@@ -1,7 +1,7 @@
 import { generateKeyPairSync } from 'node:crypto';
 import { expect, it } from 'vitest';
 import { digestOf } from '../../digest';
-import { signReceipt, type ActivationReceipt } from '../DeploymentEvidence';
+import { receiptDigest, signReceipt, type ActivationReceipt } from '../DeploymentEvidence';
 import { intendedDeploymentProblems, verifiedActiveClaims, effectiveConfigurationDigest, type IntendedDeployment } from '../DeploymentWitness';
 const pair = generateKeyPairSync('ed25519');
 const keys = new Map([['one', pair.publicKey.export({ type: 'spki', format: 'pem' }).toString()]]);
@@ -30,4 +30,25 @@ it('hashes effective defaults and overrides canonically and binds the process ge
   expect(effectiveConfigurationDigest({ ...a, values: { ...values, hours: 3 } })).not.toBe(effectiveConfigurationDigest(a));
   expect(effectiveConfigurationDigest({ ...a, generation: 'two' })).toBe(effectiveConfigurationDigest(a));
   expect(() => effectiveConfigurationDigest({ ...a, processId: '' })).toThrow('configuration_identity');
+});
+it('counts a retried activation once and takes the claims from the newest activation of a chain', () => {
+  const first = signReceipt(receipt, 'one', priv);
+  const retry = signReceipt({ ...receipt, at: '2026-01-01T00:00:05Z' }, 'one', priv);
+  expect(verifiedActiveClaims([first, retry], keys, tuple)).toMatchObject({ claimIds: ['example.primary'], bundles: ['example'] });
+  const wide: ActivationReceipt = { ...receipt, bundle: 'b1', claimIds: ['c1', 'c2'] };
+  const narrow: ActivationReceipt = { ...receipt, bundle: 'b2', claimIds: ['c1'], at: '2026-01-02T00:00:00Z', previous: receiptDigest(wide) };
+  const chain = [signReceipt(wide, 'one', priv), signReceipt(narrow, 'one', priv)];
+  expect(verifiedActiveClaims(chain, keys, tuple)).toMatchObject({ claimIds: ['c1'], bundles: ['b2'] });
+  expect(verifiedActiveClaims([...chain].reverse(), keys, tuple)).toMatchObject({ claimIds: ['c1'], bundles: ['b2'] });
+  const sibling: ActivationReceipt = { ...narrow, bundle: 'b3', claimIds: ['c2'] };
+  expect(() => verifiedActiveClaims([...chain, signReceipt(sibling, 'one', priv)], keys, tuple)).toThrow('activation_chain');
+  const conflicting = signReceipt({ ...receipt, claimIds: ['other.primary'] }, 'one', priv);
+  expect(() => verifiedActiveClaims([first, conflicting], keys, tuple)).toThrow('activation_shape');
+});
+it('keeps an independent chain whose look-alike root has a successor', () => {
+  const r1: ActivationReceipt = { ...receipt, bundle: 'b1', claimIds: ['c1'], previous: 'e'.repeat(64) };
+  const r2: ActivationReceipt = { ...r1, previous: 'f'.repeat(64) };
+  const next: ActivationReceipt = { ...receipt, bundle: 'b2', claimIds: ['c2'], at: '2026-01-02T00:00:00Z', previous: receiptDigest(r1) };
+  const result = verifiedActiveClaims([r1, r2, next].map((r) => signReceipt(r, 'one', priv)), keys, tuple);
+  expect(result).toMatchObject({ claimIds: ['c1', 'c2'], bundles: ['b1', 'b2'] });
 });
