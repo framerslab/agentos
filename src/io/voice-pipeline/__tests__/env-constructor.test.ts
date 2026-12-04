@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest';
+import { EventEmitter } from 'node:events';
 import type { IncomingMessage } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import {
@@ -259,6 +260,29 @@ describe('OpenAI Realtime transcription in the voice bundle', () => {
 });
 
 describe('createSttChainFromEnv', () => {
+  it('returns a synchronous local chain and shares and retries the first provider load', async () => {
+    const sessions = [new EventEmitter(), new EventEmitter()].map((session) => Object.assign(session, { close: vi.fn() }));
+    const startSession = vi.fn().mockResolvedValueOnce(sessions[0]).mockResolvedValueOnce(sessions[1]);
+    const load = vi.fn().mockRejectedValueOnce(new Error('fixture load failed')).mockResolvedValue({});
+    const local = {
+      id: 'fixture-local-stt', kind: 'stt' as const, local: true, load,
+      create: vi.fn(() => ({ providerId: 'fixture-local-stt', isStreaming: false, startSession })),
+    };
+    const config = { env: {}, registry: new Map([[local.id, local]]) };
+
+    const { stt } = createSttChainFromEnv(config);
+    expect(stt.providers[0]?.providerId).toBe(local.id);
+    expect(load).not.toHaveBeenCalled();
+    await expect(stt.startSession()).rejects.toThrow();
+    expect(startSession).not.toHaveBeenCalled();
+
+    const opened = await Promise.all([stt.startSession(), stt.startSession()]);
+    expect(opened).toEqual(sessions);
+    expect(load).toHaveBeenCalledTimes(2);
+    expect(local.create).toHaveBeenCalledOnce();
+    for (const session of opened) await session.close();
+  });
+
   it('builds an STT chain with no TTS key', () => {
     const { stt } = createSttChainFromEnv({ env: { OPENAI_API_KEY: 'op' } });
     expect(stt.providers.map((p) => p.providerId)).toEqual(['openai-realtime-transcription']);

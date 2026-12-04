@@ -12,6 +12,32 @@ import type { SpeechToTextProvider, TextToSpeechProvider } from '../types.js';
  * for end-to-end speech workflows (transcribe, synthesize, VAD sessions).
  */
 describe('SpeechRuntime', () => {
+  it('loads an env-backed speech provider when a session first uses it', async () => {
+    const transcribe = vi.fn().mockResolvedValue({ text: 'fixture transcript', cost: 0 });
+    class FixtureWhisper {
+      readonly id = 'openai-whisper';
+      readonly transcribe = transcribe;
+      getProviderName(): string { return 'Fixture transcription'; }
+    }
+    const importer = vi.fn(async () => ({ OpenAIWhisperSpeechToTextProvider: FixtureWhisper }));
+    const config = { env: { OPENAI_API_KEY: 'fixture' }, importer };
+    // Keep the existing implementation offline until its eager constructor is replaced.
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ text: 'offline fixture' }), {
+      headers: { 'content-type': 'application/json' },
+    })));
+    try {
+      const runtime = new SpeechRuntime(config);
+      expect(runtime.getSTT()?.id).toBe('openai-whisper');
+      expect(importer).not.toHaveBeenCalled();
+      const session = runtime.createSession();
+      await expect(session.transcribeAudio(Buffer.from('fixture'))).resolves.toMatchObject({ text: 'fixture transcript' });
+      expect(importer).toHaveBeenCalledExactlyOnceWith('../hearing/providers/OpenAIWhisperSpeechToTextProvider.js');
+      expect(transcribe).toHaveBeenCalledOnce();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('should auto-register built-in and env-backed providers on construction', () => {
     const runtime = new SpeechRuntime({
       env: {
