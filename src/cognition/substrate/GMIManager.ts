@@ -766,6 +766,7 @@ export class GMIManager {
    *   With a learning layer a new GMI's learner session is bound under it; a caller that cannot resolve it before
    *   the GMI is acquired leaves it out, and the learner session is bound at the GMI's first prepared turn.
    * @param assertAcquisitionAllowed - Throws if the turn cannot change the session's GMI or conversation.
+   * @param onPersonaRefresh - Claims turn setup synchronously before the existing GMI is shut down.
    */
   public async getOrCreateGMIForSession(
     userId: string,
@@ -778,6 +779,7 @@ export class GMIManager {
     agencyOptions?: GMIAgencyContextOptions,
     turnOrganizationId?: string,
     assertAcquisitionAllowed?: () => void,
+    onPersonaRefresh?: () => void,
   ): Promise<{ gmi: IGMI; conversationContext: ConversationContext }> {
     this.ensureInitialized();
     // shutdown() waits for this call to settle; a GMI the call builds once
@@ -799,6 +801,7 @@ export class GMIManager {
         agencyOptions,
         turnOrganizationId,
         assertAcquisitionAllowed,
+        onPersonaRefresh,
       );
     } finally {
       this.creationsInFlight.delete(inFlight);
@@ -823,6 +826,7 @@ export class GMIManager {
     agencyOptions?: GMIAgencyContextOptions,
     turnOrganizationId?: string,
     assertAcquisitionAllowed?: () => void,
+    onPersonaRefresh?: () => void,
   ): Promise<{ gmi: IGMI; conversationContext: ConversationContext }> {
     // A seat's session serves its team alone, whatever persona the request names: reusing its GMI would run the
     // request on the team's tools, budget and working memory, and a persona refresh would shut the seat down mid-run.
@@ -884,6 +888,7 @@ export class GMIManager {
     let gmi: IGMI | undefined = gmiInstanceId ? this.activeGMIs.get(gmiInstanceId) : undefined;
 
     if (gmi && (gmi.getPersona().id !== requestedPersonaId || overlayChanged)) {
+      onPersonaRefresh?.();
       console.log(
         `GMIManager (ID: ${this.managerId}): Persona refresh requested for session ${sessionId} (base '${requestedPersonaId}', overlayChanged=${overlayChanged}). Recreating GMI.`,
       );

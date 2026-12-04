@@ -927,6 +927,7 @@ export interface AgentOSRuntimeSnapshot {
 export class AgentOS implements IAgentOS {
   private initialized: boolean = false;
   private readonly runningContinuations = new Map<string, Set<symbol>>();
+  private readonly personaRefreshes = new Set<string>();
   private config!: Readonly<AgentOSConfig>;
   private selfImprovementManager!: SelfImprovementSessionManager;
 
@@ -1464,6 +1465,7 @@ export class AgentOS implements IAgentOS {
         taskOutcomeTelemetryStore: this.config.taskOutcomeTelemetryStore,
         spendMeter: this.config.spendMeter?.meter,
         assertContinuationIdle: (conversationId) => this.assertContinuationIdle(conversationId),
+        holdPersonaRefresh: (conversationId) => this.holdPersonaRefresh(conversationId),
       };
       this.agentOSOrchestrator = new AgentOSOrchestrator();
       await this.agentOSOrchestrator.initialize(
@@ -2566,7 +2568,7 @@ export class AgentOS implements IAgentOS {
   private assertContinuationIdle(conversationId: string): void {
     if (this.runningContinuations.has(conversationId)) {
       throw new AgentOSServiceError(
-        'A tool-result continuation is running for this conversation. Retry once its stream ends.',
+        'A tool-result continuation is running for this conversation. Retry once its producer finishes.',
         GMIErrorCode.INVALID_STATE,
         undefined,
         'AgentOS.processRequest'
@@ -2574,8 +2576,28 @@ export class AgentOS implements IAgentOS {
     }
   }
 
-  /** Keeps this continuation's entry until its reader and producer have finished. */
+  /** Holds the conversation from the start of persona shutdown until turn setup finishes. */
+  private holdPersonaRefresh(conversationId: string): () => void {
+    this.assertContinuationIdle(conversationId);
+    this.assertPersonaRefreshIdle(conversationId);
+    this.personaRefreshes.add(conversationId);
+    return () => { this.personaRefreshes.delete(conversationId); };
+  }
+
+  private assertPersonaRefreshIdle(conversationId: string): void {
+    if (this.personaRefreshes.has(conversationId)) {
+      throw new AgentOSServiceError(
+        'A persona refresh is preparing a turn for this conversation. Retry after setup finishes.',
+        GMIErrorCode.INVALID_STATE,
+        undefined,
+        'AgentOS.processRequest'
+      );
+    }
+  }
+
+  /** Claims this conversation for the producer before its pause is taken. */
   private markContinuationRunning(conversationId: string): () => void {
+    this.assertPersonaRefreshIdle(conversationId);
     const token = Symbol();
     const active = this.runningContinuations.get(conversationId) ?? new Set<symbol>();
     active.add(token);
@@ -2644,7 +2666,7 @@ export class AgentOS implements IAgentOS {
         onContinuationTaken: (conversationId) => {
           releaseContinuation = this.markContinuationRunning(conversationId);
         },
-      });
+      }).finally(() => releaseContinuation?.());
 
       // Yield new chunks received by our bridge client on the same stream, through the same output guards a turn has
       const continuationKey = identity?.conversationId || identity?.sessionId || streamId;
@@ -2699,7 +2721,6 @@ export class AgentOS implements IAgentOS {
         }
       } finally {
         bridge.forceClose();
-        releaseContinuation?.();
       }
     }
   }
@@ -2886,6 +2907,7 @@ export class AgentOS implements IAgentOS {
     let streamIdToListen: StreamId | undefined;
     let registeredBridge = false;
     let releaseContinuation: (() => void) | undefined;
+    let producerCompletion: Promise<void> | undefined;
     const bridge = new AsyncStreamClientBridge(
       `client-resumeToolReq-${pendingRequest.conversationId}-${Date.now()}`
     );
@@ -2917,6 +2939,8 @@ export class AgentOS implements IAgentOS {
           },
         }
       );
+      producerCompletion = this.agentOSOrchestrator.waitForTurnCompletion(streamIdToListen)
+        .finally(() => releaseContinuation?.());
       await this.streamingManager.registerClient(streamIdToListen, bridge);
       registeredBridge = true;
 
@@ -2927,15 +2951,14 @@ export class AgentOS implements IAgentOS {
         onVerdict: (verdict) => this.onOutputVerdict(pendingRequest.conversationId, verdict),
       });
       for await (const chunk of guardedResume) {
+        const endsRead = isActionableToolCallRequestChunk(chunk) ||
+          (chunk.isFinal && chunk.type !== AgentOSResponseChunkType.ERROR);
+        if (endsRead) await producerCompletion;
         yield chunk;
-        if (isActionableToolCallRequestChunk(chunk)) {
-          break;
-        }
-        if (chunk.isFinal && chunk.type !== AgentOSResponseChunkType.ERROR) {
-          break;
-        }
+        if (endsRead) break;
       }
     } catch (error: unknown) {
+      if (!producerCompletion) releaseContinuation?.();
       // a resume of a pause the conversation no longer holds is refused before its stream is made, and keeps its code
       const refused = error instanceof GMIError && error.code === GMIErrorCode.INVALID_STATE;
       const serviceError = AgentOSServiceError.wrap(
@@ -2979,12 +3002,7 @@ export class AgentOS implements IAgentOS {
         }
       } finally {
         bridge.forceClose();
-        try {
-          // A reader can leave while the background resume still has conversation writes to make.
-          if (streamIdToListen) await this.agentOSOrchestrator.waitForTurnCompletion(streamIdToListen);
-        } finally {
-          releaseContinuation?.();
-        }
+        await producerCompletion;
       }
     }
   }
@@ -3122,6 +3140,7 @@ export class AgentOS implements IAgentOS {
       throw serviceError; // Re-throw to indicate shutdown was problematic.
     } finally {
       this.runningContinuations.clear();
+      this.personaRefreshes.clear();
       this.initialized = false; // Mark as uninitialized regardless of shutdown errors.
     }
   }
