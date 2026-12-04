@@ -141,7 +141,9 @@ export const AGENTOS_EVENTS = {
   'memory.wiki_config_refused': { code: { enum: ['WIKI_REQUIRED_VALUE', 'WIKI_RUNTIME_UNSUPPORTED'] } },
   // A wiki store refused construction. Only an ID collision includes the two Brain IDs, when they fit a log field.
   'memory.wiki_refused': { code: 'word', wikiBrainId: 'word', otherBrainId: 'word' },
+  // A wiki step failed and the work around it went on: part of the page catalog of a turn or a page-tool call could not be read (the turn goes on with the entries that could be, and never with another subject's), index.md could not be written at attach, or an operator row could not be parsed and was left out. The error's listed type and code; never a path, a page id or page text.
   'memory.wiki_step_skipped': { step: { enum: ['catalog', 'index', 'page_parse'] }, type: 'word', code: 'word' },
+  // A wiki-only turn's memory budget could not hold the whole page catalog: the number of whole entries left out. Written once a turn that leaves entries out.
   'memory.wiki_catalog_truncated': { count: 'int' },
   // A retention sweep ran over at least one subject with a period: the traces it deleted for good, the pages compiled from them that it deleted, and the subjects it removed from the registry because nothing of them was left.
   'memory.retention_swept': { traces: 'int', pages: 'int', scopes: 'int' },

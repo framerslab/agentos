@@ -306,6 +306,9 @@ refresh running at that moment can then read it half written. A symbolic link at
 leaves the link's target as it is. An `index.md` the wiki cannot read for any
 other reason is left as it is: the page write that would refresh it fails. A
 compile writes each subject's pages as rows of the store and refreshes no catalog.
+When `index.md` cannot be written as the agent starts, the start goes on and
+writes one `memory.wiki_step_skipped` log line with `step: 'index'` and the
+error's type and code.
 
 ## SOUL.md Format
 
