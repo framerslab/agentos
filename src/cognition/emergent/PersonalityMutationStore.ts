@@ -27,7 +27,6 @@ import { randomUUID } from 'node:crypto';
 import type { StorageAdapter } from '@framers/sql-storage-adapter';
 import { createLogger } from '../../core/logging/loggerFactory.js';
 import { initializeStorageTables } from '../../core/storage/tableInitialization.js';
-import { isMissingTableError } from '../memory/retrieval/store/missingTable.js';
 import type { IStorageAdapter } from './EmergentToolRegistry.js';
 
 type PersonalityStorageAdapter = Pick<StorageAdapter, 'run' | 'get' | 'all' | 'exec' | 'transaction'>;
@@ -229,17 +228,15 @@ export class PersonalityMutationStore {
     this.tables = personalityTableNames(options.tablePrefix ?? '');
   }
 
-  private async hasTable(table: string): Promise<boolean> {
-    if (!('kind' in this.db)) {
-      try {
-        const row = await this.db.get(`SELECT 1 AS present FROM (SELECT COUNT(*) FROM ${table} WHERE 1 = 0) AS marker`);
-        return row !== null && typeof row === 'object' && 'present' in row && row.present === 1;
-      } catch (error) {
-        if (isMissingTableError(error)) return false;
-        throw error;
-      }
-    }
-    if (String(this.db.kind).includes('postgres')) {
+  private async usesPostgresCatalog(): Promise<boolean> {
+    if ('kind' in this.db && typeof this.db.kind === 'string') return this.db.kind.includes('postgres');
+    // A numeric-to-integer cast rounds on PostgreSQL and truncates on SQLite. Both can run it in a transaction.
+    const row = await this.db.get('SELECT CAST(1.5 AS INTEGER) AS integer_cast');
+    return row !== null && typeof row === 'object' && 'integer_cast' in row && Number(row.integer_cast) === 2;
+  }
+
+  private async hasTable(table: string, postgres: boolean): Promise<boolean> {
+    if (postgres) {
       return Boolean(await this.db.get(
         "SELECT 1 FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = ? AND table_type = 'BASE TABLE'",
         [table],
@@ -248,8 +245,8 @@ export class PersonalityMutationStore {
     return Boolean(await this.db.get("SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = ? COLLATE NOCASE", [table]));
   }
 
-  private async hasTableFamily(names: ReturnType<typeof personalityTableNames>): Promise<boolean> {
-    return (await this.hasTable(names.mutations)) || (await this.hasTable(names.decayCycles));
+  private async hasTableFamily(names: ReturnType<typeof personalityTableNames>, postgres: boolean): Promise<boolean> {
+    return (await this.hasTable(names.mutations, postgres)) || (await this.hasTable(names.decayCycles, postgres));
   }
 
   // --------------------------------------------------------------------------
@@ -277,9 +274,10 @@ export class PersonalityMutationStore {
         if (this.requestedPrefix === undefined) {
           const prefixed = personalityTableNames('agentos_');
           const legacy = personalityTableNames('');
+          const postgres = await this.usesPostgresCatalog();
           const [hasPrefixed, hasLegacy] = await Promise.all([
-            this.hasTableFamily(prefixed),
-            this.hasTableFamily(legacy),
+            this.hasTableFamily(prefixed, postgres),
+            this.hasTableFamily(legacy, postgres),
           ]);
           if (hasPrefixed && hasLegacy) {
             throw new Error('Both prefixed and unprefixed personality mutation tables exist. Set tablePrefix explicitly.');

@@ -14,9 +14,13 @@ const mutation = {
 };
 
 async function exercisePrefixes(db: StorageAdapter): Promise<void> {
+  const kindless = { get: db.get.bind(db), all: db.all.bind(db), run: db.run.bind(db), exec: db.exec.bind(db), transaction: db.transaction.bind(db) };
   const explicitLegacy = new PersonalityMutationStore(db, { tablePrefix: '' });
   const legacyId = await explicitLegacy.record(mutation);
   expect((await new PersonalityMutationStore(db).loadForAgent('a1')).map(({ id }) => id)).toEqual([legacyId]);
+  await db.exec('CREATE VIEW agentos_personality_mutations AS SELECT * FROM personality_mutations');
+  expect((await new PersonalityMutationStore(kindless).loadForAgent('a1')).map(({ id }) => id)).toEqual([legacyId]);
+  await db.exec('DROP VIEW agentos_personality_mutations');
 
   const explicitPrefixed = new PersonalityMutationStore(db, { tablePrefix: 'agentos_' });
   const prefixedId = await explicitPrefixed.record(mutation);
@@ -28,7 +32,6 @@ async function exercisePrefixes(db: StorageAdapter): Promise<void> {
   expect(await explicitPrefixed.decayForAgent('a1', 0.1, cycle)).toMatchObject({ skipped: true });
   await db.exec('DROP TABLE personality_mutations; DROP TABLE personality_decay_cycles');
   expect((await new PersonalityMutationStore(db).loadForAgent('a1')).map(({ id }) => id)).toEqual([prefixedId]);
-  const kindless = { get: db.get.bind(db), all: db.all.bind(db), run: db.run.bind(db), exec: db.exec.bind(db), transaction: db.transaction.bind(db) };
   const fromJson = new PersonalityMutationStore(kindless, JSON.parse('{"tablePrefix":null}'));
   expect((await fromJson.loadForAgent('a1')).map(({ id }) => id)).toEqual([prefixedId]);
 
