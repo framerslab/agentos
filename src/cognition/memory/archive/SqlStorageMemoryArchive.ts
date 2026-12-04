@@ -18,9 +18,6 @@
  */
 
 import type { StorageAdapter, StorageFeatures } from '@framers/sql-storage-adapter';
-import { initializeStorageTables } from '../../../core/storage/tableInitialization.js';
-import { createLogger } from '../../../core/logging/loggerFactory.js';
-import { retryLostCreate } from '../retrieval/store/migrations/lost-create.js';
 import { sha256 } from '../core/util/crossPlatformCrypto.js';
 import type {
   IMemoryArchive,
@@ -34,25 +31,12 @@ import type {
 // DDL — exported for Brain to include in _initSchema()
 // ---------------------------------------------------------------------------
 
-/** Selects the physical names of the archive's tables. */
-export interface SqlStorageMemoryArchiveOptions {
-  /** Prefix shared by the trace archive and its access log. */
-  tablePrefix?: string;
-}
-
-function archiveTables(prefix: string) {
-  if (typeof prefix !== 'string' || (prefix !== '' && !/^[A-Za-z_][A-Za-z0-9_]{0,31}$/.test(prefix))) {
-    throw new Error('SqlStorageMemoryArchive tablePrefix must be an identifier prefix of at most 32 characters.');
-  }
-  return { traces: `${prefix.toLowerCase()}archived_traces`, access: `${prefix.toLowerCase()}archive_access_log` };
-}
-
-/** DDL for both archive tables and their indexes, under the given prefix. */
-export function archiveSchemaSql(prefix = '') {
-  const tables = archiveTables(prefix);
-  return [
-    `
-CREATE TABLE IF NOT EXISTS ${tables.traces} (
+/**
+ * DDL for the archived_traces table.
+ * @internal
+ */
+export const DDL_ARCHIVED_TRACES = `
+CREATE TABLE IF NOT EXISTS archived_traces (
   brain_id         TEXT    NOT NULL,
   trace_id         TEXT    NOT NULL,
   agent_id         TEXT    NOT NULL,
@@ -68,53 +52,62 @@ CREATE TABLE IF NOT EXISTS ${tables.traces} (
   byte_size        INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (brain_id, trace_id)
 );
-`,
-    `
-CREATE INDEX IF NOT EXISTS idx_${tables.traces}_brain_time
-  ON ${tables.traces} (brain_id, archived_at);
-`,
-    `
-CREATE INDEX IF NOT EXISTS idx_${tables.traces}_brain_reason
-  ON ${tables.traces} (brain_id, archive_reason);
-`,
-    `
-CREATE TABLE IF NOT EXISTS ${tables.access} (
+`;
+
+/**
+ * Index on agent_id + archived_at for retention sweeps.
+ * @internal
+ */
+export const DDL_ARCHIVED_TRACES_IDX_AGENT_TIME = `
+CREATE INDEX IF NOT EXISTS idx_archived_traces_brain_time
+  ON archived_traces (brain_id, archived_at);
+`;
+
+/**
+ * Index on archive_reason for analytics queries.
+ * @internal
+ */
+export const DDL_ARCHIVED_TRACES_IDX_REASON = `
+CREATE INDEX IF NOT EXISTS idx_archived_traces_brain_reason
+  ON archived_traces (brain_id, archive_reason);
+`;
+
+/**
+ * DDL for the archive_access_log table (rehydration tracking).
+ * @internal
+ */
+export const DDL_ARCHIVE_ACCESS_LOG = `
+CREATE TABLE IF NOT EXISTS archive_access_log (
   brain_id        TEXT    NOT NULL,
   trace_id        TEXT    NOT NULL,
   accessed_at     BIGINT NOT NULL,
   request_context TEXT,
   PRIMARY KEY (brain_id, trace_id, accessed_at)
 );
-`,
-    `
-CREATE INDEX IF NOT EXISTS idx_${prefix}archive_access_recency
-  ON ${tables.access} (brain_id, trace_id, accessed_at DESC);
-`,
-  ] as const;
-}
+`;
 
-/** The schema statements for the unprefixed portable format. */
-export const [
-  DDL_ARCHIVED_TRACES,
-  DDL_ARCHIVED_TRACES_IDX_AGENT_TIME,
-  DDL_ARCHIVED_TRACES_IDX_REASON,
-  DDL_ARCHIVE_ACCESS_LOG,
-  DDL_ARCHIVE_ACCESS_LOG_IDX,
-] = archiveSchemaSql();
+/**
+ * Index for recency queries on the access log.
+ * @internal
+ */
+export const DDL_ARCHIVE_ACCESS_LOG_IDX = `
+CREATE INDEX IF NOT EXISTS idx_archive_access_recency
+  ON archive_access_log (brain_id, trace_id, accessed_at DESC);
+`;
 
-/** Widens integer timestamp columns in archive tables made by older PostgreSQL versions of this store. */
-export async function widenArchiveTimestamps(adapter: StorageAdapter, prefix = ''): Promise<void> {
+/** Upgrades each legacy Postgres archive table in one rewrite, if it still has narrow timestamp columns. */
+async function widenArchiveTimestamps(adapter: StorageAdapter): Promise<void> {
   if (!adapter.kind.includes('postgres')) return;
-  const tables = archiveTables(prefix);
-  const narrow = await adapter.all<{ table_name: string; column_name: string }>(
+  const columns = await adapter.all<{ table_name: string; column_name: string }>(
     `SELECT table_name, column_name FROM information_schema.columns
      WHERE table_schema = current_schema() AND data_type = 'integer'
-       AND ((table_name = ? AND column_name IN ('created_at', 'archived_at'))
-         OR (table_name = ? AND column_name = 'accessed_at'))`,
-    [tables.traces.toLowerCase(), tables.access.toLowerCase()],
+       AND ((table_name = 'archived_traces' AND column_name IN ('created_at', 'archived_at'))
+         OR (table_name = 'archive_access_log' AND column_name = 'accessed_at'))`,
   );
-  for (const { table_name, column_name } of narrow) {
-    await adapter.exec(`ALTER TABLE ${table_name} ALTER COLUMN ${column_name} TYPE BIGINT`);
+  for (const table of ['archived_traces', 'archive_access_log']) {
+    const changes = columns.filter(({ table_name }) => table_name === table)
+      .map(({ column_name }) => `ALTER COLUMN ${column_name} TYPE BIGINT`);
+    if (changes.length > 0) await adapter.exec(`ALTER TABLE ${table} ${changes.join(', ')}`);
   }
 }
 
@@ -168,7 +161,6 @@ interface AccessLogRow {
  * ```
  */
 export class SqlStorageMemoryArchive implements IMemoryArchive {
-  private tables: ReturnType<typeof archiveTables>;
   /**
    * Create an archive backed by the given storage adapter.
    *
@@ -178,59 +170,24 @@ export class SqlStorageMemoryArchive implements IMemoryArchive {
    * @param brainId - Brain identifier scoping every archive query.
    *   When constructed via Brain, pass `brain.brainId`. For standalone
    *   archives, supply a stable identifier per archived dataset.
-   * @param options - Optional table prefix for a shared database.
    */
   constructor(
     private readonly adapter: StorageAdapter,
     private readonly features: StorageFeatures,
     private readonly brainId: string,
-    private readonly options: SqlStorageMemoryArchiveOptions = {},
-  ) {
-    this.tables = archiveTables(options.tablePrefix ?? '');
-  }
+  ) {}
 
   /**
    * Create the `archived_traces` and `archive_access_log` tables.
    * Uses `CREATE TABLE/INDEX IF NOT EXISTS` — safe to call repeatedly.
    */
   async initialize(): Promise<void> {
-    await initializeStorageTables(this.adapter, async () => {
-      let prefix = this.options.tablePrefix;
-      if (prefix == null) {
-        const prefixed = archiveTables('agentos_brain_');
-        const [hasPrefixed, hasLegacy] = await Promise.all([
-          this.hasTableFamily(prefixed),
-          this.hasTableFamily(archiveTables('')),
-        ]);
-        if (hasPrefixed && hasLegacy) throw new Error('Both prefixed and unprefixed archive tables exist. Set tablePrefix explicitly.');
-        prefix = hasPrefixed ? 'agentos_brain_' : '';
-        if (hasLegacy) {
-          createLogger('SqlStorageMemoryArchive').info('Using existing unprefixed archive tables.');
-        }
-      }
-      this.tables = archiveTables(prefix);
-      for (const statement of archiveSchemaSql(prefix)) {
-        await retryLostCreate(() => this.adapter.exec(statement));
-      }
-      await widenArchiveTimestamps(this.adapter, prefix);
-    });
-  }
-
-  private async hasTableFamily(tables: ReturnType<typeof archiveTables>): Promise<boolean> {
-    return (await this.hasArchiveTable(tables.traces)) || (await this.hasArchiveTable(tables.access));
-  }
-
-  private async hasArchiveTable(table: string): Promise<boolean> {
-    if (this.adapter.kind.includes('postgres')) {
-      return Boolean(await this.adapter.get(
-        "SELECT 1 FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = ? AND table_type = 'BASE TABLE'",
-        [table],
-      ));
-    }
-    return Boolean(await this.adapter.get(
-      "SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = ? COLLATE NOCASE",
-      [table],
-    ));
+    await this.adapter.exec(DDL_ARCHIVED_TRACES);
+    await this.adapter.exec(DDL_ARCHIVED_TRACES_IDX_AGENT_TIME);
+    await this.adapter.exec(DDL_ARCHIVED_TRACES_IDX_REASON);
+    await this.adapter.exec(DDL_ARCHIVE_ACCESS_LOG);
+    await this.adapter.exec(DDL_ARCHIVE_ACCESS_LOG_IDX);
+    await widenArchiveTimestamps(this.adapter);
   }
 
   /**
@@ -245,7 +202,7 @@ export class SqlStorageMemoryArchive implements IMemoryArchive {
   async store(trace: ArchivedTrace): Promise<ArchiveWriteResult> {
     // Idempotent: skip if already stored
     const existing = await this.adapter.get<{ trace_id: string }>(
-      `SELECT trace_id FROM ${this.tables.traces} WHERE brain_id = ? AND trace_id = ?`,
+      'SELECT trace_id FROM archived_traces WHERE brain_id = ? AND trace_id = ?',
       [this.brainId, trace.traceId],
     );
     if (existing) {
@@ -255,7 +212,7 @@ export class SqlStorageMemoryArchive implements IMemoryArchive {
     const byteSize = new TextEncoder().encode(trace.verbatimContent).byteLength;
 
     await this.adapter.run(
-      `INSERT INTO ${this.tables.traces}
+      `INSERT INTO archived_traces
         (brain_id, trace_id, agent_id, verbatim_content, content_hash, trace_type,
          emotional_context, entities, tags, created_at, archived_at,
          archive_reason, byte_size)
@@ -293,7 +250,7 @@ export class SqlStorageMemoryArchive implements IMemoryArchive {
    */
   async rehydrate(traceId: string, requestContext?: string): Promise<RehydratedTrace | null> {
     const row = await this.adapter.get<ArchivedTraceRow>(
-      `SELECT verbatim_content, content_hash, archived_at, archive_reason FROM ${this.tables.traces} WHERE brain_id = ? AND trace_id = ?`,
+      'SELECT verbatim_content, content_hash, archived_at, archive_reason FROM archived_traces WHERE brain_id = ? AND trace_id = ?',
       [this.brainId, traceId],
     );
     if (!row) return null;
@@ -304,9 +261,10 @@ export class SqlStorageMemoryArchive implements IMemoryArchive {
       return null;
     }
 
-    // Write access log entry for retention awareness
+    // Keep one access record per trace and millisecond without failing duplicate reads.
     await this.adapter.run(
-      `INSERT INTO ${this.tables.access} (brain_id, trace_id, accessed_at, request_context) VALUES (?, ?, ?, ?)`,
+      `INSERT INTO archive_access_log (brain_id, trace_id, accessed_at, request_context) VALUES (?, ?, ?, ?)
+       ON CONFLICT (brain_id, trace_id, accessed_at) DO NOTHING`,
       [this.brainId, traceId, Date.now(), requestContext ?? null],
     );
 
@@ -327,11 +285,11 @@ export class SqlStorageMemoryArchive implements IMemoryArchive {
    */
   async drop(traceId: string): Promise<void> {
     await this.adapter.run(
-      `DELETE FROM ${this.tables.traces} WHERE brain_id = ? AND trace_id = ?`,
+      'DELETE FROM archived_traces WHERE brain_id = ? AND trace_id = ?',
       [this.brainId, traceId],
     );
     await this.adapter.run(
-      `DELETE FROM ${this.tables.access} WHERE brain_id = ? AND trace_id = ?`,
+      'DELETE FROM archive_access_log WHERE brain_id = ? AND trace_id = ?',
       [this.brainId, traceId],
     );
   }
@@ -371,7 +329,7 @@ export class SqlStorageMemoryArchive implements IMemoryArchive {
       byte_size: number | string | bigint;
     }>(
       `SELECT trace_id, agent_id, archived_at, archive_reason, byte_size
-       FROM ${this.tables.traces} ${where}
+       FROM archived_traces ${where}
        ORDER BY archived_at ASC ${limit}`,
       params,
     );
@@ -393,7 +351,7 @@ export class SqlStorageMemoryArchive implements IMemoryArchive {
    */
   async lastAccessedAt(traceId: string): Promise<number | null> {
     const row = await this.adapter.get<AccessLogRow>(
-      `SELECT accessed_at FROM ${this.tables.access} WHERE brain_id = ? AND trace_id = ? ORDER BY accessed_at DESC LIMIT 1`,
+      'SELECT accessed_at FROM archive_access_log WHERE brain_id = ? AND trace_id = ? ORDER BY accessed_at DESC LIMIT 1',
       [this.brainId, traceId],
     );
     return row ? Number(row.accessed_at) : null;

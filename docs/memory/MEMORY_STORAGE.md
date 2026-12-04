@@ -105,7 +105,7 @@ The full DDL is in [`Brain.ts`](https://github.com/framerslab/agentos/blob/maste
 
 ### Archive tables
 
-`SqlStorageMemoryArchive(adapter, features, brainId, { tablePrefix })` uses one prefix for the trace archive and the access log. Omitting the option detects existing `agentos_brain_` archive tables and otherwise uses the unprefixed table names. Either archive table marks its family. If both families exist, pass an explicit prefix. Archives on the same adapter resolve and create their tables in order. The store accepts Unix milliseconds on SQLite and Postgres, widens existing Postgres timestamp columns to `BIGINT`, and returns timestamps as numbers.
+`SqlStorageMemoryArchive` stores creation and access times in Unix milliseconds on SQLite and Postgres and returns timestamps as numbers. Opening an archive with legacy Postgres `INTEGER` timestamp columns widens them to `BIGINT` in one rewrite per affected table. Postgres holds an exclusive table lock during that rewrite. Multiple reads of a trace in one millisecond share one access-log record.
 
 ---
 

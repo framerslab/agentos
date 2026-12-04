@@ -13,39 +13,10 @@ const postgresUrl = process.env.AGENTOS_TEST_POSTGRES_URL;
 
 async function roundTrip(db: StorageAdapter): Promise<void> {
   const features = createStorageFeatures(db);
-  const scoped = new SqlStorageMemoryArchive(db, features, 'archive-test', { tablePrefix: 'agentos_brain_' });
-  const implicit = new SqlStorageMemoryArchive(db, features, 'archive-test');
-  const exec = db.exec.bind(db);
-  let enter!: () => void;
-  let release!: () => void;
-  const entered = new Promise<void>((resolve) => { enter = resolve; });
-  const hold = new Promise<void>((resolve) => { release = resolve; });
-  const schema = vi.spyOn(db, 'exec').mockImplementationOnce(async (sql) => {
-    enter();
-    await hold;
-    await exec(sql);
-  });
-  const reads = vi.spyOn(db, 'get');
-  const creating = scoped.initialize();
-  await entered;
-  const readsBefore = reads.mock.calls.length;
-  const detecting = implicit.initialize();
-  await Promise.resolve();
-  const searchedBeforeCreation = reads.mock.calls.length !== readsBefore;
-  release();
-  try {
-    await Promise.all([creating, detecting]);
-    expect(searchedBeforeCreation).toBe(false);
-  } finally {
-    schema.mockRestore();
-    reads.mockRestore();
-  }
-
   await db.exec(DDL_ARCHIVED_TRACES.replaceAll('BIGINT', 'INTEGER'));
   await db.exec(DDL_ARCHIVE_ACCESS_LOG.replaceAll('BIGINT', 'INTEGER'));
 
-  const legacy = new SqlStorageMemoryArchive(db, features, 'archive-test', { tablePrefix: '' });
-  await legacy.initialize();
+  const archive = new SqlStorageMemoryArchive(db, features, 'archive-test');
   const verbatimContent = 'Archive fixture';
   const trace: ArchivedTrace = {
     traceId: 'trace-1',
@@ -60,26 +31,32 @@ async function roundTrip(db: StorageAdapter): Promise<void> {
     archivedAt: 1_760_000_001_000,
     archiveReason: 'temporal_gist',
   };
-  await legacy.store(trace);
-  expect(await legacy.list()).toMatchObject([{ traceId: trace.traceId, archivedAt: trace.archivedAt }]);
-  expect(await legacy.rehydrate(trace.traceId)).toMatchObject({ verbatimContent, archivedAt: trace.archivedAt });
-  expect(await legacy.lastAccessedAt(trace.traceId)).toBeGreaterThanOrEqual(trace.archivedAt);
-  expect(await scoped.list()).toEqual([]);
-  await scoped.store({ ...trace, traceId: 'scoped-trace' });
-  expect(await implicit.list()).toMatchObject([{ traceId: 'scoped-trace' }]);
-  expect(await scoped.list()).toMatchObject([{ traceId: 'scoped-trace' }]);
-  expect(await legacy.list()).toMatchObject([{ traceId: trace.traceId }]);
-  const detected = new SqlStorageMemoryArchive(db, features, 'archive-test');
-  await expect(detected.initialize()).rejects.toThrow('Set tablePrefix explicitly');
-  await db.exec('DROP TABLE archived_traces; DROP TABLE archive_access_log');
-  await detected.initialize();
-  expect(await detected.list()).toMatchObject([{ traceId: 'scoped-trace' }]);
+  await archive.store({ ...trace, traceId: 'legacy-trace', createdAt: 10, archivedAt: 20 });
+  await archive.initialize();
+  await archive.store(trace);
+  expect(await archive.list()).toMatchObject([
+    { traceId: 'legacy-trace', archivedAt: 20 },
+    { traceId: trace.traceId, archivedAt: trace.archivedAt },
+  ]);
 
-  await db.exec(DDL_ARCHIVE_ACCESS_LOG);
-  await expect(new SqlStorageMemoryArchive(db, features, 'archive-test').initialize()).rejects.toThrow('Set tablePrefix explicitly');
+  const accessedAt = trace.archivedAt + 1000;
+  const now = vi.spyOn(Date, 'now').mockReturnValue(accessedAt);
+  try {
+    const reads = await Promise.all([archive.rehydrate(trace.traceId), archive.rehydrate(trace.traceId)]);
+    expect(reads).toMatchObject([
+      { verbatimContent, archivedAt: trace.archivedAt },
+      { verbatimContent, archivedAt: trace.archivedAt },
+    ]);
+  } finally {
+    now.mockRestore();
+  }
+  expect(await archive.lastAccessedAt(trace.traceId)).toBe(accessedAt);
+  expect(await db.all('SELECT trace_id FROM archive_access_log')).toEqual([{ trace_id: trace.traceId }]);
+  await archive.initialize();
+  expect(await archive.list()).toHaveLength(2);
 }
 
-it('preserves archived and access times with legacy SQLite tables and isolates a prefixed archive', async () => {
+it('preserves legacy archives and coalesces simultaneous accesses on SQLite', async () => {
   const db = await resolveStorageAdapter({ filePath: ':memory:', priority: ['better-sqlite3'] });
   try {
     await roundTrip(db);
@@ -88,7 +65,7 @@ it('preserves archived and access times with legacy SQLite tables and isolates a
   }
 });
 
-it.skipIf(!postgresUrl)('preserves archived and access times with legacy integer Postgres columns and isolates a prefixed archive', async () => {
+it.skipIf(!postgresUrl)('widens populated Postgres archives and coalesces simultaneous accesses', async () => {
   const segment = `agentos_archive_${randomUUID().replaceAll('-', '').slice(0, 24)}`;
   const db = createPostgresAdapter({ connectionString: postgresUrl!, segment });
   const admin = createPostgresAdapter({ connectionString: postgresUrl! });
