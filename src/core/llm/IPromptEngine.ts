@@ -173,8 +173,9 @@ export interface PromptComponents {
   /**
    * The turn's cognitive memory block, set by the GMI: the text of the rendering the serving model's budget allows.
    * PromptEngine counts it into the prompt's tokens and never summarises or truncates it; when the prompt must be
-   * reduced, only `retrievedContext` is. The built-in chat templates send the block in a framed user message
-   * immediately before the current user message. Other templates receive it at the front of `retrievedContext`.
+   * reduced, only `retrievedContext` is. With `assembledMemoryContext` the built-in chat templates send the block in
+   * a framed user message immediately before the current user message. Other builds receive the block at the front
+   * of `retrievedContext`.
    * The GMI sets it only on an engine whose `acceptsMemoryContextText` is true; on any other it joins the block in
    * front of `retrievedContext`.
    */
@@ -182,7 +183,7 @@ export interface PromptComponents {
   /**
    * The host's note for this reply (`AgentOSInput.applicationNote`), set by the GMI on each request of the turn. The
    * templates send it first in the application note of the newest user message, before the other
-   * retrieved context, joined to them with `\n\n---\n\n`. PromptEngine counts it into the prompt's tokens with the
+   * retrieved context, joined to it with `\n\n---\n\n`. PromptEngine counts it into the prompt's tokens with the
    * user's message, never into the retrieved context's share, and never summarises, truncates or drops it. An engine
    * that does not read it sends no host note.
    */
@@ -199,7 +200,7 @@ export interface PromptComponents {
    * nothing.
    */
   reservedTokens?: number;
-  /** Assembled cognitive memory context (personality-affected, token-budgeted). Not read by PromptEngine: the GMI passes its text as `memoryContextText`. */
+  /** Assembled cognitive memory context (personality-affected, token-budgeted). The GMI passes its rendered text as `memoryContextText`. */
   assembledMemoryContext?: import('../../cognition/memory/core/types.js').AssembledMemoryContext;
   /** Task-specific data or parameters that need to be included in the prompt. */
   taskSpecificData?: Record<string, unknown>;

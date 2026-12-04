@@ -2661,7 +2661,12 @@ export class GMI implements IGMI {
           const longTermMemoryTokens = estimateMemoryTokens(injectedLongTermMemoryContext);
           if (assembledMemoryContext && this.memoryBridge) {
             const hop = resolution?.hop ?? 0;
-            const fixedParts = await this.fixedPromptPartsOf(promptComponents, modelTargetInfo, promptExecContext, hopReservedTokens);
+            const fixedParts = await this.fixedPromptPartsOf(
+              { ...promptComponents, assembledMemoryContext },
+              modelTargetInfo,
+              promptExecContext,
+              hopReservedTokens,
+            );
             const hopBudget = effectiveRecallBudget({
               totalTokens: this.memoryBridge.budgetTokens(),
               contextTokens: modelTargetInfo.optimalContextTokens || modelTargetInfo.maxContextTokens,

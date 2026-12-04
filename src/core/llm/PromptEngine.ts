@@ -498,7 +498,7 @@ export class PromptEngine implements IPromptEngine {
       const budgetStart = Date.now();
       this.startPerformanceTimer(timerIdBudget);
       const templateFn = this.config.availableTemplates[result.metadata.templateUsed];
-      const separateMemoryMessage = templateFn === this.chatTemplate;
+      const separateMemoryMessage = templateFn === this.chatTemplate && Boolean(augmentedComponents.assembledMemoryContext);
       const { optimizedComponents, modifications, contextTokens } = await this.applyTokenBudget(
         augmentedComponents,
         modelTargetInfo,
@@ -511,7 +511,7 @@ export class PromptEngine implements IPromptEngine {
       result.metadata.contextTokens = contextTokens;
       this.recordPerformanceTimer(timerIdBudget, Date.now() - budgetStart);
 
-      // Templates outside the built-in chat path receive the block through their retrieved-context input.
+      // Keep the retrieved-context contract for standalone prompt builds and custom templates.
       if (!separateMemoryMessage && optimizedComponents.memoryContextText) {
         const memory = optimizedComponents.memoryContextText;
         const other = optimizedComponents.retrievedContext;
@@ -685,13 +685,15 @@ export class PromptEngine implements IPromptEngine {
     executionContext?: Readonly<PromptExecutionContext>,
   ): Promise<number> {
     this.ensureInitialized();
+    const { assembledMemoryContext, ...fixedInput } = baseComponents;
     const components = this.augmentBaseComponents(
-      JSON.parse(JSON.stringify(baseComponents)) as PromptComponents,
+      JSON.parse(JSON.stringify(fixedInput)) as PromptComponents,
       executionContext ? await this.selectContextualElements(executionContext) : [],
       executionContext,
     );
     const templateName = modelTargetInfo.promptFormatType || this.config.defaultTemplateName;
-    const separateMemoryMessage = this.config.availableTemplates[templateName] === this.chatTemplate;
+    const separateMemoryMessage = this.config.availableTemplates[templateName] === this.chatTemplate &&
+      Boolean(assembledMemoryContext);
     const history = components.conversationHistory ?? [];
     let turnStart = this.turnStartOf(history, components.currentTurnMessageCount);
     if (turnStart >= history.length && history.length > 0 && !components.userInput) {
@@ -792,7 +794,7 @@ export class PromptEngine implements IPromptEngine {
     if (components.userInput) estimatedTokens += await this.estimateTokenCount(components.userInput, modelTargetInfo.modelId);
     if (components.conversationHistory) estimatedTokens += await this.calculateTokensForMessages(components.conversationHistory, modelTargetInfo.modelId, this.thinkingSentFor(components.conversationHistory, modelTargetInfo), this.toolCallsAsSent(modelTargetInfo.promptFormatType || this.config.defaultTemplateName, modelTargetInfo));
     const template = this.config.availableTemplates[modelTargetInfo.promptFormatType || this.config.defaultTemplateName];
-    const separateMemoryMessage = template === this.chatTemplate;
+    const separateMemoryMessage = template === this.chatTemplate && Boolean(components.assembledMemoryContext);
     // The host's note counts as it is sent, as the budget step counts it.
     const hostNote = hostNoteOf(components);
     if (hostNote) estimatedTokens += await this.estimateTokenCount(hostNoteAsSent(hostNote, components, separateMemoryMessage), modelTargetInfo.modelId);
@@ -1299,10 +1301,14 @@ export class PromptEngine implements IPromptEngine {
       }
     }
 
-    // The memory block counts against the rag share and is never reduced: what the share must lose comes from the
-    // other retrieved context alone.
-    const memoryTokens = optimized.memoryContextText
-      ? await this.estimateTokenCount(memoryTextAsSent(optimized.memoryContextText, optimized.retrievedContext, separateMemoryMessage), modelInfo.modelId)
+    // The retrieved-context share covers the block itself. A separate message's frame and overhead
+    // belong to the whole prompt budget, alongside the frame for any other retrieved text.
+    const memoryText = optimized.memoryContextText;
+    const memoryTokens = memoryText
+      ? await this.estimateTokenCount(
+          separateMemoryMessage ? memoryText : memoryTextAsSent(memoryText, optimized.retrievedContext, false),
+          modelInfo.modelId,
+        )
       : 0;
     let otherBefore = 0;
     let otherAfter = 0;
@@ -1382,15 +1388,7 @@ export class PromptEngine implements IPromptEngine {
       issues.push({ type: 'warning', code: 'TOKEN_BUDGET_EXCEEDED_POST_OPT', message: `Prompt still exceeds budget (${currentTokens}/${sentBudget}${reservedNote}) after initial optimizations. Quality may be affected.`});
     }
 
-    // Recall delivery reports the block itself. The message frame and overhead count against the prompt.
-    const deliveredMemoryTokens = separateMemoryMessage && optimized.memoryContextText
-      ? await this.estimateTokenCount(optimized.memoryContextText, modelInfo.modelId)
-      : memoryTokens;
-    return {
-      optimizedComponents: optimized,
-      modifications,
-      contextTokens: { memory: deliveredMemoryTokens, otherBefore, otherAfter },
-    };
+    return { optimizedComponents: optimized, modifications, contextTokens: { memory: memoryTokens, otherBefore, otherAfter } };
   }
 
   /**
