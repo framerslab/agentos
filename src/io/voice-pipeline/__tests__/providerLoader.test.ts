@@ -78,6 +78,21 @@ describe('catalogue streaming provider loader', () => {
     }
   });
 
+  it('names the required key and package for an unavailable pack', async () => {
+    const { resolveStreamingProvider } = await loader();
+    const packageName = '@framers/agentos-ext-streaming-stt-whisper';
+    await expect(resolveStreamingProvider('whisper-chunked', {}, { env: {} })).rejects.toMatchObject({
+      name: 'VoiceProviderUnavailableError',
+      tried: [{ id: 'whisper-chunked', reason: 'no-key' }],
+      install: ['OPENAI_API_KEY', packageName],
+    });
+    await expect(resolveStreamingProvider('whisper-chunked', { apiKey: 'fixture' }, { env: {} })).rejects.toMatchObject({
+      name: 'VoiceProviderUnavailableError',
+      tried: [{ id: 'whisper-chunked', reason: 'load-failed' }],
+      install: [packageName],
+    });
+  });
+
   it('selects a registered local fallback and reports the configured provider and reason', async () => {
     const { resolveStreamingProvider } = await loader();
     const local = localRow();
