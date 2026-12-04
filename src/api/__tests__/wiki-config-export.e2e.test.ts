@@ -154,6 +154,27 @@ describe('config export of a protected folder preset', () => {
     }
   });
 
+  it('exports the protections installed at construction after the caller edits its options', async () => {
+    const { options } = fixture();
+    const copy = await resolveStorageAdapter({ filePath: join(directory, 'mutable-copy.sqlite'), priority: ['better-sqlite3'], quiet: true });
+    adapters.push(copy);
+    const tombstoneCopy = { adapter: copy };
+    const preset: SouledAgentOptions = { ...options, tombstoneCopy, screen: async (text) => text };
+    const handle = await open(preset);
+
+    delete preset.screen;
+    Reflect.deleteProperty(tombstoneCopy, 'adapter');
+
+    for (const redactSecrets of [true, false]) {
+      for (const config of exportsOf(handle, redactSecrets).configs) {
+        expect(config).toMatchObject({
+          screen: marker('WikiScreen'),
+          tombstoneCopy: { adapter: marker('StorageAdapter') },
+        });
+      }
+    }
+  });
+
   it('rejects preset settings in the synchronous importer after all marked values are supplied', async () => {
     const { options, provider } = fixture();
     const handle = await open(options);
