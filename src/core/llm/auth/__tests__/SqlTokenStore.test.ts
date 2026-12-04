@@ -18,6 +18,7 @@ async function exercise(adapter: StorageAdapter) {
   try {
     await file.save('provider', token);
     const store = await createSqlTokenStore(adapter, config);
+    expect(await store.load('provider')).toBeNull();
     expect(await importFileTokens(dir, store)).toEqual({ imported: 1, skipped: 0 });
     expect(await importFileTokens(dir, store)).toEqual({ imported: 0, skipped: 1 });
 
@@ -44,6 +45,8 @@ async function exercise(adapter: StorageAdapter) {
     expect(await store.load('custom.provider')).toMatchObject({ refreshToken: token.refreshToken, metadata: token.metadata });
     expect(await store.load('custom_provider')).toBeNull();
     expect(await file.load('custom.provider')).toEqual(token);
+    await reopened.clear('custom.provider');
+    expect(await store.load('custom.provider')).toBeNull();
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

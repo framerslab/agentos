@@ -21,7 +21,18 @@ export async function createSqlTokenStore(adapter: StorageAdapter, options: SqlT
     throw new Error('a nonempty store namespace is required');
   }
   const values = await createSqlKeyValueStore(adapter, { table: options.table ?? 'agentos_oauth_tokens' });
-  return new SealedTokenStore(namespaced(values, `oauth/${encodeURIComponent(options.namespace)}/`), options.keys, options);
+  const scoped = namespaced(values, `oauth/${encodeURIComponent(options.namespace)}/`);
+  return new SealedTokenStore({
+    async get(key) {
+      return (await scoped.get<string>(key)) ?? null;
+    },
+    async set(key, value) {
+      await scoped.set(key, value);
+    },
+    async delete(key) {
+      await scoped.delete(key);
+    },
+  }, options.keys, options);
 }
 
 /**
