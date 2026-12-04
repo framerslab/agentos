@@ -35,7 +35,7 @@ import type {
 async function fixture(foreignOutput = false, media?: {
   transport: IStreamTransport;
   onGeneration?(generation: VoiceGeneration): void;
-}, observeRuntime?: (runtime: VoicePipelineOrchestrator, profile: CallPipelineProfile) => void) {
+}, observeRuntime?: (runtime: VoicePipelineOrchestrator, profile: CallPipelineProfile, startRecognition: () => Promise<ScopedStreamingSTTSession>) => void) {
   const initial: AudioIdentity = {
     scopeId: 'scope-a',
     callId: 'call-a',
@@ -106,9 +106,10 @@ async function fixture(foreignOutput = false, media?: {
     fenceInference: vi.fn(async () => {}),
   };
   const runtime = new VoicePipelineOrchestrator({ stt: 'fake', tts: 'fake' });
-  observeRuntime?.(runtime, profile);
+  const startRecognition = vi.fn(async () => stt);
+  observeRuntime?.(runtime, profile, startRecognition);
   const session = await runtime.startSession(media?.transport ?? transport, agent, {
-    streamingSTT: { providerId: 'fake', isStreaming: true, startSession: async () => stt },
+    streamingSTT: { providerId: 'fake', isStreaming: true, startSession: startRecognition },
     streamingTTS: {
       providerId: 'fake',
       startSession: async (config?: StreamingTTSConfig) => {
@@ -305,6 +306,31 @@ describe('call profile over room and carrier playback', () => {
         expect(startupEvents).toEqual(['transport', 'transport_failure']);
       }
     } finally { media.transport.close(); }
+  });
+
+  it('never opens recognition when a detector closes the call during carrier readiness', async () => {
+    const media = carrierCall('twilio');
+    let releaseFence!: () => void;
+    const fence = new Promise<void>((resolve) => { releaseFence = resolve; });
+    let failDetector!: () => void;
+    let startRecognition!: () => Promise<ScopedStreamingSTTSession>;
+    const closed = vi.fn();
+    try {
+      const opening = fixture(false, media, (runtime, profile, start) => {
+        runtime.on('close', closed);
+        profile.fenceInference = () => fence;
+        failDetector = () => profile.vadSession.emit('error', new Error('vad fixture failed'));
+        startRecognition = start;
+      });
+      const refused = expect(opening).rejects.toThrow('session closed during start');
+      failDetector();
+      expect(closed).toHaveBeenCalledOnce();
+      media.start();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(startRecognition).not.toHaveBeenCalled();
+      releaseFence();
+      await refused;
+    } finally { releaseFence(); media.transport.close(); }
   });
 
   it('refuses the legacy phone transport before opening scoped recognition', async () => {

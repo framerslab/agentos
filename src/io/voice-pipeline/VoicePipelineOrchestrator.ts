@@ -3019,6 +3019,10 @@ class CallPipelineRuntime extends EventEmitter implements VoicePipelineSession {
       await this.close('transport_failure');
       throw error;
     }
+    if (this.stopping) {
+      await this.close();
+      throw new Error('session closed during start');
+    }
     try {
       const stt = await this.sttProvider.startSession({ language: this.config.language, providerOptions: this.config.sttOptions, call: this.identity });
       this.watch(stt, 'stt');
