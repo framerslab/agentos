@@ -194,11 +194,10 @@ async function makeEndpoint(config: VoiceSessionConfig): Promise<ManualEndpointD
         const pack = await importer(specifier) as {
           createSemanticEndpointDetector(call: (prompt: string) => Promise<string>): IEndpointDetector;
         };
-        let endpoint: ManualEndpointDetector;
         let degraded = false;
-        const detector = pack.createSemanticEndpointDetector(async (prompt) => {
+        const endpoint: ManualEndpointDetector = new ManualEndpointDetector(pack.createSemanticEndpointDetector(async (prompt) => {
           try {
-            return await classify(prompt);
+            return await Promise.resolve().then(() => classify(prompt));
           } catch {
             if (!degraded) {
               degraded = true;
@@ -207,8 +206,7 @@ async function makeEndpoint(config: VoiceSessionConfig): Promise<ManualEndpointD
             }
             return 'INCOMPLETE';
           }
-        });
-        endpoint = new ManualEndpointDetector(detector);
+        }));
         return endpoint;
       }
     } catch {
