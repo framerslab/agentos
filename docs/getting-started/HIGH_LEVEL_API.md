@@ -1160,7 +1160,7 @@ Each refusal writes one `memory.recall.option_rejected` line before the throw.
 
 With GMI cognitive memory enabled, `agent.applyRecallConfig()` updates the manager shared by the agent's sessions, including open sessions. It accepts the same recall settings as at construction, including the [local inference options](../text/RERANKING.md#memory-rerank). Omitted fields keep their current values, and the layout stays fixed. An invalid update rejects with a `RecallOptionError`.
 
-Await the update before sending a turn that uses it. The call opens the memory manager if needed and waits for the configured reranker to finish loading or become unavailable. For example, given a GMI agent handle, an open session and a configured `localRerank` setting, enable reranking for a send and turn it off afterwards.
+Await the update before sending a turn that uses it. The call opens the memory manager if needed and waits for the configured reranker to finish loading or become unavailable. Replacing that reranker or closing the agent also settles the update while the model is still loading. For example, given a GMI agent handle, an open session and a configured `localRerank` setting, enable reranking for a send and turn it off afterwards.
 
 ```ts
 const applyRecallConfig = handle.applyRecallConfig;
