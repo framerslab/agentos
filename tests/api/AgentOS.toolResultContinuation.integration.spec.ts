@@ -2518,7 +2518,10 @@ describe('AgentOS tool-result continuations', () => {
     it.each([NOTES_PERSONA.id, TRAVEL_PERSONA.id])(
       'keeps the paused GMI and its conversation metadata when %s access resolves during a continuation',
       async (selectedPersonaId) => {
-        const rt = await sharedSessionRuntime({}, [REPLIES[0]!, { text: NOTES_REPLY }]);
+        const rt = await sharedSessionRuntime({ orchestratorConfig: { enableConversationalPersistence: false } }, [
+          REPLIES[0]!,
+          { text: NOTES_REPLY },
+        ]);
         const { request, saved } = await rt.pauseNotesTurn();
         const gmi = rt.manager.getGMIByInstanceId(saved.gmiInstanceId);
         expect(gmi).toBeDefined();
@@ -2531,6 +2534,12 @@ describe('AgentOS tool-result continuations', () => {
             return true;
           });
         const deactivation = vi.spyOn(rt.manager, 'deactivateGMIForSession');
+        const producer = operationBarrier();
+        const handleResults = GMI.prototype.handleToolResults;
+        vi.spyOn(GMI.prototype, 'handleToolResults').mockImplementationOnce(async function (this: GMI, ...args) {
+          await producer.wait();
+          return handleResults.apply(this, args);
+        });
         const next = collectWithin(rt.agentos.processRequest({
           userId: 'user-1',
           sessionId: 'session-shared',
@@ -2539,12 +2548,19 @@ describe('AgentOS tool-result continuations', () => {
           textInput: TRAVEL_QUESTION,
           options: { preferredModelId: 'a-different-model' },
         }), 'the turn waiting for persona access');
-        const continuing = rt.agentos.handleToolResults(request.streamId, [READ_RESULT]);
+        let continuing: Promise<AgentOSResponse[]> | undefined;
         try {
           await Promise.race([access.entered, next.then(() => {
             throw new Error('The turn ended before checking persona access.');
           })]);
-          expect((await continuing.next()).done).toBe(false);
+          const reading = collectWithin(
+            rt.agentos.handleToolResults(request.streamId, [READ_RESULT]),
+            'the continuation producing its reply',
+          );
+          continuing = reading;
+          await Promise.race([producer.entered, reading.then(() => {
+            throw new Error('The continuation ended before taking the tool results.');
+          })]);
 
           access.release();
           const refused = await next;
@@ -2555,8 +2571,15 @@ describe('AgentOS tool-result continuations', () => {
         } finally {
           access.release();
           await next.catch(() => undefined);
-          await continuing.return();
+          producer.release();
+          await continuing;
         }
+        const continued = await continuing;
+        expect(continued?.at(-1)).toMatchObject({
+          type: AgentOSResponseChunkType.FINAL_RESPONSE,
+          finalResponseText: NOTES_REPLY,
+          gmiInstanceId: saved.gmiInstanceId,
+        });
       },
     );
 
