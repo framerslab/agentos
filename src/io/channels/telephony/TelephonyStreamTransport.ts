@@ -437,7 +437,7 @@ export class TelephonyStreamTransport extends EventEmitter implements IPlaybackT
   private pending?: PendingCarrierPlayback;
   private sending = false;
   private clearing?: Promise<void>;
-  private readonly playing = new Set<Promise<void>>();
+  private readonly playing = new Map<Promise<void>, (clear: Promise<void>) => void>();
   /** Only the current generation's recent source-sample receipts are retained. */
   private readonly receipts = new Map<number, PlaybackReceipt>();
   private lastSequence = 0;
@@ -559,9 +559,16 @@ export class TelephonyStreamTransport extends EventEmitter implements IPlaybackT
     if (this.legacy) return this.legacy.sendAudio(chunk);
     const epoch = this.epoch;
     const work = this.sendCarrierAudio(chunk);
-    if (this.epoch === epoch) this.playing.add(work);
-    const finished = () => this.playing.delete(work);
-    void work.then(finished, finished);
+    if (this.epoch === epoch) {
+      let cleared!: (clear: Promise<void>) => void;
+      const drained = new Promise<void>((resolve, reject) => {
+        cleared = resolve;
+        void work.then(resolve, reject);
+      });
+      this.playing.set(drained, cleared);
+      const finished = () => this.playing.delete(drained);
+      void drained.then(finished, finished);
+    }
     return work;
   }
   private async sendCarrierAudio(chunk: EncodedAudioChunk): Promise<void> {
@@ -689,10 +696,12 @@ export class TelephonyStreamTransport extends EventEmitter implements IPlaybackT
     });
   }
 
-  /** Waits for every chunk admitted before this call, even while its mark is still being written. */
+  /** Waits for all admitted audio to play or be cleared, including audio admitted during the wait. */
   async waitForPlayout(signal?: AbortSignal): Promise<void> {
     if (this.legacy) throw new Error(CARRIER_MODE_REQUIRED);
-    await waitForCarrier(Promise.all(this.playing), signal);
+    do {
+      await waitForCarrier(Promise.all([...this.playing.keys(), this.clearing]), signal);
+    } while (this.playing.size || this.clearing);
   }
 
   private isFenced(generation: VoiceGeneration): boolean {
@@ -729,8 +738,6 @@ export class TelephonyStreamTransport extends EventEmitter implements IPlaybackT
     this.epoch += 1;
     if (generation && !this.isFenced(generation)) this.fencedGeneration = { ...generation };
     this.receipts.clear();
-    this.playing.clear();
-    this.discard(new Error('carrier playback cleared'));
     this.clearing = Promise.resolve().then(async () => {
       const clear = this.parser.formatClear!(sid);
       if (!clear) throw new Error('carrier clear unavailable');
@@ -739,6 +746,10 @@ export class TelephonyStreamTransport extends EventEmitter implements IPlaybackT
       this.fail(error instanceof Error ? error : new Error('carrier clear failed'));
       throw error;
     }).finally(() => { this.clearing = undefined; void this.writeQueued(); });
+    // The producer still sees a discarded send. Playout waits follow the result of the physical clear.
+    for (const cleared of this.playing.values()) cleared(this.clearing);
+    this.playing.clear();
+    this.discard(new Error('carrier playback cleared'));
     await this.clearing;
   }
   private fail(error: Error): void {

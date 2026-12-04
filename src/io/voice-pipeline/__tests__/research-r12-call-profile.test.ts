@@ -35,7 +35,7 @@ import type {
 async function fixture(foreignOutput = false, media?: {
   transport: IStreamTransport;
   onGeneration?(generation: VoiceGeneration): void;
-}) {
+}, observeRuntime?: (runtime: VoicePipelineOrchestrator, profile: CallPipelineProfile) => void) {
   const initial: AudioIdentity = {
     scopeId: 'scope-a',
     callId: 'call-a',
@@ -106,6 +106,7 @@ async function fixture(foreignOutput = false, media?: {
     fenceInference: vi.fn(async () => {}),
   };
   const runtime = new VoicePipelineOrchestrator({ stt: 'fake', tts: 'fake' });
+  observeRuntime?.(runtime, profile);
   const session = await runtime.startSession(media?.transport ?? transport, agent, {
     streamingSTT: { providerId: 'fake', isStreaming: true, startSession: async () => stt },
     streamingTTS: {
@@ -278,8 +279,14 @@ describe('call profile over room and carrier playback', () => {
     const media = carrierCall('twilio', () => authorized);
     const resolved = vi.fn();
     const rejected = vi.fn();
+    const startupEvents: string[] = [];
+    const onFailure = vi.fn();
     try {
-      const opening = fixture(false, media);
+      const opening = fixture(false, media, (runtime, profile) => {
+        profile.onFailure = onFailure;
+        runtime.on('session_error', ({ source }) => startupEvents.push(source));
+        runtime.on('close', ({ reason }) => startupEvents.push(reason));
+      });
       void opening.then(resolved, rejected);
       await new Promise<void>((resolve) => setImmediate(resolve));
       expect(resolved).not.toHaveBeenCalled();
@@ -288,9 +295,14 @@ describe('call profile over room and carrier playback', () => {
       if (authorized) {
         const f = await opening;
         expect(f.runtime.state).toBe('listening');
+        media.stop();
         await f.runtime.stopSession();
+        expect(onFailure).not.toHaveBeenCalled();
+        expect(startupEvents).toEqual(['transport_closed']);
       } else {
-        await expect(opening).rejects.toThrow();
+        await expect(opening).rejects.toThrow('carrier start refused');
+        expect(onFailure).toHaveBeenCalledExactlyOnceWith('transport_failure');
+        expect(startupEvents).toEqual(['transport', 'transport_failure']);
       }
     } finally { media.transport.close(); }
   });

@@ -2996,14 +2996,24 @@ class CallPipelineRuntime extends EventEmitter implements VoicePipelineSession {
   async start(): Promise<void> {
     this.watch(this.profile.vadSession, 'vad');
     this.watch(this.profile.audioEndpointDetector, 'endpoint');
-    this.transport.on('error', () => this.fail('transport_failure', 'transport'));
+    const playback = this.transport as IPlaybackTransport;
+    let ready = !playback.readyForPlayback;
+    let failedDuringReadiness = false;
+    this.transport.on('error', () => {
+      if (!ready) failedDuringReadiness = true;
+      else this.fail('transport_failure', 'transport');
+    });
     this.transport.on('close', () => {
+      // The readiness barrier reports startup failure before closing the call.
+      if (!ready) { failedDuringReadiness = true; return; }
       if (this.current === 'closed') return;
       if (this.profile.managerOwned) this.fail('transport_failure', 'transport');
       else void this.close('transport_closed').catch(() => this.profile.onFailure('cleanup_incomplete'));
     });
     try {
-      await (this.transport as IPlaybackTransport).readyForPlayback?.();
+      await playback.readyForPlayback?.();
+      if (failedDuringReadiness) throw new Error('transport closed during playback setup');
+      ready = true;
     } catch (error) {
       this.fail('transport_failure', 'transport');
       await this.close('transport_failure');

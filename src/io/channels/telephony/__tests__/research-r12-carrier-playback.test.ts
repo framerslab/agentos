@@ -129,10 +129,57 @@ describe('carrier playback and start authority', () => {
       const complete = vi.fn();
       const playing = transport.waitForPlayout!().then(complete);
       await acknowledge(ws, 1);
+      await settle();
       expect(complete).not.toHaveBeenCalled();
       await acknowledge(ws);
       await Promise.all([...producer, playing]);
       expect(complete).toHaveBeenCalledOnce();
+    } finally { transport.close(); }
+  });
+
+  it('waits for chunks admitted while a playout wait is pending', async () => {
+    const ws = new CarrierSocket();
+    const transport = new TelephonyStreamTransport(ws, new TwilioMediaStreamParser({ protocol: 'carrier' }), {
+      protocol: 'carrier', authorizeStart: () => true,
+    });
+    ws.emit('message', startFrame());
+    try {
+      const first = transport.sendAudio(speech(1000));
+      const complete = vi.fn();
+      const playing = transport.waitForPlayout().then(complete);
+      const second = transport.sendAudio(speech(2000));
+      await acknowledge(ws);
+      await first;
+      await settle();
+      expect(complete).not.toHaveBeenCalled();
+      await acknowledge(ws, 1);
+      await Promise.all([second, playing]);
+      expect(complete).toHaveBeenCalledOnce();
+    } finally { transport.close(); }
+  });
+
+  it.each([true, false])('uses the carrier clear result for playout waits (success: %s)', async (succeeds) => {
+    const ws = new CarrierSocket();
+    const transport = new TelephonyStreamTransport(ws, new TwilioMediaStreamParser({ protocol: 'carrier' }), {
+      protocol: 'carrier', authorizeStart: () => true,
+    });
+    ws.emit('message', startFrame());
+    try {
+      const audio = { ...audioChunk(), sequence: 1 };
+      const sent = expect(transport.sendAudio(audio)).rejects.toThrow('carrier playback cleared');
+      await vi.waitFor(() => expect(marks(ws.sent)).toHaveLength(1));
+      const settled = vi.fn();
+      const playing = transport.waitForPlayout().finally(settled);
+      const waiting = succeeds ? expect(playing).resolves.toBeUndefined() : expect(playing).rejects.toThrow('clear write failed');
+      let finishWrite: ((error?: Error) => void) | undefined;
+      ws.send = (_data, callback) => { finishWrite = callback; };
+      const clear = transport.clearPlayback(audio.generation!);
+      const clearing = succeeds ? expect(clear).resolves.toBeUndefined() : expect(clear).rejects.toThrow('clear write failed');
+      await sent;
+      await settle();
+      expect(settled).not.toHaveBeenCalled();
+      finishWrite?.(succeeds ? undefined : new Error('clear write failed'));
+      await Promise.all([clearing, waiting]);
     } finally { transport.close(); }
   });
 
