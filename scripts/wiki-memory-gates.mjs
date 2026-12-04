@@ -4,6 +4,7 @@
  * pass must run (.github/wiki-memory-gates.json). A proof is met only by a case titled for the pass's own backend,
  * `[B5 native] ...` (gateTitle in src/cognition/memory/suppression/__tests__/helpers/backendPass.ts), so a case that
  * also runs in another backend's job never meets that backend's proof.
+ * A pass the gate file does not name has no proofs to check, so the script exits 2 for it and never reports it green.
  *
  * Usage: node scripts/wiki-memory-gates.mjs <report.xml> <pass>
  */
@@ -15,7 +16,12 @@ if (!report || !pass) {
   process.exit(2);
 }
 const xml = readFileSync(report, 'utf8');
-const required = JSON.parse(readFileSync(new URL('../.github/wiki-memory-gates.json', import.meta.url), 'utf8'))[pass] ?? [];
+const gates = JSON.parse(readFileSync(new URL('../.github/wiki-memory-gates.json', import.meta.url), 'utf8'));
+if (!Object.hasOwn(gates, pass) || !Array.isArray(gates[pass])) {
+  console.error(`::error::wiki memory (${pass}): .github/wiki-memory-gates.json names no proofs for this pass`);
+  process.exit(2);
+}
+const required = gates[pass];
 const cases = [...xml.matchAll(/<testcase\b([^>]*?)(\/>|>([\s\S]*?)<\/testcase>)/g)].map((match) => ({
   name: (match[1].match(/\bname="([^"]*)"/) ?? [])[1] ?? '',
   skipped: /<skipped\b/.test(match[3] ?? ''),

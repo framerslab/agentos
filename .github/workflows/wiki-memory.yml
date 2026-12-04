@@ -33,6 +33,13 @@ jobs:
             echo "::error::the gate script accepted native cases for the sql.js pass"; exit 1
           fi
 
+      # A pass the gate file does not name has no proofs to check: the script must refuse it, never report it green.
+      - name: The gate script refuses a pass with no configured proofs
+        run: |
+          if node scripts/wiki-memory-gates.mjs scripts/fixtures/wiki-memory-gates/native-only.xml postgres; then
+            echo "::error::the gate script accepted a pass the gate file does not name"; exit 1
+          fi
+
       - name: Install PNPM
         uses: pnpm/action-setup@v6
         with:
