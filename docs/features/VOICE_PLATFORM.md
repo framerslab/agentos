@@ -36,6 +36,8 @@ The call profile requires awaited synthesis output. The playback queue counts de
 
 `LiveKitStreamTransport` keeps listen-only construction. Speaking construction explicitly supplies its outbound publisher, which owns one track, conversion and acknowledged native cleanup. In native playout, the default, the track acknowledges each chunk by playing it out, so a phone caller bridged by LiveKit SIP or a plain LiveKit page hears the call and a clear needs no answer; participant playout keeps the receipt protocol for a page that asks for it ([Speaking in the room](VOICE_PIPELINE.md#speaking-in-the-room)). Raw PCM16 and declared WAV PCM16 are accepted at the publishing boundary; unsupported compression is refused, not interpreted as samples.
 
+Direct Twilio, Telnyx and Plivo streams can run the call profile with `TelephonyStreamTransport` in carrier mode. An authorized start makes the stream ready. Echoed checkpoints acknowledge its sequenced PCM, and the transport clears pending audio by generation during interruption. See [Carrier protocol profile](TELEPHONY_PROVIDERS.md#carrier-protocol-profile).
+
 ## Money and cleanup
 
 The compound credit ledger in the safety runtime owns rate arithmetic, funding-lot allocation, customer and supplier holds, attempts, refunds and final settlement. Hosts provide immutable rates and policy. `ModelAttemptBudget` authorizes individual requests below routing and retry loops. Unknown final usage retains maximum liability until reconciliation; it is not zero usage.
