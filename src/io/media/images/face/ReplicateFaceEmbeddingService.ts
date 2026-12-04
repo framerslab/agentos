@@ -23,7 +23,7 @@ export interface ReplicateFaceEmbeddingConfig {
   apiKey: string;
   /** Override the Replicate API base URL (default: https://api.replicate.com/v1). */
   baseUrl?: string;
-  /** Override the InsightFace model version identifier. */
+  /** Override the Replicate model version identifier. */
   modelId?: string;
 }
 
@@ -40,7 +40,7 @@ interface ReplicatePrediction {
 }
 
 const DEFAULT_BASE_URL = 'https://api.replicate.com/v1';
-const DEFAULT_MODEL_ID = 'daanelson/insightface:da3ed9bc348e12dfe81e7cb3adcdee5a2ce23e2e854ec45e4109990f5132653b';
+const DEFAULT_MODEL_ID = '8ad7f30d9d568d40ba58be9970a9f453d05fd68d7d8e003d74bf11ebe6eee73f';
 const POLL_INTERVAL_MS = 1_500;
 const POLL_TIMEOUT_MS = 120_000;
 
@@ -81,10 +81,9 @@ export class ReplicateFaceEmbeddingService implements IFaceEmbeddingService {
   async extractEmbedding(imageUrl: string): Promise<FaceEmbedding> {
     const body = {
       version: this.modelId,
-      input: {
-        image: imageUrl,
-        return_embedding: true,
-      },
+      input: this.modelId === DEFAULT_MODEL_ID
+        ? { image: imageUrl }
+        : { image: imageUrl, return_embedding: true },
     };
 
     // Create prediction
@@ -99,13 +98,7 @@ export class ReplicateFaceEmbeddingService implements IFaceEmbeddingService {
     });
 
     if (!createResponse.ok) {
-      // Replicate pulled the public `daanelson/insightface` model —
-      // calls now 422 with "Invalid version or not permitted". Rather
-      // than throwing and blocking every downstream stage (expression
-      // sheet, full body), return a synthetic unit-vector embedding so
-      // the AvatarPipeline can proceed with reference-image-based
-      // generation. Drift detection becomes a no-op (all comparisons
-      // return similarity=1.0), but expressions still render.
+      // Let reference-image generation proceed when embeddings are unavailable.
       const errorText = await createResponse.text().catch(() => '');
       console.warn(
         `[face-embedding] Replicate ${createResponse.status} — returning synthetic embedding so pipeline proceeds. Body: ${errorText.slice(0, 160)}`,
@@ -207,12 +200,15 @@ export class ReplicateFaceEmbeddingService implements IFaceEmbeddingService {
   /**
    * Parse the Replicate InsightFace output into a {@link FaceEmbedding}.
    *
-   * InsightFace returns an array of detected faces. Each face object contains
-   * an `embedding` array and optionally a `bbox` array [x1, y1, x2, y2].
+   * The pinned model wraps detected faces in a JSON string. Custom models
+   * can return face objects directly. Each face contains an `embedding` array
+   * and optionally a `bbox` array [x1, y1, x2, y2].
    */
   private parseEmbeddingOutput(output: unknown): FaceEmbedding {
-    // The output is typically an array of face objects
-    const faces = Array.isArray(output) ? output : [output];
+    const faceOutput = typeof output === 'string'
+      ? (JSON.parse(output) as { faces?: unknown } | null)?.faces
+      : output;
+    const faces = Array.isArray(faceOutput) ? faceOutput : [faceOutput];
 
     if (faces.length === 0 || !faces[0]) {
       throw new Error('No face detected in the image.');
