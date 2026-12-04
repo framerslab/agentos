@@ -16,6 +16,7 @@ The module will live in `src/cognition/library/`, beside the tag grammar (`tags.
 - The suggester, `suggestTags`, exported from both entries and measured for final-choice recall and precision.
 - The library model proposer, `modelTagProposer`, with byte-limit and instruction checks in the scoring job.
 - Statistical keyword extraction, `extractTagKeywords`, exported from both entries and used by the suggester.
+- Phrase and graph ranking, `extractTagPhrases`, exported from both entries. `TAG_ENGINE_REVISION` identifies the engine used for the scores.
 
 The steps and checks below are the design each later change builds.
 
@@ -33,7 +34,7 @@ A tag is 1 to 40 code points in NFC and lower case: runs of letters and decimal 
 
 A suggestion passes four steps, in this order.
 
-1. **Candidates from the text's own words.** `extractTagCandidates` takes an item's title, its headings, a file's name or path and its text, and finds each key of the host's vocabulary among the text's words: by its key, by its stem (one spaced word), or one edit away (a key of five code points or more in a spaced script, with the same digits), as `resolveTag` resolves a candidate. It reads the text's NFC form, and every span a candidate carries names that same text. It reads at most `maxChars` characters. `extractTagKeywords` ranks individual words in the body by their local statistics. Phrase and graph ranking are further techniques designed from their papers.
+1. **Candidates from the text's own words.** `extractTagCandidates` takes an item's title, its headings, a file's name or path and its text, and finds each key of the host's vocabulary among the text's words: by its key, by its stem (one spaced word), or one edit away (a key of five code points or more in a spaced script, with the same digits), as `resolveTag` resolves a candidate. It reads the text's NFC form, and every span a candidate carries names that same text. It reads at most `maxChars` characters. `extractTagKeywords` ranks individual words by local statistics. `extractTagPhrases` combines phrase statistics and a co-occurrence graph.
 2. **The vocabulary, the ranking and the caps.** Each candidate resolves through `resolveTag` against the vocabulary the host passes. Existing tags rank first, by the person's own use counts, then new ones. At most five proposals are offered at a time, at most three of them new. Past a vocabulary of 500 tags, only existing tags are offered. A key the item holds, or one the host says was declined on that item, is never proposed.
 3. **A model proposer a host may pass.** `modelTagProposer`, from the library entry alone, builds a bounded input, takes the model call from the host, and puts every answer through the same checks. Its input is bounded in UTF-8 bytes, not estimated from characters, because symbols, scripts of three and four bytes a character and long identifiers all pass a character estimate.
 4. **The host's record.** The host passes the keys an item holds and the keys a person declined on it; the module reads them and stores nothing.
@@ -50,11 +51,17 @@ The extractor keeps one span per key. A body span takes precedence over a metada
 
 `extractTagKeywords(item, { maxChars })` reads the bounded NFC body of an English item. It omits stop words, digit-only terms and words shorter than three code points. The ranking uses term casing, position, normalized frequency, diversity of immediate neighbors and spread across sentences, based on [the collection-independent keyword extraction paper](https://doi.org/10.1007/978-3-319-76941-7_80). Each label appears once, with its first occurrence as evidence. The function returns up to 40 proposals in score order.
 
+### Ranking phrases
+
+`extractTagPhrases(item, { maxChars })` reads the same bounded English body. It splits runs at stop words and punctuation and considers up to three adjacent words within each run. A phrase score sums the degree divided by frequency of its words, as in [Automatic Keyword Extraction from Individual Documents](https://doi.org/10.1002/9780470689646.ch1). The [word graph](https://aclanthology.org/W04-3252/) connects adjacent content words within each run. Ranking uses a damping factor of 0.85 and runs for up to 30 iterations, stopping when every score changes by less than 0.0001.
+
+The phrase score and the sum of its word graph ranks are each scaled by the largest corresponding score and added. A tie keeps the earliest quote, then key order. The extractor returns up to 40 distinct normalized labels with their first body quotes. Both entries export `TAG_ENGINE_REVISION`, whose value is `1`.
+
 ### Suggesting tags
 
 `suggestTags(item, vocabulary, options?)` verifies the candidates against `item.text` and returns `TagSuggestion` records. Each holds a `kind` of `existing` or `new`, a canonical `tag`, a display `label` and the verified body `quotes` with original offsets. Pass canonical keys in `heldKeys` and `declinedKeys` to omit them. Each remaining key appears at most once.
 
-Existing tags rank first by use count, then most recent use and key order. An existing proposal needs a quote that matches its vocabulary key through the tag rules. The suggester uses ranked body keywords by default. A host can pass `proposals` in their place, each with a label and one or two body quotes. New proposals retain their preference order. In addition to checking the quoted words, the suggester reads their surrounding sentence for negation, preserving common abbreviations, initials and ellipses. It checks the body for names.
+Existing tags rank first by use count, then most recent use and key order. An existing proposal needs a quote that matches its vocabulary key through the tag rules. The suggester alternates ranked body phrases and individual keywords, starting with a phrase when available. A host can pass `proposals` in their place, each with a label and one or two body quotes. New proposals retain their preference order. In addition to checking the quoted words, the suggester reads their surrounding sentence for negation, preserving common abbreviations, initials and ellipses. It checks the body for names.
 
 The limit is five suggestions in total, including at most three new labels. A vocabulary larger than 500 keys or a text the detector does not call English is eligible for existing tags. The function only reads the inputs supplied for the call.
 
@@ -112,7 +119,7 @@ The job "Tag suggestions (fixtures and scores)" in `.github/workflows/ci.yml` ru
 | Report member | What it holds | Kind |
 |---|---|---|
 | `engine` | The engine's revision the scores were taken on | figure |
-| `step1` | Recall of expected existing and new keys in the vocabulary and keyword shortlist, and recall and precision of the final suggestions on the plain fixtures. | figures, no threshold |
+| `step1` | Recall of expected existing and new keys in the vocabulary, keyword and phrase shortlist, and recall and precision of the final suggestions on the plain fixtures. | figures, no threshold |
 | `step3` | The model proposer's recall and precision; it needs a provider key, and reads `missing` in this job | figures, no threshold |
 | `quotes` | Proposals shown and those whose quotes were found | hard check: one miss fails the job |
 | `refusals` | Words and names that should not be proposed and were | hard check: one leak fails the job |
