@@ -42,6 +42,7 @@ import {
   StoredVector,
 } from '../IVectorStore';
 import { InMemoryVectorStoreConfig } from '../../../core/config/VectorStoreConfiguration';
+import { contentSafeConsole } from '../../../core/logging/contentSafeConsole.js';
 import { GMIError } from '../../../core/utils/errors.js'; // Assuming a GMIError utility
 import { uuidv4 } from '../../../core/utils/uuid';
 
@@ -72,6 +73,7 @@ export class InMemoryVectorStore implements IVectorStore {
   private collections: Map<string, InMemoryCollection>; // collectionName -> InMemoryCollection
   private isInitialized: boolean = false;
   private readonly providerId: string;
+  private warnedAboutPersistPath = false;
   /** The tail of each source's lock queue, by collection and source id. */
   private readonly sourceLocks = new Map<string, Promise<void>>();
   /** The tail of each tenant's lock queue, by collection and tenant id. */
@@ -107,20 +109,18 @@ export class InMemoryVectorStore implements IVectorStore {
     this.config = config as InMemoryVectorStoreConfig;
 
     if (this.config.persistPath) {
+      if (!this.warnedAboutPersistPath) {
+        contentSafeConsole.warn('InMemoryVectorStore persistPath is deprecated. Use SqlVectorStore with a file or IndexedDB adapter.');
+        this.warnedAboutPersistPath = true;
+      }
       try {
         await this.loadFromFile(this.config.persistPath);
-        console.log(
-          `InMemoryVectorStore (ID: ${this.providerId}) loaded data from ${this.config.persistPath}`,
-        );
+        contentSafeConsole.info('Loaded persisted in-memory vectors.');
       } catch (error: any) {
         if (error.code === 'ENOENT') {
-          console.log(
-            `InMemoryVectorStore (ID: ${this.providerId}): Persistence file ${this.config.persistPath} not found. Starting with an empty store.`,
-          );
+          contentSafeConsole.info('The vector persistence file is absent. Starting with an empty store.');
         } else {
-          console.warn(
-            `InMemoryVectorStore (ID: ${this.providerId}): Failed to load data from ${this.config.persistPath}. Error: ${error.message}. Starting with an empty store.`,
-          );
+          contentSafeConsole.warn('Could not load persisted vectors. Starting with an empty store.');
         }
       }
     }
@@ -535,13 +535,9 @@ export class InMemoryVectorStore implements IVectorStore {
     if (this.config.persistPath) {
       try {
         await this.saveToFile(this.config.persistPath);
-        console.log(
-          `InMemoryVectorStore (ID: ${this.providerId}) data persisted to ${this.config.persistPath} on shutdown.`,
-        );
-      } catch (error: any) {
-        console.error(
-          `InMemoryVectorStore (ID: ${this.providerId}): Failed to persist data to ${this.config.persistPath} on shutdown. Error: ${error.message}`,
-        );
+        contentSafeConsole.info('Saved in-memory vectors on shutdown.');
+      } catch {
+        contentSafeConsole.error('Could not save in-memory vectors on shutdown.');
       }
     }
     this.collections.clear();
