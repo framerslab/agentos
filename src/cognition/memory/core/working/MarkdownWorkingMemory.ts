@@ -108,7 +108,7 @@ export class MarkdownWorkingMemory<Backend extends string | KeyValueStore = stri
 
   /** Copies a Markdown file into working memory, applying the normal token limit. */
   async importMarkdown(filePath: string): Promise<WriteResult> {
-    return this.write(await readFile(filePath, 'utf8'));
+    return Promise.resolve<WriteResult>(this.write(await readFile(filePath, 'utf8')));
   }
 
   /** Writes a copy of the current Markdown to a new file. */
