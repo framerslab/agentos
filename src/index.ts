@@ -208,7 +208,14 @@ export type {
 } from './cognition/memory/io/tools/ReadMemoryPageTool.js';
 // The forgotten-user ledger: who a store was told to forget, kept as hashes, with a copy outside the store
 export { ForgottenLedger, ForgottenLedgerError, openForgottenCopy, guardMemoryProvider } from './cognition/memory/suppression/index.js';
-export type { ForgottenLedgerOptions, SuppressionSubject, TombstoneKey } from './cognition/memory/suppression/index.js';
+export type {
+  BorrowedForgottenCopy,
+  ForgottenCopyInput,
+  ForgottenLedgerOptions,
+  OwnedForgottenCopy,
+  SuppressionSubject,
+  TombstoneKey,
+} from './cognition/memory/suppression/index.js';
 // One person's memory deleted for good, with a report of every store reached and not reached
 export { forgetUserMemory, reapplyTombstones } from './cognition/memory/io/forgetUserMemory.js';
 export { sweepRetention } from './cognition/memory/io/retentionSweep.js';

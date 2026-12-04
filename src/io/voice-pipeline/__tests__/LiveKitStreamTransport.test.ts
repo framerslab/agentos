@@ -12,7 +12,7 @@
 
 import { EventEmitter } from 'node:events';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { LiveKitStreamTransport, type LiveKitStreamTransportOptions } from '../LiveKitStreamTransport.js';
+import { LiveKitStreamTransport, type LiveKitStreamTransportOptions } from '../livekit.js';
 import { VoicePipelineOrchestrator, type CallPipelineProfile } from '../VoicePipelineOrchestrator.js';
 import { SoftFadeBargeinHandler } from '../SoftFadeBargeinHandler.js';
 import type {

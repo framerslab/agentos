@@ -425,14 +425,14 @@ async function sqliteCoordinationIdentity(
 export async function sqliteResourceIdentity(
   adapter: StorageAdapter,
   dbPath: string,
-): Promise<{ key: string; file: string } | null> {
+): Promise<{ file: string; uriParameters: string } | null> {
   if (adapter.kind !== 'better-sqlite3' && adapter.kind !== 'sqljs') return null;
   if (adapter.kind === 'sqljs' && (dbPath === ':memory:' || dbPath.startsWith('file::memory:'))) return null;
   const opened = await inspectSqliteOpenedResource(adapter, dbPath);
   if (opened.isUriMemory || !opened.identityKnown || opened.filename === '') return null;
   const resourcePath = opened.filename ?? dbPath;
   const file = await fs.realpath(resourcePath).catch(() => path.resolve(resourcePath));
-  return { file, key: JSON.stringify(['sqlite-resource', adapter.kind, file, opened.uriParameters]) };
+  return { file, uriParameters: opened.uriParameters };
 }
 
 async function inspectSqliteOpenedResource(

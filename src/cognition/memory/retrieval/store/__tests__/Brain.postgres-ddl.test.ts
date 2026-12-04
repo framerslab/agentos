@@ -52,7 +52,7 @@ describe('Brain Postgres schema initialization', () => {
   it('emits Postgres-compatible DDL for fresh brain schemas', async () => {
     const adapter = new RecordingPostgresAdapter();
 
-    await Brain.openWithAdapter(adapter, { brainId: 'pg-brain' });
+    await Brain.openWithAdapter(adapter, { brainId: 'pg-brain', tablePrefix: '' });
 
     const ddl = adapter.execStatements.join('\n');
     expect(ddl).not.toContain('AUTOINCREMENT');
