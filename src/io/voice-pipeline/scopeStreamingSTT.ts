@@ -63,7 +63,12 @@ class ScopedRecognition extends EventEmitter implements ScopedStreamingSTTSessio
   }
 
   private attach(native: StreamingSTTSession, identity: AudioIdentity): void {
-    const transcript = (event: TranscriptEvent) => { if (this.active === entry) this.emit('transcript', { ...event, ...identity }); };
+    const transcript = (event: TranscriptEvent & Partial<AudioIdentity>): void => {
+      if (this.active !== entry || (event.scopeId !== undefined && event.scopeId !== identity.scopeId) ||
+        (event.callId !== undefined && event.callId !== identity.callId) || (event.turnId !== undefined && event.turnId !== identity.turnId) ||
+        (event.generation !== undefined && !sameVoiceGeneration(event.generation, identity.generation))) return;
+      this.emit('transcript', { ...event, ...identity });
+    };
     const error = () => { if (this.active === entry && this.listenerCount('error')) this.emit('error', new Error('recognition failed')); };
     const close = () => {
       if (this.active !== entry || entry.ended) return;

@@ -29,6 +29,7 @@ describe('call-profile parts', () => {
     try {
       await recognizer.pushAudioScoped(frame(first, 1, 0));
       opened[0]!.emit('transcript', { text: 'initial', isFinal: true });
+      opened[0]!.emit('transcript', { text: 'foreign', isFinal: true, scopeId: 'foreign' });
       await recognizer.reset(second);
       opened[0]!.emit('transcript', { text: 'late', isFinal: true });
       await recognizer.pushAudioScoped(frame(second, 2, 0));
@@ -39,6 +40,21 @@ describe('call-profile parts', () => {
         ['initial', first.turnId, first.generation], ['current', second.turnId, second.generation],
       ]);
     } finally { recognizer.close(); }
+  });
+
+  it('rejects audio carrying a different call scope before invoking the sink', async () => {
+    const native = Object.assign(new EventEmitter(), {
+      pushTokens() { native.emit('audio', { format: 'pcm', scopeId: 'foreign', audio: Buffer.alloc(640), sampleRate: 16000 }); },
+      flush: async () => {}, cancel() {}, close() {},
+    });
+    const provider = pullStreamingTTS({ providerId: 'fixture', startSession: async () => native });
+    const session = await provider.startSession({ call: { ...first, requestId: 'request' } });
+    const sink = vi.fn(async () => {});
+    session.setAudioSink(sink);
+    try {
+      await expect(session.writeTokens('hello')).rejects.toThrow('synthesis failed');
+      expect(sink).not.toHaveBeenCalled();
+    } finally { session.close(); }
   });
 
   it.each(['completed', 'cancelled'] as const)('emits final %s usage from admitted text and generated samples', async (status) => {

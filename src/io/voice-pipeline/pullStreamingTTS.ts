@@ -1,7 +1,7 @@
 import { EventEmitter } from 'node:events';
 import { readWavPcm } from '../hearing/pieces/wav.js';
 import {
-  copyAudioIdentity, type AudioIdentity, type EncodedAudioChunk, type IStreamingTTS,
+  copyAudioIdentity, sameVoiceGeneration, type AudioIdentity, type EncodedAudioChunk, type IStreamingTTS,
   type StreamingTTSConfig, type StreamingTTSSession, type StreamingTTSUsageEvent,
 } from './types.js';
 
@@ -106,6 +106,11 @@ class PullSynthesis extends EventEmitter implements PullStreamingTTSSession {
 
   private async admit(chunk: EncodedAudioChunk): Promise<void> {
     if (this.status !== 'running') return;
+    if ((chunk.scopeId !== undefined && chunk.scopeId !== this.call.scopeId) || (chunk.callId !== undefined && chunk.callId !== this.call.callId) ||
+      (chunk.generation !== undefined && !sameVoiceGeneration(chunk.generation, this.call.generation))) {
+      this.fail();
+      throw new Error('foreign synthesis audio');
+    }
     if (chunk.format !== 'pcm' || chunk.audio.byteLength > 768000) throw new Error('invalid synthesis audio');
     let { audio, sampleRate } = chunk;
     if (chunk.container === 'wav') {
