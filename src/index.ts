@@ -615,6 +615,8 @@ export type { TaskType, ModelOption } from './api/model.js';
 export { adaptTools, adaptToolsToMap, mergeAdaptableTools } from './api/runtime/toolAdapter.js';
 export type { AdaptableToolInput, ToolDefinitionMap } from './api/runtime/toolAdapter.js';
 export {
+  SqlUsageLedger,
+  importUsageLedgerJsonl,
   getDefaultAgentOSUsageLedgerPath,
   resolveAgentOSUsageLedgerPath,
   readRecordedAgentOSUsageEvents,

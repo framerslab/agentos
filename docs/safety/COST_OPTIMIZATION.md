@@ -36,7 +36,15 @@ console.log(await assistant.usage()); // every call this agent made
 // { promptTokens, completionTokens, totalTokens, costUSD, calls }
 ```
 
-These totals live in process memory. To keep them across restarts, turn on the usage ledger, an append-only JSONL file:
+To keep usage events across restarts, pass a `SqlUsageLedger` over a SQLite or PostgreSQL adapter to `usageLedger: { ledger }`. Agent and session totals read their events from the ledger. Each independent usage history has its own SQLite database or PostgreSQL schema.
+
+```typescript
+import { SqlUsageLedger, importUsageLedgerJsonl } from '@framers/agentos';
+const ledger = new SqlUsageLedger(adapter);
+await importUsageLedgerJsonl('./usage.jsonl', ledger);
+```
+
+The import copies valid events, preserves the original file, and skips events already imported from the same source path and line. The JSONL options remain available for existing file ledgers and are deprecated:
 
 ```typescript
 const assistant = agent({
