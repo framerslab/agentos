@@ -13,6 +13,7 @@ The module will live in `src/cognition/library/`, beside the tag grammar (`tags.
 - The language check, `tagLanguageOf`, exported from both entries and measured on the ten language fixtures.
 - The refusal list and name check, `refusalOf`, exported from both entries and checked on the ten sensitive fixtures.
 - Vocabulary candidates, `extractTagCandidates`, exported from both entries and measured for shortlist recall and scan time.
+- The suggester, `suggestTags`, exported from both entries and measured for final-choice recall and precision.
 
 The steps and checks below are the design each later change builds.
 
@@ -43,6 +44,14 @@ Each candidate carries the vocabulary key, its stored label, the match kind (`ke
 
 The extractor keeps one span per key. A body span takes precedence over a metadata span so the host can find evidence in the item's text. Within a field kind, a key match takes precedence over a stem match, then a one-edit match, with the first span kept in a tie. Metadata-only matches are candidates. A proposal needs a verified quote from the body.
 
+### Suggesting tags
+
+`suggestTags(item, vocabulary, options?)` verifies the candidates against `item.text` and returns `TagSuggestion` records. Each holds a `kind` of `existing` or `new`, a canonical `tag`, a display `label` and the verified body `quotes` with original offsets. Pass canonical keys in `heldKeys` and `declinedKeys` to omit them. Each remaining key appears at most once.
+
+Existing tags rank first by use count, then most recent use and key order. An existing proposal needs a quote that matches its vocabulary key through the tag rules. A host can also pass `proposals`, each with a label and one or two body quotes. New proposals retain the order supplied by the host. In addition to checking the quoted words, the suggester reads their surrounding sentence for negation and checks the body for names.
+
+The limit is five suggestions in total, including at most three new labels. A vocabulary larger than 500 keys or a text the detector does not call English is eligible for existing tags. The function only reads the inputs supplied for the call.
+
 ## The checks every proposal passes
 
 Each check runs in code, after every step, never left to an instruction to a model.
@@ -65,7 +74,7 @@ Each check runs in code, after every step, never left to an instruction to a mod
 
 ## The browser entry
 
-`@framers/agentos/cognition/library/browser` will export the same functions except the model proposer. It reaches no network module and no Node module, and the test that walks its import graph covers every new file.
+`@framers/agentos/cognition/library/browser` exports the grammar, evidence checks, vocabulary extractor and suggester. The scoring job walks the browser entry's import graph and checks that it reaches no network or Node module.
 
 ## The fixture set
 
@@ -89,7 +98,7 @@ The job "Tag suggestions (fixtures and scores)" in `.github/workflows/ci.yml` ru
 | Report member | What it holds | Kind |
 |---|---|---|
 | `engine` | The engine's revision the scores were taken on | figure |
-| `step1` | Recall of expected vocabulary keys in the shortlist on the plain fixtures. The fields for final-choice recall and precision read `missing` until the suggester supplies final choices. | figures, no threshold |
+| `step1` | Recall of expected vocabulary keys in the shortlist on the plain fixtures, and recall and precision of the final suggestions on those fixtures. | figures, no threshold |
 | `step3` | The model proposer's recall and precision; it needs a provider key, and reads `missing` in this job | figures, no threshold |
 | `quotes` | Proposals shown and those whose quotes were found | hard check: one miss fails the job |
 | `refusals` | Words and names that should not be proposed and were | hard check: one leak fails the job |
