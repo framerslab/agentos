@@ -48,17 +48,24 @@ async function exercise(adapter: StorageAdapter) {
       promptTokens: 3, completionTokens: 1, totalTokens: 4, costUSD: 0.02,
     };
     const line = JSON.stringify(original);
-    const source = `${line}\n${line}\npartial record\n`;
+    const source = `${line}\r\n${line}\r\npartial record\r\n`;
     await writeFile(path, source);
     const ledger = new SqlUsageLedger(adapter);
     expect(await importUsageLedgerJsonl(path, ledger)).toEqual({ imported: 2, skipped: 1 });
     expect(await importUsageLedgerJsonl(path, new SqlUsageLedger(adapter))).toEqual({ imported: 0, skipped: 3 });
     expect(await readFile(path, 'utf8')).toBe(source);
+    const edited = JSON.stringify({ ...original, totalTokens: 8 });
+    await writeFile(path, `${edited}\r\n${line}\r\npartial record\r\n`);
+    expect(await importUsageLedgerJsonl(path, ledger)).toEqual({ imported: 0, skipped: 3 });
 
     expect(await recordAgentOSUsage({
       providerId: 'provider', usage: { promptTokens: 7, completionTokens: 2, totalTokens: 9, costUSD: 0.03 },
       options: { sessionId: 'fixture', ledger },
     })).toBe(true);
+    await adapter.run(
+      'INSERT INTO agentos_usage_events (id, recorded_at, session_id, event_json) VALUES (?, ?, ?, ?)',
+      ['unrelated', original.recordedAt, 'other-session', 'unreadable fixture'],
+    );
     const reopened = { ledger: new SqlUsageLedger(adapter), sessionId: 'fixture' };
     expect(await getRecordedAgentOSUsage(reopened)).toMatchObject({
       calls: 3, promptTokens: 13, completionTokens: 4, totalTokens: 17,

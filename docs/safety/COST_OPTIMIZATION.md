@@ -36,7 +36,7 @@ console.log(await assistant.usage()); // every call this agent made
 // { promptTokens, completionTokens, totalTokens, costUSD, calls }
 ```
 
-To keep usage events across restarts, pass a `SqlUsageLedger` over a SQLite or PostgreSQL adapter to `usageLedger: { ledger }`. Agent and session totals read their events from the ledger. Each independent usage history has its own SQLite database or PostgreSQL schema.
+To keep usage events across restarts, pass a `SqlUsageLedger` over a SQLite or PostgreSQL adapter to `usageLedger: { ledger }`. Agent and session totals read their events from the ledger. The database filters totals by session and persona before decoding the events. Each independent usage history has its own SQLite database or PostgreSQL schema.
 
 ```typescript
 import { SqlUsageLedger, importUsageLedgerJsonl } from '@framers/agentos';
@@ -44,7 +44,7 @@ const ledger = new SqlUsageLedger(adapter);
 await importUsageLedgerJsonl('./usage.jsonl', ledger);
 ```
 
-The import copies valid events, preserves the original file, and skips events already imported from the same source path and line. The JSONL options remain available for existing file ledgers and are deprecated:
+The import reads the append-only source one line at a time and keeps the source file. The real path and physical line identify each entry. Repeating the import skips copied positions even if their lines have been edited. Identical events on different lines remain separate. Existing callers can still use the deprecated JSONL options.
 
 ```typescript
 const assistant = agent({
