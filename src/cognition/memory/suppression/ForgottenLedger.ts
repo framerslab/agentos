@@ -408,18 +408,53 @@ function isSqliteLockRefusal(error: unknown): boolean {
   return typeof code === 'string' && (code.startsWith('SQLITE_BUSY') || code.startsWith('SQLITE_LOCKED'));
 }
 
-/** Whether two native SQLite connections name the same file, including links to it. */
-async function sameSqliteFile(primary: StorageAdapter, copy: StorageAdapter): Promise<boolean> {
-  if (primary.kind !== 'better-sqlite3' || copy.kind !== 'better-sqlite3') return false;
-  const fileOf = async (adapter: StorageAdapter): Promise<string | undefined> =>
-    (await adapter.all<{ name: string; file: string }>('PRAGMA database_list')).find((row) => row.name === 'main')?.file;
-  const [primaryFile, copyFile] = await Promise.all([fileOf(primary), fileOf(copy)]);
+/** The main database's filename, read without executing a statement on sql.js. */
+async function sqliteFileOf(adapter: StorageAdapter): Promise<string | undefined> {
+  if (adapter.kind === 'sqljs') {
+    const file = Object.getOwnPropertyDescriptor(adapter, 'filePath');
+    if (!file || !('value' in file) || (file.value !== undefined && typeof file.value !== 'string')) {
+      throw copyUnavailableError();
+    }
+    return file.value;
+  }
+  const main = (await adapter.all<{ name: string; file: string }>('PRAGMA database_list')).find((row) => row.name === 'main');
+  if (typeof main?.file !== 'string') throw copyUnavailableError();
+  return main.file;
+}
+
+/** Whether two SQLite connections name the same file, including links to it. */
+async function sameSqliteFile(primary: StorageAdapter, copy: StorageAdapter, newCopy = false): Promise<boolean> {
+  const [primaryFile, copyFile] = await Promise.all([sqliteFileOf(primary), sqliteFileOf(copy)]);
   // An in-memory database has no filename; separate adapters then hold separate databases.
   if (!primaryFile || !copyFile) return false;
   if (primaryFile === copyFile) return true;
   const { stat } = await import('node:fs/promises');
-  const [primaryStat, copyStat] = await Promise.all([stat(primaryFile), stat(copyFile)]);
+  const primaryStat = await stat(primaryFile);
+  const copyStat = await stat(copyFile).catch((error: unknown) => {
+    // A file-backed primary must exist before an unwritten sql.js copy can be proved separate.
+    if (newCopy && (error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    throw error;
+  });
+  if (!copyStat) return false;
   return primaryStat.ino !== 0 && primaryStat.dev === copyStat.dev && primaryStat.ino === copyStat.ino;
+}
+
+/** Checks a borrowed sql.js copy against its primary before a statement can save the copy's image. @internal */
+export async function assertSeparateSqlJsCopy(primary: StorageAdapter | undefined, copy: StorageAdapter): Promise<void> {
+  if (!primary) {
+    throw new ForgottenLedgerError('COPY_UNAVAILABLE', 'openForgottenCopy: pass the primary adapter with a borrowed sql.js copy');
+  }
+  if (primary !== copy && primary.kind.includes('postgres')) return;
+  if (primary !== copy && (primary.kind === 'sqljs' || primary.kind === 'better-sqlite3')) {
+    let same: boolean;
+    try {
+      same = await sameSqliteFile(primary, copy, true);
+    } catch {
+      throw copyUnavailableError();
+    }
+    if (!same) return;
+  }
+  throw new ForgottenLedgerError('COPY_UNAVAILABLE', 'openForgottenCopy: the tombstone copy must use a separate database from the primary');
 }
 
 /** Where an unqualified ledger table resolves on a Postgres connection: its database, and the table's oid there. */
@@ -529,7 +564,8 @@ export class ForgottenLedger {
     if (copy) {
       let same: boolean;
       try {
-        same = copy === primary || (await sameSqliteFile(primary, copy));
+        same = copy === primary ||
+          (primary.kind === 'better-sqlite3' && copy.kind === 'better-sqlite3' && await sameSqliteFile(primary, copy));
       } catch {
         throw copyUnavailableError();
       }

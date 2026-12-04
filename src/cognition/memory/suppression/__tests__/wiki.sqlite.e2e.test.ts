@@ -13,8 +13,8 @@
  *   while any other learning store is refused.
  * - B6: the write barrier: shared holders run together, an exclusive holder runs alone, two leases of one store share
  *   one barrier, another store never shares its lock, and a holder that awaits a ledger step returns.
- * - The copy opener's adapter form reads no file and never closes the adapter, a copy write that fails writes nothing
- *   to the store, and the store's own adapter is refused as its copy.
+ * - The copy opener keeps borrowed adapters open, checks a sql.js copy against its primary before it can write,
+ *   and leaves the store alone when the copy refuses a ledger write.
  * - The backend of an adapter is named from its kind, and no backend is admitted yet.
  *
  * A file's bytes are read only after the adapter has flushed to it: the native pass checkpoints the write-ahead log,
@@ -143,7 +143,7 @@ async function facadeOn(leased: WikiStoreLease): Promise<Memory> {
     graph: false,
     selfImprove: false,
     decay: false,
-    forgotten: { copy: (await openForgottenCopy({ adapter: copy })).adapter },
+    forgotten: { copy: (await openForgottenCopy({ adapter: copy, primary: leased.adapter })).adapter },
   });
   memories.push(memory);
   return memory;
@@ -196,7 +196,9 @@ describe('secure deletion on a SQLite connection wiki memory uses', () => {
     await expect(openWikiStore({ store: { adapter: refusing }, wikiBrainId: 'wiki-1' })).rejects.toMatchObject({
       code: 'WIKI_BACKEND_UNPROVED',
     });
-    await expect(openForgottenCopy({ adapter: ignoring })).rejects.toMatchObject({ code: 'WIKI_BACKEND_UNPROVED' });
+    const { adapter: primary } = await sqlite('primary.sqlite');
+    await primary.exec('PRAGMA secure_delete = ON');
+    await expect(openForgottenCopy({ adapter: ignoring, primary })).rejects.toMatchObject({ code: 'WIKI_BACKEND_UNPROVED' });
 
     // The lease wrote nothing: the file holds no table.
     expect(await adapter.all("SELECT name FROM sqlite_master WHERE type = 'table'")).toEqual([]);
@@ -307,14 +309,35 @@ describe("a person's deletion on a SQLite connection", () => {
 });
 
 describe('the tombstone copy opened from an adapter', () => {
-  it('reads no file, never closes the adapter, and writes nothing to the store when the copy refuses a write', async () => {
+  it('leaves newer primary rows on disk when passed a stale sql.js handle', async () => {
+    const file = path.join(folder(), 'primary.sqlite');
+    const open = async () => {
+      const adapter = await resolveStorageAdapter({ filePath: file, priority: ['sqljs'], quiet: true });
+      adapters.push(adapter);
+      expect(adapter.kind).toBe('sqljs');
+      return adapter;
+    };
+    const primary = await open();
+    await primary.exec('CREATE TABLE records (value TEXT)');
+    const stale = await open();
+    await primary.run('INSERT INTO records VALUES (?)', ['saved-after-second-open']);
+
+    const refused = await openForgottenCopy({ adapter: stale }).catch((error: unknown) => error);
+    const disk = await open();
+    expect(await disk.all('SELECT value FROM records')).toEqual([{ value: 'saved-after-second-open' }]);
+    expect(refused).toMatchObject({ code: 'COPY_UNAVAILABLE' });
+    await expect(openForgottenCopy({ adapter: stale, primary })).rejects.toMatchObject({ code: 'COPY_UNAVAILABLE' });
+  });
+
+  it('keeps the copy adapter open and leaves the store alone when the copy refuses a write', async () => {
     const { adapter: primary } = await sqlite('primary.sqlite');
     const { adapter: held } = await sqlite('copy.sqlite');
+    await primary.exec('PRAGMA secure_delete = ON');
     await held.exec('PRAGMA secure_delete = OFF');
     const existsSync = vi.mocked(fs.existsSync);
 
     existsSync.mockClear();
-    const copy = await openForgottenCopy({ adapter: held });
+    const copy = await openForgottenCopy({ adapter: held, primary });
     expect(existsSync).not.toHaveBeenCalled();
     expect(copy).toEqual({ adapter: held, owned: false });
     expect(await secureDeleteOf(held)).toBe(1);
@@ -330,7 +353,7 @@ describe('the tombstone copy opened from an adapter', () => {
     let refuse = false;
     const flaky = withMethod(held, 'transaction', (<T>(fn: (trx: StorageAdapter) => Promise<T>) =>
       refuse ? Promise.reject(new Error('the copy is held')) : held.transaction(fn)) as unknown as StorageAdapter['transaction']);
-    const ledger = await ForgottenLedger.open({ primary, copy: (await openForgottenCopy({ adapter: flaky })).adapter });
+    const ledger = await ForgottenLedger.open({ primary, copy: (await openForgottenCopy({ adapter: flaky, primary })).adapter });
     const before = await primary.all('SELECT hash FROM agentos_learning_forgotten ORDER BY hash');
     refuse = true;
     await expect(ledger.markForgotten(ALICE)).rejects.toThrow();
@@ -340,8 +363,7 @@ describe('the tombstone copy opened from an adapter', () => {
     expect(await held.get('SELECT 1 AS one')).toEqual({ one: 1 });
 
     // The store's own adapter is no copy of it.
-    const same = await openForgottenCopy({ adapter: primary });
-    await expect(ForgottenLedger.open({ primary, copy: same.adapter })).rejects.toMatchObject({ code: 'COPY_UNAVAILABLE' });
+    await expect(ForgottenLedger.open({ primary, copy: primary })).rejects.toMatchObject({ code: 'COPY_UNAVAILABLE' });
   });
 });
 
@@ -395,6 +417,49 @@ describe('the backend of an adapter', () => {
 describe('the write barrier of a SQLite store', () => {
   /** Lets every callback the event loop has queued run. */
   const settle = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+  if (PASS === 'native') {
+    it(gateTitle('B6', 'leases through hard links to one native SQLite file share a write barrier'), async () => {
+      const { adapter, file } = await sqlite();
+      await adapter.exec('CREATE TABLE proof_file (value TEXT)');
+      const alias = path.join(path.dirname(file), 'alias.sqlite');
+      fs.linkSync(file, alias);
+      const linked = await resolveStorageAdapter({ filePath: alias, priority: ['better-sqlite3'], quiet: true });
+      adapters.push(linked);
+      assertBackend(linked);
+      const first = await lease(adapter);
+      const second = await lease(linked);
+
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let left = false;
+      const exclusive = writeBarrierFor(first).exclusive(async () => {
+        await gate;
+        left = true;
+      });
+      const shared = writeBarrierFor(second).shared(async () => left);
+      await settle();
+      release();
+      expect(await shared).toBe(true);
+      await exclusive;
+      expect(second.key).toBe(first.key);
+    });
+
+    it(gateTitle('B6', 'owned paths with matching options reuse one adapter through a hard link'), async () => {
+      const file = path.join(folder(), 'primary.sqlite');
+      const first = await openWikiStore({ store: { path: file }, wikiBrainId: 'wiki-1' });
+      leases.push(first);
+      assertBackend(first.adapter);
+      const alias = path.join(path.dirname(file), 'alias.sqlite');
+      fs.linkSync(file, alias);
+      const second = await openWikiStore({ store: { path: alias }, wikiBrainId: 'wiki-2' });
+      leases.push(second);
+      expect(second.adapter).toBe(first.adapter);
+      expect(second.key).toBe(first.key);
+    });
+  }
 
   it(gateTitle('B6', 'shared holders run together and an exclusive holder runs alone, before the holders after it'), async () => {
     const { adapter } = await sqlite();
@@ -471,7 +536,8 @@ describe('the write barrier of a SQLite store', () => {
     const { adapter } = await sqlite();
     const leased = await lease(adapter);
     const { adapter: held } = await sqlite('copy.sqlite');
-    const ledger = await ForgottenLedger.open({ primary: adapter, copy: (await openForgottenCopy({ adapter: held })).adapter });
+    const copy = await openForgottenCopy({ adapter: held, primary: adapter });
+    const ledger = await ForgottenLedger.open({ primary: adapter, copy: copy.adapter });
     const barrier = writeBarrierFor(leased);
 
     await expect(barrier.exclusive(async () => (await ledger.markForgotten(ALICE)).written)).resolves.toBe(true);
