@@ -1,9 +1,9 @@
 import { canonicalJson, digestOf, sha256Hex } from '../digest';
 import { evidenceKeys, type IEvidenceObjectStore } from './EvidenceBundle';
-import { verifySignedReceipt, type SignedReceipt } from './DeploymentEvidence';
+import { verifySignedReceipt, type ReceiptKeys, type SignedReceipt } from './DeploymentEvidence';
 
 /** Reads every immutable envelope, rejecting ambiguity before any host selects a service. */
-export async function readReceiptInventory(store: IEvidenceObjectStore, prefix: string, keys: ReadonlyMap<string, string>, limit = 10000): Promise<SignedReceipt[]> {
+export async function readReceiptInventory(store: IEvidenceObjectStore, prefix: string, keys: ReceiptKeys, limit = 10000): Promise<SignedReceipt[]> {
   const root = prefix + '/receipts/';
   const names = await store.list(root);
   if (!Number.isSafeInteger(limit) || limit <= 0 || names.length === 0 || names.length > limit) throw new Error('receipt_inventory');

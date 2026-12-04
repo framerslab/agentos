@@ -1,5 +1,5 @@
 import { canonicalJson, digestOf } from '../digest';
-import { verifySignedReceipt, type ActivationReceipt, type SignedReceipt } from './DeploymentEvidence';
+import { verifySignedReceipt, type ActivationReceipt, type ReceiptKeys, type SignedReceipt } from './DeploymentEvidence';
 
 /** Identities measured on the running deployment. */
 export interface DeploymentTuple {
@@ -38,7 +38,7 @@ export function intendedDeploymentProblems(actual: IntendedDeployment, claimId: 
 }
 
 /** Collects claims from verified activations for the observed tuple, one receipt per bundle. */
-export function verifiedActiveClaims(receipts: readonly SignedReceipt<ActivationReceipt>[], keys: ReadonlyMap<string, string>, expected: DeploymentTuple): { claimIds: string[]; bundles: string[]; tupleDigest: string } {
+export function verifiedActiveClaims(receipts: readonly SignedReceipt<ActivationReceipt>[], keys: ReceiptKeys, expected: DeploymentTuple): { claimIds: string[]; bundles: string[]; tupleDigest: string } {
   const claimIds = new Set<string>();
   const bundles = new Set<string>();
   for (const signed of receipts) {

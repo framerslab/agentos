@@ -1,8 +1,12 @@
 import { generateKeyPairSync } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import { digestOf } from '../../digest';
+import { InMemoryEvidenceObjectStore, archiveReceipt } from '../EvidenceBundle';
+import { verifiedActiveClaims } from '../DeploymentWitness';
+import { readReceiptInventory } from '../ReceiptInventory';
 import {
   activationAdapter,
+  deploymentAdapter,
   matchDeploymentChain,
   receiptDigest,
   signReceipt,
@@ -10,6 +14,7 @@ import {
   type ActivationReceipt,
   type DeploymentReceipt,
   type PromotionReceipt,
+  type ReceiptKeys,
 } from '../DeploymentEvidence';
 
 const pair = () => {
@@ -85,5 +90,80 @@ describe('deployment evidence', () => {
     expect((await check(signReceipt({ ...receipt, configurationDigest: 'changed' }, 'box-1', box.priv))).verdict).toBe('contradicted');
     expect((await check(signReceipt({ ...receipt, bundle: 'other' }, 'box-1', box.priv))).verdict).toBe('contradicted');
     expect((await check(signed, 'other-feature.primary')).verdict).toBe('contradicted');
+  });
+
+  describe('key roles and chain heads', () => {
+    const p1 = promotion(sha('a'), '2026-01-01T00:00:00Z', null);
+    const p2 = promotion(sha('b'), '2026-01-02T00:00:00Z', receiptDigest(p1));
+    const d1 = deployment(sha('a'), receiptDigest(p1), '2026-01-01T00:05:00Z', null);
+    const d2 = deployment(sha('b'), receiptDigest(p2), '2026-01-02T00:05:00Z', receiptDigest(d1));
+    // The follower signs a promotion of a commit CI never promoted, then a deployment that follows it.
+    const forgedPromotion = promotion(sha('f'), '2026-01-02T01:00:00Z', receiptDigest(p2));
+    const forgedDeployment = deployment(sha('f'), receiptDigest(forgedPromotion), '2026-01-02T01:05:00Z', receiptDigest(d2));
+    const realPromotions = [signReceipt(p1, 'ci-1', ci.priv), signReceipt(p2, 'ci-1', ci.priv)];
+    const realDeployments = [signReceipt(d1, 'box-1', box.priv), signReceipt(d2, 'box-1', box.priv)];
+    const forged = {
+      service: 'web', pointer: 'ready',
+      promotions: [...realPromotions, signReceipt(forgedPromotion, 'box-1', box.priv)],
+      deployments: [...realDeployments, signReceipt(forgedDeployment, 'box-1', box.priv)],
+      observed: { service: 'web', commit: sha('f'), configurationDigest: 'g' },
+    };
+    const bound: ReceiptKeys = new Map([
+      ['ci-1', { publicKey: ci.pub, schemas: ['promotion/v1'] }],
+      ['box-1', { publicKey: box.pub, schemas: ['deployment/v1', 'activation/v1'] }],
+    ]);
+    const record = (payload: unknown) => ({ kind: 'deployment' as const, ref: 'release', digest: digestOf(payload), payload });
+    const claim = { claimId: 'example-feature.primary', sentenceDigest: 'x', requirements: [] };
+
+    it('refuses a promotion signed by the follower key, with plain or bound keys, with or without a target', async () => {
+      for (const pinned of [keys, bound] as ReceiptKeys[]) {
+        expect(matchDeploymentChain({ ...forged, keys: pinned })).toMatchObject({ kind: 'failed' });
+        expect(matchDeploymentChain({ ...forged, keys: pinned, target: receiptDigest(p2) })).toMatchObject({ kind: 'failed' });
+        const adapter = deploymentAdapter(pinned, { service: 'web', pointer: 'ready', observed: forged.observed, target: receiptDigest(p2) });
+        const result = await adapter.check(record({ promotions: forged.promotions, deployments: forged.deployments }), claim, new AbortController().signal);
+        expect(result.verdict).toBe('contradicted');
+      }
+      expect(matchDeploymentChain({ ...forged, keys })).toEqual({ kind: 'failed', reason: 'one unbound key signs both promotions and deployments' });
+      expect(verifySignedReceipt(signReceipt(forgedPromotion, 'box-1', box.priv), bound)).toEqual({ ok: false, reason: 'the signing key is not pinned for this receipt type' });
+    });
+
+    it('verifies a valid chain with plain and with bound keys', async () => {
+      const valid = { service: 'web', pointer: 'ready', promotions: realPromotions, deployments: realDeployments, observed: { service: 'web', commit: sha('b'), configurationDigest: 'g' } };
+      for (const pinned of [keys, bound] as ReceiptKeys[]) {
+        expect(matchDeploymentChain({ ...valid, keys: pinned })).toMatchObject({ kind: 'serving_target', promotion: receiptDigest(p2) });
+        const adapter = deploymentAdapter(pinned, { service: 'web', pointer: 'ready', observed: valid.observed, promotionHead: receiptDigest(p2), deploymentHead: receiptDigest(d2) });
+        const result = await adapter.check(record({ promotions: realPromotions, deployments: realDeployments }), claim, new AbortController().signal);
+        expect(result).toMatchObject({ verdict: 'supported', detail: 'serving_target' });
+      }
+    });
+
+    it('refuses an activation signed by a key bound to promotions, in every reader', async () => {
+      const tuple = { commit: sha('a'), registryDigest: 'r', ingressDigest: 'i', configurationDigest: 'g', deployment: 'd'.repeat(64) };
+      const activation: ActivationReceipt = { schema: 'activation/v1', bundle: 'routes', ...tuple, claimIds: ['example-feature.primary'], at: '2026-01-01T00:00:00Z', previous: null };
+      const byPromoter = signReceipt(activation, 'ci-1', ci.priv);
+      const payload = { signed: byPromoter };
+      const adapter = activationAdapter(bound, { ...tuple, bundle: 'routes' });
+      expect((await adapter.check({ kind: 'activation', ref: 'routes', digest: digestOf(payload), payload }, claim, new AbortController().signal)).verdict).toBe('contradicted');
+      expect(() => verifiedActiveClaims([byPromoter], bound, tuple)).toThrow('activation_signature');
+      expect(verifiedActiveClaims([signReceipt(activation, 'box-1', box.priv)], bound, tuple).claimIds).toEqual(['example-feature.primary']);
+      const store = new InMemoryEvidenceObjectStore();
+      await archiveReceipt(store, 'example', byPromoter);
+      await expect(readReceiptInventory(store, 'example', bound)).rejects.toThrow('receipt_signature:the signing key is not pinned for this receipt type');
+    });
+
+    it('fails a trimmed or stale chain against the host-pinned heads', async () => {
+      // B was promoted but never rolled out, so the service still serves A.
+      const observed = { service: 'web', commit: sha('a'), configurationDigest: 'g' };
+      const base = { service: 'web', pointer: 'ready', keys, observed, deployments: [signReceipt(d1, 'box-1', box.priv)] };
+      expect(matchDeploymentChain({ ...base, promotions: realPromotions }).kind).toBe('failed');
+      const trimmed = [signReceipt(p1, 'ci-1', ci.priv)];
+      expect(matchDeploymentChain({ ...base, promotions: trimmed, promotionHead: receiptDigest(p2) })).toEqual({ kind: 'failed', reason: 'the promotion chain does not end at its pinned head' });
+      expect(matchDeploymentChain({ ...base, promotions: realPromotions, deploymentHead: receiptDigest(d2) })).toEqual({ kind: 'failed', reason: 'the deployment chain does not end at its pinned head' });
+      const payload = { promotions: trimmed, deployments: base.deployments };
+      const unpinned = deploymentAdapter(keys, { service: 'web', pointer: 'ready', observed });
+      expect(await unpinned.check(record(payload), claim, new AbortController().signal)).toMatchObject({ verdict: 'contradicted', detail: 'unpinned_head' });
+      const pinned = deploymentAdapter(keys, { service: 'web', pointer: 'ready', observed, promotionHead: receiptDigest(p2) });
+      expect(await pinned.check(record(payload), claim, new AbortController().signal)).toMatchObject({ verdict: 'contradicted', detail: 'failed' });
+    });
   });
 });
