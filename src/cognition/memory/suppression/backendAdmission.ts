@@ -40,6 +40,12 @@ function runsInNode(): boolean {
   return typeof process !== 'undefined' && typeof process.versions?.node === 'string';
 }
 
+/** Whether a sql.js adapter saves its image to a file: the path its open was given, which `:memory:` leaves unset. */
+function sqlJsFileOf(adapter: StorageAdapter): boolean {
+  const descriptor = Object.getOwnPropertyDescriptor(adapter, 'filePath');
+  return descriptor !== undefined && 'value' in descriptor && typeof descriptor.value === 'string' && descriptor.value !== '';
+}
+
 /**
  * Turns SQLite's `secure_delete` on for an adapter's connection and reads it back: a deleted row's bytes are then
  * overwritten in the page its delete writes. No-op on PostgreSQL, whose dialect has no such setting.
@@ -64,17 +70,19 @@ export async function ensureSecureDelete(adapter: StorageAdapter): Promise<void>
 }
 
 /**
- * The backend an adapter is, read from its kind and, for sql.js, its file persistence: `better-sqlite3` is
- * `native-sqlite`, a sql.js adapter that keeps its image in a file in Node is `sqljs-node-single`, and an adapter
- * whose kind names PostgreSQL is `postgres`. Nothing else is guessed.
+ * The backend an adapter is, read from its kind and, for sql.js, the file it saves to: `better-sqlite3` is
+ * `native-sqlite`, a sql.js adapter opened on a file in Node is `sqljs-node-single`, and an adapter whose kind names
+ * PostgreSQL is `postgres`. Nothing else is guessed.
  *
  * @throws {WikiMemoryError} `WIKI_BACKEND_UNPROVED` for any other adapter: an IndexedDB adapter, a sql.js adapter
- *   outside Node, or a kind this check does not know.
+ *   outside Node or on `:memory:`, or a kind this check does not know.
  */
 export async function classifyBackend(adapter: StorageAdapter): Promise<WikiBackend> {
   const kind = typeof adapter?.kind === 'string' ? adapter.kind : '';
   if (kind === 'better-sqlite3') return 'native-sqlite';
-  if (kind === 'sqljs' && adapter.capabilities?.has('persistence') && runsInNode()) return 'sqljs-node-single';
+  if (kind === 'sqljs' && adapter.capabilities?.has('persistence') && runsInNode() && sqlJsFileOf(adapter)) {
+    return 'sqljs-node-single';
+  }
   if (kind.includes('postgres')) return 'postgres';
   return unproved('wiki memory cannot prove deletion on this storage adapter; use better-sqlite3, sql.js in Node or PostgreSQL');
 }

@@ -129,9 +129,9 @@ function withMethod<K extends keyof StorageAdapter>(adapter: StorageAdapter, nam
   });
 }
 
-/** An adapter that is nothing but a kind and capabilities, for the checks that read no more. */
-function shaped(kind: string, capabilities: string[] = ['transactions', 'persistence']): StorageAdapter {
-  return { kind, capabilities: new Set(capabilities) } as unknown as StorageAdapter;
+/** An adapter that is nothing but a kind, capabilities and the file it was opened on, for the checks that read no more. */
+function shaped(kind: string, capabilities: string[] = ['transactions', 'persistence'], filePath?: string): StorageAdapter {
+  return { kind, capabilities: new Set(capabilities), ...(filePath === undefined ? {} : { filePath }) } as unknown as StorageAdapter;
 }
 
 const refusals = () => events.filter(({ event }) => event === 'memory.wiki_refused');
@@ -171,6 +171,11 @@ describe('secure deletion on a SQLite connection wiki memory uses', () => {
     await adapter.exec('PRAGMA secure_delete = OFF');
     const leased = await lease(adapter);
     expect(leased.ownership).toBe('borrowed');
+    expect(await secureDeleteOf(adapter)).toBe(1);
+
+    // The host turns it off while the lease is open: the next lease of the connection sets it again.
+    await adapter.exec('PRAGMA secure_delete = OFF');
+    await lease(adapter, 'wiki-2');
     expect(await secureDeleteOf(adapter)).toBe(1);
     expect(refusals()).toEqual([]);
   });
@@ -347,15 +352,26 @@ describe('the backend of an adapter', () => {
     expect(await classifyBackend(adapter)).toBe(PASS === 'sqljs-node-single' ? 'sqljs-node-single' : 'native-sqlite');
 
     expect(await classifyBackend(shaped('better-sqlite3'))).toBe('native-sqlite');
-    expect(await classifyBackend(shaped('sqljs'))).toBe('sqljs-node-single');
+    expect(await classifyBackend(shaped('sqljs', undefined, '/stores/memory.sqlite'))).toBe('sqljs-node-single');
     expect(await classifyBackend(shaped('postgres'))).toBe('postgres');
-    for (const unproved of [shaped('indexeddb'), shaped('sqljs', ['transactions']), shaped('capacitor'), shaped('a-new-kind')]) {
+    // A sql.js database held in memory saves to no file, whatever the adapter's capabilities say.
+    const inMemory = await resolveStorageAdapter({ filePath: ':memory:', priority: ['sqljs'], quiet: true });
+    adapters.push(inMemory);
+    const unprovable = [
+      inMemory,
+      shaped('sqljs'),
+      shaped('sqljs', ['transactions'], '/stores/memory.sqlite'),
+      shaped('indexeddb'),
+      shaped('capacitor'),
+      shaped('a-new-kind'),
+    ];
+    for (const unproved of unprovable) {
       await expect(classifyBackend(unproved)).rejects.toMatchObject({ code: 'WIKI_BACKEND_UNPROVED' });
     }
 
     expect(ADMITTED_WIKI_BACKENDS).toEqual([]);
     await expect(admitWikiBackend(adapter, 'borrowed')).rejects.toMatchObject({ code: 'WIKI_BACKEND_UNPROVED' });
-    expect(refusals()).toHaveLength(5);
+    expect(refusals()).toHaveLength(unprovable.length + 1);
     // Refused before any write.
     expect(await adapter.all("SELECT name FROM sqlite_master WHERE type = 'table'")).toEqual([]);
   });

@@ -239,7 +239,11 @@ async function leaseViews(
 
 async function leaseBorrowed(adapter: StorageAdapter, input: WikiStoreInput): Promise<WikiStoreLease> {
   const existing = activeAdapters.get(adapter);
-  if (existing) return leaseViews(existing, input);
+  if (existing) {
+    // The host holds the connection and can change its settings between leases: each lease reads it again.
+    await ensureSecureDelete(adapter);
+    return leaseViews(existing, input);
+  }
   const resource = await fileOf(adapter);
   if (resource) {
     const others = await adaptersForFile(resource.file);
