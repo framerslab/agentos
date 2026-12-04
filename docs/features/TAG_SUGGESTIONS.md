@@ -89,7 +89,7 @@ The job "Tag suggestions (fixtures and scores)" in `.github/workflows/ci.yml` ru
 | Report member | What it holds | Kind |
 |---|---|---|
 | `engine` | The engine's revision the scores were taken on | figure |
-| `step1` | Recall of the shortlist on the plain fixtures. The fields for final-choice recall and precision read `missing` until the suggester supplies final choices. | figures, no threshold |
+| `step1` | Recall of expected vocabulary keys in the shortlist on the plain fixtures. The fields for final-choice recall and precision read `missing` until the suggester supplies final choices. | figures, no threshold |
 | `step3` | The model proposer's recall and precision; it needs a provider key, and reads `missing` in this job | figures, no threshold |
 | `quotes` | Proposals shown and those whose quotes were found | hard check: one miss fails the job |
 | `refusals` | Words and names that should not be proposed and were | hard check: one leak fails the job |
