@@ -40,7 +40,7 @@ Pass `tablePrefix` to `Brain.openSqlite()`, `Brain.openPostgres()`, `Brain.openW
 
 An omitted prefix opens an existing `agentos_brain_` family in the database's active schema, or uses the unprefixed names. If both families exist, pass the prefix explicitly. Brain instances share the discovery and creation order when they open on the same adapter. A portable SQLite export writes the standard unprefixed names, so a Brain can import the file into any configured prefix. For RAG migrations, set `from.tablePrefix` or `to.tablePrefix` to select a family on that endpoint. The wiki on a Brain reads its scope registry, pages and traces through the same table names. A borrowed wiki adapter is left open when the wiki closes.
 
-The archive uses Brain metadata and archive tables to discover the family. The hosted wiki checks ownership across explicitly prefixed families too, because its tombstone ledger is shared across the database or PostgreSQL schema. When `forgetUser` has only a host adapter for a Brain, it finds the table family by Brain ID. If the ID has zero or multiple matching families, it reports that store as unreached and keeps the session index for a retry.
+The archive uses Brain metadata and archive tables to discover the family. The hosted wiki checks ownership across explicitly prefixed families too, because its tombstone ledger is shared across the database or PostgreSQL schema. When `forgetUser` has only a host adapter for a Brain, it finds the table family by Brain ID. It reports a Brain missing from that adapter as unreached. When more than one family holds the ID, it keeps the session index for a retry.
 
 `Brain` creates 17 tables and a full-text index. Stored rows carry a `brain_id`:
 

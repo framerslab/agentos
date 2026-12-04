@@ -11,6 +11,7 @@ import { JsonImporter } from '../../../io/JsonImporter.js';
 import { sha256 } from '../../../core/util/crossPlatformCrypto.js';
 import { brainOf } from '../../../io/facade/handedBrain.js';
 import { Brain } from '../Brain.js';
+import { hasBrainMarker } from '../brain-tables.js';
 import { conversationScopeKey } from '../conversationScopeKey.js';
 import { SqlKnowledgeGraph } from '../SqlKnowledgeGraph.js';
 import { memoryGraphEdgesAmong, SqlMemoryGraph } from '../SqlMemoryGraph.js';
@@ -159,7 +160,7 @@ async function exerciseArchiveMetadata(db: StorageAdapter): Promise<void> {
   const archive = new SqlStorageMemoryArchive(db, createStorageFeatures(db), 'archive-metadata');
   await archive.initialize();
   expect(await db.all('SELECT trace_id FROM agentos_brain_archived_traces')).toEqual([]);
-  await expect(db.get('SELECT trace_id FROM archived_traces')).rejects.toThrow();
+  expect(await hasBrainMarker(db, 'archived_traces')).toBe(false);
 }
 
 async function exerciseTraceStore(db: StorageAdapter): Promise<void> {
