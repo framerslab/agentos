@@ -41,8 +41,11 @@ export const AutoModelForSequenceClassification = {
     appendFileSync(fixture, JSON.stringify({ modelId, pid: process.pid, modelFileName, dtype, sessionOptions }) + '\n');
     const stuckLoad = `${fixture}.load`;
     while (holdModel && existsSync(stuckLoad)) await delay(10);
-    return (documents) => {
+    return async (documents) => {
       if (documents.includes('expired')) appendFileSync(`${fixture}.expired`, 'started\n');
+      if (documents.includes('hold-host')) {
+        while (existsSync(`${fixture}.host-inference`)) await delay(10);
+      }
       if (documents.includes('slow')) {
         // An ONNX forward pass can occupy its JavaScript thread without yielding.
         const buffer = new Int32Array(new SharedArrayBuffer(4));
