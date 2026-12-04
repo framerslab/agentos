@@ -74,7 +74,15 @@ export class ManualEndpointDetector extends VoiceEventEmitter implements IEndpoi
 
   /** Tracks finalized recognition for manual commit. */
   pushTranscript(event: TranscriptEvent): void {
-    const key = event.cumulative ? CLIENT_TURN : event.itemId ?? this.sequence++;
+    this.recordTranscript(event, event.itemId ?? this.sequence++);
+  }
+
+  /** Replaces the current accumulated snapshot from a client recognizer. */
+  pushCumulativeTranscript(event: TranscriptEvent): void {
+    this.recordTranscript(event, CLIENT_TURN);
+  }
+
+  private recordTranscript(event: TranscriptEvent, key: string | number | symbol): void {
     if (event.isFinal && (event.text.trim() || event.itemId !== undefined)) {
       const length = this.characters - (this.finals.get(key)?.text.length ?? 0) + event.text.length;
       if (length <= 16384 && (this.finals.size < 256 || this.finals.has(key))) {

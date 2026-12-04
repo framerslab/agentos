@@ -534,8 +534,6 @@ export interface TranscriptWord {
  * ```
  */
 export interface TranscriptEvent {
-  /** The text replaces the accumulated client finals for the current turn. */
-  cumulative?: boolean;
   /**
    * Full transcript text for the current utterance hypothesis.
    */
@@ -1012,6 +1010,9 @@ export interface IEndpointDetector extends EventEmitterLike {
    * @param event - Transcript event from the STT session.
    */
   pushTranscript(event: TranscriptEvent): void;
+
+  /** Handles a client's finalized snapshot of the entire pending turn, when the detector distinguishes snapshots. */
+  pushCumulativeTranscript?(event: TranscriptEvent): void;
 
   /**
    * Reset all internal state (timers, partial transcripts) without destroying

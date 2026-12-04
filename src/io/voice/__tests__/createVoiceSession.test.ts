@@ -23,7 +23,7 @@ function fixture() {
   const tts = Object.assign(new EventEmitter(), {
     pushTokens: (text: string) => sends.push(text),
     flush: async () => {
-      tts.emit('audio', { audio: Buffer.alloc(320), format: 'pcm', durationMs: 10, sampleRate: 16000, text: '' });
+      tts.emit('audio', { audio: Buffer.alloc(640), format: 'pcm', durationMs: 20, sampleRate: 16000, text: '' });
       tts.emit('flush_complete');
     },
     cancel: vi.fn(),

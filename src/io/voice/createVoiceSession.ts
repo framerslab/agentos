@@ -263,6 +263,7 @@ async function startVoiceSession(config: VoiceSessionConfig, replayCarrier?: () 
   const bargeinHandler = makeBargein(config.turnHandling?.interruption);
   const transport = await openTransport(config.transport, { ...config, logger });
   try {
+    if (transport.state === 'closed' || transport.state === 'closing') throw new Error('Voice transport closed during startup');
     const session = await pipeline.startSession(transport, config.agent, {
       streamingSTT: recognition, streamingTTS: synthesis, endpointDetector: endpoint, bargeinHandler,
     });

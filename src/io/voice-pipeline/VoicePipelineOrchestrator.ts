@@ -1682,7 +1682,7 @@ export class VoicePipelineOrchestrator extends EventEmitter {
       }
     }
     if (!streamingSTT || !streamingTTS) throw new Error('Speech providers are required');
-    if (this.state !== 'idle' || transport.state === 'closed' || transport.state === 'closing') throw new Error('Session closed during start');
+    if (this.state !== 'idle') throw new Error('Session closed during start');
     if (overrides.callProfile) {
       const call = new CallPipelineRuntime(this.config, transport, agent, streamingSTT, streamingTTS, overrides.callProfile, (err, what, target, warnUnheard, withText) => this._reportError(err, what, target, warnUnheard, withText));
       this.call = call;
@@ -2212,6 +2212,7 @@ export class VoicePipelineOrchestrator extends EventEmitter {
       // Joined as the detector is told it: during an interruption, once the floor is decided, so a final that cut the
       // reply starts the user's turn.
       speech.tell(() => {
+        let cumulative = false;
         if (message.isFinal) {
           // A backchannel the detector would drop reaches it on its own, so the detector drops and reports it; joined
           // with the turn's finals, it would be words of the turn.
@@ -2219,13 +2220,14 @@ export class VoicePipelineOrchestrator extends EventEmitter {
             // A turn's text stops growing at CLIENT_TURN_MAX_TEXT: later finals are left out.
             if (lines.finals.join(' ').length < CLIENT_TURN_MAX_TEXT) lines.finals.push(text);
             event.text = lines.finals.join(' ').slice(0, CLIENT_TURN_MAX_TEXT);
-            event.cumulative = true;
+            cumulative = true;
           }
           // The text is the turn's, or a lone backchannel's, not the line's: with the line's itemId, a detector
           // that keeps finals per item would join the turn's lines a second time.
           delete event.itemId;
         }
-        endpoint.pushTranscript(event);
+        if (cumulative && endpoint.pushCumulativeTranscript) endpoint.pushCumulativeTranscript(event);
+        else endpoint.pushTranscript(event);
       });
     }
     // An empty final closes its line with no words: an interruption counts it as a final.
