@@ -294,6 +294,8 @@ export interface IStreamTransport extends EventEmitterLike {
    * of sending it. Absent when the remote client decodes what it receives.
    */
   readonly playbackFormat?: 'pcm' | 'mp3' | 'opus';
+  /** Admission reason when this transport's current configuration lacks acknowledged playback. */
+  readonly playbackUnavailableReason?: string;
 
   /**
    * Send a synthesised audio chunk to the remote client for playback.

@@ -5,7 +5,7 @@ import ts from 'typescript';
 import { describe, expect, it, vi } from 'vitest';
 import * as resolution from '../ReasoningProviderResolver.js';
 import * as authority from '../VoiceScopeContext.js';
-import * as tools from '../reasoning/tools.js';
+import * as platform from '../index.js';
 import * as budgets from '../../../safety/runtime/ModelAttemptBudget.js'; import { VoiceAdapterRuntime, type VoiceAdapterRequest } from '../../speech/VoiceAdapter.js';
 import * as contracts from '../contracts/index.js';
 import { InMemoryCompoundCreditStore } from '../../../safety/runtime/CompoundCreditStore.js';
@@ -19,11 +19,9 @@ function load(kind: 'local' | 'hosted'): (options: unknown) => Promise<Result> {
   const source = readFileSync(example(kind), 'utf8'); const built = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS }, reportDiagnostics: true });
   expect(built.diagnostics ?? []).toEqual([]);
   const imports: Record<string, unknown> = {
-    '../../src/io/voice-platform/ReasoningProviderResolver.js': resolution,
-    '../../src/io/voice-platform/VoiceScopeContext.js': authority,
-    '../../src/io/voice-platform/reasoning/tools.js': tools,
-    '../../src/io/voice-platform/contracts/index.js': contracts,
-    '../../src/safety/runtime/ModelAttemptBudget.js': budgets,
+    '@framers/agentos/io/voice-platform': platform,
+    '@framers/agentos/io/voice-platform/contracts': contracts,
+    '@framers/agentos/safety/runtime/ModelAttemptBudget': budgets,
   };
   const module = { exports: {} as { run: (options: unknown) => Promise<Result> } };
   runInNewContext(built.outputText, { module, exports: module.exports, require: (name: string) => { if (!(name in imports)) throw new Error('unapproved example import'); return imports[name]; }, Buffer, AbortController, AbortSignal, structuredClone, Date }, { timeout: 1000 });

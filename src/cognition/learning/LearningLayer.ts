@@ -1130,7 +1130,9 @@ class LearningLayer implements LearningLayerHandle, LearnerSessionHost {
           families.add(prefix);
         }
       }
-      if (families.size === 0) return unreached("the host's storage adapter has no identifiable table family for this Brain", true);
+      if (families.size === 0) {
+        return unreached("no memory manager or facade of it is alive here, and the host's storage adapter holds none of its traces");
+      }
       if (families.size > 1) return unreached("the host's storage adapter has more than one table family for this Brain", true);
       const [tablePrefix] = families;
       const { Memory } = await import('../memory/io/facade/Memory.js');

@@ -1002,15 +1002,14 @@ export class SqlKnowledgeGraph implements IKnowledgeGraph {
     const minWeight = options?.minWeight ?? 0;
     const maxNodes = options?.maxNodes ?? 1000;
 
-    // Build the edge direction clause for the recursive step.
-    // brain_id is filtered in the WHERE clause below; the join itself stays direction-only.
-    let edgeJoin: string;
+    // Restrict each recursive step to edges of the same Brain.
+    let edgeDirection: string;
     if (direction === 'outgoing') {
-      edgeJoin = 'knowledge_edges e ON e.source_id = t.entity_id AND e.brain_id = t.brain_id';
+      edgeDirection = 'e.source_id = t.entity_id';
     } else if (direction === 'incoming') {
-      edgeJoin = 'knowledge_edges e ON e.target_id = t.entity_id AND e.brain_id = t.brain_id';
+      edgeDirection = 'e.target_id = t.entity_id';
     } else {
-      edgeJoin = 'knowledge_edges e ON e.brain_id = t.brain_id AND (e.source_id = t.entity_id OR e.target_id = t.entity_id)';
+      edgeDirection = '(e.source_id = t.entity_id OR e.target_id = t.entity_id)';
     }
 
     // Build optional relation type filter.
@@ -1046,7 +1045,7 @@ export class SqlKnowledgeGraph implements IKnowledgeGraph {
           t.depth + 1,
           e.id
         FROM traverse t
-        JOIN ${edgeJoin}
+        JOIN ${this.tables.knowledge_edges} e ON e.brain_id = t.brain_id AND ${edgeDirection}
         WHERE t.depth < ?
           AND e.weight >= ?
           ${typeFilter}

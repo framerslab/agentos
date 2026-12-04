@@ -294,6 +294,8 @@ flowchart TD
 4. `MediaStreamParser.formatOutgoing()` wraps it in the provider envelope (e.g., Twilio JSON).
 5. The formatted payload is sent over the WebSocket.
 
+Carrier streams can supply playback to a voice call profile. Each sequenced chunk is followed by a carrier checkpoint. The call advances when the carrier echoes that checkpoint. See [Carrier protocol profile](#carrier-protocol-profile).
+
 ---
 
 ## CallManager configuration
@@ -345,13 +347,15 @@ Carrier output accepts raw or WAV-wrapped PCM16 mono at 8, 16, 24 or 48 kHz. Chu
 
 The stream adapters are direct-carrier transports. The hosted web-call and room transports have their own authority and generation contracts. A successful fixture does not certify live carrier latency, phone audio quality or SIP behavior. Verify those against the deployment's selected carriers before advertising phone support.
 
+Call profiles use carrier mode with `TelephonyStreamTransport`. A direct call profile waits for the authorized start through `readyForPlayback()` before entering listening. A refused start reports a transport failure before closing the session. The call profile supplies a sequence on every output chunk. `waitForPlayback(generation, sequence, signal)` returns the source sample count and rate after the matching checkpoint. The transport also accepts generation-bearing sends without a sequence and completes those sends on their carrier checkpoints. The transport retains the latest 2,048 sequenced receipts in the current generation and clears them on an interruption or generation change. `clearPlayback(generation)` discards unplayed audio and writes the carrier clear, ignoring late calls for older generations. `waitForPlayout(signal)` waits for admitted audio, including chunks sent during the wait. A successful clear drains discarded audio from the wait while the discarded sends reject. A failed clear rejects the playout wait. Legacy mode refuses call-profile admission with a carrier-mode error.
+
 ---
 
 ## Callback identity and persistence
 
 Provider `protocol: 'carrier'` enables stable callback ids and advertises `webhookIdentity: 'stable-v1'`. A lifecycle fact is identified by provider, account, call and event kind. Repeatable key and gather events also require an occurrence id. Twilio and Plivo use a signed sequence or timestamp, or a distinct `event_key` in each gather action URL. Give each gather operation its own callback key and reuse it for retries. Telnyx gather completion uses the event id or timestamp from its signed body. A missing occurrence id is an error. The durable manager commits each gather occurrence once with the call record before notifying handlers.
 
-Use `CallManager.persistCall` to persist admitted call identity before acknowledging callbacks. Use `processWebhookDurable` with an `ITelephonyCallStore` for restart-safe callbacks. It verifies the provider request first and commits call state, aliases and processed event ids together. Run `telephonyCallStoreDdl` on the account's SQLite or PostgreSQL adapter. SQLite takes its write lock before reading call state. PostgreSQL locks the provider's anchor row. Give each carrier account a separate configured storage namespace. The memory adapter is only for a single process and tests. `InMemoryTelephonyCallStore`, `SqlTelephonyCallStore` and `telephonyCallStoreDdl` are imported from `@framers/agentos/io/channels/telephony/TelephonyCallStore`.
+Use `CallManager.persistCall` to persist admitted call identity before acknowledging callbacks. Use `processWebhookDurable` with an `ITelephonyCallStore` for restart-safe callbacks. It verifies the provider request first and commits call state, aliases and processed event ids together. Run `telephonyCallStoreDdl` on the account's SQLite or PostgreSQL adapter. SQLite takes its write lock before reading call state and retries once if another connection holds that lock before the callback begins. PostgreSQL locks the provider's anchor row. Give each carrier account a separate configured storage namespace. The memory adapter is only for a single process and tests. `InMemoryTelephonyCallStore`, `SqlTelephonyCallStore` and `telephonyCallStoreDdl` are imported from `@framers/agentos/io/channels/telephony/TelephonyCallStore`.
 
 `SqlTelephonyCallStore` warns once per instance when it uses the generic `telephony` prefix. Pass the same account prefix to the store and to `telephonyCallStoreDdl`.
 

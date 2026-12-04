@@ -83,6 +83,7 @@ import {
 } from '../../retrieval/store/tracePersistence.js';
 import { fillScopeIds } from '../../retrieval/store/migrations/v2-to-v3.js';
 import { ForgottenLedger, type SuppressionSubject } from '../../suppression/ForgottenLedger.js';
+import { writeBarrierFor } from '../../suppression/writeBarrier.js';
 import { CONVERSATION_SCOPE, conversationScopeKey, parseConversationScopeKey } from '../../retrieval/store/conversationScopeKey.js';
 import { notFiledByMindCondition } from '../../retrieval/store/mindFiled.js';
 import { listSqlLearningUserIds } from '../../../learning/store/SqlLearningStore.js';
@@ -605,23 +606,32 @@ export class Memory {
       if (!sqlitePath || sqlitePath === ':memory:') return;
       let sidecar: import('../../retrieval/store/HnswSidecar.js').HnswSidecar | undefined;
       try {
-        const { HnswSidecar, legacyHnswIds } = await import('../../retrieval/store/HnswSidecar.js');
+        const { HnswSidecar, hnswIndexPath, legacyHnswIds } = await import('../../retrieval/store/HnswSidecar.js');
         const dims = this._config.embeddings?.dimensions ?? 1536;
-        sidecar = new HnswSidecar({
+        const config = {
           sqlitePath,
           dimensions: dims,
           brainId: this._brain.brainId,
           tablePrefix: this._brain.tablePrefix,
-        });
-        await sidecar.init();
-        if (!sidecar.isActive && this._brain.tablePrefix === '') {
+        };
+        const cache = new HnswSidecar(config);
+        const indexPath = (await _getPath()).resolve(hnswIndexPath(config));
+        const barrier = writeBarrierFor({ key: `hnsw:${indexPath}`, adapter: this._brain.adapter });
+        await barrier.exclusive(async () => {
+          await cache.init();
+          if (!cache.isAvailable || cache.isActive || config.tablePrefix !== '') return;
           const ids = await legacyHnswIds(sqlitePath);
-          if (ids.length > 0) {
-            const vectors = (await this._ownEmbeddedTraces()).filter(({ embedding }) => embedding.length === dims);
-            const ownIds = new Set(vectors.map(({ id }) => id));
-            if (ids.every((id) => ownIds.has(id))) await sidecar.rebuildFromData(vectors);
-          }
-        }
+          if (ids.length === 0) return;
+
+          // The old directory-wide cache may belong to another Brain. Its labels establish ownership only when
+          // all match this Brain's compatible vectors. Rebuild from SQL and keep the old files for other readers.
+          const embedded = await this._ownEmbeddedTraces().catch(() => undefined);
+          if (embedded === undefined) return;
+          const vectors = embedded.filter(({ embedding }) => embedding.length === dims);
+          const ownIds = new Set(vectors.map(({ id }) => id));
+          if (ids.every((id) => ownIds.has(id))) await cache.rebuildFromData(vectors);
+        });
+        sidecar = cache;
       } catch {
         // hnswlib-node not installed or init failed — HNSW stays null.
         // Recall will use FTS5 only (still works, just O(n) for vectors).

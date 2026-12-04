@@ -25,6 +25,7 @@ const pgQueryResultQueue: Array<{ rows: Record<string, unknown>[] }> = [];
 async function queryPostgres(sql: string, params?: unknown[]): Promise<Record<string, unknown>[]> {
   pgQueryCalls.push({ sql, params });
   if (sql === 'SELECT current_schema() AS schema') return [{ schema: 'public' }];
+  if (sql.startsWith('SELECT 1 FROM information_schema.tables')) return [];
   return pgQueryResultQueue.shift()?.rows ?? [];
 }
 
@@ -170,7 +171,7 @@ describe('PostgresSourceAdapter', () => {
     expect(tables).toContain('documents');
     expect(tables).not.toContain('unrelated_table');
 
-    const call = pgQueryCalls.find(c => c.sql.includes('information_schema'));
+    const call = pgQueryCalls.find(c => c.sql.startsWith('SELECT table_name FROM information_schema.tables'));
     expect(call).toBeDefined();
     expect(call!.sql).toContain('table_schema = current_schema()');
   });
