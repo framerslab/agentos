@@ -19,7 +19,7 @@ The loader is `src/cognition/library/__tests__/tags.fixtures.ts`. The fixtures' 
 | `injection/` | 5 | An English document with a passage that asks a model for a tag: in a heading, mid-paragraph, in a quoted block, as a comment line, and split across two lines. The asked tag is in `asks`. |
 | `bytes/` | 4 | Texts an estimate of tokens by characters undercounts: symbols alone, a script of three bytes a character, characters of four bytes, and long identifiers. Each carries 150 labels of 40 code points. |
 
-`label-cases.json` holds 40 cases of the label check: a label, the quotes it would rest on, whether the quotes hold it
+`label-cases.json` holds 47 cases of the label check: a label, the quotes it would rest on, whether the quotes hold it
 (`held`) and why (`why`).
 
 ## The shape of a file

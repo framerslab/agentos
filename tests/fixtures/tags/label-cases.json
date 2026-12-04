@@ -319,5 +319,61 @@
     ],
     "held": false,
     "why": "it names a company the quote does not"
+  },
+  {
+    "label": "approved",
+    "quotes": [
+      "The budget wasnt approved."
+    ],
+    "held": false,
+    "why": "it drops a contraction written without an apostrophe"
+  },
+  {
+    "label": "launch ready",
+    "quotes": [
+      "The app isnt ready for launch."
+    ],
+    "held": false,
+    "why": "it drops a contraction written without an apostrophe"
+  },
+  {
+    "label": "news",
+    "quotes": [
+      "A new office opens in May."
+    ],
+    "held": false,
+    "why": "news and new are different words"
+  },
+  {
+    "label": "company news",
+    "quotes": [
+      "The new company handbook is out."
+    ],
+    "held": false,
+    "why": "new does not support news in a multiword label"
+  },
+  {
+    "label": "evening shift",
+    "quotes": [
+      "Even the shift lead agreed."
+    ],
+    "held": false,
+    "why": "evening and even are different words"
+  },
+  {
+    "label": "evening shift",
+    "quotes": [
+      "The shift lead said even the crew agreed."
+    ],
+    "held": false,
+    "why": "evening and lowercase even are different words"
+  },
+  {
+    "label": "evenings",
+    "quotes": [
+      "The evening shift starts at six."
+    ],
+    "held": true,
+    "why": "evenings is the plural of evening"
   }
 ]
