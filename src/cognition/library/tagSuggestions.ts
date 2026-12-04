@@ -2,6 +2,7 @@ import { extractTagCandidates, type TagCandidateInput, type TagCandidateOptions 
 import { findTagQuotes, tagLabelHeld, type TagQuote } from './tagEvidence.js';
 import { extractTagKeywords } from './tagKeywords.js';
 import { tagLanguageOf } from './tagLanguage.js';
+import { extractTagPhrases } from './tagPhrases.js';
 import { refusalOf } from './tagRefusal.js';
 import { preferredTagOrder, resolveTag, TAG_SUGGESTIONS_MAX, type TagResolution, type TagUse } from './tags.js';
 
@@ -19,7 +20,7 @@ export interface TagSuggestionOptions extends TagCandidateOptions {
   heldKeys?: readonly string[];
   /** Canonical keys a person declined for this item. */
   declinedKeys?: readonly string[];
-  /** Supplied proposals in preference order. When omitted, the suggester derives keyword proposals from the body. */
+  /** Supplied proposals in preference order. When omitted, the suggester derives phrase and keyword proposals. */
   proposals?: readonly TagProposal[];
 }
 
@@ -79,7 +80,7 @@ export function suggestTags(
   options: TagSuggestionOptions = {},
 ): TagSuggestion[] {
   const proposals = options.proposals ?? (new Set(vocabulary.map(({ tag }) => tag)).size <= NEW_VOCABULARY_LIMIT
-    ? extractTagKeywords(item, options)
+    ? bodyProposals(item, options)
     : []);
   const pending = [
     ...extractTagCandidates(item, vocabulary, options)
@@ -87,6 +88,13 @@ export function suggestTags(
     ...resolveProposals(proposals, vocabulary),
   ];
   return rankTagProposals(item.text, vocabulary, options, pending);
+}
+
+function bodyProposals(item: TagCandidateInput, options: TagCandidateOptions): TagProposal[] {
+  const phrases = extractTagPhrases(item, options);
+  const keywords = extractTagKeywords(item, options);
+  const mixed = phrases.flatMap((phrase, index) => index < keywords.length ? [phrase, keywords[index]] : [phrase]);
+  return mixed.concat(keywords.slice(phrases.length));
 }
 
 function resolveProposals(proposals: readonly TagProposal[], vocabulary: readonly TagUse[]): ResolvedProposal[] {
