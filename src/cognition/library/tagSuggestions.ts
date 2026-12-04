@@ -1,5 +1,6 @@
 import { extractTagCandidates, type TagCandidateInput, type TagCandidateOptions } from './tagCandidates.js';
 import { findTagQuotes, tagLabelHeld, type TagQuote } from './tagEvidence.js';
+import { extractTagKeywords } from './tagKeywords.js';
 import { tagLanguageOf } from './tagLanguage.js';
 import { refusalOf } from './tagRefusal.js';
 import { preferredTagOrder, resolveTag, TAG_SUGGESTIONS_MAX, type TagResolution, type TagUse } from './tags.js';
@@ -18,7 +19,7 @@ export interface TagSuggestionOptions extends TagCandidateOptions {
   heldKeys?: readonly string[];
   /** Canonical keys a person declined for this item. */
   declinedKeys?: readonly string[];
-  /** Additional proposals in preference order. Each is verified against the source. */
+  /** Supplied proposals in preference order. When omitted, the suggester derives keyword proposals from the body. */
   proposals?: readonly TagProposal[];
 }
 
@@ -77,10 +78,13 @@ export function suggestTags(
   vocabulary: readonly TagUse[],
   options: TagSuggestionOptions = {},
 ): TagSuggestion[] {
+  const proposals = options.proposals ?? (new Set(vocabulary.map(({ tag }) => tag)).size <= NEW_VOCABULARY_LIMIT
+    ? extractTagKeywords(item, options)
+    : []);
   const pending = [
     ...extractTagCandidates(item, vocabulary, options)
       .map(({ span, ...resolution }) => ({ resolution, quotes: [span.text] })),
-    ...resolveProposals(options.proposals ?? [], vocabulary),
+    ...resolveProposals(proposals, vocabulary),
   ];
   return rankTagProposals(item.text, vocabulary, options, pending);
 }
