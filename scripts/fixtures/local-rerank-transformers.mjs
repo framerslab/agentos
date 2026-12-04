@@ -33,6 +33,10 @@ export const AutoTokenizer = {
 };
 export const AutoModelForSequenceClassification = {
   async from_pretrained(modelId, options) {
+    if (modelId === 'fixture/custom-cache') {
+      const cached = env.useCustomCache && await env.customCache?.match(modelId);
+      if (!cached || env.allowRemoteModels !== false) throw new Error('fixture model requires the offline custom cache');
+    }
     const { model_file_name: modelFileName, dtype, session_options: sessionOptions } = options;
     appendFileSync(fixture, JSON.stringify({ modelId, pid: process.pid, modelFileName, dtype, sessionOptions }) + '\n');
     const stuckLoad = `${fixture}.load`;
