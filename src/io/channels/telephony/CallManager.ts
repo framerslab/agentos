@@ -240,20 +240,27 @@ export class CallManager {
    * End a call as `hangup-bot` and ask its carrier to hang up. A stored call commits the end and the pending
    * hangup together before the request. `call:ended` is emitted once, after the first attempt finishes.
    * A refused or failed request rejects the promise and leaves the hangup pending. Calling this method again
-   * retries the command on the ended call. The pending flag clears after the carrier accepts the command.
+   * retries the command on the ended call. The flag clears when the carrier accepts the command or reports
+   * that the current call leg ended. Pass the store after a restart to recover a pending hangup by call ID.
+   * The store is read under the configured provider unless `providerName` selects another provider.
    * Concurrent requests for the same carrier identity share an attempt. A request for a newly bound leg waits
    * for the active attempt to finish before asking the carrier to hang up that leg.
    * If the initial end fails to commit, the carrier is still asked and the promise rejects with the store error.
    */
-  async hangupCall(callId: CallId): Promise<void> {
+  async hangupCall(callId: CallId, store?: ITelephonyCallStore, providerName = this.config.provider.provider): Promise<void> {
+    if (store && !this.activeCalls.has(callId)) {
+      await this.durable(async () => {
+        if (this.activeCalls.has(callId)) return;
+        const stored = await store.withProvider(providerName, (tx) => tx.get(callId));
+        if (!stored) throw new Error('unknown durable call');
+        if (stored.pendingCarrierHangup) this.refreshDurable(stored, store, []);
+      });
+      if (this.disposed) throw new Error('call manager disposed before the carrier hangup');
+    }
     const call = this.activeCalls.get(callId);
     if (!call) return;
     const inFlight = this.hangupsInFlight.get(callId);
-    if (inFlight) {
-      return call.providerCallId === inFlight.target.providerCallId
-        ? inFlight.completion
-        : this.hangupBoundLeg(callId, inFlight.target, inFlight.completion);
-    }
+    if (inFlight) return inFlight.completion;
 
     const target: HangupTarget = { providerCallId: call.providerCallId, store: this.durableStores.get(callId) };
     const completion = this.finishHangup(call, target);
@@ -261,24 +268,28 @@ export class CallManager {
     return completion;
   }
 
-  private async hangupBoundLeg(callId: CallId, target: HangupTarget, completion: Promise<void>): Promise<void> {
-    const outcome = await completion.then(
-      () => ({ accepted: true } as const),
-      (error: unknown) => ({ accepted: false, error } as const),
-    );
-    if (this.disposed) throw new Error('call manager disposed before the carrier hangup');
-    const current = this.activeCalls.get(callId);
-    if (current && current.providerCallId !== target.providerCallId) {
-      if (current.pendingCarrierHangup) await this.hangupCall(callId);
-    } else if (!outcome.accepted) {
-      throw outcome.error;
-    }
-  }
-
-  private async finishHangup(call: CallRecord, target: HangupTarget): Promise<void> {
+  private async finishHangup(initialCall: CallRecord, target: HangupTarget): Promise<void> {
+    const { callId } = initialCall;
+    let call = initialCall;
     try {
-      if (target.store) await this.hangupDurable(call, target.store, target);
-      else await this.hangupLocal(call, target);
+      for (;;) {
+        const attempt = target.store
+          ? this.hangupDurable(call, target.store, target)
+          : this.hangupLocal(call, target);
+        const outcome = await attempt.then(
+          () => ({ accepted: true } as const),
+          (error: unknown) => ({ accepted: false, error } as const),
+        );
+        const current = this.activeCalls.get(callId);
+        if (current?.pendingCarrierHangup && current.providerCallId !== target.providerCallId) {
+          // Cancellation applies to the request identity even if a call leg binds while it is in flight.
+          call = current;
+          target.providerCallId = current.providerCallId;
+          continue;
+        }
+        if (!outcome.accepted) throw outcome.error;
+        return;
+      }
     } catch (error) {
       try {
         const { createLogger } = await import('../../../core/logging/loggerFactory.js');
@@ -288,7 +299,7 @@ export class CallManager {
       }
       throw error;
     } finally {
-      this.hangupsInFlight.delete(call.callId);
+      this.hangupsInFlight.delete(callId);
     }
   }
 
@@ -297,7 +308,7 @@ export class CallManager {
     if (!ended && !call.pendingCarrierHangup) return;
     if (ended) this.markHangupPending(call);
     try {
-      const providerCallId = call.providerCallId;
+      const providerCallId = target.providerCallId;
       if (call.pendingCarrierHangup && providerCallId) {
         await this.requestCarrierHangup(this.getProvider(call.provider), providerCallId);
         // A persistence transaction queued during the request may have installed a stored record.
@@ -382,7 +393,7 @@ export class CallManager {
    * durability; see {@link processWebhookDurable}. Otherwise the original
    * handling below applies, except that an event ending a call that has
    * already ended (the carrier's report of a hangup the manager asked for,
-   * say) changes nothing and emits no second `call:ended`.
+   * say) only acknowledges any pending carrier hangup and emits no second `call:ended`.
    *
    * In either handling, the first `notify-message-spoken` event for a notify
    * call requests a hangup. Later non-ending events retry a pending hangup.
@@ -394,7 +405,7 @@ export class CallManager {
       if (!call) return;
       this.bindCarrierIdentity(call, event);
       if (call.pendingCarrierHangup) {
-        if (!ENDING_EVENT_KINDS.has(event.kind)) this.hangUpFromWebhook(call.callId);
+        this.handlePendingHangupEvent(call, event);
         return;
       }
       const spoken = this.isNotifyMessageSpoken(call, event);
@@ -406,8 +417,8 @@ export class CallManager {
     }
     const call = this.findCallByProviderCallId(event.providerCallId);
     if (call?.pendingCarrierHangup) {
-      if ((!event.provider || event.provider === call.provider) && !ENDING_EVENT_KINDS.has(event.kind)) {
-        this.hangUpFromWebhook(call.callId);
+      if ((!event.provider || event.provider === call.provider) && call.providerCallId === event.providerCallId) {
+        this.handlePendingHangupEvent(call, event);
       }
       return;
     }
@@ -558,6 +569,16 @@ export class CallManager {
     }
   }
 
+  /** A matched end event acknowledges a pending local hangup without changing the call's outcome. */
+  private handlePendingHangupEvent(call: CallRecord, event: NormalizedCallEvent): void {
+    if (ENDING_EVENT_KINDS.has(event.kind)) {
+      delete call.pendingCarrierHangup;
+      this.finalizeCall(call);
+    } else {
+      this.hangUpFromWebhook(call.callId);
+    }
+  }
+
   /** Checks an event against the record's carrier identity, binding a pending `request:` identity to its call leg once. */
   private bindCarrierIdentity(call: CallRecord, event: NormalizedCallEvent): void {
     if (event.provider && event.provider !== call.provider) throw new Error('carrier provider mismatch');
@@ -617,7 +638,7 @@ export class CallManager {
    * committed one with the speech recorded since on top; the manager's store transactions run one at a time.
    * A `notify-message-spoken` event on a live notify call counts as applied and requests a hangup after the commit.
    * A callback can also retry a pending hangup on an ended record, without counting as applied. Ending callbacks
-   * do not trigger retries. The promise waits for the hangup and rejects with its error, or if the manager was
+   * clear the pending flag for the matched identity. The promise waits for the hangup and rejects with its error, or if the manager was
    * disposed before the attempt. Any carrier request runs outside the store transaction.
    */
   async processWebhookDurable(providerName: VoiceProviderName, context: WebhookContext, store: ITelephonyCallStore): Promise<{ accepted: boolean; applied: number }> {
@@ -636,7 +657,12 @@ export class CallManager {
           this.bindCarrierIdentity(call, event);
           // The hangup below ends the call; until it commits, a redelivery of the event is not a duplicate.
           const ends = this.isNotifyMessageSpoken(call, event);
-          if (ends || (call.pendingCarrierHangup && !ENDING_EVENT_KINDS.has(event.kind))) hangups.add(call.callId);
+          if (call.pendingCarrierHangup && ENDING_EVENT_KINDS.has(event.kind)) {
+            delete call.pendingCarrierHangup;
+            hangups.delete(call.callId);
+          } else if (ends || call.pendingCarrierHangup) {
+            hangups.add(call.callId);
+          }
           const changed = ends ? [] : this.applyCarrierEvent(call, event); if (changed.length || ends) applied += 1;
           await tx.put(call); calls.set(call.callId, call); notifications.push(...changed);
         }
