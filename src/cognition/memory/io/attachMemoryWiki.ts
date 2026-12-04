@@ -45,7 +45,7 @@ export interface WikiAttachableMemory extends UserWikiPagesPort {
   deleteTraces(ids: readonly string[]): Promise<unknown>;
   /** Takes the wiki: a page store per conversation scope, the compiler, and the two optional compile hooks. */
   attachWiki(wiki: AttachedWiki): void;
-  useFolderWikiPages?(agentId: string): void;
+  useFolderWikiPages?(agentId: string, source?: 'folder' | 'adapter'): void;
 }
 
 export interface AttachMemoryWikiOptions {
@@ -207,7 +207,7 @@ export async function attachMemoryWiki(opts: AttachMemoryWikiOptions): Promise<A
     throw error;
   }
   const attached = await attachWikiWithOperatorPages(opts, store);
-  if (!opts.operatorAdapter) opts.memory.useFolderWikiPages?.(opts.agentId);
+  opts.memory.useFolderWikiPages?.(opts.agentId, opts.operatorAdapter ? 'adapter' : 'folder');
   return attached;
 }
 

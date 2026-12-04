@@ -17,7 +17,7 @@ const notes = new MarkdownWorkingMemory(store, 'agent/aria');
 const text = await notes.read();
 ```
 
-The key holds the complete Markdown string. An absent key reads as the template without creating a row. Writes replace the value and apply the same token limit as file-backed working memory. `await notes.importMarkdown(path)` copies a file into the store. `await notes.exportMarkdown(path)` writes a copy to a new file. Both working-memory tools accept this instance. Pass it as `persistentMemory` to `CognitiveMemoryManager` to use the stored text in prompts. The deprecated file constructor keeps synchronous reads and writes.
+The key holds the complete Markdown string. An absent key reads as the template without creating a row. Writes replace the value and apply the same token limit as file-backed working memory. `await notes.importMarkdown(path)` copies a file into the store. `await notes.exportMarkdown(path)` writes a copy to a new file and reports an unreadable file source before creating the destination. Both working-memory tools accept this instance. Pass it as `persistentMemory` to `CognitiveMemoryManager` to use the stored text in prompts. The deprecated file constructor keeps synchronous reads and writes. Failed SQL writes log recognized error fields and exclude working-memory content and driver messages.
 
 ## Overview
 

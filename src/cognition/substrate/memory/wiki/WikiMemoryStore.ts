@@ -4,6 +4,7 @@ import type { StorageAdapter } from '@framers/sql-storage-adapter';
 import { createSqlKeyValueStore, namespaced, type KeyValueStore } from '@framers/sql-storage-adapter/kv';
 import * as path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { makeFoldersOutsideLinks, readFileOutsideLinks } from '../../../../core/utils/linkFreeWrite.js';
 import { WikiMemoryError } from '../../../../api/runtime/wikiMemoryError.js';
 import { CONVERSATION_SCOPE, conversationScopeKey } from '../../../memory/retrieval/store/conversationScopeKey.js';
@@ -115,6 +116,12 @@ function pageEntries(pages: unknown): MetaIndex['pages'] {
   return entries;
 }
 
+function normalizeMetaIndex(parsed: unknown): MetaIndex {
+  const meta: Partial<MetaIndex> =
+    parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as Partial<MetaIndex>) : {};
+  return { ...meta, lastCompiledAt: meta.lastCompiledAt ?? null, pages: pageEntries(meta.pages) };
+}
+
 /**
  * The codes a platform refuses a new file beside `index.md`, or a rename over it, with where a write in place may
  * still go through: a folder that takes no new file while the file in it is writable, or, on Windows, a file another
@@ -215,8 +222,8 @@ export class WikiMemoryStore implements WikiPageStorePort {
     return this.sqlStores;
   }
 
-  /** Copies operator pages and migrated notes before opening this database wiki for edits. */
-  async importFromFolder(folder: string): Promise<void> {
+  /** Copies the folder before serving edits. Reuse its index only when its indexed traces stay in the same store. */
+  async importFromFolder(folder: string, options: { reuseIndex?: boolean } = {}): Promise<void> {
     const { adapter } = this;
     if (!adapter) throw new TypeError('A wiki adapter is required for import.');
     const source = new WikiMemoryStore({ memoryDir: folder, agentId: this.agentId, port: this.port, managedCompilation: this.managedCompilation });
@@ -229,6 +236,7 @@ export class WikiMemoryStore implements WikiPageStorePort {
     }
     const index = await readFileOutsideLinks(folder, 'index.md');
     const migrated = index && typeof index === 'object' ? migratedBlockOf(index.text) : null;
+    const importedIndex = options.reuseIndex ? await this.readIndexForImport(folder) : undefined;
     await this.stores(adapter);
     await withAdapterTransactionLock(adapter, () => adapter.transaction(async (tx) => {
       const { pages, meta } = await this.openStores(tx);
@@ -244,7 +252,38 @@ export class WikiMemoryStore implements WikiPageStorePort {
         if (held !== undefined && held !== migrated) throw new Error('Migrated wiki notes already exist with different content.');
         if (held === undefined) await meta.set('migrated', migrated);
       }
+      if (importedIndex !== undefined) {
+        const held = await meta.get('index');
+        if (held !== undefined && !isDeepStrictEqual(normalizeMetaIndex(held), importedIndex)) {
+          throw new Error('The destination wiki has a different recall index.');
+        }
+        if (held === undefined) await meta.set('index', importedIndex);
+        const watermark = importedIndex.lastCompiledAt;
+        if (watermark !== null) {
+          const heldWatermark = await meta.get<string>('watermark');
+          if (heldWatermark !== undefined && heldWatermark !== watermark) {
+            throw new Error('The destination wiki has a different compile watermark.');
+          }
+          if (heldWatermark === undefined) await meta.set('watermark', watermark);
+        }
+      }
     }));
+  }
+
+  private async readIndexForImport(folder: string): Promise<MetaIndex | undefined> {
+    const read = await readFileOutsideLinks(folder, '.meta/index.json');
+    if (read === null) return undefined;
+    if (typeof read !== 'object') throw new Error('The source wiki index cannot be read.');
+    let index: MetaIndex;
+    try {
+      index = normalizeMetaIndex(JSON.parse(read.text));
+    } catch {
+      throw new Error('The source wiki index cannot be read.');
+    }
+    if (index.keyVersion !== META_KEY_VERSION || index.operatorKey !== this.operatorKey) {
+      throw new Error('The source wiki index belongs to a different operator scope.');
+    }
+    return index;
   }
 
   /** Writes a copy of the operator's pages and the generated catalog into a folder. */
@@ -346,7 +385,12 @@ export class WikiMemoryStore implements WikiPageStorePort {
     if (this.adapter) {
       assertWikiPageId(id);
       const raw = await (await this.stores(this.adapter)).pages.get<string>(id);
-      return raw === undefined ? null : parsePage(id, raw);
+      if (typeof raw !== 'string') return null;
+      try {
+        return parsePage(id, raw);
+      } catch {
+        return null;
+      }
     }
     const file = this.pagePath(id);
     try {
@@ -379,7 +423,12 @@ export class WikiMemoryStore implements WikiPageStorePort {
   }
 
   async getCatalog(): Promise<string> {
-    if (this.adapter) return renderCatalog(await this.load());
+    if (this.adapter) {
+      const { meta } = await this.stores(this.adapter);
+      const migrated = await meta.get<string>('migrated');
+      const catalog = renderCatalog(await this.load());
+      return migrated === undefined ? catalog : withMigratedText(catalog, migrated);
+    }
     try {
       return await fs.readFile(path.join(this.memoryDir, 'index.md'), 'utf8');
     } catch {
@@ -500,9 +549,7 @@ export class WikiMemoryStore implements WikiPageStorePort {
         // No index yet, or one that does not parse: start from an empty one.
       }
     }
-    const meta: Partial<MetaIndex> =
-      parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as Partial<MetaIndex>) : {};
-    return { ...meta, lastCompiledAt: meta.lastCompiledAt ?? null, pages: pageEntries(meta.pages) };
+    return normalizeMetaIndex(parsed);
   }
 
   protected async writeMeta(meta: MetaIndex): Promise<void> {
