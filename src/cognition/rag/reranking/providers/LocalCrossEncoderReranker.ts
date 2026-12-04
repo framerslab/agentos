@@ -12,10 +12,12 @@ import type {
   RerankerRequestConfig,
   RerankerProviderConfig,
 } from '../IRerankerService';
+import { createLogger } from '../../../../core/logging/loggerFactory.js';
 import { importOptional } from '../../../../core/utils/importOptional.js';
 import {
   acquireLocalRerankWorker,
   localRerankTimeout,
+  LocalRerankWorkerUnavailableError,
   type LocalRerankCacheSettings,
   type LocalRerankWorkerClient,
 } from './localRerankWorkerClient.js';
@@ -876,20 +878,28 @@ const useNodeWorker = typeof process !== 'undefined' && !!process.versions?.node
 const DEFAULT_MAX_QUEUED_PASSES = 4;
 const CACHE_SETTINGS = [
   'cacheDir', 'localModelPath', 'allowRemoteModels', 'allowLocalModels',
-  'useFSCache', 'useFS', 'remoteHost', 'remotePathTemplate',
+  'useFSCache', 'useFS', 'remoteHost', 'remotePathTemplate', 'useCustomCache',
 ] as const;
+
+interface LocalRerankLease {
+  modelId: string;
+  session: Promise<LocalRerankWorkerClient | undefined>;
+  calls: Set<Promise<RerankerOutput>>;
+}
+
+let warnedWorkerUnavailable = false;
 
 /** Wait for the shared session without holding an expired request until the import finishes. */
 async function waitForLocalRerankSession(
-  session: Promise<LocalRerankWorkerClient>,
+  session: Promise<LocalRerankWorkerClient | undefined>,
   timeoutMs: number | undefined,
   signal?: AbortSignal,
-): Promise<LocalRerankWorkerClient> {
+): Promise<LocalRerankWorkerClient | undefined> {
   if (timeoutMs === undefined && !signal) return session;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let abort: (() => void) | undefined;
   try {
-    return await new Promise<LocalRerankWorkerClient>((resolve, reject) => {
+    return await new Promise<LocalRerankWorkerClient | undefined>((resolve, reject) => {
       session.then(resolve, reject);
       abort = () => reject(signal?.reason);
       if (signal?.aborted) {
@@ -907,11 +917,12 @@ async function waitForLocalRerankSession(
   }
 }
 
-/** A local cross-encoder. On Node the model and its inference run in a shared worker process. */
+/** A local cross-encoder. On Node it uses a shared worker when the host can run it. */
 export class LocalCrossEncoderReranker extends LocalCrossEncoderSession {
   private readonly runInWorker: boolean;
   private readonly maxQueuedPasses: number;
-  private current?: { modelId: string; session: Promise<LocalRerankWorkerClient> };
+  private current?: LocalRerankLease;
+  private fallback = false;
   private changes: Promise<void> = Promise.resolve();
 
   constructor(config: LocalCrossEncoderConfig) {
@@ -925,44 +936,66 @@ export class LocalCrossEncoderReranker extends LocalCrossEncoderSession {
 
   /** Load a model, sharing the load with other providers using the same model and options. */
   public override async initialize(modelId?: string): Promise<void> {
-    if (!this.runInWorker) return super.initialize(modelId);
+    if (!this.runInWorker || this.fallback) return super.initialize(modelId);
     const target = modelId || this.config.defaultModelId!;
     return this.change(async () => {
       const previous = this.current;
-      if (previous?.modelId === target) {
-        await (await previous.session).ready();
-        return;
-      }
-      const next = { modelId: target, session: this.acquire(target) };
+      const next = previous?.modelId === target ? previous : this.lease(target);
       if (!previous) this.current = next;
-      const session = await next.session;
       try {
-        await session.ready();
+        const session = await next.session;
+        try {
+          if (session) await session.ready();
+          else await super.initialize(target);
+        } catch (error) {
+          if (!(error instanceof LocalRerankWorkerUnavailableError)) throw error;
+          this.useHostProcess();
+          await super.initialize(target);
+        }
       } catch (error) {
-        if (previous) void session.release();
+        if (previous && next !== previous) void this.release(next);
         throw error;
       }
       this.current = next;
-      if (previous) void (await previous.session).release();
+      if (previous && next !== previous) void this.release(previous);
     });
   }
 
   /** Score documents, keeping their metadata on the calling thread. */
-  public override async rerank(input: RerankerInput, config: RerankerRequestConfig): Promise<RerankerOutput> {
-    if (!this.runInWorker) return super.rerank(input, config);
+  public override rerank(input: RerankerInput, config: RerankerRequestConfig): Promise<RerankerOutput> {
+    if (!this.runInWorker || this.fallback) return super.rerank(input, config);
+    const call = this.score(input, config);
+    const lease = this.current;
+    if (lease) {
+      lease.calls.add(call);
+      const finished = () => { lease.calls.delete(call); };
+      void call.then(finished, finished);
+    }
+    return call;
+  }
+
+  private async score(input: RerankerInput, config: RerankerRequestConfig): Promise<RerankerOutput> {
     const started = performance.now();
     const timeoutMs = config.timeoutMs ?? this.config.defaultTimeoutMs;
     config.signal?.throwIfAborted();
     if (timeoutMs !== undefined && timeoutMs <= 0) throw localRerankTimeout();
     const modelId = config.modelId || this.config.defaultModelId!;
-    const current = this.current ??= { modelId, session: this.acquire(modelId) };
+    const current = this.current ??= this.lease(modelId);
     const session = await waitForLocalRerankSession(current.session, timeoutMs, config.signal);
-    const result = await session.rerank(
-      { query: input.query, texts: input.documents.map(({ content }) => content), topN: config.topN },
-      this.maxQueuedPasses,
-      timeoutMs === undefined ? undefined : timeoutMs - (performance.now() - started),
-      config.signal,
-    );
+    if (!session) return super.rerank(input, config);
+    let result;
+    try {
+      result = await session.rerank(
+        { query: input.query, texts: input.documents.map(({ content }) => content), topN: config.topN },
+        this.maxQueuedPasses,
+        timeoutMs === undefined ? undefined : timeoutMs - (performance.now() - started),
+        config.signal,
+      );
+    } catch (error) {
+      if (!(error instanceof LocalRerankWorkerUnavailableError)) throw error;
+      this.useHostProcess();
+      return super.rerank(input, config);
+    }
     return {
       results: result.scores.map(({ index, relevanceScore }) => {
         const { id, content, originalScore, metadata } = input.documents[index];
@@ -981,7 +1014,8 @@ export class LocalCrossEncoderReranker extends LocalCrossEncoderSession {
     return this.change(async () => {
       const current = this.current;
       this.current = undefined;
-      if (current) await (await current.session).release();
+      if (current) await this.release(current);
+      if (this.fallback) await super.dispose();
     });
   }
 
@@ -991,7 +1025,24 @@ export class LocalCrossEncoderReranker extends LocalCrossEncoderSession {
     return run;
   }
 
-  private async acquire(modelId: string): Promise<LocalRerankWorkerClient> {
+  private lease(modelId: string): LocalRerankLease {
+    return { modelId, session: this.acquire(modelId), calls: new Set() };
+  }
+
+  private async release(lease: LocalRerankLease): Promise<void> {
+    await Promise.allSettled(lease.calls);
+    await (await lease.session)?.release();
+  }
+
+  private useHostProcess(): void {
+    this.fallback = true;
+    if (!warnedWorkerUnavailable) {
+      warnedWorkerUnavailable = true;
+      createLogger('rag.reranking.local').warn('Local reranker worker unavailable; scoring in the host process');
+    }
+  }
+
+  private async acquire(modelId: string): Promise<LocalRerankWorkerClient | undefined> {
     const {
       providerId, revision, device, maxSequenceLength, batchSize, cacheDir, localFilesOnly,
       modelFileName, dtype, intraOpNumThreads, interOpNumThreads, pieceMaxChars,
@@ -999,6 +1050,11 @@ export class LocalCrossEncoderReranker extends LocalCrossEncoderSession {
     // Keep the host's Transformers.js cache and offline settings. The model
     // itself is loaded by the worker, which has its own module globals.
     const transformers = await importOptional(TRANSFORMERS).catch(() => importOptional(TRANSFORMERS_V2)).catch(() => undefined);
+    if (transformers?.env?.useCustomCache === true) {
+      // Cache objects and their methods belong to the host's runtime.
+      this.fallback = true;
+      return undefined;
+    }
     const cacheSettings: LocalRerankCacheSettings = {};
     for (const setting of CACHE_SETTINGS) {
       const value: unknown = transformers?.env?.[setting];

@@ -1,5 +1,7 @@
 /** Node transport for the local cross-encoder. Imported by the provider in every runtime. */
 import type { ChildProcess } from 'node:child_process';
+import type { Socket } from 'node:net';
+import { createLogger } from '../../../../core/logging/loggerFactory.js';
 import { importOptional } from '../../../../core/utils/importOptional.js';
 import type { RerankerDiagnostics } from '../IRerankerService.js';
 import type { LocalCrossEncoderConfig } from './LocalCrossEncoderReranker.js';
@@ -7,6 +9,7 @@ import type { LocalCrossEncoderConfig } from './LocalCrossEncoderReranker.js';
 /** Delay before another call may start a replacement for a failed worker. @internal */
 export const LOCAL_RERANK_BACKOFF_MS = 60_000;
 const WORKER_SHUTDOWN_GRACE_MS = 1_000;
+const WORKER_IDLE_GRACE_MS = 1_000;
 
 /** Cache settings that can be copied to the worker's Transformers.js module. @internal */
 export type LocalRerankCacheSettings = Record<string, string | boolean | undefined>;
@@ -47,6 +50,9 @@ export class LocalRerankWorkerError extends Error {
   }
 }
 
+/** The host cannot launch the worker entry. @internal */
+export class LocalRerankWorkerUnavailableError extends LocalRerankWorkerError {}
+
 /** A deadline or queue overflow on the local inference path. @internal */
 export function localRerankTimeout(): DOMException {
   return new DOMException('Local cross-encoder request timed out', 'TimeoutError');
@@ -65,8 +71,11 @@ export function acquireLocalRerankWorker(options: LocalRerankWorkerOptions): Loc
   const key = JSON.stringify(options);
   let session = sessions.get(key);
   if (!session) {
-    session = new LocalRerankWorkerClient(options, () => sessions.delete(key));
-    sessions.set(key, session);
+    const created = new LocalRerankWorkerClient(options, () => {
+      if (sessions.get(key) === created) sessions.delete(key);
+    });
+    sessions.set(key, created);
+    session = created;
   }
   session.retain();
   return session;
@@ -78,7 +87,9 @@ export class LocalRerankWorkerClient {
   private nextId = 0;
   private worker?: ChildProcess;
   private startup?: Promise<ChildProcess>;
+  private warm = false;
   private closing?: Promise<unknown>;
+  private idleTimer?: ReturnType<typeof setTimeout>;
   private failure?: { error: LocalRerankWorkerError; until: number };
   private active?: Request;
   private readonly waiting: Request[] = [];
@@ -89,6 +100,10 @@ export class LocalRerankWorkerClient {
   ) {}
 
   retain(): void {
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = undefined;
+    }
     this.users += 1;
   }
 
@@ -191,24 +206,48 @@ export class LocalRerankWorkerClient {
 
   private async startWorker(): Promise<ChildProcess> {
     await this.closing;
-    const { fork } = await importOptional<typeof import('node:child_process')>('node:child_process');
-    // TypeScript emits this sibling entry into dist and the package ships all of dist.
-    // Source consumers in the test suite also use that built entry.
-    const entry = new URL(import.meta.url).pathname.endsWith('.ts')
-      ? '../../../../../dist/cognition/rag/reranking/providers/localRerankWorker.js'
-      : './localRerankWorker.js';
-    // A separate process also isolates native libraries already loaded by the host.
-    const worker = fork(new URL(entry, import.meta.url), [], {
-      execArgv: [],
-      serialization: 'advanced',
-      stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
-    });
+    let worker: ChildProcess;
+    try {
+      const url = new URL(import.meta.url);
+      const entry = new URL(url.pathname.endsWith('.ts')
+        ? '../../../../../dist/cognition/rag/reranking/providers/localRerankWorker.js'
+        : './localRerankWorker.js', url);
+      const { stat } = await importOptional<typeof import('node:fs/promises')>('node:fs/promises');
+      if (entry.protocol !== 'file:' || !(await stat(entry)).isFile()) {
+        throw new LocalRerankWorkerUnavailableError('load_failed');
+      }
+      const { fork } = await importOptional<typeof import('node:child_process')>('node:child_process');
+      // A separate process also isolates native libraries already loaded by the host.
+      worker = fork(entry, [], {
+        execArgv: [],
+        serialization: 'advanced',
+        stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
+      });
+    } catch {
+      throw new LocalRerankWorkerUnavailableError('load_failed');
+    }
     this.worker = worker;
     return new Promise((resolve, reject) => {
       let ready = false;
+      let diagnostic: string | undefined;
+      let stderrTail = '';
+      worker.stderr?.on('data', (chunk: Buffer) => {
+        if (ready || diagnostic) return;
+        // Recognize a few runtime codes and discard all other child output.
+        const output = stderrTail + chunk.toString();
+        diagnostic = /\b(ERR_MODULE_NOT_FOUND|MODULE_NOT_FOUND|ERR_DLOPEN_FAILED|ERR_REQUIRE_ESM)\b/.exec(output)?.[1];
+        stderrTail = output.slice(-32);
+      });
+      worker.once('close', (code, signal) => {
+        if (!ready && worker.pid) {
+          createLogger('rag.reranking.local').warn('Local reranker worker exited during startup', { code, signal, diagnostic });
+        }
+      });
       const died = (): void => {
         if (this.worker !== worker) return;
-        const error = new LocalRerankWorkerError(ready ? 'worker_exit' : 'load_failed');
+        const error = !ready && !worker.pid
+          ? new LocalRerankWorkerUnavailableError('load_failed')
+          : new LocalRerankWorkerError(ready ? 'worker_exit' : 'load_failed');
         if (ready) this.fail(error);
         else reject(error);
       };
@@ -219,6 +258,9 @@ export class LocalRerankWorkerClient {
         if (this.worker !== worker) return;
         if (message.kind === 'ready') {
           ready = true;
+          this.warm = true;
+          stderrTail = '';
+          (worker.stderr as Socket | null)?.unref?.();
           resolve(worker);
           if (!this.active) this.idle();
           return;
@@ -249,15 +291,31 @@ export class LocalRerankWorkerClient {
 
   private idle(): void {
     if (this.active) return;
+    if (this.startup && !this.warm) return;
     this.worker?.unref();
     this.worker?.channel?.unref();
-    if (this.users === 0) this.close();
+    // A replacement may still be importing the backend and acquiring its share.
+    if (this.users !== 0 || this.idleTimer) return;
+    if (!this.warm) {
+      this.close();
+      return;
+    }
+    this.idleTimer = setTimeout(() => {
+      this.idleTimer = undefined;
+      this.close();
+    }, WORKER_IDLE_GRACE_MS);
+    this.idleTimer.unref();
   }
 
   private close(): void {
     // Pending startup must settle before disposing its process.
     if (!this.worker && this.startup && !this.failure) return;
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = undefined;
+    }
     const worker = this.worker;
+    this.warm = false;
     this.worker = undefined;
     this.startup = undefined;
     if (worker?.pid && worker.exitCode === null && worker.signalCode === null) {
