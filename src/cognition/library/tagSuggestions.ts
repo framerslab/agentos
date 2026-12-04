@@ -41,7 +41,9 @@ interface ResolvedProposal {
 
 const NEW_TAG_LIMIT = 3;
 const NEW_VOCABULARY_LIMIT = 500;
-const CONTEXT_BOUNDARY = /[.!?]+(?=\s|$)|[。！？]|\r?\n[\t ]*\r?\n/gu;
+const CONTEXT_BOUNDARY = /[!?](?=\s|$)|(?<!\.)\.(?!\.)(?=\s|$)|[。！？]|\r?\n[\t ]*\r?\n/gu;
+const ABBREVIATION = /\b(?:dr|mr|mrs|ms|mx|prof|rev|sr|jr|st|vs|fig|vol|no|e\.g|i\.e|a\.m|p\.m)\.$/iu;
+const INITIALS = /\b(?:[A-Z]\.)+$/u;
 
 /** Reads to the sentence or paragraph edges so a narrowed quote cannot hide a negation. */
 function quoteContext(text: string, quote: TagQuote): string {
@@ -49,6 +51,10 @@ function quoteContext(text: string, quote: TagQuote): string {
   let end = text.length;
   for (const boundary of text.matchAll(CONTEXT_BOUNDARY)) {
     const next = boundary.index + boundary[0].length;
+    if (boundary[0] === '.') {
+      const preceding = text.slice(Math.max(0, next - 12), next);
+      if (ABBREVIATION.test(preceding) || INITIALS.test(preceding)) continue;
+    }
     if (next <= quote.start) {
       start = next;
     } else if (next >= quote.end) {
