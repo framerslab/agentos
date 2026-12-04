@@ -9,7 +9,7 @@ import { deepgramStreamingSttAdapter } from '../adapters/index.js';
 import { scopeFixture } from './VoiceScopeContext.test.js';
 
 describe('scoped streaming recognition over checked egress', () => {
-  it.each([false, true])('meters wire audio and waits for the supplier drain (fenced: %s)', async (fenced) => {
+  it.each(['flush', 'fence', 'malformed receipt'] as const)('meters wire audio and waits for the supplier drain (%s)', async (stop) => {
     const { WebSocketServer } = await import('ws') as unknown as { WebSocketServer: typeof WebSocket.Server };
     const server = new WebSocketServer({ host: '127.0.0.1', port: 0 });
     await once(server, 'listening');
@@ -40,7 +40,7 @@ describe('scoped streaming recognition over checked egress', () => {
           socket.send(JSON.stringify({ type: 'Results', channel_index: [0], duration: 0.02, start: 0,
             is_final: true, channel: { alternatives: [{ transcript: 'fixture speech', confidence: 1, words: [] }] } }));
         } else if (JSON.parse(data.toString()).type === 'CloseStream') {
-          socket.send(JSON.stringify({ type: 'Metadata', duration: 0.02 }));
+          socket.send(JSON.stringify({ type: 'Metadata', duration: stop === 'malformed receipt' ? null : 0.02 }));
           socket.close(1000);
         }
       });
@@ -48,7 +48,13 @@ describe('scoped streaming recognition over checked egress', () => {
       await vi.waitFor(() => expect(transcript).toHaveBeenCalledWith(expect.objectContaining({ scopeId: scope.scopeId, callId: scope.callId, isFinal: true })));
       expect(frames).toEqual([640]);
       expect(record).not.toHaveBeenCalled();
-      if (fenced) await expect(opened.fence(call.generation)).resolves.toMatchObject({ stopped: true });
+      if (stop === 'malformed receipt') {
+        await session.flush();
+        await expect(runtime.whenIdle()).rejects.toThrow('fence incomplete');
+        expect(record).not.toHaveBeenCalled();
+        return;
+      }
+      if (stop === 'fence') await expect(opened.fence(call.generation)).resolves.toMatchObject({ stopped: true });
       else await session.flush();
       await runtime.whenIdle();
       expect(record).toHaveBeenCalledExactlyOnceWith('local_1', { recognition_audio_ms: 20 }, true);

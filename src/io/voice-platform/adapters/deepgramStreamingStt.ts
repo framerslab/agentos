@@ -61,7 +61,10 @@ export function deepgramStreamingSttAdapter(registration: DeepgramSttAdapterOpti
                 opened.once('close', (code: number) => closed.resolve(code));
                 opened.on('message', (data: Buffer) => {
                   if (!closing) return;
-                  try { if (JSON.parse(data.toString()).type === 'Metadata') metadataReceived = true; }
+                  try {
+                    const message = JSON.parse(data.toString());
+                    if (message?.type === 'Metadata' && Number.isFinite(message.duration) && message.duration >= 0) metadataReceived = true;
+                  }
                   catch { /* Only terminal metadata supplies a receipt. */ }
                 });
                 return opened;
