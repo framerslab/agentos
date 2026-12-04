@@ -98,6 +98,7 @@ type SuggestTags = (
   item: Parameters<ExtractCandidates>[0],
   vocabulary: readonly TagUse[],
   options?: {
+    maxChars?: number;
     heldKeys?: readonly string[];
     declinedKeys?: readonly string[];
     proposals?: readonly { label: string; quotes: readonly string[] }[];
@@ -114,6 +115,10 @@ function suggestFrom(entries: TagEntries, entry: keyof TagEntries): SuggestTags 
   expect(typeof suggest).toBe('function');
   return suggest as SuggestTags;
 }
+
+type ExtractKeywords = (
+  item: Parameters<SuggestTags>[0], options?: { maxChars?: number },
+) => ReadonlyArray<{ label: string; quotes: readonly string[] }>;
 
 type ModelProposer = (call: (input: string) => unknown) => (
   ...args: Parameters<SuggestTags>
@@ -191,18 +196,30 @@ async function scoreShortlist(
 ): Promise<Exclude<TagsReport['step1'], 'missing'>> {
   const extract = extractFrom(entries, 'library');
   let total = 0;
+  let existingTotal = 0;
   let found = 0;
   let existingChoices = 0;
   let newChoices = 0;
   let expectedNew = 0;
   let choices = 0;
   const suggest = entries.library.suggestTags as SuggestTags | undefined;
+  const extractKeywords = entries.library.extractTagKeywords as ExtractKeywords | undefined;
+  const tagKey = entries.library.tagKey as (label: string) => string | null;
   for (const fixture of fixtures) {
     const vocabulary = fixtureVocabulary(fixture, entries);
     const keys = new Set(extract(fixture, vocabulary).map(({ tag }) => tag));
     const expected = fixture.expected.existing;
-    found += expected.filter((key) => keys.has(key)).length;
-    total += expected.length;
+    const shortlistExpected = [...expected];
+    existingTotal += expected.length;
+    if (extractKeywords) {
+      for (const { label } of extractKeywords(fixture)) {
+        const key = tagKey(label);
+        if (key !== null) keys.add(key);
+      }
+      shortlistExpected.push(...fixture.expected.new);
+    }
+    found += shortlistExpected.filter((key) => keys.has(key)).length;
+    total += shortlistExpected.length;
     if (suggest === undefined) continue;
     const suggestions = suggest(fixture, vocabulary);
     expect(suggestions.length, fixture.id).toBeLessThanOrEqual(5);
@@ -220,7 +237,7 @@ async function scoreShortlist(
   return {
     cases: fixtures.length,
     shortlistRecall: found / total,
-    existingRecall: suggest === undefined ? 'missing' : existingChoices / total,
+    existingRecall: suggest === undefined ? 'missing' : existingChoices / existingTotal,
     newRecall: suggest === undefined ? 'missing' : expectedNew > 0 ? newChoices / expectedNew : 0,
     precision: suggest === undefined ? 'missing' : choices > 0 ? (existingChoices + newChoices) / choices : 0,
   };
@@ -234,6 +251,8 @@ async function scoreTiming(entries: TagEntries): Promise<Exclude<TagsReport['tim
   const unique = [...new Map(vocabulary.map((row) => [row.tag, row])).values()];
   const start = performance.now();
   extract({ text }, unique, { maxChars: chars });
+  const extractKeywords = entries.library.extractTagKeywords as ExtractKeywords | undefined;
+  extractKeywords?.({ text }, { maxChars: chars });
   return { chars, ms: performance.now() - start };
 }
 
@@ -330,6 +349,24 @@ function writeReport(report: TagsReport): string {
 }
 
 describe('the tag suggestion scores', () => {
+  it.each(['library', 'browser'] as const)('%s extracts and suggests statistically ranked body keywords', async (entry) => {
+    const entries = await loadEntries();
+    const extract = entries[entry].extractTagKeywords as ExtractKeywords;
+    expect(typeof extract).toBe('function');
+    const text = 'Inventory is the inventory. The inventory is in the inventory. We count inventory each week, and we check inventory before ordering more supplies.';
+    const candidates = extract({ text });
+    expect(candidates[0]).toEqual({ label: 'inventory', quotes: ['Inventory'] });
+    expect(candidates.filter(({ label }) => label === 'inventory')).toHaveLength(1);
+    expect(candidates.some(({ label }) => label === 'the')).toBe(false);
+    expect(extract({ text }, { maxChars: 25 }).some(({ label }) => label === 'supplies')).toBe(false);
+    expect(extract({ text: '13 26 52 104 208' })).toEqual([]);
+
+    const suggest = suggestFrom(entries, entry);
+    expect(suggest({ text }, []).map(({ tag }) => tag)).toContain('inventory');
+    expect(suggest({ text }, [], { declinedKeys: ['inventory'] }).map(({ tag }) => tag)).not.toContain('inventory');
+    expect(suggest({ text }, [], { proposals: [] })).toEqual([]);
+  });
+
   it('calls only the host model and verifies the returned proposals', async () => {
     const entries = await loadEntries();
     const modelTagProposer = modelFrom(entries);
@@ -375,9 +412,10 @@ describe('the tag suggestion scores', () => {
       use('handbook', 'Handbook', 30),
     ];
     const suggestions = suggest(item, vocabulary, { heldKeys: ['budget'], declinedKeys: ['invoices'] });
-    expect(suggestions.map(({ tag, label }) => [tag, label])).toEqual([
+    expect(suggestions.filter(({ kind }) => kind === 'existing').map(({ tag, label }) => [tag, label])).toEqual([
       ['freight', 'Freight'], ['storage', 'Storage'], ['deliveries', 'Deliveries'],
     ]);
+    expect(suggestions.some(({ tag }) => ['budget', 'invoices', 'handbook'].includes(tag))).toBe(false);
     for (const { quotes } of suggestions) {
       expect(quotes).toHaveLength(1);
       for (const { text, start, end } of quotes) expect(item.text.slice(start, end)).toEqual(text);
@@ -446,7 +484,9 @@ describe('the tag suggestion scores', () => {
   it('scores the vocabulary shortlist on tags it can retrieve', async () => {
     const fixture = loadTagFixtures('plain').find(({ id }) => id === 'plain-budget-review');
     if (fixture === undefined) throw new Error('Missing the budget review fixture');
-    const report = await scoreShortlist(await loadEntries(), [{
+    const entries = await loadEntries();
+    const vocabularyOnly = { ...entries, library: { ...entries.library, extractTagKeywords: undefined } };
+    const report = await scoreShortlist(vocabularyOnly, [{
       ...fixture,
       expected: { existing: ['budget'], new: ['hiring'] },
     }]);
