@@ -429,14 +429,14 @@ async function sameSqliteFile(primary: StorageAdapter, copy: StorageAdapter, new
   if (!primaryFile || !copyFile) return false;
   if (primaryFile === copyFile) return true;
   const { stat } = await import('node:fs/promises');
-  const primaryStat = await stat(primaryFile);
-  const copyStat = await stat(copyFile).catch((error: unknown) => {
+  const primaryStat = await stat(primaryFile, { bigint: true });
+  const copyStat = await stat(copyFile, { bigint: true }).catch((error: unknown) => {
     // A file-backed primary must exist before an unwritten sql.js copy can be proved separate.
     if (newCopy && (error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
     throw error;
   });
   if (!copyStat) return false;
-  return primaryStat.ino !== 0 && primaryStat.dev === copyStat.dev && primaryStat.ino === copyStat.ino;
+  return primaryStat.ino !== 0n && primaryStat.dev === copyStat.dev && primaryStat.ino === copyStat.ino;
 }
 
 /** Checks a borrowed sql.js copy against its primary before a statement can save the copy's image. @internal */

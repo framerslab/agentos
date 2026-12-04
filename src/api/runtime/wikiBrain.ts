@@ -170,8 +170,11 @@ async function resolveFile(file: string): Promise<string> {
 
 async function sameFile(left: string, right: string): Promise<boolean> {
   if (left === right) return true;
-  const [a, b] = await Promise.all([fs.stat(left).catch(() => undefined), fs.stat(right).catch(() => undefined)]);
-  return a !== undefined && b !== undefined && a.ino !== 0 && a.ino === b.ino && a.dev === b.dev;
+  const [a, b] = await Promise.all([
+    fs.stat(left, { bigint: true }).catch(() => undefined),
+    fs.stat(right, { bigint: true }).catch(() => undefined),
+  ]);
+  return a !== undefined && b !== undefined && a.ino !== 0n && a.ino === b.ino && a.dev === b.dev;
 }
 
 async function adaptersForFile(file: string): Promise<LeasedAdapter[]> {

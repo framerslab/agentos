@@ -28,6 +28,18 @@ vi.mock('node:fs', async (importOriginal) => {
   return { ...actual, existsSync, default: { ...actual, existsSync } };
 });
 
+const inodeOverrides = vi.hoisted(() => new Map<string, bigint>());
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>();
+  const stat = async (file: fs.PathLike, options?: { bigint?: boolean }) => {
+    const result = await actual.stat(file, options);
+    const inode = typeof file === 'string' ? inodeOverrides.get(file) : undefined;
+    if (inode !== undefined) Object.assign(result, { ino: options?.bigint ? inode : Number(inode) });
+    return result;
+  };
+  return { ...actual, stat, default: { ...actual, stat } };
+});
+
 import * as fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -72,6 +84,7 @@ beforeEach(() => {
 
 afterEach(async () => {
   resetLoggerFactory();
+  inodeOverrides.clear();
   while (memories.length) await memories.pop()!.close().catch(() => undefined);
   while (leases.length) await leases.pop()!.close().catch(() => undefined);
   while (adapters.length) await adapters.pop()!.close().catch(() => undefined);
@@ -460,6 +473,25 @@ describe('the write barrier of a SQLite store', () => {
       leases.push(second);
       expect(second.adapter).toBe(first.adapter);
       expect(second.key).toBe(first.key);
+    });
+
+    it(gateTitle('B6', 'distinct files with inode numbers that round alike keep separate owned adapters'), async () => {
+      const dir = fs.realpathSync(folder());
+      const firstFile = path.join(dir, 'first.sqlite');
+      const secondFile = path.join(dir, 'second.sqlite');
+      // The connections and files are real. The filesystem fixture supplies inode numbers JavaScript would round.
+      inodeOverrides.set(firstFile, 9007199254740992n);
+      inodeOverrides.set(secondFile, 9007199254740993n);
+
+      const first = await openWikiStore({ store: { path: firstFile }, wikiBrainId: 'wiki-1' });
+      leases.push(first);
+      await first.adapter.exec('CREATE TABLE first_only (value TEXT)');
+      const second = await openWikiStore({ store: { path: secondFile }, wikiBrainId: 'wiki-2' });
+      leases.push(second);
+
+      expect(second.adapter).not.toBe(first.adapter);
+      expect(second.key).not.toBe(first.key);
+      expect(await second.adapter.all("SELECT name FROM sqlite_master WHERE name = 'first_only'")).toEqual([]);
     });
   }
 
