@@ -39,6 +39,8 @@ import { TelephonyStreamTransport } from '../TelephonyStreamTransport.js';
 import { CallManager } from '../CallManager.js';
 import { TwilioVoiceProvider } from '../providers/twilio.js';
 import { TelnyxVoiceProvider } from '../providers/telnyx.js';
+import { PlivoVoiceProvider } from '../providers/plivo.js';
+import { InMemoryTelephonyCallStore } from '../TelephonyCallStore.js';
 import type { AudioFrame } from '../../../voice-pipeline/types.js';
 
 // ---------------------------------------------------------------------------
@@ -176,9 +178,30 @@ describe('TwilioMediaStreamParser + TelephonyStreamTransport integration', () =>
 
     ws.emit('message', twilioDtmf('MX_STREAM_001', '7', 200));
 
-    expect(dtmfEvents).toHaveLength(1);
-    expect(dtmfEvents[0].digit).toBe('7');
-    expect(dtmfEvents[0].durationMs).toBe(200);
+    expect(dtmfEvents).toEqual([{ digit: '7', code: 7, durationMs: 200, source: 'stream' }]);
+  });
+
+  it('delivers telephone-event codes only after the carrier stream is authorized', () => {
+    const socket = createMockWS();
+    const carrier = new TelephonyStreamTransport(
+      socket,
+      new TwilioMediaStreamParser({ protocol: 'carrier' }),
+      { protocol: 'carrier', authorizeStart: () => true },
+    );
+    const received = vi.fn();
+    carrier.on('dtmf', received);
+    try {
+      socket.emit('message', twilioDtmf('MX_STREAM_001', '#'));
+      expect(received).not.toHaveBeenCalled();
+      socket.emit('message', twilioStart());
+      socket.emit('message', twilioDtmf('foreign', '#'));
+      socket.emit('message', twilioDtmf('MX_STREAM_001', '#'));
+      expect(received).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ digit: '#', code: 11, source: 'stream' }),
+      );
+    } finally {
+      carrier.close();
+    }
   });
 
   it('should emit "close" and transition to "closed" when stop message arrives', () => {
@@ -233,6 +256,129 @@ describe('TwilioMediaStreamParser + TelephonyStreamTransport integration', () =>
 
     expect(frames).toHaveLength(0);
   });
+});
+
+describe('carrier gather callbacks', () => {
+  const callback = 'https://example.test/gather?gather=1&event_key=first';
+  const context = { method: 'POST', url: callback, headers: {} };
+  const twilio = new TwilioVoiceProvider({ accountSid: 'account', authToken: 'fixture', protocol: 'carrier' });
+  const plivo = new PlivoVoiceProvider({ authId: 'account', authToken: 'fixture', protocol: 'carrier' });
+  const telnyx = new TelnyxVoiceProvider({ apiKey: 'fixture', connectionId: 'connection', protocol: 'carrier' });
+
+  it('separates Twilio gather results from single key events and keeps speech confidence', () => {
+    const parse = (fields: string) => twilio.parseWebhookEvent({ ...context, body: `CallSid=leg&${fields}` }).events;
+
+    expect(parse('Digits=1234')).toMatchObject([{ kind: 'call-gather-result', input: 'dtmf', digits: '1234' }]);
+    expect(parse('Digits=%23')).toEqual(expect.arrayContaining([
+      expect.objectContaining({ kind: 'call-gather-result', input: 'dtmf', digits: '#' }),
+      expect.objectContaining({ kind: 'call-dtmf', digit: '#' }),
+    ]));
+    expect(parse('SpeechResult=Sales&Confidence=0.72')).toMatchObject([
+      { kind: 'call-gather-result', input: 'speech', speech: 'Sales', confidence: 0.72 },
+    ]);
+    expect(parse('SpeechResult=Sales&Confidence=2')).toMatchObject([
+      { kind: 'call-gather-result', input: 'speech', speech: 'Sales' },
+    ]);
+    expect(parse('SpeechResult=Sales&Confidence=2')[0]).not.toHaveProperty('confidence');
+    expect(parse('')).toMatchObject([{ kind: 'call-gather-result', input: 'none' }]);
+    expect(twilio.parseWebhookEvent({
+      ...context, url: 'https://example.test/status?event_key=other', body: 'CallSid=leg&CallStatus=in-progress',
+    }).events).toMatchObject([{ kind: 'call-answered' }]);
+  });
+
+  it('reads Plivo GetInput and GetDigits callbacks', () => {
+    const parse = (fields: string) => plivo.parseWebhookEvent({ ...context, body: `CallUUID=leg&${fields}` }).events;
+
+    expect(parse('InputType=dtmf&Digits=1234&Speech=')).toMatchObject([
+      { kind: 'call-gather-result', input: 'dtmf', digits: '1234' },
+    ]);
+    expect(parse('Digits=6')).toEqual(expect.arrayContaining([
+      expect.objectContaining({ kind: 'call-gather-result', input: 'dtmf', digits: '6' }),
+      expect.objectContaining({ kind: 'call-dtmf', digit: '6' }),
+    ]));
+    expect(parse('InputType=speech&Digits=&Speech=Help&SpeechConfidenceScore=0.8')).toMatchObject([
+      { kind: 'call-gather-result', input: 'speech', speech: 'Help', confidence: 0.8 },
+    ]);
+    expect(parse('InputType=dtmf&Digits=')).toMatchObject([{ kind: 'call-gather-result', input: 'none' }]);
+  });
+
+  it('reads Telnyx gather completion and treats an unknown outcome without keys as empty', () => {
+    const parse = (event_type: string, payload: Record<string, unknown>) => telnyx.parseWebhookEvent({
+      ...context,
+      body: JSON.stringify({ data: { id: 'delivery', event_type, payload: { call_control_id: 'leg', ...payload } } }),
+    }).events;
+
+    expect(parse('call.gather.ended', { digits: '123', status: 'valid' })).toMatchObject([
+      { kind: 'call-gather-result', input: 'dtmf', digits: '123', status: 'valid' },
+    ]);
+    expect(parse('call.gather.ended', { digits: '', status: 'unrecognized-status' })).toMatchObject([
+      { kind: 'call-gather-result', input: 'none', status: 'unrecognized-status' },
+    ]);
+    expect(parse('call.dtmf.received', { digit: '12' })).toEqual([]);
+  });
+
+  it.each(['legacy', 'carrier', 'durable'] as const)(
+    'delivers signed gathers without changing the call state or storing caller input in %s mode',
+    async (mode) => {
+      const authToken = 'fixture';
+      const manager = new CallManager({
+        provider: { provider: 'mock' },
+        inboundPolicy: 'open',
+        eventHandling: mode === 'legacy' ? 'legacy' : 'carrier',
+      });
+      manager.registerProvider(new TwilioVoiceProvider({
+        accountSid: 'account',
+        authToken,
+        protocol: mode === 'legacy' ? 'legacy' : 'carrier',
+      }));
+      const call = manager.handleInboundCall({
+        provider: 'twilio', providerCallId: 'leg', fromNumber: '+15550000001', toNumber: '+15550000002',
+      });
+      expect(call).toBeDefined();
+      const callId = call!.callId;
+      const store = new InMemoryTelephonyCallStore();
+      if (mode === 'durable') await manager.persistCall(callId, store);
+      const received = vi.fn();
+      manager.on(received);
+      const send = (body: string, key: string, sign = true) => {
+        const url = `https://example.test/gather?gather=1&event_key=${key}`;
+        const headers = sign ? { 'x-twilio-signature': twilioSig(authToken, url, body) } : {};
+        const input = { method: 'POST', url, body, headers };
+        if (mode === 'durable') return manager.processWebhookDurable('twilio', input, store);
+        manager.processWebhook('twilio', input);
+        return undefined;
+      };
+      const digits = 'CallSid=leg&Digits=8462';
+      const speech = 'CallSid=leg&SpeechResult=Store+no+words&Confidence=0.45';
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        await send(speech, 'bad', false);
+        await send('CallSid=leg&SpeechResult=First&SpeechResult=Second', 'conflict');
+        expect(received).not.toHaveBeenCalled();
+        await send(digits, 'one');
+        if (mode !== 'legacy') await send(digits, 'one');
+        await send(speech, 'two');
+        await send('CallSid=leg', 'three');
+
+        expect(received.mock.calls.map(([event]) => ({ type: event.type, data: event.data }))).toEqual([
+          { type: 'call:gather', data: { input: 'dtmf', digits: '8462' } },
+          { type: 'call:gather', data: { input: 'speech', speech: 'Store no words', confidence: 0.45 } },
+          { type: 'call:gather', data: { input: 'none' } },
+        ]);
+        const record = mode === 'durable'
+          ? await store.withProvider('twilio', (tx) => tx.get(callId))
+          : manager.getCall(callId);
+        expect(record).toMatchObject({ state: 'ringing', inputs: 2, transcript: [] });
+        expect(JSON.stringify(record)).not.toContain('Store no words');
+        expect(JSON.stringify(record)).not.toContain('"8462"');
+        expect(JSON.stringify(warn.mock.calls)).not.toContain('First');
+        expect(JSON.stringify(warn.mock.calls)).not.toContain('Second');
+      } finally {
+        warn.mockRestore();
+        manager.dispose();
+      }
+    },
+  );
 });
 
 // ---------------------------------------------------------------------------
