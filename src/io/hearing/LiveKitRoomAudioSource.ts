@@ -120,6 +120,8 @@ export interface LiveKitSendTextOptions {
 export interface LiveKitLocalParticipantLike {
   readonly identity: string;
   sendText(text: string, options?: LiveKitSendTextOptions): Promise<unknown>;
+  /** Publishes a telephone event to the room. */
+  publishDtmf?(code: number, digit: string): Promise<void>;
 }
 
 /** A connected room (rtc-node `Room`). */
@@ -140,7 +142,11 @@ export interface LiveKitRtcModule {
     track: any,
     options: { sampleRate?: number; numChannels?: number; frameSizeMs?: number }
   ) => LiveKitAudioStreamLike;
-  RoomEvent: { readonly TrackSubscribed: string; readonly Disconnected: string };
+  RoomEvent: {
+    readonly TrackSubscribed: string;
+    readonly Disconnected: string;
+    readonly DtmfReceived?: string;
+  };
   TrackKind: { readonly KIND_AUDIO: number };
   TrackSource: { readonly SOURCE_MICROPHONE: number };
 }

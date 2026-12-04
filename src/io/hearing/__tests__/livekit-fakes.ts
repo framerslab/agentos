@@ -156,6 +156,7 @@ export class FakeRoom extends EventEmitter {
   readonly localParticipant = {
     identity: 'agent',
     sendText: vi.fn(async (_text: string, _options?: unknown) => ({})),
+    publishDtmf: vi.fn(async (_code: number, _digit: string) => undefined),
     publishTrack: vi.fn(async (_track: unknown, _options: { source: number }) => ({
       sid: 'TR_AGENT',
       waitForSubscription: () => this.subscription,
@@ -192,6 +193,14 @@ export class FakeRoom extends EventEmitter {
     caller.kind = PARTICIPANT_KIND_SIP;
     caller.attributes = { 'sip.callID': 'SCL_example', 'sip.phoneNumber': '+12125550147', 'sip.callStatus': 'active' };
     return caller;
+  }
+
+  /** Emits the rtc-node room event for a participant's telephone key. */
+  pressKey(identity: string, digit: string): void {
+    const participant = this.remoteParticipants.get(identity);
+    const code = '0123456789*#ABCD'.indexOf(digit);
+    if (!participant || digit.length !== 1 || code < 0) throw new Error('Invalid fake DTMF event');
+    this.emit('dtmfReceived', code, digit, participant);
   }
 
   /**
@@ -271,9 +280,10 @@ export class FakeRoom extends EventEmitter {
 
 /** A fake of the parts of the `@livekit/rtc-node` module the library uses. */
 export function fakeRtc(): LiveKitRtcModule {
+  const RoomEvent = { TrackSubscribed: 'trackSubscribed', Disconnected: 'disconnected', DtmfReceived: 'dtmfReceived' };
   return {
     AudioStream: FakeAudioStream,
-    RoomEvent: { TrackSubscribed: 'trackSubscribed', Disconnected: 'disconnected' },
+    RoomEvent,
     TrackKind: { KIND_AUDIO },
     TrackSource: { SOURCE_MICROPHONE },
   };
