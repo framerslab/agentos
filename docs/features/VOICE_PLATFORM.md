@@ -39,10 +39,23 @@ Import `adaptiveVadSessionAdapter` and `heuristicAudioEndpointAdapter` from `@fr
 | --- | --- | --- | --- | --- |
 | `agentos-adaptive-vad` | `adaptive-vad`, revision `v1` | `vad-session` | Local | None |
 | `agentos-heuristic-endpoint` | `heuristic-endpoint`, revision `v1` | `audio-endpoint` | Local | None |
+| `deepgram-streaming` | Registered recognition model and revision | `streaming-stt` | Remote | Checked WebSocket |
+| `deepgram-aura` | Registered synthesis model, revision and voice | `streaming-tts` | Remote | Checked WebSocket |
 
-The adaptive VAD classifies each PCM frame and initializes its noise floor in process. The endpoint uses voice activity edges, final transcripts and a silence timeout. Fencing drops detector state for the specified generation. A new generation starts from a reset detector.
+The adaptive VAD classifies each PCM frame and initializes its noise floor in process. It uses the PCM sample clock to confirm speech and silence edges. The endpoint uses those edges, final transcripts and a silence timeout. Fencing drops detector state for the specified generation. A new generation starts from a reset detector.
 
-Inside `VoiceAdapterRuntime.run()`, `request.socket(path, protocols)` uses the same one-connection allowance as `request()` and `stream()`. It upgrades the registered HTTP origin to WebSocket and resolves the registered credential through the call scope. The hosted policy requires WSS on port 443 with a public destination, pins the checked address, and disables redirects. The egress policy limits handshake time and incoming message size. Aborting the attempt closes its socket.
+The remote descriptors, `deepgramStreamingSttAdapter` and `deepgramAuraStreamingTtsAdapter`, load their provider implementation when selected. Their registration supplies a credential reference, model revision and supported languages. Synthesis registration also supplies voice revisions. A recognition attempt requires a `recognition_audio_ms` allowance and meters audio accepted on the wire. A synthesis attempt requires a `synthesis_accepted_character` allowance. The adapters leave the attempt unresolved when supplier termination cannot be confirmed. [Recognition drain](https://developers.deepgram.com/docs/stt-troubleshooting-websocket-data-and-net-errors#closing-the-websocket-connection) · [Synthesis close](https://developers.deepgram.com/docs/tts-ws-close)
+
+The remaining catalogue providers are available through their streaming classes. The managed adapter registry requires explicit registration and stop evidence.
+
+| Provider ID | Managed adapter status |
+| --- | --- |
+| `elevenlabs-streaming-stt` | Uses chunked HTTP recognition. |
+| `elevenlabs-streaming` | The class emits MP3. The call profile requires PCM16. |
+| `cartesia-sonic-stream`, `hume-octave-stream` | The classes discard cancelled output locally. Managed calls need confirmation that upstream generation ended. |
+| `openai-realtime`, `openai-realtime-transcription` | The classes support socket injection. Their managed adapters need a terminal receipt for all admitted work, including cancelled or committed requests. |
+
+Inside `VoiceAdapterRuntime.run()`, `request.socket(path, protocols)` uses the same one-connection allowance as `request()` and `stream()`. It upgrades the registered HTTP origin to WebSocket and resolves the registered credential through the call scope. The hosted policy requires WSS on port 443 with a public destination, pins the checked address, and disables redirects. The egress policy limits handshake time and incoming message size. Aborting the attempt closes its socket. A supplier stop handshake has up to one second before the connection is terminated.
 
 ## Connection and playback
 

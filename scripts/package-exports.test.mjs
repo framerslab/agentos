@@ -55,7 +55,7 @@ test('the documented voice modules import by package name', async () => {
     ]],
     ['io/hearing/livekit', ['LiveKitStreamTransport', 'LiveKitTranscriptionOutput', 'LiveKitRoomAudioSource']],
     ['io/voice-pipeline', ['VoicePipelineOrchestrator', 'scopeStreamingSTT', 'pullStreamingTTS', 'AdaptiveVadSession', 'defaultAudioEndpoint']],
-    ['io/voice-platform/adapters', ['adaptiveVadSessionAdapter', 'heuristicAudioEndpointAdapter']],
+    ['io/voice-platform/adapters', ['adaptiveVadSessionAdapter', 'heuristicAudioEndpointAdapter', 'deepgramStreamingSttAdapter', 'deepgramAuraStreamingTtsAdapter']],
     ['io/voice-pipeline/browser', ['isClientTextInputMessage']],
     ['io/speech', ['SpeechRuntime']],
     ['io/channels/telephony', ['CallManager']],
