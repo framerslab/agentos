@@ -39,9 +39,10 @@ export class QdrantSourceAdapter implements IMigrationSource {
     private readonly url: string,
     private readonly apiKey?: string,
     sidecarPath?: string,
+    tablePrefix?: string,
   ) {
     if (sidecarPath) {
-      const sidecar = new QdrantSidecarSource(sidecarPath);
+      const sidecar = new QdrantSidecarSource(sidecarPath, tablePrefix);
       this.sidecar = sidecar;
       this.scopeIdForms = () => sidecar.scopeIdForms();
     }

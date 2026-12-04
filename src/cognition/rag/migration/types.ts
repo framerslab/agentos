@@ -41,6 +41,8 @@ export interface BackendConfig {
    * tables such as graph metadata and documents.
    */
   sidecarPath?: string;
+  /** Brain table prefix in SQLite, Postgres, or a Qdrant sidecar. Omit to detect an existing prefix. */
+  tablePrefix?: string;
   /** Qdrant collection name prefix. @default 'wunderland' */
   collectionPrefix?: string;
 }

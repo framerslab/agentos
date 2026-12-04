@@ -172,7 +172,7 @@ export class MemoryDeleteTool implements ITool<MemoryDeleteInput, MemoryDeleteOu
       if (turn) return await this.deleteForTurn(turn, args.traceId);
 
       const info = await this.brain.run(
-        `UPDATE memory_traces SET deleted = 1 WHERE brain_id = ? AND id = ? AND deleted = 0`,
+        `UPDATE ${this.brain.tables.memory_traces} SET deleted = 1 WHERE brain_id = ? AND id = ? AND deleted = 0`,
         [this.brain.brainId, args.traceId],
       );
       if (info.changes > 0) await dropGraphCopies(this.writeBack, [args.traceId]);
@@ -212,7 +212,7 @@ export class MemoryDeleteTool implements ITool<MemoryDeleteInput, MemoryDeleteOu
         brainId,
         apply: async () => {
           const info = await this.brain.run(
-            `UPDATE memory_traces SET deleted = 1 WHERE brain_id = ? AND id = ?${unchanged.sql}`,
+            `UPDATE ${this.brain.tables.memory_traces} SET deleted = 1 WHERE brain_id = ? AND id = ?${unchanged.sql}`,
             [brainId, traceId, ...unchanged.params],
           );
           if (info.changes === 0) throw new TraceMovedError(traceId);

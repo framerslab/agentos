@@ -156,20 +156,20 @@ export class RetrievalFeedbackSignal {
 
     const brainId = this.brain.brainId;
     const insertSql =
-      `INSERT INTO retrieval_feedback (brain_id, trace_id, signal, query, created_at)
+      `INSERT INTO ${this.brain.tables.retrieval_feedback} (brain_id, trace_id, signal, query, created_at)
        VALUES (?, ?, ?, ?, ?)`;
     const selectTraceSql =
       `SELECT id, type, scope, content, strength, created_at, last_accessed,
               retrieval_count, tags, emotions, metadata, deleted
-       FROM memory_traces
+       FROM ${this.brain.tables.memory_traces}
        WHERE brain_id = ? AND id = ?
        LIMIT 1`;
     const usedUpdateSql =
-      `UPDATE memory_traces
+      `UPDATE ${this.brain.tables.memory_traces}
        SET strength = ?, last_accessed = ?, retrieval_count = ?, metadata = ?
        WHERE brain_id = ? AND id = ?`;
     const ignoredUpdateSql =
-      `UPDATE memory_traces
+      `UPDATE ${this.brain.tables.memory_traces}
        SET strength = ?, last_accessed = ?, metadata = ?
        WHERE brain_id = ? AND id = ?`;
 
@@ -258,7 +258,7 @@ export class RetrievalFeedbackSignal {
   async getHistory(traceId: string, limit = 100): Promise<RetrievalFeedback[]> {
     const rows = await this.brain.all<FeedbackRow>(
       `SELECT id, trace_id, signal, query, created_at
-       FROM retrieval_feedback
+       FROM ${this.brain.tables.retrieval_feedback}
        WHERE brain_id = ? AND trace_id = ?
        ORDER BY created_at DESC, id DESC
        LIMIT ?`,
@@ -285,7 +285,7 @@ export class RetrievalFeedbackSignal {
   async getStats(traceId: string): Promise<{ used: number; ignored: number }> {
     const rows = await this.brain.all<{ signal: string; count: number }>(
       `SELECT signal, COUNT(*) AS count
-       FROM retrieval_feedback
+       FROM ${this.brain.tables.retrieval_feedback}
        WHERE brain_id = ? AND trace_id = ?
        GROUP BY signal`,
       [this.brain.brainId, traceId],

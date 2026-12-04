@@ -166,9 +166,9 @@ export class ObsidianExporter extends MarkdownExporter {
       );
       const rows = await this.brain.all<RelatedNodeRow>(
         `SELECT ${sourceTraceExpr} AS trace_id, kn.label
-         FROM knowledge_edges ke
-         JOIN knowledge_nodes src ON src.brain_id = ke.brain_id AND src.id = ke.source_id
-         JOIN knowledge_nodes kn ON kn.brain_id = ke.brain_id AND kn.id = ke.target_id
+         FROM ${this.brain.tables.knowledge_edges} ke
+         JOIN ${this.brain.tables.knowledge_nodes} src ON src.brain_id = ke.brain_id AND src.id = ke.source_id
+         JOIN ${this.brain.tables.knowledge_nodes} kn ON kn.brain_id = ke.brain_id AND kn.id = ke.target_id
          WHERE ke.brain_id = ?`,
         [this.brain.brainId],
       );

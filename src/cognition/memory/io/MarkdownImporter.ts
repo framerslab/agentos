@@ -155,7 +155,7 @@ export class MarkdownImporter {
     const files = await this._collectMarkdownFiles(sourceDir);
 
     // A trace an older release wrote holds scope_id '': filed under its scope id first, it is not read as ''.
-    if (options?.dedup ?? true) await fillScopeIds(this.brain.adapter, this.brain.brainId);
+    if (options?.dedup ?? true) await fillScopeIds(this.brain.adapter, this.brain.brainId, this.brain.tables);
 
     // What one note's handshake found in a Brain without the record, shared with the notes after it.
     const reserved: { found?: boolean } = {};
@@ -330,7 +330,7 @@ export class MarkdownImporter {
         // Dedup check, inside the file's scope and scope id, among its user's traces.
         if (options?.dedup ?? true) {
           const existing = await trx.get<{ id: string }>(
-            `SELECT id FROM memory_traces
+            `SELECT id FROM ${this.brain.tables.memory_traces}
               WHERE brain_id = ? AND scope = ? AND scope_id = ?
                 AND ${duplicateTraceCondition(this.brain)}
               LIMIT 1`,
@@ -348,7 +348,7 @@ export class MarkdownImporter {
         if (scopeId !== '') meta.scopeId = scopeId;
         if (turnUserId !== '') meta.turnUserId = turnUserId;
         await trx.run(
-          `INSERT INTO memory_traces
+          `INSERT INTO ${this.brain.tables.memory_traces}
                (brain_id, id, type, scope, content, embedding, strength, created_at, last_accessed,
                 retrieval_count, tags, emotions, metadata, deleted, scope_id)
              VALUES (?, ?, ?, ?, ?, NULL, ?, ?, NULL, 0, ?, '{}', ?, 0, ?)`,
@@ -417,7 +417,7 @@ export class MarkdownImporter {
   ): Promise<HeldTrace | undefined> {
     if (typeof fm.id !== 'string' || !fm.id) return undefined;
     const named = await trx.get<{ content: string; tags: string }>(
-      'SELECT content, tags FROM memory_traces WHERE brain_id = ? AND id = ? AND scope = ? AND scope_id = ? LIMIT 1',
+      `SELECT content, tags FROM ${this.brain.tables.memory_traces} WHERE brain_id = ? AND id = ? AND scope = ? AND scope_id = ? LIMIT 1`,
       [this.brain.brainId, fm.id, scope, scopeId],
     );
     if (!named || !(await this.holdsTraceText(named.content, body, trx))) return undefined;
@@ -426,7 +426,7 @@ export class MarkdownImporter {
 
   private async _resolveTraceId(trx: { get: Brain['get'] }, preferredId: string): Promise<string> {
     const existing = await trx.get<{ id: string }>(
-      'SELECT id FROM memory_traces WHERE brain_id = ? AND id = ? LIMIT 1',
+      `SELECT id FROM ${this.brain.tables.memory_traces} WHERE brain_id = ? AND id = ? LIMIT 1`,
       [this.brain.brainId, preferredId],
     );
     return existing ? `mt_${uuidv4()}` : preferredId;

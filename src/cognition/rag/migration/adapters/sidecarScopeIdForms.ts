@@ -7,11 +7,13 @@
  * scope ids are in Qdrant, where it reads none, so a brain the sidecar holds counts as holding traces whose scope ids
  * the two forms read apart: a copy that would mix the forms is refused rather than weighed on what the sidecar shows.
  */
+import { brainTableNames } from '../../../memory/retrieval/store/brain-tables.js';
 import {
   ABSENT_BRAIN,
   readScopeIdForms,
   type BrainScopeIdForm,
   type ScopeIdFormReader,
+  type ScopeIdFormTables,
 } from '../../../memory/retrieval/store/scopeIdForm.js';
 import { isMissingTableError } from '../../../memory/retrieval/store/missingTable.js';
 import { SqliteSourceAdapter } from './SqliteSourceAdapter.js';
@@ -20,14 +22,16 @@ import { SqliteTargetAdapter } from './SqliteTargetAdapter.js';
 /** A read-only migration sidecar whose vectors are stored outside SQLite. */
 export class QdrantSidecarSource extends SqliteSourceAdapter {
   override async scopeIdForms(): Promise<Map<string, BrainScopeIdForm>> {
-    return sidecarScopeIdForms(await this.storage());
+    const db = await this.storage();
+    return sidecarScopeIdForms(db, undefined, await this.scopeTables(db));
   }
 }
 
 /** A journaled migration sidecar whose vectors are stored outside SQLite. */
 export class QdrantSidecarTarget extends SqliteTargetAdapter {
   override async scopeIdForms(brainIds?: readonly string[]): Promise<Map<string, BrainScopeIdForm>> {
-    return sidecarScopeIdForms(await this.storage(), brainIds);
+    const db = await this.storage();
+    return sidecarScopeIdForms(db, brainIds, await this.scopeTables(db));
   }
 }
 
@@ -42,13 +46,14 @@ export class QdrantSidecarTarget extends SqliteTargetAdapter {
 export async function sidecarScopeIdForms(
   sidecar: ScopeIdFormReader,
   brainIds?: readonly string[],
+  tables: ScopeIdFormTables = brainTableNames(),
 ): Promise<Map<string, BrainScopeIdForm>> {
-  const read = await readScopeIdForms(sidecar, brainIds);
+  const read = await readScopeIdForms(sidecar, brainIds, tables);
   const forms = new Map<string, BrainScopeIdForm>();
   for (const [brainId, form] of read) {
     forms.set(
       brainId,
-      form.rows || await holdsBrain(sidecar, brainId) ? { encoded: form.encoded, rows: true, reserved: true } : ABSENT_BRAIN,
+      form.rows || await holdsBrain(sidecar, brainId, tables.brain_meta) ? { encoded: form.encoded, rows: true, reserved: true } : ABSENT_BRAIN,
     );
   }
   return forms;
@@ -60,9 +65,9 @@ export async function sidecarScopeIdForms(
  *
  * @throws What the read threw for any other reason (a locked file): the migration stops before it copies a table.
  */
-async function holdsBrain(sidecar: ScopeIdFormReader, brainId: string): Promise<boolean> {
+async function holdsBrain(sidecar: ScopeIdFormReader, brainId: string, table: string): Promise<boolean> {
   try {
-    return Boolean(await sidecar.get('SELECT 1 AS held FROM brain_meta WHERE brain_id = ? LIMIT 1', [brainId]));
+    return Boolean(await sidecar.get(`SELECT 1 AS held FROM ${table} WHERE brain_id = ? LIMIT 1`, [brainId]));
   } catch (error) {
     if (isMissingTableError(error)) return false;
     throw error;

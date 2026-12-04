@@ -525,7 +525,7 @@ export async function createAgentCognitiveMemory(opts: AgentCognitiveMemoryOptio
   assertRecallConfig(opts.memory.recall, 'createAgentCognitiveMemory');
   // The archive shares the Brain's adapter and its brain id, as a Brain-backed archive does. Its tables are made first,
   // so a store that cannot take them fails the build before anything else starts.
-  const archive = opts.brain ? new SqlStorageMemoryArchive(opts.brain.adapter, opts.brain.features, opts.brain.brainId) : undefined;
+  const archive = opts.brain ? new SqlStorageMemoryArchive(opts.brain.adapter, opts.brain.features, opts.brain.brainId, { tablePrefix: opts.brain.tablePrefix }) : undefined;
   await archive?.initialize();
   const owned = opts.embeddingManager === undefined;
   const embedding: BuiltEmbedding = opts.embeddingManager

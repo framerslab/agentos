@@ -433,9 +433,9 @@ export class ObsidianImporter extends MarkdownImporter {
     const sourceTrace = dialect.ifnull(dialect.jsonExtract('src.properties', '$.trace_id'), 'ke.source_id');
     const rows = await this.brain.all<{ label: string }>(
       `SELECT kn.label
-         FROM knowledge_edges ke
-         JOIN knowledge_nodes src ON src.brain_id = ke.brain_id AND src.id = ke.source_id
-         JOIN knowledge_nodes kn ON kn.brain_id = ke.brain_id AND kn.id = ke.target_id
+         FROM ${this.brain.tables.knowledge_edges} ke
+         JOIN ${this.brain.tables.knowledge_nodes} src ON src.brain_id = ke.brain_id AND src.id = ke.source_id
+         JOIN ${this.brain.tables.knowledge_nodes} kn ON kn.brain_id = ke.brain_id AND kn.id = ke.target_id
         WHERE ke.brain_id = ? AND ${sourceTrace} = ?`,
       [this.brain.brainId, traceId],
     );
@@ -471,7 +471,7 @@ export class ObsidianImporter extends MarkdownImporter {
    */
   private async _readLabelsWithLineBreaks(db: Pick<Brain, 'all'>): Promise<ReadonlySet<string>> {
     const rows = await db.all<{ label: string }>(
-      'SELECT DISTINCT label FROM knowledge_nodes WHERE brain_id = ? AND (label LIKE ? OR label LIKE ?)',
+      `SELECT DISTINCT label FROM ${this.brain.tables.knowledge_nodes} WHERE brain_id = ? AND (label LIKE ? OR label LIKE ?)`,
       [this.brain.brainId, '%\n%', '%\r%'],
     );
     return new Set(rows.map((row) => withLfLineBreaks(row.label)));
@@ -496,7 +496,7 @@ export class ObsidianImporter extends MarkdownImporter {
       const brainId = brainRef.brainId;
 
       const row = await brainRef.get<{ tags: string }>(
-        'SELECT tags FROM memory_traces WHERE brain_id = ? AND id = ?',
+        `SELECT tags FROM ${this.brain.tables.memory_traces} WHERE brain_id = ? AND id = ?`,
         [brainId, traceId],
       );
 
@@ -512,7 +512,7 @@ export class ObsidianImporter extends MarkdownImporter {
       const merged = Array.from(new Set([...existing, ...newTags]));
 
       await brainRef.run(
-        'UPDATE memory_traces SET tags = ? WHERE brain_id = ? AND id = ?',
+        `UPDATE ${this.brain.tables.memory_traces} SET tags = ? WHERE brain_id = ? AND id = ?`,
         [JSON.stringify(merged), brainId, traceId],
       );
     } catch (err) {
@@ -554,7 +554,7 @@ export class ObsidianImporter extends MarkdownImporter {
 
       let sourceNodeId: string;
       const existingSource = await brainRef.get<{ id: string }>(
-        `SELECT id FROM knowledge_nodes WHERE brain_id = ? AND label = ? LIMIT 1`,
+        `SELECT id FROM ${this.brain.tables.knowledge_nodes} WHERE brain_id = ? AND label = ? LIMIT 1`,
         [brainId, sourceLabel],
       );
 
@@ -564,7 +564,7 @@ export class ObsidianImporter extends MarkdownImporter {
         sourceNodeId = `kn_${uuidv4()}`;
         await brainRef.run(
           dialect.insertOrIgnore(
-            'knowledge_nodes',
+            this.brain.tables.knowledge_nodes,
             ['brain_id', 'id', 'type', 'label', 'properties', 'embedding', 'confidence', 'source', 'created_at'],
             ['?', '?', "'trace'", '?', '?', 'NULL', '1.0', "'{}'", '?'],
           ),
@@ -583,7 +583,7 @@ export class ObsidianImporter extends MarkdownImporter {
 
       let targetNodeId: string;
       const existingTarget = await brainRef.get<{ id: string }>(
-        `SELECT id FROM knowledge_nodes WHERE brain_id = ? AND label = ? LIMIT 1`,
+        `SELECT id FROM ${this.brain.tables.knowledge_nodes} WHERE brain_id = ? AND label = ? LIMIT 1`,
         [brainId, targetLabel],
       );
 
@@ -593,7 +593,7 @@ export class ObsidianImporter extends MarkdownImporter {
         targetNodeId = `kn_${uuidv4()}`;
         await brainRef.run(
           dialect.insertOrIgnore(
-            'knowledge_nodes',
+            this.brain.tables.knowledge_nodes,
             ['brain_id', 'id', 'type', 'label', 'properties', 'embedding', 'confidence', 'source', 'created_at'],
             ['?', '?', "'concept'", '?', '?', 'NULL', '1.0', "'{}'", '?'],
           ),
@@ -612,7 +612,7 @@ export class ObsidianImporter extends MarkdownImporter {
 
       // Check for existing edge before insert (extra safety beyond OR IGNORE).
       const existingEdge = await brainRef.get<{ id: string }>(
-        `SELECT id FROM knowledge_edges
+        `SELECT id FROM ${this.brain.tables.knowledge_edges}
            WHERE brain_id = ? AND ${dialect.jsonExtract('metadata', '$.import_hash')} = ? LIMIT 1`,
         [brainId, edgeHash],
       );
@@ -620,7 +620,7 @@ export class ObsidianImporter extends MarkdownImporter {
       if (!existingEdge) {
         await brainRef.run(
           dialect.insertOrIgnore(
-            'knowledge_edges',
+            this.brain.tables.knowledge_edges,
             ['brain_id', 'id', 'source_id', 'target_id', 'type', 'weight', 'bidirectional', 'metadata', 'created_at'],
             ['?', '?', '?', '?', "'related_to'", '1.0', '0', '?', '?'],
           ),

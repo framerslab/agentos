@@ -32,6 +32,8 @@ export interface HnswSidecarConfig {
    * index file. Without one the index is `brain.hnsw`, one per directory.
    */
   brainId?: string;
+  /** Physical table prefix of the indexed Brain. */
+  tablePrefix?: string;
   /** Embedding dimensions. */
   dimensions: number;
   /** Auto-build threshold. Below this count, brute-force is used. @default 1000 */
@@ -64,12 +66,14 @@ export interface HnswQueryResult {
  *
  * @internal
  */
-export function hnswIndexPath(config: Pick<HnswSidecarConfig, 'sqlitePath' | 'brainId'>): string {
+export function hnswIndexPath(config: Pick<HnswSidecarConfig, 'sqlitePath' | 'brainId' | 'tablePrefix'>): string {
   const directory = dirname(config.sqlitePath);
   if (config.brainId === undefined) return join(directory, 'brain.hnsw');
   const databaseFile = basename(config.sqlitePath);
   const digest = createHash('sha256')
-    .update(`${databaseFile}\u0000${config.brainId}`, 'utf8')
+    .update(config.tablePrefix
+      ? JSON.stringify([databaseFile, config.brainId, config.tablePrefix])
+      : `${databaseFile}\u0000${config.brainId}`, 'utf8')
     .digest('hex')
     .slice(0, 32);
   return join(directory, `${databaseFile.replace(/[^A-Za-z0-9._-]/g, '_')}.${digest}.hnsw`);
@@ -90,7 +94,7 @@ export class HnswSidecar {
   private _delegate: HnswIndexSidecar;
   private readonly _indexPath: string;
   private readonly _mapPath: string;
-  private readonly _config: Required<Omit<HnswSidecarConfig, 'brainId'>>;
+  private readonly _config: Required<Omit<HnswSidecarConfig, 'brainId' | 'tablePrefix'>>;
 
   constructor(config: HnswSidecarConfig) {
     this._config = {

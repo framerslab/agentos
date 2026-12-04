@@ -19,6 +19,7 @@
  * @module memory/store/SqlKnowledgeGraph
  */
 
+import { brainTableNames, type BrainTableNames } from './brain-tables.js';
 import type {
   IKnowledgeGraph,
   KnowledgeEntity,
@@ -205,12 +206,13 @@ function likeContaining(text: string): string {
  *   first failure throws, so the transaction an import keys in rolls back.
  */
 export async function keyTraceCopies(
-  db: { run: Brain['run']; all: Brain['all'] },
+  db: { run: Brain['run']; all: Brain['all']; tables?: BrainTableNames },
   brainId: string,
   onFailure?: (copy: { nodeId: string; traceId: string }, error: unknown) => void,
+  tables: BrainTableNames = db.tables ?? brainTableNames(),
 ): Promise<void> {
   const rows = await db.all<{ id: string; properties: string }>(
-    `SELECT id, properties FROM knowledge_nodes
+    `SELECT id, properties FROM ${tables.knowledge_nodes}
       WHERE brain_id = ? AND type = 'memory' AND id NOT LIKE ? ESCAPE '!' AND properties LIKE ? ESCAPE '!'
       ORDER BY created_at DESC`,
     [brainId, `${likeLiteral(COPY_KEY_PREFIX)}%`, likeContaining(TRACE_CONTEXT_MARKER)],
@@ -219,7 +221,7 @@ export async function keyTraceCopies(
     const traceId = storedCopyTraceId(row.properties);
     if (traceId === undefined) continue;
     try {
-      await moveCopyToKey(db, brainId, row.id, copyKey(traceId));
+      await moveCopyToKey(db, brainId, row.id, copyKey(traceId), tables);
     } catch (error) {
       if (!onFailure) throw error;
       onFailure({ nodeId: row.id, traceId }, error);
@@ -234,21 +236,21 @@ export async function keyTraceCopies(
  * for the edges' foreign keys, so one that fails leaves the older copy for a later pass and never deletes a trace's
  * only copy.
  */
-async function moveCopyToKey(db: { run: Brain['run'] }, brainId: string, id: string, key: string): Promise<void> {
+async function moveCopyToKey(db: { run: Brain['run'] }, brainId: string, id: string, key: string, tables: BrainTableNames): Promise<void> {
   await db.run(
-    `INSERT INTO knowledge_nodes (${MEMORY_NODE_COLUMNS.join(', ')})
+    `INSERT INTO ${tables.knowledge_nodes} (${MEMORY_NODE_COLUMNS.join(', ')})
      SELECT brain_id, CAST(? AS TEXT), type, label, properties, embedding, confidence, source, created_at
-       FROM knowledge_nodes
+       FROM ${tables.knowledge_nodes}
       WHERE brain_id = ? AND id = ?
-        AND NOT EXISTS (SELECT 1 FROM knowledge_nodes WHERE brain_id = ? AND id = ?)`,
+        AND NOT EXISTS (SELECT 1 FROM ${tables.knowledge_nodes} WHERE brain_id = ? AND id = ?)`,
     [key, brainId, id, brainId, key],
   );
-  await db.run('UPDATE knowledge_edges SET source_id = ? WHERE brain_id = ? AND source_id = ?', [key, brainId, id]);
-  await db.run('UPDATE knowledge_edges SET target_id = ? WHERE brain_id = ? AND target_id = ?', [key, brainId, id]);
+  await db.run(`UPDATE ${tables.knowledge_edges} SET source_id = ? WHERE brain_id = ? AND source_id = ?`, [key, brainId, id]);
+  await db.run(`UPDATE ${tables.knowledge_edges} SET target_id = ? WHERE brain_id = ? AND target_id = ?`, [key, brainId, id]);
   await db.run(
-    `DELETE FROM knowledge_nodes
+    `DELETE FROM ${tables.knowledge_nodes}
       WHERE brain_id = ? AND id = ?
-        AND EXISTS (SELECT 1 FROM knowledge_nodes WHERE brain_id = ? AND id = ?)`,
+        AND EXISTS (SELECT 1 FROM ${tables.knowledge_nodes} WHERE brain_id = ? AND id = ?)`,
     [brainId, id, brainId, key],
   );
 }
@@ -281,6 +283,7 @@ async function moveCopyToKey(db: { run: Brain['run'] }, brainId: string, id: str
  * ```
  */
 export class SqlKnowledgeGraph implements IKnowledgeGraph {
+  private readonly tables: BrainTableNames;
   /** The shared SQLite brain instance. */
   private readonly brain: Brain;
 
@@ -301,6 +304,7 @@ export class SqlKnowledgeGraph implements IKnowledgeGraph {
    *                are used for all queries.
    */
   constructor(brain: Brain) {
+    this.tables = brain.tables ?? brainTableNames();
     this.brain = brain;
   }
 
@@ -341,7 +345,7 @@ export class SqlKnowledgeGraph implements IKnowledgeGraph {
 
     // Check if the entity already exists to preserve createdAt.
     const existing = await this.brain.get<NodeRow>(
-      'SELECT * FROM knowledge_nodes WHERE brain_id = ? AND id = ?',
+      `SELECT * FROM ${this.tables.knowledge_nodes} WHERE brain_id = ? AND id = ?`,
       [this.brain.brainId, id],
     );
 
@@ -365,7 +369,7 @@ export class SqlKnowledgeGraph implements IKnowledgeGraph {
     const { dialect } = this.brain.features;
     await this.brain.run(
       dialect.insertOrReplace(
-        'knowledge_nodes',
+        this.tables.knowledge_nodes,
         ['brain_id', 'id', 'type', 'label', 'properties', 'embedding', 'confidence', 'source', 'created_at'],
         ['?', '?', '?', '?', '?', '?', '?', '?', '?'],
         'brain_id, id',
@@ -401,7 +405,7 @@ export class SqlKnowledgeGraph implements IKnowledgeGraph {
    */
   async getEntity(id: EntityId): Promise<KnowledgeEntity | undefined> {
     const row = await this.brain.get<NodeRow>(
-      'SELECT * FROM knowledge_nodes WHERE brain_id = ? AND id = ?',
+      `SELECT * FROM ${this.tables.knowledge_nodes} WHERE brain_id = ? AND id = ?`,
       [this.brain.brainId, id],
     );
 
@@ -447,7 +451,7 @@ export class SqlKnowledgeGraph implements IKnowledgeGraph {
     const limit = options?.limit ?? 100;
     const offset = options?.offset ?? 0;
 
-    const sql = `SELECT * FROM knowledge_nodes ${whereClause} ORDER BY created_at DESC LIMIT ? OFFSET ?`;
+    const sql = `SELECT * FROM ${this.tables.knowledge_nodes} ${whereClause} ORDER BY created_at DESC LIMIT ? OFFSET ?`;
     params.push(limit, offset);
 
     const rows = await this.brain.all<NodeRow>(sql, params);
@@ -488,13 +492,13 @@ export class SqlKnowledgeGraph implements IKnowledgeGraph {
     return await this.brain.transaction(async (trx) => {
       // Delete all edges touching this entity.
       await trx.run(
-        'DELETE FROM knowledge_edges WHERE brain_id = ? AND (source_id = ? OR target_id = ?)',
+        `DELETE FROM ${this.tables.knowledge_edges} WHERE brain_id = ? AND (source_id = ? OR target_id = ?)`,
         [brainId, id, id],
       );
 
       // Delete the node itself.
       const result = await trx.run(
-        'DELETE FROM knowledge_nodes WHERE brain_id = ? AND id = ?',
+        `DELETE FROM ${this.tables.knowledge_nodes} WHERE brain_id = ? AND id = ?`,
         [brainId, id],
       );
 
@@ -520,7 +524,7 @@ export class SqlKnowledgeGraph implements IKnowledgeGraph {
 
     // Preserve createdAt if edge already exists.
     const existing = await this.brain.get<EdgeRow>(
-      'SELECT * FROM knowledge_edges WHERE brain_id = ? AND id = ?',
+      `SELECT * FROM ${this.tables.knowledge_edges} WHERE brain_id = ? AND id = ?`,
       [this.brain.brainId, id],
     );
 
@@ -541,7 +545,7 @@ export class SqlKnowledgeGraph implements IKnowledgeGraph {
     const { dialect } = this.brain.features;
     await this.brain.run(
       dialect.insertOrReplace(
-        'knowledge_edges',
+        this.tables.knowledge_edges,
         ['brain_id', 'id', 'source_id', 'target_id', 'type', 'weight', 'bidirectional', 'metadata', 'created_at'],
         ['?', '?', '?', '?', '?', '?', '?', '?', '?'],
         'brain_id, id',
@@ -603,7 +607,7 @@ export class SqlKnowledgeGraph implements IKnowledgeGraph {
       params.push(...options.types);
     }
 
-    const sql = `SELECT * FROM knowledge_edges WHERE ${clauses.join(' AND ')}`;
+    const sql = `SELECT * FROM ${this.tables.knowledge_edges} WHERE ${clauses.join(' AND ')}`;
     const rows = await this.brain.all<EdgeRow>(sql, params);
 
     return rows.map((r) => this._rowToRelation(r));
@@ -615,7 +619,7 @@ export class SqlKnowledgeGraph implements IKnowledgeGraph {
    */
   async deleteRelation(id: RelationId): Promise<boolean> {
     const result = await this.brain.run(
-      'DELETE FROM knowledge_edges WHERE brain_id = ? AND id = ?',
+      `DELETE FROM ${this.tables.knowledge_edges} WHERE brain_id = ? AND id = ?`,
       [this.brain.brainId, id],
     );
     return result.changes > 0;
@@ -672,8 +676,8 @@ export class SqlKnowledgeGraph implements IKnowledgeGraph {
     const placeholders = MEMORY_NODE_COLUMNS.map(() => '?');
     await this.brain.run(
       traceId === undefined
-        ? `INSERT INTO knowledge_nodes (${MEMORY_NODE_COLUMNS.join(', ')}) VALUES (${placeholders.join(', ')})`
-        : this.brain.features.dialect.insertOrReplace('knowledge_nodes', MEMORY_NODE_COLUMNS, placeholders, 'brain_id, id'),
+        ? `INSERT INTO ${this.tables.knowledge_nodes} (${MEMORY_NODE_COLUMNS.join(', ')}) VALUES (${placeholders.join(', ')})`
+        : this.brain.features.dialect.insertOrReplace(this.tables.knowledge_nodes, MEMORY_NODE_COLUMNS, placeholders, 'brain_id, id'),
       [
         this.brain.brainId,
         id,
@@ -716,7 +720,7 @@ export class SqlKnowledgeGraph implements IKnowledgeGraph {
    */
   async getMemory(id: string): Promise<EpisodicMemory | undefined> {
     const row = await this.brain.get<NodeRow>(
-      `SELECT * FROM knowledge_nodes WHERE brain_id = ? AND id = ? AND type = 'memory'`,
+      `SELECT * FROM ${this.tables.knowledge_nodes} WHERE brain_id = ? AND id = ? AND type = 'memory'`,
       [this.brain.brainId, id],
     );
 
@@ -756,7 +760,7 @@ export class SqlKnowledgeGraph implements IKnowledgeGraph {
       const ids = new Set<string>();
       for (const needle of scopeNeedles(scopes)) {
         const rows = await this.brain.all<{ id: string; properties: string }>(
-          `SELECT id, properties FROM knowledge_nodes WHERE brain_id = ? AND type = 'memory' AND properties LIKE ? ESCAPE '!'`,
+          `SELECT id, properties FROM ${this.tables.knowledge_nodes} WHERE brain_id = ? AND type = 'memory' AND properties LIKE ? ESCAPE '!'`,
           [this.brain.brainId, likeContaining(needle)],
         );
         for (const row of rows) {
@@ -780,7 +784,7 @@ export class SqlKnowledgeGraph implements IKnowledgeGraph {
     for (let offset = 0; offset < needles.length; offset += 50) {
       const chunk = needles.slice(offset, offset + 50);
       const rows = await this.brain.all<{ id: string; properties: string }>(
-        `SELECT id, properties FROM knowledge_nodes
+        `SELECT id, properties FROM ${this.tables.knowledge_nodes}
           WHERE brain_id = ? AND type = 'memory' AND id NOT LIKE ? ESCAPE '!'
             AND (${chunk.map(() => "properties LIKE ? ESCAPE '!'").join(' OR ')})`,
         [this.brain.brainId, `${likeLiteral(COPY_KEY_PREFIX)}%`, ...chunk.map(likeContaining)],
@@ -803,11 +807,11 @@ export class SqlKnowledgeGraph implements IKnowledgeGraph {
       const chunk = ids.slice(offset, offset + 400);
       const placeholders = chunk.map(() => '?').join(', ');
       await this.brain.run(
-        `DELETE FROM knowledge_edges WHERE brain_id = ? AND (source_id IN (${placeholders}) OR target_id IN (${placeholders}))`,
+        `DELETE FROM ${this.tables.knowledge_edges} WHERE brain_id = ? AND (source_id IN (${placeholders}) OR target_id IN (${placeholders}))`,
         [brainId, ...chunk, ...chunk],
       );
       const result = await this.brain.run(
-        `DELETE FROM knowledge_nodes WHERE brain_id = ? AND type = 'memory' AND id IN (${placeholders})`,
+        `DELETE FROM ${this.tables.knowledge_nodes} WHERE brain_id = ? AND type = 'memory' AND id IN (${placeholders})`,
         [brainId, ...chunk],
       );
       deleted += result.changes;
@@ -900,7 +904,7 @@ export class SqlKnowledgeGraph implements IKnowledgeGraph {
     }
 
     const limit = options?.limit ?? 100;
-    const sql = `SELECT * FROM knowledge_nodes WHERE ${clauses.join(' AND ')} ORDER BY created_at DESC LIMIT ?`;
+    const sql = `SELECT * FROM ${this.tables.knowledge_nodes} WHERE ${clauses.join(' AND ')} ORDER BY created_at DESC LIMIT ?`;
     params.push(limit);
 
     const rows = await this.brain.all<NodeRow>(sql, params);
@@ -936,7 +940,7 @@ export class SqlKnowledgeGraph implements IKnowledgeGraph {
     const searchTerm = `%${query}%`;
 
     const rows = await this.brain.all<NodeRow>(
-      `SELECT * FROM knowledge_nodes
+      `SELECT * FROM ${this.tables.knowledge_nodes}
        WHERE brain_id = ? AND type = 'memory' AND (label LIKE ? OR properties LIKE ?)
        ORDER BY created_at DESC
        LIMIT ?`,
@@ -949,7 +953,7 @@ export class SqlKnowledgeGraph implements IKnowledgeGraph {
     const now = new Date().toISOString();
     for (const mem of memories) {
       const row = await this.brain.get<NodeRow>(
-        'SELECT * FROM knowledge_nodes WHERE brain_id = ? AND id = ?',
+        `SELECT * FROM ${this.tables.knowledge_nodes} WHERE brain_id = ? AND id = ?`,
         [this.brain.brainId, mem.id],
       );
 
@@ -959,7 +963,7 @@ export class SqlKnowledgeGraph implements IKnowledgeGraph {
         fields._lastAccessedAt = now;
 
         await this.brain.run(
-          'UPDATE knowledge_nodes SET properties = ? WHERE brain_id = ? AND id = ?',
+          `UPDATE ${this.tables.knowledge_nodes} SET properties = ? WHERE brain_id = ? AND id = ?`,
           [JSON.stringify(fields), this.brain.brainId, mem.id],
         );
 
@@ -998,15 +1002,14 @@ export class SqlKnowledgeGraph implements IKnowledgeGraph {
     const minWeight = options?.minWeight ?? 0;
     const maxNodes = options?.maxNodes ?? 1000;
 
-    // Build the edge direction clause for the recursive step.
-    // brain_id is filtered in the WHERE clause below; the join itself stays direction-only.
-    let edgeJoin: string;
+    // Restrict each recursive step to edges of the same Brain.
+    let edgeDirection: string;
     if (direction === 'outgoing') {
-      edgeJoin = 'knowledge_edges e ON e.source_id = t.entity_id AND e.brain_id = t.brain_id';
+      edgeDirection = 'e.source_id = t.entity_id';
     } else if (direction === 'incoming') {
-      edgeJoin = 'knowledge_edges e ON e.target_id = t.entity_id AND e.brain_id = t.brain_id';
+      edgeDirection = 'e.target_id = t.entity_id';
     } else {
-      edgeJoin = 'knowledge_edges e ON e.brain_id = t.brain_id AND (e.source_id = t.entity_id OR e.target_id = t.entity_id)';
+      edgeDirection = '(e.source_id = t.entity_id OR e.target_id = t.entity_id)';
     }
 
     // Build optional relation type filter.
@@ -1042,7 +1045,7 @@ export class SqlKnowledgeGraph implements IKnowledgeGraph {
           t.depth + 1,
           e.id
         FROM traverse t
-        JOIN ${edgeJoin}
+        JOIN ${this.tables.knowledge_edges} e ON e.brain_id = t.brain_id AND ${edgeDirection}
         WHERE t.depth < ?
           AND e.weight >= ?
           ${typeFilter}
@@ -1102,7 +1105,7 @@ export class SqlKnowledgeGraph implements IKnowledgeGraph {
       const relations: KnowledgeRelation[] = [];
       for (const rid of data.edgeIds) {
         const row = await this.brain.get<EdgeRow>(
-          'SELECT * FROM knowledge_edges WHERE brain_id = ? AND id = ?',
+          `SELECT * FROM ${this.tables.knowledge_edges} WHERE brain_id = ? AND id = ?`,
           [this.brain.brainId, rid],
         );
         if (row) relations.push(this._rowToRelation(row));
@@ -1157,7 +1160,7 @@ export class SqlKnowledgeGraph implements IKnowledgeGraph {
           CASE WHEN p.path_edges = '' THEN e.id ELSE p.path_edges || ',' || e.id END,
           p.depth + 1
         FROM path_search p
-        JOIN knowledge_edges e
+        JOIN ${this.tables.knowledge_edges} e
           ON e.brain_id = p.brain_id
          AND (e.source_id = p.current_id OR e.target_id = p.current_id)
         WHERE p.depth < ?
@@ -1190,7 +1193,7 @@ export class SqlKnowledgeGraph implements IKnowledgeGraph {
       let relation: KnowledgeRelation | undefined;
       if (i > 0 && edgeIds[i - 1]) {
         const edgeRow = await this.brain.get<EdgeRow>(
-          'SELECT * FROM knowledge_edges WHERE brain_id = ? AND id = ?',
+          `SELECT * FROM ${this.tables.knowledge_edges} WHERE brain_id = ? AND id = ?`,
           [this.brain.brainId, edgeIds[i - 1]],
         );
         if (edgeRow) relation = this._rowToRelation(edgeRow);
@@ -1227,7 +1230,7 @@ export class SqlKnowledgeGraph implements IKnowledgeGraph {
           END,
           n.depth + 1
         FROM neighborhood n
-        JOIN knowledge_edges e
+        JOIN ${this.tables.knowledge_edges} e
           ON e.brain_id = n.brain_id
          AND (e.source_id = n.entity_id OR e.target_id = n.entity_id)
         WHERE n.depth < ?
@@ -1247,7 +1250,7 @@ export class SqlKnowledgeGraph implements IKnowledgeGraph {
 
     // Collect all edges where both endpoints are in the neighbourhood.
     const allEdges = await this.brain.all<EdgeRow>(
-      'SELECT * FROM knowledge_edges WHERE brain_id = ?',
+      `SELECT * FROM ${this.tables.knowledge_edges} WHERE brain_id = ?`,
       [this.brain.brainId],
     );
 
@@ -1265,7 +1268,7 @@ export class SqlKnowledgeGraph implements IKnowledgeGraph {
   /**
    * Semantic search across entities and/or memories.
    *
-   * Loads all embeddings from `knowledge_nodes`, computes cosine similarity
+   * Loads all embeddings from this.tables.knowledge_nodes, computes cosine similarity
    * against the query embedding (if present in `options`), and returns the
    * top-K results above the minimum similarity threshold.
    *
@@ -1292,7 +1295,7 @@ export class SqlKnowledgeGraph implements IKnowledgeGraph {
       clauses.push(`type IN (${placeholders})`);
     }
 
-    const sql = `SELECT * FROM knowledge_nodes WHERE ${clauses.join(' AND ')}`;
+    const sql = `SELECT * FROM ${this.tables.knowledge_nodes} WHERE ${clauses.join(' AND ')}`;
     const params: unknown[] = [this.brain.brainId];
     if (options.entityTypes && options.entityTypes.length > 0) {
       params.push(...options.entityTypes);
@@ -1346,7 +1349,7 @@ export class SqlKnowledgeGraph implements IKnowledgeGraph {
     // Also search nodes WITHOUT embeddings by keyword when no embedding vectors
     // are available (pure keyword fallback).
     if (results.length === 0) {
-      const allNodesSql = `SELECT * FROM knowledge_nodes WHERE brain_id = ? AND ${
+      const allNodesSql = `SELECT * FROM ${this.tables.knowledge_nodes} WHERE brain_id = ? AND ${
         scope === 'entities' ? "type != 'memory'" :
         scope === 'memories' ? "type = 'memory'" : '1=1'
       }`;
@@ -1434,26 +1437,26 @@ export class SqlKnowledgeGraph implements IKnowledgeGraph {
       for (const otherId of othersIds) {
         // Re-link outgoing edges: source_id = otherId -> primaryId.
         await trx.run(
-          'UPDATE knowledge_edges SET source_id = ? WHERE brain_id = ? AND source_id = ?',
+          `UPDATE ${this.tables.knowledge_edges} SET source_id = ? WHERE brain_id = ? AND source_id = ?`,
           [primaryId, brainId, otherId],
         );
 
         // Re-link incoming edges: target_id = otherId -> primaryId.
         await trx.run(
-          'UPDATE knowledge_edges SET target_id = ? WHERE brain_id = ? AND target_id = ?',
+          `UPDATE ${this.tables.knowledge_edges} SET target_id = ? WHERE brain_id = ? AND target_id = ?`,
           [primaryId, brainId, otherId],
         );
 
         // Delete the non-primary entity node.
         await trx.run(
-          'DELETE FROM knowledge_nodes WHERE brain_id = ? AND id = ?',
+          `DELETE FROM ${this.tables.knowledge_nodes} WHERE brain_id = ? AND id = ?`,
           [brainId, otherId],
         );
       }
 
       // Remove any self-referential edges that may have resulted from the merge.
       await trx.run(
-        'DELETE FROM knowledge_edges WHERE brain_id = ? AND source_id = target_id',
+        `DELETE FROM ${this.tables.knowledge_edges} WHERE brain_id = ? AND source_id = target_id`,
         [brainId],
       );
     });
@@ -1475,7 +1478,7 @@ export class SqlKnowledgeGraph implements IKnowledgeGraph {
     const factor = decayFactor ?? 0.95;
 
     const result = await this.brain.run(
-      `UPDATE knowledge_nodes
+      `UPDATE ${this.tables.knowledge_nodes}
        SET confidence = confidence * ?
        WHERE brain_id = ? AND type = 'memory'`,
       [factor, this.brain.brainId],
@@ -1495,28 +1498,28 @@ export class SqlKnowledgeGraph implements IKnowledgeGraph {
 
     // Total non-memory entities.
     const entityCountRow = await this.brain.get<{ cnt: number }>(
-      "SELECT COUNT(*) AS cnt FROM knowledge_nodes WHERE brain_id = ? AND type != 'memory'",
+      `SELECT COUNT(*) AS cnt FROM ${this.tables.knowledge_nodes} WHERE brain_id = ? AND type != 'memory'`,
       [brainId],
     );
     const entityCount = entityCountRow?.cnt ?? 0;
 
     // Total relations.
     const relationCountRow = await this.brain.get<{ cnt: number }>(
-      'SELECT COUNT(*) AS cnt FROM knowledge_edges WHERE brain_id = ?',
+      `SELECT COUNT(*) AS cnt FROM ${this.tables.knowledge_edges} WHERE brain_id = ?`,
       [brainId],
     );
     const relationCount = relationCountRow?.cnt ?? 0;
 
     // Total memories.
     const memoryCountRow = await this.brain.get<{ cnt: number }>(
-      "SELECT COUNT(*) AS cnt FROM knowledge_nodes WHERE brain_id = ? AND type = 'memory'",
+      `SELECT COUNT(*) AS cnt FROM ${this.tables.knowledge_nodes} WHERE brain_id = ? AND type = 'memory'`,
       [brainId],
     );
     const memoryCount = memoryCountRow?.cnt ?? 0;
 
     // Entity types breakdown (exclude memories).
     const entityTypeRows = await this.brain.all<{ type: string; cnt: number }>(
-      "SELECT type, COUNT(*) AS cnt FROM knowledge_nodes WHERE brain_id = ? AND type != 'memory' GROUP BY type",
+      `SELECT type, COUNT(*) AS cnt FROM ${this.tables.knowledge_nodes} WHERE brain_id = ? AND type != 'memory' GROUP BY type`,
       [brainId],
     );
     const entitiesByType = {} as Record<EntityType, number>;
@@ -1526,7 +1529,7 @@ export class SqlKnowledgeGraph implements IKnowledgeGraph {
 
     // Relation types breakdown.
     const relTypeRows = await this.brain.all<{ type: string; cnt: number }>(
-      'SELECT type, COUNT(*) AS cnt FROM knowledge_edges WHERE brain_id = ? GROUP BY type',
+      `SELECT type, COUNT(*) AS cnt FROM ${this.tables.knowledge_edges} WHERE brain_id = ? GROUP BY type`,
       [brainId],
     );
     const relationsByType = {} as Record<RelationType, number>;
@@ -1536,18 +1539,18 @@ export class SqlKnowledgeGraph implements IKnowledgeGraph {
 
     // Average confidence across all nodes.
     const avgConfRow = await this.brain.get<{ avg_conf: number | null }>(
-      'SELECT AVG(confidence) AS avg_conf FROM knowledge_nodes WHERE brain_id = ?',
+      `SELECT AVG(confidence) AS avg_conf FROM ${this.tables.knowledge_nodes} WHERE brain_id = ?`,
       [brainId],
     );
     const avgConf = avgConfRow?.avg_conf ?? 0;
 
     // Oldest and newest entries.
     const oldest = await this.brain.get<{ created_at: number }>(
-      'SELECT created_at FROM knowledge_nodes WHERE brain_id = ? ORDER BY created_at ASC LIMIT 1',
+      `SELECT created_at FROM ${this.tables.knowledge_nodes} WHERE brain_id = ? ORDER BY created_at ASC LIMIT 1`,
       [brainId],
     );
     const newest = await this.brain.get<{ created_at: number }>(
-      'SELECT created_at FROM knowledge_nodes WHERE brain_id = ? ORDER BY created_at DESC LIMIT 1',
+      `SELECT created_at FROM ${this.tables.knowledge_nodes} WHERE brain_id = ? ORDER BY created_at DESC LIMIT 1`,
       [brainId],
     );
 
@@ -1571,8 +1574,8 @@ export class SqlKnowledgeGraph implements IKnowledgeGraph {
     const brainId = this.brain.brainId;
     await this.brain.transaction(async (trx) => {
       // Edges first (FK constraint on source_id / target_id -> knowledge_nodes).
-      await trx.run('DELETE FROM knowledge_edges WHERE brain_id = ?', [brainId]);
-      await trx.run('DELETE FROM knowledge_nodes WHERE brain_id = ?', [brainId]);
+      await trx.run(`DELETE FROM ${this.tables.knowledge_edges} WHERE brain_id = ?`, [brainId]);
+      await trx.run(`DELETE FROM ${this.tables.knowledge_nodes} WHERE brain_id = ?`, [brainId]);
     });
   }
 
@@ -1581,7 +1584,7 @@ export class SqlKnowledgeGraph implements IKnowledgeGraph {
   // =========================================================================
 
   /**
-   * Convert a raw `knowledge_nodes` row into a `KnowledgeEntity` domain object.
+   * Convert a raw this.tables.knowledge_nodes row into a `KnowledgeEntity` domain object.
    * Unpacks extended fields from the `properties` JSON column.
    */
   private _rowToEntity(row: NodeRow): KnowledgeEntity {
@@ -1617,7 +1620,7 @@ export class SqlKnowledgeGraph implements IKnowledgeGraph {
   }
 
   /**
-   * Convert a raw `knowledge_edges` row into a `KnowledgeRelation` domain object.
+   * Convert a raw this.tables.knowledge_edges row into a `KnowledgeRelation` domain object.
    * Unpacks extended fields from the `metadata` JSON column.
    */
   private _rowToRelation(row: EdgeRow): KnowledgeRelation {
@@ -1646,7 +1649,7 @@ export class SqlKnowledgeGraph implements IKnowledgeGraph {
   }
 
   /**
-   * Convert a raw `knowledge_nodes` row (with `type = 'memory'`) into an
+   * Convert a raw this.tables.knowledge_nodes row (with `type = 'memory'`) into an
    * `EpisodicMemory` domain object. Unpacks memory-specific fields from the
    * `properties` JSON column.
    */

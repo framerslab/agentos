@@ -314,14 +314,14 @@ export class SqliteImporter {
         if (decision.action === 'record') await writeScopeIdFormRecord(trx, this.brain);
         const encodePlainIds = decision.action === 'encode';
         // A trace an older release wrote holds scope_id '': filed under its scope id first, it is matched there.
-        if (options?.dedup ?? true) await fillScopeIds(trx, this.brain.brainId);
+        if (options?.dedup ?? true) await fillScopeIds(trx, this.brain.brainId, this.brain.tables);
         // A page this brain already holds is kept: the source's page of that scope and id is left out, its chunks
         // with it. The chunks of a page that comes in are written as traces of their own.
-        const { pagesIn, chunksIn, chunksLeftOut, kept } = await splitImportedPages(trx, this.brain.brainId, sourcePages);
+        const { pagesIn, chunksIn, chunksLeftOut, kept } = await splitImportedPages(trx, this.brain.brainId, sourcePages, this.brain.tables);
         result.skipped += kept;
         // The scopes this brain registered before the import: a message stored under one of them older than its
         // compile is read by its next compile.
-        const held = await registeredConversationScopes(trx, this.brain.brainId);
+        const held = await registeredConversationScopes(trx, this.brain.brainId, this.brain.tables);
         const sourceTraces =
           rows.traces && chunksLeftOut.size > 0 ? rows.traces.filter((row) => !chunksLeftOut.has(row.id)) : rows.traces;
         const merged = await this._mergeTraces(sourceTraces, result, trx, options, encodePlainIds, chunksIn);
@@ -337,13 +337,14 @@ export class SqliteImporter {
             stored: (sourceTraces ?? []).filter((row) => merged.written.has(row.id)),
           },
           result.errors,
+          this.brain.tables,
         );
         // The owner of each agent's older memory, where this brain records none: an owner it records is never moved.
-        await mergeImportedLegacyOwners(trx, this.brain.brainId, sourceOwners, result.errors);
+        await mergeImportedLegacyOwners(trx, this.brain.brainId, sourceOwners, result.errors, this.brain.tables);
         const nodes = await this._mergeNodes(rows.nodes, result, trx, merged.unfiled, encodePlainIds);
         await this._mergeEdges(rows.edges, result, trx, nodes.skipped);
         // A trace's copy is found by its trace's key: one the file holds under another node id gets the key here.
-        if (nodes.memoryNodes > 0) await keyTraceCopies(trx, this.brain.brainId);
+        if (nodes.memoryNodes > 0) await keyTraceCopies(trx, this.brain.brainId, undefined, this.brain.tables);
       });
       // The inserts are not synced into the full-text index, and a tag merge
       // rewrites a held trace's tags in place and counts as skipped. One
@@ -450,7 +451,7 @@ export class SqliteImporter {
     // A chunk of a wiki page is its page's: a message of the same text is not one with it, or the page's next rewrite,
     // which deletes its chunks, would take what a person said. The tags are a JSON array in text, tested below.
     const checkSql = `SELECT id, created_at, tags
-       FROM memory_traces
+       FROM ${this.brain.tables.memory_traces}
        WHERE brain_id = ? AND scope = ? AND scope_id = ?
          AND ${duplicateTraceCondition(this.brain)}
        LIMIT 50 OFFSET ?`;
@@ -463,12 +464,12 @@ export class SqliteImporter {
       }
     };
 
-    const insertSql = `INSERT INTO memory_traces
+    const insertSql = `INSERT INTO ${this.brain.tables.memory_traces}
          (brain_id, id, type, scope, content, embedding, strength, created_at, last_accessed,
           retrieval_count, tags, emotions, metadata, deleted, scope_id)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
 
-    const updateTimestampSql = `UPDATE memory_traces SET created_at = ?, tags = ? WHERE brain_id = ? AND id = ?`;
+    const updateTimestampSql = `UPDATE ${this.brain.tables.memory_traces} SET created_at = ?, tags = ? WHERE brain_id = ? AND id = ?`;
 
     for (const row of liveRecordsFirst(sourceRows, isForgottenRecord)) {
       try {
@@ -601,12 +602,12 @@ export class SqliteImporter {
     const skipped = new Set<string>();
     if (!sourceRows) return { memoryNodes, skipped };
 
-    const checkSql = `SELECT id FROM knowledge_nodes WHERE brain_id = ? AND label = ? AND type = ? LIMIT 1`;
+    const checkSql = `SELECT id FROM ${this.brain.tables.knowledge_nodes} WHERE brain_id = ? AND label = ? AND type = ? LIMIT 1`;
 
     const { dialect } = this.brain.features;
     const brainId = this.brain.brainId;
     const insertSql = dialect.insertOrIgnore(
-      'knowledge_nodes',
+      this.brain.tables.knowledge_nodes,
       ['brain_id', 'id', 'type', 'label', 'properties', 'embedding', 'confidence', 'source', 'created_at'],
       ['?', '?', '?', '?', '?', '?', '?', '?', '?'],
     );
@@ -614,7 +615,7 @@ export class SqliteImporter {
     for (const row of sourceRows) {
       try {
         if (row.type === MEMORY_GRAPH_NODE_TYPE) {
-          const take = await memoryGraphNodeImport(trx, brainId, row.id, (traceId) => unfiled.has(traceId));
+          const take = await memoryGraphNodeImport(trx, brainId, row.id, (traceId) => unfiled.has(traceId), this.brain.tables);
           if (take.action !== 'write') {
             if (take.action === 'skip' && typeof row.id === 'string') skipped.add(row.id);
             result.skipped++;
@@ -671,14 +672,14 @@ export class SqliteImporter {
   ): Promise<void> {
     if (!sourceRows) return;
 
-    const checkSql = `SELECT id FROM knowledge_edges
+    const checkSql = `SELECT id FROM ${this.brain.tables.knowledge_edges}
        WHERE brain_id = ? AND source_id = ? AND target_id = ? AND type = ?
        LIMIT 1`;
 
     const { dialect } = this.brain.features;
     const brainId = this.brain.brainId;
     const insertSql = dialect.insertOrIgnore(
-      'knowledge_edges',
+      this.brain.tables.knowledge_edges,
       ['brain_id', 'id', 'source_id', 'target_id', 'type', 'weight', 'bidirectional', 'metadata', 'created_at'],
       ['?', '?', '?', '?', '?', '?', '?', '?', '?'],
     );
@@ -722,7 +723,7 @@ export class SqliteImporter {
     preferredId: string,
   ): Promise<string> {
     const existing = await trx.get<{ id: string }>(
-      'SELECT id FROM memory_traces WHERE brain_id = ? AND id = ? LIMIT 1',
+      `SELECT id FROM ${this.brain.tables.memory_traces} WHERE brain_id = ? AND id = ? LIMIT 1`,
       [this.brain.brainId, preferredId],
     );
     return existing ? `mt_${uuidv4()}` : preferredId;

@@ -2,7 +2,7 @@ import { AdapterMigrationTarget, openSqliteMigrationStorage } from './AdapterMig
 
 /** Writes migration batches to a new or existing SQLite file. */
 export class SqliteTargetAdapter extends AdapterMigrationTarget {
-  constructor(path: string) {
-    super(() => openSqliteMigrationStorage(path, false));
+  constructor(path: string, tablePrefix?: string) {
+    super(() => openSqliteMigrationStorage(path, false), tablePrefix);
   }
 }

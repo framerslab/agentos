@@ -2,7 +2,7 @@ import { AdapterMigrationSource, openPostgresMigrationStorage } from './AdapterM
 
 /** Streams the known memory tables from the Postgres connection's active schema. */
 export class PostgresSourceAdapter extends AdapterMigrationSource {
-  constructor(connectionString: string) {
-    super(() => openPostgresMigrationStorage(connectionString, false));
+  constructor(connectionString: string, tablePrefix?: string) {
+    super(() => openPostgresMigrationStorage(connectionString, false), tablePrefix);
   }
 }

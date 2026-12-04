@@ -39,13 +39,10 @@ import type {
   StorageFeatures,
 } from '@framers/sql-storage-adapter';
 import { resolveStorageAdapter, createStorageFeatures, createPostgresAdapter } from '@framers/sql-storage-adapter';
-import {
-  DDL_ARCHIVED_TRACES,
-  DDL_ARCHIVED_TRACES_IDX_AGENT_TIME,
-  DDL_ARCHIVED_TRACES_IDX_REASON,
-  DDL_ARCHIVE_ACCESS_LOG,
-  DDL_ARCHIVE_ACCESS_LOG_IDX,
-} from '../../archive/SqlStorageMemoryArchive.js';
+import { initializeStorageTables } from '../../../../core/storage/tableInitialization.js';
+import { widenArchiveTimestamps } from '../../archive/SqlStorageMemoryArchive.js';
+import { brainSchemaSql } from './brain-schema.js';
+import { brainTableNames, resolveBrainTablePrefix, type BrainTableNames } from './brain-tables.js';
 import { MigrationRunner, MIGRATIONS, LATEST_SCHEMA_VERSION } from './migrations/index.js';
 import { ensureScopeIdColumn, fillScopeIds, postgresIndexExists } from './migrations/v2-to-v3.js';
 import { retryLostCreate } from './migrations/lost-create.js';
@@ -77,6 +74,8 @@ export { withAdapterTransactionLock };
  * read it.
  */
 const SCOPE_ID_FORM_PASSES = 3;
+
+const BRAIN_COPY_TABLES = [...PORTABLE_TABLES, ...CONVERSATION_SCOPE_TABLES, LEGACY_OWNER_TABLE] as const;
 
 /**
  * Thrown inside a copy (`exportToSqlite`'s read of this brain, `importFromSqlite`'s transaction) when the scope-id
@@ -552,15 +551,6 @@ function postgresCoordinationIdentity(connectionString: string, brainId: string)
  * Brain metadata key-value store.
  * Used for versioning, agent identity, and embedding configuration.
  */
-const DDL_BRAIN_META = `
-CREATE TABLE IF NOT EXISTS brain_meta (
-  brain_id TEXT NOT NULL,
-  key      TEXT NOT NULL,
-  value    TEXT NOT NULL,
-  PRIMARY KEY (brain_id, key)
-);
-`;
-
 /**
  * Core memory trace table (Tulving's unified trace model).
  *
@@ -572,32 +562,6 @@ CREATE TABLE IF NOT EXISTS brain_meta (
  * - `scope_id` is the trace's scope id, also kept in `metadata.scopeId`; `''` for a trace filed under no scope id.
  *   Its index is created by `ensureScopeIdColumn` (migrations/v2-to-v3.ts), after the column is known to exist.
  */
-const DDL_MEMORY_TRACES = `
-CREATE TABLE IF NOT EXISTS memory_traces (
-  brain_id        TEXT    NOT NULL,
-  id              TEXT    NOT NULL,
-  type            TEXT    NOT NULL,
-  scope           TEXT    NOT NULL,
-  content         TEXT    NOT NULL,
-  embedding       BLOB,
-  strength        REAL    NOT NULL DEFAULT 1.0,
-  created_at      INTEGER NOT NULL,
-  last_accessed   INTEGER,
-  retrieval_count INTEGER NOT NULL DEFAULT 0,
-  tags            TEXT    NOT NULL DEFAULT '[]',
-  emotions        TEXT    NOT NULL DEFAULT '{}',
-  metadata        TEXT    NOT NULL DEFAULT '{}',
-  deleted         INTEGER NOT NULL DEFAULT 0,
-  scope_id        TEXT    NOT NULL DEFAULT '',
-  PRIMARY KEY (brain_id, id)
-);
-
-CREATE INDEX IF NOT EXISTS idx_memory_traces_brain_type
-  ON memory_traces (brain_id, type, created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_memory_traces_brain_scope
-  ON memory_traces (brain_id, scope);
-`;
-
 /**
  * The registry of conversation scopes: one row a scope, written with the scope's first trace.
  *
@@ -607,20 +571,6 @@ CREATE INDEX IF NOT EXISTS idx_memory_traces_brain_scope
  * - `created_at` and `compiled_at` are Unix milliseconds; `compiled_at` is NULL until the scope's first wiki compile.
  * - `rebuild_sources` is a JSON array of trace ids, or NULL.
  */
-const DDL_MEMORY_SCOPES = `
-CREATE TABLE IF NOT EXISTS memory_scopes (
-  brain_id        TEXT   NOT NULL,
-  scope           TEXT   NOT NULL,
-  scope_id        TEXT   NOT NULL,
-  kind            TEXT   NOT NULL,
-  agent_id        TEXT   NOT NULL,
-  created_at      BIGINT NOT NULL,
-  compiled_at     BIGINT,
-  rebuild_sources TEXT,
-  PRIMARY KEY (brain_id, scope, scope_id)
-);
-`;
-
 /**
  * One subject's wiki pages: a row a page, in the store's own adapter.
  *
@@ -631,20 +581,6 @@ CREATE TABLE IF NOT EXISTS memory_scopes (
  * - `chunk_ids` is a JSON array of the ids of the page's chunks in `memory_traces`.
  * - `updated_at` is Unix milliseconds.
  */
-const DDL_MEMORY_PAGES = `
-CREATE TABLE IF NOT EXISTS memory_pages (
-  brain_id     TEXT   NOT NULL,
-  scope        TEXT   NOT NULL,
-  scope_id     TEXT   NOT NULL,
-  page_id      TEXT   NOT NULL,
-  content      TEXT   NOT NULL,
-  content_hash TEXT   NOT NULL,
-  chunk_ids    TEXT   NOT NULL,
-  updated_at   BIGINT NOT NULL,
-  PRIMARY KEY (brain_id, scope, scope_id, page_id)
-);
-`;
-
 /**
  * The one user memory from before per-user scope is attributed to, a row an agent: written once by a souled agent's
  * `legacyMemory` option on a single person's own machine, and removed by that user's deletion.
@@ -653,16 +589,6 @@ CREATE TABLE IF NOT EXISTS memory_pages (
  * - `owner_key` is the user's conversation key (`conversationScopeKey(agentId, { kind: 'user', id })`).
  * - `attributed_at` is Unix milliseconds.
  */
-const DDL_MEMORY_LEGACY_OWNER = `
-CREATE TABLE IF NOT EXISTS memory_legacy_owner (
-  brain_id      TEXT   NOT NULL,
-  agent_id      TEXT   NOT NULL,
-  owner_key     TEXT   NOT NULL,
-  attributed_at BIGINT NOT NULL,
-  PRIMARY KEY (brain_id, agent_id)
-);
-`;
-
 // FTS index DDL is now generated dynamically by features.fts.createIndex()
 // to support both SQLite FTS5 and Postgres tsvector/GIN.
 
@@ -674,24 +600,6 @@ CREATE TABLE IF NOT EXISTS memory_legacy_owner (
  * `source` is a JSON TEXT provenance reference.
  * `confidence` ∈ [0, 1] — certainty of this node's existence / accuracy.
  */
-const DDL_KNOWLEDGE_NODES = `
-CREATE TABLE IF NOT EXISTS knowledge_nodes (
-  brain_id   TEXT    NOT NULL,
-  id         TEXT    NOT NULL,
-  type       TEXT    NOT NULL,
-  label      TEXT    NOT NULL,
-  properties TEXT    NOT NULL DEFAULT '{}',
-  embedding  BLOB,
-  confidence REAL    NOT NULL DEFAULT 1.0,
-  source     TEXT    NOT NULL DEFAULT '{}',
-  created_at INTEGER NOT NULL,
-  PRIMARY KEY (brain_id, id)
-);
-
-CREATE INDEX IF NOT EXISTS idx_knowledge_nodes_brain_type
-  ON knowledge_nodes (brain_id, type);
-`;
-
 /**
  * Knowledge graph edges (typed relationships).
  * Models semantic links between knowledge nodes (e.g. IS_A, HAS_PART, CAUSED_BY).
@@ -699,28 +607,6 @@ CREATE INDEX IF NOT EXISTS idx_knowledge_nodes_brain_type
  * `bidirectional = 1` means the edge applies in both directions (e.g. SIBLING_OF).
  * `weight` ∈ [0, 1] represents relationship strength / confidence.
  */
-const DDL_KNOWLEDGE_EDGES = `
-CREATE TABLE IF NOT EXISTS knowledge_edges (
-  brain_id      TEXT    NOT NULL,
-  id            TEXT    NOT NULL,
-  source_id     TEXT    NOT NULL,
-  target_id     TEXT    NOT NULL,
-  type          TEXT    NOT NULL,
-  weight        REAL    NOT NULL DEFAULT 1.0,
-  bidirectional INTEGER NOT NULL DEFAULT 0,
-  metadata      TEXT    NOT NULL DEFAULT '{}',
-  created_at    INTEGER NOT NULL,
-  PRIMARY KEY (brain_id, id),
-  FOREIGN KEY (brain_id, source_id) REFERENCES knowledge_nodes(brain_id, id),
-  FOREIGN KEY (brain_id, target_id) REFERENCES knowledge_nodes(brain_id, id)
-);
-
-CREATE INDEX IF NOT EXISTS idx_knowledge_edges_brain_source
-  ON knowledge_edges (brain_id, source_id);
-CREATE INDEX IF NOT EXISTS idx_knowledge_edges_brain_target
-  ON knowledge_edges (brain_id, target_id);
-`;
-
 /**
  * Ingested document registry.
  *
@@ -729,21 +615,6 @@ CREATE INDEX IF NOT EXISTS idx_knowledge_edges_brain_target
  *
  * `content_hash` enables idempotent re-ingestion (skip if unchanged).
  */
-const DDL_DOCUMENTS = `
-CREATE TABLE IF NOT EXISTS documents (
-  brain_id     TEXT    NOT NULL,
-  id           TEXT    NOT NULL,
-  path         TEXT    NOT NULL,
-  format       TEXT    NOT NULL,
-  title        TEXT,
-  content_hash TEXT    NOT NULL,
-  chunk_count  INTEGER NOT NULL DEFAULT 0,
-  metadata     TEXT    NOT NULL DEFAULT '{}',
-  ingested_at  INTEGER NOT NULL,
-  PRIMARY KEY (brain_id, id)
-);
-`;
-
 /**
  * Document chunk table.
  *
@@ -751,48 +622,12 @@ CREATE TABLE IF NOT EXISTS documents (
  * parent document. `trace_id` links to the corresponding memory trace so
  * retrieval pipelines can cross-reference vector search results.
  */
-const DDL_DOCUMENT_CHUNKS = `
-CREATE TABLE IF NOT EXISTS document_chunks (
-  brain_id     TEXT    NOT NULL,
-  id           TEXT    NOT NULL,
-  document_id  TEXT    NOT NULL,
-  trace_id     TEXT,
-  content      TEXT    NOT NULL,
-  chunk_index  INTEGER NOT NULL,
-  page_number  INTEGER,
-  embedding    BLOB,
-  PRIMARY KEY (brain_id, id),
-  FOREIGN KEY (brain_id, document_id) REFERENCES documents(brain_id, id),
-  FOREIGN KEY (brain_id, trace_id) REFERENCES memory_traces(brain_id, id)
-);
-
-CREATE INDEX IF NOT EXISTS idx_document_chunks_brain_document
-  ON document_chunks (brain_id, document_id, chunk_index);
-`;
-
 /**
  * Document image table.
  *
  * Stores visual assets extracted from documents (e.g. figures, diagrams).
  * `caption` and `embedding` support multimodal retrieval.
  */
-const DDL_DOCUMENT_IMAGES = `
-CREATE TABLE IF NOT EXISTS document_images (
-  brain_id    TEXT    NOT NULL,
-  id          TEXT    NOT NULL,
-  document_id TEXT    NOT NULL,
-  chunk_id    TEXT,
-  data        BLOB    NOT NULL,
-  mime_type   TEXT    NOT NULL,
-  caption     TEXT,
-  page_number INTEGER,
-  embedding   BLOB,
-  PRIMARY KEY (brain_id, id),
-  FOREIGN KEY (brain_id, document_id) REFERENCES documents(brain_id, id),
-  FOREIGN KEY (brain_id, chunk_id) REFERENCES document_chunks(brain_id, id)
-);
-`;
-
 /**
  * Consolidation log.
  *
@@ -800,22 +635,6 @@ CREATE TABLE IF NOT EXISTS document_images (
  * memory consolidation. Tracks how many traces were pruned, merged, derived
  * (by inference), or compacted (losslessly compressed).
  */
-const DDL_CONSOLIDATION_LOG = `
-CREATE TABLE IF NOT EXISTS consolidation_log (
-  id          INTEGER PRIMARY KEY AUTOINCREMENT,
-  brain_id    TEXT    NOT NULL,
-  ran_at      INTEGER NOT NULL,
-  pruned      INTEGER NOT NULL DEFAULT 0,
-  merged      INTEGER NOT NULL DEFAULT 0,
-  derived     INTEGER NOT NULL DEFAULT 0,
-  compacted   INTEGER NOT NULL DEFAULT 0,
-  duration_ms INTEGER NOT NULL DEFAULT 0
-);
-
-CREATE INDEX IF NOT EXISTS idx_consolidation_log_brain_time
-  ON consolidation_log (brain_id, ran_at DESC);
-`;
-
 /**
  * Retrieval feedback signals.
  *
@@ -825,62 +644,18 @@ CREATE INDEX IF NOT EXISTS idx_consolidation_log_brain_time
  *
  * `signal` examples: 'positive', 'negative', 'neutral', 'implicit_positive'.
  */
-const DDL_RETRIEVAL_FEEDBACK = `
-CREATE TABLE IF NOT EXISTS retrieval_feedback (
-  id         INTEGER PRIMARY KEY AUTOINCREMENT,
-  brain_id   TEXT    NOT NULL,
-  trace_id   TEXT    NOT NULL,
-  signal     TEXT    NOT NULL,
-  query      TEXT,
-  created_at INTEGER NOT NULL,
-  FOREIGN KEY (brain_id, trace_id) REFERENCES memory_traces(brain_id, id)
-);
-
-CREATE INDEX IF NOT EXISTS idx_retrieval_feedback_brain_trace
-  ON retrieval_feedback (brain_id, trace_id, created_at DESC);
-`;
-
 /**
  * Conversation sessions.
  *
  * Provides a lightweight conversational buffer independent of external message
  * stores. Primarily used for episodic memory encoding (conversation → trace).
  */
-const DDL_CONVERSATIONS = `
-CREATE TABLE IF NOT EXISTS conversations (
-  brain_id   TEXT    NOT NULL,
-  id         TEXT    NOT NULL,
-  title      TEXT,
-  created_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL,
-  metadata   TEXT    NOT NULL DEFAULT '{}',
-  PRIMARY KEY (brain_id, id)
-);
-`;
-
 /**
  * Conversation messages.
  *
  * Each message belongs to a conversation. `role` follows the OpenAI convention:
  * 'user' | 'assistant' | 'system' | 'tool'.
  */
-const DDL_MESSAGES = `
-CREATE TABLE IF NOT EXISTS messages (
-  brain_id        TEXT    NOT NULL,
-  id              TEXT    NOT NULL,
-  conversation_id TEXT    NOT NULL,
-  role            TEXT    NOT NULL,
-  content         TEXT    NOT NULL,
-  created_at      INTEGER NOT NULL,
-  metadata        TEXT    NOT NULL DEFAULT '{}',
-  PRIMARY KEY (brain_id, id),
-  FOREIGN KEY (brain_id, conversation_id) REFERENCES conversations(brain_id, id)
-);
-
-CREATE INDEX IF NOT EXISTS idx_messages_brain_conversation
-  ON messages (brain_id, conversation_id, created_at);
-`;
-
 /**
  * Prospective memory items table.
  *
@@ -893,29 +668,13 @@ CREATE INDEX IF NOT EXISTS idx_messages_brain_conversation
  * - 'event_based': fires when `trigger_event` name occurs
  * - 'context_based': fires when embedding similarity to `cue_embedding` exceeds threshold
  */
-const DDL_PROSPECTIVE_ITEMS = `
-CREATE TABLE IF NOT EXISTS prospective_items (
-  brain_id             TEXT    NOT NULL,
-  id                   TEXT    NOT NULL,
-  content              TEXT    NOT NULL,
-  trigger_type         TEXT    NOT NULL,
-  trigger_at           INTEGER,
-  trigger_event        TEXT,
-  cue_text             TEXT,
-  cue_embedding        BLOB,
-  similarity_threshold REAL    DEFAULT 0.7,
-  importance           REAL    NOT NULL DEFAULT 0.5,
-  triggered            INTEGER NOT NULL DEFAULT 0,
-  recurring            INTEGER NOT NULL DEFAULT 0,
-  source_trace_id      TEXT,
-  created_at           INTEGER NOT NULL,
-  PRIMARY KEY (brain_id, id)
-);
-`;
-
 // ---------------------------------------------------------------------------
 // Brain
 // ---------------------------------------------------------------------------
+
+function brainCoordinationKey(brainId: string, prefix: string): string {
+  return JSON.stringify([prefix, brainId]);
+}
 
 /**
  * Unified cross-platform connection manager for a single agent's persistent brain.
@@ -955,6 +714,9 @@ export class Brain {
    */
   private readonly _features: StorageFeatures;
 
+  /** Physical table names for this Brain. */
+  readonly tables: BrainTableNames;
+
   /**
    * Brain identifier used to scope every brain-owned table row.
    *
@@ -991,7 +753,9 @@ export class Brain {
     features: StorageFeatures,
     brainId: string,
     coordinationToken: object,
+    readonly tablePrefix: string,
   ) {
+    this.tables = brainTableNames(tablePrefix);
     this._adapter = adapter;
     this._features = features;
     this.#brainId = brainId;
@@ -1054,6 +818,7 @@ export class Brain {
       brainId?: string;
       priority?: ('better-sqlite3' | 'sqljs' | 'indexeddb')[];
       coordinationToken?: object;
+      tablePrefix?: string;
     } = {},
   ): Promise<Brain> {
     const adapter = await resolveStorageAdapter({
@@ -1061,35 +826,44 @@ export class Brain {
       priority: opts.priority ?? ['better-sqlite3', 'sqljs', 'indexeddb'],
       quiet: true,
     });
-    return Brain.openSqliteOnAdapter(adapter, dbPath, opts);
+    try {
+      return await Brain.openSqliteOnAdapter(adapter, dbPath, opts);
+    } catch (error) {
+      await adapter.close().catch(() => undefined);
+      throw error;
+    }
   }
 
   /** Applies the SQLite file defaults to a view on an already opened path adapter. @internal */
   static async openSqliteOnAdapter(
     adapter: StorageAdapter,
     dbPath: string,
-    opts: { brainId?: string; coordinationToken?: object } = {},
+    opts: { brainId?: string; coordinationToken?: object; tablePrefix?: string } = {},
   ): Promise<Brain> {
-    const openedResource = await inspectSqliteOpenedResource(adapter, dbPath);
-    const brainId = opts.brainId ?? deriveBrainIdFromPath(dbPath, openedResource);
-    const usesFileIdentity =
-      adapter.kind === 'better-sqlite3' ||
-      (adapter.kind === 'sqljs' && adapter.capabilities.has('persistence'));
-    const identity = usesFileIdentity && dbPath !== ':memory:'
-      ? await sqliteCoordinationIdentity(
-          dbPath,
-          brainId,
-          adapter.kind,
-          openedResource,
-        )
-      : null;
-    const coordinationToken =
-      opts.coordinationToken ??
-      (identity
-        ? internCoordinationToken(identity)
-        : coordinationTokenForAdapter(adapter, brainId));
-    rememberAdapterCoordinationToken(adapter, brainId, coordinationToken);
-    return Brain._initialize(adapter, brainId, coordinationToken, 'by-path');
+    return initializeStorageTables(adapter, async () => {
+      const openedResource = await inspectSqliteOpenedResource(adapter, dbPath);
+      const brainId = opts.brainId ?? deriveBrainIdFromPath(dbPath, openedResource);
+      const tablePrefix = await resolveBrainTablePrefix(adapter, opts.tablePrefix);
+      const coordinationKey = brainCoordinationKey(brainId, tablePrefix);
+      const usesFileIdentity =
+        adapter.kind === 'better-sqlite3' ||
+        (adapter.kind === 'sqljs' && adapter.capabilities.has('persistence'));
+      const identity = usesFileIdentity && dbPath !== ':memory:'
+        ? await sqliteCoordinationIdentity(
+            dbPath,
+            coordinationKey,
+            adapter.kind,
+            openedResource,
+          )
+        : null;
+      const coordinationToken =
+        opts.coordinationToken ??
+        (identity
+          ? internCoordinationToken(identity)
+          : coordinationTokenForAdapter(adapter, coordinationKey));
+      rememberAdapterCoordinationToken(adapter, coordinationKey, coordinationToken);
+      return Brain._initialize(adapter, brainId, coordinationToken, tablePrefix, 'by-path');
+    });
   }
 
   /**
@@ -1108,7 +882,7 @@ export class Brain {
    */
   static async openPostgres(
     connectionString: string,
-    opts: { brainId: string; poolSize?: number },
+    opts: { brainId: string; poolSize?: number; tablePrefix?: string },
   ): Promise<Brain> {
     if (!opts.brainId) {
       throw new Error('Brain.openPostgres: opts.brainId is required (Postgres mode is multi-tenant)');
@@ -1129,11 +903,18 @@ export class Brain {
       const msg = err instanceof Error ? err.message : String(err);
       throw new Error(`Brain.openPostgres: connection failed for ${safe}: ${msg}`);
     }
-    const coordinationToken = internCoordinationToken(
-      postgresCoordinationIdentity(connectionString, opts.brainId),
-    );
-    rememberAdapterCoordinationToken(adapter, opts.brainId, coordinationToken);
-    return Brain._initialize(adapter, opts.brainId, coordinationToken);
+    try {
+      const tablePrefix = await resolveBrainTablePrefix(adapter, opts.tablePrefix);
+      const coordinationKey = brainCoordinationKey(opts.brainId, tablePrefix);
+      const coordinationToken = internCoordinationToken(
+        postgresCoordinationIdentity(connectionString, coordinationKey),
+      );
+      rememberAdapterCoordinationToken(adapter, coordinationKey, coordinationToken);
+      return await Brain._initialize(adapter, opts.brainId, coordinationToken, tablePrefix);
+    } catch (error) {
+      await adapter.close().catch(() => undefined);
+      throw error;
+    }
   }
 
   /**
@@ -1168,7 +949,7 @@ export class Brain {
    */
   static async openWithAdapter(
     adapter: StorageAdapter,
-    opts: { brainId?: string; coordinationToken?: object } = {},
+    opts: { brainId?: string; coordinationToken?: object; tablePrefix?: string } = {},
   ): Promise<Brain> {
     const isPostgres = adapter.kind.includes('postgres');
     if (isPostgres && !opts.brainId) {
@@ -1177,21 +958,25 @@ export class Brain {
       );
     }
     const brainId = opts.brainId ?? 'default';
-    const remembered = rememberedAdapterCoordinationToken(adapter, brainId);
-    if (
-      opts.coordinationToken &&
-      remembered &&
-      remembered !== opts.coordinationToken
-    ) {
-      throw new Error(
-        'Brain.openWithAdapter: coordinationToken conflicts with the token already ' +
-          'registered for this adapter and brainId',
-      );
-    }
-    const coordinationToken =
-      opts.coordinationToken ?? remembered ?? coordinationTokenForAdapter(adapter, brainId);
-    rememberAdapterCoordinationToken(adapter, brainId, coordinationToken);
-    return Brain._initialize(adapter, brainId, coordinationToken);
+    return initializeStorageTables(adapter, async () => {
+      const tablePrefix = await resolveBrainTablePrefix(adapter, opts.tablePrefix);
+      const coordinationKey = brainCoordinationKey(brainId, tablePrefix);
+      const remembered = rememberedAdapterCoordinationToken(adapter, coordinationKey);
+      if (
+        opts.coordinationToken &&
+        remembered &&
+        remembered !== opts.coordinationToken
+      ) {
+        throw new Error(
+          'Brain.openWithAdapter: coordinationToken conflicts with the token already ' +
+            'registered for this adapter and brainId',
+        );
+      }
+      const coordinationToken =
+        opts.coordinationToken ?? remembered ?? coordinationTokenForAdapter(adapter, coordinationKey);
+      rememberAdapterCoordinationToken(adapter, coordinationKey, coordinationToken);
+      return Brain._initialize(adapter, brainId, coordinationToken, tablePrefix);
+    });
   }
 
   /**
@@ -1214,10 +999,11 @@ export class Brain {
     adapter: StorageAdapter,
     brainId: string,
     coordinationToken: object,
+    tablePrefix: string,
     opened: 'by-path' | 'by-adapter' = 'by-adapter',
   ): Promise<Brain> {
     const features = createStorageFeatures(adapter);
-    const brain = new Brain(adapter, features, brainId, coordinationToken);
+    const brain = new Brain(adapter, features, brainId, coordinationToken, tablePrefix);
 
     const walPragma = features.dialect.pragma('journal_mode', 'WAL');
     if (walPragma) await adapter.exec(walPragma);
@@ -1230,14 +1016,14 @@ export class Brain {
       if (secure) await adapter.exec(secure);
     }
 
-    await MigrationRunner.runPending(adapter, features, brainId, MIGRATIONS);
+    await MigrationRunner.runPending(adapter, features, brainId, MIGRATIONS, brain.tables);
     await brain._initSchema();
     // A release older than `scope_id` writes the column's default, '', to a brain at version 3 too, whose migration
     // never runs again.
-    await fillScopeIds(adapter, brainId);
+    await fillScopeIds(adapter, brainId, brain.tables);
     // A conversation trace another writer filed with no registry row (an import, an older file copied in) gets its
     // scope's row here, so no scope holds traces the registry does not name.
-    await registerUnregisteredConversationScopes(adapter, brainId);
+    await registerUnregisteredConversationScopes(adapter, brainId, brain.tables);
     await brain._seedMeta();
     await brain._repairFullTextIndex();
 
@@ -1337,29 +1123,7 @@ export class Brain {
    */
   private async _initSchema(): Promise<void> {
     const adapter = this._adapter;
-    const ddlStatements = [
-      DDL_BRAIN_META,
-      DDL_MEMORY_TRACES,
-      DDL_MEMORY_SCOPES,
-      DDL_MEMORY_PAGES,
-      DDL_MEMORY_LEGACY_OWNER,
-      DDL_KNOWLEDGE_NODES,
-      DDL_KNOWLEDGE_EDGES,
-      DDL_DOCUMENTS,
-      DDL_DOCUMENT_CHUNKS,
-      DDL_DOCUMENT_IMAGES,
-      DDL_CONSOLIDATION_LOG,
-      DDL_RETRIEVAL_FEEDBACK,
-      DDL_CONVERSATIONS,
-      DDL_MESSAGES,
-      DDL_PROSPECTIVE_ITEMS,
-      // Memory archive tables (write-ahead cold storage for verbatim content)
-      DDL_ARCHIVED_TRACES,
-      DDL_ARCHIVED_TRACES_IDX_AGENT_TIME,
-      DDL_ARCHIVED_TRACES_IDX_REASON,
-      DDL_ARCHIVE_ACCESS_LOG,
-      DDL_ARCHIVE_ACCESS_LOG_IDX,
-    ];
+    const ddlStatements = brainSchemaSql(this.tables, this.tablePrefix);
 
     const postgres = this._features.dialect.name === 'postgres';
     for (const statement of ddlStatements) {
@@ -1368,19 +1132,21 @@ export class Brain {
       else await retryLostCreate(() => adapter.exec(normalized));
     }
 
+    await widenArchiveTimestamps(adapter, this.tablePrefix);
+
     // A table another path created without `scope_id` (a migration engine's copy) gains it here; a fresh table has it.
     // The step makes two indexes, and the first opens of several brains make them at the same moment, so an open can
     // lose the race for one and then for the other: retryLostCreate runs the step until a run loses none.
     await retryLostCreate(async () => {
-      await ensureScopeIdColumn(adapter);
+      await ensureScopeIdColumn(adapter, this.tables);
     });
 
     // FTS index via feature abstraction (FTS5 on SQLite, tsvector/GIN on Postgres).
     // SQL.js builds may not include FTS5, so keep the core schema independent.
     const ftsDdl = this._features.fts.createIndex({
-      table: 'memory_traces_fts',
+      table: this.tables.memory_traces_fts,
       columns: ['content', 'tags'],
-      contentTable: 'memory_traces',
+      contentTable: this.tables.memory_traces,
       tokenizer: 'porter ascii',
     });
     try {
@@ -1448,10 +1214,10 @@ export class Brain {
         indexed_docs: number;
         matched: number;
       }>(
-        `SELECT (SELECT count(*) FROM memory_traces) AS trace_rows,
-                (SELECT count(*) FROM memory_traces_fts_docsize) AS indexed_docs,
-                (SELECT count(*) FROM memory_traces t
-                   JOIN memory_traces_fts_docsize d ON d.rowid = t.rowid) AS matched`,
+        `SELECT (SELECT count(*) FROM ${this.tables.memory_traces}) AS trace_rows,
+                (SELECT count(*) FROM ${this.tables.memory_traces_fts}_docsize) AS indexed_docs,
+                (SELECT count(*) FROM ${this.tables.memory_traces} t
+                   JOIN ${this.tables.memory_traces_fts}_docsize d ON d.rowid = t.rowid) AS matched`,
       );
       if (
         !sets ||
@@ -1460,7 +1226,7 @@ export class Brain {
       ) {
         return;
       }
-      await this._adapter.exec(this._features.fts.rebuildCommand('memory_traces_fts'));
+      await this._adapter.exec(this._features.fts.rebuildCommand(this.tables.memory_traces_fts));
     } catch (error) {
       this._warnFullTextIndexError('repair', error);
     }
@@ -1486,7 +1252,7 @@ export class Brain {
     const message = error instanceof Error ? error.message : String(error);
     // A database the index was never created in has nothing to maintain. sql.js and the IndexedDB
     // adapter get an FTS4 index (sql-storage-adapter 0.7.5 and later), every other SQLite adapter FTS5.
-    if (message.includes('no such module: fts5') || message.includes('no such table: memory_traces_fts')) {
+    if (message.includes('no such module: fts5') || message.includes(`no such table: ${this.tables.memory_traces_fts}`)) {
       return;
     }
     console.warn(`[Brain] full-text index ${action} failed for brain ${this.#brainId}: ${message}`);
@@ -1502,11 +1268,11 @@ export class Brain {
     // Avoids sql.js "cannot rollback" errors when DDL from _initSchema()
     // leaves the connection in an implicit-commit state.
     await this._adapter.run(
-      dialect.insertOrIgnore('brain_meta', ['brain_id', 'key', 'value'], ['?', '?', '?']),
+      dialect.insertOrIgnore(this.tables.brain_meta, ['brain_id', 'key', 'value'], ['?', '?', '?']),
       [this.#brainId, 'schema_version', String(LATEST_SCHEMA_VERSION)],
     );
     await this._adapter.run(
-      dialect.insertOrIgnore('brain_meta', ['brain_id', 'key', 'value'], ['?', '?', '?']),
+      dialect.insertOrIgnore(this.tables.brain_meta, ['brain_id', 'key', 'value'], ['?', '?', '?']),
       [this.#brainId, 'created_at', Date.now().toString()],
     );
   }
@@ -1523,7 +1289,7 @@ export class Brain {
    */
   async getMeta(key: string): Promise<string | undefined> {
     const row = await this._adapter.get<{ value: string }>(
-      'SELECT value FROM brain_meta WHERE brain_id = ? AND key = ?',
+      `SELECT value FROM ${this.tables.brain_meta} WHERE brain_id = ? AND key = ?`,
       [this.#brainId, key],
     );
 
@@ -1542,7 +1308,7 @@ export class Brain {
   async setMeta(key: string, value: string): Promise<void> {
     await this._adapter.run(
       this._features.dialect.insertOrReplace(
-        'brain_meta',
+        this.tables.brain_meta,
         ['brain_id', 'key', 'value'],
         ['?', '?', '?'],
         'brain_id, key',
@@ -1586,11 +1352,27 @@ export class Brain {
    * @returns The SQL and its parameters.
    */
   fullTextRebuild(): { sql: string; params: unknown[] } {
-    const sql = this._features.fts.rebuildCommand('memory_traces_fts');
+    const sql = this._features.fts.rebuildCommand(this.tables.memory_traces_fts);
     if (this._features.dialect.name !== 'postgres') {
       return { sql, params: [] };
     }
     return { sql: `${sql} ${/\bwhere\b/i.test(sql) ? 'AND' : 'WHERE'} brain_id = ?`, params: [this.#brainId] };
+  }
+
+  /** The full-text write for one trace of this brain. */
+  fullTextSyncForTrace(id: string, content: string, tags: string): { sql: string; params: unknown[] } {
+    if (this._features.dialect.name === 'postgres') {
+      const rebuild = this.fullTextRebuild();
+      return { sql: `${rebuild.sql} AND id = ?`, params: [...rebuild.params, id] };
+    }
+    return {
+      sql: this._features.fts.syncInsert(
+        this.tables.memory_traces_fts,
+        `(SELECT rowid FROM ${this.tables.memory_traces} WHERE brain_id = ? AND id = ?)`,
+        ['content', 'tags'],
+      ),
+      params: [this.#brainId, id, content, tags],
+    };
   }
 
   // ---------------------------------------------------------------------------
@@ -1641,7 +1423,7 @@ export class Brain {
         // Open a fresh SQLite Brain at the partial path. We import under the
         // source brainId so the export file is identifiable as belonging to
         // this brain even if the receiving Brain has a different id.
-        const target = await Brain.openSqlite(partialPath, { brainId: this.#brainId });
+        const target = await Brain.openSqlite(partialPath, { brainId: this.#brainId, tablePrefix: '' });
         try {
           await this._readSnapshot(async (source) => {
             // The scope-id form record, read before the rows and again after
@@ -1649,12 +1431,12 @@ export class Brain {
             // another flow commits between two reads moves rows this pass has
             // not read yet; the pass is then made again, and the file's record
             // names the form its rows are in.
-            const encoded = await readScopeIdFormRecord(source, this.#brainId);
+            const encoded = await readScopeIdFormRecord(source, this.#brainId, this.tables);
             // The portable tables, then the registry of conversation scopes and each subject's wiki pages, so a
             // subject's pages and its compile watermark travel with its traces, and the owner of older memory.
-            for (const table of [...PORTABLE_TABLES, ...CONVERSATION_SCOPE_TABLES, LEGACY_OWNER_TABLE]) {
+            for (const table of BRAIN_COPY_TABLES) {
               const rows = await source.all<Record<string, unknown>>(
-                `SELECT * FROM ${table} WHERE brain_id = ?`,
+                `SELECT * FROM ${this.tables[table]} WHERE brain_id = ?`,
                 [this.#brainId],
               );
               if (rows.length === 0) continue;
@@ -1663,7 +1445,7 @@ export class Brain {
               // (schema_version, created_at) seeded during target initialisation.
               await this._bulkCopy(target, table, rows, this.#brainId, { upsert: true });
             }
-            if ((await readScopeIdFormRecord(source, this.#brainId)) !== encoded) {
+            if ((await readScopeIdFormRecord(source, this.#brainId, this.tables)) !== encoded) {
               throw new ScopeIdFormChangedWhileCopied(
                 `Brain.exportToSqlite: this brain's scope-id form record changed while it was exported, on each of ` +
                   `${SCOPE_ID_FORM_PASSES} passes`,
@@ -1865,8 +1647,8 @@ export class Brain {
     // _seedMeta polluting brain_meta with a path-derived id.
     const sourceBrainId = sourceBrainIds[0]?.brain_id;
     const source = sourceBrainId
-      ? await Brain.openSqlite(sourcePath, { brainId: sourceBrainId })
-      : await Brain.openSqlite(sourcePath);
+      ? await Brain.openSqlite(sourcePath, { brainId: sourceBrainId, tablePrefix: '' })
+      : await Brain.openSqlite(sourcePath, { tablePrefix: '' });
 
     let tablesImported: Record<string, number> = {};
 
@@ -1942,8 +1724,8 @@ export class Brain {
       // Wipe existing rows for the receiving brainId in every portable table, the conversation scopes' two and the
       // owners of older memory among them: a page row left behind would list chunks the wipe deleted.
       // Order matters: child tables before parent tables to satisfy FKs.
-      for (const table of [...PORTABLE_TABLES, ...CONVERSATION_SCOPE_TABLES, LEGACY_OWNER_TABLE].reverse()) {
-        await trx.run(`DELETE FROM ${table} WHERE brain_id = ?`, [this.#brainId]);
+      for (const table of [...BRAIN_COPY_TABLES].reverse()) {
+        await trx.run(`DELETE FROM ${this.tables[table]} WHERE brain_id = ?`, [this.#brainId]);
       }
     }
 
@@ -1956,7 +1738,7 @@ export class Brain {
         : new Set(
             (
               await trx.all<Record<string, unknown>>(
-                'SELECT scope, scope_id, page_id FROM memory_pages WHERE brain_id = ?',
+                `SELECT scope, scope_id, page_id FROM ${this.tables.memory_pages} WHERE brain_id = ?`,
                 [this.#brainId],
               )
             ).map(pageKeyOf),
@@ -1974,7 +1756,7 @@ export class Brain {
         ? new Set<string>()
         : new Set(
             (
-              await trx.all<{ scope_id: string }>('SELECT scope_id FROM memory_scopes WHERE brain_id = ? AND scope = ?', [
+              await trx.all<{ scope_id: string }>(`SELECT scope_id FROM ${this.tables.memory_scopes} WHERE brain_id = ? AND scope = ?`, [
                 this.#brainId,
                 'conversation',
               ])
@@ -1985,7 +1767,7 @@ export class Brain {
         ? new Set<string>()
         : new Set(
             (
-              await trx.all<{ id: string }>('SELECT id FROM memory_traces WHERE brain_id = ? AND scope = ?', [
+              await trx.all<{ id: string }>(`SELECT id FROM ${this.tables.memory_traces} WHERE brain_id = ? AND scope = ?`, [
                 this.#brainId,
                 'conversation',
               ])
@@ -2030,7 +1812,7 @@ export class Brain {
         ? new Set<string>()
         : new Set(
             (
-              await trx.all<Record<string, unknown>>('SELECT scope, scope_id FROM memory_scopes WHERE brain_id = ?', [
+              await trx.all<Record<string, unknown>>(`SELECT scope, scope_id FROM ${this.tables.memory_scopes} WHERE brain_id = ?`, [
                 this.#brainId,
               ])
             ).map(scopeKeyOf),
@@ -2048,7 +1830,7 @@ export class Brain {
         ? new Set<string>()
         : new Set(
             (
-              await trx.all<{ agent_id: string }>(`SELECT agent_id FROM ${LEGACY_OWNER_TABLE} WHERE brain_id = ?`, [
+              await trx.all<{ agent_id: string }>(`SELECT agent_id FROM ${this.tables[LEGACY_OWNER_TABLE]} WHERE brain_id = ?`, [
                 this.#brainId,
               ])
             ).map((row) => String(row.agent_id)),
@@ -2056,7 +1838,7 @@ export class Brain {
     const ownersToCopy = sourceOwners.filter((row) => !heldOwners.has(String(row.agent_id)));
     tablesImported[LEGACY_OWNER_TABLE] = ownersToCopy.length;
     await this._bulkCopy(this, LEGACY_OWNER_TABLE, ownersToCopy, this.#brainId, { upsert: true, db: trx });
-    await reopenCompiledScopes(trx, this.#brainId, heldScopeIds, tracesAdded);
+    await reopenCompiledScopes(trx, this.#brainId, heldScopeIds, tracesAdded, this.tables);
     // This brain holds the encoded form once the copy is in when the handshake encoded the source, gave this brain the
     // source's record, or took an encoded source into an encoded brain; a replace deleted the record with this brain's
     // other brain_meta rows.
@@ -2064,7 +1846,7 @@ export class Brain {
       await writeScopeIdFormRecord(trx, this);
     }
     // A trace's copy is found by its trace's key: one the file holds under another node id gets the key here.
-    if ((tablesImported['knowledge_nodes'] ?? 0) > 0) await keyTraceCopies(trx, this.#brainId);
+    if ((tablesImported['knowledge_nodes'] ?? 0) > 0) await keyTraceCopies(trx, this.#brainId, undefined, this.tables);
     if ((await brainHoldsScopeIdFormRecord(source)) !== sourceRecord) {
       throw new ScopeIdFormChangedWhileCopied(
         `Brain.importFromSqlite: the source's scope-id form record changed while it was copied, on each of ` +
@@ -2084,7 +1866,7 @@ export class Brain {
    */
   private async _bulkCopy(
     target: Brain,
-    table: string,
+    table: keyof BrainTableNames,
     rows: Record<string, unknown>[],
     targetBrainId: string,
     opts: { upsert?: boolean; db?: StorageAdapter } = {},
@@ -2101,14 +1883,15 @@ export class Brain {
     const placeholders = columns.map(() => '?').join(', ');
     const colList = columns.join(', ');
 
+    const targetTable = target.tables[table];
     const stmt = opts.upsert
       ? target._features.dialect.insertOrReplace(
-          table,
+          targetTable,
           columns,
           columns.map(() => '?'),
           PORTABLE_TABLE_PRIMARY_KEYS[table] ?? 'brain_id, id',
         )
-      : `INSERT INTO ${table} (${colList}) VALUES (${placeholders})`;
+      : `INSERT INTO ${targetTable} (${colList}) VALUES (${placeholders})`;
 
     // Single transaction per table for bulk-insert performance + atomicity,
     // unless the caller holds one. Either is a transaction from

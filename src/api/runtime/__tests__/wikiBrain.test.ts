@@ -48,7 +48,7 @@ function refusals(): Array<Record<string, unknown>> {
 
 async function orphanPage(brain: Brain): Promise<void> {
   await brain.run(
-    'INSERT INTO memory_pages (brain_id, scope, scope_id, page_id, content, content_hash, chunk_ids, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+    `INSERT INTO ${brain.tables.memory_pages} (brain_id, scope, scope_id, page_id, content, content_hash, chunk_ids, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
     [brain.brainId, 'conversation', subjectKey, 'notes/example', 'A fixture page.', 'fixture-hash', '[]', 1],
   );
 }
@@ -209,19 +209,39 @@ describe('wiki Brain leases on SQLite', () => {
     }
   });
 
-  it('leaves a borrowed SQLite adapter open after closing a facade and refusing stranded pages', async () => {
-    const filePath = join(await folder(), 'memory.sqlite');
-    const adapter = await resolveStorageAdapter({ filePath, priority: ['better-sqlite3'], quiet: true });
+  it('reopens a prefixed wiki through the SQLite path lease', async () => {
+    const path = join(await folder(), 'prefixed.sqlite');
+    const existing = await Brain.openSqlite(path, { brainId: 'old-wiki', tablePrefix: 'agentos_brain_' });
     try {
-      await checkBorrowed(adapter);
+      await orphanPage(existing);
     } finally {
-      await adapter.close();
+      await existing.close();
+    }
+    const lease = await openWikiStore({ store: { path }, wikiBrainId: 'new-wiki' });
+    try {
+      expect(lease.wikiBrain.tablePrefix).toBe('agentos_brain_');
+      await expect(checkStranded(lease)).rejects.toMatchObject({ code: 'WIKI_BRAIN_STRANDED' });
+    } finally {
+      await lease.close();
     }
   });
+
+  it.each(['', 'agentos_brain_'])(
+    'refuses stranded pages without closing a borrowed SQLite adapter with prefix %j',
+    async (tablePrefix) => {
+      const filePath = join(await folder(), 'memory.sqlite');
+      const adapter = await resolveStorageAdapter({ filePath, priority: ['better-sqlite3'], quiet: true });
+      try {
+        await checkBorrowed(adapter, tablePrefix);
+      } finally {
+        await adapter.close();
+      }
+    },
+  );
 });
 
-async function checkBorrowed(adapter: StorageAdapter): Promise<void> {
-  const old = await Brain.openWithAdapter(adapter, { brainId: 'old-brain' });
+async function checkBorrowed(adapter: StorageAdapter, tablePrefix: string): Promise<void> {
+  const old = await Brain.openWithAdapter(adapter, { brainId: 'old-brain', tablePrefix });
   await orphanPage(old);
   const lease = await openWikiStore({ store: { adapter }, wikiBrainId: 'new-brain' });
   try {
@@ -238,20 +258,23 @@ async function checkBorrowed(adapter: StorageAdapter): Promise<void> {
 }
 
 const POSTGRES_URL = process.env.AGENTOS_TEST_POSTGRES_URL;
-it.skipIf(!POSTGRES_URL)('refuses stranded pages and leaves a borrowed PostgreSQL adapter open', async () => {
-  const segment = 'wiki_brain_' + randomUUID().replaceAll('-', '');
-  const adapter = createPostgresAdapter({ connectionString: POSTGRES_URL!, segment, typeParsers: { int8: 'number' } });
-  const admin = createPostgresAdapter({ connectionString: POSTGRES_URL! });
-  try {
-    await adapter.open();
-    await checkBorrowed(adapter);
-  } finally {
-    await adapter.close();
-    await admin.open();
+it.skipIf(!POSTGRES_URL).each(['', 'agentos_brain_'])(
+  'refuses stranded pages without closing a borrowed PostgreSQL adapter with prefix %j',
+  async (tablePrefix) => {
+    const segment = 'wiki_brain_' + randomUUID().replaceAll('-', '');
+    const adapter = createPostgresAdapter({ connectionString: POSTGRES_URL!, segment, typeParsers: { int8: 'number' } });
+    const admin = createPostgresAdapter({ connectionString: POSTGRES_URL! });
     try {
-      await admin.exec('DROP SCHEMA IF EXISTS "' + segment + '" CASCADE');
+      await adapter.open();
+      await checkBorrowed(adapter, tablePrefix);
     } finally {
-      await admin.close();
+      await adapter.close();
+      await admin.open();
+      try {
+        await admin.exec('DROP SCHEMA IF EXISTS "' + segment + '" CASCADE');
+      } finally {
+        await admin.close();
+      }
     }
-  }
-});
+  },
+);

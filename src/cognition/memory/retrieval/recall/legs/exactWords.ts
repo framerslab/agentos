@@ -23,9 +23,9 @@ const PROBE_TERM = 'memory';
  * Whether a full-text statement failed because the database has no index: SQLite's two messages for a build without
  * the module or a database the index was never made in, or Postgres's undefined `_tsv` column (SQLSTATE 42703).
  */
-function indexMissing(error: unknown): boolean {
+function indexMissing(error: unknown, indexTable: string): boolean {
   const message = error instanceof Error ? error.message : String(error);
-  if (message.includes('no such module: fts5') || message.includes('no such table: memory_traces_fts')) return true;
+  if (message.includes('no such module: fts5') || message.includes(`no such table: ${indexTable}`)) return true;
   return (error as { code?: unknown } | null)?.code === '42703' && message.includes('_tsv');
 }
 
@@ -39,14 +39,14 @@ async function probeIndex(brain: Brain): Promise<'ok' | 'no_index' | 'query_erro
   const { fts } = brain.features;
   try {
     await brain.all(
-      `SELECT mt.id FROM ${fts.joinClause('memory_traces', 'mt', 'memory_traces_fts', 'memory_traces_fts')}
-        WHERE ${fts.matchClause('memory_traces_fts', '?')} AND mt.brain_id = ? LIMIT 1`,
+      `SELECT mt.id FROM ${fts.joinClause(brain.tables.memory_traces, 'mt', brain.tables.memory_traces_fts, brain.tables.memory_traces_fts)}
+        WHERE ${fts.matchClause(brain.tables.memory_traces_fts, '?')} AND mt.brain_id = ? LIMIT 1`,
       [PROBE_TERM, brain.brainId],
     );
     probed.set(brain, 'ok');
     return 'ok';
   } catch (error) {
-    if (!indexMissing(error)) return 'query_error';
+    if (!indexMissing(error, brain.tables.memory_traces_fts)) return 'query_error';
     probed.set(brain, 'no_index');
     return 'no_index';
   }
@@ -186,14 +186,14 @@ export async function exactWordsLeg(deps: { store: MemoryStore; lexical: ScopedL
       const words = buildNaturalLanguageFtsQuery(q.query);
       if (!words) return answer({});
       const { fts } = brain.features;
-      const order = fts.relevanceOrder('memory_traces_fts', '?');
+      const order = fts.relevanceOrder(brain.tables.memory_traces_fts, '?');
       const filter = scopeAndFilterSql(q, deps.store);
       // Equal relevance by id, so each page continues the one before it.
       const gated = await readGatedPages(deps.store, q, async (offset, size) =>
         (
           await brain.all<{ id: string }>(
-            `SELECT mt.id FROM ${fts.joinClause('memory_traces', 'mt', 'memory_traces_fts', 'memory_traces_fts')}
-              WHERE ${fts.matchClause('memory_traces_fts', '?')} AND mt.deleted = 0 AND mt.brain_id = ? AND ${filter.sql}
+            `SELECT mt.id FROM ${fts.joinClause(brain.tables.memory_traces, 'mt', brain.tables.memory_traces_fts, brain.tables.memory_traces_fts)}
+              WHERE ${fts.matchClause(brain.tables.memory_traces_fts, '?')} AND mt.deleted = 0 AND mt.brain_id = ? AND ${filter.sql}
               ORDER BY ${order}, mt.id ASC LIMIT ? OFFSET ?`,
             [words, brain.brainId, ...filter.params, ...bindingsFor(order, words), size, offset],
           )
