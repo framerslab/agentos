@@ -9,6 +9,7 @@ import {
   CONVERSATION_SCOPE,
   parseConversationScopeKey,
 } from '../../cognition/memory/retrieval/store/conversationScopeKey.js';
+import { ensureSecureDelete } from '../../cognition/memory/suppression/backendAdmission.js';
 import { valid } from '../../core/logging/events.js';
 import { WikiMemoryError, type WikiMemoryErrorCode } from './wikiMemoryError.js';
 
@@ -129,6 +130,7 @@ interface LeasedAdapter {
   file?: string;
   /** Set when the adapter was opened by a path lease. */
   openedPath?: string;
+  uriParameters?: string;
   users: number;
   closing: boolean;
 }
@@ -151,6 +153,11 @@ function keyOf(adapter: StorageAdapter): string {
   return key;
 }
 
+/** All active handles to one physical file use the key of the first lease. */
+function storeKey(adapter: StorageAdapter, file: string | undefined, matches: LeasedAdapter[]): string {
+  return matches[0]?.key ?? (file === undefined ? keyOf(adapter) : JSON.stringify(['sqlite-resource', file]));
+}
+
 async function resolveFile(file: string): Promise<string> {
   const absolute = path.resolve(file);
   try {
@@ -164,8 +171,11 @@ async function resolveFile(file: string): Promise<string> {
 
 async function sameFile(left: string, right: string): Promise<boolean> {
   if (left === right) return true;
-  const [a, b] = await Promise.all([fs.stat(left).catch(() => undefined), fs.stat(right).catch(() => undefined)]);
-  return a !== undefined && b !== undefined && a.ino !== 0 && a.ino === b.ino && a.dev === b.dev;
+  const [a, b] = await Promise.all([
+    fs.stat(left, { bigint: true }).catch(() => undefined),
+    fs.stat(right, { bigint: true }).catch(() => undefined),
+  ]);
+  return a !== undefined && b !== undefined && a.ino !== 0n && a.ino === b.ino && a.dev === b.dev;
 }
 
 async function adaptersForFile(file: string): Promise<LeasedAdapter[]> {
@@ -239,14 +249,21 @@ async function leaseViews(
 
 async function leaseBorrowed(adapter: StorageAdapter, input: WikiStoreInput): Promise<WikiStoreLease> {
   const existing = activeAdapters.get(adapter);
-  if (existing) return leaseViews(existing, input);
-  const resource = await fileOf(adapter);
-  if (resource) {
-    const others = await adaptersForFile(resource.file);
-    if (others.some((other) => adapter.kind === 'sqljs' || other.adapter.kind === 'sqljs')) refuseSqlJsFile();
+  if (existing) {
+    // The host holds the connection and can change its settings between leases: each lease reads it again.
+    await ensureSecureDelete(adapter);
+    return leaseViews(existing, input);
   }
+  const resource = await fileOf(adapter);
+  const others = resource ? await adaptersForFile(resource.file) : [];
+  if (others.some((other) => adapter.kind === 'sqljs' || other.adapter.kind === 'sqljs')) refuseSqlJsFile();
+  // After the refusals, which write nothing: a sql.js adapter saves its whole image after any statement.
+  await ensureSecureDelete(adapter);
   serializeTransactionsOn(adapter);
-  return leaseViews({ adapter, key: keyOf(adapter), file: resource?.file, users: 0, closing: false }, input);
+  // Two native connections to one file are one physical store: they share its key, and with it one write barrier.
+  return leaseViews({
+    adapter, key: storeKey(adapter, resource?.file, others), file: resource?.file, users: 0, closing: false,
+  }, input);
 }
 
 async function leaseOwned(dbPath: string, input: WikiStoreInput): Promise<WikiStoreLease> {
@@ -267,19 +284,29 @@ async function leaseOwned(dbPath: string, input: WikiStoreInput): Promise<WikiSt
   let keep = false;
   try {
     const resource = await sqliteResourceIdentity(adapter, openedPath);
+    const others = resource ? await adaptersForFile(resource.file) : [];
     // The native driver can resolve URI spellings after opening. Use its actual file identity.
     if (resource && adapter.kind === 'better-sqlite3') {
-      const others = await adaptersForFile(resource.file);
       if (others.some((other) => other.adapter.kind === 'sqljs')) refuseSqlJsFile();
-      const equivalent = others.find((other) => other.openedPath !== undefined && other.key === resource.key);
+      // Connection options choose the adapter to reuse. They do not divide the file's barrier.
+      const equivalent = others.find((other) =>
+        other.openedPath !== undefined && other.uriParameters === resource.uriParameters,
+      );
       if (equivalent) {
         const lease = await leaseViews(equivalent, input);
         ownedPaths.set(openedPath, equivalent);
         return lease;
       }
     }
+    await ensureSecureDelete(adapter);
     const connection = {
-      adapter, key: resource?.key ?? keyOf(adapter), file: resource?.file, openedPath, users: 0, closing: false,
+      adapter,
+      key: storeKey(adapter, resource?.file, others),
+      file: resource?.file,
+      openedPath,
+      uriParameters: resource?.uriParameters,
+      users: 0,
+      closing: false,
     };
     const lease = await leaseViews(connection, input);
     if (resource) ownedPaths.set(openedPath, connection);

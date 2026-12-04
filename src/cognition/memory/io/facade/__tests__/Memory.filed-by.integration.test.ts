@@ -19,8 +19,9 @@ import path from 'node:path';
 import type { StorageAdapter } from '@framers/sql-storage-adapter';
 import { Memory } from '../Memory.js';
 import { brainOf } from '../handedBrain.js';
-import type { Brain } from '../../../retrieval/store/Brain.js';
+import { Brain } from '../../../retrieval/store/Brain.js';
 import { HnswSidecar, hnswIndexPath } from '../../../retrieval/store/HnswSidecar.js';
+import { HnswIndexSidecar } from '../../../../rag/vector-search/HnswIndexSidecar.js';
 import { PORTABLE_TABLES } from '../../../retrieval/store/portable-tables.js';
 import { conversationScopeKey } from '../../../retrieval/store/conversationScopeKey.js';
 import { openForgottenCopy } from '../../../suppression/forgottenCopy.js';
@@ -255,6 +256,12 @@ const vectorsIn = (indexFile: string): number[][] =>
 /** The facade's vector index, as it holds it in memory. */
 const sidecarOf = (memory: Memory): HnswSidecar => (memory as unknown as { _hnswSidecar: HnswSidecar })._hnswSidecar;
 
+async function seedLegacyIndex(file: string, id: string): Promise<void> {
+  const legacy = new HnswSidecar({ sqlitePath: file, dimensions: DIM });
+  await legacy.init();
+  await legacy.rebuildFromData([{ id, embedding: wordVector('fixture') }]);
+}
+
 /** A page store with no page, for a deletion. */
 const noPages = { storeFor: () => ({ listPages: async () => [], deletePage: async () => undefined }) };
 
@@ -331,16 +338,70 @@ describe("the facade's vector index", () => {
     const trace = await memory.remember('fixture');
     await closeFacade(memory);
 
-    const legacy = new HnswSidecar({ sqlitePath: file, dimensions: DIM });
-    await legacy.init();
     const label = belongs ? trace.id : 'different-store';
-    await legacy.rebuildFromData([{ id: label, embedding: wordVector('fixture') }]);
+    await seedLegacyIndex(file, label);
 
     const reopened = await openFacade('sqlite', { file });
+    await reopened.memory.health();
     const { mapFile } = indexFilesOf(reopened);
     expect(fs.existsSync(mapFile)).toBe(belongs);
     if (belongs) expect(idsIn(mapFile)).toEqual([trace.id]);
     expect(idsIn(`${hnswIndexPath({ sqlitePath: file })}.map.json`)).toEqual([label]);
+  });
+
+  it('rebuilds a matching legacy index once across simultaneous opens', async () => {
+    const { memory, file } = await openFacade('sqlite');
+    const trace = await memory.remember('fixture');
+    await closeFacade(memory);
+
+    await seedLegacyIndex(file, trace.id);
+    const rebuild = vi.spyOn(HnswSidecar.prototype, 'rebuildFromData');
+
+    const [first, second] = await Promise.all([openFacade('sqlite', { file }), openFacade('sqlite', { file })]);
+    await Promise.all([first.memory.health(), second.memory.health()]);
+    expect(rebuild).toHaveBeenCalledTimes(1);
+    expect(sidecarOf(first.memory).ids()).toEqual([trace.id]);
+    expect(sidecarOf(second.memory).ids()).toEqual([trace.id]);
+  });
+
+  it('skips scanning legacy vectors when the native codec is unavailable', async () => {
+    const { memory, file } = await openFacade('sqlite');
+    const trace = await memory.remember('fixture');
+    await closeFacade(memory);
+
+    await seedLegacyIndex(file, trace.id);
+    vi.spyOn(HnswIndexSidecar.prototype, 'isAvailable').mockReturnValue(false);
+    const scan = vi.spyOn(Brain.prototype, 'all');
+
+    const reopened = await openFacade('sqlite', { file });
+    await reopened.memory.health();
+    expect(scan.mock.calls.some(([sql]) => sql.includes('SELECT id, embedding FROM'))).toBe(false);
+    expect(fs.existsSync(indexFilesOf(reopened).mapFile)).toBe(false);
+  });
+
+  it('can rebuild on the same facade after a failed legacy vector scan', async () => {
+    const { memory, file } = await openFacade('sqlite');
+    const trace = await memory.remember('fixture');
+    await closeFacade(memory);
+    await seedLegacyIndex(file, trace.id);
+
+    const read = Brain.prototype.all;
+    let refusedScan = false;
+    vi.spyOn(Brain.prototype, 'all').mockImplementation(function (this: Brain, sql, params) {
+      if (!refusedScan && sql.includes('SELECT id, embedding FROM')) {
+        refusedScan = true;
+        throw new Error('fixture scan failure');
+      }
+      return read.call(this, sql, params);
+    });
+
+    const reopened = await openFacade('sqlite', { file });
+    await reopened.memory.health();
+    const { mapFile } = indexFilesOf(reopened);
+    expect(refusedScan).toBe(true);
+    expect(fs.existsSync(mapFile)).toBe(false);
+    expect(await reopened.memory.rebuildVectorIndex()).toEqual({ vectors: 1 });
+    expect(idsIn(mapFile)).toEqual([trace.id]);
   });
 
   it("never takes a mind-filed vector when a deletion writes it again", async () => {

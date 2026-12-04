@@ -584,6 +584,11 @@ export class SqlLearningStore extends TransactionalLearningStore {
     return listSqlLearningUserIds(this.adapter, namespace);
   }
 
+  /** The host's adapter the store writes through, for the deletion checks of wiki memory. @internal */
+  get storageAdapter(): StorageAdapter {
+    return this.adapter;
+  }
+
   /** Leaves the adapter open: it is the host's. */
   async close(): Promise<void> {}
 }

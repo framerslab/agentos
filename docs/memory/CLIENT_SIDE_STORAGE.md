@@ -29,7 +29,7 @@ With a `storageAdapter`, the runtime:
 - wraps it so its writes go through the provenance hooks, when the provenance extension is active;
 - uses it for the self-improvement tools' storage.
 
-Pass a `storageAdapter` to keep conversation data across restarts. Without one, conversations stay in memory and AgentOS logs one warning when persistence is enabled. The deprecated `prisma` setting is accepted for compatibility. `AgentOS.create()` leaves `DATABASE_URL` unchanged.
+Pass a `storageAdapter` to keep conversation data across restarts. Without one, conversations stay in memory and AgentOS logs one warning when persistence is enabled. Setting `orchestratorConfig.enableConversationalPersistence` or `conversationManagerConfig.persistenceEnabled` to `false` suppresses the warning. The deprecated `prisma` setting is accepted for compatibility. `AgentOS.create()` leaves `DATABASE_URL` unchanged.
 
 ---
 

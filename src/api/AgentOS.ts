@@ -1187,7 +1187,7 @@ export class AgentOS implements IAgentOS {
     let storageAdapter = this.config.storageAdapter;
     let conversationConfig = this.config.conversationManagerConfig;
     if (!storageAdapter) {
-      const persistRequested = conversationConfig?.persistenceEnabled ?? this.conversationalPersistenceOn();
+      const persistRequested = this.conversationalPersistenceOn() && (conversationConfig?.persistenceEnabled ?? true);
       if (persistRequested && !this.warnedAboutMissingStorageAdapter) {
         this.logger.warn('Conversation persistence requires a storageAdapter. Conversations are held in memory.');
         this.warnedAboutMissingStorageAdapter = true;
