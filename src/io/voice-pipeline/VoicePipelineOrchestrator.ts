@@ -3003,6 +3003,13 @@ class CallPipelineRuntime extends EventEmitter implements VoicePipelineSession {
       else void this.close('transport_closed').catch(() => this.profile.onFailure('cleanup_incomplete'));
     });
     try {
+      await (this.transport as IPlaybackTransport).readyForPlayback?.();
+    } catch (error) {
+      this.fail('transport_failure', 'transport');
+      await this.close('transport_failure');
+      throw error;
+    }
+    try {
       const stt = await this.sttProvider.startSession({ language: this.config.language, providerOptions: this.config.sttOptions, call: this.identity });
       this.watch(stt, 'stt');
       const scoped = stt as Partial<ScopedStreamingSTTSession>;

@@ -716,6 +716,10 @@ export class TelephonyStreamTransport extends EventEmitter implements IPlaybackT
   async sendControl(message: ServerTextMessage): Promise<void> {
     if (this.legacy) return this.legacy.sendControl(message);
     if (message.type !== 'barge_in' || (message.action.type !== 'cancel' && message.action.type !== 'pause') || this.current !== 'open' || !this.streamSid) return;
+    if (this.latestGeneration && this.lastSequence > 0) {
+      await this.clearPlayback(this.latestGeneration);
+      return;
+    }
     await this.clearCarrier(this.latestGeneration);
   }
   private async clearCarrier(generation?: VoiceGeneration): Promise<void> {

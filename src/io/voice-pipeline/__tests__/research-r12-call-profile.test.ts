@@ -159,6 +159,7 @@ interface CallMedia {
   sendSpeech(): void;
   sentChunks(): number;
   clearCount(): number;
+  acknowledgedChunks?(): number;
   acknowledge(index: number): void;
   stop(): void;
 }
@@ -187,7 +188,7 @@ function roomCall(): CallMedia {
   };
 }
 
-function carrierCall(carrier: 'twilio' | 'telnyx' | 'plivo'): CallMedia {
+function carrierCall(carrier: 'twilio' | 'telnyx' | 'plivo', authorizeStart = () => true) {
   const frames: Array<{ event: string; mark?: { name: string }; name?: string }> = [];
   const socket = Object.assign(new EventEmitter(), {
     send(data: string | Buffer, written?: () => void) { frames.push(JSON.parse(data.toString())); written?.(); },
@@ -195,7 +196,7 @@ function carrierCall(carrier: 'twilio' | 'telnyx' | 'plivo'): CallMedia {
   });
   const config = { protocol: 'carrier' } as const;
   const parsers = { twilio: new TwilioMediaStreamParser(config), telnyx: new TelnyxMediaStreamParser(config), plivo: new PlivoMediaStreamParser(config) };
-  const transport = new TelephonyStreamTransport(socket, parsers[carrier], { ...config, authorizeStart: () => true });
+  const transport = new TelephonyStreamTransport(socket, parsers[carrier], { ...config, authorizeStart });
   const sid = carrier === 'plivo' ? { streamId: 'stream' } : carrier === 'telnyx' ? { stream_id: 'stream' } : { streamSid: 'stream' };
   const pcmu = { encoding: 'audio/x-mulaw', sampleRate: 8000, channels: 1 };
   const starts = {
@@ -204,13 +205,16 @@ function carrierCall(carrier: 'twilio' | 'telnyx' | 'plivo'): CallMedia {
     plivo: { callId: 'call', mediaFormat: pcmu },
   };
   const receive = (frame: object) => socket.emit('message', JSON.stringify({ ...sid, ...frame }));
-  receive({ event: 'start', start: starts[carrier] });
   const marks = () => frames.filter(({ event }) => event === (carrier === 'plivo' ? 'checkpoint' : 'mark'));
   let chunk = 0;
+  const played = vi.fn();
+  transport.on('playback', played);
   return {
     transport,
+    start: () => receive({ event: 'start', start: starts[carrier] }),
     sendSpeech: () => receive({ event: 'media', media: { chunk: ++chunk, timestamp: chunk * 20, payload: Buffer.alloc(160, 0xff).toString('base64') } }),
     sentChunks: () => marks().length,
+    acknowledgedChunks: () => played.mock.calls.length,
     clearCount: () => frames.filter(({ event }) => event === (carrier === 'plivo' ? 'clearAudio' : 'clear')).length,
     acknowledge: (index) => {
       const frame = marks()[index]!;
@@ -218,12 +222,16 @@ function carrierCall(carrier: 'twilio' | 'telnyx' | 'plivo'): CallMedia {
       receive(carrier === 'plivo' ? { event: 'playedStream', name: frame.name } : { event: 'mark', mark: frame.mark });
     },
     stop: () => receive({ event: 'stop' }),
-  };
+  } satisfies CallMedia & { start(): void };
 }
 
 describe('call profile over room and carrier playback', () => {
   it.each(['livekit', 'twilio', 'telnyx', 'plivo'] as const)('plays turns and fences a cut reply on %s', async (kind) => {
-    const media = kind === 'livekit' ? roomCall() : carrierCall(kind);
+    const media: CallMedia = kind === 'livekit' ? roomCall() : (() => {
+      const call = carrierCall(kind);
+      call.start();
+      return call;
+    })();
     try {
       const f = await fixture(false, media);
       if (kind === 'livekit') await vi.waitFor(() => expect(FakeAudioStream.opened.at(-1)).toBeDefined());
@@ -244,7 +252,10 @@ describe('call profile over room and carrier playback', () => {
       }
       await vi.waitFor(() => expect(f.runtime.state).toBe('listening'));
       expect(media.clearCount()).toBe(clears + 1);
-      if (kind !== 'livekit') media.acknowledge(2);
+      if (kind !== 'livekit') {
+        media.acknowledge(2);
+        expect(media.acknowledgedChunks?.()).toBe(2);
+      }
       expect(media.sentChunks()).toBe(3);
 
       f.turn();
@@ -257,6 +268,27 @@ describe('call profile over room and carrier playback', () => {
       media.stop();
       await vi.waitFor(() => expect(f.runtime.state).toBe('closed'));
       await f.runtime.stopSession();
+    } finally { media.transport.close(); }
+  });
+
+  it.each([true, false])('keeps the profile opening pending until carrier authorization is %s', async (authorized) => {
+    const media = carrierCall('twilio', () => authorized);
+    const resolved = vi.fn();
+    const rejected = vi.fn();
+    try {
+      const opening = fixture(false, media);
+      void opening.then(resolved, rejected);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(resolved).not.toHaveBeenCalled();
+      expect(rejected).not.toHaveBeenCalled();
+      media.start();
+      if (authorized) {
+        const f = await opening;
+        expect(f.runtime.state).toBe('listening');
+        await f.runtime.stopSession();
+      } else {
+        await expect(opening).rejects.toThrow();
+      }
     } finally { media.transport.close(); }
   });
 

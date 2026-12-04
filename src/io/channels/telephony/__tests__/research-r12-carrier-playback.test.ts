@@ -36,7 +36,7 @@ describe('carrier playback and start authority', () => {
     });
     ws.emit('message', startFrame());
     const { generation } = audioChunk();
-    const chunk = { ...audioChunk(), sequence: 1 };
+    const chunk = { ...audioChunk(), audio: Buffer.alloc(960), sampleRate: 24000, sequence: 1 };
     const signal = new AbortController().signal;
     try {
       const sent = transport.sendAudio(chunk);
@@ -46,7 +46,7 @@ describe('carrier playback and start authority', () => {
       expect(complete).not.toHaveBeenCalled();
       await acknowledge(ws);
       await Promise.all([sent, waiting]);
-      const receipt = { generation, sequence: 1, playedSamples: 320, sampleRate: 16000 };
+      const receipt = { generation, sequence: 1, playedSamples: 480, sampleRate: 24000 };
       expect(complete).toHaveBeenCalledExactlyOnceWith(receipt);
       await expect(transport.waitForPlayback(generation!, 1, signal)).resolves.toEqual(receipt);
     } finally { transport.close(); }
@@ -69,7 +69,10 @@ describe('carrier playback and start authority', () => {
       await expect(transport.waitForPlayback(malformed, 1, signal)).rejects.toThrow('invalid generation');
       await expect(transport.clearPlayback(malformed)).rejects.toThrow('invalid generation');
       expect(ws.sent.map(({ event }) => event)).toEqual(['media', 'mark']);
-      await Promise.all([transport.clearPlayback(generation), transport.clearPlayback(generation), sending, waiting]);
+      await Promise.all([
+        transport.clearPlayback(generation), transport.clearPlayback(generation),
+        transport.sendControl({ type: 'barge_in', action: { type: 'cancel' } }), sending, waiting,
+      ]);
       await acknowledge(ws);
       await expect(transport.waitForPlayback(generation, 1, signal)).rejects.toThrow('carrier playback cleared');
       const next = { ...generation, inferenceGeneration: 2 };
@@ -235,6 +238,7 @@ async function carrierPipeline() {
 
 describe('carrier playback under the voice pipeline without a call profile', () => {
   it('writes every chunk of a reply the pipeline does not wait for, in order, each completing at its own checkpoint', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
     const p = await carrierPipeline();
     try {
       p.endpoint.emit('turn_complete', turn());
@@ -246,14 +250,14 @@ describe('carrier playback under the voice pipeline without a call profile', () 
       const written = marks(p.ws.sent);
       expect(written).toHaveLength(3);
       p.tts.emit('flush_complete');
-      await settle();
+      await vi.advanceTimersByTimeAsync(100);
       expect(p.runtime.state).toBe('speaking');
       for (const name of written) p.ws.emit('message', JSON.stringify({ event: 'mark', streamSid: 's', mark: { name } }));
       expect(p.played).toEqual(written);
       await vi.waitFor(() => expect(p.runtime.state).toBe('listening'));
       await settle();
       expect(p.errors).toEqual([]);
-    } finally { await p.runtime.stopSession(); }
+    } finally { try { await p.runtime.stopSession(); } finally { vi.useRealTimers(); } }
   });
   it('plays the reply that follows a barge-in', async () => {
     const p = await carrierPipeline();
