@@ -2308,20 +2308,26 @@ export class Memory {
     // An old chunk's knowledge-graph copy holds its text and is found by the chunk's id alone: the copies go first,
     // and a graph that cannot delete them fails the call with every row as it was.
     if (old.length > 0) await this._knowledgeGraph.deleteMemories({ traceIds: old });
+    /** Whether the row lists this attempt's chunks: from then on they are the page's, whatever fails after. */
+    let listed = false;
     const write = async (db: Pick<StorageAdapter, 'run'>): Promise<void> => {
       await ensureScopeRow(db, brainId, scopeId, now);
       for (const row of rows) await this._insertTraceRow(db, row);
       await replace(db, chunkIds);
+      listed = true;
       await deleteTraceRows(db, brainId, old);
     };
     try {
       if (transactions) await this._brain.transaction(write);
       else await write(this._brain);
     } catch (error) {
+      // A transaction took this attempt's chunks back with it. Without one, the chunks the row does not list are
+      // deleted here: before the write reads the row again, and before a failure is thrown, so none stays unlisted.
+      if (!transactions && !listed) {
+        if (error instanceof PageRowChangedError) await deleteTraceRows(this._brain, brainId, chunkIds);
+        else await deleteTraceRows(this._brain, brainId, chunkIds).catch(() => undefined);
+      }
       if (!(error instanceof PageRowChangedError)) throw error;
-      // The row changed after it was read. A transaction took this attempt's chunks back with it; without one, they
-      // are deleted here, before the write reads the row again.
-      if (!transactions) await deleteTraceRows(this._brain, brainId, chunkIds);
       return null;
     }
 
