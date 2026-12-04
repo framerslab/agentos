@@ -281,6 +281,68 @@ describe('a carrier-profile Telnyx notify call hung up after its message', () =>
     }
   });
 
+  it.each(['durable', 'carrier', 'legacy'] as const)('acknowledges a pending hangup on a signed call.hangup (%s)', async (handling) => {
+    const { manager, fetchMock } = setUp({ eventHandling: handling === 'carrier' ? 'carrier' : undefined });
+    const store = new InMemoryTelephonyCallStore();
+    const ended: string[] = [];
+    manager.on((event) => { if (event.type === 'call:ended') ended.push(event.call.state); });
+    const webhook = (event: WebhookContext) => handling === 'durable'
+      ? manager.processWebhookDurable('telnyx', event, store)
+      : manager.processWebhook('telnyx', event);
+    try {
+      const call = await manager.initiateCall({ toNumber: '+15550000002', mode: 'notify', message: MESSAGE });
+      if (handling === 'durable') await manager.persistCall(call.callId, store);
+      await webhook(signedEvent('call.answered', 'evt-answered'));
+      await vi.waitFor(() => expect(actions(fetchMock)).toEqual(['speak']));
+      const spoken = signedEvent('call.speak.ended', 'evt-speak-ended', { client_state: commands(fetchMock)[0]?.body.client_state, status: 'completed' });
+      fetchMock.mockResolvedValueOnce(new Response(null, { status: 422 }));
+      if (handling === 'durable') await expect(webhook(spoken)).rejects.toThrow('Telnyx hangup failed: 422');
+      else await webhook(spoken);
+      await vi.waitFor(() => expect(ended).toEqual(['hangup-bot']));
+      expect(manager.getCall(call.callId)).toMatchObject({ pendingCarrierHangup: true });
+
+      const result = await webhook(signedEvent('call.hangup', 'evt-hangup', { hangup_cause: 'normal_clearing' }));
+      if (handling === 'durable') {
+        expect(result).toEqual({ accepted: true, applied: 0 });
+        const stored = await store.withProvider('telnyx', (tx) => tx.get(call.callId));
+        expect(stored).toMatchObject({ state: 'hangup-bot' });
+        expect(stored).not.toHaveProperty('pendingCarrierHangup');
+      }
+      expect(manager.getCall(call.callId)).toMatchObject({ state: 'hangup-bot' });
+      expect(manager.getCall(call.callId)).not.toHaveProperty('pendingCarrierHangup');
+      await webhook(spoken);
+      await manager.hangupCall(call.callId);
+      await settle();
+      expect(actions(fetchMock)).toEqual(['speak', 'hangup']);
+      expect(ended).toEqual(['hangup-bot']);
+    } finally {
+      manager.dispose();
+    }
+  });
+
+  it('retries a stored pending hangup by call ID after a manager restart', async () => {
+    const first = setUp();
+    const second = setUp();
+    const store = new InMemoryTelephonyCallStore();
+    try {
+      const call = await first.manager.initiateCall({ toNumber: '+15550000002' });
+      await first.manager.persistCall(call.callId, store);
+      first.fetchMock.mockResolvedValueOnce(new Response(null, { status: 422 }));
+      await expect(first.manager.hangupCall(call.callId)).rejects.toThrow('Telnyx hangup failed: 422');
+      first.manager.dispose();
+
+      // Call the public entry point with the store even on a build that still ignores that argument.
+      await Reflect.apply(second.manager.hangupCall, second.manager, [call.callId, store]);
+      expect(actions(second.fetchMock)).toEqual(['hangup']);
+      const stored = await store.withProvider('telnyx', (tx) => tx.get(call.callId));
+      expect(stored).toMatchObject({ state: 'hangup-bot' });
+      expect(stored).not.toHaveProperty('pendingCarrierHangup');
+    } finally {
+      first.manager.dispose();
+      second.manager.dispose();
+    }
+  });
+
   it('clears a pending local hangup after the call is persisted during the carrier request', async () => {
     const { manager, fetchMock } = setUp();
     const store = new InMemoryTelephonyCallStore();
