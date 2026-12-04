@@ -9,6 +9,7 @@
  */
 
 import type { ExtensionPack } from '../manifest.js';
+import { contentSafeConsole } from '../../core/logging/contentSafeConsole.js';
 import type { ProvenanceSystemConfig } from '../../safety/provenance/types.js';
 import { EXTENSION_KIND_PROVENANCE } from '../types.js';
 import { AgentKeyManager } from '../../safety/provenance/crypto/AgentKeyManager.js';
@@ -83,6 +84,7 @@ export function createProvenancePack(
   tablePrefix: string = '',
 ): ExtensionPack & { getResult(): ProvenancePackResult | null } {
   let result: ProvenancePackResult | null = null;
+  let warnedAboutPrefix = false;
   const payload: { config: ProvenanceSystemConfig; result: ProvenancePackResult | null } = {
     config,
     result,
@@ -131,6 +133,10 @@ export function createProvenancePack(
             }
           }
           logger?.info?.('[Provenance] Schema tables created.');
+          if (!tablePrefix && !warnedAboutPrefix) {
+            (logger ?? contentSafeConsole).warn('Provenance uses unprefixed tables. Set a prefix to separate its tables.');
+            warnedAboutPrefix = true;
+          }
 
           // 3. Store agent key record (public key for verification)
           const existingKey = await storageAdapter.get<any>(

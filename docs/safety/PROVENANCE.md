@@ -40,7 +40,7 @@ import { createProvenancePack } from '@framers/agentos/extensions/packs/provenan
 
 // storageAdapter: a @framers/sql-storage-adapter instance
 const config = profiles.revisionedVerified(); // or mutableDev(), sealedAutonomous(), sealedAuditable(rekorUrl)
-const pack = createProvenancePack(config, storageAdapter, 'agent-001');
+const pack = createProvenancePack(config, storageAdapter, 'agent-001', 'agentos_provenance_');
 
 const agentos = await AgentOS.create({
   storageAdapter,
@@ -52,6 +52,8 @@ const { ledger, keyManager, anchorManager, revisionManager, tombstoneManager } =
 ```
 
 On activation the pack makes or imports the Ed25519 key pair, creates its tables (`signed_events`, `revisions`, `tombstones`, `anchors`, `agent_keys`, each under the prefix), stores the public key, starts the ledger, builds the write hooks and the anchor manager, starts periodic anchoring when `anchorIntervalMs` is above 0, and, in `sealed` mode, appends a `genesis` event.
+
+The pack logs one warning per instance when it uses unprefixed tables. Give each pack a distinct prefix when several packs share an adapter.
 
 The four presets ([`PolicyProfiles.ts`](https://github.com/framerslab/agentos/blob/master/src/safety/provenance/config/PolicyProfiles.ts)):
 

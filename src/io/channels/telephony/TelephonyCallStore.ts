@@ -1,4 +1,5 @@
 import type { StorageAdapter } from '@framers/sql-storage-adapter';
+import { contentSafeConsole } from '../../../core/logging/contentSafeConsole.js';
 import type { CallRecord, ITelephonyCallStore, TelephonyCallTransaction, VoiceProviderName } from './types.js';
 function identifier(value: string): void { if (!value || value.length > 512) throw new Error('invalid carrier identity'); }
 function aliases(call: CallRecord): string[] { return [...new Set([call.providerCallId, call.providerRequestId ? `request:${call.providerRequestId}` : undefined].filter((v): v is string => Boolean(v)))]; }
@@ -39,7 +40,12 @@ CREATE TABLE IF NOT EXISTS ${p}_aliases (provider TEXT NOT NULL, alias TEXT NOT 
 export class SqlTelephonyCallStore implements ITelephonyCallStore {
   private readonly prefix: string;
   /** Uses the host's existing PostgreSQL adapter and an already migrated account namespace. */
-  constructor(private readonly db: StorageAdapter, prefix = 'telephony') { this.prefix = tablePrefix(prefix); }
+  constructor(private readonly db: StorageAdapter, prefix = 'telephony') {
+    this.prefix = tablePrefix(prefix);
+    if (this.prefix === 'telephony') {
+      contentSafeConsole.warn('SqlTelephonyCallStore uses the default table prefix. Set a prefix to separate its tables.');
+    }
+  }
   /** The anchor serializes first-row creation, alias binding, state and event-id commits across clients. */
   async withProvider<T>(provider: VoiceProviderName, work: (tx: TelephonyCallTransaction) => Promise<T>): Promise<T> {
     identifier(provider); const p = this.prefix;
