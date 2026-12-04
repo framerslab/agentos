@@ -1360,8 +1360,9 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
       // Two reads, each of one key, by equality: the turn's own subject, and the operator's pages. Nothing a caller
       // passes widens them. A turn with no subject, one whose id no key can be built from, and one whose account
       // keeps no memory (or whose policy hook failed) read the operator's pages alone.
-      const budget = options?.tokenBudget ?? DEFAULT_MEMORY_TOKEN_BUDGET;
-      if (budget <= 0) return null;
+      const asked = options?.tokenBudget ?? DEFAULT_MEMORY_TOKEN_BUDGET;
+      // A budget that is not a number is the default, as the recall lines read it.
+      const budget = Number.isNaN(asked) ? DEFAULT_MEMORY_TOKEN_BUDGET : asked;
       const context = options?.context;
       const subject = context ? turnSubjectOf(context) : undefined;
       let catalog: Awaited<ReturnType<AttachMemoryWikiResult['catalogFor']>> | undefined;
@@ -1380,8 +1381,9 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
           memoryLog.warn('memory.hook_failed', { hook: 'getContext', ...errorFields(err) });
         }
         if (scopeId !== undefined) {
+          // Asked on every turn, a zero budget's included: the page tool serves the subject's own pages by this answer.
           const policy = await turnPolicyOf(context, subject, scopeId, 'recall');
-          if (policy !== 'failed' && policy.longTerm !== 'off') {
+          if (budget > 0 && policy !== 'failed' && policy.longTerm !== 'off') {
             if (!mindRecalls) catalog = await catalogFor(subject);
             // On a session turn the soul's mind recalls what it filed itself: the provider reads the rest of the key.
             // A one-shot call, which the mind does not serve, reads the key whole.
@@ -1397,6 +1399,8 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
           }
         }
       }
+      // A zero budget sends neither the catalog nor recall.
+      if (budget <= 0) return null;
       if (!mindRecalls && catalog === undefined) catalog = await catalogFor();
       const shared = await memory.recall(text, { scope: 'conversation', scopeId: operatorKey, limit: RECALL_LIMIT, ...recallAt });
       // Best match first across the two reads; a score that is not a number ranks last.

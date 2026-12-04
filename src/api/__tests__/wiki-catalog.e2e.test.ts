@@ -100,6 +100,30 @@ describe('the wiki page catalog', () => {
     expect(text).not.toContain('<memory_recall>{');
   });
 
+  it("asks the host's policy on a zero-budget turn, so the page tool serves the subject's own pages", async () => {
+    const asked: string[] = [];
+    const { agent, calls } = await open({
+      runtime: 'legacy',
+      compile: false,
+      memoryProviderOptions: { tokenBudget: 0 },
+      memoryPolicy: (context) => {
+        asked.push(String(context.userId));
+        return { longTerm: 'compiled' };
+      },
+    }, [reply.tools([{ id: 'list-1', name: 'read_memory_page', args: { list: true } }]), reply.text('Listed.')]);
+    await agent.memory!.writePageRow(scopeOf('subject-1'), {
+      pageId: 'notes/own-page',
+      content: '---\nsummary: Subject-only fixture\n---\nOwn page text.\n',
+      contentHash: 'own-fixture-hash',
+    });
+    await agent.session('first-session', { userId: 'subject-1' }).send('List my pages.');
+
+    expect(asked[0]).toBe('subject-1');
+    expect(JSON.stringify(calls.seen[1].messages.filter(({ role }) => role === 'tool'))).toContain('notes/own-page');
+    expect(calls.seen[0].messages.filter(({ content }) =>
+      typeof content === 'string' && content.startsWith('<memory_recall>'))).toEqual([]);
+  });
+
   it('cuts a limited catalog by whole entries and reports the count', async () => {
     for (let i = 0; i < 8; i += 1) operatorPage('notes/topic-' + i, 'Reference notes for one topic');
     const { agent, calls } = await open({ runtime: 'legacy', compile: false, memoryProviderOptions: { tokenBudget: 85 } });
