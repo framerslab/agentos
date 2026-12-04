@@ -23,8 +23,10 @@ export interface ReplicateFaceEmbeddingConfig {
   apiKey: string;
   /** Override the Replicate API base URL (default: https://api.replicate.com/v1). */
   baseUrl?: string;
-  /** Override the Replicate model version identifier. */
+  /** Replicate model version identifier. Required for extraction. */
   modelId?: string;
+  /** Send the legacy return_embedding input (defaults to true). Set false for image-only models. */
+  sendReturnEmbedding?: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -40,7 +42,6 @@ interface ReplicatePrediction {
 }
 
 const DEFAULT_BASE_URL = 'https://api.replicate.com/v1';
-const DEFAULT_MODEL_ID = '8ad7f30d9d568d40ba58be9970a9f453d05fd68d7d8e003d74bf11ebe6eee73f';
 const POLL_INTERVAL_MS = 1_500;
 const POLL_TIMEOUT_MS = 120_000;
 
@@ -57,11 +58,14 @@ function sleep(ms: number): Promise<void> {
  *
  * Sends a prediction request with the provided image URL, polls until the
  * prediction completes, then parses the embedding vector from the response.
+ * The deployer must hold a licence for the configured model's weights that
+ * covers their use, including commercial use where applicable.
  */
 export class ReplicateFaceEmbeddingService implements IFaceEmbeddingService {
   private readonly apiKey: string;
   private readonly baseUrl: string;
-  private readonly modelId: string;
+  private readonly modelId: string | undefined;
+  private readonly sendReturnEmbedding: boolean;
 
   constructor(config: ReplicateFaceEmbeddingConfig) {
     if (!config.apiKey) {
@@ -69,7 +73,8 @@ export class ReplicateFaceEmbeddingService implements IFaceEmbeddingService {
     }
     this.apiKey = config.apiKey;
     this.baseUrl = config.baseUrl?.replace(/\/+$/, '') ?? DEFAULT_BASE_URL;
-    this.modelId = config.modelId ?? DEFAULT_MODEL_ID;
+    this.modelId = config.modelId?.trim();
+    this.sendReturnEmbedding = config.sendReturnEmbedding ?? true;
   }
 
   /**
@@ -79,11 +84,16 @@ export class ReplicateFaceEmbeddingService implements IFaceEmbeddingService {
    * @returns Face embedding with 512-dim vector and optional bounding box.
    */
   async extractEmbedding(imageUrl: string): Promise<FaceEmbedding> {
+    if (!this.modelId) {
+      throw new Error('Set ReplicateFaceEmbeddingConfig.modelId to a licensed model version before extracting embeddings.');
+    }
+
     const body = {
       version: this.modelId,
-      input: this.modelId === DEFAULT_MODEL_ID
-        ? { image: imageUrl }
-        : { image: imageUrl, return_embedding: true },
+      input: {
+        image: imageUrl,
+        ...(this.sendReturnEmbedding ? { return_embedding: true } : {}),
+      },
     };
 
     // Create prediction
@@ -200,8 +210,7 @@ export class ReplicateFaceEmbeddingService implements IFaceEmbeddingService {
   /**
    * Parse the Replicate InsightFace output into a {@link FaceEmbedding}.
    *
-   * The pinned model wraps detected faces in a JSON string. Custom models
-   * can return face objects directly. Each face contains an `embedding` array
+   * A model can wrap detected faces in a JSON string or return face objects directly. Each face contains an `embedding` array
    * and optionally a `bbox` array [x1, y1, x2, y2].
    */
   private parseEmbeddingOutput(output: unknown): FaceEmbedding {

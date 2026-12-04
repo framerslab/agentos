@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ReplicateFaceEmbeddingService } from '../ReplicateFaceEmbeddingService.js';
 
-const PINNED_VERSION = '8ad7f30d9d568d40ba58be9970a9f453d05fd68d7d8e003d74bf11ebe6eee73f';
+const MODEL_VERSION = 'configured-version';
 
 describe('ReplicateFaceEmbeddingService prediction contract', () => {
   afterEach(() => {
@@ -9,10 +9,16 @@ describe('ReplicateFaceEmbeddingService prediction contract', () => {
     vi.restoreAllMocks();
   });
 
-  it.each([
-    { name: 'default', config: {} },
-    { name: 'explicit version', config: { modelId: PINNED_VERSION } },
-  ])('calls the pinned model and decodes its output ($name)', async ({ config }) => {
+  it.each([undefined, '', '   '])('requires a configured modelId (%j) before fetching', async (modelId) => {
+    const fetchPrediction = vi.fn();
+    vi.stubGlobal('fetch', fetchPrediction);
+    const service = new ReplicateFaceEmbeddingService({ apiKey: 'test-token', modelId });
+
+    await expect(service.extractEmbedding('https://example.test/portrait.jpg')).rejects.toThrow('modelId');
+    expect(fetchPrediction).not.toHaveBeenCalled();
+  });
+
+  it('calls the configured image-only model and decodes its JSON output', async () => {
     const image = 'https://example.test/portrait.jpg';
     const vector = Array.from({ length: 512 }, (_, index) => (index - 256) / 512);
     const fetchPrediction = vi.fn().mockResolvedValue(Response.json({
@@ -24,7 +30,9 @@ describe('ReplicateFaceEmbeddingService prediction contract', () => {
     }));
     vi.stubGlobal('fetch', fetchPrediction);
 
-    const service = new ReplicateFaceEmbeddingService({ apiKey: 'test-token', ...config });
+    const service = new ReplicateFaceEmbeddingService({
+      apiKey: 'test-token', modelId: MODEL_VERSION, sendReturnEmbedding: false,
+    });
     const result = await service.extractEmbedding(image);
 
     expect(fetchPrediction).toHaveBeenCalledTimes(1);
@@ -32,7 +40,7 @@ describe('ReplicateFaceEmbeddingService prediction contract', () => {
     expect(url).toBe('https://api.replicate.com/v1/predictions');
     expect(request.method).toBe('POST');
     expect(JSON.parse(request.body)).toEqual({
-      version: PINNED_VERSION,
+      version: MODEL_VERSION,
       input: { image },
     });
     expect(result).toEqual({
@@ -69,7 +77,7 @@ describe('ReplicateFaceEmbeddingService prediction contract', () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(null, { status: 503 })));
     vi.spyOn(console, 'warn').mockImplementation(() => undefined);
 
-    const service = new ReplicateFaceEmbeddingService({ apiKey: 'test-token' });
+    const service = new ReplicateFaceEmbeddingService({ apiKey: 'test-token', modelId: MODEL_VERSION });
     const result = await service.extractEmbedding('https://example.test/portrait.jpg');
 
     expect(result.confidence).toBe(0);
