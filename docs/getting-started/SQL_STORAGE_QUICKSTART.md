@@ -128,6 +128,8 @@ const memory = await Memory.createWithAdapter(storage, { brainId: 'support-agent
 // Postgres: Memory.createPostgres(process.env.DATABASE_URL!, { brainId: 'support-agent' })
 ```
 
+A store on an adapter you pass keeps the `secure_delete` setting the adapter has. Turn it on (`await storage.exec('PRAGMA secure_delete = ON')`) so the bytes of a deleted row are overwritten in the file. A tombstone copy you pass as an adapter gets it set and read back: `openForgottenCopy({ adapter })` refuses, with `WikiMemoryError` and the code `WIKI_BACKEND_UNPROVED`, a SQLite connection that does not keep it on, and leaves the adapter open.
+
 [`SqlStorageMemoryArchive`](https://github.com/framerslab/agentos/blob/master/src/cognition/memory/archive/SqlStorageMemoryArchive.ts) takes an adapter, its storage features and a brain id. `CognitiveMemoryManager` does not take an adapter: its `initialize()` takes a vector store, a knowledge graph, an embedding manager and a working memory. [`AgencyMemoryManager`](https://github.com/framerslab/agentos/blob/master/src/agents/agency/AgencyMemoryManager.ts) takes a vector store manager.
 
 ## Conversation storage
