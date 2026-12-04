@@ -41,6 +41,8 @@ export {
 // A line's single speaker and a final split into its speakers' runs; transcriptSpeakers.ts imports types alone.
 export { lineSpeaker, splitFinalBySpeaker } from './transcriptSpeakers.js';
 
+export { DTMF_EVENT_CODES, dtmfCode, isDtmfDigit, type TransportDtmfEvent } from './dtmf.js';
+
 // An input's level and the watch for an input that carries no sound; inputLevel.ts imports nothing.
 export { InputSilenceWatch, inputLevelDb, type InputSilenceWatchOptions } from './inputLevel.js';
 

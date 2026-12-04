@@ -33,6 +33,7 @@
  */
 
 import type { EventEmitterLike, VoiceEventListener } from './VoiceEventEmitter.js';
+import type { TransportDtmfEvent } from './dtmf.js';
 
 // ============================================================================
 // Section 1 -- Raw audio types
@@ -265,6 +266,7 @@ export type TransportControlMessage =
  * |-------------|-----------------------|----------------------------------------|
  * | `'audio'`   | {@link AudioFrame}    | Inbound audio from the remote client.  |
  * | `'message'` | {@link ClientTextMessage} | Inbound JSON control from the client. |
+ * | `'dtmf'`    | {@link TransportDtmfEvent} | A telephone key, on transports that receive them. |
  * | `'close'`   | *(none)*              | Transport has been closed (either side). |
  * | `'error'`   | `Error`               | Fatal transport error.                 |
  *
@@ -311,6 +313,9 @@ export interface IStreamTransport extends EventEmitterLike {
    * @throws {Error} If the transport is not in `'open'` state.
    */
   sendControl(message: ServerTextMessage): Promise<void>;
+
+  /** Sends telephone keys to the far end, one event per character, in order. */
+  sendDtmf?(digits: string): Promise<void>;
 
   /**
    * Resolves once the audio handed to `sendAudio()` has played out at the far end, as far as the transport can tell,

@@ -1653,6 +1653,112 @@ function arrivingStream({ closable = true }: { closable?: boolean } = {}) {
   };
 }
 
+describe('LiveKitStreamTransport DTMF', () => {
+  it('receives a key as soon as the transport opens without an injected RTC module', async () => {
+    vi.doMock('@livekit/rtc-node', () => fakeRtc());
+    try {
+      const room = new FakeRoom();
+      room.addSipCaller('caller');
+      const transport = new LiveKitStreamTransport({ room, participant: 'caller', sampleRate: 16_000 });
+      const onDtmf = vi.fn();
+      transport.on('dtmf', onDtmf);
+      try {
+        expect(transport.state).toBe('open');
+        room.pressKey('caller', '1');
+        expect(onDtmf.mock.calls).toEqual([[{ digit: '1', code: 1, source: 'room' }]]);
+      } finally {
+        transport.close();
+        await transport.whenClosed();
+      }
+      expect(room.listenerCount('dtmfReceived')).toBe(0);
+    } finally {
+      vi.doUnmock('@livekit/rtc-node');
+    }
+  });
+
+  it('receives keys from the linked participant, including after switching to a SIP caller', async () => {
+    const room = new FakeRoom();
+    room.addParticipant('page');
+    room.addSipCaller('caller');
+    const { transport } = conventions(room, { participant: 'page' });
+    const onDtmf = vi.fn();
+    transport.on('dtmf', onDtmf);
+    try {
+      await settle();
+      room.pressKey('caller', '9');
+      room.pressKey('page', '0');
+      transport.setParticipant('caller');
+      room.pressKey('page', '8');
+      room.pressKey('caller', '#');
+      expect(onDtmf.mock.calls).toEqual([
+        [{ digit: '0', code: 0, source: 'room' }],
+        [{ digit: '#', code: 11, source: 'room' }],
+      ]);
+    } finally {
+      transport.close();
+      await transport.whenClosed();
+    }
+    room.pressKey('caller', '2');
+    expect(onDtmf).toHaveBeenCalledTimes(2);
+    expect(room.listenerCount('dtmfReceived')).toBe(0);
+  });
+
+  it('publishes each key in order and validates the entire sequence before sending', async () => {
+    const room = new FakeRoom();
+    room.addSipCaller('caller');
+    const { transport } = conventions(room, { participant: 'caller' });
+    try {
+      await expect(transport.sendDtmf('1x')).rejects.toThrow(RangeError);
+      expect(room.localParticipant.publishDtmf).not.toHaveBeenCalled();
+      await transport.sendDtmf('12#');
+      expect(room.localParticipant.publishDtmf.mock.calls).toEqual([[1, '1'], [2, '2'], [11, '#']]);
+    } finally {
+      transport.close();
+      await transport.whenClosed();
+    }
+  });
+
+  it('reports the required peer version when the room cannot publish keys', async () => {
+    const room = new FakeRoom();
+    Object.defineProperty(room.localParticipant, 'publishDtmf', { value: undefined });
+    room.addSipCaller('caller');
+    const { transport } = conventions(room, { participant: 'caller' });
+    try {
+      await expect(transport.sendDtmf('1')).rejects.toThrow('@livekit/rtc-node 1.1.0');
+    } finally {
+      transport.close();
+      await transport.whenClosed();
+    }
+  });
+
+  it('keeps concurrent key sequences contiguous while publication waits', async () => {
+    const room = new FakeRoom();
+    room.addSipCaller('caller');
+    const { transport } = conventions(room, { participant: 'caller' });
+    let releaseFirst!: () => void;
+    const firstKey = new Promise<void>((resolve) => { releaseFirst = resolve; });
+    room.localParticipant.publishDtmf.mockImplementationOnce(async () => {
+      await firstKey;
+      return undefined;
+    });
+
+    const firstSequence = transport.sendDtmf('12');
+    const secondSequence = transport.sendDtmf('34');
+    try {
+      await settle();
+      expect(room.localParticipant.publishDtmf.mock.calls).toEqual([[1, '1']]);
+      releaseFirst();
+      await Promise.all([firstSequence, secondSequence]);
+      expect(room.localParticipant.publishDtmf.mock.calls).toEqual([[1, '1'], [2, '2'], [3, '3'], [4, '4']]);
+    } finally {
+      releaseFirst();
+      await Promise.allSettled([firstSequence, secondSequence]);
+      transport.close();
+      await transport.whenClosed();
+    }
+  });
+});
+
 describe("LiveKitStreamTransport follows LiveKit Agents' session conventions", () => {
   beforeEach(() => {
     FakeAudioSource.created.length = 0;
