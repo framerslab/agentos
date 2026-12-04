@@ -2726,7 +2726,7 @@ export class Memory {
     );
     if (!current) return undefined;
     if (wiki.validateStoredDay && await this._brain.get(
-      `SELECT 1 FROM memory_traces WHERE brain_id = ? AND scope = ? AND scope_id = ?
+      `SELECT 1 FROM ${this._brain.tables.memory_traces} WHERE brain_id = ? AND scope = ? AND scope_id = ?
         AND deleted = 0 AND created_at IS NULL LIMIT 1`,
       [this._brain.brainId, CONVERSATION_SCOPE, scopeId],
     )) return 'invalid_page';

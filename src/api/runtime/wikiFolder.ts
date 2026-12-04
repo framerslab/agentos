@@ -5,6 +5,7 @@ import { memoryLog } from '../../cognition/memory/log.js';
 import { attachMemoryWiki } from '../../cognition/memory/io/attachMemoryWiki.js';
 import { Memory } from '../../cognition/memory/io/facade/Memory.js';
 import { serializeTransactionsOn } from '../../cognition/memory/retrieval/store/adapterTransactionLock.js';
+import { brainTableNames, hasBrainMarker, resolveBrainTablePrefix, type BrainTableNames } from '../../cognition/memory/retrieval/store/brain-tables.js';
 import { copyUnavailableError, type ForgottenLedgerOptions } from '../../cognition/memory/suppression/ForgottenLedger.js';
 import { openForgottenCopy } from '../../cognition/memory/suppression/forgottenCopy.js';
 import { errorFields } from '../../core/logging/events.js';
@@ -27,18 +28,7 @@ const BRAIN_TABLES = ['brain_meta', 'memory_traces', 'memory_scopes'] as const;
  * another brain uses), which is not this database's. False when the catalog cannot be read.
  */
 async function hasTableOfItsOwn(adapter: StorageAdapter, table: string): Promise<boolean> {
-  try {
-    if (String(adapter.kind).includes('postgres')) {
-      const row = await adapter.get<{ found: boolean }>(
-        'SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = ?) AS found',
-        [table],
-      );
-      return row?.found === true;
-    }
-    return (await adapter.get("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?", [table])) != null;
-  } catch {
-    return false;
-  }
+  return hasBrainMarker(adapter, table).catch(() => false);
 }
 
 /**
@@ -48,8 +38,9 @@ async function hasTableOfItsOwn(adapter: StorageAdapter, table: string): Promise
  *   Brain's own place ({@link hasTableOfItsOwn}), or has in an older shape that cannot be read, counts as holding no
  *   such row. The read after the open decides, and its errors are thrown.
  */
-async function holdsAnotherBrain(adapter: StorageAdapter, brainId: string, beforeOpen = false): Promise<boolean> {
-  for (const table of BRAIN_TABLES) {
+async function holdsAnotherBrain(adapter: StorageAdapter, tables: BrainTableNames, brainId: string, beforeOpen = false): Promise<boolean> {
+  for (const name of BRAIN_TABLES) {
+    const table = tables[name];
     if (beforeOpen && !(await hasTableOfItsOwn(adapter, table))) continue;
     const row = adapter.get(`SELECT 1 AS n FROM ${table} WHERE brain_id <> ? LIMIT 1`, [brainId]);
     if ((await (beforeOpen ? row.catch(() => null) : row)) != null) return true;
@@ -61,9 +52,9 @@ async function holdsAnotherBrain(adapter: StorageAdapter, brainId: string, befor
  * Whether `brain_meta` holds a row of `brainId`, read before the Brain opens; false while the database has no such
  * table of its own ({@link hasTableOfItsOwn}) or it cannot be read.
  */
-async function brainIsSeeded(adapter: StorageAdapter, brainId: string): Promise<boolean> {
-  if (!(await hasTableOfItsOwn(adapter, 'brain_meta'))) return false;
-  return adapter.get('SELECT 1 AS n FROM brain_meta WHERE brain_id = ? LIMIT 1', [brainId]).then(
+async function brainIsSeeded(adapter: StorageAdapter, table: string, brainId: string): Promise<boolean> {
+  if (!(await hasTableOfItsOwn(adapter, table))) return false;
+  return adapter.get(`SELECT 1 AS n FROM ${table} WHERE brain_id = ? LIMIT 1`, [brainId]).then(
     (row) => row != null,
     () => false,
   );
@@ -75,13 +66,13 @@ async function brainIsSeeded(adapter: StorageAdapter, brainId: string): Promise<
  * database did not hold before the open. Only rows seeded at or after `since` (a brain that was there before keeps its
  * own time) of a brain that holds no trace and no scope are deleted.
  */
-async function dropSeededBrain(adapter: StorageAdapter, brainId: string, since: number): Promise<void> {
-  const seeded = await adapter.get<{ value: string }>("SELECT value FROM brain_meta WHERE brain_id = ? AND key = 'created_at'", [brainId]);
+async function dropSeededBrain(adapter: StorageAdapter, tables: BrainTableNames, brainId: string, since: number): Promise<void> {
+  const seeded = await adapter.get<{ value: string }>(`SELECT value FROM ${tables.brain_meta} WHERE brain_id = ? AND key = 'created_at'`, [brainId]);
   if (!seeded || !(Number(seeded.value) >= since)) return;
-  for (const table of ['memory_traces', 'memory_scopes']) {
+  for (const table of [tables.memory_traces, tables.memory_scopes]) {
     if ((await adapter.get(`SELECT 1 AS n FROM ${table} WHERE brain_id = ? LIMIT 1`, [brainId])) != null) return;
   }
-  await adapter.run('DELETE FROM brain_meta WHERE brain_id = ?', [brainId]);
+  await adapter.run(`DELETE FROM ${tables.brain_meta} WHERE brain_id = ?`, [brainId]);
 }
 
 /** Whether a file, a folder or a link is at `target`. */
@@ -118,6 +109,8 @@ export async function openFolderWiki(options: FolderWikiOptions): Promise<WikiMe
   const storeDir = path.join(memoryDir, '.store');
   /** Whether the host's database held rows of this agent's brain before this open; such rows are never taken back. */
   let seededBefore = false;
+  let tablePrefix: string | undefined;
+  let hostTables: BrainTableNames | undefined;
   /** Why the open was refused: `anotherAgent` when another agent seeded the database while this one opened. */
   const refusal = { anotherAgent: false };
   if (hostAdapter) {
@@ -131,8 +124,10 @@ export async function openFolderWiki(options: FolderWikiOptions): Promise<WikiMe
     await assertBigintReadsAsNumbers(hostAdapter, "souledAgent: soulStore's PostgreSQL adapter");
     // One agent a database: the tombstone ledger is database-wide. Another agent's database is refused here, before
     // this agent's Brain makes or migrates a table in it.
-    if (await holdsAnotherBrain(hostAdapter, agentId, true)) throw new Error(SOUL_STORE_HOLDS_ANOTHER_AGENT);
-    seededBefore = await brainIsSeeded(hostAdapter, agentId);
+    tablePrefix = await resolveBrainTablePrefix(hostAdapter);
+    hostTables = brainTableNames(tablePrefix);
+    if (await holdsAnotherBrain(hostAdapter, hostTables, agentId, true)) throw new Error(SOUL_STORE_HOLDS_ANOTHER_AGENT);
+    seededBefore = await brainIsSeeded(hostAdapter, hostTables.brain_meta, agentId);
     // The agent's transactions on a PostgreSQL adapter run one at a time from here on, the open's migrations included.
     serializeTransactionsOn(hostAdapter);
   } else {
@@ -170,6 +165,7 @@ export async function openFolderWiki(options: FolderWikiOptions): Promise<WikiMe
     memory = hostAdapter
       ? await Memory.createWithAdapter(hostAdapter, {
           brainId: agentId,
+          tablePrefix,
           graph: true,
           selfImprove: true,
           forgotten: forgottenOptions,
@@ -178,8 +174,8 @@ export async function openFolderWiki(options: FolderWikiOptions): Promise<WikiMe
           // before the open. The Brain's open has seeded this agent's own brain_meta rows before this reads, so the
           // one that reads second finds the other's. It runs before the ledger opens, so a refused agent never
           // touches the other agent's tombstones.
-          beforeLedger: async () => {
-            if (await holdsAnotherBrain(hostAdapter, agentId)) {
+          beforeLedger: async (brain) => {
+            if (await holdsAnotherBrain(hostAdapter, brain.tables, agentId)) {
               refusal.anotherAgent = true;
               throw new Error(SOUL_STORE_HOLDS_ANOTHER_AGENT);
             }
@@ -201,8 +197,8 @@ export async function openFolderWiki(options: FolderWikiOptions): Promise<WikiMe
     // takes back the brain_meta rows its own open seeded, so the agent that stays opens again. No other refusal takes
     // rows back: they are this agent's own, in the database its host gave it, and an open of the same agent that is
     // live there at this moment relies on them.
-    if (hostAdapter && refusal.anotherAgent && !seededBefore) {
-      await dropSeededBrain(hostAdapter, agentId, openedAt).catch(() => undefined);
+    if (hostAdapter && hostTables && refusal.anotherAgent && !seededBefore) {
+      await dropSeededBrain(hostAdapter, hostTables, agentId, openedAt).catch(() => undefined);
     }
     throw err;
   }

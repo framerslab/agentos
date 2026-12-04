@@ -28,6 +28,7 @@
  *   at a time.
  */
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { Brain } from '../../cognition/memory/retrieval/store/Brain.js';
 vi.mock('../../core/llm/providers/implementations/OpenAIProvider', async () => ({ OpenAIProvider: (await import('./helpers/stubProviders')).stubProviderClass('openai') }));
 import * as fs from 'node:fs';
 import * as os from 'node:os';
@@ -308,7 +309,26 @@ async function refusesOneOfTwoAtOnce(first: StorageAdapter, second: StorageAdapt
   expect(await brainsIn(first)).toEqual(survivors);
 }
 
+async function protectsPrefixedBrain(adapter: StorageAdapter): Promise<void> {
+  const old = await Brain.openWithAdapter(adapter, { brainId: 'original', tablePrefix: 'agentos_brain_' });
+  const statements = recordingStatements(adapter);
+  await expect(open('new-agent', {
+    soulStore: { adapter: statements.adapter },
+    tombstoneCopy: copyAt('new-agent'),
+  })).rejects.toThrow(ANOTHER_AGENT);
+  expect(statements.written).toEqual([]);
+  expect(fs.existsSync(copyAt('new-agent').path)).toBe(false);
+  const { a: restored } = await open('original', { soulStore: { adapter }, tombstoneCopy: copyAt('original') });
+  await restored.session('restored', { userId: 'owner' }).send('A fixture turn.');
+  await closed(restored);
+  expect(await adapter.get(`SELECT 1 AS n FROM ${old.tables.memory_traces} WHERE brain_id = ? LIMIT 1`, [old.brainId])).toEqual({ n: 1 });
+}
+
 describe(`a souled agent's store on the host's adapter, on runtime ${RUNTIME}`, () => {
+  it('protects and reopens the prefixed store on the host’s adapter', async () => {
+    await protectsPrefixedBrain(await sqliteAdapter());
+  });
+
   it("keeps each person's memory on the host's SQLite adapter, and a deletion of one leaves the other's", async () => {
     await keepsEachPersonsMemory(await sqliteAdapter());
   });
@@ -594,6 +614,10 @@ describe(`a souled agent's store on the host's adapter, on runtime ${RUNTIME}`, 
 });
 
 describe.skipIf(!POSTGRES_URL)(`a souled agent's store on a PostgreSQL adapter, on runtime ${RUNTIME}`, () => {
+  it('protects and reopens the prefixed store on the host’s adapter', async () => {
+    await protectsPrefixedBrain(await postgresAdapter(newSchema()));
+  });
+
   it("keeps each person's memory on the host's PostgreSQL adapter, and a deletion of one leaves the other's", async () => {
     await keepsEachPersonsMemory(await postgresAdapter(newSchema()));
   });

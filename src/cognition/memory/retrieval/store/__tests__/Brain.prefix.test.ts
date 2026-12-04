@@ -9,6 +9,7 @@ import { SqlStorageMemoryArchive } from '../../../archive/SqlStorageMemoryArchiv
 import { sha256 } from '../../../core/util/crossPlatformCrypto.js';
 import { brainOf } from '../../../io/facade/handedBrain.js';
 import { Brain } from '../Brain.js';
+import { conversationScopeKey } from '../conversationScopeKey.js';
 import { SqlKnowledgeGraph } from '../SqlKnowledgeGraph.js';
 
 const postgresUrl = process.env.AGENTOS_TEST_POSTGRES_URL;
@@ -89,6 +90,21 @@ async function exercisePrefix(db: StorageAdapter): Promise<void> {
       await portable.close();
     }
     await expect(Brain.openWithAdapter(db, { brainId: brain.brainId })).resolves.toMatchObject({ tablePrefix });
+    const scopeId = conversationScopeKey('fixture-agent', { kind: 'user', id: 'fixture-subject' });
+    const wikiTrace = await memory.remember('An operator-approved note.', { scope: 'conversation', scopeId });
+    const compiledIds: string[] = [];
+    memory.attachWiki({
+      validateStoredDay: true,
+      storeFor: () => ({ readPage: async () => null, writePage: async () => {} }),
+      compiler: {
+        compile: async ({ traces }) => {
+          compiledIds.push(...traces.map(({ id }) => id));
+          return { pagesWritten: [], tracesConsumed: traces.length, conflicts: [] };
+        },
+      },
+    });
+    expect((await memory.compileWiki({ reason: 'explicit' })).tracesConsumed).toBe(1);
+    expect(compiledIds).toEqual([wikiTrace.id]);
     await db.exec('CREATE TABLE brain_meta (brain_id TEXT, key TEXT, value TEXT)');
     await expect(Brain.openWithAdapter(db, { brainId: brain.brainId })).rejects.toThrow('Set tablePrefix explicitly');
     await expect(Brain.openWithAdapter(db, { brainId: brain.brainId, tablePrefix })).resolves.toMatchObject({ tablePrefix });

@@ -79,8 +79,9 @@ export interface WikiStoreLease {
 /** Detects conversation data that would be left behind by the selected wiki Brain. */
 export async function assertNotStranded({ lease, agentId }: { lease: WikiStoreLease; agentId: string }): Promise<void> {
   const { adapter, wikiBrain, cognitiveBrain } = lease;
+  const tables = wikiBrain.tables;
   const scopes = await adapter.all<{ brain_id: string }>(
-    'SELECT DISTINCT brain_id FROM memory_scopes WHERE scope = ? AND agent_id = ?',
+    `SELECT DISTINCT brain_id FROM ${tables.memory_scopes} WHERE scope = ? AND agent_id = ?`,
     [CONVERSATION_SCOPE, agentId],
   );
   const brains = new Set(scopes.map(({ brain_id }) => brain_id));
@@ -89,7 +90,7 @@ export async function assertNotStranded({ lease, agentId }: { lease: WikiStoreLe
   const agentPart = (agentId.length + ':' + agentId + ':').replace(/[!%_]/g, '!$&');
   for (const kind of ['u', 's', 'o']) {
     const pages = await adapter.all<{ brain_id: string; scope_id: string }>(
-      "SELECT DISTINCT brain_id, scope_id FROM memory_pages WHERE scope = ? AND scope_id LIKE ? ESCAPE '!'",
+      `SELECT DISTINCT brain_id, scope_id FROM ${tables.memory_pages} WHERE scope = ? AND scope_id LIKE ? ESCAPE '!'`,
       [CONVERSATION_SCOPE, 'c1:' + kind + ':' + agentPart + '%'],
     );
     for (const row of pages) {
