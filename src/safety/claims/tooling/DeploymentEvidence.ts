@@ -311,8 +311,10 @@ export function matchDeploymentChain(input: ChainInput): ChainVerdict {
     if (latest.outcome === 'failed') return failed('the latest deployment failed');
     const followed = byDigest.get(latest.promotion);
     if (!followed || !activatesPointer(followed) || latest.commit !== followed.pointerAfter
-      || latest.bundleDigest !== followed.bundleDigest || latest.evidenceRunId !== followed.evidenceRunId
-      || timeMs(latest.at) < timeMs(followed.at)) return failed('the deployment does not match its promotion');
+      || latest.bundleDigest !== followed.bundleDigest || latest.evidenceRunId !== followed.evidenceRunId) {
+      // The deployment names its promotion's digest, so it was signed after it whatever the two clocks read.
+      return failed('the deployment does not match its promotion');
+    }
 
     const deployment = receiptDigest(latest);
     if (latest.outcome === 'restored') {

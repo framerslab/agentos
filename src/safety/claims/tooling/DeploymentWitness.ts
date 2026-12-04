@@ -40,8 +40,8 @@ export function intendedDeploymentProblems(actual: IntendedDeployment, claimId: 
 /**
  * Collects the active claims from verified activations for the observed tuple. Activations link to their predecessor;
  * a predecessor outside the set starts a chain, and each chain's newest activation (its head) decides which bundle and
- * claims it keeps active, so an activation that drops a claim retires it. Activations that differ only in `at` and
- * `previous` and share a predecessor, as a retried job writes them, count as one. Two different successors of one
+ * claims it keeps active, so an activation that drops a claim retires it. Activations that name the same bundle and
+ * claims and share a predecessor, as a retried job writes them, count as one. Two different successors of one
  * activation throw `activation_chain`; two heads that name one bundle with different claims throw `activation_shape`.
  */
 export function verifiedActiveClaims(receipts: readonly SignedReceipt<ActivationReceipt>[], keys: ReceiptKeys, expected: DeploymentTuple): { claimIds: string[]; bundles: string[]; tupleDigest: string } {
@@ -75,7 +75,11 @@ export function verifiedActiveClaims(receipts: readonly SignedReceipt<Activation
   const pending: { siblings: string[]; root: boolean }[] = [{ siblings: roots, root: true }];
   for (let step = pending.pop(); step !== undefined; step = pending.pop()) {
     const groups = new Map<string, string[]>();
-    for (const digest of step.siblings) groups.set(identity(digest), [...(groups.get(identity(digest)) ?? []), digest]);
+    for (const digest of step.siblings) {
+      // Roots are retries of one another only when they also name the same predecessor.
+      const key = step.root ? canonicalJson([byDigest.get(digest)?.previous ?? null, identity(digest)]) : identity(digest);
+      groups.set(key, [...(groups.get(key) ?? []), digest]);
+    }
     if (!step.root && groups.size > 1) throw new Error('activation_chain');
     for (const group of groups.values()) {
       const next = group.flatMap((digest) => successors.get(digest) ?? []);

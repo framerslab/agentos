@@ -2,8 +2,8 @@ import { generateKeyPairSync, sign } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import { canonicalJson, sha256Hex } from '../../digest';
 import { archiveReceipt, evidenceKeys, InMemoryEvidenceObjectStore } from '../EvidenceBundle';
-import { receiptDigest, receiptNamespace, signReceipt, type DeploymentReceipt } from '../DeploymentEvidence';
-import { readReceiptInventory, orderedReceiptChain } from '../ReceiptInventory';
+import { receiptDigest, receiptNamespace, signReceipt, type ActivationReceipt, type DeploymentReceipt } from '../DeploymentEvidence';
+import { migrateFlatReceipts, readReceiptInventory, orderedReceiptChain } from '../ReceiptInventory';
 
 const pair = generateKeyPairSync('ed25519');
 const pub = pair.publicKey.export({ type: 'spki', format: 'pem' }).toString();
@@ -94,5 +94,54 @@ describe('chain-scoped reads', () => {
     const namespace = receiptNamespace(first);
     expect(orderedReceiptChain(await readReceiptInventory(store, 'example', keys, { limit: 2, namespace }))).toEqual([a, b]);
     expect(await readReceiptInventory(store, 'example', keys, { namespace: { schema: 'promotion/v1', name: 'ready' } })).toEqual([]);
+  });
+});
+
+describe('chain claims', () => {
+  it('lets independent activation bundles of one tuple each start a chain', async () => {
+    const store = new InMemoryEvidenceObjectStore();
+    const activation: ActivationReceipt = { schema: 'activation/v1', bundle: 'b1', commit: 'a'.repeat(40), registryDigest: 'r', ingressDigest: 'i', configurationDigest: 'c', deployment: 'd', claimIds: ['c1'], at: first.at, previous: null };
+    await archiveReceipt(store, 'example', signReceipt(activation, 'one', priv), keys);
+    await archiveReceipt(store, 'example', signReceipt({ ...activation, bundle: 'b2', claimIds: ['c2'] }, 'one', priv), keys);
+    await expect(archiveReceipt(store, 'example', signReceipt({ ...activation, claimIds: ['c3'] }, 'one', priv), keys)).rejects.toThrow('receipt_fork');
+    expect(await readReceiptInventory(store, 'example', keys, { namespace: receiptNamespace(activation) })).toHaveLength(2);
+  });
+
+  it('completes an interrupted archive so the chain continues', async () => {
+    const store = new InMemoryEvidenceObjectStore();
+    const a = signReceipt(first, 'one', priv);
+    const left = signReceipt(after(first, '2026-01-01T00:01:00Z', { commit: 'b'.repeat(40) }), 'one', priv);
+    await archiveReceipt(store, 'example', a, keys);
+    // The writer of `left` claimed the predecessor and stopped before writing the receipt.
+    await store.putIfAbsent(evidenceKeys.chainLink('example', left.receipt), Buffer.from(canonicalJson(left)));
+    const namespace = receiptNamespace(first);
+    expect(await readReceiptInventory(store, 'example', keys, { namespace })).toEqual([a]);
+    const right = signReceipt(after(first, '2026-01-01T00:02:00Z', { commit: 'c'.repeat(40) }), 'one', priv);
+    await expect(archiveReceipt(store, 'example', right, keys)).rejects.toThrow('receipt_fork');
+    expect(orderedReceiptChain(await readReceiptInventory(store, 'example', keys, { namespace }))).toEqual([a, left]);
+  });
+
+  it('keeps one envelope when a receipt is signed again by another key', async () => {
+    const store = new InMemoryEvidenceObjectStore();
+    const a = signReceipt(first, 'one', priv);
+    const key = await archiveReceipt(store, 'example', a, keys);
+    expect(await archiveReceipt(store, 'example', signReceipt(first, 'two', priv), keys)).toBe(key);
+    expect(await readReceiptInventory(store, 'example', keys)).toEqual([a]);
+  });
+
+  it('moves flat-layout receipts into their chains, after which a second root is a fork', async () => {
+    const store = new InMemoryEvidenceObjectStore();
+    const a = signReceipt(first, 'one', priv);
+    const b = signReceipt(after(first, '2026-01-01T00:01:00Z'), 'one', priv);
+    await archiveReceipt(store, 'example', b); await archiveReceipt(store, 'example', a);
+    const namespace = receiptNamespace(first);
+    expect(await readReceiptInventory(store, 'example', keys, { namespace })).toEqual([]);
+    expect(await migrateFlatReceipts(store, 'example', keys)).toBe(2);
+    expect(await migrateFlatReceipts(store, 'example', keys)).toBe(2);
+    const c = signReceipt(after(b.receipt, '2026-01-01T00:02:00Z'), 'one', priv);
+    await archiveReceipt(store, 'example', c, keys);
+    expect(orderedReceiptChain(await readReceiptInventory(store, 'example', keys, { namespace }))).toEqual([a, b, c]);
+    expect(orderedReceiptChain(await readReceiptInventory(store, 'example', keys))).toEqual([a, b, c]);
+    await expect(archiveReceipt(store, 'example', signReceipt({ ...first, commit: 'f'.repeat(40) }, 'one', priv), keys)).rejects.toThrow('receipt_fork');
   });
 });

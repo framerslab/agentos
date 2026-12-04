@@ -69,6 +69,9 @@ describe('deployment evidence', () => {
     const failedRollout = deployment(sha('b'), receiptDigest(p2), '2026-01-02T00:05:00Z', receiptDigest(d1), 'failed');
     const sameSecond = deployment(sha('a'), receiptDigest(p1), '2026-01-02T00:05:00Z', receiptDigest(failedRollout), 'restored');
     expect(matchDeploymentChain({ ...base, deployments: [signReceipt(d1, 'box-1', box.priv), signReceipt(failedRollout, 'box-1', box.priv), signReceipt(sameSecond, 'box-1', box.priv)], observed: { service: 'web', commit: sha('a'), configurationDigest: 'g' } })).toMatchObject({ kind: 'restored_older', failedTarget: sha('b') });
+    // The follower's clock reads 300 ms before its promotion's.
+    const early = deployment(sha('b'), receiptDigest(p2), '2026-01-01T23:59:59.700Z', receiptDigest(d1));
+    expect(matchDeploymentChain({ ...base, deployments: [signReceipt(d1, 'box-1', box.priv), signReceipt(early, 'box-1', box.priv)], observed: { service: 'web', commit: sha('b'), configurationDigest: 'g' } })).toMatchObject({ kind: 'serving_target' });
     const broken = deployment(sha('b'), receiptDigest(p2), '2026-01-02T00:05:00Z', 'f'.repeat(64));
     expect(matchDeploymentChain({ ...base, deployments: [signReceipt(d1, 'box-1', box.priv), signReceipt(broken, 'box-1', box.priv)], observed: { service: 'web', commit: sha('b'), configurationDigest: 'g' } })).toMatchObject({ kind: 'failed' });
     expect(matchDeploymentChain({ ...base, deployments: [signReceipt(d1, 'box-1', box.priv)], observed: { service: 'web', commit: sha('c'), configurationDigest: 'g' } })).toEqual({ kind: 'failed', reason: 'the serving release has no deployment receipt' });

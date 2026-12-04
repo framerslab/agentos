@@ -7,8 +7,11 @@
 import { canonicalJson } from '../digest';
 import type { Receipt, SignedReceipt } from './DeploymentEvidence';
 
+/** A string with a non-blank character. */
 export const present = (value: unknown): value is string => typeof value === 'string' && value.trim().length > 0;
+/** A lower-case SHA-256 hex digest. */
 export const isDigest = (value: unknown): value is string => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
+/** A plain object: not null and not an array. */
 export const isObject = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
 const hasStrings = (record: Record<string, unknown>, fields: readonly string[]): boolean => fields.every((field) => present(record[field]));
 
@@ -20,6 +23,7 @@ export function utcTimeMs(at: unknown): number {
   return ms;
 }
 
+/** A receipt body of a known schema with every field that schema requires; no signature is checked. */
 export function isReceipt(value: unknown): value is Receipt {
   if (!isObject(value) || !present(value.at) || !(value.previous === null || isDigest(value.previous))) return false;
   switch (value.schema) {

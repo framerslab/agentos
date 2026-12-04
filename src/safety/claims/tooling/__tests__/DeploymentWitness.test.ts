@@ -45,3 +45,10 @@ it('counts a retried activation once and takes the claims from the newest activa
   const conflicting = signReceipt({ ...receipt, claimIds: ['other.primary'] }, 'one', priv);
   expect(() => verifiedActiveClaims([first, conflicting], keys, tuple)).toThrow('activation_shape');
 });
+it('keeps an independent chain whose look-alike root has a successor', () => {
+  const r1: ActivationReceipt = { ...receipt, bundle: 'b1', claimIds: ['c1'], previous: 'e'.repeat(64) };
+  const r2: ActivationReceipt = { ...r1, previous: 'f'.repeat(64) };
+  const next: ActivationReceipt = { ...receipt, bundle: 'b2', claimIds: ['c2'], at: '2026-01-02T00:00:00Z', previous: receiptDigest(r1) };
+  const result = verifiedActiveClaims([r1, r2, next].map((r) => signReceipt(r, 'one', priv)), keys, tuple);
+  expect(result).toMatchObject({ claimIds: ['c1', 'c2'], bundles: ['b1', 'b2'] });
+});
