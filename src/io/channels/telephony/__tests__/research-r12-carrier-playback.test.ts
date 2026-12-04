@@ -10,6 +10,179 @@ import type { EncodedAudioChunk } from '../../../voice-pipeline/types.js';
 import { CarrierSocket, startFrame, audioChunk } from './research-row-04-telephony-audio.test.js';
 
 describe('carrier playback and start authority', () => {
+  it('waits for an authorized start and rejects a refused start', async () => {
+    for (const authorized of [true, false]) {
+      const ws = new CarrierSocket();
+      const transport = new TelephonyStreamTransport(ws, new TwilioMediaStreamParser({ protocol: 'carrier' }), {
+        protocol: 'carrier', authorizeStart: () => authorized,
+      });
+      try {
+        const ready = vi.fn();
+        const opening = transport.readyForPlayback().then(ready);
+        const result = authorized ? expect(opening).resolves.toBeUndefined() : expect(opening).rejects.toThrow('carrier start refused');
+        await settle();
+        expect(ready).not.toHaveBeenCalled();
+        ws.emit('message', startFrame());
+        await result;
+        expect(transport.state).toBe(authorized ? 'open' : 'closed');
+      } finally { transport.close(); }
+    }
+  });
+
+  it('reports source samples from the matching mark, before and after send completes', async () => {
+    const ws = new CarrierSocket();
+    const transport = new TelephonyStreamTransport(ws, new TwilioMediaStreamParser({ protocol: 'carrier' }), {
+      protocol: 'carrier', authorizeStart: () => true,
+    });
+    ws.emit('message', startFrame());
+    const { generation } = audioChunk();
+    const chunk = { ...audioChunk(), audio: Buffer.alloc(960), sampleRate: 24000, sequence: 1 };
+    const signal = new AbortController().signal;
+    try {
+      const sent = transport.sendAudio(chunk);
+      const complete = vi.fn();
+      const waiting = transport.waitForPlayback(generation!, 1, signal).then(complete);
+      await acknowledge(ws, 0, 'foreign');
+      expect(complete).not.toHaveBeenCalled();
+      await acknowledge(ws);
+      await Promise.all([sent, waiting]);
+      const receipt = { generation, sequence: 1, playedSamples: 480, sampleRate: 24000 };
+      expect(complete).toHaveBeenCalledExactlyOnceWith(receipt);
+      await expect(transport.waitForPlayback(generation!, 1, signal)).resolves.toEqual(receipt);
+    } finally { transport.close(); }
+  });
+
+  it('clears the current generation once and keeps a new generation open to playback', async () => {
+    const ws = new CarrierSocket();
+    const transport = new TelephonyStreamTransport(ws, new TwilioMediaStreamParser({ protocol: 'carrier' }), {
+      protocol: 'carrier', authorizeStart: () => true,
+    });
+    ws.emit('message', startFrame());
+    const first = { ...audioChunk(), sequence: 1 };
+    const generation = first.generation!;
+    const signal = new AbortController().signal;
+    try {
+      const sending = expect(transport.sendAudio(first)).rejects.toThrow('carrier playback cleared');
+      const waiting = expect(transport.waitForPlayback(generation, 1, signal)).rejects.toThrow('carrier playback cleared');
+      await vi.waitFor(() => expect(marks(ws.sent)).toHaveLength(1));
+      const malformed = { ...generation, workerGeneration: Number.NaN };
+      await expect(transport.waitForPlayback(malformed, 1, signal)).rejects.toThrow('invalid generation');
+      await expect(transport.clearPlayback(malformed)).rejects.toThrow('invalid generation');
+      expect(ws.sent.map(({ event }) => event)).toEqual(['media', 'mark']);
+      await Promise.all([
+        transport.clearPlayback(generation), transport.clearPlayback(generation),
+        transport.sendControl({ type: 'barge_in', action: { type: 'cancel' } }), sending, waiting,
+      ]);
+      await acknowledge(ws);
+      await expect(transport.waitForPlayback(generation, 1, signal)).rejects.toThrow('carrier playback cleared');
+      const next = { ...generation, inferenceGeneration: 2 };
+      const nextSend = transport.sendAudio({ ...first, generation: next });
+      await transport.clearPlayback(generation);
+      await acknowledge(ws, 1);
+      await nextSend;
+      expect(ws.sent.filter((message) => message.event === 'clear')).toHaveLength(1);
+      await expect(transport.waitForPlayback(next, 1, signal)).resolves.toMatchObject({ generation: next });
+    } finally { transport.close(); }
+  });
+
+  it('ignores a matching checkpoint until the mark has been written to the socket', async () => {
+    const ws = new CarrierSocket();
+    const write = ws.send.bind(ws);
+    let release!: () => void;
+    ws.send = (data, callback) => {
+      if (JSON.parse(data.toString()).event === 'media') {
+        write(data);
+        release = () => callback?.();
+      } else write(data, callback);
+    };
+    const transport = new TelephonyStreamTransport(ws, new TwilioMediaStreamParser({ protocol: 'carrier' }), {
+      protocol: 'carrier', authorizeStart: () => true,
+    });
+    ws.emit('message', startFrame());
+    try {
+      const audio = { ...audioChunk(), sequence: 1 };
+      const sent = transport.sendAudio(audio);
+      const heard = vi.fn();
+      const waiting = transport.waitForPlayback(audio.generation!, 1, new AbortController().signal).then(heard);
+      ws.emit('message', '{"event":"mark","streamSid":"s","mark":{"name":"audio-0-1"}}');
+      await settle();
+      expect(heard).not.toHaveBeenCalled();
+      release();
+      await acknowledge(ws);
+      await Promise.all([sent, waiting]);
+      expect(heard).toHaveBeenCalledOnce();
+    } finally { transport.close(); }
+  });
+
+  it('waits for every admitted checkpoint and lets a caller abort its wait', async () => {
+    const ws = new CarrierSocket();
+    const transport = new TelephonyStreamTransport(ws, new TwilioMediaStreamParser({ protocol: 'carrier' }), {
+      protocol: 'carrier', authorizeStart: () => true,
+    });
+    ws.emit('message', startFrame());
+    try {
+      const producer = [transport.sendAudio(speech(1000)), transport.sendAudio(speech(2000))];
+      const aborted = new AbortController();
+      const stopped = expect(transport.waitForPlayout!(aborted.signal)).rejects.toThrow('playback cancelled');
+      aborted.abort();
+      await stopped;
+      const complete = vi.fn();
+      const playing = transport.waitForPlayout!().then(complete);
+      await acknowledge(ws, 1);
+      await settle();
+      expect(complete).not.toHaveBeenCalled();
+      await acknowledge(ws);
+      await Promise.all([...producer, playing]);
+      expect(complete).toHaveBeenCalledOnce();
+    } finally { transport.close(); }
+  });
+
+  it('waits for chunks admitted while a playout wait is pending', async () => {
+    const ws = new CarrierSocket();
+    const transport = new TelephonyStreamTransport(ws, new TwilioMediaStreamParser({ protocol: 'carrier' }), {
+      protocol: 'carrier', authorizeStart: () => true,
+    });
+    ws.emit('message', startFrame());
+    try {
+      const first = transport.sendAudio(speech(1000));
+      const complete = vi.fn();
+      const playing = transport.waitForPlayout().then(complete);
+      const second = transport.sendAudio(speech(2000));
+      await acknowledge(ws);
+      await first;
+      await settle();
+      expect(complete).not.toHaveBeenCalled();
+      await acknowledge(ws, 1);
+      await Promise.all([second, playing]);
+      expect(complete).toHaveBeenCalledOnce();
+    } finally { transport.close(); }
+  });
+
+  it.each([true, false])('uses the carrier clear result for playout waits (success: %s)', async (succeeds) => {
+    const ws = new CarrierSocket();
+    const transport = new TelephonyStreamTransport(ws, new TwilioMediaStreamParser({ protocol: 'carrier' }), {
+      protocol: 'carrier', authorizeStart: () => true,
+    });
+    ws.emit('message', startFrame());
+    try {
+      const audio = { ...audioChunk(), sequence: 1 };
+      const sent = expect(transport.sendAudio(audio)).rejects.toThrow('carrier playback cleared');
+      await vi.waitFor(() => expect(marks(ws.sent)).toHaveLength(1));
+      const settled = vi.fn();
+      const playing = transport.waitForPlayout().finally(settled);
+      const waiting = succeeds ? expect(playing).resolves.toBeUndefined() : expect(playing).rejects.toThrow('clear write failed');
+      let finishWrite: ((error?: Error) => void) | undefined;
+      ws.send = (_data, callback) => { finishWrite = callback; };
+      const clear = transport.clearPlayback(audio.generation!);
+      const clearing = succeeds ? expect(clear).resolves.toBeUndefined() : expect(clear).rejects.toThrow('clear write failed');
+      await sent;
+      await settle();
+      expect(settled).not.toHaveBeenCalled();
+      finishWrite?.(succeeds ? undefined : new Error('clear write failed'));
+      await Promise.all([clearing, waiting]);
+    } finally { transport.close(); }
+  });
+
   it('refuses unauthenticated starts and audio before the first admitted start', () => {
     const ws = new CarrierSocket(); const audio = vi.fn(); const t = new TelephonyStreamTransport(ws, new TwilioMediaStreamParser({ protocol: 'carrier' }), { protocol: 'carrier', authorizeStart: () => false });
     t.on('audio', audio); t.on('error', () => undefined);
@@ -79,6 +252,11 @@ const heard = (level: number): string => convertPcmToMulaw8k(speech(level).audio
 const media = (sent: Array<Record<string, unknown>>): string[] => sent.filter((m) => m.event === 'media').map((m) => (m.media as { payload: string }).payload);
 /** The name of each checkpoint written, in order. */
 const marks = (sent: Array<Record<string, unknown>>): string[] => sent.filter((m) => m.event === 'mark').map((m) => (m.mark as { name: string }).name);
+/** Echoes one wire checkpoint, optionally from an unrelated stream. */
+async function acknowledge(ws: CarrierSocket, index = 0, streamSid = 's'): Promise<void> {
+  await vi.waitFor(() => expect(marks(ws.sent).length).toBeGreaterThan(index));
+  ws.emit('message', JSON.stringify({ event: 'mark', streamSid, mark: { name: marks(ws.sent)[index] } }));
+}
 /** Lets every promise reaction already queued run. */
 const settle = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
 const turn = () => ({ transcript: 'hello', confidence: 1, durationMs: 20, reason: 'manual' });
@@ -107,6 +285,7 @@ async function carrierPipeline() {
 
 describe('carrier playback under the voice pipeline without a call profile', () => {
   it('writes every chunk of a reply the pipeline does not wait for, in order, each completing at its own checkpoint', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
     const p = await carrierPipeline();
     try {
       p.endpoint.emit('turn_complete', turn());
@@ -117,14 +296,15 @@ describe('carrier playback under the voice pipeline without a call profile', () 
       expect(media(p.ws.sent)).toEqual([heard(1000), heard(2000), heard(3000)]);
       const written = marks(p.ws.sent);
       expect(written).toHaveLength(3);
+      p.tts.emit('flush_complete');
+      await vi.advanceTimersByTimeAsync(100);
+      expect(p.runtime.state).toBe('speaking');
       for (const name of written) p.ws.emit('message', JSON.stringify({ event: 'mark', streamSid: 's', mark: { name } }));
       expect(p.played).toEqual(written);
-      p.tts.emit('flush_complete');
-      // The transport offers no waitForPlayout(), so the pipeline holds the floor for the reply's 60 ms of audio.
       await vi.waitFor(() => expect(p.runtime.state).toBe('listening'));
       await settle();
       expect(p.errors).toEqual([]);
-    } finally { await p.runtime.stopSession(); }
+    } finally { try { await p.runtime.stopSession(); } finally { vi.useRealTimers(); } }
   });
   it('plays the reply that follows a barge-in', async () => {
     const p = await carrierPipeline();

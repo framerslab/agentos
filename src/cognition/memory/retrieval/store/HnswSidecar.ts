@@ -133,6 +133,11 @@ export class HnswSidecar {
     return this._delegate.isActive();
   }
 
+  /** Whether the native index codec is available to load or build the cache. */
+  get isAvailable(): boolean {
+    return this._delegate.isAvailable();
+  }
+
   /** Number of vectors currently indexed. */
   get size(): number {
     return this._delegate.getStats().vectorCount;

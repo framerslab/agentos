@@ -335,7 +335,18 @@ async function refusesCustomPrefix(adapter: StorageAdapter): Promise<void> {
   expect(fs.existsSync(copyAt('new-agent').path)).toBe(false);
 }
 
+async function ignoresHostBrainLikeTable(adapter: StorageAdapter): Promise<void> {
+  await adapter.exec('CREATE TABLE host_memory_traces (brain_id TEXT, value TEXT)');
+  await adapter.run('INSERT INTO host_memory_traces VALUES (?, ?)', ['host', 'fixture']);
+  const { a } = await open('original', { soulStore: { adapter }, tombstoneCopy: copyAt('original') });
+  await closed(a);
+  expect(await adapter.all('SELECT value FROM host_memory_traces')).toEqual([{ value: 'fixture' }]);
+}
+
 describe(`a souled agent's store on the host's adapter, on runtime ${RUNTIME}`, () => {
+  it('ignores a host table with a Brain-like name on SQLite', async () => {
+    await ignoresHostBrainLikeTable(await sqliteAdapter());
+  });
   it('refuses another agent’s custom-prefix Brain before writing on SQLite', async () => {
     await refusesCustomPrefix(await sqliteAdapter());
   });
@@ -628,6 +639,9 @@ describe(`a souled agent's store on the host's adapter, on runtime ${RUNTIME}`, 
 });
 
 describe.skipIf(!POSTGRES_URL)(`a souled agent's store on a PostgreSQL adapter, on runtime ${RUNTIME}`, () => {
+  it('ignores a host table with a Brain-like name on PostgreSQL', async () => {
+    await ignoresHostBrainLikeTable(await postgresAdapter(newSchema()));
+  });
   it('refuses another agent’s custom-prefix Brain before writing on PostgreSQL', async () => {
     await refusesCustomPrefix(await postgresAdapter(newSchema()));
   });

@@ -162,3 +162,20 @@ describe.skipIf(!inCI && !existsSync(contractsEntry))('the browser entry of voic
     ]));
   });
 });
+
+const livekitEntry = path.join(distRoot, 'io', 'voice-pipeline', 'livekit.js');
+
+describe.skipIf(!inCI && !existsSync(livekitEntry))('the LiveKit transport package entry', () => {
+  it('loads the room transport without a static native SDK import', () => {
+    expect(existsSync(livekitEntry), `${fromDist(livekitEntry)} is not built`).toBe(true);
+    const graph = walk(livekitEntry, false);
+    const imports = [...graph.values()].flat();
+    expect(imports).not.toContain('@livekit/rtc-node');
+    expect(imports.some((specifier) => specifier.startsWith('@livekit/rtc-node/'))).toBe(false);
+    expect([...graph.keys()].map(fromDist)).toEqual(expect.arrayContaining([
+      'io/voice-pipeline/LiveKitStreamTransport.js',
+      'io/voice-pipeline/LiveKitAudioPublisher.js',
+      'io/hearing/LiveKitRoomAudioSource.js',
+    ]));
+  });
+});

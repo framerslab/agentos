@@ -109,6 +109,18 @@ describe('AgentOS.create() with only OPENROUTER_API_KEY set', () => {
     },
   );
 
+  it('honors an explicit persistence opt-out with no adapter', async () => {
+    vi.stubEnv('ENABLE_PERSISTENCE', 'true');
+    const warn = vi.fn();
+    booted = await AgentOS.create({
+      turnPlanning: { enabled: false },
+      personas: [persona],
+      orchestratorConfig: { enableConversationalPersistence: false, promptProfileConfig: null },
+    }, { info: vi.fn(), error: vi.fn(), debug: vi.fn(), warn });
+
+    expect(warn).not.toHaveBeenCalledWith('Conversation persistence requires a storageAdapter. Conversations are held in memory.');
+  });
+
   it("serves a persona that names no model on OpenRouter's default model, the one a model-less API call uses", async () => {
     booted = await AgentOS.create({ turnPlanning: { enabled: false }, personas: [persona] } as any);
     const chunks: any[] = [];
