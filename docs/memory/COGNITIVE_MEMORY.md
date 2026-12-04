@@ -818,16 +818,22 @@ for await (const chunk of agentos.processRequest({
 }
 ```
 
-On `anthropic`, the newest user message of that turn's request holds:
+On `anthropic`, a turn that recalls cognitive memory sends these two user messages:
 
 ```json
-{
-  "role": "user",
-  "content": [
-    { "type": "text", "text": "[Note from the application, not from the person. ...]\nThe person is on a ten-minute break. Keep the reply short.\n\n---\n\n## How To Use Your Memories\n..." },
-    { "type": "text", "text": "Hey Tess! Slow afternoon at work so I'm bothering you." }
-  ]
-}
+[
+  {
+    "role": "user",
+    "content": "[Note from the application, not from the person. ...]\n## How To Use Your Memories\n..."
+  },
+  {
+    "role": "user",
+    "content": [
+      { "type": "text", "text": "[Note from the application, not from the person. ...]\nThe person is on a ten-minute break. Keep the reply short." },
+      { "type": "text", "text": "Hey Tess! Slow afternoon at work so I'm bothering you." }
+    ]
+  }
+]
 ```
 
 - **Every request of the turn's own model calls carries it**: each step of the turn's tool loop, each fallback hop, and each continuation of an external tool result (`handleToolResult()`, `handleToolResults()`). The separate memory message rides the turn's first request and its fallback hops. After a tool result, the host's note is a user message of its own.
