@@ -174,6 +174,13 @@ source files and rolls back if the destination already has a different version
 of a page. `exportToFolder()` writes Markdown and a catalog without replacing
 files with different contents.
 
+Edit operator pages through the attached wiki store. The Memory facade refuses
+operator-page writes for an agent whose attachment owns those pages. SQL catalogs
+include migrated note text and keep readable pages available when a row cannot
+be parsed. When the folder's indexed traces stay in the same memory store, pass
+`{ reuseIndex: true }` to the import to carry over its recall index and compile
+watermark. A destination with a different index or watermark refuses the copy.
+
 Memory an earlier version stored is left where it is and read by no user's turn: the
 traces it filed under the agent's plain id (one `memory.legacy_traces` log line counts
 them at start), the chunks of the pages it indexed there, and the page files it

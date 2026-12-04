@@ -1,10 +1,14 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createPostgresAdapter, resolveStorageAdapter, type StorageAdapter } from '@framers/sql-storage-adapter';
+import { createSqlKeyValueStore } from '@framers/sql-storage-adapter/kv';
 import { expect, it } from 'vitest';
+import { attachMemoryWiki } from '../../../../memory/io/attachMemoryWiki.js';
+import { Memory } from '../../../../memory/io/facade/Memory.js';
 import { WikiMemoryStore } from '../WikiMemoryStore.js';
+import { MIGRATED_END_MARKER, MIGRATED_START_MARKER, withMigratedText } from '../wikiCatalogText.js';
 import type { WikiPage } from '../types.js';
 
 const url = process.env.AGENTOS_TEST_POSTGRES_URL;
@@ -32,11 +36,15 @@ async function roundTrip(adapter: StorageAdapter): Promise<void> {
     await mkdir(source);
     const file = new WikiMemoryStore({ memoryDir: source, agentId: 'current', port });
     await file.writePage(page);
+    await file.index();
+    await file.writeMetaWatermark('2026-01-02T00:00:00.000Z');
+    const sourceIndex = join(source, 'index.md');
+    await writeFile(sourceIndex, withMigratedText(await file.getCatalog(), `${MIGRATED_START_MARKER}\nLegacy fixture notes.\n${MIGRATED_END_MARKER}`));
     const original = await readFile(join(source, page.id + '.md'), 'utf8');
 
     const wiki = new WikiMemoryStore({ adapter, agentId: 'current', port });
-    await wiki.importFromFolder(source);
-    await wiki.writeMetaWatermark('2026-01-02T00:00:00.000Z');
+    await wiki.importFromFolder(source, { reuseIndex: true });
+    await wiki.importFromFolder(source, { reuseIndex: true });
     expect(await readFile(join(source, page.id + '.md'), 'utf8')).toBe(original);
 
     const reopened = new WikiMemoryStore({ adapter, agentId: 'current', port });
@@ -44,6 +52,8 @@ async function roundTrip(adapter: StorageAdapter): Promise<void> {
     expect(await reopened.readPage(page.id)).toMatchObject(page);
     expect(await reopened.readMetaWatermark()).toBe('2026-01-02T00:00:00.000Z');
     expect(await reopened.getCatalog()).toContain('concepts/fixtures.md');
+    expect(await reopened.getCatalog()).toContain('Legacy fixture notes.');
+    expect(await reopened.index()).toEqual({ indexed: [], skipped: [page.id], removed: [] });
     expect(await separate.readPage(page.id)).toBeNull();
     expect(await separate.readMetaWatermark()).toBeNull();
 
@@ -51,6 +61,11 @@ async function roundTrip(adapter: StorageAdapter): Promise<void> {
     await reopened.exportToFolder(target);
     const exported = new WikiMemoryStore({ memoryDir: target, agentId: 'current', port });
     expect(await exported.readPage(page.id)).toMatchObject(page);
+    const rows = await createSqlKeyValueStore(adapter, { table: 'agentos_wiki_pages' });
+    await rows.set('current/concepts/broken', '---\nsummary: [\n---\nBroken front matter.');
+    expect(await reopened.readPage('concepts/broken')).toBeNull();
+    expect(await reopened.getCatalog()).toContain('concepts/fixtures.md');
+    await rows.delete('current/concepts/broken');
     await file.writePage({ ...page, id: 'concepts/another' });
     await reopened.writePage({ ...page, body: 'An edited note.' });
     await expect(reopened.importFromFolder(source)).rejects.toThrow('already exists with different content');
@@ -62,6 +77,20 @@ async function roundTrip(adapter: StorageAdapter): Promise<void> {
     expect(await reopened.deletePage(page.id)).toBe(true);
     expect(await reopened.readPage(page.id)).toBeNull();
     expect(await separate.readPage(page.id)).toMatchObject({ body: 'An independent note.' });
+
+    const memory = await Memory.createWithAdapter(adapter, { brainId: 'wiki-attachment', selfImprove: false, leaveAdapterOpen: true });
+    try {
+      const attached = await attachMemoryWiki({
+        memory, operatorAdapter: adapter, agentId: 'attached', llm: async () => '', chunk: port.chunk, compile: false,
+      });
+      await attached.store.writePage(page);
+      await expect(memory.writeOperatorPage('attached', { ...page, body: 'A hidden edit.' }))
+        .rejects.toMatchObject({ code: 'WIKI_STORE_INVALID' });
+      await expect(memory.deleteOperatorPage('attached', page.id)).rejects.toMatchObject({ code: 'WIKI_STORE_INVALID' });
+      expect(await attached.store.readPage(page.id)).toMatchObject(page);
+    } finally {
+      await memory.close();
+    }
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
