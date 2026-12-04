@@ -133,6 +133,26 @@ wunderland chat \
   --voice-port=8765
 ```
 
+## Providers by catalogue ID
+
+Import `resolveStreamingProvider` from `@framers/agentos/io/voice-pipeline/loader` to select a streaming provider by ID. Importing that entry leaves the provider modules unloaded. Selection imports and constructs the chosen provider, and the host opens a session separately.
+
+```typescript
+import { resolveStreamingProvider } from '@framers/agentos/io/voice-pipeline/loader';
+
+const selected = await resolveStreamingProvider('deepgram-streaming');
+if (selected.kind === 'stt') {
+  const session = await selected.provider.startSession({ language: 'en' });
+  await session.close();
+}
+```
+
+Pass `{ kind: 'stt' }` or `{ kind: 'tts' }` to select a local provider. Host rows in `context.registry` take precedence over core entries. The browser can select `moonshine-browser` as its local STT provider when its optional package is available. An explicit selection falls back to a local row when its key, dependency check or load fails. Set `fallbackToLocal: false` to require the explicit selection. A fallback gets its own configuration and reports `fellBackFrom` on the result. A supplied logger receives the requested and selected IDs and the fixed reason.
+
+Providers supplied by a catalogue pack use `context.extensionManager` to load the pack and find its streaming registration. If selection fails, `VoiceProviderUnavailableError.install` lists missing configuration and dependency names. The [speech provider table](./SPEECH_PROVIDERS.md#provider-table) lists the core and pack entries.
+
+`createVoiceProvidersFromEnv()` and `createSttChainFromEnv()` return their chains synchronously. Their provider IDs, priorities and capabilities are available on construction. A provider implementation loads when a session first opens or the host explicitly calls its health check. Concurrent requests share the load for that configured provider. A failed load can be retried. The builders can include host-registered local rows through the `registry` option.
+
 ## Components
 
 | Interface | Implementations in AgentOS |
