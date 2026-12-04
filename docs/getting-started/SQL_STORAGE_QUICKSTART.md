@@ -306,7 +306,7 @@ await MigrationEngine.migrate({
 ```
 
 - A backend is `{ type: 'sqlite' | 'postgres' | 'qdrant' | 'pinecone' }` with `path` (SQLite), `connectionString` (Postgres), or `url` and `apiKey` (Qdrant, Pinecone), plus `sidecarPath` for Qdrant and `collectionPrefix` for Pinecone. The engine reads no environment variable and provisions nothing: every backend must be running and named in the call.
-- A Qdrant target writes `memory_traces` and `document_chunks` as Qdrant collections of those names and every other table into the SQLite file at `sidecarPath`. Without `sidecarPath`, each of those other tables fails and lands in `errors`. A Qdrant source reads the same two collections, plus the sidecar's tables when `sidecarPath` is set.
+- A Qdrant target writes `memory_traces` and `document_chunks` as Qdrant collections of those names and every other table into the SQLite file at `sidecarPath`. Without `sidecarPath`, each of those other tables fails and lands in `errors`. A Qdrant source reads the same two collections, plus the sidecar's tables when `sidecarPath` is set. The SQL sidecar uses the shared SQLite migration adapter. Sources open the file read-only and targets write journaled batches.
 - Pinecone is a source only; a Pinecone target throws. The source reads one namespace, the `collectionPrefix` value as given (default: the default namespace, `''`), into the `memory_traces` table. Pass the exact namespace: when the index stats do not list it, the row count is the whole index's vector count. Each batch lists the namespace's first `batchSize` vector IDs and sends no pagination token, so a namespace with more vectors than `batchSize` migrates only that first page, written again for each batch and counted again in `totalRows`.
 - The result is `{ tablesProcessed, totalRows, durationMs, verified, errors }`. An error in one table is collected in `errors`, and the other tables still migrate.
 - From SQLite and Postgres the engine copies the brain tables that exist: `brain_meta`, `memory_traces`, `knowledge_nodes`, `knowledge_edges`, `documents`, `document_chunks`, `document_images`, `consolidation_log`, `retrieval_feedback`, `conversations` and `messages`.
@@ -318,7 +318,7 @@ await MigrationEngine.migrate({
 
 `QdrantSetup.detect(config?)` and `PostgresSetup.detect(config?)` (from `@framers/agentos/cognition/rag`) find or start a local backend and return `{ status, url, containerName, source, error }`:
 
-1. With `config.url`, or else `QDRANT_URL` / `DATABASE_URL`, set, the helper checks that backend and returns its URL when it answers.
+1. With `config.url`, or else `QDRANT_URL` / `DATABASE_URL`, set, the helper checks that backend and returns its URL when it answers. Postgres setup checks for pgvector through the shared Postgres adapter and installs the extension when it is missing. If the server is reachable but the role cannot install the extension, setup returns a pgvector setup error.
 2. Otherwise, with Docker available, a stopped container named `wunderland-qdrant` or `wunderland-postgres` is started, or a new one is pulled and run (`qdrant/qdrant:latest`, `postgres:16`; `imageTag` changes the tag).
 3. The helper waits for the backend to answer, polling every 500 ms for Qdrant.
 

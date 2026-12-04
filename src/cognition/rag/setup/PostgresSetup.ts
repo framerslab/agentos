@@ -3,11 +3,12 @@
  * @module rag/setup/PostgresSetup
  *
  * Detection flow:
- * 1. Check DATABASE_URL / explicit connection string → pg_isready
+ * 1. Check DATABASE_URL / explicit connection string and ensure pgvector
  * 2. Check Docker → existing container → start if stopped
  * 3. Pull postgres:16 → run new container → install pgvector extension
  */
 
+import { createPostgresAdapter } from '@framers/sql-storage-adapter';
 import { DockerDetector } from './DockerDetector.js';
 import type { BackendStatus, SetupConfig } from './types.js';
 
@@ -22,6 +23,18 @@ const DEFAULT_PASSWORD = 'wunderland';
 /** Default database name. */
 const DEFAULT_DB = 'agent_memory';
 
+async function ensureVectorExtension(connectionString: string, onConnected?: () => void): Promise<void> {
+  const db = createPostgresAdapter({ connectionString });
+  try {
+    await db.open();
+    onConnected?.();
+    const installed = await db.get("SELECT extname FROM pg_extension WHERE extname = 'vector'");
+    if (!installed) await db.exec('CREATE EXTENSION IF NOT EXISTS vector');
+  } finally {
+    await db.close();
+  }
+}
+
 export class PostgresSetup {
   /**
    * Detect and optionally provision a Postgres + pgvector instance.
@@ -35,27 +48,21 @@ export class PostgresSetup {
     // ── Step 1: Check explicit connection string or env var ──
     const connStr = config?.url ?? process.env.DATABASE_URL;
     if (connStr) {
+      let connected = false;
       try {
-        const pg = await import('pg');
-        const client = new pg.default.Client({ connectionString: connStr });
-        await client.connect();
-        // Check if pgvector is installed.
-        try {
-          await client.query("SELECT extname FROM pg_extension WHERE extname = 'vector'");
-        } catch {
-          // pgvector not installed — try to install it.
-          await client.query('CREATE EXTENSION IF NOT EXISTS vector');
-        }
-        await client.end();
+        await ensureVectorExtension(connStr, () => { connected = true; });
 
         // Detect cloud providers from connection string.
         const isCloud = /neon|supabase|rds\.amazonaws|aiven/i.test(connStr);
         return { status: 'running', url: connStr, source: isCloud ? 'cloud' : 'manual' };
       } catch (err) {
+        const message = connected
+          ? 'Postgres is reachable but pgvector setup failed'
+          : 'Cannot connect to Postgres';
         return {
           status: 'error',
           url: connStr,
-          error: `Cannot connect to Postgres: ${err instanceof Error ? err.message : String(err)}`,
+          error: `${message}: ${err instanceof Error ? err.message : String(err)}`,
         };
       }
     }
@@ -118,11 +125,7 @@ export class PostgresSetup {
 
     // ── Step 5: Install pgvector extension ──
     try {
-      const pg = await import('pg');
-      const client = new pg.default.Client({ connectionString: localConnStr });
-      await client.connect();
-      await client.query('CREATE EXTENSION IF NOT EXISTS vector');
-      await client.end();
+      await ensureVectorExtension(localConnStr);
     } catch (err) {
       return {
         status: 'error',
