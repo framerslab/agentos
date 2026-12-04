@@ -122,6 +122,8 @@ describe('registered speech adapters in a funded carrier profile', () => {
       const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
       const { request, ledger, holdId } = await registerFundedSpeech(f, origin);
       const { runtime } = await f.attach(transport, request);
+      const sessionError = vi.fn();
+      runtime.orchestrator.on('session_error', sessionError);
       for (let index = 1; index <= 32; index += 1) pcm(index, index <= 6);
       const marks = () => sent.filter(({ event }) => event === 'mark');
       await vi.waitFor(() => expect(marks()).toHaveLength(1), { timeout: 4000 });
@@ -131,7 +133,13 @@ describe('registered speech adapters in a funded carrier profile', () => {
       for (let index = 33; index <= 38; index += 1) pcm(index, true);
       await vi.waitFor(() => expect(sent.filter(({ event }) => event === 'clear')).toHaveLength(1));
       receive({ event: 'mark', mark: marks()[0]?.mark });
-      await vi.waitFor(() => expect(runtime.orchestrator.state).toBe('listening'));
+      await vi.waitFor(async () => {
+        const call = await f.manager.get(request.scope.scopeId, request.scope.callId);
+        expect(call?.endReason).toBeNull();
+        expect(sessionError).not.toHaveBeenCalled();
+        expect(runtime.orchestrator.state).toBe('listening');
+        expect(sttOpens).toHaveBeenCalledTimes(3);
+      }, { timeout: 4000 });
 
       await f.manager.requestEnd(request.scope.scopeId, request.scope.callId, 'client_stop');
       for (let step = 0; step < 10; step += 1) await f.manager.advance(request.scope.scopeId, request.scope.callId);

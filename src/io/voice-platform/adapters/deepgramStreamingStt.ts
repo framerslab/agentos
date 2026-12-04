@@ -32,7 +32,8 @@ export function deepgramStreamingSttAdapter(registration: DeepgramSttAdapterOpti
     options,
     async create(scope, selection, runtime) {
       const { DeepgramStreamingSTT } = await import('../../voice-pipeline/providers/DeepgramStreamingSTT.js');
-      const attempts = new Set<{ generation: VoiceGeneration; work: Promise<void>; drain(): void }>();
+      const retired = new WeakSet<StreamingSTTSession>();
+      const attempts = new Set<{ generation: VoiceGeneration; work: Promise<void>; retire(): void }>();
       let disposed = false;
       const provider = scopeStreamingSTT({
         providerId, isStreaming: true,
@@ -48,6 +49,7 @@ export function deepgramStreamingSttAdapter(registration: DeepgramSttAdapterOpti
           let admittedMs = 0;
           let finalMs: number | undefined;
           let stopped = false;
+          let session: StreamingSTTSession | undefined;
           let drain: () => Promise<void> = async () => {};
           const work = runtime.run(identity, 'initial', async (request) => {
             const maxAudioMs = request.grant.maxQuantities[audioUnit];
@@ -70,7 +72,7 @@ export function deepgramStreamingSttAdapter(registration: DeepgramSttAdapterOpti
                 return opened;
               },
             });
-            const session = await native.startSession({ language: selection.language, call: identity,
+            const connected = session = await native.startSession({ language: selection.language, call: identity,
               connectionHooks: {
                 authorize: async () => { request.signal.throwIfAborted(); },
                 beforeAudio: (_connection, seconds) => {
@@ -82,8 +84,8 @@ export function deepgramStreamingSttAdapter(registration: DeepgramSttAdapterOpti
                 usage: (event) => { if (event.final) finalMs = Math.ceil(event.audioSeconds * 1000); },
               },
             });
-            const flush = session.flush.bind(session);
-            const close = session.close.bind(session);
+            const flush = connected.flush.bind(connected);
+            const close = connected.close.bind(connected);
             let draining: Promise<void> | undefined;
             drain = () => draining ??= (async () => {
               closing = true;
@@ -92,11 +94,11 @@ export function deepgramStreamingSttAdapter(registration: DeepgramSttAdapterOpti
                 if (socket) await waitForSocketClose(socket, closed.promise);
               } finally { close(); }
             })();
-            session.flush = drain;
-            session.close = () => { void drain().catch(() => {}); };
+            connected.flush = drain;
+            connected.close = () => { void drain().catch(() => {}); };
             try {
               request.signal.throwIfAborted();
-              ready.resolve(session);
+              ready.resolve(connected);
               const code = await closed.promise;
               stopped = metadataReceived && code === 1000;
               if ((!stopped || finalMs === undefined) && admittedMs) throw new Error('recognition drain unconfirmed');
@@ -108,18 +110,21 @@ export function deepgramStreamingSttAdapter(registration: DeepgramSttAdapterOpti
             if (!stopped && admittedMs) throw new Error('recognition drain unconfirmed');
             return { stopped: true, evidenceRef: 'deepgram-recognition-finished' };
           });
-          const attempt = { generation: { ...identity.generation }, work, drain: () => { void drain().catch(() => {}); } };
+          const attempt = { generation: { ...identity.generation }, work, retire: () => {
+            if (session) retired.add(session);
+            void drain().catch(() => {});
+          } };
           attempts.add(attempt);
           const remove = () => { attempts.delete(attempt); };
           void work.then(remove, (error: unknown) => { remove(); ready.reject(error); });
           return ready.promise;
         },
-      });
+      }, { isRetired: (session) => retired.has(session) });
       return {
         value: { ...provider, priority: 5, capabilities: defaultCapabilities({ streaming: true }), healthCheck: async () => ({ ok: true }) },
         async fence(generation) {
           const pending = [...attempts].filter((attempt) => sameVoiceGeneration(attempt.generation, generation));
-          for (const attempt of pending) attempt.drain();
+          for (const attempt of pending) attempt.retire();
           runtime.fenceGeneration(generation);
           await Promise.allSettled(pending.map((attempt) => attempt.work));
           await runtime.whenIdle();
@@ -128,7 +133,7 @@ export function deepgramStreamingSttAdapter(registration: DeepgramSttAdapterOpti
         async dispose() {
           disposed = true;
           const pending = [...attempts];
-          for (const attempt of pending) { attempt.drain(); runtime.fenceGeneration(attempt.generation); }
+          for (const attempt of pending) { attempt.retire(); runtime.fenceGeneration(attempt.generation); }
           await Promise.allSettled(pending.map((attempt) => attempt.work));
           await runtime.whenIdle();
         },

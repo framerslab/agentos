@@ -33,7 +33,9 @@ describe('scoped streaming recognition over checked egress', () => {
       expect(request.url).toContain('/v1/listen?');
       const frames: number[] = [];
       const transcript = vi.fn();
+      const end = vi.fn();
       session.on('transcript', transcript);
+      session.on('close', end);
       socket.on('message', (data: Buffer, binary: boolean) => {
         if (binary) {
           frames.push(data.byteLength);
@@ -58,6 +60,7 @@ describe('scoped streaming recognition over checked egress', () => {
       else await session.flush();
       await runtime.whenIdle();
       expect(record).toHaveBeenCalledExactlyOnceWith('local_1', { recognition_audio_ms: 20 }, true);
+      expect(end).toHaveBeenCalledTimes(stop === 'fence' ? 0 : 1);
       session.close();
       await opened.dispose();
     } finally {

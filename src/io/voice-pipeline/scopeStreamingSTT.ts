@@ -10,15 +10,20 @@ export interface ScopedStreamingSTTProvider extends IStreamingSTT {
   startSession(config?: StreamingSTTConfig): Promise<ScopedStreamingSTTSession>;
 }
 
+interface ScopedStreamingSTTOptions extends Pick<StreamingSTTConfig, 'language' | 'providerOptions'> {
+  /** Identifies a native stream deliberately stopped by an external generation fence. */
+  isRetired?(native: StreamingSTTSession): boolean;
+}
+
 /** Opens one recognition stream per input identity and discards results from replaced streams. */
-export function scopeStreamingSTT(provider: IStreamingSTT, options: Pick<StreamingSTTConfig, 'language' | 'providerOptions'> = {}): ScopedStreamingSTTProvider {
+export function scopeStreamingSTT(provider: IStreamingSTT, { isRetired, ...options }: ScopedStreamingSTTOptions = {}): ScopedStreamingSTTProvider {
   return {
     providerId: provider.providerId,
     get isStreaming() { return provider.isStreaming; },
     async startSession(config) {
       if (!config?.call) throw new Error('scoped recognition identity required');
       const identity = copyAudioIdentity(config.call);
-      const session = new ScopedRecognition((call) => provider.startSession({ ...options, ...config, call }), identity);
+      const session = new ScopedRecognition((call) => provider.startSession({ ...options, ...config, call }), identity, isRetired);
       await session.reset(identity);
       return session;
     },
@@ -34,11 +39,15 @@ class ScopedRecognition extends EventEmitter implements ScopedStreamingSTTSessio
   private transition = Promise.resolve();
   private closed = false;
 
-  constructor(private readonly open: (identity: AudioIdentity) => Promise<StreamingSTTSession>, private readonly initial: AudioIdentity) {
+  constructor(private readonly open: (identity: AudioIdentity) => Promise<StreamingSTTSession>, private readonly initial: AudioIdentity,
+    private readonly isRetired: (native: StreamingSTTSession) => boolean = () => false) {
     super();
   }
 
-  get inputEnded(): boolean { return this.active?.native.inputEnded === true; }
+  get inputEnded(): boolean {
+    const native = this.active?.native;
+    return !!native && (this.isRetired(native) || native.inputEnded === true);
+  }
 
   async reset(next: AudioIdentity): Promise<void> {
     const identity = copyAudioIdentity(next);
@@ -46,7 +55,7 @@ class ScopedRecognition extends EventEmitter implements ScopedStreamingSTTSessio
     const work = this.transition.then(async () => {
       if (this.closed) throw new Error('recognition closed');
       const previous = this.active;
-      if (previous && matches(previous.identity, identity) && !previous.native.inputEnded && !previous.ended) return;
+      if (previous && matches(previous.identity, identity) && !this.inputEnded && !previous.ended) return;
       this.active = undefined;
       if (previous) {
         previous.detach();
@@ -64,19 +73,19 @@ class ScopedRecognition extends EventEmitter implements ScopedStreamingSTTSessio
 
   private attach(native: StreamingSTTSession, identity: AudioIdentity): void {
     const transcript = (event: TranscriptEvent & Partial<AudioIdentity>): void => {
-      if (this.active !== entry || (event.scopeId !== undefined && event.scopeId !== identity.scopeId) ||
+      if (this.active !== entry || this.isRetired(native) || (event.scopeId !== undefined && event.scopeId !== identity.scopeId) ||
         (event.callId !== undefined && event.callId !== identity.callId) || (event.turnId !== undefined && event.turnId !== identity.turnId) ||
         (event.generation !== undefined && !sameVoiceGeneration(event.generation, identity.generation))) return;
       this.emit('transcript', { ...event, ...identity });
     };
-    const error = () => { if (this.active === entry && this.listenerCount('error')) this.emit('error', new Error('recognition failed')); };
+    const error = () => { if (this.active === entry && !this.isRetired(native) && this.listenerCount('error')) this.emit('error', new Error('recognition failed')); };
     const close = () => {
       if (this.active !== entry || entry.ended) return;
       entry.ended = true;
-      this.emit('close');
+      if (!this.isRetired(native)) this.emit('close');
     };
     const forward = new Map(['speech_start', 'speech_end', 'stt:gap'].map((name) => [name, (...args: unknown[]) => {
-      if (this.active === entry) this.emit(name, ...args);
+      if (this.active === entry && !this.isRetired(native)) this.emit(name, ...args);
     }] as const));
     const entry = { native, identity, ended: false, detach: () => {
       native.off('transcript', transcript);
@@ -99,13 +108,17 @@ class ScopedRecognition extends EventEmitter implements ScopedStreamingSTTSessio
   async pushAudioScoped(frame: ScopedAudioFrame): Promise<void> {
     await this.transition;
     const active = this.active;
-    if (!active || active.ended || !matches(frame, active.identity)) throw new Error('stale scoped audio');
+    if (!active || !matches(frame, active.identity)) throw new Error('stale scoped audio');
+    if (this.isRetired(active.native)) return;
+    if (active.ended) throw new Error('stale scoped audio');
     active.native.pushAudio(frame);
   }
 
   pushAudio(frame: AudioFrame): void {
     const active = this.active;
-    if (!active || active.ended) throw new Error('recognition unavailable');
+    if (!active) throw new Error('recognition unavailable');
+    if (this.isRetired(active.native)) return;
+    if (active.ended) throw new Error('recognition unavailable');
     active.native.pushAudio(frame);
   }
 
