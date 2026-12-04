@@ -4,7 +4,6 @@ import { EXTENSION_KIND_STREAMING_STT } from '../../../extensions/types.js';
 import { findSpeechProviderCatalogEntry } from '../../speech/providerCatalog.js';
 
 type ModuleImporter = (specifier: string) => Promise<unknown>;
-type Logger = { info: ReturnType<typeof vi.fn>; warn: ReturnType<typeof vi.fn>; error: ReturnType<typeof vi.fn> };
 
 function localRow(id = 'fixture-local') {
   const provider = { providerId: id, isStreaming: false, startSession: vi.fn() };
@@ -126,7 +125,7 @@ describe('catalogue streaming provider loader', () => {
     broken.load.mockRejectedValue(new Error('Module rejected'));
     const fallback = localRow('working-local');
     const registry = new Map([[broken.id, broken], [fallback.id, fallback]]);
-    const logger: Logger = { info: vi.fn(() => { throw new Error('Logger rejected'); }), warn: vi.fn(), error: vi.fn() };
+    const logger = { info: vi.fn(() => { throw new Error('Logger rejected'); }), warn: vi.fn(), error: vi.fn() };
     try {
       await expect(resolveStreamingProvider('whisper-chunked', { apiKey: 'fixture' }, {
         env: {}, registry, extensionManager: manager, logger,
