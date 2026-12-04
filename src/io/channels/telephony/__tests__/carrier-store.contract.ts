@@ -14,7 +14,7 @@ export function signedStatus(status: string): WebhookContext {
   return { method: 'POST', url, body, headers: { 'x-twilio-signature': createHmac('sha1', 'fixture').update(signed).digest('base64') } };
 }
 /** A carrier-profile manager whose Twilio provider sends its REST requests to `fetchImpl`, which by default answers at once without a network. */
-function carrierManager(fetchImpl: typeof fetch = vi.fn<typeof fetch>(async () => new Response('{}'))): CallManager {
+export function carrierManager(fetchImpl: typeof fetch = vi.fn<typeof fetch>(async () => new Response('{}'))): CallManager {
   const m = new CallManager({ provider: { provider: 'mock' }, eventHandling: 'carrier' });
   m.registerProvider(new TwilioVoiceProvider({ accountSid: 'account', authToken: 'fixture', protocol: 'carrier', fetchImpl }));
   return m;
