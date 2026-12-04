@@ -625,7 +625,9 @@ export class Memory {
 
           // The old directory-wide cache may belong to another Brain. Its labels establish ownership only when
           // all match this Brain's compatible vectors. Rebuild from SQL and keep the old files for other readers.
-          const vectors = (await this._ownEmbeddedTraces()).filter(({ embedding }) => embedding.length === dims);
+          const embedded = await this._ownEmbeddedTraces().catch(() => undefined);
+          if (embedded === undefined) return;
+          const vectors = embedded.filter(({ embedding }) => embedding.length === dims);
           const ownIds = new Set(vectors.map(({ id }) => id));
           if (ids.every((id) => ownIds.has(id))) await cache.rebuildFromData(vectors);
         });

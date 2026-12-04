@@ -36,7 +36,7 @@ const tmp = await Memory.createSqlite();                  // brain-<random>.sqli
 
 ## Tables
 
-A file-backed Memory Brain writes its HNSW index beside the database, scoped by database filename, Brain ID and table prefix. With the native HNSW codec available, an unprefixed Brain with no active index rebuilds its own cache when every label in the old directory-wide `brain.hnsw` points to one of its live, compatible vectors. Opens in the same process take turns loading or rebuilding each scoped file. The rebuild reads embeddings from SQL and leaves the old files in place.
+A file-backed Memory Brain writes its HNSW index beside the database, scoped by database filename, Brain ID and table prefix. With the native HNSW codec available, an unprefixed Brain with no active index rebuilds its own cache when every label in the old directory-wide `brain.hnsw` points to one of its live, compatible vectors. Opens in the same process take turns loading or rebuilding each scoped file. The rebuild reads embeddings from SQL and leaves the old files in place. If the optional scan fails, the Brain keeps the initialized sidecar available for a later rebuild.
 
 Pass `tablePrefix` to `Brain.openSqlite()`, `Brain.openPostgres()`, `Brain.openWithAdapter()`, or the corresponding `Memory` factory to place the Brain tables, archive, graphs and indexes in one namespace. For example, `agentos_brain_` gives a trace table named `agentos_brain_memory_traces`. A prefix is empty or up to 32 letters, digits and underscores starting with a letter or underscore. Names are folded to lowercase.
 
