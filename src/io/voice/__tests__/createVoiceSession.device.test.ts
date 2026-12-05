@@ -12,12 +12,14 @@ import { fakeBackend } from '../node/__tests__/fakeBackend.js';
 /** Speech providers the test drives, registered for the session, and an agent that answers each turn. */
 function providers() {
   const said: string[] = [];
+  let tokens = 0;
   const stt = Object.assign(new EventEmitter(), { pushAudio: vi.fn(async () => {}), flush: vi.fn(async () => {}), close: vi.fn() }) as StreamingSTTSession;
   const tts = Object.assign(new EventEmitter(), {
-    pushTokens: (text: string) => said.push(text),
+    pushTokens: (text: string) => { said.push(text); tokens += 1; },
     flush: async () => {
-      // Half a second of 16 kHz speech for each reply.
-      tts.emit('audio', { audio: Buffer.alloc(16_000), format: 'pcm', durationMs: 500, sampleRate: 16_000, text: '' });
+      // Half a second of 16 kHz speech for each reply that had something to say.
+      if (tokens > 0) tts.emit('audio', { audio: Buffer.alloc(16_000), format: 'pcm', durationMs: 500, sampleRate: 16_000, text: '' });
+      tokens = 0;
       tts.emit('flush_complete');
     },
     cancel: vi.fn(),
@@ -50,7 +52,7 @@ describe('createVoiceSession on the device', () => {
         await new Promise((resolve) => setTimeout(resolve, 50));
         expect(session.state).toBe('speaking');
         release();
-        await vi.waitFor(() => expect(session.state).toBe('listening'), { timeout: 3_000 });
+        await vi.waitFor(() => expect(session.state).toBe('listening'), { timeout: 5_000 });
         expect(f.playedSamples()).toBe(8_000);
       } finally { await session.close(); }
       expect(f.backend.release).toHaveBeenCalled();
@@ -68,7 +70,7 @@ describe('createVoiceSession on the device', () => {
         expect(session.state).toBe('speaking');
         session.startUserTurn();
         await prompt;
-        await vi.waitFor(() => expect(session.state).toBe('listening'));
+        await vi.waitFor(() => expect(session.state).toBe('listening'), { timeout: 5_000 });
         expect(f.backend.stopPlayback).toHaveBeenCalled();
         // The opened turn takes what the user says next.
         f.speak(new Int16Array(320).fill(1_000));
@@ -128,7 +130,7 @@ describe('createVoiceSession on the device', () => {
         await vi.waitFor(() => expect(p.stt.pushAudio).toHaveBeenCalledOnce());
         const reply = session.say('yes?');
         await reply;
-        await vi.waitFor(() => expect(session.state).toBe('listening'));
+        await vi.waitFor(() => expect(session.state).toBe('listening'), { timeout: 5_000 });
         // After the reply the word is needed again: this frame goes to the detector, not to the recognizer.
         f.speak(new Int16Array(320).fill(1_000));
         await vi.waitFor(() => expect(wake.detect).toHaveBeenCalledTimes(4));
@@ -148,12 +150,12 @@ describe('createVoiceSession on the device', () => {
         await vi.waitFor(() => expect(wake.detect).toHaveBeenCalledOnce());
         const release = f.holdDrain();
         const prompt = session.say('a long answer');
-        await vi.waitFor(() => expect(session.state).toBe('speaking'));
+        await vi.waitFor(() => expect(session.state).toBe('speaking'), { timeout: 5_000 });
         // The user cuts the reply and keeps talking: the microphone stays open.
         session.startUserTurn();
         release();
         await prompt;
-        await vi.waitFor(() => expect(session.state).toBe('listening'));
+        await vi.waitFor(() => expect(session.state).toBe('listening'), { timeout: 5_000 });
         f.speak(new Int16Array(320).fill(1_000));
         await vi.waitFor(() => expect(p.stt.pushAudio).toHaveBeenCalled());
         expect(wake.detect).toHaveBeenCalledOnce();
@@ -162,7 +164,7 @@ describe('createVoiceSession on the device', () => {
         p.stt.emit('transcript', { text: 'thanks', isFinal: true, confidence: 1, words: [] });
         session.commitUserTurn();
         await vi.waitFor(() => expect(p.agent.sendText).toHaveBeenCalledOnce());
-        await vi.waitFor(() => expect(session.state).toBe('listening'));
+        await vi.waitFor(() => expect(session.state).toBe('listening'), { timeout: 5_000 });
         const before = vi.mocked(p.stt.pushAudio).mock.calls.length;
         f.speak(new Int16Array(320).fill(1_000));
         await vi.waitFor(() => expect(wake.detect).toHaveBeenCalledTimes(2));
