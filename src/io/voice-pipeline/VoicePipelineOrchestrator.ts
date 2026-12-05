@@ -2706,10 +2706,22 @@ export class VoicePipelineOrchestrator extends EventEmitter {
     }
   }
 
-  /** Cuts the active response and waits for the cut control to reach the transport. */
+  /**
+   * Cuts the active response: one that is speaking is cancelled and the cut control reaches the transport before this
+   * resolves; one still being prepared (`processing`) is abandoned before it speaks, its agent request aborted, and the
+   * session listens again. A prompt that holds the floor (`say(text, { allowInterruptions: false })`) is left as it is
+   * while it is prepared.
+   */
   async interrupt(): Promise<void> {
     const parts = this.replyParts;
-    if (parts && this.current === 'speaking') await this._cancelReply(parts, { type: 'cancel' });
+    if (!parts) return;
+    if (this.current === 'speaking') { await this._cancelReply(parts, { type: 'cancel' }); return; }
+    if (this.current === 'processing' && this.protectedPrompt !== this._currentReply) {
+      parts.agent.abort?.();
+      this._replyEnded(parts.endpoint);
+      this.stateTo('listening');
+      this.resetWatchdog();
+    }
   }
 
   /** Drops the detector's pending turn and any pending client transcript lines. */

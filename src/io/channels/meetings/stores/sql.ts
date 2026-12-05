@@ -12,6 +12,29 @@ export const DEFAULT_TABLE_PREFIX = 'agentos_meeting';
 /** A lower-case letter then at most 37 lower-case letters, digits or underscores: `idx_<prefix>_events_id` stays within 63 bytes. */
 const TABLE_PREFIX = /^[a-z][a-z0-9_]{0,37}$/;
 
+/** The SQL dialect a set of meeting tables is made in. */
+export type MeetingSqlDialect = 'postgres' | 'sqlite';
+
+/** Refuses a dialect other than `postgres` or `sqlite`, for callers outside the type checker. */
+function checkDialect(dialect: MeetingSqlDialect): MeetingSqlDialect {
+  if (dialect !== 'postgres' && dialect !== 'sqlite') throw new Error(`A meeting store dialect is "postgres" or "sqlite"; got ${JSON.stringify(dialect)}.`);
+  return dialect;
+}
+
+/**
+ * The funding scan's condition: cleanup recorded and not complete. Postgres reads the JSON through `jsonb`, SQLite
+ * through `json_type`, which answers `false` for the JSON value the stores write when cleanup is unfinished.
+ */
+const fundingPendingCondition = (dialect: MeetingSqlDialect): string => dialect === 'postgres'
+  ? `funding_cleanup_json IS NOT NULL AND (funding_cleanup_json::jsonb->>'complete') = 'false'`
+  : `funding_cleanup_json IS NOT NULL AND json_type(funding_cleanup_json, '$.complete') = 'false'`;
+
+/** The row lock Postgres takes on a row a transaction reads before it writes. A SQLite write transaction holds the whole database, so it adds nothing. */
+const forUpdate = (dialect: MeetingSqlDialect): string => (dialect === 'postgres' ? ' FOR UPDATE' : '');
+
+/** The larger of two non-null values: `GREATEST` on Postgres, the two-argument `MAX` on SQLite. */
+const greatest = (dialect: MeetingSqlDialect): string => (dialect === 'postgres' ? 'GREATEST' : 'MAX');
+
 /** Validated names for one set of durable meeting stores. */
 export interface MeetingStoreTables {
   /** Run records, with sealed meeting URLs. */
@@ -36,11 +59,18 @@ export function meetingStoreTables(tablePrefix: string = DEFAULT_TABLE_PREFIX): 
 
 /**
  * The six tables and their indexes under one prefix. A product copies this text into its migration. It makes missing
- * tables and indexes only: tables an earlier version made take {@link meetingStoresUpgradeDdl}.
+ * tables and indexes only: Postgres tables an earlier version made take {@link meetingStoresUpgradeDdl}. The two
+ * dialects make the same tables, columns and indexes; they differ only in how the funding scan's partial index reads
+ * the cleanup JSON.
+ *
+ * @param tablePrefix - A lower-case letter followed by at most 37 lower-case letters, digits or underscores.
+ * @param dialect - `postgres` (the default) or `sqlite`.
+ * @throws Error when the prefix does not fit or the dialect is neither.
  */
-export function meetingStoresDdl(tablePrefix: string = DEFAULT_TABLE_PREFIX): string {
+export function meetingStoresDdl(tablePrefix: string = DEFAULT_TABLE_PREFIX, dialect: MeetingSqlDialect = 'postgres'): string {
   const t = meetingStoreTables(tablePrefix);
   const p = tablePrefix;
+  const funding = fundingPendingCondition(checkDialect(dialect));
   return `
 CREATE TABLE IF NOT EXISTS ${t.runs} (
   run_id TEXT PRIMARY KEY,
@@ -153,15 +183,16 @@ CREATE TABLE IF NOT EXISTS ${t.outbox} (
 CREATE INDEX IF NOT EXISTS idx_${p}_outbox_due ON ${t.outbox} (next_at) WHERE state = 'pending';
 CREATE INDEX IF NOT EXISTS idx_${p}_outbox_run ON ${t.outbox} (run_id);
 CREATE INDEX IF NOT EXISTS idx_${p}_funding_pending ON ${t.runs} (run_id)
-WHERE funding_cleanup_json IS NOT NULL AND (funding_cleanup_json::jsonb->>'complete') = 'false';
+WHERE ${funding};
 `;
 }
 
-/** Schema under {@link DEFAULT_TABLE_PREFIX}; apply it before constructing the stores. */
+/** Postgres schema under {@link DEFAULT_TABLE_PREFIX}; apply it before constructing the stores. */
 export const MEETING_STORES_DDL = meetingStoresDdl();
 
 /**
- * The upgrade that brings tables an earlier version's {@link meetingStoresDdl} made to this version's columns: one
+ * The Postgres upgrade that brings tables an earlier version's {@link meetingStoresDdl} made to this version's columns
+ * (earlier versions made Postgres tables only, so SQLite tables need none): one
  * `ALTER TABLE ... ADD COLUMN IF NOT EXISTS` for each column of the runs and run-lock tables that such tables may lack,
  * each made as the fresh schema makes it, then the partial index the funding scan reads. Applied twice, or to tables this
  * version made, it changes nothing. The stores read and write every column, so a host runs it in its migration, in one
@@ -193,12 +224,12 @@ ALTER TABLE ${t.locks} ADD COLUMN IF NOT EXISTS outbox_fenced_at BIGINT;
 ALTER TABLE ${t.outbox} ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT 'event';
 ALTER TABLE ${t.outbox} ADD COLUMN IF NOT EXISTS expires_at BIGINT;
 CREATE INDEX IF NOT EXISTS idx_${tablePrefix}_funding_pending ON ${t.runs} (run_id)
-WHERE funding_cleanup_json IS NOT NULL AND (funding_cleanup_json::jsonb->>'complete') = 'false';
+WHERE ${fundingPendingCondition('postgres')};
 `;
 }
 
 /**
- * Idempotently upgrades existing meeting stores, including the prepared-creation prerequisite. It composes
+ * Idempotently upgrades existing Postgres meeting stores, including the prepared-creation prerequisite. It composes
  * {@link meetingStoresUpgradeDdl}, then adds the funding columns and the funding scan's partial index again, each guarded
  * by `IF NOT EXISTS`, so tables an earlier version made, or tables this version made, end with the fresh schema's columns
  * and that index. A host applies it in its migration, in one transaction, before it constructs the stores.
@@ -215,25 +246,50 @@ ALTER TABLE ${t.runs} ADD COLUMN IF NOT EXISTS funding_reservation_id TEXT;
 ALTER TABLE ${t.runs} ADD COLUMN IF NOT EXISTS funding_settlement_json TEXT;
 ALTER TABLE ${t.runs} ADD COLUMN IF NOT EXISTS funding_cleanup_json TEXT;
 CREATE INDEX IF NOT EXISTS idx_${tablePrefix}_funding_pending ON ${t.runs} (run_id)
-WHERE funding_cleanup_json IS NOT NULL AND (funding_cleanup_json::jsonb->>'complete') = 'false';
+WHERE ${fundingPendingCondition('postgres')};
 `;
 }
 
 /** Connection and table names shared by all five stores for a run. */
 export interface SqlStoreOptions {
-  /** Open Postgres adapter supporting transactions, persistence and concurrent access. */
+  /**
+   * An open adapter: Postgres with transactions, persistence and concurrent access, or SQLite with transactions,
+   * persistence and file locks.
+   */
   db: StorageAdapter;
   /** Prefix of an applied {@link meetingStoresDdl} schema, or one an earlier version made that {@link meetingStoresUpgradeDdl} brought up to date. */
   tablePrefix?: string;
 }
 
-/** These stores are Postgres stores: `FOR UPDATE SKIP LOCKED`, `ON CONFLICT ... RETURNING` and the row lock an upsert takes are what they rest on. */
-function checkPostgres(db: StorageAdapter, what: string): void {
-  if (!/postgres/i.test(db.kind)) throw new Error(`${what} is a Postgres store; "${db.kind}" is not Postgres.`);
+/** The storage adapter kinds that run SQLite: better-sqlite3, sql.js, IndexedDB (sql.js), Capacitor and Electron. */
+const SQLITE_KIND = /sqlite|sqljs|indexeddb|capacitor|electron/i;
+
+/**
+ * Answers the adapter's dialect once it can hold tables several processes share. On Postgres the stores rest on row
+ * locks (`FOR UPDATE`, `SKIP LOCKED` and the lock an upsert takes) and need transactions, persistence and concurrent
+ * access. SQLite runs one write transaction at a time on a database file, which orders the same writes, so the stores
+ * need transactions, persistence and file locks there; an adapter without file locks (sql.js, IndexedDB) keeps its
+ * database inside one process and is refused. An adapter whose kind names neither engine is refused, so no other
+ * engine is given SQL written for SQLite.
+ *
+ * @param db - The adapter a store or inbox was given.
+ * @param what - The class named in the error.
+ * @throws Error when the kind names neither Postgres nor SQLite, or a capability above is missing.
+ * @internal
+ */
+export function checkMeetingAdapter(db: { readonly kind: string; readonly capabilities: ReadonlySet<string> }, what: string): MeetingSqlDialect {
   const caps = db.capabilities;
-  if (!(caps.has('transactions') && caps.has('persistence') && caps.has('concurrent'))) {
-    throw new Error(`${what} needs a store several processes share (transactions, persistence and concurrent access); "${db.kind}" lacks one.`);
+  if (/postgres/i.test(db.kind)) {
+    if (!(caps.has('transactions') && caps.has('persistence') && caps.has('concurrent'))) {
+      throw new Error(`${what} needs a store several processes share (transactions, persistence and concurrent access); "${db.kind}" lacks one.`);
+    }
+    return 'postgres';
   }
+  if (!SQLITE_KIND.test(db.kind)) throw new Error(`${what} runs on a Postgres or SQLite adapter; "${db.kind}" is neither.`);
+  if (!(caps.has('transactions') && caps.has('persistence') && caps.has('locks'))) {
+    throw new Error(`${what} needs Postgres, or SQLite on a file several processes share (transactions, persistence and file locks); "${db.kind}" lacks one.`);
+  }
+  return 'sqlite';
 }
 
 const num = (v: unknown): number | undefined => (v === null || v === undefined ? undefined : typeof v === 'number' ? v : Number(v));
@@ -272,9 +328,10 @@ export interface SqlRunStoreOptions extends SqlStoreOptions {
 /** Durable run records with sealed URLs and creation contexts, and expected-state updates under the run anchor. */
 export class SqlRunStore implements IRunStore {
   private readonly t: MeetingStoreTables;
+  private readonly dialect: MeetingSqlDialect;
   /** Checks the adapter capabilities and prefix; the caller applies the exported DDL. */
   constructor(private readonly opts: SqlRunStoreOptions) {
-    checkPostgres(opts.db, 'SqlRunStore');
+    this.dialect = checkMeetingAdapter(opts.db, 'SqlRunStore');
     this.t = meetingStoreTables(opts.tablePrefix);
   }
   /** What `util.inspect`, and so `console.log`, prints: a redacted marker, neither the box nor the database's options. */
@@ -320,11 +377,19 @@ export class SqlRunStore implements IRunStore {
         await trx.run(`INSERT INTO ${this.t.runs} (${SqlRunStore.COLUMNS}) VALUES (${marks})`, this.row(next));
       });
     } catch (err) {
-      const conflict = err as { code?: string; constraint?: string };
-      const index = `idx_${this.opts.tablePrefix ?? DEFAULT_TABLE_PREFIX}_runs_idem`;
-      if (conflict.code === '23505' && conflict.constraint === index && next.idempotencyKey !== undefined) throw new DuplicateIdempotencyKeyError(next.ownerRef, next.idempotencyKey);
+      if (next.idempotencyKey !== undefined && this.isIdempotencyConflict(err)) throw new DuplicateIdempotencyKeyError(next.ownerRef, next.idempotencyKey);
       throw err;
     }
+  }
+  /**
+   * Whether an insert failed on the owner's idempotency index. Postgres names the index in the error's `constraint`;
+   * SQLite names the index's columns in its message (`UNIQUE constraint failed: <runs>.owner_ref, <runs>.idempotency_key`).
+   */
+  private isIdempotencyConflict(err: unknown): boolean {
+    if (err === null || typeof err !== 'object') return false;
+    const conflict = err as { code?: unknown; constraint?: unknown; message?: unknown };
+    if (this.dialect === 'postgres') return conflict.code === '23505' && conflict.constraint === `idx_${this.opts.tablePrefix ?? DEFAULT_TABLE_PREFIX}_runs_idem`;
+    return typeof conflict.message === 'string' && /\bUNIQUE constraint failed\b/.test(conflict.message) && conflict.message.includes(`${this.t.runs}.idempotency_key`);
   }
   /** Reads a run, opening its URL with its run id as authenticated context, and its creation context with the run and its column. */
   async get(runId: string): Promise<MeetingRunRecord | undefined> {
@@ -350,7 +415,7 @@ export class SqlRunStore implements IRunStore {
   async updateWith(runId: string, patchFor: (current: MeetingRunRecord) => Partial<MeetingRunRecord> | undefined): Promise<MeetingRunRecord | undefined> {
     return this.opts.db.transaction(async (trx) => {
       await lockRun(trx, this.t.locks, runId);
-      const r = await trx.get<Record<string, unknown>>(`SELECT * FROM ${this.t.runs} WHERE run_id = ? FOR UPDATE`, [runId]);
+      const r = await trx.get<Record<string, unknown>>(`SELECT * FROM ${this.t.runs} WHERE run_id = ?${forUpdate(this.dialect)}`, [runId]);
       if (!r) return undefined;
       const current = this.fromRow(r);
       const patch = patchFor(structuredClone(current));
@@ -372,7 +437,7 @@ export class SqlRunStore implements IRunStore {
     const sets = SqlRunStore.COLUMNS.split(', ').map((c) => `${c} = ?`).join(', ');
     await this.opts.db.transaction(async (trx) => {
       await lockRun(trx, this.t.locks, next.runId);
-      const r = await trx.get<Record<string, unknown>>(`SELECT * FROM ${this.t.runs} WHERE run_id = ? FOR UPDATE`, [next.runId]);
+      const r = await trx.get<Record<string, unknown>>(`SELECT * FROM ${this.t.runs} WHERE run_id = ?${forUpdate(this.dialect)}`, [next.runId]);
       if (!r) return;
       assertMeetingFundingChange(this.fromRow(r), next);
       await trx.run(`UPDATE ${this.t.runs} SET ${sets} WHERE run_id = ?`, [...this.row(next), next.runId]);
@@ -396,17 +461,18 @@ export class SqlRunStore implements IRunStore {
   /** At most `limit` (1 to 64) runs whose funding cleanup is unfinished, after `afterRunId`, ordered by run id, over the funding scan's partial index. */
   async listFundingPending(limit: number, afterRunId?: string): Promise<MeetingRunRecord[]> {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 64) throw new Error('funding scan bound');
-    const rows = await this.opts.db.all<Record<string, unknown>>(`SELECT * FROM ${this.t.runs} WHERE funding_cleanup_json IS NOT NULL AND (funding_cleanup_json::jsonb->>'complete') = 'false' AND run_id > ? ORDER BY run_id LIMIT ?`, [afterRunId ?? '', limit]);
+    const rows = await this.opts.db.all<Record<string, unknown>>(`SELECT * FROM ${this.t.runs} WHERE ${fundingPendingCondition(this.dialect)} AND run_id > ? ORDER BY run_id LIMIT ?`, [afterRunId ?? '', limit]);
     return rows.map((r) => this.fromRow(r));
   }
 }
 
-/** Postgres dispatch jobs with atomic leases and holder-checked writes. */
+/** Dispatch jobs with atomic leases and holder-checked writes. */
 export class SqlJobStore implements IJobStore {
   private readonly t: MeetingStoreTables;
+  private readonly dialect: MeetingSqlDialect;
   /** Checks the adapter capabilities and prefix without creating tables. */
   constructor(private readonly opts: SqlStoreOptions) {
-    checkPostgres(opts.db, 'SqlJobStore');
+    this.dialect = checkMeetingAdapter(opts.db, 'SqlJobStore');
     this.t = meetingStoreTables(opts.tablePrefix);
   }
   private fromRow(r: Record<string, unknown>): MeetingJob {
@@ -416,14 +482,17 @@ export class SqlJobStore implements IJobStore {
   async schedule(job: { runId: string; dispatchAt: number }): Promise<void> {
     await this.opts.db.run(`INSERT INTO ${this.t.jobs} (run_id, dispatch_at) VALUES (?, ?) ON CONFLICT (run_id) DO UPDATE SET dispatch_at = EXCLUDED.dispatch_at`, [job.runId, job.dispatchAt]);
   }
-  /** One statement: the row is locked, skipped by any other taker, and leased in the same UPDATE. */
+  /**
+   * One statement: on Postgres the row is locked, skipped by any other taker, and leased in the same UPDATE; on SQLite
+   * the statement runs under the database's write lock, so a second taker reads the lease the first one wrote.
+   */
   async lease(holder: string, now: number, ttlMs: number): Promise<MeetingJob | undefined> {
     const r = await this.opts.db.get<Record<string, unknown>>(
       `UPDATE ${this.t.jobs} SET lease_holder = ?, lease_expires_at = ?
        WHERE run_id = (
          SELECT run_id FROM ${this.t.jobs}
          WHERE NOT dispatched AND NOT cancelled AND dispatch_at <= ? AND (lease_expires_at IS NULL OR lease_expires_at <= ?)
-         ORDER BY dispatch_at LIMIT 1 FOR UPDATE SKIP LOCKED
+         ORDER BY dispatch_at LIMIT 1${this.dialect === 'postgres' ? ' FOR UPDATE SKIP LOCKED' : ''}
        ) RETURNING *`,
       [holder, now + ttlMs, now, now]
     );
@@ -437,7 +506,7 @@ export class SqlJobStore implements IJobStore {
   /** Records the holder's dispatch and reports a cancellation that arrived during it. */
   async markDispatched(runId: string, holder: string, workerId: string | undefined): Promise<{ recorded: boolean; cancelled: boolean }> {
     return this.opts.db.transaction(async (trx) => {
-      const job = await trx.get<{ lease_holder: string | null; cancelled: unknown }>(`SELECT lease_holder, cancelled FROM ${this.t.jobs} WHERE run_id = ? FOR UPDATE`, [runId]);
+      const job = await trx.get<{ lease_holder: string | null; cancelled: unknown }>(`SELECT lease_holder, cancelled FROM ${this.t.jobs} WHERE run_id = ?${forUpdate(this.dialect)}`, [runId]);
       if (!job) return { recorded: false, cancelled: false };
       if (job.lease_holder !== holder) return { recorded: false, cancelled: bool(job.cancelled) };
       await trx.run(`UPDATE ${this.t.jobs} SET dispatched = TRUE, worker_id = ? WHERE run_id = ? AND lease_holder = ?`, [workerId ?? null, runId, holder]);
@@ -452,7 +521,7 @@ export class SqlJobStore implements IJobStore {
   /** Cancels a pending job or reports that the caller must leave an already dispatched bot. */
   async cancel(runId: string): Promise<'cancelled' | 'already_dispatched' | 'missing'> {
     return this.opts.db.transaction(async (trx) => {
-      const r = await trx.get<Record<string, unknown>>(`SELECT dispatched FROM ${this.t.jobs} WHERE run_id = ? FOR UPDATE`, [runId]);
+      const r = await trx.get<Record<string, unknown>>(`SELECT dispatched FROM ${this.t.jobs} WHERE run_id = ?${forUpdate(this.dialect)}`, [runId]);
       if (!r) return 'missing';
       if (bool(r.dispatched)) return 'already_dispatched';
       await trx.run(`UPDATE ${this.t.jobs} SET cancelled = TRUE WHERE run_id = ?`, [runId]);
@@ -477,9 +546,10 @@ export class SqlJobStore implements IJobStore {
 /** Durable transcript turns, allocated and written under the same anchor as the content fence. A turn's start and end are kept in whole milliseconds, rounded. */
 export class SqlTranscriptStore implements ITranscriptStore {
   private readonly t: MeetingStoreTables;
+  private readonly dialect: MeetingSqlDialect;
   /** Checks the adapter capabilities and prefix without creating tables. */
   constructor(private readonly opts: SqlStoreOptions) {
-    checkPostgres(opts.db, 'SqlTranscriptStore');
+    this.dialect = checkMeetingAdapter(opts.db, 'SqlTranscriptStore');
     this.t = meetingStoreTables(opts.tablePrefix);
   }
   /** The anchor row is locked first, so an append and a fence of one run never interleave: a fence that commits first is seen, a fence that waits sees the turn and purges it. */
@@ -488,7 +558,7 @@ export class SqlTranscriptStore implements ITranscriptStore {
       const { fencedAt } = await lockRun(trx, this.t.locks, turn.runId);
       if (fencedAt !== undefined) throw new FencedError(turn.runId);
       await trx.run(`INSERT INTO ${this.t.turns} (run_id, seq, turn_id, at, text, speaker, start_ms, end_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (run_id, seq) DO NOTHING`, [turn.runId, turn.seq, turn.turnId, turn.at, turn.text, turn.speaker ?? null, wholeMs(turn.startMs), wholeMs(turn.endMs)]);
-      await trx.run(`UPDATE ${this.t.locks} SET turn_seq = GREATEST(turn_seq, ?) WHERE run_id = ?`, [turn.seq, turn.runId]);
+      await trx.run(`UPDATE ${this.t.locks} SET turn_seq = ${greatest(this.dialect)}(turn_seq, ?) WHERE run_id = ?`, [turn.seq, turn.runId]);
     });
   }
   /** Allocates the next run sequence and stores the turn atomically, rejecting fenced runs. */
@@ -497,7 +567,7 @@ export class SqlTranscriptStore implements ITranscriptStore {
       const { fencedAt } = await lockRun(trx, this.t.locks, input.runId);
       if (fencedAt !== undefined) throw new FencedError(input.runId);
       const row = await trx.get<{ turn_seq: unknown }>(
-        `UPDATE ${this.t.locks} SET turn_seq = GREATEST(turn_seq, COALESCE((SELECT MAX(seq) FROM ${this.t.turns} WHERE run_id = ?), 0)) + 1 WHERE run_id = ? RETURNING turn_seq`,
+        `UPDATE ${this.t.locks} SET turn_seq = ${greatest(this.dialect)}(turn_seq, COALESCE((SELECT MAX(seq) FROM ${this.t.turns} WHERE run_id = ?), 0)) + 1 WHERE run_id = ? RETURNING turn_seq`,
         [input.runId, input.runId]
       );
       const seq = num(row?.turn_seq)!;
@@ -534,7 +604,7 @@ export class SqlEventStore implements IEventStore {
   private readonly t: MeetingStoreTables;
   /** Checks the adapter capabilities and prefix without creating tables. */
   constructor(private readonly opts: SqlStoreOptions) {
-    checkPostgres(opts.db, 'SqlEventStore');
+    checkMeetingAdapter(opts.db, 'SqlEventStore');
     this.t = meetingStoreTables(opts.tablePrefix);
   }
   /**
@@ -554,7 +624,7 @@ export class SqlEventStore implements IEventStore {
       const behindFence = fencedAt !== undefined && CONTENT_EVENT_TYPES.has(event.type);
       const written = await trx.get<{ seq: unknown }>(`INSERT INTO ${this.t.events} (run_id, seq, event_id, type, at, data_json, purged) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (event_id) DO NOTHING RETURNING seq`, [event.runId, seq, event.eventId, event.type, event.at, behindFence || event.data === undefined ? null : JSON.stringify(event.data), behindFence]);
       if (!written) {
-        // read committed: this statement sees the row the other append committed while the insert waited for it
+        // read committed on Postgres: this statement sees the row the other append committed while the insert waited for it
         const holder = await trx.get<{ seq: unknown }>(`SELECT seq FROM ${this.t.events} WHERE event_id = ?`, [event.eventId]);
         if (!holder) throw new Error(`SqlEventStore: event ${event.eventId} conflicted on its id and no event holds it`);
         return { inserted: false, seq: num(holder.seq)! };
@@ -587,9 +657,10 @@ export class SqlOutbox implements IOutbox {
   private readonly t: MeetingStoreTables;
   /** The sends `sendClaimed` has under way in this process, by run. */
   private readonly claims: ClaimedSends = new Map();
+  private readonly dialect: MeetingSqlDialect;
   /** Checks the adapter capabilities and prefix without creating tables. */
   constructor(private readonly opts: SqlStoreOptions) {
-    checkPostgres(opts.db, 'SqlOutbox');
+    this.dialect = checkMeetingAdapter(opts.db, 'SqlOutbox');
     this.t = meetingStoreTables(opts.tablePrefix);
   }
   private fromRow(r: Record<string, unknown>): OutboxDelivery {
@@ -615,7 +686,7 @@ export class SqlOutbox implements IOutbox {
   /** Advances retry backoff, giving up a day after the first failed attempt. A delivery no longer pending (delivered, or given up) is left as it is. */
   async markFailed(id: string, now: number): Promise<void> {
     await this.opts.db.transaction(async (trx) => {
-      const r = await trx.get<Record<string, unknown>>(`SELECT attempts, first_attempt_at, state, expires_at FROM ${this.t.outbox} WHERE id = ? FOR UPDATE`, [id]);
+      const r = await trx.get<Record<string, unknown>>(`SELECT attempts, first_attempt_at, state, expires_at FROM ${this.t.outbox} WHERE id = ?${forUpdate(this.dialect)}`, [id]);
       // a late failure report from a sender that lost the race resurrects neither a delivery the destination took nor one given up
       if (!r || r.state !== 'pending') return;
       const attempts = (num(r.attempts) ?? 0) + 1;
@@ -638,7 +709,7 @@ export class SqlOutbox implements IOutbox {
   }
   /** Moves a pending delivery's next attempt to `notBefore`, never earlier than it is, without counting an attempt. */
   async holdUntil(id: string, notBefore: number): Promise<boolean> {
-    await this.opts.db.run(`UPDATE ${this.t.outbox} SET next_at = GREATEST(next_at, ?) WHERE id = ? AND state = 'pending'`, [notBefore, id]);
+    await this.opts.db.run(`UPDATE ${this.t.outbox} SET next_at = ${greatest(this.dialect)}(next_at, ?) WHERE id = ? AND state = 'pending'`, [notBefore, id]);
     return true;
   }
   /** Ends every pending delivery of the run to the destination, their mail bodies emptied. */
@@ -701,7 +772,7 @@ export class SqlDeliveryFence implements DeliveryFence {
   private readonly t: MeetingStoreTables;
   /** Checks the adapter capabilities and prefix without creating tables. */
   constructor(private readonly opts: SqlStoreOptions) {
-    checkPostgres(opts.db, 'SqlDeliveryFence');
+    checkMeetingAdapter(opts.db, 'SqlDeliveryFence');
     this.t = meetingStoreTables(opts.tablePrefix);
   }
   /** Whether the run's deliveries are fenced. */

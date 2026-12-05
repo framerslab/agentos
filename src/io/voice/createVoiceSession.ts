@@ -113,6 +113,18 @@ async function openTransport(config: VoiceTransportConfig, options: VoiceSession
         throw error;
       }
     }
+    case 'device': {
+      const { NodeAudioDeviceTransport, loadNodeAudioBackend } = await import('./node/index.js');
+      const backend = await loadNodeAudioBackend(config.backend, options.importer);
+      const transport = new NodeAudioDeviceTransport(backend, { leadMs: config.leadMs });
+      try {
+        await transport.open();
+        return transport;
+      } catch (error) {
+        await backend.release().catch(() => {});
+        throw error;
+      }
+    }
     case 'telephony': {
       if (typeof config.authorizeStart !== 'function') throw new Error('Carrier stream authorization is required');
       const { TelephonyStreamTransport } = await import('../channels/telephony/TelephonyStreamTransport.js');
@@ -277,6 +289,12 @@ async function startVoiceSession(config: VoiceSessionConfig, replayCarrier?: () 
       commitUserTurn: () => { if (session.state === 'listening') endpoint.commit(); },
       clearUserTurn: () => pipeline.clearUserTurn(),
       setAudioEnabled: (enabled: boolean) => pipeline.setAudioEnabled(enabled),
+      startUserTurn: () => {
+        // A reply speaking or still being prepared gives way to the user's turn.
+        if (session.state === 'speaking' || session.state === 'processing') void pipeline.interrupt().catch(() => {});
+        pipeline.clearUserTurn();
+        pipeline.setAudioEnabled(true);
+      },
     });
   } catch (error) {
     if (transport.state !== 'closed' && transport.state !== 'closing') await transport.close();

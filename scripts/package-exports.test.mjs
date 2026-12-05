@@ -54,7 +54,8 @@ test('the documented voice modules import by package name', async () => {
       'loadLiveKitPublishingRtc', 'LiveKitRoomAudioSource', 'loadLiveKitRtc',
     ]],
     ['io/hearing/livekit', ['LiveKitStreamTransport', 'LiveKitTranscriptionOutput', 'LiveKitRoomAudioSource']],
-    ['io/voice-pipeline', ['VoicePipelineOrchestrator']],
+    ['io/voice-pipeline', ['VoicePipelineOrchestrator', 'scopeStreamingSTT', 'pullStreamingTTS', 'AdaptiveVadSession', 'defaultAudioEndpoint']],
+    ['io/voice-platform/adapters', ['adaptiveVadSessionAdapter', 'heuristicAudioEndpointAdapter', 'deepgramStreamingSttAdapter', 'deepgramAuraStreamingTtsAdapter']],
     ['io/voice-pipeline/browser', ['isClientTextInputMessage']],
     ['io/speech', ['SpeechRuntime']],
     ['io/channels/telephony', ['CallManager']],
@@ -190,6 +191,13 @@ test('the voice session entry resolves independently from optional transport pee
   const voice = await import('@framers/agentos/io/voice');
   assert.equal(typeof voice.createVoiceSession, 'function');
   assert.equal(typeof voice.registerVoiceProvider, 'function');
+});
+
+test('the Node device entry resolves without its optional audio peers', async () => {
+  const device = await import('@framers/agentos/io/voice/node');
+  assert.equal(typeof device.NodeAudioDeviceTransport, 'function');
+  assert.equal(typeof device.loadNodeAudioBackend, 'function');
+  await assert.rejects(device.loadNodeAudioBackend('pvrecorder', async () => { throw new Error('missing'); }), /@picovoice\/pvrecorder-node and @picovoice\/pvspeaker-node/);
 });
 
 test('the learning module resolves at its own subpath, as the emergent module does', async () => {

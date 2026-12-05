@@ -5,6 +5,9 @@
  */
 
 import { ALL_FORMATS, BlobSource, BufferSource, EncodedPacketSink, Input } from 'mediabunny';
+import { UnreadableAudioError } from './UnreadableAudioError.js';
+
+export { UnreadableAudioError } from './UnreadableAudioError.js';
 
 /** The containers and codecs a piece is copied into, and the type OpenAI's transcription reads it as. */
 export const COPY_TARGETS = {
@@ -18,14 +21,6 @@ export const COPY_TARGETS = {
 export const MAX_COPIED_PCM_BYTES_PER_SECOND = 64_000;
 
 const REFUSED = new Set(['ac3', 'eac3', 'dts']);
-
-/** Why a file cannot be cut. */
-export class UnreadableAudioError extends Error {
-  constructor(readonly reason: 'container' | 'no_audio' | 'unsupported_codec' | 'cannot_decode') {
-    super(`the recording cannot be read (${reason})`);
-    this.name = 'UnreadableAudioError';
-  }
-}
 
 /** A recording as read. */
 export interface AudioInfo {

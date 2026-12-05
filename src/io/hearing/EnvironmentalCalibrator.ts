@@ -180,6 +180,13 @@ export class EnvironmentalCalibrator extends EventEmitter {
     this.anomalyDetector = new AnomalyDetector();
   }
 
+  /** Seeds the noise floor for raw PCM streams without opening a Web Audio calibration session. */
+  public initializeForPcm(): void {
+    if (this.currentProfile || this.isDuringInitialCalibration) return;
+    this.currentProfile = this.analyzeCalibrationSamples([0.005], []);
+    this.lastProfileUpdateTimeMs = Date.now();
+  }
+
   /**
    * Performs initial environment calibration using a MediaStream.
    * Sets up a temporary Web Audio pipeline to analyze the stream.
