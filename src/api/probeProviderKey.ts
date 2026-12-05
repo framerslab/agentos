@@ -31,6 +31,7 @@ import { OpenAIProvider } from '../core/llm/providers/implementations/OpenAIProv
 import { OpenRouterProvider } from '../core/llm/providers/implementations/OpenRouterProvider.js';
 import { RequestyProvider } from '../core/llm/providers/implementations/RequestyProvider.js';
 import { MISTRAL_DEFAULT_BASE_URL } from '../core/llm/providers/implementations/MistralProvider.js';
+import { operationIdHeaderNamed, resolveOperationIdHeader } from '../core/llm/providers/implementations/operation-id.js';
 import { PROVIDER_DEFAULTS } from './runtime/provider-defaults.js';
 import { keyFingerprint } from '../core/providers/ApiKeyPool.js';
 import { DEFAULT_KEY_PROBE_TIMEOUT_MS, MAX_KEY_PROBE_TIMEOUT_MS, type KeyProbeAnswer, type KeyProbeOptions } from '../core/providers/keyProbe.js';
@@ -126,18 +127,23 @@ const NOT_A_CHAT_MODEL = /embed|whisper|tts|dall-e|image|moderation|rerank|audio
 
 /**
  * The chat model a LiteLLM probe sends its billable request to when the caller names none: from the proxy's
- * `GET /models`, the first id whose last path segment starts with `gpt-` (a proxy lists `openai/gpt-4o-mini` as often
- * as `gpt-4o-mini`), else the first id that does not name an embedding, speech, image, moderation or rerank model.
- * Undefined when the list cannot be read or holds no such id; the OpenAI-compatible probe then lists the proxy itself
- * and reports what it was answered.
+ * `GET /models`, the ids that do not name an embedding, speech, image, moderation or rerank model, and of those the
+ * first whose last path segment starts with `gpt-` (a proxy lists `openai/gpt-4o-mini` as often as `gpt-4o-mini`),
+ * else the first. Undefined when the list cannot be read or holds no such id; the OpenAI-compatible probe then lists
+ * the proxy itself and reports what it was answered. The request carries an operation id under the header
+ * `AGENTOS_OPERATION_ID_HEADER` names, as the probe's other requests do.
+ *
+ * @throws {RangeError} When `AGENTOS_OPERATION_ID_HEADER` names a header the providers refuse, before any request.
  */
-async function liteLLMChatModel(apiKey: string, baseURL: string, options: KeyProbeOptions): Promise<string | undefined> {
-  const deadline = AbortSignal.timeout(Math.min(Math.ceil(options.timeoutMs ?? DEFAULT_KEY_PROBE_TIMEOUT_MS), MAX_KEY_PROBE_TIMEOUT_MS));
+async function liteLLMChatModel(apiKey: string, baseURL: string, timeoutMs: number, signal: AbortSignal | undefined): Promise<string | undefined> {
+  // Resolved before the request and outside the catch below: a refused name is the host's error, not the key's.
+  const operationHeader = resolveOperationIdHeader(undefined);
+  const deadline = AbortSignal.timeout(timeoutMs);
   try {
     const response = await fetch(`${baseURL}/models`, {
       method: 'GET',
-      headers: { Authorization: `Bearer ${apiKey}` },
-      signal: options.signal ? AbortSignal.any([deadline, options.signal]) : deadline,
+      headers: { Authorization: `Bearer ${apiKey}`, ...operationIdHeaderNamed(operationHeader) },
+      signal: signal ? AbortSignal.any([deadline, signal]) : deadline,
     });
     if (!response.ok) {
       await response.body?.cancel().catch(() => undefined);
@@ -147,17 +153,25 @@ async function liteLLMChatModel(apiKey: string, baseURL: string, options: KeyPro
     const ids = Array.isArray(listed)
       ? listed.map((entry: unknown) => (entry as { id?: unknown } | null)?.id).filter((id): id is string => typeof id === 'string' && id !== '')
       : [];
-    return ids.find((id) => /^gpt-/i.test(id.slice(id.lastIndexOf('/') + 1))) ?? ids.find((id) => !NOT_A_CHAT_MODEL.test(id));
+    const chat = ids.filter((id) => !NOT_A_CHAT_MODEL.test(id));
+    return chat.find((id) => /^gpt-/i.test(id.slice(id.lastIndexOf('/') + 1))) ?? chat[0];
   } catch {
     return undefined;
   }
 }
 
-/** LiteLLM's probe: the OpenAI-compatible probe at the proxy, on the caller's model or the chat model the proxy lists. */
+/**
+ * LiteLLM's probe: the OpenAI-compatible probe at the proxy, on the caller's model or the chat model the proxy lists.
+ * Reading the catalog and the probe share one timeout: the probe waits only for what the catalog read left of it.
+ */
 async function liteLLMProbe(apiKey: string, options: KeyProbeOptions): Promise<KeyProbeAnswer> {
   const baseURL = options.baseURL ?? LITELLM_DEFAULT_BASE_URL;
-  const model = options.model ?? (await liteLLMChatModel(apiKey, baseURL, options));
-  return new OpenAIProvider().probeApiKey(apiKey, { ...options, baseURL, ...(model ? { model } : {}) });
+  const timeoutMs = Math.min(Math.ceil(options.timeoutMs ?? DEFAULT_KEY_PROBE_TIMEOUT_MS), MAX_KEY_PROBE_TIMEOUT_MS);
+  if (options.model) return new OpenAIProvider().probeApiKey(apiKey, { ...options, baseURL, timeoutMs });
+  const startedAt = Date.now();
+  const model = await liteLLMChatModel(apiKey, baseURL, timeoutMs, options.signal);
+  const remaining = Math.max(1, timeoutMs - (Date.now() - startedAt));
+  return new OpenAIProvider().probeApiKey(apiKey, { ...options, baseURL, timeoutMs: remaining, ...(model ? { model } : {}) });
 }
 
 /** One probe, by provider: a fresh provider instance, so no pool, configuration or environment key takes part. */

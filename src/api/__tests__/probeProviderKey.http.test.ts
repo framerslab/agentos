@@ -697,6 +697,42 @@ describe('probeProviderKey on the OpenAI-compatible providers', () => {
     expect(result).toMatchObject({ state: 'ok', model: 'anthropic/claude-haiku-5-5' });
   });
 
+  it('passes over image and speech models a proxy lists before its GPT chat model', async () => {
+    routes['GET /v1/models'] = () =>
+      json({ object: 'list', data: [{ id: 'openai/gpt-image-2.5-flare' }, { id: 'gpt-4o-mini-tts' }, { id: 'openai/gpt-4o-mini' }] });
+    routes['POST /v1/chat/completions'] = () => json({ id: 'chatcmpl-1', choices: [] });
+
+    const result = await api.probeProviderKey({ provider: 'litellm', apiKey: KEY, baseUrl: `${origin}/v1` });
+
+    expect(jsonOf(received[1])).toEqual({ model: 'openai/gpt-4o-mini', max_tokens: 1, messages: PING });
+    expect(result.state).toBe('ok');
+  });
+
+  it("carries the operation id header on the LiteLLM catalog read, and refuses a header name the providers refuse before any request", async () => {
+    vi.stubEnv('AGENTOS_OPERATION_ID_HEADER', 'X-Operation-Id');
+    routes['GET /v1/models'] = () => json({ object: 'list', data: [{ id: 'gpt-4o-mini' }] });
+    routes['POST /v1/chat/completions'] = () => json({ id: 'chatcmpl-1', choices: [] });
+
+    await api.probeProviderKey({ provider: 'litellm', apiKey: KEY, baseUrl: `${origin}/v1` });
+
+    expect(received.map((r) => typeof r.headers['x-operation-id'])).toEqual(['string', 'string']);
+
+    received.length = 0;
+    vi.stubEnv('AGENTOS_OPERATION_ID_HEADER', 'Authorization');
+    expect(await rejectionOf(api.probeProviderKey({ provider: 'litellm', apiKey: KEY, baseUrl: `${origin}/v1` }))).toBeInstanceOf(RangeError);
+    expect(received).toHaveLength(0);
+  });
+
+  it('keeps a LiteLLM probe within one timeout across the catalog read and the billable request', async () => {
+    routes['GET /v1/models'] = () => ({ ...json({ object: 'list', data: [{ id: 'gpt-4o-mini' }] }), delayMs: 250 });
+    routes['POST /v1/chat/completions'] = () => ({ ...json({ id: 'chatcmpl-1', choices: [] }), delayMs: 300 });
+
+    const result = await api.probeProviderKey({ provider: 'litellm', apiKey: KEY, baseUrl: `${origin}/v1`, timeoutMs: 400 });
+
+    // 250 ms of the 400 went to the catalog: the completion, answered at 300 ms, comes after the timeout.
+    expect(result).toMatchObject({ state: 'unknown', detail: 'no answer within 400 ms' });
+  });
+
   it('reads a LiteLLM key the proxy refuses as invalid', async () => {
     routes['GET /v1/models'] = () => json({ error: { message: 'Authentication Error, Invalid proxy server token passed.' } }, 401);
 

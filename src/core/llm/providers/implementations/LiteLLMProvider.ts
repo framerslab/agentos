@@ -188,8 +188,9 @@ export class LiteLLMProvider implements IProvider {
         });
         if (!response.ok) continue;
         const body = (await response.json()) as { data?: unknown };
-        // An answer whose catalog is not a list of models counts as no answer, and the next key is tried.
-        const listed = body?.data ?? [];
+        // An answer whose catalog is not a list of models (missing, null or another shape) counts as no answer, and
+        // the next key is tried; an empty list is a catalog.
+        const listed = body?.data;
         if (!Array.isArray(listed)) continue;
         models = listed
           .filter((m): m is { id: string } => typeof (m as { id?: unknown })?.id === 'string')

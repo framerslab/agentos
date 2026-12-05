@@ -213,6 +213,12 @@ describe('LiteLLMProvider', () => {
       await provider.initialize({ apiKey: 'sk-first,sk-second' });
       expect((await provider.listAvailableModels()).map((m) => m.modelId)).toEqual(['gpt-4o-mini']);
 
+      // A 200 with no catalog at all, or a null one, is no answer either.
+      for (const body of [{}, { data: null }]) {
+        mockFetch.mockImplementationOnce(async () => ({ ok: true, json: async () => body }) as never);
+        expect((await provider.listAvailableModels()).map((m) => m.modelId)).toEqual(['gpt-4o-mini']);
+      }
+
       await provider.initialize({ apiKey: 'sk-first' });
       await expect(provider.listAvailableModels()).resolves.toEqual([]);
       await expect(provider.getModelInfo('gpt-4o-mini')).resolves.toBeUndefined();
