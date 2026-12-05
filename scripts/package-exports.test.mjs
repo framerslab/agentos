@@ -193,6 +193,19 @@ test('the voice session entry resolves independently from optional transport pee
   assert.equal(typeof voice.registerVoiceProvider, 'function');
 });
 
+test('the telephony testing entry resolves without the test runner', async () => {
+  const testing = await import('@framers/agentos/io/channels/telephony/testing');
+  assert.equal(typeof testing.createFakeCall, 'function');
+  assert.equal(typeof testing.FakeCarrierSocket, 'function');
+  assert.equal(typeof testing.MockVoiceProvider, 'function');
+  const socket = new testing.FakeCarrierSocket('plivo');
+  const frames = [];
+  socket.on('message', (frame) => frames.push(JSON.parse(frame)));
+  socket.start();
+  assert.equal(frames[0].event, 'start');
+  assert.equal(frames[0].start.mediaFormat.encoding, 'audio/x-mulaw');
+});
+
 test('the IVR entry resolves and matches a menu offline', async () => {
   const ivr = await import('@framers/agentos/io/ivr');
   const matcher = ivr.createIvrMatcher({ support: { digits: '2', keywords: ['help'] } });

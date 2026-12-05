@@ -265,6 +265,19 @@ export interface GMIModelCallContext {
 }
 
 /**
+ * What a host's `beforeModelCall` adds to one attempt's prompt after the prompt is built, as text the GMI can count
+ * before it builds that prompt (`GMIBaseConfig.modelCallAdditions`).
+ *
+ * @internal
+ */
+export interface GMIModelCallAdditions {
+  /** Texts the hook writes into the prompt's system text, each joined to it with a blank line. */
+  systemTexts?: readonly string[];
+  /** Texts the hook inserts as messages of their own, one message a text. */
+  messageTexts?: readonly string[];
+}
+
+/**
  * Base configuration required to initialize a GMI instance.
  * @interface GMIBaseConfig
  */
@@ -308,6 +321,20 @@ export interface GMIBaseConfig {
    * prompt is sent. `agent({ runtime: 'gmi' })` routes `onBeforeGeneration` here.
    */
   beforeModelCall?: (context: GMIModelCallContext) => Promise<ChatMessage[] | void> | ChatMessage[] | void;
+  /**
+   * What `beforeModelCall` will add to an attempt's prompt, asked before that prompt is built. The GMI asks it for a
+   * later model call of a turn (after a tool round or a repair) that sizes a memory block, counts the texts with the
+   * prompt engine's estimate (a system text with the blank line that joins it, a message with a message's overhead)
+   * and adds the count to what the request carries beside its prompt: the block is sized, and the earlier history
+   * and the other retrieved context reduced, with those tokens taken off the model's context. A turn's first model
+   * call asks nothing and is sized as before. A function that throws, or returns nothing, reserves nothing.
+   * `agent({ runtime: 'gmi' })` answers with the texts its own hook adds: the chain-of-thought instruction of a call
+   * that offers tools, an agent response schema's instruction, and a `memoryProvider`'s recall message. What a host's
+   * `onBeforeGeneration` adds cannot be known in advance and is never counted.
+   *
+   * @internal
+   */
+  modelCallAdditions?: (context: Omit<GMIModelCallContext, 'messages'>) => GMIModelCallAdditions | undefined | void;
   /**
    * How long `shutdown()` waits, in milliseconds, for the turns it stopped to
    * end before it closes the GMI's memories anyway. Defaults to `8000`.

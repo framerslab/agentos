@@ -73,6 +73,14 @@ export interface PlayTtsInput {
   text: string;
   /** TTS voice name/ID. */
   voice?: string;
+  /** The prompt's language (BCP-47, `es-MX`); the carrier's default (`en-US`) when omitted. */
+  language?: string;
+  /**
+   * Twilio: the URL whose TwiML the call continues with after the prompt (a `<Redirect>`). Without it, a call the
+   * provider dialled in conversation mode continues at its answer URL, which starts its stream again; any other call
+   * ends when the prompt's TwiML runs out. Telnyx and Plivo speak over the running call and ignore it.
+   */
+  continuationUrl?: string;
 }
 
 /** A call the carrier reports answered, as {@link IVoiceCallProvider.onCallAnswered} receives it. */
@@ -101,6 +109,12 @@ export interface AnswerCallInput {
   mediaStreamUrl?: string;
   /** Host-issued stream credential, as for {@link InitiateCallInput.mediaStreamToken}. */
   mediaStreamToken?: string;
+}
+
+/** An inbound call to refuse, as {@link IVoiceCallProvider.rejectCall} receives it. */
+export interface RejectCallInput {
+  /** Provider-assigned call ID of the inbound call. */
+  providerCallId: string;
 }
 
 /** Parameters for starting STT listening on a call. */
@@ -206,9 +220,27 @@ export interface IVoiceCallProvider {
   answerCall?(input: AnswerCallInput): Promise<void>;
 
   /**
-   * Play TTS audio into an active call (non-streaming).
+   * The document an XML carrier's answer route returns to admit an inbound call (Twilio TwiML, Plivo XML): the media
+   * stream for `input.mediaStreamUrl`, or `undefined` when there is none and the host writes its own document.
+   * `CallManager` puts it in the inbound decision.
+   */
+  inboundAnswerXml?(input: AnswerCallInput): string | undefined;
+
+  /** The document an XML carrier's answer route returns to refuse an inbound call. */
+  inboundRejectXml?(): string;
+
+  /**
+   * Refuse an inbound call by command, for a carrier that answers by command (Telnyx Call Control `reject`).
+   * `CallManager` calls it for a caller the inbound policy refuses and waits for it; a rejection reaches the host.
+   */
+  rejectCall?(input: RejectCallInput): Promise<void>;
+
+  /**
+   * Play TTS audio into an active call (non-streaming), in `input.language` when given.
    * Used by providers that support in-call TTS via their API
-   * (e.g., Twilio's <Say> verb, Telnyx speak command).
+   * (e.g., Twilio's <Say> verb, Telnyx speak command). Rejects when the carrier refuses the request.
+   * On a call whose media stream carries the conversation, speak through the voice session instead: Twilio's
+   * prompt replaces the call's running TwiML (see {@link PlayTtsInput.continuationUrl}).
    */
   playTts?(input: PlayTtsInput): Promise<void>;
 

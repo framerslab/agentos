@@ -10,6 +10,7 @@
  * | Initiate call  | POST   | `/v2/calls`                              | JSON        |
  * | Hangup call    | POST   | `/v2/calls/{id}/actions/hangup`          | JSON        |
  * | Answer call    | POST   | `/v2/calls/{id}/actions/answer`          | JSON        |
+ * | Reject call    | POST   | `/v2/calls/{id}/actions/reject`          | JSON        |
  * | Play TTS       | POST   | `/v2/calls/{id}/actions/speak`           | JSON        |
  *
  * All requests use Bearer token authentication: `Authorization: Bearer {apiKey}`.
@@ -59,7 +60,7 @@
  *
  * | Telnyx `event_type`              | `hangup_cause`            | Normalised `kind`    |
  * |----------------------------------|---------------------------|----------------------|
- * | `call.initiated`                 | --                        | `call-ringing`       |
+ * | `call.initiated`                 | --                        | `call-ringing`; `call-incoming` with `direction: incoming` |
  * | `call.answered`                  | --                        | `call-answered`      |
  * | `call.hangup`                    | `normal_clearing`         | `call-hangup-user`   |
  * | `call.hangup`                    | `user_busy`               | `call-hangup-user`   |
@@ -88,6 +89,7 @@ import type {
   HangupCallInput,
   CallAnsweredInput,
   AnswerCallInput,
+  RejectCallInput,
   PlayTtsInput,
 } from '../IVoiceCallProvider.js';
 
@@ -184,6 +186,12 @@ interface TelnyxWebhookPayload {
       digit?: string;
       /** AMD result: `'machine'` or `'human'`. */
       result?: string;
+      /** `incoming` for a call to the host's number, `outgoing` for a call it placed (`call.initiated`). */
+      direction?: string;
+      /** The caller (`call.initiated`). */
+      from?: string;
+      /** The number called (`call.initiated`). */
+      to?: string;
       /** The base64 state a command on the call set (`client_state`). */
       client_state?: string;
       /** How a `speak` ended: `completed`, `call_hangup` or `cancelled_amd`. */
@@ -471,7 +479,12 @@ export class TelnyxVoiceProvider implements IVoiceCallProvider {
 
     switch (event_type) {
       case 'call.initiated':
-        events.push({ ...base(), kind: 'call-ringing' });
+        // A call to the host's number is parked until the host answers or rejects it.
+        if (payload.direction === 'incoming') {
+          events.push({ ...base(), kind: 'call-incoming', direction: 'inbound', from: typeof payload.from === 'string' ? payload.from : '', to: typeof payload.to === 'string' ? payload.to : '' });
+        } else {
+          events.push({ ...base(), kind: 'call-ringing' });
+        }
         break;
 
       case 'call.answered':
@@ -601,6 +614,31 @@ export class TelnyxVoiceProvider implements IVoiceCallProvider {
   }
 
   /**
+   * Refuse an inbound call. `CallManager` calls it for a caller the inbound
+   * policy refuses.
+   *
+   * In the carrier profile it POSTs to `/v2/calls/{id}/actions/reject` with
+   * `cause: CALL_REJECTED` (the caller receives SIP 603 Decline) and a
+   * `command_id`, so Telnyx ignores the command if it is sent again for that
+   * call. The legacy profile sends nothing: its host refuses the call.
+   *
+   * @param input - The inbound call.
+   * @throws When Telnyx answers the command with a status outside 2xx.
+   */
+  async rejectCall(input: RejectCallInput): Promise<void> {
+    if (this.config.protocol !== 'carrier') return;
+    const response = await this.fetch(`${this.baseUrl}/calls/${telnyxPathSegment(input.providerCallId)}/actions/reject`, {
+      method: 'POST',
+      headers: {
+        Authorization: this.authHeader,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ cause: 'CALL_REJECTED', command_id: 'agentos:reject' }),
+    });
+    if (!response.ok) throw new Error(`Telnyx reject failed: ${response.status}`);
+  }
+
+  /**
    * Hang up an active call via the Telnyx Call Control hangup action.
    *
    * POSTs an empty JSON body to `/v2/calls/{call_control_id}/actions/hangup`.
@@ -666,14 +704,16 @@ export class TelnyxVoiceProvider implements IVoiceCallProvider {
    * Speak text into a live call using Telnyx's text-to-speech speak action.
    *
    * POSTs a JSON body to `/v2/calls/{id}/actions/speak` with the text
-   * `payload`, `voice` (default `'female'`), and `language` (default `'en-US'`).
+   * `payload`, `voice` (default `'female'`), and `language` (`input.language`,
+   * default `'en-US'`). The prompt plays over the running call.
    *
-   * @param input - TTS parameters (text, optional voice, call ID).
+   * @param input - TTS parameters (text, optional voice and language, call ID).
+   * @throws When Telnyx answers the command with a status outside 2xx, in either profile.
    */
   async playTts(input: PlayTtsInput): Promise<void> {
     const url = `${this.baseUrl}/calls/${input.providerCallId}/actions/speak`;
 
-    await this.fetch(url, {
+    const response = await this.fetch(url, {
       method: 'POST',
       headers: {
         Authorization: this.authHeader,
@@ -682,8 +722,9 @@ export class TelnyxVoiceProvider implements IVoiceCallProvider {
       body: JSON.stringify({
         payload: input.text,
         voice: input.voice ?? 'female',
-        language: 'en-US',
+        language: input.language ?? 'en-US',
       }),
     });
+    if (!response.ok) throw new Error(`Telnyx speak failed: ${response.status}`);
   }
 }

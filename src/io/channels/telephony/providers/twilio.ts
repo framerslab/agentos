@@ -35,7 +35,7 @@
  *
  * | Twilio `CallStatus` | Normalised `kind`    |
  * |---------------------|----------------------|
- * | `ringing`           | `call-ringing`       |
+ * | `ringing`           | `call-ringing`, or `call-incoming` with `Direction=inbound` |
  * | `in-progress`       | `call-answered`      |
  * | `completed`         | `call-completed`     |
  * | `failed`            | `call-failed`        |
@@ -56,6 +56,7 @@ import type {
   InitiateCallInput,
   InitiateCallResult,
   HangupCallInput,
+  AnswerCallInput,
   PlayTtsInput,
 } from '../IVoiceCallProvider.js';
 
@@ -69,6 +70,7 @@ import type {
 import { stableCarrierEvents, callbackOccurrence } from '../CarrierEventIdentity.js';
 import { isGatherCallback, normalizeGatherInput } from '../gatherResult.js';
 import { escapeXml } from '../telephony-audio.js';
+import { twilioConversationTwiml, twilioRejectTwiml } from '../twiml.js';
 
 // ============================================================================
 // Config
@@ -111,8 +113,11 @@ function signaturesMatch(expected: string, received: string): boolean {
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
+/** How many conversation calls' answer URLs a provider remembers for prompts that continue the call. */
+const MAX_REMEMBERED_ANSWER_URLS = 4096;
+
 /** The form fields that decide which call event a webhook produces and, in carrier mode, its occurrence. */
-const TWILIO_EVENT_FIELDS = ['CallSid', 'CallStatus', 'Digits', 'SpeechResult', 'Confidence', 'SequenceNumber', 'Timestamp'];
+const TWILIO_EVENT_FIELDS = ['CallSid', 'CallStatus', 'Digits', 'SpeechResult', 'Confidence', 'SequenceNumber', 'Timestamp', 'Direction', 'From', 'To'];
 
 /**
  * A form field's value when it has exactly one. The signed string sorts a
@@ -208,6 +213,9 @@ export class TwilioVoiceProvider implements IVoiceCallProvider {
   /** HTTP fetch implementation (injectable for testing). */
   private readonly fetch: typeof fetch;
 
+  /** The answer URL of each conversation call this provider dialled, where a prompt continues the call. */
+  private readonly answerUrls = new Map<string, string>();
+
   /**
    * @param config - Twilio credentials and optional overrides.
    */
@@ -292,7 +300,10 @@ export class TwilioVoiceProvider implements IVoiceCallProvider {
    *
    * Twilio sends webhooks with a form-encoded body containing `CallSid`,
    * `CallStatus` and the `Digits` or `SpeechResult` from a gather. A
-   * single gathered key also produces a separate `call-dtmf`.
+   * single gathered key also produces a separate `call-dtmf`. The voice
+   * request for a call coming in to the host's number (`Direction=inbound`,
+   * `CallStatus=ringing`, no gathered input) produces `call-incoming` with the
+   * request's `From` and `To` instead of `call-ringing`.
    *
    * In carrier mode a request other than POST yields no events (Twilio signs
    * a GET by its URL alone, so a body there carries nothing Twilio signed),
@@ -323,11 +334,18 @@ export class TwilioVoiceProvider implements IVoiceCallProvider {
     });
 
     // Map Twilio CallStatus values to normalized event kinds.
+    const gathered = Boolean(callSid) && (digits !== undefined || speech !== undefined || isGatherCallback(ctx.url));
+    // A call that ended needs no continuation.
+    if (['completed', 'failed', 'busy', 'no-answer', 'canceled'].includes(callStatus)) this.answerUrls.delete(callSid);
+    const inbound = singleTwilioField(params, 'Direction') === 'inbound' && !gathered;
+    const incoming = (): NormalizedCallEvent => ({ ...base(), kind: 'call-incoming', direction: 'inbound', from: singleTwilioField(params, 'From') ?? '', to: singleTwilioField(params, 'To') ?? '' });
     switch (callStatus) {
       case 'ringing':
-        events.push({ ...base(), kind: 'call-ringing' });
+        events.push(inbound ? incoming() : { ...base(), kind: 'call-ringing' });
         break;
       case 'in-progress':
+        // An inbound call's answer URL requested again (a prompt's continuation) is answered with the stream again.
+        if (inbound) events.push(incoming());
         events.push({ ...base(), kind: 'call-answered' });
         break;
       case 'completed':
@@ -353,7 +371,7 @@ export class TwilioVoiceProvider implements IVoiceCallProvider {
         break;
     }
 
-    if (callSid && (digits !== undefined || speech !== undefined || isGatherCallback(ctx.url))) {
+    if (gathered) {
       const result = normalizeGatherInput(digits, speech, singleTwilioField(params, 'Confidence'));
       if (result.digits?.length === 1) events.push({ ...base(), kind: 'call-dtmf', digit: result.digits });
       events.push({ ...base(), kind: 'call-gather-result', ...result });
@@ -409,6 +427,11 @@ export class TwilioVoiceProvider implements IVoiceCallProvider {
     }
 
     const data = (await response.json()) as { sid: string };
+    if (input.mode === 'conversation') {
+      this.answerUrls.set(data.sid, input.webhookUrl);
+      // Calls the far side ended are never hung up here: keep the newest few thousand.
+      if (this.answerUrls.size > MAX_REMEMBERED_ANSWER_URLS) this.answerUrls.delete(this.answerUrls.keys().next().value!);
+    }
     return { providerCallId: data.sid, success: true };
   }
 
@@ -433,14 +456,44 @@ export class TwilioVoiceProvider implements IVoiceCallProvider {
       body: 'Status=completed',
     });
     if (!response.ok) throw new Error(`Twilio hangup failed: ${response.status}`);
+    this.answerUrls.delete(input.providerCallId);
   }
 
-  /** Speaks text using escaped TwiML; raw interpolation is an explicit compatibility option. */
+  /**
+   * The TwiML an answer route returns to admit an inbound call: `<Connect><Stream>` to the media stream URL, with the
+   * stream token as a custom parameter in the carrier profile and in the URL's query in the legacy profile. Without a
+   * media stream URL there is nothing to connect, and the host writes its own TwiML.
+   *
+   * @param input - The admitted call and its media stream URL.
+   * @returns The TwiML, or `undefined` without a media stream URL.
+   * @throws In the carrier profile, when the URL is not `wss:` or carries a query.
+   */
+  inboundAnswerXml(input: AnswerCallInput): string | undefined {
+    if (!input.mediaStreamUrl) return undefined;
+    return twilioConversationTwiml(input.mediaStreamUrl, input.mediaStreamToken, { protocol: this.config.protocol === 'carrier' ? 'carrier' : 'legacy' });
+  }
+
+  /** The TwiML an answer route returns to refuse an inbound call: `<Reject/>`. */
+  inboundRejectXml(): string {
+    return twilioRejectTwiml();
+  }
+
+  /**
+   * Speaks text by updating the live call with `<Say>` TwiML, escaped (raw interpolation is an explicit compatibility
+   * option), with `language` when given. The TwiML replaces the call's running TwiML, a `<Connect><Stream>` included,
+   * so a `<Redirect>` after the `<Say>` continues the call: to `continuationUrl`, else, for a conversation call this
+   * provider dialled, to its answer URL, which starts its stream again. Any other call ends when the TwiML runs out.
+   *
+   * @throws When Twilio answers with a status outside 2xx.
+   */
   async playTts(input: PlayTtsInput): Promise<void> {
     const url = `${this.baseUrl}/Accounts/${this.config.accountSid}/Calls/${encodeURIComponent(input.providerCallId)}.json`;
     const encode = this.config.speechXml === 'legacy-raw' ? (value: string): string => value : escapeXml;
     const voice = input.voice ? ` voice="${encode(input.voice)}"` : '';
-    const twiml = `<Response><Say${voice}>${encode(input.text)}</Say></Response>`;
+    const language = input.language ? ` language="${escapeXml(input.language)}"` : '';
+    const continuation = input.continuationUrl ?? this.answerUrls.get(input.providerCallId);
+    const redirect = continuation ? `<Redirect method="POST">${escapeXml(continuation)}</Redirect>` : '';
+    const twiml = `<Response><Say${voice}${language}>${encode(input.text)}</Say>${redirect}</Response>`;
     const response = await this.fetch(url, { method: 'POST', headers: { Authorization: this.authHeader, 'Content-Type': 'application/x-www-form-urlencoded' }, body: `Twiml=${encodeURIComponent(twiml)}` });
     if (!response.ok) throw new Error(`Twilio speech failed: ${response.status}`);
   }

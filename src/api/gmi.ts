@@ -988,6 +988,28 @@ export function gmi(opts: GmiOptions): GmiHandle {
     const s = await shared.get();
     const step = { index: 0 };
     let turn: GmiTurnContext = { prompt: undefined, memoryContext: undefined };
+    // What this runtime's own hook (`beforeModelCall` below) adds to one model call's prompt after the GMI builds it,
+    // read from the same conditions by the hook, which adds it, and by `modelCallAdditions`, which names it to the GMI
+    // so a later call's memory block is sized with it counted: the tools the call offers (none on a structured send's
+    // calls or a repair; on a seat's turn only the ones its tool names allow), the chain-of-thought instruction where
+    // it offers any, an agent response schema's instruction, and the memoryProvider's recall message.
+    const builtInAdditions = (call: { schemaRepairPrompt?: string }): {
+      offered: ITool[];
+      schemaInstruction: string | undefined;
+      chainOfThought: string | undefined;
+      memoryContext: string | undefined;
+    } => {
+      const names = turn.toolNames;
+      const offered = turn.structured || call.schemaRepairPrompt !== undefined
+        ? []
+        : names ? tools.filter((tool) => names.has(tool.name)) : tools;
+      return {
+        offered,
+        schemaInstruction: turn.schemaInstruction || undefined,
+        chainOfThought: chainOfThought && offered.length > 0 ? chainOfThought : undefined,
+        memoryContext: turn.memoryContext || undefined,
+      };
+    };
     const instance = new GMI(id);
     const config: GMIBaseConfig = {
       workingMemory: new InMemoryWorkingMemory(),
@@ -1093,21 +1115,19 @@ export function gmi(opts: GmiOptions): GmiHandle {
           });
           changed = true;
         }
-        if (turn.schemaInstruction) {
-          messages = withLeadingSystemText(messages, turn.schemaInstruction);
+        const additions = builtInAdditions(ctx);
+        if (additions.schemaInstruction) {
+          messages = withLeadingSystemText(messages, additions.schemaInstruction);
           changed = true;
         }
         // The tools the call offers: none on a structured send's calls, and on
         // a seat's turn only the tools its tool names allow.
-        const names = turn.toolNames;
-        const offered = turn.structured || ctx.schemaRepairPrompt !== undefined
-          ? []
-          : names ? tools.filter((tool) => names.has(tool.name)) : tools;
+        const offered = additions.offered;
         // A call that offers no tool gets no chain-of-thought instruction, as
         // agent() sends none with a structured send's calls; every call that
         // offers tools gets it first in its system prompt.
-        if (chainOfThought && offered.length > 0) {
-          messages = withLeadingSystemText(messages, chainOfThought);
+        if (additions.chainOfThought) {
+          messages = withLeadingSystemText(messages, additions.chainOfThought);
           changed = true;
         }
         if (turn.memoryContext) {
@@ -1160,6 +1180,15 @@ export function gmi(opts: GmiOptions): GmiHandle {
         }
         turn.onRecallPrompt?.(messages);
         return changed ? messages : undefined;
+      },
+      // What the hook above adds, named before the prompt is built: the GMI reserves it on a later call of a turn that
+      // sizes a memory block. onBeforeGeneration's own changes cannot be known in advance and are not named.
+      modelCallAdditions: (call) => {
+        const additions = builtInAdditions(call);
+        return {
+          systemTexts: [additions.schemaInstruction, additions.chainOfThought].filter((text): text is string => Boolean(text)),
+          messageTexts: additions.memoryContext ? [additions.memoryContext] : [],
+        };
       },
     };
     await instance.initialize(persona, config);

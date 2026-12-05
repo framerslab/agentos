@@ -39,7 +39,7 @@ import {
   UICommand, // Assuming UICommand is used internally if GMI constructs them
   // AudioOutputConfig, ImageOutputConfig are part of GMIOutput
 } from './IGMI';
-import type { GMIToolCallGate, GMIToolCallGateContext, GMIToolCallRefusal, GMIToolResultOptions, StepFinishedChunkPayload, ToolResultChunkPayload } from './IGMI';
+import type { GMIModelCallContext, GMIToolCallGate, GMIToolCallGateContext, GMIToolCallRefusal, GMIToolResultOptions, StepFinishedChunkPayload, ToolResultChunkPayload } from './IGMI';
 import { refusedToolCallResult } from './toolCallGate';
 import {
   IPersonaDefinition,
@@ -50,7 +50,7 @@ import { applyTraitOverlay, droppedTraitPatchWarning, PERSONALITY_PROMPT_PRIORIT
 import type { GuardedMemoryWrite, ILearnerSession, ToolLearningContext, TurnScopes } from '../learning/types.js';
 import { explicitTurnUserOf, isTurnScopes, toolLearningContextFor } from '../learning/toolContext.js';
 import { IWorkingMemory } from './memory/IWorkingMemory';
-import { IPromptEngine, PromptExecutionContext, PromptComponents, PromptEngineResult, ModelTargetInfo, type PromptHistoryOmission } from '../../core/llm/IPromptEngine';
+import { IPromptEngine, PromptExecutionContext, PromptComponents, PromptEngineResult, ModelTargetInfo, PROMPT_MESSAGE_OVERHEAD_TOKENS, type PromptHistoryOmission } from '../../core/llm/IPromptEngine';
 import { IRetrievalAugmentor, RagRetrievalOptions, RagDocumentInput, RagIngestionOptions, RagMemoryCategory } from '../rag/IRetrievalAugmentor';
 
 import { ChatMessage, IProvider, MessageContentPart, ModelCompletionOptions, ModelCompletionResponse, ModelUsage, ThinkingBlock } from '../../core/llm/providers/IProvider';
@@ -1293,6 +1293,41 @@ export class GMI implements IGMI {
   }
 
   /**
+   * What the host's `beforeModelCall` adds to one attempt's prompt after the prompt is built, counted so the attempt's
+   * memory block and prompt can be sized with it taken off the model's context: the texts the host names
+   * (`GMIBaseConfig.modelCallAdditions`), a system text with the blank line that joins it and a message with a
+   * message's overhead, by the prompt engine's estimate. Asked for a later model call of a turn that sizes a memory
+   * block; a turn's first call is sized without it.
+   *
+   * @param context - The attempt, as `beforeModelCall` is told it, without its messages.
+   * @returns The count; 0 when the host names nothing, the engine has no `estimateTokenCount`, or the host's answer
+   *   or its count failed (one reasoning-trace warning), so nothing more is reserved.
+   */
+  private async modelCallAdditionTokensOf(context: Omit<GMIModelCallContext, 'messages'>): Promise<number> {
+    const additionsOf = this.config.modelCallAdditions;
+    const engine = this.promptEngine;
+    if (!additionsOf || typeof engine.estimateTokenCount !== 'function') return 0;
+    try {
+      const additions = additionsOf(context);
+      if (!additions) return 0;
+      let tokens = 0;
+      for (const text of additions.systemTexts ?? []) {
+        if (typeof text === 'string' && text) tokens += await engine.estimateTokenCount(`${text}\n\n`, context.modelId);
+      }
+      for (const text of additions.messageTexts ?? []) {
+        if (typeof text === 'string' && text) tokens += (await engine.estimateTokenCount(text, context.modelId)) + PROMPT_MESSAGE_OVERHEAD_TOKENS;
+      }
+      if (Number.isFinite(tokens) && tokens >= 0) return tokens;
+      this.addTraceEntry(ReasoningEntryType.WARNING, 'What the model-call hook adds to the prompt was not counted as a number; nothing is reserved for it.');
+    } catch (error: unknown) {
+      this.addTraceEntry(ReasoningEntryType.WARNING, 'Counting what the model-call hook adds to the prompt failed; nothing is reserved for it.', {
+        errorName: error instanceof Error ? error.name : typeof error,
+      });
+    }
+    return 0;
+  }
+
+  /**
    * The parts of a hop's request that nothing reduces to fit the model, counted for the memory block's budget
    * ({@link effectiveRecallBudget}): the prompt's fixed parts as the prompt engine counts them
    * (`estimateFixedPromptTokens`: the system prompts, the current turn's messages, the note's frame line and the
@@ -2047,6 +2082,10 @@ export class GMI implements IGMI {
     // turn that fails after its memory was assembled still reports what that assembly recalled.
     let turnMemoryRecall: MemoryRecallCapture | undefined;
     let turnMemoryShown: MemoryShownItem[] | undefined;
+    // The turn's first rendering of its memory block, from its one recall: every model call of this stream (each step
+    // of its tool loop, a repair, each hop of each) sizes its own block from it. Held by this call alone, never by the
+    // GMI: nothing of it is kept between calls, written to the history or handed to a continuation.
+    let turnMemoryContext: AssembledMemoryContext | null = null;
     // The history the turn's requests left out: the report of the serving request that left the most messages out.
     let turnHistoryOmitted: PromptHistoryOmission | undefined;
 
@@ -2269,11 +2308,11 @@ export class GMI implements IGMI {
           typeof turnInput.metadata?.longTermMemoryContext === 'string'
             ? turnInput.metadata.longTermMemoryContext.trim()
             : "";
-        let assembledMemoryContext: AssembledMemoryContext | null = null;
-
-        // Retrieval and memory assembly run for a user turn's first model
-        // call only; later calls continue from tool results.
+        // Retrieval and memory recall run for a user turn's first model call only. A later call (after a tool round
+        // or a repair) recalls nothing: it sends the block of the turn's one recall again, sized for its own request.
         const isUserInitiatedTurn = currentUserMessage !== undefined && turnMessages.length === 0;
+        // A model call of the turn after its first: the turn has added messages after its own user message.
+        const isLaterCall = turnMessages.length > 0;
 
         if (this.retrievalAugmentor && this.activePersona.memoryConfig?.ragConfig?.enabled && isUserInitiatedTurn && currentTurnText) {
           const currentQueryForRag = currentTurnText;
@@ -2320,13 +2359,13 @@ export class GMI implements IGMI {
           // the turn's own.
           // On a souled agent's mind, to the person's key that the turn's view of the soul names, and with no drift of
           // what it reads unless the view's answer allows it.
-          assembledMemoryContext = await this.memoryBridge?.assembleContext(currentTurnText, {
+          turnMemoryContext = await this.memoryBridge?.assembleContext(currentTurnText, {
             ...this.memoryTurnScope(turnInput),
             ...(turnLearning.memory ? { learning: turnLearning.memory } : {}),
             ...(turnSoul ? { soul: turnSoul } : {}),
             ...(soulAnswer ? { soulAnswer } : {}),
           }) ?? null;
-          const capture = assembledMemoryContext?.capture;
+          const capture = turnMemoryContext?.capture;
           if (capture) {
             turnMemoryRecall = capture;
             // Only on the host's ask: the capture names memories by id, and existing stream consumers expect no such chunk.
@@ -2339,6 +2378,9 @@ export class GMI implements IGMI {
             }
           }
         }
+
+        // The rendering this call's hops start from: the turn's first, on its first call and on every later one.
+        const assembledMemoryContext: AssembledMemoryContext | null = turnMemoryContext;
 
         const promptExecContext = this.buildPromptExecutionContext();
         // Each entry says how long its text stays the same, so that the leading fixed entries can go out as a cached
@@ -2619,8 +2661,10 @@ export class GMI implements IGMI {
 
           // The memory block for this hop's model: the turn's first rendering where the model holds it, else the block
           // rendered again (no second recall) at the smaller of what the model's share of the prompt leaves after the
-          // RAG and long-term-memory text and what the prompt's fixed parts leave of the model's context. Later calls of
-          // the turn (tool continuations) assembled nothing and send no block.
+          // RAG and long-term-memory text and what the prompt's fixed parts leave of the model's context. A later call
+          // of the turn (after a tool round or a repair) is sized the same way from the same first rendering, beside
+          // its own fixed parts, which hold the turn's tool calls and results: a tighter call never shrinks the block
+          // of a roomier one after it.
           let hopMemoryContext: AssembledMemoryContext | null = assembledMemoryContext;
           let hopCapture: MemoryRecallCapture | undefined = assembledMemoryContext?.capture;
           // What this hop's request carries beside the prompt PromptEngine builds, which PromptEngine cannot count: the
@@ -2648,7 +2692,7 @@ export class GMI implements IGMI {
           // The options as this hop is sent them: a fallback entry's replace the turn's. A response schema the gateway
           // lowers replaces the forwarded response format where the gateway says so.
           const hopOptions = resolution ? { ...llmOptions, ...resolution.optionOverrides } : llmOptions;
-          const hopReservedTokens = await this.reservedTokensOf(
+          const requestReservedTokens = await this.reservedTokensOf(
             modelTargetInfo.requestWrittenByProvider === true ? modelTargetInfo.providerId : undefined,
             modelTargetInfo.modelId,
             this.toolsSentOn(resolution, responseSchema) ? llmOptions.tools : undefined,
@@ -2657,6 +2701,21 @@ export class GMI implements IGMI {
             this.formatReplacedOn(resolution, responseSchema) ? undefined : hopOptions.responseFormat,
             hopOptions.customModelParams,
           );
+          // A later call that sizes a memory block also reserves what the host's hook adds once the prompt is built
+          // (on agent({ runtime: 'gmi' }): the chain-of-thought instruction, an agent schema's instruction and a
+          // memoryProvider's recall message), so the block and those additions fit the model together. A turn's first
+          // call reserves none of it and is sized as before.
+          const hopAdditionTokens = isLaterCall && assembledMemoryContext && this.memoryBridge && requestReservedTokens !== undefined
+            ? await this.modelCallAdditionTokensOf({
+                turnId,
+                stepIndex: safetyBreak - 1,
+                hop: resolution?.hop ?? 0,
+                providerId: modelTargetInfo.providerId,
+                modelId: modelTargetInfo.modelId,
+                ...(schemaRepairPrompt !== undefined ? { schemaRepairPrompt } : {}),
+              })
+            : 0;
+          const hopReservedTokens = requestReservedTokens === undefined ? undefined : requestReservedTokens + hopAdditionTokens;
           const ragTokens = estimateMemoryTokens(augmentedContextFromRAG);
           const longTermMemoryTokens = estimateMemoryTokens(injectedLongTermMemoryContext);
           if (assembledMemoryContext && this.memoryBridge) {
@@ -2673,7 +2732,10 @@ export class GMI implements IGMI {
               otherContextTokens: ragTokens + longTermMemoryTokens,
               ...(fixedParts ?? {}),
             });
-            hopMemoryContext = await this.memoryBridge.contextForHop(assembledMemoryContext, hopBudget, hop);
+            // A turn recalls once: a later call never asks a manager to assemble again. Where its budget is smaller than
+            // the first rendering, a manager that renders from what it kept does so, and any other sends no block.
+            hopMemoryContext = await this.memoryBridge.contextForHop(assembledMemoryContext, hopBudget, hop, { assembleAgain: !isLaterCall });
+            // No rendering at all is a render that failed; a block left out for the budget is a rendering with no text.
             hopCapture = hopMemoryContext
               ? hopMemoryContext.capture
               : assembledMemoryContext.capture && captureWithoutBlock(assembledMemoryContext.capture, hopBudget, hop);
