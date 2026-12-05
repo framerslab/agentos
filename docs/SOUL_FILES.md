@@ -165,6 +165,25 @@ folder, whose summary or body could carry what one person said into the prompt o
 every agent built from the soul. When a souled agent starts and the folder holds such
 files, one `memory.legacy_pages` log line gives their count.
 
+For a programmatic attachment, pass the caller's SQLite or PostgreSQL adapter as
+`operatorAdapter` to `attachMemoryWiki()`. Operator pages and their metadata
+are stored in `agentos_wiki_pages` and `agentos_wiki_meta`, scoped by agent ID.
+A `WikiMemoryStore` opened with that adapter can copy operator pages with
+`importFromFolder()` before the destination serves edits. An import keeps the
+source files and rolls back if the destination already has a different version
+of a page. Imports of one agent's pages run one after another, on PostgreSQL
+through separate connections too, so of two imports with different versions of
+a page the second refuses. `exportToFolder()` writes Markdown and a catalog without replacing
+files with different contents.
+
+Edit operator pages through the attached wiki store. The Memory facade refuses
+operator-page writes for an agent whose attachment owns those pages. SQL catalogs
+include migrated note text and keep readable pages available when a row cannot
+be parsed. When the folder's indexed traces stay in the same memory store, pass
+`{ reuseIndex: true }` to the import to carry over its recall index and compile
+watermark. A destination with a different index or watermark refuses the copy,
+and so does a destination with a watermark when the folder has none.
+
 Memory an earlier version stored is left where it is and read by no user's turn: the
 traces it filed under the agent's plain id (one `memory.legacy_traces` log line counts
 them at start), the chunks of the pages it indexed there, and the page files it
