@@ -44,7 +44,7 @@ const ledger = new SqlUsageLedger(adapter);
 await importUsageLedgerJsonl('./usage.jsonl', ledger);
 ```
 
-The import reads the append-only source one line at a time and keeps the source file. The real path and physical line identify each entry. Repeating the import skips copied positions even if their lines have been edited. Identical events on different lines remain separate. Existing callers can still use the deprecated JSONL options.
+The import reads the append-only source one line at a time and keeps the source file. The real path and physical line identify each entry. Repeating the import skips copied positions even if their lines have been edited. Identical events on different lines remain separate. A line that is not a usage event is skipped: it needs a string session and time, finite token counts and cost, and a string or no value in each text field (persona, provider, model, user, tenant, source). Reads from the SQL ledger skip a stored row the same way. Existing callers can still use the deprecated JSONL options.
 
 ```typescript
 const assistant = agent({
