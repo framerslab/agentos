@@ -34,7 +34,6 @@
  */
 import { toClientTranscriptMessage } from '../clientTranscript.js';
 import type { ServerTextMessage, TranscriptEvent, VoiceGeneration } from '../types.js';
-import { voiceGenerationKey } from './VoiceCallClient.js';
 import { isClearedReceipt, isPlaybackReceipt, isVoiceGeneration, PLAYBACK_RECEIPT_TOPIC, type ClearedReceiptMessage, type PlaybackReceiptMessage } from './receipts.js';
 
 /** A text stream as `livekit-client` hands one to a handler. */
@@ -110,8 +109,19 @@ export interface LiveKitVoiceClient {
   close(): void;
 }
 
-/** A receipt owed: its generation's key and its timer. */
-interface OwedReceipt { key: string; timer: ReturnType<typeof setTimeout> }
+/** A receipt owed: its generation and its timer. */
+interface OwedReceipt { generation: VoiceGeneration; timer: ReturnType<typeof setTimeout> }
+
+/** A message waiting to go to the agent; an interim transcript names its line, so a later one for the line replaces it. */
+interface Outgoing { value: object; interimLine?: string }
+
+/**
+ * The most bytes the agent's `LiveKitStreamTransport` reads of a message on its topic other than `text_input`; a longer
+ * one closes the transport, so the helper reports it and does not send it.
+ */
+const MAX_TOPIC_MESSAGE_BYTES = 4096;
+/** The most messages waiting to go; past it a message is reported and dropped. */
+const MAX_OUTGOING = 64;
 
 /** Whether a value is a whole number from 1. */
 function isCount(value: unknown): value is number {
@@ -131,8 +141,16 @@ export function createLiveKitVoiceClient(room: LiveKitClientRoomLike, options: L
   const leaveTracks = options.element === false;
   const givenElement: HTMLMediaElement | undefined = options.element === false ? undefined : options.element;
   let closed = false;
-  /** The generations cleared, so an announcement read after its clear, or a receipt due after it, is never answered. */
-  const clearedKeys: string[] = [];
+  /**
+   * The highest inference generation cleared, by worker generation and transport epoch: an announcement of that
+   * generation or an earlier one, read after the clear, and a receipt due after it, are never answered.
+   */
+  const clearedUpTo = new Map<string, number>();
+  const fenceKey = (generation: VoiceGeneration): string => `${generation.workerGeneration}:${generation.transportEpoch}`;
+  const isCleared = (generation: VoiceGeneration): boolean => (clearedUpTo.get(fenceKey(generation)) ?? 0) >= generation.inferenceGeneration;
+  /** Messages to the agent go one at a time, so a burst never holds more of the transport's readers than one. */
+  const outgoing: Outgoing[] = [];
+  let sending = false;
   /** When the last announced chunk ends on the playout clock, in `performance.now()` milliseconds. */
   let clockEnd = 0;
   const owed = new Set<OwedReceipt>();
@@ -146,10 +164,28 @@ export function createLiveKitVoiceClient(room: LiveKitClientRoomLike, options: L
     for (const participant of room.remoteParticipants.values()) if (participant.isAgent) return participant.identity;
     return undefined;
   };
-  const send = (value: object): void => {
+  const pump = (): void => {
+    if (sending || closed) return;
+    const next = outgoing.shift();
     const to = agent();
-    if (closed || !to) return;
-    room.localParticipant.sendText(JSON.stringify(value), { topic, destinationIdentities: [to] }).catch(fail);
+    if (!next || !to) return;
+    sending = true;
+    room.localParticipant.sendText(JSON.stringify(next.value), { topic, destinationIdentities: [to] })
+      .catch(fail)
+      .finally(() => { sending = false; pump(); });
+  };
+  const send = (value: object, interimLine?: string): void => {
+    if (closed || !agent()) return;
+    if (new TextEncoder().encode(JSON.stringify(value)).length > MAX_TOPIC_MESSAGE_BYTES) {
+      fail(new Error('LiveKitVoiceClient: a message too long for the agent\'s transport was not sent'));
+      return;
+    }
+    // An interim transcript still waiting is replaced by the line's newer one: only the latest is worth sending.
+    const waiting = interimLine === undefined ? -1 : outgoing.findIndex((entry) => entry.interimLine === interimLine);
+    if (waiting >= 0) outgoing[waiting] = { value, interimLine };
+    else if (outgoing.length >= MAX_OUTGOING) { fail(new Error('LiveKitVoiceClient: too many messages waiting for the agent')); return; }
+    else outgoing.push({ value, interimLine });
+    pump();
   };
   const isAgentParticipant = (participant: LiveKitClientParticipantLike): boolean => {
     const known = agent();
@@ -176,11 +212,10 @@ export function createLiveKitVoiceClient(room: LiveKitClientRoomLike, options: L
     if (!isVoiceGeneration(generation) || !isCount(sequence) || !isCount(samples) || !isCount(sampleRate)) { fail(new Error('LiveKitVoiceClient: a malformed audio announcement')); return; }
     const receipt: PlaybackReceiptMessage = { type: 'playback', generation: { ...generation }, sequence, playedSamples: samples, sampleRate };
     if (!isPlaybackReceipt(receipt)) return;
-    const key = voiceGenerationKey(generation);
-    if (clearedKeys.includes(key)) return;
+    if (isCleared(generation)) return;
     const start = Math.max(now(), clockEnd);
     clockEnd = start + (samples * 1000) / sampleRate;
-    const entry: OwedReceipt = { key, timer: setTimeout(() => { owed.delete(entry); if (!clearedKeys.includes(key)) send(receipt); }, Math.max(0, clockEnd + delayMs - now())) };
+    const entry: OwedReceipt = { generation: { ...generation }, timer: setTimeout(() => { owed.delete(entry); if (!isCleared(entry.generation)) send(receipt); }, Math.max(0, clockEnd + delayMs - now())) };
     owed.add(entry);
   };
 
@@ -188,9 +223,9 @@ export function createLiveKitVoiceClient(room: LiveKitClientRoomLike, options: L
   const cleared = (value: Record<string, unknown>): void => {
     const { generation, clearId } = value;
     if (!isVoiceGeneration(generation) || !isCount(clearId)) { fail(new Error('LiveKitVoiceClient: a malformed clear')); return; }
-    const key = voiceGenerationKey(generation);
-    if (!clearedKeys.includes(key)) { clearedKeys.push(key); if (clearedKeys.length > 16) clearedKeys.shift(); }
-    for (const entry of [...owed]) if (entry.key === key) { clearTimeout(entry.timer); owed.delete(entry); }
+    const key = fenceKey(generation);
+    clearedUpTo.set(key, Math.max(clearedUpTo.get(key) ?? 0, generation.inferenceGeneration));
+    for (const entry of [...owed]) if (isCleared(entry.generation)) { clearTimeout(entry.timer); owed.delete(entry); }
     if (owed.size === 0) clockEnd = 0;
     const answer: ClearedReceiptMessage = { type: 'cleared', generation: { ...(generation as VoiceGeneration) }, clearId };
     if (isClearedReceipt(answer)) send(answer);
@@ -214,7 +249,7 @@ export function createLiveKitVoiceClient(room: LiveKitClientRoomLike, options: L
 
   const onTranscript = (event: TranscriptEvent): void => {
     if (!event.itemId) return;
-    send(toClientTranscriptMessage(event));
+    send(toClientTranscriptMessage(event), event.isFinal ? undefined : event.itemId);
   };
 
   room.registerTextStreamHandler(topic, onText);
@@ -231,6 +266,7 @@ export function createLiveKitVoiceClient(room: LiveKitClientRoomLike, options: L
       closed = true;
       for (const entry of owed) clearTimeout(entry.timer);
       owed.clear();
+      outgoing.length = 0;
       room.unregisterTextStreamHandler(topic);
       room.off('trackSubscribed', onTrack);
       options.transcripts?.off('transcript', onTranscript);
