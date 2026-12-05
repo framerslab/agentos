@@ -1,0 +1,108 @@
+/**
+ * @fileoverview The IVR choice matcher: keys, keywords on word boundaries, keys said as words, and the classifier
+ * fallback consulted only on a no-match, with a bounded time and no words in its log line.
+ */
+
+import { describe, expect, it, vi } from 'vitest';
+
+import { createIvrMatcher } from '../matcher.js';
+import { registerKeyWords, spokenKeys } from '../numberWords.js';
+import type { IIntentClassifier } from '../types.js';
+
+const MENU = {
+  sales: { digits: '1', keywords: ['sales'] },
+  support: { digits: '2', keywords: ['support', 'help'] },
+  cancel: { digits: '01', keywords: ['cancel order'] },
+  no: { digits: '9', keywords: ['no'] },
+};
+
+describe('createIvrMatcher', () => {
+  it('matches keys to the choice with those digits, and nothing else', () => {
+    const matcher = createIvrMatcher(MENU);
+    expect(matcher.matchDigits('2')).toBe('support');
+    expect(matcher.matchDigits('01')).toBe('cancel');
+    expect(matcher.matchDigits('3')).toBeNull();
+    expect(matcher.matchDigits('')).toBeNull();
+  });
+
+  it('matches keywords on whole words, never inside a word', async () => {
+    const matcher = createIvrMatcher(MENU);
+    expect(await matcher.matchSpeech('I need help')).toEqual({ choiceId: 'support', by: 'keywords' });
+    expect(await matcher.matchSpeech('No.')).toEqual({ choiceId: 'no', by: 'keywords' });
+    expect(await matcher.matchSpeech('I know')).toBeNull();
+    expect(await matcher.matchSpeech('helpful')).toBeNull();
+  });
+
+  it('matches a phrase only when its words are adjacent and in order', async () => {
+    const matcher = createIvrMatcher(MENU);
+    expect(await matcher.matchSpeech('cancel order please')).toEqual({ choiceId: 'cancel', by: 'keywords' });
+    expect(await matcher.matchSpeech('please cancel my order')).toBeNull();
+    expect(await matcher.matchSpeech('order cancel')).toBeNull();
+  });
+
+  it('matches keys said as words or digits', async () => {
+    const matcher = createIvrMatcher(MENU);
+    expect(await matcher.matchSpeech('two')).toEqual({ choiceId: 'support', by: 'number-words' });
+    expect(await matcher.matchSpeech('2')).toEqual({ choiceId: 'support', by: 'number-words' });
+    expect(await matcher.matchSpeech('oh one')).toEqual({ choiceId: 'cancel', by: 'number-words' });
+    expect(await matcher.matchSpeech('press two please')).toBeNull();
+  });
+
+  it('does not call the classifier when a keyword matches, and takes its answer on a no-match', async () => {
+    const classify = vi.fn<IIntentClassifier['classify']>(async () => 'sales');
+    const matcher = createIvrMatcher(MENU, { classifier: { classify } });
+    expect(await matcher.matchSpeech('support please')).toEqual({ choiceId: 'support', by: 'keywords' });
+    expect(classify).not.toHaveBeenCalled();
+    expect(await matcher.matchSpeech('I want to buy something')).toEqual({ choiceId: 'sales', by: 'classifier' });
+    expect(classify).toHaveBeenCalledWith('I want to buy something', ['sales', 'support', 'cancel', 'no'], expect.any(AbortSignal));
+  });
+
+  it('ignores a classifier answer that is not a choice', async () => {
+    const matcher = createIvrMatcher(MENU, { classifier: { classify: async () => 'refunds' } });
+    expect(await matcher.matchSpeech('refund my order')).toBeNull();
+  });
+
+  it('gives up on a classifier that times out, aborts it, and logs one line without the words', async () => {
+    vi.useFakeTimers();
+    try {
+      let aborted = false;
+      const warn = vi.fn();
+      const classify: IIntentClassifier['classify'] = (_text, _ids, signal) => new Promise((resolve) => {
+        signal.addEventListener('abort', () => { aborted = true; resolve('sales'); });
+      });
+      const matcher = createIvrMatcher(MENU, { classifier: { classify }, classifierTimeoutMs: 500, logger: { warn } });
+      const result = matcher.matchSpeech('my account number is 4242');
+      await vi.advanceTimersByTimeAsync(500);
+      expect(await result).toBeNull();
+      expect(aborted).toBe(true);
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(JSON.stringify(warn.mock.calls)).not.toMatch(/account|4242/);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('treats a classifier that throws as no match', async () => {
+    const warn = vi.fn();
+    const matcher = createIvrMatcher(MENU, { classifier: { classify: async () => { throw new Error('model down'); } }, logger: { warn } });
+    expect(await matcher.matchSpeech('something else')).toBeNull();
+    expect(warn).toHaveBeenCalledWith('IVR classifier failed');
+  });
+});
+
+describe('spokenKeys', () => {
+  it('reads key words and digit runs, and nothing else', () => {
+    expect(spokenKeys(['oh', 'one'])).toBe('01');
+    expect(spokenKeys(['four', '2', 'pound'])).toBe('42#');
+    expect(spokenKeys(['star', 'nine'])).toBe('*9');
+    expect(spokenKeys(['press', 'two'])).toBeNull();
+    expect(spokenKeys([])).toBeNull();
+  });
+
+  it('reads a registered language by its primary subtag', () => {
+    registerKeyWords('de', { eins: '1', zwei: '2' });
+    expect(spokenKeys(['zwei', 'eins'], 'de-AT')).toBe('21');
+    expect(spokenKeys(['two'], 'de')).toBeNull();
+    expect(spokenKeys(['two'], 'fr')).toBe('2');
+  });
+});
