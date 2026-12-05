@@ -587,7 +587,9 @@ describe('ElevenLabsStreamingTTS', () => {
   });
 
   it('rejects startSession when the socket does not open within eight seconds', async () => {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    // The open's timer runs for the deadline less Date.now(): the clock is faked too, so no real millisecond
+    // passes between the two reads and the timer fires at 8000 ms exactly.
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
     mock().behavior = 'hang';
     const starting = tts.startSession();
     const rejected = expect(starting).rejects.toThrow('elevenlabs ws connect timed out after 8000ms');
@@ -600,7 +602,9 @@ describe('ElevenLabsStreamingTTS', () => {
   });
 
   it("gives a segment whose socket does not open within eight seconds a fresh socket, with a warning naming the timeout, and ends the reply when that one does not open either", async () => {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    // The open's timer runs for the deadline less Date.now(): the clock is faked too, so no real millisecond
+    // passes between the two reads and the timer fires at 8000 ms exactly.
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
     const session = await tts.startSession();
     const [first] = sockets();
     const chunks = recorded(session);
