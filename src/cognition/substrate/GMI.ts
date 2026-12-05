@@ -2720,8 +2720,12 @@ export class GMI implements IGMI {
           const longTermMemoryTokens = estimateMemoryTokens(injectedLongTermMemoryContext);
           if (assembledMemoryContext && this.memoryBridge) {
             const hop = resolution?.hop ?? 0;
+            // On a later call the other retrieved text (RAG and the long-term-memory note) is not a fixed part: the
+            // prompt engine reduces or removes it to fit, and with it the note's frame line, separators and message,
+            // so the turn's block sent again is never left out or shrunk for room that text would give up. A first
+            // call keeps its sizing: there the block is assembled beside that text.
             const fixedParts = await this.fixedPromptPartsOf(
-              { ...promptComponents, assembledMemoryContext },
+              { ...promptComponents, assembledMemoryContext, ...(isLaterCall ? { retrievedContext: undefined } : {}) },
               modelTargetInfo,
               promptExecContext,
               hopReservedTokens,

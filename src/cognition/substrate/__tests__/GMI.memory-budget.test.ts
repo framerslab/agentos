@@ -58,15 +58,15 @@ const FERRY = Array.from(
   (_, i) => `Island ferry note ${i}: the island ferry leaves pier ${i + 3} at ${6 + i}:15, and the ticket desk beside that pier opens forty minutes before each crossing.`,
 );
 
-/** A memory holding the ferry notes, its block set to 1,600 tokens with the retrieval and rerank it runs beside. */
-async function ferryMemory(): Promise<AgentCognitiveMemory> {
+/** A memory holding the ferry notes, its block set to 1,600 tokens (or `totalTokens`) with the retrieval and rerank it runs beside. */
+async function ferryMemory(totalTokens = 1600): Promise<AgentCognitiveMemory> {
   const persona = {
     id: 'memo', name: 'Memo', description: 'd', version: '1.0.0', baseSystemPrompt: 'x',
     personalityTraits: { conscientiousness: 0.9, openness: 0.2, emotionality: 0.2 },
   } as never;
   const mem = await createAgentCognitiveMemory({
     persona,
-    memory: { recall: { retrieval: 'dense', rerank: 'none', budget: { totalTokens: 1600 } } },
+    memory: { recall: { retrieval: 'dense', rerank: 'none', budget: { totalTokens } } },
     embeddingManager: makeEmbedder() as never,
   });
   for (const note of FERRY) await mem.manager.encode(note, neutral, 'neutral', { type: 'episodic' });
@@ -783,6 +783,64 @@ describe("GMI memory block on a turn's later model calls", () => {
     expect(second.received).toHaveLength(2);
     expect(memoryMessageOf(second.received[1])!.content).toBe(memoryMessageOf(second.received[0])!.content);
     expect(roomy.assembleForPrompt).toHaveBeenCalledTimes(1);
+  });
+
+  it('a long-term-memory note the prompt engine can remove never leaves out a first rendering that fits once the note is gone', async () => {
+    // A 1,000-token block beside a 400-token note: the share (1,600) holds both, so both turns' first calls render the
+    // same block. A manager with no reassembleForBudget can only send that rendering whole or send none.
+    const longTerm = Array.from({ length: 28 }, (_, i) => `Profile line ${i}: the learner prefers morning crossings.`).join('\n');
+    expect(tokensOf(longTerm)).toBeGreaterThan(350);
+    expect(tokensOf(longTerm)).toBeLessThan(450);
+    // A probe turn with no note and a short tool result: the later call's fixed parts and the first rendering.
+    const probeMem = await ferryMemory(1000);
+    let probeFixed = 0;
+    let blockTokens = 0;
+    let probeBlock = '';
+    try {
+      const probeHost = hostMemory(probeMem.manager.forSession(), { reassembles: false });
+      const probe = scriptedProvider([toolCallReply([lookupCall('c1')]), textReply('Pier 3.')]);
+      const { gmi: probeGmi } = await createScriptedGmi({
+        provider: probe.provider,
+        toolResults: { c1: lookupResult('c1', 100) },
+        config: { cognitiveMemory: probeHost.manager, llmProviderManager: smallWindowManager(probe.provider, 8_000) },
+      });
+      const { output: probeOutput } = await runTurn(probeGmi, textTurn('t0', PIER_QUESTION));
+      const probeCapture = probeOutput.memoryRecall as MemoryRecallCapture;
+      probeFixed = probeCapture.budget.fixedPromptTokens!;
+      blockTokens = probeCapture.tokensUsed;
+      probeBlock = memoryMessageOf(probe.received[1])!.content as string;
+    } finally {
+      await probeMem.close();
+    }
+    expect(blockTokens).toBeGreaterThan(100);
+
+    // The same turn with the note, and a tool result that leaves the later call 10 tokens more than the block once the
+    // note is gone. The note's frame line and its message after the tool result are 32 tokens: counted as fixed, they
+    // would leave less room than the block.
+    mem = await ferryMemory(1000);
+    const host = hostMemory(mem.manager.forSession(), { reassembles: false });
+    const { provider, received } = scriptedProvider([toolCallReply([lookupCall('c1')]), textReply('Pier 3.')]);
+    const { gmi } = await createScriptedGmi({
+      provider,
+      toolResults: { c1: lookupResult('c1', 100 + (8_000 - blockTokens - 10 - probeFixed)) },
+      config: { cognitiveMemory: host.manager, llmProviderManager: smallWindowManager(provider, 8_000) },
+    });
+    const { output } = await runTurn(gmi, textTurn('t1', PIER_QUESTION, { longTermMemoryContext: longTerm }));
+    expect(received).toHaveLength(2);
+    const [first, later] = received;
+    expect(memoryMessageOf(first)!.content).toBe(probeBlock);
+    // The later call sends the first rendering whole, before the question; the note gave up its room.
+    expect(memoryMessageOf(later)?.content).toBe(probeBlock);
+    expect(JSON.stringify(later)).not.toContain('Profile line');
+    const capture = output.memoryRecall as MemoryRecallCapture;
+    // The block fits what the fixed parts leave, by less than the 32 tokens the note's frame and message would take.
+    const room = 8_000 - capture.budget.fixedPromptTokens! - blockTokens;
+    expect(room).toBeGreaterThanOrEqual(0);
+    expect(room).toBeLessThan(32);
+    expect(capture.tokensUsed).toBe(blockTokens);
+    expect(capture.delivery).toMatchObject({ memoryBlockTokens: expect.any(Number), otherContext: { longTermMemoryTokens: tokensOf(longTerm), deliveredTokens: 0, cutBy: 'prompt_engine_truncate' } });
+    // The request fits the model: no over-budget issue on the record.
+    expect(capture.delivery!.issueCodes).toBeUndefined();
   });
 
   it("a turn's first call on a manager with no reassembleForBudget still assembles again at a smaller budget", async () => {
