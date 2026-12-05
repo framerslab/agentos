@@ -7,15 +7,16 @@
  */
 
 /**
- * Converts a stream of samples from one rate to another by linear interpolation, block by block: the position of the
- * next output sample and the last input sample are carried from one block to the next, so a stream cut into blocks
- * gives the same samples as the stream whole.
+ * Converts a stream of samples from one rate to another by linear interpolation, block by block. Output sample `k`
+ * lies at input position `k * inputRate / outputRate`, counted from the stream's first sample, and is produced once
+ * the input reaches that position; the counts of input and output samples are kept for the whole stream, so a stream
+ * cut into blocks gives the same samples as the stream whole, however it is cut.
  */
 export class LinearResampler {
-  /** Input samples per output sample. */
-  private readonly step: number;
-  /** Where the next output sample falls, in input samples from the start of the next block; -1 is the carried sample. */
-  private position = 0;
+  /** Input samples taken so far. */
+  private consumed = 0;
+  /** Output samples produced so far. */
+  private produced = 0;
   /** The last sample of the previous block, which the first output sample of the next may need. */
   private last = 0;
 
@@ -28,26 +29,26 @@ export class LinearResampler {
     if (!Number.isFinite(inputRate) || inputRate <= 0 || !Number.isFinite(outputRate) || outputRate <= 0) {
       throw new RangeError('LinearResampler: rates must be positive finite numbers');
     }
-    this.step = inputRate / outputRate;
   }
 
   /** Takes the next block of input; answers the output samples it completes. */
   push(input: Float32Array): Float32Array {
-    const end = input.length - 1;
-    if (end < 0) return new Float32Array(0);
-    const count = this.position > end ? 0 : Math.floor((end - this.position) / this.step) + 1;
-    const output = new Float32Array(count);
-    let position = this.position;
-    for (let k = 0; k < count; k += 1) {
+    if (input.length === 0) return new Float32Array(0);
+    const lastIndex = this.consumed + input.length - 1;
+    // Output sample k is due once the input reaches k * inputRate / outputRate.
+    const due = Math.floor((lastIndex * this.outputRate) / this.inputRate) + 1;
+    const output = new Float32Array(Math.max(0, due - this.produced));
+    for (let j = 0; j < output.length; j += 1) {
+      const position = ((this.produced + j) * this.inputRate) / this.outputRate - this.consumed;
       const index = Math.floor(position);
       const fraction = position - index;
       const a = index < 0 ? this.last : input[index] ?? 0;
       const b = fraction === 0 ? a : input[index + 1] ?? a;
-      output[k] = a + (b - a) * fraction;
-      position += this.step;
+      output[j] = a + (b - a) * fraction;
     }
-    this.position = position - input.length;
-    this.last = input[end] ?? 0;
+    this.produced += output.length;
+    this.consumed += input.length;
+    this.last = input[input.length - 1] ?? 0;
     return output;
   }
 }
