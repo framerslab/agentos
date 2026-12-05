@@ -88,4 +88,17 @@ describe('pushToTalk', () => {
     u.type(' ');
     expect(r.calls).toEqual([]);
   });
+
+  it('discards a turn on Escape while its delayed commit waits, and takes each press of a chunk', () => {
+    vi.useFakeTimers();
+    const t = terminal(); const s = session();
+    pushToTalk(s, { input: t.input, commitDelayMs: 300 });
+    t.type(' '); t.type(' '); t.type('\u001b');
+    vi.advanceTimersByTime(300);
+    expect(s.calls).toEqual(['start', 'clear']);
+    const u = terminal(); const r = session();
+    pushToTalk(r, { input: u.input });
+    u.type('  ');
+    expect(r.calls).toEqual(['start', 'commit']);
+  });
 });

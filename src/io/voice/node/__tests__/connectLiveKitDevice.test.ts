@@ -8,14 +8,15 @@ import { FakeAudioSource, FakeAudioStream, FakePublication, FakeRoom, FakeTrack,
 import { fakeBackend } from './fakeBackend.js';
 
 /** rtc-node with a `Room` whose connection the test controls; the room made holds an agent publishing audio. */
-function rtcWithRoom(refuse = false) {
+function rtcWithRoom(refuse = false, agentKind = false) {
   const rooms: DeviceRoom[] = [];
   class DeviceRoom extends FakeRoom {
     connect = vi.fn(async (_url: string, _token: string, _options?: unknown) => { if (refuse) throw new Error('connection refused'); });
     disconnect = vi.fn(async () => {});
     constructor() {
       super();
-      this.addParticipant('agent', new FakePublication(new FakeTrack('TR_AGENT')));
+      const agent = this.addParticipant('agent', new FakePublication(new FakeTrack('TR_AGENT')));
+      if (agentKind) agent.kind = 4;
       rooms.push(this);
     }
   }
@@ -70,5 +71,43 @@ describe('connectLiveKitDevice', () => {
   it('says which package is missing when rtc-node is not installed', async () => {
     const f = fakeBackend();
     await expect(connectLiveKitDevice({ url: 'wss://livekit.example.test', token: 'not-a-real-token', backend: f.backend, importer: async () => { throw new Error('Cannot find package'); } })).rejects.toThrow(/@livekit\/rtc-node/);
+  });
+
+  it("plays an agent-kind participant's audio when no identity is named, and stops a track whose speaker write fails", async () => {
+    FakeAudioStream.opened.length = 0;
+    const r = rtcWithRoom(false, true); const f = fakeBackend();
+    const errors: string[] = [];
+    f.backend.play.mockRejectedValueOnce(new Error('speaker gone'));
+    const device = await connectLiveKitDevice({ url: 'wss://livekit.example.test', token: 'not-a-real-token', backend: f.backend, importer: r.importer, onError: (error) => errors.push(error.message) });
+    const room = r.rooms[0]!;
+    // A standard participant is not the agent.
+    room.subscribe(room.addParticipant('guest'), new FakePublication(undefined), new FakeTrack('TR_GUEST'));
+    expect(FakeAudioStream.opened).toHaveLength(1);
+    FakeAudioStream.opened[0]!.push(rtcFrame([1, 2], 48_000, 1));
+    await vi.waitFor(() => expect(errors).toEqual(['connectLiveKitDevice: the speaker failed: speaker gone']));
+    expect(FakeAudioStream.opened[0]!.cancelled).toBe(true);
+    // The agent's next track plays.
+    room.subscribe(room.remoteParticipants.get('agent')!, new FakePublication(undefined), new FakeTrack('TR_AGENT_2'));
+    FakeAudioStream.opened[1]!.push(rtcFrame([3, 4], 48_000, 1));
+    await vi.waitFor(() => expect(f.played).toEqual([{ samples: 2, sampleRate: 48_000 }]));
+    await device.close();
+  });
+
+  it('leaves the room once when the microphone is lost, and every close() waits for the same teardown', async () => {
+    const r = rtcWithRoom(); const f = fakeBackend();
+    const errors: string[] = [];
+    const device = await connectLiveKitDevice({ url: 'wss://livekit.example.test', token: 'not-a-real-token', backend: f.backend, importer: r.importer, onError: (error) => errors.push(error.message) });
+    const room = r.rooms[0]!;
+    let releasing!: () => void;
+    f.backend.release.mockImplementationOnce(() => new Promise<void>((resolve) => { releasing = resolve; }));
+    f.loseMicrophone(new Error('device unplugged'));
+    expect(errors).toEqual(['connectLiveKitDevice: the microphone failed: device unplugged']);
+    let second = false;
+    void device.close().then(() => { second = true; });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(second).toBe(false);
+    releasing();
+    await vi.waitFor(() => expect(second).toBe(true));
+    expect(room.disconnect).toHaveBeenCalledOnce();
   });
 });

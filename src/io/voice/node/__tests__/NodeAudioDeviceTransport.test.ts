@@ -194,4 +194,38 @@ describe('NodeAudioDeviceTransport', () => {
     expect(() => f.loseMicrophone(new Error('device unplugged'))).not.toThrow();
     await closed;
   });
+
+  it('keeps every frame after the wake word in order behind the detections still waiting', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(0);
+    const f = fakeBackend();
+    const answers: ((detection: { keyword: string } | null) => void)[] = [];
+    const detect = vi.fn(() => new Promise<{ keyword: string } | null>((resolve) => { answers.push(resolve); }));
+    const transport = new NodeAudioDeviceTransport(f.backend, { wake: { id: 'slow-wake', detect } });
+    await transport.open();
+    const frames: number[] = []; transport.on('audio', (frame: AudioFrame) => frames.push(frame.timestamp));
+    transport.on('wake', () => { f.speak(new Int16Array(320)); });
+    f.speak(new Int16Array(320)); f.speak(new Int16Array(320)); f.speak(new Int16Array(320));
+    await vi.waitFor(() => expect(answers).toHaveLength(1));
+    answers[0]!(null);
+    await vi.waitFor(() => expect(answers).toHaveLength(2));
+    // The word ends in the second frame; the third waits behind it, and the frame heard on the wake goes after the third.
+    answers[1]!({ keyword: 'hey agent' });
+    await vi.waitFor(() => expect(frames).toHaveLength(2));
+    expect(frames).toEqual([40, 60]);
+    transport.close();
+  });
+
+  it('drops frames heard before the word while the detector is far behind', async () => {
+    const f = fakeBackend();
+    const detect = vi.fn(() => new Promise<null>(() => {}));
+    const transport = new NodeAudioDeviceTransport(f.backend, { wake: { id: 'stuck-wake', detect } });
+    await transport.open();
+    const frames: unknown[] = []; transport.on('audio', (frame: unknown) => frames.push(frame));
+    for (let i = 0; i < 200; i += 1) f.speak(new Int16Array(320));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(detect).toHaveBeenCalledOnce();
+    expect(frames).toEqual([]);
+    transport.close();
+  });
 });

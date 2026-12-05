@@ -136,4 +136,38 @@ describe('createVoiceSession on the device', () => {
       } finally { await session.close(); }
     } finally { p.unregister(); }
   });
+
+  it('does not wait for the word again when the user cuts the reply, and does after a reply with nothing to say', async () => {
+    const p = providers(); const f = fakeBackend();
+    let heard = 0;
+    const wake = { id: 'fake-wake', detect: vi.fn(async () => (++heard === 1 ? { keyword: 'hey agent' } : null)) };
+    try {
+      const session = await createVoiceSession({ agent: p.agent, stt: ['device-stt'], tts: ['device-tts'], transport: { kind: 'device', backend: f.backend, wake }, turnHandling: { turnDetection: 'manual' } });
+      try {
+        f.speak(new Int16Array(320).fill(1_000));
+        await vi.waitFor(() => expect(wake.detect).toHaveBeenCalledOnce());
+        const release = f.holdDrain();
+        const prompt = session.say('a long answer');
+        await vi.waitFor(() => expect(session.state).toBe('speaking'));
+        // The user cuts the reply and keeps talking: the microphone stays open.
+        session.startUserTurn();
+        release();
+        await prompt;
+        await vi.waitFor(() => expect(session.state).toBe('listening'));
+        f.speak(new Int16Array(320).fill(1_000));
+        await vi.waitFor(() => expect(p.stt.pushAudio).toHaveBeenCalled());
+        expect(wake.detect).toHaveBeenCalledOnce();
+        // A reply with nothing to say ends the turn: the word is needed again.
+        p.agent.sendText.mockImplementationOnce(async function* () { /* nothing to say */ });
+        p.stt.emit('transcript', { text: 'thanks', isFinal: true, confidence: 1, words: [] });
+        session.commitUserTurn();
+        await vi.waitFor(() => expect(p.agent.sendText).toHaveBeenCalledOnce());
+        await vi.waitFor(() => expect(session.state).toBe('listening'));
+        const before = vi.mocked(p.stt.pushAudio).mock.calls.length;
+        f.speak(new Int16Array(320).fill(1_000));
+        await vi.waitFor(() => expect(wake.detect).toHaveBeenCalledTimes(2));
+        expect(vi.mocked(p.stt.pushAudio).mock.calls.length).toBe(before);
+      } finally { await session.close(); }
+    } finally { p.unregister(); }
+  });
 });
