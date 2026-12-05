@@ -56,6 +56,29 @@ session.commitUserTurn();
 - **Manual turns.** `startUserTurn()` opens a user turn: a reply that is speaking is interrupted, what was heard toward the turn is discarded, and the microphone's audio is admitted. `commitUserTurn()` submits the turn and `clearUserTurn()` discards it.
 - **Other messages.** The session's messages for its user (its state, transcripts) are emitted by the transport as `control` events for the program to show.
 
+Push-to-talk on the terminal drives those manual turns from a key:
+
+```ts
+import { pushToTalk } from '@framers/agentos/io/voice/node';
+
+const stop = pushToTalk(session, { key: ' ', mode: 'toggle' });
+// stop() restores standard input; the session's close calls it too.
+```
+
+- **Modes.** `pushToTalk(session, options)` puts standard input in raw mode. In `'toggle'` mode (the default) the first press of `key` (the space bar by default) opens a turn with `startUserTurn()` and the next commits it. In `'hold'` mode the press opens the turn, the keyboard's auto-repeat keeps it open, and the turn is committed once no repeat has come for `releaseMs` (600 by default), since a terminal sends nothing when a key is let go.
+- **Other keys.** Escape discards the open turn. Ctrl+C restores the terminal and raises `SIGINT`, or calls `onInterrupt`.
+- **Late words.** `commitDelayMs` waits before committing, for a recognizer whose last words arrive after the key is let go.
+
+A wake word gates the microphone instead: pass a `WakeWordProvider` (for example the keyless openWakeWord pack's) as `wake`.
+
+```ts
+const session = await createVoiceSession({ agent, transport: { kind: 'device', wake: wakeWordProvider } });
+```
+
+- The session hears nothing until the provider detects its word: frames go to `detect()` one at a time, in order, and none reaches the recognizer.
+- The detection opens a user turn (`startUserTurn()`), and the frames that follow reach the session.
+- Once the agent's reply has played, the transport waits for the word again; `NodeAudioDeviceTransport.armWake()` re-arms it by hand.
+
 ## Provider and turn options
 
 | Setting | Behavior |
