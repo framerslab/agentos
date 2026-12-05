@@ -213,8 +213,8 @@ if (inbound?.answerXml) return reply.type('text/xml').send(inbound.answerXml);
 return reply.status(200).send();
 
 // In process, without a store
-const { inbound } = manager.processWebhook('plivo', webhookContext);
-const decision = inbound && await inbound;
+const pending = manager.processWebhook('plivo', webhookContext).inbound;
+const decision = pending && await pending;
 ```
 
 | Carrier | Admitted caller | Refused caller |
@@ -236,7 +236,7 @@ An admitted caller gets a record in the `ringing` state, `conversation` mode, `d
 | `pairing` | a number in the pairing store (`paired`); with `pairingCode` set, any other phone number, only to pair (`pairing-required`) | without `pairingCode`, unpaired callers (`not-allowed`) |
 | `open` | every caller (`open`) | nobody |
 
-Numbers are compared in E.164 after `normalizePhoneNumber`: spaces, dots, dashes and parentheses are dropped, `00` reads as `+`, and a number written without a country code (`(555) 000-0001`) takes `defaultCallingCode`. A caller whose number is not a phone number (`anonymous`, `client:name`) is refused by `allowlist` and `pairing`. Two limits apply on top of an admitting policy, per manager: `inboundRateLimit` (`{ calls, windowSeconds }` per caller number) refuses a caller past it as `rate-limited`, and `maxConcurrentInboundCalls` refuses new callers as `busy` while that many inbound calls are live. Decisions are made offline, and the manager logs a refusal by its reason word alone: no number, code or caller audio reaches a log line.
+Numbers are compared in E.164 after `normalizePhoneNumber`: spaces, dots, dashes and parentheses are dropped, `00` reads as `+`, and a number written without a country code (`(555) 000-0001`) takes `defaultCallingCode`, its trunk prefix 0 dropped (kept for Italy, San Marino and Vatican City). A caller whose number is not a phone number (`anonymous`, `client:name`) is refused by `allowlist` and `pairing`. Two limits apply on top of an admitting policy, per manager: `inboundRateLimit` (`{ calls, windowSeconds }` per caller number) refuses a caller past it as `rate-limited`, and `maxConcurrentInboundCalls` refuses new callers as `busy` while that many inbound calls are live or being admitted. An admission whose call could not be stored does not count against the caller's rate. A refused call's later events (Telnyx's `call.hangup` after the reject) are acknowledged and change nothing, and an event that arrives while its call is still being admitted applies once the admission settles. Decisions are made offline, and the manager logs a refusal by its reason word alone: no number, code or caller audio reaches a log line.
 
 ### Pairing
 
@@ -247,7 +247,7 @@ const paired = await manager.completePairing(decision.callId!, gatheredDigits);
 // true: the number is in the pairing store, the call's admission is `paired`, and later calls are admitted as `paired`
 ```
 
-The manager keeps only the code's SHA-256 digest and compares entered codes against it in constant time, after trimming surrounding spaces. After `maxPairingAttempts` wrong codes (3 by default) on one call, every further code on that call is refused. Paired numbers live in `pairingStore`: an `InMemoryPairingStore` by default, or a `SqlPairingStore` on the host's SQLite or PostgreSQL adapter from `@framers/sql-storage-adapter` after running `pairingStoreDdl(prefix)` once:
+The manager keeps only the code's SHA-256 digest (its retained configuration leaves the code out) and compares entered codes against it in constant time, after trimming surrounding spaces. After `maxPairingAttempts` wrong codes (3 by default) on one call, every further code on that call is refused; a stored call counts them in its store, so another manager or a restart continues the count. A stored call is marked paired only by a committed write: a failed write leaves it waiting to pair, and a retry pairs again. Paired numbers live in `pairingStore`: an `InMemoryPairingStore` by default, or a `SqlPairingStore` on the host's SQLite or PostgreSQL adapter from `@framers/sql-storage-adapter` after running `pairingStoreDdl(prefix)` once:
 
 ```typescript
 import { SqlPairingStore, pairingStoreDdl } from '@framers/agentos/io/channels/telephony';

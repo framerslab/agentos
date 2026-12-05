@@ -122,6 +122,14 @@ function recordGatherResult(call: CallRecord, result: CallGatherResult): CallGat
   return { input, digits, speech, confidence, status };
 }
 
+/** A place held for an inbound admission until its call is published. */
+interface InboundReservation {
+  /** Frees the place; the published call (if any) counts from now on. */
+  release(): void;
+  /** Removes the caller's charge against `inboundRateLimit`. */
+  rollback(): void;
+}
+
 interface HangupTarget {
   providerCallId: CallRecord['providerCallId'];
   store?: ITelephonyCallStore;
@@ -153,8 +161,10 @@ export class CallManager {
   private readonly pairingStore: IPairingStore;
   /** The pairing code's digest, read once from the config; the code itself is not kept. */
   private readonly pairingCodeDigest?: Buffer;
-  /** Codes entered on each call waiting to pair. */
-  private readonly pairingAttempts = new Map<CallId, number>();
+  /** Admissions that passed the limits and have not yet published their call, held against `maxConcurrentInboundCalls`. */
+  private reservedInbound = 0;
+  /** Carrier calls the policy refused, newest last: their later events are acknowledged and change nothing. */
+  private readonly refusedInbound = new Set<string>();
   /** When each caller's admitted calls arrived, for `inboundRateLimit`. */
   private readonly inboundHistory = new Map<string, number[]>();
   /** Each live answered call's `maxDurationSeconds` timer. */
@@ -163,9 +173,11 @@ export class CallManager {
   private readonly admissionsInFlight = new Map<string, Promise<{ decision: InboundDecision; created: boolean }>>();
 
   constructor(config: VoiceCallConfig) {
-    this.config = config;
+    // The pairing code is kept only as its digest: the retained configuration leaves it out.
+    const { pairingCode, ...retained } = config;
+    this.config = retained;
     this.pairingStore = config.pairingStore ?? new InMemoryPairingStore();
-    if (config.pairingCode) this.pairingCodeDigest = pairingDigest(config.pairingCode);
+    if (pairingCode) this.pairingCodeDigest = pairingDigest(pairingCode);
   }
 
   // ── Provider Management ──
@@ -457,6 +469,10 @@ export class CallManager {
     const parsed = provider.parseWebhookEvent(ctx).events;
     const incoming = parsed.find((event): event is NormalizedCallIncoming => event.kind === 'call-incoming');
     const events = parsed.filter((event) => event.kind !== 'call-incoming');
+    // The admission starts first, so the webhook's other events for the call (Plivo's answer) wait for its record.
+    const inbound = incoming ? this.admitInbound(provider, { ...incoming, provider: providerName }).then(({ decision }) => decision) : undefined;
+    // The host may ignore the result: a failure is logged here and still rejects the promise it holds.
+    if (inbound) void inbound.catch(() => logCallDiagnostic('error', 'Inbound call admission failed'));
 
     // Apply both views of a gathered key before an input handler can end the call.
     const inputNotifications: CallManagerEvent[] | undefined =
@@ -471,11 +487,7 @@ export class CallManager {
     } finally {
       inputNotifications?.forEach((notification) => this.emit(notification));
     }
-    if (!incoming) return {};
-    const inbound = this.admitInbound(provider, { ...incoming, provider: providerName }).then(({ decision }) => decision);
-    // The host may ignore the result: a failure is logged here and still rejects the promise it holds.
-    void inbound.catch(() => logCallDiagnostic('error', 'Inbound call admission failed'));
-    return { inbound };
+    return inbound ? { inbound } : {};
   }
 
   /**
@@ -510,6 +522,15 @@ export class CallManager {
   }
 
   private applyNormalizedEvent(event: NormalizedCallEvent, inputNotifications?: CallManagerEvent[]): void {
+    // A refused call's later events (its hangup after a reject) change nothing.
+    if (this.isRefusedInbound(event)) return;
+    // An event for a call still being admitted applies once the admission settles, so it is not lost.
+    const admitting = this.admissionsInFlight.get(JSON.stringify([event.provider ?? this.config.provider.provider, event.providerCallId]));
+    if (admitting) {
+      const apply = (): void => this.applyNormalizedEvent(event);
+      void admitting.then(apply, apply);
+      return;
+    }
     if (this.config.eventHandling === 'carrier') {
       const call = [...this.activeCalls.values()].find((candidate) => (!event.provider || candidate.provider === event.provider) && (candidate.providerCallId === event.providerCallId || (event.providerRequestId !== undefined && candidate.providerRequestId === event.providerRequestId)));
       if (!call) return;
@@ -799,6 +820,8 @@ export class CallManager {
         const notifications: CallManagerEvent[] = []; const calls = new Map<string, CallRecord>(); const speech = new Map<string, TranscriptEntry[]>(); const hangups = new Set<CallId>(); let applied = 0;
         for (const event of events) {
           if (event.provider !== providerName || !event.eventId.startsWith(`${providerName}:v1:`)) throw new Error('unstable carrier event');
+          // A refused call's later events (its hangup after a reject) are acknowledged and change nothing.
+          if (this.isRefusedInbound(event)) continue;
           const call = await tx.find(event.providerCallId) ?? (event.providerRequestId ? await tx.find(`request:${event.providerRequestId}`) : undefined);
           if (!call) throw new Error('unknown carrier call');
           if (!speech.has(call.callId)) speech.set(call.callId, this.applyUnsavedSpeech(call));
@@ -1087,37 +1110,59 @@ export class CallManager {
    */
   async completePairing(callId: CallId, code: string): Promise<boolean> {
     const call = this.activeCalls.get(callId);
-    if (!call || call.direction !== 'inbound' || call.admission?.pairing !== 'required' || TERMINAL_CALL_STATES.has(call.state)) return false;
+    if (!call || call.direction !== 'inbound' || TERMINAL_CALL_STATES.has(call.state)) return false;
     const expected = this.pairingCodeDigest;
     if (!expected) return false;
-    const attempts = this.pairingAttempts.get(callId) ?? 0;
-    if (attempts >= (this.config.maxPairingAttempts ?? 3)) return false;
-    if (!timingSafeEqual(pairingDigest(code), expected)) {
-      this.pairingAttempts.set(callId, attempts + 1);
-      logCallDiagnostic('warn', 'Pairing code refused');
-      return false;
-    }
+    const matches = timingSafeEqual(pairingDigest(code), expected);
     const number = normalizePhoneNumber(call.fromNumber, this.config.defaultCallingCode);
-    if (!number) return false;
-    await this.pairingStore.add(number);
-    this.pairingAttempts.delete(callId);
-    const admission: InboundAdmission = { reason: 'paired', pairing: 'completed' };
-    call.admission = admission;
+    if (matches && !number) return false;
+    const maxAttempts = this.config.maxPairingAttempts ?? 3;
+    /** Counts the attempt on a record; a wrong code is kept on the record so every manager sees it. */
+    const attempt = (record: CallRecord): 'paired' | 'refused' | 'closed' => {
+      const admission = record.admission;
+      if (record.direction !== 'inbound' || admission?.pairing !== 'required' || TERMINAL_CALL_STATES.has(record.state)) return 'closed';
+      const attempts = admission.pairingAttempts ?? 0;
+      if (attempts >= maxAttempts) return 'closed';
+      if (matches) return 'paired';
+      record.admission = { ...admission, pairingAttempts: attempts + 1 };
+      return 'refused';
+    };
+    const completed: InboundAdmission = { reason: 'paired', pairing: 'completed' };
     const store = this.durableStores.get(callId);
-    if (store) {
-      await this.durable(async () => {
-        const committed = await store.withProvider(call.provider, async (tx) => {
-          const stored = await tx.get(callId);
-          if (!stored) throw new Error('unknown durable call');
-          stored.admission = admission;
-          const speech = this.applyUnsavedSpeech(stored);
-          await tx.put(stored);
-          return { stored, speech };
-        });
-        this.refreshDurable(committed.stored, store, committed.speech);
-      });
+    if (!store) {
+      const outcome = attempt(call);
+      if (outcome === 'refused') logCallDiagnostic('warn', 'Pairing code refused');
+      if (outcome !== 'paired') return false;
+      await this.pairingStore.add(number!);
+      call.admission = completed;
+      return true;
     }
+    // A stored call counts its attempts in its store, so another manager or a restart starts from the same count.
+    const outcome = await this.updateStoredCall(store, call.provider, callId, attempt);
+    if (outcome === 'refused') logCallDiagnostic('warn', 'Pairing code refused');
+    if (outcome !== 'paired') return false;
+    await this.pairingStore.add(number!);
+    // Completion is published by the commit: a failed commit leaves the call waiting to pair, and a retry pairs again.
+    await this.updateStoredCall(store, call.provider, callId, (record) => {
+      if (record.admission?.pairing === 'required') record.admission = completed;
+    });
     return true;
+  }
+
+  /** Changes a stored call in one transaction, with its unsaved speech, and makes the committed record the manager's. */
+  private updateStoredCall<T>(store: ITelephonyCallStore, provider: VoiceProviderName, callId: CallId, change: (record: CallRecord) => T): Promise<T> {
+    return this.durable(async () => {
+      const committed = await store.withProvider(provider, async (tx) => {
+        const stored = await tx.get(callId);
+        if (!stored) throw new Error('unknown durable call');
+        const result = change(stored);
+        const speech = this.applyUnsavedSpeech(stored);
+        await tx.put(stored);
+        return { stored, speech, result };
+      });
+      this.refreshDurable(committed.stored, store, committed.speech);
+      return committed.result;
+    });
   }
 
   /**
@@ -1132,7 +1177,13 @@ export class CallManager {
   ): Promise<{ decision: InboundDecision; created: boolean }> {
     const key = JSON.stringify([provider.name, event.providerCallId]);
     const running = this.admissionsInFlight.get(key);
-    if (running) return running.then(({ decision }) => ({ decision, created: false }));
+    if (running) {
+      return running.then(async ({ decision }) => {
+        // A durable delivery joining an in-process admission stores the call it admitted.
+        if (store && decision.accept && decision.callId && !this.durableStores.has(decision.callId)) await this.persistCall(decision.callId, store);
+        return { decision, created: false };
+      });
+    }
     const admission = this.decideInbound(provider, event, store).finally(() => this.admissionsInFlight.delete(key));
     this.admissionsInFlight.set(key, admission);
     return admission;
@@ -1152,11 +1203,14 @@ export class CallManager {
     const paired = new Set<string>();
     if (policy.policy === 'pairing' && caller && (await this.pairingStore.has(caller))) paired.add(caller);
     let verdict = evaluateInboundPolicy(event.from, policy, paired);
+    let reservation: InboundReservation | undefined;
     if (verdict.accept) {
-      const limited = this.inboundLimit(caller ?? event.from);
-      if (limited) verdict = { accept: false, reason: limited };
+      const limited = this.reserveInbound(caller ?? event.from);
+      if (typeof limited === 'string') verdict = { accept: false, reason: limited };
+      else reservation = limited;
     }
     if (!verdict.accept) {
+      this.rememberRefused(provider.name, event.providerCallId);
       logCallDiagnostic('warn', `Inbound call refused: ${verdict.reason}`);
       await provider.rejectCall?.({ providerCallId: event.providerCallId });
       const answerXml = provider.inboundRejectXml?.();
@@ -1180,24 +1234,34 @@ export class CallManager {
     };
     let record = call;
     let created = true;
-    if (store) {
-      const saved = await this.durable(async () => {
-        const result = await store.withProvider(provider.name, async (tx) => {
-          // A redelivery admitted by another manager meanwhile keeps that manager's record.
-          const found = await tx.find(event.providerCallId);
-          if (found) return { record: found, created: false };
-          await tx.put(call);
-          return { record: call, created: true };
+    try {
+      if (store) {
+        const saved = await this.durable(async () => {
+          const result = await store.withProvider(provider.name, async (tx) => {
+            // A redelivery admitted by another manager meanwhile keeps that manager's record.
+            const found = await tx.find(event.providerCallId);
+            if (found) return { record: found, created: false };
+            await tx.put(call);
+            return { record: call, created: true };
+          });
+          this.refreshDurable(result.record, store, []);
+          return result;
         });
-        this.refreshDurable(result.record, store, []);
-        return result;
-      });
-      record = this.activeCalls.get(saved.record.callId) ?? saved.record;
-      created = saved.created;
-    } else {
-      this.activeCalls.set(call.callId, call);
-      this.providerCallIdMap.set(event.providerCallId, call.callId);
+        record = this.activeCalls.get(saved.record.callId) ?? saved.record;
+        created = saved.created;
+      } else {
+        this.activeCalls.set(call.callId, call);
+        this.providerCallIdMap.set(event.providerCallId, call.callId);
+      }
+    } catch (error) {
+      // No call was admitted: the caller's arrival is not charged, and the carrier's retry is decided afresh.
+      reservation?.rollback();
+      throw error;
+    } finally {
+      // The call is now in the manager's records (or was not admitted): it counts there, not as a reservation.
+      reservation?.release();
     }
+    if (!created) reservation?.rollback();
     if (created) this.emit({ type: 'call:ringing', callId: record.callId, call: record });
     return { decision: await this.answerAdmitted(provider, record), created };
   }
@@ -1244,35 +1308,63 @@ export class CallManager {
   }
 
   /**
-   * Why an admissible caller is refused by the manager's limits, or `undefined` when the call fits them: `busy` at
-   * `maxConcurrentInboundCalls` live inbound calls, `rate-limited` past `inboundRateLimit` calls from the caller in
-   * its window. An admitted call counts toward the caller's window.
+   * Checks an admissible caller against the manager's limits and reserves its place: `busy` at
+   * `maxConcurrentInboundCalls` live or reserved inbound calls, `rate-limited` past `inboundRateLimit` calls from the
+   * caller in its window. The reservation counts until the call is published or refused; `rollback` also removes the
+   * caller's charge, for an admission that stored nothing.
    */
-  private inboundLimit(caller: string): InboundDecisionReason | undefined {
+  private reserveInbound(caller: string): InboundDecisionReason | InboundReservation {
     const maxLive = this.config.maxConcurrentInboundCalls;
     if (maxLive !== undefined) {
-      let live = 0;
+      let live = this.reservedInbound;
       for (const call of this.activeCalls.values()) if (call.direction === 'inbound' && !TERMINAL_CALL_STATES.has(call.state)) live += 1;
       if (live >= maxLive) return 'busy';
     }
     const limit = this.config.inboundRateLimit;
-    if (!limit) return undefined;
     const now = Date.now();
-    const windowMs = limit.windowSeconds * 1000;
-    const recent = (this.inboundHistory.get(caller) ?? []).filter((at) => now - at < windowMs);
-    if (recent.length >= limit.calls) {
+    let charged: number[] | undefined;
+    if (limit) {
+      const windowMs = limit.windowSeconds * 1000;
+      const recent = (this.inboundHistory.get(caller) ?? []).filter((at) => now - at < windowMs);
+      if (recent.length >= limit.calls) {
+        this.inboundHistory.set(caller, recent);
+        return 'rate-limited';
+      }
+      recent.push(now);
+      charged = recent;
       this.inboundHistory.set(caller, recent);
-      return 'rate-limited';
+      if (this.inboundHistory.size > INBOUND_HISTORY_BOUND) {
+        for (const [key, times] of this.inboundHistory) if (!times.some((at) => now - at < windowMs)) this.inboundHistory.delete(key);
+      }
     }
-    recent.push(now);
-    this.inboundHistory.set(caller, recent);
-    if (this.inboundHistory.size > INBOUND_HISTORY_BOUND) {
-      for (const [key, times] of this.inboundHistory) if (!times.some((at) => now - at < windowMs)) this.inboundHistory.delete(key);
-    }
-    return undefined;
+    this.reservedInbound += 1;
+    let held = true;
+    return {
+      release: () => {
+        if (!held) return;
+        held = false;
+        this.reservedInbound -= 1;
+      },
+      rollback: () => {
+        const at = charged?.indexOf(now) ?? -1;
+        if (charged && at >= 0) charged.splice(at, 1);
+        charged = undefined;
+      },
+    };
   }
 
-  // ── State Machine ──
+  /** Remembers a refused carrier call, so its later events (its hangup after a reject) are acknowledged. */
+  private rememberRefused(provider: VoiceProviderName, providerCallId: string): void {
+    const key = JSON.stringify([provider, providerCallId]);
+    this.refusedInbound.delete(key);
+    this.refusedInbound.add(key);
+    if (this.refusedInbound.size > INBOUND_HISTORY_BOUND) this.refusedInbound.delete(this.refusedInbound.values().next().value!);
+  }
+
+  /** Whether an event belongs to a carrier call this manager refused. */
+  private isRefusedInbound(event: NormalizedCallEvent): boolean {
+    return this.refusedInbound.size > 0 && this.refusedInbound.has(JSON.stringify([event.provider ?? this.config.provider.provider, event.providerCallId]));
+  }
 
   /**
    * Transition call state with monotonic enforcement.
@@ -1367,7 +1459,7 @@ export class CallManager {
     this.handlers.length = 0;
     this.durableStores.clear();
     this.unsavedSpeech.clear();
-    this.pairingAttempts.clear();
+    this.refusedInbound.clear();
     this.inboundHistory.clear();
     for (const timer of this.durationTimers.values()) clearTimeout(timer);
     this.durationTimers.clear();
