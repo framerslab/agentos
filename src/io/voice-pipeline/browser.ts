@@ -161,4 +161,4 @@ export {
   type ClearedReceiptMessage,
   type PlaybackReceiptMessage,
 } from './client/receipts.js';
-export { LinearResampler, floatToPcm16, pcm16ToFloat } from './client/resample.js';
+export { LinearResampler, floatToPcm16, pcm16ToFloat, resampleBlock } from './client/resample.js';

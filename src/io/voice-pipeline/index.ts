@@ -177,7 +177,7 @@ export {
   type ClearedReceiptMessage,
   type PlaybackReceiptMessage,
 } from './client/receipts.js';
-export { LinearResampler, floatToPcm16, pcm16ToFloat } from './client/resample.js';
+export { LinearResampler, floatToPcm16, pcm16ToFloat, resampleBlock } from './client/resample.js';
 // The text a reply has proven spoken: sentence segments with exact offsets, and the acknowledged prefix.
 export { SentenceSegmenter, PlayedTextTracker, boundaryOf } from './ttsTextBoundaries.js';
 export type { TextSegment } from './ttsTextBoundaries.js';

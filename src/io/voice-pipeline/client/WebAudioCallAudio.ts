@@ -12,7 +12,7 @@
  * run out rather than count audio nobody heard.
  */
 import { AudioWorkletCapture } from '../../hearing/AudioWorkletCapture.js';
-import { LinearResampler, floatToPcm16, pcm16ToFloat } from './resample.js';
+import { LinearResampler, floatToPcm16, pcm16ToFloat, resampleBlock } from './resample.js';
 import type { VoiceCallAudio, VoiceCallAudioChunk } from './VoiceCallClient.js';
 
 /** Options of {@link WebAudioCallAudio}. */
@@ -87,7 +87,8 @@ export class WebAudioCallAudio implements VoiceCallAudio {
    */
   play(chunk: VoiceCallAudioChunk): Promise<boolean> {
     const { context } = this.options;
-    const samples = new LinearResampler(chunk.sampleRate, context.sampleRate).push(pcm16ToFloat(chunk.pcm));
+    // The whole chunk at the context's rate, its duration kept, so a run of chunks plays for as long as it was sent.
+    const samples = resampleBlock(pcm16ToFloat(chunk.pcm), chunk.sampleRate, context.sampleRate);
     if (samples.length === 0) return Promise.resolve(true);
     const buffer = context.createBuffer(1, samples.length, context.sampleRate);
     buffer.getChannelData(0).set(samples);

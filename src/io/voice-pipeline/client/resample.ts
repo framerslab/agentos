@@ -71,3 +71,31 @@ export function pcm16ToFloat(pcm: Int16Array): Float32Array {
   }
   return samples;
 }
+
+/**
+ * One whole block converted from one rate to another by linear interpolation, as playback needs it: exactly
+ * `Math.round(input.length * outputRate / inputRate)` samples, so the block keeps its duration and a run of blocks
+ * loses no time; a position past the last input sample holds that sample.
+ *
+ * @throws {RangeError} When a rate is not a positive finite number.
+ */
+export function resampleBlock(input: Float32Array, inputRate: number, outputRate: number): Float32Array {
+  if (!Number.isFinite(inputRate) || inputRate <= 0 || !Number.isFinite(outputRate) || outputRate <= 0) {
+    throw new RangeError('resampleBlock: rates must be positive finite numbers');
+  }
+  if (input.length === 0) return new Float32Array(0);
+  if (inputRate === outputRate) return new Float32Array(input);
+  const count = Math.max(1, Math.round((input.length * outputRate) / inputRate));
+  const step = inputRate / outputRate;
+  const last = input.length - 1;
+  const output = new Float32Array(count);
+  for (let k = 0; k < count; k += 1) {
+    const position = k * step;
+    const index = Math.floor(position);
+    if (index >= last) { output[k] = input[last] ?? 0; continue; }
+    const a = input[index] ?? 0;
+    const b = input[index + 1] ?? a;
+    output[k] = a + (b - a) * (position - index);
+  }
+  return output;
+}
