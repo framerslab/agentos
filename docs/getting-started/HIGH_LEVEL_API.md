@@ -1032,8 +1032,11 @@ const result = await session.send('Count the records.', {
 ```
 
 Session sends default to zero extra attempts on both runtimes. Each repair includes the failed
-reply and validation feedback. Only the original user input and final valid
-reply enter session history. Usage totals count every completed attempt.
+reply and validation feedback. Session history keeps the original user input
+and the accepted attempt's whole exchange: its assistant message as the
+provider returned it, signed thinking included, which the next request replays
+as it replays any other send's. The failed replies and the repair feedback do
+not enter it. Usage totals count every completed attempt.
 Retry counts must be non-negative integers. Schema sends omit configured tools
 and their chain-of-thought instruction.
 
