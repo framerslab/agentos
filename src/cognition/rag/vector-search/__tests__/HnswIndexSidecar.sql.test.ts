@@ -908,6 +908,47 @@ it('opens no sidecar while the store shuts down', async () => {
   }
 });
 
+it('opens no sidecar while the store closes the adapter it owns', async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  let reached!: () => void;
+  const closeReached = new Promise<void>((resolve) => { reached = resolve; });
+  let created = 0;
+  const config: SqlVectorStoreConfig = {
+    id: 'closing-owned', type: 'sql', storage: { filePath: ':memory:', priority: ['better-sqlite3'] },
+    persistHnswInAdapter: true, hnswThreshold: 1,
+    hnswSidecarFactory: () => {
+      created += 1;
+      return new HnswIndexSidecar();
+    },
+  };
+  const rag = new SqlVectorStore();
+  await rag.initialize(config);
+  // The store opened this adapter itself; its close is held until the query below has run.
+  const owned = (rag as unknown as { adapter: StorageAdapter }).adapter;
+  const closeOwned = owned.close.bind(owned);
+  owned.close = async () => {
+    reached();
+    await gate;
+    await closeOwned();
+  };
+  try {
+    await rag.createCollection('held', 2);
+    await rag.createCollection('other', 2);
+    await rag.upsert('held', [{ id: 'held', embedding: [1, 0], textContent: 'Held' }]);
+    expect(created).toBe(1);
+    const shutdown = rag.shutdown();
+    await closeReached;
+    await rag.query('other', [1, 0], { topK: 1 }).catch(() => undefined);
+    release();
+    await shutdown;
+    expect(created).toBe(1);
+  } finally {
+    release();
+    await rag.shutdown();
+  }
+});
+
 it.skipIf(!url)('reopens the HNSW index and label map on Postgres', async () => {
   const segment = `agentos_hnsw_${randomUUID().replaceAll('-', '')}`;
   const adapter = createPostgresAdapter({ connectionString: url!, segment });
