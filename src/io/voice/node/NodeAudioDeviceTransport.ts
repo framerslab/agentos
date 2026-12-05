@@ -1,0 +1,188 @@
+/**
+ * @module voice/node/NodeAudioDeviceTransport
+ *
+ * A voice session's transport on the machine's own microphone and speaker, through a {@link NodeAudioBackend}: what
+ * the microphone hears goes to the session as 16 kHz mono frames, and the agent's PCM chunks go to the speaker.
+ *
+ * The transport keeps the agent's audio in its own queue and writes it to the backend a little at a time, at most
+ * `leadMs` ahead of the speaker, so a barge-in acts on what has not been written: `cancel` drops the queue and stops
+ * the speaker; `pause` stops writing (what was written, at most `leadMs`, plays out) and `resume` writes again.
+ * `waitForPlayout()` resolves once the queue is empty and the backend has drained, which keeps the session `speaking`
+ * until the user has heard the reply.
+ */
+import { EventEmitter } from 'node:events';
+import { inspectPcm16 } from '../../voice-pipeline/audioFormat.js';
+import type { AudioFrame, EncodedAudioChunk, IStreamTransport, ServerTextMessage } from '../../voice-pipeline/types.js';
+import type { NodeAudioBackend } from './backends.js';
+
+/** Options of {@link NodeAudioDeviceTransport}. */
+export interface NodeAudioDeviceTransportOptions {
+  /**
+   * The rate the microphone's frames reach the session at.
+   * @defaultValue 16000
+   */
+  sampleRate?: number;
+  /**
+   * How far ahead of the speaker the transport writes the agent's audio, in milliseconds: the most of a reply that
+   * still plays after a pause.
+   * @defaultValue 200
+   */
+  leadMs?: number;
+}
+
+/** A block of the agent's audio waiting to be written. */
+interface QueuedAudio { pcm: Int16Array; sampleRate: number }
+
+let nextId = 0;
+
+/**
+ * The machine's microphone and speaker as a voice session's transport.
+ *
+ * | Event | Payload | When |
+ * |---|---|---|
+ * | `'audio'` | `AudioFrame` | A frame from the microphone, 16 kHz mono by default. |
+ * | `'control'` | `ServerTextMessage` | A message of the session's for its user (its state, a transcript), for a program to show. |
+ * | `'error'` | `Error` | The backend failed. |
+ * | `'close'` | none | The transport closed. |
+ */
+export class NodeAudioDeviceTransport extends EventEmitter implements IStreamTransport {
+  readonly id = `node-audio-${++nextId}`;
+  readonly playbackFormat = 'pcm' as const;
+  private current: 'connecting' | 'open' | 'closing' | 'closed' = 'connecting';
+  private readonly sampleRate: number;
+  private readonly leadMs: number;
+  private readonly queue: QueuedAudio[] = [];
+  private paused = false;
+  /** When what the transport has written ends on the wall clock, in milliseconds. */
+  private writtenEnd = 0;
+  private pumpTimer: ReturnType<typeof setTimeout> | undefined;
+  private writing = false;
+  private capturedSamples = 0;
+  private readonly idle = new Set<() => void>();
+
+  constructor(private readonly backend: NodeAudioBackend, options: NodeAudioDeviceTransportOptions = {}) {
+    super();
+    this.sampleRate = options.sampleRate ?? 16_000;
+    this.leadMs = Math.max(20, options.leadMs ?? 200);
+  }
+
+  /** Where the transport is: opening, open, closing or closed. */
+  get state(): 'connecting' | 'open' | 'closing' | 'closed' { return this.current; }
+
+  /** Starts the microphone; the transport is open once it has. */
+  async open(): Promise<void> {
+    if (this.current !== 'connecting') return;
+    await this.backend.startCapture((pcm) => this.heard(pcm), { sampleRate: this.sampleRate });
+    if (this.current === 'connecting') this.current = 'open';
+  }
+
+  /** Queues a PCM16 chunk (raw or WAV) for the speaker. */
+  async sendAudio(chunk: EncodedAudioChunk): Promise<void> {
+    if (this.current !== 'open') throw new Error('NodeAudioDeviceTransport: not open');
+    const view = inspectPcm16(chunk);
+    const pcm = new Int16Array(view.samples);
+    for (let i = 0; i < pcm.length; i += 1) pcm[i] = view.pcm.readInt16LE(i * 2);
+    this.queue.push({ pcm, sampleRate: view.sampleRate });
+    this.pump();
+  }
+
+  /** A barge-in acts on the speaker; any other message is emitted as `'control'` for the program to show. */
+  async sendControl(message: ServerTextMessage): Promise<void> {
+    if (message.type === 'barge_in') {
+      const action = message.action.type;
+      if (action === 'cancel') await this.clear();
+      else if (action === 'pause') this.paused = true;
+      else if (action === 'resume') { this.paused = false; this.pump(); }
+      return;
+    }
+    this.emit('control', message);
+  }
+
+  /** Resolves once every queued chunk has been written and the backend has drained, or when `signal` aborts. */
+  async waitForPlayout(signal?: AbortSignal): Promise<void> {
+    while (!signal?.aborted && this.current === 'open') {
+      if (this.queue.length === 0 && !this.writing) {
+        await this.backend.drain(signal);
+        if (this.queue.length === 0 && !this.writing) return;
+        continue;
+      }
+      await new Promise<void>((resolve) => {
+        const done = (): void => { this.idle.delete(done); signal?.removeEventListener('abort', done); resolve(); };
+        this.idle.add(done);
+        signal?.addEventListener('abort', done, { once: true });
+      });
+    }
+  }
+
+  /** Stops the microphone and the speaker and frees the devices. */
+  close(): void {
+    if (this.current === 'closing' || this.current === 'closed') return;
+    this.current = 'closing';
+    this.queue.length = 0;
+    if (this.pumpTimer) clearTimeout(this.pumpTimer);
+    this.wake();
+    void this.backend.release().catch((error: unknown) => this.fail(error)).finally(() => {
+      this.current = 'closed';
+      this.emit('close');
+    });
+  }
+
+  /** Drops the queue and stops the speaker. */
+  private async clear(): Promise<void> {
+    this.queue.length = 0;
+    this.paused = false;
+    this.writtenEnd = 0;
+    if (this.pumpTimer) { clearTimeout(this.pumpTimer); this.pumpTimer = undefined; }
+    try { await this.backend.stopPlayback(); } catch (error) { this.fail(error); }
+    this.wake();
+  }
+
+  /** Writes queued audio up to `leadMs` ahead of the speaker, then comes back when there is room for more. */
+  private pump(): void {
+    if (this.writing || this.current !== 'open') return;
+    if (this.pumpTimer) { clearTimeout(this.pumpTimer); this.pumpTimer = undefined; }
+    this.writing = true;
+    void (async () => {
+      try {
+        while (!this.paused && this.queue.length > 0 && this.current === 'open') {
+          const now = Date.now();
+          const ahead = Math.max(0, this.writtenEnd - now);
+          if (ahead >= this.leadMs) {
+            this.pumpTimer = setTimeout(() => { this.pumpTimer = undefined; this.pump(); }, Math.max(5, ahead - this.leadMs / 2));
+            return;
+          }
+          const head = this.queue[0]!;
+          const room = Math.max(1, Math.floor(((this.leadMs - ahead) * head.sampleRate) / 1000));
+          const piece = head.pcm.subarray(0, Math.min(room, head.pcm.length));
+          if (piece.length === head.pcm.length) this.queue.shift(); else head.pcm = head.pcm.subarray(piece.length);
+          await this.backend.play(piece, head.sampleRate);
+          this.writtenEnd = Math.max(this.writtenEnd, Date.now()) + (piece.length * 1000) / head.sampleRate;
+        }
+      } catch (error) {
+        this.fail(error);
+      } finally {
+        this.writing = false;
+        if (this.queue.length === 0 || this.paused) this.wake();
+      }
+    })();
+  }
+
+  /** A microphone frame, as the session takes it. */
+  private heard(pcm: Int16Array): void {
+    if (this.current !== 'open' || pcm.length === 0) return;
+    const samples = Float32Array.from(pcm, (s) => s / 0x8000);
+    const frame: AudioFrame = { samples, sampleRate: this.sampleRate, timestamp: (this.capturedSamples * 1000) / this.sampleRate };
+    this.capturedSamples += pcm.length;
+    this.emit('audio', frame);
+  }
+
+  /** Lets every playout wait look again. */
+  private wake(): void {
+    for (const resolve of [...this.idle]) resolve();
+  }
+
+  /** Reports a backend failure, with no audio or text in it. */
+  private fail(error: unknown): void {
+    this.emit('error', new Error(`NodeAudioDeviceTransport: the audio backend failed${error instanceof Error ? `: ${error.message}` : ''}`));
+  }
+}
