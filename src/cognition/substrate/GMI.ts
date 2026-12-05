@@ -1347,11 +1347,12 @@ export class GMI implements IGMI {
         : cliProvider
           ? await engine.estimateTokenCount(cliToolPromptOf(cliProvider, sentTools, toolChoice), modelId)
           : await engine.estimateTokenCount(JSON.stringify(sentTools), modelId);
-      // The tags, less the message overhead the prompt engine already counts for each history message. Two more user
-      // messages beside the history: the turn's memory message, and its own user message or a note of its own.
-      const taggedMessages = (history ?? []).filter((message) => message.role !== MessageRole.SYSTEM && message.role !== MessageRole.SUMMARY).length;
+      // Reserve the outer tags and up to two later insertions. An engine that counts serialized history can release
+      // the cost when it drops a message. Otherwise reserve the history overhead alongside those tags.
+      const reservedHistory = engine.countsCliHistoryTokens ? [] : (history ?? []);
+      const taggedMessages = reservedHistory.filter((message) => message.role !== MessageRole.SYSTEM && message.role !== MessageRole.SUMMARY).length;
       const markupTokens = cliProvider
-        ? Math.max(0, (await cliConversationOverheadTokensOf(history ?? [], 2, (text) => engine.estimateTokenCount!(text, modelId))) - PROMPT_MESSAGE_OVERHEAD_TOKENS * taggedMessages)
+        ? Math.max(0, (await cliConversationOverheadTokensOf(reservedHistory, 2, (text) => engine.estimateTokenCount!(text, modelId))) - PROMPT_MESSAGE_OVERHEAD_TOKENS * taggedMessages)
         : 0;
       const schemaInstructionTokens = schemaInstruction ? await engine.estimateTokenCount(schemaInstruction, modelId) : 0;
       // The payload is sent beside the prompt, as the tool schemas are, and is counted as they are.

@@ -70,6 +70,24 @@ export function cliUserMessageTextOf(content: string): string {
   return `<message role="user">${escapeCliText(content)}</message>`;
 }
 
+/** The text of a message within a tagged CLI conversation. */
+export function cliTaggedMessageTextOf(
+  msg: { role: string; content: unknown; tool_call_id?: string; tool_calls?: ChatMessage['tool_calls'] },
+): string {
+  const text = cliContentText(msg.content);
+  if (msg.role === 'user') return cliUserMessageTextOf(text);
+  if (msg.role === 'tool') {
+    return `<message role="tool" tool_call_id="${escapeCliAttribute(msg.tool_call_id ?? '')}">${escapeCliText(text)}</message>`;
+  }
+  if (msg.role === 'assistant' && msg.tool_calls?.length) {
+    const toolCallXml = msg.tool_calls
+      .map((tc) => `<tool_call name="${escapeCliAttribute(String(tc.function.name))}">${escapeCliText(String(tc.function.arguments))}</tool_call>`)
+      .join('');
+    return `<message role="assistant">${toolCallXml}</message>`;
+  }
+  return `<message role="${escapeCliAttribute(msg.role)}">${escapeCliText(text)}</message>`;
+}
+
 /** A tool call as a chat message or a prompt's history message carries it. */
 interface CliToolCallLike {
   name?: unknown;
@@ -96,26 +114,7 @@ export function cliConversationTextOf(messages: readonly ChatMessage[]): string 
   if (messages.length === 0) return '';
   if (messages.length === 1 && messages[0].role === 'user') return cliContentText(messages[0].content);
 
-  const lines: string[] = ['<conversation>'];
-  for (const msg of messages) {
-    if (msg.role === 'user') {
-      lines.push(cliUserMessageTextOf(cliContentText(msg.content)));
-      continue;
-    }
-    const content = escapeCliText(cliContentText(msg.content));
-    if (msg.role === 'tool') {
-      lines.push(`<message role="tool" tool_call_id="${escapeCliAttribute(msg.tool_call_id ?? '')}">${content}</message>`);
-    } else if (msg.role === 'assistant' && msg.tool_calls?.length) {
-      const toolCallXml = msg.tool_calls
-        .map((tc) => `<tool_call name="${escapeCliAttribute(String(tc.function.name))}">${escapeCliText(String(tc.function.arguments))}</tool_call>`)
-        .join('');
-      lines.push(`<message role="assistant">${toolCallXml}</message>`);
-    } else {
-      lines.push(`<message role="${escapeCliAttribute(String(msg.role))}">${content}</message>`);
-    }
-  }
-  lines.push('</conversation>');
-  return lines.join('\n');
+  return ['<conversation>', ...messages.map(cliTaggedMessageTextOf), '</conversation>'].join('\n');
 }
 
 /**

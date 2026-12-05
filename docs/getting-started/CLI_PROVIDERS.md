@@ -40,6 +40,7 @@ The generalized subprocess bridge lives at `src/safety/sandbox/subprocess/`:
 | `gemini-cli` | `gemini` | Google account login | `gemini-3.5-flash` | **Use at your own risk — see ToS warning below** |
 
 The CLI bridges escape markup characters in message bodies and attributes, including recalled context and tool output. The GMI budget accounts for conversation markup and the tool and response-format instructions that the provider serializes. The Gemini CLI tool reservation uses the rendered tool XML and tool-choice text.
+PromptEngine charges a history message for its serialized CLI text. When it drops an earlier message, it releases the cost of that message's text, tags and escaping.
 
 ## Terms of Service Compliance
 

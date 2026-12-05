@@ -1031,6 +1031,32 @@ describe("GMI memory block on a turn's later model calls", () => {
 });
 
 describe('GMI request on a provider that sends the request as CLI text', () => {
+  it('gives old CLI history and its escaping up together to fit replay', async () => {
+    mem = await ferryMemory();
+    // The raw history fits the share. Its CLI entity text alone would exceed the entire context window.
+    const earlier = `Earlier harbor report: ${'&'.repeat(9_000)}`;
+    const { provider, received } = scriptedProvider(
+      [textReply('Noted.'), toolCallReply([lookupCall('c1')]), textReply('Pier 3.')],
+      'gemini-cli',
+    );
+    const { gmi } = await createScriptedGmi({
+      provider,
+      toolResults: { c1: lookupResult('c1', 6_000) },
+      config: { cognitiveMemory: mem.manager.forSession(), llmProviderManager: smallWindowManager(provider, 8_000) },
+    });
+    await runTurn(gmi, textTurn('t1', earlier));
+    const { output } = await runTurn(gmi, textTurn('t2', PIER_QUESTION));
+
+    expect(received).toHaveLength(3);
+    const later = received[2];
+    const { conversationPrompt } = cliMessagesTextOf(later);
+    expect(conversationPrompt).not.toContain('Earlier harbor report');
+    expect(conversationPrompt).toContain(PIER_QUESTION);
+    expect(memoryMessageOf(later)?.content).toEqual(expect.stringContaining('Island ferry note'));
+    expect(output.historyOmitted?.tokens ?? 0).toBeGreaterThan(8_000);
+    expect(output.memoryRecall?.delivery?.issueCodes).toBeUndefined();
+  });
+
   it('counts CLI entities in tool output and complete hook messages with the host estimator', async () => {
     mem = await ferryMemory();
     const text = 'Hook recall & context';
@@ -1061,7 +1087,7 @@ describe('GMI request on a provider that sends the request as CLI text', () => {
     const hookMessage = '<message role="user">Hook recall &amp; context</message>\n';
     expect(conversationPrompt).toContain('Port &amp; terminal');
     expect(conversationPrompt).toContain(hookMessage);
-    expect(estimate.mock.calls.map(([value]) => value)).toContain('Port &amp; terminal');
+    expect(estimate.mock.calls.map(([value]) => value)).toContain('<message role="tool" tool_call_id="c1">Port &amp; terminal</message>\n');
     expect(estimate.mock.calls.map(([value]) => value)).toContain(hookMessage);
   });
 
