@@ -125,6 +125,8 @@ function recordGatherResult(call: CallRecord, result: CallGatherResult): CallGat
 interface HangupTarget {
   providerCallId: CallRecord['providerCallId'];
   store?: ITelephonyCallStore;
+  /** The state the hangup ends a live call in: `hangup-bot`, or `timeout` at the maximum duration. */
+  endState: CallState;
 }
 
 // ============================================================================
@@ -155,6 +157,8 @@ export class CallManager {
   private readonly pairingAttempts = new Map<CallId, number>();
   /** When each caller's admitted calls arrived, for `inboundRateLimit`. */
   private readonly inboundHistory = new Map<string, number[]>();
+  /** Each live answered call's `maxDurationSeconds` timer. */
+  private readonly durationTimers = new Map<CallId, ReturnType<typeof setTimeout>>();
   /** Inbound calls being decided, by provider and carrier call id. */
   private readonly admissionsInFlight = new Map<string, Promise<{ decision: InboundDecision; created: boolean }>>();
 
@@ -196,6 +200,8 @@ export class CallManager {
   }
 
   private emit(event: CallManagerEvent): void {
+    // An ended call needs no duration limit.
+    if (event.type === 'call:ended' || event.type === 'call:error') this.clearDurationGuard(event.callId);
     for (const handler of this.handlers) {
       try {
         const result = handler(event);
@@ -319,12 +325,17 @@ export class CallManager {
       });
       if (this.disposed) throw new Error('call manager disposed before the carrier hangup');
     }
+    return this.beginHangup(callId, 'hangup-bot');
+  }
+
+  /** Starts, or joins, the hangup of a call the manager holds, ending a live call in `endState`. */
+  private beginHangup(callId: CallId, endState: CallState): Promise<void> {
     const call = this.activeCalls.get(callId);
-    if (!call) return;
+    if (!call) return Promise.resolve();
     const inFlight = this.hangupsInFlight.get(callId);
     if (inFlight) return inFlight.completion;
 
-    const target: HangupTarget = { providerCallId: call.providerCallId, store: this.durableStores.get(callId) };
+    const target: HangupTarget = { providerCallId: call.providerCallId, store: this.durableStores.get(callId), endState };
     const completion = this.finishHangup(call, target);
     this.hangupsInFlight.set(callId, { target, completion });
     return completion;
@@ -368,7 +379,7 @@ export class CallManager {
   private async hangupLocal(call: CallRecord, target: HangupTarget): Promise<void> {
     const ended = !TERMINAL_CALL_STATES.has(call.state);
     if (!ended && !call.pendingCarrierHangup) return;
-    if (ended) this.markHangupPending(call);
+    if (ended) this.markHangupPending(call, target.endState);
     try {
       const providerCallId = target.providerCallId;
       if (call.pendingCarrierHangup && providerCallId) {
@@ -385,8 +396,8 @@ export class CallManager {
     }
   }
 
-  private markHangupPending(call: CallRecord): void {
-    this.transitionState(call, 'hangup-bot');
+  private markHangupPending(call: CallRecord, endState: CallState = 'hangup-bot'): void {
+    this.transitionState(call, endState);
     call.endedAt = Date.now();
     if (call.providerCallId) call.pendingCarrierHangup = true;
   }
@@ -556,6 +567,7 @@ export class CallManager {
         const before = call.state;
         this.transitionState(call, 'answered');
         const answeredNow = before !== 'answered' && call.state === 'answered';
+        if (answeredNow) call.answeredAt = Date.now();
         this.emit({ type: 'call:answered', callId: call.callId, call });
         // Auto-transition to active then listening for conversation mode
         if (call.mode === 'conversation') {
@@ -716,9 +728,11 @@ export class CallManager {
     const end = (state: CallState, error?: string): void => { this.transitionState(call, state); call.endedAt = event.timestamp; if (error) call.errorMessage = error; emit(error ? 'call:error' : 'call:ended', error ? { error } : undefined); };
     switch (event.kind) {
       case 'call-ringing': move('ringing', 'call:ringing'); break;
-      case 'call-answered':
+      case 'call-answered': {
+        if (!TERMINAL_CALL_STATES.has(call.state) && STATE_ORDER.indexOf(call.state) < STATE_ORDER.indexOf('answered')) call.answeredAt = event.timestamp;
         if (move('answered', 'call:answered') && call.mode === 'conversation') { move('active', 'call:active'); move('listening', 'call:listening'); }
         break;
+      }
       case 'call-completed': end('completed'); break;
       case 'call-failed': end('failed', event.reason ?? 'call failed'); break;
       case 'call-busy': end('busy'); break;
@@ -846,6 +860,8 @@ export class CallManager {
     for (const entry of unsaved) { local.transcript.push(structuredClone(entry)); this.transitionState(local, 'speaking'); }
     this.activeCalls.set(call.callId, local); this.durableStores.set(call.callId, store);
     if (local.providerCallId) this.providerCallIdMap.set(local.providerCallId, local.callId);
+    // A stored call answered before this manager read it keeps its limit, for the time it has left.
+    if (local.answeredAt !== undefined) this.armDurationGuard(local);
   }
   /** Commits the call's unsaved bot speech after the manager's earlier store transactions; a failure leaves it unsaved. */
   private async saveSpeech(provider: VoiceProviderName, callId: CallId, store: ITelephonyCallStore): Promise<void> {
@@ -874,7 +890,7 @@ export class CallManager {
         const stored = await tx.get(call.callId);
         if (!stored) throw new Error('unknown durable call');
         const speech = this.applyUnsavedSpeech(stored); const ended = !TERMINAL_CALL_STATES.has(stored.state);
-        if (ended) this.markHangupPending(stored);
+        if (ended) this.markHangupPending(stored, target.endState);
         await tx.put(stored); return { stored, speech, ended };
       });
       this.refreshDurable(result.stored, store, result.speech);
@@ -921,6 +937,7 @@ export class CallManager {
    * processing goes on, and a provider that throws or rejects is written to the console, as a failed hangup is.
    */
   private setUpAnsweredCall(call: CallRecord): void {
+    this.armDurationGuard(this.activeCalls.get(call.callId) ?? call);
     const provider = this.getProvider(call.provider);
     if (!provider?.onCallAnswered || !call.providerCallId) return;
     const report = (err: unknown): void => console.error('[CallManager] Setting up the answered call failed:', err);
@@ -1352,6 +1369,37 @@ export class CallManager {
     this.unsavedSpeech.clear();
     this.pairingAttempts.clear();
     this.inboundHistory.clear();
+    for (const timer of this.durationTimers.values()) clearTimeout(timer);
+    this.durationTimers.clear();
+  }
+
+  /**
+   * Arms the call's `maxDurationSeconds` limit, counted from its answer, once: a live call still up when it passes is
+   * ended in the `timeout` state and its carrier is asked to hang up.
+   */
+  private armDurationGuard(call: CallRecord): void {
+    const limit = this.config.maxDurationSeconds;
+    if (limit === undefined || this.disposed || this.durationTimers.has(call.callId) || TERMINAL_CALL_STATES.has(call.state)) return;
+    const answeredAt = call.answeredAt ?? Date.now();
+    const left = Math.max(0, answeredAt + limit * 1000 - Date.now());
+    this.durationTimers.set(call.callId, setTimeout(() => this.endAtMaxDuration(call.callId), left));
+  }
+
+  private clearDurationGuard(callId: CallId): void {
+    const timer = this.durationTimers.get(callId);
+    if (timer === undefined) return;
+    clearTimeout(timer);
+    this.durationTimers.delete(callId);
+  }
+
+  /** Ends a call that reached `maxDurationSeconds`: state `timeout`, then the carrier's hangup. */
+  private endAtMaxDuration(callId: CallId): void {
+    this.durationTimers.delete(callId);
+    const call = this.activeCalls.get(callId);
+    if (!call || TERMINAL_CALL_STATES.has(call.state)) return;
+    logCallDiagnostic('warn', 'Call reached its maximum duration');
+    // A failed carrier hangup is logged by the hangup and stays pending for a retry.
+    void this.beginHangup(callId, 'timeout').catch(() => undefined);
   }
 }
 
