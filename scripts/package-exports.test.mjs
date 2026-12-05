@@ -193,6 +193,13 @@ test('the voice session entry resolves independently from optional transport pee
   assert.equal(typeof voice.registerVoiceProvider, 'function');
 });
 
+test('the Node device entry resolves without its optional audio peers', async () => {
+  const device = await import('@framers/agentos/io/voice/node');
+  assert.equal(typeof device.NodeAudioDeviceTransport, 'function');
+  assert.equal(typeof device.loadNodeAudioBackend, 'function');
+  await assert.rejects(device.loadNodeAudioBackend('pvrecorder', async () => { throw new Error('missing'); }), /@picovoice\/pvrecorder-node and @picovoice\/pvspeaker-node/);
+});
+
 test('the learning module resolves at its own subpath, as the emergent module does', async () => {
   assert.deepEqual(pkg.exports['./cognition/learning'], {
     import: './dist/cognition/learning/index.js',

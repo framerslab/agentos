@@ -3,6 +3,7 @@ import type { ExtensionManager } from '../../extensions/ExtensionManager.js';
 import type { TelephonyStreamTransportConfig } from '../channels/telephony/TelephonyStreamTransport.js';
 import type { LiveKitRoomLike } from '../hearing/LiveKitRoomAudioSource.js';
 import type { ModuleImporter } from '../voice-pipeline/providerLoader.js';
+import type { NodeAudioBackend } from './node/backends.js';
 import type { WebRTCStreamTransportConfig, RTCPeerConnectionLike } from '../voice-pipeline/WebRTCStreamTransport.js';
 import type { WebSocketLike, WebSocketStreamTransportConfig } from '../voice-pipeline/WebSocketStreamTransport.js';
 import type { IStreamTransport, IVoicePipelineAgentSession, VoicePipelineSession } from '../voice-pipeline/types.js';
@@ -15,7 +16,12 @@ export type VoiceTransportConfig =
   | { kind: 'telephony'; socket: WebSocketLike; carrier: 'twilio' | 'telnyx' | 'plivo';
       authorizeStart: NonNullable<TelephonyStreamTransportConfig['authorizeStart']> }
   | { kind: 'webrtc'; peerConnection: RTCPeerConnectionLike; config?: WebRTCStreamTransportConfig }
-  | { kind: 'transport'; transport: IStreamTransport };
+  | { kind: 'transport'; transport: IStreamTransport }
+  /**
+   * The machine's own microphone and speaker, in Node (`@framers/agentos/io/voice/node`): the default backend, PvRecorder
+   * with PvSpeaker (optional peers, loaded only for this kind), or a `NodeAudioBackend` of the program's own.
+   */
+  | { kind: 'device'; backend?: 'pvrecorder' | NodeAudioBackend; leadMs?: number };
 
 /** How speech becomes a turn and how it can interrupt playback. */
 export interface VoiceTurnHandling {
@@ -65,4 +71,10 @@ export interface VoiceSession extends VoicePipelineSession {
   clearUserTurn(): void;
   /** Starts or stops admitting inbound audio to recognition. */
   setAudioEnabled(enabled: boolean): void;
+  /**
+   * Opens a user turn, as a push-to-talk key does: a reply that is speaking is interrupted, what was heard toward the
+   * turn so far is discarded, and inbound audio is admitted. `commitUserTurn()` submits the turn and `clearUserTurn()`
+   * discards it.
+   */
+  startUserTurn(): void;
 }
