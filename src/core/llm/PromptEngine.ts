@@ -343,8 +343,11 @@ function laterCallMessageTokens(
   return elementMessage + (!takesParts && joinsText ? NOTE_JOIN_TOKENS : 0);
 }
 
-function applicationNoteTextPartIndex(parts: readonly MessageContentPart[]): number {
-  return parts.findIndex((part) => part?.type === 'text' && typeof part.text === 'string');
+function applicationNoteTextPartIndex(parts: readonly unknown[]): number {
+  return parts.findIndex((part) =>
+    typeof part === 'object' && part !== null && 'type' in part && part.type === 'text' &&
+    'text' in part && typeof part.text === 'string',
+  );
 }
 
 /**
