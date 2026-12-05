@@ -98,8 +98,9 @@ describe('createVoiceSession on the device', () => {
         f.speak(new Int16Array(320).fill(1_000));
         p.stt.emit('transcript', { text: 'never mind, second question', isFinal: true, confidence: 1, words: [] });
         session.commitUserTurn();
-        await vi.waitFor(() => expect(p.agent.sendText).toHaveBeenCalledTimes(2));
-        await vi.waitFor(() => expect(f.playedSamples()).toBeGreaterThan(0));
+        // The new turn waits for the cut request to end, at most two seconds, as the agent answers one at a time.
+        await vi.waitFor(() => expect(p.agent.sendText).toHaveBeenCalledTimes(2), { timeout: 5_000 });
+        await vi.waitFor(() => expect(f.playedSamples()).toBeGreaterThan(0), { timeout: 5_000 });
       } finally { endFirst?.(); await session.close(); }
     } finally { p.unregister(); }
   });

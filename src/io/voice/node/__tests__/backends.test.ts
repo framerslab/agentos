@@ -139,6 +139,23 @@ describe('the PvRecorder and PvSpeaker backend at its edges', () => {
     } finally { pv.FakeSpeaker.cap = Number.POSITIVE_INFINITY; }
   });
 
+  it('drops a block that waited for a rate change across a stop, and frees the speaker when the recorder will not stop', async () => {
+    vi.useFakeTimers();
+    const pv = picovoice();
+    const backend = createPvAudioBackend(pv.classes);
+    await backend.play(new Int16Array(4_800), 24_000);
+    const waiting = backend.play(new Int16Array(160), 16_000);
+    await vi.advanceTimersByTimeAsync(50);
+    await backend.stopPlayback();
+    await waiting;
+    expect(pv.speakers).toHaveLength(1);
+    await backend.play(new Int16Array(160), 24_000);
+    await backend.startCapture(() => {});
+    pv.recorders[0]!.stopThrows = true;
+    await expect(backend.release()).rejects.toThrow('recorder busy');
+    expect(pv.speakers[1]!.released).toBe(true);
+  });
+
   it('frees a speaker that fails to start, and a recorder that refuses to stop', async () => {
     const pv = picovoice();
     pv.FakeSpeaker.failStart = true;

@@ -176,6 +176,25 @@ describe('NodeAudioDeviceTransport', () => {
     transport.close();
   });
 
+  it("keeps the next reply when a cut reply's write fails after the cancel", async () => {
+    const f = fakeBackend();
+    let fail!: () => void;
+    f.backend.play.mockImplementationOnce(() => new Promise<void>((_resolve, reject) => { fail = () => reject(new Error('late failure')); }));
+    const transport = new NodeAudioDeviceTransport(f.backend);
+    await transport.open();
+    const errors: string[] = []; transport.on('error', (error: Error) => errors.push(error.message));
+    await transport.sendAudio(second());
+    await vi.waitFor(() => expect(f.backend.play).toHaveBeenCalledOnce());
+    const cancelled = transport.sendControl({ type: 'barge_in', action: { type: 'cancel' } });
+    await transport.sendAudio({ ...second(), audio: Buffer.alloc(4_800), durationMs: 100 });
+    fail();
+    await cancelled;
+    await expect(transport.waitForPlayout()).resolves.toBeUndefined();
+    expect(f.played.map((entry) => entry.samples)).toEqual([2_400]);
+    expect(errors).toEqual([]);
+    transport.close();
+  });
+
   it('does not throw a backend failure before anything listens for it', async () => {
     const f = fakeBackend();
     const transport = new NodeAudioDeviceTransport(f.backend);
