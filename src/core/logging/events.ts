@@ -77,6 +77,9 @@ export const AGENTOS_EVENTS = {
   // A dropped GMI sentiment analysis' store write landed, or one landed after a forget it did not see, and putting
   // the store back failed: the error's listed type and code, never its message.
   'gmi.sentiment_take_back_failed': { type: 'word', code: 'word' },
+  // A GMI turn failed and ended with an error chunk: the error's code, never its message or details, which can carry
+  // the request's messages (a provider's rejected message).
+  'gmi.turn_failed': { code: 'word' },
   'http.request': { method: { enum: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS', 'CONNECT', 'TRACE', 'OTHER'] }, route: 'path', status: 'int', ms: 'int', outcome: { enum: ['ok', 'aborted', 'error'] } },
   'http.handler_failed': { type: 'word', code: 'word' },
   'llm.provider_ready': { provider, count: 'int' },

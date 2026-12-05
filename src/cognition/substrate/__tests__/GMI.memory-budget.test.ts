@@ -23,6 +23,8 @@ import { GeminiProvider } from '../../../core/llm/providers/implementations/Gemi
 import { cliMessagesTextOf, cliToolPromptOf } from '../../../core/llm/providers/cliRequestText';
 import { ContextualElementType } from '../../../core/llm/IPromptEngine';
 import type { ICognitiveMemoryManager } from '../../memory/CognitiveMemoryManager';
+import { resetLoggerFactory, setLogger } from '../../../core/logging/loggerFactory';
+import { ReasoningEntryType } from '../IGMI';
 import { createScriptedGmi, promptEngineConfig, runTurn, scriptedProvider, textReply, textTurn, toolCallReply } from './helpers/scriptedGmi';
 
 const DIM = 64;
@@ -842,6 +844,53 @@ describe("GMI memory block on a turn's later model calls", () => {
     expect(capture.delivery).toMatchObject({ memoryBlockTokens: expect.any(Number), otherContext: { longTermMemoryTokens: tokensOf(longTerm), deliveredTokens: 0, cutBy: 'prompt_engine_truncate' } });
     // The request fits the model: no over-budget issue on the record.
     expect(capture.delivery!.issueCodes).toBeUndefined();
+  });
+
+  it("a provider error whose details carry the later call's memory message leaves its text out of the reasoning trace and the log", async () => {
+    mem = await ferryMemory();
+    const lines: Array<Record<string, unknown>> = [];
+    const capture: Record<string, unknown> = { child: () => capture };
+    for (const level of ['debug', 'info', 'warn', 'error', 'fatal']) capture[level] = (line: Record<string, unknown>) => { lines.push(line); };
+    setLogger(capture as never);
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      // Call 1 asks for the tool; call 2 is rejected with the message the provider refused in the error's details.
+      const received: ChatMessage[][] = [];
+      const provider = {
+        providerId: 'scripted',
+        isInitialized: true,
+        generateCompletionStream: vi.fn(async function* (_modelId: string, messages: ChatMessage[]) {
+          received.push(JSON.parse(JSON.stringify(messages)) as ChatMessage[]);
+          if (received.length === 1) { yield* toolCallReply([lookupCall('c1')]); return; }
+          const rejectedMessage = memoryMessageOf(messages);
+          yield { id: 'scripted', object: 'chat.completion.chunk', created: 0, modelId: 'scripted-model', choices: [], isFinal: true,
+            error: { message: 'The request was rejected.', type: 'invalid_request_error', details: { status: 400, rejectedMessage } } };
+        }),
+      } as unknown as IProvider;
+      const { gmi } = await createScriptedGmi({ provider, config: { cognitiveMemory: mem.manager.forSession(), llmProviderManager: smallWindowManager(provider, 128_000) } });
+      const { output } = await runTurn(gmi, textTurn('t1', PIER_QUESTION));
+      expect(output.error).toBeDefined();
+      expect(received).toHaveLength(2);
+      const block = memoryMessageOf(received[1])!.content as string;
+      expect(block).toContain('Island ferry note');
+
+      const errorEntries = gmi.getReasoningTrace().entries.filter((entry) => entry.type === ReasoningEntryType.ERROR);
+      expect(errorEntries.length).toBeGreaterThan(0);
+      const traced = JSON.stringify(errorEntries.map((entry) => entry.details));
+      expect(traced).not.toContain('Island ferry note');
+      expect(traced).not.toContain(NOTE_FRAME);
+      // The rejected message is kept as its shape: its role, and its text's length and a short hash.
+      const turnError = errorEntries.find((entry) => entry.details?.details?.rejectedMessage !== undefined);
+      expect(turnError?.details?.details?.rejectedMessage).toEqual({ role: 'user', content: { length: block.length, hash: expect.stringMatching(/^[0-9a-f]{8}$/) } });
+      expect(turnError?.details?.details?.status).toBe(400);
+
+      // One log line names the failure by its code; no line, and nothing on the console, carries the text.
+      expect(lines.filter((line) => line.event === 'gmi.turn_failed')).toEqual([expect.objectContaining({ code: 'LLM_PROVIDER_ERROR' })]);
+      expect(JSON.stringify(lines)).not.toContain('Island ferry note');
+      expect(JSON.stringify(consoleError.mock.calls.map((call) => call.map(String)))).not.toContain('Island ferry note');
+    } finally {
+      resetLoggerFactory();
+    }
   });
 
   it("a turn's first call on a manager with no reassembleForBudget still assembles again at a smaller budget", async () => {

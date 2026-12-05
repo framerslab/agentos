@@ -105,6 +105,65 @@ const BLOCK_TOKEN_RATE_PROBE = 'm'.repeat(4_000);
 const LEARNING_PREPARE_BUDGET_MS = 2_000;
 /** The turn's sentiment log: one `gmi.sentiment_late` line for an analysis the post-turn check drops. */
 const sentimentTurnLog = moduleLogger('GMI', 'library');
+const turnLog = moduleLogger('GMI', 'library');
+
+/** The keys under which an error's details carry message text: a request's messages or a part of one. */
+const MESSAGE_TEXT_KEYS: ReadonlySet<string> = new Set(['content', 'messages', 'prompt', 'input', 'text', 'rejectedMessage', 'rejectedMessages']);
+
+/**
+ * A short hash of a text (FNV-1a, 32 bits, as 8 hex digits): enough to tell two texts apart in a trace, never enough
+ * to read one back.
+ *
+ * @param text - The text.
+ * @returns The hash.
+ */
+function shortTextHash(text: string): string {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < text.length; i += 1) {
+    hash ^= text.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash.toString(16).padStart(8, '0');
+}
+
+/**
+ * A text kept as its shape: its length in characters and {@link shortTextHash}.
+ *
+ * @param text - The text; anything that is not a string is taken as its JSON.
+ * @returns The shape.
+ */
+function textShape(text: unknown): { length: number; hash: string } {
+  const asText = typeof text === 'string' ? text : JSON.stringify(text) ?? '';
+  return { length: asText.length, hash: shortTextHash(asText) };
+}
+
+/**
+ * A copy of an error's details with the message text taken out, for the reasoning trace: a provider can put the
+ * request's messages in the details of the error it rejects them with (`rejectedMessage`), and the request holds the
+ * turn's memory block, tool results and the person's words. A chat message (an object with a string `role` and a
+ * `content`) is kept as its role and its content's shape ({@link textShape}); a value under a key that carries message
+ * text ({@link MESSAGE_TEXT_KEYS}) is kept as its shape, or, for an array or an object, copied with the same rule.
+ * Every other value is copied, ten levels deep at most.
+ *
+ * @param value - The details.
+ * @returns The copy.
+ */
+function withoutMessageText(value: unknown, depth = 0): unknown {
+  if (value === null || typeof value !== 'object') return value;
+  if (depth >= 10) return '[details]';
+  if (Array.isArray(value)) return value.map((item) => withoutMessageText(item, depth + 1));
+  const record = value as Record<string, unknown>;
+  if (typeof record.role === 'string' && 'content' in record) {
+    return { role: record.role, content: textShape(record.content) };
+  }
+  const copy: Record<string, unknown> = {};
+  for (const [key, item] of Object.entries(record)) {
+    copy[key] = MESSAGE_TEXT_KEYS.has(key) && (item === null || typeof item !== 'object')
+      ? item === null || item === undefined ? item : textShape(item)
+      : withoutMessageText(item, depth + 1);
+  }
+  return copy;
+}
 /**
  * How long, from the start of a turn's sentiment analysis, its first tool round and its post-turn metaprompt check
  * together wait for it, in milliseconds. It bounds the wait, not the analysis.
@@ -3451,8 +3510,9 @@ export class GMI implements IGMI {
       if (!sentimentSettled) sentimentAbandoned = true;
       if (ownsState()) this.state = GMIPrimeState.ERRORED;
       lastErrorForOutput = { code: gmiError.code, message: gmiError.message, details: gmiError.details };
-      this.addTraceEntry(ReasoningEntryType.ERROR, `GMI processing error: ${gmiError.message}`, gmiError.toPlainObject());
-      console.error(`GMI (ID: ${this.gmiId}) error in turn '${turnId}':`, gmiError);
+      // The trace and the log line never carry the request's messages, which a provider's error details can hold.
+      this.addTraceEntry(ReasoningEntryType.ERROR, `GMI processing error: ${gmiError.message}`, withoutMessageText(gmiError.toPlainObject()) as Record<string, unknown>);
+      turnLog.error('gmi.turn_failed', { code: String(gmiError.code) });
       yield this.createOutputChunk(turnInput.interactionId, GMIOutputChunkType.ERROR, gmiError.message, { errorDetails: gmiError.toPlainObject() });
       
       // Still need to return a GMIOutput for the generator contract
