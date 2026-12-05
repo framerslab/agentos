@@ -8,7 +8,7 @@
 
 # AgentOS: TypeScript AI Agent Framework
 
-**Agents that remember, forge their own tools, and survive long-running sessions.**
+**AgentOS is an open-source TypeScript AI agent framework for building agents that remember, adapt, work in multi-agent teams, and write their own tools.**
 
 [![npm](https://img.shields.io/npm/v/@framers/agentos?style=flat-square&logo=npm&color=cb3837)](https://www.npmjs.com/package/@framers/agentos)
 [![CI](https://img.shields.io/github/actions/workflow/status/framerslab/agentos/ci.yml?branch=master&style=flat-square&logo=github&label=CI)](https://github.com/framerslab/agentos/actions/workflows/ci.yml)
@@ -21,20 +21,13 @@
 [![agentos-bench](https://img.shields.io/badge/bench-public-blue?style=flat-square)](https://github.com/framerslab/agentos-bench)
 [![Discord](https://img.shields.io/badge/Discord-Join%20Us-5865F2?style=flat-square&logo=discord)](https://wilds.ai/discord)
 
-[**Quick start**](#quick-start) · [Docs](https://docs.agentos.sh) · [Examples](#examples) · [Workbench](https://github.com/framerslab/agentos-workbench) · [**Benchmarks**](https://github.com/framerslab/agentos-bench/blob/master/results/LEADERBOARD.md) · [Website](https://agentos.sh) · [npm](https://www.npmjs.com/package/@framers/agentos) · [Discord](https://wilds.ai/discord) · [Blog](https://docs.agentos.sh/blog)
+[**Install and quick start**](#quick-start) · [**Docs**](https://docs.agentos.sh) · [**Examples**](#examples) · [**Workbench**](https://github.com/framerslab/agentos-workbench) · [**Benchmarks**](https://github.com/framerslab/agentos-bench/blob/master/results/LEADERBOARD.md) · [Website](https://agentos.sh) · [npm](https://www.npmjs.com/package/@framers/agentos) · [Discord](https://wilds.ai/discord) · [Blog](https://docs.agentos.sh/blog) · [**Star on GitHub**](https://github.com/framerslab/agentos)
 
 </div>
 
 ---
 
-AgentOS is an open-source TypeScript framework for AI agents that **remember, adapt, and write their own tools**. Give an agent sessions and [cognitive memory](https://docs.agentos.sh/features/cognitive-memory), put several agents on a team under one of [7 orchestration strategies](https://docs.agentos.sh/features/agency-collaboration), and run them on any of **14 LLM providers** through one API. Apache-2.0.
-
-- **Memory that lasts.** Persistent cognitive memory with Ebbinghaus decay and 8 neuroscience-backed mechanisms, among them retrieval-induced forgetting, reconsolidation and source-confidence decay. [85.6% on LongMemEval-S](https://github.com/framerslab/agentos-bench/blob/master/results/LEADERBOARD.md) at $0.0090/correct and 70.2% on LongMemEval-M, with the [method published](#memory-benchmarks).
-- **Tools the agent writes.** An agent writes a JavaScript function with JSON Schemas for its input and output, the declared test cases run it, an LLM judge reviews the result, and on approval the tool joins the session's tool list. Forged code runs in an in-process `node:vm` context or, with `QuickJSExecutor`, in a QuickJS WebAssembly instance of its own for each call.
-- **Teams of agents.** `agency()` runs sequential, parallel, debate, review-loop, hierarchical, graph and panel teams, with human approval gates and specialists a manager spawns at runtime.
-- **Everything around the model.** Optional [HEXACO personality](https://docs.agentos.sh/features/hexaco-personality), [guardrails](https://docs.agentos.sh/features/guardrails-architecture), RAG, [voice](https://docs.agentos.sh/features/voice-pipeline) and telephony, 37 channel adapters; 100+ extensions and 88 skills ship as separate packages with registries that load them.
-
-**[Install](#quick-start)** · **[Read the docs](https://docs.agentos.sh)** · **[Browse the examples](#examples)** · **[Run the Workbench](https://github.com/framerslab/agentos-workbench)** · **[Star AgentOS on GitHub](https://github.com/framerslab/agentos)**
+Give an agent sessions that carry conversation history through long-running exchanges and add optional [persistent cognitive memory](https://docs.agentos.sh/features/cognitive-memory). Put several agents on a team under one of [7 orchestration strategies](https://docs.agentos.sh/features/agency-collaboration), and run them on any of **14 LLM providers** through one API. Apache-2.0.
 
 ---
 
@@ -44,12 +37,151 @@ Node.js 22 or newer (ESM). Types ship with the package; it is built with TypeScr
 
 ```bash
 npm install @framers/agentos
-export ANTHROPIC_API_KEY=sk-ant-...   # or OPENAI_API_KEY, GEMINI_API_KEY, OPENROUTER_API_KEY, a local OLLAMA_BASE_URL, ...
+export ANTHROPIC_API_KEY=sk-ant-...
 ```
 
 Save this as `tutor.mjs`:
 
 ```js
+import { agent } from '@framers/agentos';
+
+const tutor = agent({
+  provider: 'anthropic',
+  instructions: 'You are a patient CS tutor.',
+});
+const first = await tutor.session('student-1').send('Explain recursion with an analogy.');
+console.log(first.text);
+```
+
+```bash
+node tutor.mjs
+```
+
+It prints the tutor's analogy. To try another provider, change `provider` and set its credential or URL, such as `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY` or `OLLAMA_BASE_URL`; omit `provider` to use environment auto-detection.
+
+[Full quickstart](https://docs.agentos.sh/getting-started) · [Examples cookbook](https://docs.agentos.sh/getting-started/examples) · [API reference](https://docs.agentos.sh/api)
+
+---
+
+## What you can build
+
+| Build | With | Start from |
+|---|---|---|
+| A tutor, assistant or companion that remembers each user | `agent()` sessions, cognitive memory, [`souledAgent()`](https://docs.agentos.sh/getting-started/high-level-api) | [Quick start](#quick-start), [`high-level-api.mjs`](https://github.com/framerslab/agentos/blob/master/examples/high-level-api.mjs) |
+| A research and writing team | `agency()` with the `graph`, `sequential` or `hierarchical` strategy | [`agency-graph.mjs`](https://github.com/framerslab/agentos/blob/master/examples/agency-graph.mjs), [`agency-sequential-handoff.mjs`](https://github.com/framerslab/agentos/blob/master/examples/agency-sequential-handoff.mjs) |
+| An agent that adds the tools and specialists it is missing | `forge_tool`, `spawn_specialist` | [`emergent-hierarchical-spawning.mjs`](https://github.com/framerslab/agentos/blob/master/examples/emergent-hierarchical-spawning.mjs) |
+| Grounded answers over your own documents | `QueryRouter`, RAG, hybrid search, reranking | [`query-router.mjs`](https://github.com/framerslab/agentos/blob/master/examples/query-router.mjs), [`text-hybrid-search.mjs`](https://github.com/framerslab/agentos/blob/master/examples/text-hybrid-search.mjs) |
+| A round table of models from several providers | `agency()` with a provider and reasoning effort per seat; a seat without an API key is left out | [`agency-roundtable.mjs`](https://github.com/framerslab/agentos/blob/master/examples/agency-roundtable.mjs) |
+| Voice agents and phone lines | the voice pipeline, telephony providers, your own reasoning endpoint behind a voice agent | [Voice Pipeline](https://docs.agentos.sh/features/voice-pipeline), [`examples/voice-platform`](https://github.com/framerslab/agentos/tree/master/examples/voice-platform) |
+| A simulation with many agents | `agent()` with HEXACO personalities over a deterministic kernel | [Mars Genesis](https://github.com/framerslab/agentos/tree/master/examples/mars-genesis), [Paracosm](https://paracosm.agentos.sh) |
+
+---
+
+## How it fits together
+
+```mermaid
+flowchart TB
+    App([Your app]) --> API["API surface<br/>AgentOS.create() · agent() · agency() · generateText() · streamText() · generateObject() · generateImage()"]
+    API -->|"the helpers and the lightweight agent()"| IO
+    API -->|"tools on agent(), generateText() and streamText()"| Tools
+    API -->|"memoryProvider hooks on agent()"| Memory
+    API -->|"the full runtime, or agent() with runtime: 'gmi'"| GMI["Cognitive substrate (GMI)<br/>persona · mood · reasoning trace"]
+    API --> Orchestration["Orchestration<br/>workflow() · AgentGraph · mission() · checkpoints"]
+    GMI --> Memory["Memory + RAG<br/>cognitive memory · vector stores · GraphRAG · HyDE · reranking"]
+    GMI --> Tools["Tools, skills, extensions<br/>extension packs · SKILL.md skills · forged tools"]
+    GMI --> Safety["Guardrails + human approval<br/>PII · classifiers · grounding · approval gates"]
+    GMI --> IO["I/O + providers<br/>14 LLM providers · voice · channels · image, video, audio"]
+    Orchestration -->|"gmi, tool and guardrail nodes"| GMI
+    Orchestration --> Tools
+    Orchestration --> Safety
+```
+
+Seven layers: the API at the top, providers at the floor, cognition, memory and safety in the middle. The lightweight `agent()` and the generation helpers call providers without going through a GMI; the lightweight agent takes tools and `memoryProvider` hooks, and `generateText()` and `streamText()` take tools. The full runtime serves sessions through GMIs, and `agent()` opts in with `runtime: 'gmi'`. Workflows, graphs and missions run on one graph runtime, whose nodes call GMIs, tools and guardrails. [System architecture →](https://docs.agentos.sh/architecture/system-architecture)
+
+---
+
+## Features
+
+- **Memory that lasts.** Persistent cognitive memory with Ebbinghaus decay and 8 neuroscience-backed mechanisms, among them retrieval-induced forgetting, reconsolidation and source-confidence decay. AgentOS scored [85.6% on LongMemEval-S](https://github.com/framerslab/agentos-bench/blob/master/results/LEADERBOARD.md) and 70.2% on LongMemEval-M, using `gpt-4o` and `gpt-5-mini` as readers routed by question type. See the [benchmark method](#long-term-agent-memory-benchmarks).
+- **Tools the agent writes.** An agent writes a JavaScript function with JSON Schemas for its input and output, the declared test cases run it, an LLM judge reviews the result, and on approval the tool joins the session's tool list. Forged code runs in an in-process `node:vm` context or, with `QuickJSExecutor`, in a QuickJS WebAssembly instance of its own for each call.
+- **Teams of agents.** `agency()` runs sequential, parallel, debate, review-loop, hierarchical, graph and panel teams, with human approval gates and specialists a manager spawns at runtime.
+- **Everything around the model.** Optional [HEXACO personality](https://docs.agentos.sh/features/hexaco-personality), [guardrails](https://docs.agentos.sh/features/guardrails-architecture), RAG, [voice](https://docs.agentos.sh/features/voice-pipeline) and telephony, 37 channel adapters; 100+ extensions and 88 skills ship as separate packages with registries that load them.
+
+Every feature, grouped by the job it does, with links to the guides:
+
+| Job | What AgentOS gives you |
+|---|---|
+| **Call any model** | LLM providers: **14** (12 by API key or base URL + 2 local CLI): OpenAI, Anthropic, Gemini, Groq, Ollama, OpenRouter, Requesty, LiteLLM, Together, Mistral, xAI, MiniMax, Claude CLI, Gemini CLI. Plus image, video and audio generation providers. [Providers](https://docs.agentos.sh/architecture/llm-providers) |
+| **Cache prompts** | Prompt caching: zero config on every provider: automatic Anthropic breakpoints incl. multi-turn history (direct + OpenRouter) · OpenAI cache-key routing · normalized cache usage + leak detection · per-call TTL, prefix-only and opt-out. [Guide](https://docs.agentos.sh/features/prompt-caching) |
+| **Remember** | Cognitive memory: 8 mechanisms: reconsolidation, retrieval-induced forgetting, involuntary recall, FOK, gist extraction, schema encoding, source decay, emotion regulation. [Cognitive memory](https://docs.agentos.sh/features/cognitive-memory) |
+| **Retrieve** | RAG pipeline: 7 vector backends · 4 retrieval strategies · GraphRAG · HyDE · [reranking](https://docs.agentos.sh/text/reranking): a local cross-encoder, Cohere or an LLM judge on any model |
+| **Give it a character** | HEXACO personality: 6 traits modulate memory, retrieval bias, response style. GMI runtime: per-session persona, mood and reasoning trace · sentiment-triggered metaprompts (opt-in per persona) · mood-weighted memory bridge · bounded `adapt_personality` trait changes (opt-in) |
+| **Grow its own tools** | Emergent capabilities: runtime tool forging · 4 self-improvement tools · tiered promotion · skill export. [Emergent capabilities](https://docs.agentos.sh/features/emergent-capabilities) |
+| **Work as a team** | Multi-agent teams: 7 coordination strategies · manager delegation and specialist spawning · model pools with seating policies and strict per-seat credentials · a panel strategy with a provider and vendor quorum · HITL approval gates. [Multi-agent](https://docs.agentos.sh/features/agency-api) |
+| **Run multi-step processes** | Orchestration: `workflow()` DAGs · `AgentGraph` router, personality and discovery edges · `mission()` graphs from plan templates · checkpointing in memory or in SQLite and Postgres (`SqlCheckpointStore`) |
+| **Stay safe** | Guardrails: 6 packs (PII, ML classifiers, topicality, code safety, grounding, content policy). [Guardrails](https://docs.agentos.sh/features/guardrails-architecture) |
+| **Talk and listen** | Voice agents & telephony: ElevenLabs, Deepgram, Whisper · Twilio, Telnyx, Plivo. [Voice Pipeline](https://docs.agentos.sh/features/voice-pipeline) |
+| **Reach people where they are** | Channels: 37 platform adapters (Telegram, Discord, Slack, WhatsApp, webchat, ...) |
+| **Run it in production** | Observability: OpenTelemetry · usage ledger · cost guard · circuit breaker |
+
+---
+
+## Examples
+
+Every example linked above is a runnable file in [`examples/`](https://github.com/framerslab/agentos/tree/master/examples). They import the local build, so run them from a clone:
+
+```bash
+git clone https://github.com/framerslab/agentos.git && cd agentos
+pnpm install && pnpm build
+node examples/agency-graph.mjs
+```
+
+| More examples | What it shows |
+|---|---|
+| [`single-agent-briefing.mjs`](https://github.com/framerslab/agentos/blob/master/examples/single-agent-briefing.mjs) | One agent handles a whole task: the baseline before `agency()` |
+| [`agency-streaming.mjs`](https://github.com/framerslab/agentos/blob/master/examples/agency-streaming.mjs) | Raw live output beside finalized, approved output |
+| [`citation-verification-agent.mjs`](https://github.com/framerslab/agentos/blob/master/examples/citation-verification-agent.mjs) | `agent({ verifyCitations })`: citation verification on `generate()` |
+| [`rerank-local-cross-encoder.mjs`](https://github.com/framerslab/agentos/blob/master/examples/rerank-local-cross-encoder.mjs) | Reranking with a local cross-encoder |
+| [`office-documents.mjs`](https://github.com/framerslab/agentos/blob/master/examples/office-documents.mjs) | Office documents read to text, with bounds on what they inflate to |
+| [`workflow-dsl.mjs`](https://github.com/framerslab/agentos/blob/master/examples/workflow-dsl.mjs) | A `workflow()` DAG on the graph runtime, with checkpoints and its run events |
+
+More in the [examples cookbook](https://docs.agentos.sh/getting-started/examples): a customer service agency, a research team, a call center over a WebSocket, a code review bot, a multi-channel support bot and others.
+
+---
+
+## Long-term agent memory benchmarks
+
+[![LongMemEval-S](https://img.shields.io/badge/LongMemEval--S-results-2ea043?style=flat-square)](https://docs.agentos.sh/blog/2026/04/27/longmemeval-s-83-with-semantic-embedder) [![LongMemEval-M](https://img.shields.io/badge/LongMemEval--M-results-2ea043?style=flat-square)](https://docs.agentos.sh/blog/2026/04/29/longmemeval-m-70-with-topk5)
+
+Both headline results use a per-category reader router (`gpt-4o` answers temporal-reasoning and single-session-user questions, `gpt-5-mini` the other four types), with the `gpt-4o-2024-08-06` judge, full N=500, single-CLI reproduction with bootstrap 95% CIs and per-benchmark judge-FPR probes.
+
+| Benchmark | Score | Detail |
+|---|---|---|
+| **LongMemEval-S** | **85.6%** | $0.0090/correct, 3,558 ms p50. With `gpt-4o` reading every question, the same retrieval scores 84.2%, level with Mastra OM with a `gpt-4o` actor (84.23%; Mastra uses `gemini-2.5-flash` as its observer and reflector); Mastra OM reports 94.87% with a `gpt-5-mini` actor. |
+| **LongMemEval-M** | **70.2%** | 1.5M-token haystacks, 500 sessions: the only open-source library above 65% on M with reproducible methodology. |
+
+[Full leaderboard and methodology →](https://github.com/framerslab/agentos-bench/blob/master/results/LEADERBOARD.md) · [Transparency audit →](https://agentos.sh/en/blog/memory-benchmark-transparency-audit/) · [LongMemEval paper](https://arxiv.org/abs/2410.10813) (Wu et al., ICLR 2025)
+
+---
+
+## Why AgentOS
+
+| vs. | AgentOS differentiator |
+|---|---|
+| **LangChain / LangGraph** | Cognitive memory ([8 neuroscience-backed mechanisms](https://docs.agentos.sh/features/cognitive-memory)), HEXACO personality, runtime tool forging |
+| **Vercel AI SDK** | Multi-agent teams (7 strategies), 7 vector backends, [guardrails](https://docs.agentos.sh/features/guardrails-architecture), voice/telephony, [zero-config prompt caching](https://docs.agentos.sh/features/prompt-caching) |
+
+AgentOS supports unified orchestration across DAGs, graphs and missions, plus personality-driven routing. The [memory benchmarks](#long-term-agent-memory-benchmarks) give the published LongMemEval-S and LongMemEval-M results and link to the reproduction method.
+
+[Full framework comparison →](https://docs.agentos.sh/blog/2026/02/20/agentos-vs-langgraph-vs-crewai)
+
+---
+
+## Session history
+
+A session keeps the whole conversation whether memory is on or off: each `send()` records its tool calls, their results and the model's signed thinking, and every later request replays them. History is capped at about 120K tokens by default.
+
+```typescript
 import { agent } from '@framers/agentos';
 
 const tutor = agent({
@@ -69,104 +201,7 @@ const second = await session.send('Can you expand on that?'); // remembers conte
 console.log(second.text);
 ```
 
-```bash
-node tutor.mjs
-```
-
-It prints the tutor's analogy, then a longer explanation that builds on it: the session sent the first exchange with the second question.
-
-[Full quickstart](https://docs.agentos.sh/getting-started) · [Examples cookbook](https://docs.agentos.sh/getting-started/examples) · [API reference](https://docs.agentos.sh/api)
-
----
-
-## What you can build
-
-| Build | With | Start from |
-|---|---|---|
-| A tutor, assistant or companion that remembers each user | `agent()` sessions, cognitive memory, [`souledAgent()`](https://docs.agentos.sh/getting-started/high-level-api) | [Quick start](#quick-start), [`high-level-api.mjs`](https://github.com/framerslab/agentos/blob/master/examples/high-level-api.mjs) |
-| A research and writing team | `agency()` with the `graph`, `sequential` or `hierarchical` strategy | [`agency-graph.mjs`](https://github.com/framerslab/agentos/blob/master/examples/agency-graph.mjs), [`agency-sequential-handoff.mjs`](https://github.com/framerslab/agentos/blob/master/examples/agency-sequential-handoff.mjs) |
-| An agent that adds the tools and specialists it is missing | `forge_tool`, `spawn_specialist` | [`emergent-hierarchical-spawning.mjs`](https://github.com/framerslab/agentos/blob/master/examples/emergent-hierarchical-spawning.mjs) |
-| Grounded answers over your own documents | `QueryRouter`, RAG, hybrid search, reranking | [`query-router.mjs`](https://github.com/framerslab/agentos/blob/master/examples/query-router.mjs), [`text-hybrid-search.mjs`](https://github.com/framerslab/agentos/blob/master/examples/text-hybrid-search.mjs) |
-| A round table of models from several providers | `agency()` with a provider and reasoning effort per seat | [`agency-roundtable.mjs`](https://github.com/framerslab/agentos/blob/master/examples/agency-roundtable.mjs) |
-| Voice agents and phone lines | the voice pipeline, telephony providers, your own reasoning endpoint behind a voice agent | [Voice Pipeline](https://docs.agentos.sh/features/voice-pipeline), [`examples/voice-platform`](https://github.com/framerslab/agentos/tree/master/examples/voice-platform) |
-| A simulation with many agents | `agent()` with HEXACO personalities over a deterministic kernel | [Mars Genesis](https://github.com/framerslab/agentos/tree/master/examples/mars-genesis), [Paracosm](https://paracosm.agentos.sh) |
-
----
-
-## How it fits together
-
-```mermaid
-flowchart TB
-    App([Your app]) --> API
-    API["API surface<br/>agent() · agency() · generateText() · streamText() · generateObject() · generateImage()"]
-    API --> GMI["Cognitive substrate (GMI)<br/>sessions · persona · mood · reasoning trace"]
-    GMI --> Memory["Memory + RAG<br/>cognitive memory · vector stores · GraphRAG · HyDE · reranking"]
-    GMI --> Tools["Tools, skills, extensions<br/>extension packs · SKILL.md skills · forged tools"]
-    GMI --> Safety["Guardrails + human approval<br/>PII · classifiers · grounding · approval gates"]
-    API --> Orchestration["Orchestration<br/>workflow() · AgentGraph · mission() · checkpoints"]
-    Orchestration --> GMI
-    GMI --> IO["I/O + providers<br/>14 LLM providers · voice · channels · image, video, audio"]
-```
-
-Seven layers: the API at the top, providers at the floor, cognition, memory and safety in the middle. [System architecture →](https://docs.agentos.sh/architecture/system-architecture)
-
----
-
-## Features
-
-Grouped by the job each one does. Each row links to its guide.
-
-| Job | What AgentOS gives you |
-|---|---|
-| **Call any model** | LLM providers: **14** (12 by API key or base URL + 2 local CLI): OpenAI, Anthropic, Gemini, Groq, Ollama, OpenRouter, Requesty, LiteLLM, Together, Mistral, xAI, MiniMax, Claude CLI, Gemini CLI. Plus image, video and audio generation providers. [Providers](https://docs.agentos.sh/architecture/llm-providers) |
-| **Pay less per call** | Prompt caching: zero config on every provider: automatic Anthropic breakpoints incl. multi-turn history (direct + OpenRouter) · OpenAI cache-key routing · normalized cache usage + leak detection · per-call TTL, prefix-only and opt-out. [Guide](https://docs.agentos.sh/features/prompt-caching) |
-| **Remember** | Cognitive memory: 8 mechanisms: reconsolidation, retrieval-induced forgetting, involuntary recall, FOK, gist extraction, schema encoding, source decay, emotion regulation. [Cognitive memory](https://docs.agentos.sh/features/cognitive-memory) |
-| **Retrieve** | RAG pipeline: 7 vector backends · 4 retrieval strategies · GraphRAG · HyDE · [reranking](https://docs.agentos.sh/text/reranking): a local cross-encoder, Cohere or an LLM judge on any model |
-| **Give it a character** | HEXACO personality: 6 traits modulate memory, retrieval bias, response style. GMI runtime: per-session persona, mood and reasoning trace · sentiment-triggered metaprompts (opt-in per persona) · mood-weighted memory bridge · bounded `adapt_personality` trait changes (opt-in) |
-| **Grow its own tools** | Emergent capabilities: runtime tool forging · 4 self-improvement tools · tiered promotion · skill export. [Emergent capabilities](https://docs.agentos.sh/features/emergent-capabilities) |
-| **Work as a team** | Multi-agent teams: 7 coordination strategies · manager delegation and specialist spawning · model pools with seating policies and strict per-seat credentials · a panel strategy with a provider and vendor quorum · HITL approval gates. [Multi-agent](https://docs.agentos.sh/features/agency-api) |
-| **Run multi-step processes** | Orchestration: `workflow()` DAGs · `AgentGraph` router, personality and discovery edges · `mission()` graphs from plan templates · checkpointing in memory or in SQLite and Postgres (`SqlCheckpointStore`) |
-| **Stay safe** | Guardrails: 6 packs (PII, ML classifiers, topicality, code safety, grounding, content policy). [Guardrails](https://docs.agentos.sh/features/guardrails-architecture) |
-| **Talk and listen** | Voice & telephony: ElevenLabs, Deepgram, Whisper · Twilio, Telnyx, Plivo. [Voice Pipeline](https://docs.agentos.sh/features/voice-pipeline) |
-| **Reach people where they are** | Channels: 37 platform adapters (Telegram, Discord, Slack, WhatsApp, webchat, ...) |
-| **Run it in production** | Observability: OpenTelemetry · usage ledger · cost guard · circuit breaker |
-
----
-
-## Examples
-
-Runnable files in [`examples/`](https://github.com/framerslab/agentos/tree/master/examples). They import the local build, so run them from a clone:
-
-```bash
-git clone https://github.com/framerslab/agentos.git && cd agentos
-pnpm install && pnpm build
-node examples/agency-graph.mjs
-```
-
-| Example | What it shows |
-|---|---|
-| [`high-level-api.mjs`](https://github.com/framerslab/agentos/blob/master/examples/high-level-api.mjs) | `generateText()`, `streamText()`, `agent()` and `generateImage()` with a provider's default model |
-| [`single-agent-briefing.mjs`](https://github.com/framerslab/agentos/blob/master/examples/single-agent-briefing.mjs) | One agent handles a whole task: the baseline before `agency()` |
-| [`agency-sequential-handoff.mjs`](https://github.com/framerslab/agentos/blob/master/examples/agency-sequential-handoff.mjs) | Three agents hand a task along in order |
-| [`agency-graph.mjs`](https://github.com/framerslab/agentos/blob/master/examples/agency-graph.mjs) | Explicit agent dependencies, sorted into tiers |
-| [`agency-roundtable.mjs`](https://github.com/framerslab/agentos/blob/master/examples/agency-roundtable.mjs) | A multi-provider round table with per-seat reasoning effort that degrades gracefully when a provider is absent |
-| [`agency-streaming.mjs`](https://github.com/framerslab/agentos/blob/master/examples/agency-streaming.mjs) | Raw live output beside finalized, approved output |
-| [`emergent-hierarchical-spawning.mjs`](https://github.com/framerslab/agentos/blob/master/examples/emergent-hierarchical-spawning.mjs) | A manager spawns a specialist the roster lacked |
-| [`query-router.mjs`](https://github.com/framerslab/agentos/blob/master/examples/query-router.mjs) | One-call grounded Q&A over a markdown corpus |
-| [`citation-verification-agent.mjs`](https://github.com/framerslab/agentos/blob/master/examples/citation-verification-agent.mjs) | `agent({ verifyCitations })`: citation verification on `generate()` |
-| [`text-hybrid-search.mjs`](https://github.com/framerslab/agentos/blob/master/examples/text-hybrid-search.mjs) | BM25 and vector search fused by reciprocal rank fusion |
-| [`rerank-local-cross-encoder.mjs`](https://github.com/framerslab/agentos/blob/master/examples/rerank-local-cross-encoder.mjs) | Reranking with a local cross-encoder |
-| [`office-documents.mjs`](https://github.com/framerslab/agentos/blob/master/examples/office-documents.mjs) | Office documents read to text, with bounds on what they inflate to |
-| [`workflow-dsl.mjs`](https://github.com/framerslab/agentos/blob/master/examples/workflow-dsl.mjs) | A `workflow()` DAG on the graph runtime, with checkpoints and its run events |
-| [`mars-genesis/`](https://github.com/framerslab/agentos/tree/master/examples/mars-genesis) | One 50-year colony simulation run under two commanders with opposite personalities |
-
-More in the [examples cookbook](https://docs.agentos.sh/getting-started/examples): a customer service agency, a research team, a call center over a WebSocket, a code review bot, a multi-channel support bot and others.
-
----
-
-## Sessions and memory
-
-A session keeps the whole conversation whether memory is on or off, and every later request replays it. History is capped at about 120K tokens by default.
+The two-turn tutor prints both replies. The session sends the first exchange again with the follow-up question.
 
 ```ts
 const stateless = agent({ model, memory: false, history: false }).session('job-1');
@@ -174,14 +209,9 @@ const bounded = agent({ model, history: { maxTokens: 60_000 } }).session('job-2'
 bounded.reseed([{ role: 'user', content: 'compact resume snapshot' }]);
 ```
 
-<details>
-<summary>What a session records, and how to bound or end it</summary>
+`history: false` makes a session stateless, `history: { maxTokens }` changes the cap, `reseed()` replaces the history with messages you build, and `close()` ends the session and frees its history.
 
-Each `send()` records its tool calls, their results and the model's signed thinking, and every later request replays them. `stream()` records its turn as the prompt and the final text (with `runtime: 'gmi'`, every step, as `send()` does). Set `history: false` for a stateless session, set `history: { maxTokens }` to change the cap, and call `reseed()` to replace the history with a shorter set of messages you build yourself. `close()` ends a session and frees its history: the next `session(id)` with that id starts empty, and `agent.usage(id)` still reports what the id spent.
-
-</details>
-
-[High-Level API guide →](https://docs.agentos.sh/getting-started/high-level-api)
+[High-Level API guide →](https://docs.agentos.sh/getting-started/high-level-api) · [GMI session reference →](https://github.com/framerslab/agentos/blob/master/docs/GMI.md)
 
 ---
 
@@ -191,12 +221,7 @@ Three things accumulate across a session and compose into behavior: **memory** (
 
 When no tool covers a sub-task, the agent calls `forge_tool` with a chain of existing tools or a JavaScript function, JSON Schemas for input and output, and test cases. A separate LLM judge reviews the candidate with its test results, and an approved tool joins the session's tool list. A forged tool exports as a `SKILL.md` skill.
 
-<details>
-<summary>Sandbox, limits and the forge trace</summary>
-
-Code mode is off until the host sets `emergentConfig.allowSandboxTools`. Source that uses `eval`, `require` or `process` is rejected before it runs. Forged code runs in an in-process `node:vm` context by default, with a 5 s timeout, and `node:vm` is not a security boundary; with `QuickJSExecutor`, each call runs in a QuickJS WebAssembly instance of its own with its memory limited. Each forge, whatever its outcome, yields a typed trace (the code or steps, each test and how it ran, the judge's verdict with the detail it drops, the stage and text of a refusal, the agent's optional justification and a provenance block) on the forge's result, an `onForgeTrace` hook and `wrapForgeTool`'s capture; the model reads none of it and AgentOS stores none of it.
-
-</details>
+Code mode is off until the host sets `emergentConfig.allowSandboxTools`. Forged code runs in an in-process `node:vm` context by default, and `node:vm` is not a security boundary; with `QuickJSExecutor`, each call runs in a QuickJS WebAssembly instance of its own with its memory limited. Blocked APIs, resource limits and the typed forge trace each forge yields are in the guide.
 
 [Emergent capabilities →](https://docs.agentos.sh/features/emergent-capabilities)
 
@@ -214,12 +239,7 @@ import { souledAgent } from '@framers/agentos';
 const aria = await souledAgent({ provider: 'anthropic', soul: '~/.agentos/agents/aria' });
 ```
 
-<details>
-<summary>How a soul applies, and how per-user memory is kept and deleted</summary>
-
-Every way of building an agent applies the identity and the hard limits: the hard limits close the system prompt, and the soul's `agentId` is the agent's one id. With `systemBlocks`, the soul's prose and style are left out and its hard limits still close the prompt. Its `memory/` directory holds the operator's markdown wiki (an `index.md` catalog plus `entities/`, `concepts/`, `log/` pages with `[[wikilinks]]`), shared by everyone the agent talks with. A souled agent's conversation memory is kept per user (the session's `userId`, else the session) in a store beside it, and compiled into that user's own pages. `souledAgent()` keeps each person's memory under their own scope, deletes it for good with `agent.forgetUser(userId)` and keeps it deleted through restores; [what stays your duty](https://docs.agentos.sh/features/memory-host-duties).
-
-</details>
+With `systemBlocks`, the soul's prose and style are left out and its hard limits still close the prompt. `souledAgent()` keeps each person's memory under their own scope, deletes it for good with `agent.forgetUser(userId)` and keeps it deleted through restores; [what stays your duty](https://docs.agentos.sh/features/memory-host-duties). How the soul's identity, `memory/` wiki and per-user store work is in the guide.
 
 [Soul Files →](https://docs.agentos.sh/features/soul-files)
 
@@ -243,15 +263,7 @@ const session = tutor.session('student-1', { userId: 'student-7f3a' }); // memor
 await session.send('Explain recursion with an analogy.');
 ```
 
-<details>
-<summary>What the full runtime's GMI adds, and the in-process <code>gmi()</code> path</summary>
-
-A GMI of the full runtime runs a turn loop around the same model, tools, guardrails and cognitive memory:
-
-- **Sentiment → metaprompts.** When a persona enables sentiment tracking, every user turn is scored; sustained frustration or confusion fires recovery metaprompts, and a self-reflection metaprompt re-reads the GMI's mood and task context from evidence.
-- **Mood-weighted memory.** With cognitive memory attached, each exchange is encoded with the GMI's current mood and recalled with emotional congruence in the score.
-- **Self-modification tools.** With `selfImprovement.enabled`, the runtime registers `adapt_personality`, `manage_skills`, `create_workflow` and `self_evaluate`; `adapt_personality` changes the running GMI's traits within bounds, and a mutation store records the changes when a storage adapter and `persistWithDecay` are configured.
-- **A reasoning trace** of the last 500 decisions by default (`reasoningTraceConfig` on the persona or the runtime's default), and persona overlays per session.
+A GMI of the full runtime runs a turn loop around the same model, tools, guardrails and cognitive memory, with sentiment-triggered metaprompts, mood-weighted memory, self-modification tools (with `selfImprovement.enabled`) and a reasoning trace of the last 500 decisions by default:
 
 ```ts
 import { AgentOS, AgentOSResponseChunkType, BUILT_IN_PERSONAS } from '@framers/agentos';
@@ -268,15 +280,11 @@ for await (const chunk of agentos.processRequest({
 }
 ```
 
-`agent({ runtime: 'gmi' })`, also exported as `gmi()`, builds its GMIs in process from the agent's options, with no `AgentOS` runtime. Of the parts above, these GMIs run the reasoning trace, the mood-weighted memory when memory is on, and sentiment tracking with the five preset event metaprompts (frustration recovery, confusion clarification, satisfaction reinforcement, error recovery and engagement boost) when their profile turns them on. The `'full'` profile turns on cognitive memory, sentiment tracking and those five metaprompts; `'light'`, the default, keeps the reasoning trace and adds memory only when `memory` is set. The self-reflection metaprompt, the self-modification tools, persona overlays and the runtime's guardrails, retrieval and channels do not run on this path. The tutor above runs every part this path has.
-
-</details>
-
 [What a GMI adds over a plain agent →](https://docs.agentos.sh/architecture/gmi)
 
 ---
 
-## Multi-agent in 6 lines
+## Multi-agent teams
 
 ```typescript
 import { agency } from '@framers/agentos';
@@ -295,41 +303,9 @@ const result = await team.generate('Compare TCP vs UDP for game networking.');
 
 Strategies: `sequential`, `parallel`, `debate`, `review-loop`, `hierarchical`, `graph`, `panel`. With `hierarchical` + `emergent: { enabled: true }`, the manager forges new sub-agents at runtime.
 
-<details>
-<summary>Per-agent models, quorums and model pools</summary>
-
-Every roster agent can set its own `provider`, `model`, `apiKey` and `effort`; a `parallel` or `panel` agency can require a provider quorum (`quorum: { minProviders: 2 }`) before it synthesizes. A `modelPool` fills every seat that names neither `provider` nor `model` from named models on each call, with strict per-seat credentials and every key redacted from the records.
-
-</details>
+Every roster agent can set its own `provider`, `model`, `apiKey` and `effort`; quorums and model pools are in the guide.
 
 [Multi-agent docs →](https://docs.agentos.sh/features/agency-api)
-
----
-
-## Memory benchmarks
-
-[![LongMemEval-S](https://img.shields.io/badge/LongMemEval--S-results-2ea043?style=flat-square)](https://docs.agentos.sh/blog/2026/04/27/longmemeval-s-83-with-semantic-embedder) [![LongMemEval-M](https://img.shields.io/badge/LongMemEval--M-results-2ea043?style=flat-square)](https://docs.agentos.sh/blog/2026/04/29/longmemeval-m-70-with-topk5)
-
-Both headline results use a per-category reader router (`gpt-4o` answers temporal-reasoning and single-session-user questions, `gpt-5-mini` the other four types), with the `gpt-4o-2024-08-06` judge, full N=500, single-CLI reproduction with bootstrap 95% CIs and per-benchmark judge-FPR probes.
-
-| Benchmark | Score | Detail |
-|---|---|---|
-| **LongMemEval-S** | **85.6%** | $0.0090/correct, 3,558 ms p50. With `gpt-4o` reading every question, the same retrieval scores 84.2%, level with Mastra OM with a `gpt-4o` actor (84.23%; Mastra uses `gemini-2.5-flash` as its observer and reflector); Mastra OM reports 94.87% with a `gpt-5-mini` actor. |
-| **LongMemEval-M** | **70.2%** | 1.5M-token haystacks, 500 sessions: the only open-source library above 65% on M with reproducible methodology. |
-
-[Full leaderboard and methodology →](https://github.com/framerslab/agentos-bench/blob/master/results/LEADERBOARD.md) · [Transparency audit →](https://agentos.sh/en/blog/memory-benchmark-transparency-audit/) · [LongMemEval paper](https://arxiv.org/abs/2410.10813) (Wu et al., ICLR 2025)
-
----
-
-## Why AgentOS
-
-| vs. | AgentOS differentiator |
-|---|---|
-| **LangChain / LangGraph** | Cognitive memory ([8 neuroscience-backed mechanisms](https://docs.agentos.sh/features/cognitive-memory)), HEXACO personality, runtime tool forging |
-| **Vercel AI SDK** | Multi-agent teams (7 strategies), 7 vector backends, [guardrails](https://docs.agentos.sh/features/guardrails-architecture), voice/telephony, [zero-config prompt caching](https://docs.agentos.sh/features/prompt-caching) |
-| **CrewAI / Mastra** | Unified orchestration (DAGs + graphs + missions), personality-driven routing, **published reproducible numbers on LongMemEval-S (85.6%) and LongMemEval-M (70.2%) with full methodology disclosure** |
-
-[Full framework comparison →](https://docs.agentos.sh/blog/2026/02/20/agentos-vs-langgraph-vs-crewai)
 
 ---
 
@@ -337,14 +313,9 @@ Both headline results use a per-category reader router (`gpt-4o` answers tempora
 
 Three layers, highest priority first: inline `apiKey` on the call, a module-level `setDefaultProvider()` at boot, or environment-variable auto-detection (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, and the rest, resolved in priority order and reorderable with `setProviderPriority([...])`).
 
-<details>
-<summary>Key pools, failover and key probes</summary>
-
 A comma-separated list of keys gives a provider a key pool: round-robin by default, or `AGENTOS_KEY_POOL_STRATEGY_<PROVIDER>=ordered` (`AGENTOS_KEY_POOL_STRATEGY_ANTHROPIC=ordered` for Anthropic's keys alone; `AGENTOS_KEY_POOL_STRATEGY=ordered` for every provider's) to use the keys in order and fail over to the next when one is revoked, unpaid or throttled ([Key rotation](https://github.com/framerslab/agentos/blob/master/docs/KEY_ROTATION.md)). `probeProviderKey({ provider, apiKey })` says whether one key is live, out of credit, rejected or throttled, by the same billing probe the pool sends.
 
-</details>
-
-[Full credential resolution + default models per provider →](https://docs.agentos.sh/architecture/llm-providers)
+[Full credential resolution + default models per provider →](https://docs.agentos.sh/architecture/llm-providers) · [Key rotation →](https://github.com/framerslab/agentos/blob/master/docs/KEY_ROTATION.md)
 
 ---
 
@@ -357,14 +328,11 @@ A comma-separated list of keys gives a provider a key pool: round-robin by defau
 | **`generateText()` / `streamText()` / `generateObject()` / `generateImage()` / `removeBackground()` / `generateVideo()` / `generateMusic()` / `performOCR()` / `embedText()`** | Low-level multi-modal helpers. `generateText()` and `streamText()` take `tools`; the other helpers take none. |
 | **`workflow()` / `AgentGraph` / `mission()`** | Three orchestration authoring APIs over one graph runtime. |
 
-<details>
-<summary>What <code>agency()</code> does not apply, and how provider fallback works</summary>
-
 `agency()`'s `guardrails` and `rag` options are reported or logged and not applied, and `voice.enabled` serves the agency as JSON text over a local WebSocket. It wires no channels; channel adapters run on the full runtime or with `ChannelRouter`.
 
-Provider fallback is on by default for `generateText()`, `streamText()`, `agent()` and `agency()`: when a call fails with a retryable error, it is retried on the other providers whose keys are in the environment. Pass `fallbackProviders: []` to turn it off, or a list to set the chain yourself. The GMIs of the full runtime (`processRequest()`) call their provider without a fallback chain. The GMIs of `agent({ runtime: 'gmi' })` call it through a completion gateway built from the agent's `fallbackProviders`, which moves to the next provider when a call fails with a retryable error before its first output, and not after it.
+Provider fallback is on by default for `generateText()`, `streamText()`, `agent()` and `agency()`: when a call fails with a retryable error, it is retried on the other providers whose keys are in the environment. Pass `fallbackProviders: []` to turn it off, or a list to set the chain yourself.
 
-</details>
+The GMIs of the full runtime (`processRequest()`) call their provider without a fallback chain. The GMIs of `agent({ runtime: 'gmi' })` call it through a completion gateway built from the agent's `fallbackProviders`, which moves to the next provider when a call fails with a retryable error before its first output, and not after it.
 
 [Full API reference →](https://docs.agentos.sh/api) · [High-Level API guide →](https://docs.agentos.sh/getting-started/high-level-api)
 
@@ -380,7 +348,7 @@ Provider fallback is on by default for `generateText()`, `streamText()`, `agent(
 | [`@framers/agentos-skills`](https://www.npmjs.com/package/@framers/agentos-skills) | 88 curated `SKILL.md` skills. |
 | [`@framers/agentos-skills-registry`](https://www.npmjs.com/package/@framers/agentos-skills-registry) | Discovery + auto-loader for skills; where promoted forged tools land. |
 | [`@framers/agentos-bench`](https://github.com/framerslab/agentos-bench) | Open benchmark harness: bootstrap 95% CIs, judge-FPR probes, per-case run JSONs. MIT. |
-| [`@framers/sql-storage-adapter`](https://www.npmjs.com/package/@framers/sql-storage-adapter) | Cross-platform SQL persistence: SQLite, Postgres, IndexedDB, Capacitor SQLite. |
+| [`@framers/sql-storage-adapter`](https://www.npmjs.com/package/@framers/sql-storage-adapter) | Cross-platform SQL persistence: SQLite, Postgres, IndexedDB, Capacitor SQLite. Also used on its own by [SafeOS](https://safeos.sh), a pet-finding camera app. |
 | [AgentOS Workbench](https://github.com/framerslab/agentos-workbench) | A local React + Vite dashboard for inspecting, debugging and orchestrating AgentOS agent sessions. |
 
 Extensions load from the manifest a host passes to `AgentOS.create({ extensionManifest })`; `createCuratedManifest()` from `@framers/agentos-extensions-registry` builds one from the curated extensions that are installed, and a runtime without a manifest loads none. [Extensions architecture →](https://docs.agentos.sh/architecture/extension-loading)
@@ -392,7 +360,6 @@ Extensions load from the manifest a host passes to `AgentOS.create({ extensionMa
 | [Paracosm](https://paracosm.agentos.sh) ([`paracosm`](https://www.npmjs.com/package/paracosm)) | AI agent swarm simulation on AgentOS. [Live demo](https://paracosm.agentos.sh/sim). |
 | [Wunderland](https://wunderland.sh) ([`wunderland`](https://www.npmjs.com/package/wunderland)) | Batteries-included CLI + daemon over the AgentOS registries (preview). Apache-2.0. |
 | [Wilds.ai](https://wilds.ai) | AI game worlds powered by AgentOS. |
-| [SafeOS](https://safeos.sh) | A pet-finding camera app; stores its data through `@framers/sql-storage-adapter`. |
 
 ---
 

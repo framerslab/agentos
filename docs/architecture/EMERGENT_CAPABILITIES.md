@@ -325,7 +325,7 @@ The forge validates the source, pre-parses it and builds the functions the grant
 | | `InProcessExecutor` (the default) | `QuickJSExecutor` |
 |---|---|---|
 | Where forged code runs | a `node:vm` context in the host's process, through `CodeSandbox` | QuickJS compiled to WebAssembly: a new instance for each call, on the host's thread |
-| `isolates` | `false`: the context is handed the host's own constructors | `true`: the guest's heap is the call's own WebAssembly memory, and only data crosses |
+| `isolates` | `false`: the context is handed the host's own constructors, so `node:vm` is not a security boundary | `true`: the guest's heap is the call's own WebAssembly memory, and only data crosses |
 | `memoryMB` | observed as a heap delta, not enforced | the guest's memory stops at it (never below 16 MiB, never above 2,048 MiB) |
 | A guest that yields once, then loops | is not stopped | is stopped at its deadline |
 | Installs | nothing | `quickjs-emscripten-core` and `@jitl/quickjs-wasmfile-release-sync`, both 0.32.0 |

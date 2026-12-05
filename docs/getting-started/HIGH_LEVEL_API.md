@@ -902,6 +902,16 @@ milliseconds of its opening, and `elapsedMs()`, the milliseconds since, on both
 runtimes. Every handle of an open session id has the same `startedAt`; the id's
 next opening after `close()` is a new session with a time of its own.
 
+A session keeps the whole conversation whether memory is on or off: each `send()`
+records its tool calls, their results and the model's signed thinking, and every
+later request replays them. `stream()` records its turn as the prompt and the final
+text (with `runtime: 'gmi'`, every step, as `send()` does). History is capped at
+about 120K tokens by default. Set `history: false` for a stateless session, set
+`history: { maxTokens }` to change the cap, and call `reseed()` to replace the
+history with a shorter set of messages you build yourself. `close()` ends a session
+and frees its history: the next `session(id)` with that id starts empty, and
+`agent.usage(id)` still reports what the id spent.
+
 With `runtime: 'gmi'`, `send()` and `stream()` also take `applicationNote`, the
 host's text for that reply alone. It goes in front of the person's words in every
 request of the turn and is kept nowhere: not in the system prompt, the session's
