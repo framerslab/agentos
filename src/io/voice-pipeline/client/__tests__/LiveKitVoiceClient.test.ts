@@ -19,6 +19,7 @@ import {
 } from '../LiveKitVoiceClient.js';
 
 type Handler = (reader: LiveKitClientTextStreamReaderLike, participant: { identity: string }) => void;
+type TrackListener = (track: LiveKitClientTrackLike, publication: unknown, participant: LiveKitClientParticipantLike) => void;
 
 /** The page's room, as `livekit-client` gives one: what it sent, its handlers and its participants. */
 class PageRoom implements LiveKitClientRoomLike {
@@ -43,9 +44,9 @@ class PageRoom implements LiveKitClientRoomLike {
 
   unregisterTextStreamHandler(topic: string): void { this.handlers.delete(topic); }
 
-  on(event: 'trackSubscribed', listener: (...args: never[]) => void): this { this.events.on(event, listener); return this; }
+  on(event: 'trackSubscribed', listener: TrackListener): this { this.events.on(event, listener); return this; }
 
-  off(event: 'trackSubscribed', listener: (...args: never[]) => void): this { this.events.off(event, listener); return this; }
+  off(event: 'trackSubscribed', listener: TrackListener): this { this.events.off(event, listener); return this; }
 
   /** A track subscribed, as `livekit-client` reports one. */
   subscribe(track: LiveKitClientTrackLike, participant: LiveKitClientParticipantLike): void { this.events.emit('trackSubscribed', track, {}, participant); }
