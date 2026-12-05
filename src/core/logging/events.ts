@@ -108,7 +108,7 @@ export const AGENTOS_EVENTS = {
   'llm.fallback_skipped': { ...fallback, fallbackModel: 'path', reason: { enum: ['duplicate', 'excluded', 'capability', 'refusal', 'refill', 'unknown'] } },
   'llm.fallback_circuit_open': fallback,
   // `fallbackModel` is the model id the leg is sent as, `unknown` when it is not a valid path.
-  'llm.fallback_fired': { ...fallback, fallbackModel: 'path', type: 'word', code: 'word' },
+  'llm.fallback_fired': { ...fallback, fallbackModel: 'path', cacheSetting: { enum: ['on', 'off'] }, type: 'word', code: 'word' },
   'llm.fallback_succeeded': fallback,
   'llm.fallback_failed_after_output': fallback,
   'llm.fallback_exhausted': { api, primaryProvider: provider, attempts: 'int', type: 'word', code: 'word' },

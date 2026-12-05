@@ -246,24 +246,49 @@ the turn holds for it too. The other keys, such as `max_tokens` or
 ```
 Primary provider (e.g., Anthropic)
   ↓ fails with a retryable error
-OpenAI gpt-6.2-sol               (if OPENAI_API_KEY is set)
+OpenAI gpt-6.2-sol                                (if OPENAI_API_KEY is set)
   ↓ fails
-OpenRouter openai/gpt-6.2-sol    (if OPENROUTER_API_KEY is set)
+OpenRouter openai/gpt-6.2-sol                     (if OPENROUTER_API_KEY is set)
   ↓ fails
-Gemini gemini-3.1-pro-preview    (if GEMINI_API_KEY is set)
+Gemini gemini-3.1-pro-preview                     (if GEMINI_API_KEY is set)
+  ↓ fails
+Groq llama-3.3-70b-versatile                      (if GROQ_API_KEY is set)
+  ↓ fails
+Together meta-llama/Llama-3.3-70B-Instruct-Turbo  (if TOGETHER_API_KEY is set)
+  ↓ fails
+Mistral mistral-large-latest                      (if MISTRAL_API_KEY is set)
+  ↓ fails
+xAI grok-2                                        (if XAI_API_KEY is set)
+  ↓ fails
+Requesty openai/gpt-4o                            (if REQUESTY_API_KEY is set)
+  ↓ fails
+MiniMax MiniMax-M3.1-Flash                        (if MINIMAX_API_KEY is set)
   ↓ fails
 Error returned to caller
 ```
 
 The auto-built chain ([`buildFallbackChain()`](https://github.com/framerslab/agentos/blob/master/src/api/generateText.ts))
-takes these legs in this order, each when its key is set, and leaves out the
-primary's own provider: OpenAI `gpt-6.2-sol`, Anthropic `claude-sonnet-5-5`
-(effort `low`, 1024 tokens of output headroom), OpenRouter
-`openai/gpt-6.2-sol` (effort `low`), and Gemini `gemini-3.1-pro-preview`
-(effort `low`, 1024 tokens of output headroom).
+has one leg for every text provider whose API key is set, in this order, and
+leaves out the primary's own provider: OpenAI `gpt-6.2-sol`, Anthropic
+`claude-sonnet-5-5` (effort `low`, 1024 tokens of output headroom), OpenRouter
+`openai/gpt-6.2-sol` (effort `low`), Gemini `gemini-3.1-pro-preview` (effort
+`low`, 1024 tokens of output headroom), then Groq, Together, Mistral, xAI,
+Requesty and MiniMax, each on its provider's default text model
+([`PROVIDER_DEFAULTS`](https://github.com/framerslab/agentos/blob/master/src/api/runtime/provider-defaults.ts)),
+the order auto-detection reads their keys in. The walk passes over a leg that
+cannot serve the call, with an `llm.fallback_skipped` line: one naming a model
+the call excludes, or one without a capability the call requires
+(`routerParams.requiredCapabilities` or the host policy's). Those six legs are
+checked against the capabilities their provider publishes for the model, so a
+call that requires `vision_input` skips Groq's `llama-3.3-70b-versatile`;
+Requesty's leg publishes none and is skipped whenever the call requires one.
 Sonnet 5.5 uses `auto` with an instruction for required or named tools.
-Eligible tool schemas use strict validation. Tool invocation is best effort. Every leg runs with prompt caching off
-(`cache: false`). Ollama is not in the auto-built chain; list it in
+Eligible tool schemas use strict validation. Tool invocation is best effort. No
+leg sets `cache`, so each hop caches as the call does: prompt caching is on for
+a hop whose provider and model support it, and a call with `cache: false` keeps
+it off on every hop ([Prompt caching](./PROMPT_CACHING.md)). The providers
+configured by a base URL or a binary on `PATH` (Ollama, LiteLLM, the Claude
+Code and Gemini CLI bridges) are not in the auto-built chain; list one in
 `fallbackProviders` to use it. For a call whose policy tier is `mature` or
 `private-adult`, the chain starts with the policy catalog's fallback ladder for
 that tier when `OPENROUTER_API_KEY` is set
