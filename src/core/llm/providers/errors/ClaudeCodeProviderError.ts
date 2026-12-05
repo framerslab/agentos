@@ -14,12 +14,12 @@ import { CLISubprocessError } from '../../../../safety/sandbox/subprocess/errors
  *
  * Generic (from CLISubprocessError):
  * - `BINARY_NOT_FOUND` — `claude` binary not on PATH
- * - `NOT_AUTHENTICATED` — installed but not logged in
+ * - `NOT_AUTHENTICATED` — installed but bare mode found no credentials
  * - `VERSION_OUTDATED` — missing required flags (e.g. --bare)
  * - `SPAWN_FAILED` — process failed to start (permissions, etc.)
  * - `TIMEOUT` — exceeded timeout waiting for response
  * - `CRASHED` — non-zero exit code during execution
- * - `RATE_LIMITED` — subscription rate limit hit
+ * - `RATE_LIMITED` — rate limit of the API key or cloud account hit
  * - `CONTEXT_TOO_LONG` — conversation exceeds model context window
  *
  * The code the OpenAI, Anthropic and Gemini providers throw from

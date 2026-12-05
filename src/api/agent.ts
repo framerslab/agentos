@@ -851,7 +851,7 @@ function mergeUsageLedgerOptions(
 }
 
 async function loadRecordedAgentOSUsage(
-  options?: Pick<AgentOSUsageLedgerOptions, 'enabled' | 'path' | 'sessionId' | 'personaId'>
+  options?: Pick<AgentOSUsageLedgerOptions, 'enabled' | 'path' | 'sessionId' | 'personaId' | 'ledger'>
 ): Promise<AgentOSUsageAggregate> {
   const { getRecordedAgentOSUsage } = await import('./runtime/usageLedger.js');
   return getRecordedAgentOSUsage(options);
@@ -1892,13 +1892,14 @@ export function agent(opts: AgentOptions): Agent {
           const persisted = await loadRecordedAgentOSUsage({
             enabled: baseOpts.usageLedger?.enabled,
             path: baseOpts.usageLedger?.path,
+            ledger: baseOpts.usageLedger?.ledger,
             sessionId,
           });
           // When the persisted ledger is enabled it already records every
           // send, so it is authoritative; merging the in-memory tally would
           // double-count. The in-memory tally is only the fallback used when
           // the ledger is disabled.
-          return baseOpts.usageLedger?.enabled
+          return (baseOpts.usageLedger?.ledger || baseOpts.usageLedger?.enabled)
             ? persisted
             : mergeAggregates(sessionUsageTally, persisted);
         },
@@ -1934,6 +1935,7 @@ export function agent(opts: AgentOptions): Agent {
       const persisted = await loadRecordedAgentOSUsage({
         enabled: baseOpts.usageLedger?.enabled,
         path: baseOpts.usageLedger?.path,
+        ledger: baseOpts.usageLedger?.ledger,
         sessionId,
       });
       // When a sessionId is requested, only that session's tally is in scope.
@@ -1943,7 +1945,7 @@ export function agent(opts: AgentOptions): Agent {
         : agentUsageTally;
       // The enabled persisted ledger is authoritative; merging the in-memory
       // tally would double-count (the tally is only a disabled-ledger fallback).
-      return baseOpts.usageLedger?.enabled
+      return (baseOpts.usageLedger?.ledger || baseOpts.usageLedger?.enabled)
         ? persisted
         : mergeAggregates(inMemory, persisted);
     },
