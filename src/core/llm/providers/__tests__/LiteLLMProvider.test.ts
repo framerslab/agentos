@@ -185,6 +185,23 @@ describe('LiteLLMProvider', () => {
       vi.unstubAllGlobals();
     });
 
+    it('sends one key of a comma-separated apiKey at a time, and lists with the first key the proxy answers', async () => {
+      const mockFetch = vi.fn(async (_url: string, init: { headers: Record<string, string> }) =>
+        init.headers.Authorization === 'Bearer sk-second'
+          ? { ok: true, json: async () => ({ data: [{ id: 'gpt-4o-mini' }] }) }
+          : { ok: false, json: async () => ({}) },
+      );
+      vi.stubGlobal('fetch', mockFetch);
+
+      await provider.initialize({ apiKey: 'sk-first, sk-second,sk-third' });
+      const models = await provider.listAvailableModels();
+
+      expect(models.map((m) => m.modelId)).toEqual(['gpt-4o-mini']);
+      expect(mockFetch.mock.calls.map(([, init]) => init.headers.Authorization)).toEqual(['Bearer sk-first', 'Bearer sk-second']);
+
+      vi.unstubAllGlobals();
+    });
+
     it('returns empty array on fetch error', async () => {
       const mockFetch = vi.fn().mockResolvedValue({ ok: false });
       vi.stubGlobal('fetch', mockFetch);

@@ -129,7 +129,10 @@ beforeEach(() => {
   outside.length = 0;
   routes = {};
   // The probe reads the key it is given and nothing from the environment.
-  for (const name of ['ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'GEMINI_API_KEY', 'OPENROUTER_API_KEY', 'REQUESTY_API_KEY']) vi.stubEnv(name, '');
+  for (const name of [
+    'ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'GEMINI_API_KEY', 'OPENROUTER_API_KEY', 'REQUESTY_API_KEY', 'GROQ_API_KEY',
+    'TOGETHER_API_KEY', 'MISTRAL_API_KEY', 'XAI_API_KEY', 'MINIMAX_API_KEY', 'LITELLM_API_KEY',
+  ]) vi.stubEnv(name, '');
   vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
     const url = input instanceof Request ? input.url : String(input);
     if (!url.startsWith(`${origin}/`)) {
@@ -613,6 +616,71 @@ describe('probeProviderKey on Requesty', () => {
 
     routes['POST /v1/chat/completions'] = () => json({ error: { origin: 'router', message: 'Invalid authorization token' } }, 403);
     expect((await probe({ model: 'openai/gpt-4o-mini' })).state).toBe('invalid');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The providers that send through an OpenAI-compatible client
+// ---------------------------------------------------------------------------
+
+describe('probeProviderKey on the OpenAI-compatible providers', () => {
+  const KEY = 'compat-probe-key-7';
+  const PROVIDERS = [
+    ['groq', 'llama-3.3-70b-versatile', 'https://api.groq.com/openai/v1/chat/completions'],
+    ['together', 'meta-llama/Llama-3.3-70B-Instruct-Turbo', 'https://api.together.xyz/v1/chat/completions'],
+    ['mistral', 'mistral-large-latest', 'https://api.mistral.ai/v1/chat/completions'],
+    ['xai', 'grok-2', 'https://api.x.ai/v1/chat/completions'],
+    ['minimax', 'MiniMax-M3.1-Flash', 'https://api.minimax.io/v1/chat/completions'],
+  ] as const;
+
+  it.each(PROVIDERS)('sends %s a one-token completion to its default text model with the key as a bearer token', async (provider, model) => {
+    routes['POST /v1/chat/completions'] = () => json({ id: 'chatcmpl-1', object: 'chat.completion', choices: [] });
+
+    const result = await api.probeProviderKey({ provider, apiKey: KEY, baseUrl: `${origin}/v1` });
+
+    expect(received).toHaveLength(1);
+    expect(received[0].headers.authorization).toBe(`Bearer ${KEY}`);
+    expect(jsonOf(received[0])).toEqual({ model, max_tokens: 1, messages: PING });
+    expect(result).toMatchObject({ state: 'ok', provider, httpStatus: 200, model });
+  });
+
+  it.each(PROVIDERS)('reads a 401, a 402 and a 429 from %s as invalid, exhausted and throttled', async (provider) => {
+    const probe = () => api.probeProviderKey({ provider, apiKey: KEY, baseUrl: `${origin}/v1`, model: 'm' });
+    routes['POST /v1/chat/completions'] = () => json({ error: { message: 'Invalid API Key' } }, 401);
+    expect((await probe()).state).toBe('invalid');
+    routes['POST /v1/chat/completions'] = () => json({ error: { message: 'Insufficient balance' } }, 402);
+    expect((await probe()).state).toBe('exhausted');
+    routes['POST /v1/chat/completions'] = () => json({ error: { message: 'Rate limit reached' } }, 429);
+    expect((await probe()).state).toBe('throttled');
+  });
+
+  it.each(PROVIDERS)("sends %s's probe to its own endpoint when baseUrl is unset", async (provider, _model, endpoint) => {
+    const result = await api.probeProviderKey({ provider, apiKey: KEY });
+
+    // The test refuses every URL outside its server: the probe tried the vendor's own endpoint, and nothing else.
+    expect(outside).toEqual([endpoint]);
+    outside.length = 0;
+    expect(result.state).toBe('unknown');
+  });
+
+  it("probes a LiteLLM proxy with the first chat model it lists, at the proxy's address", async () => {
+    routes['GET /v1/models'] = () => json({ object: 'list', data: [{ id: 'text-embedding-3-small' }, { id: 'gpt-4o-mini' }] });
+    routes['POST /v1/chat/completions'] = () => json({ id: 'chatcmpl-1', choices: [] });
+
+    const result = await api.probeProviderKey({ provider: 'litellm', apiKey: KEY, baseUrl: `${origin}/v1` });
+
+    expect(received.map((r) => `${r.method} ${r.path}`)).toEqual(['GET /v1/models', 'POST /v1/chat/completions']);
+    expect(received[1].headers.authorization).toBe(`Bearer ${KEY}`);
+    expect(jsonOf(received[1])).toEqual({ model: 'gpt-4o-mini', max_tokens: 1, messages: PING });
+    expect(result).toMatchObject({ state: 'ok', provider: 'litellm', model: 'gpt-4o-mini' });
+  });
+
+  it("sends a LiteLLM probe to the proxy's default address when baseUrl is unset", async () => {
+    const result = await api.probeProviderKey({ provider: 'litellm', apiKey: KEY });
+
+    expect(outside).toEqual(['http://localhost:4000/v1/models']);
+    outside.length = 0;
+    expect(result.state).toBe('unknown');
   });
 });
 

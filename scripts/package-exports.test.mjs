@@ -242,7 +242,7 @@ test('the key probe resolves at its own subpath, as the other api modules do', a
   });
   const probe = await import('@framers/agentos/api/probeProviderKey');
   assert.equal(typeof probe.probeProviderKey, 'function');
-  assert.deepEqual([...probe.PROBEABLE_KEY_PROVIDERS], ['anthropic', 'openai', 'gemini', 'openrouter', 'requesty']);
+  assert.deepEqual([...probe.PROBEABLE_KEY_PROVIDERS], ['anthropic', 'openai', 'gemini', 'openrouter', 'requesty', 'groq', 'together', 'mistral', 'xai', 'minimax', 'litellm']);
 });
 
 test('the per-trait personality directives resolve at the package root', async () => {

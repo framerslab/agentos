@@ -171,22 +171,26 @@ export class LiteLLMProvider implements IProvider {
 
   /**
    * Queries the LiteLLM proxy's `/v1/models` endpoint to discover
-   * available models dynamically.
+   * available models dynamically. A comma-separated `apiKey` is a key pool,
+   * never one bearer token: the listing sends one key at a time, in the
+   * order given, and returns the first list a key is answered with. With no
+   * key answered, or no answer, the list is empty.
    */
   public async listAvailableModels(
     filter?: { capability?: string },
   ): Promise<ModelInfo[]> {
-    try {
-      const url = this.proxyBaseURL.replace(/\/+$/, '') + '/models';
-      const response = await fetch(url, {
-        headers: { Authorization: `Bearer ${this.proxyApiKey}` },
-      });
-      if (!response.ok) {
-        return [];
+    const url = this.proxyBaseURL.replace(/\/+$/, '') + '/models';
+    for (const key of this.proxyKeys()) {
+      let data: { data?: Array<{ id: string; owned_by?: string }> } | undefined;
+      try {
+        const response = await fetch(url, {
+          headers: { Authorization: `Bearer ${key}` },
+        });
+        if (response.ok) data = (await response.json()) as { data?: Array<{ id: string; owned_by?: string }> };
+      } catch {
+        data = undefined;
       }
-      const data = (await response.json()) as {
-        data?: Array<{ id: string; owned_by?: string }>;
-      };
+      if (!data) continue;
       const models: ModelInfo[] = (data.data ?? []).map((m) => ({
         modelId: m.id,
         providerId: 'litellm',
@@ -199,9 +203,13 @@ export class LiteLLMProvider implements IProvider {
         return models.filter((m) => m.capabilities.includes(filter.capability!));
       }
       return models;
-    } catch {
-      return [];
     }
+    return [];
+  }
+
+  /** The keys of the configured `apiKey`, one per comma-separated entry, trimmed, empty entries left out. */
+  private proxyKeys(): string[] {
+    return this.proxyApiKey.split(',').map((key) => key.trim()).filter(Boolean);
   }
 
   /** @inheritdoc */

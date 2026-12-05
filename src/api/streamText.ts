@@ -1943,7 +1943,7 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
           // The run this leg reports as the one that answered, once it ended.
           let legAnswer: { provider: string; model: string } | undefined;
           try {
-            fallbackLogger.warn('llm.fallback_fired', { api: 'streamText', primaryProvider: providerName(recordedProviderId), fallbackProvider: providerName(legProvider), ...(legSentAs.model !== undefined ? { fallbackModel: safePath(legSentAs.model) } : {}), attempt, ...listedErrorFields(lastFallbackError) });
+            fallbackLogger.warn('llm.fallback_fired', { api: 'streamText', primaryProvider: providerName(recordedProviderId), fallbackProvider: providerName(legProvider), ...(legSentAs.model !== undefined ? { fallbackModel: safePath(legSentAs.model) } : {}), attempt, cache: fallbackHopOverrides(opts, fb).cache === false ? 'off' : 'on', ...listedErrorFields(lastFallbackError) });
             // A seat's callback is handed the error through the seat's mask, as it would leave the seat.
             opts.onFallback?.(opts.__maskError ? (opts.__maskError(lastFallbackError) as Error) : lastFallbackError, legProvider);
             const fallbackResult = streamText({
@@ -1958,9 +1958,8 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
               __fallbackWalk: { state: walkState, role: fb.walkRole },
               // Per-hop effort, cache and output budget over the ORIGINAL
               // call, shared with generateText's walker (see
-              // fallbackHopOverrides). Canonical chain legs pin `cache: false`
-              // so a rescue hop pays no cache-write premium its one-shot
-              // traffic never reads back; entries without an override take
+              // fallbackHopOverrides). An entry's own `cache` holds for its hop;
+              // an entry without one, as every canonical chain leg is, takes
               // the call level.
               ...fallbackHopOverrides(opts, fb),
               // Stamp the leg's observer events with its hop depth (see

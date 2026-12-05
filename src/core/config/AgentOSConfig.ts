@@ -28,6 +28,12 @@ import type { OpenRouterProviderConfig } from '../llm/providers/implementations/
 import type { RequestyProviderConfig } from '../llm/providers/implementations/RequestyProvider.js';
 import type { OllamaProviderConfig } from '../llm/providers/implementations/OllamaProvider.js';
 import type { MiniMaxProviderConfig } from '../llm/providers/implementations/MiniMaxProvider.js';
+import type { AnthropicProviderConfig } from '../llm/providers/implementations/AnthropicProvider.js';
+import type { GeminiProviderConfig } from '../llm/providers/implementations/GeminiProvider.js';
+import type { GroqProviderConfig } from '../llm/providers/implementations/GroqProvider.js';
+import type { TogetherProviderConfig } from '../llm/providers/implementations/TogetherProvider.js';
+import type { MistralProviderConfig } from '../llm/providers/implementations/MistralProvider.js';
+import type { XAIProviderConfig } from '../llm/providers/implementations/XAIProvider.js';
 import { PROVIDER_DEFAULTS } from '../../api/runtime/provider-defaults.js';
 import type { PersonaLoaderConfig } from '../../cognition/substrate/personas/IPersonaLoader.js';
 
@@ -57,7 +63,17 @@ export interface EnvironmentConfig {
   REQUESTY_API_KEY?: string;
   MINIMAX_API_KEY?: string;
   MINIMAX_BASE_URL?: string;
+  GEMINI_API_KEY?: string;
+  GROQ_API_KEY?: string;
+  TOGETHER_API_KEY?: string;
+  MISTRAL_API_KEY?: string;
+  XAI_API_KEY?: string;
   SERPER_API_KEY?: string;
+  /**
+   * Ollama's base URL. {@link getEnvironmentConfig} fills it with `http://localhost:11434` when the variable is
+   * unset, so Ollama is always configured; {@link createAgentOSConfig} ranks a URL the host set ahead of that filled-in
+   * one ({@link FACTORY_PROVIDER_ORDER}).
+   */
   OLLAMA_BASE_URL?: string;
 
   // LemonSqueezy Integration
@@ -102,6 +118,11 @@ export function validateEnvironmentConfig(env: Partial<EnvironmentConfig>): Conf
     !env.OPENROUTER_API_KEY &&
     !env.REQUESTY_API_KEY &&
     !env.MINIMAX_API_KEY &&
+    !env.GEMINI_API_KEY &&
+    !env.GROQ_API_KEY &&
+    !env.TOGETHER_API_KEY &&
+    !env.MISTRAL_API_KEY &&
+    !env.XAI_API_KEY &&
     !env.OLLAMA_BASE_URL
   ) {
     warnings.push('No LLM provider API keys configured. AgentOS will have limited functionality.');
@@ -136,6 +157,11 @@ export function getEnvironmentConfig(): EnvironmentConfig {
     REQUESTY_API_KEY: process.env.REQUESTY_API_KEY,
     MINIMAX_API_KEY: process.env.MINIMAX_API_KEY,
     MINIMAX_BASE_URL: process.env.MINIMAX_BASE_URL,
+    GEMINI_API_KEY: process.env.GEMINI_API_KEY,
+    GROQ_API_KEY: process.env.GROQ_API_KEY,
+    TOGETHER_API_KEY: process.env.TOGETHER_API_KEY,
+    MISTRAL_API_KEY: process.env.MISTRAL_API_KEY,
+    XAI_API_KEY: process.env.XAI_API_KEY,
     OLLAMA_BASE_URL: process.env.OLLAMA_BASE_URL || 'http://localhost:11434',
     LEMONSQUEEZY_API_KEY: process.env.LEMONSQUEEZY_API_KEY,
     LEMONSQUEEZY_WEBHOOK_SECRET: process.env.LEMONSQUEEZY_WEBHOOK_SECRET,
@@ -254,97 +280,149 @@ export function isFactoryGmiModelDefaults(defaults: unknown): boolean {
 }
 
 /**
- * Creates the AI Model Provider Manager configuration. Each entry's `config` is checked against its provider's
- * config type (`satisfies`), so a misspelled or unknown key is a compile error instead of a value the provider
- * never reads.
+ * The order {@link createAgentOSConfig} ranks the text providers it configures from the environment in: the first one
+ * configured is the runtime's default provider, which a persona that names no provider runs on. Each provider is
+ * configured when its key is set (Ollama by its base URL):
+ *
+ * 1. OpenAI (`OPENAI_API_KEY`)
+ * 2. OpenRouter (`OPENROUTER_API_KEY`)
+ * 3. Requesty (`REQUESTY_API_KEY`)
+ * 4. MiniMax (`MINIMAX_API_KEY`)
+ * 5. Ollama, when the host set `OLLAMA_BASE_URL`
+ * 6. Anthropic (`ANTHROPIC_API_KEY`)
+ * 7. Gemini (`GEMINI_API_KEY`)
+ * 8. Groq (`GROQ_API_KEY`)
+ * 9. Together (`TOGETHER_API_KEY`)
+ * 10. Mistral (`MISTRAL_API_KEY`)
+ * 11. xAI (`XAI_API_KEY`)
+ * 12. Ollama on `http://localhost:11434`, the URL the factory fills in when `OLLAMA_BASE_URL` is unset
+ *
+ * The first five keep the precedence they had before the others were configured, so an environment that served a
+ * turn on one of them still does. A key for one of the six after them makes that provider the default only when none
+ * of the first five is configured, which is the case where the default was the filled-in Ollama URL.
+ */
+export const FACTORY_PROVIDER_ORDER: readonly string[] = Object.freeze([
+  'openai',
+  'openrouter',
+  'requesty',
+  'minimax',
+  'ollama',
+  'anthropic',
+  'gemini',
+  'groq',
+  'together',
+  'mistral',
+  'xai',
+]);
+
+/**
+ * Creates the AI Model Provider Manager configuration: one entry for each text provider the environment configures,
+ * listed in {@link FACTORY_PROVIDER_ORDER}, the first marked as the default. Each entry's `config` is checked against
+ * its provider's config type (`satisfies`), so a misspelled or unknown key is a compile error instead of a value the
+ * provider never reads.
  *
  * @param env - Environment configuration
  * @returns AIModelProviderManagerConfig
  */
 function createModelProviderManagerConfig(env: EnvironmentConfig): AIModelProviderManagerConfig {
   const providers: ProviderConfigEntry[] = [];
+  const add = (providerId: string, config: ProviderConfigEntry['config']): void => {
+    providers.push({ providerId, enabled: true, isDefault: false, config });
+  };
+  // getEnvironmentConfig fills OLLAMA_BASE_URL in when it is unset; a URL the host set ranks ahead of the keyed
+  // providers added after the first four, the filled-in one after them.
+  const ollamaUrlSetByHost = Boolean(process.env.OLLAMA_BASE_URL?.trim());
+  const addOllama = (): void => {
+    if (!env.OLLAMA_BASE_URL) return;
+    add('ollama', {
+      baseURL: env.OLLAMA_BASE_URL,
+      defaultModelId: defaultTextModel('ollama'),
+      requestTimeout: 120000, // Longer timeout for local models
+    } satisfies Partial<OllamaProviderConfig>);
+  };
 
-  // OpenAI Provider
   if (env.OPENAI_API_KEY) {
-    providers.push({
-      providerId: 'openai',
-      enabled: true,
-      isDefault: true, // Make OpenAI default if available
-      config: {
-        apiKey: env.OPENAI_API_KEY,
-        baseURL: 'https://api.openai.com/v1',
-        defaultModelId: defaultTextModel('openai'),
-        maxRetries: 3,
-        requestTimeout: 60000,
-      } satisfies Partial<OpenAIProviderConfig>,
-    });
+    add('openai', {
+      apiKey: env.OPENAI_API_KEY,
+      baseURL: 'https://api.openai.com/v1',
+      defaultModelId: defaultTextModel('openai'),
+      maxRetries: 3,
+      requestTimeout: 60000,
+    } satisfies Partial<OpenAIProviderConfig>);
   }
-
-  if (env.MINIMAX_API_KEY) {
-    providers.push({
-      providerId: 'minimax',
-      enabled: true,
-      isDefault: !env.OPENAI_API_KEY && !env.OPENROUTER_API_KEY && !env.REQUESTY_API_KEY,
-      config: {
-        apiKey: env.MINIMAX_API_KEY,
-        baseURL: env.MINIMAX_BASE_URL || 'https://api.minimax.io/v1',
-        defaultModelId: defaultTextModel('minimax'),
-        requestTimeout: 60000,
-      } satisfies Partial<MiniMaxProviderConfig>,
-    });
-  }
-
-  // OpenRouter Provider
   if (env.OPENROUTER_API_KEY) {
-    providers.push({
-      providerId: 'openrouter',
-      enabled: true,
-      isDefault: !env.OPENAI_API_KEY, // Default to OpenRouter if OpenAI not available
-      config: {
-        apiKey: env.OPENROUTER_API_KEY,
-        baseURL: 'https://openrouter.ai/api/v1',
-        // openai/gpt-4o-mini: PROVIDER_DEFAULTS says why OpenRouter's default is the low-cost model.
-        defaultModelId: defaultTextModel('openrouter'),
-        requestTimeout: 60000,
-      } satisfies Partial<OpenRouterProviderConfig>,
-    });
+    add('openrouter', {
+      apiKey: env.OPENROUTER_API_KEY,
+      baseURL: 'https://openrouter.ai/api/v1',
+      // openai/gpt-4o-mini: PROVIDER_DEFAULTS says why OpenRouter's default is the low-cost model.
+      defaultModelId: defaultTextModel('openrouter'),
+      requestTimeout: 60000,
+    } satisfies Partial<OpenRouterProviderConfig>);
   }
-
-  // Requesty Provider (OpenAI-compatible LLM gateway)
   if (env.REQUESTY_API_KEY) {
-    providers.push({
-      providerId: 'requesty',
-      enabled: true,
-      isDefault: !env.OPENAI_API_KEY && !env.OPENROUTER_API_KEY, // Default to Requesty if OpenAI/OpenRouter not available
-      config: {
-        apiKey: env.REQUESTY_API_KEY,
-        baseURL: 'https://router.requesty.ai/v1',
-        defaultModelId: defaultTextModel('requesty'),
-        requestTimeout: 60000,
-        streamRequestTimeout: 180000,
-      } satisfies Partial<RequestyProviderConfig>,
-    });
+    // Requesty: an OpenAI-compatible LLM gateway.
+    add('requesty', {
+      apiKey: env.REQUESTY_API_KEY,
+      baseURL: 'https://router.requesty.ai/v1',
+      defaultModelId: defaultTextModel('requesty'),
+      requestTimeout: 60000,
+      streamRequestTimeout: 180000,
+    } satisfies Partial<RequestyProviderConfig>);
   }
-
-  // Ollama Provider (local)
-  if (env.OLLAMA_BASE_URL) {
-    providers.push({
-      providerId: 'ollama',
-      enabled: true,
-      isDefault: !env.OPENAI_API_KEY && !env.OPENROUTER_API_KEY && !env.REQUESTY_API_KEY && !env.MINIMAX_API_KEY,
-      config: {
-        baseURL: env.OLLAMA_BASE_URL,
-        defaultModelId: defaultTextModel('ollama'),
-        requestTimeout: 120000, // Longer timeout for local models
-      } satisfies Partial<OllamaProviderConfig>,
-    });
+  if (env.MINIMAX_API_KEY) {
+    add('minimax', {
+      apiKey: env.MINIMAX_API_KEY,
+      baseURL: env.MINIMAX_BASE_URL || 'https://api.minimax.io/v1',
+      defaultModelId: defaultTextModel('minimax'),
+      requestTimeout: 60000,
+    } satisfies Partial<MiniMaxProviderConfig>);
   }
-
-  // Ensure at least one provider is marked as default
-  if (providers.length > 0 && !providers.some((p) => p.isDefault)) {
-    providers[0].isDefault = true;
+  if (ollamaUrlSetByHost) addOllama();
+  if (env.ANTHROPIC_API_KEY) {
+    add('anthropic', {
+      apiKey: env.ANTHROPIC_API_KEY,
+      defaultModelId: defaultTextModel('anthropic'),
+      requestTimeout: 60000,
+    } satisfies Partial<AnthropicProviderConfig>);
   }
+  if (env.GEMINI_API_KEY) {
+    add('gemini', {
+      apiKey: env.GEMINI_API_KEY,
+      defaultModelId: defaultTextModel('gemini'),
+      requestTimeout: 60000,
+    } satisfies Partial<GeminiProviderConfig>);
+  }
+  if (env.GROQ_API_KEY) {
+    add('groq', {
+      apiKey: env.GROQ_API_KEY,
+      defaultModelId: defaultTextModel('groq'),
+      requestTimeout: 60000,
+    } satisfies Partial<GroqProviderConfig>);
+  }
+  if (env.TOGETHER_API_KEY) {
+    add('together', {
+      apiKey: env.TOGETHER_API_KEY,
+      defaultModelId: defaultTextModel('together'),
+      requestTimeout: 60000,
+    } satisfies Partial<TogetherProviderConfig>);
+  }
+  if (env.MISTRAL_API_KEY) {
+    add('mistral', {
+      apiKey: env.MISTRAL_API_KEY,
+      defaultModelId: defaultTextModel('mistral'),
+      requestTimeout: 60000,
+    } satisfies Partial<MistralProviderConfig>);
+  }
+  if (env.XAI_API_KEY) {
+    add('xai', {
+      apiKey: env.XAI_API_KEY,
+      defaultModelId: defaultTextModel('xai'),
+      requestTimeout: 60000,
+    } satisfies Partial<XAIProviderConfig>);
+  }
+  if (!ollamaUrlSetByHost) addOllama();
 
+  if (providers.length > 0) providers[0].isDefault = true;
   return { providers };
 }
 

@@ -371,12 +371,11 @@ export interface FallbackProviderEntry {
    * {@link GenerateTextOptions.cache}.
    *
    * The canonical chains ({@link buildFallbackChain} /
-   * {@link buildPolicyAwareFallbackChain}) pin `cache: false` on every leg:
-   * rescue traffic is sporadic and one-shot-shaped, so cache writes on a
-   * fallback hop rarely earn their reads back (the claude-sonnet-5 leg
-   * measured 0.45x write amortization in wilds prod, 2026-07-13..20 — the
-   * writes cost ~2x what the reads saved). A caller-supplied entry keeps
-   * full control: omit to inherit, or set a ttl to cache a hop deliberately.
+   * {@link buildPolicyAwareFallbackChain}) set no `cache`, so their hops cache
+   * as the call does: on for a provider and model that support prompt
+   * caching, off under the call's `cache: false`. An entry with `cache: false`
+   * stands one hop's markers down, for traffic whose writes would not be read
+   * back.
    */
   cache?: { ttl?: '5m' | '1h'; tail?: boolean } | false;
   /**
@@ -1957,36 +1956,57 @@ export function isRetryableError(error: unknown): boolean {
 }
 
 /**
+ * The keyed text providers {@link buildFallbackChain} adds after its first
+ * four legs, in auto-detection order, with the variable each key is read from.
+ */
+const KEYED_FALLBACK_TAIL: ReadonlyArray<readonly [provider: string, envKey: string]> = [
+  ['groq', 'GROQ_API_KEY'],
+  ['together', 'TOGETHER_API_KEY'],
+  ['mistral', 'MISTRAL_API_KEY'],
+  ['xai', 'XAI_API_KEY'],
+  ['requesty', 'REQUESTY_API_KEY'],
+  ['minimax', 'MINIMAX_API_KEY'],
+];
+
+/**
  * Auto-discovers available LLM providers from well-known environment variables
- * and builds an ordered fallback chain.
+ * and builds an ordered fallback chain: one leg for every text provider whose
+ * API key is set, in this order, each pinned to a model so a hop never lands on
+ * a model nobody chose. The OpenAI legs pin a Sol model, the platform's quality
+ * floor for failover traffic, so a primary-provider outage does not silently
+ * downgrade user-facing output to a mini-tier model:
+ * 1. OpenAI (`OPENAI_API_KEY`, `gpt-6.2-sol`)
+ * 2. Anthropic (`ANTHROPIC_API_KEY`, `claude-sonnet-5-5` at effort `low`, with
+ *    1024 tokens of output headroom for thinking)
+ * 3. OpenRouter (`OPENROUTER_API_KEY`, `openai/gpt-6.2-sol` at effort `low`)
+ * 4. Gemini (`GEMINI_API_KEY`, `gemini-3.1-pro-preview` at effort `low`, with
+ *    1024 tokens of output headroom)
+ * 5. Groq (`GROQ_API_KEY`), 6. Together (`TOGETHER_API_KEY`), 7. Mistral
+ *    (`MISTRAL_API_KEY`), 8. xAI (`XAI_API_KEY`), 9. Requesty
+ *    (`REQUESTY_API_KEY`) and 10. MiniMax (`MINIMAX_API_KEY`), each on its
+ *    provider's default text model in {@link PROVIDER_DEFAULTS}
  *
- * Each entry in the returned array contains a provider identifier and an
- * optional model suitable for fallback use.  Providers are ordered by
- * general availability; the OpenAI legs pin a Sol model, the platform's
- * quality floor for failover traffic. A primary-provider outage must not
- * silently downgrade user-facing output to a mini-tier model:
- * 1. OpenAI (`gpt-6.2-sol`)
- * 2. Anthropic (`claude-sonnet-5-5` at effort `low`, with 1024 tokens of
- *    output headroom for thinking)
- * 3. OpenRouter (`openai/gpt-6.2-sol`)
- * 4. Gemini (`gemini-3.1-pro-preview`)
+ * The providers configured by a base URL or a binary on `PATH` (Ollama,
+ * LiteLLM, the Claude Code and Gemini CLI bridges) are not keyed and are left
+ * out; list one in `fallbackProviders` to use it.
+ *
+ * No leg sets `cache`, so each hop takes the call's own
+ * {@link GenerateTextOptions.cache}: prompt caching stays on for a hop whose
+ * provider and model support it, as it does for a primary call, and a call
+ * with `cache: false` keeps it off on every hop.
  *
  * @param excludeProvider - Provider to omit from the chain (typically the
  *   primary provider that already failed).
  * @param _call - Optional call metadata accepted for compatibility.
- * Every leg pins `cache: false`: failover hops are sporadic one-shots, so
- * prompt-cache writes on a rescue leg almost never earn their reads back
- * (see {@link FallbackProviderEntry.cache}). Callers wanting a cached hop
- * supply their own chain with a per-entry ttl.
  *
- * @returns An array of `{ provider, model?, cache }` entries ready for use as
+ * @returns An array of `{ provider, model, ... }` entries ready for use as
  *   {@link GenerateTextOptions.fallbackProviders}.
  *
  * @example
  * ```ts
  * // Primary is anthropic: build fallback chain from remaining providers
  * const chain = buildFallbackChain('anthropic');
- * // => [{ provider: 'openai', model: 'gpt-6.2-sol' }, { provider: 'openrouter', model: 'openai/gpt-6.2-sol' }, ...]
+ * // => [{ provider: 'openai', model: 'gpt-6.2-sol' }, { provider: 'openrouter', model: 'openai/gpt-6.2-sol', effort: 'low' }, ...]
  * ```
  */
 export function buildFallbackChain(
@@ -2003,7 +2023,7 @@ export function buildFallbackChain(
     // the sampling penalties and Chat Completions function tools;
     // OpenAIProvider sends it none of them and takes its tool calls to the
     // Responses API.
-    chain.push({ provider: 'openai', model: 'gpt-6.2-sol', cache: false });
+    chain.push({ provider: 'openai', model: 'gpt-6.2-sol' });
   }
   if (process.env.ANTHROPIC_API_KEY && excludeProvider !== 'anthropic') {
     // Sonnet-class, matching the Sol floor on the OpenAI legs — an
@@ -2017,14 +2037,13 @@ export function buildFallbackChain(
       model: 'claude-sonnet-5-5',
       effort: 'low',
       maxTokensHeadroom: 1024,
-      cache: false,
     });
   }
   if (process.env.OPENROUTER_API_KEY && excludeProvider !== 'openrouter') {
     // Keep the Sol quality floor when the direct OpenAI route is unavailable.
     // OpenRouter lists this slug with tools and structured outputs, and its
     // own price is $2 / $10 per million tokens through a 272K prompt.
-    chain.push({ provider: 'openrouter', model: 'openai/gpt-6.2-sol', cache: false, effort: 'low' });
+    chain.push({ provider: 'openrouter', model: 'openai/gpt-6.2-sol', effort: 'low' });
   }
   if (process.env.GEMINI_API_KEY && excludeProvider !== 'gemini') {
     // Pinned at the pro tier, like every other leg: a model-less entry took
@@ -2041,14 +2060,20 @@ export function buildFallbackChain(
     chain.push({
       provider: 'gemini',
       model: 'gemini-3.1-pro-preview',
-      cache: false,
       effort: 'low',
       maxTokensHeadroom: 1024,
     });
   }
+  // The other keyed text providers, in auto-detection order, each on its
+  // provider's default text model.
+  for (const [provider, envKey] of KEYED_FALLBACK_TAIL) {
+    const model = PROVIDER_DEFAULTS[provider]?.text;
+    if (process.env[envKey] && excludeProvider !== provider && model) chain.push({ provider, model });
+  }
 
   return chain;
 }
+
 
 /**
  * The options a fallback hop runs with where its entry can override the
@@ -2438,7 +2463,8 @@ const NEVER_A_LEG_MODEL = 'meta-llama/llama-3.1-8b-instruct';
  * and pass over Claude legs after a refusal. Safe, standard and an absent
  * tier get {@link buildFallbackChain} unchanged and untagged.
  *
- * Each leg pins `cache: false`. A missing key drops its legs instead of
+ * No leg sets `cache`, so each hop takes the call's own cache setting, as
+ * {@link buildFallbackChain}'s legs do. A missing key drops its legs instead of
  * throwing, so a partial deploy still gets a shorter usable chain.
  *
  * @param tier - The call's content tier.
@@ -2468,7 +2494,6 @@ export function buildPolicyAwareFallbackChain(
       chain.push({
         provider: entry.providerId,
         model: entry.modelId,
-        cache: false,
         origin: 'policy-default',
         group: 'uncensored',
       });
@@ -3982,7 +4007,7 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
             : undefined;
           // The line, the callback and the leg's hop name the provider and
           // model the leg is sent as, not the provider the entry says.
-          fallbackLogger.warn('llm.fallback_fired', { api: 'generateText', primaryProvider: providerName(metricProviderId), fallbackProvider: providerName(legSentAs.provider), ...(legSentAs.model !== undefined ? { fallbackModel: safePath(legSentAs.model) } : {}), attempt, ...listedErrorFields(lastErr) });
+          fallbackLogger.warn('llm.fallback_fired', { api: 'generateText', primaryProvider: providerName(metricProviderId), fallbackProvider: providerName(legSentAs.provider), ...(legSentAs.model !== undefined ? { fallbackModel: safePath(legSentAs.model) } : {}), attempt, cache: fallbackHopOverrides(opts, fb).cache === false ? 'off' : 'on', ...listedErrorFields(lastErr) });
           // A seat's callback is handed the error through the seat's mask, as it would leave the seat.
           opts.onFallback?.(opts.__maskError ? (opts.__maskError(lastErr) as Error) : lastErr, legSentAs.provider);
           // Build a new options object targeting the fallback provider.
@@ -4016,10 +4041,8 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
             // hop's, which is what the `...opts` spread used to hand the next
             // entry when a hop failed and fell back again. Lets an explicit
             // chain run a fallback at a different depth than the primary
-            // without changing the primary call's effort, and the canonical
-            // chains pin `cache: false` on their legs so a rescue hop sends
-            // zero cache_control (no write premium on one-shot failover
-            // traffic).
+            // without changing the primary call's effort, and an entry's
+            // `cache: false` makes its hop send zero cache_control.
             ...fallbackHopOverrides(opts, fb),
             // The hop's own key and URL, when its entry carries them (an
             // agency's seating writes them); otherwise the fallback
