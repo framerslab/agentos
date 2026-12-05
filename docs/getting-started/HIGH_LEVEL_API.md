@@ -1073,8 +1073,9 @@ const result = await session.send('Count the records.', {
 ```
 
 Session sends default to zero extra attempts on both runtimes. Each repair includes the failed
-reply and validation feedback. Only the original user input and final valid
-reply enter session history. Usage totals count every completed attempt.
+reply and validation feedback. Session history keeps the original user input and the
+final valid reply, and on `runtime: 'gmi'` the tool steps the turn completed; the
+invalid replies and repair prompts are not stored. Usage totals count every completed attempt.
 Retry counts must be non-negative integers. Schema sends omit configured tools
 and their chain-of-thought instruction.
 
