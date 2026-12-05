@@ -79,6 +79,31 @@ describe('createVoiceSession on the device', () => {
     } finally { p.unregister(); }
   });
 
+  it('abandons a reply still being prepared when the user opens a turn, and takes the new turn', async () => {
+    const p = providers(); const f = fakeBackend();
+    // The first request takes its time; the test lets it end before the session closes.
+    let endFirst: (() => void) | undefined;
+    p.agent.sendText.mockImplementationOnce(async function* () { await new Promise<void>((resolve) => { endFirst = resolve; }); });
+    try {
+      const session = await createVoiceSession({ agent: p.agent, stt: ['device-stt'], tts: ['device-tts'], transport: { kind: 'device', backend: f.backend }, turnHandling: { turnDetection: 'manual' } });
+      try {
+        session.startUserTurn();
+        f.speak(new Int16Array(320).fill(1_000));
+        p.stt.emit('transcript', { text: 'first question', isFinal: true, confidence: 1, words: [] });
+        session.commitUserTurn();
+        await vi.waitFor(() => expect(p.agent.sendText).toHaveBeenCalledOnce());
+        expect(session.state).not.toBe('listening');
+        session.startUserTurn();
+        expect(session.state).toBe('listening');
+        f.speak(new Int16Array(320).fill(1_000));
+        p.stt.emit('transcript', { text: 'never mind, second question', isFinal: true, confidence: 1, words: [] });
+        session.commitUserTurn();
+        await vi.waitFor(() => expect(p.agent.sendText).toHaveBeenCalledTimes(2));
+        await vi.waitFor(() => expect(f.playedSamples()).toBeGreaterThan(0));
+      } finally { endFirst?.(); await session.close(); }
+    } finally { p.unregister(); }
+  });
+
   it('names the packages to install when the default backend is missing', async () => {
     const p = providers();
     try {

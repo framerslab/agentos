@@ -11,7 +11,9 @@ function second(): EncodedAudioChunk {
 afterEach(() => { vi.useRealTimers(); });
 
 describe('NodeAudioDeviceTransport', () => {
-  it('hands the microphone to the session as 16 kHz frames on a sample timeline', async () => {
+  it('hands the microphone to the session as 16 kHz frames on a sample timeline from the moment capture started', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(1_000_000);
     const f = fakeBackend();
     const transport = new NodeAudioDeviceTransport(f.backend);
     expect(transport.state).toBe('connecting');
@@ -22,7 +24,7 @@ describe('NodeAudioDeviceTransport', () => {
     transport.on('audio', (frame: AudioFrame) => frames.push(frame));
     f.speak(new Int16Array(320).fill(16_384));
     f.speak(new Int16Array(320).fill(-16_384));
-    expect(frames.map((frame) => [frame.sampleRate, frame.timestamp, frame.samples.length, frame.samples[0]])).toEqual([[16_000, 0, 320, 0.5], [16_000, 20, 320, -0.5]]);
+    expect(frames.map((frame) => [frame.sampleRate, frame.timestamp, frame.samples.length, frame.samples[0]])).toEqual([[16_000, 1_000_000, 320, 0.5], [16_000, 1_000_020, 320, -0.5]]);
     transport.close();
   });
 
@@ -127,5 +129,44 @@ describe('NodeAudioDeviceTransport', () => {
     await closed;
     expect(errors).toEqual(['NodeAudioDeviceTransport: the audio backend failed: device unplugged']);
     expect(transport.state).toBe('closed');
+  });
+
+  it('holds sendAudio while more than maxQueuedMs waits unwritten', async () => {
+    vi.useFakeTimers();
+    const f = fakeBackend();
+    const transport = new NodeAudioDeviceTransport(f.backend, { leadMs: 200, maxQueuedMs: 500 });
+    await transport.open();
+    let queued = false;
+    void transport.sendAudio({ ...second(), audio: Buffer.alloc(96_000), durationMs: 2_000 }).then(() => { queued = true; });
+    await vi.advanceTimersByTimeAsync(600);
+    expect(queued).toBe(false);
+    await vi.advanceTimersByTimeAsync(1_200);
+    expect(queued).toBe(true);
+    transport.close();
+  });
+
+  it('rejects the playout wait and drops the rest of the reply when a write fails', async () => {
+    const f = fakeBackend();
+    f.backend.play.mockRejectedValueOnce(new Error('speaker gone'));
+    const transport = new NodeAudioDeviceTransport(f.backend);
+    await transport.open();
+    const errors: string[] = []; transport.on('error', (error: Error) => errors.push(error.message));
+    await transport.sendAudio(second());
+    await expect(transport.waitForPlayout()).rejects.toThrow('a write to the speaker failed');
+    expect(errors).toEqual(['NodeAudioDeviceTransport: the audio backend failed: speaker gone']);
+    expect(f.backend.play).toHaveBeenCalledOnce();
+    // The next reply plays.
+    await transport.sendAudio({ ...second(), audio: Buffer.alloc(4_800), durationMs: 100 });
+    await expect(transport.waitForPlayout()).resolves.toBeUndefined();
+    transport.close();
+  });
+
+  it('does not throw a backend failure before anything listens for it', async () => {
+    const f = fakeBackend();
+    const transport = new NodeAudioDeviceTransport(f.backend);
+    await transport.open();
+    const closed = new Promise<void>((resolve) => transport.once('close', () => resolve()));
+    expect(() => f.loseMicrophone(new Error('device unplugged'))).not.toThrow();
+    await closed;
   });
 });
