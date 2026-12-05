@@ -904,7 +904,9 @@ next opening after `close()` is a new session with a time of its own.
 
 With history enabled, each `send()` records the exchange, its tool calls and results,
 and any signed thinking the model returns, whether cognitive memory is on or off.
-`stream()` records the prompt and final text on the default runtime, and every step
+On the default runtime, a turn that a structured-output validation retry answered
+(`responseSchema` with `maxValidationRetries`) is stored as the user message and
+the final reply. `stream()` records the prompt and final text on the default runtime, and every step
 on `runtime: 'gmi'`, as `send()` does. The session stores up to about 120K tokens
 by default.
 
