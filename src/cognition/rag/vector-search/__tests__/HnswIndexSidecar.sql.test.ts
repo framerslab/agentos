@@ -444,37 +444,6 @@ it('keeps a RAG index with unsaved vectors when its generation cannot be read, a
   }
 });
 
-it('keeps a RAG index whose snapshot write failed at shutdown, and saves it when shutdown runs again', async () => {
-  const base = await resolveStorageAdapter({ filePath: ':memory:', priority: ['better-sqlite3'] });
-  const writes = outageOn(base, 'run', (sql) => sql.includes('agentos_rag_hnsw') && sql.includes('excluded.index_bytes'));
-  const rag = new SqlVectorStore();
-  const config: SqlVectorStoreConfig = {
-    id: 'shutdown-write-outage', type: 'sql', adapter: writes.adapter, persistHnswInAdapter: true, hnswThreshold: 1,
-    hnswSidecarFactory: () => new HnswIndexSidecar(),
-  };
-  await rag.initialize(config);
-  try {
-    await rag.createCollection('fixture', 2);
-    // The first upsert crosses the threshold and saves; the second leaves its vector unsaved until shutdown.
-    await rag.upsert('fixture', [{ id: 'saved', embedding: [1, 0], textContent: 'Saved' }]);
-    await rag.upsert('fixture', [{ id: 'unsaved', embedding: [0, 1], textContent: 'Unsaved' }]);
-    writes.start();
-    await expect(rag.shutdown()).rejects.toThrow('the index snapshot could not be written');
-    writes.stop();
-    // The store kept the index: it still answers, and the next shutdown saves both vectors.
-    expect((await rag.query('fixture', [0, 1], { topK: 1 })).documents[0]?.id).toBe('unsaved');
-    await rag.shutdown();
-    const rows = await base.all<{ label_map: string | null }>('SELECT label_map FROM agentos_rag_hnsw');
-    expect(rows).toHaveLength(1);
-    expect(rows[0].label_map).toContain('"saved"');
-    expect(rows[0].label_map).toContain('"unsaved"');
-  } finally {
-    writes.stop();
-    await rag.shutdown();
-    await base.close();
-  }
-});
-
 it('keys a RAG snapshot by its table, however the prefix is spelled', async () => {
   const adapter = await resolveStorageAdapter({ filePath: ':memory:', priority: ['better-sqlite3'] });
   const config: SqlVectorStoreConfig = {

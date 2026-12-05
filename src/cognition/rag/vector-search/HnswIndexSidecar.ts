@@ -83,8 +83,6 @@ export class HnswIndexSidecar {
   private dirty: boolean = false;
   private revision = 0;
   private saving?: Promise<void>;
-  /** Whether the last save's SQL snapshot write threw; {@link shutdown} then keeps the index for a retry. */
-  private snapshotWriteFailed = false;
   private snapshotGeneration?: string;
   private unreadableSnapshot = false;
   /** Labels a removal took out of the maps whose mark in the graph waits for a save in progress. */
@@ -122,20 +120,9 @@ export class HnswIndexSidecar {
     await this.load();
   }
 
-  /**
-   * Persist and release the index.
-   *
-   * @throws When the SQL snapshot write threw: the index keeps its vectors and stays unsaved, so calling `shutdown()`
-   *   again retries the save. A save the snapshot's generation refused, and a failed write of index files, are logged
-   *   and the index is released.
-   */
+  /** Persist and release the index. */
   async shutdown(): Promise<void> {
-    if (this.dirty) {
-      await this.save();
-      if (this.snapshotWriteFailed) {
-        throw new Error('HnswIndexSidecar: the index snapshot could not be written; the index stays for the next shutdown');
-      }
-    }
+    if (this.dirty) await this.save();
     this.discard();
   }
 
@@ -143,7 +130,6 @@ export class HnswIndexSidecar {
   discard(): void {
     this.revision++;
     this.dirty = false;
-    this.snapshotWriteFailed = false;
     this.index = null;
     this.pendingDeletes.clear();
     this.labelToId.clear();
@@ -424,7 +410,6 @@ export class HnswIndexSidecar {
   }
 
   private async saveCurrent(): Promise<void> {
-    this.snapshotWriteFailed = false;
     const index = this.index;
     if (!index || !this.dirty) return;
     // No other graph operation runs here, so the removals that waited for an earlier save are marked before this
@@ -457,7 +442,6 @@ export class HnswIndexSidecar {
       }
       if (revision === this.revision) this.dirty = false;
     } catch (error) {
-      if (snapshotStorage) this.snapshotWriteFailed = true;
       createLogger('HnswIndexSidecar').warn('Could not save the derived HNSW index.', errorFields(error));
     }
   }
