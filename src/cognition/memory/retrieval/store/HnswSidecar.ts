@@ -85,6 +85,22 @@ export function hnswIndexPath(config: Pick<HnswSidecarConfig, 'sqlitePath' | 'br
   return join(directory, `${databaseFile.replace(/[^A-Za-z0-9._-]/g, '_')}.${digest}.hnsw`);
 }
 
+/**
+ * Removes the index file and label map that {@link hnswIndexPath} names for `config`, when present.
+ *
+ * @returns Whether either file existed.
+ * @throws When a file exists and cannot be removed.
+ * @internal
+ */
+export function removeHnswFiles(config: Pick<HnswSidecarConfig, 'sqlitePath' | 'brainId' | 'tablePrefix'>): boolean {
+  const indexPath = hnswIndexPath(config);
+  const mapPath = `${indexPath}.map.json`;
+  const existed = existsSync(indexPath) || existsSync(mapPath);
+  rmSync(indexPath, { force: true });
+  rmSync(mapPath, { force: true });
+  return existed;
+}
+
 /** Reads the ids in an older directory-wide index, when both cache files exist. */
 export async function legacyHnswIds(sqlitePath: string): Promise<string[]> {
   const index = hnswIndexPath({ sqlitePath });

@@ -532,9 +532,11 @@ export class Memory {
    * What deletes for good left to do in the store's files ({@link finishErasure}): the vector index is owed a rewrite
    * from a delete until a rewrite succeeds, and from an open whose check of the index failed; the write-ahead log is
    * owed a checkpoint while deletes were made after the last checkpoint that emptied it; on SQLite the full-text index
-   * is owed a rebuild while deletes were made after the last rebuild that succeeded.
+   * is owed a rebuild while deletes were made after the last rebuild that succeeded. `snapshotErased` and
+   * `fileSnapshotErased` count the deletes up to the last clearing of the snapshot the other cache mode left: the SQL
+   * snapshot in file mode, this Brain's index files in SQL mode.
    */
-  private readonly _erasureOwed = { vectorIndex: false, deletes: 0, checkpointed: 0, fullTextRebuilt: 0, snapshotErased: 0 };
+  private readonly _erasureOwed = { vectorIndex: false, deletes: 0, checkpointed: 0, fullTextRebuilt: 0, snapshotErased: 0, fileSnapshotErased: 0 };
 
   /** Optional embedding function for vector search (set via config.embed). */
   private readonly _embed: ((text: string) => Promise<number[]>) | null;
@@ -1685,6 +1687,9 @@ export class Memory {
    * It runs after the vector index's other work and reads the traces inside its own step: a trace deleted while an
    * earlier rewrite runs is not written back by this one, and a trace remembered while it runs is indexed after it.
    *
+   * With `persistHnswInAdapter` on a file-backed store, it also removes this Brain's index files that an earlier
+   * open in file mode left beside the store, since they hold the vectors and ids of traces as they were then.
+   *
    * @returns How many vectors the index holds afterwards: 0 for a store with no file path, and where `hnswlib-node`
    *   is not installed (no index file is written there).
    * @throws When an index file cannot be removed, or when the rebuilt index did not save.
@@ -1692,12 +1697,31 @@ export class Memory {
   async rebuildVectorIndex(): Promise<{ vectors: number }> {
     await this._initPromise;
     const sidecar = this._hnswSidecar;
-    if (!sidecar) return { vectors: 0 };
+    if (!sidecar) {
+      await this._removeFileHnswSnapshot();
+      return { vectors: 0 };
+    }
     return this._onVectorIndex(async () => {
       const written = await sidecar.rewrite(await this._ownEmbeddedTraces());
+      await this._removeFileHnswSnapshot();
       this._erasureOwed.vectorIndex = false;
       return written;
     });
+  }
+
+  /**
+   * Removes this Brain's index file and label map beside a file-backed store when the index is kept in the adapter
+   * (`persistHnswInAdapter`). No reader in that mode opens them, and an erasure must not leave the vectors and ids they
+   * hold. The directory-wide files an older version wrote stay, as they stay in file mode, for the other Brains that
+   * may read them.
+   *
+   * @returns Whether a file was removed.
+   */
+  private async _removeFileHnswSnapshot(): Promise<boolean> {
+    const sqlitePath = this._config.path;
+    if (!this._config.persistHnswInAdapter || !sqlitePath || sqlitePath === ':memory:') return false;
+    const { removeHnswFiles } = await import('../../retrieval/store/HnswSidecar.js');
+    return removeHnswFiles({ sqlitePath, brainId: this._brain.brainId, tablePrefix: this._brain.tablePrefix });
   }
 
   private async _sqlHnswStorage() {
@@ -1763,6 +1787,14 @@ export class Memory {
       try {
         if (await (await this._sqlHnswStorage()).clearIfPresent()) vectorIndex = 'rewritten';
         this._erasureOwed.snapshotErased = deletes;
+      } catch (error) {
+        failure ??= error;
+      }
+    }
+    if (deletes > this._erasureOwed.fileSnapshotErased && this._config.persistHnswInAdapter) {
+      try {
+        if (await this._removeFileHnswSnapshot()) vectorIndex = 'rewritten';
+        this._erasureOwed.fileSnapshotErased = deletes;
       } catch (error) {
         failure ??= error;
       }

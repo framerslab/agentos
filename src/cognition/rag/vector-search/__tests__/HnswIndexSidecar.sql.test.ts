@@ -1,7 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { createPostgresAdapter, resolveStorageAdapter, type StorageAdapter } from '@framers/sql-storage-adapter';
 import { expect, it, vi } from 'vitest';
-import { readFile, writeFile } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { HnswIndexSidecar } from '../HnswIndexSidecar.js';
 import { SqlHnswIndexStorage } from '../SqlHnswIndexStorage.js';
 import { Memory } from '../../../memory/io/facade/Memory.js';
@@ -176,6 +178,56 @@ it('reopens the HNSW index and label map on SQLite', async () => {
     await exerciseStoreSnapshots(adapter);
   } finally {
     await adapter.close();
+  }
+});
+
+it('removes the index files an earlier file-mode open left when SQL snapshots erase on the same SQLite file', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'agentos-hnsw-modes-'));
+  const path = join(dir, 'brain.sqlite');
+  const options = {
+    brainId: 'fixture-brain',
+    selfImprove: false,
+    priority: ['better-sqlite3' as const],
+    embed: async () => [1, 0],
+    embeddings: { provider: 'fixture', dimensions: 2 },
+  };
+  const indexFiles = async (): Promise<string[]> => (await readdir(dir)).filter((name) => name.endsWith('.hnsw') || name.endsWith('.hnsw.map.json')).sort();
+  /** Remembers one trace in file mode and writes this Brain's index files for it. */
+  const fileModeTrace = async (text: string): Promise<string> => {
+    const memory = await Memory.createSqlite(path, options);
+    try {
+      const trace = await memory.remember(text, { scopeId: 'fixture' });
+      await memory.rebuildVectorIndex();
+      return trace.id;
+    } finally {
+      await memory.close();
+    }
+  };
+  try {
+    const first = await fileModeTrace('A fixture trace.');
+    expect(await indexFiles()).toHaveLength(2);
+    let memory = await Memory.createSqlite(path, { ...options, persistHnswInAdapter: true });
+    try {
+      await memory.deleteTraces([first]);
+      expect((await memory.finishErasure()).vectorIndex).toBe('rewritten');
+      expect(await indexFiles()).toEqual([]);
+    } finally {
+      await memory.close();
+    }
+
+    // a person's deletion rewrites the index without finishErasure
+    const second = await fileModeTrace('Another fixture trace.');
+    expect(await indexFiles()).toHaveLength(2);
+    memory = await Memory.createSqlite(path, { ...options, persistHnswInAdapter: true });
+    try {
+      await memory.deleteTraces([second]);
+      await memory.rebuildVectorIndex();
+      expect(await indexFiles()).toEqual([]);
+    } finally {
+      await memory.close();
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
   }
 });
 
