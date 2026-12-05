@@ -84,6 +84,25 @@ describe('maxDurationSeconds', () => {
     }
   });
 
+  it('keeps a limit longer than one timer can wait, and ends the call when it passes', async () => {
+    const thirtyDays = 30 * 24 * 3600;
+    const { manager, hangups, event } = managerWith({ maxDurationSeconds: thirtyDays });
+    try {
+      const call = await manager.initiateCall({ toNumber: '+15550000002', fromNumber: '+15550000001' });
+      event('call-answered');
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(manager.getCall(call.callId)?.state).toBe('listening');
+      await vi.advanceTimersByTimeAsync(thirtyDays * 1000 - 1_001);
+      expect(manager.getCall(call.callId)?.state).toBe('listening');
+      await vi.advanceTimersByTimeAsync(1);
+      await flush();
+      expect(manager.getCall(call.callId)?.state).toBe('timeout');
+      expect(hangups).toEqual(['fake-call']);
+    } finally {
+      manager.dispose();
+    }
+  });
+
   it('applies a custom limit, and none when maxDurationSeconds is unset', async () => {
     const limited = managerWith({ maxDurationSeconds: 60 });
     const unlimited = managerWith({});

@@ -107,6 +107,9 @@ function pairingDigest(code: string): Buffer {
   return createHash('sha256').update(code.trim(), 'utf8').digest();
 }
 
+/** The longest delay a timer takes (2^31 - 1 ms); a longer one fires at once. */
+const MAX_TIMER_MS = 2_147_483_647;
+
 /** Entries the inbound rate limit's history holds before it drops callers with no call inside the window. */
 const INBOUND_HISTORY_BOUND = 10_000;
 
@@ -1481,7 +1484,12 @@ export class CallManager {
     if (limit === undefined || this.disposed || this.durationTimers.has(call.callId) || TERMINAL_CALL_STATES.has(call.state)) return;
     const answeredAt = call.answeredAt ?? Date.now();
     const left = Math.max(0, answeredAt + limit * 1000 - Date.now());
-    this.durationTimers.set(call.callId, setTimeout(() => this.endAtMaxDuration(call.callId), left));
+    // A timer holds at most about 24.8 days; a longer wait is taken in steps, checking the limit again after each.
+    this.durationTimers.set(call.callId, setTimeout(() => {
+      this.durationTimers.delete(call.callId);
+      if (left > MAX_TIMER_MS) this.armDurationGuard(this.activeCalls.get(call.callId) ?? call);
+      else this.endAtMaxDuration(call.callId);
+    }, Math.min(left, MAX_TIMER_MS)));
   }
 
   private clearDurationGuard(callId: CallId): void {
