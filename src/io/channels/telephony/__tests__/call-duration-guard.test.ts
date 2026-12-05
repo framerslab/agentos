@@ -10,6 +10,7 @@ import { CallManager } from '../CallManager.js';
 import type { CallManagerEventType } from '../CallManager.js';
 import type { IVoiceCallProvider } from '../IVoiceCallProvider.js';
 import { InMemoryTelephonyCallStore } from '../TelephonyCallStore.js';
+import { PlivoVoiceProvider, computePlivoV3Signature } from '../providers/plivo.js';
 import { TwilioVoiceProvider } from '../providers/twilio.js';
 import type { CallRecord, NormalizedCallEvent, VoiceCallConfig } from '../types.js';
 import { signedStatus } from './carrier-store.contract.js';
@@ -125,6 +126,26 @@ describe('maxDurationSeconds', () => {
       await vi.waitFor(() => expect(fetchImpl).toHaveBeenCalledTimes(1));
       expect(String(fetchImpl.mock.calls[0]![0])).toContain('/Calls/remote.json');
       expect(await store.withProvider('twilio', (tx) => tx.get('local'))).toMatchObject({ state: 'timeout' });
+    } finally {
+      manager.dispose();
+    }
+  });
+
+  it('limits an inbound Plivo call whose answer request arrives with the call already in progress', async () => {
+    const url = 'https://example.test/voice/webhook/plivo';
+    const fields = { CallUUID: 'pl-limit', From: '15550000003', To: '15550000001', CallStatus: 'in-progress', Direction: 'inbound', Event: 'StartApp' };
+    const nonce = 'nonce-limit';
+    const context = { method: 'POST', url, body: new URLSearchParams(fields).toString(), headers: { 'x-plivo-signature-v3-nonce': nonce, 'x-plivo-signature-v3': computePlivoV3Signature('POST', url, nonce, 'fixture', fields) } };
+    const fetchImpl = vi.fn<typeof fetch>(async () => new Response('{}'));
+    const manager = new CallManager({ provider: { provider: 'plivo', config: { authId: 'MA', authToken: 'fixture', fromNumber: '+15550000001' } }, inboundPolicy: 'open', eventHandling: 'carrier', maxDurationSeconds: 60 });
+    manager.registerProvider(new PlivoVoiceProvider({ authId: 'MA', authToken: 'fixture', protocol: 'carrier', fetchImpl }));
+    const store = new InMemoryTelephonyCallStore();
+    try {
+      const { inbound } = await manager.processWebhookDurable('plivo', context, store);
+      expect(manager.getCall(inbound!.callId!)).toMatchObject({ state: 'listening', answeredAt: START });
+      await vi.advanceTimersByTimeAsync(60_000);
+      await vi.waitFor(() => expect(fetchImpl).toHaveBeenCalledTimes(1));
+      expect(await store.withProvider('plivo', (tx) => tx.get(inbound!.callId!))).toMatchObject({ state: 'timeout' });
     } finally {
       manager.dispose();
     }
