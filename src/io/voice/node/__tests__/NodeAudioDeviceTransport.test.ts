@@ -17,7 +17,7 @@ describe('NodeAudioDeviceTransport', () => {
     expect(transport.state).toBe('connecting');
     await transport.open();
     expect(transport.state).toBe('open');
-    expect(f.backend.startCapture).toHaveBeenCalledWith(expect.any(Function), { sampleRate: 16_000 });
+    expect(f.backend.startCapture).toHaveBeenCalledWith(expect.any(Function), { sampleRate: 16_000, onError: expect.any(Function) });
     const frames: AudioFrame[] = [];
     transport.on('audio', (frame: AudioFrame) => frames.push(frame));
     f.speak(new Int16Array(320).fill(16_384));
