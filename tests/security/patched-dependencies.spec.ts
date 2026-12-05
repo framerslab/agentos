@@ -25,6 +25,8 @@ const PATCHED_ADVISORIES: ReadonlyArray<readonly [string, string, readonly strin
   ['@vitest/browser', 'GHSA-p458-7748-mcp3', ['>= 5.0.0-beta.6, < 5.0.5']],
   ['@vitest/ui', 'GHSA-p458-7748-mcp3', ['>= 5.0.0-beta.6, < 5.0.5']],
   ['@whiskeysockets/baileys', 'GHSA-qvv5-jq5g-4cgg', ['< 6.7.22', '>= 7.0.0-rc.1, < 7.0.0-rc12']],
+  // 6.17.16 is a mis-numbered 2025 release that sorts above 6.7.22; npm marks it deprecated as affected by this advisory.
+  ['@whiskeysockets/baileys', 'GHSA-qvv5-jq5g-4cgg (deprecated 6.17.16)', ['= 6.17.16']],
   ['basic-ftp', 'GHSA-5pm8-86m8-9m6r', ['<= 6.2.3']],
   ['cross-spawn', 'GHSA-ghv9-86vm-4v8m', ['< 6.0.7', '>= 7.0.0, < 7.1.0']],
   ['cross-spawn', 'GHSA-m6qr-m48x-3xhh', ['= 6.0.6', '>= 7.0.4, < 7.1.0']],
@@ -252,6 +254,7 @@ describe('version ranges', () => {
     expect(inRange('5.0.5', '>= 5.0.0-beta.6, < 5.0.5')).toBe(false);
     expect(inRange('6.0.6', '= 6.0.6')).toBe(true);
     expect(inRange('0.34.5', '< 0.35.5')).toBe(true);
+    expect(inRange('6.17.16', '< 6.7.22')).toBe(false);
   });
 
   it('finds scoped and unscoped packages among the lockfile keys', () => {
