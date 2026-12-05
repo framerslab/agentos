@@ -130,6 +130,8 @@ Every feature, grouped by the job it does, with links to the guides:
 
 Every example linked above is a runnable file in [`examples/`](https://github.com/framerslab/agentos/tree/master/examples). They import the local build, so run them from a clone:
 
+The graph example defaults to OpenAI and uses `OPENAI_API_KEY`. With the `ANTHROPIC_API_KEY` from the quick start, run the last command as `AGENTOS_PROVIDER=anthropic node examples/agency-graph.mjs`.
+
 ```bash
 git clone https://github.com/framerslab/agentos.git && cd agentos
 pnpm install && pnpm build
@@ -179,7 +181,7 @@ AgentOS supports unified orchestration across DAGs, graphs and missions, plus pe
 
 ## Session history
 
-A session keeps the whole conversation whether memory is on or off: each `send()` records its tool calls, their results and the model's signed thinking, and every later request replays them. History is capped at about 120K tokens by default.
+With history enabled, each `send()` records the exchange, its tool calls and results, and any signed thinking the model returns. This works whether cognitive memory is on or off. The session stores up to about 120K tokens by default. On `runtime: 'gmi'`, requests replay the history that fits the prompt budget.
 
 ```typescript
 import { agent } from '@framers/agentos';
@@ -209,7 +211,7 @@ const bounded = agent({ model, history: { maxTokens: 60_000 } }).session('job-2'
 bounded.reseed([{ role: 'user', content: 'compact resume snapshot' }]);
 ```
 
-`history: false` makes a session stateless, `history: { maxTokens }` changes the cap, `reseed()` replaces the history with messages you build, and `close()` ends the session and frees its history.
+`history: false` disables transcript recording and replay. A configured memory provider can still recall earlier turns. `history: { maxTokens }` changes the storage cap, `reseed()` replaces the history with messages you build, and `close()` ends the session and frees its history.
 
 [High-Level API guide →](https://docs.agentos.sh/getting-started/high-level-api) · [GMI session reference →](https://github.com/framerslab/agentos/blob/master/docs/GMI.md)
 

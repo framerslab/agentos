@@ -902,15 +902,25 @@ milliseconds of its opening, and `elapsedMs()`, the milliseconds since, on both
 runtimes. Every handle of an open session id has the same `startedAt`; the id's
 next opening after `close()` is a new session with a time of its own.
 
-A session keeps the whole conversation whether memory is on or off: each `send()`
-records its tool calls, their results and the model's signed thinking, and every
-later request replays them. `stream()` records its turn as the prompt and the final
-text (with `runtime: 'gmi'`, every step, as `send()` does). History is capped at
-about 120K tokens by default. Set `history: false` for a stateless session, set
-`history: { maxTokens }` to change the cap, and call `reseed()` to replace the
-history with a shorter set of messages you build yourself. `close()` ends a session
-and frees its history: the next `session(id)` with that id starts empty, and
-`agent.usage(id)` still reports what the id spent.
+With history enabled, each `send()` records the exchange, its tool calls and results,
+and any signed thinking the model returns, whether cognitive memory is on or off.
+`stream()` records the prompt and final text on the default runtime, and every step
+on `runtime: 'gmi'`, as `send()` does. The session stores up to about 120K tokens
+by default.
+
+The default runtime replays the stored transcript and throws `ContextWindowExceededError`
+before the first request if it exceeds a known model context window. With
+`runtime: 'gmi'`, each request replays the history that fits its prompt budget.
+Omitted turns remain visible in `messages()`. When history is omitted, `send()`
+returns `historyOmitted: { messages, tokens }`, and `stream()` resolves its
+`historyOmitted` promise to the same value when the stream ends.
+
+`history: false` disables transcript recording and replay. A configured
+`memoryProvider.getContext()` can still recall earlier turns. Set
+`history: { maxTokens }` to change the storage cap and call `reseed()` to replace
+the history with a shorter set of messages you build yourself. `close()` ends a
+session and frees its history. The next `session(id)` with that id starts with
+empty history, and `agent.usage(id)` still reports what the id spent.
 
 With `runtime: 'gmi'`, `send()` and `stream()` also take `applicationNote`, the
 host's text for that reply alone. It goes in front of the person's words in every
