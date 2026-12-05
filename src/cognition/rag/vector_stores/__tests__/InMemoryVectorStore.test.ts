@@ -1,4 +1,9 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+import type { InMemoryVectorStoreConfig } from '../../../../core/config/VectorStoreConfiguration.js';
 
 import { InMemoryVectorStore } from '../InMemoryVectorStore.js';
 
@@ -65,5 +70,62 @@ describe('InMemoryVectorStore.scanByMetadata', () => {
     });
 
     expect(result?.documents.map((doc) => doc.id)).toEqual(['expired']);
+  });
+});
+
+
+describe('InMemoryVectorStore file persistence', () => {
+  it('reports a filesystem failure without logging the persistence path', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'vector-save-failure-'));
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      const store = new InMemoryVectorStore();
+      const config: InMemoryVectorStoreConfig = {
+        id: 'failed-file', type: 'in_memory', persistPath: dir,
+      };
+      await store.initialize(config);
+      await store.createCollection('docs', 2);
+      await store.shutdown();
+
+      expect(warn).toHaveBeenCalledWith(
+        'Could not load persisted vectors. Starting with an empty store.', { type: 'Error', code: 'EISDIR' },
+      );
+      expect(error).toHaveBeenCalledWith(
+        'Could not save in-memory vectors on shutdown.', { type: 'Error', code: 'EISDIR' },
+      );
+      expect(JSON.stringify([...warn.mock.calls, ...error.mock.calls])).not.toContain(dir);
+    } finally {
+      error.mockRestore();
+      warn.mockRestore();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('persists and reloads a collection while warning once for the configured instance', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'vector-store-'));
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const store = new InMemoryVectorStore();
+    const config: InMemoryVectorStoreConfig = {
+      id: 'persisted-vectors', type: 'in_memory', persistPath: join(dir, 'vectors.json'),
+    };
+    try {
+      await store.initialize({ id: 'ephemeral-vectors', type: 'in_memory' });
+      const deprecations = () => warn.mock.calls.filter(([message]) => String(message).includes('persistPath'));
+      expect(deprecations()).toEqual([]);
+      await store.shutdown();
+      await store.initialize(config);
+      await store.createCollection('docs', 2);
+      await store.upsert('docs', [{ id: 'doc', embedding: [0, 1], metadata: {} }]);
+      await store.shutdown();
+      await store.initialize(config);
+      expect((await store.scanByMetadata('docs', {})).documents.map(({ id }) => id)).toEqual(['doc']);
+      await store.shutdown();
+      expect(deprecations()).toHaveLength(1);
+      expect(JSON.stringify(warn.mock.calls)).not.toContain(dir);
+    } finally {
+      warn.mockRestore();
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });

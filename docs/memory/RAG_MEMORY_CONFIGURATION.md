@@ -483,7 +483,7 @@ console.log(result.augmentedContext);
 
 | `type` | Store | Notes |
 |---|---|---|
-| `in_memory` | [`InMemoryVectorStore`](https://github.com/framerslab/agentos/blob/master/src/cognition/rag/vector_stores/InMemoryVectorStore.ts) | Lost on exit |
+| `in_memory` | [`InMemoryVectorStore`](https://github.com/framerslab/agentos/blob/master/src/cognition/rag/vector_stores/InMemoryVectorStore.ts) | Ephemeral by default. The deprecated `persistPath` keeps JSON data across restarts and warns once per store instance. Use `sql` with a SQLite file or IndexedDB adapter for persistence. |
 | `sql` | [`SqlVectorStore`](https://github.com/framerslab/agentos/blob/master/src/cognition/rag/vector_stores/SqlVectorStore.ts) | Through `@framers/sql-storage-adapter` (`storage` or `adapter`); embeddings as base64 Float32 text; `hybridSearch()` fuses dense and lexical rankings (RRF by default); with `hnswlib-node` installed and an index path available, an HNSW index per collection once an upsert leaves it with `hnswThreshold` documents (default 1000) |
 | `hnswlib` | [`HnswlibVectorStore`](https://github.com/framerslab/agentos/blob/master/src/cognition/rag/vector_stores/HnswlibVectorStore.ts) | Deprecated in the manager (it logs a warning and points to `sql`); needs `hnswlib-node`. With `persistDirectory` it keeps `hnswlib.manifest.json` there and two files per collection, named after the collection; a manifest entry whose `fileBase` is not that name is skipped with a warning, so the manifest cannot point the store's reads, writes or deletes outside the folder |
 | `qdrant` | [`QdrantVectorStore`](https://github.com/framerslab/agentos/blob/master/src/cognition/rag/vector_stores/QdrantVectorStore.ts) | Qdrant over HTTP; BM25 sparse vectors and `hybridSearch()` unless `enableBm25: false` |
@@ -491,6 +491,8 @@ console.log(result.augmentedContext);
 | `neo4j` | `Neo4jVectorStore` | The manager loads it with `require()`, which the ES-module build of `@framers/agentos` does not define, so this type fails to load through the manager; construct the store directly |
 
 [`PostgresVectorStore`](https://github.com/framerslab/agentos/blob/master/src/cognition/rag/vector_stores/PostgresVectorStore.ts) has no manager type; construct it directly (see [Postgres Backend](./POSTGRES_BACKEND.md)). Any other `type` throws.
+
+File persistence failures in `InMemoryVectorStore` log the error type and supported filesystem codes without logging the path or exception message.
 
 `SqlVectorStore` uses the SQLite file as the base for per-collection HNSW files. With an in-memory or remote database it searches SQL rows directly. Set `hnswIndexPath` to supply an explicit base path for the local index files.
 

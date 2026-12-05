@@ -22,7 +22,7 @@ import {
   type LocalRerankWorkerClient,
 } from './localRerankWorkerClient.js';
 
-/** Transformers.js 3.x, the preferred package. */
+/** Transformers.js 3.x and 4.x, the preferred package (the optional dependency is 4.x). */
 const TRANSFORMERS = '@huggingface/transformers';
 /** Transformers.js 2.x, the fallback. */
 const TRANSFORMERS_V2 = '@xenova/transformers';
@@ -34,7 +34,7 @@ async function suppliedTransformers(config: LocalCrossEncoderConfig): Promise<an
 }
 
 /**
- * Transformers.js 3.x data types. The dtype picks the suffix Transformers.js
+ * Transformers.js 3.x and 4.x data types. The dtype picks the suffix Transformers.js
  * appends to the weights file name: `fp32` none, `fp16` `_fp16`, `q8`
  * `_quantized`, `int8` `_int8`, `uint8` `_uint8`, `q4` `_q4`, `bnb4` `_bnb4`,
  * `q4f16` `_q4f16`.
@@ -101,7 +101,7 @@ export interface LocalCrossEncoderConfig extends RerankerProviderConfig {
    * A path in that folder or a name with the extension names the same file:
    * `'onnx/model_qint8_arm64.onnx'` and `'model_qint8_arm64.onnx'` load
    * `onnx/model_qint8_arm64.onnx` (a leading `onnx/` and a trailing `.onnx`
-   * are dropped). Transformers.js 3.x appends the `dtype` suffix to it (none
+   * are dropped). Transformers.js 3.x and 4.x append the `dtype` suffix to it (none
    * for `fp32`).
    *
    * Default: the model's entry in {@link LOCAL_RERANKER_DEFAULT_WEIGHTS}
@@ -110,13 +110,13 @@ export interface LocalCrossEncoderConfig extends RerankerProviderConfig {
    */
   modelFileName?: string;
   /**
-   * Transformers.js 3.x data type of the weights, which picks the suffix of
+   * Transformers.js 3.x and 4.x data type of the weights, which picks the suffix of
    * the file loaded. `'q8'` loads `onnx/<modelFileName>_quantized.onnx`, a
    * file the `cross-encoder/*` repositories do not hold: name their
    * quantized files with `modelFileName` instead.
    *
    * The provider always passes a dtype (`'fp32'` unless set). In a browser,
-   * where Transformers.js 3.x would otherwise default the WASM backend to
+   * where Transformers.js 3.x and 4.x would otherwise default the WASM backend to
    * `'q8'`, the file loaded is still `onnx/<modelFileName>.onnx` unless
    * `dtype` says otherwise. Transformers.js 2.x reads no dtype: it loads
    * `onnx/<modelFileName>_quantized.onnx` for `'q8'` and
@@ -136,7 +136,7 @@ export interface LocalCrossEncoderConfig extends RerankerProviderConfig {
    * whole machine (on Linux pinning a thread to each core), whatever CPU
    * limit the process runs under, so inside a limit its threads contend for
    * the few cores the process has. Read by onnxruntime-node (Transformers.js
-   * 3.x on Node); onnxruntime-web and Transformers.js 2.x do not read it.
+   * 3.x and 4.x on Node); onnxruntime-web and Transformers.js 2.x do not read it.
    *
    * A whole number from 1 (a fraction is rounded down); any other value
    * leaves the count to onnxruntime.
@@ -224,7 +224,7 @@ export const LOCAL_RERANKER_DEFAULT_WEIGHTS: Readonly<Record<string, string>> = 
 /** Labels that name the relevant class of a model with two or more logits. */
 const POSITIVE_LABELS = new Set(['label_1', 'positive', '1', 'relevant', 'true', 'yes', 'entailment']);
 
-/** The DTYPE suffix Transformers.js 3.x appends to a weights file name. */
+/** The DTYPE suffix Transformers.js 3.x and 4.x append to a weights file name. */
 const DTYPE_SUFFIX: Record<LocalCrossEncoderDtype, string> = {
   fp32: '',
   fp16: '_fp16',
@@ -381,7 +381,7 @@ interface LoadedCrossEncoder {
  * browser page passes it in `providerOptions.transformers`, as the module or
  * a function that imports it (`() => import('@huggingface/transformers')`),
  * so the page's bundler takes the package in; the provider then uses only
- * that, and reads 2.x from 3.x by the module's `env.version`.
+ * that, and tells 2.x from 3.x and 4.x by the module's `env.version`.
  *
  * The reranker takes up to `batchSize` (query, document) pairs at a time and
  * groups them by truncated token length. Each group is padded to its own
@@ -536,7 +536,7 @@ export class LocalCrossEncoderSession implements IRerankerProvider {
     /** Transformers.js 2.x (`@xenova/transformers`), which reads `quantized` and not `dtype`. */
     let version2 = false;
     try {
-      // The module the host passes, as a bundled browser page does; its env.version tells 2.x from 3.x.
+      // The module the host passes, as a bundled browser page does; its env.version tells 2.x from 3.x and 4.x.
       // Otherwise loaded at run time by a specifier a bundler does not follow, so a host bundles this module without
       // them. Prefer `@huggingface/transformers` (Transformers.js v3+) but support `@xenova/transformers` for
       // back-compat.
@@ -566,7 +566,7 @@ export class LocalCrossEncoderSession implements IRerankerProvider {
     if (!AutoTokenizer?.from_pretrained || !AutoModelForSequenceClassification?.from_pretrained) {
       throw new Error(
         'LocalCrossEncoderReranker: the installed Transformers.js has no AutoTokenizer or ' +
-          'AutoModelForSequenceClassification; install @huggingface/transformers 3.x.',
+          'AutoModelForSequenceClassification; install @huggingface/transformers 4.x.',
       );
     }
 
@@ -593,7 +593,7 @@ export class LocalCrossEncoderSession implements IRerankerProvider {
     const tokenizerLoad: Promise<any> = AutoTokenizer.from_pretrained(modelId, cacheOptions);
     const modelLoad: Promise<any> = AutoModelForSequenceClassification.from_pretrained(modelId, {
       ...cacheOptions,
-      // Transformers.js 3.x: the file is onnx/<model_file_name><dtype suffix>.onnx.
+      // Transformers.js 3.x and 4.x: the file is onnx/<model_file_name><dtype suffix>.onnx.
       model_file_name: modelFileName,
       dtype,
       // Transformers.js 2.x (@xenova/transformers) reads `quantized` instead of `dtype`.

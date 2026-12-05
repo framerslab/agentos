@@ -48,6 +48,7 @@ describe('LocalCrossEncoderReranker with Transformers.js from providerOptions.tr
   const cases = [
     { name: 'a function that imports 3.x', supplied: () => Promise.resolve(transformersModule('3.8.1')), modelFile: 'onnx/model_fp16.onnx' },
     { name: 'the 3.x module itself', supplied: transformersModule('3.8.1'), modelFile: 'onnx/model_fp16.onnx' },
+    { name: 'the 4.x module itself', supplied: transformersModule('4.4.0-next.1'), modelFile: 'onnx/model_fp16.onnx' },
     { name: 'a function that imports 2.x', supplied: () => Promise.resolve(transformersModule('2.17.2')), modelFile: 'onnx/model.onnx' },
   ];
 
