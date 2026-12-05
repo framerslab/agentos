@@ -3,7 +3,8 @@
  * @description Factory that creates an `llmCaller` function for any provider.
  *
  * Supports all 16+ AgentOS providers including CLI-based providers
- * (claude-code-cli, gemini-cli) that don't use API keys. Uses the
+ * (claude-code-cli, gemini-cli), which take no apiKey option (claude-code-cli
+ * runs bare mode and reads ANTHROPIC_API_KEY itself). Uses the
  * existing `resolveModelOption → resolveProvider → createProviderManager`
  * chain so all provider-specific logic (auth, subprocess, fallback) is
  * handled transparently.

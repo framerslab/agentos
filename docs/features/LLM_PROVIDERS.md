@@ -323,7 +323,7 @@ The list prices of the default text models, in USD per 1M tokens, as each vendor
 | Provider | Default text model | Input | Output | Source |
 |----------|--------------------|-------|--------|--------|
 | Ollama | `llama3.2` | 0 | 0 | Runs on your machine |
-| Claude Code CLI | `claude-sonnet-5-5` | Anthropic API rate | Anthropic API rate | Bare mode bills the API key or cloud account it uses; the provider reports 0 |
+| Claude Code CLI | `claude-sonnet-5-5` | $2.00* | $10.00* | *Billed through bare mode to the API key or cloud account it uses, at the Anthropic row's rate; the provider reports `costUSD: 0` |
 | Gemini CLI | `gemini-3.5-flash` | 0 | 0 | Uses your existing subscription |
 | OpenRouter | `openai/gpt-4o-mini` | $0.15 | $0.60 | [OpenRouter: GPT-4o-mini](https://openrouter.ai/openai/gpt-4o-mini) |
 | Gemini | `gemini-3.8-flash` | $0.75 through Dec 31, 2026, then $1.50 | $3.75 through Dec 31, 2026, then $7.50, thinking included | [Gemini API pricing](https://ai.google.dev/gemini-api/docs/pricing) |
