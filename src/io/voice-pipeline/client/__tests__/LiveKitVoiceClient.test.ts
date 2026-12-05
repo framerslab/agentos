@@ -193,3 +193,56 @@ describe('createLiveKitVoiceClient', () => {
     page.subscribe(track('audio'), page.remoteParticipants.get('agent')!);
   });
 });
+
+describe('createLiveKitVoiceClient trust and fences', () => {
+  /** An audio announcement of a 20 ms chunk of `generation`. */
+  const announcement = JSON.stringify({ type: 'audio', scopeId: 'scope-a', callId: 'call-a', generation, sequence: 1, samples: 320, sampleRate: 16_000, encoding: 'pcm16le', channels: 1 });
+
+  it("reads only the agent's streams, and reads and sends nothing while no agent is known", async () => {
+    const page = new PageRoom();
+    page.remoteParticipants.set('agent', { identity: 'agent', isAgent: true });
+    page.remoteParticipants.set('guest', { identity: 'guest' });
+    const messages: unknown[] = [];
+    const voice = createLiveKitVoiceClient(page, { element: false, onMessage: (message) => messages.push(message) });
+    // A guest's stream on the topic cannot pass for the agent's.
+    page.receive('agentos.voice', announcement, 'guest');
+    page.receive('agentos.voice', JSON.stringify({ type: 'agent_thinking' }), 'guest');
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(page.sent).toEqual([]);
+    expect(messages).toEqual([]);
+    page.receive('agentos.voice', JSON.stringify({ type: 'agent_thinking' }), 'agent');
+    await vi.waitFor(() => expect(messages).toEqual([{ type: 'agent_thinking' }]));
+    voice.close();
+
+    // No participant is marked an agent and none is named: nothing is read, and no transcript leaves.
+    const unmarked = new PageRoom();
+    unmarked.remoteParticipants.set('someone', { identity: 'someone' });
+    const stt = new EventEmitter();
+    const quiet = createLiveKitVoiceClient(unmarked, { element: false, transcripts: stt as never, onMessage: (message) => messages.push(message) });
+    unmarked.receive('agentos.voice', announcement, 'someone');
+    stt.emit('transcript', { text: 'my card number', confidence: 1, words: [], isFinal: true, itemId: 'line-1' });
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(unmarked.sent).toEqual([]);
+    expect(quiet.agentIdentity).toBeUndefined();
+    quiet.close();
+  });
+
+  it('never answers an announcement of a cleared generation that is read after its clear', async () => {
+    const page = new PageRoom();
+    page.remoteParticipants.set('agent', { identity: 'agent', isAgent: true });
+    const voice = createLiveKitVoiceClient(page, { element: false });
+    let finishRead!: (text: string) => void;
+    const slowRead = new Promise<string>((resolve) => { finishRead = resolve; });
+    // The announcement's stream is still being read when the clear of its generation arrives.
+    page.handlers.get('agentos.voice')!({ readAll: () => slowRead }, { identity: 'agent' });
+    page.receive('agentos.voice', JSON.stringify({ type: 'clear', generation, clearId: 1 }), 'agent');
+    await vi.waitFor(() => expect(page.messages()).toEqual([{ type: 'cleared', generation, clearId: 1 }]));
+    finishRead(announcement);
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    expect(page.messages().filter((message) => message.type === 'playback')).toEqual([]);
+    // The next generation is answered as before.
+    page.receive('agentos.voice', announcement.replace('"inferenceGeneration":1', '"inferenceGeneration":2'), 'agent');
+    await vi.waitFor(() => expect(page.messages().filter((message) => message.type === 'playback')).toHaveLength(1));
+    voice.close();
+  });
+});
