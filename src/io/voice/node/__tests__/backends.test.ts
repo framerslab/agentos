@@ -1,0 +1,104 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createPvAudioBackend, loadNodeAudioBackend, type PvRecorderLike, type PvSpeakerLike } from '../backends.js';
+
+/** PvRecorder and PvSpeaker as their published declarations shape them, recording what the backend does. */
+function picovoice(recorderRate = 16_000) {
+  const recorders: FakeRecorder[] = [];
+  const speakers: FakeSpeaker[] = [];
+  class FakeRecorder implements PvRecorderLike {
+    readonly sampleRate = recorderRate;
+    started = false; released = false; reads = 0;
+    private pending?: (frame: Int16Array) => void;
+    constructor(readonly frameLength: number, readonly deviceIndex?: number) { recorders.push(this); }
+    start(): void { this.started = true; }
+    stop(): void { this.started = false; this.pending?.(new Int16Array(0)); }
+    read(): Promise<Int16Array> { this.reads += 1; return new Promise((resolve) => { this.pending = resolve; }); }
+    /** The device delivers one frame to the read waiting for it. */
+    deliver(frame: Int16Array): void { const pending = this.pending; this.pending = undefined; pending?.(frame); }
+    release(): void { this.released = true; }
+  }
+  class FakeSpeaker implements PvSpeakerLike {
+    started = false; released = false; readonly written: number[] = [];
+    constructor(readonly sampleRate: number, readonly bitsPerSample: number, readonly options?: { bufferSizeSecs?: number; deviceIndex?: number }) { speakers.push(this); }
+    start(): void { this.started = true; }
+    stop(): void { this.started = false; }
+    write(pcm: ArrayBuffer): number { this.written.push(pcm.byteLength / 2); return pcm.byteLength / 2; }
+    release(): void { this.released = true; }
+  }
+  return { classes: { PvRecorder: FakeRecorder, PvSpeaker: FakeSpeaker }, recorders, speakers };
+}
+
+afterEach(() => { vi.useRealTimers(); });
+
+describe('the PvRecorder and PvSpeaker backend', () => {
+  it('reads the recorder frame by frame, and frees it on stop', async () => {
+    const pv = picovoice();
+    const backend = createPvAudioBackend(pv.classes);
+    const frames: Int16Array[] = [];
+    await backend.startCapture((pcm) => frames.push(pcm), { sampleRate: 16_000, frameLength: 320 });
+    const [recorder] = pv.recorders;
+    expect(recorder).toMatchObject({ frameLength: 320, deviceIndex: -1, started: true });
+    recorder!.deliver(new Int16Array(320).fill(7));
+    await vi.waitFor(() => expect(frames).toHaveLength(1));
+    expect(frames[0]![0]).toBe(7);
+    await backend.stopCapture();
+    expect(recorder).toMatchObject({ started: false, released: true });
+  });
+
+  it('converts a recorder of another rate to the rate asked for', async () => {
+    const pv = picovoice(48_000);
+    const backend = createPvAudioBackend(pv.classes);
+    const frames: Int16Array[] = [];
+    await backend.startCapture((pcm) => frames.push(pcm), { sampleRate: 16_000, frameLength: 960 });
+    pv.recorders[0]!.deliver(new Int16Array(960).fill(1_000));
+    await vi.waitFor(() => expect(frames).toHaveLength(1));
+    expect(frames[0]!.length).toBe(320);
+    expect(frames[0]![0]).toBe(1_000);
+    await backend.release();
+  });
+
+  it('writes PCM16 to a speaker opened at its rate, drains on its playout clock, and drops the buffer on stop', async () => {
+    vi.useFakeTimers();
+    const pv = picovoice();
+    const backend = createPvAudioBackend(pv.classes);
+    await backend.play(new Int16Array(4_800), 24_000);
+    const [speaker] = pv.speakers;
+    expect(speaker).toMatchObject({ sampleRate: 24_000, bitsPerSample: 16, started: true, options: { bufferSizeSecs: 10, deviceIndex: -1 } });
+    expect(speaker!.written).toEqual([4_800]);
+    let drained = false;
+    void backend.drain().then(() => { drained = true; });
+    await vi.advanceTimersByTimeAsync(150);
+    expect(drained).toBe(false);
+    await vi.advanceTimersByTimeAsync(60);
+    expect(drained).toBe(true);
+    await backend.play(new Int16Array(24_000), 24_000);
+    await backend.stopPlayback();
+    expect(speaker).toMatchObject({ started: false, released: true });
+    // The next block opens the speaker again, at the block's rate.
+    await backend.play(new Int16Array(160), 16_000);
+    expect(pv.speakers).toHaveLength(2);
+    expect(pv.speakers[1]).toMatchObject({ sampleRate: 16_000, started: true });
+    await backend.release();
+    expect(pv.speakers[1]!.released).toBe(true);
+  });
+});
+
+describe('loadNodeAudioBackend', () => {
+  it('loads both packages by name, from an ES module or a CommonJS default', async () => {
+    const pv = picovoice();
+    const importer = vi.fn(async (specifier: string) => specifier.endsWith('pvrecorder-node')
+      ? { PvRecorder: pv.classes.PvRecorder }
+      : { default: { PvSpeaker: pv.classes.PvSpeaker } });
+    const backend = await loadNodeAudioBackend('pvrecorder', importer);
+    expect(importer.mock.calls.map(([specifier]) => specifier)).toEqual(['@picovoice/pvrecorder-node', '@picovoice/pvspeaker-node']);
+    expect(backend.id).toBe('pvrecorder');
+  });
+
+  it('names both packages when they are not installed, and passes a backend of the program\'s own through', async () => {
+    await expect(loadNodeAudioBackend('pvrecorder', async () => { throw new Error('Cannot find package'); }))
+      .rejects.toThrow('The Node audio backend needs @picovoice/pvrecorder-node and @picovoice/pvspeaker-node');
+    await expect(loadNodeAudioBackend('pvrecorder', async () => ({}))).rejects.toThrow(/@picovoice\/pvspeaker-node/);
+    const own = createPvAudioBackend(picovoice().classes);
+    expect(await loadNodeAudioBackend(own)).toBe(own);
+  });
+});

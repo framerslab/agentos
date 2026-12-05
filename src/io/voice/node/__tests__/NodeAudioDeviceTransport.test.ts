@@ -1,0 +1,99 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { NodeAudioDeviceTransport } from '../NodeAudioDeviceTransport.js';
+import type { AudioFrame, EncodedAudioChunk } from '../../../voice-pipeline/types.js';
+import { fakeBackend } from './fakeBackend.js';
+
+/** One second of 24 kHz PCM16, as a synthesis provider sends it. */
+function second(): EncodedAudioChunk {
+  return { audio: Buffer.alloc(48_000), format: 'pcm', container: 'raw', sampleRate: 24_000, durationMs: 1_000, text: '' };
+}
+
+afterEach(() => { vi.useRealTimers(); });
+
+describe('NodeAudioDeviceTransport', () => {
+  it('hands the microphone to the session as 16 kHz frames on a sample timeline', async () => {
+    const f = fakeBackend();
+    const transport = new NodeAudioDeviceTransport(f.backend);
+    expect(transport.state).toBe('connecting');
+    await transport.open();
+    expect(transport.state).toBe('open');
+    expect(f.backend.startCapture).toHaveBeenCalledWith(expect.any(Function), { sampleRate: 16_000 });
+    const frames: AudioFrame[] = [];
+    transport.on('audio', (frame: AudioFrame) => frames.push(frame));
+    f.speak(new Int16Array(320).fill(16_384));
+    f.speak(new Int16Array(320).fill(-16_384));
+    expect(frames.map((frame) => [frame.sampleRate, frame.timestamp, frame.samples.length, frame.samples[0]])).toEqual([[16_000, 0, 320, 0.5], [16_000, 20, 320, -0.5]]);
+    transport.close();
+  });
+
+  it('writes the reply at most its lead ahead of the speaker, and settles playout once all of it has played', async () => {
+    vi.useFakeTimers();
+    const f = fakeBackend();
+    const transport = new NodeAudioDeviceTransport(f.backend, { leadMs: 200 });
+    await transport.open();
+    await transport.sendAudio(second());
+    await vi.advanceTimersByTimeAsync(0);
+    // 200 ms of 24 kHz audio is written at once; the rest waits for the speaker.
+    expect(f.playedSamples()).toBe(4_800);
+    let played = false;
+    void transport.waitForPlayout().then(() => { played = true; });
+    await vi.advanceTimersByTimeAsync(500);
+    expect(played).toBe(false);
+    expect(f.playedSamples()).toBeGreaterThan(4_800);
+    expect(f.playedSamples()).toBeLessThan(24_000);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(f.playedSamples()).toBe(24_000);
+    expect(played).toBe(true);
+    expect(f.backend.drain).toHaveBeenCalled();
+    transport.close();
+  });
+
+  it('drops the rest of the reply and stops the speaker on a cancel', async () => {
+    vi.useFakeTimers();
+    const f = fakeBackend();
+    const transport = new NodeAudioDeviceTransport(f.backend);
+    await transport.open();
+    await transport.sendAudio(second());
+    await vi.advanceTimersByTimeAsync(0);
+    let played = false;
+    void transport.waitForPlayout().then(() => { played = true; });
+    await transport.sendControl({ type: 'barge_in', action: { type: 'cancel' } });
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(f.backend.stopPlayback).toHaveBeenCalledOnce();
+    expect(f.playedSamples()).toBe(4_800);
+    expect(played).toBe(true);
+    transport.close();
+  });
+
+  it('stops writing on a pause and writes the rest on resume', async () => {
+    vi.useFakeTimers();
+    const f = fakeBackend();
+    const transport = new NodeAudioDeviceTransport(f.backend);
+    await transport.open();
+    await transport.sendAudio(second());
+    await vi.advanceTimersByTimeAsync(0);
+    await transport.sendControl({ type: 'barge_in', action: { type: 'pause', fadeMs: 200 } });
+    await vi.advanceTimersByTimeAsync(1_500);
+    expect(f.playedSamples()).toBe(4_800);
+    await transport.sendControl({ type: 'barge_in', action: { type: 'resume' } });
+    await vi.advanceTimersByTimeAsync(1_500);
+    expect(f.playedSamples()).toBe(24_000);
+    expect(f.backend.stopPlayback).not.toHaveBeenCalled();
+    transport.close();
+  });
+
+  it('shows the session its other messages, and frees the devices on close', async () => {
+    const f = fakeBackend();
+    const transport = new NodeAudioDeviceTransport(f.backend);
+    await transport.open();
+    const shown: unknown[] = []; transport.on('control', (message: unknown) => shown.push(message));
+    await transport.sendControl({ type: 'agent_thinking' } as never);
+    expect(shown).toEqual([{ type: 'agent_thinking' }]);
+    const closed = new Promise<void>((resolve) => transport.once('close', () => resolve()));
+    transport.close();
+    await closed;
+    expect(transport.state).toBe('closed');
+    expect(f.backend.release).toHaveBeenCalledOnce();
+    await expect(transport.sendAudio(second())).rejects.toThrow(/not open/);
+  });
+});
