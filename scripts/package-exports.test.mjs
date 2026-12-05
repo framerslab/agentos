@@ -206,6 +206,14 @@ test('the telephony testing entry resolves without the test runner', async () =>
   assert.equal(frames[0].start.mediaFormat.encoding, 'audio/x-mulaw');
 });
 
+test('the IVR entry resolves and matches a menu offline', async () => {
+  const ivr = await import('@framers/agentos/io/ivr');
+  const matcher = ivr.createIvrMatcher({ support: { digits: '2', keywords: ['help'] } });
+  assert.equal(matcher.matchDigits('2'), 'support');
+  assert.deepEqual(await matcher.matchSpeech('two'), { choiceId: 'support', by: 'number-words' });
+  assert.equal(typeof ivr.createDigitGather, 'function');
+});
+
 test('the Node device entry resolves without its optional audio peers', async () => {
   const device = await import('@framers/agentos/io/voice/node');
   assert.equal(typeof device.NodeAudioDeviceTransport, 'function');
