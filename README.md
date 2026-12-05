@@ -105,7 +105,7 @@ Seven layers: the API at the top, providers at the floor, cognition, memory and 
 
 ## Features
 
-- **Memory that lasts.** Persistent cognitive memory with Ebbinghaus decay and 8 neuroscience-backed mechanisms, among them retrieval-induced forgetting, reconsolidation and source-confidence decay. AgentOS scored [85.6% on LongMemEval-S](https://github.com/framerslab/agentos-bench/blob/master/results/LEADERBOARD.md) and 70.2% on LongMemEval-M, using `gpt-4o` and `gpt-5-mini` as readers routed by question type. See the [benchmark method](#long-term-agent-memory-benchmarks).
+- **Memory that lasts.** Persistent cognitive memory with Ebbinghaus decay and 8 neuroscience-backed mechanisms, among them retrieval-induced forgetting, reconsolidation and source-confidence decay. Its published LongMemEval-S and LongMemEval-M results, with their readers, judge and sample size, are in [the benchmark section](#long-term-agent-memory-benchmarks).
 - **Tools the agent writes.** On the full runtime with emergent tooling on, an agent writes a JavaScript function with JSON Schemas for its input and output, the declared test cases run it, an LLM judge reviews the result, and on approval the tool joins the session's tool list. Forged code runs in an in-process `node:vm` context or, with `QuickJSExecutor`, in a QuickJS WebAssembly instance of its own for each call.
 - **Teams of agents.** `agency()` runs sequential, parallel, debate, review-loop, hierarchical, graph and panel teams, with human approval gates and specialists a manager spawns at runtime.
 - **Everything around the model.** Optional [HEXACO personality](https://docs.agentos.sh/features/hexaco-personality), [guardrails](https://docs.agentos.sh/features/guardrails-architecture), RAG, [voice](https://docs.agentos.sh/features/voice-pipeline) and telephony, 37 channel packs in the extension catalog; 100+ extensions and 88 skills ship as separate packages with registries that load them.
@@ -162,8 +162,8 @@ Both headline results use a per-category reader router (`gpt-4o` answers tempora
 
 | Benchmark | Score | Detail |
 |---|---|---|
-| **LongMemEval-S** | **85.6%** | $0.0090/correct, 3,558 ms p50. With `gpt-4o` reading every question, the same retrieval scores 84.2%, level with Mastra OM with a `gpt-4o` actor (84.23%; Mastra uses `gemini-2.5-flash` as its observer and reflector); Mastra OM reports 94.87% with a `gpt-5-mini` actor. |
-| **LongMemEval-M** | **70.2%** | 1.5M-token haystacks, 500 sessions: the only open-source library above 65% on M with reproducible methodology. |
+| **LongMemEval-S** | **85.6%** | $0.0090/correct, 3,558 ms p50. With `gpt-4o` reading every question, the same retrieval scores 84.2%. [Mastra's published figures](https://mastra.ai/research/observational-memory) for Observational Memory: 84.23% with a `gpt-4o` actor and 94.87% with a `gpt-5-mini` actor, both with `gemini-2.5-flash` as observer and reflector. |
+| **LongMemEval-M** | **70.2%** | 1.5M-token haystacks, 500 sessions. As of its 2026-04-29 M entry, the leaderboard records this as the first open-source result above 65% on M with reproducible methodology. |
 
 [Full leaderboard and methodology →](https://github.com/framerslab/agentos-bench/blob/master/results/LEADERBOARD.md) · [Transparency audit →](https://agentos.sh/en/blog/memory-benchmark-transparency-audit/) · [LongMemEval paper](https://arxiv.org/abs/2410.10813) (Wu et al., ICLR 2025)
 
