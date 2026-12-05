@@ -244,7 +244,7 @@ import { souledAgent } from '@framers/agentos';
 const aria = await souledAgent({ provider: 'anthropic', soul: '~/.agentos/agents/aria' });
 ```
 
-With `systemBlocks`, the soul's prose and style are left out and its hard limits still close the prompt. `souledAgent()` keeps each person's memory under their own scope. For the memory AgentOS manages, `agent.forgetUser(userId)` deletes the person for good and returns a report: check its `complete` flag before you answer the request, and call it again while `complete` is `false`. The deletion holds through a restore of the memory store when the tombstone copy is kept outside what that restore replaces; [what stays your duty](https://github.com/framerslab/agentos/blob/master/docs/safety/MEMORY_HOST_DUTIES.md). How the soul's identity, `memory/` wiki and per-user store work is in the guide.
+With `systemBlocks`, the soul's prose and style are left out and its hard limits still close the prompt. The soul's `memory/` directory holds the operator's markdown wiki, shared by everyone the agent talks with; conversation memory is kept per user (the session's `userId`, else the session) and compiled into that user's own pages. `souledAgent()` keeps each person's memory under their own scope. For the memory AgentOS manages, `agent.forgetUser(userId)` deletes the person for good and returns a report: check its `complete` flag before you answer the request, and call it again while `complete` is `false`. The deletion holds through a restore of the memory store when the tombstone copy is kept outside what that restore replaces; [what stays your duty](https://github.com/framerslab/agentos/blob/master/docs/safety/MEMORY_HOST_DUTIES.md). How the soul's identity, `memory/` wiki and per-user store work is in the guide.
 
 [Soul Files →](https://docs.agentos.sh/features/soul-files)
 
@@ -312,7 +312,7 @@ const result = await team.generate('Compare TCP vs UDP for game networking.');
 
 Strategies: `sequential`, `parallel`, `debate`, `review-loop`, `hierarchical`, `graph`, `panel`. With `hierarchical` + `emergent: { enabled: true }`, the manager forges new sub-agents at runtime.
 
-Every roster agent can set its own `provider`, `model`, `apiKey` and `effort`; quorums and model pools are in the guide.
+Every roster agent can set its own `provider`, `model`, `apiKey` and `effort`; a `parallel` or `panel` agency can require a provider quorum (`quorum: { minProviders: 2 }`) before it synthesizes. Model pools are in the guide.
 
 [Multi-agent docs →](https://docs.agentos.sh/features/agency-api)
 
