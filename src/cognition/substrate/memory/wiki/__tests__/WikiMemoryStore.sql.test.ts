@@ -175,6 +175,21 @@ async function edgeCases(adapter: StorageAdapter): Promise<void> {
       .rejects.toThrow('The source wiki index belongs to a different operator scope.');
     expect(await fresh.readPage(page.id)).toBeNull();
 
+    // A folder never compiled has no watermark; once the destination has one, a second import is refused.
+    const quietSource = join(dir, 'quiet');
+    await mkdir(quietSource);
+    const quietFile = new WikiMemoryStore({ memoryDir: quietSource, agentId: 'quiet', port });
+    await quietFile.writePage(page);
+    await quietFile.index();
+    const quiet = new WikiMemoryStore({ adapter, agentId: 'quiet', port });
+    await quiet.importFromFolder(quietSource, { reuseIndex: true });
+    await quiet.importFromFolder(quietSource, { reuseIndex: true });
+    expect(await quiet.readMetaWatermark()).toBeNull();
+    await quiet.writeMetaWatermark('2026-05-01T00:00:00.000Z');
+    await expect(quiet.importFromFolder(quietSource, { reuseIndex: true }))
+      .rejects.toThrow('The destination wiki has a different compile watermark.');
+    expect(await quiet.readMetaWatermark()).toBe('2026-05-01T00:00:00.000Z');
+
     const elsewhere = join(dir, 'elsewhere');
     const linked = join(dir, 'linked');
     await mkdir(elsewhere);
@@ -193,13 +208,13 @@ async function edgeCases(adapter: StorageAdapter): Promise<void> {
   }
 }
 
-async function withPostgres(run: (adapter: StorageAdapter) => Promise<void>): Promise<void> {
+async function withPostgres(run: (adapter: StorageAdapter, segment: string) => Promise<void>): Promise<void> {
   const segment = `agentos_wiki_${randomUUID().replaceAll('-', '')}`;
   const adapter = createPostgresAdapter({ connectionString: url!, segment });
   const admin = createPostgresAdapter({ connectionString: url! });
   await adapter.open();
   try {
-    await run(adapter);
+    await run(adapter, segment);
   } finally {
     await adapter.close();
     await admin.open();
@@ -209,6 +224,48 @@ async function withPostgres(run: (adapter: StorageAdapter) => Promise<void>): Pr
       await admin.close();
     }
   }
+}
+
+/** Runs each transaction's work, calls `ready`, and commits only once `release` settles. */
+function holdCommit(adapter: StorageAdapter, ready: () => void, release: Promise<void>): StorageAdapter {
+  return new Proxy(adapter, {
+    get(target, key) {
+      if (key === 'transaction') {
+        return <T>(fn: (tx: StorageAdapter) => Promise<T>) => target.transaction(async (tx) => {
+          const result = await fn(tx);
+          ready();
+          await release;
+          return result;
+        });
+      }
+      const value: unknown = Reflect.get(target, key, target);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+}
+
+/** Calls `sent` whenever a statement of one of the adapter's transactions is sent. */
+function watchTransactions(adapter: StorageAdapter, sent: () => void): StorageAdapter {
+  const watched = (tx: StorageAdapter): StorageAdapter => new Proxy(tx, {
+    get(target, key) {
+      const value: unknown = Reflect.get(target, key, target);
+      if (typeof value !== 'function') return value;
+      if (key !== 'run' && key !== 'get' && key !== 'all' && key !== 'exec') return value.bind(target);
+      return (...args: unknown[]) => {
+        sent();
+        return Reflect.apply(value, target, args);
+      };
+    },
+  });
+  return new Proxy(adapter, {
+    get(target, key) {
+      if (key === 'transaction') {
+        return <T>(fn: (tx: StorageAdapter) => Promise<T>) => target.transaction((tx) => fn(watched(tx)));
+      }
+      const value: unknown = Reflect.get(target, key, target);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
 }
 
 it('round-trips an operator wiki through SQLite and a portable folder', async () => {
@@ -235,4 +292,43 @@ it('refuses conflicting and unreadable imports on SQLite, and retries a failed t
 
 it.skipIf(!url)('refuses conflicting and unreadable imports on Postgres, and retries a failed table open', async () => {
   await withPostgres(edgeCases);
+});
+
+it.skipIf(!url)('refuses the second of two concurrent Postgres imports of different copies of a page', async () => {
+  await withPostgres(async (adapter, segment) => {
+    const dir = await mkdtemp(join(tmpdir(), 'wiki-sql-race-'));
+    const other = createPostgresAdapter({ connectionString: url!, segment });
+    await other.open();
+    try {
+      const [firstSource, secondSource] = await Promise.all(['first', 'second'].map(async (name) => {
+        const folder = join(dir, name);
+        await mkdir(folder);
+        await new WikiMemoryStore({ memoryDir: folder, agentId: 'race', port }).writePage({ ...page, body: `The ${name} copy.\n` });
+        return folder;
+      }));
+      let release!: () => void;
+      const released = new Promise<void>((resolve) => { release = resolve; });
+      let copied!: () => void;
+      const firstCopied = new Promise<void>((resolve) => { copied = resolve; });
+
+      // The first import has copied its page and holds its transaction open when the second begins, and commits
+      // 100 ms after the second sends its first statement: a second import that read the page at once would find
+      // it absent and overwrite the first copy once that commits.
+      const first = new WikiMemoryStore({ adapter: holdCommit(adapter, copied, released), agentId: 'race', port });
+      const winner = first.importFromFolder(firstSource);
+      await firstCopied;
+      const second = new WikiMemoryStore({ adapter: watchTransactions(other, () => setTimeout(release, 100)), agentId: 'race', port });
+      const loser = second.importFromFolder(secondSource);
+      const fallback = setTimeout(release, 5_000);
+      void loser.catch(() => undefined).then(release);
+
+      await expect(winner).resolves.toBeUndefined();
+      await expect(loser).rejects.toThrow('A wiki page already exists with different content.');
+      clearTimeout(fallback);
+      expect(await new WikiMemoryStore({ adapter, agentId: 'race', port }).readPage(page.id)).toMatchObject({ body: 'The first copy.\n' });
+    } finally {
+      await other.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });
