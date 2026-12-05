@@ -525,6 +525,8 @@ const vsmConfig: VectorStoreManagerConfig = {
 
 [`GraphRAGEngine`](https://github.com/framerslab/agentos/blob/master/src/cognition/memory/retrieval/graph/graphrag/GraphRAGEngine.ts) is a TypeScript implementation built on `graphology` and Louvain community detection (`graphology` and `graphology-communities-louvain` are optional peer dependencies). GMIs do not use it; a host that wants entity and relationship structure constructs it.
 
+A persistent graph logs one warning per engine when it uses the generic `graphrag_` prefix or the empty prefix. Set `tablePrefix` to give the graph its own tables in a shared database.
+
 - If you use non-OpenAI embedding models (e.g., Ollama), set `GraphRAGConfig.embeddingDimension`, or provide an `embeddingManager` so the engine can probe the embedding dimension at runtime.
 - `GraphRAGEngine` can run without embeddings and/or without an LLM:
   - No embeddings: falls back to text matching (lower quality; no vector search).
