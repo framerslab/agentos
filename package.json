@@ -385,6 +385,11 @@
       "import": "./dist/io/voice/index.js",
       "default": "./dist/io/voice/index.js"
     },
+    "./io/ivr": {
+      "import": "./dist/io/ivr/index.js",
+      "default": "./dist/io/ivr/index.js",
+      "types": "./dist/io/ivr/index.d.ts"
+    },
     "./io/voice/node": {
       "types": "./dist/io/voice/node/index.d.ts",
       "import": "./dist/io/voice/node/index.js",
