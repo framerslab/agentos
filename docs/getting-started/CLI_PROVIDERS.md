@@ -1,6 +1,6 @@
 # CLI-Based LLM Providers
 
-AgentOS can use locally installed CLI tools as LLM providers, so a user's existing subscription (Anthropic Max, a Google account) serves the calls without an API key. A ChatGPT subscription is reached through an OAuth flow rather than a CLI ([below](#openai-codex-cli--oauth-flow)).
+AgentOS can use locally installed CLI tools as LLM providers. The Gemini CLI provider runs on the user's Google account login. The Claude Code provider runs `claude` in [bare mode](https://code.claude.com/docs/en/headless#start-faster-with-bare-mode), which does not use the subscription login: it authenticates with `ANTHROPIC_API_KEY` or an `apiKeyHelper`, or with a cloud provider's credentials. A ChatGPT subscription is reached through an OAuth flow rather than a CLI ([below](#openai-codex-cli--oauth-flow)).
 
 ## Architecture
 
@@ -36,7 +36,7 @@ The generalized subprocess bridge lives at `src/safety/sandbox/subprocess/`:
 
 | Provider ID | Binary | Auth | Default Model | Status |
 |---|---|---|---|---|
-| `claude-code-cli` | `claude` | Anthropic Max subscription | `claude-sonnet-5-5` | **Confirmed — officially supported by Anthropic** |
+| `claude-code-cli` | `claude` | Bare mode: `ANTHROPIC_API_KEY`, an `apiKeyHelper`, or cloud provider credentials | `claude-sonnet-5-5` | **Confirmed — officially supported by Anthropic** |
 | `gemini-cli` | `gemini` | Google account login | `gemini-3.5-flash` | **Use at your own risk — see ToS warning below** |
 
 ## Terms of Service Compliance
@@ -48,10 +48,9 @@ Anthropic **explicitly supports** programmatic use of Claude Code CLI via the `-
 Key points from Anthropic's [legal and compliance page](https://code.claude.com/docs/en/legal-and-compliance):
 - Calling `claude -p` from scripts and automation is the intended use case
 - The `--bare` flag is recommended for reproducible scripted calls
-- Max plan usage limits "assume ordinary, individual usage"
 - **Extracting or reusing OAuth tokens** from Claude Code in other tools is explicitly prohibited
 
-**What AgentOS does**: Spawns `claude --bare -p --output-format json` as a subprocess. Never extracts, proxies, or stores OAuth tokens. Each invocation uses the user's own locally-authenticated Claude Code installation. This is the pattern Anthropic designed and documents.
+**What AgentOS does**: Spawns `claude --bare -p --output-format json` as a subprocess. Never extracts, proxies, or stores OAuth tokens. In bare mode Claude Code never reads OAuth credentials or the system keychain, so the subscription login is not used: for the Anthropic API it reads `ANTHROPIC_API_KEY` from the environment (which the subprocess inherits) or an `apiKeyHelper` in the `--settings` JSON, and Amazon Bedrock, Google Cloud and Microsoft Foundry read their own credentials ([headless docs](https://code.claude.com/docs/en/headless#start-faster-with-bare-mode)). Calls are billed to that key or account.
 
 ### gemini-cli — USE AT YOUR OWN RISK
 
@@ -76,13 +75,13 @@ AgentOS exports an [`OpenAIOAuthFlow`](https://github.com/framerslab/agentos/blo
 ### claude-code-cli
 
 - **Binary**: `claude` (install: `npm install -g @anthropic-ai/claude-code`)
-- **Auth**: User logs into Claude Code separately by running `claude` in terminal
+- **Auth**: Bare mode. `ANTHROPIC_API_KEY` in the environment, an `apiKeyHelper` in the `--settings` JSON, or a cloud provider's credentials; the login that `claude` in a terminal sets up is not read
 - **System prompt**: `--system-prompt` flag (direct)
 - **Tool calling**: tool schemas written into the system prompt; when tools are present, `--json-schema` constrains the reply to text or tool calls. Claude Code returns that reply in the result's `structured_output`, which the provider reads first; it parses the result text when there is none (a reply that does not parse as that shape is retried once without the schema and returned as text)
 - **Streaming**: `--output-format stream-json` with `--verbose --include-partial-messages`; the reply's text arrives as `stream_event` lines that wrap the Messages API's `content_block_delta` events, and the `result` line closes the turn. With tools, a text reply in the result's `structured_output` that the text deltas did not already carry (none came, or only text the model wrote before the reply, such as whitespace) goes out as one text delta once the CLI has exited, just before the final chunk, so `streamText()` reads it once
-- **Key flags**: `--bare` (skip plugins/hooks), `--max-turns 1` (single completion)
+- **Key flags**: `--bare` (skips hooks, skills, MCP servers, auto memory and CLAUDE.md, and reads no OAuth credentials), `--max-turns 1` (single completion)
 - **Models**: claude-fable-5-2, claude-opus-5-5, claude-sonnet-5-5 (default), claude-haiku-5-5
-- **Cost**: $0 per token (subscription)
+- **Cost**: billed by the API key or cloud account bare mode uses, at that provider's rates. The provider reports `costUSD: 0` because it does not compute cost
 - **Auto-detection**: Checks if `claude` is on PATH (after API-key providers, before Ollama)
 
 ### gemini-cli
@@ -129,4 +128,4 @@ When no provider is explicitly configured, AgentOS probes in this order:
 13. ollama         → OLLAMA_BASE_URL
 ```
 
-API-key providers take priority (explicitly configured). CLI providers come next (subscription-grade models). Ollama is last (local/free). For an image, MiniMax comes after the other image providers.
+API-key providers take priority (explicitly configured). CLI providers come next. Ollama is last (local/free). For an image, MiniMax comes after the other image providers.

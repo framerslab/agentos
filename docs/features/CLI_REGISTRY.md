@@ -169,7 +169,7 @@ Two production bridges extend it:
 
 | Bridge | Binary | Purpose |
 |--------|--------|---------|
-| [`ClaudeCodeCLIBridge`](https://github.com/framerslab/agentos/blob/master/src/core/llm/providers/implementations/ClaudeCodeCLIBridge.ts) | `claude` | Anthropic Claude via Max subscription (no API key needed) |
+| [`ClaudeCodeCLIBridge`](https://github.com/framerslab/agentos/blob/master/src/core/llm/providers/implementations/ClaudeCodeCLIBridge.ts) | `claude` | Anthropic Claude through Claude Code in bare mode (`ANTHROPIC_API_KEY`, an `apiKeyHelper` or cloud provider credentials) |
 | [`GeminiCLIBridge`](https://github.com/framerslab/agentos/blob/master/src/core/llm/providers/implementations/GeminiCLIBridge.ts) | `gemini` | Google Gemini via Google account login (no API key needed) |
 
 The `claude-code-cli` and `gemini-cli` providers call their bridge's `checkBinaryInstalled()` (`which`, then `--version`) when they initialize, and `initialize()` throws `BINARY_NOT_FOUND` when the binary is missing ([CLI Error Codes](./CLI_ERROR_CODES.md)).

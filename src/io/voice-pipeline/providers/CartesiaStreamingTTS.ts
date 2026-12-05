@@ -19,6 +19,7 @@
 
 import { EventEmitter } from 'node:events';
 import WebSocket from 'ws';
+import type { StreamingSocketFactory } from './streamingSocket.js';
 import { randomUUID } from 'node:crypto';
 import type {
   EncodedAudioChunk,
@@ -39,6 +40,8 @@ import { drawSpeechKey, readUpgradeRefusal, SpeechRequestError } from './speechK
 
 /** Configuration for the Cartesia streaming TTS provider. */
 export interface CartesiaStreamingTTSConfig {
+  /** Optional connecting socket factory. It supplies its own upgrade authentication. */
+  socketFactory?: StreamingSocketFactory;
   /** Cartesia API key (`sk_car_…`). */
   apiKey: string;
   /** Pool strategy options. When omitted, the pool reads the process environment. */
@@ -84,6 +87,7 @@ class CartesiaStreamingTTSSession extends EventEmitter implements StreamingTTSSe
   constructor(
     private readonly opts: {
       url: string;
+      socketFactory?: StreamingSocketFactory;
       voiceId: string;
       model: string;
       sampleRate: number;
@@ -95,8 +99,8 @@ class CartesiaStreamingTTSSession extends EventEmitter implements StreamingTTSSe
 
   /** Open the socket; resolves once the connection is live. */
   async connect(): Promise<void> {
+    const ws = this.opts.socketFactory ? await this.opts.socketFactory(this.opts.url) : new WebSocket(this.opts.url);
     return new Promise((resolve, reject) => {
-      const ws = new WebSocket(this.opts.url);
       this.ws = ws;
       let settled = false;
       let opened = false;
@@ -245,6 +249,7 @@ export class CartesiaStreamingTTS implements IStreamingTTS, HealthyProvider {
   private readonly model: string;
   private readonly sampleRate: number;
   private readonly wsUrl: string;
+  private readonly socketFactory?: StreamingSocketFactory;
 
   constructor(config: CartesiaStreamingTTSConfig) {
     this.keyPool = new ApiKeyPool(config.apiKey, config.keyPool ?? keyPoolStrategyFromEnv('cartesia'));
@@ -252,6 +257,7 @@ export class CartesiaStreamingTTS implements IStreamingTTS, HealthyProvider {
     this.model = config.model ?? CARTESIA_DEFAULT_MODEL;
     this.sampleRate = config.sampleRate ?? 16000;
     this.wsUrl = config.wsUrl ?? 'wss://api.cartesia.ai/tts/websocket';
+    this.socketFactory = config.socketFactory;
     this.priority = config.priority ?? 12;
     this.capabilities = defaultCapabilities({
       languages: ['*'],
@@ -300,9 +306,10 @@ export class CartesiaStreamingTTS implements IStreamingTTS, HealthyProvider {
       // Cartesia supports browser-style query auth on the upgrade.
       const url =
         `${this.wsUrl}?cartesia_version=${encodeURIComponent(CARTESIA_VERSION)}` +
-        `&api_key=${encodeURIComponent(key)}`;
+        (this.socketFactory ? '' : `&api_key=${encodeURIComponent(key)}`);
       const session = new CartesiaStreamingTTSSession({
         url,
+        socketFactory: this.socketFactory,
         voiceId: config?.voice ?? this.voiceId,
         model: this.model,
         sampleRate: config?.sampleRate ?? this.sampleRate,
