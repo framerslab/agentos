@@ -531,6 +531,20 @@ describe('inbound admission under concurrency and failure', () => {
   });
 });
 
+describe('a late redelivery', () => {
+  it('answers an ended call with no stream', async () => {
+    const manager = twilioManager({ inboundPolicy: 'open' });
+    try {
+      const decision = await manager.processWebhook('twilio', twilioInbound('CA-late')).inbound;
+      manager.processWebhook('twilio', twilioRequest({ CallSid: 'CA-late', CallStatus: 'completed', Direction: 'inbound', From: CALLER, To: OUR_NUMBER }));
+      expect(manager.getCall(decision!.callId!)?.state).toBe('completed');
+      expect(await manager.processWebhook('twilio', twilioInbound('CA-late')).inbound).toEqual({ accept: true, reason: 'open', callId: decision!.callId });
+    } finally {
+      manager.dispose();
+    }
+  });
+});
+
 describe('pairing across managers and failed writes', () => {
   it('keeps the wrong-code count with the stored call, so another manager continues it', async () => {
     const store = new InMemoryTelephonyCallStore();
