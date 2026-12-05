@@ -31,6 +31,7 @@ import {
   type ProviderEmbeddingResponse,
 } from '../IProvider';
 import { requestedModel } from '../responseModel';
+import { cliMessagesTextOf, cliToolPromptOf } from '../cliRequestText';
 import { ClaudeCodeCLIBridge, type CLIBridgeOptions, type StreamEvent } from './ClaudeCodeCLIBridge';
 import { ClaudeCodeProviderError } from '../errors/ClaudeCodeProviderError';
 
@@ -543,119 +544,21 @@ export class ClaudeCodeProvider implements IProvider {
   /* ---- Private: message formatting ------------------------------ */
 
   /**
-   * Split ChatMessage[] into a system prompt string and a conversation
-   * prompt serialized as XML.
+   * Split ChatMessage[] into a system prompt string and the conversation
+   * text ({@link cliMessagesTextOf}).
    */
   private formatMessages(messages: ChatMessage[]): { systemPrompt: string; conversationPrompt: string } {
-    let systemPrompt = '';
-    const nonSystemMessages: ChatMessage[] = [];
-
-    for (const msg of messages) {
-      if (msg.role === 'system') {
-        systemPrompt += (typeof msg.content === 'string' ? msg.content : this.contentPartsToText(msg.content)) + '\n';
-      } else {
-        nonSystemMessages.push(msg);
-      }
-    }
-
-    const conversationPrompt = this.serializeConversationXml(nonSystemMessages);
-    return { systemPrompt: systemPrompt.trim(), conversationPrompt };
-  }
-
-  /**
-   * Serialize non-system messages as XML for piping to Claude Code stdin.
-   * Single user messages are passed through as plain text (no XML wrapper).
-   */
-  private serializeConversationXml(messages: ChatMessage[]): string {
-    if (messages.length === 0) return '';
-    if (messages.length === 1 && messages[0].role === 'user') {
-      /* Single user message — no XML wrapper needed */
-      return typeof messages[0].content === 'string'
-        ? messages[0].content
-        : this.contentPartsToText(messages[0].content);
-    }
-
-    const lines: string[] = ['<conversation>'];
-    for (const msg of messages) {
-      const content = typeof msg.content === 'string'
-        ? msg.content
-        : this.contentPartsToText(msg.content);
-
-      if (msg.role === 'tool') {
-        lines.push(`<message role="tool" tool_call_id="${msg.tool_call_id ?? ''}">${content}</message>`);
-      } else if (msg.role === 'assistant' && msg.tool_calls?.length) {
-        const toolCallXml = msg.tool_calls.map(tc =>
-          `<tool_call name="${tc.function.name}">${tc.function.arguments}</tool_call>`
-        ).join('');
-        lines.push(`<message role="assistant">${toolCallXml}</message>`);
-      } else {
-        lines.push(`<message role="${msg.role}">${content}</message>`);
-      }
-    }
-    lines.push('</conversation>');
-    return lines.join('\n');
-  }
-
-  /** Convert MessageContentPart[] to plain text (best-effort). */
-  private contentPartsToText(content: any): string {
-    if (!content) return '';
-    if (typeof content === 'string') return content;
-    if (Array.isArray(content)) {
-      return content
-        .filter((p: any) => p.type === 'text')
-        .map((p: any) => p.text)
-        .join('');
-    }
-    return String(content);
+    return cliMessagesTextOf(messages);
   }
 
   /* ---- Private: tool schema injection --------------------------- */
 
   /**
-   * Append tool schemas and calling instructions to the system prompt.
-   * Tools are formatted as XML blocks that Claude handles natively.
+   * Append the tools and the calling instructions to the system prompt
+   * ({@link cliToolPromptOf}).
    */
-  private injectToolSchemas(
-    systemPrompt: string,
-    tools: any[],
-    toolChoice?: any,
-  ): string {
-    const toolsXml = tools.map(t => {
-      const fn = t.function ?? t;
-      return `<tool name="${fn.name}" description="${fn.description ?? ''}">\n  <parameters>${JSON.stringify(fn.parameters ?? {})}</parameters>\n</tool>`;
-    }).join('\n');
-
-    const choiceInstruction = this.toolChoiceInstruction(toolChoice);
-
-    return `${systemPrompt}
-
-<available_tools>
-${toolsXml}
-</available_tools>
-
-<instructions>
-${choiceInstruction}
-When calling tools, respond with response_type "tool_calls" and include an array of tool calls.
-When responding with text, respond with response_type "text" and include your response in the "text" field.
-Each tool call must include "id" (unique string), "name" (tool name), and "arguments" (object matching the tool's parameters schema).
-</instructions>`;
-  }
-
-  /** Map toolChoice to a natural language instruction. */
-  private toolChoiceInstruction(toolChoice: any): string {
-    if (!toolChoice || toolChoice === 'auto') {
-      return 'Use tools if helpful to answer the user, otherwise respond with text.';
-    }
-    if (toolChoice === 'required') {
-      return 'You MUST call at least one tool. Do not respond with text only.';
-    }
-    if (toolChoice === 'none') {
-      return 'Do not use any tools. Respond with text only.';
-    }
-    if (typeof toolChoice === 'object' && toolChoice.function?.name) {
-      return `You MUST call the tool named "${toolChoice.function.name}".`;
-    }
-    return 'Use tools if helpful to answer the user, otherwise respond with text.';
+  private injectToolSchemas(systemPrompt: string, tools: any[], toolChoice?: any): string {
+    return `${systemPrompt}${cliToolPromptOf('claude-code-cli', tools, toolChoice)}`;
   }
 
   /* ---- Private: response builders ------------------------------- */

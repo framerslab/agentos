@@ -20,6 +20,7 @@ import { createCompletionGateway, toolFormatFor, type CompletionGateway, type Co
 import { responseFormatCarriesSchema } from '../../../api/runtime/responseFormatForProvider';
 import { AnthropicProvider } from '../../../core/llm/providers/implementations/AnthropicProvider';
 import { GeminiProvider } from '../../../core/llm/providers/implementations/GeminiProvider';
+import { cliMessagesTextOf, cliToolPromptOf } from '../../../core/llm/providers/cliRequestText';
 import { ContextualElementType } from '../../../core/llm/IPromptEngine';
 import type { ICognitiveMemoryManager } from '../../memory/CognitiveMemoryManager';
 import { createScriptedGmi, promptEngineConfig, runTurn, scriptedProvider, textReply, textTurn, toolCallReply } from './helpers/scriptedGmi';
@@ -952,5 +953,51 @@ describe("GMI memory block on a turn's later model calls", () => {
     expect(later.slice(questionAt + 1).map((message) => message.role)).toEqual(['assistant', 'tool', 'user']);
     expect(later[later.length - 1].content).toBe(augmentation);
     expect(JSON.stringify(later).split(NOTE_FRAME)).toHaveLength(2);
+  });
+});
+
+describe('GMI request on a provider that sends the request as CLI text', () => {
+  it("reserves the tool prompt and the conversation's tags the provider writes, so a later call that keeps the turn's block fits the model as sent", async () => {
+    const run = async (memory: AgentCognitiveMemory, toolTokens: number) => {
+      const scripted = scriptedProvider([toolCallReply([lookupCall('c1')]), textReply('Pier 3.')], 'gemini-cli');
+      const { gmi, promptEngine } = await createScriptedGmi({
+        provider: scripted.provider,
+        toolResults: { c1: lookupResult('c1', toolTokens) },
+        config: { cognitiveMemory: memory.manager.forSession(), llmProviderManager: smallWindowManager(scripted.provider, 8_000) },
+      });
+      const { output } = await runTurn(gmi, textTurn('t1', PIER_QUESTION));
+      return { ...scripted, output, promptEngine };
+    };
+    // A probe with a short tool result: the later call's fixed parts and the first rendering, by the GMI's own count.
+    const probeMem = await ferryMemory();
+    let probeFixed = 0;
+    let blockTokens = 0;
+    try {
+      const probe = await run(probeMem, 100);
+      const capture = probe.output.memoryRecall as MemoryRecallCapture;
+      probeFixed = capture.budget.fixedPromptTokens!;
+      blockTokens = capture.tokensUsed;
+    } finally {
+      await probeMem.close();
+    }
+    expect(blockTokens).toBeGreaterThan(100);
+
+    // A tool result that leaves the later call 10 tokens beside the block, by that count.
+    mem = await ferryMemory();
+    const tight = await run(mem, 100 + (8_000 - blockTokens - 10 - probeFixed));
+    expect(tight.received).toHaveLength(2);
+    const later = tight.received[1];
+    expect(memoryMessageOf(later)).toBeDefined();
+    // The request as the Gemini CLI provider writes it: the system prompt with its tool prompt, and the conversation.
+    const tools = tight.options[1].tools as unknown[];
+    expect(tools.length).toBeGreaterThan(0);
+    const { systemPrompt, conversationPrompt } = cliMessagesTextOf(later);
+    const systemSent = `${systemPrompt}${cliToolPromptOf('gemini-cli', tools, tight.options[1].toolChoice)}`;
+    expect(systemSent).toContain('<response_format>');
+    expect(conversationPrompt).toContain('<message role="tool" tool_call_id="c1">');
+    const sentTokens =
+      (await tight.promptEngine.estimateTokenCount(systemSent, 'scripted-model')) +
+      (await tight.promptEngine.estimateTokenCount(conversationPrompt, 'scripted-model'));
+    expect(sentTokens, 'the request as the provider sends it').toBeLessThanOrEqual(8_000);
   });
 });

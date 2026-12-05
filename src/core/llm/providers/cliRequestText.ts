@@ -1,0 +1,210 @@
+/**
+ * @file cliRequestText.ts
+ * The text the command-line providers (`gemini-cli`, `claude-code-cli`) send a model. Neither CLI takes chat messages
+ * or tool schemas: each provider sends a system prompt, with its tool prompt appended where the request offers tools,
+ * and the conversation as one string of tagged messages. The providers write that text with these functions, and the
+ * GMI counts what the text adds beside the chat messages ({@link cliToolPromptOf}, {@link cliConversationMarkupOf}),
+ * so a prompt sized for the model's context still fits once the provider has written it.
+ */
+import type { ChatMessage } from './IProvider';
+
+/** The providers that send a request as text to a command-line model. */
+export type CliTextProviderId = 'gemini-cli' | 'claude-code-cli';
+
+const CLI_TEXT_PROVIDERS: ReadonlySet<string> = new Set<CliTextProviderId>(['gemini-cli', 'claude-code-cli']);
+
+/**
+ * Whether a provider sends its requests as CLI text.
+ *
+ * @param providerId - The provider's id.
+ * @returns True for `gemini-cli` and `claude-code-cli`.
+ */
+export function isCliTextProvider(providerId: string | undefined): providerId is CliTextProviderId {
+  return typeof providerId === 'string' && CLI_TEXT_PROVIDERS.has(providerId);
+}
+
+/**
+ * A message's text as the CLI providers send it: a string as it is, the text parts of a parts array joined with
+ * nothing between (image parts are not sent), and anything else as its string.
+ *
+ * @param content - The message's content.
+ * @returns The text; '' for no content.
+ */
+export function cliContentText(content: unknown): string {
+  if (!content) return '';
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) {
+    return content
+      .filter((part: { type?: unknown }) => part?.type === 'text')
+      .map((part: { text?: unknown }) => (typeof part.text === 'string' ? part.text : ''))
+      .join('');
+  }
+  return String(content);
+}
+
+/** A tool call as a chat message or a prompt's history message carries it. */
+interface CliToolCallLike {
+  name?: unknown;
+  arguments?: unknown;
+  function?: { name?: unknown; arguments?: unknown };
+}
+
+function toolCallNameOf(call: CliToolCallLike): string {
+  const name = call.function?.name ?? call.name;
+  return typeof name === 'string' ? name : '';
+}
+
+/**
+ * The conversation as the CLI providers send it. A conversation of one user message is that message's text alone.
+ * Any other is a `<conversation>` element with one `<message>` element a message, one a line: a tool result carries
+ * its `tool_call_id`, and an assistant message with tool calls carries one `<tool_call>` element a call, its body the
+ * call's arguments.
+ *
+ * @param messages - The request's messages other than its system messages.
+ * @returns The conversation text; '' for no messages.
+ */
+export function cliConversationTextOf(messages: readonly ChatMessage[]): string {
+  if (messages.length === 0) return '';
+  if (messages.length === 1 && messages[0].role === 'user') return cliContentText(messages[0].content);
+
+  const lines: string[] = ['<conversation>'];
+  for (const msg of messages) {
+    const content = cliContentText(msg.content);
+    if (msg.role === 'tool') {
+      lines.push(`<message role="tool" tool_call_id="${msg.tool_call_id ?? ''}">${content}</message>`);
+    } else if (msg.role === 'assistant' && msg.tool_calls?.length) {
+      const toolCallXml = msg.tool_calls
+        .map((tc) => `<tool_call name="${tc.function.name}">${tc.function.arguments}</tool_call>`)
+        .join('');
+      lines.push(`<message role="assistant">${toolCallXml}</message>`);
+    } else {
+      lines.push(`<message role="${msg.role}">${content}</message>`);
+    }
+  }
+  lines.push('</conversation>');
+  return lines.join('\n');
+}
+
+/**
+ * The markup {@link cliConversationTextOf} writes around a conversation's messages, without the messages' text and
+ * the tool calls' arguments: the `<conversation>` element's tags, each message's tags with its `role` and
+ * `tool_call_id`, each tool call's tags with its name, and the line break between two lines. The GMI counts it beside
+ * the prompt for a CLI provider's request ({@link isCliTextProvider}).
+ *
+ * @param messages - The prompt's history messages; system and summary messages go to the system prompt and carry no
+ *   tags.
+ * @param extraUserMessages - How many more user messages the request carries beside the history (the turn's memory
+ *   message, its own user message, a note sent as a message of its own).
+ * @returns The markup.
+ */
+export function cliConversationMarkupOf(
+  messages: ReadonlyArray<{ role?: unknown; tool_call_id?: unknown; tool_calls?: readonly CliToolCallLike[] | null }>,
+  extraUserMessages = 0,
+): string {
+  const parts: string[] = ['<conversation>\n'];
+  for (const msg of messages) {
+    if (msg.role === 'system' || msg.role === 'summary') continue;
+    if (msg.role === 'tool') {
+      parts.push(`<message role="tool" tool_call_id="${typeof msg.tool_call_id === 'string' ? msg.tool_call_id : ''}"></message>\n`);
+    } else if (msg.role === 'assistant' && msg.tool_calls?.length) {
+      parts.push(`<message role="assistant">${msg.tool_calls.map((tc) => `<tool_call name="${toolCallNameOf(tc)}"></tool_call>`).join('')}</message>\n`);
+    } else {
+      parts.push(`<message role="${typeof msg.role === 'string' ? msg.role : 'user'}"></message>\n`);
+    }
+  }
+  for (let i = 0; i < extraUserMessages; i += 1) parts.push('<message role="user"></message>\n');
+  parts.push('</conversation>');
+  return parts.join('');
+}
+
+/**
+ * The instruction a CLI provider gives for the request's tool choice.
+ *
+ * @param toolChoice - The request's `toolChoice`.
+ * @returns The instruction.
+ */
+export function cliToolChoiceInstruction(toolChoice: unknown): string {
+  if (!toolChoice || toolChoice === 'auto') {
+    return 'Use tools if helpful to answer the user, otherwise respond with text.';
+  }
+  if (toolChoice === 'required') {
+    return 'You MUST call at least one tool. Do not respond with text only.';
+  }
+  if (toolChoice === 'none') {
+    return 'Do not use any tools. Respond with text only.';
+  }
+  const named = (toolChoice as { function?: { name?: unknown } } | null)?.function?.name;
+  if (typeof toolChoice === 'object' && named) {
+    return `You MUST call the tool named "${String(named)}".`;
+  }
+  return 'Use tools if helpful to answer the user, otherwise respond with text.';
+}
+
+/**
+ * What a CLI provider appends to the system prompt for a request that offers tools: the tools as `<tool>` elements,
+ * the tool-choice instruction, and how to answer with a tool call. The provider sends it in place of tool schemas.
+ *
+ * @param providerId - The CLI provider.
+ * @param tools - The request's tools; `{ function: { name, description, parameters } }` or the function itself.
+ * @param toolChoice - The request's `toolChoice`.
+ * @returns The text, starting with the blank line that joins it to the system prompt; '' where the provider sends no
+ *   tools (none offered, or `toolChoice` is `'none'`).
+ */
+export function cliToolPromptOf(providerId: CliTextProviderId, tools: readonly unknown[] | undefined, toolChoice?: unknown): string {
+  if (!tools || tools.length === 0 || toolChoice === 'none') return '';
+  const toolsXml = tools.map((t) => {
+    const tool = t as { function?: Record<string, unknown> } & Record<string, unknown>;
+    const fn = (tool.function ?? tool) as { name?: unknown; description?: unknown; parameters?: unknown };
+    return `<tool name="${String(fn.name)}" description="${typeof fn.description === 'string' ? fn.description : fn.description == null ? '' : String(fn.description)}">\n  <parameters>${JSON.stringify(fn.parameters ?? {})}</parameters>\n</tool>`;
+  }).join('\n');
+  const choiceInstruction = cliToolChoiceInstruction(toolChoice);
+
+  if (providerId === 'claude-code-cli') {
+    return `
+
+<available_tools>
+${toolsXml}
+</available_tools>
+
+<instructions>
+${choiceInstruction}
+When calling tools, respond with response_type "tool_calls" and include an array of tool calls.
+When responding with text, respond with response_type "text" and include your response in the "text" field.
+Each tool call must include "id" (unique string), "name" (tool name), and "arguments" (object matching the tool's parameters schema).
+</instructions>`;
+  }
+  return `
+
+<available_tools>
+${toolsXml}
+</available_tools>
+
+<response_format>
+${choiceInstruction}
+When you want to call a tool, respond with XML:
+<tool_call id="unique-id" name="tool_name">{"arg": "value"}</tool_call>
+When responding with text, respond normally without XML tags.
+You may include multiple tool_call blocks in one response.
+Each tool_call must include id (unique string), name (tool name), and a JSON body matching the tool's parameters schema.
+</response_format>`;
+}
+
+/**
+ * A request's messages as a CLI provider sends them: the system messages' text, one a line and trimmed, and the
+ * conversation of the others ({@link cliConversationTextOf}).
+ *
+ * @param messages - The request's messages.
+ * @returns The system prompt (before any tool prompt) and the conversation.
+ */
+export function cliMessagesTextOf(messages: readonly ChatMessage[]): { systemPrompt: string; conversationPrompt: string } {
+  let systemPrompt = '';
+  const nonSystemMessages: ChatMessage[] = [];
+  for (const msg of messages) {
+    if (msg.role === 'system') {
+      systemPrompt += cliContentText(msg.content) + '\n';
+    } else {
+      nonSystemMessages.push(msg);
+    }
+  }
+  return { systemPrompt: systemPrompt.trim(), conversationPrompt: cliConversationTextOf(nonSystemMessages) };
+}

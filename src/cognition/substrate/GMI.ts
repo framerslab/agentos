@@ -56,6 +56,7 @@ import { IRetrievalAugmentor, RagRetrievalOptions, RagDocumentInput, RagIngestio
 import { ChatMessage, IProvider, MessageContentPart, ModelCompletionOptions, ModelCompletionResponse, ModelUsage, ThinkingBlock } from '../../core/llm/providers/IProvider';
 import { resolveCacheCapabilities } from '../../core/llm/providers/model-cache-capabilities';
 import { customModelParamsAsSent } from '../../core/llm/providers/openrouter-only-params';
+import { cliConversationMarkupOf, cliToolPromptOf, isCliTextProvider } from '../../core/llm/providers/cliRequestText';
 import type { ZodType } from 'zod';
 import type { CompletionAttempt, CompletionOutcome, CompletionResolution, CompletionRoute } from '../../api/runtime/completionGateway.js';
 import { checkStructuredReply, resolveStructuredReply, STRUCTURED_REPLY_REFUSED_ISSUE, structuredRepairMessage, StructuredReplyConfigError, type StructuredReplyOutput } from '../../api/runtime/structuredReply.js';
@@ -1246,6 +1247,8 @@ export class GMI implements IGMI {
    * @param responseFormat - The response format the turn forwards, where the hop's request is sent it as given (no
    *   response schema the gateway sends in its place, {@link formatReplacedOn}).
    * @param passthrough - The passthrough parameters (`customModelParams`) the hop's request is given.
+   * @param toolChoice - The hop's `toolChoice`, which a CLI provider writes into its tool prompt.
+   * @param history - The prompt's history messages, whose tags a CLI provider writes around them.
    * @returns The count, 0 when the request carries none of them; undefined when the engine has no
    *   `estimateTokenCount`, or its count failed or was not a finite number of at least 0 (one reasoning-trace
    *   warning), so the prompt is built with nothing reserved.
@@ -1258,6 +1261,8 @@ export class GMI implements IGMI {
     schemaPayload: Record<string, unknown> | undefined,
     responseFormat: ModelCompletionOptions['responseFormat'] | undefined,
     passthrough: ModelCompletionOptions['customModelParams'] | undefined,
+    toolChoice?: ModelCompletionOptions['toolChoice'],
+    history?: PromptComponents['conversationHistory'],
   ): Promise<number | undefined> {
     const given = passthrough && typeof passthrough === 'object' ? (passthrough as Record<string, unknown>) : undefined;
     const asSent = providerId === undefined ? { params: given, atRoot: false } : customModelParamsAsSent(providerId, given);
@@ -1271,17 +1276,30 @@ export class GMI implements IGMI {
     const hasTools = Array.isArray(sentTools) && sentTools.length > 0;
     const sentPayload = passthroughSets('response_format') ? undefined : schemaPayload;
     const formatJson = passthroughSets('response_format') ? '' : jsonOrEmpty(responseFormat);
-    if (!hasTools && !schemaInstruction && !sentPayload && !formatJson && !passthroughJson) return 0;
+    // A CLI provider writes the request as text: its tool prompt in place of the tool schemas, and tags around each
+    // message of the conversation.
+    const cliProvider = isCliTextProvider(providerId) ? providerId : undefined;
+    if (!hasTools && !schemaInstruction && !sentPayload && !formatJson && !passthroughJson && !cliProvider) return 0;
     const engine = this.promptEngine;
     if (typeof engine.estimateTokenCount !== 'function') return undefined;
     try {
-      const toolSchemaTokens = hasTools ? await engine.estimateTokenCount(JSON.stringify(sentTools), modelId) : 0;
+      const toolSchemaTokens = !hasTools
+        ? 0
+        : cliProvider
+          ? await engine.estimateTokenCount(cliToolPromptOf(cliProvider, sentTools, toolChoice), modelId)
+          : await engine.estimateTokenCount(JSON.stringify(sentTools), modelId);
+      // The tags, less the message overhead the prompt engine already counts for each history message. Two more user
+      // messages beside the history: the turn's memory message, and its own user message or a note of its own.
+      const taggedMessages = (history ?? []).filter((message) => message.role !== MessageRole.SYSTEM && message.role !== MessageRole.SUMMARY).length;
+      const markupTokens = cliProvider
+        ? Math.max(0, (await engine.estimateTokenCount(cliConversationMarkupOf(history ?? [], 2), modelId)) - PROMPT_MESSAGE_OVERHEAD_TOKENS * taggedMessages)
+        : 0;
       const schemaInstructionTokens = schemaInstruction ? await engine.estimateTokenCount(schemaInstruction, modelId) : 0;
       // The payload is sent beside the prompt, as the tool schemas are, and is counted as they are.
       const schemaPayloadTokens = sentPayload ? await engine.estimateTokenCount(JSON.stringify(sentPayload), modelId) : 0;
       const formatTokens = formatJson ? await engine.estimateTokenCount(formatJson, modelId) : 0;
       const passthroughTokens = passthroughJson ? await engine.estimateTokenCount(passthroughJson, modelId) : 0;
-      const reserved = toolSchemaTokens + schemaInstructionTokens + schemaPayloadTokens + formatTokens + passthroughTokens;
+      const reserved = toolSchemaTokens + markupTokens + schemaInstructionTokens + schemaPayloadTokens + formatTokens + passthroughTokens;
       if (typeof reserved === 'number' && Number.isFinite(reserved) && reserved >= 0) return reserved;
       this.addTraceEntry(ReasoningEntryType.WARNING, 'What the request carries beside its prompt was not counted as a number; the prompt is built with nothing reserved for it, and a memory block is sized by the prompt share alone.');
     } catch (error: unknown) {
@@ -2700,6 +2718,8 @@ export class GMI implements IGMI {
             hopSchemaPayload,
             this.formatReplacedOn(resolution, responseSchema) ? undefined : hopOptions.responseFormat,
             hopOptions.customModelParams,
+            hopOptions.toolChoice,
+            promptComponents.conversationHistory,
           );
           // A later call that sizes a memory block also reserves what the host's hook adds once the prompt is built
           // (on agent({ runtime: 'gmi' }): the chain-of-thought instruction, an agent schema's instruction and a
