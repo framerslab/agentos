@@ -74,7 +74,7 @@ When the configured providers cannot be resolved, selection tries the local defa
 ## Turn and playback controls
 
 - `say(text, { allowInterruptions })` speaks a host prompt while the session is listening and waits for playback to finish or be interrupted. An explicit `false` holds the floor through playback. A failed synthesis rejects the prompt promise.
-- `interrupt()` sends the transport's cancel control for active playback, a prompt that holds the floor included. A reply still being prepared is abandoned before it speaks, and the session listens again: its agent request is aborted when the agent supports `abort()`, and a spoken turn that follows waits for that request to end, at most two seconds. A prompt that holds the floor is left as it is while it is still being prepared.
+- `interrupt()` sends the transport's cancel control for active playback, a prompt that holds the floor included. A reply still being prepared is abandoned before it speaks, and the session listens again: its agent request is aborted when the agent supports `abort()`. A prompt that holds the floor is left as it is while it is still being prepared.
 - `commitUserTurn()` submits the finalized words accumulated for the current turn while the session listens.
 - `clearUserTurn()` drops the pending turn. If that speech had paused a reply, playback resumes, and recognition waits for a fresh start when it discarded speech in progress.
 - `setAudioEnabled(false)` pauses recognition of transport audio and reports the listening agent as idle. Set it to `true` to accept audio again.
