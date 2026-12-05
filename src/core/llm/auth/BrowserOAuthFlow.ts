@@ -12,7 +12,7 @@ import type { IOAuthFlow, IOAuthTokenStore, OAuthTokenSet } from './types.js';
 import { FileTokenStore } from './FileTokenStore.js';
 import { generateCodeVerifier, generateCodeChallenge, generateState } from './pkce.js';
 import { startCallbackServer } from './callback-server.js';
-import { isTokenValid, openBrowser } from './utils.js';
+import { isTokenValid, openBrowser, sameStoredGrant } from './utils.js';
 
 /** Default timeout for user authorization (5 minutes). */
 const DEFAULT_TIMEOUT_MS = 5 * 60 * 1000;
@@ -51,6 +51,8 @@ export abstract class BrowserOAuthFlow implements IOAuthFlow {
   protected readonly store: IOAuthTokenStore;
   protected readonly onAuthUrl?: (url: string) => void;
   private refreshPromise: Promise<OAuthTokenSet> | null = null;
+  /** The last token set this flow obtained. Its access token serves calls while the stored grant still matches it. */
+  private held: OAuthTokenSet | null = null;
 
   constructor(opts?: BrowserOAuthFlowOptions) {
     this.store = opts?.tokenStore ?? new FileTokenStore();
@@ -158,6 +160,7 @@ export abstract class BrowserOAuthFlow implements IOAuthFlow {
 
     // 8. Store
     await this.store.save(this.providerId, tokens);
+    this.held = tokens;
 
     return tokens;
   }
@@ -180,6 +183,7 @@ export abstract class BrowserOAuthFlow implements IOAuthFlow {
     }
 
     await this.store.save(this.providerId, refreshed);
+    this.held = refreshed;
     return refreshed;
   }
 
@@ -188,9 +192,14 @@ export abstract class BrowserOAuthFlow implements IOAuthFlow {
     return isTokenValid(tokens, config.refreshBufferMs ?? DEFAULT_REFRESH_BUFFER_MS);
   }
 
+  /**
+   * A usable access token: the stored one while it is valid, else the one this flow holds while the stored grant still
+   * matches it (a store that keeps no access token loads `expiresAt: 0`), else a refreshed one.
+   */
   async getAccessToken(): Promise<string> {
     const tokens = await this.store.load(this.providerId);
     if (!tokens) {
+      this.held = null;
       throw new Error(
         `No ${this.providerId} OAuth tokens found. Run \`wunderland login --provider ${this.providerId}\` to authenticate.`,
       );
@@ -199,6 +208,11 @@ export abstract class BrowserOAuthFlow implements IOAuthFlow {
     if (this.isValid(tokens)) {
       return tokens.accessToken;
     }
+    const held = this.held;
+    if (held !== null && sameStoredGrant(tokens, held) && this.isValid(held)) {
+      return held.accessToken;
+    }
+    this.held = null;
 
     // Need refresh — use mutex to prevent concurrent refreshes
     if (!this.refreshPromise) {

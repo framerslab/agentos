@@ -5,6 +5,7 @@
 
 import { exec } from 'node:child_process';
 import { platform } from 'node:os';
+import { isDeepStrictEqual } from 'node:util';
 import type { OAuthTokenSet } from './types.js';
 
 /** Default buffer in ms before expiry to consider token invalid (5 minutes). */
@@ -16,6 +17,15 @@ const DEFAULT_REFRESH_BUFFER_MS = 5 * 60 * 1000;
  */
 export function isTokenValid(tokens: OAuthTokenSet, bufferMs = DEFAULT_REFRESH_BUFFER_MS): boolean {
   return Date.now() < tokens.expiresAt - bufferMs;
+}
+
+/**
+ * Whether a stored grant is the one a flow holds in memory: the same refresh token and metadata, the fields every
+ * token store keeps. A store that keeps no access token (a sealed SQL store) loads a grant with `accessToken: ''` and
+ * `expiresAt: 0`, so a flow reuses the access token it holds only while the stored grant still matches it.
+ */
+export function sameStoredGrant(stored: OAuthTokenSet, held: OAuthTokenSet): boolean {
+  return stored.refreshToken === held.refreshToken && isDeepStrictEqual(stored.metadata ?? undefined, held.metadata ?? undefined);
 }
 
 /**

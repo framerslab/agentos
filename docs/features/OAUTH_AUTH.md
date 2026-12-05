@@ -105,6 +105,8 @@ interface OpenAIOAuthFlowOptions {
 
 `load(providerId)` returns `null` when the namespace has no grant for the provider or the grant has been cleared.
 
+The store keeps a grant's refresh token and metadata, never its access token, so a loaded grant has `accessToken: ''` and `expiresAt: 0`. `OpenAIOAuthFlow` and the browser flows keep the access token they obtained in memory and return it from `getAccessToken()` until it expires, while the stored grant's refresh token and metadata still match it. A different grant in the store, or none, makes the flow drop the token it holds.
+
 Give the returned store to the flow as `tokenStore`. To move grants from a file store, call `importFileTokens(directory, store)` before starting the flow on the destination. It verifies each copied grant, keeps the source files, and skips providers that already have a destination entry.
 
 When provider IDs contain characters that the file store replaces with underscores, pass their original IDs in `importFileTokens(directory, store, { providerIds })`. The import copies only those providers and uses the original IDs as SQL keys. It refuses a list with two distinct IDs for the same file before copying any grant.

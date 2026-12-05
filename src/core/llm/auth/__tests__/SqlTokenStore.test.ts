@@ -4,9 +4,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createPostgresAdapter, resolveStorageAdapter, type StorageAdapter } from '@framers/sql-storage-adapter';
 import { createSqlKeyValueStore } from '@framers/sql-storage-adapter/kv';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
+import { BrowserOAuthFlow, type BrowserOAuthConfig } from '../BrowserOAuthFlow.js';
 import { FileTokenStore } from '../FileTokenStore.js';
+import { OpenAIOAuthFlow } from '../OpenAIOAuthFlow.js';
 import { createSqlTokenStore, importFileTokens } from '../SqlTokenStore.js';
+import type { OAuthTokenSet } from '../types.js';
 
 const url = process.env.AGENTOS_TEST_POSTGRES_URL;
 
@@ -57,6 +60,50 @@ it('imports and reopens sealed grants on SQLite', async () => {
   try {
     await exercise(db);
   } finally {
+    await db.close();
+  }
+});
+
+it('lets the OpenAI and browser flows reuse a live access token over a sealed SQL grant until the grant changes', async () => {
+  const db = await resolveStorageAdapter({ filePath: ':memory:', priority: ['better-sqlite3'] });
+  let issued = 0;
+  const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => Response.json({ access_token: `access-${++issued}`, expires_in: 3600 }));
+  try {
+    const store = await createSqlTokenStore(db, { namespace: 'flows', keys: { current: { id: 'fixture', key: randomBytes(32) } } });
+    await store.save('openai', { accessToken: '', expiresAt: 0, refreshToken: 'refresh-openai' });
+    const openai = new OpenAIOAuthFlow({ tokenStore: store });
+    expect(await openai.getAccessToken()).toBe('access-1');
+    expect(await openai.getAccessToken()).toBe('access-1');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    // another grant written to the store drops the token the flow holds
+    await store.save('openai', { accessToken: '', expiresAt: 0, refreshToken: 'refresh-replaced' });
+    expect(await openai.getAccessToken()).toBe('access-2');
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    let refreshes = 0;
+    class FixtureFlow extends BrowserOAuthFlow {
+      readonly providerId = 'fixture';
+      protected getConfig(): BrowserOAuthConfig {
+        return { displayName: 'Fixture', authorizationEndpoint: 'https://auth.example.test/authorize', tokenEndpoint: 'https://auth.example.test/token', scopes: [], clientId: 'fixture-client' };
+      }
+      protected async exchangeCode(): Promise<OAuthTokenSet> {
+        throw new Error('not used by this fixture');
+      }
+      protected async refreshTokens(): Promise<OAuthTokenSet> {
+        refreshes++;
+        return { accessToken: `browser-${refreshes}`, expiresAt: Date.now() + 3_600_000 };
+      }
+    }
+    await store.save('fixture', { accessToken: '', expiresAt: 0, refreshToken: 'refresh-browser', metadata: { scope: 'fixture' } });
+    const browser = new FixtureFlow({ tokenStore: store });
+    expect(await browser.getAccessToken()).toBe('browser-1');
+    expect(await browser.getAccessToken()).toBe('browser-1');
+    expect(refreshes).toBe(1);
+    expect(await store.load('fixture')).toEqual({ accessToken: '', expiresAt: 0, refreshToken: 'refresh-browser', metadata: { scope: 'fixture' } });
+    await store.clear('fixture');
+    await expect(browser.getAccessToken()).rejects.toThrow('No fixture OAuth tokens found');
+  } finally {
+    fetchMock.mockRestore();
     await db.close();
   }
 });
