@@ -315,6 +315,11 @@
       "default": "./dist/io/channels/telephony/index.js",
       "types": "./dist/io/channels/telephony/index.d.ts"
     },
+    "./io/channels/telephony/testing": {
+      "import": "./dist/io/channels/telephony/testing/index.js",
+      "default": "./dist/io/channels/telephony/testing/index.js",
+      "types": "./dist/io/channels/telephony/testing/index.d.ts"
+    },
     "./io/channels/meetings": {
       "import": "./dist/io/channels/meetings/index.js",
       "default": "./dist/io/channels/meetings/index.js",
@@ -384,6 +389,11 @@
       "types": "./dist/io/voice/index.d.ts",
       "import": "./dist/io/voice/index.js",
       "default": "./dist/io/voice/index.js"
+    },
+    "./io/ivr": {
+      "import": "./dist/io/ivr/index.js",
+      "default": "./dist/io/ivr/index.js",
+      "types": "./dist/io/ivr/index.d.ts"
     },
     "./io/voice/node": {
       "types": "./dist/io/voice/node/index.d.ts",

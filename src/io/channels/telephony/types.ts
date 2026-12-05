@@ -164,6 +164,84 @@ export type CallDirection = 'outbound' | 'inbound';
  */
 export type InboundPolicy = 'disabled' | 'allowlist' | 'pairing' | 'open';
 
+/**
+ * Why an inbound caller was admitted or refused, as one word:
+ * - `disabled`: the policy refuses every call.
+ * - `not-allowed`: the caller's number is not on the allowlist, not paired, or not a phone number.
+ * - `allowed`: the caller's number is on the allowlist.
+ * - `paired`: the caller's number is in the pairing store.
+ * - `pairing-required`: an unpaired caller is admitted only to enter the pairing code.
+ * - `open`: the policy admits every caller.
+ * - `rate-limited`: the caller has called more often than `inboundRateLimit` allows.
+ * - `busy`: the manager already holds `maxConcurrentInboundCalls` live inbound calls.
+ * - `admitted`: the host admitted the call before the webhook, with {@link CallManager.handleInboundCall}.
+ */
+export type InboundDecisionReason =
+  | 'disabled'
+  | 'not-allowed'
+  | 'allowed'
+  | 'paired'
+  | 'pairing-required'
+  | 'open'
+  | 'rate-limited'
+  | 'busy'
+  | 'admitted';
+
+/** The parts of the inbound policy that decide one caller, as {@link evaluateInboundPolicy} reads them. */
+export interface InboundPolicyConfig {
+  /** The policy; `disabled` when omitted. */
+  policy?: InboundPolicy;
+  /** Numbers the `allowlist` policy admits. Each is compared after {@link normalizePhoneNumber}. */
+  allowedNumbers?: readonly string[];
+  /** Set when unpaired callers may pair by entering a code; only its presence is read here. */
+  pairingCode?: string;
+  /** Country calling code (`1`, `44`) for numbers written without one, such as `(555) 000-0001`. */
+  defaultCallingCode?: string;
+}
+
+/** How the manager admitted an inbound call, kept on its {@link CallRecord}. */
+export interface InboundAdmission {
+  /** Why the call was admitted. */
+  reason: InboundDecisionReason;
+  /** `required` until the caller enters the pairing code, then `completed`. */
+  pairing?: 'required' | 'completed';
+  /** Wrong pairing codes entered on the call, kept with the call so every manager reading it counts them. */
+  pairingAttempts?: number;
+}
+
+/**
+ * The manager's answer to an inbound call announced by a webhook. Admitted or refused, the host route
+ * returns `answerXml` to the carrier when it is set; otherwise it answers with an empty success response.
+ */
+export interface InboundDecision {
+  /** Whether the call was admitted. */
+  accept: boolean;
+  /** Why, as one word. */
+  reason: InboundDecisionReason;
+  /** The admitted call's id. */
+  callId?: CallId;
+  /**
+   * What the host route returns to an XML carrier (Twilio, Plivo): the document that starts the media stream for an
+   * admitted call (when `streaming.enabled` is set), or the one that rejects a refused call.
+   */
+  answerXml?: string;
+  /** Set when the caller is admitted only to pair: the host's flow gathers the code and calls `completePairing`. */
+  pairing?: 'required';
+}
+
+/**
+ * Where paired numbers are kept. Numbers are E.164 (`+15550000001`); they are caller data and are never logged.
+ * `InMemoryPairingStore` and `SqlPairingStore` implement it.
+ */
+export interface IPairingStore {
+  /** Whether the number is paired. */
+  has(number: string): Promise<boolean>;
+  /** Pairs the number; adding a paired number again changes nothing. */
+  add(number: string): Promise<void>;
+  /** Unpairs the number. */
+  remove(number: string): Promise<void>;
+}
+
 // ============================================================================
 // Transcript
 // ============================================================================
@@ -227,12 +305,16 @@ export interface CallRecord {
   streamSid?: string;
   /** Unix timestamp (ms) when the call was created. */
   createdAt: number;
+  /** Unix timestamp (ms) when the call was answered; `maxDurationSeconds` counts from it. */
+  answeredAt?: number;
   /** Unix timestamp (ms) when the call reached a terminal state. */
   endedAt?: number;
   /** The manager ended the call and still needs the carrier to accept its hangup command. */
   pendingCarrierHangup?: true;
   /** Error message if state is 'error' or 'failed'. */
   errorMessage?: string;
+  /** How an inbound call the manager admitted from a webhook was admitted. */
+  admission?: InboundAdmission;
   /** Provider-specific metadata. */
   metadata?: Record<string, unknown>;
 }
@@ -267,7 +349,8 @@ export type NormalizedCallEvent =
   | NormalizedMediaStreamConnected
   | NormalizedDtmfReceived
   | NormalizedCallGatherResult
-  | NormalizedNotifyMessageSpoken;
+  | NormalizedNotifyMessageSpoken
+  | NormalizedCallIncoming;
 
 /**
  * Common fields shared by every normalized event variant.
@@ -421,6 +504,24 @@ export interface NormalizedNotifyMessageSpoken extends NormalizedEventBase {
   kind: 'notify-message-spoken';
 }
 
+/**
+ * A call coming in to one of the host's numbers, before anything has answered it: Twilio's voice request with
+ * `Direction=inbound` and `CallStatus=ringing`, Telnyx's `call.initiated` with `direction: incoming`, and Plivo's
+ * answer request with `Direction=inbound`. `CallManager` decides it under the inbound policy.
+ */
+export interface NormalizedCallIncoming extends NormalizedEventBase {
+  kind: 'call-incoming';
+  /**
+   * The caller as the carrier reports it: E.164 for a phone number (`+15550000001`), otherwise the carrier's own
+   * text (`anonymous`, `client:name`). Caller data: never logged.
+   */
+  from: string;
+  /** The number called, as the carrier reports it (E.164 for a phone number). */
+  to: string;
+  /** Always `inbound`. */
+  direction: 'inbound';
+}
+
 // ============================================================================
 // Webhook Verification
 // ============================================================================
@@ -529,13 +630,31 @@ export interface VoiceCallConfig {
   tts?: VoiceCallTtsConfig;
   /** STT settings for phone audio. */
   stt?: VoiceCallSttConfig;
-  /** Inbound call policy. */
+  /** Inbound call policy (default `disabled`). */
   inboundPolicy?: InboundPolicy;
   /** Allowlist of E.164 numbers (for 'allowlist' policy). */
   allowedNumbers?: string[];
+  /**
+   * The code an unpaired caller enters to pair under the `pairing` policy. Without it, the `pairing` policy refuses
+   * unpaired callers. The manager keeps only its SHA-256 digest and compares entered codes in constant time.
+   */
+  pairingCode?: string;
+  /** Where paired numbers are kept (an `InMemoryPairingStore` when omitted). */
+  pairingStore?: IPairingStore;
+  /** Wrong codes a caller may enter on one call before `completePairing` refuses every further code (default 3). */
+  maxPairingAttempts?: number;
+  /** Country calling code for numbers written without one, in `allowedNumbers` or from a carrier (`1`, `44`). */
+  defaultCallingCode?: string;
+  /** Admitted calls one caller may place within a window; later calls are refused as `rate-limited`. Per manager. */
+  inboundRateLimit?: { calls: number; windowSeconds: number };
+  /** Live inbound calls this manager holds before it refuses new ones as `busy`. */
+  maxConcurrentInboundCalls?: number;
   /** Default call mode for outbound calls. */
   defaultMode?: CallMode;
-  /** Maximum call duration in seconds (default: 300 = 5 min). */
+  /**
+   * Maximum call duration in seconds, counted from the answer. A call still up at the limit is ended in the `timeout`
+   * state and its carrier is asked to hang up. Unset, calls have no limit.
+   */
   maxDurationSeconds?: number;
   /** Webhook base URL for receiving provider callbacks. */
   webhookBaseUrl?: string;

@@ -9,7 +9,7 @@ import { beforeEach, describe, expect, it } from 'vitest';
 
 import { APPLICATION_NOTE_FRAME, PromptEngine } from '../PromptEngine';
 import { DEFAULT_BUDGET_ALLOCATION } from '../../../cognition/memory/core/config';
-import type { ModelTargetInfo, PromptExecutionContext } from '../IPromptEngine';
+import { ContextualElementType, type ModelTargetInfo, type PromptExecutionContext } from '../IPromptEngine';
 
 const baseModelInfo: ModelTargetInfo = {
   modelId: 'gpt-4o-mini',
@@ -308,5 +308,158 @@ describe('PromptEngine memoryContextText', () => {
     const second = await build({ ...base, memoryContextText: 'The user prefers coffee.' }, baseModelInfo);
     expect(JSON.stringify(second.prompt)).toContain('coffee');
     expect(JSON.stringify(second.prompt)).not.toContain('tea.');
+  });
+});
+
+describe('PromptEngine memory message on a later model call of a turn', () => {
+  let engine: PromptEngine;
+  const QUESTION = 'When does the ferry leave?';
+  const HOST_NOTE = 'The harbor office is closed on Mondays.';
+  const framedMemory = `${APPLICATION_NOTE_FRAME}\n${MEMORY}`;
+  /** A tool round the turn added after its own user message. */
+  const toolRound = [
+    { role: 'assistant', content: null, tool_calls: [{ id: 'c1', name: 'read_page', arguments: { id: 'ferry' } }] },
+    { role: 'tool', content: '{"message":"No page found with id \\"ferry\\"."}', tool_call_id: 'c1', name: 'read_page' },
+  ];
+  /** A later call: the question as a history message, the tool round after it, and no `userInput`. */
+  const later = {
+    systemPrompts: base.systemPrompts,
+    conversationHistory: [{ role: 'user', content: QUESTION }, ...toolRound],
+    currentTurnMessageCount: 3,
+    userInput: null,
+    memoryContextText: MEMORY,
+    assembledMemoryContext,
+  };
+  const build = (components: Record<string, unknown>, model: ModelTargetInfo = baseModelInfo, context: PromptExecutionContext = baseExecutionContext) =>
+    engine.constructPrompt(components as never, model, context);
+  const count = (components: Record<string, unknown>, context: PromptExecutionContext = baseExecutionContext) =>
+    engine.estimateFixedPromptTokens(components as never, SMALL, context);
+  const rolesOf = (r: { prompt: unknown }) => (r.prompt as Array<{ role: string }>).map((message) => message.role);
+  const messagesOf = (r: { prompt: unknown }) => r.prompt as Array<{ role: string; content: unknown }>;
+  const codesOf = (r: { issues?: Array<{ code: string }> }) => (r.issues ?? []).map((issue) => issue.code);
+
+  beforeEach(async () => {
+    engine = new PromptEngine();
+    await engine.initialize({
+      defaultTemplateName: 'openai_chat',
+      availableTemplates: {},
+      tokenCounting: { strategy: 'estimated' },
+      historyManagement: { defaultMaxMessages: 10, maxTokensForHistory: 2048, summarizationTriggerRatio: 0.8, preserveImportantMessages: true },
+      contextManagement: { maxRAGContextTokens: 2048, summarizationQualityTier: 'balanced', preserveSourceAttributionInSummary: true },
+      contextualElementSelection: { maxElementsPerType: {}, defaultMaxElementsPerType: 3, priorityResolutionStrategy: 'highest_first', conflictResolutionStrategy: 'skip_conflicting' },
+      performance: { enableCaching: false, cacheTimeoutSeconds: 60 },
+    });
+  });
+
+  it("goes right before the turn's own user message, with the tool round after it", async () => {
+    const r = await build(later);
+    expect(rolesOf(r)).toEqual(['system', 'user', 'user', 'assistant', 'tool']);
+    expect(messagesOf(r)[1].content).toBe(framedMemory);
+    expect(messagesOf(r)[2].content).toBe(QUESTION);
+
+    // Earlier history stays in front of both.
+    const earlier = [{ role: 'user', content: 'Is the harbor open?' }, { role: 'assistant', content: 'Yes.' }];
+    const withEarlier = await build({ ...later, conversationHistory: [...earlier, ...later.conversationHistory] });
+    expect(rolesOf(withEarlier)).toEqual(['system', 'user', 'assistant', 'user', 'user', 'assistant', 'tool']);
+    expect(messagesOf(withEarlier)[3].content).toBe(framedMemory);
+    expect(messagesOf(withEarlier)[4].content).toBe(QUESTION);
+  });
+
+  it('keeps the seat of every other prompt: a first call, and a continuation with no user message of its own', async () => {
+    const first = await build({ ...base, memoryContextText: MEMORY, assembledMemoryContext });
+    expect(rolesOf(first)).toEqual(['system', 'user', 'user']);
+    expect(messagesOf(first)[1].content).toBe(framedMemory);
+    expect(messagesOf(first)[2].content).toBe(base.userInput);
+
+    // The turn's messages start with an assistant's: there is no turn anchor, and the message goes last, as before.
+    const continuation = await build({ ...later, conversationHistory: [{ role: 'user', content: QUESTION }, ...toolRound], currentTurnMessageCount: 2 });
+    expect(rolesOf(continuation)).toEqual(['system', 'user', 'assistant', 'tool', 'user']);
+    expect(messagesOf(continuation)[4].content).toBe(framedMemory);
+  });
+
+  it("leaves the host's note in its own seat: a message of its own after the tool result, or in front of a repair prompt", async () => {
+    const afterTool = await build({ ...later, applicationNote: HOST_NOTE });
+    expect(rolesOf(afterTool)).toEqual(['system', 'user', 'user', 'assistant', 'tool', 'user']);
+    expect(messagesOf(afterTool)[1].content).toBe(framedMemory);
+    expect(messagesOf(afterTool)[2].content).toBe(QUESTION);
+    expect(messagesOf(afterTool)[5].content).toBe(`${APPLICATION_NOTE_FRAME}\n${HOST_NOTE}`);
+
+    const repairTail = [{ role: 'user', content: QUESTION }, { role: 'assistant', content: 'At some point.' }, { role: 'user', content: 'Answer with a time.' }];
+    const repair = await build({ ...later, conversationHistory: repairTail, applicationNote: HOST_NOTE });
+    expect(rolesOf(repair)).toEqual(['system', 'user', 'user', 'assistant', 'user']);
+    expect(messagesOf(repair)[1].content).toBe(framedMemory);
+    expect(messagesOf(repair)[2].content).toBe(QUESTION);
+    // The note rides the newest user message, the repair prompt, as two text parts on this provider.
+    expect(messagesOf(repair)[4].content).toEqual([
+      { type: 'text', text: `${APPLICATION_NOTE_FRAME}\n${HOST_NOTE}` },
+      { type: 'text', text: 'Answer with a time.' },
+    ]);
+  });
+
+  it("is not moved by a contextual element's user text, which arrives after the tool result", async () => {
+    const augmentation = 'Answer in one sentence.';
+    const context = {
+      ...baseExecutionContext,
+      activePersona: {
+        ...(baseExecutionContext.activePersona as object),
+        contextualPromptElements: [{ id: 'one-sentence', type: ContextualElementType.USER_PROMPT_AUGMENTATION, content: augmentation, criteria: {} }],
+      },
+    } as never as PromptExecutionContext;
+    const r = await build(later, baseModelInfo, context);
+    expect(rolesOf(r)).toEqual(['system', 'user', 'user', 'assistant', 'tool', 'user']);
+    expect(messagesOf(r)[1].content).toBe(framedMemory);
+    expect(messagesOf(r)[2].content).toBe(QUESTION);
+    expect(messagesOf(r)[5].content).toBe(augmentation);
+  });
+
+  it('finds the turn anchor in a history the budget step cut', async () => {
+    // Twelve earlier messages of about 300 tokens each: more than the history's share of the 4,000-token model.
+    const earlier = Array.from({ length: 12 }, (_, i) => ({
+      role: i % 2 === 0 ? 'user' : 'assistant',
+      content: `Earlier line ${i}: ${'the harbor office lists another crossing. '.repeat(28)}`,
+    }));
+    const r = await build({ ...later, conversationHistory: [...earlier, ...later.conversationHistory] }, SMALL);
+    expect(r.modificationDetails?.historyOmitted?.messages ?? 0).toBeGreaterThan(0);
+    expect(JSON.stringify(r.prompt)).not.toContain('Earlier line 0:');
+    const messages = messagesOf(r);
+    const questionAt = messages.findIndex((message) => message.role === 'user' && message.content === QUESTION);
+    expect(questionAt).toBeGreaterThan(0);
+    expect(messages[questionAt - 1].content).toBe(framedMemory);
+    expect(messages.slice(questionAt + 1).map((message) => message.role)).toEqual(['assistant', 'tool']);
+  });
+
+  it("counts a note sent as a message of its own after the tool result: the note's text and one message's overhead", async () => {
+    const noteTokens = await engine.estimateTokenCount(`${APPLICATION_NOTE_FRAME}\n${HOST_NOTE}`, SMALL.modelId);
+    const { memoryContextText: _block, ...laterParts } = later;
+    // After a tool result the note is one more message: its text and five tokens of overhead.
+    expect((await count({ ...laterParts, applicationNote: HOST_NOTE })) - (await count(laterParts))).toBe(noteTokens + 5);
+    // In front of a repair prompt it is part of that message: its text alone.
+    const repairParts = { ...laterParts, conversationHistory: [{ role: 'user', content: QUESTION }, { role: 'assistant', content: 'At some point.' }, { role: 'user', content: 'Answer with a time.' }] };
+    expect((await count({ ...repairParts, applicationNote: HOST_NOTE })) - (await count(repairParts))).toBe(noteTokens);
+  });
+
+  it('a block sized to what the fixed parts leave fits the built prompt, host note included, and a larger one does not', async () => {
+    // About 3,000 tokens of tool result on the 4,000-token model, and a host note that is a message of its own.
+    const bigRound = [toolRound[0], { ...toolRound[1], content: 'Timetable row. '.repeat(760) }];
+    const { memoryContextText: _block, ...parts } = { ...later, conversationHistory: [{ role: 'user', content: QUESTION }, ...bigRound], applicationNote: HOST_NOTE };
+    const room = 4000 - (await count(parts));
+    expect(room).toBeGreaterThan(300);
+    // A text PromptEngine counts as `tokens` on this model (3.8 characters a token).
+    const memoryOf = (tokens: number) => 'm'.repeat(Math.floor(tokens * 3.8));
+    const fits = await build({ ...parts, memoryContextText: memoryOf(room) }, SMALL);
+    expect(codesOf(fits)).not.toContain('TOKEN_BUDGET_EXCEEDED_POST_OPT');
+    expect(rolesOf(fits)).toEqual(['system', 'user', 'user', 'assistant', 'tool', 'user']);
+    const over = await build({ ...parts, memoryContextText: memoryOf(room + 2) }, SMALL);
+    expect(codesOf(over)).toContain('TOKEN_BUDGET_EXCEEDED_POST_OPT');
+  });
+
+  it('a note whose retrieved text the budget step removed is not sent, and is not counted', async () => {
+    // A memory block as large as the whole retrieved-context share leaves the other context nothing.
+    const memory = 'm'.repeat(Math.floor(820 * 3.8));
+    const r = await build({ ...later, memoryContextText: memory, retrievedContext: RAG_SHORT }, SMALL);
+    expect(r.modificationDetails?.removedComponents).toContain('retrievedContext');
+    expect(rolesOf(r)).toEqual(['system', 'user', 'user', 'assistant', 'tool']);
+    expect(JSON.stringify(r.prompt)).not.toContain(RAG_SHORT);
+    expect(codesOf(r)).not.toContain('TOKEN_BUDGET_EXCEEDED_POST_OPT');
   });
 });

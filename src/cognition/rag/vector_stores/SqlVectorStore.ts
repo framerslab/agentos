@@ -1302,21 +1302,29 @@ export class SqlVectorStore implements IVectorStore {
         );
       }
     }
-    // An opening or step that began while the sidecars shut down belongs to no initialization either.
-    this.lifetime++;
-    this.closing = false;
     if (failures.length > 0) {
       // The store stays initialized, and its adapter open, so the retry can still save the sidecars that remain.
+      this.reopenSidecars();
       throw failures[0];
     }
     this.hnswSidecarClass = undefined;
 
-    if (this.ownsAdapter && this.adapter) {
-      await this.adapter.close();
+    try {
+      // Openings stay fenced until an owned adapter has closed, so none starts on the adapter being closed.
+      if (this.ownsAdapter && this.adapter) {
+        await this.adapter.close();
+      }
+      this.isInitialized = false;
+    } finally {
+      this.reopenSidecars();
     }
-
-    this.isInitialized = false;
     console.log(`SqlVectorStore (ID: ${this.providerId}) shut down.`);
+  }
+
+  /** Ends a shutdown's fence: an opening or step that began while the store shut down belongs to no initialization. */
+  private reopenSidecars(): void {
+    this.lifetime++;
+    this.closing = false;
   }
 
   /**

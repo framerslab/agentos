@@ -444,6 +444,35 @@ it('keeps a RAG index with unsaved vectors when its generation cannot be read, a
   }
 });
 
+it('shuts a RAG store down when its snapshot write fails at shutdown', async () => {
+  const base = await resolveStorageAdapter({ filePath: ':memory:', priority: ['better-sqlite3'] });
+  const writes = outageOn(base, 'run', (sql) => sql.includes('agentos_rag_hnsw') && sql.includes('excluded.index_bytes'));
+  const rag = new SqlVectorStore();
+  const config: SqlVectorStoreConfig = {
+    id: 'shutdown-write-outage', type: 'sql', adapter: writes.adapter, persistHnswInAdapter: true, hnswThreshold: 1,
+    hnswSidecarFactory: () => new HnswIndexSidecar(),
+  };
+  await rag.initialize(config);
+  try {
+    await rag.createCollection('fixture', 2);
+    // The first upsert crosses the threshold and writes the snapshot; the second leaves its vector unsaved.
+    await rag.upsert('fixture', [{ id: 'saved', embedding: [1, 0], textContent: 'Saved' }]);
+    await rag.upsert('fixture', [{ id: 'unsaved', embedding: [0, 1], textContent: 'Unsaved' }]);
+    writes.start();
+    // The failed write is logged and the index released, so the store closes rather than staying open for a caller
+    // (such as the vector store manager) that treats a rejected shutdown as final.
+    await rag.shutdown();
+    await expect(rag.query('fixture', [0, 1], { topK: 1 })).rejects.toThrow();
+    const rows = await base.all<{ label_map: string | null }>('SELECT label_map FROM agentos_rag_hnsw');
+    expect(rows[0].label_map).toContain('"saved"');
+    expect(rows[0].label_map).not.toContain('"unsaved"');
+  } finally {
+    writes.stop();
+    await rag.shutdown();
+    await base.close();
+  }
+});
+
 it('keys a RAG snapshot by its table, however the prefix is spelled', async () => {
   const adapter = await resolveStorageAdapter({ filePath: ':memory:', priority: ['better-sqlite3'] });
   const config: SqlVectorStoreConfig = {
@@ -874,6 +903,47 @@ it('opens no sidecar while the store shuts down', async () => {
   } finally {
     await rag.shutdown();
     await adapter.close();
+  }
+});
+
+it('opens no sidecar while the store closes the adapter it owns', async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  let reached!: () => void;
+  const closeReached = new Promise<void>((resolve) => { reached = resolve; });
+  let created = 0;
+  const config: SqlVectorStoreConfig = {
+    id: 'closing-owned', type: 'sql', storage: { filePath: ':memory:', priority: ['better-sqlite3'] },
+    persistHnswInAdapter: true, hnswThreshold: 1,
+    hnswSidecarFactory: () => {
+      created += 1;
+      return new HnswIndexSidecar();
+    },
+  };
+  const rag = new SqlVectorStore();
+  await rag.initialize(config);
+  // The store opened this adapter itself; its close is held until the query below has run.
+  const owned = (rag as unknown as { adapter: StorageAdapter }).adapter;
+  const closeOwned = owned.close.bind(owned);
+  owned.close = async () => {
+    reached();
+    await gate;
+    await closeOwned();
+  };
+  try {
+    await rag.createCollection('held', 2);
+    await rag.createCollection('other', 2);
+    await rag.upsert('held', [{ id: 'held', embedding: [1, 0], textContent: 'Held' }]);
+    expect(created).toBe(1);
+    const shutdown = rag.shutdown();
+    await closeReached;
+    await rag.query('other', [1, 0], { topK: 1 }).catch(() => undefined);
+    release();
+    await shutdown;
+    expect(created).toBe(1);
+  } finally {
+    release();
+    await rag.shutdown();
   }
 });
 

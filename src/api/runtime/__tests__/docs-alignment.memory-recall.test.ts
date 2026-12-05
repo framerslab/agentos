@@ -222,3 +222,26 @@ describe('memory recall docs', () => {
     expect(lineOf(reranking, '| `backoff` | ')).toContain(`Three failures or timeouts in a row: the provider is not called for ${RERANK_DEFAULTS.backoffMs / 1000} seconds`);
   });
 });
+
+describe("the docs on the memory message of a turn's later model calls", () => {
+  it('say every model call of a turn carries its memory message, sized per call, and what that costs', () => {
+    const memory = doc('docs/memory/COGNITIVE_MEMORY.md');
+    expect(memory).toContain("every model call of that turn carries the memory message right before the turn's own user message");
+    expect(memory).toContain('so it spends more input tokens than a turn with one call');
+    expect(memory).toContain('No later call retrieves or embeds again');
+    expect(memory).not.toContain('A tool continuation carries no cognitive memory message');
+    expect(memory).not.toContain("rides the turn's first request and its fallback hops");
+    const gmi = doc('docs/GMI.md');
+    expect(gmi).toContain('on every model call of the turn');
+    expect(gmi).toContain('so it spends more input tokens');
+    expect(gmi).not.toContain("before the person's message on the first request and its fallback hops");
+    const lifecycle = doc('docs/TURN_LIFECYCLE.md');
+    expect(lifecycle).toContain('## Memory on each model call of a turn');
+    expect(lifecycle).toContain('spends its input tokens on each of them');
+  });
+
+  it('name the setting a later call reads what the model-call hook adds from, as the source declares it', () => {
+    expect(doc('docs/memory/COGNITIVE_MEMORY.md')).toContain('`GMIBaseConfig.modelCallAdditions`');
+    expect(doc('src/cognition/substrate/IGMI.ts')).toContain('modelCallAdditions?:');
+  });
+});

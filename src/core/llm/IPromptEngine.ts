@@ -782,6 +782,12 @@ export interface IPromptEngine {
 }
 
 /**
+ * The tokens PromptEngine counts for one chat message beside its text: its role, its name and the message's own
+ * framing. A caller that counts a message it adds to a built prompt counts this with the message's text.
+ */
+export const PROMPT_MESSAGE_OVERHEAD_TOKENS = 5;
+
+/**
  * Custom error class for all errors originating from the PromptEngine.
  * This allows for specific catching and handling of prompt construction failures.
  * @class PromptEngineError

@@ -29,6 +29,7 @@ import {
   ContextualElementType,
   PromptEngineError,
   IPromptEngineUtilityAI,
+  PROMPT_MESSAGE_OVERHEAD_TOKENS,
 } from './IPromptEngine';
 import { resolveCacheCapabilities } from './providers/model-cache-capabilities';
 import {
@@ -130,7 +131,7 @@ function memoryTextAsSent(
 }
 
 /** Message overhead charged by the token estimator, excluding the message text. */
-const MEMORY_MESSAGE_OVERHEAD_TOKENS = 5;
+const MEMORY_MESSAGE_OVERHEAD_TOKENS = PROMPT_MESSAGE_OVERHEAD_TOKENS;
 
 /**
  * Retrieved context as the templates send it: the text, or a list's entries with their `Source:` and `Content:` labels.
@@ -254,6 +255,72 @@ function noteFrameAsSent(components: Readonly<PromptComponents>, separateMemoryM
 function reservedTokensOf(components: Readonly<PromptComponents>): number {
   const reserved: unknown = components.reservedTokens;
   return typeof reserved === 'number' && Number.isFinite(reserved) && reserved > 0 ? reserved : 0;
+}
+
+/**
+ * Where the turn's own user message stands in a prompt for a later model call of a turn: how many messages from the
+ * end of `conversationHistory` it is. A later call is a prompt whose history ends with messages the turn added after
+ * its own user message (a tool round, a repair exchange): `currentTurnMessageCount` is at least 2, the first of those
+ * messages is a user's, and the prompt carries no `userInput` of its own. That message is the turn anchor: the chat
+ * template sends the cognitive memory message right before it, so a later call's memory stands where the first
+ * call's stood, before the turn's tool calls and results.
+ *
+ * The offset is read from the components as the caller passed them, before any contextual element runs: an element
+ * that augments the user prompt fills `userInput` on a later call, and the template then sends that text as a user
+ * message after the tool results, which is never the turn's own. It counts from the end of the history because the
+ * budget step drops or summarises only the messages before the turn's and keeps the turn's whole, so the same offset
+ * finds the message in the reduced history.
+ *
+ * @param components - The prompt's components as the caller passed them.
+ * @returns The offset; undefined on every other prompt (a first call, a continuation with no user message of its
+ *   own), which keeps the template's own rule: memory right before the newest user message.
+ */
+function turnAnchorOffsetOf(components: Readonly<PromptComponents>): number | undefined {
+  if (components.userInput) return undefined;
+  const history = components.conversationHistory ?? [];
+  const turnCount = Math.min(Math.max(0, Math.floor(components.currentTurnMessageCount ?? 0)), history.length);
+  if (turnCount < 2) return undefined;
+  return history[history.length - turnCount]?.role === MessageRole.USER ? turnCount : undefined;
+}
+
+/**
+ * The index of the turn anchor ({@link turnAnchorOffsetOf}) in a history, the reduced one included.
+ *
+ * @param history - The conversation history the prompt sends.
+ * @param turnAnchorOffset - The anchor's offset from the end of the history.
+ * @returns The index; -1 with no offset, or when the message there is not a user's.
+ */
+function turnAnchorIndexOf(history: readonly Message[] | undefined, turnAnchorOffset: number | undefined): number {
+  if (turnAnchorOffset === undefined || !history) return -1;
+  const at = history.length - turnAnchorOffset;
+  return at >= 0 && history[at]?.role === MessageRole.USER ? at : -1;
+}
+
+/**
+ * The message overhead of the note of a later model call of a turn, where that note is a user message of its own.
+ * On such a call the note (the host's note and the other retrieved text; the memory message has a seat of its own)
+ * goes in front of the newest message when that is a user's (a repair prompt, a contextual element's user text), and
+ * is otherwise a message of its own after the tool results, which no other count holds. A note the budget step left
+ * no text for is not sent, so the count is taken again after that step.
+ *
+ * @param components - The prompt's components, with the contextual elements applied: before the budget step, or as
+ *   it has reduced them.
+ * @param turnAnchorOffset - The turn anchor ({@link turnAnchorOffsetOf}); undefined on every other prompt.
+ * @param separateMemoryMessage - Whether the memory block is sent in a message of its own; where it is not, the block
+ *   is part of the note's text.
+ * @returns The overhead; 0 where the prompt is no later call, sends no note, or attaches it to a user message.
+ */
+function trailingNoteMessageTokens(
+  components: Readonly<PromptComponents>,
+  turnAnchorOffset: number | undefined,
+  separateMemoryMessage: boolean,
+): number {
+  if (turnAnchorOffset === undefined) return 0;
+  const blockInNote = !separateMemoryMessage && Boolean(components.memoryContextText);
+  if (!hostNoteOf(components) && !blockInNote && !retrievedContextAsText(components.retrievedContext)) return 0;
+  if (components.userInput) return 0;
+  const history = components.conversationHistory ?? [];
+  return history[history.length - 1]?.role === MessageRole.USER ? 0 : PROMPT_MESSAGE_OVERHEAD_TOKENS;
 }
 
 /**
@@ -476,6 +543,8 @@ export class PromptEngine implements IPromptEngine {
       // await, so the key and the prompt describe the same input even when
       // the caller changes its components object while this call runs.
       const components = JSON.parse(JSON.stringify(baseComponents)) as PromptComponents;
+      // Read before the contextual elements run: one of them can fill `userInput` on a later call of a turn.
+      const laterCallAnchorOffset = turnAnchorOffsetOf(components);
       let selectedElements: ContextualPromptElement[] = [];
       // Corrected: use contextualPromptElements directly from IPersonaDefinition
       if (executionContext?.activePersona?.contextualPromptElements) {
@@ -499,12 +568,15 @@ export class PromptEngine implements IPromptEngine {
       this.startPerformanceTimer(timerIdBudget);
       const templateFn = this.config.availableTemplates[result.metadata.templateUsed];
       const separateMemoryMessage = templateFn === this.chatTemplate && Boolean(augmentedComponents.assembledMemoryContext);
+      // The built-in chat template alone places by the turn anchor; every other template keeps its own rule.
+      const turnAnchorOffset = templateFn === this.chatTemplate ? laterCallAnchorOffset : undefined;
       const { optimizedComponents, modifications, contextTokens } = await this.applyTokenBudget(
         augmentedComponents,
         modelTargetInfo,
         result.issues || [],
         result.metadata.templateUsed,
         separateMemoryMessage,
+        turnAnchorOffset,
       );
       result.wasTruncatedOrSummarized = modifications.wasModified;
       result.modificationDetails = modifications.details;
@@ -527,13 +599,15 @@ export class PromptEngine implements IPromptEngine {
       if (!templateFn) {
         throw new PromptEngineError(`Template '${result.metadata.templateUsed}' not found.`, 'TEMPLATE_NOT_FOUND', 'TemplateApplication');
       }
-      result.prompt = await templateFn(
-        optimizedComponents,
-        modelTargetInfo,
-        selectedElements,
-        this.config,
-        (content, modelId) => this.estimateTokenCount(content, modelId || modelTargetInfo.modelId)
-      );
+      result.prompt = templateFn === this.chatTemplate
+        ? this.chatMessagesOf(optimizedComponents, modelTargetInfo, turnAnchorOffset)
+        : await templateFn(
+            optimizedComponents,
+            modelTargetInfo,
+            selectedElements,
+            this.config,
+            (content, modelId) => this.estimateTokenCount(content, modelId || modelTargetInfo.modelId)
+          );
       this.recordPerformanceTimer(timerIdTemplate, Date.now() - templateStart);
 
       result.estimatedTokenCount = await this.estimateTokenCount(
@@ -686,14 +760,17 @@ export class PromptEngine implements IPromptEngine {
   ): Promise<number> {
     this.ensureInitialized();
     const { assembledMemoryContext, ...fixedInput } = baseComponents;
+    // Read before the contextual elements run, as `constructPrompt` reads it.
+    const laterCallAnchorOffset = turnAnchorOffsetOf(fixedInput);
     const components = this.augmentBaseComponents(
       JSON.parse(JSON.stringify(fixedInput)) as PromptComponents,
       executionContext ? await this.selectContextualElements(executionContext) : [],
       executionContext,
     );
     const templateName = modelTargetInfo.promptFormatType || this.config.defaultTemplateName;
-    const separateMemoryMessage = this.config.availableTemplates[templateName] === this.chatTemplate &&
-      Boolean(assembledMemoryContext);
+    const chatTemplate = this.config.availableTemplates[templateName] === this.chatTemplate;
+    const separateMemoryMessage = chatTemplate && Boolean(assembledMemoryContext);
+    const turnAnchorOffset = chatTemplate ? laterCallAnchorOffset : undefined;
     const history = components.conversationHistory ?? [];
     let turnStart = this.turnStartOf(history, components.currentTurnMessageCount);
     if (turnStart >= history.length && history.length > 0 && !components.userInput) {
@@ -728,6 +805,8 @@ export class PromptEngine implements IPromptEngine {
       partsTokens +
       (await this.estimateTokenCount(noteText, modelTargetInfo.modelId)) +
       memoryWrapperTokens +
+      // On a later call of a turn, a note sent as a user message of its own after the tool results.
+      trailingNoteMessageTokens(withBlock, turnAnchorOffset, separateMemoryMessage) +
       reservedTokensOf(components)
     );
   }
@@ -1178,6 +1257,7 @@ export class PromptEngine implements IPromptEngine {
     issues: PromptEngineResult['issues'],
     templateName: string,
     separateMemoryMessage: boolean,
+    turnAnchorOffset?: number,
   ): Promise<{
     optimizedComponents: PromptComponents;
     modifications: { wasModified: boolean; details: PromptEngineResult['modificationDetails'] };
@@ -1201,6 +1281,10 @@ export class PromptEngine implements IPromptEngine {
      *  earlier history and `retrievedContext` are reduced to fit what is left; the shares above stay shares of the
      *  model's whole budget. The over-budget warning compares the prompt as reduced with its budget as sent: a prompt
      *  whose retrieved text was removed, with no memory block and no host note, sends no note and no frame line.
+     * Later call of a turn: `turnAnchorOffset` names the turn's own user message from the end of the history
+     *  (turnAnchorOffsetOf). The turn's messages are never reduced, so the offset holds for the reduced history. The
+     *  note of such a call is a user message of its own after the tool results; its message overhead counts toward
+     *  the prompt while a note is sent, and comes off when the reductions leave the note no text.
      * Failure Handling: On summarization errors pushes warning issue & falls back to truncation.
      * Returns cloned optimized components plus modification descriptors for telemetry.
      */
@@ -1217,7 +1301,8 @@ export class PromptEngine implements IPromptEngine {
     const promptBudget = await this.promptBudgetOf(optimized, modelInfo, separateMemoryMessage);
     const sendsThinking = this.thinkingSentFor(optimized.conversationHistory, modelInfo);
     const sendsToolCalls = this.toolCallsAsSent(templateName ?? modelInfo.promptFormatType ?? this.config.defaultTemplateName, modelInfo);
-    let currentTokens = await this.calculateTotalTokens(optimized, modelInfo.modelId, sendsThinking, sendsToolCalls, separateMemoryMessage);
+    let currentTokens = (await this.calculateTotalTokens(optimized, modelInfo.modelId, sendsThinking, sendsToolCalls, separateMemoryMessage))
+      + trailingNoteMessageTokens(optimized, turnAnchorOffset, separateMemoryMessage);
     modifications.details!.originalEstimatedTokenCount = currentTokens;
 
     const budgets = {
@@ -1324,8 +1409,11 @@ export class PromptEngine implements IPromptEngine {
         // takes no frame line off. Where the prompt is over without the other context too, giving it up does not make
         // the prompt fit, and the share less the overrun alone applies.
         const overrun = Math.max(0, currentTokens - promptBudget);
+        // Without the other context a later call's note may have no text left, and then is no message either.
+        const noteMessageWithout = trailingNoteMessageTokens(optimized, turnAnchorOffset, separateMemoryMessage)
+          - trailingNoteMessageTokens({ ...optimized, retrievedContext: undefined }, turnAnchorOffset, separateMemoryMessage);
         const fitsWithout =
-          overrun > 0 && currentTokens - ragTokens <= (await this.promptBudgetOf({ ...optimized, retrievedContext: undefined }, modelInfo, separateMemoryMessage));
+          overrun > 0 && currentTokens - ragTokens - noteMessageWithout <= (await this.promptBudgetOf({ ...optimized, retrievedContext: undefined }, modelInfo, separateMemoryMessage));
         const target = Math.max(0, Math.floor(
           fitsWithout ? Math.min(budgets.rag - memoryTokens, ragTokens - overrun) : budgets.rag - memoryTokens - overrun,
         ));
@@ -1375,6 +1463,10 @@ export class PromptEngine implements IPromptEngine {
             const noteAfter = await this.estimateTokenCount(hostNoteAsSent(hostNote, optimized, separateMemoryMessage), modelInfo.modelId);
             currentTokens = currentTokens - noteBefore + noteAfter;
           }
+          // A later call's note with no text left is not sent, so its message's overhead comes off the count.
+          currentTokens = currentTokens
+            - trailingNoteMessageTokens({ ...optimized, retrievedContext: retrievedBefore }, turnAnchorOffset, separateMemoryMessage)
+            + trailingNoteMessageTokens(optimized, turnAnchorOffset, separateMemoryMessage);
         }
       }
       otherAfter = ragTokens;
@@ -1522,7 +1614,7 @@ export class PromptEngine implements IPromptEngine {
           sum += await this.estimateTokenCount(block.type === 'thinking' ? block.thinking : block.data, modelId);
         }
       }
-      sum += 5; // Overhead for role, name, etc.
+      sum += PROMPT_MESSAGE_OVERHEAD_TOKENS; // Overhead for role, name, etc.
     }
     return sum;
   }
@@ -1671,10 +1763,33 @@ export class PromptEngine implements IPromptEngine {
   }
 
   private createOpenAIChatTemplate(): PromptTemplateFunction {
-    return async (components, modelInfo, _selectedElements, _config, _estimateTokenCountFn) => {
+    return async (components, modelInfo, _selectedElements, _config, _estimateTokenCountFn) =>
+      this.chatMessagesOf(components, modelInfo, undefined);
+  }
+
+  /**
+   * The messages of the built-in chat template. `constructPrompt` calls it with the turn anchor of a later model call
+   * of a turn ({@link turnAnchorOffsetOf}); the template function, which a host can call through its registered name,
+   * passes none and keeps the rule of every other prompt.
+   *
+   * @param components - The prompt's components, after the budget step.
+   * @param modelInfo - The model the prompt is built for.
+   * @param turnAnchorOffset - On a later call of a turn, how many messages from the end of the history the turn's own
+   *   user message stands: the cognitive memory message goes right before it. Undefined on every other prompt, where
+   *   it goes right before the newest user message.
+   * @returns The chat messages.
+   */
+  private chatMessagesOf(
+    components: Readonly<PromptComponents>,
+    modelInfo: Readonly<ModelTargetInfo>,
+    turnAnchorOffset: number | undefined,
+  ): ChatMessage[] {
       const messages: ChatMessage[] = [];
       // One system message, or the fixed entries and the rest as two when the caller asked for a cache marker.
       messages.push(...systemMessagesOf(components, modelInfo).messages);
+      // Each history message becomes one chat message, in order, so the turn anchor stands this far into `messages`.
+      const anchorInHistory = turnAnchorIndexOf(components.conversationHistory, turnAnchorOffset);
+      const anchorAt = anchorInHistory >= 0 ? messages.length + anchorInHistory : -1;
       if (components.conversationHistory) {
         components.conversationHistory.forEach(msg => {
           let role: ChatMessage['role'] = 'user';
@@ -1741,13 +1856,16 @@ export class PromptEngine implements IPromptEngine {
           messages.push({ role: 'user', content: note });
         }
       }
-      // Prompt-only memory goes immediately before the current user message.
+      // Prompt-only memory goes immediately before the turn's own user message: on a later call of a turn that is
+      // the turn anchor, with the turn's tool calls, results and repair exchange after it; on every other prompt it
+      // is the newest user message.
       if (components.memoryContextText) {
-        const at = messages[messages.length - 1]?.role === 'user' ? messages.length - 1 : messages.length;
+        const at = anchorAt >= 0
+          ? anchorAt
+          : messages[messages.length - 1]?.role === 'user' ? messages.length - 1 : messages.length;
         messages.splice(at, 0, { role: 'user', content: applicationNoteOf(components.memoryContextText) });
       }
       return messages;
-    };
   }
 
   private createAnthropicMessagesTemplate(): PromptTemplateFunction {
