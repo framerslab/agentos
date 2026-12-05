@@ -52,6 +52,9 @@ describe('connectLiveKitDevice', () => {
     expect(FakeAudioStream.opened).toHaveLength(1);
     room.subscribe(room.remoteParticipants.get('agent')!, new FakePublication(undefined), new FakeTrack('TR_AGENT_2'));
     expect(FakeAudioStream.opened).toHaveLength(2);
+    // The track it replaces leaves the speaker first, and what that track left queued there is dropped.
+    await vi.waitFor(() => expect(f.backend.stopPlayback).toHaveBeenCalledOnce());
+    expect(FakeAudioStream.opened[0]!.cancelled).toBe(true);
 
     await device.close();
     expect(FakeAudioStream.opened.every((stream) => stream.cancelled)).toBe(true);
@@ -109,5 +112,14 @@ describe('connectLiveKitDevice', () => {
     releasing();
     await vi.waitFor(() => expect(second).toBe(true));
     expect(room.disconnect).toHaveBeenCalledOnce();
+  });
+
+  it('fails the join and leaves when the microphone is lost while capture starts', async () => {
+    const r = rtcWithRoom(); const f = fakeBackend();
+    f.backend.startCapture.mockImplementationOnce(async (_listener, options) => { options?.onError?.(new Error('device unplugged')); });
+    await expect(connectLiveKitDevice({ url: 'wss://livekit.example.test', token: 'not-a-real-token', backend: f.backend, importer: r.importer, onError: () => {} }))
+      .rejects.toThrow('the microphone failed while the device joined');
+    expect(r.rooms[0]!.disconnect).toHaveBeenCalledOnce();
+    expect(f.backend.release).toHaveBeenCalledOnce();
   });
 });
