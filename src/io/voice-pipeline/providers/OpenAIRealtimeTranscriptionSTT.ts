@@ -56,6 +56,7 @@
 
 import { EventEmitter } from 'node:events';
 import WebSocket from 'ws';
+import { attachStreamingSocket, discardStreamingSocket, type StreamingSocketFactory } from './streamingSocket.js';
 import { readUpgradeRefusal, sessionRefusal } from './openAIRealtimeRefusal.js';
 import { OpenAIKeyPool, type OpenAIKeyPoolOptions } from '../../../core/providers/OpenAIKeyPool.js';
 import type {
@@ -204,6 +205,8 @@ export interface OpenAIRealtimeTranscriptionRollover {
  * `safetyIdentifier` (string) and `prompt` (string).
  */
 export interface OpenAIRealtimeTranscriptionSTTConfig {
+  /** Optional connecting socket factory. It supplies its own upgrade authentication. */
+  socketFactory?: StreamingSocketFactory;
   /** OpenAI API key, or comma-separated keys selected per connection. Sent as a Bearer token on the upgrade. */
   apiKey: string;
   /** Selection strategy for a comma-separated key list. */
@@ -286,6 +289,7 @@ interface SessionSettings {
   model: string;
   url: string;
   headers: Record<string, string>;
+  socketFactory?: StreamingSocketFactory;
   sessionUpdate: Record<string, unknown>;
   clientCommits: boolean;
   /** Audio OpenAI keeps before detected speech; a speech start lies this much before the onset. */
@@ -644,75 +648,71 @@ class TranscriptionConnection {
       }, this.settings.connectTimeoutMs);
       this.abortConnect = fail;
 
-      let ws: WebSocket;
-      try {
-        ws = new WebSocket(this.settings.url, {
-          headers: { ...this.settings.headers, Authorization: `Bearer ${apiKey}` },
+      const attach = (ws: WebSocket) => {
+        if (settled) { discardStreamingSocket(ws); return; }
+        this.ws = ws;
+
+        ws.on('unexpected-response', (_request, response) => {
+          readUpgradeRefusal(response, (status, body) =>
+            `openai realtime transcription ws rejected: HTTP ${status}${body ? ` - ${body.slice(0, 300)}` : ''}`,
+            fail
+          );
         });
-      } catch (err) {
-        fail(toError(err));
-        return;
-      }
-      this.ws = ws;
 
-      ws.on('unexpected-response', (_request, response) => {
-        readUpgradeRefusal(response, (status, body) =>
-          `openai realtime transcription ws rejected: HTTP ${status}${body ? ` - ${body.slice(0, 300)}` : ''}`,
-          fail
-        );
-      });
+        ws.on('open', () => {
+          ws.send(JSON.stringify(this.settings.sessionUpdate));
+        });
 
-      ws.on('open', () => {
-        ws.send(JSON.stringify(this.settings.sessionUpdate));
-      });
-
-      ws.on('message', (data: Buffer | ArrayBuffer | Buffer[] | string) => {
-        const event = parseServerEvent(data);
-        if (!event) return;
-        if (!ready) {
-          // A connect that failed takes nothing more. ws still emits a message it was inflating or
-          // parsing when terminate() ran; a late confirmation would mark the failed connection open,
-          // and its close would then read as a drop and reconnect a session nobody holds.
-          if (settled) return;
-          if (event.type === 'session.updated') {
-            ready = true;
-            settled = true;
-            this.abortConnect = undefined;
-            clearTimeout(timer);
-            this.state = 'open';
-            this.readyAt = Date.now();
-            if (this.ageStartAt === 0) this.ageStartAt = this.readyAt;
-            resolve();
-          } else if (event.type === 'error') {
-            fail(sessionRefusal(
-              `openai realtime transcription session update refused: ${describeServerError(event)}`,
-              event.error
-            ));
+        ws.on('message', (data: Buffer | ArrayBuffer | Buffer[] | string) => {
+          const event = parseServerEvent(data);
+          if (!event) return;
+          if (!ready) {
+            // A connect that failed takes nothing more. ws still emits a message it was inflating or
+            // parsing when terminate() ran; a late confirmation would mark the failed connection open,
+            // and its close would then read as a drop and reconnect a session nobody holds.
+            if (settled) return;
+            if (event.type === 'session.updated') {
+              ready = true;
+              settled = true;
+              this.abortConnect = undefined;
+              clearTimeout(timer);
+              this.state = 'open';
+              this.readyAt = Date.now();
+              if (this.ageStartAt === 0) this.ageStartAt = this.readyAt;
+              resolve();
+            } else if (event.type === 'error') {
+              fail(sessionRefusal(
+                `openai realtime transcription session update refused: ${describeServerError(event)}`,
+                event.error
+              ));
+            }
+            return;
           }
-          return;
-        }
-        this.handlers.onEvent(this, event);
-      });
+          this.handlers.onEvent(this, event);
+        });
 
-      ws.on('error', (err: Error) => {
-        if (!ready) fail(err);
-        else this.lastError = err;
-      });
+        ws.on('error', (err: Error) => {
+          if (!ready) fail(err);
+          else this.lastError = err;
+        });
 
-      ws.on('close', (code: number) => {
-        if (!ready) {
-          fail(new Error(`openai realtime transcription ws closed before the session was ready (${code})`));
-          return;
-        }
-        if (this.state === 'closed') return; // closed by this side
-        this.release();
-        const reason =
-          this.lastError ?? new Error(`openai realtime transcription ws closed unexpectedly (${code})`);
-        this.dropReason = reason;
-        // Confirmed and closed before the session adopted it: its final report goes to the host alone.
-        if (this.index === 0) this.meter.report(0, this.samplesSent / REALTIME_SAMPLE_RATE, true);
-        this.handlers.onDrop(this, reason);
-      });
+        ws.on('close', (code: number) => {
+          if (!ready) {
+            fail(new Error(`openai realtime transcription ws closed before the session was ready (${code})`));
+            return;
+          }
+          if (this.state === 'closed') return; // closed by this side
+          this.release();
+          const reason =
+            this.lastError ?? new Error(`openai realtime transcription ws closed unexpectedly (${code})`);
+          this.dropReason = reason;
+          // Confirmed and closed before the session adopted it: its final report goes to the host alone.
+          if (this.index === 0) this.meter.report(0, this.samplesSent / REALTIME_SAMPLE_RATE, true);
+          this.handlers.onDrop(this, reason);
+        });
+      };
+      attachStreamingSocket(this.settings.url, this.settings.socketFactory, () => new WebSocket(this.settings.url,
+        { headers: { ...this.settings.headers, Authorization: `Bearer ${apiKey}` } }), attach, fail);
     });
   }
 
@@ -1909,6 +1909,7 @@ function resolveSettings(
     model,
     url: buildTranscriptionUrl(config.baseUrl, model),
     headers,
+    socketFactory: config.socketFactory,
     sessionUpdate: buildSessionUpdate({ model, language, prompt, turnDetection }),
     clientCommits: turnDetection === null,
     prefixPaddingMs: turnDetection?.prefixPaddingMs ?? 600,

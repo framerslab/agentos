@@ -28,7 +28,7 @@ export { InMemoryRunStore, InMemoryJobStore, InMemoryTranscriptStore, InMemoryEv
 export { FencedOutbox, MemoryDeliveryFence } from './stores/fenced-outbox.js';
 export type { DeliveryFence } from './stores/fenced-outbox.js';
 export { SqlRunStore, SqlJobStore, SqlTranscriptStore, SqlEventStore, SqlOutbox, SqlDeliveryFence, meetingStoresDdl, meetingStoresUpgradeDdl, meetingStoreTables, MEETING_STORES_DDL, DEFAULT_TABLE_PREFIX } from './stores/sql.js';
-export type { SqlStoreOptions, SqlRunStoreOptions, MeetingStoreTables } from './stores/sql.js';
+export type { SqlStoreOptions, SqlRunStoreOptions, MeetingStoreTables, MeetingSqlDialect } from './stores/sql.js';
 export { connectionRuns, meetingProvenanceDdl } from './stores/provenance.js';
 export { LifecycleSerial } from './LifecycleSerial.js';
 export { MemoryDurableInbox, SqlDurableInbox, durableInboxDdl, type IDurableInbox, type InboxEntry } from './DurableInbox.js';

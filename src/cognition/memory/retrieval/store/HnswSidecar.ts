@@ -85,6 +85,22 @@ export function hnswIndexPath(config: Pick<HnswSidecarConfig, 'sqlitePath' | 'br
   return join(directory, `${databaseFile.replace(/[^A-Za-z0-9._-]/g, '_')}.${digest}.hnsw`);
 }
 
+/**
+ * Removes the index file and label map that {@link hnswIndexPath} names for `config`, when present.
+ *
+ * @returns Whether either file existed.
+ * @throws When a file exists and cannot be removed.
+ * @internal
+ */
+export function removeHnswFiles(config: Pick<HnswSidecarConfig, 'sqlitePath' | 'brainId' | 'tablePrefix'>): boolean {
+  const indexPath = hnswIndexPath(config);
+  const mapPath = `${indexPath}.map.json`;
+  const existed = existsSync(indexPath) || existsSync(mapPath);
+  rmSync(indexPath, { force: true });
+  rmSync(mapPath, { force: true });
+  return existed;
+}
+
 /** Reads the ids in an older directory-wide index, when both cache files exist. */
 export async function legacyHnswIds(sqlitePath: string): Promise<string[]> {
   const index = hnswIndexPath({ sqlitePath });
@@ -264,26 +280,52 @@ export class HnswSidecar {
    * delete only marks a vector in the index, which keeps its numbers until the index is written again. With no
    * vector left the files stay removed.
    *
+   * Pass a function that reads the vectors for a SQL snapshot: the snapshot's generation is read before it, and the
+   * snapshot is cleared only while that generation holds, so an erasure another instance finishes between the read and
+   * the clear sends the rewrite back to read the vectors again, and a vector it deleted is not written back. The
+   * rebuilt index saves only under the generation that clear opened.
+   *
    * Vectors of another dimension than the configured one are left out, as {@link rebuildFromData} leaves them out.
    *
-   * @param data - Every vector the index is to hold.
+   * @param data - Every vector the index is to hold, or a function that reads them.
    * @returns How many vectors the index holds: 0 where `hnswlib-node` is not installed, and then no file is written.
-   * @throws When an index file cannot be removed, or when the rebuilt index did not save.
+   * @throws When an index file cannot be removed, when the snapshot kept changing through five reads, or when the
+   *   rebuilt index did not save.
    */
-  async rewrite(data: { id: string; embedding: number[] }[]): Promise<{ vectors: number }> {
+  async rewrite(
+    data: { id: string; embedding: number[] }[] | (() => Promise<{ id: string; embedding: number[] }[]>),
+  ): Promise<{ vectors: number }> {
     const dim = this._config.dimensions;
-    const filtered = data.filter((item) => item.embedding.length === dim);
+    const read = typeof data === 'function' ? data : async () => data;
+    let vectors: { id: string; embedding: number[] }[] = [];
+    let generation: string | undefined;
     // Keep the initialized delegate if removal fails, so later adds and threshold rebuilds still work. The caller
     // receives the failure and can retry erasure once the file is writable.
     if ('snapshotStorage' in this.storage) {
-      await this.storage.snapshotStorage.clear();
+      const storage = this.storage.snapshotStorage;
+      for (let attempt = 1; ; attempt++) {
+        const observed = await storage.readGeneration();
+        vectors = await read();
+        const opened = await storage.clearFrom(observed);
+        if (opened !== null) {
+          generation = opened;
+          break;
+        }
+        if (attempt === 5) throw new Error('HnswSidecar: the vector snapshot kept changing while it was rewritten');
+      }
     } else {
+      vectors = await read();
       rmSync(this.storage.indexPath, { force: true });
       rmSync(this.storage.mapPath, { force: true });
     }
+    const filtered = vectors.filter((item) => item.embedding.length === dim);
     this._delegate.discard();
     this._delegate = new HnswIndexSidecar();
     await this.init();
+    // What the open loaded is dropped: another instance may have saved since this rewrite's clear, and the index
+    // holds only the vectors this rewrite read.
+    this._delegate.discard();
+    if (generation !== undefined) this._delegate.useSnapshotGeneration(generation);
     if (filtered.length === 0) return { vectors: 0 };
     await this._delegate.rebuildFromData(filtered);
     if (this._delegate.hasUnsavedChanges()) throw new Error('HnswSidecar: the rebuilt vector index did not save');
@@ -354,7 +396,8 @@ export class HnswSidecar {
 
     if (!index || labelToId.size === 0) return [];
 
-    const k = Math.min(topK, labelToId.size);
+    // A removal waiting for a save has left the maps but not yet the graph: ask for enough neighbours past it.
+    const k = this._delegate.searchWidth(topK);
     try {
       const result = index.searchKnn(embedding, k);
       const hits: HnswQueryResult[] = [];
@@ -367,7 +410,7 @@ export class HnswSidecar {
         }
       }
 
-      return hits;
+      return hits.slice(0, topK);
     } catch {
       return [];
     }

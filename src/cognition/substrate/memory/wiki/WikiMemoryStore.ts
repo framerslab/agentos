@@ -17,6 +17,11 @@ import type { WikiPage, WikiPageOrigin, WikiPageStorePort, MetaIndex, IndexResul
 /** The `keyVersion` of a `.meta/index.json` whose pages' chunks are filed under the operator's conversation key. */
 const META_KEY_VERSION = 'c1';
 const MIGRATED_PAGE_ID = 'operator/memory-md';
+/**
+ * The metadata row an import writes first and removes before it commits. On PostgreSQL a second import of the same
+ * agent's wiki waits on that row until the first commits, then reads what the first copied.
+ */
+const IMPORT_LOCK_KEY = 'import-lock';
 
 /** One entry of a folder's listing: its name, and whether it is a folder. `fs.Dirent` has this shape. */
 export interface WikiFolderEntry {
@@ -240,6 +245,7 @@ export class WikiMemoryStore implements WikiPageStorePort {
     await this.stores(adapter);
     await withAdapterTransactionLock(adapter, () => adapter.transaction(async (tx) => {
       const { pages, meta } = await this.openStores(tx);
+      await meta.set(IMPORT_LOCK_KEY, true);
       for (const [id, text] of input) {
         const held = await pages.get<string>(id);
         if (held === text) continue;
@@ -259,14 +265,13 @@ export class WikiMemoryStore implements WikiPageStorePort {
         }
         if (held === undefined) await meta.set('index', importedIndex);
         const watermark = importedIndex.lastCompiledAt;
-        if (watermark !== null) {
-          const heldWatermark = await meta.get<string>('watermark');
-          if (heldWatermark !== undefined && heldWatermark !== watermark) {
-            throw new Error('The destination wiki has a different compile watermark.');
-          }
-          if (heldWatermark === undefined) await meta.set('watermark', watermark);
+        const heldWatermark = await meta.get<string>('watermark');
+        if (heldWatermark !== undefined && heldWatermark !== watermark) {
+          throw new Error('The destination wiki has a different compile watermark.');
         }
+        if (heldWatermark === undefined && watermark !== null) await meta.set('watermark', watermark);
       }
+      await meta.delete(IMPORT_LOCK_KEY);
     }));
   }
 

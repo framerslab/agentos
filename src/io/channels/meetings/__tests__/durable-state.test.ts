@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync } f
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { createPostgresAdapter, type StorageAdapter } from '@framers/sql-storage-adapter';
+import { createPostgresAdapter, resolveStorageAdapter, type StorageAdapter } from '@framers/sql-storage-adapter';
 import { removeDurableJson, writeDurableJson } from '../durableJson.js';
 import { MemoryDurableInbox, SqlDurableInbox, durableInboxDdl, type IDurableInbox } from '../DurableInbox.js';
 import { SqlRunStore, meetingStoreTables, meetingStoresDdl } from '../stores/sql.js';
@@ -71,6 +71,46 @@ describe('durable state files', () => {
 describe('the in-memory durable inbox', () => {
   it('keeps a delivery pending until it is acknowledged and accepts an id once', async () => {
     await keepsDeliveriesUntilAcknowledged(new MemoryDurableInbox<Delivery>());
+  });
+});
+
+describe('the durable inbox on SQLite', () => {
+  it('seals what it keeps, numbers entries in acceptance order and refuses a replay through a second connection', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'agentos-inbox-'));
+    const file = join(dir, 'inbox.sqlite');
+    const box = new SecretBox(Buffer.alloc(32, 1));
+    const first = await resolveStorageAdapter({ filePath: file, priority: ['better-sqlite3'] });
+    try {
+      await first.exec(durableInboxDdl('pv_sqlite', 'sqlite'));
+      const second = await resolveStorageAdapter({ filePath: file, priority: ['better-sqlite3'] });
+      try {
+        await keepsDeliveriesUntilAcknowledged(new SqlDurableInbox<Delivery>(first, 'pv_sqlite', box), () => new SqlDurableInbox<Delivery>(second, 'pv_sqlite', box));
+        const stored = await second.all<{ sequence: unknown; id: string; payload: string | null }>('SELECT sequence, id, payload FROM pv_sqlite_inbox ORDER BY sequence');
+        expect(stored.map((row) => [Number(row.sequence), row.id])).toEqual([[1, 'e1'], [2, 'e2']]);
+        expect(stored[0].payload).toBeNull();
+        expect(stored[1].payload).toMatch(/^v1\.box\./);
+        expect(stored[1].payload).not.toContain('not-a-real-token');
+      } finally {
+        await second.close();
+      }
+    } finally {
+      await first.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+  it('refuses a dialect it does not make', () => {
+    expect(() => durableInboxDdl('pv_sqlite', 'mysql' as never)).toThrow(/"postgres" or "sqlite"/);
+  });
+  it('checks a storage adapter as the meeting stores do and takes a bare statement runner', () => {
+    const box = new SecretBox(Buffer.alloc(32, 1));
+    const statements = { run: async () => ({ changes: 0 }), all: async <T>(): Promise<T[]> => [] };
+    const inProcess = { ...statements, kind: 'sqljs', capabilities: new Set(['transactions', 'persistence', 'json']) };
+    expect(() => new SqlDurableInbox<Delivery>(inProcess, 'pv_sqlite', box)).toThrow(/SqlDurableInbox needs Postgres, or SQLite on a file several processes share/);
+    const otherEngine = { ...statements, kind: 'mysql', capabilities: new Set(['transactions', 'persistence', 'locks', 'concurrent']) };
+    expect(() => new SqlDurableInbox<Delivery>(otherEngine, 'pv_sqlite', box)).toThrow(/"mysql" is neither/);
+    const fileLocked = { ...statements, kind: 'better-sqlite3', capabilities: new Set(['transactions', 'persistence', 'locks']) };
+    expect(() => new SqlDurableInbox<Delivery>(fileLocked, 'pv_sqlite', box)).not.toThrow();
+    expect(() => new SqlDurableInbox<Delivery>(statements, 'pv_sqlite', box)).not.toThrow();
   });
 });
 

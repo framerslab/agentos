@@ -3,7 +3,8 @@
  * @description Factory that creates an `llmCaller` function for any provider.
  *
  * Supports all 16+ AgentOS providers including CLI-based providers
- * (claude-code-cli, gemini-cli) that don't use API keys. Uses the
+ * (claude-code-cli, gemini-cli), which take no apiKey option (claude-code-cli
+ * runs bare mode and reads ANTHROPIC_API_KEY itself). Uses the
  * existing `resolveModelOption → resolveProvider → createProviderManager`
  * chain so all provider-specific logic (auth, subprocess, fallback) is
  * handled transparently.
@@ -49,7 +50,8 @@ export type LlmCallerFn = PlannerConfig['llmCaller'];
  *
  * Works with all provider types:
  * - API providers (openai, anthropic, groq, together, mistral, xai, openrouter)
- * - CLI providers (claude-code-cli, gemini-cli) — no API key needed
+ * - CLI providers (claude-code-cli, gemini-cli) — take no apiKey option; claude-code-cli
+ *   runs bare mode, which reads ANTHROPIC_API_KEY, an apiKeyHelper or cloud credentials
  * - Local providers (ollama) — requires OLLAMA_BASE_URL
  *
  * The returned function has the signature `(system: string, user: string) => Promise<string>`.

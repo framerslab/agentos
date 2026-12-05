@@ -153,6 +153,42 @@ export {
 } from './clientTranscript.js';
 // The text input message's check: a user who types sends text in place of speech.
 export { isClientTextInputMessage, MAX_TEXT_INPUT_LENGTH } from './clientTextInput.js';
+// The client half of the call protocol (agentos.voice.v1), also in the browser entry: in Node it runs with a socket
+// factory (the ws package's) and an audio of the host's own.
+export {
+  VoiceCallClient,
+  VOICE_CALL_CLIENT_PROTOCOL,
+  voiceGenerationKey,
+  type CallSocketLike,
+  type VoiceCallAudio,
+  type VoiceCallAudioChunk,
+  type VoiceCallClientEventMap,
+  type VoiceCallClientOptions,
+  type VoiceCallClientState,
+  type VoiceCallCredential,
+  type VoiceCallReady,
+} from './client/VoiceCallClient.js';
+export { WebAudioCallAudio, type WebAudioCallAudioOptions } from './client/WebAudioCallAudio.js';
+export {
+  PLAYBACK_RECEIPT_TOPIC,
+  isClearedReceipt,
+  isPlaybackReceipt,
+  isVoiceGeneration,
+  type ClearedReceiptMessage,
+  type PlaybackReceiptMessage,
+} from './client/receipts.js';
+export { LinearResampler, floatToPcm16, pcm16ToFloat, resampleBlock } from './client/resample.js';
+// A LiveKit page's helper: the agent's audio attached, the receipt protocol answered when asked for, transcripts sent.
+export {
+  createLiveKitVoiceClient,
+  type LiveKitClientParticipantLike,
+  type LiveKitClientRoomLike,
+  type LiveKitClientTextStreamReaderLike,
+  type LiveKitClientTrackLike,
+  type LiveKitClientTranscriptSource,
+  type LiveKitVoiceClient,
+  type LiveKitVoiceClientOptions,
+} from './client/LiveKitVoiceClient.js';
 // The text a reply has proven spoken: sentence segments with exact offsets, and the acknowledged prefix.
 export { SentenceSegmenter, PlayedTextTracker, boundaryOf } from './ttsTextBoundaries.js';
 export type { TextSegment } from './ttsTextBoundaries.js';
@@ -164,6 +200,11 @@ export { SoftFadeBargeinHandler } from './SoftFadeBargeinHandler.js';
 // Concrete endpoint detector implementations
 export { HeuristicEndpointDetector } from './HeuristicEndpointDetector.js';
 export { AcousticEndpointDetector } from './AcousticEndpointDetector.js';
+export { AdaptiveVadSession } from './AdaptiveVadSession.js';
+export { defaultAudioEndpoint, type DefaultAudioEndpoint } from './defaultAudioEndpoint.js';
+export { scopeStreamingSTT, type ScopedStreamingSTTProvider } from './scopeStreamingSTT.js';
+export { pullStreamingTTS, type PullStreamingTTSProvider, type PullStreamingTTSSession } from './pullStreamingTTS.js';
+export type { StreamingSocketFactory } from './providers/streamingSocket.js';
 
 // WebSocket-based transport implementation
 export { WebSocketStreamTransport } from './WebSocketStreamTransport.js';

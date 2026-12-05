@@ -26,6 +26,15 @@ describe('meetingStoresDdl', () => {
     expect(ddl).toContain("  purged BOOLEAN NOT NULL DEFAULT FALSE,\n  kind TEXT NOT NULL DEFAULT 'event',\n  expires_at BIGINT\n);");
     expect(() => meetingStoresDdl('a'.repeat(39))).toThrow();
   });
+  it('makes the same SQLite schema but for the funding index, which reads the cleanup JSON through json_type', () => {
+    const postgres = meetingStoresDdl('acme_bots');
+    const sqlite = meetingStoresDdl('acme_bots', 'sqlite');
+    expect(sqlite).not.toContain('::jsonb');
+    expect(sqlite).toContain("WHERE funding_cleanup_json IS NOT NULL AND json_type(funding_cleanup_json, '$.complete') = 'false';");
+    expect(sqlite.replace("json_type(funding_cleanup_json, '$.complete') = 'false'", "(funding_cleanup_json::jsonb->>'complete') = 'false'")).toBe(postgres);
+    expect(meetingStoresDdl('acme_bots', 'postgres')).toBe(postgres);
+    expect(() => meetingStoresDdl('acme_bots', 'mysql' as never)).toThrow(/"postgres" or "sqlite"/);
+  });
   it.each(['transactions', 'persistence', 'concurrent'] as const)('refuses every store when the adapter lacks %s', (missing) => {
     const db = {
       kind: 'postgres',
