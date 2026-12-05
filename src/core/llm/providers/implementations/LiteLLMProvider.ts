@@ -174,7 +174,9 @@ export class LiteLLMProvider implements IProvider {
    * available models dynamically. A comma-separated `apiKey` is a key pool,
    * never one bearer token: the listing sends one key at a time, in the
    * order given, and returns the first list a key is answered with. With no
-   * key answered, or no answer, the list is empty.
+   * key answered, or no answer, the list is empty. The listing is a catalog
+   * read outside the key pool: it does not read a key's standing or the
+   * pool's strategy, and records nothing in the pool.
    */
   public async listAvailableModels(
     filter?: { capability?: string },
