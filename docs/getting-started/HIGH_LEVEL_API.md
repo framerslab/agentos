@@ -905,8 +905,9 @@ next opening after `close()` is a new session with a time of its own.
 With history enabled, each `send()` records the exchange, its tool calls and results,
 and any signed thinking the model returns, whether cognitive memory is on or off.
 On both runtimes, a turn that a structured-output validation retry answered
-(`responseSchema` with `maxValidationRetries`) is stored as the user message and
-the final reply. `stream()` records the prompt and final text on the default runtime, and every step
+(`responseSchema` with `maxValidationRetries`) is stored without its invalid reply
+and repair prompt: the default runtime keeps the user message and the final reply,
+and `runtime: 'gmi'` also keeps the tool steps the turn completed. `stream()` records the prompt and final text on the default runtime, and every step
 on `runtime: 'gmi'`, as `send()` does. On `runtime: 'gmi'`, a step whose tool calls
 and results fail pairing validation, such as two tool calls with one id, is left
 out of the history.
@@ -922,7 +923,8 @@ kept, so history can stay above it. `reseed()` replaces the history without
 evicting.
 
 The default runtime replays the stored transcript and checks it against a known
-model context window before the first request. When it does not fit and no
+model context window before the first request. A call that enables OpenRouter's
+`context-compression` plugin counts as fitting. When it does not fit and no
 fallback provider takes the call, `send()` rejects with `ContextWindowExceededError`,
 and `stream()` emits an `error` part carrying it on `fullStream` and resolves
 `finishReason` to `'error'`; `textStream` carries no error part, so read
