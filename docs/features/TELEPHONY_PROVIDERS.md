@@ -152,6 +152,18 @@ A Telnyx call goes through Telnyx's Call Control API, which posts the call's eve
 
 In the legacy profile AgentOS sends no command when a Telnyx call connects. For a conversation, the host starts the media stream after `call.answered` with `streaming_start`. For a notify call, it speaks the message with `TelnyxVoiceProvider.playTts({ providerCallId, text, voice })`, which sends the `speak` command (voice `female` unless one is given, language `en-US`) and does not hang up. `telnyxStreamXml(streamUrl)` returns `<Response><Stream url="…" /></Response>`, and there is no Telnyx notify helper.
 
+### Prompts on a live call
+
+`provider.playTts({ providerCallId, text, voice?, language?, continuationUrl? })` speaks a prompt into a live call with the carrier's own speech, in `language` (BCP-47; the carrier's `en-US` when omitted), and rejects when the carrier refuses the request, in either profile:
+
+| Carrier | Request | After the prompt |
+|---|---|---|
+| Twilio | updates the call with `<Say language="…">` TwiML | The TwiML replaces the call's running TwiML, a `<Connect><Stream>` included. A `<Redirect>` to `continuationUrl` continues the call; without one, a conversation call the provider dialled continues at its answer URL, which starts its stream again, and any other call ends when the TwiML runs out |
+| Telnyx | the `speak` command with `language` | the call goes on |
+| Plivo | the Speak API with `language` | the call goes on |
+
+On a call whose media stream carries the conversation, speak through the voice session instead, so the prompt streams like any other reply.
+
 ---
 
 ## Webhook Configuration
@@ -354,10 +366,11 @@ Carrier streams can supply playback to a voice call profile. Each sequenced chun
 | `defaultCallingCode` | `string` | The country calling code for numbers written without one |
 | `inboundRateLimit`, `maxConcurrentInboundCalls` | `{ calls, windowSeconds }`, `number` | Limits on admitted inbound calls, per manager |
 | `streaming.enabled`, `streaming.wsPath` | `boolean`, `string` | With `streaming.enabled` true, each call is passed a media stream URL: `webhookBaseUrl` with `http` replaced by `ws`, plus `wsPath` (`/voice/media-stream` by default). `wsPath` alone passes none. In the legacy profile no provider sends it; a Telnyx provider constructed with `protocol: 'carrier'` sends it as `stream_url` when dialing and when `answerInboundCall` answers an inbound call |
+| `maxDurationSeconds` | `number` | The longest a call may last, counted from its answer (`answeredAt` on the record). A call still up at the limit ends in the `timeout` state, emits `call:ended` and its carrier is asked to hang up; a stored call read by another manager keeps the time it has left. Unset, calls have no limit |
 | `eventHandling` | `'legacy' \| 'carrier'` | `'carrier'` makes `processWebhook()` and `processNormalizedEvent()` apply each event through the carrier transitions in process, with no restart durability (see [Callback identity and persistence](#callback-identity-and-persistence)); omitted or `'legacy'` keeps the original handling. `processWebhookDurable()` uses the carrier transitions whatever this field says |
 | `tts.voice` | `string` | The voice a carrier-profile Telnyx provider speaks a notify call's message with; Twilio and Plivo do not send it |
 
-`tts.provider`, `tts.speed`, `tts.options`, `stt` and `maxDurationSeconds` are part of the type and are not read.
+`tts.provider`, `tts.speed`, `tts.options` and `stt` are part of the type and are not read.
 
 ---
 
