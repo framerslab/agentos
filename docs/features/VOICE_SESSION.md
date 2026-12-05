@@ -79,6 +79,18 @@ const session = await createVoiceSession({ agent, transport: { kind: 'device', w
 - The detection opens a user turn (`startUserTurn()`), and the frames that follow reach the session.
 - Once the agent's reply has played, the transport waits for the word again; `NodeAudioDeviceTransport.armWake()` re-arms it by hand.
 
+A program can also join a LiveKit room as the user, to talk to an agent running there (a LiveKit Agents job, or a session with `{ kind: 'livekit' }`):
+
+```ts
+import { connectLiveKitDevice, loadNodeAudioBackend } from '@framers/agentos/io/voice/node';
+
+const device = await connectLiveKitDevice({ url, token, backend: await loadNodeAudioBackend(), agentIdentity: 'agent' });
+// ...
+await device.close();
+```
+
+`connectLiveKitDevice` loads `@livekit/rtc-node` and connects with automatic subscription. It publishes the microphone as the participant's audio track at 16 kHz, captured frame by frame in order. It plays the agent's audio tracks on the speaker, those already subscribed and those subscribed later: every remote audio track, or only `agentIdentity`'s when given. `close()` ends the track readers, frees the devices, closes the published source and leaves the room. A refused connection does the same before it rejects.
+
 ## Provider and turn options
 
 | Setting | Behavior |
