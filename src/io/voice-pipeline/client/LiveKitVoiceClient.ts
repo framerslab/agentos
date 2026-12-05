@@ -78,8 +78,8 @@ export interface LiveKitClientTranscriptSource {
 /** Options of {@link createLiveKitVoiceClient}. */
 export interface LiveKitVoiceClientOptions {
   /**
-   * The agent's identity. Unset, the remote participant whose `isAgent` is true, else the participant whose stream on
-   * the topic came last.
+   * The agent's identity. Unset, the remote participant whose `isAgent` is true. Only the agent's streams on the topic
+   * are read, and receipts and transcripts go to it alone: while no agent is known, nothing is read or sent.
    */
   agentIdentity?: string;
   /**
@@ -131,7 +131,8 @@ export function createLiveKitVoiceClient(room: LiveKitClientRoomLike, options: L
   const leaveTracks = options.element === false;
   const givenElement: HTMLMediaElement | undefined = options.element === false ? undefined : options.element;
   let closed = false;
-  let lastSender: string | undefined;
+  /** The generations cleared, so an announcement read after its clear, or a receipt due after it, is never answered. */
+  const clearedKeys: string[] = [];
   /** When the last announced chunk ends on the playout clock, in `performance.now()` milliseconds. */
   let clockEnd = 0;
   const owed = new Set<OwedReceipt>();
@@ -143,7 +144,7 @@ export function createLiveKitVoiceClient(room: LiveKitClientRoomLike, options: L
   const agent = (): string | undefined => {
     if (options.agentIdentity) return options.agentIdentity;
     for (const participant of room.remoteParticipants.values()) if (participant.isAgent) return participant.identity;
-    return lastSender;
+    return undefined;
   };
   const send = (value: object): void => {
     const to = agent();
@@ -152,7 +153,7 @@ export function createLiveKitVoiceClient(room: LiveKitClientRoomLike, options: L
   };
   const isAgentParticipant = (participant: LiveKitClientParticipantLike): boolean => {
     const known = agent();
-    return known !== undefined ? participant.identity === known : participant.isAgent === true;
+    return known !== undefined && participant.identity === known;
   };
 
   const attach = (track: LiveKitClientTrackLike, participant: LiveKitClientParticipantLike): void => {
@@ -175,9 +176,11 @@ export function createLiveKitVoiceClient(room: LiveKitClientRoomLike, options: L
     if (!isVoiceGeneration(generation) || !isCount(sequence) || !isCount(samples) || !isCount(sampleRate)) { fail(new Error('LiveKitVoiceClient: a malformed audio announcement')); return; }
     const receipt: PlaybackReceiptMessage = { type: 'playback', generation: { ...generation }, sequence, playedSamples: samples, sampleRate };
     if (!isPlaybackReceipt(receipt)) return;
+    const key = voiceGenerationKey(generation);
+    if (clearedKeys.includes(key)) return;
     const start = Math.max(now(), clockEnd);
     clockEnd = start + (samples * 1000) / sampleRate;
-    const entry: OwedReceipt = { key: voiceGenerationKey(generation), timer: setTimeout(() => { owed.delete(entry); send(receipt); }, Math.max(0, clockEnd + delayMs - now())) };
+    const entry: OwedReceipt = { key, timer: setTimeout(() => { owed.delete(entry); if (!clearedKeys.includes(key)) send(receipt); }, Math.max(0, clockEnd + delayMs - now())) };
     owed.add(entry);
   };
 
@@ -186,6 +189,7 @@ export function createLiveKitVoiceClient(room: LiveKitClientRoomLike, options: L
     const { generation, clearId } = value;
     if (!isVoiceGeneration(generation) || !isCount(clearId)) { fail(new Error('LiveKitVoiceClient: a malformed clear')); return; }
     const key = voiceGenerationKey(generation);
+    if (!clearedKeys.includes(key)) { clearedKeys.push(key); if (clearedKeys.length > 16) clearedKeys.shift(); }
     for (const entry of [...owed]) if (entry.key === key) { clearTimeout(entry.timer); owed.delete(entry); }
     if (owed.size === 0) clockEnd = 0;
     const answer: ClearedReceiptMessage = { type: 'cleared', generation: { ...(generation as VoiceGeneration) }, clearId };
@@ -194,13 +198,13 @@ export function createLiveKitVoiceClient(room: LiveKitClientRoomLike, options: L
 
   const onText = (reader: LiveKitClientTextStreamReaderLike, participant: { identity: string }): void => {
     if (closed) return;
-    if (options.agentIdentity && participant.identity !== options.agentIdentity) return;
+    // Only the agent's streams are read: another participant's could forge the agent's messages.
+    if (participant.identity !== agent()) return;
     reader.readAll().then((text) => {
       if (closed) return;
       let value: unknown;
       try { value = JSON.parse(text); } catch { fail(new Error('LiveKitVoiceClient: a message on the topic that is not JSON')); return; }
       if (typeof value !== 'object' || value === null || Array.isArray(value)) { fail(new Error('LiveKitVoiceClient: a message on the topic that is not an object')); return; }
-      lastSender = participant.identity;
       const message = value as Record<string, unknown>;
       if (message.type === 'audio') announced(message);
       else if (message.type === 'clear') cleared(message);
