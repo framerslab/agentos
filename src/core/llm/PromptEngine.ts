@@ -297,30 +297,47 @@ function turnAnchorIndexOf(history: readonly Message[] | undefined, turnAnchorOf
 }
 
 /**
- * The message overhead of the note of a later model call of a turn, where that note is a user message of its own.
- * On such a call the note (the host's note and the other retrieved text; the memory message has a seat of its own)
- * goes in front of the newest message when that is a user's (a repair prompt, a contextual element's user text), and
- * is otherwise a message of its own after the tool results, which no other count holds. A note the budget step left
- * no text for is not sent, so the count is taken again after that step.
+ * The blank line (`\n\n`, two characters) that a provider taking the user message as one string puts between the note
+ * and the text the note rides in front of ({@link withApplicationNote}): one token by the estimate, at any rate of
+ * characters a token.
+ */
+const NOTE_JOIN_TOKENS = 1;
+
+/**
+ * What a later model call of a turn sends that no part's own count holds:
+ * - a contextual element's user text (`userInput` on such a call) is a user message of its own after the tool
+ *   results, so one message's overhead;
+ * - the note (the host's note and the other retrieved text; the memory message has a seat of its own) goes in front
+ *   of the newest message when that is a user's (the element's text, a repair prompt). On a provider that takes the
+ *   user message as one string the two are joined with a blank line ({@link NOTE_JOIN_TOKENS}); a provider that takes
+ *   text parts sends the note as a part of its own. Otherwise the note is a user message of its own after the tool
+ *   results, so one message's overhead.
+ * A note the budget step left no text for is not sent, so the count is taken again after that step.
  *
  * @param components - The prompt's components, with the contextual elements applied: before the budget step, or as
  *   it has reduced them.
  * @param turnAnchorOffset - The turn anchor ({@link turnAnchorOffsetOf}); undefined on every other prompt.
  * @param separateMemoryMessage - Whether the memory block is sent in a message of its own; where it is not, the block
  *   is part of the note's text.
- * @returns The overhead; 0 where the prompt is no later call, sends no note, or attaches it to a user message.
+ * @param takesParts - Whether the target provider's adapter sends each text part of a user message on as a part of
+ *   its own ({@link USER_TEXT_PART_PROVIDERS}).
+ * @returns The tokens; 0 where the prompt is no later call, or sends neither an element's text nor a note.
  */
-function trailingNoteMessageTokens(
+function laterCallMessageTokens(
   components: Readonly<PromptComponents>,
   turnAnchorOffset: number | undefined,
   separateMemoryMessage: boolean,
+  takesParts: boolean,
 ): number {
   if (turnAnchorOffset === undefined) return 0;
+  // The turn anchor is read before the contextual elements run, so `userInput` here is an element's text.
+  const elementMessage = components.userInput ? PROMPT_MESSAGE_OVERHEAD_TOKENS : 0;
   const blockInNote = !separateMemoryMessage && Boolean(components.memoryContextText);
-  if (!hostNoteOf(components) && !blockInNote && !retrievedContextAsText(components.retrievedContext)) return 0;
-  if (components.userInput) return 0;
+  if (!hostNoteOf(components) && !blockInNote && !retrievedContextAsText(components.retrievedContext)) return elementMessage;
   const history = components.conversationHistory ?? [];
-  return history[history.length - 1]?.role === MessageRole.USER ? 0 : PROMPT_MESSAGE_OVERHEAD_TOKENS;
+  const ridesUserMessage = Boolean(components.userInput) || history[history.length - 1]?.role === MessageRole.USER;
+  if (!ridesUserMessage) return elementMessage + PROMPT_MESSAGE_OVERHEAD_TOKENS;
+  return elementMessage + (takesParts ? 0 : NOTE_JOIN_TOKENS);
 }
 
 /**
@@ -805,8 +822,8 @@ export class PromptEngine implements IPromptEngine {
       partsTokens +
       (await this.estimateTokenCount(noteText, modelTargetInfo.modelId)) +
       memoryWrapperTokens +
-      // On a later call of a turn, a note sent as a user message of its own after the tool results.
-      trailingNoteMessageTokens(withBlock, turnAnchorOffset, separateMemoryMessage) +
+      // On a later call of a turn, an element's user text after the tool results and the note's seat.
+      laterCallMessageTokens(withBlock, turnAnchorOffset, separateMemoryMessage, USER_TEXT_PART_PROVIDERS.has(modelTargetInfo.providerId)) +
       reservedTokensOf(components)
     );
   }
@@ -1301,8 +1318,9 @@ export class PromptEngine implements IPromptEngine {
     const promptBudget = await this.promptBudgetOf(optimized, modelInfo, separateMemoryMessage);
     const sendsThinking = this.thinkingSentFor(optimized.conversationHistory, modelInfo);
     const sendsToolCalls = this.toolCallsAsSent(templateName ?? modelInfo.promptFormatType ?? this.config.defaultTemplateName, modelInfo);
+    const takesParts = USER_TEXT_PART_PROVIDERS.has(modelInfo.providerId);
     let currentTokens = (await this.calculateTotalTokens(optimized, modelInfo.modelId, sendsThinking, sendsToolCalls, separateMemoryMessage))
-      + trailingNoteMessageTokens(optimized, turnAnchorOffset, separateMemoryMessage);
+      + laterCallMessageTokens(optimized, turnAnchorOffset, separateMemoryMessage, takesParts);
     modifications.details!.originalEstimatedTokenCount = currentTokens;
 
     const budgets = {
@@ -1410,8 +1428,8 @@ export class PromptEngine implements IPromptEngine {
         // the prompt fit, and the share less the overrun alone applies.
         const overrun = Math.max(0, currentTokens - promptBudget);
         // Without the other context a later call's note may have no text left, and then is no message either.
-        const noteMessageWithout = trailingNoteMessageTokens(optimized, turnAnchorOffset, separateMemoryMessage)
-          - trailingNoteMessageTokens({ ...optimized, retrievedContext: undefined }, turnAnchorOffset, separateMemoryMessage);
+        const noteMessageWithout = laterCallMessageTokens(optimized, turnAnchorOffset, separateMemoryMessage, takesParts)
+          - laterCallMessageTokens({ ...optimized, retrievedContext: undefined }, turnAnchorOffset, separateMemoryMessage, takesParts);
         const fitsWithout =
           overrun > 0 && currentTokens - ragTokens - noteMessageWithout <= (await this.promptBudgetOf({ ...optimized, retrievedContext: undefined }, modelInfo, separateMemoryMessage));
         const target = Math.max(0, Math.floor(
@@ -1465,8 +1483,8 @@ export class PromptEngine implements IPromptEngine {
           }
           // A later call's note with no text left is not sent, so its message's overhead comes off the count.
           currentTokens = currentTokens
-            - trailingNoteMessageTokens({ ...optimized, retrievedContext: retrievedBefore }, turnAnchorOffset, separateMemoryMessage)
-            + trailingNoteMessageTokens(optimized, turnAnchorOffset, separateMemoryMessage);
+            - laterCallMessageTokens({ ...optimized, retrievedContext: retrievedBefore }, turnAnchorOffset, separateMemoryMessage, takesParts)
+            + laterCallMessageTokens(optimized, turnAnchorOffset, separateMemoryMessage, takesParts);
         }
       }
       otherAfter = ragTokens;

@@ -438,6 +438,34 @@ describe('PromptEngine memory message on a later model call of a turn', () => {
     expect((await count({ ...repairParts, applicationNote: HOST_NOTE })) - (await count(repairParts))).toBe(noteTokens);
   });
 
+  it("counts what a contextual element's user text adds on a later call: its own message, and the blank line that joins the note to it on a provider that takes one string", async () => {
+    const augmentation = 'Answer in one sentence.';
+    const context = {
+      ...baseExecutionContext,
+      activePersona: {
+        ...(baseExecutionContext.activePersona as object),
+        contextualPromptElements: [{ id: 'one-sentence', type: ContextualElementType.USER_PROMPT_AUGMENTATION, content: augmentation, criteria: {} }],
+      },
+    } as never as PromptExecutionContext;
+    const on = (providerId: string): ModelTargetInfo => ({ ...SMALL, providerId });
+    const fixedOn = (components: Record<string, unknown>, model: ModelTargetInfo, ctx: PromptExecutionContext) =>
+      engine.estimateFixedPromptTokens(components as never, model, ctx);
+    const { memoryContextText: _block, ...laterParts } = later;
+    const elementTokens = await engine.estimateTokenCount(augmentation, SMALL.modelId);
+    // The element's text is a user message of its own after the tool result: its text and one message's overhead.
+    expect((await fixedOn(laterParts, on('openai'), context)) - (await fixedOn(laterParts, on('openai'), baseExecutionContext))).toBe(elementTokens + 5);
+    // A host note rides that message. On a provider that takes one string the two are joined with a blank line, which
+    // is one token more than on a provider that sends the note as a text part of its own.
+    const withNote = { ...laterParts, applicationNote: HOST_NOTE };
+    expect((await fixedOn(withNote, on('ollama'), context)) - (await fixedOn(withNote, on('openai'), context))).toBe(1);
+    const sent = await build({ ...withNote, memoryContextText: MEMORY }, on('ollama'), context);
+    expect(rolesOf(sent)).toEqual(['system', 'user', 'user', 'assistant', 'tool', 'user']);
+    expect(messagesOf(sent)[5].content).toBe(`${APPLICATION_NOTE_FRAME}\n${HOST_NOTE}\n\n${augmentation}`);
+    // The same blank line in front of a repair prompt.
+    const repairParts = { ...laterParts, applicationNote: HOST_NOTE, conversationHistory: [{ role: 'user', content: QUESTION }, { role: 'assistant', content: 'At some point.' }, { role: 'user', content: 'Answer with a time.' }] };
+    expect((await fixedOn(repairParts, on('ollama'), baseExecutionContext)) - (await fixedOn(repairParts, on('openai'), baseExecutionContext))).toBe(1);
+  });
+
   it('a block sized to what the fixed parts leave fits the built prompt, host note included, and a larger one does not', async () => {
     // About 3,000 tokens of tool result on the 4,000-token model, and a host note that is a message of its own.
     const bigRound = [toolRound[0], { ...toolRound[1], content: 'Timetable row. '.repeat(760) }];
