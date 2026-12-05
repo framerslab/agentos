@@ -103,6 +103,21 @@ describe('maxDurationSeconds', () => {
     }
   });
 
+  it("ignores a repeated answered status, as Twilio's answer URL sends after a prompt's redirect", async () => {
+    const { manager, types, event } = managerWith({ maxDurationSeconds: 300 });
+    try {
+      const call = await manager.initiateCall({ toNumber: '+15550000002', fromNumber: '+15550000001' });
+      event('call-answered');
+      manager.speakText(call.callId, 'One moment');
+      await vi.advanceTimersByTimeAsync(10_000);
+      event('call-answered');
+      expect(types.filter((type) => type === 'call:answered')).toHaveLength(1);
+      expect(manager.getCall(call.callId)).toMatchObject({ state: 'speaking', answeredAt: START });
+    } finally {
+      manager.dispose();
+    }
+  });
+
   it('applies a custom limit, and none when maxDurationSeconds is unset', async () => {
     const limited = managerWith({ maxDurationSeconds: 60 });
     const unlimited = managerWith({});

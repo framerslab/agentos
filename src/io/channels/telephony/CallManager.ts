@@ -591,7 +591,9 @@ export class CallManager {
         const before = call.state;
         this.transitionState(call, 'answered');
         const answeredNow = before !== 'answered' && call.state === 'answered';
-        if (answeredNow) call.answeredAt = Date.now();
+        // A repeated answered status (Twilio's answer URL requested again after a prompt's redirect) changes nothing.
+        if (!answeredNow) break;
+        call.answeredAt = Date.now();
         this.emit({ type: 'call:answered', callId: call.callId, call });
         // Auto-transition to active then listening for conversation mode
         if (call.mode === 'conversation') {
@@ -600,7 +602,7 @@ export class CallManager {
           this.transitionState(call, 'listening');
           this.emit({ type: 'call:listening', callId: call.callId, call });
         }
-        if (answeredNow) this.setUpAnsweredCall(call);
+        this.setUpAnsweredCall(call);
         break;
       }
 

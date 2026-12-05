@@ -158,7 +158,7 @@ In the legacy profile AgentOS sends no command when a Telnyx call connects. For 
 
 | Carrier | Request | After the prompt |
 |---|---|---|
-| Twilio | updates the call with `<Say language="…">` TwiML | The TwiML replaces the call's running TwiML, a `<Connect><Stream>` included. A `<Redirect>` to `continuationUrl` continues the call; without one, a conversation call the provider dialled continues at its answer URL, which starts its stream again, and any other call ends when the TwiML runs out |
+| Twilio | updates the call with `<Say language="…">` TwiML | The TwiML replaces the call's running TwiML, a `<Connect><Stream>` included. A `<Redirect>` to `continuationUrl` continues the call; without one, a conversation call the provider dialled continues at its answer URL, which starts its stream again, and any other call (an inbound call included: pass the route's answer URL) ends when the TwiML runs out. The answered status Twilio sends with that request changes nothing on a call already answered |
 | Telnyx | the `speak` command with `language` | the call goes on |
 | Plivo | the Speak API with `language` | the call goes on |
 
