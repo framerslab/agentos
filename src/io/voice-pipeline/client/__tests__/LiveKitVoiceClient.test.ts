@@ -246,4 +246,56 @@ describe('createLiveKitVoiceClient trust and fences', () => {
     await vi.waitFor(() => expect(page.messages().filter((message) => message.type === 'playback')).toHaveLength(1));
     voice.close();
   });
+
+  it('sends one message at a time and only the newest interim line of a burst', async () => {
+    const page = new PageRoom();
+    page.remoteParticipants.set('agent', { identity: 'agent', isAgent: true });
+    const send = page.localParticipant.sendText;
+    let inFlight = 0; let most = 0;
+    page.localParticipant.sendText = async (text, options) => {
+      inFlight += 1; most = Math.max(most, inFlight);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      inFlight -= 1;
+      return send(text, options);
+    };
+    const stt = new EventEmitter();
+    const voice = createLiveKitVoiceClient(page, { element: false, transcripts: stt as never });
+    const line = (text: string, isFinal: boolean): TranscriptEvent => ({ text, confidence: 1, words: [], isFinal, itemId: 'line-1' });
+    for (const text of ['b', 'bo', 'boo', 'book', 'book a']) stt.emit('transcript', line(text, false));
+    stt.emit('transcript', line('book a table', true));
+    await vi.waitFor(() => expect(page.sent).toHaveLength(3));
+    expect(page.messages().map((message) => [message.text, message.isFinal])).toEqual([['b', false], ['book a', false], ['book a table', true]]);
+    expect(most).toBe(1);
+    voice.close();
+  });
+
+  it("reports a transcript too long for the agent's transport instead of sending it", async () => {
+    const page = new PageRoom();
+    page.remoteParticipants.set('agent', { identity: 'agent', isAgent: true });
+    const errors: string[] = [];
+    const stt = new EventEmitter();
+    const voice = createLiveKitVoiceClient(page, { element: false, transcripts: stt as never, onError: (error) => errors.push(error.message) });
+    stt.emit('transcript', { text: '\u4f60'.repeat(1500), confidence: 1, words: [], isFinal: true, itemId: 'line-1' });
+    stt.emit('transcript', { text: 'short', confidence: 1, words: [], isFinal: true, itemId: 'line-2' });
+    await vi.waitFor(() => expect(page.sent).toHaveLength(1));
+    expect(page.messages()[0]).toMatchObject({ text: 'short', itemId: 'line-2' });
+    expect(errors).toEqual([expect.stringContaining('too long')]);
+    voice.close();
+  });
+
+  it('keeps the fence of an early cleared generation through many later clears', async () => {
+    const page = new PageRoom();
+    page.remoteParticipants.set('agent', { identity: 'agent', isAgent: true });
+    const voice = createLiveKitVoiceClient(page, { element: false });
+    let finishRead!: (text: string) => void;
+    page.handlers.get('agentos.voice')!({ readAll: () => new Promise<string>((resolve) => { finishRead = resolve; }) }, { identity: 'agent' });
+    for (let inference = 1; inference <= 17; inference += 1) {
+      page.receive('agentos.voice', JSON.stringify({ type: 'clear', generation: { ...generation, inferenceGeneration: inference }, clearId: inference }), 'agent');
+    }
+    await vi.waitFor(() => expect(page.messages().filter((message) => message.type === 'cleared')).toHaveLength(17));
+    finishRead(announcement);
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    expect(page.messages().filter((message) => message.type === 'playback')).toEqual([]);
+    voice.close();
+  });
 });
