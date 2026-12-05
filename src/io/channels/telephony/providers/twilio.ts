@@ -35,7 +35,7 @@
  *
  * | Twilio `CallStatus` | Normalised `kind`    |
  * |---------------------|----------------------|
- * | `ringing`           | `call-ringing`       |
+ * | `ringing`           | `call-ringing`, or `call-incoming` with `Direction=inbound` |
  * | `in-progress`       | `call-answered`      |
  * | `completed`         | `call-completed`     |
  * | `failed`            | `call-failed`        |
@@ -56,6 +56,7 @@ import type {
   InitiateCallInput,
   InitiateCallResult,
   HangupCallInput,
+  AnswerCallInput,
   PlayTtsInput,
 } from '../IVoiceCallProvider.js';
 
@@ -69,6 +70,7 @@ import type {
 import { stableCarrierEvents, callbackOccurrence } from '../CarrierEventIdentity.js';
 import { isGatherCallback, normalizeGatherInput } from '../gatherResult.js';
 import { escapeXml } from '../telephony-audio.js';
+import { twilioConversationTwiml, twilioRejectTwiml } from '../twiml.js';
 
 // ============================================================================
 // Config
@@ -112,7 +114,7 @@ function signaturesMatch(expected: string, received: string): boolean {
 }
 
 /** The form fields that decide which call event a webhook produces and, in carrier mode, its occurrence. */
-const TWILIO_EVENT_FIELDS = ['CallSid', 'CallStatus', 'Digits', 'SpeechResult', 'Confidence', 'SequenceNumber', 'Timestamp'];
+const TWILIO_EVENT_FIELDS = ['CallSid', 'CallStatus', 'Digits', 'SpeechResult', 'Confidence', 'SequenceNumber', 'Timestamp', 'Direction', 'From', 'To'];
 
 /**
  * A form field's value when it has exactly one. The signed string sorts a
@@ -292,7 +294,10 @@ export class TwilioVoiceProvider implements IVoiceCallProvider {
    *
    * Twilio sends webhooks with a form-encoded body containing `CallSid`,
    * `CallStatus` and the `Digits` or `SpeechResult` from a gather. A
-   * single gathered key also produces a separate `call-dtmf`.
+   * single gathered key also produces a separate `call-dtmf`. The voice
+   * request for a call coming in to the host's number (`Direction=inbound`,
+   * `CallStatus=ringing`, no gathered input) produces `call-incoming` with the
+   * request's `From` and `To` instead of `call-ringing`.
    *
    * In carrier mode a request other than POST yields no events (Twilio signs
    * a GET by its URL alone, so a body there carries nothing Twilio signed),
@@ -323,9 +328,14 @@ export class TwilioVoiceProvider implements IVoiceCallProvider {
     });
 
     // Map Twilio CallStatus values to normalized event kinds.
+    const gathered = Boolean(callSid) && (digits !== undefined || speech !== undefined || isGatherCallback(ctx.url));
     switch (callStatus) {
       case 'ringing':
-        events.push({ ...base(), kind: 'call-ringing' });
+        if (singleTwilioField(params, 'Direction') === 'inbound' && !gathered) {
+          events.push({ ...base(), kind: 'call-incoming', direction: 'inbound', from: singleTwilioField(params, 'From') ?? '', to: singleTwilioField(params, 'To') ?? '' });
+        } else {
+          events.push({ ...base(), kind: 'call-ringing' });
+        }
         break;
       case 'in-progress':
         events.push({ ...base(), kind: 'call-answered' });
@@ -353,7 +363,7 @@ export class TwilioVoiceProvider implements IVoiceCallProvider {
         break;
     }
 
-    if (callSid && (digits !== undefined || speech !== undefined || isGatherCallback(ctx.url))) {
+    if (gathered) {
       const result = normalizeGatherInput(digits, speech, singleTwilioField(params, 'Confidence'));
       if (result.digits?.length === 1) events.push({ ...base(), kind: 'call-dtmf', digit: result.digits });
       events.push({ ...base(), kind: 'call-gather-result', ...result });
@@ -433,6 +443,25 @@ export class TwilioVoiceProvider implements IVoiceCallProvider {
       body: 'Status=completed',
     });
     if (!response.ok) throw new Error(`Twilio hangup failed: ${response.status}`);
+  }
+
+  /**
+   * The TwiML an answer route returns to admit an inbound call: `<Connect><Stream>` to the media stream URL, with the
+   * stream token as a custom parameter in the carrier profile and in the URL's query in the legacy profile. Without a
+   * media stream URL there is nothing to connect, and the host writes its own TwiML.
+   *
+   * @param input - The admitted call and its media stream URL.
+   * @returns The TwiML, or `undefined` without a media stream URL.
+   * @throws In the carrier profile, when the URL is not `wss:` or carries a query.
+   */
+  inboundAnswerXml(input: AnswerCallInput): string | undefined {
+    if (!input.mediaStreamUrl) return undefined;
+    return twilioConversationTwiml(input.mediaStreamUrl, input.mediaStreamToken, { protocol: this.config.protocol === 'carrier' ? 'carrier' : 'legacy' });
+  }
+
+  /** The TwiML an answer route returns to refuse an inbound call: `<Reject/>`. */
+  inboundRejectXml(): string {
+    return twilioRejectTwiml();
   }
 
   /** Speaks text using escaped TwiML; raw interpolation is an explicit compatibility option. */

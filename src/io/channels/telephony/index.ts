@@ -12,6 +12,7 @@ export type {
   HangupCallInput,
   CallAnsweredInput,
   AnswerCallInput,
+  RejectCallInput,
   PlayTtsInput,
   StartListeningInput,
   StopListeningInput,
@@ -21,7 +22,14 @@ export type {
   CallManagerEventType,
   CallManagerEvent,
   CallManagerEventHandler,
+  WebhookProcessResult,
+  DurableWebhookResult,
 } from './CallManager.js';
+
+// ── Inbound admission ─────────────────────────────────────────────────────────
+export { evaluateInboundPolicy, admitSipParticipant, normalizePhoneNumber } from './inbound.js';
+export type { InboundPolicyDecision } from './inbound.js';
+export { InMemoryPairingStore, SqlPairingStore, pairingStoreDdl } from './PairingStore.js';
 export {
   convertPcmToMulaw8k,
   convertMulawToPcm16,
@@ -48,7 +56,9 @@ export { PlivoVoiceProvider } from './providers/plivo.js';
 export {
   twilioConversationTwiml,
   twilioNotifyTwiml,
+  twilioRejectTwiml,
   telnyxStreamXml,
   plivoStreamXml,
   plivoNotifyXml,
+  plivoRejectXml,
 } from './twiml.js';
