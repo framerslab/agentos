@@ -161,7 +161,7 @@ export {
   type ClearedReceiptMessage,
   type PlaybackReceiptMessage,
 } from './client/receipts.js';
-export { LinearResampler, floatToPcm16, pcm16ToFloat } from './client/resample.js';
+export { LinearResampler, floatToPcm16, pcm16ToFloat, resampleBlock } from './client/resample.js';
 // A LiveKit page's helper: the agent's audio attached, the receipt protocol answered when asked for, transcripts sent.
 export {
   createLiveKitVoiceClient,
