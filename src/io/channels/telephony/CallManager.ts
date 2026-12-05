@@ -1273,6 +1273,8 @@ export class CallManager {
     const decision: InboundDecision = { accept: true, reason: admission?.reason ?? 'admitted', callId: call.callId };
     if (admission?.pairing === 'required') decision.pairing = 'required';
     if (!admission || call.direction !== 'inbound' || !call.providerCallId) return decision;
+    // An ended call gets no stream: a late redelivery of its inbound webhook is answered with nothing.
+    if (TERMINAL_CALL_STATES.has(call.state)) return decision;
     const input: AnswerCallInput = { callId: call.callId, providerCallId: call.providerCallId, mediaStreamUrl: this.mediaStreamUrl(), mediaStreamToken: call.callId };
     const answerXml = provider.inboundAnswerXml?.(input);
     if (answerXml !== undefined) decision.answerXml = answerXml;
@@ -1318,6 +1320,11 @@ export class CallManager {
       this.inboundHistory.set(caller, recent);
       if (this.inboundHistory.size > INBOUND_HISTORY_BOUND) {
         for (const [key, times] of this.inboundHistory) if (!times.some((at) => now - at < windowMs)) this.inboundHistory.delete(key);
+        // Still over the bound with every caller inside the window: the callers seen longest ago go first.
+        for (const key of this.inboundHistory.keys()) {
+          if (this.inboundHistory.size <= INBOUND_HISTORY_BOUND) break;
+          if (key !== caller) this.inboundHistory.delete(key);
+        }
       }
     }
     this.reservedInbound += 1;
