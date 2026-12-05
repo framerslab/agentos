@@ -103,6 +103,12 @@ export interface AnswerCallInput {
   mediaStreamToken?: string;
 }
 
+/** An inbound call to refuse, as {@link IVoiceCallProvider.rejectCall} receives it. */
+export interface RejectCallInput {
+  /** Provider-assigned call ID of the inbound call. */
+  providerCallId: string;
+}
+
 /** Parameters for starting STT listening on a call. */
 export interface StartListeningInput {
   /** Provider-assigned call ID. */
@@ -204,6 +210,22 @@ export interface IVoiceCallProvider {
    * the host's answer XML answers their calls.
    */
   answerCall?(input: AnswerCallInput): Promise<void>;
+
+  /**
+   * The document an XML carrier's answer route returns to admit an inbound call (Twilio TwiML, Plivo XML): the media
+   * stream for `input.mediaStreamUrl`, or `undefined` when there is none and the host writes its own document.
+   * `CallManager` puts it in the inbound decision.
+   */
+  inboundAnswerXml?(input: AnswerCallInput): string | undefined;
+
+  /** The document an XML carrier's answer route returns to refuse an inbound call. */
+  inboundRejectXml?(): string;
+
+  /**
+   * Refuse an inbound call by command, for a carrier that answers by command (Telnyx Call Control `reject`).
+   * `CallManager` calls it for a caller the inbound policy refuses and waits for it; a rejection reaches the host.
+   */
+  rejectCall?(input: RejectCallInput): Promise<void>;
 
   /**
    * Play TTS audio into an active call (non-streaming).
