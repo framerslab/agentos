@@ -269,13 +269,16 @@ export class VoiceCallClient {
         fail(new Error('VoiceCallClient: the call socket closed before ready'));
       });
       socket.addEventListener('message', (event: { data?: unknown }) => {
-        if (this.currentState === 'connecting') {
+        if (!this.ready) {
+          if (this.currentState !== 'connecting') return;
           const ready = this.readReady(event.data);
           if (!ready) { fail(new Error('VoiceCallClient: the server answered no valid ready')); return; }
           this.ready = ready; this.current = { ...ready.generation };
+          // The call is open once the server is ready: what it sends while the microphone starts (generation notices,
+          // the agent's first audio, the session's messages) is taken as it comes.
+          this.currentState = 'open';
           this.options.audio.startCapture(ready.sampleRate, (pcm) => this.upload(pcm)).then(() => {
-            if (settled || this.currentState !== 'connecting') return;
-            this.currentState = 'open';
+            if (settled || this.currentState !== 'open') return;
             this.emit('open', ready);
             succeed(ready);
           }, (error: unknown) => fail(error instanceof Error ? error : new Error(String(error))));
@@ -314,20 +317,19 @@ export class VoiceCallClient {
 
   /**
    * Ends the call: stops the microphone, sends the `stop` control and waits for the server to close the socket, at
-   * most three seconds before closing it itself. Resolves with the socket's close.
+   * most three seconds before closing it itself. Resolves with the socket's close, or after those three seconds with
+   * `{ code: 1000, reason: 'client stop' }`; at once when no socket was opened.
    */
   async stop(): Promise<{ code: number; reason: string }> {
     if (this.closeEvent) return this.closeEvent;
     this.options.audio.stopCapture();
-    if (this.currentState === 'idle') {
-      this.currentState = 'closed';
-      this.closeEvent = { code: 1000, reason: '' };
-      return this.closeEvent;
-    }
+    // No socket to close: stop() before connect(), or a socket factory that threw.
+    if (!this.socket) { this.closed({ code: 1000, reason: '' }); return this.closeEvent!; }
     const closed = new Promise<{ code: number; reason: string }>((resolve) => { this.closeWaiters.add(resolve); });
     // An open call is asked to end, and the server closes the socket; one still connecting is closed at once.
     if (this.currentState === 'open') this.control('stop'); else this.shut(1000, 'client stop');
-    const grace = setTimeout(() => this.shut(1000, 'client stop'), STOP_GRACE_MS);
+    // A socket that has not closed within the grace is closed by the client, and the call counts as closed then.
+    const grace = setTimeout(() => { this.shut(1000, 'client stop'); this.closed({ code: 1000, reason: 'client stop' }); }, STOP_GRACE_MS);
     try { return await closed; } finally { clearTimeout(grace); }
   }
 
