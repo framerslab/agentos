@@ -295,10 +295,17 @@ export class HnswIndexSidecar {
     }
     this.pendingDeletes.add(label);
     try {
-      while (this.saving && this.index === index) await this.saving;
+      for (let saving = this.saveInProgress(); saving && this.index === index; saving = this.saveInProgress()) {
+        await saving;
+      }
     } finally {
       if (this.index === index && this.pendingDeletes.delete(label)) index.markDelete(label);
     }
+  }
+
+  /** The save running now, read afresh after each wait. */
+  private saveInProgress(): Promise<void> | undefined {
+    return this.saving;
   }
 
   /** How many neighbours to ask the graph for so that `topK` live ones can come back past pending removals. */

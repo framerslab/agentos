@@ -409,10 +409,11 @@ it('keeps a RAG index with unsaved vectors when its generation cannot be read, a
   const base = await resolveStorageAdapter({ filePath: ':memory:', priority: ['better-sqlite3'] });
   const outage = failingOnce(base, (sql) => sql.startsWith('SELECT generation FROM agentos_rag_hnsw'));
   const rag = new SqlVectorStore();
-  await rag.initialize({
+  const config: SqlVectorStoreConfig = {
     id: 'unreadable-generation', type: 'sql', adapter: outage.adapter, persistHnswInAdapter: true, hnswThreshold: 1,
     hnswSidecarFactory: () => new HnswIndexSidecar(),
-  });
+  };
+  await rag.initialize(config);
   try {
     await rag.createCollection('fixture', 2);
     await rag.upsert('fixture', [{ id: 'saved', embedding: [1, 0], textContent: 'Saved' }]);
@@ -444,7 +445,8 @@ it('keys a RAG snapshot by its table, however the prefix is spelled', async () =
     }
     expect(await adapter.all('SELECT label_map FROM agentos_rag_hnsw WHERE label_map IS NOT NULL')).toHaveLength(1);
     const eraser = new SqlVectorStore();
-    await eraser.initialize({ ...config, tablePrefix: 'AGENTOS_RAG_', persistHnswInAdapter: false });
+    const eraserConfig: SqlVectorStoreConfig = { ...config, tablePrefix: 'AGENTOS_RAG_', persistHnswInAdapter: false };
+    await eraser.initialize(eraserConfig);
     try {
       await eraser.deleteCollection('cased');
     } finally {
@@ -474,10 +476,11 @@ it('runs one upsert at a time through a collection index, so a slower rebuild ca
     }
   }
   const rag = new SqlVectorStore();
-  await rag.initialize({
+  const config: SqlVectorStoreConfig = {
     id: 'one-at-a-time', type: 'sql', adapter, persistHnswInAdapter: true, hnswThreshold: 1,
     hnswSidecarFactory: () => new GatedSidecar(),
-  });
+  };
+  await rag.initialize(config);
   try {
     await rag.createCollection('fixture', 2);
     const first = rag.upsert('fixture', [{ id: 'first', embedding: [1, 0], textContent: 'First' }]);
