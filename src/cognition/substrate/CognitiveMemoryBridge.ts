@@ -163,6 +163,49 @@ export function captureWithoutBlock(capture: MemoryRecallCapture, budget: Effect
 }
 
 /**
+ * The rendering of a hop that is sent no memory block because its budget is smaller than the turn's first rendering
+ * and the hop may not render the block again: a later model call of the turn on a manager with no
+ * `reassembleForBudget` (see {@link CognitiveMemoryBridge.contextForHop}). It holds no text and shows no line; each
+ * memory the first rendering showed is left out with the reason `budget`, no tokens are used, and the capture's
+ * budget names the hop and its clamp. It is never marked `renderFailed` or `reassembled`: nothing was rendered and
+ * nothing failed.
+ *
+ * @param context - The turn's first rendering. Not changed.
+ * @param budget - The hop's budget.
+ * @param hop - The hop's index on the turn's route.
+ * @returns A new context with an empty block.
+ */
+export function contextLeftOutForBudget(context: AssembledMemoryContext, budget: EffectiveRecallBudget, hop: number): AssembledMemoryContext {
+  const capture = context.capture ? captureForHop(context.capture, budget, hop, false) : undefined;
+  return {
+    ...context,
+    contextText: '',
+    tokensUsed: 0,
+    includedMemoryIds: [],
+    ...(context.lineOutcomes
+      ? {
+          lineOutcomes: context.lineOutcomes.map((line) =>
+            line.outcome === 'included' ? { ...line, outcome: 'left_out' as const, reason: 'budget' as const } : line,
+          ),
+        }
+      : {}),
+    ...(context.renderedRecallSections ? { renderedRecallSections: [] } : {}),
+    ...(capture
+      ? {
+          capture: {
+            ...capture,
+            tokensUsed: 0,
+            memoryQuestionReserve: { ...capture.memoryQuestionReserve, added: 0 },
+            candidates: capture.candidates.map((candidate) =>
+              candidate.outcome === 'included' ? { ...candidate, outcome: 'left_out' as const, reason: 'budget' as const } : candidate,
+            ),
+          },
+        }
+      : {}),
+  };
+}
+
+/**
  * Options for encoding a piece of content into cognitive memory.
  */
 export interface CognitiveMemoryEncodeOptions {
@@ -631,15 +674,25 @@ export class CognitiveMemoryBridge {
    * `memory.recall.budget_clamped` line (`invalid`); a clamp writes one (`prompt_share`, `fixed_prompt` or `zero_remaining`), and a
    * budget of 0 also one `memory.recall.allocation_exhausted`.
    *
+   * A turn recalls once. With `options.assembleAgain` false, which the GMI passes for every model call of a turn after
+   * its first (a call after a tool round or a repair, on any hop of its route), a manager without
+   * `reassembleForBudget` is never asked to assemble again: a hop whose budget is smaller than the first rendering is
+   * sent no block ({@link contextLeftOutForBudget}), with the same `memory.recall.budget_clamped` line. A manager with
+   * `reassembleForBudget` renders again there as on a first call, since that render retrieves and embeds nothing.
+   *
    * @param context - The turn's first rendering.
    * @param budget - The hop's budget (`effectiveRecallBudget` over the hop's model).
    * @param hop - The hop's index on the turn's route; 0 for the primary.
-   * @returns The hop's block, or null when rendering it again failed: the hop is then sent no block. Never throws.
+   * @param options - `assembleAgain`: whether a manager without `reassembleForBudget` may run `assembleForPrompt`
+   *   again for a smaller budget. True when unset, as on a turn's first model call.
+   * @returns The hop's block: the first rendering, a smaller one, or one with no text where the hop is sent none for
+   *   its budget. Null when rendering it again failed: the hop is then sent no block. Never throws.
    */
   public async contextForHop(
     context: AssembledMemoryContext,
     budget: EffectiveRecallBudget,
     hop: number,
+    options: { assembleAgain?: boolean } = {},
   ): Promise<AssembledMemoryContext | null> {
     const stamped = (c: AssembledMemoryContext, reassembled: boolean): AssembledMemoryContext =>
       c.capture ? { ...c, capture: captureForHop(c.capture, budget, hop, reassembled) } : { ...c };
@@ -661,6 +714,10 @@ export class CognitiveMemoryBridge {
         // A re-render that rejects sends the hop no block (the catch below): it never starts a second recall, which
         // would embed and retrieve again and could change the hop's candidates.
         next = await this.cognitiveMemory.reassembleForBudget(context, budget.effective);
+      } else if (options.assembleAgain === false) {
+        // A later model call of the turn never recalls again: the first rendering does not fit, so the hop is sent no
+        // block. Nothing was rendered and nothing failed.
+        return contextLeftOutForBudget(context, budget, hop);
       } else {
         const turn = this.turns.get(context);
         if (!turn) return null;
