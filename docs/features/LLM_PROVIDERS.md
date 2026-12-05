@@ -276,8 +276,12 @@ leaves out the primary's own provider: OpenAI `gpt-6.2-sol`, Anthropic
 Requesty and MiniMax, each on its provider's default text model
 ([`PROVIDER_DEFAULTS`](https://github.com/framerslab/agentos/blob/master/src/api/runtime/provider-defaults.ts)),
 the order auto-detection reads their keys in. The walk passes over a leg that
-cannot serve the call: one without a capability the call requires, or naming a
-model the call excludes, each with an `llm.fallback_skipped` line.
+cannot serve the call, with an `llm.fallback_skipped` line: one naming a model
+the call excludes, or one without a capability the call requires
+(`routerParams.requiredCapabilities` or the host policy's). Those six legs are
+checked against the capabilities their provider publishes for the model, so a
+call that requires `vision_input` skips Groq's `llama-3.3-70b-versatile`;
+Requesty's leg publishes none and is skipped whenever the call requires one.
 Sonnet 5.5 uses `auto` with an instruction for required or named tools.
 Eligible tool schemas use strict validation. Tool invocation is best effort. No
 leg sets `cache`, so each hop caches as the call does: prompt caching is on for

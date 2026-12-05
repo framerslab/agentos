@@ -181,24 +181,30 @@ export class LiteLLMProvider implements IProvider {
   ): Promise<ModelInfo[]> {
     const url = this.proxyBaseURL.replace(/\/+$/, '') + '/models';
     for (const key of this.proxyKeys()) {
-      let data: { data?: Array<{ id: string; owned_by?: string }> } | undefined;
+      let models: ModelInfo[] | undefined;
       try {
         const response = await fetch(url, {
           headers: { Authorization: `Bearer ${key}` },
         });
-        if (response.ok) data = (await response.json()) as { data?: Array<{ id: string; owned_by?: string }> };
+        if (!response.ok) continue;
+        const body = (await response.json()) as { data?: unknown };
+        // An answer whose catalog is not a list of models counts as no answer, and the next key is tried.
+        const listed = body?.data ?? [];
+        if (!Array.isArray(listed)) continue;
+        models = listed
+          .filter((m): m is { id: string } => typeof (m as { id?: unknown })?.id === 'string')
+          .map((m) => ({
+            modelId: m.id,
+            providerId: 'litellm',
+            displayName: m.id,
+            capabilities: ['chat'] as string[],
+            supportsStreaming: true,
+            status: 'active' as const,
+          }));
       } catch {
-        data = undefined;
+        continue;
       }
-      if (!data) continue;
-      const models: ModelInfo[] = (data.data ?? []).map((m) => ({
-        modelId: m.id,
-        providerId: 'litellm',
-        displayName: m.id,
-        capabilities: ['chat'] as string[],
-        supportsStreaming: true,
-        status: 'active' as const,
-      }));
+      if (!models) continue;
       if (filter?.capability) {
         return models.filter((m) => m.capabilities.includes(filter.capability!));
       }

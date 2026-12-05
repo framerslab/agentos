@@ -675,10 +675,41 @@ describe('probeProviderKey on the OpenAI-compatible providers', () => {
     expect(result).toMatchObject({ state: 'ok', provider: 'litellm', model: 'gpt-4o-mini' });
   });
 
+  it('probes a LiteLLM proxy that lists its models with provider prefixes, on the GPT model as the proxy names it', async () => {
+    routes['GET /v1/models'] = () =>
+      json({ object: 'list', data: [{ id: 'openai/text-embedding-3-small' }, { id: 'anthropic/claude-haiku-5-5' }, { id: 'openai/gpt-4o-mini' }] });
+    routes['POST /v1/chat/completions'] = () => json({ id: 'chatcmpl-1', choices: [] });
+
+    const result = await api.probeProviderKey({ provider: 'litellm', apiKey: KEY, baseUrl: `${origin}/v1` });
+
+    expect(received.map((r) => `${r.method} ${r.path}`)).toEqual(['GET /v1/models', 'POST /v1/chat/completions']);
+    expect(jsonOf(received[1])).toEqual({ model: 'openai/gpt-4o-mini', max_tokens: 1, messages: PING });
+    expect(result).toMatchObject({ state: 'ok', provider: 'litellm', model: 'openai/gpt-4o-mini' });
+  });
+
+  it('probes a LiteLLM proxy that lists no GPT model on its first chat model', async () => {
+    routes['GET /v1/models'] = () => json({ object: 'list', data: [{ id: 'cohere/embed-english-v3.0' }, { id: 'anthropic/claude-haiku-5-5' }] });
+    routes['POST /v1/chat/completions'] = () => json({ id: 'chatcmpl-1', choices: [] });
+
+    const result = await api.probeProviderKey({ provider: 'litellm', apiKey: KEY, baseUrl: `${origin}/v1` });
+
+    expect(jsonOf(received[1])).toEqual({ model: 'anthropic/claude-haiku-5-5', max_tokens: 1, messages: PING });
+    expect(result).toMatchObject({ state: 'ok', model: 'anthropic/claude-haiku-5-5' });
+  });
+
+  it('reads a LiteLLM key the proxy refuses as invalid', async () => {
+    routes['GET /v1/models'] = () => json({ error: { message: 'Authentication Error, Invalid proxy server token passed.' } }, 401);
+
+    const result = await api.probeProviderKey({ provider: 'litellm', apiKey: KEY, baseUrl: `${origin}/v1` });
+
+    expect(result).toMatchObject({ state: 'invalid', provider: 'litellm', httpStatus: 401 });
+  });
+
   it("sends a LiteLLM probe to the proxy's default address when baseUrl is unset", async () => {
     const result = await api.probeProviderKey({ provider: 'litellm', apiKey: KEY });
 
-    expect(outside).toEqual(['http://localhost:4000/v1/models']);
+    // The proxy's catalog is read, then the OpenAI-compatible probe reads it again for its own answer.
+    expect(outside).toEqual(['http://localhost:4000/v1/models', 'http://localhost:4000/v1/models']);
     outside.length = 0;
     expect(result.state).toBe('unknown');
   });

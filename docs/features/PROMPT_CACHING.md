@@ -106,7 +106,10 @@ Costs and floors (Anthropic pricing rules):
   caches as the call does: on for a provider and model that support prompt
   caching, off under the call's `cache: false`. A hop that keeps serving
   while its primary is down reads back what its first call wrote. To stand
-  one hop down, give its `fallbackProviders` entry `cache: false`.
+  one hop down, give its `fallbackProviders` entry `cache: false`. Each hop's
+  `llm.fallback_fired` line carries `cacheSetting`: `off` when the hop runs
+  with `cache: false`, `on` otherwise. It reports the setting the hop was sent
+  with; a provider or model without prompt caching caches nothing either way.
 
 ## Per-call controls
 

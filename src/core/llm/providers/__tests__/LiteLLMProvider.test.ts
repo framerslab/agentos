@@ -202,6 +202,24 @@ describe('LiteLLMProvider', () => {
       vi.unstubAllGlobals();
     });
 
+    it('tries the next key when a proxy answers 200 with a catalog that is not a list, and returns an empty list when none is', async () => {
+      const mockFetch = vi.fn(async (_url: string, init: { headers: Record<string, string> }) =>
+        init.headers.Authorization === 'Bearer sk-second'
+          ? { ok: true, json: async () => ({ data: [{ id: 'gpt-4o-mini' }] }) }
+          : { ok: true, json: async () => ({ data: {} }) },
+      );
+      vi.stubGlobal('fetch', mockFetch);
+
+      await provider.initialize({ apiKey: 'sk-first,sk-second' });
+      expect((await provider.listAvailableModels()).map((m) => m.modelId)).toEqual(['gpt-4o-mini']);
+
+      await provider.initialize({ apiKey: 'sk-first' });
+      await expect(provider.listAvailableModels()).resolves.toEqual([]);
+      await expect(provider.getModelInfo('gpt-4o-mini')).resolves.toBeUndefined();
+
+      vi.unstubAllGlobals();
+    });
+
     it('returns empty array on fetch error', async () => {
       const mockFetch = vi.fn().mockResolvedValue({ ok: false });
       vi.stubGlobal('fetch', mockFetch);

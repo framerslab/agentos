@@ -62,8 +62,9 @@ export interface ProbeProviderKeyOptions {
    * price (never a Responses-only one), OpenRouter and Requesty the cheapest chat model their catalog lists with a price
    * above zero, Groq, Together, Mistral, xAI and MiniMax their default text model (`llama-3.3-70b-versatile`,
    * `meta-llama/Llama-3.3-70B-Instruct-Turbo`, `mistral-large-latest`, `grok-2`, `MiniMax-M3.1-Flash`), LiteLLM the
-   * first GPT chat model the proxy's `GET /models` lists. A model the key may not use answers 403 or 404, which reads
-   * as `unknown`, so name one the account can call.
+   * first GPT model the proxy's `GET /models` lists, by the id's last segment (`openai/gpt-4o-mini` counts), else its
+   * first model that is not an embedding, speech, image, moderation or rerank model. A model the key may not use
+   * answers 403 or 404, which reads as `unknown`, so name one the account can call.
    */
   model?: string;
   /**
@@ -117,6 +118,48 @@ function openAICompatibleProbe(providerId: string, defaultBaseURL: string) {
   };
 }
 
+/** A LiteLLM proxy's default address, which its probe goes to when the caller names no base. */
+const LITELLM_DEFAULT_BASE_URL = 'http://localhost:4000/v1';
+
+/** Model ids a LiteLLM proxy may list that no chat completion can be sent to. */
+const NOT_A_CHAT_MODEL = /embed|whisper|tts|dall-e|image|moderation|rerank|audio|transcri/i;
+
+/**
+ * The chat model a LiteLLM probe sends its billable request to when the caller names none: from the proxy's
+ * `GET /models`, the first id whose last path segment starts with `gpt-` (a proxy lists `openai/gpt-4o-mini` as often
+ * as `gpt-4o-mini`), else the first id that does not name an embedding, speech, image, moderation or rerank model.
+ * Undefined when the list cannot be read or holds no such id; the OpenAI-compatible probe then lists the proxy itself
+ * and reports what it was answered.
+ */
+async function liteLLMChatModel(apiKey: string, baseURL: string, options: KeyProbeOptions): Promise<string | undefined> {
+  const deadline = AbortSignal.timeout(Math.min(Math.ceil(options.timeoutMs ?? DEFAULT_KEY_PROBE_TIMEOUT_MS), MAX_KEY_PROBE_TIMEOUT_MS));
+  try {
+    const response = await fetch(`${baseURL}/models`, {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${apiKey}` },
+      signal: options.signal ? AbortSignal.any([deadline, options.signal]) : deadline,
+    });
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => undefined);
+      return undefined;
+    }
+    const listed = ((await response.json()) as { data?: unknown } | null)?.data;
+    const ids = Array.isArray(listed)
+      ? listed.map((entry: unknown) => (entry as { id?: unknown } | null)?.id).filter((id): id is string => typeof id === 'string' && id !== '')
+      : [];
+    return ids.find((id) => /^gpt-/i.test(id.slice(id.lastIndexOf('/') + 1))) ?? ids.find((id) => !NOT_A_CHAT_MODEL.test(id));
+  } catch {
+    return undefined;
+  }
+}
+
+/** LiteLLM's probe: the OpenAI-compatible probe at the proxy, on the caller's model or the chat model the proxy lists. */
+async function liteLLMProbe(apiKey: string, options: KeyProbeOptions): Promise<KeyProbeAnswer> {
+  const baseURL = options.baseURL ?? LITELLM_DEFAULT_BASE_URL;
+  const model = options.model ?? (await liteLLMChatModel(apiKey, baseURL, options));
+  return new OpenAIProvider().probeApiKey(apiKey, { ...options, baseURL, ...(model ? { model } : {}) });
+}
+
 /** One probe, by provider: a fresh provider instance, so no pool, configuration or environment key takes part. */
 const PROBES: Record<ProbeableKeyProvider, (apiKey: string, options: KeyProbeOptions) => Promise<KeyProbeAnswer>> = {
   anthropic: (apiKey, options) => new AnthropicProvider().probeApiKey(apiKey, options),
@@ -129,7 +172,7 @@ const PROBES: Record<ProbeableKeyProvider, (apiKey: string, options: KeyProbeOpt
   mistral: openAICompatibleProbe('mistral', MISTRAL_DEFAULT_BASE_URL),
   xai: openAICompatibleProbe('xai', 'https://api.x.ai/v1'),
   minimax: openAICompatibleProbe('minimax', 'https://api.minimax.io/v1'),
-  litellm: openAICompatibleProbe('litellm', 'http://localhost:4000/v1'),
+  litellm: liteLLMProbe,
 };
 
 /** The state a probe verdict reads as. */

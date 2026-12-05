@@ -13,8 +13,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const fetchMock = vi.fn();
 vi.stubGlobal('fetch', fetchMock);
 
-import { buildFallbackChain, generateText } from '../../generateText.js';
+import { buildFallbackChain, generateText, keyedFallbackLegCapabilities } from '../../generateText.js';
+import { PROVIDER_DEFAULTS } from '../provider-defaults.js';
 import { globalLLMProviderHealth } from '../../../core/safety/LLMProviderHealthRegistry.js';
+import { resetLoggerFactory, setLoggerFactory } from '../../../core/logging/loggerFactory.js';
+import { GroqProvider } from '../../../core/llm/providers/implementations/GroqProvider.js';
+import { TogetherProvider } from '../../../core/llm/providers/implementations/TogetherProvider.js';
+import { MistralProvider } from '../../../core/llm/providers/implementations/MistralProvider.js';
+import { XAIProvider } from '../../../core/llm/providers/implementations/XAIProvider.js';
+import { MiniMaxProvider } from '../../../core/llm/providers/implementations/MiniMaxProvider.js';
 
 type Json = Record<string, any>;
 
@@ -162,9 +169,65 @@ describe('a failed call is retried on the other providers whose keys are in the 
   });
 });
 
+describe('a keyed leg that cannot serve the call', () => {
+  it('passes over a tail leg whose model lacks a capability the call requires, and serves the call on one that has it', async () => {
+    vi.stubEnv('GROQ_API_KEY', 'test-groq');
+    vi.stubEnv('MINIMAX_API_KEY', 'test-minimax');
+    route();
+
+    const result = await generateText({
+      provider: 'openai', model: 'gpt-4.1', prompt: 'Describe the picture.', maxAttempts: 1,
+      routerParams: { requiredCapabilities: ['vision_input'] },
+    });
+
+    // Groq's llama-3.3-70b-versatile lists chat and tool_use; MiniMax-M3.1-Flash lists vision_input.
+    expect(posts().some((post) => post.host === 'api.groq.com')).toBe(false);
+    expect(result.text).toBe('Rescued by api.minimax.io.');
+  });
+
+  it('skips the Requesty leg for a required capability: its gateway publishes no capabilities for its model', () => {
+    expect(keyedFallbackLegCapabilities('requesty', PROVIDER_DEFAULTS.requesty?.text)).toEqual([]);
+    expect(keyedFallbackLegCapabilities('groq', 'some-other-groq-model')).toBeUndefined();
+  });
+
+  it.each([
+    ['groq', GroqProvider],
+    ['together', TogetherProvider],
+    ['mistral', MistralProvider],
+    ['xai', XAIProvider],
+    ['minimax', MiniMaxProvider],
+  ] as const)("holds each tail leg's capabilities to what %s publishes for its default text model", async (providerId, Provider) => {
+    route();
+    const provider = new Provider();
+    await provider.initialize({ apiKey: 'k' } as never);
+    const model = PROVIDER_DEFAULTS[providerId]?.text;
+    const published = (await provider.listAvailableModels()).find((info) => info.modelId === model);
+
+    expect(published, `${providerId} lists no ${String(model)}`).toBeDefined();
+    expect([...(keyedFallbackLegCapabilities(providerId, model) ?? [])].sort()).toEqual([...published!.capabilities].sort());
+    await provider.shutdown();
+  });
+});
+
 describe('prompt caching on a fallback hop', () => {
+  /** The fields of every `llm.fallback_fired` line. */
+  const fired: Array<Record<string, unknown>> = [];
+  /** A logger that keeps each fallback_fired line's fields; an event handle writes `(event, fields)`. */
+  const capturing = (): unknown => {
+    const write = (message: unknown, meta?: unknown) => {
+      if (message === 'llm.fallback_fired') fired.push(meta as Record<string, unknown>);
+    };
+    return { info: write, warn: write, error: write, debug: write, child: () => capturing() };
+  };
+
   beforeEach(() => {
     vi.stubEnv('ANTHROPIC_API_KEY', 'sk-ant-chain-test');
+    fired.length = 0;
+    setLoggerFactory(() => capturing() as never);
+  });
+
+  afterEach(() => {
+    resetLoggerFactory();
   });
 
   it('stays on for the Anthropic hop of a call that leaves caching at its default', async () => {
@@ -178,6 +241,7 @@ describe('prompt caching on a fallback hop', () => {
     const rescue = posts().find((post) => post.host === 'api.anthropic.com');
     expect(rescue?.body.model).toBe('claude-sonnet-5-5');
     expect(JSON.stringify(rescue?.body)).toContain('"cache_control"');
+    expect(fired).toEqual([expect.objectContaining({ fallbackProvider: 'anthropic', cacheSetting: 'on' })]);
   });
 
   it('stays off for the Anthropic hop of a call with cache: false', async () => {
@@ -191,5 +255,6 @@ describe('prompt caching on a fallback hop', () => {
     const rescue = posts().find((post) => post.host === 'api.anthropic.com');
     expect(rescue).toBeDefined();
     expect(JSON.stringify(rescue?.body)).not.toContain('"cache_control"');
+    expect(fired).toEqual([expect.objectContaining({ fallbackProvider: 'anthropic', cacheSetting: 'off' })]);
   });
 });

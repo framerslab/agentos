@@ -140,6 +140,12 @@ export function validateEnvironmentConfig(env: Partial<EnvironmentConfig>): Conf
 }
 
 /**
+ * Whether the host set `OLLAMA_BASE_URL` itself, for each environment snapshot {@link getEnvironmentConfig} read: the
+ * snapshot holds the filled-in `http://localhost:11434` either way, and the provider order ranks the two apart.
+ */
+const ollamaUrlSetByHost = new WeakMap<object, boolean>();
+
+/**
  * Reads and validates environment configuration.
  *
  * @returns Validated environment configuration
@@ -174,6 +180,9 @@ export function getEnvironmentConfig(): EnvironmentConfig {
     MAX_CONCURRENT_STREAMS: process.env.MAX_CONCURRENT_STREAMS || '1000',
     MAX_TOOL_CALL_ITERATIONS: process.env.MAX_TOOL_CALL_ITERATIONS || '5',
   };
+
+  // Whether the host set Ollama's URL is read with the rest of the snapshot, before the default fills it in.
+  ollamaUrlSetByHost.set(env, Boolean(process.env.OLLAMA_BASE_URL?.trim()));
 
   const validation = validateEnvironmentConfig(env);
 
@@ -330,8 +339,9 @@ function createModelProviderManagerConfig(env: EnvironmentConfig): AIModelProvid
     providers.push({ providerId, enabled: true, isDefault: false, config });
   };
   // getEnvironmentConfig fills OLLAMA_BASE_URL in when it is unset; a URL the host set ranks ahead of the keyed
-  // providers added after the first four, the filled-in one after them.
-  const ollamaUrlSetByHost = Boolean(process.env.OLLAMA_BASE_URL?.trim());
+  // providers added after the first four, the filled-in one after them. What the host set is read from the snapshot,
+  // so a change to the environment after it was read changes nothing.
+  const ollamaFromHost = ollamaUrlSetByHost.get(env) ?? Boolean(env.OLLAMA_BASE_URL?.trim());
   const addOllama = (): void => {
     if (!env.OLLAMA_BASE_URL) return;
     add('ollama', {
@@ -377,7 +387,7 @@ function createModelProviderManagerConfig(env: EnvironmentConfig): AIModelProvid
       requestTimeout: 60000,
     } satisfies Partial<MiniMaxProviderConfig>);
   }
-  if (ollamaUrlSetByHost) addOllama();
+  if (ollamaFromHost) addOllama();
   if (env.ANTHROPIC_API_KEY) {
     add('anthropic', {
       apiKey: env.ANTHROPIC_API_KEY,
@@ -420,7 +430,7 @@ function createModelProviderManagerConfig(env: EnvironmentConfig): AIModelProvid
       requestTimeout: 60000,
     } satisfies Partial<XAIProviderConfig>);
   }
-  if (!ollamaUrlSetByHost) addOllama();
+  if (!ollamaFromHost) addOllama();
 
   if (providers.length > 0) providers[0].isDefault = true;
   return { providers };

@@ -149,6 +149,16 @@ describe('the order the factory ranks providers in', () => {
     expect(order).toEqual(['ollama', 'anthropic']);
   });
 
+  it('ranks Ollama by the environment the factory read, not one changed while it builds', async () => {
+    onlyEnv({ ANTHROPIC_API_KEY: 'k', OLLAMA_BASE_URL: 'http://ollama.internal:11434' });
+    const pending = createAgentOSConfig();
+    // The factory read the environment when it was called; the host restores its own before awaiting it.
+    vi.stubEnv('OLLAMA_BASE_URL', '');
+    const config = await pending;
+
+    expect(config.modelProviderManagerConfig.providers.map((entry) => entry.providerId)).toEqual(['ollama', 'anthropic']);
+  });
+
   it('ranks the filled-in localhost Ollama URL after an Anthropic key', async () => {
     const { order } = await defaultsFor({ ANTHROPIC_API_KEY: 'k' });
     expect(order).toEqual(['anthropic', 'ollama']);

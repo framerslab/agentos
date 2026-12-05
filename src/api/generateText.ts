@@ -1957,16 +1957,33 @@ export function isRetryableError(error: unknown): boolean {
 
 /**
  * The keyed text providers {@link buildFallbackChain} adds after its first
- * four legs, in auto-detection order, with the variable each key is read from.
+ * four legs, in auto-detection order: the variable each key is read from, and
+ * the capabilities its provider publishes for its default text model (each
+ * provider's `listAvailableModels()`; Requesty routes to many vendors and
+ * publishes none). {@link resolveFallbackChain} passes over such a leg when the
+ * call requires a capability the leg's model does not list.
  */
-const KEYED_FALLBACK_TAIL: ReadonlyArray<readonly [provider: string, envKey: string]> = [
-  ['groq', 'GROQ_API_KEY'],
-  ['together', 'TOGETHER_API_KEY'],
-  ['mistral', 'MISTRAL_API_KEY'],
-  ['xai', 'XAI_API_KEY'],
-  ['requesty', 'REQUESTY_API_KEY'],
-  ['minimax', 'MINIMAX_API_KEY'],
+const KEYED_FALLBACK_TAIL: ReadonlyArray<{ provider: string; envKey: string; capabilities: readonly string[] }> = [
+  { provider: 'groq', envKey: 'GROQ_API_KEY', capabilities: ['chat', 'tool_use'] },
+  { provider: 'together', envKey: 'TOGETHER_API_KEY', capabilities: ['chat', 'tool_use'] },
+  { provider: 'mistral', envKey: 'MISTRAL_API_KEY', capabilities: ['chat', 'tool_use', 'json_mode'] },
+  { provider: 'xai', envKey: 'XAI_API_KEY', capabilities: ['chat', 'tool_use'] },
+  { provider: 'requesty', envKey: 'REQUESTY_API_KEY', capabilities: [] },
+  { provider: 'minimax', envKey: 'MINIMAX_API_KEY', capabilities: ['chat', 'tool_use', 'vision_input'] },
 ];
+
+/**
+ * The capabilities of a keyed tail leg ({@link KEYED_FALLBACK_TAIL}): the
+ * provider's published list when the entry names that provider's default text
+ * model, which is the leg {@link buildFallbackChain} builds. Undefined for any
+ * other entry, whose capabilities the walk reads from the catalog alone.
+ *
+ * @internal Exported for the drift check against the providers' own lists.
+ */
+export function keyedFallbackLegCapabilities(provider: string | undefined, model: string | undefined): readonly string[] | undefined {
+  const leg = KEYED_FALLBACK_TAIL.find((candidate) => candidate.provider === provider);
+  return leg && model !== undefined && model === PROVIDER_DEFAULTS[leg.provider]?.text ? leg.capabilities : undefined;
+}
 
 /**
  * Auto-discovers available LLM providers from well-known environment variables
@@ -2066,7 +2083,7 @@ export function buildFallbackChain(
   }
   // The other keyed text providers, in auto-detection order, each on its
   // provider's default text model.
-  for (const [provider, envKey] of KEYED_FALLBACK_TAIL) {
+  for (const { provider, envKey } of KEYED_FALLBACK_TAIL) {
     const model = PROVIDER_DEFAULTS[provider]?.text;
     if (process.env[envKey] && excludeProvider !== provider && model) chain.push({ provider, model });
   }
@@ -2387,7 +2404,10 @@ export function resolveFallbackChain(
       continue;
     }
     const catalogEntry = sentAs.model !== undefined ? findCatalogTextModel(sentAs.model, sentAs.provider) : undefined;
-    if (catalogEntry && required.some((capability) => !catalogEntryHasCapability(catalogEntry, capability))) {
+    // A keyed tail leg's capabilities are its provider's published list for the model, when the catalog has none.
+    const tailCapabilities = catalogEntry ? undefined : keyedFallbackLegCapabilities(sentAs.provider, sentAs.model);
+    const listed = catalogEntry ?? (tailCapabilities ? { capabilities: [...tailCapabilities] } : undefined);
+    if (listed && required.some((capability) => !catalogEntryHasCapability(listed, capability))) {
       ctx.onSkip?.(entry, 'missing_capability');
       continue;
     }
@@ -4007,7 +4027,7 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
             : undefined;
           // The line, the callback and the leg's hop name the provider and
           // model the leg is sent as, not the provider the entry says.
-          fallbackLogger.warn('llm.fallback_fired', { api: 'generateText', primaryProvider: providerName(metricProviderId), fallbackProvider: providerName(legSentAs.provider), ...(legSentAs.model !== undefined ? { fallbackModel: safePath(legSentAs.model) } : {}), attempt, cache: fallbackHopOverrides(opts, fb).cache === false ? 'off' : 'on', ...listedErrorFields(lastErr) });
+          fallbackLogger.warn('llm.fallback_fired', { api: 'generateText', primaryProvider: providerName(metricProviderId), fallbackProvider: providerName(legSentAs.provider), ...(legSentAs.model !== undefined ? { fallbackModel: safePath(legSentAs.model) } : {}), attempt, cacheSetting: fallbackHopOverrides(opts, fb).cache === false ? 'off' : 'on', ...listedErrorFields(lastErr) });
           // A seat's callback is handed the error through the seat's mask, as it would leave the seat.
           opts.onFallback?.(opts.__maskError ? (opts.__maskError(lastErr) as Error) : lastErr, legSentAs.provider);
           // Build a new options object targeting the fallback provider.
