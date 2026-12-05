@@ -927,6 +927,36 @@ describe("GMI memory block on a turn's later model calls", () => {
     expect(host.assembleForPrompt).toHaveBeenCalledTimes(1);
   });
 
+  it('records only the answering call’s delivery when a re-render omits capture', async () => {
+    mem = await ferryMemory();
+    const host = hostMemory(mem.manager.forSession());
+    host.reassembleForBudget.mockImplementation(async (first) => ({
+      ...first,
+      contextText: '',
+      tokensUsed: 0,
+      includedMemoryIds: [],
+      capture: undefined,
+    }));
+    const { provider, received } = scriptedProvider([toolCallReply([lookupCall('c1')]), textReply('Pier 3.')]);
+    const { gmi } = await createScriptedGmi({
+      provider,
+      toolResults: { c1: lookupResult('c1', 7_750) },
+      config: {
+        cognitiveMemory: host.manager,
+        llmProviderManager: smallWindowManager(provider, 8_000),
+        beforeModelCall: async ({ stepIndex, messages }) => stepIndex === 0 ? [...messages] : undefined,
+      },
+    });
+
+    const { output } = await runTurn(gmi, textTurn('t1', PIER_QUESTION));
+
+    expect(received).toHaveLength(2);
+    expect(memoryMessageOf(received[0])).toBeDefined();
+    expect(host.reassembleForBudget).toHaveBeenCalledTimes(1);
+    expect(memoryMessageOf(received[1])).toBeUndefined();
+    expect(output.memoryRecall?.delivery).toEqual({ memoryBlockTokens: 0 });
+  });
+
   it('a tool result as large as the model leaves the later call no block: the round is sent whole, with the over-budget issue on the record', async () => {
     mem = await ferryMemory();
     const host = hostMemory(mem.manager.forSession());

@@ -2844,7 +2844,10 @@ export class GMI implements IGMI {
           const promptEngineResult: PromptEngineResult = await this.promptEngine.constructPrompt(
             hopComponents, modelTargetInfo, promptExecContext
           );
-          if (hopCapture) {
+          // The record describes the call that answers: a hop whose rendering supplies no capture (a host manager's
+          // optional field) still gets its own delivery, over the turn's record, so no call reports an earlier call's.
+          const hopRecord = hopCapture ?? turnMemoryRecall;
+          if (hopRecord) {
             // What reached this hop's model: PromptEngine's own count of the block, and of the other context after it
             // reduced the prompt (the block is never reduced), with the reduction named.
             const counts = promptEngineResult.metadata?.contextTokens;
@@ -2859,7 +2862,7 @@ export class GMI implements IGMI {
               .filter((code) => code === 'RAG_SUMMARIZATION_FAILED' || code === 'TOKEN_BUDGET_EXCEEDED_POST_OPT');
             // A fresh object for each hop (contextForHop copies), so the turn's first rendering is never written.
             turnMemoryRecall = {
-              ...hopCapture,
+              ...hopRecord,
               delivery: {
                 memoryBlockTokens: counts?.memory ?? 0,
                 ...(ragTokens + longTermMemoryTokens > 0
@@ -2943,7 +2946,7 @@ export class GMI implements IGMI {
                 if (replaced.length > 0) {
                   sendMessages = replaced;
                   // The record's counts are of the prompt PromptEngine built: say the host's hook replaced it.
-                  if (hopCapture && turnMemoryRecall?.delivery) {
+                  if (turnMemoryRecall?.delivery) {
                     turnMemoryRecall = { ...turnMemoryRecall, delivery: { ...turnMemoryRecall.delivery, promptReplacedByHook: true } };
                   }
                 } else {
