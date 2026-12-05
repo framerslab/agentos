@@ -39,6 +39,10 @@ The generalized subprocess bridge lives at `src/safety/sandbox/subprocess/`:
 | `claude-code-cli` | `claude` | Bare mode: `ANTHROPIC_API_KEY`, an `apiKeyHelper`, or cloud provider credentials | `claude-sonnet-5-5` | **Confirmed — officially supported by Anthropic** |
 | `gemini-cli` | `gemini` | Google account login | `gemini-3.5-flash` | **Use at your own risk — see ToS warning below** |
 
+The CLI bridges escape markup characters in message bodies and attributes, including recalled context and tool output. The GMI budget accounts for conversation markup and the tool and response-format instructions that the provider serializes. The Gemini CLI tool reservation uses the rendered tool XML and tool-choice text.
+PromptEngine charges a history message for its serialized CLI text. When it drops an earlier message, it releases the cost of that message's text, tags and escaping.
+PromptEngine counts the user's input, the host's note, the memory block and other retrieved context as escaped text too, and measures retrieved context it cuts to its share in that escaped form. A request of one user message goes as its raw text, without tags, and is counted raw. The GMI renders a memory block again at a smaller budget when its escaped text is more than the fixed parts leave of the model's context.
+
 ## Terms of Service Compliance
 
 ### claude-code-cli — CONFIRMED SAFE

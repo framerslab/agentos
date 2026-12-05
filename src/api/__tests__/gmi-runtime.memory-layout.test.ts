@@ -31,6 +31,7 @@ vi.mock('../../cognition/memory/core/prompt/MemoryPromptAssembler', async (impor
 });
 import { z } from 'zod';
 import { agent, type AgentOptions } from '../agent';
+import type { MemoryRecallCapture } from '../../cognition/memory/retrieval/recall/capture';
 import { resetRecallLogOnce } from '../../cognition/memory/retrieval/recall/log';
 import type { ChatMessage } from '../../core/llm/providers/IProvider';
 import { globalLLMProviderHealth } from '../../core/safety/LLMProviderHealthRegistry';
@@ -170,7 +171,7 @@ interface AskedTurn {
  */
 async function askWithTool(
   replies: ProviderScript['replies'],
-  { method = 'send', options, budgetTokens = 1600, statements = STATEMENTS, capture, onBeforeGeneration, fallbackReplies }: {
+  { method = 'send', options, budgetTokens = 1600, statements = STATEMENTS, capture, onBeforeGeneration, fallbackReplies, window, toolOutput = PAGE_MISS }: {
     method?: 'send' | 'stream';
     /** The question's send options (`applicationNote`, `responseSchema`, `maxValidationRetries`). */
     options?: Record<string, unknown>;
@@ -182,18 +183,20 @@ async function askWithTool(
     onBeforeGeneration?: (context: { messages: ChatMessage[]; step: number }) => { messages: ChatMessage[] } | undefined;
     /** With these, the agent has an Anthropic fallback that answers them in order. */
     fallbackReplies?: ProviderScript['replies'];
+    window?: number;
+    toolOutput?: unknown;
   } = {},
 ): Promise<AskedTurn> {
   vi.useFakeTimers({ toFake: ['Date'], shouldAdvanceTime: false });
   ids.next = 0;
   const k = key();
   const emb = key();
-  const s = script('openai', k, { replies: [...statements.map(() => reply.text('Noted.')), ...replies] });
+  const s = script('openai', k, { window, replies: [...statements.map(() => reply.text('Noted.')), ...replies] });
   const embeddings = script('openai', emb, { replies: [] });
   const embedCallsAtCall: number[] = [];
   s.onModelCall = () => embedCallsAtCall.push(embeddings.embedCalls);
   vi.stubEnv('OPENAI_API_KEY', emb);
-  const execute = vi.fn(async () => PAGE_MISS);
+  const execute = vi.fn(async () => toolOutput);
   const fb = key();
   const fallback = fallbackReplies ? script('anthropic', fb, { replies: [...fallbackReplies] }) : undefined;
   if (fallback) vi.stubEnv('ANTHROPIC_API_KEY', fb);

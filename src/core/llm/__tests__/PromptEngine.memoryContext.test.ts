@@ -303,6 +303,55 @@ describe('PromptEngine memoryContextText', () => {
     expect(text.indexOf(RAG_SHORT)).toBeLessThan(text.indexOf('When does the ferry leave?'));
   });
 
+  it('on a CLI provider that writes its own request as tagged messages, counts the note, the memory block and the other context as the provider escapes them', async () => {
+    // A host gateway that writes the request for the same provider sends the text as it is.
+    const cli: ModelTargetInfo = { ...baseModelInfo, modelId: 'gemini-3.5-flash', providerId: 'gemini-cli', requestWrittenByProvider: true };
+    const asGiven: ModelTargetInfo = { ...cli, requestWrittenByProvider: false };
+    // 400 ampersands: `&amp;` is four characters more each, 400 tokens at four characters a token.
+    const codes = '&'.repeat(400);
+    const note = `Harbor office codes: ${codes}`;
+    const block = `## Relevant Memories\n- Gate codes ${codes}`;
+    const rag = `Timetable codes: ${codes}`;
+    const withBlock = { ...assembledMemoryContext, contextText: block, tokensUsed: Math.ceil(block.length / 4) };
+    // The memory block goes as a message of its own, so the request holds two messages.
+    const fixedOf = (model: ModelTargetInfo) =>
+      engine.estimateFixedPromptTokens({ ...base, applicationNote: note, assembledMemoryContext: withBlock } as never, model, baseExecutionContext);
+    expect((await fixedOf(cli)) - (await fixedOf(asGiven))).toBe(400);
+
+    const parts = { ...base, memoryContextText: block, assembledMemoryContext: withBlock, retrievedContext: rag };
+    const sent = contextTokens(await build(parts, cli));
+    const given = contextTokens(await build(parts, asGiven));
+    expect(sent.memory - given.memory).toBe(400);
+    expect(sent.otherBefore - given.otherBefore).toBe(400);
+  });
+
+  it('on a CLI provider, a request of one user message is counted as its raw text, as the provider sends it', async () => {
+    const cli: ModelTargetInfo = { ...SMALL, modelId: 'gemini-3.5-flash', providerId: 'gemini-cli', requestWrittenByProvider: true };
+    const asGiven: ModelTargetInfo = { ...cli, requestWrittenByProvider: false };
+    const parts = { systemPrompts: [{ content: 'Base instructions' }], userInput: '&'.repeat(3_600), retrievedContext: RAG_SHORT };
+    const fixedOf = (model: ModelTargetInfo) => engine.estimateFixedPromptTokens({ ...parts, applicationNote: `Codes ${'&'.repeat(400)}` } as never, model, baseExecutionContext);
+    expect(await fixedOf(cli)).toBe(await fixedOf(asGiven));
+    // 3,600 ampersands are 900 tokens raw and 4,500 escaped: counted raw, the other context fits beside them whole.
+    const r = await build(parts, cli);
+    expect(contextTokens(r).otherAfter).toBe(contextTokens(r).otherBefore);
+    expect(JSON.stringify(r.prompt)).toContain(RAG_SHORT);
+  });
+
+  it('on a CLI provider, retrieved context cut to its share is measured escaped, so the kept part fits the share', async () => {
+    const cli: ModelTargetInfo = { ...SMALL, modelId: 'gemini-3.5-flash', providerId: 'gemini-cli', requestWrittenByProvider: true };
+    // An earlier exchange makes the request tagged messages. The context's ampersands come first: a cut by length
+    // alone keeps all of them, and the kept part counts for more than the 800-token share once escaped.
+    const r = await build({
+      ...base,
+      conversationHistory: [{ role: 'user', content: 'Earlier question.' }, { role: 'assistant', content: 'Earlier answer.' }],
+      retrievedContext: `${'&'.repeat(400)}${'r'.repeat(6_400)}`,
+    }, cli);
+    const counts = contextTokens(r);
+    expect(counts.otherBefore).toBe(2_100);
+    expect(counts.otherAfter).toBeGreaterThan(0);
+    expect(counts.otherAfter).toBeLessThanOrEqual(800);
+  });
+
   it('does not serve a prompt cached for another memory text', async () => {
     await build({ ...base, memoryContextText: 'The user prefers tea.' }, baseModelInfo);
     const second = await build({ ...base, memoryContextText: 'The user prefers coffee.' }, baseModelInfo);
@@ -438,6 +487,34 @@ describe('PromptEngine memory message on a later model call of a turn', () => {
     expect((await count({ ...repairParts, applicationNote: HOST_NOTE })) - (await count(repairParts))).toBe(noteTokens);
   });
 
+  it("counts what a contextual element's user text adds on a later call: its own message, and the blank line that joins the note to it on a provider that takes one string", async () => {
+    const augmentation = 'Answer in one sentence.';
+    const context = {
+      ...baseExecutionContext,
+      activePersona: {
+        ...(baseExecutionContext.activePersona as object),
+        contextualPromptElements: [{ id: 'one-sentence', type: ContextualElementType.USER_PROMPT_AUGMENTATION, content: augmentation, criteria: {} }],
+      },
+    } as never as PromptExecutionContext;
+    const on = (providerId: string): ModelTargetInfo => ({ ...SMALL, providerId });
+    const fixedOn = (components: Record<string, unknown>, model: ModelTargetInfo, ctx: PromptExecutionContext) =>
+      engine.estimateFixedPromptTokens(components as never, model, ctx);
+    const { memoryContextText: _block, ...laterParts } = later;
+    const elementTokens = await engine.estimateTokenCount(augmentation, SMALL.modelId);
+    // The element's text is a user message of its own after the tool result: its text and one message's overhead.
+    expect((await fixedOn(laterParts, on('openai'), context)) - (await fixedOn(laterParts, on('openai'), baseExecutionContext))).toBe(elementTokens + 5);
+    // A host note rides that message. On a provider that takes one string the two are joined with a blank line, which
+    // is one token more than on a provider that sends the note as a text part of its own.
+    const withNote = { ...laterParts, applicationNote: HOST_NOTE };
+    expect((await fixedOn(withNote, on('ollama'), context)) - (await fixedOn(withNote, on('openai'), context))).toBe(1);
+    const sent = await build({ ...withNote, memoryContextText: MEMORY }, on('ollama'), context);
+    expect(rolesOf(sent)).toEqual(['system', 'user', 'user', 'assistant', 'tool', 'user']);
+    expect(messagesOf(sent)[5].content).toBe(`${APPLICATION_NOTE_FRAME}\n${HOST_NOTE}\n\n${augmentation}`);
+    // The same blank line in front of a repair prompt.
+    const repairParts = { ...laterParts, applicationNote: HOST_NOTE, conversationHistory: [{ role: 'user', content: QUESTION }, { role: 'assistant', content: 'At some point.' }, { role: 'user', content: 'Answer with a time.' }] };
+    expect((await fixedOn(repairParts, on('ollama'), baseExecutionContext)) - (await fixedOn(repairParts, on('openai'), baseExecutionContext))).toBe(1);
+  });
+
   it('a block sized to what the fixed parts leave fits the built prompt, host note included, and a larger one does not', async () => {
     // About 3,000 tokens of tool result on the 4,000-token model, and a host note that is a message of its own.
     const bigRound = [toolRound[0], { ...toolRound[1], content: 'Timetable row. '.repeat(760) }];
@@ -451,6 +528,26 @@ describe('PromptEngine memory message on a later model call of a turn', () => {
     expect(rolesOf(fits)).toEqual(['system', 'user', 'user', 'assistant', 'tool', 'user']);
     const over = await build({ ...parts, memoryContextText: memoryOf(room + 2) }, SMALL);
     expect(codesOf(over)).toContain('TOKEN_BUDGET_EXCEEDED_POST_OPT');
+  });
+
+  it('charges no text separator when a later note rides an image-only message', async () => {
+    const image = { type: 'image_url', image_url: { url: 'https://example.test/ferry.png' } };
+    const parts = {
+      ...later,
+      applicationNote: HOST_NOTE,
+      currentTurnMessageCount: 4,
+      conversationHistory: [...later.conversationHistory, { role: 'user', content: [image] }],
+    };
+    const ollama = { ...SMALL, providerId: 'ollama' };
+    const sent = await build(parts, ollama);
+    expect(messagesOf(sent).at(-1)?.content).toEqual([
+      { type: 'text', text: `${APPLICATION_NOTE_FRAME}\n${HOST_NOTE}` },
+      image,
+    ]);
+    const noteTokens = await engine.estimateTokenCount(`${APPLICATION_NOTE_FRAME}\n${HOST_NOTE}`, ollama.modelId);
+    const withNote = await engine.estimateFixedPromptTokens(parts as never, ollama, baseExecutionContext);
+    const withoutNote = await engine.estimateFixedPromptTokens({ ...parts, applicationNote: undefined } as never, ollama, baseExecutionContext);
+    expect(withNote - withoutNote).toBe(noteTokens);
   });
 
   it('a note whose retrieved text the budget step removed is not sent, and is not counted', async () => {
