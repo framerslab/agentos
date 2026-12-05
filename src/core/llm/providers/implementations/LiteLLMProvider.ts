@@ -108,6 +108,8 @@ export class LiteLLMProvider implements IProvider {
   private delegate = new OpenAIProvider();
   private proxyBaseURL: string = 'http://localhost:4000/v1';
   private proxyApiKey: string = '';
+  /** How long one key's model listing waits, the answer's body included: the provider's `requestTimeout`. */
+  private listTimeoutMs: number = 60000;
 
   constructor() {}
 
@@ -125,6 +127,7 @@ export class LiteLLMProvider implements IProvider {
     this.defaultModelId = config.defaultModelId ?? 'gpt-4o-mini';
     this.proxyBaseURL = config.baseURL ?? 'http://localhost:4000/v1';
     this.proxyApiKey = config.apiKey;
+    this.listTimeoutMs = config.requestTimeout ?? 60000;
 
     await this.delegate.initialize({
       apiKey: config.apiKey,
@@ -176,7 +179,9 @@ export class LiteLLMProvider implements IProvider {
    * order given, and returns the first list a key is answered with. With no
    * key answered, or no answer, the list is empty. The listing is a catalog
    * read outside the key pool: it does not read a key's standing or the
-   * pool's strategy, and records nothing in the pool.
+   * pool's strategy, and records nothing in the pool. Each key's attempt,
+   * reading the answer included, waits at most the provider's
+   * `requestTimeout` (60 seconds by default) before the next key is tried.
    */
   public async listAvailableModels(
     filter?: { capability?: string },
@@ -185,8 +190,10 @@ export class LiteLLMProvider implements IProvider {
     for (const key of this.proxyKeys()) {
       let models: ModelInfo[] | undefined;
       try {
+        // One key's wait is bounded, its body read included, so a stalled answer moves the listing to the next key.
         const response = await fetch(url, {
           headers: { Authorization: `Bearer ${key}` },
+          signal: AbortSignal.timeout(this.listTimeoutMs),
         });
         if (!response.ok) continue;
         const body = (await response.json()) as { data?: unknown };
