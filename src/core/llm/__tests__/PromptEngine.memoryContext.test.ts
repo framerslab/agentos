@@ -303,7 +303,7 @@ describe('PromptEngine memoryContextText', () => {
     expect(text.indexOf(RAG_SHORT)).toBeLessThan(text.indexOf('When does the ferry leave?'));
   });
 
-  it('on a CLI provider that writes its own request, counts the note, the memory block and the other context as the provider escapes them', async () => {
+  it('on a CLI provider that writes its own request as tagged messages, counts the note, the memory block and the other context as the provider escapes them', async () => {
     // A host gateway that writes the request for the same provider sends the text as it is.
     const cli: ModelTargetInfo = { ...baseModelInfo, modelId: 'gemini-3.5-flash', providerId: 'gemini-cli', requestWrittenByProvider: true };
     const asGiven: ModelTargetInfo = { ...cli, requestWrittenByProvider: false };
@@ -312,19 +312,44 @@ describe('PromptEngine memoryContextText', () => {
     const note = `Harbor office codes: ${codes}`;
     const block = `## Relevant Memories\n- Gate codes ${codes}`;
     const rag = `Timetable codes: ${codes}`;
-    const fixedOf = (model: ModelTargetInfo) => engine.estimateFixedPromptTokens({ ...base, applicationNote: note } as never, model, baseExecutionContext);
+    const withBlock = { ...assembledMemoryContext, contextText: block, tokensUsed: Math.ceil(block.length / 4) };
+    // The memory block goes as a message of its own, so the request holds two messages.
+    const fixedOf = (model: ModelTargetInfo) =>
+      engine.estimateFixedPromptTokens({ ...base, applicationNote: note, assembledMemoryContext: withBlock } as never, model, baseExecutionContext);
     expect((await fixedOf(cli)) - (await fixedOf(asGiven))).toBe(400);
 
-    const parts = {
-      ...base,
-      memoryContextText: block,
-      assembledMemoryContext: { ...assembledMemoryContext, contextText: block, tokensUsed: Math.ceil(block.length / 4) },
-      retrievedContext: rag,
-    };
+    const parts = { ...base, memoryContextText: block, assembledMemoryContext: withBlock, retrievedContext: rag };
     const sent = contextTokens(await build(parts, cli));
     const given = contextTokens(await build(parts, asGiven));
     expect(sent.memory - given.memory).toBe(400);
     expect(sent.otherBefore - given.otherBefore).toBe(400);
+  });
+
+  it('on a CLI provider, a request of one user message is counted as its raw text, as the provider sends it', async () => {
+    const cli: ModelTargetInfo = { ...SMALL, modelId: 'gemini-3.5-flash', providerId: 'gemini-cli', requestWrittenByProvider: true };
+    const asGiven: ModelTargetInfo = { ...cli, requestWrittenByProvider: false };
+    const parts = { systemPrompts: [{ content: 'Base instructions' }], userInput: '&'.repeat(3_600), retrievedContext: RAG_SHORT };
+    const fixedOf = (model: ModelTargetInfo) => engine.estimateFixedPromptTokens({ ...parts, applicationNote: `Codes ${'&'.repeat(400)}` } as never, model, baseExecutionContext);
+    expect(await fixedOf(cli)).toBe(await fixedOf(asGiven));
+    // 3,600 ampersands are 900 tokens raw and 4,500 escaped: counted raw, the other context fits beside them whole.
+    const r = await build(parts, cli);
+    expect(contextTokens(r).otherAfter).toBe(contextTokens(r).otherBefore);
+    expect(JSON.stringify(r.prompt)).toContain(RAG_SHORT);
+  });
+
+  it('on a CLI provider, retrieved context cut to its share is measured escaped, so the kept part fits the share', async () => {
+    const cli: ModelTargetInfo = { ...SMALL, modelId: 'gemini-3.5-flash', providerId: 'gemini-cli', requestWrittenByProvider: true };
+    // An earlier exchange makes the request tagged messages. The context's ampersands come first: a cut by length
+    // alone keeps all of them, and the kept part counts for more than the 800-token share once escaped.
+    const r = await build({
+      ...base,
+      conversationHistory: [{ role: 'user', content: 'Earlier question.' }, { role: 'assistant', content: 'Earlier answer.' }],
+      retrievedContext: `${'&'.repeat(400)}${'r'.repeat(6_400)}`,
+    }, cli);
+    const counts = contextTokens(r);
+    expect(counts.otherBefore).toBe(2_100);
+    expect(counts.otherAfter).toBeGreaterThan(0);
+    expect(counts.otherAfter).toBeLessThanOrEqual(800);
   });
 
   it('does not serve a prompt cached for another memory text', async () => {
