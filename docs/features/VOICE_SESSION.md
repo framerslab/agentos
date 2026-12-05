@@ -29,6 +29,32 @@ The native LiveKit peer is required only for the LiveKit transport. Give `partic
 - Pass `{ kind: 'websocket', socket }` for the server's accepted browser WebSocket. The default wire input is 16 kHz mono Float32 PCM. Use `config.inboundEncoding: 'linear16'` for signed 16-bit PCM input. A host with an existing WebRTC signaling flow can pass `{ kind: 'webrtc', peerConnection }`.
 - Pass `{ kind: 'telephony', socket, carrier, authorizeStart }` for a verified carrier media upgrade. Use its `authorizeStart` callback to bind the start message to the already authenticated call. The session can admit the start while speech providers open. Recognition begins when the session is listening. The application owns webhook verification, admissions and carrier call control.
 - Pass `{ kind: 'transport', transport }` to supply an `IStreamTransport` from a CLI or other host.
+- Pass `{ kind: 'device' }` in Node to talk through the machine's own microphone and speaker ([Command line](#command-line)).
+
+## Command line
+
+A program in Node passes `{ kind: 'device' }` as the transport. The session hears the microphone as 16 kHz mono frames and plays the agent on the speaker, with no browser, no key and no network of its own.
+
+```ts
+import { createVoiceSession } from '@framers/agentos/io/voice';
+
+const session = await createVoiceSession({
+  agent,
+  transport: { kind: 'device' },
+  turnHandling: { turnDetection: 'manual' },
+});
+// The user holds a key or clicks a button to talk:
+session.startUserTurn();
+// ...and lets go:
+session.commitUserTurn();
+```
+
+- **Backend.** The default backend is Picovoice's PvRecorder for the microphone and PvSpeaker for the speaker, loaded only for this kind: `npm install @picovoice/pvrecorder-node @picovoice/pvspeaker-node`. Without them `createVoiceSession` rejects with an error naming both. `backend` takes a `NodeAudioBackend` of the program's own instead (`@framers/agentos/io/voice/node`: start and stop capture, play, drain, stop playback, release).
+- **Capture.** The default backend reads the recorder one frame at a time and converts it to 16 kHz when the device runs at another rate.
+- **Playback.** The transport keeps the agent's audio in its own queue and writes it to the backend at most `leadMs` (200 by default) ahead of the speaker. A barge-in's `cancel` drops the queue and stops the speaker; a `pause` stops writing, so at most `leadMs` more plays, and `resume` writes the rest. The session stays `speaking` until the queue is written and the backend has drained.
+- **The default speaker.** It writes into a ten-second buffer and drains on a playout clock kept from the samples written and their rate. Stopping it releases the device, which drops what it holds, and the next reply opens it again.
+- **Manual turns.** `startUserTurn()` opens a user turn: a reply that is speaking is interrupted, what was heard toward the turn is discarded, and the microphone's audio is admitted. `commitUserTurn()` submits the turn and `clearUserTurn()` discards it.
+- **Other messages.** The session's messages for its user (its state, transcripts) are emitted by the transport as `control` events for the program to show.
 
 ## Provider and turn options
 
