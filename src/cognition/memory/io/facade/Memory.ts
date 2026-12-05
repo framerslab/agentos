@@ -651,7 +651,7 @@ export class Memory {
       this._hnswSidecar = sidecar;
       try {
         if (sidecar.needsRebuild) {
-          await sidecar.rewrite(await this._ownEmbeddedTraces());
+          await sidecar.rewrite(() => this._ownEmbeddedTraces());
         }
         if (!sidecar.isActive) return;
         // The database is authoritative: an index loaded from its files is brought up to date with it before recall
@@ -1687,8 +1687,9 @@ export class Memory {
    * It runs after the vector index's other work and reads the traces inside its own step: a trace deleted while an
    * earlier rewrite runs is not written back by this one, and a trace remembered while it runs is indexed after it.
    *
-   * With `persistHnswInAdapter` on a file-backed store, it also removes this Brain's index files that an earlier
-   * open in file mode left beside the store, since they hold the vectors and ids of traces as they were then.
+   * It also clears the copy the other mode left, since it holds the vectors and ids of traces as they were then: with
+   * `persistHnswInAdapter`, this Brain's index files beside a SQLite store (found through the adapter when the store
+   * was opened on one); without it, after a delete, a snapshot an open with `persistHnswInAdapter` left in the adapter.
    *
    * @returns How many vectors the index holds afterwards: 0 for a store with no file path, and where `hnswlib-node`
    *   is not installed (no index file is written there).
@@ -1698,15 +1699,36 @@ export class Memory {
     await this._initPromise;
     const sidecar = this._hnswSidecar;
     if (!sidecar) {
-      await this._removeFileHnswSnapshot();
+      await this._clearSnapshotsNotRewritten(false);
       return { vectors: 0 };
     }
     return this._onVectorIndex(async () => {
-      const written = await sidecar.rewrite(await this._ownEmbeddedTraces());
-      await this._removeFileHnswSnapshot();
+      const written = await sidecar.rewrite(() => this._ownEmbeddedTraces());
+      await this._clearSnapshotsNotRewritten(true);
       this._erasureOwed.vectorIndex = false;
       return written;
     });
+  }
+
+  /**
+   * Clears the index copies a rewrite of this store's own index does not reach: the SQL snapshot when the index is kept
+   * in files or no index is open, and this Brain's index files beside a file-backed store when it is kept in the
+   * adapter. Each copy may hold the vectors and ids of traces as they were when another open wrote it, so the deletes
+   * made so far count as erased from it only once it is cleared.
+   *
+   * @param rewritten - Whether this store's own index was just written again.
+   * @throws When a copy cannot be cleared; the copies cleared before it count as erased.
+   */
+  private async _clearSnapshotsNotRewritten(rewritten: boolean): Promise<void> {
+    const deletes = this._erasureOwed.deletes;
+    if ((!this._config.persistHnswInAdapter || !rewritten) && deletes > this._erasureOwed.snapshotErased) {
+      await (await this._sqlHnswStorage()).clearIfPresent();
+      this._erasureOwed.snapshotErased = deletes;
+    }
+    if (this._config.persistHnswInAdapter) {
+      await this._removeFileHnswSnapshot();
+      this._erasureOwed.fileSnapshotErased = deletes;
+    }
   }
 
   /**
@@ -1718,10 +1740,28 @@ export class Memory {
    * @returns Whether a file was removed.
    */
   private async _removeFileHnswSnapshot(): Promise<boolean> {
-    const sqlitePath = this._config.path;
-    if (!this._config.persistHnswInAdapter || !sqlitePath || sqlitePath === ':memory:') return false;
+    if (!this._config.persistHnswInAdapter) return false;
+    const sqlitePath = this._config.path ?? await this._adapterDatabaseFile();
+    if (!sqlitePath || sqlitePath === ':memory:') return false;
     const { removeHnswFiles } = await import('../../retrieval/store/HnswSidecar.js');
     return removeHnswFiles({ sqlitePath, brainId: this._brain.brainId, tablePrefix: this._brain.tablePrefix });
+  }
+
+  /**
+   * The file a SQLite adapter keeps the store in, read from the database itself (`PRAGMA database_list`), for a store
+   * opened on an adapter rather than a path. Undefined for PostgreSQL, an in-memory database, and an adapter that
+   * cannot say.
+   */
+  private async _adapterDatabaseFile(): Promise<string | undefined> {
+    const adapter = this._brain.adapter;
+    if (String(adapter.kind).includes('postgres')) return undefined;
+    try {
+      const rows = await adapter.all<{ name: string; file: string | null }>('PRAGMA database_list');
+      const file = rows.find((row) => row.name === 'main')?.file;
+      return typeof file === 'string' && file !== '' ? file : undefined;
+    } catch {
+      return undefined;
+    }
   }
 
   private async _sqlHnswStorage() {
@@ -4155,7 +4195,7 @@ export class Memory {
     const live = new Set(rows.map((row) => row.id));
     const indexed = sidecar.ids();
     if (indexed.some((id) => !live.has(id))) {
-      await sidecar.rewrite(await this._ownEmbeddedTraces());
+      await sidecar.rewrite(() => this._ownEmbeddedTraces());
       return;
     }
     const held = new Set(indexed);

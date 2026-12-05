@@ -85,6 +85,8 @@ export class HnswIndexSidecar {
   private saving?: Promise<void>;
   private snapshotGeneration?: string;
   private unreadableSnapshot = false;
+  /** Labels a removal took out of the maps whose mark in the graph waits for a save in progress. */
+  private pendingDeletes = new Set<number>();
   /** Whether hnswlib-node was successfully imported. */
   private hnswAvailable: boolean = false;
 
@@ -129,6 +131,7 @@ export class HnswIndexSidecar {
     this.revision++;
     this.dirty = false;
     this.index = null;
+    this.pendingDeletes.clear();
     this.labelToId.clear();
     this.idToLabel.clear();
     this.nextLabel = 0;
@@ -152,21 +155,47 @@ export class HnswIndexSidecar {
     return this.dirty;
   }
 
-  /** Whether a stored snapshot requires a rebuild from the authoritative rows. */
+  /**
+   * Whether the index is to be rebuilt from the authoritative rows: a stored snapshot could not be read, or its
+   * generation could not be read, so no save can be accepted until a rebuild opens one.
+   */
   needsRebuild(): boolean {
     return this.unreadableSnapshot;
   }
 
-  /** Checks for erasure by another instance without reading the binary payload. */
-  async isCurrent(): Promise<boolean> {
+  /**
+   * Checks for erasure by another instance without reading the binary payload: `stale` when the stored generation
+   * differs from the one this index was opened under, `unknown` when the generation could not be read. An index whose
+   * check is `unknown` keeps its vectors, unsaved ones included, for the next check.
+   */
+  async checkCurrent(): Promise<'current' | 'stale' | 'unknown'> {
     const storage = this.config.snapshotStorage;
-    if (!storage) return true;
+    if (!storage) return 'current';
+    let stored: string;
     try {
-      return this.snapshotGeneration === await storage.readGeneration();
+      stored = await storage.readGeneration();
     } catch (error) {
       createLogger('HnswIndexSidecar').warn('Could not check the derived HNSW index generation.', errorFields(error));
-      return false;
+      return 'unknown';
     }
+    return this.snapshotGeneration === stored ? 'current' : 'stale';
+  }
+
+  /** Whether {@link checkCurrent} confirms the generation; an unreadable generation is not current. */
+  async isCurrent(): Promise<boolean> {
+    return (await this.checkCurrent()) === 'current';
+  }
+
+  /**
+   * Saves under `generation` from now on, as the writer that opened it by clearing the snapshot
+   * ({@link SqlHnswIndexStorage.clearFrom}) after reading the generation and then its vectors. A clear by another
+   * instance after that one makes the save fail.
+   *
+   * @internal
+   */
+  useSnapshotGeneration(generation: string): void {
+    this.snapshotGeneration = generation;
+    this.unreadableSnapshot = false;
   }
 
   /** The ids of the vectors the index holds, a removed one left out. */
@@ -250,15 +279,31 @@ export class HnswIndexSidecar {
    * Soft-delete a vector by marking its label as deleted in the HNSW graph.
    */
   async remove(id: string): Promise<void> {
-    if (this.saving) await this.saving;
-    if (!this.index) return;
+    const index = this.index;
+    if (!index) return;
     const label = this.idToLabel.get(id);
     if (label === undefined) return;
 
-    this.index.markDelete(label);
+    // The maps drop the id at once, so a search started after this call leaves it out, and a save in progress, whose
+    // revision this changes, keeps the index dirty. The mark in the graph waits for that save, which reads the graph.
     this.labelToId.delete(label);
     this.idToLabel.delete(id);
     this.markDirty();
+    if (!this.saving) {
+      index.markDelete(label);
+      return;
+    }
+    this.pendingDeletes.add(label);
+    try {
+      while (this.saving && this.index === index) await this.saving;
+    } finally {
+      if (this.index === index && this.pendingDeletes.delete(label)) index.markDelete(label);
+    }
+  }
+
+  /** How many neighbours to ask the graph for so that `topK` live ones can come back past pending removals. */
+  searchWidth(topK: number): number {
+    return Math.min(topK + this.pendingDeletes.size, this.labelToId.size + this.pendingDeletes.size);
   }
 
   /**
@@ -277,8 +322,7 @@ export class HnswIndexSidecar {
   async search(query: number[], topK: number): Promise<HnswSearchResult[]> {
     if (!this.index || this.labelToId.size === 0) return [];
 
-    const k = Math.min(topK, this.labelToId.size);
-    const { neighbors, distances } = this.index.searchKnn(query, k);
+    const { neighbors, distances } = this.index.searchKnn(query, this.searchWidth(topK));
 
     const results: HnswSearchResult[] = [];
     for (let i = 0; i < neighbors.length; i++) {
@@ -305,7 +349,7 @@ export class HnswIndexSidecar {
       results.push({ id, score });
     }
 
-    return results.sort((a, b) => b.score - a.score);
+    return results.sort((a, b) => b.score - a.score).slice(0, topK);
   }
 
   /**
@@ -326,6 +370,7 @@ export class HnswIndexSidecar {
 
     this.labelToId.clear();
     this.idToLabel.clear();
+    this.pendingDeletes.clear();
     this.nextLabel = 0;
 
     for (const item of items) {
@@ -360,6 +405,10 @@ export class HnswIndexSidecar {
   private async saveCurrent(): Promise<void> {
     const index = this.index;
     if (!index || !this.dirty) return;
+    // No other graph operation runs here, so the removals that waited for an earlier save are marked before this
+    // one writes the graph, and the written graph holds no point its label map leaves out.
+    for (const label of this.pendingDeletes) index.markDelete(label);
+    this.pendingDeletes.clear();
     const revision = this.revision;
     const { snapshotStorage, indexPath } = this.config;
     const labelMap = JSON.stringify({
@@ -410,6 +459,7 @@ export class HnswIndexSidecar {
       index.setEf(this.config.hnswEfSearch!);
       this.labelToId = new Map(entries);
       this.idToLabel = new Map(entries.map(([label, id]) => [id, label]));
+      this.pendingDeletes.clear();
       this.nextLabel = nextLabel;
       this.capacity = capacity;
       this.index = index;
@@ -440,6 +490,8 @@ export class HnswIndexSidecar {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
         createLogger('HnswIndexSidecar').warn('Could not load the derived HNSW index.', errorFields(error));
       }
+      // No generation was read, so no save can be accepted: a rebuild opens one.
+      if (snapshotStorage && this.snapshotGeneration === undefined) this.unreadableSnapshot = true;
       return false;
     }
   }

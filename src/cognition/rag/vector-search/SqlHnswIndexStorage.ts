@@ -90,6 +90,25 @@ export class SqlHnswIndexStorage {
     );
   }
 
+  /**
+   * Removes the payload and opens a new generation, but only while the generation is still `expected`. A writer that
+   * read the generation before reading its vectors passes it here, so a clear another instance ran after that read
+   * makes this one fail and the vectors are read again.
+   *
+   * @returns The new generation, or null when the generation was no longer `expected`.
+   */
+  async clearFrom(expected: string): Promise<string | null> {
+    await this.ensureTable();
+    const generation = uuidv4();
+    const result = await this.adapter.run(
+      `INSERT INTO ${this.table} (index_key, generation) VALUES (?, ?)
+       ON CONFLICT (index_key) DO UPDATE SET generation = excluded.generation, index_bytes = NULL, label_map = NULL
+       WHERE ${this.table}.generation = ?`,
+      [this.key, generation, expected],
+    );
+    return result.changes > 0 ? generation : null;
+  }
+
   /** Clears the key when the snapshot table exists, returning whether that table was found. */
   async clearIfPresent(): Promise<boolean> {
     if (!await hasBrainMarker(this.adapter, this.table)) return false;
