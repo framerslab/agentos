@@ -187,7 +187,8 @@ export class VoiceCallClient {
   private sequence = 0;
   private closeEvent: { code: number; reason: string } | undefined;
   private readonly closeWaiters = new Set<(event: { code: number; reason: string }) => void>();
-  private readonly listeners: { [K in keyof VoiceCallClientEventMap]?: Set<(payload: VoiceCallClientEventMap[K]) => void> } = {};
+  /** Each event's listeners, kept as functions of no particular payload; `on()` and `emit()` pair them by event. */
+  private readonly listeners = new Map<keyof VoiceCallClientEventMap, Set<(payload: never) => void>>();
 
   /** @throws {RangeError} When the call id, the token or the transport epoch is malformed. */
   constructor(private readonly options: VoiceCallClientOptions) {
@@ -211,9 +212,11 @@ export class VoiceCallClient {
 
   /** Adds a listener; answers the function that removes it. */
   on<K extends keyof VoiceCallClientEventMap>(event: K, listener: (payload: VoiceCallClientEventMap[K]) => void): () => void {
-    const set = (this.listeners[event] ??= new Set()) as Set<(payload: VoiceCallClientEventMap[K]) => void>;
-    set.add(listener);
-    return () => { set.delete(listener); };
+    let set = this.listeners.get(event);
+    if (!set) { set = new Set(); this.listeners.set(event, set); }
+    const entry = listener as (payload: never) => void;
+    set.add(entry);
+    return () => { set.delete(entry); };
   }
 
   /**
@@ -471,10 +474,10 @@ export class VoiceCallClient {
 
   /** Calls the listeners of an event; one that throws does not stop the others. */
   private emit<K extends keyof VoiceCallClientEventMap>(event: K, payload: VoiceCallClientEventMap[K]): void {
-    const set = this.listeners[event] as Set<(payload: VoiceCallClientEventMap[K]) => void> | undefined;
+    const set = this.listeners.get(event);
     if (!set) return;
     for (const listener of [...set]) {
-      try { listener(payload); } catch { /* A listener's failure is its own. */ }
+      try { (listener as (value: VoiceCallClientEventMap[K]) => void)(payload); } catch { /* A listener's failure is its own. */ }
     }
   }
 }
