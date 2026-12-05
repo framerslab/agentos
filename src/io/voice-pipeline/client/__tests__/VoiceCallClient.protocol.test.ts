@@ -148,6 +148,18 @@ describe('VoiceCallClient protocol edges', () => {
     expect(held.audio.play).not.toHaveBeenCalled();
   });
 
+  it('rejects connect and closes when the audio throws as it starts', async () => {
+    const held = heldAudio();
+    held.audio.startCapture.mockImplementation(() => { throw new Error('no microphone'); });
+    let socket: ServerSocket | undefined;
+    const client = new VoiceCallClient({ url: 'wss://media.example.test/web-calls/call-a/media', callId: 'call-a', credential, audio: held.audio, socket: () => (socket = new ServerSocket()) });
+    const connecting = client.connect();
+    await vi.waitFor(() => expect(socket?.sent).toHaveLength(1));
+    socket!.text(ready);
+    await expect(within(connecting, 500)).rejects.toThrow('no microphone');
+    expect(socket!.closedWith).toEqual({ code: 4000, reason: 'connect failed' });
+  });
+
   it('rejects connect on a malformed ready, and sends nothing before it is open', async () => {
     const held = heldAudio();
     let socket: ServerSocket | undefined;

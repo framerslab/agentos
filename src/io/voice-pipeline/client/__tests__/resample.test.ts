@@ -34,4 +34,17 @@ describe('LinearResampler', () => {
     expect(joined).toHaveLength(whole.length);
     for (let i = 0; i < whole.length; i += 1) expect(joined[i]).toBeCloseTo(whole[i]!, 6);
   });
+
+  it('gives the same number of samples however a stream is cut', () => {
+    const cuts: [number, number, number[]][] = [[8_000, 80_000, [3, 1]], [44_100, 16_000, [441, 1]], [48_000, 16_000, [1, 1, 1, 2047]], [16_000, 44_100, [7, 160, 1, 3]]];
+    for (const [from, to, sizes] of cuts) {
+      const total = sizes.reduce((sum, size) => sum + size, 0);
+      const whole = new LinearResampler(from, to).push(ramp(total));
+      const cut = new LinearResampler(from, to);
+      let offset = 0; let count = 0;
+      for (const size of sizes) { count += cut.push(ramp(total).subarray(offset, offset + size)).length; offset += size; }
+      expect(count, `${from} to ${to} cut as ${sizes.join('+')}`).toBe(whole.length);
+    }
+    expect(new LinearResampler(8_000, 80_000).push(ramp(4))).toHaveLength(31);
+  });
 });

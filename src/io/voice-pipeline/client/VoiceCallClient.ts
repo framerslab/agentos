@@ -96,7 +96,9 @@ export interface VoiceCallClientOptions {
   audio: VoiceCallAudio;
   /**
    * Opens the socket. Unset, the platform's `WebSocket` with the call protocol as its only subprotocol. A Node host
-   * passes the `ws` package's, which can send the `Origin` header the server checks.
+   * passes the `ws` package's with the `origin` option set to an origin the host allows for the call
+   * (`new WebSocket(url, protocol, { origin })`): `WebSocketCallServer` refuses an upgrade with no `Origin` header,
+   * and `ws` sends none by default.
    */
   socket?: (url: string, protocol: string) => CallSocketLike;
   /**
@@ -277,7 +279,11 @@ export class VoiceCallClient {
           // The call is open once the server is ready: what it sends while the microphone starts (generation notices,
           // the agent's first audio, the session's messages) is taken as it comes.
           this.currentState = 'open';
-          this.options.audio.startCapture(ready.sampleRate, (pcm) => this.upload(pcm)).then(() => {
+          let starting: Promise<void>;
+          // An audio that throws before it returns its promise fails the connection as one that rejects does.
+          try { starting = this.options.audio.startCapture(ready.sampleRate, (pcm) => this.upload(pcm)); }
+          catch (error) { fail(error instanceof Error ? error : new Error(String(error))); return; }
+          starting.then(() => {
             if (settled || this.currentState !== 'open') return;
             this.emit('open', ready);
             succeed(ready);
