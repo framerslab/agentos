@@ -481,7 +481,8 @@ export class PromptEngine implements IPromptEngine {
       },
     });
 
-    if (this.config.performance.enableCaching) {
+    // A recall block belongs to this turn. Keep it out of the engine's reusable prompt cache.
+    if (this.config.performance.enableCaching && !baseComponents.memoryContextText) {
       this.setupCacheEviction();
     }
 

@@ -710,6 +710,25 @@ describe("GMI memory block on a turn's later model calls", () => {
     expect(JSON.stringify(gmi.getConversationHistory())).not.toContain(NOTE_FRAME);
   });
 
+  it('sends replay on a later call without retaining it in an enabled prompt cache', async () => {
+    mem = await ferryMemory();
+    const promptEngine = new PromptEngine();
+    const config = promptEngineConfig();
+    await promptEngine.initialize({ ...config, performance: { ...config.performance, enableCaching: true } });
+    const { provider, received } = scriptedProvider([toolCallReply([lookupCall('c1')]), textReply('Pier 3.')]);
+    const { gmi } = await createScriptedGmi({
+      provider,
+      config: { promptEngine, cognitiveMemory: mem.manager.forSession(), llmProviderManager: smallWindowManager(provider, 128_000) },
+    });
+
+    await runTurn(gmi, textTurn('t1', PIER_QUESTION));
+
+    expect(received).toHaveLength(2);
+    expect(memoryMessageOf(received[0])).toBeDefined();
+    expect(memoryMessageOf(received[1])?.content).toBe(memoryMessageOf(received[0])?.content);
+    expect((await promptEngine.getEngineStatistics()).cacheStats.currentSize).toBe(0);
+  });
+
   it("a later call whose tool result leaves less than the first rendering gets a smaller block from the turn's one recall, and the request fits", async () => {
     mem = await ferryMemory();
     const host = hostMemory(mem.manager.forSession());
