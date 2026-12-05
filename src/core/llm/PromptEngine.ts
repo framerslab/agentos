@@ -488,8 +488,7 @@ export class PromptEngine implements IPromptEngine {
       },
     });
 
-    // A recall block belongs to this turn. Keep it out of the engine's reusable prompt cache.
-    if (this.config.performance.enableCaching && !baseComponents.memoryContextText) {
+    if (this.config.performance.enableCaching) {
       this.setupCacheEviction();
     }
 
@@ -551,7 +550,8 @@ export class PromptEngine implements IPromptEngine {
       },
     };
 
-    if (this.config.performance.enableCaching) {
+    // A recall block belongs to this turn. Keep it out of the engine's reusable prompt cache.
+    if (this.config.performance.enableCaching && !baseComponents.memoryContextText) {
       const cacheKey = this.generateCacheKey(baseComponents, modelTargetInfo, executionContext, result.metadata.templateUsed);
       result.cacheKey = cacheKey;
       const cached = this.cache.get(cacheKey);
