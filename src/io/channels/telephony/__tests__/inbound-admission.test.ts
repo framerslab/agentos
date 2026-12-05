@@ -16,6 +16,8 @@ import { createHmac, generateKeyPairSync, sign } from 'node:crypto';
 import { resolveStorageAdapter } from '@framers/sql-storage-adapter';
 import { describe, expect, it, vi } from 'vitest';
 
+import { resetLoggerFactory, setLoggerFactory } from '../../../../core/logging/loggerFactory.js';
+import type { ILogger } from '../../../../core/logging/ILogger.js';
 import { CallManager } from '../CallManager.js';
 import type { CallManagerEventType } from '../CallManager.js';
 import { InMemoryPairingStore, SqlPairingStore, pairingStoreDdl } from '../PairingStore.js';
@@ -26,12 +28,6 @@ import { TwilioVoiceProvider } from '../providers/twilio.js';
 import { plivoRejectXml, plivoStreamXml, twilioRejectTwiml } from '../twiml.js';
 import type { VoiceCallConfig, WebhookContext } from '../types.js';
 
-const logged = vi.hoisted(() => [] as string[]);
-vi.mock('../../../../core/logging/loggerFactory', async (importOriginal) => {
-  const original = await importOriginal<Record<string, unknown>>();
-  const write = (message: unknown, ...rest: unknown[]) => { logged.push([message, ...rest].map((part) => String(part)).join(' ')); };
-  return { ...original, createLogger: () => ({ debug: write, info: write, warn: write, error: write }) };
-});
 
 const CALLER = '+15550000003';
 const OTHER_CALLER = '+15550000004';
@@ -396,7 +392,11 @@ describe('inbound limits', () => {
 
 describe('inbound logging', () => {
   it('writes no caller number and no pairing code to a log line', async () => {
-    logged.length = 0;
+    // The host's logger, as a host hands AgentOS one: every line any component writes lands here.
+    const logged: string[] = [];
+    const write = (message: string, meta?: Record<string, unknown>): void => { logged.push(meta ? `${message} ${JSON.stringify(meta)}` : message); };
+    const sink: ILogger = { debug: write, info: write, warn: write, error: write, fatal: write, child: () => sink };
+    setLoggerFactory(() => sink);
     const twilio = twilioManager({ inboundPolicy: 'pairing', pairingCode: PAIRING_CODE, pairingStore: new InMemoryPairingStore() });
     const pairingManager = twilioManager({ inboundPolicy: 'pairing', pairingCode: PAIRING_CODE });
     const telnyx = telnyxManager({ inboundPolicy: 'open' }, 500);
@@ -419,6 +419,7 @@ describe('inbound logging', () => {
       twilio.dispose();
       pairingManager.dispose();
       telnyx.manager.dispose();
+      resetLoggerFactory();
     }
   });
 });
