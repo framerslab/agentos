@@ -73,6 +73,14 @@ export interface PlayTtsInput {
   text: string;
   /** TTS voice name/ID. */
   voice?: string;
+  /** The prompt's language (BCP-47, `es-MX`); the carrier's default (`en-US`) when omitted. */
+  language?: string;
+  /**
+   * Twilio: the URL whose TwiML the call continues with after the prompt (a `<Redirect>`). Without it, a call the
+   * provider dialled in conversation mode continues at its answer URL, which starts its stream again; any other call
+   * ends when the prompt's TwiML runs out. Telnyx and Plivo speak over the running call and ignore it.
+   */
+  continuationUrl?: string;
 }
 
 /** A call the carrier reports answered, as {@link IVoiceCallProvider.onCallAnswered} receives it. */
@@ -228,9 +236,11 @@ export interface IVoiceCallProvider {
   rejectCall?(input: RejectCallInput): Promise<void>;
 
   /**
-   * Play TTS audio into an active call (non-streaming).
+   * Play TTS audio into an active call (non-streaming), in `input.language` when given.
    * Used by providers that support in-call TTS via their API
-   * (e.g., Twilio's <Say> verb, Telnyx speak command).
+   * (e.g., Twilio's <Say> verb, Telnyx speak command). Rejects when the carrier refuses the request.
+   * On a call whose media stream carries the conversation, speak through the voice session instead: Twilio's
+   * prompt replaces the call's running TwiML (see {@link PlayTtsInput.continuationUrl}).
    */
   playTts?(input: PlayTtsInput): Promise<void>;
 

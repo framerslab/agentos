@@ -113,6 +113,9 @@ function signaturesMatch(expected: string, received: string): boolean {
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
+/** How many conversation calls' answer URLs a provider remembers for prompts that continue the call. */
+const MAX_REMEMBERED_ANSWER_URLS = 4096;
+
 /** The form fields that decide which call event a webhook produces and, in carrier mode, its occurrence. */
 const TWILIO_EVENT_FIELDS = ['CallSid', 'CallStatus', 'Digits', 'SpeechResult', 'Confidence', 'SequenceNumber', 'Timestamp', 'Direction', 'From', 'To'];
 
@@ -209,6 +212,9 @@ export class TwilioVoiceProvider implements IVoiceCallProvider {
 
   /** HTTP fetch implementation (injectable for testing). */
   private readonly fetch: typeof fetch;
+
+  /** The answer URL of each conversation call this provider dialled, where a prompt continues the call. */
+  private readonly answerUrls = new Map<string, string>();
 
   /**
    * @param config - Twilio credentials and optional overrides.
@@ -419,6 +425,11 @@ export class TwilioVoiceProvider implements IVoiceCallProvider {
     }
 
     const data = (await response.json()) as { sid: string };
+    if (input.mode === 'conversation') {
+      this.answerUrls.set(data.sid, input.webhookUrl);
+      // Calls the far side ended are never hung up here: keep the newest few thousand.
+      if (this.answerUrls.size > MAX_REMEMBERED_ANSWER_URLS) this.answerUrls.delete(this.answerUrls.keys().next().value!);
+    }
     return { providerCallId: data.sid, success: true };
   }
 
@@ -443,6 +454,7 @@ export class TwilioVoiceProvider implements IVoiceCallProvider {
       body: 'Status=completed',
     });
     if (!response.ok) throw new Error(`Twilio hangup failed: ${response.status}`);
+    this.answerUrls.delete(input.providerCallId);
   }
 
   /**
@@ -464,12 +476,22 @@ export class TwilioVoiceProvider implements IVoiceCallProvider {
     return twilioRejectTwiml();
   }
 
-  /** Speaks text using escaped TwiML; raw interpolation is an explicit compatibility option. */
+  /**
+   * Speaks text by updating the live call with `<Say>` TwiML, escaped (raw interpolation is an explicit compatibility
+   * option), with `language` when given. The TwiML replaces the call's running TwiML, a `<Connect><Stream>` included,
+   * so a `<Redirect>` after the `<Say>` continues the call: to `continuationUrl`, else, for a conversation call this
+   * provider dialled, to its answer URL, which starts its stream again. Any other call ends when the TwiML runs out.
+   *
+   * @throws When Twilio answers with a status outside 2xx.
+   */
   async playTts(input: PlayTtsInput): Promise<void> {
     const url = `${this.baseUrl}/Accounts/${this.config.accountSid}/Calls/${encodeURIComponent(input.providerCallId)}.json`;
     const encode = this.config.speechXml === 'legacy-raw' ? (value: string): string => value : escapeXml;
     const voice = input.voice ? ` voice="${encode(input.voice)}"` : '';
-    const twiml = `<Response><Say${voice}>${encode(input.text)}</Say></Response>`;
+    const language = input.language ? ` language="${escapeXml(input.language)}"` : '';
+    const continuation = input.continuationUrl ?? this.answerUrls.get(input.providerCallId);
+    const redirect = continuation ? `<Redirect method="POST">${escapeXml(continuation)}</Redirect>` : '';
+    const twiml = `<Response><Say${voice}${language}>${encode(input.text)}</Say>${redirect}</Response>`;
     const response = await this.fetch(url, { method: 'POST', headers: { Authorization: this.authHeader, 'Content-Type': 'application/x-www-form-urlencoded' }, body: `Twiml=${encodeURIComponent(twiml)}` });
     if (!response.ok) throw new Error(`Twilio speech failed: ${response.status}`);
   }
