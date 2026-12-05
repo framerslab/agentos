@@ -27,6 +27,7 @@ Three providers ship in [`src/io/channels/telephony/providers/`](https://github.
 12. [Callback identity and persistence](#callback-identity-and-persistence)
 13. [Host manager binding](#host-manager-binding)
 14. [Speech XML compatibility](#speech-xml-compatibility)
+15. [Testing calls](#testing-calls)
 
 ---
 
@@ -434,3 +435,40 @@ The handler's `speakText` retains its transcript/state semantics. Connect the re
 ## Speech XML compatibility
 
 Twilio `playTts` escapes text and voice values by default. `speechXml: 'legacy-raw'` preserves raw interpolation only for trusted compatibility integrations that intentionally supply their own markup. It must not receive untrusted text. No speech text or voice can introduce an XML element in the default mode.
+
+---
+
+## Testing calls
+
+`@framers/agentos/io/channels/telephony/testing` runs calls in a test without a carrier, a network or a real number:
+
+| Export | What it is |
+|---|---|
+| `createFakeCall(options?)` | A `CallManager` on the mock carrier with one call, admitted from an inbound webhook (or dialled with `direction: 'outbound'`) and answered, plus the carrier's media-stream socket for it |
+| `FakeCarrierSocket` | A media-stream WebSocket that speaks Twilio's, Telnyx's or Plivo's stream frames (`start` declaring PCMU at 8 kHz, `media`, `dtmf`, checkpoint echoes, `stop`) and records every frame written to it |
+| `MockVoiceProvider` | The mock carrier: outbound calls that ring and answer on timers, `receiveCall()` for an inbound call and its webhook, `pressKey()`, `completeGather()`, `transcribe()`, `callerHangup()` |
+
+A fake inbound call with key presses, on a carrier-mode transport:
+
+```typescript
+import { TelephonyStreamTransport, TwilioMediaStreamParser } from '@framers/agentos/io/channels/telephony';
+import { createFakeCall } from '@framers/agentos/io/channels/telephony/testing';
+
+const call = await createFakeCall({ carrier: 'twilio' });       // 'telnyx' and 'plivo' speak their own frames
+const transport = new TelephonyStreamTransport(call.socket, new TwilioMediaStreamParser({ protocol: 'carrier' }), {
+  protocol: 'carrier',
+  authorizeStart: (start) => start.callSid === call.providerCallId,
+});
+transport.on('dtmf', (event) => { /* event.digit, event.source === 'stream' */ });
+
+call.socket.start();
+await call.pressKeys('12');               // stream dtmf frames: the transport emits `dtmf`
+await call.pressKeys('34', 'webhook');    // one carrier key event each: the manager emits `call:dtmf`
+await call.pressKeys('56', 'gather');     // one gather result: the manager emits `call:gather`
+await transport.sendAudio(chunk);         // resolves when the socket echoes the checkpoint after the audio
+await call.hangup();                      // the stream stops and the manager ends the call as `hangup-user`
+```
+
+`call.events` lists the manager's events for the call in order, with transcript text and gathered speech left out. `call.socket.written` lists what the transport wrote (`media` with its PCMU byte count, `mark` with its name, `clear`). `echoMarks: false` keeps checkpoints unechoed, so a test can interrupt audio still waiting to play; a number echoes each one after that many milliseconds. `config` sets the manager's configuration over the harness's (`provider: mock`, `inboundPolicy: 'open'`), and `createFakeCall` rejects when the inbound policy refuses the fake caller.
+
+The fakes use only plainly fake identities (`+15550000001`, `+15550000002`, `CA00000000000000000000000000000000`). Tests pass fake numbers too, never a real one. The mock carrier's webhooks carry no signature and always verify, so it is never registered where real carriers post.
