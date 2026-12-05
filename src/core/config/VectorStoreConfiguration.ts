@@ -35,6 +35,7 @@ import type { Neo4jVectorStoreConfig } from '../../cognition/rag/vector_stores/N
  */
 export interface InMemoryVectorStoreConfig extends VectorStoreProviderConfig {
   type: 'in_memory';
+  /** @deprecated Use SqlVectorStore with a file or IndexedDB adapter for persistence. */
   persistPath?: string;
   similarityMetric?: 'cosine' | 'euclidean' | 'dotproduct';
   defaultEmbeddingDimension?: number;
