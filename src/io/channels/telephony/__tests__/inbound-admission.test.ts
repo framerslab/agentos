@@ -397,12 +397,15 @@ describe('inbound limits', () => {
 describe('inbound logging', () => {
   it('writes no caller number and no pairing code to a log line', async () => {
     logged.length = 0;
-    const twilio = twilioManager({ inboundPolicy: 'pairing', pairingCode: PAIRING_CODE });
+    const twilio = twilioManager({ inboundPolicy: 'pairing', pairingCode: PAIRING_CODE, pairingStore: new InMemoryPairingStore() });
+    const pairingManager = twilioManager({ inboundPolicy: 'pairing', pairingCode: PAIRING_CODE });
     const telnyx = telnyxManager({ inboundPolicy: 'open' }, 500);
     try {
-      expect(await twilio.processWebhook('twilio', twilioInbound('CA-log-1', 'anonymous')).inbound).toMatchObject({ accept: false });
-      const pairing = await twilio.processWebhook('twilio', twilioInbound('CA-log-2')).inbound;
-      expect(await twilio.completePairing(pairing!.callId!, '99999')).toBe(false);
+      expect(await twilio.processWebhook('twilio', twilioInbound('CA-log-1', 'anonymous')).inbound).toEqual({ accept: false, reason: 'not-allowed', answerXml: twilioRejectTwiml() });
+      const pairing = await pairingManager.processWebhook('twilio', twilioInbound('CA-log-2')).inbound;
+      expect(pairing).toMatchObject({ accept: true, reason: 'pairing-required', pairing: 'required', callId: expect.any(String) });
+      expect(pairingManager.getCall(pairing!.callId!)?.admission).toEqual({ reason: 'pairing-required', pairing: 'required' });
+      expect(await pairingManager.completePairing(pairing!.callId!, '99999')).toBe(false);
       await expect(telnyx.manager.processWebhook('telnyx', telnyxInbound()).inbound).rejects.toThrow('Telnyx answer failed');
       await vi.waitFor(() => {
         expect(logged.some((line) => line.includes('Inbound call refused: not-allowed'))).toBe(true);
@@ -414,6 +417,7 @@ describe('inbound logging', () => {
       }
     } finally {
       twilio.dispose();
+      pairingManager.dispose();
       telnyx.manager.dispose();
     }
   });
