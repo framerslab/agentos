@@ -12,9 +12,13 @@ import { loadLiveKitPublishingRtc, type LiveKitPublishingSource } from '../../vo
 import type { ModuleImporter } from '../../speech/probe.js';
 import type { NodeAudioBackend } from './backends.js';
 
+/** rtc-node's `ParticipantKind.AGENT`. */
+const PARTICIPANT_KIND_AGENT = 4;
+
 /** A remote participant, as rtc-node reports one. */
 interface DeviceParticipantLike {
   readonly identity: string;
+  readonly kind?: number;
   readonly trackPublications: ReadonlyMap<string, { readonly kind?: number; readonly track?: unknown }>;
 }
 
@@ -36,8 +40,13 @@ export interface ConnectLiveKitDeviceOptions {
   token: string;
   /** The microphone and speaker. */
   backend: NodeAudioBackend;
-  /** Plays only this participant's audio; unset, every remote audio track plays. */
+  /** The agent whose audio plays; unset, a participant of rtc-node's agent kind. */
   agentIdentity?: string;
+  /**
+   * A failure while the device is joined, with no audio in it: a speaker write that failed (that track stops, and the
+   * agent's next track plays), or a microphone lost (the device then closes).
+   */
+  onError?: (error: Error) => void;
   /** How rtc-node is imported; the default is a dynamic import. */
   importer?: ModuleImporter;
   /**
@@ -57,7 +66,7 @@ export interface LiveKitDevice {
 
 /**
  * Joins a LiveKit room as the user: connects, publishes the microphone as an audio track, and plays the agent's audio
- * tracks (those already subscribed and those subscribed later) on the speaker.
+ * on the speaker: one track at a time, the newest of those already subscribed and subscribed later.
  *
  * @throws When rtc-node cannot be loaded, the room refuses the connection or the track cannot be published; what was
  *   started is stopped and the room is left.
@@ -69,43 +78,56 @@ export async function connectLiveKitDevice(options: ConnectLiveKitDeviceOptions)
   const sampleRate = options.sampleRate ?? 16_000;
   const { backend } = options;
   const room = new rtc.Room();
-  const readers = new Set<LiveKitAudioStreamReaderLike>();
-  const played = new Set<unknown>();
   let source: LiveKitPublishingSource | undefined;
   let closed = false;
+  let closing: Promise<void> | undefined;
+  /** The one track playing: one speaker takes one stream, so a newer track of the agent's replaces it. */
+  let playing: { track: unknown; reader: LiveKitAudioStreamReaderLike } | undefined;
+  const report = (message: string, error: unknown): void => {
+    try { options.onError?.(new Error(`${message}${error instanceof Error ? `: ${error.message}` : ''}`)); } catch { /* The host's handler is its own. */ }
+  };
+  const isAgent = (participant: DeviceParticipantLike): boolean => (options.agentIdentity !== undefined
+    ? participant.identity === options.agentIdentity
+    : participant.kind === PARTICIPANT_KIND_AGENT);
 
-  /** Plays one remote audio track on the speaker until it ends or the device closes. */
+  /** Plays one of the agent's audio tracks on the speaker until it ends, another replaces it, or the device closes. */
   const play = (track: unknown, kind: number | undefined, participant: DeviceParticipantLike): void => {
-    if (closed || kind !== rtc.TrackKind.KIND_AUDIO || played.has(track)) return;
-    if (options.agentIdentity !== undefined && participant.identity !== options.agentIdentity) return;
-    played.add(track);
+    if (closed || kind !== rtc.TrackKind.KIND_AUDIO || playing?.track === track || !isAgent(participant)) return;
+    if (playing) void playing.reader.cancel().catch(() => {});
     const reader = new rtc.AudioStream(track, { sampleRate: 48_000, numChannels: 1 }).getReader();
-    readers.add(reader);
+    const entry = { track, reader };
+    playing = entry;
     void (async () => {
-      try {
-        for (;;) {
-          const { done, value } = await reader.read();
-          if (done || closed || !value) break;
-          await backend.play(value.data, value.sampleRate);
-        }
-      } catch {
+      for (;;) {
+        let frame: Awaited<ReturnType<LiveKitAudioStreamReaderLike['read']>>;
         // A track that goes away ends its stream; nothing of it is left to play.
-      } finally {
-        readers.delete(reader);
-        played.delete(track);
+        try { frame = await reader.read(); } catch { break; }
+        if (frame.done || closed || playing !== entry || !frame.value) break;
+        try { await backend.play(frame.value.data, frame.value.sampleRate); } catch (error) {
+          // The speaker failed: this track stops and its reader is let go; the agent's next track plays again.
+          report('connectLiveKitDevice: the speaker failed', error);
+          void reader.cancel().catch(() => {});
+          break;
+        }
       }
+      if (playing === entry) playing = undefined;
     })();
   };
   const onTrack = (track: unknown, publication: { kind?: number } | undefined, participant: DeviceParticipantLike): void => play(track, publication?.kind, participant);
 
-  const close = async (): Promise<void> => {
-    if (closed) return;
-    closed = true;
-    room.off(rtc.RoomEvent.TrackSubscribed, onTrack);
-    await Promise.allSettled([...readers].map((reader) => reader.cancel()));
-    await backend.release().catch(() => {});
-    await source?.close().catch(() => {});
-    await room.disconnect().catch(() => {});
+  // Every caller of close() waits for the one teardown.
+  const close = (): Promise<void> => {
+    closing ??= (async () => {
+      closed = true;
+      room.off(rtc.RoomEvent.TrackSubscribed, onTrack);
+      const current = playing;
+      playing = undefined;
+      await current?.reader.cancel().catch(() => {});
+      await backend.release().catch(() => {});
+      await source?.close().catch(() => {});
+      await room.disconnect().catch(() => {});
+    })();
+    return closing;
   };
 
   try {
@@ -124,7 +146,11 @@ export async function connectLiveKitDevice(options: ConnectLiveKitDeviceOptions)
       // rtc-node takes a frame whose samples own their whole buffer.
       const data = pcm.byteOffset === 0 && pcm.buffer.byteLength === pcm.byteLength ? pcm : pcm.slice();
       capturing = capturing.then(() => microphone.captureFrame(new publishing.AudioFrame(data, sampleRate, 1, data.length))).catch(() => {});
-    }, { sampleRate });
+    }, {
+      sampleRate,
+      // The microphone is lost: the host is told and the device leaves the room.
+      onError: (error) => { report('connectLiveKitDevice: the microphone failed', error); void close(); },
+    });
     room.on(rtc.RoomEvent.TrackSubscribed, onTrack);
     for (const participant of room.remoteParticipants.values()) {
       for (const publication of participant.trackPublications.values()) if (publication.track) play(publication.track, publication.kind, participant);

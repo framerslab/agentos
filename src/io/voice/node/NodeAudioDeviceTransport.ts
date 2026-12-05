@@ -48,6 +48,9 @@ interface QueuedAudio { pcm: Int16Array; sampleRate: number }
 
 let nextId = 0;
 
+/** The most frames waiting for the wake word's detector, about a second at the default frame size. */
+const MAX_WAKE_BACKLOG = 50;
+
 /**
  * The machine's microphone and speaker as a voice session's transport.
  *
@@ -88,6 +91,8 @@ export class NodeAudioDeviceTransport extends EventEmitter implements IStreamTra
   private armed: boolean;
   /** The wake word's detections, one at a time, in the order the frames came. */
   private detecting: Promise<void> = Promise.resolve();
+  /** Frames on the detection chain not yet settled: while any is, a new frame queues behind them, so none overtakes. */
+  private backlog = 0;
 
   constructor(private readonly backend: NodeAudioBackend, options: NodeAudioDeviceTransportOptions = {}) {
     super();
@@ -248,17 +253,25 @@ export class NodeAudioDeviceTransport extends EventEmitter implements IStreamTra
     const samples = Float32Array.from(pcm, (s) => s / 0x8000);
     const frame: AudioFrame = { samples, sampleRate: this.sampleRate, timestamp: this.captureOrigin + (this.capturedSamples * 1000) / this.sampleRate };
     this.capturedSamples += pcm.length;
-    if (!this.armed || !this.wake) { this.emit('audio', frame); return; }
+    if ((!this.armed && this.backlog === 0) || !this.wake) { this.emit('audio', frame); return; }
+    // A detector slower than the microphone would hold frames without bound: past MAX_WAKE_BACKLOG, a frame heard
+    // before the word is dropped, as the word's own frames are.
+    if (this.armed && this.backlog >= MAX_WAKE_BACKLOG) return;
     const wake = this.wake;
-    // Frames are listened to one at a time, so a slow detection never lets a later frame through ahead of it.
+    this.backlog += 1;
+    // Frames are listened to one at a time, and a frame that comes while earlier ones wait goes behind them, so no
+    // frame overtakes another on its way to the session.
     this.detecting = this.detecting.then(async () => {
-      if (!this.armed) { if (this.current === 'open') this.emit('audio', frame); return; }
-      let detection: WakeWordDetection | null;
-      try { detection = await wake.detect(samples, this.sampleRate); } catch (error) { this.fail(error); return; }
-      if (detection && this.armed && this.current === 'open') {
-        this.armed = false;
-        this.emit('wake', detection);
-      }
+      try {
+        if (this.current !== 'open') return;
+        if (!this.armed) { this.emit('audio', frame); return; }
+        let detection: WakeWordDetection | null;
+        try { detection = await wake.detect(samples, this.sampleRate); } catch (error) { this.fail(error); return; }
+        if (detection && this.armed && this.current === 'open') {
+          this.armed = false;
+          this.emit('wake', detection);
+        }
+      } finally { this.backlog -= 1; }
     });
   }
 

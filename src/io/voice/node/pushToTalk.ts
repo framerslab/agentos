@@ -100,14 +100,17 @@ export function pushToTalk(session: PushToTalkSession, options: PushToTalkOption
     }
     if (text === ESCAPE) {
       if (release) { clearTimeout(release); release = undefined; }
+      // A turn still open, or let go and waiting for its delayed commit, is discarded.
+      const pending = commit !== undefined;
       if (commit) { clearTimeout(commit); commit = undefined; }
-      if (open) { open = false; session.clearUserTurn(); }
+      if (open || pending) { open = false; session.clearUserTurn(); }
       return;
     }
-    // Auto-repeat can deliver several presses in one read.
+    // Auto-repeat, or a fast typist, can deliver several presses in one read.
     if (text.length === 0 || text.split(key).join('') !== '') return;
     if (mode === 'toggle') {
-      if (open) commitTurn(); else openTurn();
+      const presses = text.length / key.length;
+      for (let i = 0; i < presses; i += 1) { if (open) commitTurn(); else openTurn(); }
       return;
     }
     if (!open) openTurn();

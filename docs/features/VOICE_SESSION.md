@@ -66,7 +66,7 @@ const stop = pushToTalk(session, { key: ' ', mode: 'toggle' });
 ```
 
 - **Modes.** `pushToTalk(session, options)` puts standard input in raw mode. In `'toggle'` mode (the default) the first press of `key` (the space bar by default) opens a turn with `startUserTurn()` and the next commits it. In `'hold'` mode the press opens the turn, the keyboard's auto-repeat keeps it open, and the turn is committed once no repeat has come for `releaseMs` (600 by default), since a terminal sends nothing when a key is let go.
-- **Other keys.** Escape discards the open turn. Ctrl+C restores the terminal and raises `SIGINT`, or calls `onInterrupt`.
+- **Other keys.** Escape discards the open turn, or one let go and still waiting for a delayed commit. Several presses in one read each count. Ctrl+C restores the terminal and raises `SIGINT`, or calls `onInterrupt`.
 - **Late words.** `commitDelayMs` waits before committing, for a recognizer whose last words arrive after the key is let go.
 
 A wake word gates the microphone instead: pass a `WakeWordProvider` (for example the keyless openWakeWord pack's) as `wake`.
@@ -75,9 +75,9 @@ A wake word gates the microphone instead: pass a `WakeWordProvider` (for example
 const session = await createVoiceSession({ agent, transport: { kind: 'device', wake: wakeWordProvider } });
 ```
 
-- The session hears nothing until the provider detects its word: frames go to `detect()` one at a time, in order, and none reaches the recognizer.
-- The detection opens a user turn (`startUserTurn()`), and the frames that follow reach the session.
-- Once the agent's reply has played, the transport waits for the word again; `NodeAudioDeviceTransport.armWake()` re-arms it by hand.
+- The session hears nothing until the provider detects its word: frames go to `detect()` one at a time, in order, and none reaches the recognizer. A frame that comes while earlier frames wait for the detector goes behind them, so the frames after the word reach the session in order. While about a second of frames waits for a slow detector, newer frames heard before the word are dropped.
+- The detection opens a user turn (`startUserTurn()`), and the frames that follow reach the session. A word heard while the session is still starting opens the turn once it has started.
+- Once a reply has ended on its own (played out, or ended with nothing to say), the transport waits for the word again. A reply the user cut, by speaking over it or opening a turn, leaves the microphone open for the user's turn. `NodeAudioDeviceTransport.armWake()` re-arms it by hand.
 
 A program can also join a LiveKit room as the user, to talk to an agent running there (a LiveKit Agents job, or a session with `{ kind: 'livekit' }`):
 
@@ -89,7 +89,9 @@ const device = await connectLiveKitDevice({ url, token, backend: await loadNodeA
 await device.close();
 ```
 
-`connectLiveKitDevice` loads `@livekit/rtc-node` and connects with automatic subscription. It publishes the microphone as the participant's audio track at 16 kHz, captured frame by frame in order. It plays the agent's audio tracks on the speaker, those already subscribed and those subscribed later: every remote audio track, or only `agentIdentity`'s when given. `close()` ends the track readers, frees the devices, closes the published source and leaves the room. A refused connection does the same before it rejects.
+`connectLiveKitDevice` loads `@livekit/rtc-node` and connects with automatic subscription. It publishes the microphone as the participant's audio track at 16 kHz, captured frame by frame in order. It plays the agent's audio on the speaker one track at a time, the newest replacing the one before. The agent is `agentIdentity` when given, else a participant of rtc-node's agent kind.
+- **Failures.** `onError` hears of a speaker write that failed and of a lost microphone. After a failed write that track stops and the agent's next track plays. A lost microphone closes the device.
+- **Leaving.** `close()` ends the track reader, frees the devices, closes the published source and leaves the room, and every caller waits for that one teardown. A refused connection does the same before it rejects.
 
 ## Provider and turn options
 
