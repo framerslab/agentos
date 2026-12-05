@@ -167,6 +167,8 @@ export class NodeAudioDeviceTransport extends EventEmitter implements IStreamTra
   /** Drops the queue and stops the speaker. */
   private async clear(): Promise<void> {
     this.epoch += 1;
+    // A failure of the cut reply is not the next reply's.
+    this.playoutError = undefined;
     this.clearing = true;
     this.queue.length = 0;
     this.paused = false;
