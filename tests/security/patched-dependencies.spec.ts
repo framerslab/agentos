@@ -202,13 +202,27 @@ function parseVersion(text: string): Version {
   return { main: [Number(match[1]), Number(match[2]), Number(match[3])], pre: match[4] ?? '' };
 }
 
-/** Semver order: the numbers first, then a prerelease sorts before its release. */
+/**
+ * Semver order (https://semver.org/#spec-item-11): the numbers first, then a prerelease sorts before its release, and
+ * two prereleases compare identifier by identifier: numeric identifiers as numbers and below alphanumeric ones, the
+ * rest in ASCII order, and a shorter list first when one is a prefix of the other.
+ */
 function compare(a: Version, b: Version): number {
   for (let i = 0; i < 3; i++) if (a.main[i] !== b.main[i]) return a.main[i] - b.main[i];
   if (a.pre === b.pre) return 0;
   if (!a.pre) return 1;
   if (!b.pre) return -1;
-  return a.pre < b.pre ? -1 : 1;
+  const left = a.pre.split('.');
+  const right = b.pre.split('.');
+  for (let i = 0; i < Math.min(left.length, right.length); i++) {
+    if (left[i] === right[i]) continue;
+    const leftNumeric = /^\d+$/.test(left[i]);
+    const rightNumeric = /^\d+$/.test(right[i]);
+    if (leftNumeric && rightNumeric) return Number(left[i]) - Number(right[i]);
+    if (leftNumeric !== rightNumeric) return leftNumeric ? -1 : 1;
+    return left[i] < right[i] ? -1 : 1;
+  }
+  return left.length - right.length;
 }
 
 function inRange(version: string, range: string): boolean {
@@ -255,6 +269,11 @@ describe('version ranges', () => {
     expect(inRange('6.0.6', '= 6.0.6')).toBe(true);
     expect(inRange('0.34.5', '< 0.35.5')).toBe(true);
     expect(inRange('6.17.16', '< 6.7.22')).toBe(false);
+    // Prerelease identifiers compare one by one, numeric ones as numbers: beta.10 follows beta.6.
+    expect(inRange('5.0.0-beta.10', '>= 5.0.0-beta.6, < 5.0.5')).toBe(true);
+    expect(inRange('5.0.0-beta.2', '>= 5.0.0-beta.6, < 5.0.5')).toBe(false);
+    expect(inRange('7.0.0-rc.1', '>= 7.0.0-rc.1, < 7.0.0-rc12')).toBe(true);
+    expect(inRange('7.0.0-alpha', '>= 7.0.0-alpha.1, < 7.0.1')).toBe(false);
   });
 
   it('finds scoped and unscoped packages among the lockfile keys', () => {
