@@ -85,6 +85,13 @@ describe('createDigitGather', () => {
     expect(await cancelled.outcome).toEqual({ reason: 'cancelled', digits: '5' });
   });
 
+  it('ends on finishOnKey even when validDigits leaves it out', async () => {
+    const gather = createDigitGather({ validDigits: '123' });
+    gather.press('1');
+    gather.press('#');
+    expect(await gather.outcome).toEqual({ reason: 'finish-key', digits: '1' });
+  });
+
   it('refuses options it cannot honour', () => {
     expect(() => createDigitGather({ numDigits: 0 })).toThrow(RangeError);
     expect(() => createDigitGather({ interDigitTimeoutMs: -1 })).toThrow(RangeError);

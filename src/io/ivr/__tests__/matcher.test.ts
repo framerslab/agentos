@@ -82,6 +82,30 @@ describe('createIvrMatcher', () => {
     }
   });
 
+  it('keeps written key symbols, so "*9" and "9#" never pick the choice for 9', async () => {
+    const matcher = createIvrMatcher({ nine: { digits: '9' }, starNine: { digits: '*9' }, nineHash: { digits: '9#' } });
+    expect(await matcher.matchSpeech('*9')).toEqual({ choiceId: 'starNine', by: 'number-words' });
+    expect(await matcher.matchSpeech('star nine')).toEqual({ choiceId: 'starNine', by: 'number-words' });
+    expect(await matcher.matchSpeech('9#')).toEqual({ choiceId: 'nineHash', by: 'number-words' });
+    expect(await matcher.matchSpeech('9')).toEqual({ choiceId: 'nine', by: 'number-words' });
+  });
+
+  it('keeps an empty choice id when keys said as words pick it', async () => {
+    expect(await createIvrMatcher({ '': { digits: '2' } }).matchSpeech('two')).toEqual({ choiceId: '', by: 'number-words' });
+  });
+
+  it('returns null at once when the caller aborts, even if the classifier then answers a choice', async () => {
+    let answer!: (id: string) => void;
+    const classify: IIntentClassifier['classify'] = () => new Promise((resolve) => { answer = resolve; });
+    const matcher = createIvrMatcher(MENU, { classifier: { classify } });
+    const controller = new AbortController();
+    const result = matcher.matchSpeech('I would like to buy', controller.signal);
+    await Promise.resolve();
+    controller.abort();
+    answer('sales');
+    expect(await result).toBeNull();
+  });
+
   it('treats a classifier that throws as no match', async () => {
     const warn = vi.fn();
     const matcher = createIvrMatcher(MENU, { classifier: { classify: async () => { throw new Error('model down'); } }, logger: { warn } });

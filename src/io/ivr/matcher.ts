@@ -32,7 +32,9 @@ export interface IvrMatcher {
   matchDigits(digits: string): string | null;
   /**
    * The choice the caller's words pick: a keyword phrase whose words appear in the utterance in order and next to each
-   * other, then keys said as words ("two", "oh one") against `digits`, then the classifier. `null` when none matches.
+   * other, then keys said as words or written ("two", "oh one", "*9") against `digits`, then the classifier. `null`
+   * when none matches, and whenever `signal` is aborted before the match settles: a cancelled match never returns a
+   * classifier's choice.
    */
   matchSpeech(text: string, signal?: AbortSignal): Promise<IvrMatch | null>;
 }
@@ -63,12 +65,15 @@ export function createIvrMatcher(choices: Readonly<Record<string, IvrChoice>>, o
     const classifier = options.classifier;
     if (!classifier || signal?.aborted) return null;
     const controller = new AbortController();
-    const stop = (): void => controller.abort();
-    signal?.addEventListener('abort', stop, { once: true });
+    let cancel!: () => void;
+    // The caller's abort settles the match at once, whether or not the classifier stops.
+    const cancelled = new Promise<typeof CANCELLED>((resolve) => { cancel = () => { resolve(CANCELLED); controller.abort(); }; });
+    signal?.addEventListener('abort', cancel, { once: true });
     let timer: ReturnType<typeof setTimeout> | undefined;
     const timedOut = new Promise<typeof TIMED_OUT>((resolve) => { timer = setTimeout(() => { resolve(TIMED_OUT); controller.abort(); }, timeoutMs); });
     try {
-      const answer = await Promise.race([classifier.classify(text, ids, controller.signal), timedOut]);
+      const answer = await Promise.race([classifier.classify(text, ids, controller.signal), timedOut, cancelled]);
+      if (answer === CANCELLED || signal?.aborted) return null;
       if (answer === TIMED_OUT) {
         options.logger?.warn('IVR classifier timed out');
         return null;
@@ -79,7 +84,7 @@ export function createIvrMatcher(choices: Readonly<Record<string, IvrChoice>>, o
       return null;
     } finally {
       clearTimeout(timer);
-      signal?.removeEventListener('abort', stop);
+      signal?.removeEventListener('abort', cancel);
     }
   }
 
@@ -90,9 +95,10 @@ export function createIvrMatcher(choices: Readonly<Record<string, IvrChoice>>, o
       for (const entry of entries) {
         if (entry.phrases.some((phrase) => containsRun(tokens, phrase))) return { choiceId: entry.id, by: 'keywords' };
       }
-      const keys = spokenKeys(tokens, options.language);
+      // Written keys keep their symbols here ("*9", "9#"), which the word rule drops.
+      const keys = spokenKeys(keyTokens(text), options.language);
       const byKeys = keys === null ? null : matchDigits(keys);
-      if (byKeys) return { choiceId: byKeys, by: 'number-words' };
+      if (byKeys !== null) return { choiceId: byKeys, by: 'number-words' };
       return classify(text, signal);
     },
   };
@@ -100,6 +106,13 @@ export function createIvrMatcher(choices: Readonly<Record<string, IvrChoice>>, o
 
 /** The classifier's time ran out; a symbol, so no choice id can be mistaken for it. */
 const TIMED_OUT: unique symbol = Symbol('classifier timed out');
+/** The caller aborted the match. */
+const CANCELLED: unique symbol = Symbol('match cancelled');
+
+/** An utterance's words in lower case, with `*` and `#` kept as words of their own. */
+function keyTokens(text: string): string[] {
+  return text.normalize('NFC').toLowerCase().match(/[\p{L}\p{N}]+|[*#]/gu) ?? [];
+}
 
 /** Whether `phrase` appears in `tokens` as a run of adjacent words, in order. */
 function containsRun(tokens: readonly string[], phrase: readonly string[]): boolean {

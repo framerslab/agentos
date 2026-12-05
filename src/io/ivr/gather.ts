@@ -11,9 +11,9 @@ export interface DigitGatherOptions {
   numDigits?: number;
   /** Keys an inter-digit timeout needs to end with the keys; fewer end as `no-input` (default 1). */
   minDigits?: number;
-  /** The key that ends the gather and is not kept (default `#`; `''` turns it off). */
+  /** The key that ends the gather and is not kept (default `#`; `''` turns it off). It ends the gather even when `validDigits` leaves it out. */
   finishOnKey?: string;
-  /** Keys the gather accepts; any other ends it as `invalid` (default `0123456789*#`). */
+  /** Keys the gather accepts; any other but `finishOnKey` ends it as `invalid` (default `0123456789*#`). */
   validDigits?: string;
   /** Time for the first key, counted from {@link DigitGather.start} (default 5000 ms). */
   firstInputTimeoutMs?: number;

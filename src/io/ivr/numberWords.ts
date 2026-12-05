@@ -41,7 +41,7 @@ export function spokenKeys(tokens: readonly string[], language?: string): string
   const table = keyWordTable(language);
   let keys = '';
   for (const token of tokens) {
-    if (/^\d+$/.test(token)) keys += token;
+    if (/^\d+$/.test(token) || token === '*' || token === '#') keys += token;
     else if (Object.prototype.hasOwnProperty.call(table, token)) keys += table[token];
     else return null;
   }
