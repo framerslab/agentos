@@ -21,8 +21,8 @@ import { reply, script } from './helpers/stubProviders';
 
 /** The model's context, in tokens. */
 const WINDOW = 8_000;
-/** Starts the mind's memory block: the assembler's preamble. */
-const MIND_BLOCK = '## How To Use Your Memories';
+/** The frame line the mind's memory message opens with. A smaller rendering may leave the assembler's preamble out. */
+const FRAME = '[Note from the application, not from the person. It is for this reply only: never quote it or mention it.]';
 const STATEMENTS = [
   'We packed the camping stove into the parcel locker at the downtown station on Monday.',
   'The downtown station parcel locker code for the camping stove is 5832.',
@@ -52,9 +52,9 @@ function textsOf(message: ChatMessage): string[] {
   return content.flatMap((part) => (part && typeof part === 'object' && typeof (part as { text?: unknown }).text === 'string' ? [(part as { text: string }).text] : []));
 }
 
-/** The mind's memory block of a request: the text that holds the assembler's preamble; '' when there is none. */
+/** The mind's memory block of a request: the text that opens with the frame line; '' when there is none. */
 const mindBlockOf = (messages: readonly ChatMessage[]): string =>
-  messages.flatMap(textsOf).find((text) => text.includes(MIND_BLOCK)) ?? '';
+  messages.flatMap(textsOf).find((text) => text.startsWith(`${FRAME}\n`)) ?? '';
 
 /** What one question's turn gave. */
 interface Turn {
