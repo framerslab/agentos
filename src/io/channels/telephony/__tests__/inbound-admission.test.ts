@@ -26,7 +26,7 @@ import { PlivoVoiceProvider, computePlivoV3Signature } from '../providers/plivo.
 import { TelnyxVoiceProvider } from '../providers/telnyx.js';
 import { TwilioVoiceProvider } from '../providers/twilio.js';
 import { plivoRejectXml, plivoStreamXml, twilioRejectTwiml } from '../twiml.js';
-import type { VoiceCallConfig, WebhookContext } from '../types.js';
+import type { CallRecord, IPairingStore, ITelephonyCallStore, VoiceCallConfig, WebhookContext } from '../types.js';
 
 
 const CALLER = '+15550000003';
@@ -253,9 +253,9 @@ describe('Telnyx inbound calls', () => {
 const PLIVO_TOKEN = 'plivo-fixture-token';
 
 /** Plivo's answer request for a call to the host's number, signed with the V3 scheme. Plivo writes numbers without `+`. */
-function plivoInbound(callUuid: string, from = '15550000003'): WebhookContext {
+function plivoInbound(callUuid: string, from = '15550000003', status = 'ringing'): WebhookContext {
   const url = 'https://example.test/voice/webhook/plivo';
-  const fields = { CallUUID: callUuid, From: from, To: '15550000001', CallStatus: 'ringing', Direction: 'inbound', Event: 'StartApp' };
+  const fields = { CallUUID: callUuid, From: from, To: '15550000001', CallStatus: status, Direction: 'inbound', Event: 'StartApp' };
   const nonce = 'nonce-inbound';
   return {
     method: 'POST', url, body: new URLSearchParams(fields).toString(),
@@ -420,6 +420,161 @@ describe('inbound logging', () => {
       pairingManager.dispose();
       telnyx.manager.dispose();
       resetLoggerFactory();
+    }
+  });
+});
+
+// ── Review regressions ───────────────────────────────────────────────────────
+
+/** A store whose next `put` calls fail, `count` of them, for admissions and pairings that must stay retryable. */
+function failingPuts(inner: ITelephonyCallStore, state: { count: number }): ITelephonyCallStore {
+  return {
+    withProvider: (provider, work) => inner.withProvider(provider, (tx) => work({
+      ...tx,
+      put: async (call: CallRecord) => {
+        if (state.count > 0) { state.count -= 1; throw new Error('store down'); }
+        return tx.put(call);
+      },
+    })),
+  };
+}
+
+/** A pairing store whose lookups wait until `open()` is called, as a database lookup can. */
+function slowPairingStore(): IPairingStore & { open(): void } {
+  const inner = new InMemoryPairingStore();
+  let open!: () => void;
+  const opened = new Promise<void>((resolve) => { open = resolve; });
+  return { has: async (number) => { await opened; return inner.has(number); }, add: (number) => inner.add(number), remove: (number) => inner.remove(number), open };
+}
+
+describe('inbound admission under concurrency and failure', () => {
+  it('admits one of two calls that arrive together under maxConcurrentInboundCalls 1', async () => {
+    const manager = twilioManager({ inboundPolicy: 'open', maxConcurrentInboundCalls: 1 });
+    const store = new InMemoryTelephonyCallStore();
+    try {
+      const results = await Promise.all([
+        manager.processWebhookDurable('twilio', twilioInbound('CA-race-1'), store),
+        manager.processWebhookDurable('twilio', twilioInbound('CA-race-2', OTHER_CALLER), store),
+      ]);
+      expect(results.map(({ inbound }) => inbound?.reason).sort()).toEqual(['busy', 'open']);
+    } finally {
+      manager.dispose();
+    }
+  });
+
+  it('does not charge the rate limit for an admission whose call could not be stored', async () => {
+    const manager = twilioManager({ inboundPolicy: 'open', inboundRateLimit: { calls: 1, windowSeconds: 60 } });
+    const store = failingPuts(new InMemoryTelephonyCallStore(), { count: 1 });
+    try {
+      await expect(manager.processWebhookDurable('twilio', twilioInbound('CA-retry'), store)).rejects.toThrow('store down');
+      expect((await manager.processWebhookDurable('twilio', twilioInbound('CA-retry'), store)).inbound).toMatchObject({ accept: true, reason: 'open' });
+    } finally {
+      manager.dispose();
+    }
+  });
+
+  it('applies an event that arrives while its call is still being admitted', async () => {
+    const pairingStore = slowPairingStore();
+    await pairingStore.add(CALLER);
+    const manager = twilioManager({ inboundPolicy: 'pairing', pairingCode: PAIRING_CODE, pairingStore });
+    try {
+      const pending = manager.processWebhook('twilio', twilioInbound('CA-early-end')).inbound;
+      manager.processWebhook('twilio', twilioRequest({ CallSid: 'CA-early-end', CallStatus: 'completed', Direction: 'inbound', From: CALLER, To: OUR_NUMBER }));
+      pairingStore.open();
+      const decision = await pending;
+      expect(decision).toMatchObject({ accept: true, reason: 'paired' });
+      await vi.waitFor(() => expect(manager.getCall(decision!.callId!)?.state).toBe('completed'));
+    } finally {
+      manager.dispose();
+    }
+  });
+
+  it('stores the call when a durable delivery joins an admission already running in process', async () => {
+    const pairingStore = slowPairingStore();
+    await pairingStore.add(CALLER);
+    const manager = twilioManager({ inboundPolicy: 'pairing', pairingCode: PAIRING_CODE, pairingStore });
+    const store = new InMemoryTelephonyCallStore();
+    try {
+      const inProcess = manager.processWebhook('twilio', twilioInbound('CA-join')).inbound;
+      const durable = manager.processWebhookDurable('twilio', twilioInbound('CA-join'), store);
+      pairingStore.open();
+      const [first, second] = await Promise.all([inProcess, durable]);
+      expect(second.inbound?.callId).toBe(first?.callId);
+      expect(await store.withProvider('twilio', (tx) => tx.find('CA-join'))).toMatchObject({ callId: first?.callId, state: 'ringing' });
+    } finally {
+      manager.dispose();
+    }
+  });
+
+  it("acknowledges a refused Telnyx call's hangup without storing anything", async () => {
+    const { manager } = telnyxManager({ inboundPolicy: 'disabled' });
+    const store = new InMemoryTelephonyCallStore();
+    try {
+      expect((await manager.processWebhookDurable('telnyx', telnyxInbound(), store)).inbound).toMatchObject({ accept: false });
+      expect(await manager.processWebhookDurable('telnyx', telnyxEvent('call.hangup', 'evt-refused-hangup', { hangup_cause: 'call_rejected' }), store)).toEqual({ accepted: true, applied: 0 });
+      expect(await store.withProvider('telnyx', (tx) => tx.find(CALL_CONTROL_ID))).toBeUndefined();
+    } finally {
+      manager.dispose();
+    }
+  });
+
+  it('answers the admitted call when Plivo asks for its answer with the call already in progress', async () => {
+    const manager = plivoManager({ inboundPolicy: 'open' });
+    const store = new InMemoryTelephonyCallStore();
+    try {
+      const result = await manager.processWebhookDurable('plivo', plivoInbound('pl-up', '15550000003', 'in-progress'), store);
+      expect(result.inbound).toMatchObject({ accept: true });
+      expect(await store.withProvider('plivo', (tx) => tx.find('pl-up'))).toMatchObject({ state: 'listening', direction: 'inbound' });
+    } finally {
+      manager.dispose();
+    }
+  });
+});
+
+describe('pairing across managers and failed writes', () => {
+  it('keeps the wrong-code count with the stored call, so another manager continues it', async () => {
+    const store = new InMemoryTelephonyCallStore();
+    const config = { inboundPolicy: 'pairing' as const, pairingCode: PAIRING_CODE, maxPairingAttempts: 2 };
+    const first = twilioManager({ ...config, pairingStore: new InMemoryPairingStore() });
+    const second = twilioManager({ ...config, pairingStore: new InMemoryPairingStore() });
+    try {
+      const callId = (await first.processWebhookDurable('twilio', twilioInbound('CA-count'), store)).inbound!.callId!;
+      expect(await first.completePairing(callId, '1')).toBe(false);
+      expect(await first.completePairing(callId, '2')).toBe(false);
+      // The second manager reads the stored call from a later callback of the same call.
+      await second.processWebhookDurable('twilio', twilioRequest({ CallSid: 'CA-count', CallStatus: 'in-progress', Direction: 'inbound', From: CALLER, To: OUR_NUMBER }), store);
+      expect(await second.completePairing(callId, PAIRING_CODE)).toBe(false);
+      expect(await store.withProvider('twilio', (tx) => tx.get(callId))).toMatchObject({ admission: { reason: 'pairing-required', pairing: 'required', pairingAttempts: 2 } });
+    } finally {
+      first.dispose();
+      second.dispose();
+    }
+  });
+
+  it('marks a stored call paired only once the write commits, and pairs on a retry', async () => {
+    const pairingStore = new InMemoryPairingStore();
+    const failures = { count: 0 };
+    const store = failingPuts(new InMemoryTelephonyCallStore(), failures);
+    const manager = twilioManager({ inboundPolicy: 'pairing', pairingCode: PAIRING_CODE, pairingStore });
+    try {
+      const callId = (await manager.processWebhookDurable('twilio', twilioInbound('CA-commit'), store)).inbound!.callId!;
+      failures.count = 1;
+      await expect(manager.completePairing(callId, PAIRING_CODE)).rejects.toThrow('store down');
+      expect(manager.getCall(callId)?.admission).toEqual({ reason: 'pairing-required', pairing: 'required' });
+      expect(await manager.completePairing(callId, PAIRING_CODE)).toBe(true);
+      expect(await pairingStore.has(CALLER)).toBe(true);
+      expect(await store.withProvider('twilio', (tx) => tx.get(callId))).toMatchObject({ admission: { reason: 'paired', pairing: 'completed' } });
+    } finally {
+      manager.dispose();
+    }
+  });
+
+  it('keeps no plaintext pairing code in the manager', () => {
+    const manager = twilioManager({ inboundPolicy: 'pairing', pairingCode: PAIRING_CODE });
+    try {
+      expect(JSON.stringify((manager as unknown as { config: unknown }).config)).not.toContain(PAIRING_CODE);
+    } finally {
+      manager.dispose();
     }
   });
 });

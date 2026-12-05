@@ -205,6 +205,8 @@ export interface InboundAdmission {
   reason: InboundDecisionReason;
   /** `required` until the caller enters the pairing code, then `completed`. */
   pairing?: 'required' | 'completed';
+  /** Wrong pairing codes entered on the call, kept with the call so every manager reading it counts them. */
+  pairingAttempts?: number;
 }
 
 /**

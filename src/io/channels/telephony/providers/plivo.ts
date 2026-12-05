@@ -902,6 +902,8 @@ export class PlivoVoiceProvider implements IVoiceCallProvider {
     // The answer request for a call to the host's number: no input, and no event other than the application's start.
     if (field('Direction') === 'inbound' && (callStatus === 'ringing' || callStatus === 'in-progress') && !gathered && (event === undefined || event === 'StartApp')) {
       events.push({ ...base(), kind: 'call-incoming', direction: 'inbound', from: plivoNumber(field('From')), to: plivoNumber(field('To')) });
+      // An answer request for a call already up also answers the admitted call.
+      if (callStatus === 'in-progress') events.push({ ...base(), kind: 'call-answered' });
     } else switch (callStatus) {
       case 'ringing':
         events.push({ ...base(), kind: 'call-ringing' });
