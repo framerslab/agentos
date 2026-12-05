@@ -78,7 +78,9 @@ export function createIvrMatcher(choices: Readonly<Record<string, IvrChoice>>, o
         options.logger?.warn('IVR classifier timed out');
         return null;
       }
-      return answer !== null && ids.includes(answer) ? { choiceId: answer, by: 'classifier' } : null;
+      if (answer !== null && ids.includes(answer)) return { choiceId: answer, by: 'classifier' };
+      if (answer !== null) options.logger?.warn('IVR classifier answered no choice');
+      return null;
     } catch {
       if (!signal?.aborted) options.logger?.warn('IVR classifier failed');
       return null;

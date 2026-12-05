@@ -40,7 +40,7 @@ const choice = reason === 'complete' ? matcher.matchDigits(digits) : null;
 | `validDigits` | `0123456789*#` | with `invalid` on any other key but `finishOnKey` |
 | `firstInputTimeoutMs` | 5000 | with `no-input` when no key comes in this long after `start()` |
 | `interDigitTimeoutMs` | 5000 | after a key, with `timeout` when at least `minDigits` keys are in, else `no-input` |
-| `minDigits` | 1 | |
+| `minDigits` | 1 (from 1 to `numDigits`) | |
 
 `start()` arms the first-input timer, so a host calls it once the prompt has played. A key pressed while the prompt plays is kept, sets `started` (so the host can cut the prompt), and starts the inter-digit timer; the first-input timer then never starts. `cancel()` ends the gather as `cancelled`, for a hangup or an abort. `outcome` settles once, with the reason and the keys.
 

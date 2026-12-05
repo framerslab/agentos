@@ -57,9 +57,11 @@ describe('createIvrMatcher', () => {
     expect(classify).toHaveBeenCalledWith('I want to buy something', ['sales', 'support', 'cancel', 'no'], expect.any(AbortSignal));
   });
 
-  it('ignores a classifier answer that is not a choice', async () => {
-    const matcher = createIvrMatcher(MENU, { classifier: { classify: async () => 'refunds' } });
+  it('ignores a classifier answer that is not a choice, with one warning that names no words', async () => {
+    const warn = vi.fn();
+    const matcher = createIvrMatcher(MENU, { classifier: { classify: async () => 'refunds' }, logger: { warn } });
     expect(await matcher.matchSpeech('refund my order')).toBeNull();
+    expect(warn.mock.calls).toEqual([['IVR classifier answered no choice']]);
   });
 
   it('gives up on a classifier that times out, aborts it, and logs one line without the words', async () => {

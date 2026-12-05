@@ -96,5 +96,8 @@ describe('createDigitGather', () => {
     expect(() => createDigitGather({ numDigits: 0 })).toThrow(RangeError);
     expect(() => createDigitGather({ interDigitTimeoutMs: -1 })).toThrow(RangeError);
     expect(() => createDigitGather({ finishOnKey: '##' })).toThrow(RangeError);
+    expect(() => createDigitGather({ minDigits: 0 })).toThrow(RangeError);
+    expect(() => createDigitGather({ minDigits: 1.5 })).toThrow(RangeError);
+    expect(() => createDigitGather({ numDigits: 2, minDigits: 3 })).toThrow(RangeError);
   });
 });

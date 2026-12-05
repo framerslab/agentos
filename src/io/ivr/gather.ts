@@ -9,7 +9,7 @@
 export interface DigitGatherOptions {
   /** Ends the gather once this many keys are in (no default: unbounded). */
   numDigits?: number;
-  /** Keys an inter-digit timeout needs to end with the keys; fewer end as `no-input` (default 1). */
+  /** Keys an inter-digit timeout needs to end with the keys; fewer end as `no-input` (default 1; from 1 to `numDigits`). */
   minDigits?: number;
   /** The key that ends the gather and is not kept (default `#`; `''` turns it off). It ends the gather even when `validDigits` leaves it out. */
   finishOnKey?: string;
@@ -64,7 +64,10 @@ export interface DigitGather {
  */
 export function createDigitGather(options: DigitGatherOptions = {}): DigitGather {
   const numDigits = options.numDigits;
-  const minDigits = Math.max(1, options.minDigits ?? 1);
+  const minDigits = options.minDigits ?? 1;
+  if (!Number.isSafeInteger(minDigits) || minDigits < 1 || (numDigits !== undefined && minDigits > numDigits)) {
+    throw new RangeError('createDigitGather: minDigits must be a whole number from 1 to numDigits');
+  }
   const finishOnKey = options.finishOnKey ?? '#';
   const validDigits = options.validDigits ?? '0123456789*#';
   const firstInputTimeoutMs = options.firstInputTimeoutMs ?? 5000;
