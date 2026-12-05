@@ -290,7 +290,8 @@ async function startVoiceSession(config: VoiceSessionConfig, replayCarrier?: () 
       clearUserTurn: () => pipeline.clearUserTurn(),
       setAudioEnabled: (enabled: boolean) => pipeline.setAudioEnabled(enabled),
       startUserTurn: () => {
-        if (session.state === 'speaking') void pipeline.interrupt().catch(() => {});
+        // A reply speaking or still being prepared gives way to the user's turn.
+        if (session.state === 'speaking' || session.state === 'processing') void pipeline.interrupt().catch(() => {});
         pipeline.clearUserTurn();
         pipeline.setAudioEnabled(true);
       },

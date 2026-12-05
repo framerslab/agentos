@@ -22,7 +22,10 @@ export interface NodeAudioBackend {
   startCapture(onFrame: (pcm: Int16Array) => void, options?: { sampleRate?: number; frameLength?: number; onError?: (error: Error) => void }): Promise<void>;
   /** Stops capture; no frame is handed on after it resolves. */
   stopCapture(): Promise<void>;
-  /** Queues mono PCM16 at `sampleRate` for the speaker, after what is already queued. */
+  /**
+   * Queues mono PCM16 at `sampleRate` for the speaker, after what is already queued; resolves once all of it is queued
+   * (a block at another rate first waits for the audio before it to play).
+   */
   play(pcm: Int16Array, sampleRate: number): Promise<void>;
   /** Resolves once everything queued has played, or at once when `signal` aborts. */
   drain(signal?: AbortSignal): Promise<void>;
@@ -60,6 +63,8 @@ export interface PvAudioClasses {
 
 /** The seconds of audio the speaker's buffer holds; the device transport writes at most a fraction of a second ahead. */
 const SPEAKER_BUFFER_SECONDS = 10;
+/** How long a write waits for room in the speaker's buffer before it tries again, in milliseconds. */
+const WRITE_RETRY_MS = 20;
 
 /**
  * The default backend on PvRecorder and PvSpeaker.
@@ -131,22 +136,35 @@ export function createPvAudioBackend(classes: PvAudioClasses, options: { deviceI
       const device = recorder;
       recorder = undefined;
       if (!device) return;
-      device.stop();
-      await reading;
-      device.release();
+      // A recorder that refuses to stop is still released.
+      try { device.stop(); } finally {
+        await reading?.catch(() => {});
+        device.release();
+      }
     },
     async play(pcm, sampleRate) {
       if (pcm.length === 0) return;
-      if (speaker && speaker.sampleRate !== sampleRate) closeSpeaker();
+      // A block at another rate waits for what the current speaker holds to play, then opens a speaker at its rate.
+      if (speaker && speaker.sampleRate !== sampleRate) {
+        await this.drain();
+        closeSpeaker();
+      }
       if (!speaker) {
         const device = new classes.PvSpeaker(sampleRate, 16, { bufferSizeSecs: SPEAKER_BUFFER_SECONDS, deviceIndex });
-        device.start();
+        try { device.start(); } catch (error) { device.release(); throw error; }
         speaker = { device, sampleRate };
       }
-      const copy = pcm.slice();
-      speaker.device.write(copy.buffer);
-      const now = Date.now();
-      playoutEnd = Math.max(playoutEnd, now) + (pcm.length * 1000) / sampleRate;
+      const current = speaker;
+      // The speaker takes what fits its buffer and says how many samples it took; the rest is written as room frees.
+      let rest = pcm.slice();
+      while (rest.length > 0 && speaker === current) {
+        const accepted = Math.max(0, Math.min(rest.length, current.device.write(rest.buffer)));
+        if (accepted > 0) {
+          playoutEnd = Math.max(playoutEnd, Date.now()) + (accepted * 1000) / sampleRate;
+          rest = rest.slice(accepted);
+        }
+        if (rest.length > 0) await new Promise((resolve) => setTimeout(resolve, WRITE_RETRY_MS));
+      }
     },
     drain(signal) {
       if (signal?.aborted || playoutEnd <= Date.now()) return Promise.resolve();
