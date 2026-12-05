@@ -1,3 +1,5 @@
+import type { MeetingSqlDialect } from './stores/sql.js';
+
 /** One delivery an inbox accepted: its id (the replay key), when it was accepted, and the payload. */
 export interface InboxEntry<T> { id: string; acceptedAt: number; value: T; }
 
@@ -40,13 +42,23 @@ function tableOf(prefix: string): string {
 }
 
 /**
- * The inbox's Postgres table, `<prefix>_inbox`, for a host's migration.
+ * The inbox's table, `<prefix>_inbox`, for a host's migration. Its `sequence` column numbers entries in the order they
+ * were accepted and never reuses a number: a `BIGSERIAL` on Postgres, an `AUTOINCREMENT` row id on SQLite.
  *
  * @param prefix - A lower-case letter followed by at most 39 lower-case letters, digits or underscores.
- * @throws Error when the prefix does not fit.
+ * @param dialect - `postgres` (the default) or `sqlite`.
+ * @throws Error when the prefix does not fit or the dialect is neither.
  */
-export function durableInboxDdl(prefix: string): string {
-  return `CREATE TABLE IF NOT EXISTS ${tableOf(prefix)} (
+export function durableInboxDdl(prefix: string, dialect: MeetingSqlDialect = 'postgres'): string {
+  const table = tableOf(prefix);
+  if (dialect === 'sqlite') {
+    return `CREATE TABLE IF NOT EXISTS ${table} (
+    sequence INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL,
+    accepted_at BIGINT NOT NULL, payload TEXT
+  );`;
+  }
+  if (dialect !== 'postgres') throw new Error(`An inbox dialect is "postgres" or "sqlite"; got ${JSON.stringify(dialect)}.`);
+  return `CREATE TABLE IF NOT EXISTS ${table} (
     id TEXT PRIMARY KEY, sequence BIGSERIAL UNIQUE NOT NULL,
     accepted_at BIGINT NOT NULL, payload TEXT
   );`;
@@ -56,7 +68,7 @@ export function durableInboxDdl(prefix: string): string {
 export class SqlDurableInbox<T> implements IDurableInbox<T> {
   private readonly table: string;
   /**
-   * @param db - The database holding the table {@link durableInboxDdl} makes.
+   * @param db - The Postgres or SQLite database holding the table {@link durableInboxDdl} makes for its dialect.
    * @param prefix - The prefix the table was made under.
    * @param box - Seals each payload before it is stored and opens it on read (a `SecretBox`, for one).
    */
