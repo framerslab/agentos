@@ -133,6 +133,37 @@ describe('FolderScanner', () => {
 
   // -------------------------------------------------------------------------
 
+  it('matches brace, globstar and dot-directory patterns in include and exclude together', async () => {
+    // notes/a.md, notes/.drafts/b.md, notes/deep/er/c.txt, top.txt
+    await fs.mkdir(path.join(tmpDir, 'notes', '.drafts'), { recursive: true });
+    await fs.mkdir(path.join(tmpDir, 'notes', 'deep', 'er'), { recursive: true });
+    await fs.writeFile(path.join(tmpDir, 'notes', 'a.md'), '# A', 'utf8');
+    await fs.writeFile(path.join(tmpDir, 'notes', '.drafts', 'b.md'), '# B', 'utf8');
+    await fs.writeFile(path.join(tmpDir, 'notes', 'deep', 'er', 'c.txt'), 'C', 'utf8');
+    await fs.writeFile(path.join(tmpDir, 'top.txt'), 'top', 'utf8');
+
+    const scanner = new FolderScanner(new LoaderRegistry());
+    const names = async (options: { include?: string[]; exclude?: string[] }) =>
+      (await scanner.scan(tmpDir, { recursive: true, ...options })).succeeded
+        .map((p) => path.relative(tmpDir, p).split(path.sep).join('/'))
+        .sort();
+
+    // The scanner matches with `dot: true`, so `**` walks into `.drafts`.
+    expect(await names({ include: ['notes/**/*.{md,txt}'] })).toEqual([
+      'notes/.drafts/b.md',
+      'notes/a.md',
+      'notes/deep/er/c.txt',
+    ]);
+    expect(await names({ include: ['notes/**/*.{md,txt}'], exclude: ['**/.drafts/**'] })).toEqual([
+      'notes/a.md',
+      'notes/deep/er/c.txt',
+    ]);
+    expect(await names({ exclude: ['notes/**'] })).toEqual(['top.txt']);
+    expect(await names({ include: ['*.txt'] })).toEqual(['top.txt']);
+  });
+
+  // -------------------------------------------------------------------------
+
   it('calls the onProgress callback for each file with the correct index and total', async () => {
     await createBasicTree();
 
