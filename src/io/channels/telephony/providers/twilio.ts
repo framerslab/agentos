@@ -335,15 +335,17 @@ export class TwilioVoiceProvider implements IVoiceCallProvider {
 
     // Map Twilio CallStatus values to normalized event kinds.
     const gathered = Boolean(callSid) && (digits !== undefined || speech !== undefined || isGatherCallback(ctx.url));
+    // A call that ended needs no continuation.
+    if (['completed', 'failed', 'busy', 'no-answer', 'canceled'].includes(callStatus)) this.answerUrls.delete(callSid);
+    const inbound = singleTwilioField(params, 'Direction') === 'inbound' && !gathered;
+    const incoming = (): NormalizedCallEvent => ({ ...base(), kind: 'call-incoming', direction: 'inbound', from: singleTwilioField(params, 'From') ?? '', to: singleTwilioField(params, 'To') ?? '' });
     switch (callStatus) {
       case 'ringing':
-        if (singleTwilioField(params, 'Direction') === 'inbound' && !gathered) {
-          events.push({ ...base(), kind: 'call-incoming', direction: 'inbound', from: singleTwilioField(params, 'From') ?? '', to: singleTwilioField(params, 'To') ?? '' });
-        } else {
-          events.push({ ...base(), kind: 'call-ringing' });
-        }
+        events.push(inbound ? incoming() : { ...base(), kind: 'call-ringing' });
         break;
       case 'in-progress':
+        // An inbound call's answer URL requested again (a prompt's continuation) is answered with the stream again.
+        if (inbound) events.push(incoming());
         events.push({ ...base(), kind: 'call-answered' });
         break;
       case 'completed':

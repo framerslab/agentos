@@ -44,6 +44,15 @@ describe('carrier prompts', () => {
     expect(twimlOf(fetchImpl, 3)).toBe('<Response><Say>Goodbye</Say></Response>');
   });
 
+  it("Twilio forgets a dialled call's answer URL once a status reports the call ended", async () => {
+    const fetchImpl = vi.fn<typeof fetch>(async (input) => (String(input).endsWith('/Calls.json') ? ok({ sid: 'CA3' }) : ok()));
+    const provider = new TwilioVoiceProvider({ accountSid: 'account', authToken: 'fixture', fetchImpl });
+    await provider.initiateCall({ callId: 'local', fromNumber: '+15550000001', toNumber: '+15550000002', mode: 'conversation', webhookUrl: 'https://example.test/voice/webhook/twilio' });
+    provider.parseWebhookEvent({ method: 'POST', url: 'https://example.test/voice/status/twilio', headers: {}, body: 'CallSid=CA3&CallStatus=completed' });
+    await provider.playTts({ providerCallId: 'CA3', text: 'Late' });
+    expect(twimlOf(fetchImpl, 1)).toBe('<Response><Say>Late</Say></Response>');
+  });
+
   it('Telnyx and Plivo send the language, and default to en-US', async () => {
     const telnyxFetch = vi.fn<typeof fetch>(async () => ok());
     const telnyx = new TelnyxVoiceProvider({ apiKey: 'KEY', connectionId: 'conn', fetchImpl: telnyxFetch });

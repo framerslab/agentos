@@ -82,12 +82,13 @@ describe('Twilio inbound calls', () => {
       const callId = first.inbound!.callId!;
       expect(first.inbound!.answerXml).toBe(`<?xml version="1.0" encoding="UTF-8"?>\n<Response><Connect><Stream url="${STREAM_URL}"><Parameter name="token" value="${callId}" /></Stream></Connect></Response>`);
       expect(await store.withProvider('twilio', (tx) => tx.find('CA-in-1'))).toMatchObject({
-        callId, direction: 'inbound', state: 'ringing', mode: 'conversation', fromNumber: CALLER, toNumber: OUR_NUMBER, admission: { reason: 'allowed' },
+        callId, direction: 'inbound', state: 'listening', mode: 'conversation', fromNumber: CALLER, toNumber: OUR_NUMBER, admission: { reason: 'allowed' }, answeredAt: expect.any(Number),
       });
 
       const again = await manager.processWebhookDurable('twilio', twilioInbound('CA-in-1'), store);
       expect(again).toMatchObject({ accepted: true, applied: 0, inbound: { accept: true, reason: 'allowed', callId } });
       expect(types.filter((type) => type === 'call:ringing')).toHaveLength(1);
+      expect(types.filter((type) => type === 'call:answered')).toHaveLength(1);
       expect(manager.getActiveCalls().map((call) => call.callId)).toEqual([callId]);
     } finally {
       manager.dispose();
@@ -142,7 +143,7 @@ describe('Twilio inbound calls', () => {
       expect(b?.callId).toBe(a?.callId);
       expect(a?.answerXml).toContain(`<Stream url="${STREAM_URL}?token=${a?.callId}" />`);
       expect(manager.getActiveCalls()).toHaveLength(1);
-      expect(manager.getCall(a!.callId!)).toMatchObject({ state: 'ringing', direction: 'inbound', fromNumber: CALLER });
+      expect(manager.getCall(a!.callId!)).toMatchObject({ state: 'listening', direction: 'inbound', fromNumber: CALLER });
     } finally {
       manager.dispose();
     }
@@ -276,7 +277,7 @@ describe('Plivo inbound calls', () => {
     try {
       const result = await manager.processWebhookDurable('plivo', plivoInbound('pl-in-1'), store);
       expect(result).toMatchObject({ accepted: true, applied: 1, inbound: { accept: true, reason: 'allowed', answerXml: plivoStreamXml(STREAM_URL, { protocol: 'carrier' }) } });
-      expect(await store.withProvider('plivo', (tx) => tx.find('pl-in-1'))).toMatchObject({ fromNumber: CALLER, toNumber: OUR_NUMBER, state: 'ringing', direction: 'inbound' });
+      expect(await store.withProvider('plivo', (tx) => tx.find('pl-in-1'))).toMatchObject({ fromNumber: CALLER, toNumber: OUR_NUMBER, state: 'listening', direction: 'inbound' });
       expect((await manager.processWebhookDurable('plivo', plivoInbound('pl-in-1'), store)).inbound?.callId).toBe(result.inbound?.callId);
     } finally {
       manager.dispose();
@@ -500,7 +501,7 @@ describe('inbound admission under concurrency and failure', () => {
       pairingStore.open();
       const [first, second] = await Promise.all([inProcess, durable]);
       expect(second.inbound?.callId).toBe(first?.callId);
-      expect(await store.withProvider('twilio', (tx) => tx.find('CA-join'))).toMatchObject({ callId: first?.callId, state: 'ringing' });
+      expect(await store.withProvider('twilio', (tx) => tx.find('CA-join'))).toMatchObject({ callId: first?.callId, state: 'listening' });
     } finally {
       manager.dispose();
     }
@@ -587,6 +588,76 @@ describe('pairing across managers and failed writes', () => {
     const manager = twilioManager({ inboundPolicy: 'pairing', pairingCode: PAIRING_CODE });
     try {
       expect(JSON.stringify((manager as unknown as { config: unknown }).config)).not.toContain(PAIRING_CODE);
+    } finally {
+      manager.dispose();
+    }
+  });
+});
+
+describe('admission follow-ups', () => {
+  it("admits a redelivered call an earlier delivery refused, and applies that call's later events", async () => {
+    const manager = twilioManager({ inboundPolicy: 'open', maxConcurrentInboundCalls: 1 });
+    try {
+      expect(await manager.processWebhook('twilio', twilioInbound('CA-first')).inbound).toMatchObject({ accept: true });
+      expect(await manager.processWebhook('twilio', twilioInbound('CA-second', OTHER_CALLER)).inbound).toMatchObject({ accept: false, reason: 'busy' });
+      manager.processWebhook('twilio', twilioRequest({ CallSid: 'CA-first', CallStatus: 'completed', Direction: 'inbound', From: CALLER, To: OUR_NUMBER }));
+      const retry = await manager.processWebhook('twilio', twilioInbound('CA-second', OTHER_CALLER)).inbound;
+      expect(retry).toMatchObject({ accept: true });
+      manager.processWebhook('twilio', twilioRequest({ CallSid: 'CA-second', CallStatus: 'completed', Direction: 'inbound', From: OTHER_CALLER, To: OUR_NUMBER }));
+      expect(manager.getCall(retry!.callId!)?.state).toBe('completed');
+    } finally {
+      manager.dispose();
+    }
+  });
+
+  it('stops an admission still pending when the manager is disposed', async () => {
+    const pairingStore = slowPairingStore();
+    const manager = twilioManager({ inboundPolicy: 'pairing', pairingCode: PAIRING_CODE, pairingStore });
+    const pending = manager.processWebhook('twilio', twilioInbound('CA-disposed')).inbound;
+    const refused = expect(pending).rejects.toThrow('call manager disposed before the admission');
+    manager.dispose();
+    pairingStore.open();
+    await refused;
+    expect(manager.getActiveCalls()).toEqual([]);
+  });
+
+  it('keeps the identity of a call admitted in process when a durable delivery finds no stored record', async () => {
+    const manager = twilioManager({ inboundPolicy: 'open', maxConcurrentInboundCalls: 1 });
+    const store = new InMemoryTelephonyCallStore();
+    try {
+      const first = await manager.processWebhook('twilio', twilioInbound('CA-local')).inbound;
+      const durable = await manager.processWebhookDurable('twilio', twilioInbound('CA-local'), store);
+      expect(durable.inbound).toMatchObject({ accept: true, callId: first?.callId });
+      expect(await store.withProvider('twilio', (tx) => tx.find('CA-local'))).toMatchObject({ callId: first?.callId });
+    } finally {
+      manager.dispose();
+    }
+  });
+
+  it("removes a failed admission's charge even after a later arrival from the same caller replaced the history", async () => {
+    const manager = twilioManager({ inboundPolicy: 'open', inboundRateLimit: { calls: 2, windowSeconds: 60 } });
+    const store = failingPuts(new InMemoryTelephonyCallStore(), { count: 1 });
+    try {
+      const [first, second] = await Promise.allSettled([
+        manager.processWebhookDurable('twilio', twilioInbound('CA-rate-a'), store),
+        manager.processWebhookDurable('twilio', twilioInbound('CA-rate-b'), store),
+      ]);
+      expect([first.status, second.status]).toEqual(['rejected', 'fulfilled']);
+      expect((await manager.processWebhookDurable('twilio', twilioInbound('CA-rate-a'), store)).inbound).toMatchObject({ accept: true, reason: 'open' });
+    } finally {
+      manager.dispose();
+    }
+  });
+
+  it("answers Twilio's continuation request for an admitted inbound call with the stream again", async () => {
+    const manager = twilioManager({ inboundPolicy: 'open' });
+    try {
+      const admitted = await manager.processWebhook('twilio', twilioInbound('CA-continue')).inbound;
+      const continuation = twilioRequest({ CallSid: 'CA-continue', AccountSid: 'ACfixture', From: CALLER, To: OUR_NUMBER, CallStatus: 'in-progress', Direction: 'inbound' });
+      const again = await manager.processWebhook('twilio', continuation).inbound;
+      expect(again).toEqual({ accept: true, reason: 'open', callId: admitted?.callId, answerXml: admitted?.answerXml });
+      expect(admitted?.answerXml).toContain('<Connect><Stream');
+      expect(manager.getActiveCalls()).toHaveLength(1);
     } finally {
       manager.dispose();
     }

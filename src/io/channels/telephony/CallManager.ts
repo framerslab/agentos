@@ -1201,12 +1201,17 @@ export class CallManager {
     store?: ITelephonyCallStore,
   ): Promise<{ decision: InboundDecision; created: boolean }> {
     const existing = await this.findInbound(provider.name, event.providerCallId, store);
-    if (existing) return { decision: await this.answerAdmitted(provider, existing), created: false };
+    if (existing) {
+      if (store && !this.durableStores.has(existing.callId)) await this.persistCall(existing.callId, store);
+      this.refusedInbound.delete(JSON.stringify([provider.name, event.providerCallId]));
+      return { decision: await this.answerAdmitted(provider, this.activeCalls.get(existing.callId) ?? existing), created: false };
+    }
 
     const policy = this.inboundPolicyConfig();
     const caller = normalizePhoneNumber(event.from, policy.defaultCallingCode);
     const paired = new Set<string>();
     if (policy.policy === 'pairing' && caller && (await this.pairingStore.has(caller))) paired.add(caller);
+    if (this.disposed) throw new Error('call manager disposed before the admission');
     let verdict = evaluateInboundPolicy(event.from, policy, paired);
     let reservation: InboundReservation | undefined;
     if (verdict.accept) {
@@ -1267,6 +1272,9 @@ export class CallManager {
       reservation?.release();
     }
     if (!created) reservation?.rollback();
+    // An admitted call's events count again, should an earlier delivery have been refused.
+    this.refusedInbound.delete(JSON.stringify([provider.name, event.providerCallId]));
+    if (this.disposed) throw new Error('call manager disposed before the admission');
     if (created) this.emit({ type: 'call:ringing', callId: record.callId, call: record });
     return { decision: await this.answerAdmitted(provider, record), created };
   }
@@ -1279,9 +1287,13 @@ export class CallManager {
     }
     return this.durable(async () => {
       const found = await store.withProvider(providerName, (tx) => tx.find(providerCallId));
-      if (!found) return undefined;
-      this.refreshDurable(found, store, []);
-      return this.activeCalls.get(found.callId) ?? found;
+      if (found) {
+        this.refreshDurable(found, store, []);
+        return this.activeCalls.get(found.callId) ?? found;
+      }
+      // A call this manager admitted in process and the store does not hold yet keeps its identity.
+      const local = this.findCallByProviderCallId(providerCallId);
+      return local && local.provider === providerName ? local : undefined;
     });
   }
 
@@ -1299,9 +1311,39 @@ export class CallManager {
     if (TERMINAL_CALL_STATES.has(call.state)) return decision;
     const input: AnswerCallInput = { callId: call.callId, providerCallId: call.providerCallId, mediaStreamUrl: this.mediaStreamUrl(), mediaStreamToken: call.callId };
     const answerXml = provider.inboundAnswerXml?.(input);
-    if (answerXml !== undefined) decision.answerXml = answerXml;
+    if (answerXml !== undefined) {
+      decision.answerXml = answerXml;
+      // An XML carrier answers the call with this document, so the call counts as answered from here.
+      if (call.state === 'ringing') await this.answerByDocument(call);
+    }
     if (call.state === 'ringing' && provider.answerCall) await provider.answerCall(input);
     return decision;
+  }
+
+  /**
+   * Moves a ringing inbound call to `answered` (and, in conversation mode, `listening`) when its answer document is
+   * returned, committing the change for a stored call, and sets it up as answered (the duration limit included).
+   */
+  private async answerByDocument(call: CallRecord): Promise<void> {
+    const at = Date.now();
+    const answer = (record: CallRecord): CallManagerEvent[] => {
+      if (record.state !== 'ringing') return [];
+      const out: CallManagerEvent[] = [];
+      record.answeredAt = at;
+      this.transitionState(record, 'answered');
+      out.push({ type: 'call:answered', callId: record.callId, call: structuredClone(record) });
+      if (record.mode === 'conversation') {
+        this.transitionState(record, 'active');
+        out.push({ type: 'call:active', callId: record.callId, call: structuredClone(record) });
+        this.transitionState(record, 'listening');
+        out.push({ type: 'call:listening', callId: record.callId, call: structuredClone(record) });
+      }
+      return out;
+    };
+    const store = this.durableStores.get(call.callId);
+    const notifications = store ? await this.updateStoredCall(store, call.provider, call.callId, answer) : answer(call);
+    for (const notification of notifications) this.emit(notification);
+    if (notifications.length) this.setUpAnsweredCall(this.activeCalls.get(call.callId) ?? call);
   }
 
   /** The inbound policy as {@link evaluateInboundPolicy} reads it. */
@@ -1329,7 +1371,7 @@ export class CallManager {
     }
     const limit = this.config.inboundRateLimit;
     const now = Date.now();
-    let charged: number[] | undefined;
+    let charged = false;
     if (limit) {
       const windowMs = limit.windowSeconds * 1000;
       const recent = (this.inboundHistory.get(caller) ?? []).filter((at) => now - at < windowMs);
@@ -1338,7 +1380,7 @@ export class CallManager {
         return 'rate-limited';
       }
       recent.push(now);
-      charged = recent;
+      charged = true;
       this.inboundHistory.set(caller, recent);
       if (this.inboundHistory.size > INBOUND_HISTORY_BOUND) {
         for (const [key, times] of this.inboundHistory) if (!times.some((at) => now - at < windowMs)) this.inboundHistory.delete(key);
@@ -1358,9 +1400,12 @@ export class CallManager {
         this.reservedInbound -= 1;
       },
       rollback: () => {
-        const at = charged?.indexOf(now) ?? -1;
-        if (charged && at >= 0) charged.splice(at, 1);
-        charged = undefined;
+        if (!charged) return;
+        charged = false;
+        // The caller's history may have been replaced by a later arrival: remove the charge from the one it holds now.
+        const current = this.inboundHistory.get(caller);
+        const at = current?.indexOf(now) ?? -1;
+        if (current && at >= 0) current.splice(at, 1);
       },
     };
   }
