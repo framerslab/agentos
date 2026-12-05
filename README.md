@@ -241,7 +241,7 @@ import { souledAgent } from '@framers/agentos';
 const aria = await souledAgent({ provider: 'anthropic', soul: '~/.agentos/agents/aria' });
 ```
 
-With `systemBlocks`, the soul's prose and style are left out and its hard limits still close the prompt. `souledAgent()` keeps each person's memory under their own scope, deletes it for good with `agent.forgetUser(userId)` and keeps it deleted through restores; [what stays your duty](https://docs.agentos.sh/features/memory-host-duties). How the soul's identity, `memory/` wiki and per-user store work is in the guide.
+With `systemBlocks`, the soul's prose and style are left out and its hard limits still close the prompt. `souledAgent()` keeps each person's memory under their own scope. For the memory AgentOS manages, `agent.forgetUser(userId)` deletes the person for good and returns a report: check its `complete` flag before you answer the request, and call it again while `complete` is `false`. The deletion holds through a restore of the memory store when the tombstone copy is kept outside what that restore replaces; [what stays your duty](https://github.com/framerslab/agentos/blob/master/docs/safety/MEMORY_HOST_DUTIES.md). How the soul's identity, `memory/` wiki and per-user store work is in the guide.
 
 [Soul Files →](https://docs.agentos.sh/features/soul-files)
 
