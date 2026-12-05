@@ -237,7 +237,7 @@ The [`FileTokenStore`](https://github.com/framerslab/agentos/blob/master/src/cor
 | Provider | OAuth Status | CLI Provider Alternative |
 |----------|-------------|------------------------|
 | OpenAI | **Supported**: the Codex CLI's browser PKCE flow with public client ID `app_EMoamEEZ73f0CkXaXp7hrann`. OpenAI maintainers have [confirmed](https://github.com/openai/codex/discussions/8338) permissive terms for third-party usage. | N/A (OAuth works directly) |
-| Anthropic | Not available — no consumer OAuth API | **`claude-code-cli`** — use Claude Code CLI with Max subscription. Anthropic [explicitly supports](https://code.claude.com/docs/en/headless) programmatic `claude -p` calls. See [CLI Providers](../getting-started/CLI_PROVIDERS.md). |
+| Anthropic | Not available — no consumer OAuth API | **`claude-code-cli`** — runs Claude Code CLI in [bare mode](https://code.claude.com/docs/en/headless#start-faster-with-bare-mode), which does not use the subscription login and authenticates with `ANTHROPIC_API_KEY`, an `apiKeyHelper` or cloud provider credentials. See [CLI Providers](../getting-started/CLI_PROVIDERS.md). |
 | Google Gemini | Not available — API keys only | **`gemini-cli`** — use Gemini CLI with Google account. **WARNING**: Google's ToS may prohibit third-party CLI invocation with OAuth auth. Use at your own risk. See [CLI Providers](../getting-started/CLI_PROVIDERS.md). |
 
 ### Authentication Strategy by Use Case
@@ -245,7 +245,7 @@ The [`FileTokenStore`](https://github.com/framerslab/agentos/blob/master/src/cor
 | Use Case | Recommended Auth | Provider |
 |----------|-----------------|----------|
 | Production deployment | API key (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`) | `anthropic`, `openai` |
-| Personal development (Claude) | Claude Code CLI login | `claude-code-cli` |
+| Personal development (Claude) | API key (`ANTHROPIC_API_KEY`) through Claude Code in bare mode | `claude-code-cli` |
 | Personal development (Gemini) | API key from AI Studio (free) | `gemini` |
 | ChatGPT subscription users | OpenAI OAuth (Codex flow) | `openai` with OAuth |
 | Multi-provider fallback | OpenRouter API key | `openrouter` |

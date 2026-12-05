@@ -49,7 +49,8 @@ export type LlmCallerFn = PlannerConfig['llmCaller'];
  *
  * Works with all provider types:
  * - API providers (openai, anthropic, groq, together, mistral, xai, openrouter)
- * - CLI providers (claude-code-cli, gemini-cli) — no API key needed
+ * - CLI providers (claude-code-cli, gemini-cli) — take no apiKey option; claude-code-cli
+ *   runs bare mode, which reads ANTHROPIC_API_KEY, an apiKeyHelper or cloud credentials
  * - Local providers (ollama) — requires OLLAMA_BASE_URL
  *
  * The returned function has the signature `(system: string, user: string) => Promise<string>`.
