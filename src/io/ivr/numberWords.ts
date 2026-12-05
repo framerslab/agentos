@@ -16,11 +16,13 @@ const ENGLISH: KeyWordTable = {
 const TABLES = new Map<string, KeyWordTable>([['en', ENGLISH]]);
 
 /**
- * Registers the key words of a language (its primary subtag: `de`, `es`), replacing any table it had. A word is
- * matched in lower case, as one token.
+ * Registers the key words of a language (its primary subtag: `de`, `es`), replacing any table it had. Each word is
+ * stored in NFC and lower case, the form an utterance's words are read in, and is matched as one token.
  */
 export function registerKeyWords(language: string, table: KeyWordTable): void {
-  TABLES.set(primaryLanguage(language), Object.freeze({ ...table }));
+  const words: Record<string, string> = Object.create(null);
+  for (const [word, key] of Object.entries(table)) words[word.normalize('NFC').toLowerCase()] = key;
+  TABLES.set(primaryLanguage(language), Object.freeze(words));
 }
 
 /** The table for a BCP-47 language, by its primary subtag; English when the language is unset or has none. */

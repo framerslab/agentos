@@ -95,6 +95,10 @@ describe('createDigitGather', () => {
   it('refuses options it cannot honour', () => {
     expect(() => createDigitGather({ numDigits: 0 })).toThrow(RangeError);
     expect(() => createDigitGather({ interDigitTimeoutMs: -1 })).toThrow(RangeError);
+    // A Node timer cannot wait longer than 2147483647 ms; a longer delay fires after 1 ms.
+    expect(() => createDigitGather({ firstInputTimeoutMs: 2147483648 })).toThrow(RangeError);
+    expect(() => createDigitGather({ interDigitTimeoutMs: 2147483648 })).toThrow(RangeError);
+    expect(() => createDigitGather({ firstInputTimeoutMs: 2147483647, interDigitTimeoutMs: 2147483647 })).not.toThrow();
     expect(() => createDigitGather({ finishOnKey: '##' })).toThrow(RangeError);
     expect(() => createDigitGather({ minDigits: 0 })).toThrow(RangeError);
     expect(() => createDigitGather({ minDigits: 1.5 })).toThrow(RangeError);

@@ -50,6 +50,9 @@ export interface DigitGather {
   readonly started: boolean;
 }
 
+/** The longest delay a timer can wait, in ms (2^31 - 1). */
+const MAX_TIMER_MS = 2147483647;
+
 /**
  * Creates the keys of one gather attempt.
  *
@@ -74,6 +77,8 @@ export function createDigitGather(options: DigitGatherOptions = {}): DigitGather
   const interDigitTimeoutMs = options.interDigitTimeoutMs ?? 5000;
   for (const [name, value] of [['numDigits', numDigits], ['firstInputTimeoutMs', firstInputTimeoutMs], ['interDigitTimeoutMs', interDigitTimeoutMs]] as const) {
     if (value !== undefined && (!Number.isSafeInteger(value) || value < (name === 'numDigits' ? 1 : 0))) throw new RangeError(`createDigitGather: ${name} must be a whole number`);
+    // A timer cannot wait longer than this; a longer delay would fire after 1 ms and end the gather at once.
+    if (name !== 'numDigits' && value !== undefined && value > MAX_TIMER_MS) throw new RangeError(`createDigitGather: ${name} must be at most ${MAX_TIMER_MS} ms`);
   }
   if (finishOnKey.length > 1) throw new RangeError('createDigitGather: finishOnKey is one key or empty');
 

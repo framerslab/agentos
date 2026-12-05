@@ -9,7 +9,7 @@
  * @module @framers/agentos/io/ivr/matcher
  */
 
-import { lexicalTokens } from '../../cognition/library/tokens.js';
+import { lexicalTokens, WORD_PATTERN } from '../../cognition/library/tokens.js';
 import type { ILogger } from '../../core/logging/ILogger.js';
 import { spokenKeys } from './numberWords.js';
 import type { IIntentClassifier, IvrChoice, IvrMatch } from './types.js';
@@ -93,6 +93,7 @@ export function createIvrMatcher(choices: Readonly<Record<string, IvrChoice>>, o
   return {
     matchDigits,
     async matchSpeech(text, signal) {
+      if (signal?.aborted) return null;
       const tokens = lexicalTokens(text);
       for (const entry of entries) {
         if (entry.phrases.some((phrase) => containsRun(tokens, phrase))) return { choiceId: entry.id, by: 'keywords' };
@@ -111,9 +112,12 @@ const TIMED_OUT: unique symbol = Symbol('classifier timed out');
 /** The caller aborted the match. */
 const CANCELLED: unique symbol = Symbol('match cancelled');
 
-/** An utterance's words in lower case, with `*` and `#` kept as words of their own. */
+/** The library's word rule (marks stay inside their word), with `*` and `#` kept as words of their own. */
+const KEY_TOKENS = new RegExp(`${WORD_PATTERN}|[*#]`, 'gu');
+
+/** An utterance's words in NFC and lower case, as `lexicalTokens` reads them, with `*` and `#` kept as words. */
 function keyTokens(text: string): string[] {
-  return text.normalize('NFC').toLowerCase().match(/[\p{L}\p{N}]+|[*#]/gu) ?? [];
+  return text.normalize('NFC').toLowerCase().match(KEY_TOKENS) ?? [];
 }
 
 /** Whether `phrase` appears in `tokens` as a run of adjacent words, in order. */

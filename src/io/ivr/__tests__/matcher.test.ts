@@ -108,6 +108,22 @@ describe('createIvrMatcher', () => {
     expect(await result).toBeNull();
   });
 
+  it('returns null for a signal aborted before the match, even when a keyword or keys said as words would match', async () => {
+    const controller = new AbortController();
+    controller.abort();
+    const matcher = createIvrMatcher(MENU);
+    expect(await matcher.matchSpeech('help', controller.signal)).toBeNull();
+    expect(await matcher.matchSpeech('two', controller.signal)).toBeNull();
+    expect(await matcher.matchSpeech('help')).toEqual({ choiceId: 'support', by: 'keywords' });
+  });
+
+  it('keeps a combining mark inside a registered key word said by the caller', async () => {
+    registerKeyWords('hi', { 'दो': '2', 'एक': '1' });
+    const matcher = createIvrMatcher({ support: { digits: '2' }, sales: { digits: '1' } }, { language: 'hi-IN' });
+    expect(await matcher.matchSpeech('दो')).toEqual({ choiceId: 'support', by: 'number-words' });
+    expect(await matcher.matchSpeech('एक')).toEqual({ choiceId: 'sales', by: 'number-words' });
+  });
+
   it('treats a classifier that throws as no match', async () => {
     const warn = vi.fn();
     const matcher = createIvrMatcher(MENU, { classifier: { classify: async () => { throw new Error('model down'); } }, logger: { warn } });
@@ -130,5 +146,12 @@ describe('spokenKeys', () => {
     expect(spokenKeys(['zwei', 'eins'], 'de-AT')).toBe('21');
     expect(spokenKeys(['two'], 'de')).toBeNull();
     expect(spokenKeys(['two'], 'fr')).toBe('2');
+  });
+
+  it('stores registered key words in NFC and lower case, as the words of an utterance are read', async () => {
+    registerKeyWords('nl', { Twee: '2', 'E\u0301en': '1' });
+    expect(spokenKeys(['twee', '\u00e9en'], 'nl')).toBe('21');
+    const matcher = createIvrMatcher({ support: { digits: '2' } }, { language: 'nl' });
+    expect(await matcher.matchSpeech('Twee')).toEqual({ choiceId: 'support', by: 'number-words' });
   });
 });
