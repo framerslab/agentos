@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { Pool } from 'pg';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createPostgresAdapter, resolveStorageAdapter, type StorageAdapter } from '@framers/sql-storage-adapter';
 import { resetLoggerFactory, setLoggerFactory } from '../../../../core/logging/loggerFactory.js';
@@ -84,6 +85,27 @@ describe.skipIf(!url)('adapter-backed Postgres vectors', () => {
       await ownStore.close();
     }
     expect(await observer.get('SELECT 1 AS ok')).toEqual({ ok: 1 });
+  });
+
+  it.each(['pool', 'pool without end'] as const)('writes through a caller %s, rolls back a batch, and leaves it open', async (shape) => {
+    const pool = new Pool({ connectionString: url, max: 2 });
+    const borrowed = shape === 'pool' ? pool : { query: pool.query.bind(pool), connect: pool.connect.bind(pool) };
+    const poolStore = new PostgresVectorStore({ ...config, pool: borrowed });
+    try {
+      await poolStore.upsert('chunks', [doc('borrowed-pool')]);
+      expect(await observer.get(`SELECT id FROM "${prefix}chunks" WHERE id = ?`, ['borrowed-pool'])).toEqual({ id: 'borrowed-pool' });
+      await expect(poolStore.upsert('chunks', [doc('pool-rollback'), { ...doc('pool-invalid'), embedding: [1, 0] }]))
+        .rejects.toThrow(/expected 3 dimensions/i);
+      expect(await observer.get(`SELECT id FROM "${prefix}chunks" WHERE id = ?`, ['pool-rollback'])).toBeNull();
+      await expect(db.transaction((tx) => poolStore.withStorageTransaction(tx, async () => {})))
+        .rejects.toThrow('vector_adapter_required');
+      await poolStore.delete('chunks', ['borrowed-pool']);
+      await poolStore.close();
+      expect((await pool.query('SELECT 1 AS ok')).rows).toEqual([{ ok: 1 }]);
+    } finally {
+      await poolStore.close();
+      await pool.end();
+    }
   });
 
   it('initializes after an overlapping close on an unopened connection-string store', async () => {
