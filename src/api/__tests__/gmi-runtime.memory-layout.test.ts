@@ -4,6 +4,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 vi.mock('../../core/llm/providers/implementations/OpenAIProvider', async () => ({ OpenAIProvider: (await import('./helpers/stubProviders')).stubProviderClass('openai') }));
+vi.mock('../../core/llm/providers/implementations/AnthropicProvider', async () => ({ AnthropicProvider: (await import('./helpers/stubProviders')).stubProviderClass('anthropic') }));
 const ids = vi.hoisted(() => ({ next: 0 }));
 vi.mock('../../cognition/memory/core/util/crossPlatformCrypto', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../cognition/memory/core/util/crossPlatformCrypto')>();
@@ -157,6 +158,10 @@ interface AskedTurn {
   history: unknown[];
   /** How many times the tool ran. */
   toolRuns: number;
+  /** What `send()` returned; undefined for a stream. */
+  result?: Record<string, unknown>;
+  /** Every request the fallback provider received, when the agent has one. */
+  fallbackCalls: ChatMessage[][];
 }
 
 /**
@@ -165,12 +170,18 @@ interface AskedTurn {
  */
 async function askWithTool(
   replies: ProviderScript['replies'],
-  { method = 'send', options, budgetTokens = 1600, statements = STATEMENTS }: {
+  { method = 'send', options, budgetTokens = 1600, statements = STATEMENTS, capture, onBeforeGeneration, fallbackReplies }: {
     method?: 'send' | 'stream';
     /** The question's send options (`applicationNote`, `responseSchema`, `maxValidationRetries`). */
     options?: Record<string, unknown>;
     budgetTokens?: number;
     statements?: readonly string[];
+    /** The agent's `memory.recall.capture`. */
+    capture?: string;
+    /** The agent's `onBeforeGeneration` hook. */
+    onBeforeGeneration?: (context: { messages: ChatMessage[]; step: number }) => { messages: ChatMessage[] } | undefined;
+    /** With these, the agent has an Anthropic fallback that answers them in order. */
+    fallbackReplies?: ProviderScript['replies'];
   } = {},
 ): Promise<AskedTurn> {
   vi.useFakeTimers({ toFake: ['Date'], shouldAdvanceTime: false });
@@ -183,16 +194,23 @@ async function askWithTool(
   s.onModelCall = () => embedCallsAtCall.push(embeddings.embedCalls);
   vi.stubEnv('OPENAI_API_KEY', emb);
   const execute = vi.fn(async () => PAGE_MISS);
+  const fb = key();
+  const fallback = fallbackReplies ? script('anthropic', fb, { replies: [...fallbackReplies] }) : undefined;
+  if (fallback) vi.stubEnv('ANTHROPIC_API_KEY', fb);
   const a = agent({
     runtime: 'gmi',
     provider: 'openai',
     model: 'stub-model',
     apiKey: k,
-    fallbackProviders: [],
+    fallbackProviders: fallback ? [{ provider: 'anthropic', model: 'claude-x' }] : [],
     tools: [pageTool(execute)],
     personality: { conscientiousness: 0.9, openness: 0.2, emotionality: 0.2 },
+    ...(onBeforeGeneration ? { onBeforeGeneration } : {}),
     cognition: {
-      memory: { embedding: { provider: 'openai' }, recall: { retrieval: 'dense', rerank: 'none', budget: { totalTokens: budgetTokens } } },
+      memory: {
+        embedding: { provider: 'openai' },
+        recall: { retrieval: 'dense', rerank: 'none', budget: { totalTokens: budgetTokens }, ...(capture ? { capture } : {}) },
+      },
       mechanisms: false,
     },
   } as unknown as AgentOptions);
@@ -205,10 +223,13 @@ async function askWithTool(
     vi.setSystemTime(ASK_AT);
     session.clear();
     assemblies.length = 0;
-    if (method === 'send') await session.send(QUESTION, options as never);
+    let result: Record<string, unknown> | undefined;
+    if (method === 'send') result = (await session.send(QUESTION, options as never)) as unknown as Record<string, unknown>;
     else await session.stream(QUESTION, options as never).text;
     expect(s.replies, 'every scripted reply was asked for').toHaveLength(0);
     return {
+      ...(result ? { result } : {}),
+      fallbackCalls: (fallback?.seen ?? []).map((request) => request.messages),
       calls: s.seen.slice(statements.length).map((request) => request.messages),
       embedCallsAtCall: embedCallsAtCall.slice(statements.length),
       turnAssemblies: [...assemblies],
@@ -370,6 +391,54 @@ describe('GMI cognitive memory in the provider request', () => {
     expect(later.slice(0, first.length)).toEqual(first);
     expect(later.slice(first.length).map((message) => message.role)).toEqual(['assistant', 'tool']);
     expect(embedCallsAtCall[1]).toBe(embedCallsAtCall[0]);
+  });
+
+  it("a fallback hop that serves a later call is sent the memory message too, before the turn's own message", async () => {
+    // The primary answers the first call with a tool call and fails the next before any output.
+    const overloaded = Object.assign(new Error('overloaded'), { httpStatus: 529 });
+    const { calls, fallbackCalls, embedCallsAtCall, turnAssemblies } = await askWithTool(
+      [reply.tools([pageCall('c1')]), overloaded],
+      { fallbackReplies: [reply.text('Locker 14.')] },
+    );
+    expect(calls).toHaveLength(2);
+    expect(fallbackCalls).toHaveLength(1);
+    // The fallback's system text may arrive as two messages: the turn's messages are read without them.
+    const turnOf = (messages: ChatMessage[]) => messages.filter((message) => message.role !== 'system');
+    const [first, failed] = calls.map(turnOf);
+    const served = turnOf(fallbackCalls[0]);
+    expect(first.map((message) => message.role)).toEqual(['user', 'user']);
+    for (const later of [failed, served]) {
+      expect(later.map((message) => message.role)).toEqual(['user', 'user', 'assistant', 'tool']);
+      expect(textPartsOf(later[0])).toEqual(textPartsOf(first[0]));
+      expect(textPartsOf(later[1])).toEqual([QUESTION]);
+      expect(framed(later)).toBe(1);
+    }
+    // One recall for the turn, whatever hop serves its calls.
+    expect(turnAssemblies).toHaveLength(1);
+    expect(embedCallsAtCall[1]).toBe(embedCallsAtCall[0]);
+  });
+
+  it("the turn's record follows the answering call: the memories it was sent, or none when a hook took the block out of it", async () => {
+    const control = await askWithTool([reply.tools([pageCall('c1')]), reply.text('Locker 14.')], { capture: 'metadata+text' });
+    const shownIn = (result: Record<string, unknown> | undefined) =>
+      ((result?.memoryShown as Array<{ source: string; text: string }> | undefined) ?? []).filter((item) => item.source === 'memory');
+    // The answering call carried the block, so the record lists the memories it shows.
+    expect(shownIn(control.result).length).toBeGreaterThan(0);
+    expect(framed(control.calls[1])).toBe(1);
+
+    // A hook that removes the memory message from the answering call alone.
+    const stripped = await askWithTool([reply.tools([pageCall('c1')]), reply.text('Locker 14.')], {
+      capture: 'metadata+text',
+      onBeforeGeneration: ({ messages, step }) =>
+        step === 1 ? { messages: messages.filter((message) => !textPartsOf(message).some((text) => text.startsWith(`${FRAME}\n`))) } : undefined,
+    });
+    expect(framed(stripped.calls[0])).toBe(1);
+    expect(framed(stripped.calls[1])).toBe(0);
+    expect(shownIn(stripped.result)).toEqual([]);
+    // The record's counts are of the prompt the engine built, and say a hook replaced it.
+    const delivery = (stripped.result?.memoryRecall as { delivery?: { memoryBlockTokens: number; promptReplacedByHook?: boolean } } | undefined)?.delivery;
+    expect(delivery?.memoryBlockTokens ?? 0).toBeGreaterThan(0);
+    expect(delivery?.promptReplacedByHook).toBe(true);
   });
 
   it('ignores the retired key on the default runtime', async () => {
