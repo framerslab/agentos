@@ -128,4 +128,27 @@ describe('NodeAudioDeviceTransport', () => {
     expect(errors).toEqual(['NodeAudioDeviceTransport: the audio backend failed: device unplugged']);
     expect(transport.state).toBe('closed');
   });
+
+  it('hands the session nothing until the armed wake word is heard, and arms it again on request', async () => {
+    const f = fakeBackend();
+    let heard = 0;
+    const detect = vi.fn(async () => (++heard === 3 ? { keyword: 'hey agent' } : null));
+    const transport = new NodeAudioDeviceTransport(f.backend, { wake: { id: 'fake-wake', detect, reset: vi.fn() } });
+    await transport.open();
+    const frames: number[] = []; transport.on('audio', (frame: AudioFrame) => frames.push(frame.timestamp));
+    const wakes: unknown[] = []; transport.on('wake', (detection: unknown) => wakes.push(detection));
+    expect(transport.wakeArmed).toBe(true);
+    for (let i = 0; i < 5; i += 1) f.speak(new Int16Array(320));
+    await vi.waitFor(() => expect(frames).toHaveLength(2));
+    // The three frames the word was heard in never reached the session; the two after it did.
+    expect(detect).toHaveBeenCalledTimes(3);
+    expect(wakes).toEqual([{ keyword: 'hey agent' }]);
+    expect(frames).toEqual([60, 80]);
+    transport.armWake();
+    expect(transport.wakeArmed).toBe(true);
+    f.speak(new Int16Array(320));
+    await vi.waitFor(() => expect(detect).toHaveBeenCalledTimes(4));
+    expect(frames).toHaveLength(2);
+    transport.close();
+  });
 });

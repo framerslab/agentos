@@ -88,4 +88,27 @@ describe('createVoiceSession on the device', () => {
       })).rejects.toThrow('@picovoice/pvrecorder-node and @picovoice/pvspeaker-node');
     } finally { p.unregister(); }
   });
+
+  it('hears nothing until the wake word, which opens a turn, and waits for it again after the reply', async () => {
+    const p = providers(); const f = fakeBackend();
+    let heard = 0;
+    const wake = { id: 'fake-wake', detect: vi.fn(async () => (++heard === 3 ? { keyword: 'hey agent' } : null)) };
+    try {
+      const session = await createVoiceSession({ agent: p.agent, stt: ['device-stt'], tts: ['device-tts'], transport: { kind: 'device', backend: f.backend, wake } });
+      try {
+        for (let i = 0; i < 3; i += 1) f.speak(new Int16Array(320).fill(1_000));
+        await vi.waitFor(() => expect(wake.detect).toHaveBeenCalledTimes(3));
+        expect(p.stt.pushAudio).not.toHaveBeenCalled();
+        f.speak(new Int16Array(320).fill(1_000));
+        await vi.waitFor(() => expect(p.stt.pushAudio).toHaveBeenCalledOnce());
+        const reply = session.say('yes?');
+        await reply;
+        await vi.waitFor(() => expect(session.state).toBe('listening'));
+        // After the reply the word is needed again: this frame goes to the detector, not to the recognizer.
+        f.speak(new Int16Array(320).fill(1_000));
+        await vi.waitFor(() => expect(wake.detect).toHaveBeenCalledTimes(4));
+        expect(p.stt.pushAudio).toHaveBeenCalledOnce();
+      } finally { await session.close(); }
+    } finally { p.unregister(); }
+  });
 });
