@@ -102,6 +102,7 @@ export class AdaptiveVAD extends EventEmitter {
   private silenceSegmentStartTimeMs: number | null = null;
 
   private consecutiveSpeechFrames: number = 0;
+  private speechDurationMs = 0;
   private consecutiveSilenceFrames: number = 0;
 
   // Frame duration in ms - assuming it's provided or calculable
@@ -197,9 +198,11 @@ export class AdaptiveVAD extends EventEmitter {
   /**
    * Processes an incoming audio frame to detect voice activity.
    * @param {Float32Array} audioFrame - A chunk of raw audio data (PCM).
+   * @param timestampMs - Frame time. PCM stream owners can use their accumulated sample clock.
+   * @param durationMs - Actual duration for a stream with variable frame sizes.
    * @returns {VADResult} The result of VAD processing for this frame.
    */
-  public processFrame(audioFrame: Float32Array): VADResult {
+  public processFrame(audioFrame: Float32Array, timestampMs = Date.now(), durationMs = this.frameDurationMs): VADResult {
     if (!audioFrame || audioFrame.length === 0) {
       console.warn('AdaptiveVAD: Received empty audio frame.');
       const emptyResult: VADResult = {
@@ -208,7 +211,7 @@ export class AdaptiveVAD extends EventEmitter {
           currentSpeechThreshold: this.currentSpeechThreshold,
           currentSilenceThreshold: this.currentSilenceThreshold,
       };
-      this.handleNoVoiceActivity(emptyResult); // Process as silence
+      this.handleNoVoiceActivity(emptyResult, timestampMs); // Process as silence
       return emptyResult;
     }
 
@@ -227,35 +230,35 @@ export class AdaptiveVAD extends EventEmitter {
       // If already speaking, look for energy to drop below SILENCE threshold to stop
       if (smoothedEnergy < this.currentSilenceThreshold) {
         vadResult.isSpeech = false; // Tentatively, might still be in allowed pause
-        this.handleNoVoiceActivity(vadResult);
+        this.handleNoVoiceActivity(vadResult, timestampMs);
       } else {
         vadResult.isSpeech = true; // Speech continues
-        this.handleVoiceActivity(vadResult);
+        this.handleVoiceActivity(vadResult, timestampMs, durationMs);
       }
     } else {
       // If not speaking, look for energy to rise above SPEECH threshold to start
-      if (smoothedEnergy > this.currentSpeechThreshold) {
+      if (frameEnergy > this.currentSpeechThreshold && smoothedEnergy > this.currentSpeechThreshold) {
         vadResult.isSpeech = true; // Tentatively, might be a short blip
-        this.handleVoiceActivity(vadResult);
+        this.handleVoiceActivity(vadResult, timestampMs, durationMs);
       } else {
         vadResult.isSpeech = false; // Silence continues
-        this.handleNoVoiceActivity(vadResult);
+        this.handleNoVoiceActivity(vadResult, timestampMs);
       }
     }
     return vadResult;
   }
 
-  private handleVoiceActivity(result: VADResult): void {
+  private handleVoiceActivity(result: VADResult, timestampMs: number, durationMs: number): void {
     this.consecutiveSpeechFrames++;
+    this.speechDurationMs += durationMs;
     this.consecutiveSilenceFrames = 0; // Reset silence counter
     this.silenceSegmentStartTimeMs = null; // Reset silence start time as speech is active
 
     if (!this.isCurrentlySpeaking) {
       // Potential start of speech, check if it meets min duration
-      const potentialSpeechDurationMs = this.consecutiveSpeechFrames * this.frameDurationMs;
-      if (potentialSpeechDurationMs >= this.config.minSpeechDurationMs) {
+      if (this.speechDurationMs >= this.config.minSpeechDurationMs) {
         this.isCurrentlySpeaking = true;
-        this.speechSegmentStartTimeMs = Date.now() - potentialSpeechDurationMs; // Backdate start time
+        this.speechSegmentStartTimeMs = timestampMs - this.speechDurationMs;
         this.emit('speech_start', result);
         this.calibrator.onVoiceActivityDetected(); // Inform calibrator
       }
@@ -266,23 +269,26 @@ export class AdaptiveVAD extends EventEmitter {
     }
   }
 
-  private handleNoVoiceActivity(result: VADResult): void {
+  private handleNoVoiceActivity(result: VADResult, timestampMs: number): void {
     this.consecutiveSilenceFrames++;
-    // Don't reset consecutiveSpeechFrames immediately, allow for maxSilenceDurationMsInSpeech for pauses
+    if (!this.isCurrentlySpeaking) {
+      this.consecutiveSpeechFrames = 0;
+      this.speechDurationMs = 0;
+    }
 
     if (this.isCurrentlySpeaking) {
       // Was speaking, now detected silence. Could be a pause or end of speech.
       if (!this.silenceSegmentStartTimeMs) {
-        this.silenceSegmentStartTimeMs = Date.now();
+        this.silenceSegmentStartTimeMs = timestampMs;
       }
 
-      const currentPauseDurationMs = Date.now() - this.silenceSegmentStartTimeMs;
+      const currentPauseDurationMs = timestampMs - this.silenceSegmentStartTimeMs;
 
       if (currentPauseDurationMs >= this.config.maxSilenceDurationMsInSpeech) {
         // Pause is too long, speech segment has ended.
         const totalSpeechDurationMs = (this.speechSegmentStartTimeMs)
             ? (this.silenceSegmentStartTimeMs - this.speechSegmentStartTimeMs) // Duration until pause started
-            : this.consecutiveSpeechFrames * this.frameDurationMs; // Fallback if start time somehow not set
+            : this.speechDurationMs;
 
         // Ensure the speech itself was long enough before declaring it ended
         if (totalSpeechDurationMs >= this.config.minSpeechDurationMs) {
@@ -293,6 +299,7 @@ export class AdaptiveVAD extends EventEmitter {
         this.isCurrentlySpeaking = false;
         this.speechSegmentStartTimeMs = null;
         this.consecutiveSpeechFrames = 0; // Reset speech counter fully now
+        this.speechDurationMs = 0;
         // consecutiveSilenceFrames continues counting for the new silence segment
       }
     }
@@ -339,6 +346,7 @@ export class AdaptiveVAD extends EventEmitter {
     this.speechSegmentStartTimeMs = null;
     this.silenceSegmentStartTimeMs = null;
     this.consecutiveSpeechFrames = 0;
+    this.speechDurationMs = 0;
     this.consecutiveSilenceFrames = 0;
     this.energyHistory = [];
     console.log('AdaptiveVAD: State reset.');
