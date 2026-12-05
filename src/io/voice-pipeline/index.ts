@@ -178,6 +178,17 @@ export {
   type PlaybackReceiptMessage,
 } from './client/receipts.js';
 export { LinearResampler, floatToPcm16, pcm16ToFloat, resampleBlock } from './client/resample.js';
+// A LiveKit page's helper: the agent's audio attached, the receipt protocol answered when asked for, transcripts sent.
+export {
+  createLiveKitVoiceClient,
+  type LiveKitClientParticipantLike,
+  type LiveKitClientRoomLike,
+  type LiveKitClientTextStreamReaderLike,
+  type LiveKitClientTrackLike,
+  type LiveKitClientTranscriptSource,
+  type LiveKitVoiceClient,
+  type LiveKitVoiceClientOptions,
+} from './client/LiveKitVoiceClient.js';
 // The text a reply has proven spoken: sentence segments with exact offsets, and the acknowledged prefix.
 export { SentenceSegmenter, PlayedTextTracker, boundaryOf } from './ttsTextBoundaries.js';
 export type { TextSegment } from './ttsTextBoundaries.js';
