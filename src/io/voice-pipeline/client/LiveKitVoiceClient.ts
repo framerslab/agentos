@@ -127,6 +127,9 @@ function isCount(value: unknown): value is number {
 export function createLiveKitVoiceClient(room: LiveKitClientRoomLike, options: LiveKitVoiceClientOptions = {}): LiveKitVoiceClient {
   const topic = options.topic || PLAYBACK_RECEIPT_TOPIC;
   const delayMs = Math.max(0, options.playoutDelayMs ?? 0);
+  /** Whether the page keeps the agent's tracks to itself, and the element it gave for them. */
+  const leaveTracks = options.element === false;
+  const givenElement: HTMLMediaElement | undefined = options.element === false ? undefined : options.element;
   let closed = false;
   let lastSender: string | undefined;
   /** When the last announced chunk ends on the playout clock, in `performance.now()` milliseconds. */
@@ -153,9 +156,9 @@ export function createLiveKitVoiceClient(room: LiveKitClientRoomLike, options: L
   };
 
   const attach = (track: LiveKitClientTrackLike, participant: LiveKitClientParticipantLike): void => {
-    if (closed || options.element === false || track.kind !== 'audio' || !isAgentParticipant(participant)) return;
+    if (closed || leaveTracks || track.kind !== 'audio' || !isAgentParticipant(participant)) return;
     if (attached.some((entry) => entry.track === track)) return;
-    let element: HTMLMediaElement | undefined = options.element === false ? undefined : options.element;
+    let element = givenElement;
     if (!element) {
       if (!made && typeof document !== 'undefined') { made = document.createElement('audio'); made.autoplay = true; document.body.append(made); }
       element = made;
