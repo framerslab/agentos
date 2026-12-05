@@ -114,13 +114,7 @@ class ScopedRecognition extends EventEmitter implements ScopedStreamingSTTSessio
     active.native.pushAudio(frame);
   }
 
-  pushAudio(frame: AudioFrame): void {
-    const active = this.active;
-    if (!active) throw new Error('recognition unavailable');
-    if (this.isRetired(active.native)) return;
-    if (active.ended) throw new Error('recognition unavailable');
-    active.native.pushAudio(frame);
-  }
+  pushAudio(_frame: AudioFrame): void { throw new Error('scoped audio required'); }
 
   async flush(): Promise<void> {
     await this.transition;

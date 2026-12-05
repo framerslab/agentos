@@ -9,8 +9,6 @@ export class AdaptiveVadSession extends EventEmitter implements IVadSession {
   private identity?: AudioIdentity;
   private detector?: AdaptiveVAD;
   private calibrator?: EnvironmentalCalibrator;
-  private durationMs = 0;
-  private sampleRate = 0;
   private frameClockMs = Date.now();
   private speech = false;
   private fenced = false;
@@ -18,7 +16,7 @@ export class AdaptiveVadSession extends EventEmitter implements IVadSession {
 
   constructor(private readonly options: AdaptiveVADConfig = {}) { super(); }
 
-  /** Emits one classification per admitted frame. Changing geometry starts a fresh detector. */
+  /** Emits one classification per admitted frame and preserves detection across frame sizes. */
   async pushAudio(frame: ScopedAudioFrame): Promise<void> {
     if (this.disposed) throw new Error('VAD session disposed');
     this.identity ??= copyAudioIdentity(frame);
@@ -27,16 +25,13 @@ export class AdaptiveVadSession extends EventEmitter implements IVadSession {
       !sameVoiceGeneration(identity.generation, frame.generation)) return;
     if (!Number.isFinite(frame.sampleRate) || frame.sampleRate <= 0 || frame.channels !== 1 || !frame.samples.length) throw new Error('invalid VAD audio');
     const durationMs = frame.samples.length * 1000 / frame.sampleRate;
-    if (!this.detector || durationMs !== this.durationMs || frame.sampleRate !== this.sampleRate) {
-      this.releaseDetector();
-      this.durationMs = durationMs;
-      this.sampleRate = frame.sampleRate;
+    if (!this.detector) {
       this.calibrator = new EnvironmentalCalibrator({ sampleRate: frame.sampleRate, enableFrequencyAnalysis: false });
       this.calibrator.initializeForPcm();
       this.detector = new AdaptiveVAD(this.options, this.calibrator, durationMs);
     }
     this.frameClockMs += durationMs;
-    const { isSpeech, frameEnergy } = this.detector.processFrame(frame.samples, this.frameClockMs);
+    const { isSpeech, frameEnergy } = this.detector.processFrame(frame.samples, this.frameClockMs, durationMs);
     if (!isSpeech) this.calibrator!.continuousAdaptation(frame.samples);
     const committed = this.detector.getCurrentState().isSpeaking;
     const type = committed === this.speech ? 'silence' : committed ? 'speech_start' : 'speech_end';

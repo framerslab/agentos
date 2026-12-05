@@ -38,6 +38,7 @@ class PullSynthesis extends EventEmitter implements PullStreamingTTSSession {
   private output = Promise.resolve();
   private buffered = 0;
   private acceptedCharacters = 0;
+  private acceptingCharacters = 0;
   private generatedSamples = 0;
   private status: StreamingTTSUsageEvent['status'] = 'running';
   private closed = false;
@@ -60,13 +61,15 @@ class PullSynthesis extends EventEmitter implements PullStreamingTTSSession {
   async writeTokens(tokens: string): Promise<void> {
     this.check();
     if (!this.sink) throw new Error('synthesis audio sink required');
-    if (this.acceptedCharacters + tokens.length > MAX_TEXT_CHARACTERS) throw new Error('synthesis text bound');
-    this.acceptedCharacters += tokens.length;
+    if (this.acceptedCharacters + this.acceptingCharacters + tokens.length > MAX_TEXT_CHARACTERS) throw new Error('synthesis text bound');
+    this.acceptingCharacters += tokens.length;
     try {
       if (this.native.setAudioSink && this.native.writeTokens) await this.native.writeTokens(tokens);
       else this.native.pushTokens(tokens);
-      await this.output;
+      this.acceptedCharacters += tokens.length;
     } catch { this.fail(); }
+    finally { this.acceptingCharacters -= tokens.length; }
+    await this.output;
     this.check();
   }
 
@@ -108,7 +111,6 @@ class PullSynthesis extends EventEmitter implements PullStreamingTTSSession {
     if (this.status !== 'running') return;
     if ((chunk.scopeId !== undefined && chunk.scopeId !== this.call.scopeId) || (chunk.callId !== undefined && chunk.callId !== this.call.callId) ||
       (chunk.generation !== undefined && !sameVoiceGeneration(chunk.generation, this.call.generation))) {
-      this.fail();
       throw new Error('foreign synthesis audio');
     }
     if (chunk.format !== 'pcm' || chunk.audio.byteLength > 768000) throw new Error('invalid synthesis audio');
@@ -128,10 +130,7 @@ class PullSynthesis extends EventEmitter implements PullStreamingTTSSession {
       (this.generatedSamples && sampleRate !== this.sampleRate)) throw new Error('invalid synthesis audio');
     this.sampleRate = sampleRate;
     this.generatedSamples += samples;
-    if (this.buffered + samples > MAX_BUFFERED_SAMPLES_SECONDS * sampleRate) {
-      this.fail();
-      throw this.failure;
-    }
+    if (this.buffered + samples > MAX_BUFFERED_SAMPLES_SECONDS * sampleRate) throw new Error('synthesis audio queue bound');
     const sink = this.sink;
     if (!sink) throw new Error('synthesis audio sink required');
     this.buffered += samples;

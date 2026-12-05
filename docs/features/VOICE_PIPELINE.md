@@ -1104,7 +1104,7 @@ The `Transcription package` workflow ([`transcription-package.yml`](https://gith
 
 ## Call profile
 
-The Node pipeline entry exports `scopeStreamingSTT()` for identity-bound recognition and `pullStreamingTTS()` for PCM16 delivery through an awaited sink. Recognition reset flushes and replaces the underlying stream and discards its late output. The synthesis adapter reports final accepted characters and generated samples on completion, cancellation or failure. It stops a producer that exceeds its bounded audio queue.
+The Node pipeline entry exports `scopeStreamingSTT()` for identity-bound recognition and `pullStreamingTTS()` for PCM16 delivery through an awaited sink. Recognition accepts scoped input frames. Reset flushes and replaces the underlying stream and discards its late output. The synthesis adapter reports final accepted characters and generated samples on completion, cancellation or failure. A producer that emits more than two seconds of pending PCM stops with a synthesis failure. Use an awaited native sink for a producer that cannot pace its output within that bound.
 
 `AdaptiveVadSession` and `defaultAudioEndpoint()` supply the classical detector parts for a call profile. They consume the scoped PCM frame and transcript events. The [built-in descriptors](VOICE_PLATFORM.md#built-in-adapters) register these parts with a managed voice session.
 
