@@ -184,7 +184,7 @@ AgentOS supports unified orchestration across DAGs, graphs and missions, plus pe
 
 ## Session history
 
-With history enabled, each `send()` records the exchange, its tool calls and results, and any signed thinking the model returns. On the default runtime, a turn that a structured-output validation retry answered is stored as the user message and the final reply. This works whether cognitive memory is on or off. The session stores up to about 120K tokens by default. On `runtime: 'gmi'`, requests replay the history that fits the prompt budget.
+With history enabled, each `send()` records the exchange, its tool calls and results, and any signed thinking the model returns. On both runtimes, a turn that a structured-output validation retry answered is stored as the user message and the final reply. This works whether cognitive memory is on or off. History is evicted oldest-first at about 120K tokens by default, keeping the newest eight turns. On `runtime: 'gmi'`, requests replay the history that fits the prompt budget.
 
 ```typescript
 import { agent } from '@framers/agentos';
@@ -214,7 +214,7 @@ const bounded = agent({ model, history: { maxTokens: 60_000 } }).session('job-2'
 bounded.reseed([{ role: 'user', content: 'compact resume snapshot' }]);
 ```
 
-`history: false` disables transcript recording and replay. A configured memory provider can still recall earlier turns. `history: { maxTokens }` changes the storage cap, `reseed()` replaces the history with messages you build, and `close()` ends the session and frees its history.
+`history: false` disables transcript recording and replay. A configured memory provider can still recall earlier turns. `history: { maxTokens }` changes the eviction threshold, `reseed()` replaces the history with messages you build, and `close()` ends the session; on the default runtime it also frees the history, and on `runtime: 'gmi'` the closed handle still reads its old transcript.
 
 [High-Level API guide →](https://docs.agentos.sh/getting-started/high-level-api) · [GMI session reference →](https://github.com/framerslab/agentos/blob/master/docs/GMI.md)
 
@@ -339,7 +339,7 @@ A comma-separated list of keys gives a [supported provider](https://github.com/f
 
 `agency()`'s `guardrails` and `rag` options are reported or logged and not applied, and `voice.enabled` serves the agency as JSON text over a local WebSocket. It wires no channels; channel adapters run on the full runtime or with `ChannelRouter`.
 
-Provider fallback is on by default for `generateText()`, `streamText()`, `agent()` and `agency()`: when a call fails with a retryable error, it is retried on the providers of the default fallback chain (OpenAI, Anthropic, OpenRouter and Gemini, in that order) whose keys are in the environment, leaving out the provider that failed ([fallback behavior](https://github.com/framerslab/agentos/blob/master/docs/features/LLM_PROVIDERS.md#fallback-behavior)). Pass `fallbackProviders: []` to turn it off, or a list to set the chain yourself.
+Provider fallback is on by default for `generateText()`, `streamText()`, `agent()` and `agency()`: when a call fails with a retryable error, it is retried on the providers of the default fallback chain (OpenAI, Anthropic, OpenRouter and Gemini, in that order) whose keys are in the environment, leaving out the provider that failed. A call with `policyTier: 'mature'` or `'private-adult'` and `OPENROUTER_API_KEY` set tries the tier's OpenRouter models first, which can retry OpenRouter with another model ([fallback behavior](https://github.com/framerslab/agentos/blob/master/docs/features/LLM_PROVIDERS.md#fallback-behavior)). Pass `fallbackProviders: []` to turn it off, or a list to set the chain yourself.
 
 The GMIs of the full runtime (`processRequest()`) call their provider without a fallback chain. The GMIs of `agent({ runtime: 'gmi' })` call it through a completion gateway built from the agent's `fallbackProviders`, which moves to the next provider when a call fails with a retryable error before its first output, and not after it.
 
