@@ -12,8 +12,8 @@
  * @module @framers/agentos/voice/CallManager
  */
 
-import { randomUUID } from 'node:crypto';
-import type { IVoiceCallProvider, InitiateCallInput } from './IVoiceCallProvider.js';
+import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
+import type { AnswerCallInput, IVoiceCallProvider, InitiateCallInput } from './IVoiceCallProvider.js';
 import type {
   CallDirection,
   CallGatherResult,
@@ -21,13 +21,21 @@ import type {
   CallMode,
   CallRecord,
   CallState,
+  InboundAdmission,
+  InboundDecision,
+  InboundDecisionReason,
+  InboundPolicyConfig,
+  IPairingStore,
   ITelephonyCallStore,
   NormalizedCallEvent,
+  NormalizedCallIncoming,
   TranscriptEntry,
   VoiceCallConfig,
   VoiceProviderName,
   WebhookContext,
 } from './types.js';
+import { evaluateInboundPolicy, normalizePhoneNumber } from './inbound.js';
+import { InMemoryPairingStore } from './PairingStore.js';
 import {
   CONVERSATION_STATES,
   STATE_ORDER,
@@ -74,6 +82,34 @@ export interface CallManagerEvent {
 
 export type CallManagerEventHandler = (event: CallManagerEvent) => void | Promise<void>;
 
+/** What {@link CallManager.processWebhook} reports about one webhook. */
+export interface WebhookProcessResult {
+  /**
+   * Set for a webhook that announced an inbound call: the manager's decision. It settles once the call is admitted
+   * or refused and any carrier command (Telnyx `answer` or `reject`) has been sent, and rejects when the pairing
+   * store or that command fails.
+   */
+  inbound?: Promise<InboundDecision>;
+}
+
+/** What {@link CallManager.processWebhookDurable} reports about one webhook. */
+export interface DurableWebhookResult {
+  /** Whether the webhook's signature was verified. */
+  accepted: boolean;
+  /** Events that changed a stored call, an admitted inbound call included. */
+  applied: number;
+  /** Set for a webhook that announced an inbound call: the manager's decision. */
+  inbound?: InboundDecision;
+}
+
+/** The SHA-256 digest a pairing code is kept and compared as. */
+function pairingDigest(code: string): Buffer {
+  return createHash('sha256').update(code.trim(), 'utf8').digest();
+}
+
+/** Entries the inbound rate limit's history holds before it drops callers with no call inside the window. */
+const INBOUND_HISTORY_BOUND = 10_000;
+
 function logCallDiagnostic(level: 'warn' | 'error', message: string): void {
   void import('../../../core/logging/loggerFactory.js')
     .then(({ createLogger }) => createLogger('CallManager')[level](message))
@@ -111,9 +147,21 @@ export class CallManager {
   private durableTail: Promise<void> = Promise.resolve();
   /** Set by {@link dispose}: a store transaction still in flight then commits, but changes none of the manager's records. */
   private disposed = false;
+  /** Where paired numbers are kept. */
+  private readonly pairingStore: IPairingStore;
+  /** The pairing code's digest, read once from the config; the code itself is not kept. */
+  private readonly pairingCodeDigest?: Buffer;
+  /** Codes entered on each call waiting to pair. */
+  private readonly pairingAttempts = new Map<CallId, number>();
+  /** When each caller's admitted calls arrived, for `inboundRateLimit`. */
+  private readonly inboundHistory = new Map<string, number[]>();
+  /** Inbound calls being decided, by provider and carrier call id. */
+  private readonly admissionsInFlight = new Map<string, Promise<{ decision: InboundDecision; created: boolean }>>();
 
   constructor(config: VoiceCallConfig) {
     this.config = config;
+    this.pairingStore = config.pairingStore ?? new InMemoryPairingStore();
+    if (config.pairingCode) this.pairingCodeDigest = pairingDigest(config.pairingCode);
   }
 
   // ── Provider Management ──
@@ -372,24 +420,32 @@ export class CallManager {
    * Process an incoming webhook from a telephony provider.
    *
    * Verifies the signature, parses events, and applies state transitions.
-   * Idempotent — duplicate event IDs are silently skipped.
+   * Idempotent — duplicate event IDs are silently skipped. A webhook that fails
+   * verification changes nothing and returns `{}`.
+   *
+   * A webhook announcing an inbound call (`call-incoming`) is decided under the
+   * inbound policy (see {@link CallManager.processWebhookDurable}); the result's
+   * `inbound` promise carries the decision, whose `answerXml` the host route
+   * returns to Twilio or Plivo.
    */
-  processWebhook(providerName: VoiceProviderName, ctx: WebhookContext): void {
+  processWebhook(providerName: VoiceProviderName, ctx: WebhookContext): WebhookProcessResult {
     const provider = this.providers.get(providerName);
     if (!provider) {
       logCallDiagnostic('warn', 'Unknown voice provider');
-      return;
+      return {};
     }
 
     // Verify webhook signature
     const verification = provider.verifyWebhook(ctx);
     if (!verification.valid) {
       logCallDiagnostic('warn', 'Webhook verification failed');
-      return;
+      return {};
     }
 
     // Parse events
-    const { events } = provider.parseWebhookEvent(ctx);
+    const parsed = provider.parseWebhookEvent(ctx).events;
+    const incoming = parsed.find((event): event is NormalizedCallIncoming => event.kind === 'call-incoming');
+    const events = parsed.filter((event) => event.kind !== 'call-incoming');
 
     // Apply both views of a gathered key before an input handler can end the call.
     const inputNotifications: CallManagerEvent[] | undefined =
@@ -404,6 +460,11 @@ export class CallManager {
     } finally {
       inputNotifications?.forEach((notification) => this.emit(notification));
     }
+    if (!incoming) return {};
+    const inbound = this.admitInbound(provider, { ...incoming, provider: providerName }).then(({ decision }) => decision);
+    // The host may ignore the result: a failure is logged here and still rejects the promise it holds.
+    void inbound.catch(() => logCallDiagnostic('error', 'Inbound call admission failed'));
+    return { inbound };
   }
 
   /**
@@ -424,6 +485,16 @@ export class CallManager {
    * Processing continues without waiting for either attempt.
    */
   processNormalizedEvent(event: NormalizedCallEvent): void {
+    if (event.kind === 'call-incoming') {
+      // An inbound call is decided under the inbound policy; the decision is not returned here.
+      const provider = this.getProvider(event.provider);
+      if (!provider) {
+        logCallDiagnostic('warn', 'Unknown voice provider');
+        return;
+      }
+      void this.admitInbound(provider, event).catch(() => logCallDiagnostic('error', 'Inbound call admission failed'));
+      return;
+    }
     this.applyNormalizedEvent(event);
   }
 
@@ -687,12 +758,28 @@ export class CallManager {
    * A callback can also retry a pending hangup on an ended record, without counting as applied. Ending callbacks
    * clear the pending flag for the matched identity. The promise waits for the hangup and rejects with its error, or if the manager was
    * disposed before the attempt. Any carrier request runs outside the store transaction.
+   *
+   * A webhook announcing an inbound call (`call-incoming`) is decided under the inbound policy (`inboundPolicy`,
+   * `allowedNumbers`, the pairing store, `inboundRateLimit`, `maxConcurrentInboundCalls`), after its signature has
+   * been verified. An admitted caller gets a `ringing` record in `conversation` mode, committed to the store, and
+   * `call:ringing`; the result's `inbound` decision carries the carrier's answer: the stream TwiML or XML for Twilio
+   * and Plivo, or, for a carrier-profile Telnyx provider, the `answer` command already sent. A refused caller gets no
+   * record: the decision carries the rejecting TwiML or XML, or Telnyx's `reject` command is sent. A redelivered
+   * inbound webhook finds the stored call and answers it again without a second record; a failed carrier command
+   * rejects the promise, so the host returns an error and the carrier retries.
    */
-  async processWebhookDurable(providerName: VoiceProviderName, context: WebhookContext, store: ITelephonyCallStore): Promise<{ accepted: boolean; applied: number }> {
+  async processWebhookDurable(providerName: VoiceProviderName, context: WebhookContext, store: ITelephonyCallStore): Promise<DurableWebhookResult> {
     const provider = this.providers.get(providerName);
     if (!provider || provider.webhookIdentity !== 'stable-v1') throw new Error('stable carrier provider required');
     if (!provider.verifyWebhook(context).valid) return { accepted: false, applied: 0 };
-    const events = provider.parseWebhookEvent(context).events;
+    const parsed = provider.parseWebhookEvent(context).events;
+    const incoming = parsed.find((event): event is NormalizedCallIncoming => event.kind === 'call-incoming');
+    const events = parsed.filter((event) => event.kind !== 'call-incoming');
+    let admission: { decision: InboundDecision; created: boolean } | undefined;
+    if (incoming) {
+      if (incoming.provider !== providerName || !incoming.eventId.startsWith(`${providerName}:v1:`)) throw new Error('unstable carrier event');
+      admission = await this.admitInbound(provider, incoming, store);
+    }
     const result = await this.durable(async () => {
       const committed = await store.withProvider(providerName, async (tx) => {
         const notifications: CallManagerEvent[] = []; const calls = new Map<string, CallRecord>(); const speech = new Map<string, TranscriptEntry[]>(); const hangups = new Set<CallId>(); let applied = 0;
@@ -726,7 +813,8 @@ export class CallManager {
       if (this.disposed) throw new Error('call manager disposed before the carrier hangup');
       await this.hangupCall(callId);
     }
-    return { accepted: true, applied: result.applied };
+    const applied = result.applied + (admission?.created ? 1 : 0);
+    return admission ? { accepted: true, applied, inbound: admission.decision } : { accepted: true, applied };
   }
   /** Runs `work` once this manager's earlier store transactions, and the refreshes after them, have finished. */
   private durable<T>(work: () => Promise<T>): Promise<T> {
@@ -897,8 +985,11 @@ export class CallManager {
   // ── Inbound Call Handling ──
 
   /**
-   * Handle an inbound call based on the configured policy.
-   * Creates a CallRecord if the call is accepted.
+   * Handle an inbound call based on the configured policy, for a host that parses the carrier's request itself.
+   * Creates a CallRecord if the call is accepted; a call the manager already holds for that carrier call id is
+   * returned as it is. It applies `disabled` and `allowlist` (numbers compared in E.164); `pairing` and `open` admit
+   * every caller here. Webhook admission ({@link processWebhook}, {@link processWebhookDurable}) applies the whole
+   * policy, pairing and the rate limits included.
    */
   handleInboundCall(params: {
     providerCallId: string;
@@ -911,9 +1002,13 @@ export class CallManager {
 
     if (policy === 'disabled') return null;
 
+    // A call already admitted, by an earlier call or from its webhook, is returned as it is.
+    const existing = this.findCallByProviderCallId(params.providerCallId);
+    if (existing && existing.provider === params.provider) return existing;
+
     if (policy === 'allowlist') {
-      const allowed = this.config.allowedNumbers || [];
-      if (!allowed.includes(params.fromNumber)) return null;
+      const decision = evaluateInboundPolicy(params.fromNumber, this.inboundPolicyConfig(), new Set());
+      if (!decision.accept) return null;
     }
 
     const callId = randomUUID();
@@ -957,6 +1052,207 @@ export class CallManager {
     const provider = this.getProvider(call.provider);
     if (!provider?.answerCall) return;
     await provider.answerCall({ callId, providerCallId: call.providerCallId, mediaStreamUrl: this.mediaStreamUrl(), mediaStreamToken: callId });
+  }
+
+  /**
+   * Pairs the caller of an inbound call admitted to pair (its decision said `pairing: 'required'`): when `code` is the
+   * configured `pairingCode`, the caller's number goes into the pairing store, the call's admission becomes `paired`
+   * (committed to the call's store when it has one), and later calls from the number are admitted as `paired`.
+   *
+   * The code is compared with the configured one's SHA-256 digest in constant time, after surrounding spaces are
+   * trimmed. After `maxPairingAttempts` wrong codes (3 by default) on one call, every further code is refused.
+   * Neither the code nor the number is logged.
+   *
+   * @param callId - The admitted call.
+   * @param code - The code the caller entered (gathered keys or speech).
+   * @returns Whether the caller is now paired; `false` for a wrong code, a used-up call, or a call not waiting to pair.
+   * @throws When the pairing store or the call's store fails.
+   */
+  async completePairing(callId: CallId, code: string): Promise<boolean> {
+    const call = this.activeCalls.get(callId);
+    if (!call || call.direction !== 'inbound' || call.admission?.pairing !== 'required' || TERMINAL_CALL_STATES.has(call.state)) return false;
+    const expected = this.pairingCodeDigest;
+    if (!expected) return false;
+    const attempts = this.pairingAttempts.get(callId) ?? 0;
+    if (attempts >= (this.config.maxPairingAttempts ?? 3)) return false;
+    if (!timingSafeEqual(pairingDigest(code), expected)) {
+      this.pairingAttempts.set(callId, attempts + 1);
+      logCallDiagnostic('warn', 'Pairing code refused');
+      return false;
+    }
+    const number = normalizePhoneNumber(call.fromNumber, this.config.defaultCallingCode);
+    if (!number) return false;
+    await this.pairingStore.add(number);
+    this.pairingAttempts.delete(callId);
+    const admission: InboundAdmission = { reason: 'paired', pairing: 'completed' };
+    call.admission = admission;
+    const store = this.durableStores.get(callId);
+    if (store) {
+      await this.durable(async () => {
+        const committed = await store.withProvider(call.provider, async (tx) => {
+          const stored = await tx.get(callId);
+          if (!stored) throw new Error('unknown durable call');
+          stored.admission = admission;
+          const speech = this.applyUnsavedSpeech(stored);
+          await tx.put(stored);
+          return { stored, speech };
+        });
+        this.refreshDurable(committed.stored, store, committed.speech);
+      });
+    }
+    return true;
+  }
+
+  /**
+   * Decides an inbound call announced by a verified webhook, creates its record when it is admitted, and gives the
+   * carrier its answer. A call the manager or its store already holds is answered again, never created twice; a
+   * redelivery that arrives while the first delivery is still being decided shares that decision.
+   */
+  private admitInbound(
+    provider: IVoiceCallProvider,
+    event: NormalizedCallIncoming,
+    store?: ITelephonyCallStore,
+  ): Promise<{ decision: InboundDecision; created: boolean }> {
+    const key = JSON.stringify([provider.name, event.providerCallId]);
+    const running = this.admissionsInFlight.get(key);
+    if (running) return running.then(({ decision }) => ({ decision, created: false }));
+    const admission = this.decideInbound(provider, event, store).finally(() => this.admissionsInFlight.delete(key));
+    this.admissionsInFlight.set(key, admission);
+    return admission;
+  }
+
+  /** {@link admitInbound}'s work for one delivery. */
+  private async decideInbound(
+    provider: IVoiceCallProvider,
+    event: NormalizedCallIncoming,
+    store?: ITelephonyCallStore,
+  ): Promise<{ decision: InboundDecision; created: boolean }> {
+    const existing = await this.findInbound(provider.name, event.providerCallId, store);
+    if (existing) return { decision: await this.answerAdmitted(provider, existing), created: false };
+
+    const policy = this.inboundPolicyConfig();
+    const caller = normalizePhoneNumber(event.from, policy.defaultCallingCode);
+    const paired = new Set<string>();
+    if (policy.policy === 'pairing' && caller && (await this.pairingStore.has(caller))) paired.add(caller);
+    let verdict = evaluateInboundPolicy(event.from, policy, paired);
+    if (verdict.accept) {
+      const limited = this.inboundLimit(caller ?? event.from);
+      if (limited) verdict = { accept: false, reason: limited };
+    }
+    if (!verdict.accept) {
+      logCallDiagnostic('warn', `Inbound call refused: ${verdict.reason}`);
+      await provider.rejectCall?.({ providerCallId: event.providerCallId });
+      const answerXml = provider.inboundRejectXml?.();
+      return { decision: { accept: false, reason: verdict.reason, ...(answerXml !== undefined ? { answerXml } : {}) }, created: false };
+    }
+
+    const call: CallRecord = {
+      callId: randomUUID(),
+      providerCallId: event.providerCallId,
+      ...(event.providerRequestId ? { providerRequestId: event.providerRequestId } : {}),
+      provider: provider.name,
+      state: 'ringing',
+      direction: 'inbound',
+      mode: 'conversation',
+      fromNumber: caller ?? event.from,
+      toNumber: normalizePhoneNumber(event.to, policy.defaultCallingCode) ?? event.to,
+      transcript: [],
+      processedEventIds: [],
+      createdAt: Date.now(),
+      admission: { reason: verdict.reason, ...(verdict.pairing ? { pairing: verdict.pairing } : {}) },
+    };
+    let record = call;
+    let created = true;
+    if (store) {
+      const saved = await this.durable(async () => {
+        const result = await store.withProvider(provider.name, async (tx) => {
+          // A redelivery admitted by another manager meanwhile keeps that manager's record.
+          const found = await tx.find(event.providerCallId);
+          if (found) return { record: found, created: false };
+          await tx.put(call);
+          return { record: call, created: true };
+        });
+        this.refreshDurable(result.record, store, []);
+        return result;
+      });
+      record = this.activeCalls.get(saved.record.callId) ?? saved.record;
+      created = saved.created;
+    } else {
+      this.activeCalls.set(call.callId, call);
+      this.providerCallIdMap.set(event.providerCallId, call.callId);
+    }
+    if (created) this.emit({ type: 'call:ringing', callId: record.callId, call: record });
+    return { decision: await this.answerAdmitted(provider, record), created };
+  }
+
+  /** The admitted call the manager, or the store, holds for a carrier call id. */
+  private async findInbound(providerName: VoiceProviderName, providerCallId: string, store?: ITelephonyCallStore): Promise<CallRecord | undefined> {
+    if (!store) {
+      const call = this.findCallByProviderCallId(providerCallId);
+      return call && call.provider === providerName ? call : undefined;
+    }
+    return this.durable(async () => {
+      const found = await store.withProvider(providerName, (tx) => tx.find(providerCallId));
+      if (!found) return undefined;
+      this.refreshDurable(found, store, []);
+      return this.activeCalls.get(found.callId) ?? found;
+    });
+  }
+
+  /**
+   * The decision for an admitted call, with the carrier's answer: the stream document for an XML carrier and, while
+   * the call still rings, the answer command for a carrier answered by command. A call the host admitted itself
+   * ({@link handleInboundCall}) is the host's to answer.
+   */
+  private async answerAdmitted(provider: IVoiceCallProvider, call: CallRecord): Promise<InboundDecision> {
+    const admission = call.admission;
+    const decision: InboundDecision = { accept: true, reason: admission?.reason ?? 'admitted', callId: call.callId };
+    if (admission?.pairing === 'required') decision.pairing = 'required';
+    if (!admission || call.direction !== 'inbound' || !call.providerCallId) return decision;
+    const input: AnswerCallInput = { callId: call.callId, providerCallId: call.providerCallId, mediaStreamUrl: this.mediaStreamUrl(), mediaStreamToken: call.callId };
+    const answerXml = provider.inboundAnswerXml?.(input);
+    if (answerXml !== undefined) decision.answerXml = answerXml;
+    if (call.state === 'ringing' && provider.answerCall) await provider.answerCall(input);
+    return decision;
+  }
+
+  /** The inbound policy as {@link evaluateInboundPolicy} reads it. */
+  private inboundPolicyConfig(): InboundPolicyConfig {
+    return {
+      policy: this.config.inboundPolicy ?? 'disabled',
+      ...(this.config.allowedNumbers ? { allowedNumbers: this.config.allowedNumbers } : {}),
+      ...(this.pairingCodeDigest ? { pairingCode: 'configured' } : {}),
+      ...(this.config.defaultCallingCode ? { defaultCallingCode: this.config.defaultCallingCode } : {}),
+    };
+  }
+
+  /**
+   * Why an admissible caller is refused by the manager's limits, or `undefined` when the call fits them: `busy` at
+   * `maxConcurrentInboundCalls` live inbound calls, `rate-limited` past `inboundRateLimit` calls from the caller in
+   * its window. An admitted call counts toward the caller's window.
+   */
+  private inboundLimit(caller: string): InboundDecisionReason | undefined {
+    const maxLive = this.config.maxConcurrentInboundCalls;
+    if (maxLive !== undefined) {
+      let live = 0;
+      for (const call of this.activeCalls.values()) if (call.direction === 'inbound' && !TERMINAL_CALL_STATES.has(call.state)) live += 1;
+      if (live >= maxLive) return 'busy';
+    }
+    const limit = this.config.inboundRateLimit;
+    if (!limit) return undefined;
+    const now = Date.now();
+    const windowMs = limit.windowSeconds * 1000;
+    const recent = (this.inboundHistory.get(caller) ?? []).filter((at) => now - at < windowMs);
+    if (recent.length >= limit.calls) {
+      this.inboundHistory.set(caller, recent);
+      return 'rate-limited';
+    }
+    recent.push(now);
+    this.inboundHistory.set(caller, recent);
+    if (this.inboundHistory.size > INBOUND_HISTORY_BOUND) {
+      for (const [key, times] of this.inboundHistory) if (!times.some((at) => now - at < windowMs)) this.inboundHistory.delete(key);
+    }
+    return undefined;
   }
 
   // ── State Machine ──
@@ -1054,6 +1350,8 @@ export class CallManager {
     this.handlers.length = 0;
     this.durableStores.clear();
     this.unsavedSpeech.clear();
+    this.pairingAttempts.clear();
+    this.inboundHistory.clear();
   }
 }
 
