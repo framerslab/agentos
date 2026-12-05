@@ -30,6 +30,44 @@ The native LiveKit peer is required only for the LiveKit transport. Give `partic
 - Pass `{ kind: 'telephony', socket, carrier, authorizeStart }` for a verified carrier media upgrade. Use its `authorizeStart` callback to bind the start message to the already authenticated call. The session can admit the start while speech providers open. Recognition begins when the session is listening. The application owns webhook verification, admissions and carrier call control.
 - Pass `{ kind: 'transport', transport }` to supply an `IStreamTransport` from a CLI or other host.
 
+## Browser call client
+
+A page that talks to a call served by `WebSocketCallServer` uses `VoiceCallClient` from `@framers/agentos/io/voice-pipeline/browser`, the client half of `agentos.voice.v1`. A LiveKit page needs no receipts in native playout, the transport's default: it plays the agent's track as any LiveKit page does.
+
+```ts
+import { VoiceCallClient, WebAudioCallAudio } from '@framers/agentos/io/voice-pipeline/browser';
+
+// In the call button's click handler, so the audio context may start.
+const context = new AudioContext();
+await context.resume();
+const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+// The host's API answers the media connection (WebCallConnection): url, callId, token, transportEpoch.
+const connection = await (await fetch('/api/calls/connect', { method: 'POST' })).json();
+
+const client = new VoiceCallClient({
+  url: connection.url,
+  callId: connection.callId,
+  credential: { token: connection.token, transportEpoch: connection.transportEpoch },
+  audio: new WebAudioCallAudio({ context, stream, captureModuleUrl: '/voice/capture-worklet.js' }),
+});
+// The page owns the microphone and the context: it lets them go when the call ends or fails to start.
+const release = () => { stream.getTracks().forEach((track) => track.stop()); void context.close(); };
+client.on('message', (message) => render(message));
+client.on('close', ({ code }) => { release(); showEnded(code); });
+try { await client.connect(); } catch (error) { release(); throw error; }
+
+muteButton.onclick = () => (client.isMuted ? client.unmute() : client.mute());
+hangUpButton.onclick = () => { void client.stop(); };
+```
+
+- `connect()` opens the socket with `agentos.voice.v1` as its only subprotocol and nothing in the URL's query, sends the token in the authentication frame, waits for the server's `ready` (at most `connectTimeoutMs`, 10 seconds by default) and then starts the microphone. It rejects when the server closes the socket first, as it does for a refused token.
+- The microphone goes up as 16 kHz mono PCM16 in frames of at most the `maxAudioBytes` the `ready` names, each headed by the worker generation, the transport epoch and a sequence from 1. A frame the socket cannot take (more than 256 KiB unsent) is dropped and its sequence spent, so the server counts the gap. `mute()` holds the microphone back, drops what it captures and sends the `mute` control; `unmute()` sends `unmute` and resumes.
+- Each agent chunk is played after the ones before it. Its `playback` receipt is sent only once the chunk has played (`agent_audio` fires then), never when it arrives. A `clear` drops every queued and playing sample of the generation it names, is answered with `cleared` (`cleared` fires), and a chunk of that generation that arrives later is dropped unplayed and unacknowledged.
+- `sendText(text)` sends what the user typed as `text_input`; it throws a `RangeError` for text `isClientTextInputMessage()` refuses. `stop()` stops the microphone, sends `stop` and resolves when the server has closed the socket, closing it itself after three seconds.
+- Other server messages (the session's own) arrive as `message`; `error` reports a failed socket or a server message outside the protocol, after which the client closes the socket.
+
+`WebAudioCallAudio` captures through `AudioWorkletCapture`, so the page serves `dist/io/hearing/capture-worklet.js` from its own origin and passes its URL. Captured audio is converted from the context's rate to 16 kHz by linear interpolation, and each agent chunk to the context's rate, then scheduled as a buffer source; a chunk counts as played when its source has ended. A suspended context plays nothing, so no receipt leaves and the call's playback wait runs out rather than count audio nobody heard: resume the context in the click that starts the call. In Node, or with a device of the host's own, pass `socket` and any `VoiceCallAudio`. `WebSocketCallServer` refuses an upgrade with no `Origin` header and the `ws` package sends none by default, so a Node host sets one the host allows for the call: `socket: (url, protocol) => new WebSocket(url, protocol, { origin: allowedOrigin })`. `WebAudioCallAudio` disconnects its nodes on close but leaves the stream and the context to the page, which stops the stream's tracks and closes the context.
+
 ## Provider and turn options
 
 | Setting | Behavior |

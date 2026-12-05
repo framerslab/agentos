@@ -126,6 +126,12 @@ describe.skipIf(!inCI && !existsSync(entry))('the browser entry of the voice pip
         'io/voice-pipeline/providers/MoonshineBrowserSTT.js',
         'io/voice-pipeline/clientTranscript.js',
         'io/voice-pipeline/dtmf.js',
+        'io/voice-pipeline/client/VoiceCallClient.js',
+        'io/voice-pipeline/client/WebAudioCallAudio.js',
+        'io/voice-pipeline/client/receipts.js',
+        'io/voice-pipeline/client/resample.js',
+        'io/hearing/AudioWorkletCapture.js',
+        'io/hearing/capture-worklet.js',
       ])
     );
   });
