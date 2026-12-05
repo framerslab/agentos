@@ -62,6 +62,8 @@ import {
   MetadataScalarValue,
 } from '../IVectorStore.js';
 import { GMIError, GMIErrorCode } from '../../../core/utils/errors.js';
+import { errorFields } from '../../../core/logging/events.js';
+import { createLogger } from '../../../core/logging/loggerFactory.js';
 import { initializeStorageTables } from '../../../core/storage/tableInitialization.js';
 import { uuidv4 } from '../../../core/utils/uuid.js';
 import { getNaturalStopWords } from '../../nlp/filters/StopWordFilter.js';
@@ -1271,7 +1273,10 @@ export class SqlVectorStore implements IVectorStore {
   }
 
   /**
-   * Gracefully shuts down the vector store.
+   * Gracefully shuts down the vector store: shuts down every HNSW sidecar, then closes an adapter the store opened.
+   *
+   * @throws The first error a sidecar's shutdown rejected with, after every sidecar's shutdown has run. The sidecars
+   * that failed stay, the store stays initialized and its adapter open, and calling `shutdown()` again retries them.
    */
   public async shutdown(): Promise<void> {
     if (!this.isInitialized) {
@@ -1282,15 +1287,27 @@ export class SqlVectorStore implements IVectorStore {
     this.lifetime++;
     this.openingSidecars.clear();
     this.sidecarSteps.clear();
-    try {
-      for (const sidecar of this.sidecars.values()) {
+    // Every sidecar's shutdown runs. One that finished leaves the map; one whose shutdown rejected stays, with its
+    // unsaved vectors, for the next `shutdown()` to retry.
+    const failures: unknown[] = [];
+    for (const [collectionName, sidecar] of [...this.sidecars]) {
+      try {
         await sidecar.shutdown();
+        if (this.sidecars.get(collectionName) === sidecar) this.sidecars.delete(collectionName);
+      } catch (error) {
+        failures.push(error);
+        createLogger('SqlVectorStore').warn(
+          'Could not shut down an HNSW sidecar; it stays for the next shutdown.',
+          errorFields(error),
+        );
       }
-    } finally {
-      this.sidecars.clear();
-      // An opening or step that began while the sidecars shut down belongs to no initialization either.
-      this.lifetime++;
-      this.closing = false;
+    }
+    // An opening or step that began while the sidecars shut down belongs to no initialization either.
+    this.lifetime++;
+    this.closing = false;
+    if (failures.length > 0) {
+      // The store stays initialized, and its adapter open, so the retry can still save the sidecars that remain.
+      throw failures[0];
     }
     this.hnswSidecarClass = undefined;
 

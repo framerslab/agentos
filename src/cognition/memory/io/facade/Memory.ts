@@ -538,6 +538,13 @@ export class Memory {
    */
   private readonly _erasureOwed = { vectorIndex: false, deletes: 0, checkpointed: 0, fullTextRebuilt: 0, snapshotErased: 0, fileSnapshotErased: 0 };
 
+  /**
+   * Whether a repair of an index whose snapshot could not be read is still owed: set when the repair starts and cleared
+   * once a rewrite succeeds. A repair can clear the snapshot and then fail to save the rebuilt index, after which the
+   * index no longer reports `needsRebuild`; this keeps each remembered trace on the rewrite until one publishes.
+   */
+  private _vectorRepairOwed = false;
+
   /** Optional embedding function for vector search (set via config.embed). */
   private readonly _embed: ((text: string) => Promise<number[]>) | null;
 
@@ -651,7 +658,9 @@ export class Memory {
       this._hnswSidecar = sidecar;
       try {
         if (sidecar.needsRebuild) {
+          this._vectorRepairOwed = true;
           await sidecar.rewrite(() => this._ownEmbeddedTraces());
+          this._vectorRepairOwed = false;
         }
         if (!sidecar.isActive) return;
         // The database is authoritative: an index loaded from its files is brought up to date with it before recall
@@ -1704,6 +1713,7 @@ export class Memory {
     }
     return this._onVectorIndex(async () => {
       const written = await sidecar.rewrite(() => this._ownEmbeddedTraces());
+      this._vectorRepairOwed = false;
       await this._clearSnapshotsNotRewritten(true);
       this._erasureOwed.vectorIndex = false;
       return written;
@@ -3792,12 +3802,15 @@ export class Memory {
           );
           const count = countRow?.c ?? 0;
 
-          if (sidecar.needsRebuild) {
+          if (sidecar.needsRebuild || this._vectorRepairOwed) {
             // The snapshot or its generation could not be read when the store opened, and no save is accepted
             // until a rewrite reads the generation before the vectors, this row among them. While the adapter
-            // still fails, the rewrite stays owed and the next trace tries it again.
+            // still fails, including a repair that cleared the snapshot and then could not save the rebuilt index,
+            // the rewrite stays owed and the next trace tries it again.
+            this._vectorRepairOwed = true;
             try {
               await sidecar.rewrite(() => this._ownEmbeddedTraces());
+              this._vectorRepairOwed = false;
             } catch (error) {
               this._erasureOwed.vectorIndex = true;
               memoryLog.warn('memory.erasure_unfinished', errorFields(error));

@@ -158,6 +158,40 @@ describe('SqlVectorStore HNSW integration', () => {
     expect(betaResult.documents[0]?.textContent).toBe('beta document');
   });
 
+  it('shuts down every sidecar and keeps the one whose shutdown rejected for a retry', async () => {
+    const alphaSidecar = new MockHnswIndexSidecar();
+    const betaSidecar = new MockHnswIndexSidecar();
+    const saveFailure = new Error('alpha snapshot write failed');
+    alphaSidecar.shutdown.mockRejectedValueOnce(saveFailure);
+    const hnswSidecarFactory = vi.fn()
+      .mockImplementationOnce(() => alphaSidecar)
+      .mockImplementationOnce(() => betaSidecar);
+
+    await store.initialize({
+      id: 'sql-vector-store-shutdown-test',
+      type: 'sql',
+      hnswIndexPath: 'test-vectors',
+      hnswThreshold: 1,
+      hnswSidecarFactory: hnswSidecarFactory as unknown as SqlVectorStoreConfig['hnswSidecarFactory'],
+    });
+    await store.createCollection('alpha', 2, { overwriteIfExists: true });
+    await store.createCollection('beta', 2, { overwriteIfExists: true });
+    await store.upsert('alpha', [{ id: 'alpha-1', embedding: [1, 0], textContent: 'alpha document' }]);
+    await store.upsert('beta', [{ id: 'beta-1', embedding: [0, 1], textContent: 'beta document' }]);
+
+    // alpha's shutdown rejects first; beta, after it in the map, still shuts down.
+    await expect(store.shutdown()).rejects.toBe(saveFailure);
+    expect(alphaSidecar.shutdown).toHaveBeenCalledTimes(1);
+    expect(betaSidecar.shutdown).toHaveBeenCalledTimes(1);
+
+    // The store stays initialized with alpha's sidecar, so the retry shuts down alpha alone.
+    await expect(store.getStats('alpha')).resolves.toMatchObject({ documentCount: 1 });
+    await store.shutdown();
+    expect(alphaSidecar.shutdown).toHaveBeenCalledTimes(2);
+    expect(betaSidecar.shutdown).toHaveBeenCalledTimes(1);
+    await expect(store.getStats('alpha')).rejects.toThrow();
+  });
+
   it('refreshes the active sidecar on document updates and deletes', async () => {
     const gammaSidecar = new MockHnswIndexSidecar();
     const hnswSidecarFactory = vi.fn(() => gammaSidecar);

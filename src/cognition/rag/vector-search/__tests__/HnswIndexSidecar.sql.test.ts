@@ -741,6 +741,53 @@ it('saves a Brain index once a trace is remembered after an outage that outlaste
   }
 });
 
+it('retries a Brain index repair whose save failed after it cleared the snapshot', async () => {
+  const adapter = await resolveStorageAdapter({ filePath: ':memory:', priority: ['better-sqlite3'] });
+  const options = {
+    brainId: 'repair-save-outage',
+    selfImprove: false,
+    leaveAdapterOpen: true,
+    persistHnswInAdapter: true,
+    embed: async () => [1, 0],
+    embeddings: { provider: 'fixture', dimensions: 2 },
+  } as const;
+  try {
+    let memory = await Memory.createWithAdapter(adapter, options);
+    let first = '';
+    try {
+      first = (await memory.remember('A trace to index.', { scopeId: 'fixture' })).id;
+      await memory.rebuildVectorIndex();
+    } finally {
+      await memory.close();
+    }
+    // The snapshot read and the repair's generation read fail while the store opens, so the repair stays owed.
+    const reads = outageOn(adapter, 'get', (sql) => sql.includes('agentos_brain_hnsw'));
+    // The snapshot write alone fails: the repair's clear succeeds, and the rebuilt index it made does not save.
+    const saves = outageOn(reads.adapter, 'run', (sql) => sql.includes('agentos_brain_hnsw') && sql.includes('excluded.index_bytes'));
+    reads.start();
+    memory = await Memory.createWithAdapter(saves.adapter, options);
+    try {
+      await memory.waitForScopeChanges('fixture');
+      reads.stop();
+      saves.start();
+      const second = await memory.remember('A trace while saves fail.', { scopeId: 'fixture' });
+      const [cleared] = await adapter.all<{ label_map: string | null }>('SELECT label_map FROM agentos_brain_hnsw');
+      expect(cleared.label_map).toBeNull();
+      saves.stop();
+      const third = await memory.remember('A trace once saves succeed.', { scopeId: 'fixture' });
+      const rows = await adapter.all<{ label_map: string | null }>('SELECT label_map FROM agentos_brain_hnsw');
+      expect(rows).toHaveLength(1);
+      expect(rows[0].label_map).toContain(first);
+      expect(rows[0].label_map).toContain(second.id);
+      expect(rows[0].label_map).toContain(third.id);
+    } finally {
+      await memory.close();
+    }
+  } finally {
+    await adapter.close();
+  }
+});
+
 it('starts no upsert step that was queued before a shutdown', async () => {
   const earlier = await resolveStorageAdapter({ filePath: ':memory:', priority: ['better-sqlite3'] });
   const current = await resolveStorageAdapter({ filePath: ':memory:', priority: ['better-sqlite3'] });
