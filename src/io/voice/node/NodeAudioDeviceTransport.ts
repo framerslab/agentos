@@ -35,6 +35,12 @@ export interface NodeAudioDeviceTransportOptions {
    * session the frames that follow.
    */
   wake?: WakeWordProvider;
+  /**
+   * The most of the agent's audio the transport holds unwritten, in milliseconds: past it, `sendAudio()` waits for the
+   * speaker to take some, so synthesis faster than playback does not grow the queue without bound.
+   * @defaultValue 10000
+   */
+  maxQueuedMs?: number;
 }
 
 /** A block of the agent's audio waiting to be written. */
@@ -47,7 +53,7 @@ let nextId = 0;
  *
  * | Event | Payload | When |
  * |---|---|---|
- * | `'audio'` | `AudioFrame` | A frame from the microphone, 16 kHz mono by default; none while a wake word is armed. |
+ * | `'audio'` | `AudioFrame` | A frame from the microphone, 16 kHz mono by default, timed from the moment capture started; none while a wake word is armed. |
  * | `'wake'` | `WakeWordDetection` | The armed wake word was heard; frames reach the session from the next one. |
  * | `'control'` | `ServerTextMessage` | A message of the session's for its user (its state, a transcript), for a program to show. |
  * | `'error'` | `Error` | The backend failed. |
@@ -72,6 +78,11 @@ export class NodeAudioDeviceTransport extends EventEmitter implements IStreamTra
   /** While a cancel stops the speaker, nothing is written: a chunk of the next reply waits for the stop. */
   private clearing = false;
   private capturedSamples = 0;
+  /** When the microphone started, as a Unix epoch millisecond time: frame times are counted from it. */
+  private captureOrigin = 0;
+  private readonly maxQueuedMs: number;
+  /** A write that failed while a playout wait was due: the wait rejects with it. */
+  private playoutError: Error | undefined;
   private readonly idle = new Set<() => void>();
   private readonly wake?: WakeWordProvider;
   private armed: boolean;
@@ -82,6 +93,7 @@ export class NodeAudioDeviceTransport extends EventEmitter implements IStreamTra
     super();
     this.sampleRate = options.sampleRate ?? 16_000;
     this.leadMs = Math.max(20, options.leadMs ?? 200);
+    this.maxQueuedMs = Math.max(this.leadMs, options.maxQueuedMs ?? 10_000);
     this.wake = options.wake;
     this.armed = options.wake !== undefined;
   }
@@ -102,6 +114,7 @@ export class NodeAudioDeviceTransport extends EventEmitter implements IStreamTra
   /** Starts the microphone; the transport is open once it has. */
   async open(): Promise<void> {
     if (this.current !== 'connecting') return;
+    this.captureOrigin = Date.now();
     await this.backend.startCapture((pcm) => this.heard(pcm), {
       sampleRate: this.sampleRate,
       // The microphone is lost: the session is told and the transport closes, so the session ends rather than listen to nothing.
@@ -118,6 +131,15 @@ export class NodeAudioDeviceTransport extends EventEmitter implements IStreamTra
     for (let i = 0; i < pcm.length; i += 1) pcm[i] = view.pcm.readInt16LE(i * 2);
     this.queue.push({ pcm, sampleRate: view.sampleRate });
     this.pump();
+    // Backpressure: while more than maxQueuedMs waits unwritten, the caller waits for the speaker to take some.
+    while (this.current === 'open' && this.queuedMs() > this.maxQueuedMs) {
+      await new Promise<void>((resolve) => { this.idle.add(resolve); });
+    }
+  }
+
+  /** The agent's audio waiting to be written, in milliseconds. */
+  private queuedMs(): number {
+    return this.queue.reduce((sum, block) => sum + (block.pcm.length * 1000) / block.sampleRate, 0);
   }
 
   /** A barge-in acts on the speaker; any other message is emitted as `'control'` for the program to show. */
@@ -132,9 +154,14 @@ export class NodeAudioDeviceTransport extends EventEmitter implements IStreamTra
     this.emit('control', message);
   }
 
-  /** Resolves once every queued chunk has been written and the backend has drained, or when `signal` aborts. */
+  /**
+   * Resolves once every queued chunk has been written and the backend has drained, or when `signal` aborts. Rejects
+   * when a write to the speaker failed, since what of the reply played is then not known.
+   */
   async waitForPlayout(signal?: AbortSignal): Promise<void> {
     while (!signal?.aborted && this.current === 'open') {
+      const failed = this.playoutError;
+      if (failed) { this.playoutError = undefined; throw failed; }
       if (this.queue.length === 0 && !this.writing) {
         await this.backend.drain(signal);
         if (this.queue.length === 0 && !this.writing) return;
@@ -204,10 +231,13 @@ export class NodeAudioDeviceTransport extends EventEmitter implements IStreamTra
           this.writtenEnd = Math.max(this.writtenEnd, Date.now()) + (piece.length * 1000) / head.sampleRate;
         }
       } catch (error) {
+        // A failed write loses the rest of the reply: the queue is dropped and the playout wait is told.
+        this.queue.length = 0;
+        this.playoutError = new Error('NodeAudioDeviceTransport: a write to the speaker failed');
         this.fail(error);
       } finally {
         this.writing = false;
-        if (this.queue.length === 0 || this.paused) this.wakeWaits();
+        this.wakeWaits();
       }
     })();
   }
@@ -216,7 +246,7 @@ export class NodeAudioDeviceTransport extends EventEmitter implements IStreamTra
   private heard(pcm: Int16Array): void {
     if (this.current !== 'open' || pcm.length === 0) return;
     const samples = Float32Array.from(pcm, (s) => s / 0x8000);
-    const frame: AudioFrame = { samples, sampleRate: this.sampleRate, timestamp: (this.capturedSamples * 1000) / this.sampleRate };
+    const frame: AudioFrame = { samples, sampleRate: this.sampleRate, timestamp: this.captureOrigin + (this.capturedSamples * 1000) / this.sampleRate };
     this.capturedSamples += pcm.length;
     if (!this.armed || !this.wake) { this.emit('audio', frame); return; }
     const wake = this.wake;
@@ -237,8 +267,9 @@ export class NodeAudioDeviceTransport extends EventEmitter implements IStreamTra
     for (const resolve of [...this.idle]) resolve();
   }
 
-  /** Reports a backend failure, with no audio or text in it. */
+  /** Reports a backend failure, with no audio or text in it, to whoever listens; with no listener yet it is not thrown. */
   private fail(error: unknown): void {
+    if (this.listenerCount('error') === 0) return;
     this.emit('error', new Error(`NodeAudioDeviceTransport: the audio backend failed${error instanceof Error ? `: ${error.message}` : ''}`));
   }
 }

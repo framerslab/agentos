@@ -69,7 +69,7 @@ export interface VoiceSessionConfig {
 export interface VoiceSession extends VoicePipelineSession {
   /** Speaks a standalone prompt and waits for playout or interruption. */
   say(text: string, options?: { allowInterruptions?: boolean }): Promise<void>;
-  /** Cuts current playback and cancels the active response. */
+  /** Cuts current playback and cancels the active response, one still being prepared included. */
   interrupt(): Promise<void>;
   /** Submits the recognition results accumulated for the current turn. */
   commitUserTurn(): void;
@@ -78,8 +78,8 @@ export interface VoiceSession extends VoicePipelineSession {
   /** Starts or stops admitting inbound audio to recognition. */
   setAudioEnabled(enabled: boolean): void;
   /**
-   * Opens a user turn, as a push-to-talk key does: a reply that is speaking is interrupted, what was heard toward the
-   * turn so far is discarded, and inbound audio is admitted. `commitUserTurn()` submits the turn and `clearUserTurn()`
+   * Opens a user turn, as a push-to-talk key does: a reply that is speaking or still being prepared is interrupted, what
+   * was heard toward the turn so far is discarded, and inbound audio is admitted. `commitUserTurn()` submits the turn and `clearUserTurn()`
    * discards it.
    */
   startUserTurn(): void;
