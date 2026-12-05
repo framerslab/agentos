@@ -9,10 +9,13 @@ function picovoice(recorderRate = 16_000) {
     readonly sampleRate = recorderRate;
     started = false; released = false; reads = 0;
     private pending?: (frame: Int16Array) => void;
+    private failing?: (error: Error) => void;
     constructor(readonly frameLength: number, readonly deviceIndex?: number) { recorders.push(this); }
     start(): void { this.started = true; }
     stop(): void { this.started = false; this.pending?.(new Int16Array(0)); }
-    read(): Promise<Int16Array> { this.reads += 1; return new Promise((resolve) => { this.pending = resolve; }); }
+    read(): Promise<Int16Array> { this.reads += 1; return new Promise((resolve, reject) => { this.pending = resolve; this.failing = reject; }); }
+    /** The device fails the read waiting on it. */
+    fail(error: Error): void { const failing = this.failing; this.pending = undefined; this.failing = undefined; failing?.(error); }
     /** The device delivers one frame to the read waiting for it. */
     deliver(frame: Int16Array): void { const pending = this.pending; this.pending = undefined; pending?.(frame); }
     release(): void { this.released = true; }
@@ -43,6 +46,20 @@ describe('the PvRecorder and PvSpeaker backend', () => {
     expect(frames[0]![0]).toBe(7);
     await backend.stopCapture();
     expect(recorder).toMatchObject({ started: false, released: true });
+  });
+
+  it('ends a capture whose read fails, frees the device, says so, and starts again on the next call', async () => {
+    const pv = picovoice();
+    const backend = createPvAudioBackend(pv.classes);
+    const errors: Error[] = [];
+    await backend.startCapture(() => {}, { onError: (error) => errors.push(error) });
+    pv.recorders[0]!.fail(new Error('device lost'));
+    await vi.waitFor(() => expect(errors.map((error) => error.message)).toEqual(['device lost']));
+    expect(pv.recorders[0]).toMatchObject({ started: false, released: true });
+    await backend.startCapture(() => {});
+    expect(pv.recorders).toHaveLength(2);
+    expect(pv.recorders[1]!.started).toBe(true);
+    await backend.release();
   });
 
   it('converts a recorder of another rate to the rate asked for', async () => {

@@ -96,4 +96,36 @@ describe('NodeAudioDeviceTransport', () => {
     expect(f.backend.release).toHaveBeenCalledOnce();
     await expect(transport.sendAudio(second())).rejects.toThrow(/not open/);
   });
+
+  it('lets a write in flight land before a cancel stops the speaker, and writes nothing of the cancelled reply after it', async () => {
+    const f = fakeBackend();
+    const transport = new NodeAudioDeviceTransport(f.backend);
+    await transport.open();
+    const release = f.holdPlay();
+    await transport.sendAudio(second());
+    await vi.waitFor(() => expect(f.backend.play).toHaveBeenCalledOnce());
+    const cancelled = transport.sendControl({ type: 'barge_in', action: { type: 'cancel' } });
+    // A chunk of the next reply arrives while the cancel waits for the write.
+    await transport.sendAudio({ ...second(), audio: Buffer.alloc(4_800), durationMs: 100 });
+    release();
+    await cancelled;
+    expect(f.order.slice(0, 2)).toEqual(['played', 'stopped']);
+    await vi.waitFor(() => expect(f.played).toHaveLength(2));
+    // The next reply is written after the stop; nothing more of the cancelled one is.
+    expect(f.played.map((entry) => entry.samples)).toEqual([4_800, 2_400]);
+    expect(f.order).toEqual(['played', 'stopped', 'played']);
+    transport.close();
+  });
+
+  it('reports a lost microphone and closes, so the session ends', async () => {
+    const f = fakeBackend();
+    const transport = new NodeAudioDeviceTransport(f.backend);
+    await transport.open();
+    const errors: string[] = []; transport.on('error', (error: Error) => errors.push(error.message));
+    const closed = new Promise<void>((resolve) => transport.once('close', () => resolve()));
+    f.loseMicrophone(new Error('device unplugged'));
+    await closed;
+    expect(errors).toEqual(['NodeAudioDeviceTransport: the audio backend failed: device unplugged']);
+    expect(transport.state).toBe('closed');
+  });
 });
