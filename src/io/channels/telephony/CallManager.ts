@@ -1311,12 +1311,16 @@ export class CallManager {
     if (TERMINAL_CALL_STATES.has(call.state)) return decision;
     const input: AnswerCallInput = { callId: call.callId, providerCallId: call.providerCallId, mediaStreamUrl: this.mediaStreamUrl(), mediaStreamToken: call.callId };
     const answerXml = provider.inboundAnswerXml?.(input);
+    let current = call;
     if (answerXml !== undefined) {
       decision.answerXml = answerXml;
       // An XML carrier answers the call with this document, so the call counts as answered from here.
       if (call.state === 'ringing') await this.answerByDocument(call);
+      current = this.activeCalls.get(call.callId) ?? call;
+      // The committed call may have ended meanwhile (another manager's callback): an ended call gets no stream.
+      if (TERMINAL_CALL_STATES.has(current.state)) delete decision.answerXml;
     }
-    if (call.state === 'ringing' && provider.answerCall) await provider.answerCall(input);
+    if (current.state === 'ringing' && provider.answerCall) await provider.answerCall(input);
     return decision;
   }
 
@@ -1325,11 +1329,11 @@ export class CallManager {
    * returned, committing the change for a stored call, and sets it up as answered (the duration limit included).
    */
   private async answerByDocument(call: CallRecord): Promise<void> {
-    const at = Date.now();
     const answer = (record: CallRecord): CallManagerEvent[] => {
       if (record.state !== 'ringing') return [];
       const out: CallManagerEvent[] = [];
-      record.answeredAt = at;
+      // Read when the update runs, so time spent waiting behind earlier store work is not counted against the limit.
+      record.answeredAt = Date.now();
       this.transitionState(record, 'answered');
       out.push({ type: 'call:answered', callId: record.callId, call: structuredClone(record) });
       if (record.mode === 'conversation') {

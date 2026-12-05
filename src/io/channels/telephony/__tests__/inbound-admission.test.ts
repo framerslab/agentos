@@ -662,4 +662,25 @@ describe('admission follow-ups', () => {
       manager.dispose();
     }
   });
+
+  it('withdraws the stream document when another manager ends the stored call before its answer commits', async () => {
+    const inner = new InMemoryTelephonyCallStore();
+    let transactions = 0;
+    // The third transaction (find, insert, then the answer) sees the call another manager has ended.
+    const store: ITelephonyCallStore = {
+      withProvider: (provider, work) => inner.withProvider(provider, (tx) => {
+        transactions += 1;
+        if (transactions !== 3) return work(tx);
+        return work({ ...tx, get: async (id) => { const record = await tx.get(id); return record ? { ...record, state: 'completed', endedAt: 1 } : record; } });
+      }),
+    };
+    const manager = twilioManager({ inboundPolicy: 'open' });
+    try {
+      const result = await manager.processWebhookDurable('twilio', twilioInbound('CA-ended-meanwhile'), store);
+      expect(result.inbound).toEqual({ accept: true, reason: 'open', callId: result.inbound?.callId });
+      expect(await inner.withProvider('twilio', (tx) => tx.find('CA-ended-meanwhile'))).toMatchObject({ state: 'completed' });
+    } finally {
+      manager.dispose();
+    }
+  });
 });
