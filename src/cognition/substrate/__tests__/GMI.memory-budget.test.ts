@@ -882,7 +882,8 @@ describe("GMI memory block on a turn's later model calls", () => {
           if (received.length === 1) { yield* toolCallReply([lookupCall('c1')]); return; }
           const rejectedMessage = memoryMessageOf(messages);
           yield { id: 'scripted', object: 'chat.completion.chunk', created: 0, modelId: 'scripted-model', choices: [], isFinal: true,
-            error: { message: 'The request was rejected.', type: 'invalid_request_error', details: { status: 400, rejectedMessage } } };
+            error: { message: 'The request was rejected.', type: 'invalid_request_error',
+              details: { status: 400, rejectedMessage, rejectedMessages: [rejectedMessage?.content] } } };
         }),
       } as unknown as IProvider;
       const { gmi } = await createScriptedGmi({ provider, config: { cognitiveMemory: mem.manager.forSession(), llmProviderManager: smallWindowManager(provider, 128_000) } });
@@ -900,6 +901,7 @@ describe("GMI memory block on a turn's later model calls", () => {
       // The rejected message is kept as its shape: its role, and its text's length and a short hash.
       const turnError = errorEntries.find((entry) => entry.details?.details?.rejectedMessage !== undefined);
       expect(turnError?.details?.details?.rejectedMessage).toEqual({ role: 'user', content: { length: block.length, hash: expect.stringMatching(/^[0-9a-f]{8}$/) } });
+      expect(turnError?.details?.details?.rejectedMessages).toEqual([{ length: block.length, hash: expect.stringMatching(/^[0-9a-f]{8}$/) }]);
       expect(turnError?.details?.details?.status).toBe(400);
 
       // One log line names the failure by its code; no line, and nothing on the console, carries the text.
@@ -1029,6 +1031,40 @@ describe("GMI memory block on a turn's later model calls", () => {
 });
 
 describe('GMI request on a provider that sends the request as CLI text', () => {
+  it('counts CLI entities in tool output and complete hook messages with the host estimator', async () => {
+    mem = await ferryMemory();
+    const text = 'Hook recall & context';
+    const result = 'Port & terminal';
+    const promptEngine = new PromptEngine();
+    await promptEngine.initialize(promptEngineConfig());
+    const estimate = vi.spyOn(promptEngine, 'estimateTokenCount').mockImplementation(async (value) =>
+      Math.ceil(value.replace(/ {4,}/g, ' ').length / 4),
+    );
+    const { provider, received } = scriptedProvider([toolCallReply([lookupCall('c1')]), textReply('Pier 3.')], 'gemini-cli');
+    const { gmi } = await createScriptedGmi({
+      provider,
+      toolResults: { c1: { toolCallId: 'c1', toolName: 'lookup', output: result } },
+      config: {
+        promptEngine,
+        cognitiveMemory: mem.manager.forSession(),
+        llmProviderManager: smallWindowManager(provider, 8_000),
+        modelCallAdditions: () => ({ messageTexts: [text] }),
+        beforeModelCall: async ({ stepIndex, messages }) => stepIndex === 1
+          ? [...messages, { role: 'user', content: text }]
+          : undefined,
+      },
+    });
+
+    await runTurn(gmi, textTurn('t1', PIER_QUESTION));
+
+    const { conversationPrompt } = cliMessagesTextOf(received[1]);
+    const hookMessage = '<message role="user">Hook recall &amp; context</message>\n';
+    expect(conversationPrompt).toContain('Port &amp; terminal');
+    expect(conversationPrompt).toContain(hookMessage);
+    expect(estimate.mock.calls.map(([value]) => value)).toContain('Port &amp; terminal');
+    expect(estimate.mock.calls.map(([value]) => value)).toContain(hookMessage);
+  });
+
   it("reserves the tool prompt and the conversation's tags the provider writes, so a later call that keeps the turn's block fits the model as sent", async () => {
     const run = async (memory: AgentCognitiveMemory, toolTokens: number) => {
       const scripted = scriptedProvider([toolCallReply([lookupCall('c1')]), textReply('Pier 3.')], 'gemini-cli');

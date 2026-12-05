@@ -56,7 +56,7 @@ import { IRetrievalAugmentor, RagRetrievalOptions, RagDocumentInput, RagIngestio
 import { ChatMessage, IProvider, MessageContentPart, ModelCompletionOptions, ModelCompletionResponse, ModelUsage, ThinkingBlock } from '../../core/llm/providers/IProvider';
 import { resolveCacheCapabilities } from '../../core/llm/providers/model-cache-capabilities';
 import { customModelParamsAsSent } from '../../core/llm/providers/openrouter-only-params';
-import { cliConversationMarkupOf, cliToolPromptOf, isCliTextProvider } from '../../core/llm/providers/cliRequestText';
+import { cliConversationOverheadTokensOf, cliToolPromptOf, cliUserMessageTextOf, isCliTextProvider } from '../../core/llm/providers/cliRequestText';
 import type { ZodType } from 'zod';
 import type { CompletionAttempt, CompletionOutcome, CompletionResolution, CompletionRoute } from '../../api/runtime/completionGateway.js';
 import { checkStructuredReply, resolveStructuredReply, STRUCTURED_REPLY_REFUSED_ISSUE, structuredRepairMessage, StructuredReplyConfigError, type StructuredReplyOutput } from '../../api/runtime/structuredReply.js';
@@ -146,21 +146,21 @@ function textShape(text: unknown): { length: number; hash: string } {
  * Every other value is copied, ten levels deep at most.
  *
  * @param value - The details.
+ * @param depth - The current traversal depth.
+ * @param redact - Whether the surrounding field carries message text.
  * @returns The copy.
  */
-function withoutMessageText(value: unknown, depth = 0): unknown {
-  if (value === null || typeof value !== 'object') return value;
+function withoutMessageText(value: unknown, depth = 0, redact = false): unknown {
+  if (value === null || typeof value !== 'object') return redact && value != null ? textShape(value) : value;
   if (depth >= 10) return '[details]';
-  if (Array.isArray(value)) return value.map((item) => withoutMessageText(item, depth + 1));
+  if (Array.isArray(value)) return value.map((item) => withoutMessageText(item, depth + 1, redact));
   const record = value as Record<string, unknown>;
   if (typeof record.role === 'string' && 'content' in record) {
     return { role: record.role, content: textShape(record.content) };
   }
   const copy: Record<string, unknown> = {};
   for (const [key, item] of Object.entries(record)) {
-    copy[key] = MESSAGE_TEXT_KEYS.has(key) && (item === null || typeof item !== 'object')
-      ? item === null || item === undefined ? item : textShape(item)
-      : withoutMessageText(item, depth + 1);
+    copy[key] = withoutMessageText(item, depth + 1, redact || MESSAGE_TEXT_KEYS.has(key));
   }
   return copy;
 }
@@ -1351,7 +1351,7 @@ export class GMI implements IGMI {
       // messages beside the history: the turn's memory message, and its own user message or a note of its own.
       const taggedMessages = (history ?? []).filter((message) => message.role !== MessageRole.SYSTEM && message.role !== MessageRole.SUMMARY).length;
       const markupTokens = cliProvider
-        ? Math.max(0, (await engine.estimateTokenCount(cliConversationMarkupOf(history ?? [], 2), modelId)) - PROMPT_MESSAGE_OVERHEAD_TOKENS * taggedMessages)
+        ? Math.max(0, (await cliConversationOverheadTokensOf(history ?? [], 2, (text) => engine.estimateTokenCount!(text, modelId))) - PROMPT_MESSAGE_OVERHEAD_TOKENS * taggedMessages)
         : 0;
       const schemaInstructionTokens = schemaInstruction ? await engine.estimateTokenCount(schemaInstruction, modelId) : 0;
       // The payload is sent beside the prompt, as the tool schemas are, and is counted as they are.
@@ -1377,10 +1377,11 @@ export class GMI implements IGMI {
    * block; a turn's first call is sized without it.
    *
    * @param context - The attempt, as `beforeModelCall` is told it, without its messages.
+   * @param writesCliText - Whether the built-in CLI provider serializes the request.
    * @returns The count; 0 when the host names nothing, the engine has no `estimateTokenCount`, or the host's answer
    *   or its count failed (one reasoning-trace warning), so nothing more is reserved.
    */
-  private async modelCallAdditionTokensOf(context: Omit<GMIModelCallContext, 'messages'>): Promise<number> {
+  private async modelCallAdditionTokensOf(context: Omit<GMIModelCallContext, 'messages'>, writesCliText: boolean): Promise<number> {
     const additionsOf = this.config.modelCallAdditions;
     const engine = this.promptEngine;
     if (!additionsOf || typeof engine.estimateTokenCount !== 'function') return 0;
@@ -1392,7 +1393,10 @@ export class GMI implements IGMI {
         if (typeof text === 'string' && text) tokens += await engine.estimateTokenCount(`${text}\n\n`, context.modelId);
       }
       for (const text of additions.messageTexts ?? []) {
-        if (typeof text === 'string' && text) tokens += (await engine.estimateTokenCount(text, context.modelId)) + PROMPT_MESSAGE_OVERHEAD_TOKENS;
+        if (typeof text !== 'string' || !text) continue;
+        tokens += writesCliText
+          ? await engine.estimateTokenCount(`${cliUserMessageTextOf(text)}\n`, context.modelId)
+          : (await engine.estimateTokenCount(text, context.modelId)) + PROMPT_MESSAGE_OVERHEAD_TOKENS;
       }
       if (Number.isFinite(tokens) && tokens >= 0) return tokens;
       this.addTraceEntry(ReasoningEntryType.WARNING, 'What the model-call hook adds to the prompt was not counted as a number; nothing is reserved for it.');
@@ -2792,7 +2796,7 @@ export class GMI implements IGMI {
                 providerId: modelTargetInfo.providerId,
                 modelId: modelTargetInfo.modelId,
                 ...(schemaRepairPrompt !== undefined ? { schemaRepairPrompt } : {}),
-              })
+              }, modelTargetInfo.requestWrittenByProvider === true && isCliTextProvider(modelTargetInfo.providerId))
             : 0;
           const hopReservedTokens = requestReservedTokens === undefined ? undefined : requestReservedTokens + hopAdditionTokens;
           const ragTokens = estimateMemoryTokens(augmentedContextFromRAG);

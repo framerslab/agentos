@@ -481,6 +481,26 @@ describe('PromptEngine memory message on a later model call of a turn', () => {
     expect(codesOf(over)).toContain('TOKEN_BUDGET_EXCEEDED_POST_OPT');
   });
 
+  it('charges no text separator when a later note rides an image-only message', async () => {
+    const image = { type: 'image_url', image_url: { url: 'https://example.test/ferry.png' } };
+    const parts = {
+      ...later,
+      applicationNote: HOST_NOTE,
+      currentTurnMessageCount: 4,
+      conversationHistory: [...later.conversationHistory, { role: 'user', content: [image] }],
+    };
+    const ollama = { ...SMALL, providerId: 'ollama' };
+    const sent = await build(parts, ollama);
+    expect(messagesOf(sent).at(-1)?.content).toEqual([
+      { type: 'text', text: `${APPLICATION_NOTE_FRAME}\n${HOST_NOTE}` },
+      image,
+    ]);
+    const noteTokens = await engine.estimateTokenCount(`${APPLICATION_NOTE_FRAME}\n${HOST_NOTE}`, ollama.modelId);
+    const withNote = await engine.estimateFixedPromptTokens(parts as never, ollama, baseExecutionContext);
+    const withoutNote = await engine.estimateFixedPromptTokens({ ...parts, applicationNote: undefined } as never, ollama, baseExecutionContext);
+    expect(withNote - withoutNote).toBe(noteTokens);
+  });
+
   it('a note whose retrieved text the budget step removed is not sent, and is not counted', async () => {
     // A memory block as large as the whole retrieved-context share leaves the other context nothing.
     const memory = 'm'.repeat(Math.floor(820 * 3.8));

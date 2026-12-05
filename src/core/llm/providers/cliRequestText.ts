@@ -3,7 +3,7 @@
  * The text the command-line providers (`gemini-cli`, `claude-code-cli`) send a model. Neither CLI takes chat messages
  * or tool schemas: each provider sends a system prompt, with its tool prompt appended where the request offers tools,
  * and the conversation as one string of tagged messages. The providers write that text with these functions, and the
- * GMI counts what the text adds beside the chat messages ({@link cliToolPromptOf}, {@link cliConversationMarkupOf}),
+ * GMI counts what the text adds beside the chat messages ({@link cliToolPromptOf}, {@link cliConversationOverheadTokensOf}),
  * so a prompt sized for the model's context still fits once the provider has written it.
  */
 import type { ChatMessage } from './IProvider';
@@ -65,6 +65,11 @@ export function escapeCliAttribute(text: string): string {
   return escapeCliText(text).replace(/"/g, '&quot;');
 }
 
+/** One user message within a tagged CLI conversation. */
+export function cliUserMessageTextOf(content: string): string {
+  return `<message role="user">${escapeCliText(content)}</message>`;
+}
+
 /** A tool call as a chat message or a prompt's history message carries it. */
 interface CliToolCallLike {
   name?: unknown;
@@ -93,6 +98,10 @@ export function cliConversationTextOf(messages: readonly ChatMessage[]): string 
 
   const lines: string[] = ['<conversation>'];
   for (const msg of messages) {
+    if (msg.role === 'user') {
+      lines.push(cliUserMessageTextOf(cliContentText(msg.content)));
+      continue;
+    }
     const content = escapeCliText(cliContentText(msg.content));
     if (msg.role === 'tool') {
       lines.push(`<message role="tool" tool_call_id="${escapeCliAttribute(msg.tool_call_id ?? '')}">${content}</message>`);
@@ -112,39 +121,50 @@ export function cliConversationTextOf(messages: readonly ChatMessage[]): string 
 /**
  * What {@link cliConversationTextOf} adds to a conversation's messages, for a count of it: the `<conversation>`
  * element's tags, each message's tags with its `role` and `tool_call_id`, each tool call's tags with its name, the line
- * break between two lines, and as many spaces as escaping adds to the messages' text and the calls' arguments. The
- * GMI counts it beside the prompt for a CLI provider's request ({@link isCliTextProvider}).
+ * break between two lines, and the extra tokens from escaping the message text and tool arguments.
  *
  * @param messages - The prompt's history messages; system and summary messages go to the system prompt and carry no
  *   tags.
  * @param extraUserMessages - How many more user messages the request carries beside the history (the turn's memory
  *   message, its own user message, a note sent as a message of its own).
- * @returns The markup.
+ * @param count - The host prompt engine's estimator for the target model.
+ * @returns The overhead in tokens.
  */
-export function cliConversationMarkupOf(
+export async function cliConversationOverheadTokensOf(
   messages: ReadonlyArray<{ role?: unknown; content?: unknown; tool_call_id?: unknown; tool_calls?: readonly CliToolCallLike[] | null }>,
-  extraUserMessages = 0,
-): string {
+  extraUserMessages: number,
+  count: (text: string) => Promise<number>,
+): Promise<number> {
   const parts: string[] = ['<conversation>\n'];
-  const grownBy = (text: string): string => ' '.repeat(escapeCliText(text).length - text.length);
+  const escapedBodies: Array<{ original: string; escaped: string }> = [];
+  const recordBody = (original: string): void => {
+    const escaped = escapeCliText(original);
+    if (escaped !== original) escapedBodies.push({ original, escaped });
+  };
   for (const msg of messages) {
     if (msg.role === 'system' || msg.role === 'summary') continue;
-    const escaping = grownBy(cliContentText(msg.content));
     if (msg.role === 'tool') {
-      parts.push(`<message role="tool" tool_call_id="${escapeCliAttribute(typeof msg.tool_call_id === 'string' ? msg.tool_call_id : '')}"></message>\n${escaping}`);
+      recordBody(cliContentText(msg.content));
+      parts.push(`<message role="tool" tool_call_id="${escapeCliAttribute(typeof msg.tool_call_id === 'string' ? msg.tool_call_id : '')}"></message>\n`);
     } else if (msg.role === 'assistant' && msg.tool_calls?.length) {
       const calls = msg.tool_calls.map((tc) => {
         const args = tc.function?.arguments ?? tc.arguments;
-        return `<tool_call name="${escapeCliAttribute(toolCallNameOf(tc))}"></tool_call>${grownBy(typeof args === 'string' ? args : JSON.stringify(args ?? {}))}`;
+        recordBody(typeof args === 'string' ? args : JSON.stringify(args ?? {}));
+        return `<tool_call name="${escapeCliAttribute(toolCallNameOf(tc))}"></tool_call>`;
       });
       parts.push(`<message role="assistant">${calls.join('')}</message>\n`);
     } else {
-      parts.push(`<message role="${escapeCliAttribute(typeof msg.role === 'string' ? msg.role : 'user')}"></message>\n${escaping}`);
+      recordBody(cliContentText(msg.content));
+      parts.push(`<message role="${escapeCliAttribute(typeof msg.role === 'string' ? msg.role : 'user')}"></message>\n`);
     }
   }
-  for (let i = 0; i < extraUserMessages; i += 1) parts.push('<message role="user"></message>\n');
+  for (let i = 0; i < extraUserMessages; i += 1) parts.push(`${cliUserMessageTextOf('')}\n`);
   parts.push('</conversation>');
-  return parts.join('');
+  let overhead = await count(parts.join(''));
+  for (const { original, escaped } of escapedBodies) {
+    overhead += Math.max(0, (await count(escaped)) - (await count(original)));
+  }
+  return overhead;
 }
 
 /**

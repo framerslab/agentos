@@ -335,9 +335,16 @@ function laterCallMessageTokens(
   const blockInNote = !separateMemoryMessage && Boolean(components.memoryContextText);
   if (!hostNoteOf(components) && !blockInNote && !retrievedContextAsText(components.retrievedContext)) return elementMessage;
   const history = components.conversationHistory ?? [];
-  const ridesUserMessage = Boolean(components.userInput) || history[history.length - 1]?.role === MessageRole.USER;
+  const newest = history[history.length - 1];
+  const ridesUserMessage = Boolean(components.userInput) || newest?.role === MessageRole.USER;
   if (!ridesUserMessage) return elementMessage + PROMPT_MESSAGE_OVERHEAD_TOKENS;
-  return elementMessage + (takesParts ? 0 : NOTE_JOIN_TOKENS);
+  const content = components.userInput || newest?.content;
+  const joinsText = Array.isArray(content) ? applicationNoteTextPartIndex(content) !== -1 : Boolean(content);
+  return elementMessage + (!takesParts && joinsText ? NOTE_JOIN_TOKENS : 0);
+}
+
+function applicationNoteTextPartIndex(parts: readonly MessageContentPart[]): number {
+  return parts.findIndex((part) => part?.type === 'text' && typeof part.text === 'string');
 }
 
 /**
@@ -359,7 +366,7 @@ function withApplicationNote(content: ChatMessage['content'], note: string, take
   const notePart: MessageContentPart = { type: 'text', text: note };
   if (Array.isArray(content)) {
     if (!takesParts) {
-      const at = content.findIndex((part) => part?.type === 'text' && typeof part.text === 'string');
+      const at = applicationNoteTextPartIndex(content);
       const words = at === -1 ? undefined : content[at];
       if (words?.type === 'text' && typeof words.text === 'string') {
         return [...content.slice(0, at), { ...words, text: `${note}\n\n${words.text}` }, ...content.slice(at + 1)];
