@@ -315,6 +315,11 @@
       "default": "./dist/io/channels/telephony/index.js",
       "types": "./dist/io/channels/telephony/index.d.ts"
     },
+    "./io/channels/telephony/testing": {
+      "import": "./dist/io/channels/telephony/testing/index.js",
+      "default": "./dist/io/channels/telephony/testing/index.js",
+      "types": "./dist/io/channels/telephony/testing/index.d.ts"
+    },
     "./io/channels/meetings": {
       "import": "./dist/io/channels/meetings/index.js",
       "default": "./dist/io/channels/meetings/index.js",
