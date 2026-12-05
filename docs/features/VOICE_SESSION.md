@@ -29,6 +29,32 @@ The native LiveKit peer is required only for the LiveKit transport. Give `partic
 - Pass `{ kind: 'websocket', socket }` for the server's accepted browser WebSocket. The default wire input is 16 kHz mono Float32 PCM. Use `config.inboundEncoding: 'linear16'` for signed 16-bit PCM input. A host with an existing WebRTC signaling flow can pass `{ kind: 'webrtc', peerConnection }`.
 - Pass `{ kind: 'telephony', socket, carrier, authorizeStart }` for a verified carrier media upgrade. Use its `authorizeStart` callback to bind the start message to the already authenticated call. The session can admit the start while speech providers open. Recognition begins when the session is listening. The application owns webhook verification, admissions and carrier call control.
 - Pass `{ kind: 'transport', transport }` to supply an `IStreamTransport` from a CLI or other host.
+- Pass `{ kind: 'device' }` in Node to talk through the machine's own microphone and speaker ([Command line](#command-line)).
+
+## Command line
+
+A program in Node passes `{ kind: 'device' }` as the transport. The session hears the microphone as 16 kHz mono frames and plays the agent on the speaker, with no browser, no key and no network of its own.
+
+```ts
+import { createVoiceSession } from '@framers/agentos/io/voice';
+
+const session = await createVoiceSession({
+  agent,
+  transport: { kind: 'device' },
+  turnHandling: { turnDetection: 'manual' },
+});
+// The user holds a key or clicks a button to talk:
+session.startUserTurn();
+// ...and lets go:
+session.commitUserTurn();
+```
+
+- **Backend.** The default backend is Picovoice's PvRecorder for the microphone and PvSpeaker for the speaker, loaded only for this kind: `npm install @picovoice/pvrecorder-node @picovoice/pvspeaker-node`. Without them `createVoiceSession` rejects with an error naming both. `backend` takes a `NodeAudioBackend` of the program's own instead (`@framers/agentos/io/voice/node`: start and stop capture, play, drain, stop playback, release).
+- **Capture.** The default backend reads the recorder one frame at a time and converts it to 16 kHz when the device runs at another rate. Frames are timed as Unix epoch milliseconds from the moment capture started, on the sample count. A read that fails while capture is on (the device lost) ends the capture and frees the device; the transport reports it as `error` and closes, so the session ends rather than listen to nothing.
+- **Playback.** The transport keeps the agent's audio in its own queue and writes it to the backend at most `leadMs` (200 by default) ahead of the speaker. While more than `maxQueuedMs` (10,000 by default) waits unwritten, `sendAudio()` waits for the speaker to take some. A write that fails drops the rest of the reply and makes the playout wait reject. It is also reported as `error`, which ends the session, as a lost microphone does, so the program opens another session. A barge-in's `cancel` drops the queue, lets a write already in flight land, then stops the speaker, so nothing of the cancelled reply plays after it; a chunk of the next reply waits for the stop. A `pause` stops writing, so at most `leadMs` more plays, and `resume` writes the rest. The session stays `speaking` until the queue is written and the backend has drained.
+- **The default speaker.** It writes into a ten-second buffer, writing again whatever the buffer could not take once it has room, and drains on a playout clock kept from the samples the speaker took and their rate. A block at another rate waits for the audio before it to play, then opens a speaker at its rate. Stopping it releases the device, which drops what it holds, and the next reply opens it again.
+- **Manual turns.** `startUserTurn()` opens a user turn: a reply that is speaking or still being prepared is interrupted, what was heard toward the turn is discarded, and the microphone's audio is admitted. `commitUserTurn()` submits the turn and `clearUserTurn()` discards it.
+- **Other messages.** The session's messages for its user (its state, transcripts) are emitted by the transport as `control` events for the program to show.
 
 ## Browser call client
 
@@ -110,7 +136,7 @@ When the configured providers cannot be resolved, selection tries the local defa
 ## Turn and playback controls
 
 - `say(text, { allowInterruptions })` speaks a host prompt while the session is listening and waits for playback to finish or be interrupted. An explicit `false` holds the floor through playback. A failed synthesis rejects the prompt promise.
-- `interrupt()` sends the transport's cancel control for active playback.
+- `interrupt()` sends the transport's cancel control for active playback, a prompt that holds the floor included. A reply still being prepared is abandoned before it speaks, and the session listens again: its agent request is aborted when the agent supports `abort()`. A prompt that holds the floor is left as it is while it is still being prepared.
 - `commitUserTurn()` submits the finalized words accumulated for the current turn while the session listens.
 - `clearUserTurn()` drops the pending turn. If that speech had paused a reply, playback resumes, and recognition waits for a fresh start when it discarded speech in progress.
 - `setAudioEnabled(false)` pauses recognition of transport audio and reports the listening agent as idle. Set it to `true` to accept audio again.

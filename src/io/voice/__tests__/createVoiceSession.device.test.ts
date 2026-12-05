@@ -1,0 +1,116 @@
+/**
+ * A voice session on the machine's microphone and speaker (`{ kind: 'device' }`), over a fake backend: a full turn,
+ * manual turns opened with `startUserTurn()`, an interruption that stops the speaker, and the error a program gets
+ * when the default backend's packages are missing.
+ */
+import { EventEmitter } from 'node:events';
+import { describe, expect, it, vi } from 'vitest';
+import { createVoiceSession, registerVoiceProvider } from '../index.js';
+import type { StreamingSTTSession, StreamingTTSSession } from '../../voice-pipeline/types.js';
+import { fakeBackend } from '../node/__tests__/fakeBackend.js';
+
+/** Speech providers the test drives, registered for the session, and an agent that answers each turn. */
+function providers() {
+  const said: string[] = [];
+  const stt = Object.assign(new EventEmitter(), { pushAudio: vi.fn(async () => {}), flush: vi.fn(async () => {}), close: vi.fn() }) as StreamingSTTSession;
+  const tts = Object.assign(new EventEmitter(), {
+    pushTokens: (text: string) => said.push(text),
+    flush: async () => {
+      // Half a second of 16 kHz speech for each reply.
+      tts.emit('audio', { audio: Buffer.alloc(16_000), format: 'pcm', durationMs: 500, sampleRate: 16_000, text: '' });
+      tts.emit('flush_complete');
+    },
+    cancel: vi.fn(),
+    close: vi.fn(),
+  }) as StreamingTTSSession;
+  const off = [
+    registerVoiceProvider({ id: 'device-stt', kind: 'stt', local: true, load: async () => ({}), create: () => ({ providerId: 'device-stt', isStreaming: true, startSession: async () => stt }) }),
+    registerVoiceProvider({ id: 'device-tts', kind: 'tts', local: true, load: async () => ({}), create: () => ({ providerId: 'device-tts', startSession: async () => tts }) }),
+  ];
+  const agent = { sendText: vi.fn(async function* () { yield 'reply'; }) };
+  return { stt, said, agent, unregister: () => off.forEach((undo) => undo()) };
+}
+
+describe('createVoiceSession on the device', () => {
+  it('hears the microphone, answers on the speaker, and returns to listening once the reply has played', async () => {
+    const p = providers(); const f = fakeBackend();
+    try {
+      const session = await createVoiceSession({ agent: p.agent, stt: ['device-stt'], tts: ['device-tts'], transport: { kind: 'device', backend: f.backend }, turnHandling: { turnDetection: 'manual' } });
+      try {
+        expect(f.backend.startCapture).toHaveBeenCalledOnce();
+        const release = f.holdDrain();
+        session.startUserTurn();
+        f.speak(new Int16Array(320).fill(1_000));
+        await vi.waitFor(() => expect(p.stt.pushAudio).toHaveBeenCalled());
+        p.stt.emit('transcript', { text: 'what time is it', isFinal: true, confidence: 1, words: [] });
+        session.commitUserTurn();
+        await vi.waitFor(() => expect(f.playedSamples()).toBeGreaterThan(0));
+        expect(p.agent.sendText).toHaveBeenCalledOnce();
+        // The speaker has not finished: the session holds the floor.
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        expect(session.state).toBe('speaking');
+        release();
+        await vi.waitFor(() => expect(session.state).toBe('listening'), { timeout: 3_000 });
+        expect(f.playedSamples()).toBe(8_000);
+      } finally { await session.close(); }
+      expect(f.backend.release).toHaveBeenCalled();
+    } finally { p.unregister(); }
+  });
+
+  it('interrupts a reply that is speaking when the user opens a turn, and stops the speaker', async () => {
+    const p = providers(); const f = fakeBackend();
+    try {
+      const session = await createVoiceSession({ agent: p.agent, stt: ['device-stt'], tts: ['device-tts'], transport: { kind: 'device', backend: f.backend }, turnHandling: { turnDetection: 'manual' } });
+      try {
+        f.holdDrain();
+        const prompt = session.say('a long welcome');
+        await vi.waitFor(() => expect(f.playedSamples()).toBeGreaterThan(0));
+        expect(session.state).toBe('speaking');
+        session.startUserTurn();
+        await prompt;
+        await vi.waitFor(() => expect(session.state).toBe('listening'));
+        expect(f.backend.stopPlayback).toHaveBeenCalled();
+        // The opened turn takes what the user says next.
+        f.speak(new Int16Array(320).fill(1_000));
+        p.stt.emit('transcript', { text: 'skip it', isFinal: true, confidence: 1, words: [] });
+        session.commitUserTurn();
+        await vi.waitFor(() => expect(p.agent.sendText).toHaveBeenCalledOnce());
+      } finally { await session.close(); }
+    } finally { p.unregister(); }
+  });
+
+  it('abandons a reply still being prepared when the user opens a turn, and takes the new turn', async () => {
+    const p = providers(); const f = fakeBackend();
+    // The first request takes its time; the test lets it end before the session closes.
+    let endFirst: (() => void) | undefined;
+    p.agent.sendText.mockImplementationOnce(async function* () { await new Promise<void>((resolve) => { endFirst = resolve; }); });
+    try {
+      const session = await createVoiceSession({ agent: p.agent, stt: ['device-stt'], tts: ['device-tts'], transport: { kind: 'device', backend: f.backend }, turnHandling: { turnDetection: 'manual' } });
+      try {
+        session.startUserTurn();
+        f.speak(new Int16Array(320).fill(1_000));
+        p.stt.emit('transcript', { text: 'first question', isFinal: true, confidence: 1, words: [] });
+        session.commitUserTurn();
+        await vi.waitFor(() => expect(p.agent.sendText).toHaveBeenCalledOnce());
+        expect(session.state).not.toBe('listening');
+        session.startUserTurn();
+        expect(session.state).toBe('listening');
+        f.speak(new Int16Array(320).fill(1_000));
+        p.stt.emit('transcript', { text: 'never mind, second question', isFinal: true, confidence: 1, words: [] });
+        session.commitUserTurn();
+        await vi.waitFor(() => expect(p.agent.sendText).toHaveBeenCalledTimes(2), { timeout: 5_000 });
+        await vi.waitFor(() => expect(f.playedSamples()).toBeGreaterThan(0), { timeout: 5_000 });
+      } finally { endFirst?.(); await session.close(); }
+    } finally { p.unregister(); }
+  });
+
+  it('names the packages to install when the default backend is missing', async () => {
+    const p = providers();
+    try {
+      await expect(createVoiceSession({
+        agent: p.agent, stt: ['device-stt'], tts: ['device-tts'], transport: { kind: 'device' },
+        importer: async (specifier) => { if (specifier.startsWith('@picovoice/')) throw new Error('Cannot find package'); return {}; },
+      })).rejects.toThrow('@picovoice/pvrecorder-node and @picovoice/pvspeaker-node');
+    } finally { p.unregister(); }
+  });
+});
