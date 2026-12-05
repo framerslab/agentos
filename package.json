@@ -801,8 +801,8 @@
     "@types/node": "^22.20.1",
     "@types/ws": "^8.18.1",
     "@types/pg": "^8.20.0",
-    "@vitest/browser-playwright": "5.0.3",
-    "@vitest/coverage-v8": "5.0.3",
+    "@vitest/browser-playwright": "5.0.5",
+    "@vitest/coverage-v8": "5.0.5",
     "better-sqlite3": "^13.0.3",
     "conventional-changelog-conventionalcommits": "^9.3.1",
     "eslint": "^10.12.0",
@@ -814,7 +814,7 @@
     "playwright": "1.63.0",
     "prettier": "^3.3.2",
     "quickjs-emscripten-core": "0.32.0",
-    "rimraf": "^6.1.3",
+    "rimraf": "^6.1.4",
     "semantic-release": "^25.0.9",
     "ts-morph": "^28.0.0",
     "ts-node": "^10.9.2",
@@ -824,7 +824,7 @@
     "typedoc": "^0.25.13",
     "typescript": "^5.4.5",
     "typescript-eslint": "^8.0.0",
-    "vitest": "^5.0.3"
+    "vitest": "5.0.5"
   },
   "dependencies": {
     "@framers/sql-storage-adapter": "^0.9.9",
@@ -837,16 +837,16 @@
     "gray-matter": "^4.0.3",
     "lru-cache": "^11.1.0",
     "mammoth": "^1.12.0",
-    "minimatch": "^10.2.6",
+    "minimatch": "^11.0.8",
     "natural": "^6.12.0",
     "openredaction": "^1.1.2",
     "pg": "^8.20.0",
     "pino": "^10.4.0",
     "unpdf": "^1.4.0",
     "uuid": "^14.0.2",
-    "ws": "^8.18.0",
+    "ws": "^8.23.0",
     "yaml": "^2.8.1",
-    "zod": "^4.3.6",
+    "zod": "^4.6.6",
     "zod-to-json-schema": "^3.25.2"
   },
   "peerDependencies": {
@@ -912,7 +912,31 @@
       "sharp",
       "bcrypt",
       "tesseract.js"
-    ]
+    ],
+    "overrides": {
+      "@azure/identity": "^4.14.1",
+      "@whiskeysockets/baileys": "^6.7.22",
+      "basic-ftp": "^6.2.4",
+      "cross-spawn@^7.0.0": "^7.1.1",
+      "fast-uri": "^3.1.9",
+      "follow-redirects": "^1.16.2",
+      "form-data@^2.0.0": "^2.5.6",
+      "glob@^14.0.0": "^14.0.6",
+      "handlebars": "^4.7.10",
+      "ip-address": "^10.7.4",
+      "mongoose": "^8.24.10",
+      "nodemailer": "^10.1.4",
+      "qs@^6.0.0": "^6.17.1",
+      "sharp": "^0.35.5",
+      "tar@^7.0.0": "^7.5.24",
+      "tough-cookie@<4.1.3": "^4.1.4",
+      "undici@^6.0.0": "^6.29.1",
+      "undici@^7.0.0": "^7.30.1",
+      "vite": "^7.3.7",
+      "ws@<5.2.8": "^5.2.8",
+      "ws@^7.0.0": "^7.5.14",
+      "ws@^8.0.0": "^8.23.0"
+    }
   },
   "sideEffects": false
 }

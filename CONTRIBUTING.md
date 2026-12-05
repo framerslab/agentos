@@ -27,6 +27,17 @@ A newer push to a pull request cancels the unfinished runs of its earlier commit
 
 To run one test file: `pnpm vitest run <path>`.
 
+### Patched dependency versions
+
+The `pnpm.overrides` block in `package.json` raises vulnerable transitive dependencies to patched releases for this repository's installs; pnpm applies it to this lockfile only, never to an application that installs the package. Each key keeps a parent inside the major version it declares (for example `undici@^6.0.0` and `undici@^7.0.0` are raised separately), and pnpm applies a key with a range only to a parent whose declared range lies inside it. A patched release that changes a parent's API (tar 8 under onnxruntime-node and node-pre-gyp, minimatch 11 under typedoc) is left out, and the advisory stays open until that parent moves. The published package's own `dependencies` ranges start at patched releases, so applications receive them. [`tests/security/patched-dependencies.spec.ts`](https://github.com/framerslab/agentos/blob/master/tests/security/patched-dependencies.spec.ts) fails when the lockfile resolves a version inside one of the patched advisories' ranges, or when a published range starts below its patched release.
+
+The lockfile is never resolved on a developer's machine. After a change to `package.json`, run the Lockfile workflow on the branch and commit the `pnpm-lock.yaml` it uploads:
+
+```bash
+gh workflow run lockfile.yml -R framerslab/agentos --ref <branch>
+gh run download <run-id> -R framerslab/agentos -n pnpm-lock
+```
+
 ## Commit messages
 
 Commits follow [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/). The type decides the release ([`release.config.js`](https://github.com/framerslab/agentos/blob/master/release.config.js)); while AgentOS is 0.x the rules are:
