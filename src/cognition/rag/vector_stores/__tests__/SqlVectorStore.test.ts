@@ -167,13 +167,14 @@ describe('SqlVectorStore HNSW integration', () => {
       .mockImplementationOnce(() => alphaSidecar)
       .mockImplementationOnce(() => betaSidecar);
 
-    await store.initialize({
+    const config: SqlVectorStoreConfig = {
       id: 'sql-vector-store-shutdown-test',
       type: 'sql',
       hnswIndexPath: 'test-vectors',
       hnswThreshold: 1,
       hnswSidecarFactory: hnswSidecarFactory as unknown as SqlVectorStoreConfig['hnswSidecarFactory'],
-    });
+    };
+    await store.initialize(config);
     await store.createCollection('alpha', 2, { overwriteIfExists: true });
     await store.createCollection('beta', 2, { overwriteIfExists: true });
     await store.upsert('alpha', [{ id: 'alpha-1', embedding: [1, 0], textContent: 'alpha document' }]);
