@@ -999,31 +999,6 @@ describe("GMI memory block on a turn's later model calls", () => {
     expect(capture.delivery).toMatchObject({ memoryBlockTokens: 0, issueCodes: ['TOKEN_BUDGET_EXCEEDED_POST_OPT'] });
   });
 
-  it("a later call reserves what the host's model-call hook adds, and a first call reserves none of it", async () => {
-    mem = await ferryMemory();
-    const instruction = 'Before choosing an action, say briefly what the step needs and which tool fits it.';
-    const recall = `<memory_recall>${JSON.stringify({ items: ['The^harbor^office^opens^at^seven.'] })}</memory_recall>`;
-    const modelCallAdditions = vi.fn(() => ({ systemTexts: [instruction], messageTexts: [recall] }));
-    const { provider } = scriptedProvider([toolCallReply([lookupCall('c1')]), textReply('Pier 3.')]);
-    const { gmi, promptEngine } = await createScriptedGmi({
-      provider,
-      config: { cognitiveMemory: mem.manager.forSession(), llmProviderManager: smallWindowManager(provider, 128_000), modelCallAdditions },
-    });
-    const construct = vi.spyOn(promptEngine, 'constructPrompt');
-    const { output } = await runTurn(gmi, textTurn('t1', PIER_QUESTION));
-    expect(construct).toHaveBeenCalledTimes(2);
-    const reserved = construct.mock.calls.map(([components]) => (components as PromptComponents & { reservedTokens?: number }).reservedTokens ?? 0);
-    // A system text with the blank line that joins it, and a message with a message's five tokens of overhead.
-    const additions =
-      (await promptEngine.estimateTokenCount(`${instruction}\n\n`, 'scripted-model')) +
-      (await promptEngine.estimateTokenCount(recall, 'scripted-model')) + 5;
-    expect(reserved[1] - reserved[0]).toBe(additions);
-    expect(modelCallAdditions).toHaveBeenCalledTimes(1);
-    expect(modelCallAdditions).toHaveBeenCalledWith(expect.objectContaining({ stepIndex: 1, hop: 0, modelId: 'scripted-model' }));
-    // The answering call's fixed parts hold the reservation.
-    expect((output.memoryRecall as MemoryRecallCapture).budget.fixedPromptTokens).toBeGreaterThan(additions);
-  });
-
   it("the block stays at the turn's own message when a persona element adds user text after the tool result and the earlier history is dropped", async () => {
     mem = await ferryMemory();
     const augmentation = 'Answer in one sentence.';

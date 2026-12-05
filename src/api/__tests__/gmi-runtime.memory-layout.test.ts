@@ -31,6 +31,7 @@ vi.mock('../../cognition/memory/core/prompt/MemoryPromptAssembler', async (impor
 });
 import { z } from 'zod';
 import { agent, type AgentOptions } from '../agent';
+import type { MemoryRecallCapture } from '../../cognition/memory/retrieval/recall/capture';
 import { resetRecallLogOnce } from '../../cognition/memory/retrieval/recall/log';
 import type { ChatMessage } from '../../core/llm/providers/IProvider';
 import { globalLLMProviderHealth } from '../../core/safety/LLMProviderHealthRegistry';
@@ -170,7 +171,7 @@ interface AskedTurn {
  */
 async function askWithTool(
   replies: ProviderScript['replies'],
-  { method = 'send', options, budgetTokens = 1600, statements = STATEMENTS, capture, onBeforeGeneration, fallbackReplies }: {
+  { method = 'send', options, budgetTokens = 1600, statements = STATEMENTS, capture, onBeforeGeneration, fallbackReplies, window, toolOutput = PAGE_MISS, memoryProvider }: {
     method?: 'send' | 'stream';
     /** The question's send options (`applicationNote`, `responseSchema`, `maxValidationRetries`). */
     options?: Record<string, unknown>;
@@ -182,18 +183,21 @@ async function askWithTool(
     onBeforeGeneration?: (context: { messages: ChatMessage[]; step: number }) => { messages: ChatMessage[] } | undefined;
     /** With these, the agent has an Anthropic fallback that answers them in order. */
     fallbackReplies?: ProviderScript['replies'];
+    window?: number;
+    toolOutput?: unknown;
+    memoryProvider?: AgentOptions['memoryProvider'];
   } = {},
 ): Promise<AskedTurn> {
   vi.useFakeTimers({ toFake: ['Date'], shouldAdvanceTime: false });
   ids.next = 0;
   const k = key();
   const emb = key();
-  const s = script('openai', k, { replies: [...statements.map(() => reply.text('Noted.')), ...replies] });
+  const s = script('openai', k, { window, replies: [...statements.map(() => reply.text('Noted.')), ...replies] });
   const embeddings = script('openai', emb, { replies: [] });
   const embedCallsAtCall: number[] = [];
   s.onModelCall = () => embedCallsAtCall.push(embeddings.embedCalls);
   vi.stubEnv('OPENAI_API_KEY', emb);
-  const execute = vi.fn(async () => PAGE_MISS);
+  const execute = vi.fn(async () => toolOutput);
   const fb = key();
   const fallback = fallbackReplies ? script('anthropic', fb, { replies: [...fallbackReplies] }) : undefined;
   if (fallback) vi.stubEnv('ANTHROPIC_API_KEY', fb);
@@ -204,6 +208,7 @@ async function askWithTool(
     apiKey: k,
     fallbackProviders: fallback ? [{ provider: 'anthropic', model: 'claude-x' }] : [],
     tools: [pageTool(execute)],
+    ...(memoryProvider ? { memoryProvider } : {}),
     personality: { conscientiousness: 0.9, openness: 0.2, emotionality: 0.2 },
     ...(onBeforeGeneration ? { onBeforeGeneration } : {}),
     cognition: {
@@ -391,6 +396,49 @@ describe('GMI cognitive memory in the provider request', () => {
     expect(later.slice(0, first.length)).toEqual(first);
     expect(later.slice(first.length).map((message) => message.role)).toEqual(['assistant', 'tool']);
     expect(embedCallsAtCall[1]).toBe(embedCallsAtCall[0]);
+  });
+
+  it('reserves the provider recall added by the runtime hook on a tight second call', async () => {
+    const window = 8_000;
+    const replies = [reply.tools([pageCall('c1')]), reply.text('Locker 14.')];
+    const recall = 'Provider-recall.';
+    const probeOutput = 'page';
+    const probe = await askWithTool(replies, {
+      window,
+      capture: 'metadata+text',
+      toolOutput: probeOutput,
+      memoryProvider: { getContext: async () => ({ contextText: recall }) },
+    });
+    const probeCapture = probe.result?.memoryRecall as MemoryRecallCapture;
+    expect(probeCapture.tokensUsed).toBeGreaterThan(100);
+
+    // The stub model counts four characters per token. Leave space for the probe's full block plus 24 tokens,
+    // then add provider recall that costs half a block. Only reserving the additional recall can shrink the block.
+    const paddingTokens = window - probeCapture.budget.fixedPromptTokens! - probeCapture.tokensUsed - 24;
+    const toolOutput = probeOutput + 'x'.repeat(paddingTokens * 4);
+    const addedRecall = recall + 'y'.repeat(Math.floor(probeCapture.tokensUsed / 2) * 4);
+    const bound = await askWithTool(replies, {
+      window,
+      capture: 'metadata+text',
+      toolOutput,
+      memoryProvider: { getContext: async () => ({ contextText: addedRecall }) },
+    });
+
+    expect(bound.calls).toHaveLength(2);
+    const [first, later] = bound.calls;
+    const memoryOf = (messages: ChatMessage[]) =>
+      messages.flatMap(textPartsOf).find((text) => text.startsWith(`${FRAME}\n`)) ?? '';
+    expect(memoryOf(first)).toBe(memoryOf(probe.calls[0]));
+    expect(memoryOf(first).length).toBeGreaterThan(0);
+    for (const call of bound.calls) {
+      expect(call.flatMap(textPartsOf)).toContainEqual(expect.stringContaining(addedRecall));
+    }
+    expect(later.filter((message) => message.role === 'tool').flatMap(textPartsOf)).toContainEqual(expect.stringContaining(toolOutput));
+    expect(memoryOf(later).length).toBeLessThan(memoryOf(first).length);
+    const capture = bound.result?.memoryRecall as MemoryRecallCapture;
+    expect(capture.budget).toMatchObject({ clampReason: 'fixed_prompt', reassembled: true });
+    expect(capture.budget.fixedPromptTokens! + capture.budget.effective).toBe(window);
+    expect(capture.delivery?.issueCodes).toBeUndefined();
   });
 
   it("a fallback hop that serves a later call is sent the memory message too, before the turn's own message", async () => {
