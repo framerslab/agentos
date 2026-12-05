@@ -322,6 +322,9 @@ export class HnswSidecar {
     this._delegate.discard();
     this._delegate = new HnswIndexSidecar();
     await this.init();
+    // What the open loaded is dropped: another instance may have saved since this rewrite's clear, and the index
+    // holds only the vectors this rewrite read.
+    this._delegate.discard();
     if (generation !== undefined) this._delegate.useSnapshotGeneration(generation);
     if (filtered.length === 0) return { vectors: 0 };
     await this._delegate.rebuildFromData(filtered);

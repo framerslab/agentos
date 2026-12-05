@@ -1689,7 +1689,7 @@ export class Memory {
    *
    * It also clears the copy the other mode left, since it holds the vectors and ids of traces as they were then: with
    * `persistHnswInAdapter`, this Brain's index files beside a SQLite store (found through the adapter when the store
-   * was opened on one); without it, after a delete, a snapshot an open with `persistHnswInAdapter` left in the adapter.
+   * was opened on one); without it, a snapshot an open with `persistHnswInAdapter` left in the adapter.
    *
    * @returns How many vectors the index holds afterwards: 0 for a store with no file path, and where `hnswlib-node`
    *   is not installed (no index file is written there).
@@ -1721,7 +1721,8 @@ export class Memory {
    */
   private async _clearSnapshotsNotRewritten(rewritten: boolean): Promise<void> {
     const deletes = this._erasureOwed.deletes;
-    if ((!this._config.persistHnswInAdapter || !rewritten) && deletes > this._erasureOwed.snapshotErased) {
+    // Cleared on every rebuild, not only after this open's deletes: a retry after a reopen has no delete to count.
+    if (!this._config.persistHnswInAdapter || !rewritten) {
       await (await this._sqlHnswStorage()).clearIfPresent();
       this._erasureOwed.snapshotErased = deletes;
     }
@@ -1749,19 +1750,16 @@ export class Memory {
 
   /**
    * The file a SQLite adapter keeps the store in, read from the database itself (`PRAGMA database_list`), for a store
-   * opened on an adapter rather than a path. Undefined for PostgreSQL, an in-memory database, and an adapter that
-   * cannot say.
+   * opened on an adapter rather than a path. Undefined for PostgreSQL and for a database with no file (in memory).
+   *
+   * @throws When the lookup fails, so the cleanup that needed the file stays owed.
    */
   private async _adapterDatabaseFile(): Promise<string | undefined> {
     const adapter = this._brain.adapter;
     if (String(adapter.kind).includes('postgres')) return undefined;
-    try {
-      const rows = await adapter.all<{ name: string; file: string | null }>('PRAGMA database_list');
-      const file = rows.find((row) => row.name === 'main')?.file;
-      return typeof file === 'string' && file !== '' ? file : undefined;
-    } catch {
-      return undefined;
-    }
+    const rows = await adapter.all<{ name: string; file: string | null }>('PRAGMA database_list');
+    const file = rows.find((row) => row.name === 'main')?.file;
+    return typeof file === 'string' && file !== '' ? file : undefined;
   }
 
   private async _sqlHnswStorage() {
@@ -3794,7 +3792,17 @@ export class Memory {
           );
           const count = countRow?.c ?? 0;
 
-          if (!sidecar.isActive && count >= 1000) {
+          if (sidecar.needsRebuild) {
+            // The snapshot or its generation could not be read when the store opened, and no save is accepted
+            // until a rewrite reads the generation before the vectors, this row among them. While the adapter
+            // still fails, the rewrite stays owed and the next trace tries it again.
+            try {
+              await sidecar.rewrite(() => this._ownEmbeddedTraces());
+            } catch (error) {
+              this._erasureOwed.vectorIndex = true;
+              memoryLog.warn('memory.erasure_unfinished', errorFields(error));
+            }
+          } else if (!sidecar.isActive && count >= 1000) {
             // Threshold crossed — rebuild the index from this brain's embeddings.
             await sidecar.rebuildFromData(await this._ownEmbeddedTraces());
           } else {

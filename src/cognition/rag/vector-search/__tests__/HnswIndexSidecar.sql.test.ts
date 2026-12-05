@@ -191,6 +191,22 @@ function failingOnce(adapter: StorageAdapter, fails: (sql: string) => boolean): 
   return { adapter: wrapped, armed: () => pending, arm: () => { pending = true; } };
 }
 
+/** A store opened on `adapter` whose `method` rejects every statement `fails` selects between `start()` and `stop()`. */
+function outageOn(adapter: StorageAdapter, method: 'get' | 'all' | 'run', fails: (sql: string) => boolean) {
+  let down = false;
+  const wrapped = new Proxy(adapter, {
+    get(target, key) {
+      const value: unknown = Reflect.get(target, key, target);
+      if (typeof value !== 'function') return value;
+      if (key !== method) return value.bind(target);
+      return (sql: string, params?: unknown[]) => (down && fails(sql)
+        ? Promise.reject(new Error('Fixture outage.'))
+        : Reflect.apply(value, target, [sql, params]));
+    },
+  });
+  return { adapter: wrapped, start: () => { down = true; }, stop: () => { down = false; } };
+}
+
 /** A rewrite whose first vector read overlaps another instance's erasure reads the vectors again. */
 async function rewriteAfterAnotherErasure(adapter: StorageAdapter): Promise<void> {
   const storage = new SqlHnswIndexStorage(adapter, 'brain', 'rewrite-race');
@@ -453,6 +469,27 @@ it('keys a RAG snapshot by its table, however the prefix is spelled', async () =
       await eraser.shutdown();
     }
     expect(await adapter.all('SELECT label_map FROM agentos_rag_hnsw WHERE label_map IS NOT NULL')).toEqual([]);
+
+    // SQLite folds only ASCII letters, so prefixes that differ in another letter name other tables and keep their keys.
+    const lower = new SqlVectorStore();
+    const lowerConfig: SqlVectorStoreConfig = { ...config, id: 'prefix-lower', tablePrefix: '\u00e4_' };
+    await lower.initialize(lowerConfig);
+    try {
+      await lower.createCollection('shared', 2);
+      await lower.upsert('shared', [{ id: 'doc', embedding: [1, 0], textContent: 'Doc' }]);
+    } finally {
+      await lower.shutdown();
+    }
+    const upper = new SqlVectorStore();
+    const upperConfig: SqlVectorStoreConfig = { ...config, id: 'prefix-upper', tablePrefix: '\u00c4_', persistHnswInAdapter: false };
+    await upper.initialize(upperConfig);
+    try {
+      await upper.createCollection('shared', 2);
+      await upper.deleteCollection('shared');
+    } finally {
+      await upper.shutdown();
+    }
+    expect(await adapter.all('SELECT label_map FROM agentos_rag_hnsw WHERE label_map IS NOT NULL')).toHaveLength(1);
   } finally {
     await adapter.close();
   }
@@ -549,6 +586,247 @@ it('publishes no sidecar from an opening that a shutdown overtook', async () => 
     await rag.shutdown();
     await earlier.close();
     await current.close();
+  }
+});
+
+it('clears an adapter-mode snapshot on a rebuild retried after a reopen', async () => {
+  const adapter = await resolveStorageAdapter({ filePath: ':memory:', priority: ['better-sqlite3'] });
+  const options = {
+    brainId: 'cleanup-retry',
+    selfImprove: false,
+    leaveAdapterOpen: true,
+    embed: async () => [1, 0],
+    embeddings: { provider: 'fixture', dimensions: 2 },
+  } as const;
+  try {
+    const sqlMode = await Memory.createWithAdapter(adapter, { ...options, persistHnswInAdapter: true });
+    let traceId = '';
+    try {
+      traceId = (await sqlMode.remember('A trace the snapshot holds.', { scopeId: 'fixture' })).id;
+      await sqlMode.rebuildVectorIndex();
+    } finally {
+      await sqlMode.close();
+    }
+    const outage = outageOn(adapter, 'run', (sql) => sql.includes('agentos_brain_hnsw'));
+    let fileMode = await Memory.createWithAdapter(outage.adapter, options);
+    try {
+      await fileMode.deleteTraces([traceId]);
+      outage.start();
+      await expect(fileMode.rebuildVectorIndex()).rejects.toThrow('Fixture outage.');
+      outage.stop();
+    } finally {
+      await fileMode.close();
+    }
+    expect(await adapter.all('SELECT label_map FROM agentos_brain_hnsw WHERE label_map IS NOT NULL')).toHaveLength(1);
+    // The reopened store has no delete of its own to count; its rebuild clears the snapshot all the same.
+    fileMode = await Memory.createWithAdapter(adapter, options);
+    try {
+      await fileMode.rebuildVectorIndex();
+      expect(await adapter.all('SELECT index_bytes FROM agentos_brain_hnsw WHERE index_bytes IS NOT NULL')).toEqual([]);
+    } finally {
+      await fileMode.close();
+    }
+  } finally {
+    await adapter.close();
+  }
+});
+
+it('keeps the index file cleanup owed while the SQLite file cannot be looked up', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'agentos-hnsw-lookup-'));
+  const path = join(dir, 'brain.sqlite');
+  const options = {
+    brainId: 'fixture-brain',
+    selfImprove: false,
+    embed: async () => [1, 0],
+    embeddings: { provider: 'fixture', dimensions: 2 },
+  };
+  const indexFiles = async (): Promise<string[]> => (await readdir(dir)).filter((name) => name.endsWith('.hnsw') || name.endsWith('.hnsw.map.json'));
+  try {
+    const fileMode = await Memory.createSqlite(path, { ...options, priority: ['better-sqlite3' as const] });
+    let traceId = '';
+    try {
+      traceId = (await fileMode.remember('A fixture trace.', { scopeId: 'fixture' })).id;
+      await fileMode.rebuildVectorIndex();
+    } finally {
+      await fileMode.close();
+    }
+    const adapter = await resolveStorageAdapter({ filePath: path, priority: ['better-sqlite3'] });
+    const outage = outageOn(adapter, 'all', (sql) => sql.includes('database_list'));
+    try {
+      const onAdapter = await Memory.createWithAdapter(outage.adapter, { ...options, leaveAdapterOpen: true, persistHnswInAdapter: true });
+      try {
+        await onAdapter.deleteTraces([traceId]);
+        outage.start();
+        await expect(onAdapter.finishErasure()).rejects.toThrow('Fixture outage.');
+        expect(await indexFiles()).toHaveLength(2);
+        outage.stop();
+        expect((await onAdapter.finishErasure()).vectorIndex).toBe('rewritten');
+        expect(await indexFiles()).toEqual([]);
+      } finally {
+        await onAdapter.close();
+      }
+    } finally {
+      await adapter.close();
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+it('rewrites an index from the vectors it read alone, whatever another instance saved after its clear', async () => {
+  const adapter = await resolveStorageAdapter({ filePath: ':memory:', priority: ['better-sqlite3'] });
+  try {
+    const storage = new SqlHnswIndexStorage(adapter, 'brain', 'empty-rewrite');
+    const wrapped = new HnswSidecar({ snapshotStorage: storage, dimensions: 2 });
+    await wrapped.init();
+    const clearFrom = storage.clearFrom.bind(storage);
+    vi.spyOn(storage, 'clearFrom').mockImplementation(async (expected) => {
+      const opened = await clearFrom(expected);
+      // Another instance saves its own vectors under the generation this clear opened.
+      if (opened !== null) {
+        await storage.write(opened, {
+          bytes: Buffer.from(JSON.stringify([[0, [1, 0]]])),
+          labelMap: JSON.stringify({ nextLabel: 1, capacity: 1001, dimensions: 2, entries: [[0, 'other']] }),
+        });
+      }
+      return opened;
+    });
+    expect(await wrapped.rewrite([])).toEqual({ vectors: 0 });
+    expect(wrapped.size).toBe(0);
+    expect(wrapped.query([1, 0], 1)).toEqual([]);
+    await wrapped.destroy();
+  } finally {
+    await adapter.close();
+  }
+});
+
+it('saves a Brain index once a trace is remembered after an outage that outlasted the open', async () => {
+  const adapter = await resolveStorageAdapter({ filePath: ':memory:', priority: ['better-sqlite3'] });
+  const options = {
+    brainId: 'long-outage',
+    selfImprove: false,
+    leaveAdapterOpen: true,
+    persistHnswInAdapter: true,
+    embed: async () => [1, 0],
+    embeddings: { provider: 'fixture', dimensions: 2 },
+  } as const;
+  try {
+    let memory = await Memory.createWithAdapter(adapter, options);
+    let traceId = '';
+    try {
+      traceId = (await memory.remember('A trace to index.', { scopeId: 'fixture' })).id;
+      await memory.rebuildVectorIndex();
+    } finally {
+      await memory.close();
+    }
+    const [{ generation: before }] = await adapter.all<{ generation: string }>('SELECT generation FROM agentos_brain_hnsw');
+    // Both the snapshot read and the repair's generation read fail while the store opens.
+    const outage = outageOn(adapter, 'get', (sql) => sql.includes('agentos_brain_hnsw'));
+    outage.start();
+    memory = await Memory.createWithAdapter(outage.adapter, options);
+    try {
+      await memory.waitForScopeChanges('fixture');
+      outage.stop();
+      const later = await memory.remember('A trace after the outage.', { scopeId: 'fixture' });
+      const rows = await adapter.all<{ generation: string; label_map: string | null }>('SELECT generation, label_map FROM agentos_brain_hnsw');
+      expect(rows).toHaveLength(1);
+      expect(rows[0].generation).not.toBe(before);
+      expect(rows[0].label_map).toContain(traceId);
+      expect(rows[0].label_map).toContain(later.id);
+    } finally {
+      await memory.close();
+    }
+  } finally {
+    await adapter.close();
+  }
+});
+
+it('starts no upsert step that was queued before a shutdown', async () => {
+  const earlier = await resolveStorageAdapter({ filePath: ':memory:', priority: ['better-sqlite3'] });
+  const current = await resolveStorageAdapter({ filePath: ':memory:', priority: ['better-sqlite3'] });
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  let started!: () => void;
+  const firstRebuild = new Promise<void>((resolve) => { started = resolve; });
+  let created = 0;
+  class GatedSidecar extends HnswIndexSidecar {
+    private rebuilds = 0;
+    constructor() {
+      super();
+      created += 1;
+    }
+    override async rebuildFromData(items: Array<{ id: string; embedding: number[] }>): Promise<void> {
+      this.rebuilds += 1;
+      if (created === 1 && this.rebuilds === 1) {
+        started();
+        await gate;
+      }
+      await super.rebuildFromData(items);
+    }
+  }
+  const config = (adapter: StorageAdapter): SqlVectorStoreConfig => ({
+    id: 'queued-steps', type: 'sql', adapter, persistHnswInAdapter: true, hnswThreshold: 1,
+    hnswSidecarFactory: () => new GatedSidecar(),
+  });
+  const rag = new SqlVectorStore();
+  const steps = vi.spyOn(rag as unknown as { onSidecarStep: (...args: unknown[]) => Promise<void> }, 'onSidecarStep');
+  try {
+    await rag.initialize(config(earlier));
+    await rag.createCollection('fixture', 2);
+    const first = rag.upsert('fixture', [{ id: 'first', embedding: [1, 0], textContent: 'First' }]);
+    await firstRebuild;
+    const queued = rag.upsert('fixture', [{ id: 'queued', embedding: [0, 1], textContent: 'Queued' }]);
+    await vi.waitFor(() => expect(steps).toHaveBeenCalledTimes(2));
+    await rag.shutdown();
+    await rag.initialize(config(current));
+    release();
+    await Promise.allSettled([first, queued]);
+    expect(created).toBe(1);
+  } finally {
+    await rag.shutdown();
+    await earlier.close();
+    await current.close();
+  }
+});
+
+it('opens no sidecar while the store shuts down', async () => {
+  const adapter = await resolveStorageAdapter({ filePath: ':memory:', priority: ['better-sqlite3'] });
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  let closing!: () => void;
+  const shutdownReached = new Promise<void>((resolve) => { closing = resolve; });
+  let created = 0;
+  class HeldSidecar extends HnswIndexSidecar {
+    constructor() {
+      super();
+      created += 1;
+    }
+    override async shutdown(): Promise<void> {
+      closing();
+      await gate;
+      await super.shutdown();
+    }
+  }
+  const config: SqlVectorStoreConfig = {
+    id: 'closing', type: 'sql', adapter, persistHnswInAdapter: true, hnswThreshold: 1,
+    hnswSidecarFactory: () => new HeldSidecar(),
+  };
+  const rag = new SqlVectorStore();
+  try {
+    await rag.initialize(config);
+    await rag.createCollection('held', 2);
+    await rag.createCollection('other', 2);
+    await rag.upsert('held', [{ id: 'held', embedding: [1, 0], textContent: 'Held' }]);
+    expect(created).toBe(1);
+    const shutdown = rag.shutdown();
+    await shutdownReached;
+    await rag.query('other', [1, 0], { topK: 1 }).catch(() => undefined);
+    release();
+    await shutdown;
+    expect(created).toBe(1);
+  } finally {
+    await rag.shutdown();
+    await adapter.close();
   }
 });
 

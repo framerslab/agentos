@@ -240,8 +240,10 @@ export class SqlVectorStore implements IVectorStore {
   /** Per-collection HNSW sidecars for accelerated vector search. */
   private sidecars: Map<string, HnswIndexSidecar> = new Map();
   private openingSidecars = new Map<string, Promise<HnswIndexSidecar | null>>();
-  /** Counts shutdowns, so an opening that outlives one publishes nothing into the next initialization. */
+  /** Counts shutdowns, so an opening or upsert step that outlives one changes nothing in the next initialization. */
   private lifetime = 0;
+  /** True while `shutdown()` runs: no sidecar opens then. */
+  private closing = false;
   /** The last sidecar step of each collection's upserts; each step starts once the one before it has settled. */
   private sidecarSteps = new Map<string, Promise<void>>();
 
@@ -620,8 +622,9 @@ export class SqlVectorStore implements IVectorStore {
     // ── HNSW sidecar: add upserted vectors + check threshold ──────────
     // One upsert's sidecar step at a time per collection: a rebuild reads the rows after the step before it settled,
     // so it never replaces an index with rows older than the ones that index was built from.
-    await this.onSidecarStep(collectionName, async () => {
+    await this.onSidecarStep(collectionName, async (lifetime) => {
       const sidecar = await this.getOrCreateSidecar(collection);
+      if (lifetime !== this.lifetime) return;
       if (sidecar?.isAvailable() && upsertedIds.length > 0) {
         const docsWithEmbeddings = documents
           .filter(d => upsertedIds.includes(d.id) && d.embedding?.length > 0)
@@ -1275,13 +1278,20 @@ export class SqlVectorStore implements IVectorStore {
       return;
     }
 
+    this.closing = true;
     this.lifetime++;
     this.openingSidecars.clear();
     this.sidecarSteps.clear();
-    for (const sidecar of this.sidecars.values()) {
-      await sidecar.shutdown();
+    try {
+      for (const sidecar of this.sidecars.values()) {
+        await sidecar.shutdown();
+      }
+    } finally {
+      this.sidecars.clear();
+      // An opening or step that began while the sidecars shut down belongs to no initialization either.
+      this.lifetime++;
+      this.closing = false;
     }
-    this.sidecars.clear();
     this.hnswSidecarClass = undefined;
 
     if (this.ownsAdapter && this.adapter) {
@@ -1364,6 +1374,7 @@ export class SqlVectorStore implements IVectorStore {
    * stay isolated between collections.
    */
   private async getOrCreateSidecar(collection: CollectionMetadata): Promise<HnswIndexSidecar | null> {
+    if (this.closing) return null;
     const opening = this.openingSidecars.get(collection.name);
     if (opening) return opening;
     const pending = this.openSidecar(collection, this.lifetime);
@@ -1375,10 +1386,15 @@ export class SqlVectorStore implements IVectorStore {
     }
   }
 
-  /** Runs `step` once the collection's previous sidecar step has settled. A step that throws rejects only its caller. */
-  private onSidecarStep(collectionName: string, step: () => Promise<void>): Promise<void> {
+  /**
+   * Runs `step` once the collection's previous sidecar step has settled, with the lifetime it was queued in. A step
+   * whose lifetime a shutdown ended does not start, and the step checks it again after each wait. A step that throws
+   * rejects only its caller.
+   */
+  private onSidecarStep(collectionName: string, step: (lifetime: number) => Promise<void>): Promise<void> {
+    const lifetime = this.lifetime;
     const previous = this.sidecarSteps.get(collectionName) ?? Promise.resolve();
-    const current = previous.then(step);
+    const current = previous.then(() => (lifetime === this.lifetime ? step(lifetime) : undefined));
     const settled = current.catch(() => undefined);
     this.sidecarSteps.set(collectionName, settled);
     void settled.then(() => {
@@ -1392,9 +1408,12 @@ export class SqlVectorStore implements IVectorStore {
     if (existing) {
       // An unreadable generation keeps the index, with its unsaved vectors, for the next check; queries search
       // exactly until then. Only a generation another instance's erasure changed discards it.
-      if (!this.config.persistHnswInAdapter || await existing.checkCurrent() !== 'stale') return existing;
+      if (!this.config.persistHnswInAdapter) return existing;
+      const state = await existing.checkCurrent();
+      if (lifetime !== this.lifetime) return null;
+      if (state !== 'stale') return existing;
       existing.discard();
-      this.sidecars.delete(collection.name);
+      if (this.sidecars.get(collection.name) === existing) this.sidecars.delete(collection.name);
     }
 
     const snapshotStorage = this.config.persistHnswInAdapter ? this.snapshotStorage(collection.name) : undefined;
@@ -1435,9 +1454,11 @@ export class SqlVectorStore implements IVectorStore {
   }
 
   private snapshotStorage(collectionName: string): SqlHnswIndexStorage {
-    // The prefix names tables without quotes, so SQLite and PostgreSQL both read it without regard to case: one
-    // physical table has one key, however a store spells its prefix.
-    return new SqlHnswIndexStorage(this.adapter, 'rag', JSON.stringify([this.tablePrefix.toLowerCase(), collectionName]));
+    // The prefix names tables without quotes, and SQLite and PostgreSQL fold the ASCII letters of an unquoted name:
+    // one physical table has one key, however a store spells its prefix, and names other letters keep apart stay
+    // apart.
+    const prefix = this.tablePrefix.replace(/[A-Z]/g, (letter) => letter.toLowerCase());
+    return new SqlHnswIndexStorage(this.adapter, 'rag', JSON.stringify([prefix, collectionName]));
   }
 
   /**
