@@ -13,6 +13,7 @@
 import { EventEmitter } from 'node:events';
 import { inspectPcm16 } from '../../voice-pipeline/audioFormat.js';
 import type { AudioFrame, EncodedAudioChunk, IStreamTransport, ServerTextMessage } from '../../voice-pipeline/types.js';
+import type { WakeWordDetection, WakeWordProvider } from '../../speech/types.js';
 import type { NodeAudioBackend } from './backends.js';
 
 /** Options of {@link NodeAudioDeviceTransport}. */
@@ -28,6 +29,12 @@ export interface NodeAudioDeviceTransportOptions {
    * @defaultValue 200
    */
   leadMs?: number;
+  /**
+   * A wake word: while it is armed (from the start, and after each `armWake()`), the microphone's frames go to the
+   * provider alone, never to the session, until it detects its word; the transport then emits `'wake'` and hands the
+   * session the frames that follow.
+   */
+  wake?: WakeWordProvider;
 }
 
 /** A block of the agent's audio waiting to be written. */
@@ -40,7 +47,8 @@ let nextId = 0;
  *
  * | Event | Payload | When |
  * |---|---|---|
- * | `'audio'` | `AudioFrame` | A frame from the microphone, 16 kHz mono by default. |
+ * | `'audio'` | `AudioFrame` | A frame from the microphone, 16 kHz mono by default; none while a wake word is armed. |
+ * | `'wake'` | `WakeWordDetection` | The armed wake word was heard; frames reach the session from the next one. |
  * | `'control'` | `ServerTextMessage` | A message of the session's for its user (its state, a transcript), for a program to show. |
  * | `'error'` | `Error` | The backend failed. |
  * | `'close'` | none | The transport closed. |
@@ -65,11 +73,27 @@ export class NodeAudioDeviceTransport extends EventEmitter implements IStreamTra
   private clearing = false;
   private capturedSamples = 0;
   private readonly idle = new Set<() => void>();
+  private readonly wake?: WakeWordProvider;
+  private armed: boolean;
+  /** The wake word's detections, one at a time, in the order the frames came. */
+  private detecting: Promise<void> = Promise.resolve();
 
   constructor(private readonly backend: NodeAudioBackend, options: NodeAudioDeviceTransportOptions = {}) {
     super();
     this.sampleRate = options.sampleRate ?? 16_000;
     this.leadMs = Math.max(20, options.leadMs ?? 200);
+    this.wake = options.wake;
+    this.armed = options.wake !== undefined;
+  }
+
+  /** Whether the wake word is armed: the session hears nothing until it is detected. */
+  get wakeArmed(): boolean { return this.armed; }
+
+  /** Arms the wake word again: the session hears nothing until it is next detected. A transport without one ignores it. */
+  armWake(): void {
+    if (!this.wake || this.armed) return;
+    this.wake.reset?.();
+    this.armed = true;
   }
 
   /** Where the transport is: opening, open, closing or closed. */
@@ -130,7 +154,7 @@ export class NodeAudioDeviceTransport extends EventEmitter implements IStreamTra
     this.current = 'closing';
     this.queue.length = 0;
     if (this.pumpTimer) clearTimeout(this.pumpTimer);
-    this.wake();
+    this.wakeWaits();
     void this.backend.release().catch((error: unknown) => this.fail(error)).finally(() => {
       this.current = 'closed';
       this.emit('close');
@@ -149,7 +173,7 @@ export class NodeAudioDeviceTransport extends EventEmitter implements IStreamTra
     this.writtenEnd = 0;
     try { await this.backend.stopPlayback(); } catch (error) { this.fail(error); }
     this.clearing = false;
-    this.wake();
+    this.wakeWaits();
     // A chunk of the next reply that came while the speaker stopped is written now.
     this.pump();
   }
@@ -183,7 +207,7 @@ export class NodeAudioDeviceTransport extends EventEmitter implements IStreamTra
         this.fail(error);
       } finally {
         this.writing = false;
-        if (this.queue.length === 0 || this.paused) this.wake();
+        if (this.queue.length === 0 || this.paused) this.wakeWaits();
       }
     })();
   }
@@ -194,11 +218,22 @@ export class NodeAudioDeviceTransport extends EventEmitter implements IStreamTra
     const samples = Float32Array.from(pcm, (s) => s / 0x8000);
     const frame: AudioFrame = { samples, sampleRate: this.sampleRate, timestamp: (this.capturedSamples * 1000) / this.sampleRate };
     this.capturedSamples += pcm.length;
-    this.emit('audio', frame);
+    if (!this.armed || !this.wake) { this.emit('audio', frame); return; }
+    const wake = this.wake;
+    // Frames are listened to one at a time, so a slow detection never lets a later frame through ahead of it.
+    this.detecting = this.detecting.then(async () => {
+      if (!this.armed) { if (this.current === 'open') this.emit('audio', frame); return; }
+      let detection: WakeWordDetection | null;
+      try { detection = await wake.detect(samples, this.sampleRate); } catch (error) { this.fail(error); return; }
+      if (detection && this.armed && this.current === 'open') {
+        this.armed = false;
+        this.emit('wake', detection);
+      }
+    });
   }
 
   /** Lets every playout wait look again. */
-  private wake(): void {
+  private wakeWaits(): void {
     for (const resolve of [...this.idle]) resolve();
   }
 

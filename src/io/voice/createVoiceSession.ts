@@ -116,7 +116,7 @@ async function openTransport(config: VoiceTransportConfig, options: VoiceSession
     case 'device': {
       const { NodeAudioDeviceTransport, loadNodeAudioBackend } = await import('./node/index.js');
       const backend = await loadNodeAudioBackend(config.backend, options.importer);
-      const transport = new NodeAudioDeviceTransport(backend, { leadMs: config.leadMs });
+      const transport = new NodeAudioDeviceTransport(backend, { leadMs: config.leadMs, wake: config.wake });
       try {
         await transport.open();
         return transport;
@@ -283,7 +283,7 @@ async function startVoiceSession(config: VoiceSessionConfig, replayCarrier?: () 
     replayCarrier?.();
     const session = await opening;
     if (session.state === 'closed') throw new Error('Voice transport closed during startup');
-    return Object.assign(session, {
+    const voiceSession: VoiceSession = Object.assign(session, {
       say: (text: string, options?: { allowInterruptions?: boolean }) => pipeline.say(text, options),
       interrupt: () => pipeline.interrupt(),
       commitUserTurn: () => { if (session.state === 'listening') endpoint.commit(); },
@@ -295,6 +295,15 @@ async function startVoiceSession(config: VoiceSessionConfig, replayCarrier?: () 
         pipeline.setAudioEnabled(true);
       },
     });
+    if (config.transport.kind === 'device' && config.transport.wake) {
+      // The wake word opens a turn; once the reply to it has played, the transport waits for the word again.
+      const device = transport as IStreamTransport & { armWake(): void };
+      device.on('wake', () => voiceSession.startUserTurn());
+      voiceSession.on('agent_state_changed', ({ oldState, newState }) => {
+        if (oldState === 'speaking' && newState === 'listening') device.armWake();
+      });
+    }
+    return voiceSession;
   } catch (error) {
     if (transport.state !== 'closed' && transport.state !== 'closing') await transport.close();
     throw error;
