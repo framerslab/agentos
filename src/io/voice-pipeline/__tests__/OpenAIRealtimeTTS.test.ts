@@ -19,6 +19,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { EventEmitter } from 'node:events';
 import type { IncomingMessage } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { checkedWebSocket, localEgressPolicy } from '../../../safety/egress/CheckedEgress.js';
 import {
   OpenAIRealtimeTTS,
   type OpenAIRealtimeReplyTranscript,
@@ -423,6 +424,18 @@ describe('OpenAIRealtimeTTS against a local Realtime server', () => {
   });
 
   describe('protocol', () => {
+    it('opens the Realtime session through an injected checked socket', async () => {
+      const socketFactory = vi.fn((url: string) => checkedWebSocket({ url, policy: localEgressPolicy(),
+        headers: { authorization: 'Bearer test-key' } }));
+      tts = new OpenAIRealtimeTTS({ apiKey: 'unused-fixture', baseUrl: server.url, socketFactory });
+      const session = await tts.startSession();
+      try {
+        expect(socketFactory).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('/v1/realtime?'));
+        expect(server.requests[0]?.headers.authorization).toBe('Bearer test-key');
+        expect(server.frames[0]?.type).toBe('session.update');
+      } finally { session.close(); }
+    });
+
     it('opens the current Realtime interface with the current model', async () => {
       await start();
 

@@ -36,6 +36,7 @@ export const InitiatingPrincipalSchema = z.strictObject({
 /** Attempt quantities use the same component names as the credit ledger, without importing it. */
 export const AttemptQuantitiesSchema = z.strictObject({
   input_token: count, output_token: count, reasoning_token: count, cached_input_token: count, request: count,
+  recognition_audio_ms: count.optional(), synthesis_accepted_character: count.optional(),
 });
 /** Explicit aggregate and per-attempt ceilings, with no default allowance. */
 export const ModelAttemptLimitsSchema = z.strictObject({ maxAttempts: positive, perAttempt: AttemptQuantitiesSchema });
