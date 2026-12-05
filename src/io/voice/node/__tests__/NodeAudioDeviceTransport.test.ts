@@ -186,6 +186,21 @@ describe('NodeAudioDeviceTransport', () => {
     transport.close();
   });
 
+  it("does not hand a cut reply's failed write to the next reply's playout wait", async () => {
+    const f = fakeBackend();
+    f.backend.play.mockRejectedValueOnce(new Error('speaker gone'));
+    const transport = new NodeAudioDeviceTransport(f.backend);
+    await transport.open();
+    transport.on('error', () => {});
+    await transport.sendAudio(second());
+    await vi.waitFor(() => expect(f.backend.play).toHaveBeenCalledOnce());
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await transport.sendControl({ type: 'barge_in', action: { type: 'cancel' } });
+    await transport.sendAudio({ ...second(), audio: Buffer.alloc(4_800), durationMs: 100 });
+    await expect(transport.waitForPlayout()).resolves.toBeUndefined();
+    transport.close();
+  });
+
   it('does not throw a backend failure before anything listens for it', async () => {
     const f = fakeBackend();
     const transport = new NodeAudioDeviceTransport(f.backend);
