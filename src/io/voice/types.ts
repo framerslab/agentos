@@ -4,6 +4,7 @@ import type { TelephonyStreamTransportConfig } from '../channels/telephony/Telep
 import type { LiveKitRoomLike } from '../hearing/LiveKitRoomAudioSource.js';
 import type { ModuleImporter } from '../voice-pipeline/providerLoader.js';
 import type { NodeAudioBackend } from './node/backends.js';
+import type { WakeWordProvider } from '../speech/types.js';
 import type { WebRTCStreamTransportConfig, RTCPeerConnectionLike } from '../voice-pipeline/WebRTCStreamTransport.js';
 import type { WebSocketLike, WebSocketStreamTransportConfig } from '../voice-pipeline/WebSocketStreamTransport.js';
 import type { IStreamTransport, IVoicePipelineAgentSession, VoicePipelineSession } from '../voice-pipeline/types.js';
@@ -21,7 +22,12 @@ export type VoiceTransportConfig =
    * The machine's own microphone and speaker, in Node (`@framers/agentos/io/voice/node`): the default backend, PvRecorder
    * with PvSpeaker (optional peers, loaded only for this kind), or a `NodeAudioBackend` of the program's own.
    */
-  | { kind: 'device'; backend?: 'pvrecorder' | NodeAudioBackend; leadMs?: number };
+  | { kind: 'device'; backend?: 'pvrecorder' | NodeAudioBackend; leadMs?: number;
+      /**
+       * A wake word: the session hears nothing until it is detected, which opens a user turn (`startUserTurn()`); once
+       * the agent's reply has played, it waits for the word again.
+       */
+      wake?: WakeWordProvider };
 
 /** How speech becomes a turn and how it can interrupt playback. */
 export interface VoiceTurnHandling {
