@@ -67,8 +67,8 @@ export class NodeAudioDeviceTransport extends EventEmitter implements IStreamTra
   private epoch = 0;
   /** The backend write in flight, which a cancel waits for before it stops the speaker. */
   private inflight: Promise<void> | undefined;
-  /** While a cancel stops the speaker, nothing is written: a chunk of the next reply waits for the stop. */
-  private clearing = false;
+  /** Cancels still stopping the speaker; while any is, nothing is written: a chunk of the next reply waits for the stops. */
+  private clearing = 0;
   private capturedSamples = 0;
   /** When the microphone started, as a Unix epoch millisecond time: frame times are counted from it. */
   private captureOrigin = 0;
@@ -110,6 +110,7 @@ export class NodeAudioDeviceTransport extends EventEmitter implements IStreamTra
     // Backpressure: while more than maxQueuedMs waits unwritten, the caller waits for the speaker to take some.
     while (this.current === 'open' && this.queuedMs() > this.maxQueuedMs) {
       await new Promise<void>((resolve) => { this.idle.add(resolve); });
+      // wake() lets each waiter go once and forgets it, so a finished wait holds nothing.
     }
   }
 
@@ -157,8 +158,11 @@ export class NodeAudioDeviceTransport extends EventEmitter implements IStreamTra
     this.current = 'closing';
     this.queue.length = 0;
     if (this.pumpTimer) clearTimeout(this.pumpTimer);
+    this.epoch += 1;
     this.wake();
-    void this.backend.release().catch((error: unknown) => this.fail(error)).finally(() => {
+    // A write in flight lands first, so the release frees whatever it opened.
+    const inflight = this.inflight?.catch(() => {}) ?? Promise.resolve();
+    void inflight.then(() => this.backend.release()).catch((error: unknown) => this.fail(error)).finally(() => {
       this.current = 'closed';
       this.emit('close');
     });
@@ -169,7 +173,7 @@ export class NodeAudioDeviceTransport extends EventEmitter implements IStreamTra
     this.epoch += 1;
     // A failure of the cut reply is not the next reply's.
     this.playoutError = undefined;
-    this.clearing = true;
+    this.clearing += 1;
     this.queue.length = 0;
     this.paused = false;
     if (this.pumpTimer) { clearTimeout(this.pumpTimer); this.pumpTimer = undefined; }
@@ -177,15 +181,15 @@ export class NodeAudioDeviceTransport extends EventEmitter implements IStreamTra
     await this.inflight?.catch(() => {});
     this.writtenEnd = 0;
     try { await this.backend.stopPlayback(); } catch (error) { this.fail(error); }
-    this.clearing = false;
+    this.clearing -= 1;
     this.wake();
-    // A chunk of the next reply that came while the speaker stopped is written now.
-    this.pump();
+    // A chunk of the next reply that came while the speaker stopped is written once every stop has finished.
+    if (this.clearing === 0) this.pump();
   }
 
   /** Writes queued audio up to `leadMs` ahead of the speaker, then comes back when there is room for more. */
   private pump(): void {
-    if (this.writing || this.clearing || this.current !== 'open') return;
+    if (this.writing || this.clearing > 0 || this.current !== 'open') return;
     if (this.pumpTimer) { clearTimeout(this.pumpTimer); this.pumpTimer = undefined; }
     this.writing = true;
     const epoch = this.epoch;
@@ -209,10 +213,13 @@ export class NodeAudioDeviceTransport extends EventEmitter implements IStreamTra
           this.writtenEnd = Math.max(this.writtenEnd, Date.now()) + (piece.length * 1000) / head.sampleRate;
         }
       } catch (error) {
-        // A failed write loses the rest of the reply: the queue is dropped and the playout wait is told.
-        this.queue.length = 0;
-        this.playoutError = new Error('NodeAudioDeviceTransport: a write to the speaker failed');
-        this.fail(error);
+        // A write of a reply a cancel has already cut is nobody's failure: the next reply's queue and wait stay as they are.
+        if (epoch === this.epoch) {
+          // A failed write loses the rest of the reply: the queue is dropped and the playout wait is told.
+          this.queue.length = 0;
+          this.playoutError = new Error('NodeAudioDeviceTransport: a write to the speaker failed');
+          this.fail(error);
+        }
       } finally {
         this.writing = false;
         this.wake();
@@ -229,9 +236,11 @@ export class NodeAudioDeviceTransport extends EventEmitter implements IStreamTra
     this.emit('audio', frame);
   }
 
-  /** Lets every playout wait look again. */
+  /** Lets every waiter look again, once: each is forgotten as it is let go. */
   private wake(): void {
-    for (const resolve of [...this.idle]) resolve();
+    const waiters = [...this.idle];
+    this.idle.clear();
+    for (const resolve of waiters) resolve();
   }
 
   /** Reports a backend failure, with no audio or text in it, to whoever listens; with no listener yet it is not thrown. */

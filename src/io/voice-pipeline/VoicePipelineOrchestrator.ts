@@ -856,6 +856,8 @@ export class VoicePipelineOrchestrator extends EventEmitter {
    * `AgentSessionVoiceAdapter` refuses a request while another is active.
    */
   private agentRequest: Promise<void> = Promise.resolve();
+  /** Agent requests whose streams have not yet unwound; a spoken turn waits, bounded, while one is still open. */
+  private openAgentRequests = 0;
   private publicSession?: VoicePipelineSession;
   private opening = false;
   private audioEnabled = true;
@@ -1968,6 +1970,12 @@ export class VoicePipelineOrchestrator extends EventEmitter {
     this._watchSend(() => transport.sendControl({ type: 'agent_thinking' }));
     this.supervise(async () => {
       if (this.current === 'closed') return;
+      // A cut reply whose stream has not unwound may still hold the agent, which answers one request at a time: the turn
+      // waits for it, bounded as a typed text waits (TEXT_TURN_UNWIND_MS).
+      if (this.openAgentRequests > 0) {
+        await this._unwound(this.agentRequest);
+        if ((this.current as PipelineState) !== 'processing') return;
+      }
       // The agent holds the floor from the moment the user's turn completes, before its reply has a word: the
       // detector drops a backchannel such as "uh huh" until the reply ends or a barge-in cuts it.
       inPart('endpoint', () => endpoint.setAgentContext?.({ speaking: true }));
@@ -1983,8 +1991,9 @@ export class VoicePipelineOrchestrator extends EventEmitter {
       // The agent's request is under way until the loop ends: leaving it, by its end, a break or a throw, unwinds the
       // agent's stream.
       let requestEnded!: () => void;
+      this.openAgentRequests += 1;
       this.agentRequest = new Promise<void>((resolve) => {
-        requestEnded = resolve;
+        requestEnded = () => { this.openAgentRequests -= 1; resolve(); };
       });
       try {
         for await (const token of fromPart('agent', tokens)) {
