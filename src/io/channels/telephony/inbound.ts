@@ -16,13 +16,17 @@ export type InboundPolicyDecision = Omit<InboundDecision, 'callId' | 'answerXml'
 /** rtc-node's `ParticipantKind.SIP`: a phone caller LiveKit SIP brought into the room. */
 const PARTICIPANT_KIND_SIP = 3;
 
+/** Calling codes whose national numbers keep their leading 0 in E.164 (ITU-T E.164 assignments: Italy, San Marino, Vatican City). */
+const KEEPS_LEADING_ZERO = new Set(['39', '378', '379']);
+
 /** The LiveKit participant attribute that holds a SIP caller's number. */
 const SIP_PHONE_NUMBER_ATTRIBUTE = 'sip.phoneNumber';
 
 /**
  * A phone number in E.164 (`+15550000001`), or `null` when the text is not one. Spaces, dots, dashes and parentheses
  * are dropped, a `tel:` prefix and an international `00` prefix are read, and a number without a country code takes
- * `defaultCallingCode` when one is given. Carrier text such as `anonymous` or `client:name` is `null`.
+ * `defaultCallingCode` when one is given, its trunk prefix 0 dropped (kept for Italy, San Marino and Vatican City,
+ * whose numbers keep it). Carrier text such as `anonymous` or `client:name` is `null`.
  *
  * @param raw - The number as written.
  * @param defaultCallingCode - The country calling code (`1`, `44`) for a number written without one.
@@ -34,7 +38,8 @@ export function normalizePhoneNumber(raw: string, defaultCallingCode?: string): 
   if (!text.startsWith('+')) {
     const code = defaultCallingCode?.replace(/^\+/, '');
     if (!code || !/^[1-9]\d{0,2}$/.test(code) || !/^\d+$/.test(text)) return null;
-    text = `+${code}${text.replace(/^0+/, '')}`;
+    // A national trunk prefix 0 is dropped, except where the 0 belongs to the number (Italy, San Marino, Vatican City).
+    text = `+${code}${KEEPS_LEADING_ZERO.has(code) ? text : text.replace(/^0+/, '')}`;
   }
   return /^\+[1-9]\d{1,14}$/.test(text) ? text : null;
 }
