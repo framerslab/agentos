@@ -29,6 +29,11 @@ export interface ProviderScript {
    * agent() without `runtime: 'gmi'` streams only for `stream()`.
    */
   seen: Array<{ modelId: string; messages: ChatMessage[]; options: Record<string, unknown>; streamed: boolean }>;
+  /**
+   * Runs as each streamed model call arrives, once it is recorded in `seen`: a test samples another script's state
+   * at that moment (the embedding key's `embedCalls`, which a count read at the turn's end cannot place).
+   */
+  onModelCall?: () => void;
   /** How many embedding requests reached the provider. */
   embedCalls: number;
   /**
@@ -247,6 +252,7 @@ export function stubProviderClass(providerId: string) {
     async *generateCompletionStream(modelId: string, messages: ChatMessage[], options: Record<string, unknown>) {
       const s = this.script!;
       s.seen.push({ modelId, messages: JSON.parse(JSON.stringify(messages)), options, streamed: true });
+      s.onModelCall?.();
       const next = s.replies.shift();
       if (!next) throw new Error(`${providerId}: unexpected model call`);
       const signal = options.abortSignal as AbortSignal | undefined;
