@@ -41,6 +41,7 @@ The generalized subprocess bridge lives at `src/safety/sandbox/subprocess/`:
 
 The CLI bridges escape markup characters in message bodies and attributes, including recalled context and tool output. The GMI budget accounts for conversation markup and the tool and response-format instructions that the provider serializes. The Gemini CLI tool reservation uses the rendered tool XML and tool-choice text.
 PromptEngine charges a history message for its serialized CLI text. When it drops an earlier message, it releases the cost of that message's text, tags and escaping.
+PromptEngine counts the user's input, the host's note, the memory block and other retrieved context as escaped text too. The GMI renders a memory block again at a smaller budget when its escaped text is more than the fixed parts leave of the model's context.
 
 ## Terms of Service Compliance
 

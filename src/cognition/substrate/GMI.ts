@@ -56,7 +56,7 @@ import { IRetrievalAugmentor, RagRetrievalOptions, RagDocumentInput, RagIngestio
 import { ChatMessage, IProvider, MessageContentPart, ModelCompletionOptions, ModelCompletionResponse, ModelUsage, ThinkingBlock } from '../../core/llm/providers/IProvider';
 import { resolveCacheCapabilities } from '../../core/llm/providers/model-cache-capabilities';
 import { customModelParamsAsSent } from '../../core/llm/providers/openrouter-only-params';
-import { cliConversationOverheadTokensOf, cliToolPromptOf, cliUserMessageTextOf, isCliTextProvider } from '../../core/llm/providers/cliRequestText';
+import { cliConversationOverheadTokensOf, cliToolPromptOf, cliUserMessageTextOf, escapeCliText, isCliTextProvider } from '../../core/llm/providers/cliRequestText';
 import type { ZodType } from 'zod';
 import type { CompletionAttempt, CompletionOutcome, CompletionResolution, CompletionRoute } from '../../api/runtime/completionGateway.js';
 import { checkStructuredReply, resolveStructuredReply, STRUCTURED_REPLY_REFUSED_ISSUE, structuredRepairMessage, StructuredReplyConfigError, type StructuredReplyOutput } from '../../api/runtime/structuredReply.js';
@@ -2814,7 +2814,7 @@ export class GMI implements IGMI {
               promptExecContext,
               hopReservedTokens,
             );
-            const hopBudget = effectiveRecallBudget({
+            let hopBudget = effectiveRecallBudget({
               totalTokens: this.memoryBridge.budgetTokens(),
               contextTokens: modelTargetInfo.optimalContextTokens || modelTargetInfo.maxContextTokens,
               otherContextTokens: ragTokens + longTermMemoryTokens,
@@ -2823,6 +2823,21 @@ export class GMI implements IGMI {
             // A turn recalls once: a later call never asks a manager to assemble again. Where its budget is smaller than
             // the first rendering, a manager that renders from what it kept does so, and any other sends no block.
             hopMemoryContext = await this.memoryBridge.contextForHop(assembledMemoryContext, hopBudget, hop, { assembleAgain: !isLaterCall });
+            // A CLI provider sends the block's text escaped (`&amp;`, `&lt;`, `&gt;`), which the block's rate does not
+            // know: a block whose text as sent is more than the fixed parts leave of the model's context is rendered
+            // again, from the same first rendering, at the budget that scales it to fit (at most three times).
+            const blockSentEscaped = modelTargetInfo.requestWrittenByProvider === true && isCliTextProvider(modelTargetInfo.providerId);
+            const contextTokens = modelTargetInfo.optimalContextTokens || modelTargetInfo.maxContextTokens;
+            if (blockSentEscaped && fixedParts && !hopBudget.invalid && typeof this.promptEngine.estimateTokenCount === 'function') {
+              const room = Math.max(0, contextTokens - fixedParts.fixedPromptTokens);
+              for (let attempt = 0; attempt < 3 && hopMemoryContext?.contextText; attempt += 1) {
+                const sentTokens = await this.promptEngine.estimateTokenCount(escapeCliText(hopMemoryContext.contextText), modelTargetInfo.modelId);
+                if (!(sentTokens > room)) break;
+                const effective = Math.max(0, Math.floor((Math.min(hopBudget.effective, hopMemoryContext.tokensUsed) * room) / sentTokens));
+                hopBudget = { ...hopBudget, effective, clampReason: effective === 0 ? 'zero_remaining' : 'fixed_prompt' };
+                hopMemoryContext = await this.memoryBridge.contextForHop(assembledMemoryContext, hopBudget, hop, { assembleAgain: !isLaterCall });
+              }
+            }
             // No rendering at all is a render that failed; a block left out for the budget is a rendering with no text.
             hopCapture = hopMemoryContext
               ? hopMemoryContext.capture

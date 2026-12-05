@@ -303,6 +303,30 @@ describe('PromptEngine memoryContextText', () => {
     expect(text.indexOf(RAG_SHORT)).toBeLessThan(text.indexOf('When does the ferry leave?'));
   });
 
+  it('on a CLI provider that writes its own request, counts the note, the memory block and the other context as the provider escapes them', async () => {
+    // A host gateway that writes the request for the same provider sends the text as it is.
+    const cli: ModelTargetInfo = { ...baseModelInfo, modelId: 'gemini-3.5-flash', providerId: 'gemini-cli', requestWrittenByProvider: true };
+    const asGiven: ModelTargetInfo = { ...cli, requestWrittenByProvider: false };
+    // 400 ampersands: `&amp;` is four characters more each, 400 tokens at four characters a token.
+    const codes = '&'.repeat(400);
+    const note = `Harbor office codes: ${codes}`;
+    const block = `## Relevant Memories\n- Gate codes ${codes}`;
+    const rag = `Timetable codes: ${codes}`;
+    const fixedOf = (model: ModelTargetInfo) => engine.estimateFixedPromptTokens({ ...base, applicationNote: note } as never, model, baseExecutionContext);
+    expect((await fixedOf(cli)) - (await fixedOf(asGiven))).toBe(400);
+
+    const parts = {
+      ...base,
+      memoryContextText: block,
+      assembledMemoryContext: { ...assembledMemoryContext, contextText: block, tokensUsed: Math.ceil(block.length / 4) },
+      retrievedContext: rag,
+    };
+    const sent = contextTokens(await build(parts, cli));
+    const given = contextTokens(await build(parts, asGiven));
+    expect(sent.memory - given.memory).toBe(400);
+    expect(sent.otherBefore - given.otherBefore).toBe(400);
+  });
+
   it('does not serve a prompt cached for another memory text', async () => {
     await build({ ...base, memoryContextText: 'The user prefers tea.' }, baseModelInfo);
     const second = await build({ ...base, memoryContextText: 'The user prefers coffee.' }, baseModelInfo);

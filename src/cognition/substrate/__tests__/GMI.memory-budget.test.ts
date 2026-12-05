@@ -61,8 +61,11 @@ const FERRY = Array.from(
   (_, i) => `Island ferry note ${i}: the island ferry leaves pier ${i + 3} at ${6 + i}:15, and the ticket desk beside that pier opens forty minutes before each crossing.`,
 );
 
-/** A memory holding the ferry notes, its block set to 1,600 tokens (or `totalTokens`) with the retrieval and rerank it runs beside. */
-async function ferryMemory(totalTokens = 1600): Promise<AgentCognitiveMemory> {
+/**
+ * A memory holding the ferry notes (or `notes`), its block set to 1,600 tokens (or `totalTokens`) with the retrieval and
+ * rerank it runs beside.
+ */
+async function ferryMemory(totalTokens = 1600, notes: readonly string[] = FERRY): Promise<AgentCognitiveMemory> {
   const persona = {
     id: 'memo', name: 'Memo', description: 'd', version: '1.0.0', baseSystemPrompt: 'x',
     personalityTraits: { conscientiousness: 0.9, openness: 0.2, emotionality: 0.2 },
@@ -72,7 +75,7 @@ async function ferryMemory(totalTokens = 1600): Promise<AgentCognitiveMemory> {
     memory: { recall: { retrieval: 'dense', rerank: 'none', budget: { totalTokens } } },
     embeddingManager: makeEmbedder() as never,
   });
-  for (const note of FERRY) await mem.manager.encode(note, neutral, 'neutral', { type: 'episodic' });
+  for (const note of notes) await mem.manager.encode(note, neutral, 'neutral', { type: 'episodic' });
   return mem;
 }
 
@@ -1133,5 +1136,48 @@ describe('GMI request on a provider that sends the request as CLI text', () => {
       (await tight.promptEngine.estimateTokenCount(systemSent, 'scripted-model')) +
       (await tight.promptEngine.estimateTokenCount(conversationPrompt, 'scripted-model'));
     expect(sentTokens, 'the request as the provider sends it').toBeLessThanOrEqual(8_000);
+  });
+
+  it("renders a later call's block again when its escaped text is more than the fixed parts leave, so the request fits as sent", async () => {
+    // Each note carries 40 ampersands: the provider sends each as `&amp;`, four characters more than the block counts.
+    const notes = FERRY.map((note) => `${note} Gate codes: ${'& '.repeat(40)}`);
+    const run = async (memory: AgentCognitiveMemory, toolTokens: number) => {
+      const scripted = scriptedProvider([toolCallReply([lookupCall('c1')]), textReply('Pier 3.')], 'gemini-cli');
+      const { gmi, promptEngine } = await createScriptedGmi({
+        provider: scripted.provider,
+        toolResults: { c1: lookupResult('c1', toolTokens) },
+        config: { cognitiveMemory: memory.manager.forSession(), llmProviderManager: smallWindowManager(scripted.provider, 8_000) },
+      });
+      const { output } = await runTurn(gmi, textTurn('t1', PIER_QUESTION));
+      return { ...scripted, output, promptEngine };
+    };
+    const probeMem = await ferryMemory(1600, notes);
+    let probeFixed = 0;
+    let blockTokens = 0;
+    try {
+      const probe = await run(probeMem, 100);
+      const capture = probe.output.memoryRecall as MemoryRecallCapture;
+      probeFixed = capture.budget.fixedPromptTokens!;
+      blockTokens = capture.tokensUsed;
+    } finally {
+      await probeMem.close();
+    }
+    expect(blockTokens).toBeGreaterThan(100);
+
+    // A tool result that leaves the later call 10 tokens beside the block by its unescaped count.
+    mem = await ferryMemory(1600, notes);
+    const tight = await run(mem, 100 + (8_000 - blockTokens - 10 - probeFixed));
+    expect(tight.received).toHaveLength(2);
+    const later = tight.received[1];
+    expect(memoryMessageOf(later)?.content).toEqual(expect.stringContaining('Gate codes: &'));
+    const tools = tight.options[1].tools as unknown[];
+    const { systemPrompt, conversationPrompt } = cliMessagesTextOf(later);
+    expect(conversationPrompt).toContain('Gate codes: &amp; &amp;');
+    const systemSent = `${systemPrompt}${cliToolPromptOf('gemini-cli', tools, tight.options[1].toolChoice)}`;
+    const sentTokens =
+      (await tight.promptEngine.estimateTokenCount(systemSent, 'scripted-model')) +
+      (await tight.promptEngine.estimateTokenCount(conversationPrompt, 'scripted-model'));
+    expect(sentTokens, 'the request as the provider sends it').toBeLessThanOrEqual(8_000);
+    expect((tight.output.memoryRecall as MemoryRecallCapture).tokensUsed).toBeLessThan(blockTokens);
   });
 });
