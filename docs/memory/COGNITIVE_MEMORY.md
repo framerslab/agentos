@@ -67,8 +67,8 @@ Each model below has a one-to-one analogue in the source. The point of the table
 User message arrives
   1. assembleForPrompt — retrieve() (vector store + 6-signal composite score), then
                          token-budgeted context assembly → the prompt's retrieved
-                         context, in front of the user's message (one recall a turn;
-                         every model call of the turn carries the block)
+                         context, in front of the user's message (recalled before the
+                         first model call; every model call of the turn carries the block)
   2. [LLM generates the response; tool rounds run]
   3. observe() + encode() — after the turn: the user's message, then the reply
                          (personality-modulated strength)
@@ -798,7 +798,7 @@ PromptEngine puts the GMI's cognitive memory block in a user message before the 
 ]
 ```
 
-The memory message is request-only: it stays out of the system prompt and the session history. A turn recalls once, before its first model call, and every model call of that turn carries the memory message right before the turn's own user message: the first call, each call after a tool round, a repair call, and each fallback hop of any of them. A later call's request is the first call's request followed by what the turn added since: its tool calls and results, or a repair exchange.
+The memory message is request-only: it stays out of the system prompt and the session history. A turn recalls before its first model call, and every model call of that turn carries the memory message right before the turn's own user message: the first call, each call after a tool round, a repair call, and each fallback hop of any of them. A later call's request is the first call's request followed by what the turn added since: its tool calls and results, or a repair exchange.
 
 ```json
 [
@@ -810,7 +810,7 @@ The memory message is request-only: it stays out of the system prompt and the se
 ]
 ```
 
-- **One recall, sized per call.** No later call retrieves or embeds again. Each call's block is sized for that call's own request ([Budget and the prompt share](#budget-and-the-prompt-share)): the turn's first rendering where it fits, a smaller rendering from the same recall where the call has less room (a long tool result takes room from the block), and no memory message where the call has none. A tighter call never shrinks the block of a roomier call after it.
+- **One recall, sized per call.** No later call retrieves or embeds again. The one second assembly a turn can make is on the hops of its first model call, for a manager without `reassembleForBudget` whose hop has a smaller budget than the block. Each call's block is sized for that call's own request ([Budget and the prompt share](#budget-and-the-prompt-share)): the turn's first rendering where it fits, a smaller rendering from the same recall where the call has less room (a long tool result takes room from the block), and no memory message where the call has none. A tighter call never shrinks the block of a roomier call after it.
 - **The cost.** A turn with later model calls sends its memory block once per call, so it spends more input tokens than a turn with one call: each later request carries the block's tokens again, up to `recall.budget.totalTokens` a call. A turn that makes one model call sends the request it sent before.
 - **What is not sent again.** A continuation of an external tool result (`handleToolResult()`, `handleToolResults()`) is a new stream with no user message of its own and carries no cognitive memory message. RAG text (`retrievalAugmentor`) is sent on the turn's first model call only.
 - **The record follows the answering request.** The turn's `memoryRecall` (its `budget` and `delivery`) and `memoryShown` describe the last model call the turn made: a turn whose answering call had no room for the block reports no memory shown.
