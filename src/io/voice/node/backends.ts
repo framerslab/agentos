@@ -16,9 +16,10 @@ export interface NodeAudioBackend {
   readonly id: string;
   /**
    * Starts capture: mono PCM16 frames at `sampleRate` (16,000 by default) handed to `onFrame`. A started capture is
-   * left as it is.
+   * left as it is. A capture that fails after it has started (the device lost, a read that throws) ends, frees its
+   * device and calls `onError`; the next `startCapture()` starts again.
    */
-  startCapture(onFrame: (pcm: Int16Array) => void, options?: { sampleRate?: number; frameLength?: number }): Promise<void>;
+  startCapture(onFrame: (pcm: Int16Array) => void, options?: { sampleRate?: number; frameLength?: number; onError?: (error: Error) => void }): Promise<void>;
   /** Stops capture; no frame is handed on after it resolves. */
   stopCapture(): Promise<void>;
   /** Queues mono PCM16 at `sampleRate` for the speaker, after what is already queued. */
@@ -107,7 +108,17 @@ export function createPvAudioBackend(classes: PvAudioClasses, options: { deviceI
       reading = (async () => {
         while (recorder === device) {
           let frame: Int16Array;
-          try { frame = await device.read(); } catch { break; }
+          try { frame = await device.read(); } catch (error) {
+            // A read that fails while the capture is on loses the microphone: the capture ends and says so. One that
+            // fails because stopCapture() stopped the device is the end of the capture.
+            if (recorder === device) {
+              recorder = undefined;
+              try { device.stop(); } catch { /* The lost device may refuse to stop. */ }
+              try { device.release(); } catch { /* The lost device may refuse to release. */ }
+              captureOptions.onError?.(error instanceof Error ? error : new Error(String(error)));
+            }
+            break;
+          }
           if (recorder !== device) break;
           if (!resampler) { onFrame(frame); continue; }
           const floats = Float32Array.from(frame, (s) => s / 0x8000);

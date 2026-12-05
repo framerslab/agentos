@@ -57,6 +57,12 @@ export class NodeAudioDeviceTransport extends EventEmitter implements IStreamTra
   private writtenEnd = 0;
   private pumpTimer: ReturnType<typeof setTimeout> | undefined;
   private writing = false;
+  /** Advanced by each cancel, so a write that was in flight when it came is the last of the cancelled reply. */
+  private epoch = 0;
+  /** The backend write in flight, which a cancel waits for before it stops the speaker. */
+  private inflight: Promise<void> | undefined;
+  /** While a cancel stops the speaker, nothing is written: a chunk of the next reply waits for the stop. */
+  private clearing = false;
   private capturedSamples = 0;
   private readonly idle = new Set<() => void>();
 
@@ -72,7 +78,11 @@ export class NodeAudioDeviceTransport extends EventEmitter implements IStreamTra
   /** Starts the microphone; the transport is open once it has. */
   async open(): Promise<void> {
     if (this.current !== 'connecting') return;
-    await this.backend.startCapture((pcm) => this.heard(pcm), { sampleRate: this.sampleRate });
+    await this.backend.startCapture((pcm) => this.heard(pcm), {
+      sampleRate: this.sampleRate,
+      // The microphone is lost: the session is told and the transport closes, so the session ends rather than listen to nothing.
+      onError: (error) => { this.fail(error); this.close(); },
+    });
     if (this.current === 'connecting') this.current = 'open';
   }
 
@@ -129,22 +139,30 @@ export class NodeAudioDeviceTransport extends EventEmitter implements IStreamTra
 
   /** Drops the queue and stops the speaker. */
   private async clear(): Promise<void> {
+    this.epoch += 1;
+    this.clearing = true;
     this.queue.length = 0;
     this.paused = false;
-    this.writtenEnd = 0;
     if (this.pumpTimer) { clearTimeout(this.pumpTimer); this.pumpTimer = undefined; }
+    // A write still in flight lands first, so the speaker's stop drops it with the rest.
+    await this.inflight?.catch(() => {});
+    this.writtenEnd = 0;
     try { await this.backend.stopPlayback(); } catch (error) { this.fail(error); }
+    this.clearing = false;
     this.wake();
+    // A chunk of the next reply that came while the speaker stopped is written now.
+    this.pump();
   }
 
   /** Writes queued audio up to `leadMs` ahead of the speaker, then comes back when there is room for more. */
   private pump(): void {
-    if (this.writing || this.current !== 'open') return;
+    if (this.writing || this.clearing || this.current !== 'open') return;
     if (this.pumpTimer) { clearTimeout(this.pumpTimer); this.pumpTimer = undefined; }
     this.writing = true;
+    const epoch = this.epoch;
     void (async () => {
       try {
-        while (!this.paused && this.queue.length > 0 && this.current === 'open') {
+        while (!this.paused && this.queue.length > 0 && this.current === 'open' && epoch === this.epoch) {
           const now = Date.now();
           const ahead = Math.max(0, this.writtenEnd - now);
           if (ahead >= this.leadMs) {
@@ -155,7 +173,10 @@ export class NodeAudioDeviceTransport extends EventEmitter implements IStreamTra
           const room = Math.max(1, Math.floor(((this.leadMs - ahead) * head.sampleRate) / 1000));
           const piece = head.pcm.subarray(0, Math.min(room, head.pcm.length));
           if (piece.length === head.pcm.length) this.queue.shift(); else head.pcm = head.pcm.subarray(piece.length);
-          await this.backend.play(piece, head.sampleRate);
+          const write = this.backend.play(piece, head.sampleRate);
+          this.inflight = write;
+          try { await write; } finally { if (this.inflight === write) this.inflight = undefined; }
+          if (epoch !== this.epoch) return;
           this.writtenEnd = Math.max(this.writtenEnd, Date.now()) + (piece.length * 1000) / head.sampleRate;
         }
       } catch (error) {
