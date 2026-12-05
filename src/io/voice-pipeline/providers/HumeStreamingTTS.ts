@@ -26,6 +26,7 @@
 
 import { EventEmitter } from 'node:events';
 import WebSocket from 'ws';
+import type { StreamingSocketFactory } from './streamingSocket.js';
 import type {
   EncodedAudioChunk,
   IStreamingTTS,
@@ -44,6 +45,8 @@ import type { HumeVoiceRef } from './HumeBatchTTS.js';
 
 /** Configuration for the Hume streaming TTS provider. */
 export interface HumeStreamingTTSConfig {
+  /** Optional connecting socket factory. It supplies its own upgrade authentication. */
+  socketFactory?: StreamingSocketFactory;
   /** Hume API key. */
   apiKey: string;
   /** Default voice. Optional — voice-less sessions run without instant mode
@@ -95,6 +98,7 @@ class HumeStreamingTTSSession extends EventEmitter implements StreamingTTSSessio
   constructor(
     private readonly opts: {
       url: string;
+      socketFactory?: StreamingSocketFactory;
       voice?: Record<string, unknown>;
       description?: string;
     }
@@ -104,8 +108,8 @@ class HumeStreamingTTSSession extends EventEmitter implements StreamingTTSSessio
 
   /** Open the socket; resolves once the connection is live. */
   async connect(): Promise<void> {
+    const ws = this.opts.socketFactory ? await this.opts.socketFactory(this.opts.url) : new WebSocket(this.opts.url);
     return new Promise((resolve, reject) => {
-      const ws = new WebSocket(this.opts.url);
       this.ws = ws;
       ws.on('open', () => resolve());
       ws.on('error', (err: Error) => {
@@ -218,11 +222,13 @@ export class HumeStreamingTTS implements IStreamingTTS, HealthyProvider {
   private readonly keyPool: ApiKeyPool;
   private readonly voice: HumeVoiceRef | undefined;
   private readonly wsUrl: string;
+  private readonly socketFactory?: StreamingSocketFactory;
 
   constructor(config: HumeStreamingTTSConfig) {
     this.keyPool = new ApiKeyPool(config.apiKey);
     this.voice = config.voice;
     this.wsUrl = config.wsUrl ?? 'wss://api.hume.ai/v0/tts/stream/input';
+    this.socketFactory = config.socketFactory;
     this.priority = config.priority ?? 14;
     this.capabilities = defaultCapabilities({
       languages: ['*'],
@@ -274,11 +280,11 @@ export class HumeStreamingTTS implements IStreamingTTS, HealthyProvider {
     // instant_mode demands an explicit voice — enable it exactly when we
     // have one; voice-less sessions trade first-chunk latency for Octave's
     // description-derived voice generation.
-    const url =
-      `${this.wsUrl}?api_key=${encodeURIComponent(key)}` +
-      `&no_binary=true&instant_mode=${voice ? 'true' : 'false'}`;
+    const options = `no_binary=true&instant_mode=${voice ? 'true' : 'false'}`;
+    const url = this.socketFactory ? `${this.wsUrl}?${options}` : `${this.wsUrl}?api_key=${encodeURIComponent(key)}&${options}`;
     const session = new HumeStreamingTTSSession({
       url,
+      socketFactory: this.socketFactory,
       voice,
       description: config?.expressiveness?.instructions,
     });

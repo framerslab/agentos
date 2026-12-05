@@ -44,7 +44,7 @@ const ledger = new SqlUsageLedger(adapter);
 await importUsageLedgerJsonl('./usage.jsonl', ledger);
 ```
 
-The import reads the append-only source one line at a time and keeps the source file. The real path and physical line identify each entry. Repeating the import skips copied positions even if their lines have been edited. Identical events on different lines remain separate. Existing callers can still use the deprecated JSONL options.
+The import reads the append-only source one line at a time and keeps the source file. The real path and physical line identify each entry. Repeating the import skips copied positions even if their lines have been edited. Identical events on different lines remain separate. A line that is not a usage event is skipped: it needs a string session and time, finite token counts and cost, and a string or no value in each text field (persona, provider, model, user, tenant, source). Reads from the SQL ledger skip a stored row the same way. Existing callers can still use the deprecated JSONL options.
 
 ```typescript
 const assistant = agent({
@@ -300,7 +300,7 @@ const hard = await assistant.generate('Work through this proof.', { model: 'gpt-
 
 To choose per request in code, pass a `router`. `generateText()`, `streamText()` and `agent()` call its `selectModel()` at the start of a call with the task hint, required capabilities and `routerParams`, and use the provider and model it returns. A router that returns `null` or throws leaves the configured model in place. A structured session send the router moves to another provider or model is sent the structured-output format of the router's pick, as a fallback provider is ([Tool Calling Support](../features/LLM_PROVIDERS.md#tool-calling-support)). [`IModelRouter`](https://github.com/framerslab/agentos/blob/master/src/core/llm/routing/IModelRouter.ts) is the interface, and [`ModelRouter`](https://github.com/framerslab/agentos/blob/master/src/core/llm/routing/ModelRouter.ts) is a rule-based implementation.
 
-Two providers cost nothing per token: the [CLI providers](../getting-started/CLI_PROVIDERS.md) run on a Claude or Google subscription, and Ollama runs models on your own hardware.
+Ollama costs nothing per token: it runs models on your own hardware. The Gemini CLI provider runs on a Google account login. The Claude Code provider runs bare mode, which bills `ANTHROPIC_API_KEY`, an `apiKeyHelper`'s key or a cloud account, though it reports `costUSD: 0` ([CLI providers](../getting-started/CLI_PROVIDERS.md)). Because of that, `controls.maxCostUSD` counts its calls as zero. A `budget` has no price row for `claude-code-cli`, so it refuses those calls unless the host registers one with `registerModelPricing()` or sets `unpriced: 'allow'`, which counts them as zero. Cap a `claude-code-cli` run with `controls.maxTotalTokens`, a registered price, or the key's own spend limit in the Claude Console.
 
 ## Know what a fallback costs
 

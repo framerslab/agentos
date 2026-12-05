@@ -37,8 +37,12 @@ export class MarkdownWorkingMemory<Backend extends string | KeyValueStore = stri
 
   /** @deprecated Use a key-value store and key for persistence. */
   constructor(filePath: Backend & string, template?: string, maxTokens?: number);
-  /** Opens the Markdown value at key, using the template when the key is absent. */
-  constructor(store: Backend & KeyValueStore, key: string, maxTokens?: number, template?: string);
+  /**
+   * Opens the Markdown value at key, using the template when the key is absent.
+   * `Backend` is inferred as the store's own type, so a value typed as the
+   * `KeyValueStore` interface needs no type argument; `object` rejects a path.
+   */
+  constructor(store: Backend & object, key: string, maxTokens?: number, template?: string);
   constructor(backend: Backend, templateOrKey?: string, maxTokens = 2000, template = DEFAULT_TEMPLATE) {
     if (typeof backend === 'string') {
       this.storage = { filePath: backend };

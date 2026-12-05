@@ -128,7 +128,8 @@ export class SqlUsageLedger {
     const rows = await this.adapter.all<{ event_json: string }>(
       `SELECT event_json FROM agentos_usage_events${where} ORDER BY recorded_at, id`, params,
     );
-    return rows.map((row) => JSON.parse(row.event_json) as AgentOSUsageEvent);
+    // A row that does not decode as a usage event is skipped, as the JSONL ledger skips an unreadable line.
+    return rows.flatMap((row) => readUsageEvent(row.event_json) ?? []);
   }
 
   /** Removes the events in this ledger. */
@@ -138,11 +139,18 @@ export class SqlUsageLedger {
   }
 }
 
+/** The optional fields of a usage event that hold text: present, each is a string. */
+const OPTIONAL_TEXT_FIELDS = ['personaId', 'providerId', 'modelId', 'userId', 'tenantId', 'source'] as const;
+
+/**
+ * Decodes one stored usage event: its session and time as strings, its token counts and any cost as finite numbers,
+ * and each optional text field absent or a string. Anything else is not a usage event and answers undefined.
+ */
 function readUsageEvent(line: string): AgentOSUsageEvent | undefined {
   try {
     const event = JSON.parse(line) as AgentOSUsageEvent | null;
-    if (!event || typeof event.sessionId !== 'string' || typeof event.recordedAt !== 'string') return undefined;
-    if (event.personaId !== undefined && typeof event.personaId !== 'string') return undefined;
+    if (!event || typeof event !== 'object' || typeof event.sessionId !== 'string' || typeof event.recordedAt !== 'string') return undefined;
+    if (OPTIONAL_TEXT_FIELDS.some((field) => event[field] !== undefined && typeof event[field] !== 'string')) return undefined;
     if (![event.promptTokens, event.completionTokens, event.totalTokens].every(Number.isFinite)) return undefined;
     if (event.costUSD !== undefined && !Number.isFinite(event.costUSD)) return undefined;
     return event;

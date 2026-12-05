@@ -104,6 +104,7 @@
 
 import { EventEmitter } from 'node:events';
 import WebSocket from 'ws';
+import { awaitStreamingSocketFactory, discardStreamingSocket, type StreamingSocketFactory } from './streamingSocket.js';
 import type {
   IStreamingTTS,
   StreamingTTSSession,
@@ -143,6 +144,8 @@ const FLUSH_WINDOW_MS = 61_000;
 
 /** Configuration for the {@link DeepgramAuraStreamingTTS} provider. */
 export interface DeepgramAuraStreamingTTSConfig {
+  /** Optional connecting socket factory. It supplies its own upgrade authentication. */
+  socketFactory?: StreamingSocketFactory;
   /** Deepgram API key. */
   apiKey: string;
   /** Options for this provider's Deepgram key pool, or an existing pool to share. */
@@ -339,7 +342,7 @@ class DeepgramAuraStreamingTTSSession extends EventEmitter implements StreamingT
    * seconds. A socket given up is closed and no longer the session's, so
    * nothing it reports later changes anything.
    */
-  private open(apiKey: string): Promise<WebSocket> {
+  private async open(apiKey: string): Promise<WebSocket> {
     if (this.closed) return Promise.reject(new Error('deepgram aura session closed'));
     const wsBase = this.config.baseUrl ?? 'wss://api.deepgram.com/v1/speak';
     const params = new URLSearchParams({ model: this.voice, encoding: this.encoding });
@@ -347,21 +350,21 @@ class DeepgramAuraStreamingTTSSession extends EventEmitter implements StreamingT
     if (this.encoding === 'linear16') params.set('sample_rate', String(this.sampleRate));
     if (this.mipOptOut) params.set('mip_opt_out', 'true');
     const url = `${wsBase}?${params.toString()}`;
-
+    const deadline = Date.now() + CONNECT_TIMEOUT_MS;
+    const timeout = new Error(`deepgram aura ws connect timed out after ${CONNECT_TIMEOUT_MS}ms`);
+    const ws = this.config.socketFactory ? await awaitStreamingSocketFactory(this.config.socketFactory, url, deadline, timeout) : new WebSocket(url, {
+      headers: { Authorization: `Token ${apiKey}` },
+    });
+    if (this.closed) { discardStreamingSocket(ws); throw new Error('deepgram aura session closed'); }
     return new Promise<WebSocket>((resolve, reject) => {
       let settled = false;
       /** The error the socket reported once open; the close that follows names it. */
       let failure: Error | undefined;
-      const ws = new WebSocket(url, {
-        headers: { Authorization: `Token ${apiKey}` },
-      });
       this.ws = ws;
       this.ready = false;
       this.nextFlushId = 0;
       this.unanswered.length = 0;
-      const timer = setTimeout(() => {
-        giveUp(new Error(`deepgram aura ws connect timed out after ${CONNECT_TIMEOUT_MS}ms`));
-      }, CONNECT_TIMEOUT_MS);
+      const timer = setTimeout(() => giveUp(timeout), Math.max(0, deadline - Date.now()));
       const giveUp = (err: Error): void => {
         if (settled) return;
         settled = true;

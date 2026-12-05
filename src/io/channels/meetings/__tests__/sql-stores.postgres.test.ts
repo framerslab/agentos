@@ -221,9 +221,9 @@ describeIfPostgres('the Postgres meeting stores', () => {
     expect(await events.read('r2', 0)).toEqual([]);
     expect(await events.append({ eventId: 'r2-own', runId: 'r2', type: 'bot:in_call', at: 3 })).toEqual({ inserted: true, seq: 1 }); // r2's counter did not move
   });
-  it('refuses an adapter that is not Postgres', () => {
-    const notPostgres = { kind: 'sqlite', capabilities: new Set(['transactions', 'persistence']) } as unknown as StorageAdapter;
-    expect(() => new SqlEventStore({ db: notPostgres, tablePrefix: PREFIX })).toThrow(/Postgres/);
+  it('refuses a SQLite adapter without file locks', () => {
+    const inProcess = { kind: 'sqlite', capabilities: new Set(['transactions', 'persistence']) } as unknown as StorageAdapter;
+    expect(() => new SqlEventStore({ db: inProcess, tablePrefix: PREFIX })).toThrow(/Postgres, or SQLite on a file several processes share/);
   });
   it('upgrades an existing schema twice, preserving old data and round-tripping the new fields', async () => {
     const prefix = `${PREFIX}_old`;

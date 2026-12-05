@@ -122,7 +122,7 @@ describe("agent({ runtime: 'gmi' }) with cognitive memory on", () => {
 
   it("capture 'metadata+stream': a session's send() and stream() return the record, and the block reaches the model", async () => {
     const STATEMENTS = [
-      'The camping stove waits in parcel locker 14 and its code is 5832.',
+      'The camping stove waits in parcel locker 14 and its code is QUINCE-5832.',
       'The spare tent pegs are in the blue crate beside the parcel lockers.',
       'The lantern batteries were moved to parcel locker 9 last week.',
     ];
@@ -146,8 +146,8 @@ describe("agent({ runtime: 'gmi' }) with cognitive memory on", () => {
       expect(record?.version).toBe('memory-recall-capture/1');
       expect(record?.budget.requested).toBe(1600);
       expect(record?.candidates.some((c) => c.outcome === 'included')).toBe(true);
-      // No memory text in the record.
-      expect(JSON.stringify(record)).not.toContain('5832');
+      // No memory text in the record. The code carries letters, so a random id in the record cannot match it by chance.
+      expect(JSON.stringify(record)).not.toContain('QUINCE-5832');
       const asked = s.seen[STATEMENTS.length].messages.map((m: ChatMessage) => (typeof m.content === 'string' ? m.content : JSON.stringify(m.content)));
       expect(asked.some((text) => text.includes('## How To Use Your Memories'))).toBe(true);
 

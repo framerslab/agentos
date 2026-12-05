@@ -70,6 +70,7 @@
 
 import { EventEmitter } from 'node:events';
 import WebSocket from 'ws';
+import { awaitStreamingSocketFactory, discardStreamingSocket, type StreamingSocketFactory } from './streamingSocket.js';
 import type {
   IStreamingTTS,
   StreamingTTSSession,
@@ -102,6 +103,8 @@ const STALE_FINAL_MS = 5_000;
  * Configuration for the {@link ElevenLabsStreamingTTS} provider.
  */
 export interface ElevenLabsStreamingTTSConfig {
+  /** Optional connecting socket factory. It supplies its own upgrade authentication. */
+  socketFactory?: StreamingSocketFactory;
   /** ElevenLabs API key. */
   apiKey: string;
   /** Pool strategy options. When omitted, the pool reads the process environment. */
@@ -199,6 +202,7 @@ class ElevenLabsStreamingTTSSession extends EventEmitter implements StreamingTTS
   /** Set by `flush()`: the reply's text has all been given, so the next `pushTokens()` starts the next reply. */
   private replyEnded = false;
   private closed = false;
+  private socketGeneration = 0;
   private readonly segments: SegmentSynthesisQueue;
 
   /** Estimated bytes per second for duration calculation. MP3 at 128kbps = ~16000 bytes/sec. */
@@ -238,7 +242,7 @@ class ElevenLabsStreamingTTSSession extends EventEmitter implements StreamingTTS
    * not open within eight seconds. The socket becomes the session's current one
    * as it is created.
    */
-  private open(): Promise<WebSocket> {
+  private async open(): Promise<WebSocket> {
     const voiceId = this.sessionConfig.voice ?? this.config.voiceId ?? 'EXAVITQu4vr4xnSDxMaL';
     const model = this.config.model ?? 'eleven_multilingual_v2';
 
@@ -252,17 +256,21 @@ class ElevenLabsStreamingTTSSession extends EventEmitter implements StreamingTTS
     });
 
     const url = `${wsBase}/text-to-speech/${voiceId}/multi-stream-input?${params.toString()}`;
-
+    const generation = this.socketGeneration;
+    const deadline = Date.now() + CONNECT_TIMEOUT_MS;
+    const timeout = new Error(`elevenlabs ws connect timed out after ${CONNECT_TIMEOUT_MS}ms`);
+    const ws = this.config.socketFactory ? await awaitStreamingSocketFactory(this.config.socketFactory, url, deadline, timeout) : new WebSocket(url, {
+      headers: { 'xi-api-key': this.config.apiKey },
+    });
+    if (this.closed || generation !== this.socketGeneration) {
+      discardStreamingSocket(ws);
+      throw new Error('elevenlabs socket superseded');
+    }
     return new Promise<WebSocket>((resolve, reject) => {
       let settled = false;
       /** The error the socket reported after it opened; the close that follows it names it. */
       let failure: Error | undefined;
       const at = Date.now();
-      const ws = new WebSocket(url, {
-        headers: {
-          'xi-api-key': this.config.apiKey,
-        },
-      });
       this.ws = ws;
       // A socket that does not open in time is given up: closed, and no longer the session's, so what it reports
       // later is ignored.
@@ -271,8 +279,8 @@ class ElevenLabsStreamingTTSSession extends EventEmitter implements StreamingTTS
         settled = true;
         if (this.ws === ws) this.ws = null;
         ws.close(1000, 'connect timeout');
-        reject(new Error(`elevenlabs ws connect timed out after ${CONNECT_TIMEOUT_MS}ms`));
-      }, CONNECT_TIMEOUT_MS);
+        reject(timeout);
+      }, Math.max(0, deadline - Date.now()));
       // The socket failed before it opened: it is no longer the session's, and the open's rejection reaches the
       // segment it was for through synthesize(). The close that follows a failed connect, and whatever else the
       // socket reports, then changes nothing.
@@ -497,6 +505,7 @@ class ElevenLabsStreamingTTSSession extends EventEmitter implements StreamingTTS
    * open: the next segment opens a new socket.
    */
   cancel(): void {
+    this.socketGeneration++;
     this.segments.cancel();
     this.flight = undefined;
     this.retried = undefined;
