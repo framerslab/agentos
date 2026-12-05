@@ -28,7 +28,10 @@ export type { InstallCheckResult } from '../../../../safety/sandbox/subprocess/t
  * - Error classification: caller abort, timeout, auth, rate-limit, context length, ENOENT, EACCES
  * - Stream event parsing: `content_block_delta` (nested under `stream_event` or at the top level), `result`, `error`, `system` events
  * - JSON result: an error result's message in `error`, `structured_output` in `structuredOutput`, and a run that exits non-zero after an error result reported as that result
- * - Auth check: uses `--bare --max-turns 1` for lightweight health ping
+ * - Auth check: uses `--bare --max-turns 1` for lightweight health ping. Bare
+ *   mode reads `ANTHROPIC_API_KEY`, an `apiKeyHelper` or a cloud provider's
+ *   credentials, never the subscription login
+ *   (https://code.claude.com/docs/en/headless)
  */
 export class ClaudeCodeCLIBridge extends CLISubprocessBridge {
   protected readonly binaryName = 'claude';
@@ -225,9 +228,9 @@ export class ClaudeCodeCLIBridge extends CLISubprocessBridge {
     /* Auth errors */
     if (text.includes('not logged in') || text.includes('authentication') || text.includes('unauthorized')) {
       return new ClaudeCodeProviderError(
-        'Claude Code is installed but not logged in.',
+        'Claude Code is installed but not logged in for bare mode.',
         'NOT_AUTHENTICATED',
-        'Run "claude" in your terminal and complete the login flow, then try again.',
+        'Bare mode does not use the subscription login. Set ANTHROPIC_API_KEY (or supply an apiKeyHelper, or cloud provider credentials), then try again.',
         false,
         { exitCode, stderr },
       );
@@ -236,9 +239,9 @@ export class ClaudeCodeCLIBridge extends CLISubprocessBridge {
     /* Rate limit */
     if (text.includes('rate limit') || text.includes('too many requests') || text.includes('429')) {
       return new ClaudeCodeProviderError(
-        'Claude Code subscription rate limit reached.',
+        'Claude Code rate limit reached.',
         'RATE_LIMITED',
-        'Wait a few minutes and try again. Check your Max plan limits at https://claude.ai/pricing',
+        'Wait a few minutes and try again. Check the rate limits of the API key or cloud account bare mode uses.',
         true,
         { exitCode, stderr },
       );

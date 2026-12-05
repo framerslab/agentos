@@ -12,6 +12,7 @@ export type {
 } from './types.js';
 
 export { FileTokenStore } from './FileTokenStore.js';
+export { createSqlTokenStore, importFileTokens, type SqlTokenStoreOptions } from './SqlTokenStore.js';
 export { OpenAIOAuthFlow } from './OpenAIOAuthFlow.js';
 export type { OpenAIOAuthFlowOptions } from './OpenAIOAuthFlow.js';
 

@@ -135,3 +135,41 @@ export {
 } from './clientTranscript.js';
 // The text input message's check: a user who types sends text in place of speech.
 export { isClientTextInputMessage, MAX_TEXT_INPUT_LENGTH } from './clientTextInput.js';
+
+// The client half of the call protocol (agentos.voice.v1): the socket, acknowledged playback and the page's audio.
+// The client modules import only the library's own; WebAudioCallAudio reaches the capture worklet through
+// io/hearing/AudioWorkletCapture.ts, which imports capture-worklet.ts alone.
+export {
+  VoiceCallClient,
+  VOICE_CALL_CLIENT_PROTOCOL,
+  voiceGenerationKey,
+  type CallSocketLike,
+  type VoiceCallAudio,
+  type VoiceCallAudioChunk,
+  type VoiceCallClientEventMap,
+  type VoiceCallClientOptions,
+  type VoiceCallClientState,
+  type VoiceCallCredential,
+  type VoiceCallReady,
+} from './client/VoiceCallClient.js';
+export { WebAudioCallAudio, type WebAudioCallAudioOptions } from './client/WebAudioCallAudio.js';
+export {
+  PLAYBACK_RECEIPT_TOPIC,
+  isClearedReceipt,
+  isPlaybackReceipt,
+  isVoiceGeneration,
+  type ClearedReceiptMessage,
+  type PlaybackReceiptMessage,
+} from './client/receipts.js';
+export { LinearResampler, floatToPcm16, pcm16ToFloat, resampleBlock } from './client/resample.js';
+// A LiveKit page's helper: the agent's audio attached, the receipt protocol answered when asked for, transcripts sent.
+export {
+  createLiveKitVoiceClient,
+  type LiveKitClientParticipantLike,
+  type LiveKitClientRoomLike,
+  type LiveKitClientTextStreamReaderLike,
+  type LiveKitClientTrackLike,
+  type LiveKitClientTranscriptSource,
+  type LiveKitVoiceClient,
+  type LiveKitVoiceClientOptions,
+} from './client/LiveKitVoiceClient.js';

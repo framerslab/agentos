@@ -385,6 +385,11 @@
       "import": "./dist/io/voice/index.js",
       "default": "./dist/io/voice/index.js"
     },
+    "./io/voice/node": {
+      "types": "./dist/io/voice/node/index.d.ts",
+      "import": "./dist/io/voice/node/index.js",
+      "default": "./dist/io/voice/node/index.js"
+    },
     "./io/voice-platform": {
       "types": "./dist/io/voice-platform/index.d.ts",
       "import": "./dist/io/voice-platform/index.js",

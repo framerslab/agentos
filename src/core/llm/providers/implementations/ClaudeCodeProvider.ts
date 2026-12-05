@@ -1,8 +1,14 @@
 /**
  * @fileoverview IProvider implementation that invokes the Claude Code CLI
- * as a subprocess, allowing users to leverage their personal Max subscription
- * without an API key. Completely separate from the `anthropic` provider
- * (which uses ANTHROPIC_API_KEY for pay-per-token access).
+ * as a subprocess in bare mode (`claude --bare -p`). Bare mode never reads
+ * the subscription login, OAuth credentials or the system keychain: for the
+ * Anthropic API it authenticates with `ANTHROPIC_API_KEY` from the
+ * environment or an `apiKeyHelper` in the `--settings` JSON, and with Amazon
+ * Bedrock, Google Cloud or Microsoft Foundry it reads that provider's own
+ * credentials (https://code.claude.com/docs/en/headless). The subprocess
+ * inherits the host's environment, so calls bill that key or that cloud
+ * account. Separate from the `anthropic` provider, which calls the Messages
+ * API directly.
  *
  * Two-class architecture:
  * - **ClaudeCodeProvider** (this file) — IProvider contract, message formatting,
@@ -46,8 +52,10 @@ export interface ClaudeCodeProviderConfig {
 
 /**
  * Static catalog of Claude models available through Claude Code CLI: the
- * current model of each tier. All prices are $0 because the user is on a
- * subscription.
+ * current model of each tier. Prices are listed as 0 because this provider
+ * does not compute cost; the calls are billed to the credentials bare mode
+ * uses (an Anthropic API key or a cloud provider account) at that
+ * provider's rates.
  *
  * Earlier models are not listed. The 2025-05-14 Claude Opus 4 and Sonnet 4
  * snapshots were retired on 2026-06-15 and Claude Sonnet 4.5 on 2026-11-30;
@@ -150,12 +158,13 @@ const TOOL_RESPONSE_SCHEMA = {
 /* ------------------------------------------------------------------ */
 
 /**
- * LLM provider that wraps the locally-installed Claude Code CLI.
- * Users authenticate Claude Code separately (via `claude` in terminal);
- * this provider detects that installation and uses it for completions.
+ * LLM provider that wraps the locally-installed Claude Code CLI and runs
+ * it in bare mode for completions.
  *
- * No API key required — the user's Max subscription handles billing.
- * `costUSD` is always 0 since there is no per-token charge.
+ * Bare mode authenticates with `ANTHROPIC_API_KEY` or an `apiKeyHelper`
+ * (or a cloud provider's credentials), never with the subscription login
+ * that `claude` in a terminal sets up. `costUSD` is always 0 because this
+ * provider does not compute cost, not because the calls are free.
  */
 export class ClaudeCodeProvider implements IProvider {
   public readonly providerId: string = 'claude-code-cli';
@@ -190,7 +199,7 @@ export class ClaudeCodeProvider implements IProvider {
       throw new ClaudeCodeProviderError(
         'Claude Code CLI is not installed.',
         'BINARY_NOT_FOUND',
-        'Install Claude Code: npm install -g @anthropic-ai/claude-code — or download from https://claude.ai/download\n\nThen log in by running "claude" in your terminal.\n\nAlternatively, switch to a different provider:\n  wunderland login',
+        'Install Claude Code: npm install -g @anthropic-ai/claude-code — or download from https://claude.ai/download\n\nThis provider runs Claude Code in bare mode, which needs ANTHROPIC_API_KEY in the environment (or an apiKeyHelper, or cloud provider credentials).\n\nAlternatively, switch to a different provider:\n  wunderland login',
         false,
       );
     }
@@ -199,9 +208,9 @@ export class ClaudeCodeProvider implements IProvider {
     const isAuth = await this.bridge.checkAuthenticated();
     if (!isAuth) {
       throw new ClaudeCodeProviderError(
-        'Claude Code is installed but not logged in.',
+        'Claude Code is installed but not logged in for bare mode.',
         'NOT_AUTHENTICATED',
-        'Open your terminal and run:\n  claude\n\nComplete the login flow with your Anthropic account, then restart your agent.',
+        'This provider runs Claude Code in bare mode, which does not use the subscription login. Set ANTHROPIC_API_KEY to a key from the Claude Console (or supply an apiKeyHelper, or cloud provider credentials), then restart your agent.',
         false,
       );
     }
@@ -525,7 +534,7 @@ export class ClaudeCodeProvider implements IProvider {
         authenticated: isAuth,
         ...(isAuth ? {} : {
           error: 'NOT_AUTHENTICATED',
-          guidance: 'Run "claude" in your terminal to log in.',
+          guidance: 'Bare mode does not use the subscription login. Set ANTHROPIC_API_KEY (or supply an apiKeyHelper, or cloud provider credentials).',
         }),
       },
     };
@@ -771,7 +780,7 @@ Each tool call must include "id" (unique string), "name" (tool name), and "argum
     };
   }
 
-  /** Convert raw usage from CLI bridge to ModelUsage. Always costUSD: 0. */
+  /** Convert raw usage from CLI bridge to ModelUsage. Always costUSD: 0: this provider does not compute cost. */
   private buildUsage(raw?: { input_tokens: number; output_tokens: number }): ModelUsage {
     if (!raw) return { totalTokens: 0, costUSD: 0 };
     return {

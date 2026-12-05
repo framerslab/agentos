@@ -2,7 +2,7 @@
   {
     "binaryName": "claude",
     "displayName": "Claude Code",
-    "description": "Anthropic Claude via Max subscription — no API key required",
+    "description": "Anthropic Claude through Claude Code in bare mode — ANTHROPIC_API_KEY, an apiKeyHelper or cloud provider credentials",
     "category": "llm",
     "installGuidance": "npm install -g @anthropic-ai/claude-code — or download from https://claude.ai/download"
   },

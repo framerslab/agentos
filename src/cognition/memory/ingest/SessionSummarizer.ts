@@ -56,6 +56,9 @@
  * @module agentos-bench/cognitive/SessionSummarizer
  */
 
+import type { KeyValueStore } from '@framers/sql-storage-adapter/kv';
+import { errorFields } from '../../../core/logging/events.js';
+import { createLogger } from '../../../core/logging/loggerFactory.js';
 import { promises as fs } from 'node:fs';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
@@ -81,13 +84,15 @@ export type SessionSummarizerInvoker = (
  * Options for constructing a {@link SessionSummarizer}.
  */
 export interface SessionSummarizerOptions {
+  /** Optional cache backed by the host's key-value store. */
+  cache?: KeyValueStore;
   /** LLM invoker — produces the summary text. */
   invoker: SessionSummarizerInvoker;
   /**
    * Optional directory for persistent disk cache. When set, summaries
    * survive across process restarts and re-runs. Mirrors the cache layout
-   * of `CachedEmbedder` in `framerslab/agentos-bench`
-   * (`src/cognitive/CachedEmbedder.ts`).
+   * of `CachedEmbedder`.
+   * @deprecated Pass a key-value store in `cache` for durable summaries.
    */
   cacheDir?: string;
   /**
@@ -180,7 +185,7 @@ export class SessionSummarizer {
    * otherwise calls the LLM and writes to cache.
    *
    * @param _sessionKey — a stable identifier for the session (e.g. `${caseId}:${sessionId}`).
-   *                     Used only for logging; the cache key is content-addressed.
+   *                     The cache key is content-addressed.
    * @param sessionText — the raw text of the session (all turns concatenated).
    */
   async summarize(_sessionKey: string, sessionText: string): Promise<string> {
@@ -189,8 +194,17 @@ export class SessionSummarizer {
 
     const cacheKey = this.computeCacheKey(trimmed);
 
-    // Try disk cache
-    if (this.opts.cacheDir) {
+    if (this.opts.cache) {
+      try {
+        const cached = await this.opts.cache.get<string>(cacheKey);
+        if (typeof cached === 'string') {
+          this.stats.hits += 1;
+          return cached;
+        }
+      } catch (error) {
+        createLogger('SessionSummarizer').warn('Could not read the session summary cache.', errorFields(error));
+      }
+    } else if (this.opts.cacheDir) {
       const cachePath = path.join(this.opts.cacheDir, `${cacheKey}.txt`);
       try {
         const cached = await fs.readFile(cachePath, 'utf8');
@@ -211,10 +225,15 @@ export class SessionSummarizer {
       this.opts.onCallCost(response.tokensIn, response.tokensOut, response.model);
     }
 
-    // Persist to disk cache (best-effort; exclusive create so concurrent
-    // writers don't tear). Non-fatal on write failure — caller still
-    // gets the summary for this call.
-    if (this.opts.cacheDir) {
+    // Cache writes are best effort. The caller still receives the generated summary if a write fails.
+    if (this.opts.cache) {
+      try {
+        await this.opts.cache.set(cacheKey, summary);
+        this.stats.writes += 1;
+      } catch (error) {
+        createLogger('SessionSummarizer').warn('Could not write the session summary cache.', errorFields(error));
+      }
+    } else if (this.opts.cacheDir) {
       try {
         await fs.mkdir(this.opts.cacheDir, { recursive: true });
         const cachePath = path.join(this.opts.cacheDir, `${cacheKey}.txt`);
@@ -225,10 +244,7 @@ export class SessionSummarizer {
         // EEXIST means another writer got there first — their content is
         // valid. Any other error is logged but non-fatal.
         if (code !== 'EEXIST') {
-          // eslint-disable-next-line no-console
-          console.warn(
-            `[SessionSummarizer] Failed to write cache for key ${cacheKey.slice(0, 8)}...: ${String(err)}`,
-          );
+          createLogger('SessionSummarizer').warn('Could not write the session summary cache.', errorFields(err));
         }
       }
     }
