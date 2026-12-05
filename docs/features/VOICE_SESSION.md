@@ -50,9 +50,11 @@ const client = new VoiceCallClient({
   credential: { token: connection.token, transportEpoch: connection.transportEpoch },
   audio: new WebAudioCallAudio({ context, stream, captureModuleUrl: '/voice/capture-worklet.js' }),
 });
+// The page owns the microphone and the context: it lets them go when the call ends or fails to start.
+const release = () => { stream.getTracks().forEach((track) => track.stop()); void context.close(); };
 client.on('message', (message) => render(message));
-client.on('close', ({ code }) => showEnded(code));
-await client.connect();
+client.on('close', ({ code }) => { release(); showEnded(code); });
+try { await client.connect(); } catch (error) { release(); throw error; }
 
 muteButton.onclick = () => (client.isMuted ? client.unmute() : client.mute());
 hangUpButton.onclick = () => { void client.stop(); };
@@ -64,7 +66,7 @@ hangUpButton.onclick = () => { void client.stop(); };
 - `sendText(text)` sends what the user typed as `text_input`; it throws a `RangeError` for text `isClientTextInputMessage()` refuses. `stop()` stops the microphone, sends `stop` and resolves when the server has closed the socket, closing it itself after three seconds.
 - Other server messages (the session's own) arrive as `message`; `error` reports a failed socket or a server message outside the protocol, after which the client closes the socket.
 
-`WebAudioCallAudio` captures through `AudioWorkletCapture`, so the page serves `dist/io/hearing/capture-worklet.js` from its own origin and passes its URL. Captured audio is converted from the context's rate to 16 kHz by linear interpolation, and each agent chunk to the context's rate, then scheduled as a buffer source; a chunk counts as played when its source has ended. A suspended context plays nothing, so no receipt leaves and the call's playback wait runs out rather than count audio nobody heard: resume the context in the click that starts the call. In Node, or with a device of the host's own, pass `socket` (for example the `ws` package's WebSocket, which sends the `Origin` header the server checks) and any `VoiceCallAudio`.
+`WebAudioCallAudio` captures through `AudioWorkletCapture`, so the page serves `dist/io/hearing/capture-worklet.js` from its own origin and passes its URL. Captured audio is converted from the context's rate to 16 kHz by linear interpolation, and each agent chunk to the context's rate, then scheduled as a buffer source; a chunk counts as played when its source has ended. A suspended context plays nothing, so no receipt leaves and the call's playback wait runs out rather than count audio nobody heard: resume the context in the click that starts the call. In Node, or with a device of the host's own, pass `socket` and any `VoiceCallAudio`. `WebSocketCallServer` refuses an upgrade with no `Origin` header and the `ws` package sends none by default, so a Node host sets one the host allows for the call: `socket: (url, protocol) => new WebSocket(url, protocol, { origin: allowedOrigin })`. `WebAudioCallAudio` disconnects its nodes on close but leaves the stream and the context to the page, which stops the stream's tracks and closes the context.
 
 ## Provider and turn options
 
