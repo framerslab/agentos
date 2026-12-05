@@ -22,7 +22,10 @@ class ServerSocket implements CallSocketLike {
 
   send(data: string | Uint8Array): void { this.sent.push(data); }
 
+  closedWith?: { code: number; reason: string };
+
   close(code = 1000, reason = ''): void {
+    this.closedWith ??= { code, reason };
     if (this.readyState === 3 || !this.closes) return;
     this.readyState = 3;
     setTimeout(() => this.fire('close', { code, reason }), 0);
@@ -109,5 +112,62 @@ describe('VoiceCallClient protocol edges', () => {
     expect(socket!.sent.filter((data) => typeof data === 'string' && data.includes('"stop"'))).toHaveLength(1);
     expect(client.state).toBe('closed');
     expect(held.audio.close).toHaveBeenCalledOnce();
+  });
+
+  /** A client the server has answered ready, with its errors collected. */
+  async function opened() {
+    const held = heldAudio(); held.release();
+    let socket: ServerSocket | undefined;
+    const errors: string[] = [];
+    const client = new VoiceCallClient({ url: 'wss://media.example.test/web-calls/call-a/media', callId: 'call-a', credential, audio: held.audio, socket: () => (socket = new ServerSocket()) });
+    client.on('error', ({ error }) => errors.push(error.message));
+    const connecting = client.connect();
+    await vi.waitFor(() => expect(socket?.sent).toHaveLength(1));
+    socket!.text(ready);
+    await connecting;
+    return { client, socket: socket!, errors, held };
+  }
+
+  const announce = (samples: number) => ({ type: 'audio', scopeId: 'scope-a', callId: 'call-a', generation: ready.generation, sequence: 1, samples, sampleRate: 16000, encoding: 'pcm16le', channels: 1 });
+
+  it.each([
+    ['audio with no announcement', (s: ServerSocket) => s.binary(new Int16Array(4)), 'audio with no announcement'],
+    ['audio whose length is not its announcement\'s', (s: ServerSocket) => { s.text(announce(8)); s.binary(new Int16Array(4)); }, 'length is not its announcement'],
+    ['a second announcement before the first has its audio', (s: ServerSocket) => { s.text(announce(8)); s.text(announce(8)); }, 'before the last one had its audio'],
+    ['a malformed announcement', (s: ServerSocket) => s.text({ ...announce(8), encoding: 'opus' }), 'malformed audio announcement'],
+    ['a malformed clear', (s: ServerSocket) => s.text({ type: 'clear', generation: ready.generation, clearId: 0 }), 'malformed clear'],
+    ['a malformed generation notice', (s: ServerSocket) => s.text({ type: 'generation', generation: { workerGeneration: -1 } }), 'malformed generation notice'],
+    ['text that is not JSON', (s: ServerSocket) => (s as unknown as { fire(type: string, event: unknown): void }).fire('message', { data: 'not json' }), 'not JSON'],
+    ['JSON that is not an object', (s: ServerSocket) => s.text([1, 2]), 'not an object'],
+  ])('reports %s from the server and closes the socket', async (_name, send, message) => {
+    const { client, socket, errors, held } = await opened();
+    send(socket);
+    expect(errors).toEqual([expect.stringContaining(message)]);
+    expect(socket.closedWith).toEqual({ code: 4000, reason: 'protocol error' });
+    await vi.waitFor(() => expect(client.state).toBe('closed'));
+    expect(held.audio.play).not.toHaveBeenCalled();
+  });
+
+  it('rejects connect on a malformed ready, and sends nothing before it is open', async () => {
+    const held = heldAudio();
+    let socket: ServerSocket | undefined;
+    const client = new VoiceCallClient({ url: 'wss://media.example.test/web-calls/call-a/media', callId: 'call-a', credential, audio: held.audio, socket: () => (socket = new ServerSocket()) });
+    client.mute();
+    expect(() => client.sendText('hello')).toThrow(/not open/);
+    const connecting = client.connect();
+    await expect(client.connect()).rejects.toThrow(/already/);
+    await vi.waitFor(() => expect(socket?.sent).toHaveLength(1));
+    socket!.text({ ...ready, maxAudioBytes: 3 });
+    await expect(connecting).rejects.toThrow('no valid ready');
+    expect(socket!.sent).toHaveLength(1);
+    expect(held.audio.startCapture).not.toHaveBeenCalled();
+  });
+
+  it('refuses a malformed call id, token or transport epoch', () => {
+    const audio = heldAudio().audio;
+    const url = 'wss://media.example.test/web-calls/call-a/media';
+    expect(() => new VoiceCallClient({ url, callId: 'bad id', credential, audio })).toThrow(RangeError);
+    expect(() => new VoiceCallClient({ url, callId: 'call-a', credential: { token: '', transportEpoch: 1 }, audio })).toThrow(RangeError);
+    expect(() => new VoiceCallClient({ url, callId: 'call-a', credential: { token: 'not-a-real-token', transportEpoch: 0 }, audio })).toThrow(RangeError);
   });
 });
