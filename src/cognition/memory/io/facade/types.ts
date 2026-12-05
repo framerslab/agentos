@@ -253,6 +253,9 @@ export interface MemoryConfig {
   /** Embedding model configuration (provider name + optional model). */
   embeddings?: EmbeddingConfig;
 
+  /** Persist the derived HNSW index in the Brain's adapter. */
+  persistHnswInAdapter?: boolean;
+
   /**
    * Optional embedding function for generating vectors at remember/recall time.
    * When provided, enables HNSW vector search in recall() and stores embeddings

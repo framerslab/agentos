@@ -532,9 +532,18 @@ export class Memory {
    * What deletes for good left to do in the store's files ({@link finishErasure}): the vector index is owed a rewrite
    * from a delete until a rewrite succeeds, and from an open whose check of the index failed; the write-ahead log is
    * owed a checkpoint while deletes were made after the last checkpoint that emptied it; on SQLite the full-text index
-   * is owed a rebuild while deletes were made after the last rebuild that succeeded.
+   * is owed a rebuild while deletes were made after the last rebuild that succeeded. `snapshotErased` and
+   * `fileSnapshotErased` count the deletes up to the last clearing of the snapshot the other cache mode left: the SQL
+   * snapshot in file mode, this Brain's index files in SQL mode.
    */
-  private readonly _erasureOwed = { vectorIndex: false, deletes: 0, checkpointed: 0, fullTextRebuilt: 0 };
+  private readonly _erasureOwed = { vectorIndex: false, deletes: 0, checkpointed: 0, fullTextRebuilt: 0, snapshotErased: 0, fileSnapshotErased: 0 };
+
+  /**
+   * Whether a repair of an index whose snapshot could not be read is still owed: set when the repair starts and cleared
+   * once a rewrite succeeds. A repair can clear the snapshot and then fail to save the rebuilt index, after which the
+   * index no longer reports `needsRebuild`; this keeps each remembered trace on the rewrite until one publishes.
+   */
+  private _vectorRepairOwed = false;
 
   /** Optional embedding function for vector search (set via config.embed). */
   private readonly _embed: ((text: string) => Promise<number[]>) | null;
@@ -603,44 +612,57 @@ export class Memory {
     // installed or no embeddings exist.
     this._initPromise = this._initPromise.then(async () => {
       const sqlitePath = this._config.path;
-      if (!sqlitePath || sqlitePath === ':memory:') return;
-      let sidecar: import('../../retrieval/store/HnswSidecar.js').HnswSidecar | undefined;
+      let sidecar: import('../../retrieval/store/HnswSidecar.js').HnswSidecar;
       try {
         const { HnswSidecar, hnswIndexPath, legacyHnswIds } = await import('../../retrieval/store/HnswSidecar.js');
         const dims = this._config.embeddings?.dimensions ?? 1536;
-        const config = {
-          sqlitePath,
-          dimensions: dims,
-          brainId: this._brain.brainId,
-          tablePrefix: this._brain.tablePrefix,
-        };
-        const cache = new HnswSidecar(config);
-        const indexPath = (await _getPath()).resolve(hnswIndexPath(config));
-        const barrier = writeBarrierFor({ key: `hnsw:${indexPath}`, adapter: this._brain.adapter });
-        await barrier.exclusive(async () => {
-          await cache.init();
-          if (!cache.isAvailable || cache.isActive || config.tablePrefix !== '') return;
-          const ids = await legacyHnswIds(sqlitePath);
-          if (ids.length === 0) return;
+        if (this._config.persistHnswInAdapter) {
+          sidecar = new HnswSidecar({
+            dimensions: dims,
+            snapshotStorage: await this._sqlHnswStorage(),
+          });
+          await sidecar.init();
+        } else {
+          if (!sqlitePath || sqlitePath === ':memory:') return;
+          const config = {
+            sqlitePath,
+            dimensions: dims,
+            brainId: this._brain.brainId,
+            tablePrefix: this._brain.tablePrefix,
+          };
+          const cache = new HnswSidecar(config);
+          const indexPath = (await _getPath()).resolve(hnswIndexPath(config));
+          const barrier = writeBarrierFor({ key: `hnsw:${indexPath}`, adapter: this._brain.adapter });
+          await barrier.exclusive(async () => {
+            await cache.init();
+            if (!cache.isAvailable || cache.isActive || config.tablePrefix !== '') return;
+            const ids = await legacyHnswIds(sqlitePath);
+            if (ids.length === 0) return;
 
-          // The old directory-wide cache may belong to another Brain. Its labels establish ownership only when
-          // all match this Brain's compatible vectors. Rebuild from SQL and keep the old files for other readers.
-          const embedded = await this._ownEmbeddedTraces().catch(() => undefined);
-          if (embedded === undefined) return;
-          const vectors = embedded.filter(({ embedding }) => embedding.length === dims);
-          const ownIds = new Set(vectors.map(({ id }) => id));
-          if (ids.every((id) => ownIds.has(id))) await cache.rebuildFromData(vectors);
-        });
-        sidecar = cache;
+            // The old directory-wide cache may belong to another Brain. Its labels establish ownership only when
+            // all match this Brain's compatible vectors. Rebuild from SQL and keep the old files for other readers.
+            const embedded = await this._ownEmbeddedTraces().catch(() => undefined);
+            if (embedded === undefined) return;
+            const vectors = embedded.filter(({ embedding }) => embedding.length === dims);
+            const ownIds = new Set(vectors.map(({ id }) => id));
+            if (ids.every((id) => ownIds.has(id))) await cache.rebuildFromData(vectors);
+          });
+          sidecar = cache;
+        }
       } catch {
         // hnswlib-node not installed or init failed — HNSW stays null.
         // Recall will use FTS5 only (still works, just O(n) for vectors).
         this._hnswSidecar = null;
         return;
       }
-      this._hnswSidecar = sidecar ?? null;
-      if (!sidecar?.isActive) return;
+      this._hnswSidecar = sidecar;
       try {
+        if (sidecar.needsRebuild) {
+          this._vectorRepairOwed = true;
+          await sidecar.rewrite(() => this._ownEmbeddedTraces());
+          this._vectorRepairOwed = false;
+        }
+        if (!sidecar.isActive) return;
         // The database is authoritative: an index loaded from its files is brought up to date with it before recall
         // uses it, including a small store whose index was built explicitly.
         await this._checkLoadedVectorIndex(sidecar);
@@ -1674,6 +1696,10 @@ export class Memory {
    * It runs after the vector index's other work and reads the traces inside its own step: a trace deleted while an
    * earlier rewrite runs is not written back by this one, and a trace remembered while it runs is indexed after it.
    *
+   * It also clears the copy the other mode left, since it holds the vectors and ids of traces as they were then: with
+   * `persistHnswInAdapter`, this Brain's index files beside a SQLite store (found through the adapter when the store
+   * was opened on one); without it, a snapshot an open with `persistHnswInAdapter` left in the adapter.
+   *
    * @returns How many vectors the index holds afterwards: 0 for a store with no file path, and where `hnswlib-node`
    *   is not installed (no index file is written there).
    * @throws When an index file cannot be removed, or when the rebuilt index did not save.
@@ -1681,12 +1707,75 @@ export class Memory {
   async rebuildVectorIndex(): Promise<{ vectors: number }> {
     await this._initPromise;
     const sidecar = this._hnswSidecar;
-    if (!sidecar) return { vectors: 0 };
+    if (!sidecar) {
+      await this._clearSnapshotsNotRewritten(false);
+      return { vectors: 0 };
+    }
     return this._onVectorIndex(async () => {
-      const written = await sidecar.rewrite(await this._ownEmbeddedTraces());
+      const written = await sidecar.rewrite(() => this._ownEmbeddedTraces());
+      this._vectorRepairOwed = false;
+      await this._clearSnapshotsNotRewritten(true);
       this._erasureOwed.vectorIndex = false;
       return written;
     });
+  }
+
+  /**
+   * Clears the index copies a rewrite of this store's own index does not reach: the SQL snapshot when the index is kept
+   * in files or no index is open, and this Brain's index files beside a file-backed store when it is kept in the
+   * adapter. Each copy may hold the vectors and ids of traces as they were when another open wrote it, so the deletes
+   * made so far count as erased from it only once it is cleared.
+   *
+   * @param rewritten - Whether this store's own index was just written again.
+   * @throws When a copy cannot be cleared; the copies cleared before it count as erased.
+   */
+  private async _clearSnapshotsNotRewritten(rewritten: boolean): Promise<void> {
+    const deletes = this._erasureOwed.deletes;
+    // Cleared on every rebuild, not only after this open's deletes: a retry after a reopen has no delete to count.
+    if (!this._config.persistHnswInAdapter || !rewritten) {
+      await (await this._sqlHnswStorage()).clearIfPresent();
+      this._erasureOwed.snapshotErased = deletes;
+    }
+    if (this._config.persistHnswInAdapter) {
+      await this._removeFileHnswSnapshot();
+      this._erasureOwed.fileSnapshotErased = deletes;
+    }
+  }
+
+  /**
+   * Removes this Brain's index file and label map beside a file-backed store when the index is kept in the adapter
+   * (`persistHnswInAdapter`). No reader in that mode opens them, and an erasure must not leave the vectors and ids they
+   * hold. The directory-wide files an older version wrote stay, as they stay in file mode, for the other Brains that
+   * may read them.
+   *
+   * @returns Whether a file was removed.
+   */
+  private async _removeFileHnswSnapshot(): Promise<boolean> {
+    if (!this._config.persistHnswInAdapter) return false;
+    const sqlitePath = this._config.path ?? await this._adapterDatabaseFile();
+    if (!sqlitePath || sqlitePath === ':memory:') return false;
+    const { removeHnswFiles } = await import('../../retrieval/store/HnswSidecar.js');
+    return removeHnswFiles({ sqlitePath, brainId: this._brain.brainId, tablePrefix: this._brain.tablePrefix });
+  }
+
+  /**
+   * The file a SQLite adapter keeps the store in, read from the database itself (`PRAGMA database_list`), for a store
+   * opened on an adapter rather than a path. Undefined for PostgreSQL and for a database with no file (in memory).
+   *
+   * @throws When the lookup fails, so the cleanup that needed the file stays owed.
+   */
+  private async _adapterDatabaseFile(): Promise<string | undefined> {
+    const adapter = this._brain.adapter;
+    if (String(adapter.kind).includes('postgres')) return undefined;
+    const rows = await adapter.all<{ name: string; file: string | null }>('PRAGMA database_list');
+    const file = rows.find((row) => row.name === 'main')?.file;
+    return typeof file === 'string' && file !== '' ? file : undefined;
+  }
+
+  private async _sqlHnswStorage() {
+    const { SqlHnswIndexStorage } = await import('../../../rag/vector-search/SqlHnswIndexStorage.js');
+    const key = JSON.stringify([this._brain.tablePrefix, this._brain.brainId]);
+    return new SqlHnswIndexStorage(this._brain.adapter, 'brain', key);
   }
 
   /**
@@ -1741,6 +1830,23 @@ export class Memory {
       failure = error;
     }
     let vectorIndex: 'rewritten' | 'not owed' = 'not owed';
+    const deletes = this._erasureOwed.deletes;
+    if (deletes > this._erasureOwed.snapshotErased && (!this._config.persistHnswInAdapter || !this._hnswSidecar)) {
+      try {
+        if (await (await this._sqlHnswStorage()).clearIfPresent()) vectorIndex = 'rewritten';
+        this._erasureOwed.snapshotErased = deletes;
+      } catch (error) {
+        failure ??= error;
+      }
+    }
+    if (deletes > this._erasureOwed.fileSnapshotErased && this._config.persistHnswInAdapter) {
+      try {
+        if (await this._removeFileHnswSnapshot()) vectorIndex = 'rewritten';
+        this._erasureOwed.fileSnapshotErased = deletes;
+      } catch (error) {
+        failure ??= error;
+      }
+    }
     if (this._erasureOwed.vectorIndex) {
       try {
         await this.rebuildVectorIndex();
@@ -3696,7 +3802,20 @@ export class Memory {
           );
           const count = countRow?.c ?? 0;
 
-          if (!sidecar.isActive && count >= 1000) {
+          if (sidecar.needsRebuild || this._vectorRepairOwed) {
+            // The snapshot or its generation could not be read when the store opened, and no save is accepted
+            // until a rewrite reads the generation before the vectors, this row among them. While the adapter
+            // still fails, including a repair that cleared the snapshot and then could not save the rebuilt index,
+            // the rewrite stays owed and the next trace tries it again.
+            this._vectorRepairOwed = true;
+            try {
+              await sidecar.rewrite(() => this._ownEmbeddedTraces());
+              this._vectorRepairOwed = false;
+            } catch (error) {
+              this._erasureOwed.vectorIndex = true;
+              memoryLog.warn('memory.erasure_unfinished', errorFields(error));
+            }
+          } else if (!sidecar.isActive && count >= 1000) {
             // Threshold crossed — rebuild the index from this brain's embeddings.
             await sidecar.rebuildFromData(await this._ownEmbeddedTraces());
           } else {
@@ -4097,7 +4216,7 @@ export class Memory {
     const live = new Set(rows.map((row) => row.id));
     const indexed = sidecar.ids();
     if (indexed.some((id) => !live.has(id))) {
-      await sidecar.rewrite(await this._ownEmbeddedTraces());
+      await sidecar.rewrite(() => this._ownEmbeddedTraces());
       return;
     }
     const held = new Set(indexed);
