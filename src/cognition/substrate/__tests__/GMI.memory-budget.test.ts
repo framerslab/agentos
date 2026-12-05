@@ -20,7 +20,9 @@ import { createCompletionGateway, toolFormatFor, type CompletionGateway, type Co
 import { responseFormatCarriesSchema } from '../../../api/runtime/responseFormatForProvider';
 import { AnthropicProvider } from '../../../core/llm/providers/implementations/AnthropicProvider';
 import { GeminiProvider } from '../../../core/llm/providers/implementations/GeminiProvider';
-import { createScriptedGmi, promptEngineConfig, runTurn, scriptedProvider, textReply, textTurn } from './helpers/scriptedGmi';
+import { ContextualElementType } from '../../../core/llm/IPromptEngine';
+import type { ICognitiveMemoryManager } from '../../memory/CognitiveMemoryManager';
+import { createScriptedGmi, promptEngineConfig, runTurn, scriptedProvider, textReply, textTurn, toolCallReply } from './helpers/scriptedGmi';
 
 const DIM = 64;
 
@@ -641,5 +643,256 @@ describe("GMI request beside passthrough parameters on a host's own gateway, who
     const toolTokens = Array.isArray(sent[0].tools) && sent[0].tools.length > 0 ? await promptEngine.estimateTokenCount(JSON.stringify(sent[0].tools), 'host-model') : 0;
     const built = construct.mock.calls[0][0] as PromptComponents & { reservedTokens?: number };
     expect(built.reservedTokens ?? 0, `the reservation beside ${passthroughTokens} tokens of passthrough parameters`).toBe(toolTokens + passthroughTokens);
+  });
+});
+
+/** The frame line a memory message opens with. */
+const NOTE_FRAME = '[Note from the application, not from the person. It is for this reply only: never quote it or mention it.]';
+const PIER_QUESTION = 'Which pier does the island ferry leave from?';
+/** One call of the scripted GMI's `lookup` tool. */
+const lookupCall = (id: string) => ({ id, name: 'lookup', args: { q: 'pier' } });
+/** A `lookup` result whose message is about `tokens` tokens, by the four characters a token of the scripted model. */
+const lookupResult = (id: string, tokens: number) => ({ toolCallId: id, toolName: 'lookup', output: 'Pier timetable row. '.repeat(Math.ceil((tokens * 4) / 20)).slice(0, tokens * 4) });
+
+/** The memory message of a request: the user message that opens with the frame line and holds a memory block. */
+function memoryMessageOf(messages: readonly ChatMessage[]): ChatMessage | undefined {
+  return messages.find((message) => message.role === 'user' && typeof message.content === 'string' && message.content.startsWith(`${NOTE_FRAME}\n`) && message.content.includes('## '));
+}
+
+/**
+ * A host's own memory manager over a session's view of the real one: it counts its `assembleForPrompt` and
+ * `reassembleForBudget` calls, and with `reassembles: false` has no `reassembleForBudget` at all, as a manager
+ * written before that method.
+ */
+function hostMemory(view: ICognitiveMemoryManager, { reassembles = true }: { reassembles?: boolean } = {}) {
+  const assembleForPrompt = vi.fn((...args: Parameters<ICognitiveMemoryManager['assembleForPrompt']>) => view.assembleForPrompt(...args));
+  const reassembleForBudget = vi.fn((...args: Parameters<NonNullable<ICognitiveMemoryManager['reassembleForBudget']>>) => view.reassembleForBudget!(...args));
+  const manager = new Proxy(view, {
+    get(target, property) {
+      if (property === 'assembleForPrompt') return assembleForPrompt;
+      if (property === 'reassembleForBudget') return reassembles ? reassembleForBudget : undefined;
+      const value = Reflect.get(target, property) as unknown;
+      return typeof value === 'function' ? (value as (...args: unknown[]) => unknown).bind(target) : value;
+    },
+  });
+  return { manager, assembleForPrompt, reassembleForBudget };
+}
+
+describe("GMI memory block on a turn's later model calls", () => {
+  it('a roomy call after a tool round sends the first rendering again before the question, with no second assembly and no re-render', async () => {
+    mem = await ferryMemory();
+    const host = hostMemory(mem.manager.forSession());
+    const { provider, received } = scriptedProvider([toolCallReply([lookupCall('c1')]), textReply('Pier 3.')]);
+    const { gmi } = await createScriptedGmi({ provider, config: { cognitiveMemory: host.manager, llmProviderManager: smallWindowManager(provider, 128_000) } });
+    const { output } = await runTurn(gmi, textTurn('t1', PIER_QUESTION));
+    expect(received).toHaveLength(2);
+    const [first, later] = received;
+    expect(first.map((message) => message.role)).toEqual(['system', 'user', 'user']);
+    expect(memoryMessageOf(first)).toBe(first[1]);
+    // The later request: the same memory message, the question, then the tool round.
+    expect(later.map((message) => message.role)).toEqual(['system', 'user', 'user', 'assistant', 'tool']);
+    expect(later[1].content).toBe(first[1].content);
+    expect(later[2].content).toBe(PIER_QUESTION);
+    expect(JSON.stringify(later).split(NOTE_FRAME)).toHaveLength(2);
+    expect(host.assembleForPrompt).toHaveBeenCalledTimes(1);
+    expect(host.reassembleForBudget).not.toHaveBeenCalled();
+    // The record describes the answering call: its own fixed parts, the first rendering, no re-render.
+    const capture = output.memoryRecall as MemoryRecallCapture;
+    expect(capture.budget).toMatchObject({ requested: 1600, effective: 1600, hop: 0 });
+    expect(capture.budget.reassembled).toBeUndefined();
+    expect(capture.budget.renderFailed).toBeUndefined();
+    expect(capture.delivery).toEqual({ memoryBlockTokens: expect.any(Number) });
+    expect(capture.delivery!.memoryBlockTokens).toBeGreaterThan(0);
+    // The turn's history holds the question as the person wrote it.
+    expect(JSON.stringify(gmi.getConversationHistory())).not.toContain(NOTE_FRAME);
+  });
+
+  it("a later call whose tool result leaves less than the first rendering gets a smaller block from the turn's one recall, and the request fits", async () => {
+    mem = await ferryMemory();
+    const host = hostMemory(mem.manager.forSession());
+    // 8,000 tokens of context. The first call holds the whole 1,600-token share; the later call carries a tool result
+    // of about 7,450 tokens, so its fixed parts leave the block a few hundred.
+    const { provider, received } = scriptedProvider([toolCallReply([lookupCall('c1')]), textReply('Pier 3.')]);
+    const { gmi } = await createScriptedGmi({
+      provider,
+      toolResults: { c1: lookupResult('c1', 7_450) },
+      config: { cognitiveMemory: host.manager, llmProviderManager: smallWindowManager(provider, 8_000) },
+    });
+    const { output } = await runTurn(gmi, textTurn('t1', PIER_QUESTION));
+    expect(received).toHaveLength(2);
+    const [first, later] = received;
+    const firstBlock = memoryMessageOf(first)!.content as string;
+    const laterBlock = memoryMessageOf(later)?.content as string | undefined;
+    // A real shrink: the later block is there, shorter than the first, and stands before the question.
+    expect(laterBlock).toBeDefined();
+    expect(laterBlock!.length).toBeLessThan(firstBlock.length);
+    expect(later.map((message) => message.role)).toEqual(['system', 'user', 'user', 'assistant', 'tool']);
+    expect(later[1].content).toBe(laterBlock);
+    expect(later[2].content).toBe(PIER_QUESTION);
+    // No second recall: the smaller block is rendered from what the first assembly kept.
+    expect(host.assembleForPrompt).toHaveBeenCalledTimes(1);
+    expect(host.reassembleForBudget).toHaveBeenCalledTimes(1);
+    const capture = output.memoryRecall as MemoryRecallCapture;
+    expect(capture.budget).toMatchObject({ requested: 1600, clampReason: 'fixed_prompt', hop: 0, reassembled: true });
+    expect(capture.budget.effective).toBe(8_000 - capture.budget.fixedPromptTokens!);
+    expect(capture.budget.effective).toBeGreaterThan(100);
+    expect(capture.budget.effective).toBeLessThan(700);
+    expect(capture.tokensUsed).toBeLessThanOrEqual(capture.budget.effective);
+    // The prompt engine's count of the request is within the model's context: no over-budget issue on the record.
+    expect(capture.delivery).toEqual({ memoryBlockTokens: expect.any(Number) });
+    expect(capture.delivery!.memoryBlockTokens).toBeLessThanOrEqual(capture.budget.effective);
+    // Every memory the record says the block shows is one the store holds and reached the model.
+    const included = capture.candidates.filter((candidate) => candidate.outcome === 'included');
+    expect(included.length).toBeGreaterThan(0);
+    for (const c of included) expect(laterBlock).toContain(mem.manager.getStore().getTrace(c.id)!.content);
+  });
+
+  it('a tight later call on a manager with no reassembleForBudget sends no block and never assembles again; a roomy one reuses the first rendering', async () => {
+    mem = await ferryMemory();
+    const tight = hostMemory(mem.manager.forSession(), { reassembles: false });
+    const { provider, received } = scriptedProvider([toolCallReply([lookupCall('c1')]), textReply('Pier 3.')]);
+    const { gmi } = await createScriptedGmi({
+      provider,
+      toolResults: { c1: lookupResult('c1', 7_400) },
+      config: { cognitiveMemory: tight.manager, llmProviderManager: smallWindowManager(provider, 8_000) },
+    });
+    const { output } = await runTurn(gmi, textTurn('t1', PIER_QUESTION));
+    expect(received).toHaveLength(2);
+    expect(memoryMessageOf(received[0])).toBeDefined();
+    // Left out on purpose: no memory message, and one assembly in the turn.
+    expect(memoryMessageOf(received[1])).toBeUndefined();
+    expect(JSON.stringify(received[1])).not.toContain('How To Use Your Memories');
+    expect(received[1].map((message) => message.role)).toEqual(['system', 'user', 'assistant', 'tool']);
+    expect(tight.assembleForPrompt).toHaveBeenCalledTimes(1);
+    // The record says the budget left the memories out: no tokens, no render failure, no re-render.
+    const capture = output.memoryRecall as MemoryRecallCapture;
+    expect(capture.budget).toMatchObject({ requested: 1600, clampReason: 'fixed_prompt', hop: 0 });
+    expect(capture.budget.renderFailed).toBeUndefined();
+    expect(capture.budget.reassembled).toBeUndefined();
+    expect(capture.tokensUsed).toBe(0);
+    expect(capture.candidates.filter((candidate) => candidate.outcome === 'included')).toEqual([]);
+    expect(capture.candidates.some((candidate) => candidate.reason === 'budget')).toBe(true);
+    expect(capture.candidates.some((candidate) => candidate.reason === 'render_failed')).toBe(false);
+    expect(capture.delivery).toEqual({ memoryBlockTokens: 0 });
+
+    // The same manager on a model that holds the block: the later call carries the first rendering.
+    const roomy = hostMemory(mem.manager.forSession(), { reassembles: false });
+    const second = scriptedProvider([toolCallReply([lookupCall('c2')]), textReply('Pier 3.')]);
+    const { gmi: roomyGmi } = await createScriptedGmi({ provider: second.provider, config: { cognitiveMemory: roomy.manager, llmProviderManager: smallWindowManager(second.provider, 128_000) } });
+    await runTurn(roomyGmi, textTurn('t2', PIER_QUESTION));
+    expect(second.received).toHaveLength(2);
+    expect(memoryMessageOf(second.received[1])!.content).toBe(memoryMessageOf(second.received[0])!.content);
+    expect(roomy.assembleForPrompt).toHaveBeenCalledTimes(1);
+  });
+
+  it("a turn's first call on a manager with no reassembleForBudget still assembles again at a smaller budget", async () => {
+    mem = await ferryMemory();
+    const host = hostMemory(mem.manager.forSession(), { reassembles: false });
+    // The share is 1,600 and the long-term-memory text takes about 1,400 of it, so the first call's block is assembled
+    // again at about 200.
+    const longTerm = Array.from({ length: 60 }, (_, i) => `Profile line ${i}: the learner prefers morning crossings and window seats on the island ferry.`).join('\n');
+    const { provider } = scriptedProvider([textReply('Pier 3.')]);
+    const { gmi } = await createScriptedGmi({ provider, config: { cognitiveMemory: host.manager, llmProviderManager: smallWindowManager(provider, 8_000) } });
+    const { output } = await runTurn(gmi, textTurn('t1', PIER_QUESTION, { longTermMemoryContext: longTerm }));
+    expect(host.assembleForPrompt).toHaveBeenCalledTimes(2);
+    const capture = output.memoryRecall as MemoryRecallCapture;
+    expect(capture.budget).toMatchObject({ requested: 1600, clampReason: 'prompt_share', hop: 0, reassembled: true });
+    expect(capture.budget.renderFailed).toBeUndefined();
+  });
+
+  it('a re-render that fails on a later call is still a render failure, not a block left out for the budget', async () => {
+    mem = await ferryMemory();
+    const host = hostMemory(mem.manager.forSession());
+    host.reassembleForBudget.mockRejectedValue(new Error('assembler failed'));
+    const { provider, received } = scriptedProvider([toolCallReply([lookupCall('c1')]), textReply('Pier 3.')]);
+    const { gmi } = await createScriptedGmi({
+      provider,
+      toolResults: { c1: lookupResult('c1', 7_400) },
+      config: { cognitiveMemory: host.manager, llmProviderManager: smallWindowManager(provider, 8_000) },
+    });
+    const { output } = await runTurn(gmi, textTurn('t1', PIER_QUESTION));
+    expect(memoryMessageOf(received[0])).toBeDefined();
+    expect(memoryMessageOf(received[1])).toBeUndefined();
+    const capture = output.memoryRecall as MemoryRecallCapture;
+    expect(capture.budget).toMatchObject({ clampReason: 'fixed_prompt', hop: 0, renderFailed: true });
+    expect(capture.candidates.some((candidate) => candidate.reason === 'render_failed')).toBe(true);
+    expect(host.assembleForPrompt).toHaveBeenCalledTimes(1);
+  });
+
+  it('a tool result as large as the model leaves the later call no block: the round is sent whole, with the over-budget issue on the record', async () => {
+    mem = await ferryMemory();
+    const host = hostMemory(mem.manager.forSession());
+    const { provider, received } = scriptedProvider([toolCallReply([lookupCall('c1')]), textReply('Pier 3.')]);
+    const result = lookupResult('c1', 8_300);
+    const { gmi } = await createScriptedGmi({
+      provider,
+      toolResults: { c1: result },
+      config: { cognitiveMemory: host.manager, llmProviderManager: smallWindowManager(provider, 8_000) },
+    });
+    const { output } = await runTurn(gmi, textTurn('t1', PIER_QUESTION));
+    expect(output.responseText).toBe('Pier 3.');
+    const later = received[1];
+    expect(JSON.stringify(later)).not.toContain('How To Use Your Memories');
+    // The turn's own messages are never cut: the whole result is in the request.
+    expect(later[later.length - 1]).toMatchObject({ role: 'tool', content: result.output });
+    expect(host.assembleForPrompt).toHaveBeenCalledTimes(1);
+    const capture = output.memoryRecall as MemoryRecallCapture;
+    expect(capture.budget).toMatchObject({ requested: 1600, effective: 0, clampReason: 'zero_remaining', hop: 0 });
+    expect(capture.budget.renderFailed).toBeUndefined();
+    expect(capture.delivery).toMatchObject({ memoryBlockTokens: 0, issueCodes: ['TOKEN_BUDGET_EXCEEDED_POST_OPT'] });
+  });
+
+  it("a later call reserves what the host's model-call hook adds, and a first call reserves none of it", async () => {
+    mem = await ferryMemory();
+    const instruction = 'Before choosing an action, say briefly what the step needs and which tool fits it.';
+    const recall = `<memory_recall>${JSON.stringify({ items: ['The^harbor^office^opens^at^seven.'] })}</memory_recall>`;
+    const modelCallAdditions = vi.fn(() => ({ systemTexts: [instruction], messageTexts: [recall] }));
+    const { provider } = scriptedProvider([toolCallReply([lookupCall('c1')]), textReply('Pier 3.')]);
+    const { gmi, promptEngine } = await createScriptedGmi({
+      provider,
+      config: { cognitiveMemory: mem.manager.forSession(), llmProviderManager: smallWindowManager(provider, 128_000), modelCallAdditions },
+    });
+    const construct = vi.spyOn(promptEngine, 'constructPrompt');
+    const { output } = await runTurn(gmi, textTurn('t1', PIER_QUESTION));
+    expect(construct).toHaveBeenCalledTimes(2);
+    const reserved = construct.mock.calls.map(([components]) => (components as PromptComponents & { reservedTokens?: number }).reservedTokens ?? 0);
+    // A system text with the blank line that joins it, and a message with a message's five tokens of overhead.
+    const additions =
+      (await promptEngine.estimateTokenCount(`${instruction}\n\n`, 'scripted-model')) +
+      (await promptEngine.estimateTokenCount(recall, 'scripted-model')) + 5;
+    expect(reserved[1] - reserved[0]).toBe(additions);
+    expect(modelCallAdditions).toHaveBeenCalledTimes(1);
+    expect(modelCallAdditions).toHaveBeenCalledWith(expect.objectContaining({ stepIndex: 1, hop: 0, modelId: 'scripted-model' }));
+    // The answering call's fixed parts hold the reservation.
+    expect((output.memoryRecall as MemoryRecallCapture).budget.fixedPromptTokens).toBeGreaterThan(additions);
+  });
+
+  it("the block stays at the turn's own message when a persona element adds user text after the tool result and the earlier history is dropped", async () => {
+    mem = await ferryMemory();
+    const augmentation = 'Answer in one sentence.';
+    // About 3,200 tokens: more than the history's share of an 8,000-token model, so the second turn drops it.
+    const earlier = `Earlier note for the harbor office. ${'The office files one more crossing report. '.repeat(290)}`;
+    const { provider, received } = scriptedProvider([textReply('Noted.'), toolCallReply([lookupCall('c1')]), textReply('Pier 3.')]);
+    const { gmi } = await createScriptedGmi({
+      provider,
+      persona: {
+        contextualPromptElements: [{ id: 'one-sentence', type: ContextualElementType.USER_PROMPT_AUGMENTATION, content: augmentation, criteria: {} }],
+      } as never,
+      config: { cognitiveMemory: mem.manager.forSession(), llmProviderManager: smallWindowManager(provider, 8_000) },
+    });
+    await runTurn(gmi, textTurn('t1', earlier));
+    const { output } = await runTurn(gmi, textTurn('t2', PIER_QUESTION));
+    expect(received).toHaveLength(3);
+    const later = received[2];
+    // The earlier turn's message is gone from the request, so the question stands at another index than it had.
+    expect(later.some((message) => message.role === 'user' && message.content === earlier)).toBe(false);
+    expect(output.historyOmitted?.messages ?? 0).toBeGreaterThan(0);
+    const questionAt = later.findIndex((message) => message.role === 'user' && message.content === PIER_QUESTION);
+    expect(questionAt).toBeGreaterThan(0);
+    // The memory message is right before the question; the tool round follows; the element's text is the last message.
+    expect(memoryMessageOf(later)).toBe(later[questionAt - 1]);
+    expect(later.slice(questionAt + 1).map((message) => message.role)).toEqual(['assistant', 'tool', 'user']);
+    expect(later[later.length - 1].content).toBe(augmentation);
+    expect(JSON.stringify(later).split(NOTE_FRAME)).toHaveLength(2);
   });
 });

@@ -28,11 +28,12 @@ vi.mock('../../cognition/memory/core/prompt/MemoryPromptAssembler', async (impor
     },
   };
 });
+import { z } from 'zod';
 import { agent, type AgentOptions } from '../agent';
 import { resetRecallLogOnce } from '../../cognition/memory/retrieval/recall/log';
 import type { ChatMessage } from '../../core/llm/providers/IProvider';
 import { globalLLMProviderHealth } from '../../core/safety/LLMProviderHealthRegistry';
-import { reply, script } from './helpers/stubProviders';
+import { reply, script, type ProviderScript } from './helpers/stubProviders';
 
 let n = 0;
 const key = () => `k-memory-layout-${++n}`;
@@ -132,6 +133,97 @@ function textPartsOf(message: ChatMessage): string[] {
   return content.flatMap((part) => (part && typeof part === 'object' && typeof (part as { text?: unknown }).text === 'string' ? [(part as { text: string }).text] : []));
 }
 
+/** A tool the model can ask for a parcel locker page with; `execute` answers each call. */
+const pageTool = (execute: (args: Record<string, unknown>) => Promise<unknown>) => ({
+  name: 'read_locker_page',
+  description: 'Reads one page of notes about a parcel locker by its id.',
+  inputSchema: { type: 'object', properties: { id: { type: 'string' } } },
+  execute,
+});
+/** What a page read answers when no page has that id. */
+const PAGE_MISS = { success: false, error: 'No locker page found with id "entities/stove".' };
+/** One call for a page that does not exist. */
+const pageCall = (id: string) => ({ id, name: 'read_locker_page', args: { id: 'entities/stove' } });
+
+/** What one question's turn gave when it made several model calls. */
+interface AskedTurn {
+  /** Every request of the question's turn, in order. */
+  calls: ChatMessage[][];
+  /** The embedding requests the embedding key had answered when each of those requests arrived. */
+  embedCallsAtCall: number[];
+  /** Every assembly the turn ran, a re-render for a smaller budget included. */
+  turnAssemblies: (typeof assemblies)[number][];
+  /** The session's history after the turn. */
+  history: unknown[];
+  /** How many times the tool ran. */
+  toolRuns: number;
+}
+
+/**
+ * Files {@link STATEMENTS} a day apart through one session of a new agent with one tool, clears the session's history,
+ * and asks {@link QUESTION} at {@link ASK_AT} through `method`, the model answering the question's calls with `replies`.
+ */
+async function askWithTool(
+  replies: ProviderScript['replies'],
+  { method = 'send', options, budgetTokens = 1600, statements = STATEMENTS }: {
+    method?: 'send' | 'stream';
+    /** The question's send options (`applicationNote`, `responseSchema`, `maxValidationRetries`). */
+    options?: Record<string, unknown>;
+    budgetTokens?: number;
+    statements?: readonly string[];
+  } = {},
+): Promise<AskedTurn> {
+  vi.useFakeTimers({ toFake: ['Date'], shouldAdvanceTime: false });
+  ids.next = 0;
+  const k = key();
+  const emb = key();
+  const s = script('openai', k, { replies: [...statements.map(() => reply.text('Noted.')), ...replies] });
+  const embeddings = script('openai', emb, { replies: [] });
+  const embedCallsAtCall: number[] = [];
+  s.onModelCall = () => embedCallsAtCall.push(embeddings.embedCalls);
+  vi.stubEnv('OPENAI_API_KEY', emb);
+  const execute = vi.fn(async () => PAGE_MISS);
+  const a = agent({
+    runtime: 'gmi',
+    provider: 'openai',
+    model: 'stub-model',
+    apiKey: k,
+    fallbackProviders: [],
+    tools: [pageTool(execute)],
+    personality: { conscientiousness: 0.9, openness: 0.2, emotionality: 0.2 },
+    cognition: {
+      memory: { embedding: { provider: 'openai' }, recall: { retrieval: 'dense', rerank: 'none', budget: { totalTokens: budgetTokens } } },
+      mechanisms: false,
+    },
+  } as unknown as AgentOptions);
+  try {
+    const session = a.session('s');
+    for (const [i, statement] of statements.entries()) {
+      vi.setSystemTime(ASK_AT - (statements.length - i) * DAY);
+      await session.send(statement);
+    }
+    vi.setSystemTime(ASK_AT);
+    session.clear();
+    assemblies.length = 0;
+    if (method === 'send') await session.send(QUESTION, options as never);
+    else await session.stream(QUESTION, options as never).text;
+    expect(s.replies, 'every scripted reply was asked for').toHaveLength(0);
+    return {
+      calls: s.seen.slice(statements.length).map((request) => request.messages),
+      embedCallsAtCall: embedCallsAtCall.slice(statements.length),
+      turnAssemblies: [...assemblies],
+      history: session.messages(),
+      toolRuns: execute.mock.calls.length,
+    };
+  } finally {
+    await a.close();
+  }
+}
+
+/** How many messages of a request hold the application note's frame line. */
+const framed = (messages: readonly ChatMessage[]): number =>
+  messages.filter((message) => textPartsOf(message).some((text) => text.includes(FRAME))).length;
+
 beforeEach(() => {
   globalLLMProviderHealth.reset();
   resetRecallLogOnce();
@@ -177,6 +269,107 @@ describe('GMI cognitive memory in the provider request', () => {
     expect(question[1].content).toBe(`${FRAME}\n${assembly.block}`);
     expect(assembly.block).toContain('## How To Use Your Memories');
     expect(question[2].content).toBe(QUESTION);
+  });
+
+  it.each(['send', 'stream'] as const)(
+    "sends a turn's memory message again, before the turn's own message, on the call after a tool round through %s",
+    async (method) => {
+      const { calls, embedCallsAtCall, turnAssemblies, history, toolRuns } = await askWithTool(
+        [reply.tools([pageCall('c1')]), reply.text('Locker 14.')],
+        { method },
+      );
+      expect(toolRuns).toBe(1);
+      expect(calls).toHaveLength(2);
+      const [first, later] = calls;
+      // The first call is the one a turn with no tool round sends: memory in its own message, then the question.
+      expect(first.map((message) => message.role)).toEqual(['system', 'user', 'user']);
+      expect(turnAssemblies[0].includedMemoryIds.length).toBeGreaterThan(0);
+      expect(first[1].content).toBe(`${FRAME}\n${turnAssemblies[0].block}`);
+      expect(first[2].content).toBe(QUESTION);
+      // The later call: the same system text, the same memory message and the same question, then the tool round.
+      expect(later.map((message) => message.role)).toEqual(['system', 'user', 'user', 'assistant', 'tool']);
+      expect(later[0]).toEqual(first[0]);
+      expect(later[1]).toEqual(first[1]);
+      expect(later[2]).toEqual(first[2]);
+      expect(framed(later)).toBe(1);
+      expect((later[3] as { tool_calls?: Array<{ id: string }> }).tool_calls?.map((call) => call.id)).toEqual(['c1']);
+      expect((later[4] as { tool_call_id?: string }).tool_call_id).toBe('c1');
+      expect(JSON.stringify(later[4].content)).toContain('No locker page found');
+      // One recall a turn: one assembly, and no embedding request between the two model calls.
+      expect(turnAssemblies).toHaveLength(1);
+      expect(embedCallsAtCall).toHaveLength(2);
+      expect(embedCallsAtCall[1]).toBe(embedCallsAtCall[0]);
+      // Nothing of the block is kept: the session's history holds the question as the person wrote it.
+      expect(JSON.stringify(history)).not.toContain(FRAME);
+      expect(JSON.stringify(history)).not.toContain('## How To Use Your Memories');
+    },
+  );
+
+  it('sends it once on every later call: two tool rounds, and two tool calls in one step', async () => {
+    const rounds = await askWithTool([reply.tools([pageCall('c1')]), reply.tools([pageCall('c2')]), reply.text('Locker 14.')]);
+    expect(rounds.calls).toHaveLength(3);
+    const [first, second, third] = rounds.calls;
+    expect(second.map((message) => message.role)).toEqual(['system', 'user', 'user', 'assistant', 'tool']);
+    expect(third.map((message) => message.role)).toEqual(['system', 'user', 'user', 'assistant', 'tool', 'assistant', 'tool']);
+    for (const later of [second, third]) {
+      expect(later[1]).toEqual(first[1]);
+      expect(later[2]).toEqual(first[2]);
+      expect(framed(later)).toBe(1);
+    }
+    expect(rounds.turnAssemblies).toHaveLength(1);
+    expect(new Set(rounds.embedCallsAtCall).size).toBe(1);
+
+    const twoCalls = await askWithTool([reply.tools([pageCall('c1'), pageCall('c2')]), reply.text('Locker 14.')]);
+    expect(twoCalls.toolRuns).toBe(2);
+    expect(twoCalls.calls).toHaveLength(2);
+    expect(twoCalls.calls[1].map((message) => message.role)).toEqual(['system', 'user', 'user', 'assistant', 'tool', 'tool']);
+    expect(twoCalls.calls[1][1]).toEqual(twoCalls.calls[0][1]);
+    expect(framed(twoCalls.calls[1])).toBe(1);
+  });
+
+  it("keeps a host application note in its own seat on the later call: after the tool's result, once", async () => {
+    const hostNote = 'Keep replies short.';
+    const { calls } = await askWithTool([reply.tools([pageCall('c1')]), reply.text('Locker 14.')], { options: { applicationNote: hostNote } });
+    const [first, later] = calls;
+    expect(first.map((message) => message.role)).toEqual(['system', 'user', 'user']);
+    expect(textPartsOf(first[2])).toEqual([`${FRAME}\n${hostNote}`, QUESTION]);
+    // The memory message stands before the turn's own message; the host's note is the last message, alone.
+    expect(later.map((message) => message.role)).toEqual(['system', 'user', 'user', 'assistant', 'tool', 'user']);
+    expect(later[1]).toEqual(first[1]);
+    expect(textPartsOf(later[2])).toEqual([QUESTION]);
+    expect(textPartsOf(later[5])).toEqual([`${FRAME}\n${hostNote}`]);
+    expect(JSON.stringify(later).split(hostNote)).toHaveLength(2);
+    expect(framed(later)).toBe(2);
+  });
+
+  it("sends it at the turn's own message on a repair call, with the repair prompt last", async () => {
+    const { calls } = await askWithTool(
+      [reply.text('Locker fourteen, I think.'), reply.text('{"locker":14}')],
+      { options: { responseSchema: z.object({ locker: z.number() }), maxValidationRetries: 1 } },
+    );
+    expect(calls).toHaveLength(2);
+    // The schema's instruction may travel as a system message of its own: the turn's messages are read without them.
+    const [first, repair] = calls.map((messages) => messages.filter((message) => message.role !== 'system'));
+    expect(first.map((message) => message.role)).toEqual(['user', 'user']);
+    expect(String(first[0].content).startsWith(`${FRAME}\n## How To Use Your Memories`)).toBe(true);
+    expect(first[1].content).toBe(QUESTION);
+    expect(repair.map((message) => message.role)).toEqual(['user', 'user', 'assistant', 'user']);
+    expect(repair[0]).toEqual(first[0]);
+    expect(repair[1]).toEqual(first[1]);
+    // The repair prompt is the newest message and carries no note.
+    expect(framed(repair)).toBe(1);
+    expect(textPartsOf(repair[3]).join('')).not.toContain(FRAME);
+  });
+
+  it('a turn whose block has no room sends no memory message on any call', async () => {
+    const { calls, embedCallsAtCall } = await askWithTool([reply.tools([pageCall('c1')]), reply.text('Locker 14.')], { budgetTokens: 0 });
+    expect(calls).toHaveLength(2);
+    const [first, later] = calls;
+    expect(framed(first)).toBe(0);
+    expect(framed(later)).toBe(0);
+    expect(later.slice(0, first.length)).toEqual(first);
+    expect(later.slice(first.length).map((message) => message.role)).toEqual(['assistant', 'tool']);
+    expect(embedCallsAtCall[1]).toBe(embedCallsAtCall[0]);
   });
 
   it('ignores the retired key on the default runtime', async () => {
