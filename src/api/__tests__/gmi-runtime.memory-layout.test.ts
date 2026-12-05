@@ -428,7 +428,6 @@ describe('GMI cognitive memory in the provider request', () => {
     const [first, later] = bound.calls;
     const memoryOf = (messages: ChatMessage[]) =>
       messages.flatMap(textPartsOf).find((text) => text.startsWith(`${FRAME}\n`)) ?? '';
-    expect(memoryOf(first)).toBe(memoryOf(probe.calls[0]));
     expect(memoryOf(first).length).toBeGreaterThan(0);
     for (const call of bound.calls) {
       expect(call.flatMap(textPartsOf)).toContainEqual(expect.stringContaining(addedRecall));

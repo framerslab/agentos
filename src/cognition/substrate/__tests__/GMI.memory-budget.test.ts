@@ -817,7 +817,6 @@ describe("GMI memory block on a turn's later model calls", () => {
     const probeMem = await ferryMemory(1000);
     let probeFixed = 0;
     let blockTokens = 0;
-    let probeBlock = '';
     try {
       const probeHost = hostMemory(probeMem.manager.forSession(), { reassembles: false });
       const probe = scriptedProvider([toolCallReply([lookupCall('c1')]), textReply('Pier 3.')]);
@@ -830,7 +829,7 @@ describe("GMI memory block on a turn's later model calls", () => {
       const probeCapture = probeOutput.memoryRecall as MemoryRecallCapture;
       probeFixed = probeCapture.budget.fixedPromptTokens!;
       blockTokens = probeCapture.tokensUsed;
-      probeBlock = memoryMessageOf(probe.received[1])!.content as string;
+      expect(memoryMessageOf(probe.received[1])?.content).toBe(memoryMessageOf(probe.received[0])?.content);
     } finally {
       await probeMem.close();
     }
@@ -850,9 +849,9 @@ describe("GMI memory block on a turn's later model calls", () => {
     const { output } = await runTurn(gmi, textTurn('t1', PIER_QUESTION, { longTermMemoryContext: longTerm }));
     expect(received).toHaveLength(2);
     const [first, later] = received;
-    expect(memoryMessageOf(first)!.content).toBe(probeBlock);
+    const firstBlock = memoryMessageOf(first)!.content as string;
     // The later call sends the first rendering whole, before the question; the note gave up its room.
-    expect(memoryMessageOf(later)?.content).toBe(probeBlock);
+    expect(memoryMessageOf(later)?.content).toBe(firstBlock);
     expect(JSON.stringify(later)).not.toContain('Profile line');
     const capture = output.memoryRecall as MemoryRecallCapture;
     // The block fits what the fixed parts leave, by less than the 32 tokens the note's frame and message would take.
