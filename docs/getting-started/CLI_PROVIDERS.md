@@ -39,6 +39,8 @@ The generalized subprocess bridge lives at `src/safety/sandbox/subprocess/`:
 | `claude-code-cli` | `claude` | Bare mode: `ANTHROPIC_API_KEY`, an `apiKeyHelper`, or cloud provider credentials | `claude-sonnet-5-5` | **Confirmed — officially supported by Anthropic** |
 | `gemini-cli` | `gemini` | Google account login | `gemini-3.5-flash` | **Use at your own risk — see ToS warning below** |
 
+The CLI bridges escape markup characters in message bodies and attributes, including recalled context and tool output. The GMI budget accounts for conversation markup and the tool and response-format instructions that the provider serializes. The Gemini CLI tool reservation uses the rendered tool XML and tool-choice text.
+
 ## Terms of Service Compliance
 
 ### claude-code-cli — CONFIRMED SAFE
