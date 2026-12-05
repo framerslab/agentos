@@ -94,7 +94,7 @@ To fix it, install the CLI (`npm install -g @anthropic-ai/claude-code` or `npm i
 - `classifyError()` returns it when stderr contains `not logged in`, `authentication` or `unauthorized`, in any case; the Gemini bridge also matches `sign in`.
 - `checkHealth()` reports it without throwing, as `details.error: 'NOT_AUTHENTICATED'`.
 
-To fix it, run `claude` or `gemini` in a terminal and complete the login. When the login is in place and `initialize()` still throws this code, run the CLI by hand to see the failure the check reported as a missing login.
+To fix it for Claude Code, set `ANTHROPIC_API_KEY` (or supply an `apiKeyHelper`, or a cloud provider's credentials): the provider runs [bare mode](https://code.claude.com/docs/en/headless#start-faster-with-bare-mode), which does not read the login that `claude` in a terminal sets up. For the Gemini CLI, run `gemini` in a terminal and complete the login. When the credentials are in place and `initialize()` still throws this code, run the CLI by hand to see the failure the check reported as missing credentials.
 
 ### VERSION_OUTDATED
 

@@ -390,6 +390,11 @@
       "import": "./dist/io/voice-platform/index.js",
       "default": "./dist/io/voice-platform/index.js"
     },
+    "./io/voice-platform/adapters": {
+      "types": "./dist/io/voice-platform/adapters/index.d.ts",
+      "import": "./dist/io/voice-platform/adapters/index.js",
+      "default": "./dist/io/voice-platform/adapters/index.js"
+    },
     "./io/voice-platform/contracts": {
       "types": "./dist/io/voice-platform/contracts/index.d.ts",
       "import": "./dist/io/voice-platform/contracts/index.js",

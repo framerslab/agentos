@@ -25,6 +25,7 @@
 
 import { EventEmitter } from 'node:events';
 import WebSocket from 'ws';
+import { attachStreamingSocket, discardStreamingSocket, type StreamingSocketFactory } from './streamingSocket.js';
 import { readUpgradeRefusal, sessionRefusal } from './openAIRealtimeRefusal.js';
 import type {
   IStreamingTTS,
@@ -61,6 +62,8 @@ async function defaultOpenAIProbe(apiKey: string, inspectFailure: boolean) {
 
 /** Configuration for {@link OpenAIRealtimeTTS}. */
 export interface OpenAIRealtimeTTSConfig {
+  /** Optional connecting socket factory. It supplies its own upgrade authentication. */
+  socketFactory?: StreamingSocketFactory;
   apiKey: string;
   /** Selection strategy for a comma-separated key list. */
   keyPool?: OpenAIKeyPoolOptions;
@@ -207,62 +210,62 @@ class OpenAIRealtimeTTSSession extends EventEmitter implements StreamingTTSSessi
         clearTimeout(timer);
         this.closed = true;
         reject(err);
-        ws.terminate();
+        this.ws?.terminate();
       };
-      // Built first: a URL it refuses throws here, which rejects with no timer armed and no socket to end.
-      const ws = new WebSocket(url, {
-        headers: { Authorization: `Bearer ${apiKey}` },
-      });
       const timeoutMs = this.config.connectTimeoutMs ?? 10_000;
       const timer = setTimeout(() => fail(new Error(`OpenAI Realtime session setup timed out after ${timeoutMs} ms`)), timeoutMs);
-      this.ws = ws;
+      attachStreamingSocket(url, this.config.socketFactory, () => new WebSocket(url,
+        { headers: { Authorization: `Bearer ${apiKey}` } }), (ws) => {
+        if (failed || this.closed) { discardStreamingSocket(ws); return; }
+        this.ws = ws;
 
-      ws.on('unexpected-response', (_request, response) => {
-        readUpgradeRefusal(response, (status) => `Unexpected server response: ${status}`, fail);
-      });
+        ws.on('unexpected-response', (_request, response) => {
+          readUpgradeRefusal(response, (status) => `Unexpected server response: ${status}`, fail);
+        });
 
-      ws.on('error', (err: Error) => {
-        if (ready) this.reportError(err);
-        else fail(err);
-      });
+        ws.on('error', (err: Error) => {
+          if (ready) this.reportError(err);
+          else fail(err);
+        });
 
-      ws.on('message', (data: Buffer | string) => {
-        const msg = this.parse(data);
-        if (!msg || failed) return;
-        if (ready) {
-          this._handleMessage(msg);
-        } else if (msg.type === 'error') {
-          fail(sessionRefusal(String(msg.error?.message ?? 'Unknown error'), msg.error));
-        } else if (msg.type === 'session.created') {
-          ws.send(JSON.stringify({
-            type: 'session.update',
-            session: {
-              type: 'realtime',
-              output_modalities: ['audio'],
-              audio: {
-                output: {
-                  voice: this.sessionConfig.voice ?? 'alloy',
-                  format: { type: 'audio/pcm', rate: 24000 },
+        ws.on('message', (data: Buffer | string) => {
+          const msg = this.parse(data);
+          if (!msg || failed) return;
+          if (ready) {
+            this._handleMessage(msg);
+          } else if (msg.type === 'error') {
+            fail(sessionRefusal(String(msg.error?.message ?? 'Unknown error'), msg.error));
+          } else if (msg.type === 'session.created') {
+            ws.send(JSON.stringify({
+              type: 'session.update',
+              session: {
+                type: 'realtime',
+                output_modalities: ['audio'],
+                audio: {
+                  output: {
+                    voice: this.sessionConfig.voice ?? 'alloy',
+                    format: { type: 'audio/pcm', rate: 24000 },
+                  },
                 },
               },
-            },
-          }));
-        } else if (msg.type === 'session.updated') {
-          ready = true;
-          clearTimeout(timer);
-          resolve();
-        }
-      });
+            }));
+          } else if (msg.type === 'session.updated') {
+            ready = true;
+            clearTimeout(timer);
+            resolve();
+          }
+        });
 
-      ws.on('close', () => {
-        if (!ready) {
-          fail(new Error('OpenAI Realtime socket closed during session setup'));
-          return;
-        }
-        this.closed = true;
-        this.settleAll();
-        this.emit('close');
-      });
+        ws.on('close', () => {
+          if (!ready) {
+            fail(new Error('OpenAI Realtime socket closed during session setup'));
+            return;
+          }
+          this.closed = true;
+          this.settleAll();
+          this.emit('close');
+        });
+      }, fail);
     });
   }
 

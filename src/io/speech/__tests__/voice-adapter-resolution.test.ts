@@ -46,4 +46,18 @@ describe('typed voice extension factories', () => {
     await expect(runtime.run(scope.policy.identity, 'initial', async (request) => { await request.request('/v1/recognize', '{}'); return { value: '', usage: {}, final: false }; }, fence)).rejects.toThrow('egress');
     await expect(runtime.run(scope.policy.identity, 'retry', async (request) => { await request.request('//foreign.test/path', '{}'); return { value: '', usage: {}, final: false }; }, fence)).rejects.toThrow('path');
   });
+
+  it('checks WebSocket egress and shares the one-connection limit with HTTP', async () => {
+    const base = scopeFixture();
+    const scope = captureVoiceScope({ ...base, policy: { ...base.policy, mode: 'hosted' } });
+    const runtime = new VoiceAdapterRuntime(scope, 'stt', 'stt', new CountingAttemptBudget({ maxAttempts: 1, perAttempt: {} }), {
+      origin: 'https://speech.example.test', lookup: async () => [{ address: '127.0.0.1', family: 4 }],
+    });
+    await runtime.run(scope.policy.identity, 'initial', async (request) => {
+      await expect(request.socket('/v1/recognize?model=fixture')).rejects.toMatchObject({ reason: 'private_address' });
+      await expect(request.socket('/v1/recognize')).rejects.toThrow('one connection per attempt');
+      await expect(request.request('/v1/recognize', '{}')).rejects.toThrow('one connection per attempt');
+      return { value: undefined, usage: {}, final: true };
+    }, async () => ({ stopped: true, evidenceRef: 'fixture-stopped' }));
+  });
 });
