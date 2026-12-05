@@ -66,7 +66,8 @@ export interface LiveKitDevice {
 
 /**
  * Joins a LiveKit room as the user: connects, publishes the microphone as an audio track, and plays the agent's audio
- * on the speaker: one track at a time, the newest of those already subscribed and subscribed later.
+ * on the speaker: one track at a time, the newest of those already subscribed and subscribed later, replacing the one
+ * before once that one has left the speaker and its queued audio is dropped.
  *
  * @throws When rtc-node cannot be loaded, the room refuses the connection or the track cannot be published; what was
  *   started is stopped and the room is left.
@@ -81,8 +82,11 @@ export async function connectLiveKitDevice(options: ConnectLiveKitDeviceOptions)
   let source: LiveKitPublishingSource | undefined;
   let closed = false;
   let closing: Promise<void> | undefined;
-  /** The one track playing: one speaker takes one stream, so a newer track of the agent's replaces it. */
-  let playing: { track: unknown; reader: LiveKitAudioStreamReaderLike } | undefined;
+  /**
+   * The one track playing: one speaker takes one stream, so a newer track of the agent's replaces it. `done` settles once
+   * its loop has left the speaker.
+   */
+  let playing: { track: unknown; reader: LiveKitAudioStreamReaderLike; done: Promise<void> } | undefined;
   const report = (message: string, error: unknown): void => {
     try { options.onError?.(new Error(`${message}${error instanceof Error ? `: ${error.message}` : ''}`)); } catch { /* The host's handler is its own. */ }
   };
@@ -93,11 +97,19 @@ export async function connectLiveKitDevice(options: ConnectLiveKitDeviceOptions)
   /** Plays one of the agent's audio tracks on the speaker until it ends, another replaces it, or the device closes. */
   const play = (track: unknown, kind: number | undefined, participant: DeviceParticipantLike): void => {
     if (closed || kind !== rtc.TrackKind.KIND_AUDIO || playing?.track === track || !isAgent(participant)) return;
-    if (playing) void playing.reader.cancel().catch(() => {});
+    const previous = playing;
+    if (previous) void previous.reader.cancel().catch(() => {});
     const reader = new rtc.AudioStream(track, { sampleRate: 48_000, numChannels: 1 }).getReader();
-    const entry = { track, reader };
+    const entry = { track, reader, done: Promise.resolve() };
     playing = entry;
-    void (async () => {
+    entry.done = (async () => {
+      // The track it replaces leaves the speaker first, and what that track left queued there is dropped, so the
+      // newer audio starts at once and no two writes overlap.
+      if (previous) {
+        await previous.done;
+        if (closed || playing !== entry) return;
+        await backend.stopPlayback().catch(() => {});
+      }
       for (;;) {
         let frame: Awaited<ReturnType<LiveKitAudioStreamReaderLike['read']>>;
         // A track that goes away ends its stream; nothing of it is left to play.
@@ -151,6 +163,8 @@ export async function connectLiveKitDevice(options: ConnectLiveKitDeviceOptions)
       // The microphone is lost: the host is told and the device leaves the room.
       onError: (error) => { report('connectLiveKitDevice: the microphone failed', error); void close(); },
     });
+    // A microphone lost while capture started has begun the teardown: the join fails rather than return a closing device.
+    if (closed) throw new Error('connectLiveKitDevice: the microphone failed while the device joined');
     room.on(rtc.RoomEvent.TrackSubscribed, onTrack);
     for (const participant of room.remoteParticipants.values()) {
       for (const publication of participant.trackPublications.values()) if (publication.track) play(publication.track, publication.kind, participant);

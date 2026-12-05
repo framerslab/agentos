@@ -80,6 +80,8 @@ export function createPvAudioBackend(classes: PvAudioClasses, options: { deviceI
   let reading: Promise<void> | undefined;
   let speaker: { device: PvSpeakerLike; sampleRate: number } | undefined;
   let playoutEnd = 0;
+  /** Advanced by each stop and release: a block that waited across one is dropped, not played on a new speaker. */
+  let playback = 0;
   const drains = new Set<() => void>();
   let drainTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -91,6 +93,7 @@ export function createPvAudioBackend(classes: PvAudioClasses, options: { deviceI
     drains.clear();
   };
   const closeSpeaker = (): void => {
+    playback += 1;
     const current = speaker;
     speaker = undefined;
     playoutEnd = Date.now();
@@ -146,7 +149,10 @@ export function createPvAudioBackend(classes: PvAudioClasses, options: { deviceI
       if (pcm.length === 0) return;
       // A block at another rate waits for what the current speaker holds to play, then opens a speaker at its rate.
       if (speaker && speaker.sampleRate !== sampleRate) {
+        const before = playback;
         await this.drain();
+        // A stop or a release while it waited means the block is no longer wanted.
+        if (playback !== before) return;
         closeSpeaker();
       }
       if (!speaker) {
@@ -177,8 +183,8 @@ export function createPvAudioBackend(classes: PvAudioClasses, options: { deviceI
     },
     async stopPlayback() { closeSpeaker(); },
     async release() {
-      await this.stopCapture();
-      closeSpeaker();
+      // The speaker is freed even when the recorder refuses to stop; that failure is still reported.
+      try { await this.stopCapture(); } finally { closeSpeaker(); }
     },
   };
 }

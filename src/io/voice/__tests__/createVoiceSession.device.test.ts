@@ -100,8 +100,9 @@ describe('createVoiceSession on the device', () => {
         f.speak(new Int16Array(320).fill(1_000));
         p.stt.emit('transcript', { text: 'never mind, second question', isFinal: true, confidence: 1, words: [] });
         session.commitUserTurn();
-        await vi.waitFor(() => expect(p.agent.sendText).toHaveBeenCalledTimes(2));
-        await vi.waitFor(() => expect(f.playedSamples()).toBeGreaterThan(0));
+        // The new turn waits for the cut request to end, at most two seconds, as the agent answers one at a time.
+        await vi.waitFor(() => expect(p.agent.sendText).toHaveBeenCalledTimes(2), { timeout: 5_000 });
+        await vi.waitFor(() => expect(f.playedSamples()).toBeGreaterThan(0), { timeout: 5_000 });
       } finally { endFirst?.(); await session.close(); }
     } finally { p.unregister(); }
   });
@@ -139,7 +140,7 @@ describe('createVoiceSession on the device', () => {
     } finally { p.unregister(); }
   });
 
-  it('does not wait for the word again when the user cuts the reply, and does after a reply with nothing to say', async () => {
+  it('does not wait for the word again when the user cuts the reply', async () => {
     const p = providers(); const f = fakeBackend();
     let heard = 0;
     const wake = { id: 'fake-wake', detect: vi.fn(async () => (++heard === 1 ? { keyword: 'hey agent' } : null)) };
@@ -159,8 +160,22 @@ describe('createVoiceSession on the device', () => {
         f.speak(new Int16Array(320).fill(1_000));
         await vi.waitFor(() => expect(p.stt.pushAudio).toHaveBeenCalled());
         expect(wake.detect).toHaveBeenCalledOnce();
-        // A reply with nothing to say ends the turn: the word is needed again.
-        p.agent.sendText.mockImplementationOnce(async function* () { /* nothing to say */ });
+      } finally { await session.close(); }
+    } finally { p.unregister(); }
+  });
+
+  it('waits for the word again after a reply with nothing to say', async () => {
+    const p = providers(); const f = fakeBackend();
+    let heard = 0;
+    const wake = { id: 'fake-wake', detect: vi.fn(async () => (++heard === 1 ? { keyword: 'hey agent' } : null)) };
+    p.agent.sendText.mockImplementationOnce(async function* () { /* nothing to say */ });
+    try {
+      const session = await createVoiceSession({ agent: p.agent, stt: ['device-stt'], tts: ['device-tts'], transport: { kind: 'device', backend: f.backend, wake }, turnHandling: { turnDetection: 'manual' } });
+      try {
+        f.speak(new Int16Array(320).fill(1_000));
+        await vi.waitFor(() => expect(wake.detect).toHaveBeenCalledOnce());
+        f.speak(new Int16Array(320).fill(1_000));
+        await vi.waitFor(() => expect(p.stt.pushAudio).toHaveBeenCalled());
         p.stt.emit('transcript', { text: 'thanks', isFinal: true, confidence: 1, words: [] });
         session.commitUserTurn();
         await vi.waitFor(() => expect(p.agent.sendText).toHaveBeenCalledOnce());
