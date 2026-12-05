@@ -32,7 +32,31 @@ The native LiveKit peer is required only for the LiveKit transport. Give `partic
 
 ## Browser call client
 
-A page that talks to a call served by `WebSocketCallServer` uses `VoiceCallClient` from `@framers/agentos/io/voice-pipeline/browser`, the client half of `agentos.voice.v1`. A LiveKit page needs no receipts in native playout, the transport's default: it plays the agent's track as any LiveKit page does.
+A LiveKit page uses `createLiveKitVoiceClient(room, options)` from `@framers/agentos/io/voice-pipeline/browser` beside `livekit-client`; a page that talks to a call served by `WebSocketCallServer` uses `VoiceCallClient`, the client half of `agentos.voice.v1`.
+
+```ts
+import { Room } from 'livekit-client';
+import { createLiveKitVoiceClient } from '@framers/agentos/io/voice-pipeline/browser';
+
+const room = new Room();
+await room.connect(url, token);
+const voice = createLiveKitVoiceClient(room, {
+  onMessage: (message) => render(message),
+  // Optional: lines from an on-device recognizer, such as a MoonshineBrowserSTT session.
+  transcripts: sttSession,
+});
+// On leaving:
+voice.close();
+await room.disconnect();
+```
+
+- The agent's audio tracks are attached to the `element` option, or to an audio element the helper adds to the document; `element: false` leaves them to the page. The agent is `agentIdentity` when given, else the remote participant whose `isAgent` is true, else the sender of the last message on the topic.
+- In native playout, the transport's default, the agent announces nothing and the helper sends no receipt: the track plays as any LiveKit track does.
+- In participant playout (`playout: 'participant'` on the agent's publisher, or the page's `agentos.playout` attribute set to `participant`), the agent announces each chunk on `agentos.voice`. The helper keeps a playout clock: a chunk starts when the one before it ends, or when it is announced if the clock is idle, and its `playback` receipt goes to the agent once its duration plus `playoutDelayMs` (0 by default) has passed. A page cannot see when each chunk of a remote track plays, so the clock is its account, and the agent's playback wait also waits for its own track to drain. A `clear` drops the receipts still owed for its generation and is answered with `cleared` at once.
+- Each `transcript` event of `transcripts` that carries an `itemId` goes to the agent as a client line (`toClientTranscriptMessage()`). Other messages on the topic reach `onMessage`; a failed send, a failed read or a message that is not JSON reaches `onError`.
+- `close()` unregisters the topic (the room keeps one handler a topic, so a page makes one helper a room), drops the receipts still owed, stops sending transcripts and detaches the tracks.
+
+A call served by `WebSocketCallServer`:
 
 ```ts
 import { VoiceCallClient, WebAudioCallAudio } from '@framers/agentos/io/voice-pipeline/browser';
