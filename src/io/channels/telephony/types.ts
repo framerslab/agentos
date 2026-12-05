@@ -305,6 +305,8 @@ export interface CallRecord {
   streamSid?: string;
   /** Unix timestamp (ms) when the call was created. */
   createdAt: number;
+  /** Unix timestamp (ms) when the call was answered; `maxDurationSeconds` counts from it. */
+  answeredAt?: number;
   /** Unix timestamp (ms) when the call reached a terminal state. */
   endedAt?: number;
   /** The manager ended the call and still needs the carrier to accept its hangup command. */
@@ -649,7 +651,10 @@ export interface VoiceCallConfig {
   maxConcurrentInboundCalls?: number;
   /** Default call mode for outbound calls. */
   defaultMode?: CallMode;
-  /** Maximum call duration in seconds (default: 300 = 5 min). */
+  /**
+   * Maximum call duration in seconds, counted from the answer. A call still up at the limit is ended in the `timeout`
+   * state and its carrier is asked to hang up. Unset, calls have no limit.
+   */
   maxDurationSeconds?: number;
   /** Webhook base URL for receiving provider callbacks. */
   webhookBaseUrl?: string;

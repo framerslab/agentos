@@ -107,6 +107,9 @@ function pairingDigest(code: string): Buffer {
   return createHash('sha256').update(code.trim(), 'utf8').digest();
 }
 
+/** The longest delay a timer takes (2^31 - 1 ms); a longer one fires at once. */
+const MAX_TIMER_MS = 2_147_483_647;
+
 /** Entries the inbound rate limit's history holds before it drops callers with no call inside the window. */
 const INBOUND_HISTORY_BOUND = 10_000;
 
@@ -133,6 +136,8 @@ interface InboundReservation {
 interface HangupTarget {
   providerCallId: CallRecord['providerCallId'];
   store?: ITelephonyCallStore;
+  /** The state the hangup ends a live call in: `hangup-bot`, or `timeout` at the maximum duration. */
+  endState: CallState;
 }
 
 // ============================================================================
@@ -165,6 +170,8 @@ export class CallManager {
   private readonly refusedInbound = new Set<string>();
   /** When each caller's admitted calls arrived, for `inboundRateLimit`. */
   private readonly inboundHistory = new Map<string, number[]>();
+  /** Each live answered call's `maxDurationSeconds` timer. */
+  private readonly durationTimers = new Map<CallId, ReturnType<typeof setTimeout>>();
   /** Inbound calls being decided, by provider and carrier call id. */
   private readonly admissionsInFlight = new Map<string, Promise<{ decision: InboundDecision; created: boolean }>>();
 
@@ -208,6 +215,8 @@ export class CallManager {
   }
 
   private emit(event: CallManagerEvent): void {
+    // An ended call needs no duration limit.
+    if (event.type === 'call:ended' || event.type === 'call:error') this.clearDurationGuard(event.callId);
     for (const handler of this.handlers) {
       try {
         const result = handler(event);
@@ -331,12 +340,17 @@ export class CallManager {
       });
       if (this.disposed) throw new Error('call manager disposed before the carrier hangup');
     }
+    return this.beginHangup(callId, 'hangup-bot');
+  }
+
+  /** Starts, or joins, the hangup of a call the manager holds, ending a live call in `endState`. */
+  private beginHangup(callId: CallId, endState: CallState): Promise<void> {
     const call = this.activeCalls.get(callId);
-    if (!call) return;
+    if (!call) return Promise.resolve();
     const inFlight = this.hangupsInFlight.get(callId);
     if (inFlight) return inFlight.completion;
 
-    const target: HangupTarget = { providerCallId: call.providerCallId, store: this.durableStores.get(callId) };
+    const target: HangupTarget = { providerCallId: call.providerCallId, store: this.durableStores.get(callId), endState };
     const completion = this.finishHangup(call, target);
     this.hangupsInFlight.set(callId, { target, completion });
     return completion;
@@ -380,7 +394,7 @@ export class CallManager {
   private async hangupLocal(call: CallRecord, target: HangupTarget): Promise<void> {
     const ended = !TERMINAL_CALL_STATES.has(call.state);
     if (!ended && !call.pendingCarrierHangup) return;
-    if (ended) this.markHangupPending(call);
+    if (ended) this.markHangupPending(call, target.endState);
     try {
       const providerCallId = target.providerCallId;
       if (call.pendingCarrierHangup && providerCallId) {
@@ -397,8 +411,8 @@ export class CallManager {
     }
   }
 
-  private markHangupPending(call: CallRecord): void {
-    this.transitionState(call, 'hangup-bot');
+  private markHangupPending(call: CallRecord, endState: CallState = 'hangup-bot'): void {
+    this.transitionState(call, endState);
     call.endedAt = Date.now();
     if (call.providerCallId) call.pendingCarrierHangup = true;
   }
@@ -577,6 +591,9 @@ export class CallManager {
         const before = call.state;
         this.transitionState(call, 'answered');
         const answeredNow = before !== 'answered' && call.state === 'answered';
+        // A repeated answered status (Twilio's answer URL requested again after a prompt's redirect) changes nothing.
+        if (!answeredNow) break;
+        call.answeredAt = Date.now();
         this.emit({ type: 'call:answered', callId: call.callId, call });
         // Auto-transition to active then listening for conversation mode
         if (call.mode === 'conversation') {
@@ -585,7 +602,7 @@ export class CallManager {
           this.transitionState(call, 'listening');
           this.emit({ type: 'call:listening', callId: call.callId, call });
         }
-        if (answeredNow) this.setUpAnsweredCall(call);
+        this.setUpAnsweredCall(call);
         break;
       }
 
@@ -737,9 +754,11 @@ export class CallManager {
     const end = (state: CallState, error?: string): void => { this.transitionState(call, state); call.endedAt = event.timestamp; if (error) call.errorMessage = error; emit(error ? 'call:error' : 'call:ended', error ? { error } : undefined); };
     switch (event.kind) {
       case 'call-ringing': move('ringing', 'call:ringing'); break;
-      case 'call-answered':
+      case 'call-answered': {
+        if (!TERMINAL_CALL_STATES.has(call.state) && STATE_ORDER.indexOf(call.state) < STATE_ORDER.indexOf('answered')) call.answeredAt = event.timestamp;
         if (move('answered', 'call:answered') && call.mode === 'conversation') { move('active', 'call:active'); move('listening', 'call:listening'); }
         break;
+      }
       case 'call-completed': end('completed'); break;
       case 'call-failed': end('failed', event.reason ?? 'call failed'); break;
       case 'call-busy': end('busy'); break;
@@ -869,6 +888,8 @@ export class CallManager {
     for (const entry of unsaved) { local.transcript.push(structuredClone(entry)); this.transitionState(local, 'speaking'); }
     this.activeCalls.set(call.callId, local); this.durableStores.set(call.callId, store);
     if (local.providerCallId) this.providerCallIdMap.set(local.providerCallId, local.callId);
+    // A stored call answered before this manager read it keeps its limit, for the time it has left.
+    if (local.answeredAt !== undefined) this.armDurationGuard(local);
   }
   /** Commits the call's unsaved bot speech after the manager's earlier store transactions; a failure leaves it unsaved. */
   private async saveSpeech(provider: VoiceProviderName, callId: CallId, store: ITelephonyCallStore): Promise<void> {
@@ -897,7 +918,7 @@ export class CallManager {
         const stored = await tx.get(call.callId);
         if (!stored) throw new Error('unknown durable call');
         const speech = this.applyUnsavedSpeech(stored); const ended = !TERMINAL_CALL_STATES.has(stored.state);
-        if (ended) this.markHangupPending(stored);
+        if (ended) this.markHangupPending(stored, target.endState);
         await tx.put(stored); return { stored, speech, ended };
       });
       this.refreshDurable(result.stored, store, result.speech);
@@ -944,6 +965,7 @@ export class CallManager {
    * processing goes on, and a provider that throws or rejects is written to the console, as a failed hangup is.
    */
   private setUpAnsweredCall(call: CallRecord): void {
+    this.armDurationGuard(this.activeCalls.get(call.callId) ?? call);
     const provider = this.getProvider(call.provider);
     if (!provider?.onCallAnswered || !call.providerCallId) return;
     const report = (err: unknown): void => console.error('[CallManager] Setting up the answered call failed:', err);
@@ -1179,12 +1201,17 @@ export class CallManager {
     store?: ITelephonyCallStore,
   ): Promise<{ decision: InboundDecision; created: boolean }> {
     const existing = await this.findInbound(provider.name, event.providerCallId, store);
-    if (existing) return { decision: await this.answerAdmitted(provider, existing), created: false };
+    if (existing) {
+      if (store && !this.durableStores.has(existing.callId)) await this.persistCall(existing.callId, store);
+      this.refusedInbound.delete(JSON.stringify([provider.name, event.providerCallId]));
+      return { decision: await this.answerAdmitted(provider, this.activeCalls.get(existing.callId) ?? existing), created: false };
+    }
 
     const policy = this.inboundPolicyConfig();
     const caller = normalizePhoneNumber(event.from, policy.defaultCallingCode);
     const paired = new Set<string>();
     if (policy.policy === 'pairing' && caller && (await this.pairingStore.has(caller))) paired.add(caller);
+    if (this.disposed) throw new Error('call manager disposed before the admission');
     let verdict = evaluateInboundPolicy(event.from, policy, paired);
     let reservation: InboundReservation | undefined;
     if (verdict.accept) {
@@ -1245,6 +1272,9 @@ export class CallManager {
       reservation?.release();
     }
     if (!created) reservation?.rollback();
+    // An admitted call's events count again, should an earlier delivery have been refused.
+    this.refusedInbound.delete(JSON.stringify([provider.name, event.providerCallId]));
+    if (this.disposed) throw new Error('call manager disposed before the admission');
     if (created) this.emit({ type: 'call:ringing', callId: record.callId, call: record });
     return { decision: await this.answerAdmitted(provider, record), created };
   }
@@ -1257,9 +1287,13 @@ export class CallManager {
     }
     return this.durable(async () => {
       const found = await store.withProvider(providerName, (tx) => tx.find(providerCallId));
-      if (!found) return undefined;
-      this.refreshDurable(found, store, []);
-      return this.activeCalls.get(found.callId) ?? found;
+      if (found) {
+        this.refreshDurable(found, store, []);
+        return this.activeCalls.get(found.callId) ?? found;
+      }
+      // A call this manager admitted in process and the store does not hold yet keeps its identity.
+      const local = this.findCallByProviderCallId(providerCallId);
+      return local && local.provider === providerName ? local : undefined;
     });
   }
 
@@ -1277,9 +1311,43 @@ export class CallManager {
     if (TERMINAL_CALL_STATES.has(call.state)) return decision;
     const input: AnswerCallInput = { callId: call.callId, providerCallId: call.providerCallId, mediaStreamUrl: this.mediaStreamUrl(), mediaStreamToken: call.callId };
     const answerXml = provider.inboundAnswerXml?.(input);
-    if (answerXml !== undefined) decision.answerXml = answerXml;
-    if (call.state === 'ringing' && provider.answerCall) await provider.answerCall(input);
+    let current = call;
+    if (answerXml !== undefined) {
+      decision.answerXml = answerXml;
+      // An XML carrier answers the call with this document, so the call counts as answered from here.
+      if (call.state === 'ringing') await this.answerByDocument(call);
+      current = this.activeCalls.get(call.callId) ?? call;
+      // The committed call may have ended meanwhile (another manager's callback): an ended call gets no stream.
+      if (TERMINAL_CALL_STATES.has(current.state)) delete decision.answerXml;
+    }
+    if (current.state === 'ringing' && provider.answerCall) await provider.answerCall(input);
     return decision;
+  }
+
+  /**
+   * Moves a ringing inbound call to `answered` (and, in conversation mode, `listening`) when its answer document is
+   * returned, committing the change for a stored call, and sets it up as answered (the duration limit included).
+   */
+  private async answerByDocument(call: CallRecord): Promise<void> {
+    const answer = (record: CallRecord): CallManagerEvent[] => {
+      if (record.state !== 'ringing') return [];
+      const out: CallManagerEvent[] = [];
+      // Read when the update runs, so time spent waiting behind earlier store work is not counted against the limit.
+      record.answeredAt = Date.now();
+      this.transitionState(record, 'answered');
+      out.push({ type: 'call:answered', callId: record.callId, call: structuredClone(record) });
+      if (record.mode === 'conversation') {
+        this.transitionState(record, 'active');
+        out.push({ type: 'call:active', callId: record.callId, call: structuredClone(record) });
+        this.transitionState(record, 'listening');
+        out.push({ type: 'call:listening', callId: record.callId, call: structuredClone(record) });
+      }
+      return out;
+    };
+    const store = this.durableStores.get(call.callId);
+    const notifications = store ? await this.updateStoredCall(store, call.provider, call.callId, answer) : answer(call);
+    for (const notification of notifications) this.emit(notification);
+    if (notifications.length) this.setUpAnsweredCall(this.activeCalls.get(call.callId) ?? call);
   }
 
   /** The inbound policy as {@link evaluateInboundPolicy} reads it. */
@@ -1307,7 +1375,7 @@ export class CallManager {
     }
     const limit = this.config.inboundRateLimit;
     const now = Date.now();
-    let charged: number[] | undefined;
+    let charged = false;
     if (limit) {
       const windowMs = limit.windowSeconds * 1000;
       const recent = (this.inboundHistory.get(caller) ?? []).filter((at) => now - at < windowMs);
@@ -1316,7 +1384,7 @@ export class CallManager {
         return 'rate-limited';
       }
       recent.push(now);
-      charged = recent;
+      charged = true;
       this.inboundHistory.set(caller, recent);
       if (this.inboundHistory.size > INBOUND_HISTORY_BOUND) {
         for (const [key, times] of this.inboundHistory) if (!times.some((at) => now - at < windowMs)) this.inboundHistory.delete(key);
@@ -1336,9 +1404,12 @@ export class CallManager {
         this.reservedInbound -= 1;
       },
       rollback: () => {
-        const at = charged?.indexOf(now) ?? -1;
-        if (charged && at >= 0) charged.splice(at, 1);
-        charged = undefined;
+        if (!charged) return;
+        charged = false;
+        // The caller's history may have been replaced by a later arrival: remove the charge from the one it holds now.
+        const current = this.inboundHistory.get(caller);
+        const at = current?.indexOf(now) ?? -1;
+        if (current && at >= 0) current.splice(at, 1);
       },
     };
   }
@@ -1451,6 +1522,42 @@ export class CallManager {
     this.unsavedSpeech.clear();
     this.refusedInbound.clear();
     this.inboundHistory.clear();
+    for (const timer of this.durationTimers.values()) clearTimeout(timer);
+    this.durationTimers.clear();
+  }
+
+  /**
+   * Arms the call's `maxDurationSeconds` limit, counted from its answer, once: a live call still up when it passes is
+   * ended in the `timeout` state and its carrier is asked to hang up.
+   */
+  private armDurationGuard(call: CallRecord): void {
+    const limit = this.config.maxDurationSeconds;
+    if (limit === undefined || this.disposed || this.durationTimers.has(call.callId) || TERMINAL_CALL_STATES.has(call.state)) return;
+    const answeredAt = call.answeredAt ?? Date.now();
+    const left = Math.max(0, answeredAt + limit * 1000 - Date.now());
+    // A timer holds at most about 24.8 days; a longer wait is taken in steps, checking the limit again after each.
+    this.durationTimers.set(call.callId, setTimeout(() => {
+      this.durationTimers.delete(call.callId);
+      if (left > MAX_TIMER_MS) this.armDurationGuard(this.activeCalls.get(call.callId) ?? call);
+      else this.endAtMaxDuration(call.callId);
+    }, Math.min(left, MAX_TIMER_MS)));
+  }
+
+  private clearDurationGuard(callId: CallId): void {
+    const timer = this.durationTimers.get(callId);
+    if (timer === undefined) return;
+    clearTimeout(timer);
+    this.durationTimers.delete(callId);
+  }
+
+  /** Ends a call that reached `maxDurationSeconds`: state `timeout`, then the carrier's hangup. */
+  private endAtMaxDuration(callId: CallId): void {
+    this.durationTimers.delete(callId);
+    const call = this.activeCalls.get(callId);
+    if (!call || TERMINAL_CALL_STATES.has(call.state)) return;
+    logCallDiagnostic('warn', 'Call reached its maximum duration');
+    // A failed carrier hangup is logged by the hangup and stays pending for a retry.
+    void this.beginHangup(callId, 'timeout').catch(() => undefined);
   }
 }
 

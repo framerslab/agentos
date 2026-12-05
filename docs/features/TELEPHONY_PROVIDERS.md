@@ -153,6 +153,18 @@ A Telnyx call goes through Telnyx's Call Control API, which posts the call's eve
 
 In the legacy profile AgentOS sends no command when a Telnyx call connects. For a conversation, the host starts the media stream after `call.answered` with `streaming_start`. For a notify call, it speaks the message with `TelnyxVoiceProvider.playTts({ providerCallId, text, voice })`, which sends the `speak` command (voice `female` unless one is given, language `en-US`) and does not hang up. `telnyxStreamXml(streamUrl)` returns `<Response><Stream url="…" /></Response>`, and there is no Telnyx notify helper.
 
+### Prompts on a live call
+
+`provider.playTts({ providerCallId, text, voice?, language?, continuationUrl? })` speaks a prompt into a live call with the carrier's own speech, in `language` (BCP-47; the carrier's `en-US` when omitted), and rejects when the carrier refuses the request, in either profile:
+
+| Carrier | Request | After the prompt |
+|---|---|---|
+| Twilio | updates the call with `<Say language="…">` TwiML | The TwiML replaces the call's running TwiML, a `<Connect><Stream>` included. A `<Redirect>` to `continuationUrl` continues the call; without one, a conversation call the provider dialled continues at its answer URL, which starts its stream again, and any other call (an inbound call included: pass the route's answer URL) ends when the TwiML runs out. The answered status Twilio sends with that request changes nothing on a call already answered |
+| Telnyx | the `speak` command with `language` | the call goes on |
+| Plivo | the Speak API with `language` | the call goes on |
+
+On a call whose media stream carries the conversation, speak through the voice session instead, so the prompt streams like any other reply.
+
 ---
 
 ## Webhook Configuration
@@ -214,7 +226,7 @@ const decision = pending && await pending;
 
 Without `streaming.enabled` an admitted Twilio or Plivo call gets no `answerXml`, and the route returns its own document. A legacy-profile Telnyx provider sends neither command: its host answers or rejects the call.
 
-An admitted caller gets a record in the `ringing` state, `conversation` mode, `direction: 'inbound'`, with `admission` saying why it was admitted, and the manager emits `call:ringing`. With a store the record is committed before the carrier is answered. A redelivered webhook, or one that arrives while the first is still being decided, finds that call and answers it again (Telnyx ignores the repeated `answer`, which carries the same `command_id`); it never creates a second record. When the Telnyx command fails, `processWebhookDurable` rejects (and `processWebhook`'s `inbound` promise rejects), so the route answers with an error and Telnyx delivers the webhook again.
+An admitted caller gets a record in the `ringing` state, `conversation` mode, `direction: 'inbound'`, with `admission` saying why it was admitted, and the manager emits `call:ringing`. A Twilio or Plivo call is answered by the document the route returns, so when the decision carries `answerXml` the call moves on to `answered` and `listening` (`answeredAt` set, `maxDurationSeconds` counted from it); a Telnyx call moves on with its `call.answered` webhook. Twilio's request to the answer URL again after a prompt's `<Redirect>` (`CallStatus=in-progress`) gets the same decision, so the route returns the stream document again and the stream resumes. With a store the record is committed before the carrier is answered. A redelivered webhook, or one that arrives while the first is still being decided, finds that call and answers it again (Telnyx ignores the repeated `answer`, which carries the same `command_id`); it never creates a second record. When the Telnyx command fails, `processWebhookDurable` rejects (and `processWebhook`'s `inbound` promise rejects), so the route answers with an error and Telnyx delivers the webhook again.
 
 ### The policy
 
@@ -355,10 +367,11 @@ Carrier streams can supply playback to a voice call profile. Each sequenced chun
 | `defaultCallingCode` | `string` | The country calling code for numbers written without one |
 | `inboundRateLimit`, `maxConcurrentInboundCalls` | `{ calls, windowSeconds }`, `number` | Limits on admitted inbound calls, per manager |
 | `streaming.enabled`, `streaming.wsPath` | `boolean`, `string` | With `streaming.enabled` true, each call is passed a media stream URL: `webhookBaseUrl` with `http` replaced by `ws`, plus `wsPath` (`/voice/media-stream` by default). `wsPath` alone passes none. In the legacy profile no provider sends it; a Telnyx provider constructed with `protocol: 'carrier'` sends it as `stream_url` when dialing and when `answerInboundCall` answers an inbound call |
+| `maxDurationSeconds` | `number` | The longest a call may last, counted from its answer (`answeredAt` on the record). A call still up at the limit ends in the `timeout` state, emits `call:ended` and its carrier is asked to hang up; a stored call read by another manager keeps the time it has left. Unset, calls have no limit |
 | `eventHandling` | `'legacy' \| 'carrier'` | `'carrier'` makes `processWebhook()` and `processNormalizedEvent()` apply each event through the carrier transitions in process, with no restart durability (see [Callback identity and persistence](#callback-identity-and-persistence)); omitted or `'legacy'` keeps the original handling. `processWebhookDurable()` uses the carrier transitions whatever this field says |
 | `tts.voice` | `string` | The voice a carrier-profile Telnyx provider speaks a notify call's message with; Twilio and Plivo do not send it |
 
-`tts.provider`, `tts.speed`, `tts.options`, `stt` and `maxDurationSeconds` are part of the type and are not read.
+`tts.provider`, `tts.speed`, `tts.options` and `stt` are part of the type and are not read.
 
 ---
 

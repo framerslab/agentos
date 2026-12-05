@@ -984,10 +984,15 @@ export class PlivoVoiceProvider implements IVoiceCallProvider {
     return plivoRejectXml();
   }
 
-  /** Refuses pending request ids; speaks only to a bound carrier call. */
+  /**
+   * Speaks text over the running call with Plivo's Speak API, in `input.language` (default `en-US`). Refuses pending
+   * request ids; speaks only to a bound carrier call.
+   *
+   * @throws When Plivo answers with a status outside 2xx, in either profile.
+   */
   async playTts(input: PlayTtsInput): Promise<void> {
     if (this.config.protocol === 'carrier' && input.providerCallId.startsWith('request:')) throw new Error('Plivo call identity pending');
-    const response = await this.fetch(`${this.baseUrl}/Account/${this.config.authId}/Call/${encodeURIComponent(input.providerCallId)}/Speak/`, { method: 'POST', headers: { Authorization: this.authHeader, 'Content-Type': 'application/json' }, body: JSON.stringify({ text: input.text, voice: input.voice ?? 'WOMAN', language: 'en-US' }) });
-    if (this.config.protocol === 'carrier' && !response.ok) throw new Error(`Plivo speech failed: ${response.status}`);
+    const response = await this.fetch(`${this.baseUrl}/Account/${this.config.authId}/Call/${encodeURIComponent(input.providerCallId)}/Speak/`, { method: 'POST', headers: { Authorization: this.authHeader, 'Content-Type': 'application/json' }, body: JSON.stringify({ text: input.text, voice: input.voice ?? 'WOMAN', language: input.language ?? 'en-US' }) });
+    if (!response.ok) throw new Error(`Plivo speech failed: ${response.status}`);
   }
 }
