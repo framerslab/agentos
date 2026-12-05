@@ -261,14 +261,23 @@ export interface SqlStoreOptions {
   tablePrefix?: string;
 }
 
+/** The storage adapter kinds that run SQLite: better-sqlite3, sql.js, IndexedDB (sql.js), Capacitor and Electron. */
+const SQLITE_KIND = /sqlite|sqljs|indexeddb|capacitor|electron/i;
+
 /**
  * Answers the adapter's dialect once it can hold tables several processes share. On Postgres the stores rest on row
  * locks (`FOR UPDATE`, `SKIP LOCKED` and the lock an upsert takes) and need transactions, persistence and concurrent
  * access. SQLite runs one write transaction at a time on a database file, which orders the same writes, so the stores
  * need transactions, persistence and file locks there; an adapter without file locks (sql.js, IndexedDB) keeps its
- * database inside one process and is refused.
+ * database inside one process and is refused. An adapter whose kind names neither engine is refused, so no other
+ * engine is given SQL written for SQLite.
+ *
+ * @param db - The adapter a store or inbox was given.
+ * @param what - The class named in the error.
+ * @throws Error when the kind names neither Postgres nor SQLite, or a capability above is missing.
+ * @internal
  */
-function checkAdapter(db: StorageAdapter, what: string): MeetingSqlDialect {
+export function checkMeetingAdapter(db: { readonly kind: string; readonly capabilities: ReadonlySet<string> }, what: string): MeetingSqlDialect {
   const caps = db.capabilities;
   if (/postgres/i.test(db.kind)) {
     if (!(caps.has('transactions') && caps.has('persistence') && caps.has('concurrent'))) {
@@ -276,6 +285,7 @@ function checkAdapter(db: StorageAdapter, what: string): MeetingSqlDialect {
     }
     return 'postgres';
   }
+  if (!SQLITE_KIND.test(db.kind)) throw new Error(`${what} runs on a Postgres or SQLite adapter; "${db.kind}" is neither.`);
   if (!(caps.has('transactions') && caps.has('persistence') && caps.has('locks'))) {
     throw new Error(`${what} needs Postgres, or SQLite on a file several processes share (transactions, persistence and file locks); "${db.kind}" lacks one.`);
   }
@@ -321,7 +331,7 @@ export class SqlRunStore implements IRunStore {
   private readonly dialect: MeetingSqlDialect;
   /** Checks the adapter capabilities and prefix; the caller applies the exported DDL. */
   constructor(private readonly opts: SqlRunStoreOptions) {
-    this.dialect = checkAdapter(opts.db, 'SqlRunStore');
+    this.dialect = checkMeetingAdapter(opts.db, 'SqlRunStore');
     this.t = meetingStoreTables(opts.tablePrefix);
   }
   /** What `util.inspect`, and so `console.log`, prints: a redacted marker, neither the box nor the database's options. */
@@ -462,7 +472,7 @@ export class SqlJobStore implements IJobStore {
   private readonly dialect: MeetingSqlDialect;
   /** Checks the adapter capabilities and prefix without creating tables. */
   constructor(private readonly opts: SqlStoreOptions) {
-    this.dialect = checkAdapter(opts.db, 'SqlJobStore');
+    this.dialect = checkMeetingAdapter(opts.db, 'SqlJobStore');
     this.t = meetingStoreTables(opts.tablePrefix);
   }
   private fromRow(r: Record<string, unknown>): MeetingJob {
@@ -539,7 +549,7 @@ export class SqlTranscriptStore implements ITranscriptStore {
   private readonly dialect: MeetingSqlDialect;
   /** Checks the adapter capabilities and prefix without creating tables. */
   constructor(private readonly opts: SqlStoreOptions) {
-    this.dialect = checkAdapter(opts.db, 'SqlTranscriptStore');
+    this.dialect = checkMeetingAdapter(opts.db, 'SqlTranscriptStore');
     this.t = meetingStoreTables(opts.tablePrefix);
   }
   /** The anchor row is locked first, so an append and a fence of one run never interleave: a fence that commits first is seen, a fence that waits sees the turn and purges it. */
@@ -594,7 +604,7 @@ export class SqlEventStore implements IEventStore {
   private readonly t: MeetingStoreTables;
   /** Checks the adapter capabilities and prefix without creating tables. */
   constructor(private readonly opts: SqlStoreOptions) {
-    checkAdapter(opts.db, 'SqlEventStore');
+    checkMeetingAdapter(opts.db, 'SqlEventStore');
     this.t = meetingStoreTables(opts.tablePrefix);
   }
   /**
@@ -650,7 +660,7 @@ export class SqlOutbox implements IOutbox {
   private readonly dialect: MeetingSqlDialect;
   /** Checks the adapter capabilities and prefix without creating tables. */
   constructor(private readonly opts: SqlStoreOptions) {
-    this.dialect = checkAdapter(opts.db, 'SqlOutbox');
+    this.dialect = checkMeetingAdapter(opts.db, 'SqlOutbox');
     this.t = meetingStoreTables(opts.tablePrefix);
   }
   private fromRow(r: Record<string, unknown>): OutboxDelivery {
@@ -762,7 +772,7 @@ export class SqlDeliveryFence implements DeliveryFence {
   private readonly t: MeetingStoreTables;
   /** Checks the adapter capabilities and prefix without creating tables. */
   constructor(private readonly opts: SqlStoreOptions) {
-    checkAdapter(opts.db, 'SqlDeliveryFence');
+    checkMeetingAdapter(opts.db, 'SqlDeliveryFence');
     this.t = meetingStoreTables(opts.tablePrefix);
   }
   /** Whether the run's deliveries are fenced. */

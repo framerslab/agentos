@@ -101,6 +101,17 @@ describe('the durable inbox on SQLite', () => {
   it('refuses a dialect it does not make', () => {
     expect(() => durableInboxDdl('pv_sqlite', 'mysql' as never)).toThrow(/"postgres" or "sqlite"/);
   });
+  it('checks a storage adapter as the meeting stores do and takes a bare statement runner', () => {
+    const box = new SecretBox(Buffer.alloc(32, 1));
+    const statements = { run: async () => ({ changes: 0 }), all: async <T>(): Promise<T[]> => [] };
+    const inProcess = { ...statements, kind: 'sqljs', capabilities: new Set(['transactions', 'persistence', 'json']) };
+    expect(() => new SqlDurableInbox<Delivery>(inProcess, 'pv_sqlite', box)).toThrow(/SqlDurableInbox needs Postgres, or SQLite on a file several processes share/);
+    const otherEngine = { ...statements, kind: 'mysql', capabilities: new Set(['transactions', 'persistence', 'locks', 'concurrent']) };
+    expect(() => new SqlDurableInbox<Delivery>(otherEngine, 'pv_sqlite', box)).toThrow(/"mysql" is neither/);
+    const fileLocked = { ...statements, kind: 'better-sqlite3', capabilities: new Set(['transactions', 'persistence', 'locks']) };
+    expect(() => new SqlDurableInbox<Delivery>(fileLocked, 'pv_sqlite', box)).not.toThrow();
+    expect(() => new SqlDurableInbox<Delivery>(statements, 'pv_sqlite', box)).not.toThrow();
+  });
 });
 
 /** The message of the error the stores' own prefix check throws for `prefix`; the provenance helpers throw the same. */

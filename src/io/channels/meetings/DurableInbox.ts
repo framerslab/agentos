@@ -1,4 +1,4 @@
-import type { MeetingSqlDialect } from './stores/sql.js';
+import { checkMeetingAdapter, type MeetingSqlDialect } from './stores/sql.js';
 
 /** One delivery an inbox accepted: its id (the replay key), when it was accepted, and the payload. */
 export interface InboxEntry<T> { id: string; acceptedAt: number; value: T; }
@@ -64,17 +64,29 @@ export function durableInboxDdl(prefix: string, dialect: MeetingSqlDialect = 'po
   );`;
 }
 
+/** Whether `db` is a storage adapter, which names its engine and capabilities, rather than a bare statement runner. */
+function isStorageAdapter(db: InboxDb): db is InboxDb & { kind: string; capabilities: ReadonlySet<string> } {
+  const candidate = db as { kind?: unknown; capabilities?: unknown };
+  return typeof candidate.kind === 'string' && typeof (candidate.capabilities as { has?: unknown } | undefined)?.has === 'function';
+}
+
 /** The sealer keeps credentials in pending deliveries encrypted at rest. */
 export class SqlDurableInbox<T> implements IDurableInbox<T> {
   private readonly table: string;
   /**
+   * A storage adapter is checked as the meeting stores check theirs: Postgres with transactions, persistence and
+   * concurrent access, or SQLite with transactions, persistence and file locks, so the inbox refuses an adapter whose
+   * database one process holds (sql.js, IndexedDB). A bare statement runner names no engine, and the host vouches for it.
+   *
    * @param db - The Postgres or SQLite database holding the table {@link durableInboxDdl} makes for its dialect.
    * @param prefix - The prefix the table was made under.
    * @param box - Seals each payload before it is stored and opens it on read (a `SecretBox`, for one).
+   * @throws Error when the prefix does not fit, or a storage adapter fails the check above.
    */
   constructor(private readonly db: InboxDb, prefix: string,
     private readonly box: { seal(value: string): string; open(value: string): string }) {
     this.table = tableOf(prefix);
+    if (isStorageAdapter(db)) checkMeetingAdapter(db, 'SqlDurableInbox');
   }
   async accept(entry: InboxEntry<T>): Promise<boolean> {
     const result = await this.db.run(

@@ -137,4 +137,15 @@ describe('the SQLite adapter check', () => {
     }
     expect(() => new SqlRunStore({ db: inProcess, box })).toThrow(/file locks/);
   });
+  it('takes the Capacitor and Electron SQLite kinds and refuses an engine that is neither Postgres nor SQLite', () => {
+    const capabilities = new Set(['transactions', 'persistence', 'locks', 'concurrent']);
+    for (const kind of ['capacitor-sqlite', 'electron-main', 'electron-renderer']) {
+      expect(() => new SqlJobStore({ db: { kind, capabilities } as unknown as StorageAdapter })).not.toThrow();
+    }
+    const otherEngine = { kind: 'mysql', capabilities } as unknown as StorageAdapter;
+    for (const Store of [SqlJobStore, SqlTranscriptStore, SqlEventStore, SqlOutbox, SqlDeliveryFence]) {
+      expect(() => new Store({ db: otherEngine })).toThrow(/runs on a Postgres or SQLite adapter; "mysql" is neither/);
+    }
+    expect(() => new SqlRunStore({ db: otherEngine, box })).toThrow(/"mysql" is neither/);
+  });
 });
