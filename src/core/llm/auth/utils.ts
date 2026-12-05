@@ -22,10 +22,13 @@ export function isTokenValid(tokens: OAuthTokenSet, bufferMs = DEFAULT_REFRESH_B
 /**
  * Whether a stored grant is the one a flow holds in memory: the same refresh token and metadata, the fields every
  * token store keeps. A store that keeps no access token (a sealed SQL store) loads a grant with `accessToken: ''` and
- * `expiresAt: 0`, so a flow reuses the access token it holds only while the stored grant still matches it.
+ * `expiresAt: 0`, so a flow reuses the access token it holds only while the stored grant still matches it. A grant
+ * without a refresh token matches nothing: two logins that store none cannot be told apart.
  */
 export function sameStoredGrant(stored: OAuthTokenSet, held: OAuthTokenSet): boolean {
-  return stored.refreshToken === held.refreshToken && isDeepStrictEqual(stored.metadata ?? undefined, held.metadata ?? undefined);
+  return Boolean(stored.refreshToken)
+    && stored.refreshToken === held.refreshToken
+    && isDeepStrictEqual(stored.metadata ?? undefined, held.metadata ?? undefined);
 }
 
 /**

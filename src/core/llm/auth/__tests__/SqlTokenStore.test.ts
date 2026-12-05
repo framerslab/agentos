@@ -10,6 +10,7 @@ import { FileTokenStore } from '../FileTokenStore.js';
 import { OpenAIOAuthFlow } from '../OpenAIOAuthFlow.js';
 import { createSqlTokenStore, importFileTokens } from '../SqlTokenStore.js';
 import type { OAuthTokenSet } from '../types.js';
+import { sameStoredGrant } from '../utils.js';
 
 const url = process.env.AGENTOS_TEST_POSTGRES_URL;
 
@@ -100,12 +101,26 @@ it('lets the OpenAI and browser flows reuse a live access token over a sealed SQ
     expect(await browser.getAccessToken()).toBe('browser-1');
     expect(refreshes).toBe(1);
     expect(await store.load('fixture')).toEqual({ accessToken: '', expiresAt: 0, refreshToken: 'refresh-browser', metadata: { scope: 'fixture' } });
+    await store.save('fixture', { accessToken: '', expiresAt: 0, refreshToken: 'refresh-browser-replaced', metadata: { scope: 'fixture' } });
+    expect(await browser.getAccessToken()).toBe('browser-2');
+    expect(refreshes).toBe(2);
     await store.clear('fixture');
     await expect(browser.getAccessToken()).rejects.toThrow('No fixture OAuth tokens found');
   } finally {
     fetchMock.mockRestore();
     await db.close();
   }
+});
+
+it('matches a held grant only by a refresh token and metadata the stored grant shares', () => {
+  const held: OAuthTokenSet = { accessToken: 'held', expiresAt: 1, refreshToken: 'refresh-a', metadata: { scope: 'a' } };
+  expect(sameStoredGrant({ accessToken: '', expiresAt: 0, refreshToken: 'refresh-a', metadata: { scope: 'a' } }, held)).toBe(true);
+  expect(sameStoredGrant({ accessToken: '', expiresAt: 0, refreshToken: 'refresh-b', metadata: { scope: 'a' } }, held)).toBe(false);
+  expect(sameStoredGrant({ accessToken: '', expiresAt: 0, refreshToken: 'refresh-a', metadata: { scope: 'b' } }, held)).toBe(false);
+  // two logins that store no refresh token cannot be told apart, so neither reuses the other's access token
+  const withoutRefresh: OAuthTokenSet = { accessToken: 'login-a', expiresAt: 1, metadata: { scope: 'a' } };
+  expect(sameStoredGrant({ accessToken: '', expiresAt: 0, metadata: { scope: 'a' } }, withoutRefresh)).toBe(false);
+  expect(sameStoredGrant({ accessToken: '', expiresAt: 0, refreshToken: '', metadata: { scope: 'a' } }, { ...withoutRefresh, refreshToken: '' })).toBe(false);
 });
 
 it.skipIf(!url)('imports and reopens sealed grants on Postgres', async () => {
