@@ -113,13 +113,17 @@ export interface NodeExecutorDeps {
     /**
      * Run all listed guardrails against `content` and return a combined verdict.
      *
-     * @param content      - The payload to evaluate (typically `GraphState.scratch`).
+     * @param content      - The payload to evaluate: `GraphState.scratch` for a `guardrail` node.
      * @param guardrailIds - Ordered list of guardrail identifiers to run.
+     * @param state        - The graph state the node runs on, for an engine that
+     *                       judges more than `scratch` (the default engine judges
+     *                       the run's input, results and notes).
      * @returns Aggregated result with `passed` flag and per-guardrail `results`.
      */
     evaluate(
       content: unknown,
       guardrailIds: string[],
+      state?: Partial<GraphState>,
     ): Promise<{ passed: boolean; results: unknown[] }>;
   };
 
@@ -138,6 +142,20 @@ export interface NodeExecutorDeps {
    * @returns Async generator yielding LoopChunks and returning a LoopOutput.
    */
   providerCall?: (instructions: string, state: Partial<GraphState>) => AsyncGenerator<LoopChunk, LoopOutput, undefined>;
+
+  /**
+   * Runs a whole `gmi` node: the model call, its tool rounds and the node's result.
+   * Used when `loopController` and `providerCall` are not both set; the default
+   * node executor (`createDefaultNodeExecutor()`) sets it to a `generateText()` call.
+   * When neither is available, a `gmi` node succeeds with the output `'gmi-placeholder'`.
+   *
+   * @param config - The node's GMI executor config.
+   * @param state  - Current graph state.
+   */
+  gmiExecutor?: (
+    config: { type: 'gmi'; instructions: string; maxInternalIterations?: number; parallelTools?: boolean; temperature?: number; maxTokens?: number },
+    state: Partial<GraphState>,
+  ) => Promise<NodeExecutionResult>;
 
   /**
    * Resolves a subgraph id to its compiled execution graph for recursive invocation.
@@ -391,14 +409,22 @@ export class NodeExecutor {
     state: Partial<GraphState>,
   ): Promise<NodeExecutionResult> {
     if (!this.deps.guardrailEngine) {
-      // Permissive fallback: no engine means no enforcement.
+      // Permissive fallback: no engine means no enforcement, said once per call in the log.
+      void import('../../core/logging/loggerFactory.js')
+        .then(({ createLogger }) =>
+          createLogger('NodeExecutor').warn('A guardrail node passed without a guardrail engine: its guards did not run.', {
+            event: 'graph.guardrail.not_enforced',
+            guardrailIds: config.guardrailIds,
+          }),
+        )
+        .catch(() => undefined);
       return {
         success: true,
         output: { passed: true, message: 'No guardrail engine configured' },
       };
     }
 
-    const result = await this.deps.guardrailEngine.evaluate(state.scratch, config.guardrailIds);
+    const result = await this.deps.guardrailEngine.evaluate(state.scratch, config.guardrailIds, state);
 
     if (!result.passed && config.onViolation === 'reroute' && config.rerouteTarget) {
       // Soft violation: redirect the graph to the recovery branch.
@@ -606,6 +632,16 @@ export class NodeExecutor {
     state: Partial<GraphState>,
   ): Promise<NodeExecutionResult> {
     if (!this.deps.loopController || !this.deps.providerCall) {
+      if (this.deps.gmiExecutor) {
+        try {
+          return await this.deps.gmiExecutor(config, state);
+        } catch (err) {
+          return {
+            success: false,
+            error: `GMI execution failed: ${err instanceof Error ? err.message : String(err)}`,
+          };
+        }
+      }
       // Placeholder: allows the executor to be used before the LLM subsystem is ready.
       return { success: true, output: 'gmi-placeholder' };
     }
