@@ -28,6 +28,8 @@ The runtime says what it decided through its logger, naming configuration fields
 - Turned on by `emergentConfig`: one `info` line, `Emergent tooling is on by emergentConfig; forge_tool is registered`, with `enabledBy` (the switches set to `true`).
 - A switch set to `true` beside an explicit off: one `warn` line, `Emergent tooling is off; these emergentConfig switches are not applied`, with `disabledBy` (`emergent` or `emergentConfig.enabled`) and `notApplied`.
 
+`emergentConfig` takes any part of the engine's settings, and `emergentConfig.selfImprovement` any part of its own (`EmergentConfigOverrides`): `{ selfImprovement: { enabled: true } }` is a whole configuration, and each field left unset takes its default.
+
 A host that initializes its own `ToolOrchestrator` passes `emergentOptions.enabled` itself; `resolveEmergentTooling({ emergent, emergentConfig }).enabled` gives it the same answer the runtime uses.
 
 ## Live run: a manager spawns a specialist mid-task

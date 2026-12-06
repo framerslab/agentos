@@ -191,6 +191,25 @@ export interface SelfImprovementConfig {
   };
 }
 
+/**
+ * A {@link SelfImprovementConfig} as a host writes it: every field is optional,
+ * the fields of each section included, so `{ enabled: true }` alone is a whole
+ * setting. A field left unset takes its value in
+ * {@link DEFAULT_SELF_IMPROVEMENT_CONFIG}.
+ */
+export interface SelfImprovementOverrides {
+  /** Master switch for the self-improvement tools. */
+  enabled?: boolean;
+  /** Overrides for bounded personality trait mutation. */
+  personality?: Partial<SelfImprovementConfig['personality']>;
+  /** Overrides for runtime skill management. */
+  skills?: Partial<SelfImprovementConfig['skills']>;
+  /** Overrides for runtime workflow composition. */
+  workflows?: Partial<SelfImprovementConfig['workflows']>;
+  /** Overrides for self-evaluation. */
+  selfEval?: Partial<SelfImprovementConfig['selfEval']>;
+}
+
 // ============================================================================
 // DEFAULT CONFIGURATION
 // ============================================================================

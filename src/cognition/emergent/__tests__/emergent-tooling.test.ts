@@ -54,6 +54,16 @@ const ROWS: Array<{ title: string; config: EmergentToolingConfig; decision: Emer
     decision: { enabled: true, enabledBy: ['emergentConfig.selfImprovement.enabled'], notApplied: [] },
   },
   {
+    title: 'emergentConfig.selfImprovement with enabled alone is on',
+    config: { emergentConfig: { selfImprovement: { enabled: true } } },
+    decision: { enabled: true, enabledBy: ['emergentConfig.selfImprovement.enabled'], notApplied: [] },
+  },
+  {
+    title: 'a self-improvement section with no switch is off',
+    config: { emergentConfig: { selfImprovement: { workflows: { maxSteps: 4 } } } },
+    decision: { enabled: false, enabledBy: [], notApplied: [] },
+  },
+  {
     title: 'a null emergent leaves the decision to emergentConfig',
     config: { emergent: null, emergentConfig: { allowSandboxTools: true } },
     decision: { enabled: true, enabledBy: ['emergentConfig.allowSandboxTools'], notApplied: [] },

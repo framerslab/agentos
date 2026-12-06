@@ -46,9 +46,9 @@ import type {
   IHumanInteractionManager,
   PendingAction,
 } from '../../orchestration/hitl/IHumanInteractionManager';
-import type { EmergentConfig, EmergentTool } from '../../cognition/emergent/types.js';
+import type { EmergentConfig, EmergentConfigOverrides, EmergentTool } from '../../cognition/emergent/types.js';
 import { DEFAULT_EMERGENT_CONFIG } from '../../cognition/emergent/types.js';
-import { DEFAULT_SELF_IMPROVEMENT_CONFIG } from '../../cognition/emergent/SelfImprovementConfig.js';
+import { DEFAULT_SELF_IMPROVEMENT_CONFIG, type SelfImprovementConfig } from '../../cognition/emergent/SelfImprovementConfig.js';
 import { EmergentCapabilityEngine } from '../../cognition/emergent/EmergentCapabilityEngine.js';
 import { ComposableToolBuilder } from '../../cognition/emergent/ComposableToolBuilder.js';
 import { EmergentJudge } from '../../cognition/emergent/EmergentJudge.js';
@@ -191,8 +191,8 @@ export class ToolOrchestrator implements IToolOrchestrator {
     emergentOptions?: {
       /** Enable emergent capability creation. */
       enabled: boolean;
-      /** Partial emergent config to merge with defaults. */
-      config?: Partial<EmergentConfig>;
+      /** Emergent settings to merge with the defaults; `selfImprovement` takes any part of its settings. */
+      config?: EmergentConfigOverrides;
       /**
        * LLM text generation callback for the EmergentJudge.
        * When omitted the judge rejects all tools (safe fallback).
@@ -286,31 +286,32 @@ export class ToolOrchestrator implements IToolOrchestrator {
     // Emergent Capability Engine (optional: only when emergentOptions.enabled is true)
     // -----------------------------------------------------------------------
     if (emergentOptions?.enabled) {
-      const selfImprovementConfig = emergentOptions.config?.selfImprovement
+      // The host's self-improvement settings are any part of the whole: each section is merged over its defaults.
+      const { selfImprovement: givenSelfImprovement, ...givenEmergentConfig } = emergentOptions.config ?? {};
+      const selfImprovementConfig: SelfImprovementConfig | undefined = givenSelfImprovement
         ? {
-            ...DEFAULT_SELF_IMPROVEMENT_CONFIG,
-            ...emergentOptions.config.selfImprovement,
+            enabled: givenSelfImprovement.enabled ?? DEFAULT_SELF_IMPROVEMENT_CONFIG.enabled,
             personality: {
               ...DEFAULT_SELF_IMPROVEMENT_CONFIG.personality,
-              ...(emergentOptions.config.selfImprovement.personality ?? {}),
+              ...(givenSelfImprovement.personality ?? {}),
             },
             skills: {
               ...DEFAULT_SELF_IMPROVEMENT_CONFIG.skills,
-              ...(emergentOptions.config.selfImprovement.skills ?? {}),
+              ...(givenSelfImprovement.skills ?? {}),
             },
             workflows: {
               ...DEFAULT_SELF_IMPROVEMENT_CONFIG.workflows,
-              ...(emergentOptions.config.selfImprovement.workflows ?? {}),
+              ...(givenSelfImprovement.workflows ?? {}),
             },
             selfEval: {
               ...DEFAULT_SELF_IMPROVEMENT_CONFIG.selfEval,
-              ...(emergentOptions.config.selfImprovement.selfEval ?? {}),
+              ...(givenSelfImprovement.selfEval ?? {}),
             },
           }
         : undefined;
       const emergentConfig: EmergentConfig = {
         ...DEFAULT_EMERGENT_CONFIG,
-        ...(emergentOptions.config ?? {}),
+        ...givenEmergentConfig,
         ...(selfImprovementConfig ? { selfImprovement: selfImprovementConfig } : {}),
         enabled: true,
       };

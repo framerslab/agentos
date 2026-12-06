@@ -5,7 +5,7 @@
  * and registers `forge_tool` when it answers `enabled`.
  */
 
-import type { EmergentConfig } from './types.js';
+import type { EmergentConfigOverrides } from './types.js';
 
 /**
  * The `emergentConfig` switches that ask for emergent tooling, as a host
@@ -26,7 +26,7 @@ export interface EmergentToolingConfig {
   /** The runtime's flag: `true` turns emergent tooling on, `false` keeps it off, unset leaves it to `emergentConfig`. */
   emergent?: boolean | null;
   /** The engine's settings. With `emergent` unset, a switch set to `true` here turns emergent tooling on. */
-  emergentConfig?: Partial<EmergentConfig> | null;
+  emergentConfig?: EmergentConfigOverrides | null;
 }
 
 /** What {@link resolveEmergentTooling} decided, and from which fields. */

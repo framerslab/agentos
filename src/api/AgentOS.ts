@@ -140,7 +140,7 @@ import {
   type ResolvedStructuredReply,
   type StructuredReplySpec,
 } from './runtime/structuredReply';
-import type { EmergentConfig } from '../cognition/emergent/types.js';
+import type { EmergentConfigOverrides } from '../cognition/emergent/types.js';
 import { resolveEmergentTooling } from '../cognition/emergent/emergentTooling.js';
 import type { ForgeTrace } from '../cognition/emergent/ForgeTrace.js';
 // SelfImprovementToolDeps reserved for emergent capability integration
@@ -792,7 +792,7 @@ export interface AgentOSConfig {
    * tooling stays off, and the runtime logs one warning that names each of those switches it did not apply
    * (`resolveEmergentTooling`).
    */
-  emergentConfig?: Partial<EmergentConfig>;
+  emergentConfig?: EmergentConfigOverrides;
 
   /**
    * Receives every forge's trace when emergent tooling is on: once a forge, after its outcome is final, whatever the

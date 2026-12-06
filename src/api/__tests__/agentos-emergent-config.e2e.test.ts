@@ -61,7 +61,7 @@ vi.mock('../../core/llm/providers/implementations/OpenAIProvider', async (import
   };
 });
 
-import { AgentOS } from '../AgentOS.js';
+import { AgentOS, type AgentOSConfig } from '../AgentOS.js';
 import type { AgentOSInput } from '../types/AgentOSInput.js';
 import type { ILogger } from '../../core/logging/ILogger.js';
 import type { IPersonaDefinition } from '../../cognition/substrate/personas/IPersonaDefinition.js';
@@ -107,8 +107,12 @@ function emergentLines(lines: LoggedLine[]): LoggedLine[] {
 
 let runtime: AgentOS | undefined;
 
-/** The full runtime with one stubbed provider and `forging` merged into its config: only what a test passes is set. */
-async function boot(forging: Record<string, unknown>, logger?: ILogger): Promise<AgentOS> {
+/**
+ * The full runtime with one stubbed provider and `forging` merged into its config: only what a test passes is set.
+ * `forging` is typed as the runtime's own configuration, so each test's switches are checked as a host writes them,
+ * `selfImprovement: { enabled: true }` with no other self-improvement field among them.
+ */
+async function boot(forging: Partial<AgentOSConfig>, logger?: ILogger): Promise<AgentOS> {
   runtime = await AgentOS.create(
     {
       modelProviderManagerConfig: {
