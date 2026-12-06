@@ -526,10 +526,13 @@ describe.skipIf(!RUNS)('per-user wiki memory on PostgreSQL', () => {
     const key = conversationScopeKey(AGENT, BOB);
     const page = (body: string) => ({ pageId: 'entities/canary', content: body, contentHash: body });
     await within(memory.writePageRow(key, page('first body')), 'the first page write');
-    // The delete takes the page's turn and reads and deletes in several statements; the write takes the page's turn
-    // before the barrier, so it never holds the pool's one connection while it waits for the delete.
+    // The delete has the page's turn and its first statement on the wire when the write starts. It reads and deletes
+    // in several statements; the write takes the page's turn before the barrier, so it never holds the pool's one
+    // connection while it waits for the delete.
+    const deleting = memory.deletePageRows(key);
+    await new Promise((resolve) => setImmediate(resolve));
     const [deleted] = await within(
-      Promise.all([memory.deletePageRows(key), memory.writePageRow(key, page('second body'))]),
+      Promise.all([deleting, memory.writePageRow(key, page('second body'))]),
       'a page delete and a guarded page write made at once',
     );
     expect(deleted.pages).toBe(1);
