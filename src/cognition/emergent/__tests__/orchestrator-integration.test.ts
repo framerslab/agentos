@@ -18,6 +18,7 @@ import { ToolOrchestrator } from '../../../core/tools/ToolOrchestrator';
 import type { IToolPermissionManager } from '../../../core/tools/permissions/IToolPermissionManager';
 import { ToolExecutor } from '../../../core/tools/ToolExecutor';
 import type { ITool } from '../../../core/tools/ITool';
+import { DEFAULT_SELF_IMPROVEMENT_CONFIG, resolveSelfImprovementConfig } from '../SelfImprovementConfig';
 
 // ---------------------------------------------------------------------------
 // Mock factories
@@ -272,6 +273,86 @@ describe('ToolOrchestrator — emergent engine integration', () => {
 
     expect(otherSessionList.success).toBe(true);
     expect(otherSessionList.output.workflows).toHaveLength(0);
+  });
+
+  it('keeps the default for a self-improvement field set to undefined: a new skill category asks for approval', async () => {
+    const unloadSkill = vi.fn();
+    await orchestrator.initialize(
+      undefined,
+      permissionManager,
+      toolExecutor,
+      undefined,
+      undefined,
+      {
+        enabled: true,
+        // A host's settings as they arrive from a spread or an optional field: the approval switch is present and
+        // undefined, so the default (`true`) applies.
+        config: {
+          selfImprovement: {
+            enabled: true,
+            skills: { allowlist: ['category:writing'], requireApprovalForNewCategories: undefined },
+            workflows: { maxSteps: undefined },
+          },
+        },
+        selfImprovementDeps: {
+          getPersonality: () => ({
+            openness: 0.5,
+            conscientiousness: 0.5,
+            emotionality: 0.5,
+            extraversion: 0.5,
+            agreeableness: 0.5,
+            honesty: 0.5,
+          }),
+          setPersonality: vi.fn(),
+          getActiveSkills: () => [],
+          getLockedSkills: () => [],
+          loadSkill: async (id) => ({ skillId: id, name: id, category: 'finance' }),
+          unloadSkill,
+          searchSkills: () => [],
+          executeTool: vi.fn(),
+          listTools: () => [],
+        },
+      },
+    );
+
+    const manageSkills = await orchestrator.getTool('manage_skills');
+    expect(manageSkills).toBeDefined();
+    const result = await manageSkills!.execute({ action: 'enable', skillId: 'ledger-reader' } as any, {
+      gmiId: 'agent-1',
+      personaId: 'persona-1',
+      userContext: { userId: 'user-1' } as any,
+      correlationId: 'sess-1',
+    });
+    expect(result).toEqual({
+      success: true,
+      output: expect.objectContaining({ status: 'requires_approval', skillId: 'ledger-reader', category: 'finance' }),
+    });
+    expect(unloadSkill).toHaveBeenCalledWith('ledger-reader', expect.anything());
+  });
+
+  it('resolveSelfImprovementConfig keeps every default a host leaves unset or undefined', () => {
+    expect(
+      resolveSelfImprovementConfig({
+        enabled: undefined,
+        personality: { maxDeltaPerSession: undefined },
+        skills: { requireApprovalForNewCategories: undefined },
+        workflows: { maxSteps: undefined, allowedTools: ['lookup'] },
+        selfEval: undefined,
+      }),
+    ).toEqual({ ...DEFAULT_SELF_IMPROVEMENT_CONFIG, workflows: { maxSteps: 10, allowedTools: ['lookup'] } });
+    expect(resolveSelfImprovementConfig({ skills: { requireApprovalForNewCategories: false } }).skills).toEqual({
+      allowlist: ['*'],
+      requireApprovalForNewCategories: false,
+    });
+
+    // A caller that changes a list it got back leaves the defaults, and the next resolution, as they were.
+    const baseline = structuredClone(DEFAULT_SELF_IMPROVEMENT_CONFIG);
+    const changed = resolveSelfImprovementConfig({});
+    changed.skills.allowlist.splice(0, 1, 'category:writing');
+    changed.workflows.allowedTools.push('shell_execute');
+    changed.selfEval.adjustableParams.length = 0;
+    expect(DEFAULT_SELF_IMPROVEMENT_CONFIG).toEqual(baseline);
+    expect(resolveSelfImprovementConfig({})).toEqual(baseline);
   });
 
   // -------------------------------------------------------------------------

@@ -16,7 +16,7 @@
  */
 
 import type { JSONSchemaObject } from '../../core/tools/ITool.js';
-import type { SelfImprovementConfig } from './SelfImprovementConfig.js';
+import type { SelfImprovementConfig, SelfImprovementOverrides } from './SelfImprovementConfig.js';
 import type { ForgedCodeExecutor } from './executor/types.js';
 import type { ForgeTrace } from './ForgeTrace.js';
 
@@ -1109,6 +1109,19 @@ export interface EmergentConfig {
    */
   executor?: ForgedCodeExecutor;
 }
+
+/**
+ * An {@link EmergentConfig} as a host writes it in a runtime configuration
+ * (`AgentOSConfig.emergentConfig`, the tool orchestrator's `emergentOptions.config`):
+ * every field is optional, and `selfImprovement` takes any part of its settings,
+ * so `{ selfImprovement: { enabled: true } }` is a whole configuration. A field
+ * left unset takes its value in {@link DEFAULT_EMERGENT_CONFIG}, and an unset
+ * self-improvement field its value in `DEFAULT_SELF_IMPROVEMENT_CONFIG`.
+ */
+export type EmergentConfigOverrides = Omit<Partial<EmergentConfig>, 'selfImprovement'> & {
+  /** Any part of the self-improvement settings. */
+  selfImprovement?: SelfImprovementOverrides;
+};
 
 /**
  * Default configuration for the Emergent Capability Engine.

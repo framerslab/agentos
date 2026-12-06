@@ -940,7 +940,7 @@ for await (const chunk of agentos.processRequest({
 }
 ```
 
-Compose-mode `forge_tool` requests work as soon as `emergent` is on; code-forged tools stay off until `emergentConfig.allowSandboxTools` is set ([Emergent Capabilities](/features/emergent-capabilities)).
+Compose-mode `forge_tool` requests work as soon as emergent tooling is on; code-forged tools stay off until `emergentConfig.allowSandboxTools` is set, which also turns emergent tooling on when `emergent` is unset and `emergentConfig.enabled` is not `false` ([Emergent Capabilities](/features/emergent-capabilities)).
 
 ---
 

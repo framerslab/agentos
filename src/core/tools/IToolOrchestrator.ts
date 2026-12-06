@@ -19,7 +19,7 @@ import { ToolCallResult, UserContext } from '../../cognition/substrate/IGMI';
 import type { GMIToolCallRefusal } from '../../cognition/substrate/IGMI';
 import type { IHumanInteractionManager } from '../../orchestration/hitl/IHumanInteractionManager';
 import type { CapabilityDiscoveryResult } from '../../cognition/discovery/types';
-import type { EmergentConfig, EmergentTool } from '../../cognition/emergent/types.js';
+import type { EmergentConfigOverrides, EmergentTool } from '../../cognition/emergent/types.js';
 import type { EmergentCapabilityEngine } from '../../cognition/emergent/EmergentCapabilityEngine.js';
 import type { SelfImprovementToolDeps } from '../../cognition/emergent/EmergentCapabilityEngine.js';
 import type { ForgeTrace } from '../../cognition/emergent/ForgeTrace.js';
@@ -73,8 +73,8 @@ export interface IToolOrchestrator {
     emergentOptions?: {
       /** Enable emergent capability creation. */
       enabled: boolean;
-      /** Partial emergent config to merge with defaults. */
-      config?: Partial<EmergentConfig>;
+      /** Emergent settings to merge with the defaults; `selfImprovement` takes any part of its settings. */
+      config?: EmergentConfigOverrides;
       /**
        * LLM text generation callback for the EmergentJudge.
        * When omitted the judge rejects all tools (safe fallback).
