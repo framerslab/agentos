@@ -112,7 +112,8 @@ describe('default executor: guardrail nodes fail closed', () => {
   });
 
   it('an answer with no known action fails the check', async () => {
-    for (const answer of [{ action: 'approve' }, {}, 'allow']) {
+    // An action that is not a string fails even when its text names a known action.
+    for (const answer of [{ action: 'approve' }, {}, 'allow', { action: [GuardrailAction.BLOCK] }, { action: { toString: () => GuardrailAction.ALLOW } }]) {
       const { result, output } = await judgeWith({ evaluateInput: async () => answer as never });
       expect(result.success).toBe(false);
       expect(output.results[0]).toMatchObject({ action: GuardrailAction.BLOCK, reasonCode: 'GUARDRAIL_MALFORMED_RESULT' });

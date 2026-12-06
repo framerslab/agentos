@@ -6,9 +6,11 @@
  * another provider never carries them to it. `generateText()` is replaced with
  * a recorder: the call's options are the observable result.
  */
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { GraphNode, GraphState, NodeLlmConfig } from '../ir/types';
 import { createDefaultNodeExecutor, type DefaultNodeExecutorOptions } from '../runtime/DefaultNodeExecutor';
+import { clearProviderPriority, setProviderPriority } from '../../api/runtime/provider-priority';
+import { clearDefaultProvider, setDefaultProvider } from '../../api/runtime/global-default';
 
 const mockGenerateText = vi.fn();
 
@@ -48,6 +50,18 @@ beforeEach(() => {
   mockGenerateText.mockResolvedValue({ text: 'Done.', toolCalls: [], finishReason: 'stop' });
 });
 
+afterEach(() => {
+  vi.unstubAllEnvs();
+  clearProviderPriority();
+  clearDefaultProvider();
+});
+
+/** An environment whose provider detection reaches OpenAI, as generateText() resolves a bare model id. */
+function openaiInEnvironment(): void {
+  vi.stubEnv('OPENAI_API_KEY', 'sk-openai-environment');
+  setProviderPriority(['openai']);
+}
+
 describe('default gmi executor: the provider a node calls', () => {
   it('a node assigned another provider calls it without the runtime key, base URL or model', async () => {
     const options = await callOptions(openaiRuntime, { providerId: 'anthropic', model: 'claude-node-model' });
@@ -81,6 +95,49 @@ describe('default gmi executor: the provider a node calls', () => {
   it('a node with no assignment calls the runtime provider with its key, base URL and model', async () => {
     const options = await callOptions(openaiRuntime);
     expect(options).toMatchObject(openaiRuntime);
+  });
+});
+
+describe('default gmi executor: the provider a bare model resolves to owns the runtime credentials', () => {
+  const bareRuntime: DefaultNodeExecutorOptions = {
+    model: 'gpt-4o',
+    apiKey: 'sk-openai-runtime',
+    baseUrl: 'https://openai-proxy.example',
+  };
+
+  it('a node assigned the provider the bare model resolves to keeps the runtime key and base URL', async () => {
+    openaiInEnvironment();
+    const options = await callOptions(bareRuntime, { providerId: 'openai', model: 'gpt-4o-mini' });
+    expect(options).toMatchObject({
+      provider: 'openai',
+      model: 'gpt-4o-mini',
+      apiKey: 'sk-openai-runtime',
+      baseUrl: 'https://openai-proxy.example',
+    });
+  });
+
+  it('a node assigned another provider leaves the bare model and its credentials behind', async () => {
+    openaiInEnvironment();
+    const options = await callOptions(bareRuntime, { providerId: 'anthropic' });
+    expect(options.provider).toBe('anthropic');
+    expect(options).not.toHaveProperty('model');
+    expect(options).not.toHaveProperty('apiKey');
+    expect(options).not.toHaveProperty('baseUrl');
+  });
+
+  it("credentials with neither provider nor model belong to the setDefaultProvider() default's provider", async () => {
+    setProviderPriority([]);
+    setDefaultProvider({ provider: 'openai' });
+    const options = await callOptions({ apiKey: 'sk-openai-runtime' }, { providerId: 'openai' });
+    expect(options).toMatchObject({ provider: 'openai', apiKey: 'sk-openai-runtime' });
+  });
+
+  it('a runtime whose provider resolves to nothing never hands its credentials to an assigned provider', async () => {
+    setProviderPriority([]);
+    const options = await callOptions(bareRuntime, { providerId: 'openai' });
+    expect(options.provider).toBe('openai');
+    expect(options).not.toHaveProperty('apiKey');
+    expect(options).not.toHaveProperty('baseUrl');
   });
 });
 

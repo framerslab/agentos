@@ -15,6 +15,7 @@ vi.mock('../../core/llm/providers/implementations/OpenAIProvider', async () => (
 import { z } from 'zod';
 import { reply, script, systemTextOf } from '../../api/__tests__/helpers/stubProviders';
 import type { ChatMessage } from '../../core/llm/providers/IProvider';
+import type { ITool } from '../../core/tools/ITool';
 import { globalLLMProviderHealth } from '../../core/safety/LLMProviderHealthRegistry';
 import { clearProviderPriority, setProviderPriority } from '../../api/runtime/provider-priority';
 import { clearDefaultProvider, setDefaultProvider } from '../../api/runtime/global-default';
@@ -181,6 +182,35 @@ describe('a graph compiled without a host executor runs its GMI, tool and guardr
     expect(draftEnd.output).toEqual(expect.stringContaining('[max_iterations_reached before final summary; surfacing raw tool activity]'));
     expect(draftEnd.output).toEqual(expect.stringContaining('Tool: get_status'));
     expect(draftEnd.output).toEqual(expect.stringContaining('healthy'));
+  });
+
+  it("a gmi node's tool call with arguments the tool's schema rejects does not run the tool, and the model receives the error", async () => {
+    const openai = script('openai', oneProviderKey(), {
+      whole: true,
+      replies: [reply.tools([{ id: 'call_1', name: 'charge', args: { amount: 'invalid' } }]), reply.text('The charge was refused.')],
+    });
+    const execute = vi.fn(async () => ({ success: true, output: 'charged' }));
+    const charge: ITool = {
+      id: 'charge-v1',
+      name: 'charge',
+      displayName: 'Charge',
+      description: 'Charges an amount.',
+      inputSchema: { type: 'object', properties: { amount: { type: 'number' } }, required: ['amount'] },
+      execute,
+    };
+
+    const graph = new AgentGraph({ input: z.object({}), scratch: z.object({}), artifacts: z.object({ bill: z.string().optional() }) })
+      .addNode('bill', gmiNode({ instructions: 'Charge the customer.' }))
+      .addEdge(START, 'bill')
+      .addEdge('bill', END)
+      .compile({ tools: { charge } });
+    const events = await collect(graph.stream({}));
+
+    expect(execute).not.toHaveBeenCalled();
+    expect(openai.seen).toHaveLength(2);
+    expect(textOf(openai.seen[1].messages, 'tool')).toContain('Invalid arguments');
+    const billEnd = events.find((e) => e.type === 'node_end' && e.nodeId === 'bill');
+    expect(billEnd).toMatchObject({ output: 'The charge was refused.', telemetry: { toolCalls: 0, toolErrors: 1 } });
   });
 
   it('AgentGraph: a guardrail node stops the run when its guard blocks the model output', async () => {

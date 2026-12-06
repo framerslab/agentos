@@ -8,12 +8,15 @@
  * - A `gmi` node calls a model through `generateText()`. Its instructions are the
  *   system prompt; the run's input, its results so far and its notes are the user
  *   message ({@link renderGraphPrompt}); it may call the tools in `tools`, up to
- *   `maxInternalIterations` tool rounds (default 10). The node's own `llm`
- *   assignment picks the provider and model before `provider` and `model` do;
- *   `apiKey` and `baseUrl` belong to the executor's provider (`provider`, else
- *   the prefix of `model`), so a node assigned another provider calls it with
- *   that provider's own key, base URL and default model unless the assignment
- *   names a model. When the model calls tools and writes no text, the node's
+ *   `maxInternalIterations` tool rounds (default 10), each call's arguments
+ *   checked against the tool's `inputSchema` before the tool runs, as a `tool`
+ *   node's are. The node's own `llm` assignment picks the provider and model
+ *   before `provider` and `model` do; `apiKey` and `baseUrl` belong to the
+ *   executor's provider (`provider`, else the provider `generateText()` resolves
+ *   `model` to: its `provider:` prefix, else the `setDefaultProvider()` default
+ *   or the provider detected in the environment), so a node assigned another
+ *   provider calls it with that provider's own key, base URL and default model
+ *   unless the assignment names a model. When the model calls tools and writes no text, the node's
  *   output lists the tool results and errors under a header naming the case
  *   (the same text a host `loopController` path gives).
  *   With no provider configured (none of those, no `setDefaultProvider()`
@@ -332,6 +335,35 @@ function createToolOrchestrator(
   };
 }
 
+/**
+ * `tool` as a default `gmi` node hands it to `generateText()`: the same tool, whose
+ * `execute` runs through the graph's `ToolExecutor`, so the model's arguments are
+ * checked against the tool's `inputSchema` before the tool runs, as a `tool` node's
+ * are. `generateText()`'s own tool loop passes the model's arguments to `execute`
+ * unchecked. Arguments the schema rejects come back as a failed call with the
+ * executor's error, which the model receives; the tool does not run.
+ */
+function schemaCheckedTool(tool: ITool, executor: ToolExecutor): ITool {
+  const checked = Object.create(tool) as ITool;
+  Object.defineProperty(checked, 'execute', {
+    enumerable: true,
+    value: async (args: Record<string, unknown>, context?: { signal?: AbortSignal }) => {
+      const id = ++toolCallCounter;
+      return executor.executeTool({
+        toolCallRequest: { id: `graph-runtime-gmi-tool-${id}`, name: tool.name, arguments: args ?? {} },
+        gmiId: 'graph-runtime',
+        personaId: 'graph-runtime',
+        personaCapabilities: tool.requiredCapabilities ?? [],
+        userContext: { userId: 'system', source: 'graph-runtime' },
+        correlationId: `graph-runtime:gmi-tool:${id}`,
+        sessionData: { sessionId: 'graph-runtime', source: 'graph-runtime' },
+        ...(context?.signal ? { signal: context.signal } : {}),
+      });
+    },
+  });
+  return checked;
+}
+
 // ---------------------------------------------------------------------------
 // gmi nodes
 // ---------------------------------------------------------------------------
@@ -351,24 +383,35 @@ function nonEmpty(value: unknown): string | undefined {
   return typeof value === 'string' && value.length > 0 ? value : undefined;
 }
 
-/** The provider the executor's options name: `provider`, else the `provider:` prefix of `model`. */
-function optionsProvider(options: DefaultNodeExecutorOptions): string | undefined {
+/**
+ * The provider the executor's own options reach, as `generateText()` resolves them:
+ * `provider`, else the provider `resolveModelOption()` gives for `model` (its
+ * `provider:` prefix, else the `setDefaultProvider()` default or the provider
+ * detected in the environment). Undefined when none resolves, so the executor's
+ * credentials go to no provider a node assigns.
+ */
+async function executorProvider(options: DefaultNodeExecutorOptions): Promise<string | undefined> {
   if (options.provider !== undefined) return options.provider;
-  const colon = options.model?.indexOf(':') ?? -1;
-  return colon > 0 ? options.model?.slice(0, colon) : undefined;
+  const { resolveModelOption } = await import('../../api/model.js');
+  try {
+    return resolveModelOption(options.model !== undefined ? { model: options.model } : {}, 'text').providerId;
+  } catch {
+    return undefined;
+  }
 }
 
 /**
  * The provider, model and credentials a default `gmi` node calls. The node's own `llm`
- * assignment wins. `apiKey`, `baseUrl` and `model` belong to the executor's provider: a
- * node assigned another provider leaves them behind, so that provider is called with its
- * own key and base URL (the `setDefaultProvider()` default naming it, else its
- * environment variables) and the assignment's model, else its default model.
+ * assignment wins. `apiKey`, `baseUrl` and `model` belong to the executor's provider
+ * ({@link executorProvider}): a node assigned another provider leaves them behind, so
+ * that provider is called with its own key and base URL (the `setDefaultProvider()`
+ * default naming it, else its environment variables) and the assignment's model, else
+ * its default model.
  */
-function gmiCallTarget(options: DefaultNodeExecutorOptions, node: GraphNode | undefined): GmiCallTarget {
+async function gmiCallTarget(options: DefaultNodeExecutorOptions, node: GraphNode | undefined): Promise<GmiCallTarget> {
   const assignedProvider = nonEmpty(node?.llm?.providerId);
   const assignedModel = nonEmpty(node?.llm?.model);
-  const otherProvider = assignedProvider !== undefined && assignedProvider !== optionsProvider(options);
+  const otherProvider = assignedProvider !== undefined && assignedProvider !== (await executorProvider(options));
   const provider = assignedProvider ?? options.provider;
   const model = assignedModel ?? (otherProvider ? undefined : options.model);
   return {
@@ -385,7 +428,7 @@ function createGmiExecutor(
 ): NonNullable<NodeExecutorDeps['gmiExecutor']> {
   return async (config: GmiNodeConfig, state: Partial<GraphState>, node?: GraphNode): Promise<NodeExecutionResult> => {
     // A node's own assignment (a mission's provider strategy writes one) wins over the executor's.
-    const target = gmiCallTarget(options, node);
+    const target = await gmiCallTarget(options, node);
     if (target.provider === undefined && target.model === undefined) {
       const [{ autoDetectProvider }, { getDefaultProvider }] = await Promise.all([
         import('../../api/runtime/provider-defaults.js'),
@@ -404,7 +447,7 @@ function createGmiExecutor(
     try {
       const toolSet = loadTools ? await loadTools() : undefined;
       const tools = toolSet && toolSet.tools.length > 0
-        ? Object.fromEntries(toolSet.tools.map((tool) => [tool.name, tool] as const))
+        ? Object.fromEntries(toolSet.tools.map((tool) => [tool.name, schemaCheckedTool(tool, toolSet.executor)] as const))
         : undefined;
       const result = await generateText({
         ...target,
@@ -539,10 +582,12 @@ function createGuardrailEngine(guardrails: GraphGuardrails): NonNullable<NodeExe
           });
           continue;
         }
-        // No answer (null) passes. An answer is an object with a known action; anything else is
-        // a guard that did not judge, and fails the check like one that threw.
+        // No answer (null) passes. An answer is an object whose action is one of the known action
+        // strings; anything else (an action of another type, even one whose text names a known
+        // action) is a guard that did not judge, and fails the check like one that threw.
         const answer = verdict as unknown;
-        if (answer !== null && (typeof answer !== 'object' || !KNOWN_ACTIONS.has(String((answer as { action?: unknown }).action)))) {
+        const answeredAction = answer !== null && typeof answer === 'object' ? (answer as { action?: unknown }).action : undefined;
+        if (answer !== null && (typeof answeredAction !== 'string' || !KNOWN_ACTIONS.has(answeredAction))) {
           passed = false;
           results.push({
             guardrailId,
