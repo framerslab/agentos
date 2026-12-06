@@ -126,6 +126,19 @@ import {
 // Public types
 // ---------------------------------------------------------------------------
 
+/**
+ * The check a souled agent's store runs on one direct write filed under a person's or a session's conversation key
+ * ({@link Memory.guardSubjectWrites}): `write` is made unless the subject is forgotten, and `takeBack` deletes what it
+ * made when the subject was forgotten while it ran. It answers `refused` when nothing of the write is kept.
+ *
+ * @internal
+ */
+export type SubjectWriteGuard = <T>(
+  subject: SuppressionSubject,
+  write: () => Promise<T>,
+  takeBack: (result: T) => Promise<void>,
+) => Promise<{ status: 'written'; result: T } | { status: 'refused' }>;
+
 /** Why a scope's wiki compile did not run in a call, as its `memory.compile_skipped` line says it. */
 export type CompileSkipReason = 'budget' | 'policy_raw' | 'screen_failed' | 'forgotten' | 'minor_no_compile' | 'invalid_page';
 
@@ -561,6 +574,12 @@ export class Memory {
    */
   private _closedOnKeptAdapter = false;
 
+  /**
+   * The check of a souled agent's store on the direct writes filed under a person's or a session's conversation key
+   * ({@link guardSubjectWrites}); undefined on a store nobody guards, whose writes run as they are.
+   */
+  private _subjectGuard: SubjectWriteGuard | undefined;
+
   // -------------------------------------------------------------------
   // Constructor (private — use Memory.create() instead)
   // -------------------------------------------------------------------
@@ -916,6 +935,52 @@ export class Memory {
    */
   async remember(content: string, options?: RememberOptions): Promise<MemoryTrace> {
     this._refuseOnceClosed();
+    const key = options?.scopeId ?? '';
+    return this._asSubjectWrite(options?.scope, key, () => this._remember(content, options), async (trace) => {
+      // The write landed after its person's tombstone: the trace goes, and the registry row it made again.
+      await this.deleteTraces([trace.id]);
+      await this.deleteScope(CONVERSATION_SCOPE, key).catch(() => undefined);
+    });
+  }
+
+  /**
+   * Installs the check a souled agent's store runs on its direct writes: {@link remember}, {@link writePageRow},
+   * {@link reindexPageRow} and {@link restoreTrace} filed under a person's or a session's conversation key go through
+   * `guard`, which answers `refused` for a forgotten subject. A refused write throws, writes one
+   * `memory.write_refused` line with the reason `forgotten`, and keeps nothing. A write under the operator's key, or
+   * under no conversation key, runs as it is.
+   *
+   * @internal
+   */
+  guardSubjectWrites(guard: SubjectWriteGuard): void {
+    this._subjectGuard = guard;
+  }
+
+  /**
+   * Runs a direct write through the store's subject guard when it is filed under a person's or a session's
+   * conversation key and a guard is installed; as it is otherwise.
+   *
+   * @throws Error when the guard refuses the write: its person or session is forgotten, and nothing of it is kept.
+   */
+  private async _asSubjectWrite<T>(
+    scope: string | undefined,
+    scopeId: string,
+    write: () => Promise<T>,
+    takeBack: (result: T) => Promise<void>,
+  ): Promise<T> {
+    const guard = this._subjectGuard;
+    const owner = guard !== undefined && scope === CONVERSATION_SCOPE ? parseConversationScopeKey(scopeId)?.subject : undefined;
+    if (guard === undefined || owner === undefined || owner.kind === 'operator' || typeof owner.id !== 'string' || owner.id === '') {
+      return write();
+    }
+    const outcome = await guard({ kind: owner.kind, id: owner.id }, write, takeBack);
+    if (outcome.status === 'written') return outcome.result;
+    memoryLog.warn('memory.write_refused', { reason: 'forgotten' });
+    throw new Error('Memory: the person or session this write is filed under was forgotten; nothing was written');
+  }
+
+  /** {@link remember}, past the store's subject guard. */
+  private async _remember(content: string, options?: RememberOptions): Promise<MemoryTrace> {
     const type = options?.type ?? 'episodic';
     const scope = options?.scope ?? 'user';
     const scopeId = options?.scopeId ?? '';
@@ -1995,6 +2060,13 @@ export class Memory {
     if (before.id !== traceId) {
       throw new Error(`Memory.restoreTrace: the snapshot of trace ${before.id} cannot restore ${traceId}`);
     }
+    return this._asSubjectWrite(before.scope, before.scopeId, () => this._restoreTrace(traceId, before), async () => {
+      await this.deleteTraces([traceId]);
+    });
+  }
+
+  /** {@link restoreTrace}, its snapshot checked and past the store's subject guard. */
+  private async _restoreTrace(traceId: string, before: TraceSnapshot): Promise<void> {
     const { dialect } = this._brain.features;
     const brainId = this._brain.brainId;
     await this._brain.transaction(async (trx) => {
@@ -2207,7 +2279,14 @@ export class Memory {
     assertPageOwnerKey(scopeId);
     assertWikiPageId(page.pageId);
     await this._initPromise;
-    return this._onePageWriteAtATime(scopeId, () => this._writePageRow(scopeId, page));
+    return this._asSubjectWrite(
+      CONVERSATION_SCOPE,
+      scopeId,
+      () => this._onePageWriteAtATime(scopeId, () => this._writePageRow(scopeId, page)),
+      async () => {
+        await this.deletePageRows(scopeId, page.pageId);
+      },
+    );
   }
 
   /** Records that the attached wiki supplies this agent's operator pages. @internal */
@@ -2273,7 +2352,14 @@ export class Memory {
     chunksOf: (content: string) => ReadonlyArray<MemoryPageChunk> | null,
   ): Promise<{ chunkIds: string[]; removed: string[] } | null> {
     assertPageOwnerKey(scopeId);
-    return this._reindexPageRow(scopeId, pageId, chunksOf);
+    return this._asSubjectWrite(
+      CONVERSATION_SCOPE,
+      scopeId,
+      () => this._reindexPageRow(scopeId, pageId, chunksOf),
+      async () => {
+        await this.deletePageRows(scopeId, pageId);
+      },
+    );
   }
 
   /** {@link reindexPageRow} for any conversation key, the operator's included. */

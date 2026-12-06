@@ -4,7 +4,7 @@ import type { resolveModelOption, resolveProviderRoute } from '../model.js';
 import type { SouledAgent, SouledAgentOptions } from '../souledAgent.js';
 import type { StreamTextResult } from '../streamText.js';
 import type { IModelRouter } from '../../core/llm/routing/IModelRouter.js';
-import type { Memory, AttachedWiki, ScoredTrace, listNamedMemoryUsers, readStoredTraceRefs } from '../../cognition/memory/io/facade/Memory.js';
+import type { Memory, AttachedWiki, ScoredTrace, SubjectWriteGuard, listNamedMemoryUsers, readStoredTraceRefs } from '../../cognition/memory/io/facade/Memory.js';
 import type { AttachMemoryWikiOptions, AttachMemoryWikiResult } from '../../cognition/memory/io/attachMemoryWiki.js';
 import type { MemoryTrace } from '../../cognition/memory/core/types.js';
 import { brainOf } from '../../cognition/memory/io/facade/handedBrain.js';
@@ -23,7 +23,7 @@ import type { ForgetReport } from '../../cognition/learning/types.js';
 import { shareForgottenLedger } from '../../cognition/memory/suppression/learnerTombstones.js';
 import { createSoulMind, shareSoulStore, type LegacyGmiMemory } from './soulStore.js';
 import { SOUL_TURN_NOTHING, type SoulFiling, type SoulTurnAnswer, type SoulTurnMemory } from '../../cognition/substrate/soulTurnMemory.js';
-import { guardedWrite } from '../../cognition/memory/suppression/guardedWrite.js';
+import { guardedWrite, insideGuardedWrite } from '../../cognition/memory/suppression/guardedWrite.js';
 import { retentionDaysOf, sweepRetention, type RetentionPeriod } from '../../cognition/memory/io/retentionSweep.js';
 import type { correctSubjectMemory, exportSubjectMemory, UserMemoryExport } from '../../cognition/memory/io/userMemoryExport.js';
 import { attributeLegacyMemory, LEGACY_SCOPE, legacyScopeIds } from '../../cognition/memory/io/legacyMemory.js';
@@ -594,6 +594,18 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
    * That tombstone cannot be matched here, so until the agent is opened again with the key, nobody's memory is served.
    */
   const suppressed = async (subject: SuppressionSubject): Promise<boolean> => (await forgotten.suppressionOf(subject)) !== 'clear';
+  // A direct write on agent.memory filed under a person's or a session's key is checked against the ledger as a turn's
+  // write is: refused for a forgotten subject, and on PostgreSQL made under the store's write barrier. A write the
+  // agent makes itself is inside its own check already, and runs as it is.
+  const guardDirectWrite: SubjectWriteGuard = async <T>(
+    subject: SuppressionSubject,
+    write: () => Promise<T>,
+    takeBack: (result: T) => Promise<void>,
+  ) => {
+    if (insideGuardedWrite(subject)) return { status: 'written' as const, result: await write() };
+    return guardedWrite(forgotten, subject, write, takeBack);
+  };
+  memory.guardSubjectWrites(guardDirectWrite);
   /** Whether this open has written its `memory.tombstones_unkeyed` line. */
   let unkeyedNoted = false;
   /**

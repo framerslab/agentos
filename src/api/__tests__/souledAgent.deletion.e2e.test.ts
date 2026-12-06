@@ -318,6 +318,58 @@ describe.each(RUNTIMES)('with %s', (_name, runtime) => {
   });
 
   describe('forgetUser', () => {
+    it("refuses a direct write on agent.memory filed under a forgotten person or their linked session, and writes another person's", async () => {
+      const { a } = await open({ compile: false });
+      const memory = a.memory!;
+      const scopeId = keyOf(alice);
+      const trace = await memory.remember('Snapshot before erasure', { scope: 'conversation', scopeId });
+      const snapshot = (await memory.readTrace(trace.id))!;
+      const session = { kind: 'session' as const, id: 'linked' };
+      await a.forgetUser!('alice', { linkedSessions: [session.id] });
+
+      const page = { pageId: 'entities/canary', content: 'Refused canary page', contentHash: 'canary' };
+      const writes = [
+        () => memory.remember('Refused canary trace', { scope: 'conversation', scopeId, entities: ['Canary'] }),
+        () => memory.writePageRow(scopeId, page),
+        () => memory.reindexPageRow(keyOf(session), page.pageId, () => []),
+        () => memory.restoreTrace(trace.id, snapshot),
+      ];
+      const refusals = lines('memory.write_refused').length;
+      for (const write of writes) await expect(write()).rejects.toThrow(/forgotten/i);
+      // One line a refused write, and nothing of any of them is kept.
+      expect(lines('memory.write_refused').slice(refusals)).toMatchObject(writes.map(() => ({ reason: 'forgotten' })));
+      expect(tracesOf(scopeId)).toEqual([]);
+      expect(pagesOf(scopeId)).toEqual([]);
+      expect(registryOf(scopeId)).toEqual([]);
+      await expect(memory.remember('Other person', { scope: 'conversation', scopeId: keyOf(bob) })).resolves.toBeDefined();
+    });
+
+    it('refuses every direct write through a handle that lacks a tombstone key another handle wrote with, and its reapply needs the key', async () => {
+      const { a: stale } = await open({ compile: false });
+      await turn(stale, 'bob-session', bob.id, 'BOB-HISTORY-CANARY');
+      const { a: rotated } = await open({
+        compile: false,
+        tombstoneKey: { current: 'k-new', previous: [SUITE_KEY] },
+      });
+      await rotated.forgetUser!(alice.id);
+      const before = saidOf(keyOf(bob));
+      expect(before).toHaveLength(2);
+
+      // The stale handle cannot tell whom the new key's tombstones cover: it writes for nobody.
+      for (const who of [alice, bob, { kind: 'session' as const, id: 'unrelated-session' }]) {
+        await expect(
+          stale.memory!.remember('Refused after rotation', { scope: 'conversation', scopeId: keyOf(who) }),
+        ).rejects.toThrow(/forgotten/i);
+      }
+      // Its reapply names the missing key and deletes nothing of anyone.
+      await expect(stale.applyTombstones!()).rejects.toMatchObject({ code: 'KEY_REQUIRED' });
+      expect(saidOf(keyOf(bob))).toEqual(before);
+      // The handle that holds both keys still writes for another person.
+      await expect(
+        rotated.memory!.remember('Allowed after rotation', { scope: 'conversation', scopeId: keyOf(bob) }),
+      ).resolves.toBeDefined();
+    });
+
     it('deletes one user for good and leaves the other', async () => {
       // Unkeyed tombstones: a ledger that already holds one lets a second user in with no key.
       const { a } = await open({ tombstoneKey: undefined });

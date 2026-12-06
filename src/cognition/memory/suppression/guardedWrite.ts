@@ -4,8 +4,31 @@
  * One write of a subject's memory, checked against the forgotten-user ledger so that a write of a forgotten subject
  * does not stay: under the store's write barrier on PostgreSQL, and before and after the write on any other store.
  */
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { withBarrier } from '../retrieval/store/barrierSpan.js';
 import { ForgottenLedger, type SuppressionSubject } from './ForgottenLedger.js';
+
+/** The subjects whose guarded write the running work is inside, each as a key. Made by the first guarded write. */
+let guarding: AsyncLocalStorage<readonly string[]> | undefined;
+
+/** A subject as one string: no kind holds a NUL. */
+const keyOf = (subject: SuppressionSubject): string => `${subject.kind}\u0000${subject.id}`;
+
+/** Runs `write` as the guarded write of `subject`: {@link insideGuardedWrite} answers true inside it. */
+function asGuardOf<T>(subject: SuppressionSubject, write: () => Promise<T>): Promise<T> {
+  guarding ??= new AsyncLocalStorage<readonly string[]>();
+  return guarding.run([...(guarding.getStore() ?? []), keyOf(subject)], write);
+}
+
+/**
+ * Whether the caller's work runs inside a {@link guardedWrite} of `subject`: the write was checked against the ledger
+ * already, so a check made by code it calls would only repeat it.
+ *
+ * @internal
+ */
+export function insideGuardedWrite(subject: SuppressionSubject): boolean {
+  return guarding?.getStore()?.includes(keyOf(subject)) ?? false;
+}
 
 /**
  * One write of a subject's memory.
@@ -46,11 +69,11 @@ export async function guardedWrite<T>(
   if (store !== undefined) {
     return withBarrier(store, 'shared', async (): Promise<{ status: 'written'; result: T } | { status: 'refused' }> => {
       if (await suppressed()) return { status: 'refused' };
-      return { status: 'written', result: await write() };
+      return { status: 'written', result: await asGuardOf(subject, write) };
     });
   }
   if (await suppressed()) return { status: 'refused' };
-  const result = await write();
+  const result = await asGuardOf(subject, write);
   let forgotten: boolean;
   try {
     forgotten = await suppressed();
