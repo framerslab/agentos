@@ -370,6 +370,26 @@ describe.each(RUNTIMES)('with %s', (_name, runtime) => {
       ).resolves.toBeDefined();
     });
 
+    it('keeps the trace a key already held when a direct write of the same words cannot read the ledger after it', async () => {
+      const { a } = await open({ compile: false });
+      const memory = a.memory!;
+      const scopeId = keyOf(alice);
+      const first = await memory.remember('Kept words', { scope: 'conversation', scopeId });
+      const ledger = memory.forgotten!;
+      const read = ledger.isForgotten.bind(ledger);
+      let reads = 0;
+      // The read before the write answers; the read after it fails.
+      vi.spyOn(ledger, 'isForgotten').mockImplementation(async (who) => {
+        reads += 1;
+        if (reads === 2) throw new Error('the ledger went away');
+        return read(who);
+      });
+      await expect(memory.remember('Kept words', { scope: 'conversation', scopeId })).rejects.toThrow('the ledger went away');
+      // The write stored nothing new, so nothing is taken back: the trace the key held is still there.
+      expect(saidOf(scopeId).map((trace) => trace.id)).toEqual([first.id]);
+      expect(registryOf(scopeId)).toHaveLength(1);
+    });
+
     it('deletes one user for good and leaves the other', async () => {
       // Unkeyed tombstones: a ledger that already holds one lets a second user in with no key.
       const { a } = await open({ tombstoneKey: undefined });

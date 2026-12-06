@@ -328,6 +328,22 @@ function compileGuardsOf(
     return {
       readPage: (id) => inner.readPage(id),
       writePage: async (page) => {
+        if (opts.ledger?.barrierStore !== undefined && (opts.memory as unknown as { guardsSubjectWrites?: boolean }).guardsSubjectWrites === true) {
+          // On a PostgreSQL store the page's write is checked by the store's own guard, which takes the page's turn
+          // first and the store's write barrier second, as a page delete does: a write that held the barrier while
+          // it waited for the page's turn would wait for a delete that needs the connection the write holds.
+          if (await isForgotten(subject)) {
+            memoryLog.warn('memory.compile_skipped', { reason: 'forgotten' });
+            return;
+          }
+          try {
+            await inner.writePage(page);
+          } catch (error) {
+            if ((error as { code?: unknown } | null | undefined)?.code !== 'MEMORY_SUBJECT_FORGOTTEN') throw error;
+            memoryLog.warn('memory.compile_skipped', { reason: 'forgotten' });
+          }
+          return;
+        }
         const outcome = await guardedWrite(
           { isForgotten, ...(opts.ledger ? { ledger: opts.ledger } : {}) },
           subject,

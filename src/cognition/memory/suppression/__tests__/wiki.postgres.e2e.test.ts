@@ -37,6 +37,7 @@ import { conversationScopeKey } from '../../retrieval/store/conversationScopeKey
 import { ForgottenLedger, type SuppressionSubject } from '../ForgottenLedger.js';
 import { openForgottenCopy } from '../forgottenCopy.js';
 import { guardedWrite } from '../guardedWrite.js';
+import { writeBarrierFor } from '../writeBarrier.js';
 import { assertBackend, assertPassReady, gateTitle, PASS } from './helpers/backendPass.js';
 
 const POSTGRES_URL = process.env.AGENTOS_TEST_POSTGRES_URL ?? '';
@@ -497,6 +498,42 @@ describe.skipIf(!RUNS)('per-user wiki memory on PostgreSQL', () => {
     expect((await within(holder, 'the holder')).written).toBe(true);
     expect((await within(writer, 'the queued writer')).status).toBe('refused');
     expect(await adapter.all('SELECT id FROM memory_traces WHERE brain_id = ?', [AGENT])).toEqual([]);
+  });
+
+  it(gateTitle('B6', 'a holder that fails leaves nothing of a statement that was queued behind the one that failed', 'postgres'), async () => {
+    const adapter = await postgres(newSchema(), 2);
+    await adapter.exec('CREATE TABLE queued_probe (n INTEGER PRIMARY KEY)');
+    const barrier = writeBarrierFor({ key: 'probe', adapter });
+    // Two statements sent together: the first fails, and the second is still queued behind it when the work rejects.
+    await expect(
+      barrier.shared((db) =>
+        Promise.all([db.run('INSERT INTO no_such_table (n) VALUES (1)'), db.run('INSERT INTO queued_probe (n) VALUES (1)')]),
+      ),
+    ).rejects.toThrow();
+    // The queued insert ran in the transaction that rolled back, or not at all: never afterwards, on the pool.
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    expect(await adapter.all('SELECT n FROM queued_probe')).toEqual([]);
+    // The barrier and the pool are free again.
+    await within(barrier.shared((db) => db.run('INSERT INTO queued_probe (n) VALUES (2)')), 'a holder after the failed one');
+    expect((await adapter.all<{ n: number }>('SELECT n FROM queued_probe')).map((row) => Number(row.n))).toEqual([2]);
+  });
+
+  it(gateTitle('B6', 'a guarded page write and a page delete of one scope made at once both finish on one connection', 'postgres'), async () => {
+    const adapter = await postgres(newSchema(), 1);
+    const memory = await storeOn(adapter, await sqliteCopy());
+    // The check a souled agent's store runs on its direct writes: under the write barrier on PostgreSQL.
+    memory.guardSubjectWrites((subject, write, takeBack) => guardedWrite(memory.forgotten!, subject, write, takeBack));
+    const key = conversationScopeKey(AGENT, BOB);
+    const page = (body: string) => ({ pageId: 'entities/canary', content: body, contentHash: body });
+    await within(memory.writePageRow(key, page('first body')), 'the first page write');
+    // The delete takes the page's turn and reads and deletes in several statements; the write takes the page's turn
+    // before the barrier, so it never holds the pool's one connection while it waits for the delete.
+    const [deleted] = await within(
+      Promise.all([memory.deletePageRows(key), memory.writePageRow(key, page('second body'))]),
+      'a page delete and a guarded page write made at once',
+    );
+    expect(deleted.pages).toBe(1);
+    expect((await memory.readPageRow(key, 'entities/canary'))?.content).toBe('second body');
   });
 
   it(gateTitle('B6', "an export deletes a forgotten person's rows again before it reads, on one connection, and a store without the key exports nothing", 'postgres'), async () => {

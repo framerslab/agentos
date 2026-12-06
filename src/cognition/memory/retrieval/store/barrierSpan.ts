@@ -15,7 +15,8 @@
  * A statement the view runs directly in the holder (outside a library transaction) runs under a savepoint of its own,
  * so a statement that fails, and whose failure its caller catches, leaves the holder's transaction usable as a
  * failed statement outside a transaction leaves the pool. Work that runs at one savepoint depth runs one item at a
- * time; a transaction opened inside another runs at once, inside it.
+ * time; a transaction opened inside another runs at once, inside it. When the holder's work rejects, the statements
+ * it left queued are refused and the one running ends before the transaction rolls back, so none of them runs after it.
  *
  * @module memory/retrieval/store/barrierSpan
  * @internal
@@ -46,6 +47,11 @@ interface Span {
   readonly mode: BarrierMode;
   /** False once the holder's work has settled: a view call made after it goes to the pool. */
   active: boolean;
+  /**
+   * True once the holder's work has rejected: a statement still queued is refused instead of run, so nothing the
+   * holder asked for runs once its transaction is rolling back.
+   */
+  failed: boolean;
   /** How many savepoints the transaction has named, for the next unique name. */
   savepoints: number;
   /** The work queued directly in the holder, outside any library transaction. */
@@ -95,6 +101,23 @@ function enqueue<T>(frame: Frame, task: () => Promise<T>): Promise<T> {
   return run;
 }
 
+/** The error of a statement that was still queued when its holder's work rejected. */
+const HOLDER_FAILED = 'the memory write barrier holder this statement was queued in has failed: its transaction is rolled back';
+
+/** Refuses queued work of a holder whose work has rejected. */
+function refuseOnceFailed(span: Span): void {
+  if (span.failed) throw new Error(HOLDER_FAILED);
+}
+
+/** Waits until nothing is queued directly in the holder, the work queued while it waited included. */
+async function drained(span: Span): Promise<void> {
+  let tail: Promise<unknown>;
+  do {
+    tail = span.root.tail;
+    await tail;
+  } while (tail !== span.root.tail);
+}
+
 /** A savepoint name no other savepoint of the transaction has. */
 function nextSavepoint(span: Span): string {
   span.savepoints += 1;
@@ -124,6 +147,7 @@ function statementIn<T>(held: Held, statement: (handle: StorageAdapter) => Promi
   const store = holders();
   return enqueue(frame, () =>
     runWith(store, async () => {
+      refuseOnceFailed(span);
       const name = nextSavepoint(span);
       await span.handle.exec(`SAVEPOINT ${name}`);
       try {
@@ -149,6 +173,7 @@ function savepointIn<T>(held: Held, fn: (trx: StorageAdapter) => Promise<T>, vie
   const inside = at(held, child);
   return enqueue(frame, () =>
     runWith(inside, async () => {
+      refuseOnceFailed(span);
       const name = nextSavepoint(span);
       await span.handle.exec(`SAVEPOINT ${name}`);
       try {
@@ -371,12 +396,27 @@ export async function withBarrier<T>(
         // The locks come before the transaction's first query: under repeatable read its snapshot is taken after them.
         await handle.exec(`LOCK TABLE ${table} IN ${mode === 'shared' ? 'SHARE' : 'EXCLUSIVE'} MODE`);
         if (options.ledger) await handle.exec(LOCK_LEDGER);
-        const span: Span = { physical, handle, mode, active: true, savepoints: 0, root: { tail: Promise.resolve() } };
+        const span: Span = {
+          physical,
+          handle,
+          mode,
+          active: true,
+          failed: false,
+          savepoints: 0,
+          root: { tail: Promise.resolve() },
+        };
         try {
           const result = await runWith([...outer, { span, frame: span.root }], work);
           // Work the holder queued and did not wait for ends before the commit.
-          await span.root.tail;
+          await drained(span);
           return result;
+        } catch (error) {
+          // Work still queued when the holder's work rejected (one statement of several sent together failed) is
+          // refused, and what is running ends, before the transaction rolls back: once the transaction has ended its
+          // handle sends statements to the pool, where a queued write would land outside any transaction.
+          span.failed = true;
+          await drained(span);
+          throw error;
         } finally {
           span.active = false;
         }

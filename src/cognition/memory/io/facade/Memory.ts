@@ -127,6 +127,14 @@ import {
 // ---------------------------------------------------------------------------
 
 /**
+ * The `code` of the error a direct write throws when the store's subject guard refuses it
+ * ({@link Memory.guardSubjectWrites}): its person or session is forgotten.
+ *
+ * @internal
+ */
+export const SUBJECT_FORGOTTEN = 'MEMORY_SUBJECT_FORGOTTEN';
+
+/**
  * The check a souled agent's store runs on one direct write filed under a person's or a session's conversation key
  * ({@link Memory.guardSubjectWrites}): `write` is made unless the subject is forgotten, and `takeBack` deletes what it
  * made when the subject was forgotten while it ran. It answers `refused` when nothing of the write is kept.
@@ -942,11 +950,24 @@ export class Memory {
   async remember(content: string, options?: RememberOptions): Promise<MemoryTrace> {
     this._refuseOnceClosed();
     const key = options?.scopeId ?? '';
-    return this._asSubjectWrite(options?.scope, key, () => this._remember(content, options), async (trace) => {
-      // The write landed after its person's tombstone: the trace goes, and the registry row it made again.
+    /** Whether the write stored a new trace: a trace the store already held under the words is not this write's. */
+    const made = { created: false };
+    return this._asSubjectWrite(options?.scope, key, () => this._remember(content, options, made), async (trace) => {
+      // Only a trace this write stored is taken back: words the key already held stay, so a ledger read that fails
+      // loses none of them. The trace goes, and the registry row it made again.
+      if (!made.created) return;
       await this.deleteTraces([trace.id]);
       await this.deleteScope(CONVERSATION_SCOPE, key).catch(() => undefined);
     });
+  }
+
+  /**
+   * Whether this store checks its direct writes against a forgotten-user ledger ({@link guardSubjectWrites}).
+   *
+   * @internal
+   */
+  get guardsSubjectWrites(): boolean {
+    return this._subjectGuard !== undefined;
   }
 
   /**
@@ -982,11 +1003,13 @@ export class Memory {
     const outcome = await guard({ kind: owner.kind, id: owner.id }, write, takeBack);
     if (outcome.status === 'written') return outcome.result;
     memoryLog.warn('memory.write_refused', { reason: 'forgotten' });
-    throw new Error('Memory: the person or session this write is filed under was forgotten; nothing was written');
+    throw Object.assign(new Error('Memory: the person or session this write is filed under was forgotten; nothing was written'), {
+      code: SUBJECT_FORGOTTEN,
+    });
   }
 
-  /** {@link remember}, past the store's subject guard. */
-  private async _remember(content: string, options?: RememberOptions): Promise<MemoryTrace> {
+  /** {@link remember}, past the store's subject guard. `made.created` is set once a new trace is stored. */
+  private async _remember(content: string, options?: RememberOptions, made?: { created: boolean }): Promise<MemoryTrace> {
     const type = options?.type ?? 'episodic';
     const scope = options?.scope ?? 'user';
     const scopeId = options?.scopeId ?? '';
@@ -1083,6 +1106,7 @@ export class Memory {
     // left the trace with no row: the row is written again, which a row already there leaves as it is.
     if (conversation) await ensureScopeRow(this._brain, this._brain.brainId, scopeId, now, this._brain.tables);
 
+    if (made) made.created = true;
     // The full-text entry, the memory-graph node and the vector index entry.
     await this._afterTraceInsert(newRow);
 
@@ -2066,9 +2090,19 @@ export class Memory {
     if (before.id !== traceId) {
       throw new Error(`Memory.restoreTrace: the snapshot of trace ${before.id} cannot restore ${traceId}`);
     }
-    return this._asSubjectWrite(before.scope, before.scopeId, () => this._restoreTrace(traceId, before), async () => {
-      await this.deleteTraces([traceId]);
-    });
+    /** Whether the store held a row of the trace before the restore: such a row is not this restore's to take back. */
+    let held = true;
+    return this._asSubjectWrite(
+      before.scope,
+      before.scopeId,
+      async () => {
+        held = this._subjectGuard === undefined || (await this.readTrace(traceId)) !== undefined;
+        return this._restoreTrace(traceId, before);
+      },
+      async () => {
+        if (!held) await this.deleteTraces([traceId]);
+      },
+    );
   }
 
   /** {@link restoreTrace}, its snapshot checked and past the store's subject guard. */
@@ -2285,13 +2319,22 @@ export class Memory {
     assertPageOwnerKey(scopeId);
     assertWikiPageId(page.pageId);
     await this._initPromise;
-    return this._asSubjectWrite(
-      CONVERSATION_SCOPE,
-      scopeId,
-      () => this._onePageWriteAtATime(scopeId, () => this._writePageRow(scopeId, page)),
-      async () => {
-        await this.deletePageRows(scopeId, page.pageId);
-      },
+    /** Whether the scope held the page before the write: such a page is not this write's to take back. */
+    let held = true;
+    // The page's turn first and the store's subject guard second, as a page delete takes them: a write that holds a
+    // PostgreSQL store's write barrier never waits for a page delete that needs the connection the write holds.
+    return this._onePageWriteAtATime(scopeId, () =>
+      this._asSubjectWrite(
+        CONVERSATION_SCOPE,
+        scopeId,
+        async () => {
+          held = this._subjectGuard === undefined || (await this._readPageRecord(scopeId, page.pageId)) !== null;
+          return this._writePageRow(scopeId, page);
+        },
+        async () => {
+          if (!held) await this._deletePageRows(scopeId, page.pageId);
+        },
+      ),
     );
   }
 
@@ -2358,25 +2401,23 @@ export class Memory {
     chunksOf: (content: string) => ReadonlyArray<MemoryPageChunk> | null,
   ): Promise<{ chunkIds: string[]; removed: string[] } | null> {
     assertPageOwnerKey(scopeId);
-    return this._asSubjectWrite(
-      CONVERSATION_SCOPE,
-      scopeId,
-      () => this._reindexPageRow(scopeId, pageId, chunksOf),
-      async () => {
-        await this.deletePageRows(scopeId, pageId);
-      },
-    );
+    return this._reindexPageRow(scopeId, pageId, chunksOf, true);
   }
 
-  /** {@link reindexPageRow} for any conversation key, the operator's included. */
+  /**
+   * {@link reindexPageRow} for any conversation key, the operator's included. With `guarded`, the reindex runs through
+   * the store's subject guard once the page's turn has come; a reindex writes no page that was not there, so a
+   * refusal has nothing to take back.
+   */
   private async _reindexPageRow(
     scopeId: string,
     pageId: string,
     chunksOf: (content: string) => ReadonlyArray<MemoryPageChunk> | null,
+    guarded = false,
   ): Promise<{ chunkIds: string[]; removed: string[] } | null> {
     assertWikiPageId(pageId);
     await this._initPromise;
-    return this._onePageWriteAtATime(scopeId, async () => {
+    const reindex = async (): Promise<{ chunkIds: string[]; removed: string[] } | null> => {
       for (let attempt = 1; ; attempt += 1) {
         const prior = await this._readPageRecord(scopeId, pageId);
         if (!prior) return null;
@@ -2390,15 +2431,22 @@ export class Memory {
         if (written) return { chunkIds: written.chunkIds, removed: pageRowOf(prior).chunkIds };
         if (attempt >= PAGE_WRITE_ATTEMPTS) throw pageChangedUnderEveryAttempt();
       }
-    });
+    };
+    return this._onePageWriteAtATime(scopeId, () =>
+      guarded ? this._asSubjectWrite(CONVERSATION_SCOPE, scopeId, reindex, async () => undefined) : reindex(),
+    );
   }
 
   /**
    * Runs `work` once every earlier page write or page delete of the same scope on this facade has settled, so two
    * writes of one page made at once are made one after the other: the second reads the chunks the first wrote, and
    * deletes them. Writers in other processes are not ordered by it; a write's compare with the row it read is.
+   *
+   * Work that holds a PostgreSQL store's write barrier exclusively runs at once: it runs alone among the store's
+   * writers, and a page write that holds the page's turn waits for that barrier before it writes.
    */
   private _onePageWriteAtATime<T>(scopeId: string, work: () => Promise<T>): Promise<T> {
+    if (heldBarrier(this._brain.adapter) === 'exclusive') return work();
     return oneAtATime(coordinationOf(this._brain.coordinationToken).pageWrites, scopeId, work);
   }
 

@@ -839,8 +839,10 @@ async function reapplyDeletedTraces(
         try {
           await memory.waitForScopeChanges(key);
           await deletePagesBuiltFrom();
-        } catch {
-          // The page stays for the next re-application, which finds it by the ids it was built from.
+        } catch (error) {
+          // A page a compile wrote from the traces may be left: counted with the traces missed, and said in one line.
+          done.missed += ids.length;
+          memoryLog.warn('memory.erasure_unfinished', errorFields(error));
         }
       });
     }
