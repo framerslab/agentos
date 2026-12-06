@@ -234,7 +234,8 @@ describe('createVoiceSession on the device', () => {
         p.stt.emit('transcript', { text: 'first question', isFinal: true, confidence: 1, words: [] });
         session.commitUserTurn();
         await vi.waitFor(() => expect(p.agent.sendText).toHaveBeenCalledOnce());
-        expect(session.state).toBe('processing');
+        // The reply is being prepared: the agent thinks, with no word of it yet.
+        expect(agentStates.at(-1)).toBe('thinking');
         // With the microphone's audio off, the reply being prepared ends `idle` as the turn cuts it.
         session.setAudioEnabled(false);
         session.startUserTurn();
