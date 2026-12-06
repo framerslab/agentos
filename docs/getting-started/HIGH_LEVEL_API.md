@@ -902,6 +902,47 @@ milliseconds of its opening, and `elapsedMs()`, the milliseconds since, on both
 runtimes. Every handle of an open session id has the same `startedAt`; the id's
 next opening after `close()` is a new session with a time of its own.
 
+With history enabled, each `send()` records the exchange, its tool calls and results,
+and any signed thinking the model returns, whether cognitive memory is on or off.
+On both runtimes, a turn that a structured-output validation retry answered
+(`responseSchema` with `maxValidationRetries`) is stored without its invalid reply
+and repair prompt: the default runtime keeps the user message and the final reply,
+and `runtime: 'gmi'` also keeps the tool steps the turn completed. `stream()` records the prompt and final text on the default runtime, and every step
+on `runtime: 'gmi'`, as `send()` does. On `runtime: 'gmi'`, a step whose tool calls
+and results fail pairing validation, such as two tool calls with one id, is left
+out of the history.
+
+An enforced input guard changes what is recorded. A turn whose input the guard
+replaces is not recorded on either runtime, and a `stream()` turn whose input the
+guard rewrites is not recorded on the default runtime. See
+[Guards on an agent's calls](#guards-on-an-agents-calls).
+
+History is evicted at about 120K tokens by default: when a turn commits past the
+threshold, the oldest whole turns are dropped, and the newest eight are always
+kept, so history can stay above it. `reseed()` replaces the history without
+evicting.
+
+The default runtime replays the stored transcript and checks it against a known
+model context window before the first request. A call that enables OpenRouter's
+`context-compression` plugin counts as fitting. When it does not fit and no
+fallback provider takes the call, `send()` rejects with `ContextWindowExceededError`,
+and `stream()` emits an `error` part carrying it on `fullStream` and resolves
+`finishReason` to `'error'`; `textStream` carries no error part, so read
+`fullStream` or `finishReason` to detect it. With
+`runtime: 'gmi'`, each request replays the history that fits its prompt budget.
+Omission from a prompt removes nothing from the store: omitted turns stay in
+`messages()` until eviction or a history change such as `reseed()` removes them. When history is omitted, `send()`
+returns `historyOmitted: { messages, tokens }`, and `stream()` resolves its
+`historyOmitted` promise to the same value when the stream ends.
+
+`history: false` disables transcript recording and replay. A configured
+`memoryProvider.getContext()` can still recall earlier turns. Set
+`history: { maxTokens }` to change the eviction threshold and call `reseed()` to replace
+the history with a shorter set of messages you build yourself. `close()` ends a
+session. On the default runtime it frees the history; on `runtime: 'gmi'` the
+closed handle's `messages()` still returns the old transcript. On both, the next
+`session(id)` with that id starts with empty history, and `agent.usage(id)` still reports what the id spent.
+
 With `runtime: 'gmi'`, `send()` and `stream()` also take `applicationNote`, the
 host's text for that reply alone. It goes in front of the person's words in every
 request of the turn and is kept nowhere: not in the system prompt, the session's
