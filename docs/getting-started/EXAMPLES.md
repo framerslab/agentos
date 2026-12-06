@@ -1008,7 +1008,7 @@ The files in [`examples/voice-platform`](../../examples/voice-platform) are inte
 | [`own-endpoint-local.ts`](../../examples/voice-platform/own-endpoint-local.ts) | A voice scope under the local policy; an endpoint registered for that scope as local, which may be a loopback or private address; the attempt limits; the text and the prompt; and the resolver's `lookup`, `connector`, `countInput` and `fence` |
 | [`own-endpoint-hosted.ts`](../../examples/voice-platform/own-endpoint-hosted.ts) | A voice scope under the hosted policy; an endpoint registered for that scope with a credential reference; the attempt limits; the text and the prompt; a credit store and its hold id; the sealing keys and the store of sealed credentials; and the same resolver functions |
 
-`scripts/examples-run-from-clone.test.mjs` checks this page against the README in CI: every example the README links is a script `pnpm example` runs or a sample listed here, every package import of each one resolves to a built file, and each script that calls a model, run with no key, stops and names the variable.
+[`scripts/examples-run-from-clone.test.mjs`](https://github.com/framerslab/agentos/blob/master/scripts/examples-run-from-clone.test.mjs) checks this page against the README in CI, after the build: every example the README links is a script `pnpm example` runs or a sample listed here; each script's header names its command and what it needs; every package import of each linked file resolves to a built file; each script whose header names an API key, run with no provider key, exits with code 2 and names the variable; and each script that needs no key and no network runs and exits 0.
 
 ## Related Guides
 
