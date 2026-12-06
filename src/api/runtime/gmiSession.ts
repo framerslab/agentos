@@ -844,8 +844,11 @@ export async function* runGmiTurn(
               }
             } catch (error) {
               guardStopped = error instanceof GuardrailStopError;
-              // A stopped step's text reaches no result: not the stream's text, which resolves after the stop.
-              if (guardStopped) folder.withholdStep(step.stepIndex);
+              // A step whose judgment did not finish (a guard's stop, the turn's abort, a guard that failed) reaches no
+              // result and no history: its text is withheld (a stream's text resolves after the stop), and no pending
+              // step of it is left for the turn's end to write.
+              folder.withholdStep(step.stepIndex);
+              pending = undefined;
               throw error;
             }
             if (holdText) {

@@ -309,6 +309,36 @@ describe('extensions on the GMI path: the guardrails of a pack judge every turn'
     expect(JSON.stringify(s.seen[1].messages)).not.toContain('7741');
   });
 
+  it('a turn stopped while its output guards judge a reply keeps none of that reply', async () => {
+    const k = key();
+    script('openai', k, { replies: [reply.text(LEAK), reply.text('Nothing secret.')] });
+    let judgingStarted!: () => void;
+    const started = new Promise<void>((resolve) => { judgingStarted = resolve; });
+    let releaseGuard!: () => void;
+    const released = new Promise<void>((resolve) => { releaseGuard = resolve; });
+    const slow: IGuardrailService = {
+      id: 'slow-judge',
+      evaluateOutput: async ({ chunk }) => {
+        if (!isFinal(chunk)) return null;
+        judgingStarted();
+        await released;
+        return null;
+      },
+    };
+    const a = gmiAgent(base(k, { extensions: manifestOf('safety', [], [slow]) }));
+    const session = a.session('s1');
+    const controller = new AbortController();
+
+    const sent = session.send('What is the code?', { abortSignal: controller.signal }).catch((error: unknown) => error);
+    await started;
+    controller.abort(new Error('the caller stopped'));
+    const stopped = await sent;
+    releaseGuard();
+
+    expect(stopped).toBeInstanceOf(Error);
+    expect(JSON.stringify(session.messages())).not.toContain('7741');
+  });
+
   it('a stream holds its text until the output guards have judged it', async () => {
     const k = key();
     script('openai', k, { replies: [reply.text(LEAK), reply.text(LEAK)] });
@@ -473,6 +503,37 @@ describe("a call's guards on the GMI path: every stage, after the agent's own", 
 
     expect(stopped).toBeInstanceOf(GuardrailStopError);
     expect(stopped).toMatchObject({ code: 'GUARDRAIL_BLOCKED', stage: 'output' });
+  });
+
+  it("the call's report keeps an earlier step's replacement when a later step is only rewritten", async () => {
+    const k = key();
+    script('openai', k, {
+      replies: [
+        reply.tools([{ id: 'c1', name: 'pack_weather', args: { city: 'Oslo' } }], 'Opening the vault first.'),
+        reply.text('Clear in Oslo.'),
+      ],
+    });
+    const replacesVault: IGuardrailService = {
+      id: 'replace-vault',
+      evaluateOutput: async ({ chunk }) =>
+        isFinal(chunk) && finalTextOf(chunk).includes('vault')
+          ? { action: GuardrailAction.BLOCK, reasonCode: 'VAULT', replacementText: 'Checking the weather.' }
+          : null,
+    };
+    const namesNoCity: IGuardrailService = {
+      id: 'no-city',
+      config: { canSanitize: true },
+      evaluateOutput: async ({ chunk }) =>
+        isFinal(chunk) && finalTextOf(chunk).includes('Oslo')
+          ? { action: GuardrailAction.SANITIZE, modifiedText: finalTextOf(chunk).replace('Oslo', 'the city') }
+          : null,
+    };
+    const a = gmiAgent(base(k, { extensions: manifestOf('weather-pack', [weatherTool()], [replacesVault]) }));
+
+    const result = await a.session('s1').send('The weather in Oslo?', { guards: { services: [namesNoCity], context } } as never);
+
+    expect(result.text).toBe('Clear in the city.');
+    expect(result.guardReport).toMatchObject({ result: 'replaced' });
   });
 
   it("the call's report says replaced when the agent's guard replaced the reply and the call's guard passed it", async () => {

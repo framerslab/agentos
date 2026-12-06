@@ -660,6 +660,9 @@ export function assertTurnGuards(guards: unknown): void {
 export function beginTurnGuards(sets: ReadonlyArray<NonNullable<GenerateTextOptions['guards']>>): TurnGuards {
   const runs = sets.map((set) => new GuardRun(set as TextGuardrailOptions));
   const last = runs[runs.length - 1];
+  // The strongest change any set made to any of the turn's replies: a later step a set only rewrote never makes the
+  // report forget an earlier step another set replaced.
+  let outputChange: 'sanitized' | 'replaced' | undefined;
   return {
     report: last.report,
     holdsOutput: runs.some((run) => run.mode === 'enforce' && run.judgesOutput),
@@ -708,8 +711,9 @@ export function beginTurnGuards(sets: ReadonlyArray<NonNullable<GenerateTextOpti
           if (changed !== 'replaced') changed = judged.end.kind;
         }
       }
-      if (changed && (last.report.result === 'passed' || (changed === 'replaced' && last.report.result === 'sanitized'))) {
-        last.report.result = changed;
+      if (changed === 'replaced' || (changed === 'sanitized' && outputChange === undefined)) outputChange = changed;
+      if (outputChange && (last.report.result === 'passed' || (outputChange === 'replaced' && last.report.result === 'sanitized'))) {
+        last.report.result = outputChange;
       }
       return { kind: 'pass', ...(changed ? { text: current } : {}) };
     },

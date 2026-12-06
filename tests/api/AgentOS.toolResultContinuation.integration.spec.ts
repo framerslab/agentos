@@ -760,6 +760,8 @@ describe('AgentOS tool-result continuations', () => {
       }));
       const gmi = new GMI(`gmi-shipped-${conversationId}`);
       openGmis.push(gmi);
+      // The prompt components of each model call, the retrieved context among them.
+      const promptEngine = historyPromptEngine();
       const persona = sources
         ? { ...PERSONA, memoryConfig: { enabled: false, ragConfig: { enabled: true, retrievalTriggers: { onUserQuery: true } } } }
         : PERSONA;
@@ -767,7 +769,7 @@ describe('AgentOS tool-result continuations', () => {
         ...options.gmiConfig,
         workingMemory: new InMemoryWorkingMemory(),
         ...(sources ? { retrievalAugmentor: { augmenterId: 'stub-retrieval', retrieveContext } as any } : {}),
-        promptEngine: historyPromptEngine(),
+        promptEngine,
         llmProviderManager: {
           getModelInfo: options.providers
             ? vi.fn(async (modelId: string, providerId?: string) => ({
@@ -794,7 +796,7 @@ describe('AgentOS tool-result continuations', () => {
         defaultLlmModelId: 'mock-model',
         defaultLlmProviderId: 'mock-provider',
       });
-      return { gmi, provider, promptCalls, retrieveContext };
+      return { gmi, provider, promptCalls, retrieveContext, promptEngine };
     }
 
     const input: AgentOSInput = {
@@ -1653,7 +1655,7 @@ describe('AgentOS tool-result continuations', () => {
     async (_label, path) => {
       const recorder = sourcesRecorder();
       const rt = await runtime(`conv-continued-sources-${path}`, { guardrailService: recorder.guard });
-      const { gmi, retrieveContext } = await rt.shippedGmi(
+      const { gmi, retrieveContext, promptEngine } = await rt.shippedGmi(
         [{ text: 'I will read the notes file first.' }, { text: 'Payroll runs on Friday.' }],
         { sources: [PAYROLL_SOURCE] },
       );
@@ -1670,6 +1672,11 @@ describe('AgentOS tool-result continuations', () => {
 
       // the continuation retrieves nothing of its own; its reply was written from the turn's source
       expect(retrieveContext).toHaveBeenCalledTimes(1);
+      // and its model call is given the text the turn's retrieval returned, as the turn's own call was
+      const builds = promptEngine.constructPrompt.mock.calls.map(([components]) => String((components as { retrievedContext?: unknown }).retrievedContext ?? ''));
+      expect(builds.length).toBeGreaterThanOrEqual(2);
+      expect(builds[0]).toContain(PAYROLL_SOURCE.content);
+      expect(builds.at(-1)).toContain(PAYROLL_SOURCE.content);
       const last = continuation.at(-1) as AgentOSFinalResponseChunk;
       expect(last.type).toBe(AgentOSResponseChunkType.FINAL_RESPONSE);
       expect(last.finalResponseText).toBe('Payroll runs on Friday.');
