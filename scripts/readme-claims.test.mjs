@@ -70,16 +70,22 @@ function fencedBlocks(markdown) {
 const readmeBlocks = () => fencedBlocks(readFileSync(path.join(root, 'README.md'), 'utf8'));
 
 /**
- * `code` as the import check reads it: comments removed, and the text of every string or
- * template literal blanked except a quoted specifier right after `from`, `import` or
- * `import(`, so an import in a comment or inside a string selects nothing.
+ * `code` as the import check reads it: comments removed, the text of every string blanked
+ * except a quoted specifier right after `from`, `import` or `import(`, and the literal text
+ * of every template blanked while its `${...}` substitutions are read as code. An import in a
+ * comment, a string or a template's text selects nothing; one in a substitution counts.
  */
-function importSyntax(code) {
+const importSyntax = (code) => scanCode(code, 0, false).out;
+
+/** Reads code from `start`; inside a template substitution it stops after the `}` that closes it. */
+function scanCode(code, start, inSubstitution) {
   let out = '';
-  let i = 0;
+  let depth = 0;
+  let i = start;
   while (i < code.length) {
     const ch = code[i];
     const next = code[i + 1];
+    if (inSubstitution && ch === '}' && depth === 0) return { out, end: i + 1 };
     if (ch === '/' && next === '/') {
       while (i < code.length && code[i] !== '\n') i += 1;
       continue;
@@ -90,18 +96,37 @@ function importSyntax(code) {
       out += ' ';
       continue;
     }
-    if (ch === "'" || ch === '"' || ch === '`') {
+    if (ch === "'" || ch === '"') {
       let j = i + 1;
-      while (j < code.length && code[j] !== ch && (ch === '`' || code[j] !== '\n')) j += code[j] === '\\' ? 2 : 1;
-      const specifier = ch !== '`' && /(?:\bfrom|\bimport)\s*\(?\s*$/.test(out);
-      out += specifier ? code.slice(i, j + 1) : `${ch}${ch}`;
+      while (j < code.length && code[j] !== ch && code[j] !== '\n') j += code[j] === '\\' ? 2 : 1;
+      out += /(?:\bfrom|\bimport)\s*\(?\s*$/.test(out) ? code.slice(i, j + 1) : `${ch}${ch}`;
       i = j + 1;
       continue;
     }
+    if (ch === '`') {
+      out += '`';
+      let j = i + 1;
+      while (j < code.length && code[j] !== '`') {
+        if (code[j] === '\\') {
+          j += 2;
+        } else if (code[j] === '$' && code[j + 1] === '{') {
+          const substitution = scanCode(code, j + 2, true);
+          out += `\${${substitution.out}}`;
+          j = substitution.end;
+        } else {
+          j += 1;
+        }
+      }
+      out += '`';
+      i = j + 1;
+      continue;
+    }
+    if (inSubstitution && ch === '{') depth += 1;
+    if (inSubstitution && ch === '}') depth -= 1;
     out += ch;
     i += 1;
   }
-  return out;
+  return { out, end: i };
 }
 
 const PACKAGE_SPECIFIER = `['"]${PACKAGE_NAME.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')}(?:/[^'"]*)?['"]`;
@@ -169,9 +194,18 @@ function modelPrints(code) {
   return count;
 }
 
-/** The top-level results a block assigns from a model call: `const <name> = await <chain>.send(` or `.generate(`. */
+/**
+ * The top-level results a block assigns straight from a model call: `const <name> = await
+ * <chain>.send(` or `.generate(`, where the chain is names, member accesses and calls whose
+ * arguments hold no brackets or braces (`tutor.session('student-1')`). A declaration whose
+ * awaited expression only contains such a call (`await Promise.all([...])`) is not one.
+ */
 function modelResults(code) {
-  return [...code.matchAll(/^const\s+([A-Za-z_$][\w$]*)\s*=\s*await\s+[^;\n]*?\.(?:send|generate)\(/gm)].map((m) => m[1]);
+  const names = [];
+  for (const m of code.matchAll(/^const\s+([A-Za-z_$][\w$]*)\s*=\s*await\s+([^;\n]*?)\.(?:send|generate)\(/gm)) {
+    if (/^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*|\((?:'[^']*'|"[^"]*"|[^()'"[\]{}])*\))*$/.test(m[2].trim())) names.push(m[1]);
+  }
+  return names;
 }
 
 /** Code appended to a block: writes each assigned result's text to stderr on one marked line. */
@@ -188,6 +222,7 @@ test('a block is selected by an import of the package, never by one in a comment
     "import '@framers/agentos';",
     "const { agent } = await import('@framers/agentos');",
     "export { agent } from \"@framers/agentos\";",
+    "const loaded = `${typeof (await import('@framers/agentos')).agent}`;",
   ]) assert.equal(importsPackage(code), true, code);
   for (const code of [
     "// await import('@framers/agentos');",
@@ -197,6 +232,16 @@ test('a block is selected by an import of the package, never by one in a comment
     "import { agent } from '@framers/agentos-extensions';",
     "import { z } from 'zod';",
   ]) assert.equal(importsPackage(code), false, code);
+});
+
+test('only a declaration assigned straight from send() or generate() is probed as a model result', () => {
+  assert.deepEqual(modelResults([
+    "const first = await tutor.session('student-1').send('Explain recursion.');",
+    "const second = await session.send('More?'); // remembers context",
+    "const result = await team.generate('Compare TCP and UDP.');",
+    "const replies = await Promise.all([tutor.generate('one'), tutor.generate('two')]);",
+    "  const nested = await session.send('indented');",
+  ].join('\n')), ['first', 'second', 'result']);
 });
 
 test('fenced blocks open and close as CommonMark fences do', () => {

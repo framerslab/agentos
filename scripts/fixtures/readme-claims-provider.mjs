@@ -170,10 +170,10 @@ function kindOf(origin, method, path) {
   return undefined;
 }
 
-/** Whether `hostname` is this machine. */
+/** Whether `hostname` is this machine: `localhost` or a name under it, `::1`, or an IPv4 address in 127.0.0.0/8. */
 function isLoopback(hostname) {
   const host = String(hostname).replace(/^\[|\]$/g, '').toLowerCase();
-  return host === 'localhost' || host === '::1' || host.startsWith('127.') || host.endsWith('.localhost');
+  return host === 'localhost' || host.endsWith('.localhost') || host === '::1' || (net.isIP(host) === 4 && host.startsWith('127.'));
 }
 
 function connectionRefused(host) {
