@@ -151,10 +151,12 @@ export interface NodeExecutorDeps {
    *
    * @param config - The node's GMI executor config.
    * @param state  - Current graph state.
+   * @param node   - The node itself, for its `llm` assignment and its id.
    */
   gmiExecutor?: (
     config: { type: 'gmi'; instructions: string; maxInternalIterations?: number; parallelTools?: boolean; temperature?: number; maxTokens?: number },
     state: Partial<GraphState>,
+    node?: GraphNode,
   ) => Promise<NodeExecutionResult>;
 
   /**
@@ -307,7 +309,7 @@ export class NodeExecutor {
         return this.executeHuman(node.id, config);
 
       case 'gmi':
-        return this.executeGmi(config, state);
+        return this.executeGmi(config, state, node);
 
       case 'extension':
         return this.executeExtension(config, state);
@@ -630,11 +632,12 @@ export class NodeExecutor {
   private async executeGmi(
     config: { type: 'gmi'; instructions: string; maxInternalIterations?: number; parallelTools?: boolean; temperature?: number; maxTokens?: number },
     state: Partial<GraphState>,
+    node?: GraphNode,
   ): Promise<NodeExecutionResult> {
     if (!this.deps.loopController || !this.deps.providerCall) {
       if (this.deps.gmiExecutor) {
         try {
-          return await this.deps.gmiExecutor(config, state);
+          return await this.deps.gmiExecutor(config, state, node);
         } catch (err) {
           return {
             success: false,

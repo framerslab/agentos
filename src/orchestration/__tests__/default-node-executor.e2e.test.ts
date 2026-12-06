@@ -209,6 +209,25 @@ describe('a graph compiled without a host executor runs its GMI, tool and guardr
     expect(textOf(openai.seen[0].messages, 'user')).toContain('"name": "Lin"');
   });
 
+  it("a gmi node's own llm assignment picks the model the call names", async () => {
+    const openai = script('openai', oneProviderKey(), { whole: true, replies: [reply.text('Assigned.')] });
+    const compiled = workflow('assigned')
+      .input(z.object({}))
+      .returns(z.record(z.string(), z.unknown()))
+      .step('plan', { gmi: { instructions: 'Plan.' } })
+      .compile()
+      .toIR();
+    const ir = {
+      ...compiled,
+      nodes: compiled.nodes.map((node) => (node.id === 'plan' ? { ...node, llm: { providerId: 'openai', model: 'node-assigned-model' } } : node)),
+    };
+
+    const result = (await new GraphRuntime({ checkpointStore: new InMemoryCheckpointStore(), model: 'runtime-model' }).invoke(ir, {})) as Record<string, unknown>;
+
+    expect(result.plan).toBe('Assigned.');
+    expect(openai.seen.map((s) => s.modelId)).toEqual(['node-assigned-model']);
+  });
+
   it('a host nodeExecutor still runs every node, and the model is not called', async () => {
     const openai = script('openai', oneProviderKey(), { whole: true, replies: [reply.text('unused')] });
     const execute = vi.fn(async () => ({ success: true, output: 'from the host' }));

@@ -8,10 +8,11 @@
  * - A `gmi` node calls a model through `generateText()`. Its instructions are the
  *   system prompt; the run's input, its results so far and its notes are the user
  *   message ({@link renderGraphPrompt}); it may call the tools in `tools`, up to
- *   `maxInternalIterations` tool rounds (default 10). With no provider configured
- *   (no `provider` or `model` option and no provider key in the environment) the
- *   node does not call a model: it logs a warning and succeeds with the output
- *   `'gmi-placeholder'`.
+ *   `maxInternalIterations` tool rounds (default 10). The node's own `llm`
+ *   assignment picks the provider and model before `provider` and `model` do.
+ *   With no provider configured (none of those, and no provider key in the
+ *   environment) the node does not call a model: it logs a warning and succeeds
+ *   with the output `'gmi-placeholder'`.
  * - A `tool` node runs the tool of that name from `tools` with the node's `args`.
  *   A name that is not in `tools` fails the node with an error naming the tool.
  * - A `guardrail` node judges the same text a `gmi` node receives with the guards
@@ -25,7 +26,7 @@
  * `loopController` with `providerCall` (or `gmiExecutor`) for `gmi` nodes.
  */
 
-import type { GraphState } from '../ir/types.js';
+import type { GraphNode, GraphState } from '../ir/types.js';
 import { NodeExecutor, type NodeExecutionResult, type NodeExecutorDeps } from './NodeExecutor.js';
 import type { AdaptableToolInput } from '../../api/runtime/toolAdapter.js';
 import type { ITool, ToolExecutionContext } from '../../core/tools/ITool.js';
@@ -282,8 +283,11 @@ function createToolOrchestrator(
 type GmiNodeConfig = Parameters<NonNullable<NodeExecutorDeps['gmiExecutor']>>[0];
 
 function createGmiExecutor(options: DefaultNodeExecutorOptions): NonNullable<NodeExecutorDeps['gmiExecutor']> {
-  return async (config: GmiNodeConfig, state: Partial<GraphState>): Promise<NodeExecutionResult> => {
-    if (options.provider === undefined && options.model === undefined) {
+  return async (config: GmiNodeConfig, state: Partial<GraphState>, node?: GraphNode): Promise<NodeExecutionResult> => {
+    // A node's own assignment (a mission's provider strategy writes one) wins over the executor's.
+    const provider = node?.llm?.providerId ?? options.provider;
+    const model = node?.llm?.model ?? options.model;
+    if (provider === undefined && model === undefined) {
       const { autoDetectProvider } = await import('../../api/runtime/provider-defaults.js');
       if (!autoDetectProvider('text')) {
         warn('A gmi node ran without a model: no provider is configured. Set a provider key or pass `provider` or `model`.', {
@@ -296,8 +300,8 @@ function createGmiExecutor(options: DefaultNodeExecutorOptions): NonNullable<Nod
     const { generateText } = await import('../../api/generateText.js');
     try {
       const result = await generateText({
-        ...(options.provider !== undefined ? { provider: options.provider } : {}),
-        ...(options.model !== undefined ? { model: options.model } : {}),
+        ...(provider !== undefined ? { provider } : {}),
+        ...(model !== undefined ? { model } : {}),
         ...(options.apiKey !== undefined ? { apiKey: options.apiKey } : {}),
         ...(options.baseUrl !== undefined ? { baseUrl: options.baseUrl } : {}),
         system: config.instructions,
