@@ -705,7 +705,10 @@ export async function correctSubjectMemory(
     let kept: KeptCorrection | undefined;
     if (replacement !== undefined) {
       const filed = await guardedWrite(
-        { isForgotten: (who) => (memory.forgotten ? memory.isForgotten(who) : Promise.resolve(false)) },
+        {
+          isForgotten: (who) => (memory.forgotten ? memory.isForgotten(who) : Promise.resolve(false)),
+          ...(memory.forgotten ? { ledger: memory.forgotten } : {}),
+        },
         subject,
         () =>
           memory.remember(replacement, {

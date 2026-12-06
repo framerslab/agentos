@@ -11,6 +11,7 @@ import type { WikiPage, WikiPageStorePort } from '../../substrate/memory/wiki/ty
 import type { AttachedWiki } from './facade/Memory.js';
 import { conversationScopeKey, parseConversationScopeKey } from '../retrieval/store/conversationScopeKey.js';
 import { memoryLog } from '../log.js';
+import type { ForgottenLedger } from '../suppression/ForgottenLedger.js';
 import { guardedWrite } from '../suppression/guardedWrite.js';
 import type { WikiCompilerStorePort } from '../../substrate/memory/wiki/WikiCompiler.js';
 import { ReadMemoryPageTool, type ReadMemoryPagePort } from './tools/ReadMemoryPageTool.js';
@@ -100,6 +101,13 @@ export interface AttachMemoryWikiOptions {
    * refusal writes one line with the reason `forgotten`.
    */
   isForgotten?: (subject: { kind: 'user' | 'session'; id: string }) => Promise<boolean>;
+  /**
+   * The forgotten-user ledger `isForgotten` reads. With it, a compiled page's write holds the write barrier of a
+   * PostgreSQL store shared, and reads the subject's tombstone after the lock.
+   *
+   * @internal
+   */
+  ledger?: ForgottenLedger;
   /**
    * Runs one scope's compile: a host that orders each subject's writes, compiles and deletion one after another
    * passes it, and runs `work` in the subject's turn. Unset: the compile runs at once.
@@ -321,7 +329,7 @@ function compileGuardsOf(
       readPage: (id) => inner.readPage(id),
       writePage: async (page) => {
         const outcome = await guardedWrite(
-          { isForgotten },
+          { isForgotten, ...(opts.ledger ? { ledger: opts.ledger } : {}) },
           subject,
           () => inner.writePage(page),
           async () => {

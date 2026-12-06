@@ -84,6 +84,7 @@ import {
 import { fillScopeIds } from '../../retrieval/store/migrations/v2-to-v3.js';
 import { ForgottenLedger, type SuppressionSubject } from '../../suppression/ForgottenLedger.js';
 import { writeBarrierFor } from '../../suppression/writeBarrier.js';
+import { heldBarrier } from '../../retrieval/store/barrierSpan.js';
 import { CONVERSATION_SCOPE, conversationScopeKey, parseConversationScopeKey } from '../../retrieval/store/conversationScopeKey.js';
 import { notFiledByMindCondition } from '../../retrieval/store/mindFiled.js';
 import { listSqlLearningUserIds } from '../../../learning/store/SqlLearningStore.js';
@@ -2313,8 +2314,13 @@ export class Memory {
    * Runs `work` once every earlier compile, scope delete and page delete of the same scope on the facades of this store
    * in this process has settled: a compile's page is never written from traces a delete took while it ran, and a delete
    * made while a compile runs finds the page that compile writes. Writers in other processes are not ordered by it.
+   *
+   * Work that holds a PostgreSQL store's write barrier exclusively runs at once: it runs alone among the store's
+   * writers in every process, and a compile that holds the scope's turn waits for that barrier before it writes its
+   * page, so waiting here for the compile would never end.
    */
   private _oneScopeChangeAtATime<T>(scopeId: string, work: () => Promise<T>): Promise<T> {
+    if (heldBarrier(this._brain.adapter) === 'exclusive') return work();
     return oneAtATime(coordinationOf(this._brain.coordinationToken).scopeChanges, scopeId, work);
   }
 

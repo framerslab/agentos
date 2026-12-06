@@ -50,6 +50,7 @@ import { registerUnregisteredConversationScopes, reopenCompiledScopes } from './
 import { CONVERSATION_SCOPE_TABLES, LEGACY_OWNER_TABLE, PORTABLE_TABLES, PORTABLE_TABLE_PRIMARY_KEYS } from './portable-tables.js';
 import { redactPostgresPassword } from './postgresPasswordRedaction.js';
 import { withAdapterTransactionLock } from './adapterTransactionLock.js';
+import { heldBarrier, routedAdapter } from './barrierSpan.js';
 import { keyTraceCopies } from './SqlKnowledgeGraph.js';
 import {
   brainHoldsScopeIdFormRecord,
@@ -705,6 +706,8 @@ export class Brain {
   /**
    * The cross-platform storage adapter backing this brain.
    * Not exposed publicly — consumers use the async proxy methods instead.
+   * A PostgreSQL adapter is held through its routing view: the same adapter, whose statements run on the transaction of
+   * a write-barrier holder while one runs in the caller's async context, and on the adapter as it is otherwise.
    */
   private readonly _adapter: StorageAdapter;
 
@@ -756,7 +759,7 @@ export class Brain {
     readonly tablePrefix: string,
   ) {
     this.tables = brainTableNames(tablePrefix);
-    this._adapter = adapter;
+    this._adapter = routedAdapter(adapter);
     this._features = features;
     this.#brainId = brainId;
     this.#coordinationToken = coordinationToken;
@@ -1499,6 +1502,9 @@ export class Brain {
   /** {@link readConsistently}, which an export of this brain reads through. */
   private async _readSnapshot<T>(read: (source: StorageAdapter) => Promise<T>): Promise<T> {
     if (this._features.dialect.name === 'postgres') {
+      // A holder of the store's write barrier reads in its own transaction, whose isolation the holder chose: a
+      // transaction's isolation cannot be set once it has run a query.
+      if (heldBarrier(this._adapter) !== undefined) return read(this._adapter);
       return withAdapterTransactionLock(this._adapter, () =>
         this._adapter.transaction(async (trx) => {
           await trx.exec('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY');

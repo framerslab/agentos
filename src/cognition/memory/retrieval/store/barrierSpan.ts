@@ -58,17 +58,31 @@ interface Held {
   readonly frame: Frame;
 }
 
-/** The holders the running work is inside, one per adapter object, each at its current depth. */
-const context = new AsyncLocalStorage<readonly Held[]>();
+/**
+ * The holders the running work is inside, one per adapter object, each at its current depth. Made by the first
+ * holder: a module that only reads through a routing view never constructs it.
+ */
+let context: AsyncLocalStorage<readonly Held[]> | undefined;
+
+/** The holders the caller's async context runs inside; none before the first holder of the process. */
+function holders(): readonly Held[] {
+  return context?.getStore() ?? [];
+}
+
+/** Runs `work` with `held` as the holders of its async context. */
+function runWith<T>(held: readonly Held[], work: () => Promise<T>): Promise<T> {
+  context ??= new AsyncLocalStorage<readonly Held[]>();
+  return context.run(held, work);
+}
 
 /** The holder of `physical` the caller runs inside, if it is still open. */
 function heldOn(physical: StorageAdapter): Held | undefined {
-  return context.getStore()?.find((held) => held.span.physical === physical && held.span.active);
+  return holders().find((held) => held.span.physical === physical && held.span.active);
 }
 
 /** The caller's holders with `held` moved to `frame`. */
 function at(held: Held, frame: Frame): readonly Held[] {
-  return (context.getStore() ?? []).map((entry) => (entry.span === held.span ? { span: held.span, frame } : entry));
+  return holders().map((entry) => (entry.span === held.span ? { span: held.span, frame } : entry));
 }
 
 /** Runs `task` after the items queued at `frame` before it; a failed item does not stop the next. */
@@ -107,9 +121,9 @@ async function undo(span: Span, name: string): Promise<void> {
 function statementIn<T>(held: Held, statement: (handle: StorageAdapter) => Promise<T>): Promise<T> {
   const { span, frame } = held;
   if (frame !== span.root) return statement(span.handle);
-  const store = context.getStore();
+  const store = holders();
   return enqueue(frame, () =>
-    context.run(store ?? [], async () => {
+    runWith(store, async () => {
       const name = nextSavepoint(span);
       await span.handle.exec(`SAVEPOINT ${name}`);
       try {
@@ -134,7 +148,7 @@ function savepointIn<T>(held: Held, fn: (trx: StorageAdapter) => Promise<T>, vie
   const child: Frame = { tail: Promise.resolve() };
   const inside = at(held, child);
   return enqueue(frame, () =>
-    context.run(inside, async () => {
+    runWith(inside, async () => {
       const name = nextSavepoint(span);
       await span.handle.exec(`SAVEPOINT ${name}`);
       try {
@@ -348,7 +362,7 @@ export async function withBarrier<T>(
     return work();
   }
   const table = await prepareBarrier(physical);
-  const outer = (context.getStore() ?? []).filter((entry) => entry.span.active);
+  const outer = holders().filter((entry) => entry.span.active);
   const open = physical.transaction as (fn: (trx: StorageAdapter) => Promise<T>, options?: unknown) => Promise<T>;
   return withAdapterTransactionLock(physical, () =>
     open.call(
@@ -359,7 +373,7 @@ export async function withBarrier<T>(
         if (options.ledger) await handle.exec(LOCK_LEDGER);
         const span: Span = { physical, handle, mode, active: true, savepoints: 0, root: { tail: Promise.resolve() } };
         try {
-          const result = await context.run([...outer, { span, frame: span.root }], work);
+          const result = await runWith([...outer, { span, frame: span.root }], work);
           // Work the holder queued and did not wait for ends before the commit.
           await span.root.tail;
           return result;

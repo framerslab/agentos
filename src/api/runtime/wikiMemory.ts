@@ -588,6 +588,12 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
     if (written.form === 'unkeyed') ledgerHoldsTombstones = true;
     return written;
   };
+  /**
+   * Whether the subject's memory is neither written nor read: the ledger holds a tombstone of theirs, or it holds the
+   * marker of a tombstone key this process was not given, as after another process wrote a tombstone with a new key.
+   * That tombstone cannot be matched here, so until the agent is opened again with the key, nobody's memory is served.
+   */
+  const suppressed = async (subject: SuppressionSubject): Promise<boolean> => (await forgotten.suppressionOf(subject)) !== 'clear';
   /** Whether this open has written its `memory.tombstones_unkeyed` line. */
   let unkeyedNoted = false;
   /**
@@ -863,7 +869,7 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
    * stalled store never holds a turn before its model call.
    */
   const notForgottenWithin = async (subject: MemorySubject): Promise<boolean> => {
-    const read = await within(forgotten.isForgotten(subject), hookTimeoutMs);
+    const read = await within(suppressed(subject), hookTimeoutMs);
     if (read !== TIMED_OUT) return !read;
     memoryLog.warn('memory.hook_failed', { hook: 'soulMemory', type: 'TimeoutError', code: 'MEMORY_HOOK_TIMEOUT' });
     return false;
@@ -1090,7 +1096,7 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
   ): Promise<MemoryWriteEntry> => {
     try {
       // A forgotten subject's text goes nowhere: not to the host's hooks, not to the store.
-      if (await forgotten.isForgotten(subject)) {
+      if (await suppressed(subject)) {
         memoryLog.warn('memory.write_refused', { reason: 'forgotten' });
         return { role, outcome: 'skipped', reason: 'forgotten' };
       }
@@ -1367,7 +1373,7 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
       const subject = context ? turnSubjectOf(context) : undefined;
       let catalog: Awaited<ReturnType<AttachMemoryWikiResult['catalogFor']>> | undefined;
       // A forgotten subject is recalled nothing: neither their memory nor the operator's pages.
-      if (subject && (await forgotten.isForgotten(subject))) return null;
+      if (subject && (await suppressed(subject))) return null;
       // A turn that names its time recalls at it: each row's access is recorded then, and its age measured from it.
       const at = context?.at;
       const recallAt = at !== undefined ? { at } : {};
@@ -1720,8 +1726,9 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
     ...(memoryPolicy || screen ? { beforeScopeCompile } : {}),
     // No compile at all: raw traces only, and no page is ever written.
     ...(compile === false ? { compile: false as const } : {}),
-    // A forgotten subject reads no page and is compiled no page.
-    isForgotten: (subject) => forgotten.isForgotten(subject),
+    // A forgotten subject reads no page and is compiled no page; a page's write holds the store's write barrier.
+    isForgotten: (subject) => suppressed(subject),
+    ledger: forgotten,
     // The user older memory is attributed to reads the pages an earlier version compiled as their own.
     legacyOwnerKey: async () => legacyOwnerKey,
     // Each subject's compile runs on its chain, after its writes; close() compiles what is stored at its deadline.
@@ -2520,7 +2527,7 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
         let refusal: 'policy_failed' | 'policy_off' | 'minor_no_retention' | undefined;
         let asked = false;
         try {
-          if (await forgotten.isForgotten(subject)) return { forgotten: traces };
+          if (await suppressed(subject)) return { forgotten: traces };
           const rows = await readLegacyGmiRows(legacy, userId, true);
           const marked = new Set(await forgotten.deletedTraceIds(rows.map(({ id }) => id).filter((id) => id !== '')));
           const context: MemoryHookContext = { sessionId: 'copyLegacyGmiMemory', userId, subject, agentId, call: 'one-shot' };
@@ -2547,7 +2554,7 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
             }
             if (prior && !copied) throw new Error('souledAgent: a legacy trace id is already in use');
             if (!copied) {
-              if (await forgotten.isForgotten(subject)) break;
+              if (await suppressed(subject)) break;
               if (!asked) {
                 asked = true;
                 // The account's policy holds for what a move files, as for a turn: an account kept from memory, a child's
