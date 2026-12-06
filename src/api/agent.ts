@@ -60,7 +60,9 @@ import {
   accumulateUsage,
   mergeAggregates,
 } from './runtime/usageAccumulator.js';
-import { warnOnDeferredLightweightAgentCapabilities } from './runtime/lightweightAgentDiagnostics.js';
+import { isMeaningfullyConfigured, warnOnDeferredLightweightAgentCapabilities } from './runtime/lightweightAgentDiagnostics.js';
+import { extensionsRefusedOnLegacy, refusedOnGmi } from './runtime/unsupportedOptions.js';
+import type { ExtensionManifest } from '../extensions/manifest.js';
 import type { BaseAgentConfig, MemoryRecallConfig } from './types.js';
 import {
   exportAgentConfig,
@@ -444,6 +446,16 @@ export interface AgentOptions extends BaseAgentConfig {
    * applies none of them.
    */
   agencies?: AgencyLaunchOptions;
+  /**
+   * Extension packs for this agent, with `runtime: 'gmi'`: the manifest the full runtime takes as
+   * `extensionManifest`, loaded on the agent's first use through the same extension manager. The tools the packs
+   * register join the agent's tools, and the guardrails they register judge every turn of the agent at the input,
+   * tool-call and output stages each implements, before a call's own `guards`. `guardrails` then names guards the
+   * packs must have registered. A pack that does not load fails the turn. Descriptors of other kinds are not applied
+   * on this path and are named in one warning. The default runtime has no extension manager and throws an
+   * `AgentOptionUnsupportedError` when packs are set.
+   */
+  extensions?: ExtensionManifest;
   /** Explicit runtime binding. No provider is discovered from the process environment for this path. */
   voice?: BaseAgentConfig['voice'] & { session?: { factory: VoiceSessionFactory; agent: VoiceAgent } };
 }
@@ -1264,10 +1276,14 @@ export function agent(opts: AgentOptions): AgentWithOptionalVoiceSession;
 export function agent(opts: AgentOptions): Agent {
   if (opts.voice?.session) {
     const keys = Object.keys(opts.voice);
-    if (opts.runtime === 'gmi' || opts.voice.enabled !== true || keys.some((key) => !['enabled', 'session'].includes(key)) || Object.keys(opts.voice.session).some((key) => !['factory', 'agent'].includes(key))) throw new Error('configured voice fields refused');
+    // A configured voice session is the default runtime's: the GMI path names it and the runtime that applies it.
+    if (opts.runtime === 'gmi') throw refusedOnGmi('voice');
+    if (opts.voice.enabled !== true || keys.some((key) => !['enabled', 'session'].includes(key)) || Object.keys(opts.voice.session).some((key) => !['factory', 'agent'].includes(key))) throw new Error('configured voice fields refused');
   }
   // Before anything of the legacy path runs: its diagnostics and warnings describe that path.
   if (opts.runtime === 'gmi') return gmi(opts);
+  // The default runtime has no extension manager: packs set here would load nothing.
+  if (isMeaningfullyConfigured(opts.extensions)) throw extensionsRefusedOnLegacy();
   // A legacy agent has no tool loop of a GMI to run launch_agency in; taking the option would offer no tool.
   if (opts.agencies?.launch === true) {
     throw new Error("agent(): agencies.launch runs on the GMI path; set runtime: 'gmi' or use gmi().");

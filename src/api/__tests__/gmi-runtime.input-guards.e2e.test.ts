@@ -7,7 +7,9 @@
  *   `generate()` and `stream()`: the user's turn is judged once the turn holds the session's lock, before any model
  *   call. A block stops the turn and nothing is sent, kept or filed; a sanitiser's text is what the model, the history
  *   and memory get; a replacement is the reply, with no model call and no history.
- * - Any other stage, and no `stages`, stays refused on the GMI runtime before any turn starts.
+ * - A `stages` that names no stage or an unknown one, and `output: 'stream'` with the output stage on, are refused
+ *   on the GMI runtime before any turn starts. The tool-call and output stages are covered in
+ *   gmi-runtime.capabilities.e2e.test.ts.
  * - A guard that throws follows its posture: closed by default, open with `failClosed: false`.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -172,21 +174,20 @@ describe('a replaced send on the GMI runtime', () => {
   });
 });
 
-describe('any other stage stays refused on the GMI runtime', () => {
-  const refused: Array<[string, readonly string[] | undefined]> = [
-    ["['input', 'output']", ['input', 'output']],
-    ["['output']", ['output']],
-    ["['toolCalls']", ['toolCalls']],
-    ['[]', []],
-    ['a sparse array with no stage in it', new Array<string>(1)],
-    ['no stages', undefined],
+describe('guards the GMI runtime cannot enforce as given stay refused', () => {
+  const refused: Array<[string, Record<string, unknown>]> = [
+    ['stages: []', { stages: [] }],
+    ['a sparse stage list with no stage in it', { stages: new Array<string>(1) }],
+    ['an unknown stage', { stages: ['input', 'reply'] }],
+    ["output: 'stream' with every stage", { output: 'stream' }],
+    ["output: 'stream' with the output stage", { stages: ['output'], output: 'stream' }],
   ];
-  it.each(refused)('guards with %s throw from every call before any turn', async (_label, stages) => {
+  it.each(refused)('guards with %s throw from every call before any turn', async (_label, extra) => {
     const k = key();
     const s = script('openai', k, { replies: [reply.text('Unguarded.')] });
     const a = agent(base(k));
     try {
-      const guards = { services: [blocksInput], context, ...(stages ? { stages } : {}) };
+      const guards = { services: [blocksInput], context, ...extra };
       const session = a.session('refused');
       await expect(session.send('hi', { guards } as never)).rejects.toThrow("the per-call option 'guards'");
       expect(() => session.stream('hi', { guards } as never)).toThrow("the per-call option 'guards'");

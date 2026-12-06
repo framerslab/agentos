@@ -15,6 +15,6 @@ describe('explicit agent voice session', () => {
     const f = await factoryFixture(); const session = { factory: f.factory, agent: f.request.agent };
     expect(() => agent({ voice: { enabled: true, session, diarization: true } })).toThrow('fields refused');
     expect(() => agent({ voice: { enabled: false, session } })).toThrow('fields refused');
-    expect(() => agent({ runtime: 'gmi', voice: { enabled: true, session } })).toThrow('fields refused');
+    expect(() => agent({ runtime: 'gmi', voice: { enabled: true, session } })).toThrow("gmi(): 'voice' is not available on the GMI path; agent() on its default runtime applies voice.session");
   });
 });

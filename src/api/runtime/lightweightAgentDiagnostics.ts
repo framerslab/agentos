@@ -11,7 +11,7 @@ import {
  * A config the capability contract is read against: the fields of {@link BaseAgentConfig}, and `agencies`, which
  * `agent()` and `gmi()` declare on their own options.
  */
-export type CapabilityConfig = Partial<BaseAgentConfig> & { agencies?: unknown };
+export type CapabilityConfig = Partial<BaseAgentConfig> & { agencies?: unknown; extensions?: unknown };
 
 /**
  * Whether a config value sets anything. `undefined`, `null`, `false`, a blank
@@ -37,13 +37,20 @@ export function isMeaningfullyConfigured(value: unknown): boolean {
  * (`accepted_but_deferred` in {@link BASE_AGENT_CONFIG_CAPABILITY_CONTRACT}),
  * plus, on the `agent` surface, memory settings beyond the default runtime's
  * working callback and `recall` and a set `voice` (`agent()` passes its config without a
- * configured `voice.session`, the one voice binding it applies).
+ * configured `voice.session`, the one voice binding it applies), and, on the
+ * `gmi` surface, the two fields it applies only with their source: `rag`
+ * without `rag.retrievalAugmentor`, and `guardrails` on an agent with no
+ * extension packs to supply the guards its ids name.
  */
 export function getDeferredCapabilities(
   config: CapabilityConfig,
   surface: CapabilitySurface,
 ): CapabilityKey[] {
   return CAPABILITY_KEYS.filter((key) => {
+    // gmi() retrieves only through the augmentor the host built, and resolves guardrail ids only against the
+    // guardrails its extension packs register.
+    if (key === 'rag' && surface === 'gmi') return isMeaningfullyConfigured(config.rag) && !config.rag?.retrievalAugmentor;
+    if (key === 'guardrails' && surface === 'gmi') return isMeaningfullyConfigured(config.guardrails) && !isMeaningfullyConfigured(config.extensions);
     // agent() applies voice only through a configured voice.session, which it removes before
     // this check; every other voice field it receives is accepted and not applied.
     if (key === 'voice' && surface === 'agent') return isMeaningfullyConfigured(config.voice);

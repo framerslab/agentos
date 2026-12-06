@@ -30,6 +30,15 @@ export interface ActiveGuardrail {
   service: IGuardrailService;
 }
 
+/**
+ * The guards a guardrail registry holds active, each under the id a requirement names it by: its own `id`, else the id
+ * of the descriptor it was registered under. The full runtime and `gmi()` both read their extension manager's
+ * guardrail registry through this.
+ */
+export function activeGuardrailsOf(registry: { listActive(): ReadonlyArray<{ id: string; payload: IGuardrailService }> }): ActiveGuardrail[] {
+  return registry.listActive().map((descriptor) => ({ id: descriptor.payload?.id ?? descriptor.id, service: descriptor.payload }));
+}
+
 export interface RequiredGuardrailReport {
   ok: boolean;
   /** Required ids with no active guard. */
