@@ -256,7 +256,7 @@ Without a call profile, the orchestrator feeds the detectors the STT session's `
 | The call profile's built-in parts | `AdaptiveVadSession`: an `AdaptiveVAD` on an `EnvironmentalCalibrator` seeded for raw PCM, which takes the frames the VAD judges not to be speech | `defaultAudioEndpoint()`: a `HeuristicEndpointDetector` fed the VAD's speech starts and ends |
 | `SpeechSession` (`@framers/agentos/io/speech`) | its own `AdaptiveVAD`, or a `SpeechVadProvider` | its `SilenceDetector`: an utterance is finalized with reason `silence-timeout` |
 
-`SilenceDetector` ends a turn only on the two paths that name it: silence alone ends no turn on the default path or in a call profile.
+`SilenceDetector` runs only on the two paths that name it. The default path and the call profile end a turn after silence too, through `HeuristicEndpointDetector`'s own `silenceTimeoutMs` after a speech end, not through `SilenceDetector`.
 
 ### Hearing settings
 
@@ -278,7 +278,7 @@ Without a call profile, the orchestrator feeds the detectors the STT session's `
 
 Each `AdaptiveVAD` result carries `confidence`, from 0.5 to 1: 0.5 when the energy that decided the frame sits on the threshold it was compared with, rising linearly to 1 as it moves a full threshold's width away. While speech is in progress the smoothed energy is compared with the silence threshold; otherwise the lower of the frame's and the smoothed energy is compared with the speech threshold. `BuiltInAdaptiveVadProvider` reports the same value as its decision's `confidence`.
 
-`BuiltInAdaptiveVadProvider` needs no Web Audio. Its constructor seeds its calibrator with `initializeForPcm()` (a quiet room, a noise floor of 0.005 RMS), and each frame the VAD judges not to be speech goes to the calibrator's `continuousAdaptation()`, which moves the noise floor, and the VAD's thresholds with it, when the room gets louder or quieter. Speech frames are left out, so the user's voice does not raise the floor. `getNoiseProfile()` returns that profile (`baselineRMS`, `noiseStdDev`, `environmentType`, the suggested thresholds). An `EnvironmentalCalibrator` keeps the newest `NOISE_PROFILE_HISTORY_LIMIT` (50) profiles it produced, read through `getProfileHistory()`, so a long session holds a fixed number.
+`BuiltInAdaptiveVadProvider` needs no Web Audio. Its constructor seeds its calibrator with `initializeForPcm()` (a quiet room, a noise floor of 0.005 RMS), and each frame of the room's noise goes to the calibrator's `continuousAdaptation()`, which moves the noise floor, and the VAD's thresholds with it, when the room gets louder or quieter. A frame the VAD judges speech, a frame while speech is in progress, and a frame whose own energy clears the speech threshold (the onset of speech, before the smoothing catches it) are left out, so the user's voice does not raise the floor. `getNoiseProfile()` returns that profile (`baselineRMS`, `noiseStdDev`, `environmentType`, the suggested thresholds). An `EnvironmentalCalibrator` keeps the newest `NOISE_PROFILE_HISTORY_LIMIT` (50) profiles it produced, read through `getProfileHistory()`, so a long session holds a fixed number. `getProfileHistory()` and `getCurrentProfile()` return copies, each `frequencyProfile` included.
 
 ## Barge-in
 
@@ -763,7 +763,8 @@ await capture.start(); // loads the module, once per context, and builds the pat
 
 capture.setStream(otherStream); // another microphone, or a mix the page made, on the same node
 capture.stop(); // every node disconnected and every listener removed; no block is handed on after it
-stream.getTracks().forEach((track) => track.stop()); // the stream is the page's: it ends the microphone itself
+// The streams are the page's: it ends each microphone it opened itself, and leaves a shared stream to its owner.
+for (const opened of [stream, otherStream]) opened.getTracks().forEach((track) => track.stop());
 ```
 
 The blocks keep the context's sample rate, which a frame built from them carries in `sampleRate`. `ElevenLabsStreamingSTT` reads its audio as 16 kHz whatever a frame's `sampleRate` says, so blocks bound for it are resampled to 16 kHz first; `DeepgramStreamingSTT` and `OpenAIRealtimeTranscriptionSTT` convert each frame from its own `sampleRate`.

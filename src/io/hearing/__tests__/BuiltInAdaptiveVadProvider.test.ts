@@ -54,6 +54,21 @@ describe('BuiltInAdaptiveVadProvider in Node, with no Web Audio', () => {
     expect(vad.getNoiseProfile()!.baselineRMS).toBe(seed.baselineRMS);
   });
 
+  it('leaves the onset of speech out of the noise estimate while the smoothing still judges it silence', () => {
+    const vad = new BuiltInAdaptiveVadProvider({ calibration: { minRmsSamplesForContinuousUpdate: 1, rmsHistoryBufferSize: 1 } });
+    const seed = vad.getNoiseProfile()!;
+    for (let i = 0; i < 3; i++) vad.processFrame(level(0));
+    vi.setSystemTime(2_001_000); // the calibrator's first update interval
+
+    // Smoothed over three frames the onset is 0.01, under the seed's speech threshold, though the frame itself is 0.03.
+    const onset = vad.processFrame(level(0.03));
+    expect(onset.isSpeech).toBe(false);
+    expect(onset.result!.frameEnergy).toBeGreaterThan(onset.result!.currentSpeechThreshold);
+    expect(vad.getNoiseProfile()!.baselineRMS).toBe(seed.baselineRMS);
+    // So the speech that follows is still heard as speech.
+    expect(vad.processFrame(level(0.03)).isSpeech).toBe(true);
+  });
+
   it('reports the confidence of each decision', () => {
     const vad = new BuiltInAdaptiveVadProvider();
     const decision = vad.processFrame(level(0));

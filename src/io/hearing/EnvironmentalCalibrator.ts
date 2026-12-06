@@ -131,6 +131,13 @@ export interface CalibrationEvents {
  */
 export const NOISE_PROFILE_HISTORY_LIMIT = 50;
 
+/** A copy of a profile that shares nothing with it: its `frequencyProfile`, a typed array, is copied too. */
+function copyProfile(profile: NoiseProfile): NoiseProfile {
+  const copy = { ...profile };
+  if (profile.frequencyProfile) copy.frequencyProfile = profile.frequencyProfile.slice();
+  return copy;
+}
+
 // eslint-disable-next-line @typescript-eslint/no-unsafe-declaration-merging
 export declare interface EnvironmentalCalibrator {
   on<U extends keyof CalibrationEvents>(event: U, listener: CalibrationEvents[U]): this;
@@ -499,18 +506,25 @@ export class EnvironmentalCalibrator extends EventEmitter {
     this.currentBackoffIntervalMs = this.config.minBackoffIntervalMs;
   }
 
+  /**
+   * The profile the calibrator runs with.
+   *
+   * @returns A copy, its `frequencyProfile` included, or `null` before calibration; changing it changes nothing in the
+   *   calibrator.
+   */
   public getCurrentProfile(): NoiseProfile | null {
-    return this.currentProfile ? { ...this.currentProfile } : null; // Return a copy
+    return this.currentProfile ? copyProfile(this.currentProfile) : null;
   }
 
   /**
    * The profiles calibration and continuous adaptation produced, oldest first, at most
    * {@link NOISE_PROFILE_HISTORY_LIMIT} of them. The seed `initializeForPcm()` sets is not one of them.
    *
-   * @returns A copy of the history; changing it changes nothing in the calibrator.
+   * @returns A copy of the history, each profile's `frequencyProfile` included; changing it changes nothing in the
+   *   calibrator.
    */
   public getProfileHistory(): NoiseProfile[] {
-    return this.profileHistory.map((profile) => ({ ...profile }));
+    return this.profileHistory.map(copyProfile);
   }
 
   /** Appends a profile to the history and drops the oldest past {@link NOISE_PROFILE_HISTORY_LIMIT}. */

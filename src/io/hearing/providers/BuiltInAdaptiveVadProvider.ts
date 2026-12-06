@@ -58,10 +58,13 @@ export interface BuiltInAdaptiveVadProviderConfig {
  * 1. The constructor seeds the `EnvironmentalCalibrator` for raw PCM
  *    (`initializeForPcm()`: a quiet room, a noise floor of 0.005 RMS), so the
  *    `AdaptiveVAD` starts from that profile's thresholds and no Web Audio is needed.
- * 2. Each frame the VAD judges as not speech goes to the calibrator's
+ * 2. Each frame of the room's noise goes to the calibrator's
  *    `continuousAdaptation()`, which re-estimates the noise floor from those
  *    frames (no spectral analysis) and updates the profile when the room changes.
- *    Speech frames are left out, so the user's voice does not raise the floor.
+ *    A frame the VAD judges speech, a frame while speech is in progress and a
+ *    frame whose own energy clears the speech threshold (the onset of speech,
+ *    before the smoothing catches it) are left out, so the user's voice does
+ *    not raise the floor.
  * 3. The `AdaptiveVAD` takes each new profile's thresholds — louder rooms get
  *    higher thresholds to avoid false positives.
  * 4. Each `processFrame()` call returns a {@link SpeechVadDecision} with
@@ -156,8 +159,9 @@ export class BuiltInAdaptiveVadProvider implements SpeechVadProvider {
    *   length is `sampleRate * frameDurationMs / 1000` (e.g. 320 for 16kHz/20ms).
    *   Samples should be normalized to the range [-1.0, 1.0].
    * @returns A decision object with `isSpeech`, `confidence`, the raw VAD result,
-   *   and the current environmental noise profile. A frame judged not to be
-   *   speech is also fed to the calibrator's continuous adaptation.
+   *   and the current environmental noise profile. A frame of the room's noise
+   *   (not speech, outside speech in progress, its own energy under the speech
+   *   threshold) is also fed to the calibrator's continuous adaptation.
    *
    * @example
    * ```ts
@@ -169,8 +173,11 @@ export class BuiltInAdaptiveVadProvider implements SpeechVadProvider {
    */
   processFrame(frame: Float32Array): SpeechVadDecision {
     const result = this.vad.processFrame(frame);
-    // Only non-speech frames describe the room's noise.
-    if (!result.isSpeech) this.calibrator.continuousAdaptation(frame);
+    // Only the room's noise adapts the floor: no frame judged speech, none while speech is in progress, and none whose
+    // own energy clears the speech threshold, such as the onset of speech the smoothing has not caught up with yet.
+    if (!result.isSpeech && !this.vad.getCurrentState().isSpeaking && result.frameEnergy <= result.currentSpeechThreshold) {
+      this.calibrator.continuousAdaptation(frame);
+    }
     return {
       isSpeech: result.isSpeech,
       confidence: result.confidence,

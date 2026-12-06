@@ -41,4 +41,22 @@ describe('EnvironmentalCalibrator profile history', () => {
     history.length = 0;
     expect(calibrator.getProfileHistory()).toHaveLength(NOISE_PROFILE_HISTORY_LIMIT);
   });
+
+  it("hands out copies of each profile's frequency profile, so changing one changes nothing in the calibrator", () => {
+    const calibrator = new EnvironmentalCalibrator({ minRmsSamplesForContinuousUpdate: 1, rmsHistoryBufferSize: 1 });
+    calibrator.initializeForPcm();
+    // A Web Audio calibration stores a Float32Array here; continuous adaptation carries it into every later profile.
+    (calibrator as unknown as { currentProfile: { frequencyProfile?: Float32Array } }).currentProfile.frequencyProfile =
+      new Float32Array([-60, -50]);
+    vi.setSystemTime(1_001_000);
+    calibrator.continuousAdaptation(level(0.1));
+
+    const [first] = calibrator.getProfileHistory();
+    expect(first.frequencyProfile).toEqual(new Float32Array([-60, -50]));
+    first.frequencyProfile![0] = 0;
+    calibrator.getCurrentProfile()!.frequencyProfile![1] = 0;
+
+    expect(calibrator.getProfileHistory()[0].frequencyProfile).toEqual(new Float32Array([-60, -50]));
+    expect(calibrator.getCurrentProfile()!.frequencyProfile).toEqual(new Float32Array([-60, -50]));
+  });
 });
