@@ -518,6 +518,58 @@ describe.skipIf(!RUNS)('per-user wiki memory on PostgreSQL', () => {
     expect((await adapter.all<{ n: number }>('SELECT n FROM queued_probe')).map((row) => Number(row.n))).toEqual([2]);
   });
 
+  it(gateTitle('B6', 'a compile on another connection moves no watermark past a trace whose guarded write has not committed', 'postgres'), async () => {
+    const adapter = await postgres(newSchema(), 3);
+    const memory = await storeOn(adapter, await sqliteCopy());
+    const key = conversationScopeKey(AGENT, BOB);
+    /** The words of the traces each compile was handed. */
+    const compiled: string[][] = [];
+    memory.attachWiki({
+      storeFor: () => ({ readPage: async () => null, writePage: async () => undefined }),
+      compiler: {
+        compile: async ({ traces }) => {
+          compiled.push(traces.map((trace) => trace.content));
+          return { pagesWritten: [], tracesConsumed: traces.length, conflicts: [] };
+        },
+      },
+    });
+    // The scope's registry row is there, and its watermark is past its first trace.
+    expect((await write(memory, BOB, 'ZERO')).status).toBe('written');
+    await memory.compileWiki({ scopes: [key] });
+    expect(compiled).toEqual([['ZERO']]);
+
+    let stored: () => void = () => undefined;
+    const inserted = new Promise<void>((resolve) => {
+      stored = resolve;
+    });
+    let commit: () => void = () => undefined;
+    const released = new Promise<void>((resolve) => {
+      commit = resolve;
+    });
+    // The first write's row is inserted and its transaction is still open.
+    const first = guardedWrite(
+      memory.forgotten!,
+      BOB,
+      async () => {
+        const trace = await memory.remember('FIRST', { type: 'episodic', scope: 'conversation', scopeId: key, metadata: { subject: BOB } });
+        stored();
+        await released;
+        return trace;
+      },
+      async () => undefined,
+    );
+    await within(inserted, 'the first write to insert its row');
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    // A later write of the same scope commits on another connection.
+    expect((await within(write(memory, BOB, 'SECOND'), 'the second write')).status).toBe('written');
+    // A compile now reads below the first write's time: it cannot see that row yet, so it leaves the later one too.
+    await within(memory.compileWiki({ scopes: [key] }), 'the compile beside the open write');
+    commit();
+    expect((await within(first, 'the first write')).status).toBe('written');
+    await within(memory.compileWiki({ scopes: [key] }), 'the compile after the commit');
+    expect(compiled.flat().sort()).toEqual(['FIRST', 'SECOND', 'ZERO']);
+  });
+
   it(gateTitle('B6', 'a guarded page write and a page delete of one scope made at once both finish on one connection', 'postgres'), async () => {
     const adapter = await postgres(newSchema(), 1);
     const memory = await storeOn(adapter, await sqliteCopy());

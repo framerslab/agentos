@@ -56,6 +56,8 @@ interface Span {
   savepoints: number;
   /** The work queued directly in the holder, outside any library transaction. */
   readonly root: Frame;
+  /** What is called once the holder's transaction has ended, committed or rolled back ({@link onBarrierEnd}). */
+  readonly ended: Array<() => void>;
 }
 
 /** A holder the caller's context runs in, at one savepoint depth. */
@@ -283,6 +285,24 @@ export function heldBarrier(adapter: StorageAdapter): BarrierMode | undefined {
   return heldOn(physicalAdapterOf(adapter))?.span.mode;
 }
 
+/**
+ * Calls `end` once the transaction of the holder the caller's work runs inside has ended, committed or rolled back:
+ * what the holder wrote is visible to other connections only from its commit on, so a caller that tells other work
+ * "this row is stored" waits for that.
+ *
+ * @param adapter - The store's adapter or its view.
+ * @param end - Called once, after the commit or the rollback. What it throws is dropped.
+ * @returns False when the caller's work runs inside no holder of the store: nothing is kept, and `end` is the
+ *   caller's to call.
+ * @internal
+ */
+export function onBarrierEnd(adapter: StorageAdapter, end: () => void): boolean {
+  const held = heldOn(physicalAdapterOf(adapter));
+  if (!held) return false;
+  held.span.ended.push(end);
+  return true;
+}
+
 /** The schema the barrier goes in: the ledger table's, or the connection's current schema before the ledger exists. */
 const BARRIER_SCHEMA = `SELECT COALESCE(
   (SELECT n.nspname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -389,8 +409,26 @@ export async function withBarrier<T>(
   const table = await prepareBarrier(physical);
   const outer = holders().filter((entry) => entry.span.active);
   const open = physical.transaction as (fn: (trx: StorageAdapter) => Promise<T>, options?: unknown) => Promise<T>;
-  return withAdapterTransactionLock(physical, () =>
-    open.call(
+  /** What the holder's work asked to be told once the transaction has ended. */
+  const ended: Array<() => void> = [];
+  return withAdapterTransactionLock(physical, async () => {
+    try {
+      return await begin();
+    } finally {
+      // The transaction has committed or rolled back.
+      for (const end of ended) {
+        try {
+          end();
+        } catch {
+          // A callback's failure is its own: the holder's outcome stands.
+        }
+      }
+    }
+  });
+
+  /** Opens the holder's transaction, takes its locks and runs `work` in it. */
+  function begin(): Promise<T> {
+    return open.call(
       physical,
       async (handle: StorageAdapter) => {
         // The locks come before the transaction's first query: under repeatable read its snapshot is taken after them.
@@ -404,6 +442,7 @@ export async function withBarrier<T>(
           failed: false,
           savepoints: 0,
           root: { tail: Promise.resolve() },
+          ended,
         };
         try {
           const result = await runWith([...outer, { span, frame: span.root }], work);
@@ -422,6 +461,6 @@ export async function withBarrier<T>(
         }
       },
       { isolationLevel: options.isolation ?? 'read committed' },
-    ),
-  );
+    );
+  }
 }

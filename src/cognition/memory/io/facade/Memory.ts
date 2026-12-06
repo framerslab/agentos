@@ -84,7 +84,7 @@ import {
 import { fillScopeIds } from '../../retrieval/store/migrations/v2-to-v3.js';
 import { ForgottenLedger, type SuppressionSubject } from '../../suppression/ForgottenLedger.js';
 import { writeBarrierFor } from '../../suppression/writeBarrier.js';
-import { heldBarrier, withBarrier } from '../../retrieval/store/barrierSpan.js';
+import { heldBarrier, onBarrierEnd, withBarrier } from '../../retrieval/store/barrierSpan.js';
 import { CONVERSATION_SCOPE, conversationScopeKey, parseConversationScopeKey } from '../../retrieval/store/conversationScopeKey.js';
 import { notFiledByMindCondition } from '../../retrieval/store/mindFiled.js';
 import { listSqlLearningUserIds } from '../../../learning/store/SqlLearningStore.js';
@@ -1100,7 +1100,10 @@ export class Memory {
         await this._insertTraceRow(this._brain, newRow);
       }
     } finally {
-      unstored?.();
+      // Inside a holder of a PostgreSQL store's write barrier the row is there for other connections only once the
+      // holder's transaction has committed: until then the trace still counts as not yet stored, so a compile that
+      // reads on another connection reads below it and moves no watermark past it.
+      if (unstored && !onBarrierEnd(this._brain.adapter, unstored)) unstored();
     }
     // A delete of the scope that read its traces before this one was stored, and removed the registry row meanwhile,
     // left the trace with no row: the row is written again, which a row already there leaves as it is.
