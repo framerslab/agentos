@@ -91,6 +91,8 @@ export class GmiTurnFolder {
   /** Every requested call in order, with its result once the TOOL_RESULT arrived. */
   private readonly calls: Array<{ call: ToolCallRequest; result?: ToolResultChunkPayload }> = [];
   private readonly overrides = new Map<number, string>();
+  /** The steps an output guard stopped: no result reports their text. */
+  private readonly withheld = new Set<number>();
   private readonly failed: GmiFailedAttempt[] = [];
   private readonly priorUsage = emptyUsage();
   private failure: GmiTurnError | undefined;
@@ -282,8 +284,21 @@ export class GmiTurnFolder {
     this.overrides.set(stepIndex, text);
   }
 
-  /** A step's text as the result reports it: a schema answer as its JSON string, else the hook's replacement, else the step's own text. */
+  /**
+   * Withholds a step an output guard stopped: its text (and a schema answer's JSON) is reported as empty from then
+   * on, so a result resolved after the stop (a stream's `text`) carries none of it. The step still counts toward the
+   * turn's usage.
+   */
+  withholdStep(stepIndex: number): void {
+    this.withheld.add(stepIndex);
+  }
+
+  /**
+   * A step's text as the result reports it: empty for a step an output guard stopped, else a schema answer as its
+   * JSON string, else the hook's replacement, else the step's own text.
+   */
   stepText(step: StepFinishedChunkPayload): string {
+    if (this.withheld.has(step.stepIndex)) return '';
     if (step.structuredOutput !== undefined) return JSON.stringify(step.structuredOutput);
     return this.overrides.get(step.stepIndex) ?? step.text;
   }
@@ -313,7 +328,8 @@ export class GmiTurnFolder {
    */
   replyText(): string {
     const last = this.steps.at(-1);
-    return last?.refused === true ? this.overrides.get(last.stepIndex) ?? last.text : this.text();
+    if (last?.refused === true) return this.withheld.has(last.stepIndex) ? '' : this.overrides.get(last.stepIndex) ?? last.text;
+    return this.text();
   }
 
   /** Each step's usage in this attempt, plus its billed provider failures. */

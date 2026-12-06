@@ -827,7 +827,10 @@ export async function* runGmiTurn(
             let delivered = text;
             try {
               if (text) {
-                const judged = await untilStopped(guards.judgeReply(text, step.structuredOutput === undefined, spent), turn.abortSignal);
+                // A schema answer (the step's structured output, or the JSON a schema turn asks for) is checked as
+                // written: a guard's rewrite of it stops the turn.
+                const schemaTurn = step.structuredOutput !== undefined || turn.responseSchema !== undefined || turn.schemaInstruction !== undefined;
+                const judged = await untilStopped(guards.judgeReply(text, !schemaTurn, spent), turn.abortSignal);
                 if (judged.kind === 'stopped') throw judged.error;
                 if (judged.text !== undefined) {
                   folder.overrideStepText(step.stepIndex, judged.text);
@@ -841,6 +844,8 @@ export async function* runGmiTurn(
               }
             } catch (error) {
               guardStopped = error instanceof GuardrailStopError;
+              // A stopped step's text reaches no result: not the stream's text, which resolves after the stop.
+              if (guardStopped) folder.withholdStep(step.stepIndex);
               throw error;
             }
             if (holdText) {

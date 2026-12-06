@@ -971,7 +971,7 @@ const live = session.stream(message, { guards });
   text, and the history keeps that text on a stream too; a replaced turn adds
   nothing; a reply an output guard stops is kept nowhere. A stream holds each
   step's text until its guards have judged it, and `output: 'stream'` is
-  refused there ([On the GMI runtime](../safety/GUARDRAILS_USAGE.md#on-the-gmi-runtime)).
+  refused there while the output stage runs ([On the GMI runtime](../safety/GUARDRAILS_USAGE.md#on-the-gmi-runtime)).
   The guardrails of the agent's extension packs judge every turn the same
   way, before the call's own `guards`.
 

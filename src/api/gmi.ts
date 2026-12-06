@@ -45,6 +45,7 @@ import { EXTENSION_KIND_GUARDRAIL, EXTENSION_KIND_TOOL } from '../extensions/typ
 import type { IGuardrailService } from '../safety/guardrails/IGuardrailService.js';
 import { activeGuardrailsOf, assertRequiredGuardrails, withRequiredPosture, type RequiredGuardrailSpec } from '../safety/guardrails/requiredGuardrails.js';
 import { createLogger } from '../core/logging/loggerFactory.js';
+import { GMIError, GMIErrorCode } from '../core/utils/errors.js';
 import { OPTIONS_REFUSED_ON_GMI, refusedOnGmi } from './runtime/unsupportedOptions.js';
 import { APPROVAL_GRANTED, askApprovalGate, composeReceivedGate, type ApprovalGateFn } from './runtime/approval-gate.js';
 import { runCitationVerification } from './runtime/citationVerification.js';
@@ -263,8 +264,9 @@ function hookTools(
     const names = turnOf().toolNames;
     return names ? tools.filter((tool) => names.has(tool.name)) : tools;
   };
-  // The place of the next call in its step, as the guards' tool-call stage numbers it.
-  const judged = { step: -1, next: 0 };
+  // The place of the next call in its step, as the guards' tool-call stage numbers it: counted from 0 in each step of
+  // each turn (a session's GMI serves many turns, and each turn's steps count from 0).
+  const judged: { turn: GmiTurnContext | undefined; step: number; next: number } = { turn: undefined, step: -1, next: 0 };
   const processToolCall: IToolOrchestrator['processToolCall'] = async (details) => {
     const turn = turnOf();
     const req = details.toolCallRequest;
@@ -275,7 +277,8 @@ function hookTools(
     // The tool-call stage of the turn's guards, before any hook and on the arguments the model sent: a refused call
     // is not run, and the refusal is its result. A call of a stopped turn is not judged: the orchestrator refuses it.
     if (turn.judgeToolCall && !signal?.aborted) {
-      if (judged.step !== step.index) {
+      if (judged.turn !== turn || judged.step !== step.index) {
+        judged.turn = turn;
         judged.step = step.index;
         judged.next = 0;
       }
@@ -422,7 +425,7 @@ interface Shared {
 
 /** What the agent's extension packs gave it, once loaded. */
 interface LoadedExtensions {
-  /** The manager the packs were loaded with: its tool registry is the tool executor's. */
+  /** The manager the packs were loaded with, which keeps them active for the life of the agent. */
   manager: ExtensionManager;
   /** The tools the packs registered. */
   tools: ITool[];
@@ -433,14 +436,23 @@ interface LoadedExtensions {
 /**
  * The guards an agent's `guardrails` option names, as the full runtime's `requiredGuardrails` writes them: each id
  * with the stages its lists name. A plain list is the output list, as `agency()` reads it.
+ *
+ * @throws {GMIError} `CONFIGURATION_ERROR` for an entry that is not a non-empty string: it names no guard, so the
+ *   requirement it stands for could never be met.
  */
 function requiredGuardsOf(guardrails: AgentOptions['guardrails']): RequiredGuardrailSpec[] {
   if (!guardrails) return [];
   const lists: { input?: string[]; output?: string[] } = Array.isArray(guardrails) ? { output: guardrails } : guardrails;
   const stages = new Map<string, Set<'input' | 'output'>>();
   for (const stage of ['input', 'output'] as const) {
-    for (const id of lists[stage] ?? []) {
-      if (typeof id !== 'string' || !id.trim()) continue;
+    for (const [position, id] of (lists[stage] ?? []).entries()) {
+      if (typeof id !== 'string' || !id.trim()) {
+        throw new GMIError(
+          `gmi(): guardrails.${stage}[${position}] names no guard: each entry is the id of a guardrail an extension pack registers.`,
+          GMIErrorCode.CONFIGURATION_ERROR,
+          { option: 'guardrails', stage, position },
+        );
+      }
       const named = stages.get(id) ?? new Set<'input' | 'output'>();
       named.add(stage);
       stages.set(id, named);
@@ -911,7 +923,7 @@ export function gmi(opts: GmiOptions): GmiHandle {
     : undefined;
   /** The agent's guards, for each turn: the guardrails its packs registered. */
   const guardServices = extensions ? async (): Promise<readonly IGuardrailService[]> => (await extensions.get()).guards : undefined;
-  /** The tools the agent's packs registered, once loaded: they are in the orchestrator through the manager's registry. */
+  /** The tools of the agent's packs it offers, once loaded: each build's orchestrator registers them beside the agent's own. */
   const packTools = new Set<ITool>();
   // Put first in the system prompt of every call that offers tools, as generateText puts it. Read again once the
   // packs' tools have joined the agent's.
@@ -949,12 +961,12 @@ export function gmi(opts: GmiOptions): GmiHandle {
     await orchestrator.initialize(
       { orchestratorId: `gmi-tools-${persona.id}`, defaultToolCallTimeoutMs: 30_000, maxConcurrentToolCalls: 10, logToolCalls: false, globalDisabledTools: [] },
       permissions,
-      // With packs, the executor runs on the extension manager's tool registry, as the full runtime's does: the packs'
-      // tools are in it already, and the agent's own are registered beside them.
-      loaded
-        ? new ToolExecutor(undefined, undefined, loaded.manager.getRegistry<ITool>(EXTENSION_KIND_TOOL), { builtInTools: false })
-        : toolExecutorWithoutBuiltIns(),
-      tools.filter((tool) => !packTools.has(tool)),
+      // Each build's executor has a registry of its own, holding exactly the tools the model is offered, each under its
+      // name: the agent's own and the packs' it kept. A pack tool that shares a name with one of the agent's is in
+      // neither list, whatever priority its pack gives it, and a build that fails leaves nothing behind in the packs'
+      // registry for the next one.
+      toolExecutorWithoutBuiltIns(),
+      tools,
     );
     return { persona, lightPersona, promptEngine, utilityAI, tools: orchestrator };
   });

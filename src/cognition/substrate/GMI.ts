@@ -2383,15 +2383,19 @@ export class GMI implements IGMI {
       }
       let structuredAttempts = 0;
       let structuredResult: StructuredReplyOutput | undefined;
+      // The context the turn's one retrieval returned: every model call of the turn sends it, the call after a tool
+      // round or a repair as the first call did, since the system prompt is built again for each call.
+      let turnRetrievedContext = "";
       main_processing_loop: while (safetyBreak < maxToolLoopIterations || schemaRepairPrompt !== undefined) {
         safetyBreak++;
-        let augmentedContextFromRAG = "";
+        let augmentedContextFromRAG = turnRetrievedContext;
         const injectedLongTermMemoryContext =
           typeof turnInput.metadata?.longTermMemoryContext === 'string'
             ? turnInput.metadata.longTermMemoryContext.trim()
             : "";
         // Retrieval and memory recall run for a user turn's first model call only. A later call (after a tool round
-        // or a repair) recalls nothing: it sends the block of the turn's one recall again, sized for its own request.
+        // or a repair) retrieves and recalls nothing: it sends the turn's one retrieval and the block of its one recall
+        // again, sized for its own request.
         const isUserInitiatedTurn = currentUserMessage !== undefined && turnMessages.length === 0;
         // A model call of the turn after its first: the turn has added messages after its own user message.
         const isLaterCall = turnMessages.length > 0;
@@ -2413,6 +2417,7 @@ export class GMI implements IGMI {
             };
             const ragResult = await this.retrievalAugmentor.retrieveContext(currentQueryForRag, retrievalOptions);
             augmentedContextFromRAG = ragResult.augmentedContext;
+            turnRetrievedContext = augmentedContextFromRAG ?? "";
             lastRagSources = ragResult.retrievedChunks;
             if (ownsState()) this.turnRagSources = ragResult.retrievedChunks;
             this.addTraceEntry(ReasoningEntryType.RAG_QUERY_RESULT, 'RAG context retrieved.', {

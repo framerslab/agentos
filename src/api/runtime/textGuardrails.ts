@@ -692,7 +692,9 @@ export function beginTurnGuards(sets: ReadonlyArray<NonNullable<GenerateTextOpti
     },
     async judgeReply(text, rewritable, usage) {
       let current = text;
-      let changed = false;
+      // What the sets did to the reply: a replacement outranks a rewrite, so the report never calls a reply another
+      // set replaced merely sanitized.
+      let changed: 'sanitized' | 'replaced' | undefined;
       for (const run of runs) {
         if (!run.judgesOutput) continue;
         const judged = await run.judgeReply(current);
@@ -703,10 +705,12 @@ export function beginTurnGuards(sets: ReadonlyArray<NonNullable<GenerateTextOpti
         if (judged.end.kind === 'replaced' || judged.end.kind === 'sanitized') {
           if (!rewritable) return { kind: 'stopped', error: run.refuseRewrite(usage) };
           current = judged.text;
-          changed = true;
+          if (changed !== 'replaced') changed = judged.end.kind;
         }
       }
-      if (changed && last.report.result === 'passed') last.report.result = 'sanitized';
+      if (changed && (last.report.result === 'passed' || (changed === 'replaced' && last.report.result === 'sanitized'))) {
+        last.report.result = changed;
+      }
       return { kind: 'pass', ...(changed ? { text: current } : {}) };
     },
   };
