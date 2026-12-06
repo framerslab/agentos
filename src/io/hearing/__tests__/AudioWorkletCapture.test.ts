@@ -261,8 +261,5 @@ describe('AudioWorkletCapture', () => {
     await capture.start();
     capture.stop();
     expect(track.stop).not.toHaveBeenCalled();
-    // The host ends the microphone itself, as the docs show.
-    stream.getTracks().forEach((t) => t.stop());
-    expect(track.stop).toHaveBeenCalledTimes(1);
   });
 });

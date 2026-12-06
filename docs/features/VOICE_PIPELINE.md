@@ -274,7 +274,7 @@ Without a call profile, the orchestrator feeds the detectors the STT session's `
 | `SilenceDetector` | `minSilenceTimeToConsiderAfterSpeech` | `500` | silence counts from the moment speech ends |
 | `SilenceDetector` | `silenceCheckIntervalMs` | `250` | silence is checked on every timer tick |
 
-`SilenceDetector` keeps its three thresholds in order: a pause at or past the utterance end is lowered to 500 ms under it (at least 500 ms, never above the utterance end), and a wait after speech at or past the pause to 200 ms under the pause (at least 100 ms, never above the pause). Settings of 0 already hold that order and are kept.
+`SilenceDetector` keeps its three thresholds in order: a pause at or past the utterance end is lowered to `max(min(500, utteranceEnd), utteranceEnd - 500)`, and a wait after speech at or past the pause to `max(min(100, pause), pause - 200)`. So an utterance end of 1200 ms gives a pause of 700 ms, and one of 200 ms gives a pause of 200 ms (the floor of 500 ms never lifts the pause above the utterance end). Settings of 0 already hold that order and are kept.
 
 Each `AdaptiveVAD` result carries `confidence`, from 0.5 to 1: 0.5 when the energy that decided the frame sits on the threshold it was compared with, rising linearly to 1 as it moves a full threshold's width away. While speech is in progress the smoothed energy is compared with the silence threshold; otherwise the lower of the frame's and the smoothed energy is compared with the speech threshold. `BuiltInAdaptiveVadProvider` reports the same value as its decision's `confidence`.
 

@@ -104,9 +104,9 @@ export class SilenceDetector extends EventEmitter {
       silenceCheckIntervalMs: config.silenceCheckIntervalMs ?? 250,
     };
 
-    // A setting that contradicts the order of the one above it is lowered: to 500 ms under the utterance end (at least
-    // 500 ms) for the pause, and to 200 ms under the pause (at least 100 ms) for the wait after speech, never above the
-    // setting it must stay under. Equal values of 0 already hold that order and are kept.
+    // A setting that contradicts the order of the one above it is lowered: the pause to 500 ms under the utterance end,
+    // the wait after speech to 200 ms under the pause. The floors (500 ms and 100 ms) never lift a setting above the one it
+    // must stay under: an utterance end of 200 ms gives a pause of 200 ms. Equal values of 0 already hold that order.
     const pause = Math.max(Math.min(500, this.config.utteranceEndThresholdMs), this.config.utteranceEndThresholdMs - 500);
     if (this.config.significantPauseThresholdMs >= this.config.utteranceEndThresholdMs && pause !== this.config.significantPauseThresholdMs) {
       console.warn("SilenceDetectorConfig: significantPauseThresholdMs should be less than utteranceEndThresholdMs. Adjusting.");
