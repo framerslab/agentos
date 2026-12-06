@@ -2,19 +2,34 @@
  * Scripted model providers for the README claims test (scripts/readme-claims.test.mjs),
  * loaded with `node --import` before a README snippet runs.
  *
- * It replaces `globalThis.fetch`. The OpenAI (`/chat/completions`, `/embeddings`),
- * Anthropic (`/v1/messages`) and Gemini (`:generateContent`, `:streamGenerateContent`,
- * `:embedContent`, `:batchEmbedContents`) request formats, and model listings, are
- * answered here with a fixed reply, whole or as a server-sent event stream. Every other
- * request is refused with an error, so a snippet reaches no network.
+ * It replaces `globalThis.fetch` and the `request` and `get` functions of `node:http` and
+ * `node:https`. Requests to each provider's own API origin in the OpenAI
+ * (`https://api.openai.com`: `/chat/completions`, `/embeddings`), Anthropic
+ * (`https://api.anthropic.com`: `/v1/messages`) and Gemini
+ * (`https://generativelanguage.googleapis.com`: `:generateContent`,
+ * `:streamGenerateContent`, `:embedContent`, `:batchEmbedContents`) formats, and model
+ * listings on those origins, are answered through `fetch` with a fixed reply, whole or as a
+ * server-sent event stream. Every other request reaches no network:
+ * - one to a loopback host (`localhost`, `127.0.0.1`, `::1`) fails as a connection refused
+ *   (`ECONNREFUSED`), as on a machine where no local service (Ollama) is listening, and is
+ *   logged as `unreachable`;
+ * - any other fails with an error and is logged as `refused`, the scripted paths sent to
+ *   another origin included.
+ * Clients that open sockets without `fetch` or `node:http(s)` (`net`, `tls`, the `undici`
+ * package's own `request`) are not covered.
  *
  * Environment:
  * - `READMECLAIMS_REPLY`: the text every model call answers with.
  * - `READMECLAIMS_LOG`: a file each request is appended to as one JSON line
- *   (`{ host, method, path, kind, model, stream }`; `kind` is `refused` for a request
- *   this file does not answer). The request body and headers are not written.
+ *   (`{ host, method, path, kind, model, stream, transport }`; `kind` is `refused` or
+ *   `unreachable` for a request this file does not answer). The request body and headers
+ *   are not written.
  */
 import { appendFileSync } from 'node:fs';
+import http from 'node:http';
+import https from 'node:https';
+import net from 'node:net';
+import { syncBuiltinESMExports } from 'node:module';
 
 const REPLY = process.env.READMECLAIMS_REPLY ?? 'Scripted reply from the README claims test.';
 const LOG = process.env.READMECLAIMS_LOG;
@@ -129,16 +144,40 @@ function modelListing() {
   });
 }
 
-function kindOf(method, path) {
-  if (method === 'POST' && path.endsWith('/chat/completions')) return 'openai.chat';
-  if (method === 'POST' && path.endsWith('/embeddings')) return 'openai.embeddings';
-  if (method === 'POST' && path.endsWith('/v1/messages')) return 'anthropic.messages';
-  if (method === 'POST' && path.endsWith('/v1/messages/count_tokens')) return 'anthropic.count_tokens';
-  if (method === 'POST' && path.endsWith(':streamGenerateContent')) return 'gemini.stream';
-  if (method === 'POST' && path.endsWith(':generateContent')) return 'gemini.generate';
-  if (method === 'POST' && (path.endsWith(':embedContent') || path.endsWith(':batchEmbedContents'))) return 'gemini.embed';
-  if (method === 'GET' && /\/models\/?$/.test(path)) return 'models';
+/** Each scripted provider's own API origin. */
+const ORIGINS = {
+  openai: 'https://api.openai.com',
+  anthropic: 'https://api.anthropic.com',
+  gemini: 'https://generativelanguage.googleapis.com',
+};
+
+/** The scripted answer a request gets, by its origin, method and path; undefined for any other request. */
+function kindOf(origin, method, path) {
+  if (origin === ORIGINS.openai) {
+    if (method === 'POST' && path.endsWith('/chat/completions')) return 'openai.chat';
+    if (method === 'POST' && path.endsWith('/embeddings')) return 'openai.embeddings';
+  }
+  if (origin === ORIGINS.anthropic) {
+    if (method === 'POST' && path.endsWith('/v1/messages')) return 'anthropic.messages';
+    if (method === 'POST' && path.endsWith('/v1/messages/count_tokens')) return 'anthropic.count_tokens';
+  }
+  if (origin === ORIGINS.gemini) {
+    if (method === 'POST' && path.endsWith(':streamGenerateContent')) return 'gemini.stream';
+    if (method === 'POST' && path.endsWith(':generateContent')) return 'gemini.generate';
+    if (method === 'POST' && (path.endsWith(':embedContent') || path.endsWith(':batchEmbedContents'))) return 'gemini.embed';
+  }
+  if (Object.values(ORIGINS).includes(origin) && method === 'GET' && /\/models\/?$/.test(path)) return 'models';
   return undefined;
+}
+
+/** Whether `hostname` is this machine. */
+function isLoopback(hostname) {
+  const host = String(hostname).replace(/^\[|\]$/g, '').toLowerCase();
+  return host === 'localhost' || host === '::1' || host.startsWith('127.') || host.endsWith('.localhost');
+}
+
+function connectionRefused(host) {
+  return Object.assign(new Error(`connect ECONNREFUSED ${host}`), { code: 'ECONNREFUSED', errno: -111, syscall: 'connect' });
 }
 
 globalThis.fetch = async function scriptedFetch(input, init = {}) {
@@ -154,15 +193,18 @@ globalThis.fetch = async function scriptedFetch(input, init = {}) {
       body = {};
     }
   }
-  const kind = kindOf(method, url.pathname);
+  const kind = kindOf(url.origin, method, url.pathname);
+  const loopback = !kind && isLoopback(url.hostname);
   record({
     host: url.host,
     method,
     path: url.pathname,
-    kind: kind ?? 'refused',
+    kind: kind ?? (loopback ? 'unreachable' : 'refused'),
     ...(typeof body.model === 'string' ? { model: body.model } : {}),
     stream: body.stream === true || kind === 'gemini.stream',
+    transport: 'fetch',
   });
+  if (loopback) throw new TypeError('fetch failed', { cause: connectionRefused(url.host) });
   switch (kind) {
     case 'openai.chat':
       return openAiChat(body);
@@ -184,3 +226,57 @@ globalThis.fetch = async function scriptedFetch(input, init = {}) {
       throw new TypeError(`The README claims test refuses this request (no network): ${method} ${url.origin}${url.pathname}`);
   }
 };
+
+/**
+ * `request` for `node:http` or `node:https`: the request fails as a refused connection, never
+ * opening a socket. The failure is emitted on the request after its socket listeners are
+ * attached, as a real refused connection is.
+ */
+function requestThatFails(protocol) {
+  return function request(...args) {
+    let url;
+    let options = {};
+    let callback;
+    for (const arg of args) {
+      if (typeof arg === 'string' || arg instanceof URL) url = new URL(String(arg));
+      else if (typeof arg === 'function') callback = arg;
+      else if (arg && typeof arg === 'object') options = arg;
+    }
+    const hostname = url ? url.hostname : String(options.hostname ?? options.host ?? 'localhost');
+    const port = url ? url.port : options.port;
+    const path = url ? `${url.pathname}${url.search}` : String(options.path ?? '/');
+    const method = String(options.method ?? 'GET').toUpperCase();
+    const host = port ? `${hostname}:${port}` : hostname;
+    const loopback = isLoopback(hostname);
+    record({ host, method, path: path.split('?')[0], kind: loopback ? 'unreachable' : 'refused', stream: false, transport: protocol });
+    const failure = loopback
+      ? connectionRefused(host)
+      : Object.assign(new Error(`The README claims test refuses this request (no network): ${method} ${protocol}//${host}${path.split('?')[0]}`), { code: 'ECONNREFUSED' });
+    return new http.ClientRequest(
+      {
+        host: hostname,
+        ...(port ? { port: Number(port) } : {}),
+        path,
+        method,
+        ...(options.headers ? { headers: options.headers } : {}),
+        createConnection() {
+          const socket = new net.Socket();
+          setImmediate(() => socket.destroy(failure));
+          return socket;
+        },
+      },
+      callback,
+    );
+  };
+}
+
+for (const [module, protocol] of [[http, 'http:'], [https, 'https:']]) {
+  const request = requestThatFails(protocol);
+  module.request = request;
+  module.get = function get(...args) {
+    const req = request(...args);
+    req.end();
+    return req;
+  };
+}
+syncBuiltinESMExports();

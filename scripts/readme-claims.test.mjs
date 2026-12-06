@@ -1,8 +1,9 @@
 /**
  * The README's code, run as the README says to run it, against the built package.
  *
- * Every fenced `js`, `mjs`, `ts` or `typescript` block in README.md that imports
- * `@framers/agentos` runs as its own program (`node`, with tsx for TypeScript), from a
+ * Every fenced (```` ``` ```` or `~~~`) `js`, `mjs`, `javascript`, `ts` or `typescript`
+ * block in README.md that imports `@framers/agentos` or one of its subpaths (`import ... from`,
+ * a side-effect `import '...'`, or `await import('...')`) runs as its own program (`node`, with tsx for TypeScript), from a
  * folder inside this repository, so the package name resolves to `dist/` through the
  * package's `exports` map as it does for an installed package. Before it runs:
  *
@@ -12,12 +13,15 @@
  * - `HOME` is an empty folder, and a soul path the block names (`soul: '~/...'`) is a
  *   workspace holding a `SOUL.md`;
  * - scripts/fixtures/readme-claims-provider.mjs answers the OpenAI, Anthropic and Gemini
- *   APIs with a fixed reply and refuses every other request, so nothing reaches the
- *   network and no real key is used.
+ *   APIs at their own origins with a fixed reply, answers a loopback request as nothing
+ *   listening (a local Ollama the block does not ask for), and refuses every other request,
+ *   so nothing reaches the network and no real key is used.
  *
- * Each block must exit 0, send no refused request, print the reply when it prints, and,
- * when it calls a model, call the providers it names. A README line whose code stops
- * working fails the build.
+ * Each block must exit 0 and send no refused request. Each statement that prints a model
+ * result (an argument naming `.text` or `textDelta`) adds one copy of the reply the output
+ * must hold, and each top-level `const x = await ....send(...)` or `.generate(...)` result
+ * must carry the reply in its `text`. When the block calls a model, it must call the
+ * providers it names. A README line whose code stops working fails the build.
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -39,25 +43,34 @@ const PROVIDERS = {
 };
 const KEY_VALUES = Object.fromEntries(Object.values(PROVIDERS).map((p) => [p.key, p.value]));
 
-/** README.md's fenced code blocks, each with its language, its text and the README text before it. */
+/**
+ * README.md's fenced code blocks, each with its language (the info string's first word),
+ * its text and the README text before it. A fence opens with three or more backticks or
+ * tildes, indented up to three spaces, and closes on a line of the same character, at least
+ * as long, with nothing after it but spaces (CommonMark's fenced code blocks).
+ */
 function readmeBlocks() {
   const lines = readFileSync(path.join(root, 'README.md'), 'utf8').split('\n');
   const blocks = [];
   let proseStart = 0;
   for (let i = 0; i < lines.length; i += 1) {
-    const open = lines[i].match(/^```(\w*)\s*$/);
-    if (!open) continue;
+    const open = lines[i].match(/^ {0,3}(`{3,}|~{3,})\s*([^\s`]*)?.*$/);
+    if (!open || (open[1][0] === '`' && lines[i].slice(lines[i].indexOf(open[1]) + open[1].length).includes('`'))) continue;
+    const fence = open[1];
+    const closing = new RegExp(`^ {0,3}${fence[0] === '`' ? '`' : '~'}{${fence.length},}\\s*$`);
     const start = i;
     const body = [];
-    for (i += 1; i < lines.length && !lines[i].startsWith('```'); i += 1) body.push(lines[i]);
-    blocks.push({ line: start + 1, lang: open[1], code: body.join('\n'), before: lines.slice(proseStart, start).join('\n') });
+    for (i += 1; i < lines.length && !closing.test(lines[i]); i += 1) body.push(lines[i]);
+    blocks.push({ line: start + 1, lang: (open[2] ?? '').toLowerCase(), code: body.join('\n'), before: lines.slice(proseStart, start).join('\n') });
     proseStart = i + 1;
   }
   return blocks;
 }
 
+const PACKAGE_SPECIFIER = `['"]${PACKAGE_NAME.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')}(?:/[^'"]*)?['"]`;
+/** Whether code imports the package or a subpath: `import ... from`, a side-effect import, or `import()`. */
 const importsPackage = (code) =>
-  new RegExp(`from\\s+['"]${PACKAGE_NAME.replace('/', '\\/')}['"]`).test(code);
+  new RegExp(`\\bfrom\\s+${PACKAGE_SPECIFIER}|^\\s*import\\s+${PACKAGE_SPECIFIER}|\\bimport\\s*\\(\\s*${PACKAGE_SPECIFIER}\\s*\\)`, 'm').test(code);
 
 const programs = readmeBlocks().filter((b) => ['js', 'mjs', 'javascript', 'ts', 'typescript'].includes(b.lang) && importsPackage(b.code));
 
@@ -109,7 +122,27 @@ function makeSouls(code, home) {
 }
 
 const callsModel = (code) => /\.(send|generate|stream|processRequest)\(/.test(code);
-const prints = (code) => /console\.log\(|process\.stdout\.write\(/.test(code);
+
+/** How many statements print a model result: `console.log(...)` or `process.stdout.write(...)` whose argument names `.text` or `textDelta`. */
+function modelPrints(code) {
+  let count = 0;
+  for (const m of code.matchAll(/(?:console\.log|process\.stdout\.write)\(([^;\n]*)\)/g)) {
+    if (/\.text\b|textDelta/.test(m[1])) count += 1;
+  }
+  return count;
+}
+
+/** The top-level results a block assigns from a model call: `const <name> = await <chain>.send(` or `.generate(`. */
+function modelResults(code) {
+  return [...code.matchAll(/^const\s+([A-Za-z_$][\w$]*)\s*=\s*await\s+[^;\n]*?\.(?:send|generate)\(/gm)].map((m) => m[1]);
+}
+
+/** Code appended to a block: writes each assigned result's text to stderr on one marked line. */
+function resultProbe(names) {
+  return names
+    .map((name) => `process.stderr.write('\\n[readme-claims] ${name}=' + JSON.stringify(${name}?.text ?? null) + '\\n');`)
+    .join('\n');
+}
 
 test('README.md has code that imports the package', () => {
   assert.ok(programs.length > 0, `README.md has no js or ts block that imports ${PACKAGE_NAME}`);
@@ -128,7 +161,8 @@ for (const block of programs) {
       mkdirSync(home);
       makeSouls(block.code, home);
       const file = path.join(dir, typescript ? 'snippet.mts' : 'snippet.mjs');
-      writeFileSync(file, `${block.code}\n`);
+      const results = modelResults(block.code);
+      writeFileSync(file, `${block.code}\n${resultProbe(results)}\n`);
       const log = path.join(dir, 'requests.jsonl');
       const { env, providers } = environmentFor(block, home);
       env.READMECLAIMS_LOG = log;
@@ -144,12 +178,19 @@ for (const block of programs) {
       assert.equal(result.status, 0, report);
       const refused = requests.filter((r) => r.kind === 'refused');
       assert.deepEqual(refused, [], `the block sent requests the scripted providers do not answer:\n${report}`);
-      if (prints(block.code)) assert.ok(result.stdout.includes(REPLY), `the block printed no model reply:\n${report}`);
+      const printed = result.stdout.split(REPLY).length - 1;
+      assert.ok(printed >= modelPrints(block.code), `the block has ${modelPrints(block.code)} statements that print a model result, and its output holds the reply ${printed} times:\n${report}`);
+      for (const name of results) {
+        const line = result.stderr.split('\n').find((l) => l.startsWith(`[readme-claims] ${name}=`));
+        assert.ok(line, `the block's result \`${name}\` was not reached:\n${report}`);
+        const text = JSON.parse(line.slice(`[readme-claims] ${name}=`.length));
+        assert.ok(typeof text === 'string' && text.includes(REPLY), `the block's result \`${name}\` has the text ${JSON.stringify(text)}, not the model's reply:\n${report}`);
+      }
       if (callsModel(block.code)) {
         for (const id of providers) {
           assert.ok(requests.some((r) => PROVIDERS[id].kinds.test(r.kind)), `the block named ${id} and called no ${id} model:\n${report}`);
         }
-        assert.ok(requests.some((r) => r.kind !== 'refused' && r.kind !== 'models'), `the block called no model:\n${report}`);
+        assert.ok(requests.some((r) => !['refused', 'unreachable', 'models'].includes(r.kind)), `the block called no model:\n${report}`);
       }
     } finally {
       rmSync(dir, { recursive: true, force: true });

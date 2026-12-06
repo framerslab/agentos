@@ -282,7 +282,8 @@ jobs:
         run: node examples/transcript-files.mjs
 
       # Every README.md code block that imports the package runs as its own program against the build,
-      # with scripted OpenAI, Anthropic and Gemini answers and every other request refused
+      # with scripted OpenAI, Anthropic and Gemini answers at their own origins, loopback requests failing as
+      # a refused connection and every other fetch or http(s) request refused
       # (scripts/fixtures/readme-claims-provider.mjs): no network and no real key.
       - name: The README's code runs against the built package
         timeout-minutes: 15
