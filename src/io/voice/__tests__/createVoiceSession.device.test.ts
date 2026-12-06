@@ -31,7 +31,7 @@ function providers() {
     registerVoiceProvider({ id: 'device-tts', kind: 'tts', local: true, load: async () => ({}), create: () => ({ providerId: 'device-tts', startSession: async () => tts }) }),
   ];
   const agent = { sendText: vi.fn(async function* () { yield 'reply'; }) };
-  return { stt, said, agent, unregister: () => off.forEach((undo) => undo()) };
+  return { stt, tts, said, agent, unregister: () => off.forEach((undo) => undo()) };
 }
 
 describe('createVoiceSession on the device', () => {
@@ -285,6 +285,34 @@ describe('createVoiceSession on the device', () => {
         f.speak(new Int16Array(320).fill(1_000));
         await vi.waitFor(() => expect(p.stt.pushAudio).toHaveBeenCalledTimes(2));
         expect(wake.detect).toHaveBeenCalledOnce();
+      } finally { await session.close(); }
+    } finally { p.unregister(); }
+  });
+
+  it('waits for the word again after a synthesis failure cuts a reply nobody spoke over', async () => {
+    const p = providers(); const f = fakeBackend();
+    let heard = 0;
+    const wake = { id: 'fake-wake', detect: vi.fn(async () => (++heard === 1 ? { keyword: 'hey agent' } : null)) };
+    try {
+      const session = await createVoiceSession({ agent: p.agent, stt: ['device-stt'], tts: ['device-tts'], transport: { kind: 'device', backend: f.backend, wake }, turnHandling: { turnDetection: 'manual' } });
+      try {
+        const actions: string[] = [];
+        session.on('barge_in', ({ action }) => actions.push(action));
+        session.on('session_error', () => {});
+        f.speak(new Int16Array(320).fill(1_000));
+        await vi.waitFor(() => expect(wake.detect).toHaveBeenCalledOnce());
+        const release = f.holdDrain();
+        const prompt = session.say('a long answer').catch(() => {});
+        await vi.waitFor(() => expect(session.state).toBe('speaking'), { timeout: 5_000 });
+        // The synthesis provider fails partway: the reply is cancelled with no speech over it.
+        p.tts.emit('warning', Object.assign(new Error('synthesis stopped'), { name: 'PartialSynthesisError' }));
+        await vi.waitFor(() => expect(actions).toEqual(['cancel']), { timeout: 5_000 });
+        await vi.waitFor(() => expect(session.state).toBe('listening'), { timeout: 5_000 });
+        release();
+        await prompt;
+        f.speak(new Int16Array(320).fill(1_000));
+        await vi.waitFor(() => expect(wake.detect).toHaveBeenCalledTimes(2));
+        expect(p.stt.pushAudio).not.toHaveBeenCalled();
       } finally { await session.close(); }
     } finally { p.unregister(); }
   });

@@ -62,8 +62,9 @@ export interface LiveKitDevice {
   /** The connected room, for a program that reads its participants or events. */
   readonly room: LiveKitDeviceRoomLike;
   /**
-   * Stops the microphone and the speaker, frees the devices, closes the published track and leaves the room. The room
-   * disconnecting (the server removed the participant, or the connection was lost) runs the same teardown.
+   * Stops the microphone and the speaker, frees the devices (once a microphone still starting has started), closes the
+   * published track and then its source, and leaves the room. The room disconnecting (the server removed the
+   * participant, or the connection was lost) runs the same teardown.
    */
   close(): Promise<void>;
 }
@@ -88,6 +89,8 @@ export async function connectLiveKitDevice(options: ConnectLiveKitDeviceOptions)
   let closed = false;
   /** Why the device closed on its own, for a join it ends. */
   let ended: string | undefined;
+  /** The microphone's start while it is in flight: the teardown frees the devices once it has settled, so a late start is freed. */
+  let starting: Promise<unknown> | undefined;
   let closing: Promise<void> | undefined;
   /**
    * The one track playing: one speaker takes one stream, so a newer track of the agent's replaces it. `done` settles once
@@ -143,6 +146,8 @@ export async function connectLiveKitDevice(options: ConnectLiveKitDeviceOptions)
       const current = playing;
       playing = undefined;
       await current?.reader.cancel().catch(() => {});
+      // A backend need not cancel a start in flight on release(): the release waits for it, so the devices it opens are freed.
+      await starting?.catch(() => {});
       await backend.release().catch(() => {});
       // The track lets go of its native resources first; the source it was made on is closed after it.
       await track?.close(false).catch(() => {});
@@ -179,7 +184,7 @@ export async function connectLiveKitDevice(options: ConnectLiveKitDeviceOptions)
     joining();
     // Frames are captured one after another, in the order the microphone gave them.
     let capturing: Promise<void> = Promise.resolve();
-    await backend.startCapture((pcm) => {
+    starting = backend.startCapture((pcm) => {
       if (closed) return;
       // rtc-node takes a frame whose samples own their whole buffer.
       const data = pcm.byteOffset === 0 && pcm.buffer.byteLength === pcm.byteLength ? pcm : pcm.slice();
@@ -193,6 +198,7 @@ export async function connectLiveKitDevice(options: ConnectLiveKitDeviceOptions)
       // The microphone is lost: the host is told and the device leaves the room.
       onError: (error) => end('the microphone failed', error),
     });
+    await starting;
     // A microphone lost or a room gone while capture started has begun the teardown: the join fails.
     joining();
     room.on(rtc.RoomEvent.TrackSubscribed, onTrack);

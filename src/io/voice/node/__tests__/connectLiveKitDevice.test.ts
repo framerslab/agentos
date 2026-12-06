@@ -176,6 +176,25 @@ describe('connectLiveKitDevice', () => {
     expect(f.backend.release).toHaveBeenCalledOnce();
   });
 
+  it('frees a microphone whose start finishes after the room disconnected during the join', async () => {
+    const r = rtcWithRoom(); const f = fakeBackend();
+    const order: string[] = [];
+    let finishStart!: () => void;
+    // A backend whose release() does not cancel a start in flight: the start opens the microphone after the release.
+    f.backend.startCapture.mockImplementationOnce(async () => { await new Promise<void>((resolve) => { finishStart = resolve; }); order.push('started'); });
+    f.backend.release.mockImplementation(async () => { order.push('released'); });
+    const join = connectLiveKitDevice({ url: 'wss://livekit.example.test', token: 'not-a-real-token', backend: f.backend, importer: r.importer });
+    await vi.waitFor(() => expect(f.backend.startCapture).toHaveBeenCalledOnce());
+    r.rooms[0]!.emit('disconnected');
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    // The teardown waits for the start before it frees the devices.
+    expect(order).toEqual([]);
+    finishStart();
+    await expect(join).rejects.toThrow('connectLiveKitDevice: the room disconnected while the device joined');
+    expect(order).toEqual(['started', 'released']);
+    expect(r.rooms[0]!.disconnect).toHaveBeenCalledOnce();
+  });
+
   it('fails the join without starting capture when the room disconnects while the microphone is published', async () => {
     const r = rtcWithRoom(false, false, 'disconnect'); const f = fakeBackend();
     await expect(connectLiveKitDevice({ url: 'wss://livekit.example.test', token: 'not-a-real-token', backend: f.backend, importer: r.importer }))
