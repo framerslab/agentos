@@ -132,12 +132,42 @@ describe('default gmi executor: the provider a bare model resolves to owns the r
     expect(options).toMatchObject({ provider: 'openai', apiKey: 'sk-openai-runtime' });
   });
 
+  it('a model-only assignment whose prefix names another provider calls it without the runtime key or base URL', async () => {
+    const options = await callOptions(
+      { model: 'openai:gpt-4o', apiKey: 'sk-openai-runtime', baseUrl: 'https://openai-proxy.example' },
+      { model: 'anthropic:claude-node-model' },
+    );
+    expect(options.model).toBe('anthropic:claude-node-model');
+    expect(options).not.toHaveProperty('apiKey');
+    expect(options).not.toHaveProperty('baseUrl');
+  });
+
+  it("a model-only assignment that stays on the runtime's provider keeps the runtime key and base URL", async () => {
+    const options = await callOptions(openaiRuntime, { model: 'gpt-4o-mini' });
+    expect(options).toMatchObject({
+      provider: 'openai',
+      model: 'gpt-4o-mini',
+      apiKey: 'sk-openai-runtime',
+      baseUrl: 'https://openai-proxy.example',
+    });
+  });
+
   it('a runtime whose provider resolves to nothing never hands its credentials to an assigned provider', async () => {
     setProviderPriority([]);
     const options = await callOptions(bareRuntime, { providerId: 'openai' });
     expect(options.provider).toBe('openai');
     expect(options).not.toHaveProperty('apiKey');
     expect(options).not.toHaveProperty('baseUrl');
+  });
+});
+
+describe('default gmi executor: no provider configured', () => {
+  it('a setDefaultProvider() default naming only a model keeps the placeholder: generateText() reads no model without a provider', async () => {
+    setProviderPriority([]);
+    setDefaultProvider({ model: 'gpt-4o-mini' });
+    const result = await createDefaultNodeExecutor().execute(gmiNodeWith(), state);
+    expect(result).toMatchObject({ success: true, output: 'gmi-placeholder' });
+    expect(mockGenerateText).not.toHaveBeenCalled();
   });
 });
 

@@ -20,8 +20,9 @@
  *   output lists the tool results and errors under a header naming the case
  *   (the same text a host `loopController` path gives).
  *   With no provider configured (none of those, no `setDefaultProvider()`
- *   default and no provider key in the environment) the node does not call a
- *   model: it logs a warning and succeeds with the output `'gmi-placeholder'`.
+ *   default naming a provider and no provider key in the environment) the node
+ *   does not call a model: it logs a warning and succeeds with the output
+ *   `'gmi-placeholder'`. A `model` whose provider cannot be resolved fails the node.
  * - A `tool` node runs the tool of that name from `tools` with the node's `args`,
  *   checked against the tool's `inputSchema` first (the library's `ToolExecutor`
  *   runs it). A name that is not in `tools` fails the node with an error naming
@@ -42,7 +43,8 @@
  * stay those in `tools`), `guardrailEngine` for `guardrail` nodes, and
  * `loopController` with `providerCall`, or `gmiExecutor`, for `gmi` nodes. A host
  * that passes only one of `loopController` and `providerCall` turns the default
- * `gmi` executor off, so its nodes keep the `'gmi-placeholder'` output.
+ * `gmi` executor off, so its nodes keep the `'gmi-placeholder'` output unless it
+ * also passes `gmiExecutor`, which then runs them.
  */
 
 import type { GraphNode, GraphState } from '../ir/types.js';
@@ -54,7 +56,7 @@ import {
   type NodeExecutorDeps,
 } from './NodeExecutor.js';
 import type { AdaptableToolInput } from '../../api/runtime/toolAdapter.js';
-import type { ITool } from '../../core/tools/ITool.js';
+import type { ITool, ToolExecutionContext } from '../../core/tools/ITool.js';
 import type { ToolExecutor } from '../../core/tools/ToolExecutor.js';
 import {
   GuardrailAction,
@@ -336,32 +338,46 @@ function createToolOrchestrator(
 }
 
 /**
- * `tool` as a default `gmi` node hands it to `generateText()`: the same tool, whose
- * `execute` runs through the graph's `ToolExecutor`, so the model's arguments are
- * checked against the tool's `inputSchema` before the tool runs, as a `tool` node's
- * are. `generateText()`'s own tool loop passes the model's arguments to `execute`
- * unchecked. Arguments the schema rejects come back as a failed call with the
- * executor's error, which the model receives; the tool does not run.
+ * `tool` as a default `gmi` node hands it to `generateText()`: the tool's metadata,
+ * read from the tool itself (so a getter that reads the tool's private state runs on
+ * its own receiver), with an `execute` that runs the tool through the graph's
+ * `ToolExecutor`. The executor checks the model's arguments against the tool's
+ * `inputSchema` before the tool runs, as a `tool` node's are; `generateText()`'s own
+ * tool loop passes them to `execute` unchecked. Arguments the schema rejects come back
+ * as a failed call with the executor's error, which the model receives; the tool does
+ * not run. The tool runs in the context `generateText()` gives the call (its user,
+ * session and correlation id), so each generation keeps its own tool session.
  */
 function schemaCheckedTool(tool: ITool, executor: ToolExecutor): ITool {
-  const checked = Object.create(tool) as ITool;
-  Object.defineProperty(checked, 'execute', {
-    enumerable: true,
-    value: async (args: Record<string, unknown>, context?: { signal?: AbortSignal }) => {
-      const id = ++toolCallCounter;
+  const { id, name, displayName, description, inputSchema, outputSchema, requiredCapabilities, category, version, hasSideEffects } = tool;
+  return {
+    id,
+    name,
+    displayName,
+    description,
+    inputSchema,
+    ...(outputSchema !== undefined ? { outputSchema } : {}),
+    ...(requiredCapabilities !== undefined ? { requiredCapabilities } : {}),
+    ...(category !== undefined ? { category } : {}),
+    ...(version !== undefined ? { version } : {}),
+    ...(hasSideEffects !== undefined ? { hasSideEffects } : {}),
+    async execute(args: Record<string, unknown>, context?: Partial<ToolExecutionContext>) {
+      const call = ++toolCallCounter;
       return executor.executeTool({
-        toolCallRequest: { id: `graph-runtime-gmi-tool-${id}`, name: tool.name, arguments: args ?? {} },
-        gmiId: 'graph-runtime',
-        personaId: 'graph-runtime',
-        personaCapabilities: tool.requiredCapabilities ?? [],
-        userContext: { userId: 'system', source: 'graph-runtime' },
-        correlationId: `graph-runtime:gmi-tool:${id}`,
-        sessionData: { sessionId: 'graph-runtime', source: 'graph-runtime' },
+        toolCallRequest: { id: context?.correlationId ?? `graph-runtime-gmi-tool-${call}`, name, arguments: args ?? {} },
+        gmiId: context?.gmiId ?? 'graph-runtime',
+        personaId: context?.personaId ?? 'graph-runtime',
+        // A graph has no persona, so a tool the host passed runs with the capabilities it names.
+        personaCapabilities: requiredCapabilities ?? [],
+        userContext: context?.userContext ?? { userId: 'system', source: 'graph-runtime' },
+        correlationId: context?.correlationId ?? `graph-runtime:gmi-tool:${call}`,
+        sessionData: context?.sessionData ?? { sessionId: `graph-runtime:gmi-tool:${call}`, source: 'graph-runtime' },
         ...(context?.signal ? { signal: context.signal } : {}),
+        ...(context?.callerTurn ? { callerTurn: context.callerTurn } : {}),
+        ...(context?.callerModel ? { callerModel: context.callerModel } : {}),
       });
     },
-  });
-  return checked;
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -392,9 +408,20 @@ function nonEmpty(value: unknown): string | undefined {
  */
 async function executorProvider(options: DefaultNodeExecutorOptions): Promise<string | undefined> {
   if (options.provider !== undefined) return options.provider;
+  return resolvedProvider({ model: options.model });
+}
+
+/** The provider `generateText()` sends a call naming `provider` and `model` to, or undefined when it resolves none. */
+async function resolvedProvider(target: { provider?: string; model?: string }): Promise<string | undefined> {
   const { resolveModelOption } = await import('../../api/model.js');
   try {
-    return resolveModelOption(options.model !== undefined ? { model: options.model } : {}, 'text').providerId;
+    return resolveModelOption(
+      {
+        ...(target.provider !== undefined ? { provider: target.provider } : {}),
+        ...(target.model !== undefined ? { model: target.model } : {}),
+      },
+      'text',
+    ).providerId;
   } catch {
     return undefined;
   }
@@ -403,22 +430,31 @@ async function executorProvider(options: DefaultNodeExecutorOptions): Promise<st
 /**
  * The provider, model and credentials a default `gmi` node calls. The node's own `llm`
  * assignment wins. `apiKey`, `baseUrl` and `model` belong to the executor's provider
- * ({@link executorProvider}): a node assigned another provider leaves them behind, so
- * that provider is called with its own key and base URL (the `setDefaultProvider()`
- * default naming it, else its environment variables) and the assignment's model, else
- * its default model.
+ * ({@link executorProvider}): they go with an assigned call only when it reaches that
+ * same provider, as `generateText()` resolves it (the assignment's `providerId`, else
+ * the executor's `provider`, with the assignment's model and its `provider:` prefix).
+ * A call that reaches another provider, or one that resolves to none, leaves them
+ * behind, so that provider is called with its own key and base URL (the
+ * `setDefaultProvider()` default naming it, else its environment variables) and the
+ * assignment's model, else its default model.
  */
 async function gmiCallTarget(options: DefaultNodeExecutorOptions, node: GraphNode | undefined): Promise<GmiCallTarget> {
   const assignedProvider = nonEmpty(node?.llm?.providerId);
   const assignedModel = nonEmpty(node?.llm?.model);
-  const otherProvider = assignedProvider !== undefined && assignedProvider !== (await executorProvider(options));
+  const assigned = assignedProvider !== undefined || assignedModel !== undefined;
   const provider = assignedProvider ?? options.provider;
-  const model = assignedModel ?? (otherProvider ? undefined : options.model);
+  let ownProvider = true;
+  if (assigned) {
+    const own = await executorProvider(options);
+    const reached = assignedModel !== undefined ? await resolvedProvider({ provider, model: assignedModel }) : provider;
+    ownProvider = own !== undefined && reached === own;
+  }
+  const model = assignedModel ?? (ownProvider ? options.model : undefined);
   return {
     ...(provider !== undefined ? { provider } : {}),
     ...(model !== undefined ? { model } : {}),
-    ...(!otherProvider && options.apiKey !== undefined ? { apiKey: options.apiKey } : {}),
-    ...(!otherProvider && options.baseUrl !== undefined ? { baseUrl: options.baseUrl } : {}),
+    ...(ownProvider && options.apiKey !== undefined ? { apiKey: options.apiKey } : {}),
+    ...(ownProvider && options.baseUrl !== undefined ? { baseUrl: options.baseUrl } : {}),
   };
 }
 
@@ -434,8 +470,8 @@ function createGmiExecutor(
         import('../../api/runtime/provider-defaults.js'),
         import('../../api/runtime/global-default.js'),
       ]);
-      const globalDefault = getDefaultProvider();
-      if (!globalDefault?.provider && !globalDefault?.model && !autoDetectProvider('text')) {
+      // generateText() reads a setDefaultProvider() default only when it names a provider.
+      if (!getDefaultProvider()?.provider && !autoDetectProvider('text')) {
         warn('A gmi node ran without a model: no provider is configured. Set a provider key or pass `provider` or `model`.', {
           event: 'graph.gmi.no_provider',
         });

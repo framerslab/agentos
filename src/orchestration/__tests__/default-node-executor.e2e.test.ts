@@ -15,7 +15,7 @@ vi.mock('../../core/llm/providers/implementations/OpenAIProvider', async () => (
 import { z } from 'zod';
 import { reply, script, systemTextOf } from '../../api/__tests__/helpers/stubProviders';
 import type { ChatMessage } from '../../core/llm/providers/IProvider';
-import type { ITool } from '../../core/tools/ITool';
+import type { ITool, ToolExecutionContext } from '../../core/tools/ITool';
 import { globalLLMProviderHealth } from '../../core/safety/LLMProviderHealthRegistry';
 import { clearProviderPriority, setProviderPriority } from '../../api/runtime/provider-priority';
 import { clearDefaultProvider, setDefaultProvider } from '../../api/runtime/global-default';
@@ -80,6 +80,32 @@ function secretGuard() {
   const guard: IGuardrailService = { id: 'no-secrets', evaluateInput };
   return { guard, evaluateInput };
 }
+
+/**
+ * A native tool whose metadata getters read private class fields, as a class-based
+ * tool may: reading them through any receiver but the instance throws. It records
+ * the session each call ran in.
+ */
+class PrivateStateStatusTool implements ITool {
+  readonly #name = 'get_status';
+  readonly #schema: ITool['inputSchema'] = { type: 'object', properties: {} };
+  readonly sessions: unknown[] = [];
+  get id(): string { return `${this.#name}-v1`; }
+  get name(): string { return this.#name; }
+  get displayName(): string { return 'Get status'; }
+  get description(): string { return 'Reports whether the service is healthy.'; }
+  get inputSchema(): ITool['inputSchema'] { return this.#schema; }
+  async execute(_args: Record<string, unknown>, context: ToolExecutionContext) {
+    this.sessions.push(context.sessionData?.sessionId);
+    return { success: true, output: { healthy: true } };
+  }
+}
+
+const singleGmiGraph = () =>
+  new AgentGraph({ input: z.object({ service: z.string() }), scratch: z.object({}), artifacts: z.object({ draft: z.string().optional() }) })
+    .addNode('draft', gmiNode({ instructions: 'Check the service, then write one status line.' }))
+    .addEdge(START, 'draft')
+    .addEdge('draft', END);
 
 const statusGraph = () =>
   new AgentGraph({
@@ -211,6 +237,44 @@ describe('a graph compiled without a host executor runs its GMI, tool and guardr
     expect(textOf(openai.seen[1].messages, 'tool')).toContain('Invalid arguments');
     const billEnd = events.find((e) => e.type === 'node_end' && e.nodeId === 'bill');
     expect(billEnd).toMatchObject({ output: 'The charge was refused.', telemetry: { toolCalls: 0, toolErrors: 1 } });
+  });
+
+  it('a native tool whose metadata getters read its private state runs from a gmi node', async () => {
+    const openai = script('openai', oneProviderKey(), {
+      whole: true,
+      replies: [reply.tools([{ id: 'call_1', name: 'get_status', args: {} }]), reply.text('All systems normal.')],
+    });
+    const tool = new PrivateStateStatusTool();
+
+    const events = await collect(singleGmiGraph().compile({ tools: { get_status: tool } }).stream({ service: 'billing' }));
+
+    expect(tool.sessions).toHaveLength(1);
+    expect(openai.seen).toHaveLength(2);
+    expect(events.find((e) => e.type === 'node_end' && e.nodeId === 'draft')).toMatchObject({
+      output: 'All systems normal.',
+      telemetry: { toolCalls: 1, toolErrors: 0 },
+    });
+  });
+
+  it("a gmi node's tool calls run in the session of their own generation, so two runs never share one", async () => {
+    script('openai', oneProviderKey(), {
+      whole: true,
+      replies: [
+        reply.tools([{ id: 'call_1', name: 'get_status', args: {} }]),
+        reply.text('First run.'),
+        reply.tools([{ id: 'call_2', name: 'get_status', args: {} }]),
+        reply.text('Second run.'),
+      ],
+    });
+    const tool = new PrivateStateStatusTool();
+    const graph = singleGmiGraph().compile({ tools: { get_status: tool } });
+
+    await graph.invoke({ service: 'billing' });
+    await graph.invoke({ service: 'search' });
+
+    expect(tool.sessions).toHaveLength(2);
+    expect(tool.sessions[0]).toEqual(expect.any(String));
+    expect(tool.sessions[0]).not.toBe(tool.sessions[1]);
   });
 
   it('AgentGraph: a guardrail node stops the run when its guard blocks the model output', async () => {
