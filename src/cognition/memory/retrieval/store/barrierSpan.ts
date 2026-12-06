@@ -1,0 +1,339 @@
+/**
+ * @fileoverview The write barrier of a souled agent's PostgreSQL store, held on one connection.
+ *
+ * The barrier is a one-row table, `agentos_memory_barrier`, in the schema of the store's forgotten-user ledger. A
+ * holder opens one transaction on the store's adapter and locks the table in it: `SHARE` for a guarded write, which
+ * runs beside other guarded writes, and `EXCLUSIVE` for a tombstone's publication and the ledger's reconciling, which
+ * run alone. The lock is PostgreSQL's, so it orders holders in every process that opens the store.
+ *
+ * A holder runs all of its work on the store on that one transaction. The store's Brain, ledger and stores reach the
+ * adapter through a routing view ({@link routedAdapter}); while a holder runs in the caller's async context, the view
+ * sends each statement to the holder's transaction instead of the pool, and a transaction the library opens inside it
+ * becomes a savepoint of it. A holder therefore needs one connection of the pool, never a second: a pool of one
+ * connection serves it, and N holders on N connections each finish.
+ *
+ * A statement the view runs directly in the holder (outside a library transaction) runs under a savepoint of its own,
+ * so a statement that fails, and whose failure its caller catches, leaves the holder's transaction usable as a
+ * failed statement outside a transaction leaves the pool. Work that runs at one savepoint depth runs one item at a
+ * time; a transaction opened inside another runs at once, inside it.
+ *
+ * @module memory/retrieval/store/barrierSpan
+ * @internal
+ */
+import { AsyncLocalStorage } from 'node:async_hooks';
+import type { StorageAdapter, StorageParameters, StorageRunResult } from '@framers/sql-storage-adapter';
+import { physicalAdapterOf, registerAdapterAlias, isAdapterAlias } from './adapterAlias.js';
+import { withAdapterTransactionLock } from './adapterTransactionLock.js';
+import { retryLostCreate } from './migrations/lost-create.js';
+
+/** How a holder holds the barrier: beside other shared holders, or alone. */
+export type BarrierMode = 'shared' | 'exclusive';
+
+/** The table's unqualified name. */
+export const BARRIER_TABLE = 'agentos_memory_barrier';
+
+/** The work queued at one savepoint depth of a holder's transaction: each item after the one before it. */
+interface Frame {
+  tail: Promise<unknown>;
+}
+
+/** One holder of the barrier: its transaction, and whether it is still open. */
+interface Span {
+  /** The adapter object the transaction runs on. */
+  readonly physical: StorageAdapter;
+  /** The transaction's own handle, as the adapter gave it. */
+  readonly handle: StorageAdapter;
+  readonly mode: BarrierMode;
+  /** False once the holder's work has settled: a view call made after it goes to the pool. */
+  active: boolean;
+  /** How many savepoints the transaction has named, for the next unique name. */
+  savepoints: number;
+  /** The work queued directly in the holder, outside any library transaction. */
+  readonly root: Frame;
+}
+
+/** A holder the caller's context runs in, at one savepoint depth. */
+interface Held {
+  readonly span: Span;
+  readonly frame: Frame;
+}
+
+/** The holders the running work is inside, one per adapter object, each at its current depth. */
+const context = new AsyncLocalStorage<readonly Held[]>();
+
+/** The holder of `physical` the caller runs inside, if it is still open. */
+function heldOn(physical: StorageAdapter): Held | undefined {
+  return context.getStore()?.find((held) => held.span.physical === physical && held.span.active);
+}
+
+/** The caller's holders with `held` moved to `frame`. */
+function at(held: Held, frame: Frame): readonly Held[] {
+  return (context.getStore() ?? []).map((entry) => (entry.span === held.span ? { span: held.span, frame } : entry));
+}
+
+/** Runs `task` after the items queued at `frame` before it; a failed item does not stop the next. */
+function enqueue<T>(frame: Frame, task: () => Promise<T>): Promise<T> {
+  const run = frame.tail.then(task);
+  frame.tail = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  return run;
+}
+
+/** A savepoint name no other savepoint of the transaction has. */
+function nextSavepoint(span: Span): string {
+  span.savepoints += 1;
+  return `agentos_barrier_${span.savepoints}`;
+}
+
+/**
+ * Rolls a failed savepoint back and releases it. When that fails too, the connection or the transaction is broken
+ * and the holder's transaction fails at its end; the original error is the one passed on.
+ */
+async function undo(span: Span, name: string): Promise<void> {
+  try {
+    await span.handle.exec(`ROLLBACK TO SAVEPOINT ${name}`);
+    await span.handle.exec(`RELEASE SAVEPOINT ${name}`);
+  } catch {
+    // The transaction cannot go on; its end reports it.
+  }
+}
+
+/**
+ * Runs a statement directly in a holder: under a savepoint of its own at the holder's top level, so a failure its
+ * caller catches leaves the transaction usable, and at once inside a library transaction, which is a savepoint already.
+ */
+function statementIn<T>(held: Held, statement: (handle: StorageAdapter) => Promise<T>): Promise<T> {
+  const { span, frame } = held;
+  if (frame !== span.root) return statement(span.handle);
+  const store = context.getStore();
+  return enqueue(frame, () =>
+    context.run(store ?? [], async () => {
+      const name = nextSavepoint(span);
+      await span.handle.exec(`SAVEPOINT ${name}`);
+      try {
+        const result = await statement(span.handle);
+        await span.handle.exec(`RELEASE SAVEPOINT ${name}`);
+        return result;
+      } catch (error) {
+        await undo(span, name);
+        throw error;
+      }
+    }),
+  );
+}
+
+/**
+ * Runs a library transaction inside a holder, as a savepoint of the holder's transaction: after the work queued at
+ * the same depth, with the work inside it queued at its own depth. It commits with the holder, and a failure rolls
+ * the savepoint back and passes on.
+ */
+function savepointIn<T>(held: Held, fn: (trx: StorageAdapter) => Promise<T>, view: StorageAdapter): Promise<T> {
+  const { span, frame } = held;
+  const child: Frame = { tail: Promise.resolve() };
+  const inside = at(held, child);
+  return enqueue(frame, () =>
+    context.run(inside, async () => {
+      const name = nextSavepoint(span);
+      await span.handle.exec(`SAVEPOINT ${name}`);
+      try {
+        const result = await fn(view);
+        await child.tail;
+        await span.handle.exec(`RELEASE SAVEPOINT ${name}`);
+        return result;
+      } catch (error) {
+        await child.tail.catch(() => undefined);
+        await undo(span, name);
+        throw error;
+      }
+    }),
+  );
+}
+
+/** Whether an adapter is a PostgreSQL adapter, read as the Brain reads it. */
+function isPostgres(adapter: StorageAdapter): boolean {
+  return String(adapter.kind).includes('postgres');
+}
+
+/** The routing view of each PostgreSQL adapter object, made once. */
+const views = new WeakMap<StorageAdapter, StorageAdapter>();
+
+/**
+ * The routing view of a PostgreSQL adapter: the adapter, whose `run`, `get`, `all`, `exec`, `batch` and `transaction`
+ * run on a barrier holder's transaction while one runs in the caller's async context, and on the adapter as before
+ * otherwise. Every other member reads through to the adapter. One adapter object has one view, whoever asks for it.
+ * An adapter of any other kind is returned as it is.
+ *
+ * @param adapter - The host's adapter, or a view of it.
+ * @returns The view.
+ * @internal
+ */
+export function routedAdapter(adapter: StorageAdapter): StorageAdapter {
+  const physical = physicalAdapterOf(adapter);
+  if (!isPostgres(physical)) return adapter;
+  const existing = views.get(physical);
+  if (existing) return existing;
+  const routed = <T>(inHolder: (handle: StorageAdapter) => Promise<T>, outside: () => Promise<T>): Promise<T> => {
+    const held = heldOn(physical);
+    return held ? statementIn(held, inHolder) : outside();
+  };
+  const transaction = <T>(fn: (trx: StorageAdapter) => Promise<T>, options?: unknown): Promise<T> => {
+    const held = heldOn(physical);
+    if (held) return savepointIn(held, fn, view);
+    const open = physical.transaction as (fn: (trx: StorageAdapter) => Promise<T>, options?: unknown) => Promise<T>;
+    return options === undefined ? open.call(physical, fn) : open.call(physical, fn, options);
+  };
+  const view: StorageAdapter = new Proxy(physical, {
+    get(target, property) {
+      switch (property) {
+        case 'run':
+          return (sql: string, params?: StorageParameters): Promise<StorageRunResult> =>
+            routed((handle) => handle.run(sql, params), () => target.run(sql, params));
+        case 'get':
+          return <T>(sql: string, params?: StorageParameters): Promise<T | null> =>
+            routed((handle) => handle.get<T>(sql, params), () => target.get<T>(sql, params));
+        case 'all':
+          return <T>(sql: string, params?: StorageParameters): Promise<T[]> =>
+            routed((handle) => handle.all<T>(sql, params), () => target.all<T>(sql, params));
+        case 'exec':
+          return (sql: string): Promise<void> => routed((handle) => handle.exec(sql), () => target.exec(sql));
+        case 'transaction':
+          return transaction;
+        case 'batch': {
+          const own = Reflect.get(target, property, target) as unknown;
+          if (typeof own !== 'function') return own;
+          return (operations: unknown) => {
+            const held = heldOn(physical);
+            if (!held) return (own as (operations: unknown) => Promise<unknown>).call(target, operations);
+            return statementIn(held, (handle) =>
+              (handle as unknown as { batch: (operations: unknown) => Promise<unknown> }).batch(operations),
+            );
+          };
+        }
+        default: {
+          const value: unknown = Reflect.get(target, property, target);
+          return typeof value === 'function' ? (value as (...args: unknown[]) => unknown).bind(target) : value;
+        }
+      }
+    },
+  });
+  registerAdapterAlias(view, physical);
+  views.set(physical, view);
+  return view;
+}
+
+/**
+ * Whether `adapter` is the routing view of a PostgreSQL store, the one kind of adapter a barrier can be held on.
+ *
+ * @param adapter - Any adapter.
+ * @internal
+ */
+export function isRoutedAdapter(adapter: StorageAdapter): boolean {
+  return isAdapterAlias(adapter) && views.get(physicalAdapterOf(adapter)) === adapter;
+}
+
+/**
+ * How the caller's async context holds the barrier of `adapter`'s store: `shared`, `exclusive`, or undefined when it
+ * holds none (or the holder has ended).
+ *
+ * @param adapter - The store's adapter or its view.
+ * @internal
+ */
+export function heldBarrier(adapter: StorageAdapter): BarrierMode | undefined {
+  return heldOn(physicalAdapterOf(adapter))?.span.mode;
+}
+
+/** The schema the barrier goes in: the ledger table's, or the connection's current schema before the ledger exists. */
+const BARRIER_SCHEMA = `SELECT COALESCE(
+  (SELECT n.nspname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE c.oid = to_regclass('agentos_learning_forgotten')),
+  current_schema()) AS schema`;
+
+/** An identifier, quoted for PostgreSQL. */
+const quoted = (name: string): string => `"${name.replace(/"/g, '""')}"`;
+
+/** The qualified barrier table of each adapter object, made once; a failed attempt is made again by the next call. */
+const prepared = new WeakMap<StorageAdapter, Promise<string>>();
+
+/**
+ * Makes the barrier table and its one row where they are missing, in the ledger's schema, and returns the table's
+ * qualified name. Runs outside any holder, on statements of its own. Two processes that make it at once both finish:
+ * the one that loses the race for the table runs the step again and finds it.
+ *
+ * @param adapter - The store's adapter or its view.
+ * @returns The quoted, qualified table name.
+ * @throws What the database throws for anything but a lost race; the next call tries again.
+ * @internal
+ */
+export function prepareBarrier(adapter: StorageAdapter): Promise<string> {
+  const physical = physicalAdapterOf(adapter);
+  const existing = prepared.get(physical);
+  if (existing) return existing;
+  const ready = retryLostCreate(async () => {
+    const schema = (await physical.get<{ schema: string | null }>(BARRIER_SCHEMA))?.schema;
+    if (typeof schema !== 'string' || schema === '') {
+      throw new Error('the memory write barrier has no schema to go in: the connection has no current schema');
+    }
+    const table = `${quoted(schema)}.${BARRIER_TABLE}`;
+    await physical.exec(`CREATE TABLE IF NOT EXISTS ${table} (id INTEGER PRIMARY KEY, held_at TEXT NOT NULL)`);
+    await physical.run(`INSERT INTO ${table} (id, held_at) VALUES (1, ?) ON CONFLICT (id) DO NOTHING`, [new Date().toISOString()]);
+    return table;
+  });
+  prepared.set(physical, ready);
+  ready.catch(() => {
+    if (prepared.get(physical) === ready) prepared.delete(physical);
+  });
+  return ready;
+}
+
+/** The error of a shared holder that asks for the barrier alone: it would wait on itself. */
+const UPGRADE_REFUSED =
+  'the memory write barrier is held shared by this work, which asked for it exclusively: an exclusive holder starts outside shared work';
+
+/**
+ * Runs `work` holding the barrier of `adapter`'s PostgreSQL store, in one transaction on one connection: `shared` beside
+ * other shared holders, `exclusive` alone. Every statement `work` sends through the store's routing view runs on that
+ * transaction, and commits when `work` resolves; when `work` rejects, nothing it wrote through the view stays.
+ *
+ * Work that already holds the barrier of the same store joins it: shared inside shared or exclusive, exclusive inside
+ * exclusive. The transaction is opened after the transactions the library opened earlier on the same adapter object in
+ * this process ({@link withAdapterTransactionLock}), so holders of one process take one connection at a time.
+ *
+ * @param adapter - The store's routing view.
+ * @param mode - `shared` or `exclusive`.
+ * @param work - The work, which reaches the store through its routing view.
+ * @returns What `work` resolves with, once the transaction has committed.
+ * @throws Error when work holding the barrier shared asks for it exclusively, before anything runs; what preparing
+ *   the table, taking the lock, `work` or the commit throws.
+ * @internal
+ */
+export async function withBarrier<T>(adapter: StorageAdapter, mode: BarrierMode, work: () => Promise<T>): Promise<T> {
+  const physical = physicalAdapterOf(adapter);
+  const held = heldOn(physical);
+  if (held) {
+    if (held.span.mode === 'shared' && mode === 'exclusive') throw new Error(UPGRADE_REFUSED);
+    return work();
+  }
+  const table = await prepareBarrier(physical);
+  const outer = (context.getStore() ?? []).filter((entry) => entry.span.active);
+  const open = physical.transaction as (fn: (trx: StorageAdapter) => Promise<T>, options?: unknown) => Promise<T>;
+  return withAdapterTransactionLock(physical, () =>
+    open.call(
+      physical,
+      async (handle: StorageAdapter) => {
+        await handle.exec(`LOCK TABLE ${table} IN ${mode === 'shared' ? 'SHARE' : 'EXCLUSIVE'} MODE`);
+        const span: Span = { physical, handle, mode, active: true, savepoints: 0, root: { tail: Promise.resolve() } };
+        try {
+          const result = await context.run([...outer, { span, frame: span.root }], work);
+          // Work the holder queued and did not wait for ends before the commit.
+          await span.root.tail;
+          return result;
+        } finally {
+          span.active = false;
+        }
+      },
+      { isolationLevel: 'read committed' },
+    ),
+  );
+}
