@@ -41,7 +41,7 @@ graph TD
     NE --> EX
 ```
 
-A node whose executor is missing does not throw. A `tool` or `voice` node fails (`success: false`); a `gmi` node succeeds with the output `'gmi-placeholder'`, an `extension` node with `'extension-not-configured'` and a `subgraph` node with `'subgraph-placeholder'`, so a graph compiled without `deps` runs to the end without calling a model; a `guardrail` node passes.
+A graph compiled without `deps`, and a `GraphRuntime` given no `nodeExecutor`, run their nodes on the default node executor (`createDefaultNodeExecutor()`): a `gmi` node calls `generateText()` on the provider whose key is set (or the `provider` and `model` passed to `compile()`), a `tool` node runs the tool of its name from the `tools` passed to `compile()`, and a `guardrail` node runs the guards of its ids from `guardrails`. A host dependency in `deps` replaces the default for its node type. A node with no executor does not throw: a `gmi` node with no provider configured succeeds with the output `'gmi-placeholder'` and logs a warning, a `tool` node whose tool is not registered and a `voice` node without `deps.voiceExecutor` fail (`success: false`), an `extension` node succeeds with `'extension-not-configured'`, a `subgraph` node with `'subgraph-placeholder'`, and a `guardrail` node without `guardrails` passes and logs a warning. The [Orchestration Guide](./ORCHESTRATION.md#executors-the-default-or-the-hosts) lists each node type's default.
 
 ### Node Types
 

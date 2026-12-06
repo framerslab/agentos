@@ -22,19 +22,40 @@ Every compiled graph exposes its IR (`toIR()`, and `toWorkflow()` on a mission),
 
 ## How a Run Works
 
-### Executors come from the host
+### Executors: the default, or the host's
 
-The runtime calls no model and no tool of its own. `compile({ deps })` passes the node executors to it ([`WorkflowRuntimeDeps`](https://github.com/framerslab/agentos/blob/master/src/orchestration/builders/WorkflowBuilder.ts)), and each node type needs its own:
+A graph compiled without `deps` runs its `gmi`, `tool` and `guardrail` nodes on the default node executor ([`createDefaultNodeExecutor()`](https://github.com/framerslab/agentos/blob/master/src/orchestration/runtime/DefaultNodeExecutor.ts)). `compile()` takes what it runs them with, and so does `new GraphRuntime()` when it is given no `nodeExecutor`:
 
-| Node type | Needs | Without it |
+```typescript
+import { AgentGraph, END, START, gmiNode, guardrailNode } from '@framers/agentos/orchestration';
+import { z } from 'zod';
+
+// With OPENAI_API_KEY (or another provider key) set:
+const graph = new AgentGraph({ input: z.object({ service: z.string() }), scratch: z.object({}), artifacts: z.object({}) })
+  .addNode('draft', gmiNode({ instructions: 'Write one status line for the service.' }))
+  .addNode('check', guardrailNode(['no-secrets'], { onViolation: 'block' }))
+  .addEdge(START, 'draft')
+  .addEdge('draft', 'check')
+  .addEdge('check', END)
+  .compile({
+    tools: { get_status: { description: 'Reports service health.', parameters: { type: 'object', properties: {} }, execute: async () => ({ healthy: true }) } },
+    guardrails: [noSecretsGuard], // an IGuardrailService whose id is 'no-secrets'
+  });
+
+const artifacts = await graph.invoke({ service: 'billing' });
+```
+
+| Node type | Default executor | Host dependency that replaces it |
 |---|---|---|
-| `gmi` | `deps.loopController` and `deps.providerCall` | Succeeds with the output `'gmi-placeholder'` |
-| `tool` | `deps.toolOrchestrator` | Fails (`success: false`) |
-| `guardrail` | `deps.guardrailEngine` | Passes |
-| `subgraph` | `deps.subgraphResolver` and `deps.createSubgraphRuntime` | Succeeds with the output `'subgraph-placeholder'` |
-| `extension` | `deps.extensionExecutor` | Succeeds with the output `'extension-not-configured'` |
-| `voice` | `deps.voiceExecutor` | Fails |
-| `router`, `human` | Nothing | |
+| `gmi` | Calls `generateText()`: the node's `instructions` are the system prompt, the run's input, results so far (`artifacts`) and notes (`scratch`) are the user message, and the model may call the tools in `tools` for up to `maxInternalIterations` rounds (default 10). The provider and model come from `provider` and `model`, else from the provider key set in the environment. With no provider configured, it logs a warning and succeeds with the output `'gmi-placeholder'`. | `deps.loopController` with `deps.providerCall`, or `deps.gmiExecutor` |
+| `tool` | Runs the tool of the node's `toolName` from `tools` with the node's `args`. A name not in `tools` fails the node with an error naming the tool. | `deps.toolOrchestrator` |
+| `guardrail` | Judges the text a `gmi` node would receive with the guards in `guardrails` (an array matched by each guard's `id`, or a record keyed by id), in the order the node names them: `evaluateInput`, or `evaluateOutput` for a guard that judges replies only. A `block` verdict, a hold, a guard that throws and an id with no guard fail the check. Without `guardrails`, the node passes and logs a warning. | `deps.guardrailEngine` |
+| `subgraph` | Succeeds with the output `'subgraph-placeholder'` | `deps.subgraphResolver` with `deps.createSubgraphRuntime` |
+| `extension` | Succeeds with the output `'extension-not-configured'` | `deps.extensionExecutor` |
+| `voice` | Fails | `deps.voiceExecutor` |
+| `router`, `human` | Run on their own | |
+
+Each dependency in `deps` ([`WorkflowRuntimeDeps`](https://github.com/framerslab/agentos/blob/master/src/orchestration/builders/WorkflowBuilder.ts)) replaces the default for its node type only, and a `nodeExecutor` passed to `new GraphRuntime()` runs every node.
 
 The examples on this page share one set of host bindings:
 

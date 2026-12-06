@@ -119,10 +119,10 @@ const compiled = mission('...')
 
 `compile()` checks the required fields and returns a [`CompiledMission`](https://github.com/framerslab/agentos/blob/master/src/orchestration/builders/MissionBuilder.ts). Each `invoke()`, `stream()`, `resume()`, `explain()` and `toWorkflow()` call compiles the graph again from the builder's config.
 
-`deps` are the node executors' dependencies (`WorkflowRuntimeDeps`):
+`compile()` takes the tools, guards and model the default node executor runs the mission's nodes with (`tools`, `guardrails`, `provider`, `model`, `apiKey`, `baseUrl`), and `deps`, host executors that replace the default for their node type (`WorkflowRuntimeDeps`):
 
-- A reasoning node needs `loopController` and `providerCall`; `providerCall(instructions, state)` makes the model call. Without them the node succeeds with the output `'gmi-placeholder'`.
-- A tool node, and a tool call from a reasoning node, need `toolOrchestrator`; without it they fail.
+- A reasoning node calls `generateText()` on the provider whose key is set, or on `provider` and `model`, and may call the tools in `tools`. With no provider configured it succeeds with the output `'gmi-placeholder'` and logs a warning. `deps.loopController` with `deps.providerCall(instructions, state)`, or `deps.gmiExecutor`, replace that call.
+- A tool node runs the tool of its name from `tools`, and fails when it is not there; `deps.toolOrchestrator` replaces that lookup.
 
 ## Execution
 
