@@ -67,9 +67,11 @@ export interface SilenceDetectorEvents {
 /**
  * SilenceDetector - Interprets VAD events to detect meaningful conversational silences.
  *
- * `AcousticEndpointDetector` runs one to end a turn: its `utterance_end_detected` becomes the detector's
- * `turn_complete` with `reason: 'silence_timeout'`. `HeuristicEndpointDetector` and the call profile's audio endpoint
- * detector do not use it.
+ * Two classes run one. `AcousticEndpointDetector` (a voice session's `turnDetection: 'acoustic'`) ends a turn with
+ * it: its `utterance_end_detected` becomes the detector's `turn_complete` with `reason: 'silence_timeout'`.
+ * `SpeechSession` finalizes an utterance with it, reason `'silence-timeout'`. `HeuristicEndpointDetector` (a voice
+ * session's default) and the call profile's `defaultAudioEndpoint()` do not use it: they end a turn on the speech ends
+ * they are given and their own `silenceTimeoutMs`.
  */
 export class SilenceDetector extends EventEmitter {
   private config: Required<SilenceDetectorConfig>;

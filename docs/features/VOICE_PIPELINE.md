@@ -247,6 +247,39 @@ Without an `llmCall`, the semantic pack's classifier answers `INCOMPLETE` and th
 
 Without a call profile, the orchestrator feeds the detectors the STT session's `speech_start` and `speech_end` events; it runs no voice activity detection of its own. A call profile takes a VAD session and an audio endpoint detector instead ([Call profile](#call-profile)).
 
+### Which classes end a turn
+
+| Path | Voice activity | What ends the turn |
+|---|---|---|
+| A voice session's default (`turnDetection: 'heuristic'`) and the semantic pack | the STT session's `speech_start` and `speech_end` | `HeuristicEndpointDetector`: punctuation, or its `silenceTimeoutMs` after a speech end |
+| `turnDetection: 'acoustic'` | the STT session's `speech_start` and `speech_end` | `AcousticEndpointDetector`, whose `SilenceDetector` ends the turn when silence reaches `utteranceEndThresholdMs` |
+| The call profile's built-in parts | `AdaptiveVadSession`: an `AdaptiveVAD` on an `EnvironmentalCalibrator` seeded for raw PCM, which takes the frames the VAD judges not to be speech | `defaultAudioEndpoint()`: a `HeuristicEndpointDetector` fed the VAD's speech starts and ends |
+| `SpeechSession` (`@framers/agentos/io/speech`) | its own `AdaptiveVAD`, or a `SpeechVadProvider` | its `SilenceDetector`: an utterance is finalized with reason `silence-timeout` |
+
+`SilenceDetector` ends a turn only on the two paths that name it: silence alone ends no turn on the default path or in a call profile.
+
+### Hearing settings
+
+`AdaptiveVAD` and `SilenceDetector` (in `@framers/agentos/io/hearing`) keep each setting a host passes, 0 included; an absent setting takes its default. `getConfig()` on each returns the settings it runs with.
+
+| Class | Setting | Default | At 0 |
+|---|---|---|---|
+| `AdaptiveVAD` | `minSpeechDurationMs` | `120` | speech starts on the first frame above the speech threshold |
+| `AdaptiveVAD` | `maxSilenceDurationMsInSpeech` | `400` | speech ends on the first frame below the silence threshold |
+| `AdaptiveVAD` | `vadSensitivityFactor` | `1.0` | both thresholds drop to their floors: silence 0.0001, speech 0.0002 |
+| `AdaptiveVAD` | `energySmoothingFrames` | `3` | no smoothing: each frame is judged on its own energy (as at 1) |
+| `AdaptiveVAD` | `thresholdRatio` | `1.5` | the speech threshold is the noise profile's suggestion alone (with no profile yet, 0, so every frame with energy is speech) |
+| `SilenceDetector` | `significantPauseThresholdMs` | `1500` | a pause is reported at the first check after speech |
+| `SilenceDetector` | `utteranceEndThresholdMs` | `3000` | the utterance ends at the first check after speech |
+| `SilenceDetector` | `minSilenceTimeToConsiderAfterSpeech` | `500` | silence counts from the moment speech ends |
+| `SilenceDetector` | `silenceCheckIntervalMs` | `250` | silence is checked on every timer tick |
+
+`SilenceDetector` keeps its three thresholds in order: a pause at or past the utterance end is lowered to 500 ms under it (at least 500 ms, never above the utterance end), and a wait after speech at or past the pause to 200 ms under the pause (at least 100 ms, never above the pause). Settings of 0 already hold that order and are kept.
+
+Each `AdaptiveVAD` result carries `confidence`, from 0.5 to 1: 0.5 when the energy that decided the frame sits on the threshold it was compared with, rising linearly to 1 as it moves a full threshold's width away. While speech is in progress the smoothed energy is compared with the silence threshold; otherwise the lower of the frame's and the smoothed energy is compared with the speech threshold. `BuiltInAdaptiveVadProvider` reports the same value as its decision's `confidence`.
+
+`BuiltInAdaptiveVadProvider` needs no Web Audio. Its constructor seeds its calibrator with `initializeForPcm()` (a quiet room, a noise floor of 0.005 RMS), and each frame the VAD judges not to be speech goes to the calibrator's `continuousAdaptation()`, which moves the noise floor, and the VAD's thresholds with it, when the room gets louder or quieter. Speech frames are left out, so the user's voice does not raise the floor. `getNoiseProfile()` returns that profile (`baselineRMS`, `noiseStdDev`, `environmentType`, the suggested thresholds). An `EnvironmentalCalibrator` keeps the newest `NOISE_PROFILE_HISTORY_LIMIT` (50) profiles it produced, read through `getProfileHistory()`, so a long session holds a fixed number.
+
 ## Barge-in
 
 Without a call profile, speech that starts while the pipeline is `speaking` interrupts the reply until the floor is decided. The orchestrator measures the speech from its `speech_start`, or from the opening of a client's line, and asks the barge-in handler as it grows: at the start with `speechDurationMs: 0`, then every 100 ms while the speech lasts, on each of its transcripts and at its end, each time with the speech so far, the reply's text so far (`interruptedText`) and the duration of the reply's audio sent (`playedDurationMs`), until the handler answers `cancel` or the floor is decided. Speech that starts again before the floor is decided belongs to the same interruption, measured across its segments. A call profile measures the speech from its VAD frames instead and needs no handler ([Call profile](#call-profile)).
@@ -730,11 +763,12 @@ await capture.start(); // loads the module, once per context, and builds the pat
 
 capture.setStream(otherStream); // another microphone, or a mix the page made, on the same node
 capture.stop(); // every node disconnected and every listener removed; no block is handed on after it
+stream.getTracks().forEach((track) => track.stop()); // the stream is the page's: it ends the microphone itself
 ```
 
 The blocks keep the context's sample rate, which a frame built from them carries in `sampleRate`. `ElevenLabsStreamingSTT` reads its audio as 16 kHz whatever a frame's `sampleRate` says, so blocks bound for it are resampled to 16 kHz first; `DeepgramStreamingSTT` and `OpenAIRealtimeTranscriptionSTT` convert each frame from its own `sampleRate`.
 
-A second `start()` leaves a running capture as it is, and a `stop()` while the module loads leaves nothing built. `stop()` removes the listeners as well, so a capture started again hands its blocks to the listeners added after it. `stop()` also posts the worklet's processor a stop message: its `process()` then answers `false`, so the browser can end the node, which no longer has an input. A `start()` that fails, on a module that did not load or a stream with no audio track, leaves nothing connected, and the next `start()` tries again. A `setStream()` keeps the samples the worklet holds toward its next block, which open the first block after the change, so no sample the worklet took in before the change is dropped. Given a stream with no audio track, `setStream()` throws, and the capture keeps hearing the stream it had.
+A second `start()` leaves a running capture as it is, and a `stop()` while the module loads leaves nothing built. `stop()` removes the listeners as well, so a capture started again hands its blocks to the listeners added after it. `stop()` also posts the worklet's processor a stop message: its `process()` then answers `false`, so the browser can end the node, which no longer has an input. A `start()` that fails, on a module that did not load or a stream with no audio track, leaves nothing connected, and the next `start()` tries again. A `setStream()` keeps the samples the worklet holds toward its next block, which open the first block after the change, so no sample the worklet took in before the change is dropped. Given a stream with no audio track, `setStream()` throws, and the capture keeps hearing the stream it had. The stream stays the page's: `stop()` and `setStream()` never stop its tracks, so a microphone the page opened stays open, its indicator on, until the page stops the tracks, and a stream the page shares with a recorder or a call keeps running.
 
 The worklet module is `capture-worklet.js`, the file beside the entry's own in the package's `dist`. It imports nothing, so the host copies it into its static files at build time and passes its address as `moduleUrl`. A worklet's module is a script to the page's content security policy, so a page whose policy allows scripts from its own origin alone serves the file there.
 
@@ -1216,7 +1250,7 @@ await adapter.init(state); // state.scratch.voiceSession is the started session
 | `voice_session` (action `started`) | the executor starts a listening node, or the adapter's `init()` runs |
 | `voice_transcript` (`isFinal: false`) | each interim transcript: an interim `user_input_transcribed` of the started session, or a relayed `interim_transcript` |
 | `voice_transcript` (`isFinal: true`) | each final transcript: a final `user_input_transcribed`, its speaker `user` unless it names one, or a relayed `final_transcript` |
-| `voice_turn_complete` | each user turn: a user item of `conversation_item_added`, with its `endpointReason` or `unknown`, or a relayed `turn_complete`; and each `getNodeInput()` result |
+| `voice_turn_complete` | each user turn: a user item of `conversation_item_added`, with its `endpointReason` or `unknown`, or a relayed `turn_complete`; and each `getNodeInput()` result. A voice node's turn carries `speakers`, the distinct speaker labels of the turn's final transcripts in the order each first spoke (`user` for a final that names none, empty for a turn with no final); the adapter's `getNodeInput()` turn leaves it out |
 | `voice_audio` (direction `outbound`) | `deliverNodeOutput()` |
 | `voice_barge_in` | each `barge_in` of the started session that cut the reply (`action: 'cancel'`), or a relayed `barge_in` |
 | `voice_session` (action `ended`) | the node exits, with its `exitReason`, or the adapter is disposed |
@@ -1247,6 +1281,10 @@ interface VoiceNodeCheckpoint {
 ```
 
 When the node runs again, the executor reads `state.scratch[nodeId].turnIndex` and continues the turn count from it, so a call that spans several graph runs (for example around a human approval) counts its turns across them.
+
+The executor makes one `VoiceTurnCollector` (in `@framers/agentos/orchestration/runtime/VoiceTurnCollector`) for each run of a node, so the buffered transcript lasts one run and goes into that run's checkpoint. A host that runs a collector on a session of its own keeps its transcript until it calls `clearTranscript()`: `dispose()` removes the collector's listeners and leaves the transcript readable. `clearTranscript()` keeps the turn count and the last speaker, so `turnIndex` and `maxTurns` go on counting, and the next turn's `speakers` come from the finals after it. A long session that clears the transcript once it has kept each turn holds no more than one turn's lines.
+
+The collector counts one turn for the whole session: a turn is the endpoint detector's, so lines from several speakers before one endpoint are one turn, with each speaker named in its `speakers`.
 
 ### YAML workflows (Wunderland)
 
@@ -1426,7 +1464,7 @@ The existing listen-only session remains separate: it requires no TTS or reasoni
 
 `TranscriptEvent`, `ClientTranscriptMessage`, `LedgerEvent` and `LedgerItem` accept optional `speaker` and `runOf` fields. A string speaker names one voice on one connection. Null means diarization was requested but the line's words do not name exactly one voice; an absent field means no speaker information was requested. `runOf` names the original item on a later run of a split final. These fields are additive.
 
-`lineSpeaker(words, diarized)` returns a raw label only if every word has that same label. Mixed labels, a labelled word beside an unlabelled one, and no labels return null when diarization was requested. The existing orchestrator speaker selection is unchanged.
+`lineSpeaker(words, diarized)` returns a raw label only if every word has that same label. Mixed labels, a labelled word beside an unlabelled one, and no labels return null when diarization was requested: the core never picks a majority label for a mixed line, and `splitFinalBySpeaker()` below gives each voice's run its own line instead. The existing orchestrator speaker selection is unchanged. A voice node's `VoiceTurnCollector` records a final whose speaker is null or absent as `user`.
 
 Deepgram's `providerOptions.diarize_model` sends its string value and suppresses the legacy `diarize` parameter. Use `latest` or `v1` for streaming. The existing `providerOptions.diarize: true` still sends `diarize=true`. `latest` may resolve to a newer streaming diarizer later. Source: https://developers.deepgram.com/docs/diarization, read 22 October 2026. Line labels use `<connectionId>:<rawLabel>`; per-word labels remain raw provider values. No word-level speaker confidence is assumed. OpenAI does not set the new line field.
 
