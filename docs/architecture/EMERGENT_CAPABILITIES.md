@@ -5,9 +5,30 @@ keywords: [runtime tool forging, ai agent self-improvement, emergent capabilitie
 
 # Emergent Capabilities: Runtime Tool Forging
 
-Agents constructed with `emergent: true` receive the [`forge_tool`](/api/classes/ForgeToolMetaTool) meta-tool. When the agent encounters a task no existing capability covers, it composes a candidate implementation (or sandboxes generated code), runs the declared test cases against it, routes the result through an LLM-as-judge that scores code safety, test correctness, and determinism, and on approval registers the new tool at session tier so subsequent turns can call it by name. Three classes do the work: [`EmergentCapabilityEngine`](/api/classes/EmergentCapabilityEngine), [`EmergentJudge`](/api/classes/EmergentJudge), and [`EmergentToolRegistry`](/api/classes/EmergentToolRegistry).
+A full runtime whose configuration turns emergent tooling on registers the [`forge_tool`](/api/classes/ForgeToolMetaTool) meta-tool for its agents. When the agent encounters a task no existing capability covers, it composes a candidate implementation (or sandboxes generated code), runs the declared test cases against it, routes the result through an LLM-as-judge that scores code safety, test correctness, and determinism, and on approval registers the new tool at session tier so subsequent turns can call it by name. Three classes do the work: [`EmergentCapabilityEngine`](/api/classes/EmergentCapabilityEngine), [`EmergentJudge`](/api/classes/EmergentJudge), and [`EmergentToolRegistry`](/api/classes/EmergentToolRegistry).
 
-Emergent tooling requires a full runtime entry point. Use `new AgentOS()` or another constructor that initializes [`ToolOrchestrator`](https://github.com/framerslab/agentos/blob/master/src/core/tools/ToolOrchestrator.ts) with emergent support. The lightweight `agent()` helper accepts `emergent: true` for config compatibility but does not activate `forge_tool` on its own.
+Emergent tooling runs on a full runtime entry point: `AgentOS.create()`, `new AgentOS()`, or a host's own [`ToolOrchestrator`](https://github.com/framerslab/agentos/blob/master/src/core/tools/ToolOrchestrator.ts) initialized with emergent options. The runtime that receives the configuration registers the tool; [Turning it on](#turning-it-on) lists the fields that decide it. The `emergent` option of the lightweight `agent()` helper and of `gmi()` is a different setting: it configures the specialists an `agency()` manager synthesises, and neither helper registers `forge_tool` (each logs a warning when the option is set).
+
+## Turning it on
+
+The full runtime reads two fields of its configuration, `emergent` and `emergentConfig`, through one function, [`resolveEmergentTooling`](https://github.com/framerslab/agentos/blob/master/src/cognition/emergent/emergentTooling.ts):
+
+| Configuration | Emergent tooling |
+|---|---|
+| `emergent: true` | on |
+| `emergent` unset, and `emergentConfig` sets `enabled`, `allowSandboxTools` or `selfImprovement.enabled` to `true` | on |
+| `emergent: false` | off, whatever `emergentConfig` holds |
+| `emergent` unset and `emergentConfig.enabled: false` | off, whatever the other switches hold |
+| neither field set, or an `emergentConfig` that sets none of those three switches | off |
+
+On means the runtime builds the engine and registers `forge_tool`; `allowSandboxTools` then decides code mode, and `selfImprovement.enabled` the four [self-improvement tools](#self-improvement-tools). So `AgentOS.create({ emergentConfig: { allowSandboxTools: true } })` gives its agents `forge_tool` with code mode, and `emergent: false` is the switch that keeps a runtime from forging whatever else its configuration says.
+
+The runtime says what it decided through its logger, naming configuration fields only:
+
+- Turned on by `emergentConfig`: one `info` line, `Emergent tooling is on by emergentConfig; forge_tool is registered`, with `enabledBy` (the switches set to `true`).
+- A switch set to `true` beside an explicit off: one `warn` line, `Emergent tooling is off; these emergentConfig switches are not applied`, with `disabledBy` (`emergent` or `emergentConfig.enabled`) and `notApplied`.
+
+A host that initializes its own `ToolOrchestrator` passes `emergentOptions.enabled` itself; `resolveEmergentTooling({ emergent, emergentConfig }).enabled` gives it the same answer the runtime uses.
 
 ## Live run: a manager spawns a specialist mid-task
 
@@ -32,7 +53,8 @@ const agentos = await AgentOS.create({
   emergent: true,
   // Compose mode (chaining existing tools) is always available once emergent is on.
   // Sandbox mode (agent-written code) stays off until you set
-  // emergentConfig.allowSandboxTools. Read "Sandbox allowlists" below first:
+  // emergentConfig.allowSandboxTools, which also turns emergent tooling on when
+  // `emergent` is unset. Read "Sandbox allowlists" below first:
   // sandboxed fetch is unrestricted, and reads cover the working directory.
 });
 
@@ -1006,7 +1028,7 @@ Without `capabilities`, a forge request names the APIs it needs in `implementati
 
 ## Self-Improvement Tools
 
-When `selfImprovement.enabled` is `true`, the engine registers four additional meta-tools that let agents modify their own behavior at runtime. All four are bounded by configurable limits to prevent runaway self-modification.
+When `emergentConfig.selfImprovement.enabled` is `true`, the engine registers four additional meta-tools that let agents modify their own behavior at runtime; with `emergent` unset, that switch also turns emergent tooling on ([Turning it on](#turning-it-on)), so `forge_tool` is registered beside them. All four are bounded by configurable limits to prevent runaway self-modification.
 
 | Tool | What it does |
 |------|-------------|

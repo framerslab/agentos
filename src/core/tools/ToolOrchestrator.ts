@@ -117,7 +117,7 @@ export class ToolOrchestrator implements IToolOrchestrator {
   private hitlManager?: IHumanInteractionManager;
 
   /**
-   * The emergent capability engine instance, created when `emergent: true`.
+   * The emergent capability engine instance, created when `emergentOptions.enabled` is true.
    * Manages runtime tool creation via the forge pipeline.
    * @private
    */
@@ -283,7 +283,7 @@ export class ToolOrchestrator implements IToolOrchestrator {
     }
 
     // -----------------------------------------------------------------------
-    // Emergent Capability Engine (optional — only when emergent: true)
+    // Emergent Capability Engine (optional: only when emergentOptions.enabled is true)
     // -----------------------------------------------------------------------
     if (emergentOptions?.enabled) {
       const selfImprovementConfig = emergentOptions.config?.selfImprovement

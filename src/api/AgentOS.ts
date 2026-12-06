@@ -141,6 +141,7 @@ import {
   type StructuredReplySpec,
 } from './runtime/structuredReply';
 import type { EmergentConfig } from '../cognition/emergent/types.js';
+import { resolveEmergentTooling } from '../cognition/emergent/emergentTooling.js';
 import type { ForgeTrace } from '../cognition/emergent/ForgeTrace.js';
 // SelfImprovementToolDeps reserved for emergent capability integration
 import { GuardrailAction } from '../safety/guardrails/IGuardrailService';
@@ -777,20 +778,24 @@ export interface AgentOSConfig {
   storageAdapter?: StorageAdapter;
 
   /**
-   * Enable emergent capability creation. When true, the agent gains access
-   * to the `forge_tool` meta-tool and can create new tools at runtime.
-   * @default false
+   * Emergent capability creation. `true` registers the `forge_tool` meta-tool on this runtime, so its agents can
+   * create new tools at runtime. `false` keeps it off, whatever `emergentConfig` holds. Unset, `emergentConfig`
+   * decides (see {@link AgentOSConfig.emergentConfig}).
+   * @default unset
    */
   emergent?: boolean;
 
   /**
-   * Configuration for the emergent capability engine.
-   * Only applies when `emergent: true`.
+   * Configuration for the emergent capability engine. With `emergent` unset, setting `enabled`, `allowSandboxTools`
+   * or `selfImprovement.enabled` to `true` here turns emergent tooling on and registers `forge_tool` on this runtime,
+   * unless `enabled` is `false`. With `emergent: false`, or with `enabled: false` and `emergent` unset, emergent
+   * tooling stays off, and the runtime logs one warning that names each of those switches it did not apply
+   * (`resolveEmergentTooling`).
    */
   emergentConfig?: Partial<EmergentConfig>;
 
   /**
-   * Receives every forge's trace when `emergent` is on: once a forge, after its outcome is final, whatever the
+   * Receives every forge's trace when emergent tooling is on: once a forge, after its outcome is final, whatever the
    * outcome. On the full runtime it is the one carrier of a trace, since the runtime's stream carries no tool result.
    * The promise it returns is awaited up to 1,000 ms; its synchronous work runs to its end before that bound starts,
    * and no timer cuts it short. A throw or rejection is caught and never changes the forge's result. The model reads
@@ -1278,8 +1283,21 @@ export class AgentOS implements IAgentOS {
       // The emergent judge's provider: the default provider when each review request is sent. The request and the
       // provider its trace names both read it through this one function.
       const judgeProvider = () => this.modelProviderManager.getDefaultProvider();
-      // Build emergent options from config when emergent: true.
-      const emergentOptions = this.config.emergent
+      // Emergent tooling is on when the config asks for it: `emergent: true`, or, with `emergent` unset, an
+      // `emergentConfig` switch (resolveEmergentTooling). The log names fields of the config only.
+      const emergentTooling = resolveEmergentTooling(this.config);
+      if (emergentTooling.enabled && !this.config.emergent) {
+        this.logger.info('[AgentOS] Emergent tooling is on by emergentConfig; forge_tool is registered', {
+          enabledBy: emergentTooling.enabledBy,
+        });
+      }
+      if (emergentTooling.notApplied.length > 0) {
+        this.logger.warn('[AgentOS] Emergent tooling is off; these emergentConfig switches are not applied', {
+          disabledBy: emergentTooling.disabledBy,
+          notApplied: emergentTooling.notApplied,
+        });
+      }
+      const emergentOptions = emergentTooling.enabled
         ? {
             enabled: true,
             config: this.config.emergentConfig,
@@ -2020,7 +2038,7 @@ export class AgentOS implements IAgentOS {
     const perPersona: LoopState = { live: 'varies', detail: 'set per persona' };
     const off = (detail: string): LoopState => ({ live: false, detail });
     const memory = Boolean(this.config.gmiManagerConfig.cognitiveMemoryFactory);
-    const emergent = this.config.emergent === true;
+    const emergent = resolveEmergentTooling(this.config).enabled;
     return {
       memory: memory ? { live: true } : off('no gmiManagerConfig.cognitiveMemoryFactory'),
       memory_mechanisms: memory ? perFactory : off('no cognitive memory'),
