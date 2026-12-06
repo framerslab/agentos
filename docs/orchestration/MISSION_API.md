@@ -20,7 +20,7 @@ const research = mission('deep-research')
 const artifacts = await research.invoke({ topic: 'quantum computing' });
 ```
 
-`loopController`, `providerCall` and `toolOrchestrator` are your runtime's executors (see [Compilation](#compilation)); without them the graph runs placeholders.
+`loopController`, `providerCall` and `toolOrchestrator` are your runtime's executors (see [Compilation](#compilation)). Without them the mission runs on the default node executor: its reasoning nodes call `generateText()` on the provider whose key is set and its tool nodes run the tools passed to `compile()` in `tools`; a reasoning node succeeds with the output `'gmi-placeholder'` only when no provider is configured.
 
 ## Factory Function
 
