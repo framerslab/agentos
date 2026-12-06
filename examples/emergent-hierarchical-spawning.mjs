@@ -26,14 +26,14 @@
 // script stops before its first call and prints the variable to set.
 
 import { agency } from '../dist/index.js';
-import { requireProviderKey } from './lib/provider-key.mjs';
+import { defaultTextModel, requireProviderKey } from './lib/provider-key.mjs';
 
 const provider = requireProviderKey(process.env.AGENTOS_PROVIDER || 'openai');
 
 async function main() {
   const research = agency({
     provider,
-    model: 'gpt-4o',
+    model: defaultTextModel(provider), // the provider's default text model: gpt-4o on OpenAI
     instructions:
       'Coordinate the team to produce a thorough research report. Delegate ' +
       'subtasks to the researcher and writer. If you need a capability ' +

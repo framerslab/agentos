@@ -23,3 +23,28 @@ export function requireProviderKey(provider) {
   }
   return provider;
 }
+
+/**
+ * Stops the example before its first call when none of `variables` is set: it prints the
+ * variables to set and exits with code 2.
+ *
+ * @param {string[]} variables - Environment variables, any one of which the example can use.
+ * @param {string} [purpose] - What the variable is for, for the message.
+ */
+export function requireOneOf(variables, purpose) {
+  if (variables.some((name) => process.env[name])) return;
+  const list = variables.length === 1 ? variables[0] : `one of ${variables.join(', ')}`;
+  console.error(`${variables.length === 1 ? `${variables[0]} is not set` : 'None of these is set'}${purpose ? ` (${purpose})` : ''}. Set ${list}.`);
+  process.exit(2);
+}
+
+/**
+ * The text model AgentOS picks for `provider` when a call names none (gpt-4o on OpenAI), so an
+ * example that names its model still sends each provider a model it serves.
+ *
+ * @param {string} provider - A provider id.
+ * @returns {string | undefined} The provider's default text model.
+ */
+export function defaultTextModel(provider) {
+  return PROVIDER_DEFAULTS[provider]?.text;
+}

@@ -15,16 +15,35 @@
 //   OPENAI_API_KEY="sk-..." pnpm example query-router
 // The script imports the package's build (../dist): `pnpm install` builds it, `pnpm example`
 // builds it when it is missing, and `pnpm run build` rebuilds it after a change under src/.
-// Needs: OPENAI_API_KEY, for the embeddings and the model. Without it the script stops before
-// its first call and prints the variable to set.
+// Needs: OPENAI_API_KEY, for the embeddings and the model, or the key of another provider the
+// router can select for the model (ANTHROPIC_API_KEY, GEMINI_API_KEY, GROQ_API_KEY,
+// TOGETHER_API_KEY, MISTRAL_API_KEY, XAI_API_KEY, OPENROUTER_API_KEY or MINIMAX_API_KEY).
+// Without any of them the script stops before its first call and prints the variables to set.
 //
-// Note: If OPENROUTER_API_KEY is also set, it may be auto-detected first.
-// OpenRouter doesn't support embeddings, so unset it or ensure OPENAI_API_KEY is set.
+// The router uses the first of those providers whose key is set, in that order, for
+// classification and generation, and embeds with the same provider (OpenAI when it is MiniMax).
+// When the embedding provider has no key or its embedding calls fail, retrieval runs on
+// keywords alone.
 
 import { QueryRouter } from '../dist/index.js';
-import { requireProviderKey } from './lib/provider-key.mjs';
+import { requireOneOf } from './lib/provider-key.mjs';
 
-requireProviderKey('openai');
+// The provider keys QueryRouter's default configuration selects from, in its order
+// (resolveDefaultProvider in src/orchestration/pipeline/query/types.ts).
+requireOneOf(
+  [
+    'OPENAI_API_KEY',
+    'ANTHROPIC_API_KEY',
+    'GEMINI_API_KEY',
+    'GROQ_API_KEY',
+    'TOGETHER_API_KEY',
+    'MISTRAL_API_KEY',
+    'XAI_API_KEY',
+    'OPENROUTER_API_KEY',
+    'MINIMAX_API_KEY',
+  ],
+  'a provider key for the router',
+);
 
 async function main() {
   const router = new QueryRouter({

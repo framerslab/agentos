@@ -11,7 +11,9 @@
  *   linked file, and in the local files it imports, resolves to a built file;
  * - each script whose `Needs:` line names an API key, run through `pnpm example` with
  *   no provider key in the environment, stops with exit code 2 and names the variable;
- * - each script that needs no key and no network runs through `pnpm example` and exits 0.
+ * - each script that needs no key and no network runs through `pnpm example` and exits 0;
+ * - a key a script needs beside its provider's (OpenAI for high-level-api's pinned and image
+ *   steps, Serper for Mars Genesis with --live) stops it the same way when it is missing.
  *
  * No test here calls a model or the network.
  */
@@ -137,8 +139,8 @@ function envWithoutProviderKeys() {
   return env;
 }
 
-function runExample(name, env) {
-  return spawnSync(process.execPath, [runner, name], {
+function runExample(name, env, args = []) {
+  return spawnSync(process.execPath, [runner, name, ...args], {
     cwd: root,
     env,
     encoding: 'utf8',
@@ -243,3 +245,19 @@ test('pnpm example names an integration sample as one and exits 2 without runnin
   assert.equal(result.status, 2, result.stderr);
   assert.match(result.stderr, /integration sample/);
 });
+
+test('pnpm example high-level-api with only the key of the provider AGENTOS_PROVIDER names stops with exit code 2 and names OPENAI_API_KEY', () => {
+  const env = { ...envWithoutProviderKeys(), AGENTOS_PROVIDER: 'anthropic', ANTHROPIC_API_KEY: 'sk-ant-not-used' };
+  const result = runExample('high-level-api', env);
+  assert.equal(result.status, 2, `exit code ${result.status}\nstdout:\n${result.stdout}\nstderr:\n${result.stderr}`);
+  assert.ok(result.stderr.includes('OPENAI_API_KEY'), `stderr does not name OPENAI_API_KEY:\n${result.stderr}`);
+});
+
+for (const commander of ['mars-genesis-engineer', 'mars-genesis-visionary']) {
+  test(`pnpm example mars-genesis/${commander} 1 --live without SERPER_API_KEY stops with exit code 2 and names it`, () => {
+    const env = { ...envWithoutProviderKeys(), OPENAI_API_KEY: 'sk-not-used' };
+    const result = runExample(`mars-genesis/${commander}`, env, ['1', '--live']);
+    assert.equal(result.status, 2, `exit code ${result.status}\nstdout:\n${result.stdout}\nstderr:\n${result.stderr}`);
+    assert.ok(result.stderr.includes('SERPER_API_KEY'), `stderr does not name SERPER_API_KEY:\n${result.stderr}`);
+  });
+}

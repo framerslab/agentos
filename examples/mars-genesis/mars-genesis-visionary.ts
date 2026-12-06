@@ -15,7 +15,7 @@
  * first call and prints the variable to set.
  */
 
-import { requireProviderKey } from '../lib/provider-key.mjs';
+import { requireOneOf, requireProviderKey } from '../lib/provider-key.mjs';
 import { runSimulation } from './shared/orchestrator.js';
 
 requireProviderKey('openai');
@@ -38,6 +38,8 @@ const KEY_PERSONNEL = [
 
 const maxTurns = process.argv[2] ? parseInt(process.argv[2], 10) : undefined;
 const liveSearch = process.argv.includes('--live');
+// --live searches the web through Serper: without its key the run stops here, before any model call.
+if (liveSearch) requireOneOf(['SERPER_API_KEY'], 'for --live web search');
 
 runSimulation(VISIONARY, KEY_PERSONNEL, { maxTurns, liveSearch }).catch((err) => {
   console.error('Simulation failed:', err);

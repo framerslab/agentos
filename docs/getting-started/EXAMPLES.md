@@ -1001,7 +1001,7 @@ Its [README](../../examples/mars-genesis/README.md) describes a run and its opti
 
 ### Integration samples
 
-The files in [`examples/voice-platform`](../../examples/voice-platform) are integration samples, not scripts: each exports a `run(options)` function for a host to call with its own connector, endpoint lookup, registered endpoint and credentials, and has nothing to run on its own (`pnpm example` names one as a sample and exits). Their imports are package subpaths that resolve to `dist/` through the `exports` map, so a host in a clone builds first. [Voice platform](../features/VOICE_PLATFORM.md) describes the host's part.
+The files in [`examples/voice-platform`](../../examples/voice-platform) are integration samples, not scripts: each exports a `run(options)` function for a host to call with its own connector, endpoint lookup, registered endpoint and credentials, and has nothing to run on its own (`pnpm example` names one as a sample and exits). Their imports are package subpaths that resolve to `dist/` through the `exports` map, so a host in a clone builds first. In CI, `src/io/voice-platform/__tests__/own-endpoint-examples.test.ts` calls each `run(options)` with fixtures. [Voice platform](../features/VOICE_PLATFORM.md) describes the host's part.
 
 | File | What a host passes to `run(options)` |
 |------|-------------|

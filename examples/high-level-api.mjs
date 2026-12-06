@@ -3,18 +3,23 @@
 //
 // Run it from a clone, after `pnpm install`:
 //   OPENAI_API_KEY="sk-..." pnpm example high-level-api
-// For another provider, set AGENTOS_PROVIDER (anthropic, gemini, ...) and that provider's key.
-// Set AGENTOS_MODEL to pin a model; otherwise AgentOS picks the provider's default.
+// For another provider, set AGENTOS_PROVIDER (anthropic, gemini, ...) and that provider's key
+// too: the pinned-model and image steps call OpenAI whichever provider the rest uses.
+// Set AGENTOS_MODEL to pin the model of the provider-first text, stream and agent steps;
+// otherwise AgentOS picks the provider's default.
 // The script imports the package's build (../dist): `pnpm install` builds it, `pnpm example`
 // builds it when it is missing, and `pnpm run build` rebuilds it after a change under src/.
-// Needs: OPENAI_API_KEY, or the key of the provider AGENTOS_PROVIDER names. Without it the
-// script stops before its first call and prints the variable to set.
+// Needs: OPENAI_API_KEY, and with AGENTOS_PROVIDER that provider's key as well. Without one
+// the script stops before its first call and prints the variable to set.
 
 import { agent, generateImage, generateText, streamText } from '../dist/index.js';
 import { requireProviderKey } from './lib/provider-key.mjs';
 
+// The pinned-model and image steps call OpenAI, so its key is checked first.
+requireProviderKey('openai');
 const provider = requireProviderKey(process.env.AGENTOS_PROVIDER || 'openai');
-const model = process.env.AGENTOS_MODEL; // optional override
+const model = process.env.AGENTOS_MODEL; // optional: pins the provider-first steps' model
+const modelOption = model ? { model } : {};
 
 async function main() {
   console.log(`Using provider: ${provider}${model ? ` model: ${model}` : ' (default model)'}`);
@@ -22,6 +27,7 @@ async function main() {
   console.log('\n=== generateText() — provider, default model ===');
   const quick = await generateText({
     provider,
+    ...modelOption,
     prompt: 'Explain what QUIC is in 3 concise bullet points.',
   });
   console.log(quick.text);
@@ -37,6 +43,7 @@ async function main() {
   console.log('\n=== streamText() — provider-first ===');
   const live = streamText({
     provider,
+    ...modelOption,
     prompt: 'Stream a short explanation of how QUIC differs from TCP.',
   });
   for await (const delta of live.textStream) {
@@ -57,6 +64,7 @@ async function main() {
   // read the other MemoryConfig fields, such as types or working: { enabled: true }.
   const assistant = agent({
     provider,
+    ...modelOption,
     instructions: 'You are a concise networking tutor.',
     maxSteps: 3,
   });
