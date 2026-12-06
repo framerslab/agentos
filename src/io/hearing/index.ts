@@ -19,7 +19,7 @@ export { AdaptiveVAD } from './AdaptiveVAD.js';
 export type { AdaptiveVADConfig, VADResult } from './AdaptiveVAD.js';
 export { SilenceDetector } from './SilenceDetector.js';
 export type { SilenceDetectorConfig } from './SilenceDetector.js';
-export { EnvironmentalCalibrator } from './EnvironmentalCalibrator.js';
+export { EnvironmentalCalibrator, NOISE_PROFILE_HISTORY_LIMIT } from './EnvironmentalCalibrator.js';
 export type { NoiseProfile, CalibrationConfig } from './EnvironmentalCalibrator.js';
 export { AudioProcessor } from './AudioProcessor.js';
 

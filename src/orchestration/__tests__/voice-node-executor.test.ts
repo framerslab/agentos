@@ -279,7 +279,7 @@ describe('VoiceNodeExecutor on a started session', () => {
       lastSpeaker: 'Speaker_1',
       transcript: [{ speaker: 'Speaker_1', text: 'Book a table.' }],
     });
-    expect(events).toContainEqual({ type: 'voice_turn_complete', nodeId: 'voice-1', transcript: 'Book a table.', turnIndex: 1, endpointReason: 'punctuation' });
+    expect(events).toContainEqual({ type: 'voice_turn_complete', nodeId: 'voice-1', transcript: 'Book a table.', turnIndex: 1, endpointReason: 'punctuation', speakers: ['Speaker_1'] });
   });
 
   it("exits on a keyword in a started session's final transcript, and on the session's close", async () => {

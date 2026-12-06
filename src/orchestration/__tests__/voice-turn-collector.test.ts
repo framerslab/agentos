@@ -215,7 +215,7 @@ describe("VoiceTurnCollector on a started session's own events", () => {
     expect(events).toEqual([
       { type: 'voice_transcript', nodeId: 'test-node', text: 'Book a', isFinal: false, speaker: undefined, confidence: 0.5 },
       { type: 'voice_transcript', nodeId: 'test-node', text: 'Book a table.', isFinal: true, speaker: 'Speaker_1', confidence: 0.9 },
-      { type: 'voice_turn_complete', nodeId: 'test-node', transcript: 'Book a table.', turnIndex: 1, endpointReason: 'punctuation' },
+      { type: 'voice_turn_complete', nodeId: 'test-node', transcript: 'Book a table.', turnIndex: 1, endpointReason: 'punctuation', speakers: ['Speaker_1'] },
     ]);
     expect(collector.getTranscript()).toEqual([{ speaker: 'Speaker_1', text: 'Book a table.', timestamp: expect.any(Number) }]);
     expect(collector.getLastSpeaker()).toBe('Speaker_1');
@@ -251,7 +251,7 @@ describe("VoiceTurnCollector on a started session's own events", () => {
 
     expect(collector.getLastSpeaker()).toBe('user');
     expect(events.slice(1)).toEqual([
-      { type: 'voice_turn_complete', nodeId: 'test-node', transcript: 'Wait.', turnIndex: 1, endpointReason: 'unknown' },
+      { type: 'voice_turn_complete', nodeId: 'test-node', transcript: 'Wait.', turnIndex: 1, endpointReason: 'unknown', speakers: ['user'] },
       { type: 'voice_barge_in', nodeId: 'test-node', interruptedText: 'It is booked for', userSpeech: '' },
     ]);
   });
@@ -271,5 +271,82 @@ describe('VoiceTurnCollector.dispose', () => {
     session.emit('conversation_item_added', { item: { role: 'user', text: 'Late.', source: 'speech' }, createdAt: 1 });
     expect(events).toEqual([]);
     expect(collector.getTurnCount()).toBe(0);
+  });
+});
+
+describe('VoiceTurnCollector speakers of a turn', () => {
+  it('names the distinct speakers of a turn, in the order each first spoke, and only that turn\'s', () => {
+    const { session, events } = setup();
+    session.emit('final_transcript', { text: 'I open the door.', speaker: 'seat-2' });
+    session.emit('final_transcript', { text: 'I keep watch.', speaker: 'seat-1' });
+    session.emit('final_transcript', { text: 'Carefully.', speaker: 'seat-2' });
+    session.emit('turn_complete', { transcript: 'I open the door. I keep watch. Carefully.', reason: 'silence' });
+    session.emit('final_transcript', { text: 'I cast light.', speaker: 'seat-3' });
+    session.emit('turn_complete', { transcript: 'I cast light.', reason: 'punctuation' });
+    session.emit('turn_complete', { transcript: '', reason: 'silence' });
+
+    const turns = events.filter((evt) => evt.type === 'voice_turn_complete');
+    expect(turns.map((evt) => evt.speakers)).toEqual([['seat-2', 'seat-1'], ['seat-3'], []]);
+    expect(turns.map((evt) => evt.turnIndex)).toEqual([1, 2, 3]);
+  });
+
+  it('names a final with no speaker label user', () => {
+    const { session, events } = setup();
+    session.emit('final_transcript', { text: 'Hello.' });
+    session.emit('turn_complete', { transcript: 'Hello.', reason: 'punctuation' });
+    expect(events[events.length - 1]).toMatchObject({ type: 'voice_turn_complete', speakers: ['user'] });
+  });
+
+  it("reads a started session's speakerId the same way", () => {
+    const session = new EventEmitter();
+    const events: any[] = [];
+    const collector = new VoiceTurnCollector(session, (evt) => events.push(evt), 'test-node', 0, { events: 'session' });
+    session.emit('user_input_transcribed', { transcript: 'North.', isFinal: true, speakerId: 'a', createdAt: 1 });
+    session.emit('user_input_transcribed', { transcript: 'No, south.', isFinal: true, speakerId: 'b', createdAt: 2 });
+    session.emit('user_input_transcribed', { transcript: 'sou', isFinal: false, speakerId: 'c', createdAt: 3 });
+    session.emit('conversation_item_added', { item: { role: 'user', text: 'North. No, south.', source: 'speech' }, createdAt: 4 });
+    expect(events[events.length - 1]).toMatchObject({ type: 'voice_turn_complete', speakers: ['a', 'b'] });
+    collector.dispose();
+  });
+});
+
+describe('VoiceTurnCollector.clearTranscript', () => {
+  it('empties the transcript and keeps counting turns; the next turn reads only the finals after it', () => {
+    const { session, events, collector } = setup(4);
+    session.emit('final_transcript', { text: 'One.', speaker: 'a' });
+    session.emit('turn_complete', { transcript: 'One.', reason: 'silence' });
+    session.emit('final_transcript', { text: 'Two.', speaker: 'b' });
+    expect(collector.getTranscript()).toHaveLength(2);
+
+    collector.clearTranscript();
+    expect(collector.getTranscript()).toEqual([]);
+    expect(collector.getTurnCount()).toBe(5);
+    expect(collector.getLastSpeaker()).toBe('b');
+
+    session.emit('final_transcript', { text: 'Three.', speaker: 'c' });
+    session.emit('turn_complete', { transcript: 'Three.', reason: 'silence' });
+    const last = events[events.length - 1];
+    expect(last).toMatchObject({ type: 'voice_turn_complete', turnIndex: 6, speakers: ['c'] });
+    expect(collector.getTranscript().map((entry) => entry.text)).toEqual(['Three.']);
+  });
+
+  it('holds no lines of a long session that clears after each turn', () => {
+    const { session, collector } = setup();
+    for (let i = 0; i < 5_000; i++) {
+      session.emit('final_transcript', { text: `Line ${i}.`, speaker: i % 2 ? 'a' : 'b' });
+      session.emit('turn_complete', { transcript: `Line ${i}.`, reason: 'silence' });
+      collector.clearTranscript();
+    }
+    expect(collector.getTranscript()).toEqual([]);
+    expect(collector.getTurnCount()).toBe(5_000);
+  });
+
+  it('empties the transcript after dispose too', () => {
+    const { session, collector } = setup();
+    session.emit('final_transcript', { text: 'Kept.' });
+    collector.dispose();
+    expect(collector.getTranscript()).toHaveLength(1);
+    collector.clearTranscript();
+    expect(collector.getTranscript()).toEqual([]);
   });
 });

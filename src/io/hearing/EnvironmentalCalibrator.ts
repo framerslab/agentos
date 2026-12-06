@@ -125,6 +125,19 @@ export interface CalibrationEvents {
   'anomaly:detected': (type: string, details: any, profile: NoiseProfile | null) => void;
 }
 
+/**
+ * The most noise profiles an {@link EnvironmentalCalibrator} keeps in its history. Each calibration and each change
+ * continuous adaptation makes adds one; past this number the oldest is dropped, so a long session holds a fixed amount.
+ */
+export const NOISE_PROFILE_HISTORY_LIMIT = 50;
+
+/** A copy of a profile that shares nothing with it: its `frequencyProfile`, a typed array, is copied too. */
+function copyProfile(profile: NoiseProfile): NoiseProfile {
+  const copy = { ...profile };
+  if (profile.frequencyProfile) copy.frequencyProfile = profile.frequencyProfile.slice();
+  return copy;
+}
+
 // eslint-disable-next-line @typescript-eslint/no-unsafe-declaration-merging
 export declare interface EnvironmentalCalibrator {
   on<U extends keyof CalibrationEvents>(event: U, listener: CalibrationEvents[U]): this;
@@ -262,7 +275,7 @@ export class EnvironmentalCalibrator extends EventEmitter {
             try {
                 const profile = this.analyzeCalibrationSamples(collectedRmsSamples, collectedFrequencySamples);
                 this.currentProfile = profile;
-                this.profileHistory.push(profile);
+                this.recordProfile(profile);
                 this.lastProfileUpdateTimeMs = Date.now();
                 this.rmsValuesForContinuousAdapt = collectedRmsSamples.slice(-this.config.rmsHistoryBufferSize); // Pre-fill buffer
 
@@ -394,7 +407,7 @@ export class EnvironmentalCalibrator extends EventEmitter {
         const updatedProfile = this.updateProfileFromRmsHistory(this.rmsValuesForContinuousAdapt, this.currentProfile);
         const oldEnvironment = this.currentProfile.environmentType;
         this.currentProfile = updatedProfile;
-        this.profileHistory.push(updatedProfile);
+        this.recordProfile(updatedProfile);
 
         this.emit('profile:updated', updatedProfile);
         if (oldEnvironment !== updatedProfile.environmentType) {
@@ -493,8 +506,33 @@ export class EnvironmentalCalibrator extends EventEmitter {
     this.currentBackoffIntervalMs = this.config.minBackoffIntervalMs;
   }
 
+  /**
+   * The profile the calibrator runs with.
+   *
+   * @returns A copy, its `frequencyProfile` included, or `null` before calibration; changing it changes nothing in the
+   *   calibrator.
+   */
   public getCurrentProfile(): NoiseProfile | null {
-    return this.currentProfile ? { ...this.currentProfile } : null; // Return a copy
+    return this.currentProfile ? copyProfile(this.currentProfile) : null;
+  }
+
+  /**
+   * The profiles calibration and continuous adaptation produced, oldest first, at most
+   * {@link NOISE_PROFILE_HISTORY_LIMIT} of them. The seed `initializeForPcm()` sets is not one of them.
+   *
+   * @returns A copy of the history, each profile's `frequencyProfile` included; changing it changes nothing in the
+   *   calibrator.
+   */
+  public getProfileHistory(): NoiseProfile[] {
+    return this.profileHistory.map(copyProfile);
+  }
+
+  /** Appends a profile to the history and drops the oldest past {@link NOISE_PROFILE_HISTORY_LIMIT}. */
+  private recordProfile(profile: NoiseProfile): void {
+    this.profileHistory.push(profile);
+    if (this.profileHistory.length > NOISE_PROFILE_HISTORY_LIMIT) {
+      this.profileHistory.splice(0, this.profileHistory.length - NOISE_PROFILE_HISTORY_LIMIT);
+    }
   }
 
   private addToRmsHistory(rms: number): void {
