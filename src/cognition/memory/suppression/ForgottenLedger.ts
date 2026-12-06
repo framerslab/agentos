@@ -671,12 +671,14 @@ export class ForgottenLedger {
         throw new ForgottenLedgerError('COPY_UNAVAILABLE', 'ForgottenLedger: the tombstone copy must use a separate database from the primary');
       }
     }
-    await primary.exec(FORGOTTEN_DDL);
+    // Two processes that open a new PostgreSQL store at once can both find the table missing: the one that loses the
+    // race for it runs the statement again and finds it.
+    await retryLostCreate(() => primary.exec(FORGOTTEN_DDL));
     let copyRows: LedgerRow[] = [];
     if (copy) {
       let sameTable: boolean;
       try {
-        await copy.exec(FORGOTTEN_DDL);
+        await retryLostCreate(() => copy.exec(FORGOTTEN_DDL));
         // Two pools on one Postgres database and schema are one table: a restore of the store would replace both.
         sameTable = await samePostgresTable(primary, copy);
         if (!sameTable) copyRows = await ForgottenLedger.rowsOf(copy);
@@ -753,8 +755,8 @@ export class ForgottenLedger {
       if (copy) {
         // The kept corrections' table, in the copy alone, once the open has checked the pair.
         try {
-          await copy.exec(CORRECTIONS_DDL);
-          await copy.exec(CORRECTIONS_BY_KEY_DDL);
+          await retryLostCreate(() => copy.exec(CORRECTIONS_DDL));
+          await retryLostCreate(() => copy.exec(CORRECTIONS_BY_KEY_DDL));
         } catch {
           throw copyUnavailableError();
         }
