@@ -554,8 +554,10 @@ export interface SessionSendOptions<S extends ZodType | undefined = undefined> {
   cache?: GenerateTextOptions['cache'];
   maxTokens?: number;
   /**
-   * Guards enforced on this send, as on generateText(). With `runtime: 'gmi'`, only `stages: ['input']` is taken: the
-   * send's input is judged before any model call, and `guards` with any other stage, or with no `stages`, throws.
+   * Guards enforced on this send, as on generateText(). With `runtime: 'gmi'`, every stage is enforced after the
+   * agent's own guards: the send's input before any model call, each tool call before any hook, and each step's text
+   * before the turn commits. `output: 'stream'` throws an `AgentOptionUnsupportedError` there while the output stage
+   * runs, since that runtime holds each step's text until its guards have judged it.
    */
   guards?: GenerateTextOptions['guards'];
   /**
@@ -675,8 +677,9 @@ export interface AgentSession {
    *   send: the provider's stream stops and the stream ends with an `error` part. The session stays open. `budget`
    *   takes the agent's place for this stream, as {@link SessionSendOptions.budget} takes it for a send. `guards`
    *   are enforced on this stream, as on streamText(); a turn whose input a guard rewrote or replaced is not added to
-   *   the history. With `runtime: 'gmi'`, only `stages: ['input']` is taken, as on a send: a rewritten turn is added
-   *   to the history as it was sent, and a replaced one is not added. `applicationNote` is the host's text for this
+   *   the history. With `runtime: 'gmi'`, every stage is enforced, as on a send, and each step's text is held until
+   *   its output guards have judged it: a rewritten turn is added to the history as it was sent, a replaced one is not
+   *   added, and `output: 'stream'` throws while the output stage runs. `applicationNote` is the host's text for this
    *   reply, as {@link SessionSendOptions.applicationNote} is for a send: with `runtime: 'gmi'` it rides each request
    *   of the turn and is kept nowhere; the default runtime throws when it is set at all. `at` is the time this turn's
    *   words were said, as {@link SessionSendOptions.at} is for a send; a time it refuses throws when `stream()` is
