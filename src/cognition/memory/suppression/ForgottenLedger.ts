@@ -687,67 +687,87 @@ export class ForgottenLedger {
         throw new ForgottenLedgerError('COPY_UNAVAILABLE', 'ForgottenLedger: the tombstone copy must use a separate database from the primary');
       }
     }
-    const primaryRows = await ForgottenLedger.rowsOf(primary);
-
-    const configuredNamespaces = new Set(options.namespaces);
-    const namespaces = new Set(['', ...configuredNamespaces]);
-    const primaryMarkers = primaryRows.filter(({ hash }) => hash.startsWith(NAMESPACE_MARKER_PREFIX));
-    const copyMarkers = copyRows.filter(({ hash }) => hash.startsWith(NAMESPACE_MARKER_PREFIX));
-    const markers = new Map<string, LedgerRow>();
-    for (const row of [...primaryMarkers, ...copyMarkers]) {
-      namespaces.add(namespaceFromMarker(row.hash));
-      markers.set(row.hash, row);
-    }
-    const markedAt = new Date().toISOString();
-    for (const namespace of configuredNamespaces) {
-      if (namespace === '') continue;
-      const hash = namespaceMarkerOf(namespace);
-      if (!markers.has(hash)) markers.set(hash, { hash, namespace: '', forgotten_at: markedAt });
-    }
-    const storeHas = new Set(primaryMarkers.map(({ hash }) => hash));
-    const copyHas = new Set(copyMarkers.map(({ hash }) => hash));
-    const missingMarkers = [...markers.values()].filter(({ hash }) => !storeHas.has(hash) || (copy !== undefined && !copyHas.has(hash)));
-
-    const primaryPaired = primaryRows.some((row) => row.hash === COPY_MARKER);
-    const copyPaired = copyRows.some((row) => row.hash === COPY_MARKER);
-    // The store had a copy, and the copy given was lost, replaced by an empty database, or left out.
-    if (primaryPaired && !copyPaired) throw copyUnavailableError();
-
-    const held = [...primaryRows, ...copyRows].map((row) => row.hash).filter((hash) => hash.startsWith(KEY_MARKER_PREFIX));
-    if (held.length > 0) {
-      const given = new Set(await Promise.all(keys.map((key) => ForgottenLedger.keyMarker(key))));
-      if (held.some((marker) => !given.has(marker))) throw keyRequired();
-    }
-
-    // Every write below runs in a transaction, and a new ledger needs random bytes: without either, nothing is written.
-    for (const adapter of copy ? [primary, copy] : [primary]) {
-      if (!adapter.capabilities.has('transactions')) throw unavailable();
-    }
-    try {
-      newLedgerIdentity();
-    } catch {
-      throw unavailable();
-    }
-
-    // Repair an older copy too: primary tombstones must survive a later restore of the primary. Do this only
-    // after both ledgers' markers have been checked, so a refused open still copies nothing.
-    const ledger = new ForgottenLedger(primary, copy, keys, [...namespaces]);
-    if (copy) {
-      // The kept corrections' table, in the copy alone, once the open has checked the pair.
-      try {
-        await copy.exec(CORRECTIONS_DDL);
-        await copy.exec(CORRECTIONS_BY_KEY_DDL);
-      } catch {
-        throw copyUnavailableError();
+    const fenced = isRoutedAdapter(primary);
+    /**
+     * Reads both sides and checks the pair's marker, the key markers and what the writes below need. On PostgreSQL the
+     * copy is read after the store: a step writes the copy first, so a store that holds the pair's marker is never
+     * read beside a copy from before it was paired.
+     */
+    const plan = async (): Promise<{ primaryRows: LedgerRow[]; namespaces: Set<string>; missingMarkers: LedgerRow[] }> => {
+      const primaryRows = await ForgottenLedger.rowsOf(primary);
+      if (fenced && copy) {
+        try {
+          copyRows = await ForgottenLedger.rowsOf(copy);
+        } catch {
+          throw copyUnavailableError();
+        }
       }
-    }
-    // On PostgreSQL the open's writes hold the store's barrier alone, and read the store again once they hold it: a
-    // second process opening the same new store finds the identity the first one wrote.
-    await ledger.exclusively(async () => {
-      await ledger.settleAtOpen(ledger.barrier === undefined ? sideOf(primaryRows) : sideOf(await ForgottenLedger.rowsOf(primary)));
-      await ledger.writeNamespaceMarkers(missingMarkers);
-    });
-    return ledger;
+
+      const configuredNamespaces = new Set(options.namespaces);
+      const namespaces = new Set(['', ...configuredNamespaces]);
+      const primaryMarkers = primaryRows.filter(({ hash }) => hash.startsWith(NAMESPACE_MARKER_PREFIX));
+      const copyMarkers = copyRows.filter(({ hash }) => hash.startsWith(NAMESPACE_MARKER_PREFIX));
+      const markers = new Map<string, LedgerRow>();
+      for (const row of [...primaryMarkers, ...copyMarkers]) {
+        namespaces.add(namespaceFromMarker(row.hash));
+        markers.set(row.hash, row);
+      }
+      const markedAt = new Date().toISOString();
+      for (const namespace of configuredNamespaces) {
+        if (namespace === '') continue;
+        const hash = namespaceMarkerOf(namespace);
+        if (!markers.has(hash)) markers.set(hash, { hash, namespace: '', forgotten_at: markedAt });
+      }
+      const storeHas = new Set(primaryMarkers.map(({ hash }) => hash));
+      const copyHas = new Set(copyMarkers.map(({ hash }) => hash));
+      const missingMarkers = [...markers.values()].filter(({ hash }) => !storeHas.has(hash) || (copy !== undefined && !copyHas.has(hash)));
+
+      const primaryPaired = primaryRows.some((row) => row.hash === COPY_MARKER);
+      const copyPaired = copyRows.some((row) => row.hash === COPY_MARKER);
+      // The store had a copy, and the copy given was lost, replaced by an empty database, or left out.
+      if (primaryPaired && !copyPaired) throw copyUnavailableError();
+
+      const held = [...primaryRows, ...copyRows].map((row) => row.hash).filter((hash) => hash.startsWith(KEY_MARKER_PREFIX));
+      if (held.length > 0) {
+        const given = new Set(await Promise.all(keys.map((key) => ForgottenLedger.keyMarker(key))));
+        if (held.some((marker) => !given.has(marker))) throw keyRequired();
+      }
+
+      // Every write below runs in a transaction, and a new ledger needs random bytes: without either, nothing is written.
+      for (const adapter of copy ? [primary, copy] : [primary]) {
+        if (!adapter.capabilities.has('transactions')) throw unavailable();
+      }
+      try {
+        newLedgerIdentity();
+      } catch {
+        throw unavailable();
+      }
+      return { primaryRows, namespaces, missingMarkers };
+    };
+    /** Makes the handle and writes what the open owes: the identity and state, the pair's marker, the namespace markers. */
+    const settle = async (read: Awaited<ReturnType<typeof plan>>): Promise<ForgottenLedger> => {
+      // Repair an older copy too: primary tombstones must survive a later restore of the primary. Do this only
+      // after both ledgers' markers have been checked, so a refused open still copies nothing.
+      const ledger = new ForgottenLedger(primary, copy, keys, [...read.namespaces]);
+      await ledger.settleAtOpen(sideOf(read.primaryRows));
+      if (copy) {
+        // The kept corrections' table, in the copy alone, once the open has checked the pair.
+        try {
+          await copy.exec(CORRECTIONS_DDL);
+          await copy.exec(CORRECTIONS_BY_KEY_DDL);
+        } catch {
+          throw copyUnavailableError();
+        }
+      }
+      await ledger.writeNamespaceMarkers(read.missingMarkers);
+      return ledger;
+    };
+    // An open that is refused is refused here, before the barrier's table is made or anything is written.
+    const first = await plan();
+    if (!fenced) return settle(first);
+    // On PostgreSQL the open's writes hold the store's barrier alone, and both sides are read again once they hold it:
+    // a second process opening the same new store finds the identity and the pair's marker the first one wrote.
+    return withBarrier(primary, 'exclusive', async () => settle(await plan()), { ledger: true });
   }
 
   /**
