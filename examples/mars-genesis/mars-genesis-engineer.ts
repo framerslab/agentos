@@ -5,12 +5,20 @@
  * agent, four department agents headed by the colonists the commander
  * promotes, emergent tool forging, and HEXACO personality drift.
  *
- * Run from the agentos repository root after `pnpm run build`:
- *   OPENAI_API_KEY=... npx tsx examples/mars-genesis/mars-genesis-engineer.ts [turns]
- *   OPENAI_API_KEY=... SERPER_API_KEY=... npx tsx examples/mars-genesis/mars-genesis-engineer.ts 3 --live
+ * Run it from a clone, after `pnpm install`:
+ *   OPENAI_API_KEY=... pnpm example mars-genesis/mars-genesis-engineer [turns]
+ *   OPENAI_API_KEY=... SERPER_API_KEY=... pnpm example mars-genesis/mars-genesis-engineer 3 --live
+ * The scripts import `@framers/agentos`, which resolves to the package's build (dist/) through its
+ * exports map: `pnpm install` builds it, `pnpm example` builds it when it is missing, and
+ * `pnpm run build` rebuilds it after a change under src/.
+ * Needs: OPENAI_API_KEY (and SERPER_API_KEY with --live). Without it the script stops before its
+ * first call and prints the variable to set.
  */
 
+import { requireProviderKey } from '../lib/provider-key.mjs';
 import { runSimulation } from './shared/orchestrator.js';
+
+requireProviderKey('openai');
 
 const ENGINEER = {
   name: 'Dietrich Voss',

@@ -11,14 +11,20 @@
 //   - Inspecting the result shape: answer, classification, sources,
 //     tiersUsed, fallbacksUsed
 //
-// Usage:
-//   export OPENAI_API_KEY="sk-..."   # Required (used for embeddings + LLM)
-//   node examples/query-router.mjs
+// Run it from a clone, after `pnpm install`:
+//   OPENAI_API_KEY="sk-..." pnpm example query-router
+// The script imports the package's build (../dist): `pnpm install` builds it, `pnpm example`
+// builds it when it is missing, and `pnpm run build` rebuilds it after a change under src/.
+// Needs: OPENAI_API_KEY, for the embeddings and the model. Without it the script stops before
+// its first call and prints the variable to set.
 //
 // Note: If OPENROUTER_API_KEY is also set, it may be auto-detected first.
 // OpenRouter doesn't support embeddings, so unset it or ensure OPENAI_API_KEY is set.
 
 import { QueryRouter } from '../dist/index.js';
+import { requireProviderKey } from './lib/provider-key.mjs';
+
+requireProviderKey('openai');
 
 async function main() {
   const router = new QueryRouter({

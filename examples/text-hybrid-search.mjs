@@ -17,9 +17,12 @@
 // { embeddings } from your provider, for example one that calls embedText() from
 // '@framers/agentos'.
 //
-// Usage (no API key):
-//   pnpm install && pnpm run build
-//   node examples/text-hybrid-search.mjs
+// Run it from a clone, after `pnpm install`:
+//   pnpm example text-hybrid-search
+// The script imports the package's build: `@framers/agentos/...` resolves to dist/ through the
+// package's exports map. `pnpm install` builds it, `pnpm example` builds it when it is missing,
+// and `pnpm run build` rebuilds it after a change under src/.
+// Needs: no API key and no network.
 
 import { lexicalTokens } from '@framers/agentos/cognition/library';
 import { reciprocalRankFusion } from '@framers/agentos/cognition/memory';

@@ -1,12 +1,19 @@
 #!/usr/bin/env node
+// Example: one-shot text, streaming, image generation and an agent session.
+//
+// Run it from a clone, after `pnpm install`:
+//   OPENAI_API_KEY="sk-..." pnpm example high-level-api
+// For another provider, set AGENTOS_PROVIDER (anthropic, gemini, ...) and that provider's key.
+// Set AGENTOS_MODEL to pin a model; otherwise AgentOS picks the provider's default.
+// The script imports the package's build (../dist): `pnpm install` builds it, `pnpm example`
+// builds it when it is missing, and `pnpm run build` rebuilds it after a change under src/.
+// Needs: OPENAI_API_KEY, or the key of the provider AGENTOS_PROVIDER names. Without it the
+// script stops before its first call and prints the variable to set.
 
 import { agent, generateImage, generateText, streamText } from '../dist/index.js';
+import { requireProviderKey } from './lib/provider-key.mjs';
 
-// Set a provider and AgentOS picks the best default model. Pin a specific
-// model whenever you need it. Requires the matching env var to be set
-// (OPENAI_API_KEY, ANTHROPIC_API_KEY, etc.).
-
-const provider = process.env.AGENTOS_PROVIDER || 'openai';
+const provider = requireProviderKey(process.env.AGENTOS_PROVIDER || 'openai');
 const model = process.env.AGENTOS_MODEL; // optional override
 
 async function main() {

@@ -13,7 +13,7 @@ The voice platform module manages a scoped spoken call over the existing voice p
 
 The lightweight `agent()` exposes the scoped factory through `voiceSession()` when constructed with `voice: { enabled: true, session: { factory, agent: revision } }`. Its request has the factory request's `scope`, `funding` and `slot`. The configured revision is supplied internally. For a direct session on a host-supplied transport, see [Voice sessions](VOICE_SESSION.md). Ordinary text methods do not start audio, and the full runtime's voice flag remains deferred. GMI refuses this configured-session option.
 
-The complete factory configuration and lifecycle are exercised in `src/io/voice-platform/__tests__/VoiceSessionFactory.test.ts`. The local and hosted own-endpoint examples in `examples/voice-platform/` are executable CI fixtures. Their explicit dependencies supply the configured registry, endpoint and credentials; they do not discover a tenant from environment variables.
+The complete factory configuration and lifecycle are exercised in `src/io/voice-platform/__tests__/VoiceSessionFactory.test.ts`. The local and hosted own-endpoint files in `examples/voice-platform/` are integration samples: each exports a `run(options)` function for a host to call, and the host's arguments supply the configured registry, endpoint and credentials; they do not discover a tenant from environment variables. CI checks that their package imports resolve to the build; it does not call `run()`. The [examples guide](../getting-started/EXAMPLES.md#integration-samples) lists what each takes.
 
 ## Contracts and authority
 
