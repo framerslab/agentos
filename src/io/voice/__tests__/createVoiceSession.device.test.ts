@@ -1,7 +1,8 @@
 /**
  * A voice session on the machine's microphone and speaker (`{ kind: 'device' }`), over a fake backend: a full turn,
- * manual turns opened with `startUserTurn()`, an interruption that stops the speaker, and the error a program gets
- * when the default backend's packages are missing.
+ * manual turns opened with `startUserTurn()`, an interruption that stops the speaker, the error a program gets when the
+ * default backend's packages are missing, and the wake word: when it gates the microphone, and when a turn or a cut
+ * leaves the microphone open.
  */
 import { EventEmitter } from 'node:events';
 import { describe, expect, it, vi } from 'vitest';
@@ -183,6 +184,129 @@ describe('createVoiceSession on the device', () => {
         f.speak(new Int16Array(320).fill(1_000));
         await vi.waitFor(() => expect(wake.detect).toHaveBeenCalledTimes(2));
         expect(vi.mocked(p.stt.pushAudio).mock.calls.length).toBe(before);
+      } finally { await session.close(); }
+    } finally { p.unregister(); }
+  });
+
+  it('hears a turn opened by hand without the wake word, and waits for the word again once its reply has ended', async () => {
+    const p = providers(); const f = fakeBackend();
+    const wake = { id: 'fake-wake', detect: vi.fn(async () => null) };
+    try {
+      const session = await createVoiceSession({ agent: p.agent, stt: ['device-stt'], tts: ['device-tts'], transport: { kind: 'device', backend: f.backend, wake }, turnHandling: { turnDetection: 'manual' } });
+      try {
+        // At the session's start the word is armed; a turn opened by hand is heard without it.
+        session.startUserTurn();
+        f.speak(new Int16Array(320).fill(1_000));
+        await vi.waitFor(() => expect(p.stt.pushAudio).toHaveBeenCalledOnce());
+        expect(wake.detect).not.toHaveBeenCalled();
+        p.stt.emit('transcript', { text: 'what time is it', isFinal: true, confidence: 1, words: [] });
+        session.commitUserTurn();
+        await vi.waitFor(() => expect(f.playedSamples()).toBe(8_000), { timeout: 5_000 });
+        await vi.waitFor(() => expect(session.state).toBe('listening'), { timeout: 5_000 });
+        // The reply ended on its own: the word is needed again.
+        f.speak(new Int16Array(320).fill(1_000));
+        await vi.waitFor(() => expect(wake.detect).toHaveBeenCalledOnce());
+        expect(p.stt.pushAudio).toHaveBeenCalledOnce();
+        // A turn opened while the transport waits for the word is heard too.
+        session.startUserTurn();
+        f.speak(new Int16Array(320).fill(1_000));
+        await vi.waitFor(() => expect(p.stt.pushAudio).toHaveBeenCalledTimes(2));
+        expect(wake.detect).toHaveBeenCalledOnce();
+      } finally { await session.close(); }
+    } finally { p.unregister(); }
+  });
+
+  it('waits for the word again after the reply to a turn that cut a muted reply being prepared', async () => {
+    const p = providers(); const f = fakeBackend();
+    let heard = 0;
+    const wake = { id: 'fake-wake', detect: vi.fn(async () => (++heard === 1 ? { keyword: 'hey agent' } : null)) };
+    let endFirst: (() => void) | undefined;
+    p.agent.sendText.mockImplementationOnce(async function* () { await new Promise<void>((resolve) => { endFirst = resolve; }); });
+    try {
+      const session = await createVoiceSession({ agent: p.agent, stt: ['device-stt'], tts: ['device-tts'], transport: { kind: 'device', backend: f.backend, wake }, turnHandling: { turnDetection: 'manual' } });
+      try {
+        const agentStates: string[] = [];
+        session.on('agent_state_changed', ({ newState }) => agentStates.push(newState));
+        f.speak(new Int16Array(320).fill(1_000));
+        await vi.waitFor(() => expect(wake.detect).toHaveBeenCalledOnce());
+        f.speak(new Int16Array(320).fill(1_000));
+        await vi.waitFor(() => expect(p.stt.pushAudio).toHaveBeenCalledOnce());
+        p.stt.emit('transcript', { text: 'first question', isFinal: true, confidence: 1, words: [] });
+        session.commitUserTurn();
+        await vi.waitFor(() => expect(p.agent.sendText).toHaveBeenCalledOnce());
+        expect(session.state).toBe('processing');
+        // With the microphone's audio off, the reply being prepared ends `idle` as the turn cuts it.
+        session.setAudioEnabled(false);
+        session.startUserTurn();
+        expect(agentStates.slice(-2)).toEqual(['idle', 'listening']);
+        f.speak(new Int16Array(320).fill(1_000));
+        await vi.waitFor(() => expect(p.stt.pushAudio).toHaveBeenCalledTimes(2));
+        p.stt.emit('transcript', { text: 'second question', isFinal: true, confidence: 1, words: [] });
+        session.commitUserTurn();
+        await vi.waitFor(() => expect(p.agent.sendText).toHaveBeenCalledTimes(2), { timeout: 5_000 });
+        await vi.waitFor(() => expect(f.playedSamples()).toBe(8_000), { timeout: 5_000 });
+        await vi.waitFor(() => expect(session.state).toBe('listening'), { timeout: 5_000 });
+        // That reply ended on its own: the word is needed again.
+        f.speak(new Int16Array(320).fill(1_000));
+        await vi.waitFor(() => expect(wake.detect).toHaveBeenCalledTimes(2));
+        expect(p.stt.pushAudio).toHaveBeenCalledTimes(2);
+      } finally { endFirst?.(); await session.close(); }
+    } finally { p.unregister(); }
+  });
+
+  it("keeps the microphone open when the user's words cancel a reply their speech paused", async () => {
+    const p = providers(); const f = fakeBackend();
+    let heard = 0;
+    const wake = { id: 'fake-wake', detect: vi.fn(async () => (++heard === 1 ? { keyword: 'hey agent' } : null)) };
+    try {
+      // Manual turns and the default soft fade: speech over the reply pauses it, and a final with words cancels it.
+      const session = await createVoiceSession({ agent: p.agent, stt: ['device-stt'], tts: ['device-tts'], transport: { kind: 'device', backend: f.backend, wake }, turnHandling: { turnDetection: 'manual' } });
+      try {
+        const actions: string[] = [];
+        session.on('barge_in', ({ action }) => actions.push(action));
+        f.speak(new Int16Array(320).fill(1_000));
+        await vi.waitFor(() => expect(wake.detect).toHaveBeenCalledOnce());
+        const release = f.holdDrain();
+        const prompt = session.say('a long answer');
+        await vi.waitFor(() => expect(session.state).toBe('speaking'), { timeout: 5_000 });
+        f.speak(new Int16Array(320).fill(1_000));
+        await vi.waitFor(() => expect(p.stt.pushAudio).toHaveBeenCalledOnce());
+        p.stt.emit('speech_start');
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        await vi.waitFor(() => expect(actions).toEqual(['pause']));
+        p.stt.emit('transcript', { text: 'wait, one more thing', isFinal: true, confidence: 1, words: [] });
+        p.stt.emit('speech_end');
+        await vi.waitFor(() => expect(actions).toEqual(['pause', 'cancel']), { timeout: 5_000 });
+        await vi.waitFor(() => expect(session.state).toBe('listening'), { timeout: 5_000 });
+        release();
+        await prompt;
+        // The rest of the user's turn reaches the recognizer, not the detector.
+        f.speak(new Int16Array(320).fill(1_000));
+        await vi.waitFor(() => expect(p.stt.pushAudio).toHaveBeenCalledTimes(2));
+        expect(wake.detect).toHaveBeenCalledOnce();
+      } finally { await session.close(); }
+    } finally { p.unregister(); }
+  });
+
+  it("waits for the word again after the host's own interrupt() cuts a reply", async () => {
+    const p = providers(); const f = fakeBackend();
+    let heard = 0;
+    const wake = { id: 'fake-wake', detect: vi.fn(async () => (++heard === 1 ? { keyword: 'hey agent' } : null)) };
+    try {
+      const session = await createVoiceSession({ agent: p.agent, stt: ['device-stt'], tts: ['device-tts'], transport: { kind: 'device', backend: f.backend, wake }, turnHandling: { turnDetection: 'manual' } });
+      try {
+        f.speak(new Int16Array(320).fill(1_000));
+        await vi.waitFor(() => expect(wake.detect).toHaveBeenCalledOnce());
+        const release = f.holdDrain();
+        const prompt = session.say('a long answer');
+        await vi.waitFor(() => expect(session.state).toBe('speaking'), { timeout: 5_000 });
+        await session.interrupt();
+        release();
+        await prompt;
+        await vi.waitFor(() => expect(session.state).toBe('listening'), { timeout: 5_000 });
+        f.speak(new Int16Array(320).fill(1_000));
+        await vi.waitFor(() => expect(wake.detect).toHaveBeenCalledTimes(2));
+        expect(p.stt.pushAudio).not.toHaveBeenCalled();
       } finally { await session.close(); }
     } finally { p.unregister(); }
   });

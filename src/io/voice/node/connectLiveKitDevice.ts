@@ -8,7 +8,7 @@
  * uses, loaded when it is called.
  */
 import { loadLiveKitRtc, type LiveKitAudioStreamReaderLike, type LiveKitRtcModule } from '../../hearing/LiveKitRoomAudioSource.js';
-import { loadLiveKitPublishingRtc, type LiveKitPublishingSource } from '../../voice-pipeline/LiveKitAudioPublisher.js';
+import { loadLiveKitPublishingRtc, type LiveKitPublishingSource, type LiveKitPublishingTrack } from '../../voice-pipeline/LiveKitAudioPublisher.js';
 import type { ModuleImporter } from '../../speech/probe.js';
 import type { NodeAudioBackend } from './backends.js';
 
@@ -44,7 +44,8 @@ export interface ConnectLiveKitDeviceOptions {
   agentIdentity?: string;
   /**
    * A failure while the device is joined, with no audio in it: a speaker write that failed (that track stops, and the
-   * agent's next track plays), or a microphone lost (the device then closes).
+   * agent's next track plays), a microphone lost, or a microphone frame the room's audio source refused (the device then
+   * closes).
    */
   onError?: (error: Error) => void;
   /** How rtc-node is imported; the default is a dynamic import. */
@@ -60,7 +61,10 @@ export interface ConnectLiveKitDeviceOptions {
 export interface LiveKitDevice {
   /** The connected room, for a program that reads its participants or events. */
   readonly room: LiveKitDeviceRoomLike;
-  /** Stops the microphone and the speaker, frees the devices and leaves the room. */
+  /**
+   * Stops the microphone and the speaker, frees the devices, closes the published track and leaves the room. The room
+   * disconnecting (the server removed the participant, or the connection was lost) runs the same teardown.
+   */
   close(): Promise<void>;
 }
 
@@ -69,8 +73,8 @@ export interface LiveKitDevice {
  * on the speaker: one track at a time, the newest of those already subscribed and subscribed later, replacing the one
  * before once that one has left the speaker and its queued audio is dropped.
  *
- * @throws When rtc-node cannot be loaded, the room refuses the connection or the track cannot be published; what was
- *   started is stopped and the room is left.
+ * @throws When rtc-node cannot be loaded, the room refuses the connection or the track cannot be published, or the
+ *   room disconnects or the microphone fails while the device joins; what was started is stopped and the room is left.
  */
 export async function connectLiveKitDevice(options: ConnectLiveKitDeviceOptions): Promise<LiveKitDevice> {
   const rtc = await loadLiveKitRtc(options.importer) as LiveKitRtcModule & { Room?: new () => LiveKitDeviceRoomLike };
@@ -80,7 +84,10 @@ export async function connectLiveKitDevice(options: ConnectLiveKitDeviceOptions)
   const { backend } = options;
   const room = new rtc.Room();
   let source: LiveKitPublishingSource | undefined;
+  let track: LiveKitPublishingTrack | undefined;
   let closed = false;
+  /** Why the device closed on its own, for a join it ends. */
+  let ended: string | undefined;
   let closing: Promise<void> | undefined;
   /**
    * The one track playing: one speaker takes one stream, so a newer track of the agent's replaces it. `done` settles once
@@ -132,39 +139,62 @@ export async function connectLiveKitDevice(options: ConnectLiveKitDeviceOptions)
     closing ??= (async () => {
       closed = true;
       room.off(rtc.RoomEvent.TrackSubscribed, onTrack);
+      room.off(rtc.RoomEvent.Disconnected, onDisconnected);
       const current = playing;
       playing = undefined;
       await current?.reader.cancel().catch(() => {});
       await backend.release().catch(() => {});
+      // The track lets go of its native resources first; the source it was made on is closed after it.
+      await track?.close(false).catch(() => {});
       await source?.close().catch(() => {});
       await room.disconnect().catch(() => {});
     })();
     return closing;
   };
+  /** Ends the device on its own: the host is told why when `error` is given, and the teardown runs once. */
+  const end = (reason: string, error?: unknown): void => {
+    if (closed) return;
+    ended = reason;
+    if (error !== undefined) report(`connectLiveKitDevice: ${reason}`, error);
+    void close();
+  };
+  // The server removed the participant or the connection was lost: capture stops and the devices are freed.
+  const onDisconnected = (): void => end('the room disconnected');
+  /** A join that the device's own end cut short fails rather than return a closing device. */
+  const joining = (): void => {
+    if (closed) throw new Error(`connectLiveKitDevice: ${ended ?? 'the device closed'} while the device joined`);
+  };
 
   try {
     await room.connect(options.url, options.token, { autoSubscribe: true });
+    room.on(rtc.RoomEvent.Disconnected, onDisconnected);
     const local = room.localParticipant;
     if (!local) throw new Error('livekit room has no local participant');
     const microphone = new publishing.AudioSource(sampleRate, 1, 1000);
     source = microphone;
-    const track = publishing.LocalAudioTrack.createAudioTrack('microphone', microphone);
+    track = publishing.LocalAudioTrack.createAudioTrack('microphone', microphone);
     const publishOptions = new publishing.TrackPublishOptions();
     publishOptions.source = publishing.TrackSource.SOURCE_MICROPHONE;
     await local.publishTrack(track, publishOptions);
+    joining();
     // Frames are captured one after another, in the order the microphone gave them.
     let capturing: Promise<void> = Promise.resolve();
     await backend.startCapture((pcm) => {
+      if (closed) return;
       // rtc-node takes a frame whose samples own their whole buffer.
       const data = pcm.byteOffset === 0 && pcm.buffer.byteLength === pcm.byteLength ? pcm : pcm.slice();
-      capturing = capturing.then(() => microphone.captureFrame(new publishing.AudioFrame(data, sampleRate, 1, data.length))).catch(() => {});
+      capturing = capturing
+        .then(() => microphone.captureFrame(new publishing.AudioFrame(data, sampleRate, 1, data.length)))
+        // A frame the source refused ends the device, so the agent is not left without the user's audio; a frame
+        // refused because the device is closing is not a failure.
+        .catch((error: unknown) => end('the microphone could not be published', error));
     }, {
       sampleRate,
       // The microphone is lost: the host is told and the device leaves the room.
-      onError: (error) => { report('connectLiveKitDevice: the microphone failed', error); void close(); },
+      onError: (error) => end('the microphone failed', error),
     });
-    // A microphone lost while capture started has begun the teardown: the join fails rather than return a closing device.
-    if (closed) throw new Error('connectLiveKitDevice: the microphone failed while the device joined');
+    // A microphone lost or a room gone while capture started has begun the teardown: the join fails.
+    joining();
     room.on(rtc.RoomEvent.TrackSubscribed, onTrack);
     for (const participant of room.remoteParticipants.values()) {
       for (const publication of participant.trackPublications.values()) if (publication.track) play(publication.track, publication.kind, participant);

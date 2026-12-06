@@ -25,7 +25,8 @@ export type VoiceTransportConfig =
   | { kind: 'device'; backend?: 'pvrecorder' | NodeAudioBackend; leadMs?: number;
       /**
        * A wake word: the session hears nothing until it is detected, which opens a user turn (`startUserTurn()`); once
-       * the agent's reply has played, it waits for the word again.
+       * the agent's reply has ended on its own, it waits for the word again. A turn opened by hand (`startUserTurn()`,
+       * a push-to-talk key) is heard without the word, and the word is needed again once the reply to it has ended.
        */
       wake?: WakeWordProvider };
 
@@ -79,8 +80,8 @@ export interface VoiceSession extends VoicePipelineSession {
   setAudioEnabled(enabled: boolean): void;
   /**
    * Opens a user turn, as a push-to-talk key does: a reply that is speaking or still being prepared is interrupted, what
-   * was heard toward the turn so far is discarded, and inbound audio is admitted. `commitUserTurn()` submits the turn and `clearUserTurn()`
-   * discards it.
+   * was heard toward the turn so far is discarded, and inbound audio is admitted, on a device transport with a wake word
+   * without the word. `commitUserTurn()` submits the turn and `clearUserTurn()` discards it.
    */
   startUserTurn(): void;
 }

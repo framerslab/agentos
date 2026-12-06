@@ -250,6 +250,32 @@ describe('NodeAudioDeviceTransport', () => {
     transport.close();
   });
 
+  it('opens the microphone on disarmWake(), dropping frames still waiting for a stuck detector, and arms again', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(0);
+    const f = fakeBackend();
+    const detect = vi.fn(() => new Promise<null>(() => {}));
+    const transport = new NodeAudioDeviceTransport(f.backend, { wake: { id: 'stuck-wake', detect, reset: vi.fn() } });
+    await transport.open();
+    const frames: number[] = []; transport.on('audio', (frame: AudioFrame) => frames.push(frame.timestamp));
+    for (let i = 0; i < 3; i += 1) f.speak(new Int16Array(320));
+    await vi.waitFor(() => expect(detect).toHaveBeenCalledOnce());
+    transport.disarmWake();
+    expect(transport.wakeArmed).toBe(false);
+    // The frames after it reach the session at once, in order; the three heard before it never do.
+    f.speak(new Int16Array(320)); f.speak(new Int16Array(320));
+    expect(frames).toEqual([60, 80]);
+    // Disarming again changes nothing; arming sends the next frame to the detector.
+    transport.disarmWake();
+    transport.armWake();
+    expect(transport.wakeArmed).toBe(true);
+    f.speak(new Int16Array(320));
+    await vi.waitFor(() => expect(detect).toHaveBeenCalledTimes(2));
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(frames).toEqual([60, 80]);
+    transport.close();
+  });
+
   it('drops frames heard before the word while the detector is far behind', async () => {
     const f = fakeBackend();
     const detect = vi.fn(() => new Promise<null>(() => {}));

@@ -31,8 +31,8 @@ export interface NodeAudioDeviceTransportOptions {
   leadMs?: number;
   /**
    * A wake word: while it is armed (from the start, and after each `armWake()`), the microphone's frames go to the
-   * provider alone, never to the session, until it detects its word; the transport then emits `'wake'` and hands the
-   * session the frames that follow.
+   * provider alone, never to the session, until it detects its word or `disarmWake()` opens the microphone; the
+   * transport emits `'wake'` on a detection and hands the session the frames that follow.
    */
   wake?: WakeWordProvider;
   /**
@@ -93,6 +93,8 @@ export class NodeAudioDeviceTransport extends EventEmitter implements IStreamTra
   private detecting: Promise<void> = Promise.resolve();
   /** Frames on the detection chain not yet settled: while any is, a new frame queues behind them, so none overtakes. */
   private backlog = 0;
+  /** Advanced by each `disarmWake()`: a frame queued for the detector before it is dropped, whatever its detection says. */
+  private wakeEpoch = 0;
 
   constructor(private readonly backend: NodeAudioBackend, options: NodeAudioDeviceTransportOptions = {}) {
     super();
@@ -111,6 +113,20 @@ export class NodeAudioDeviceTransport extends EventEmitter implements IStreamTra
     if (!this.wake || this.armed) return;
     this.wake.reset?.();
     this.armed = true;
+  }
+
+  /**
+   * Opens the microphone without the wake word, as a turn opened by hand does: the frames that follow reach the session
+   * at once, and the frames still waiting for the detector, heard before, are dropped. `armWake()` arms the word again.
+   * A transport without one, or whose word is not armed, ignores it.
+   */
+  disarmWake(): void {
+    if (!this.wake || !this.armed) return;
+    this.armed = false;
+    // The frames on the chain were heard before the turn opened; the next frames do not wait behind a slow detector.
+    this.wakeEpoch += 1;
+    this.backlog = 0;
+    this.detecting = Promise.resolve();
   }
 
   /** Where the transport is: opening, open, closing or closed. */
@@ -267,20 +283,21 @@ export class NodeAudioDeviceTransport extends EventEmitter implements IStreamTra
     // before the word is dropped, as the word's own frames are.
     if (this.armed && this.backlog >= MAX_WAKE_BACKLOG) return;
     const wake = this.wake;
+    const epoch = this.wakeEpoch;
     this.backlog += 1;
     // Frames are listened to one at a time, and a frame that comes while earlier ones wait goes behind them, so no
-    // frame overtakes another on its way to the session.
+    // frame overtakes another on its way to the session. A frame queued before a `disarmWake()` is dropped.
     this.detecting = this.detecting.then(async () => {
       try {
-        if (this.current !== 'open') return;
+        if (this.current !== 'open' || epoch !== this.wakeEpoch) return;
         if (!this.armed) { this.emit('audio', frame); return; }
         let detection: WakeWordDetection | null;
-        try { detection = await wake.detect(samples, this.sampleRate); } catch (error) { this.fail(error); return; }
-        if (detection && this.armed && this.current === 'open') {
+        try { detection = await wake.detect(samples, this.sampleRate); } catch (error) { if (epoch === this.wakeEpoch) this.fail(error); return; }
+        if (detection && epoch === this.wakeEpoch && this.armed && this.current === 'open') {
           this.armed = false;
           this.emit('wake', detection);
         }
-      } finally { this.backlog -= 1; }
+      } finally { if (epoch === this.wakeEpoch) this.backlog -= 1; }
     });
   }
 

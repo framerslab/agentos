@@ -276,9 +276,9 @@ async function startVoiceSession(config: VoiceSessionConfig, replayCarrier?: () 
   const bargeinHandler = makeBargein(config.turnHandling?.interruption);
   const transport = await openTransport(config.transport, { ...config, logger });
   // A wake word heard before the session exists is remembered, and opens the turn once it does.
-  let wake: { device: IStreamTransport & { armWake(): void }; ready(session: VoiceSession): void } | undefined;
+  let wake: { device: IStreamTransport & { armWake(): void; disarmWake(): void }; ready(session: VoiceSession): void } | undefined;
   if (config.transport.kind === 'device' && config.transport.wake) {
-    const device = transport as IStreamTransport & { armWake(): void };
+    const device = transport as IStreamTransport & { armWake(): void; disarmWake(): void };
     let session: VoiceSession | undefined;
     let early = false;
     device.on('wake', () => { if (session) session.startUserTurn(); else early = true; });
@@ -310,18 +310,33 @@ async function startVoiceSession(config: VoiceSessionConfig, replayCarrier?: () 
       wake.ready(voiceSession);
       // The transport waits for the word again once a reply has ended on its own (played out, or ended with nothing to
       // say), not when the user cut it: a user who spoke over the reply or opened a turn is still talking.
+      const device = wake.device;
       let userSpeaking = false;
       let cutByUser = false;
+      // Set while the host's own interrupt() runs: the reply it cuts was not cut by the user.
+      let hostCut = false;
       voiceSession.on('user_state_changed', ({ newState }) => { userSpeaking = newState === 'speaking'; });
+      // The user's speech cut the reply (a final with words after a pause, or speech past the handler's limit).
+      voiceSession.on('barge_in', ({ action }) => { if (action === 'cancel' && !hostCut) cutByUser = true; });
       const startUserTurn = voiceSession.startUserTurn;
       voiceSession.startUserTurn = () => {
         if (voiceSession.state !== 'listening') cutByUser = true;
+        // A turn opened by hand is heard without the word; the word is needed again once the reply to it has ended.
+        device.disarmWake();
         startUserTurn();
       };
+      const interrupt = voiceSession.interrupt;
+      voiceSession.interrupt = () => {
+        hostCut = true;
+        try { return interrupt(); } finally { hostCut = false; }
+      };
+      // With the microphone's audio disabled the agent ends a reply `idle` rather than `listening`; either ends it.
       voiceSession.on('agent_state_changed', ({ oldState, newState }) => {
-        if (newState !== 'listening' || (oldState !== 'speaking' && oldState !== 'thinking')) return;
-        if (cutByUser || userSpeaking) { cutByUser = false; return; }
-        wake.device.armWake();
+        if (oldState !== 'speaking' && oldState !== 'thinking') return;
+        if (newState !== 'listening' && newState !== 'idle') return;
+        const cut = cutByUser || userSpeaking;
+        cutByUser = false;
+        if (!cut) device.armWake();
       });
     }
     return voiceSession;
