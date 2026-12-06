@@ -113,6 +113,28 @@ An FTS5 index over `content` and `tags`, with `memory_traces` as its external co
 On Postgres, `INTEGER` columns become `BIGINT`, `BLOB` becomes `BYTEA`, and autoincrement keys become identity columns. `Memory.createPostgres()` and `Brain.openPostgres()` read `BIGINT` back as numbers, as SQLite returns its integers. A brain on a Postgres adapter you build yourself (`Memory.createWithAdapter()`, `Brain.openWithAdapter()`) reads them as numbers with `typeParsers: { int8: 'number' }` on `createPostgresAdapter`. [Brain DDL](https://github.com/framerslab/agentos/blob/master/src/cognition/memory/retrieval/store/brain-schema.ts) · [Archive DDL](https://github.com/framerslab/agentos/blob/master/src/cognition/memory/archive/SqlStorageMemoryArchive.ts)
 
 
+### The write barrier on PostgreSQL
+
+A PostgreSQL store with a forgotten-user ledger holds two more tables beside the ledger's own (`agentos_learning_forgotten`), in the ledger's schema:
+
+| Table | Holds |
+|-------|-------|
+| `agentos_memory_barrier` | One row (`id` 1, `held_at`). No statement reads its content: the table is what is locked |
+| `agentos_memory_pair_probe` | One row (`id` 1, `nonce`, `written_at`), written only while a ledger's open checks that a PostgreSQL tombstone copy is not the store's own table. It is made the first time such a check finds the copy and the store in a database and a table that number alike |
+
+The barrier orders the store's writers in every process that opens it. A holder locks `agentos_memory_barrier` in a transaction of its own and keeps the lock until that transaction ends:
+
+- **Shared** (`LOCK TABLE ... IN SHARE MODE`): one write of a person's or a session's memory (`guardedWrite`). The transaction runs at `READ COMMITTED`; the person's tombstone is read after the lock is granted, and the write is made in the same transaction. Shared holders run beside each other.
+- **Exclusive** (`LOCK TABLE ... IN EXCLUSIVE MODE`, then the ledger table `IN SHARE ROW EXCLUSIVE MODE`): a tombstone's write, a person's deletion from its tombstone through its deletes, each part of a re-application of the tombstones, and each ledger step that changes rows (`markForgotten`, `markTracesDeleted`, `keepCorrection`, `dropCorrections`, `reconcile`, `readState`, an open's own writes). An exclusive holder runs alone.
+
+So a deletion that commits before a write's lock is granted is read by that write, which is refused; and a write that holds its lock when a deletion starts commits first, and the deletion erases it. A write that throws leaves nothing: its transaction rolls back.
+
+A holder runs every statement it sends to the store in its one transaction, on one connection. The Brain, the ledger and `SqlLearningStore` reach a PostgreSQL adapter through a view of it that sends a statement to the holder's transaction while a holder runs in the caller's async context, and to the adapter as it is otherwise; a transaction opened inside a holder is a savepoint of it. A statement a holder runs outside any such transaction runs under a savepoint of its own, so a statement that fails, and whose failure its caller catches, leaves the holder's transaction usable. The holder's write to the tombstone copy is a transaction of the copy's own, which ends before the store's write. A pool of one connection therefore serves a store, and a pool of N connections serves N holders at once. On the adapter a souled agent keeps its store on, the holders of one process run one after another, as that adapter's other transactions do.
+
+Work that already holds the barrier joins it: a shared or an exclusive step inside an exclusive holder, and a shared step inside a shared one. Shared work that starts a step which needs the barrier alone (a tombstone's write) is refused before anything runs. Inside an exclusive holder a scope's deletes do not wait for a compile of the scope that is running: that compile waits for the barrier before it writes its page. A person's deletion waits for such a compile of another person's scope, and deletes the page it wrote, once the barrier is released.
+
+`writeBarrierFor({ key, adapter })` returns the barrier of a store: this table lock for a PostgreSQL adapter, and an in-process read-write lock keyed by the lease on SQLite, where one handle makes every write.
+
 ### Archive tables
 
 `SqlStorageMemoryArchive` stores creation and access times in Unix milliseconds on SQLite and Postgres and returns timestamps as numbers. Opening an archive with legacy Postgres `INTEGER` timestamp columns widens them to `BIGINT` in one rewrite per affected table. Postgres holds an exclusive table lock during that rewrite. Multiple reads of a trace in one millisecond share one access-log record.

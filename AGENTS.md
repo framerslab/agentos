@@ -41,7 +41,7 @@ CI runs (job "Test & Lint" in [`.github/workflows/ci.yml`](https://github.com/fr
 
 A second job, "Batch-1 gated tests", builds and runs a fixed list of test files with `pnpm vitest run`.
 
-A third job, "Wiki memory / SQLite", runs the wiki memory backend proofs (`src/cognition/memory/suppression/__tests__/wiki.sqlite.e2e.test.ts`) twice: with better-sqlite3 (`AGENTOS_WIKI_PASS=native`), then with its native binding hidden so the library's SQLite opens fall back to sql.js (`AGENTOS_WIKI_PASS=sqljs-node-single`). After each pass, `scripts/wiki-memory-gates.mjs` fails the job on a skipped or failed case, or on a proof listed in `.github/wiki-memory-gates.json` with no passing case titled for that pass.
+A third job, "Wiki memory / SQLite", runs the wiki memory backend proofs (`src/cognition/memory/suppression/__tests__/wiki.sqlite.e2e.test.ts`) twice: with better-sqlite3 (`AGENTOS_WIKI_PASS=native`), then with its native binding hidden so the library's SQLite opens fall back to sql.js (`AGENTOS_WIKI_PASS=sqljs-node-single`). After each pass, `scripts/wiki-memory-gates.mjs` fails the job on a skipped or failed case, or on a proof listed in `.github/wiki-memory-gates.json` with no passing case titled for that pass. A fourth job, "Wiki memory / PostgreSQL", runs the PostgreSQL proofs (`src/cognition/memory/suppression/__tests__/wiki.postgres.e2e.test.ts`, `AGENTOS_WIKI_PASS=postgres`) against two PostgreSQL services, the store's cluster and a second one for a tombstone copy; its cross-process cases start child processes with `node --import tsx`, and the same script checks its report.
 
 Available scripts that CI does not run: `pnpm run build:knowledge`, `pnpm run docs`, `pnpm run dev:test`.
 
