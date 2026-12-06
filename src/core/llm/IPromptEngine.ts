@@ -578,6 +578,8 @@ export interface IPromptEngine {
    * sends the block.
    */
   readonly acceptsMemoryContextText?: boolean;
+  /** True if the engine charges CLI history as tagged text and releases that cost when it drops messages. */
+  readonly countsCliHistoryTokens?: boolean;
 
   /**
    * Initializes the PromptEngine with its configuration and an optional utility AI service.

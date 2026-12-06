@@ -108,6 +108,8 @@ export class LiteLLMProvider implements IProvider {
   private delegate = new OpenAIProvider();
   private proxyBaseURL: string = 'http://localhost:4000/v1';
   private proxyApiKey: string = '';
+  /** How long one key's model listing waits, the answer's body included: the provider's `requestTimeout`. */
+  private listTimeoutMs: number = 60000;
 
   constructor() {}
 
@@ -125,6 +127,7 @@ export class LiteLLMProvider implements IProvider {
     this.defaultModelId = config.defaultModelId ?? 'gpt-4o-mini';
     this.proxyBaseURL = config.baseURL ?? 'http://localhost:4000/v1';
     this.proxyApiKey = config.apiKey;
+    this.listTimeoutMs = config.requestTimeout ?? 60000;
 
     await this.delegate.initialize({
       apiKey: config.apiKey,
@@ -171,37 +174,58 @@ export class LiteLLMProvider implements IProvider {
 
   /**
    * Queries the LiteLLM proxy's `/v1/models` endpoint to discover
-   * available models dynamically.
+   * available models dynamically. A comma-separated `apiKey` is a key pool,
+   * never one bearer token: the listing sends one key at a time, in the
+   * order given, and returns the first list a key is answered with. With no
+   * key answered, or no answer, the list is empty. The listing is a catalog
+   * read outside the key pool: it does not read a key's standing or the
+   * pool's strategy, and records nothing in the pool. Each key's attempt,
+   * reading the answer included, waits at most the provider's
+   * `requestTimeout` (60 seconds by default) before the next key is tried.
    */
   public async listAvailableModels(
     filter?: { capability?: string },
   ): Promise<ModelInfo[]> {
-    try {
-      const url = this.proxyBaseURL.replace(/\/+$/, '') + '/models';
-      const response = await fetch(url, {
-        headers: { Authorization: `Bearer ${this.proxyApiKey}` },
-      });
-      if (!response.ok) {
-        return [];
+    const url = this.proxyBaseURL.replace(/\/+$/, '') + '/models';
+    for (const key of this.proxyKeys()) {
+      let models: ModelInfo[] | undefined;
+      try {
+        // One key's wait is bounded, its body read included, so a stalled answer moves the listing to the next key.
+        const response = await fetch(url, {
+          headers: { Authorization: `Bearer ${key}` },
+          signal: AbortSignal.timeout(this.listTimeoutMs),
+        });
+        if (!response.ok) continue;
+        const body = (await response.json()) as { data?: unknown };
+        // An answer whose catalog is not a list of models (missing, null or another shape) counts as no answer, and
+        // the next key is tried; an empty list is a catalog.
+        const listed = body?.data;
+        if (!Array.isArray(listed)) continue;
+        models = listed
+          .filter((m): m is { id: string } => typeof (m as { id?: unknown })?.id === 'string')
+          .map((m) => ({
+            modelId: m.id,
+            providerId: 'litellm',
+            displayName: m.id,
+            capabilities: ['chat'] as string[],
+            supportsStreaming: true,
+            status: 'active' as const,
+          }));
+      } catch {
+        continue;
       }
-      const data = (await response.json()) as {
-        data?: Array<{ id: string; owned_by?: string }>;
-      };
-      const models: ModelInfo[] = (data.data ?? []).map((m) => ({
-        modelId: m.id,
-        providerId: 'litellm',
-        displayName: m.id,
-        capabilities: ['chat'] as string[],
-        supportsStreaming: true,
-        status: 'active' as const,
-      }));
+      if (!models) continue;
       if (filter?.capability) {
         return models.filter((m) => m.capabilities.includes(filter.capability!));
       }
       return models;
-    } catch {
-      return [];
     }
+    return [];
+  }
+
+  /** The keys of the configured `apiKey`, one per comma-separated entry, trimmed, empty entries left out. */
+  private proxyKeys(): string[] {
+    return this.proxyApiKey.split(',').map((key) => key.trim()).filter(Boolean);
   }
 
   /** @inheritdoc */

@@ -131,6 +131,31 @@ describe('NodeAudioDeviceTransport', () => {
     expect(transport.state).toBe('closed');
   });
 
+  it('hands the session nothing until the armed wake word is heard, and arms it again on request', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(0);
+    const f = fakeBackend();
+    let heard = 0;
+    const detect = vi.fn(async () => (++heard === 3 ? { keyword: 'hey agent' } : null));
+    const transport = new NodeAudioDeviceTransport(f.backend, { wake: { id: 'fake-wake', detect, reset: vi.fn() } });
+    await transport.open();
+    const frames: number[] = []; transport.on('audio', (frame: AudioFrame) => frames.push(frame.timestamp));
+    const wakes: unknown[] = []; transport.on('wake', (detection: unknown) => wakes.push(detection));
+    expect(transport.wakeArmed).toBe(true);
+    for (let i = 0; i < 5; i += 1) f.speak(new Int16Array(320));
+    await vi.waitFor(() => expect(frames).toHaveLength(2));
+    // The three frames the word was heard in never reached the session; the two after it did.
+    expect(detect).toHaveBeenCalledTimes(3);
+    expect(wakes).toEqual([{ keyword: 'hey agent' }]);
+    expect(frames).toEqual([60, 80]);
+    transport.armWake();
+    expect(transport.wakeArmed).toBe(true);
+    f.speak(new Int16Array(320));
+    await vi.waitFor(() => expect(detect).toHaveBeenCalledTimes(4));
+    expect(frames).toHaveLength(2);
+    transport.close();
+  });
+
   it('holds sendAudio while more than maxQueuedMs waits unwritten', async () => {
     vi.useFakeTimers();
     const f = fakeBackend();
@@ -202,5 +227,65 @@ describe('NodeAudioDeviceTransport', () => {
     const closed = new Promise<void>((resolve) => transport.once('close', () => resolve()));
     expect(() => f.loseMicrophone(new Error('device unplugged'))).not.toThrow();
     await closed;
+  });
+
+  it('keeps every frame after the wake word in order behind the detections still waiting', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(0);
+    const f = fakeBackend();
+    const answers: ((detection: { keyword: string } | null) => void)[] = [];
+    const detect = vi.fn(() => new Promise<{ keyword: string } | null>((resolve) => { answers.push(resolve); }));
+    const transport = new NodeAudioDeviceTransport(f.backend, { wake: { id: 'slow-wake', detect } });
+    await transport.open();
+    const frames: number[] = []; transport.on('audio', (frame: AudioFrame) => frames.push(frame.timestamp));
+    transport.on('wake', () => { f.speak(new Int16Array(320)); });
+    f.speak(new Int16Array(320)); f.speak(new Int16Array(320)); f.speak(new Int16Array(320));
+    await vi.waitFor(() => expect(answers).toHaveLength(1));
+    answers[0]!(null);
+    await vi.waitFor(() => expect(answers).toHaveLength(2));
+    // The word ends in the second frame; the third waits behind it, and the frame heard on the wake goes after the third.
+    answers[1]!({ keyword: 'hey agent' });
+    await vi.waitFor(() => expect(frames).toHaveLength(2));
+    expect(frames).toEqual([40, 60]);
+    transport.close();
+  });
+
+  it('opens the microphone on disarmWake(), dropping frames still waiting for a stuck detector, and arms again', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(0);
+    const f = fakeBackend();
+    const detect = vi.fn(() => new Promise<null>(() => {}));
+    const transport = new NodeAudioDeviceTransport(f.backend, { wake: { id: 'stuck-wake', detect, reset: vi.fn() } });
+    await transport.open();
+    const frames: number[] = []; transport.on('audio', (frame: AudioFrame) => frames.push(frame.timestamp));
+    for (let i = 0; i < 3; i += 1) f.speak(new Int16Array(320));
+    await vi.waitFor(() => expect(detect).toHaveBeenCalledOnce());
+    transport.disarmWake();
+    expect(transport.wakeArmed).toBe(false);
+    // The frames after it reach the session at once, in order; the three heard before it never do.
+    f.speak(new Int16Array(320)); f.speak(new Int16Array(320));
+    expect(frames).toEqual([60, 80]);
+    // Disarming again changes nothing; arming sends the next frame to the detector.
+    transport.disarmWake();
+    transport.armWake();
+    expect(transport.wakeArmed).toBe(true);
+    f.speak(new Int16Array(320));
+    await vi.waitFor(() => expect(detect).toHaveBeenCalledTimes(2));
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(frames).toEqual([60, 80]);
+    transport.close();
+  });
+
+  it('drops frames heard before the word while the detector is far behind', async () => {
+    const f = fakeBackend();
+    const detect = vi.fn(() => new Promise<null>(() => {}));
+    const transport = new NodeAudioDeviceTransport(f.backend, { wake: { id: 'stuck-wake', detect } });
+    await transport.open();
+    const frames: unknown[] = []; transport.on('audio', (frame: unknown) => frames.push(frame));
+    for (let i = 0; i < 200; i += 1) f.speak(new Int16Array(320));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(detect).toHaveBeenCalledOnce();
+    expect(frames).toEqual([]);
+    transport.close();
   });
 });

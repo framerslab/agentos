@@ -77,6 +77,9 @@ export const AGENTOS_EVENTS = {
   // A dropped GMI sentiment analysis' store write landed, or one landed after a forget it did not see, and putting
   // the store back failed: the error's listed type and code, never its message.
   'gmi.sentiment_take_back_failed': { type: 'word', code: 'word' },
+  // A GMI turn failed and ended with an error chunk: the error's code, never its message or details, which can carry
+  // the request's messages (a provider's rejected message).
+  'gmi.turn_failed': { code: 'word' },
   'http.request': { method: { enum: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS', 'CONNECT', 'TRACE', 'OTHER'] }, route: 'path', status: 'int', ms: 'int', outcome: { enum: ['ok', 'aborted', 'error'] } },
   'http.handler_failed': { type: 'word', code: 'word' },
   'llm.provider_ready': { provider, count: 'int' },
@@ -105,7 +108,7 @@ export const AGENTOS_EVENTS = {
   'llm.fallback_skipped': { ...fallback, fallbackModel: 'path', reason: { enum: ['duplicate', 'excluded', 'capability', 'refusal', 'refill', 'unknown'] } },
   'llm.fallback_circuit_open': fallback,
   // `fallbackModel` is the model id the leg is sent as, `unknown` when it is not a valid path.
-  'llm.fallback_fired': { ...fallback, fallbackModel: 'path', type: 'word', code: 'word' },
+  'llm.fallback_fired': { ...fallback, fallbackModel: 'path', cacheSetting: { enum: ['on', 'off'] }, type: 'word', code: 'word' },
   'llm.fallback_succeeded': fallback,
   'llm.fallback_failed_after_output': fallback,
   'llm.fallback_exhausted': { api, primaryProvider: provider, attempts: 'int', type: 'word', code: 'word' },

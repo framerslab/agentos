@@ -4,6 +4,7 @@ import type { TelephonyStreamTransportConfig } from '../channels/telephony/Telep
 import type { LiveKitRoomLike } from '../hearing/LiveKitRoomAudioSource.js';
 import type { ModuleImporter } from '../voice-pipeline/providerLoader.js';
 import type { NodeAudioBackend } from './node/backends.js';
+import type { WakeWordProvider } from '../speech/types.js';
 import type { WebRTCStreamTransportConfig, RTCPeerConnectionLike } from '../voice-pipeline/WebRTCStreamTransport.js';
 import type { WebSocketLike, WebSocketStreamTransportConfig } from '../voice-pipeline/WebSocketStreamTransport.js';
 import type { IStreamTransport, IVoicePipelineAgentSession, VoicePipelineSession } from '../voice-pipeline/types.js';
@@ -21,7 +22,13 @@ export type VoiceTransportConfig =
    * The machine's own microphone and speaker, in Node (`@framers/agentos/io/voice/node`): the default backend, PvRecorder
    * with PvSpeaker (optional peers, loaded only for this kind), or a `NodeAudioBackend` of the program's own.
    */
-  | { kind: 'device'; backend?: 'pvrecorder' | NodeAudioBackend; leadMs?: number };
+  | { kind: 'device'; backend?: 'pvrecorder' | NodeAudioBackend; leadMs?: number;
+      /**
+       * A wake word: the session hears nothing until it is detected, which opens a user turn (`startUserTurn()`); once
+       * the agent's reply has ended on its own, it waits for the word again. A turn opened by hand (`startUserTurn()`,
+       * a push-to-talk key) is heard without the word, and the word is needed again once the reply to it has ended.
+       */
+      wake?: WakeWordProvider };
 
 /** How speech becomes a turn and how it can interrupt playback. */
 export interface VoiceTurnHandling {
@@ -73,8 +80,8 @@ export interface VoiceSession extends VoicePipelineSession {
   setAudioEnabled(enabled: boolean): void;
   /**
    * Opens a user turn, as a push-to-talk key does: a reply that is speaking or still being prepared is interrupted, what
-   * was heard toward the turn so far is discarded, and inbound audio is admitted. `commitUserTurn()` submits the turn and `clearUserTurn()`
-   * discards it.
+   * was heard toward the turn so far is discarded, and inbound audio is admitted, on a device transport with a wake word
+   * without the word. `commitUserTurn()` submits the turn and `clearUserTurn()` discards it.
    */
   startUserTurn(): void;
 }

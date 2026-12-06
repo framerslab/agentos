@@ -1070,9 +1070,7 @@ describe('generateText', () => {
           model: 'claude-primary',
           prompt: 'hello',
           // Call-level 1h cache: must reach the PRIMARY hop untouched while the
-          // entry's `cache: false` stands the RESCUE hop down — the canonical
-          // buildFallbackChain leg shape (writes on one-shot failover traffic
-          // never earn their reads back).
+          // entry's `cache: false` stands the RESCUE hop down.
           cache: { ttl: '1h' },
           fallbackProviders: [{ provider: 'openai', model: 'gpt-5.5', cache: false }],
         });
@@ -1239,7 +1237,6 @@ describe('buildFallbackChain — the Anthropic leg runs the current Sonnet', () 
         model: 'claude-sonnet-5-5',
         effort: 'low',
         maxTokensHeadroom: 1024,
-        cache: false,
       });
     } finally {
       if (original === undefined) delete process.env.ANTHROPIC_API_KEY;
@@ -1248,7 +1245,7 @@ describe('buildFallbackChain — the Anthropic leg runs the current Sonnet', () 
   });
 });
 
-describe('canonical fallback chains stand their cache markers down', () => {
+describe('canonical fallback chains leave each hop the call\'s cache setting', () => {
   const KEYS = ['OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'OPENROUTER_API_KEY', 'GEMINI_API_KEY'] as const;
 
   const withAllKeys = (fn: () => void) => {
@@ -1269,7 +1266,7 @@ describe('canonical fallback chains stand their cache markers down', () => {
       // A model-less Gemini entry took the provider default (a flash model)
       // and served a whole degraded run on it (2026-09-29).
       expect(buildFallbackChain().filter((e) => e.provider === 'gemini')).toEqual([
-        { provider: 'gemini', model: 'gemini-3.1-pro-preview', cache: false, effort: 'low', maxTokensHeadroom: 1024 },
+        { provider: 'gemini', model: 'gemini-3.1-pro-preview', effort: 'low', maxTokensHeadroom: 1024 },
       ]);
     });
   });
@@ -1282,27 +1279,25 @@ describe('canonical fallback chains stand their cache markers down', () => {
     });
   });
 
-  it('buildFallbackChain pins cache:false on every leg', () => {
+  it('buildFallbackChain sets no cache on any leg, so each hop takes the call\'s own setting', () => {
     withAllKeys(() => {
       const chain = buildFallbackChain();
       expect(chain.length).toBeGreaterThanOrEqual(4);
-      // Rescue legs are sporadic one-shots: a cache write on a failover hop
-      // rarely earns reads back (claude-sonnet-5 leg measured 0.45x write
-      // amortization in prod, 2026-07-13..20). Every canonical leg must stand
-      // its markers down; a caller wanting a cached hop supplies its own entry.
+      // A hop caches as the call does: on for a provider and model that
+      // support prompt caching, off under the call's cache: false.
       for (const entry of chain) {
-        expect(entry.cache, `${entry.provider}:${entry.model ?? ''}`).toBe(false);
+        expect(entry.cache, `${entry.provider}:${entry.model ?? ''}`).toBeUndefined();
       }
     });
   });
 
-  it('buildPolicyAwareFallbackChain pins cache:false on the uncensored prefix and the availability suffix', () => {
+  it('buildPolicyAwareFallbackChain sets no cache on the uncensored prefix or the availability suffix', () => {
     withAllKeys(() => {
       const chain = buildPolicyAwareFallbackChain('mature');
       expect(chain.length).toBeGreaterThanOrEqual(5);
       expect(chain[0]?.model).toBe('meta-llama/llama-3.3-70b-instruct');
       for (const entry of chain) {
-        expect(entry.cache, `${entry.provider}:${entry.model ?? ''}`).toBe(false);
+        expect(entry.cache, `${entry.provider}:${entry.model ?? ''}`).toBeUndefined();
       }
     });
   });
@@ -1310,9 +1305,9 @@ describe('canonical fallback chains stand their cache markers down', () => {
     withAllKeys(() => {
       const chain = buildPolicyAwareFallbackChain('mature');
       expect(chain.slice(0, 3)).toEqual([
-        { provider: 'openrouter', model: 'meta-llama/llama-3.3-70b-instruct', cache: false, origin: 'policy-default', group: 'uncensored' },
-        { provider: 'openrouter', model: 'anthracite-org/magnum-v4-72b', cache: false, origin: 'policy-default', group: 'uncensored' },
-        { provider: 'openrouter', model: 'nousresearch/hermes-3-llama-3.1-70b', cache: false, origin: 'policy-default', group: 'uncensored' },
+        { provider: 'openrouter', model: 'meta-llama/llama-3.3-70b-instruct', origin: 'policy-default', group: 'uncensored' },
+        { provider: 'openrouter', model: 'anthracite-org/magnum-v4-72b', origin: 'policy-default', group: 'uncensored' },
+        { provider: 'openrouter', model: 'nousresearch/hermes-3-llama-3.1-70b', origin: 'policy-default', group: 'uncensored' },
       ]);
       expect(chain.map((e) => e.model)).not.toContain('meta-llama/llama-3.1-8b-instruct');
       const suffix = chain.slice(3);

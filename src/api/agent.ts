@@ -1743,11 +1743,18 @@ export function agent(opts: AgentOptions): Agent {
           // The turn's write record, which settles when its memory writes do: the turn does not wait for them.
           if (memoryWrite) result.memoryWrite = memoryWrite;
           if (retried) {
-            // the user turn as the first attempt sent it: a guard may have rewritten it, or replaced the turn outright
+            // The turn a retry keeps is the user turn as the first attempt sent it (a guard may have rewritten it, or
+            // replaced the turn outright) and the answering attempt's whole exchange: its delta holds what that
+            // attempt added after the repair prompt, the assistant message with its signed thinking and content
+            // parts. The failed attempts and the repair prompts are left out. An attempt with no delta keeps the
+            // final reply's text.
             const sent = firstAttempt?.transcriptDelta?.find((m) => (m as { role?: string }).role === 'user');
+            const answering = result.transcriptDelta?.length
+              ? result.transcriptDelta
+              : [{ role: 'assistant', content: result.text } as SessionTranscriptMessage];
             result.transcriptDelta = [
               ...(firstAttempt?.transcriptDelta && !sent ? [] : [(sent ?? userMessage) as unknown as SessionTranscriptMessage]),
-              { role: 'assistant', content: result.text },
+              ...answering,
             ];
           }
           const query = opts.verifyCitations ? verificationQuery(textForMemory, tookInput, sentTurn?.sent) : undefined;

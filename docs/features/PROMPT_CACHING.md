@@ -1,7 +1,7 @@
 # Prompt Caching
 
 AgentOS caches LLM prompt prefixes by default on every provider that supports
-it. A multi-turn agent, chat loop, or pipeline gets the provider's discounted
+it, on a fallback hop as on the call it rescues. A multi-turn agent, chat loop, or pipeline gets the provider's discounted
 cache pricing with zero configuration; per-call options tune the TTL, opt
 one-shots out, or shard cache routing. Cache activity is normalized into the
 same usage fields on every provider, so cost metering reads one shape
@@ -101,9 +101,15 @@ Costs and floors (Anthropic pricing rules):
   Haiku 3.x; 4096 on Opus 4.5 and 4.6 and Haiku 4.5. Marking a sub-floor
   prefix is safe: it does nothing.
 - Caches are model-scoped: a fallback or retry on a different model is a
-  cold start. AgentOS's canonical fallback chains pin `cache: false` on
-  every leg for exactly this reason — failover hops are one-shots that
-  would pay the write premium and never read it back.
+  cold start. The canonical fallback chains (`buildFallbackChain()`,
+  `buildPolicyAwareFallbackChain()`) set no `cache` on their legs, so a hop
+  caches as the call does: on for a provider and model that support prompt
+  caching, off under the call's `cache: false`. A hop that keeps serving
+  while its primary is down reads back what its first call wrote. To stand
+  one hop down, give its `fallbackProviders` entry `cache: false`. Each hop's
+  `llm.fallback_fired` line carries `cacheSetting`: `off` when the hop runs
+  with `cache: false`, `on` otherwise. It reports the setting the hop was sent
+  with; a provider or model without prompt caching caches nothing either way.
 
 ## Per-call controls
 
@@ -255,8 +261,9 @@ On top of the per-call fields:
   non-streaming) and warns when marked requests neither create nor read
   cache (the floor-miss signature) and on sustained zero-read streaks
   (prefix churn).
-- `LlmUsageEvent` stamps `fallbackDepth`, so a leg served by a failover hop
-  (always `cache: false`) is distinguishable from a primary-path miss.
+- `LlmUsageEvent` stamps `fallbackDepth`, so a call a failover hop served
+  is distinguishable from a primary-path call, and its cache fields are read
+  apart from the primary's.
 - For turn-by-turn miss attribution, enable
   [Cache Diagnostics](CACHE_DIAGNOSTICS.md) — the API names the first point
   of divergence (model, system, tools, or history) per request.

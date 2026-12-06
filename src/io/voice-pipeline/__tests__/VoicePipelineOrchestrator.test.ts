@@ -2566,7 +2566,7 @@ describe('VoicePipelineOrchestrator session events', () => {
       'agent speaking>listening',
     ]);
     expect(bargeIns).toEqual([
-      { speechDurationMs: 0, interruptedText: 'Hello world', playedDurationMs: 0, action: 'cancel', createdAt: expect.any(Number) },
+      { speechDurationMs: 0, interruptedText: 'Hello world', playedDurationMs: 0, action: 'cancel', cause: 'speech', createdAt: expect.any(Number) },
     ]);
     expect(transport.sendControl).toHaveBeenCalledWith({ type: 'barge_in', action: { type: 'cancel' } });
     expect(orchestrator.state).toBe('listening');
@@ -2602,7 +2602,7 @@ describe('VoicePipelineOrchestrator session events', () => {
     expect(transport.sendControl).toHaveBeenCalledWith({ type: 'barge_in', action: { type: 'cancel' } });
     // No speech cut the reply.
     expect(bargeIns).toEqual([
-      { speechDurationMs: 0, interruptedText: 'Hello world', playedDurationMs: 0, action: 'cancel', createdAt: expect.any(Number) },
+      { speechDurationMs: 0, interruptedText: 'Hello world', playedDurationMs: 0, action: 'cancel', cause: 'text', createdAt: expect.any(Number) },
     ]);
     expect(agentSession.sendText).toHaveBeenCalledTimes(2);
     expect(agentSession.sendText).toHaveBeenLastCalledWith('Book a table.', {

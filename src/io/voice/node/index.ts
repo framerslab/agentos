@@ -26,3 +26,5 @@ export {
   type PvSpeakerLike,
 } from './backends.js';
 export { NodeAudioDeviceTransport, type NodeAudioDeviceTransportOptions } from './NodeAudioDeviceTransport.js';
+export { pushToTalk, type PushToTalkInput, type PushToTalkOptions, type PushToTalkSession } from './pushToTalk.js';
+export { connectLiveKitDevice, type ConnectLiveKitDeviceOptions, type LiveKitDevice, type LiveKitDeviceRoomLike } from './connectLiveKitDevice.js';
