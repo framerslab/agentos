@@ -40,7 +40,13 @@ import { ToolOrchestrator } from '../core/tools/ToolOrchestrator.js';
 import type { IToolOrchestrator } from '../core/tools/IToolOrchestrator.js';
 import type { ITool } from '../core/tools/ITool.js';
 import { ExtensionRegistry } from '../extensions/ExtensionRegistry.js';
-import { EXTENSION_KIND_TOOL } from '../extensions/types.js';
+import { ExtensionManager } from '../extensions/ExtensionManager.js';
+import { EXTENSION_KIND_GUARDRAIL, EXTENSION_KIND_TOOL } from '../extensions/types.js';
+import type { IGuardrailService } from '../safety/guardrails/IGuardrailService.js';
+import { activeGuardrailsOf, assertRequiredGuardrails, withRequiredPosture, type RequiredGuardrailSpec } from '../safety/guardrails/requiredGuardrails.js';
+import { createLogger } from '../core/logging/loggerFactory.js';
+import { GMIError, GMIErrorCode } from '../core/utils/errors.js';
+import { OPTIONS_REFUSED_ON_GMI, refusedOnGmi } from './runtime/unsupportedOptions.js';
 import { APPROVAL_GRANTED, askApprovalGate, composeReceivedGate, type ApprovalGateFn } from './runtime/approval-gate.js';
 import { runCitationVerification } from './runtime/citationVerification.js';
 import { createCompletionGateway, type CompletionGateway } from './runtime/completionGateway.js';
@@ -82,7 +88,7 @@ import {
 import { generateGmiTurn, sendGmiTurn, streamGmiTurn, TurnLock, untilStopped, type GmiForTurn, type GmiSessionDeps, type GmiTurnContext, type GmiTurnOptions } from './runtime/gmiSession.js';
 import { resolveRecallOptions } from './runtime/recallOptions.js';
 import type { MemoryRecallConfig } from './types.js';
-import { assertTurnInputGuards, inputDecisionOf } from './runtime/textGuardrails.js';
+import { assertTurnGuards, inputDecisionOf } from './runtime/textGuardrails.js';
 import { assertRecallConfig } from '../cognition/memory/retrieval/recall/budget.js';
 import { recallLog } from '../cognition/memory/retrieval/recall/log.js';
 import { endSessionGeneration, readSessionGeneration, sessionGenerationKey, type SessionGeneration } from './runtime/sessionGenerations.js';
@@ -129,12 +135,12 @@ export type GmiOptions = AgentOptions;
 /** The handle {@link gmi} returns: the `Agent` surface. */
 export type GmiHandle = Agent;
 
-/** Options with no GMI-path implementation yet; set, they throw at construction. */
-const UNSUPPORTED_ON_GMI = ['voice', 'avatar', 'channels'] as const;
+/** The deadline of a guard an agent's `guardrails` names, per evaluation; past it the guard blocks. */
+const REQUIRED_GUARD_TIMEOUT_MS = 8000;
 /**
  * Per-call overrides generate() and stream() accept on the GMI path: the completion options, the route,
  * the step limit, the ledger, the call's stop, budget and usage account, the tool-approval gate `agency()` passes
- * with every call to a member, and `guards` with `stages: ['input']`.
+ * with every call to a member, and `guards`.
  */
 const ALLOWED_CALL_OVERRIDES = new Set(['temperature', 'maxTokens', 'topP', 'responseFormat', 'model', 'provider', 'maxSteps', 'usageLedger', '__approvalGate', 'abortSignal', 'budget', 'accountIdOf', 'guards']);
 /** Per-call overrides that pick the route, the step limit, the ledger, the stop, the budget, the usage account, the gate or the input guards rather than a completion option. */
@@ -258,6 +264,9 @@ function hookTools(
     const names = turnOf().toolNames;
     return names ? tools.filter((tool) => names.has(tool.name)) : tools;
   };
+  // The place of the next call in its step, as the guards' tool-call stage numbers it: counted from 0 in each step of
+  // each turn (a session's GMI serves many turns, and each turn's steps count from 0).
+  const judged: { turn: GmiTurnContext | undefined; step: number; next: number } = { turn: undefined, step: -1, next: 0 };
   const processToolCall: IToolOrchestrator['processToolCall'] = async (details) => {
     const turn = turnOf();
     const req = details.toolCallRequest;
@@ -265,6 +274,31 @@ function hookTools(
     // The turn's stop, with the one the call carries: the GMI's own turn stop, or a composed tool's step's.
     const stop = turn.abortSignal;
     const signal = stop && details.signal ? AbortSignal.any([details.signal, stop]) : (stop ?? details.signal);
+    // The tool-call stage of the turn's guards, before any hook and on the arguments the model sent: a refused call
+    // is not run, and the refusal is its result. A call of a stopped turn is not judged: the orchestrator refuses it.
+    if (turn.judgeToolCall && !signal?.aborted) {
+      if (judged.turn !== turn || judged.step !== step.index) {
+        judged.turn = turn;
+        judged.step = step.index;
+        judged.next = 0;
+      }
+      const index = judged.next;
+      judged.next += 1;
+      const refusal = await untilStopped(
+        turn.judgeToolCall({ name: req.name, args: req.arguments ?? {}, step: step.index, index, registered: Boolean(await base.getTool(req.name)) }),
+        signal,
+      );
+      if (refusal) {
+        const reasonCode = refusal.result.reasonCode;
+        return {
+          toolCallId: req.id,
+          toolName: req.name,
+          output: refusal.result,
+          isError: true,
+          errorDetails: { message: refusal.error, ...(reasonCode !== undefined ? { reasonCode } : {}) },
+        };
+      }
+    }
     const hooks: ToolCallHook[] = [...(turn.toolHooks ?? []), ...(hook ? [hook] : [])];
     let args = (req.arguments ?? {}) as Record<string, unknown>;
     for (const run of hooks) {
@@ -389,6 +423,44 @@ interface Shared {
   tools: IToolOrchestrator;
 }
 
+/** What the agent's extension packs gave it, once loaded. */
+interface LoadedExtensions {
+  /** The manager the packs were loaded with, which keeps them active for the life of the agent. */
+  manager: ExtensionManager;
+  /** The tools the packs registered. */
+  tools: ITool[];
+  /** The guardrails the packs registered, a guard `guardrails` names under its required posture. */
+  guards: IGuardrailService[];
+}
+
+/**
+ * The guards an agent's `guardrails` option names, as the full runtime's `requiredGuardrails` writes them: each id
+ * with the stages its lists name. A plain list is the output list, as `agency()` reads it.
+ *
+ * @throws {GMIError} `GMIErrorCode.CONFIGURATION_ERROR` (`SYS_CONFIGURATION_ERROR`) for an entry that is not a
+ *   non-empty string: it names no guard, so the requirement it stands for could never be met.
+ */
+function requiredGuardsOf(guardrails: AgentOptions['guardrails']): RequiredGuardrailSpec[] {
+  if (!guardrails) return [];
+  const lists: { input?: string[]; output?: string[] } = Array.isArray(guardrails) ? { output: guardrails } : guardrails;
+  const stages = new Map<string, Set<'input' | 'output'>>();
+  for (const stage of ['input', 'output'] as const) {
+    for (const [position, id] of (lists[stage] ?? []).entries()) {
+      if (typeof id !== 'string' || !id.trim()) {
+        throw new GMIError(
+          `gmi(): guardrails.${stage}[${position}] names no guard: each entry is the id of a guardrail an extension pack registers.`,
+          GMIErrorCode.CONFIGURATION_ERROR,
+          { option: 'guardrails', stage, position },
+        );
+      }
+      const named = stages.get(id) ?? new Set<'input' | 'output'>();
+      named.add(stage);
+      stages.set(id, named);
+    }
+  }
+  return [...stages].map(([id, named]) => ({ id, stages: [...named], timeoutMs: REQUIRED_GUARD_TIMEOUT_MS }));
+}
+
 /** One GMI and the hook that hands it each turn's prompt and memory context. */
 interface BuiltGmi {
   gmi: IGMI;
@@ -496,7 +568,7 @@ function refuseUncarriedRows(snapshot: readonly SessionTranscriptMessage[]): voi
 }
 
 /** What a gmi() agent's options say about the loops its GMIs run, for the learning layer's manifest. */
-function hostLoopsOf(cognition: ResolvedCognition): Partial<Record<HostLoopName, LoopState>> {
+function hostLoopsOf(cognition: ResolvedCognition, retrieves: boolean): Partial<Record<HostLoopName, LoopState>> {
   const off = (detail: string): LoopState => ({ live: false, detail });
   const memory = Boolean(cognition.memory);
   const store = cognition.memory ? cognition.memory.store : undefined;
@@ -518,7 +590,7 @@ function hostLoopsOf(cognition: ResolvedCognition): Partial<Record<HostLoopName,
     forged_code_executor: off('gmi() builds no emergent engine'),
     hitl: off('gmi() applies no hitl setting'),
     tool_policy: off("the tool-policy switch runs in the full runtime's turn pipeline"),
-    rag: off('gmi() applies no rag setting'),
+    rag: retrieves ? { live: true, detail: 'rag.retrievalAugmentor' } : off('no rag.retrievalAugmentor'),
   };
 }
 
@@ -588,12 +660,14 @@ function learningHostCalls(
 /**
  * An agent whose sessions are GMIs (docs/GMI.md, "GMIs from agent()").
  *
- * @param opts - The options of `agent()`. `voice`, `avatar` and `channels` throw when set;
- *   a config that sets only `enabled: false` is unset. `budget` checks every completion call a GMI makes, a seat's
+ * @param opts - The options of `agent()`. `voice`, `avatar` and `channels` throw an `AgentOptionUnsupportedError`
+ *   when set, naming the runtime that applies each; a config that sets only `enabled: false` is unset. `extensions`
+ *   loads the agent's extension packs on first use: their tools join the agent's and their guardrails judge every
+ *   turn. `rag.retrievalAugmentor` is the augmentor every GMI of the agent retrieves with. `budget` checks every completion call a GMI makes, a seat's
  *   turn's beside the budget its team's call carries (docs/GMI.md, "Spend budget").
  * @returns The `Agent` surface: `generate`, `stream`, `session`, `usage`, `close`, `export`.
- * @throws {Error} At construction, naming the option: an option the GMI path
- *   cannot honour, an unknown cognition profile or metaprompt preset, a
+ * @throws {AgentOptionUnsupportedError} At construction: `voice`, `avatar` or `channels` set.
+ * @throws {Error} At construction, naming the option: an unknown cognition profile or metaprompt preset, a
  *   `learning` value of the wrong type or an unknown `learning.mode`, or a
  *   `memory.embedding` that names a provider without embeddings, a model that
  *   does not resolve, or a dimension that is not a positive integer or not known.
@@ -605,15 +679,23 @@ function learningHostCalls(
  * @throws {Error} At construction: `agencies.launch` beside a tool of its own named `launch_agency`.
  */
 export function gmi(opts: GmiOptions): GmiHandle {
-  for (const key of UNSUPPORTED_ON_GMI) {
+  for (const key of OPTIONS_REFUSED_ON_GMI) {
     // Counted as agent() counts a deferred option: a config that sets only `enabled: false` is unset.
-    if (isMeaningfullyConfigured((opts as unknown as Record<string, unknown>)[key])) {
-      throw new Error(`gmi(): '${key}' is not available on the GMI path; remove it or use runtime: 'legacy'.`);
-    }
+    if (isMeaningfullyConfigured((opts as unknown as Record<string, unknown>)[key])) throw refusedOnGmi(key);
   }
   const deferred = getDeferredCapabilities(opts, 'gmi');
   if (deferred.length > 0) {
     console.warn(`[AgentOS] gmi() accepted config it does not enforce yet: ${deferred.join(', ')}.`);
+  }
+  // Retrieval runs through the augmentor the host built (`rag.retrievalAugmentor`), with `rag.topK`. The other `rag`
+  // fields build nothing on this path, and a set one beside the augmentor is named.
+  const ragAugmentor = opts.rag?.retrievalAugmentor;
+  if (ragAugmentor) {
+    const { retrievalAugmentor: _augmentor, topK: _topK, ...rest } = opts.rag!;
+    const unapplied = Object.entries(rest).filter(([, value]) => isMeaningfullyConfigured(value)).map(([field]) => `rag.${field}`);
+    if (unapplied.length > 0) {
+      console.warn(`[AgentOS] gmi() retrieves through rag.retrievalAugmentor with rag.topK; these fields are not applied: ${unapplied.join(', ')}.`);
+    }
   }
   warnSoulBesideSystemBlocks(opts);
   // Loaded once, at build: a soul that fails to load throws here unless it is optional.
@@ -705,7 +787,7 @@ export function gmi(opts: GmiOptions): GmiHandle {
         ...(learningConfig ?? {}),
         profile: cognition.profile,
         surface: 'gmi',
-        hostLoops: hostLoopsOf(cognition),
+        hostLoops: hostLoopsOf(cognition, Boolean(opts.rag?.retrievalAugmentor)),
         ...(forgotten ? { forgotten } : {}),
         // With memory.store, the learning store runs on the adapter of its Brain, opened on first use; a store passed
         // as learning.store wins.
@@ -790,14 +872,79 @@ export function gmi(opts: GmiOptions): GmiHandle {
       }),
     );
   }
-  // Put first in the system prompt of every call that offers tools, as generateText puts it.
-  const chainOfThought = tools.length > 0 ? resolveChainOfThought(opts.chainOfThought ?? true) : undefined;
+  /**
+   * The agent's extension packs (`extensions`), loaded on first use through the extension manager the full runtime
+   * loads its manifest with. A pack that fails to load, or cannot be resolved, fails the load, so no turn runs without
+   * a pack the host listed; the next use loads again. The tools the packs registered join the agent's tools, and the
+   * guardrails they registered are the agent's guards: every turn is judged by each at the stages it implements. The
+   * ids in `guardrails` name guards the packs must have registered, at the stage each list names (a plain list is
+   * the output list): a missing one fails the load. The packs stay active for the life of the agent: `close()` ends
+   * sessions and memory, and the agent goes on serving.
+   */
+  // Counted as the construction warning and agent() count it: a manifest that lists no pack is unset.
+  const extensions = isMeaningfullyConfigured(opts.extensions)
+    ? retryingOnce<LoadedExtensions>(async () => {
+        const logger = createLogger('gmi.extensions');
+        const manager = new ExtensionManager({ manifest: opts.extensions });
+        const kinds = new Set<string>();
+        manager.on((event) => {
+          if (event.type === 'descriptor:activated') kinds.add(event.kind);
+        });
+        try {
+          for (const entry of opts.extensions!.packs) {
+            const loaded = await manager.loadPackEntry(entry, { logger });
+            if (loaded.loaded || loaded.reason === 'disabled' || loaded.reason === 'already_loaded') continue;
+            const name = entry.identifier ?? ('package' in entry ? entry.package : 'module' in entry ? entry.module : 'an inline pack');
+            throw new Error(
+              `gmi(): the extension pack '${name}' did not load${loaded.reason === 'failed' ? `: ${loaded.error.message}` : ' (it could not be resolved)'}; no turn runs without a pack the agent lists.`,
+            );
+          }
+          const active = activeGuardrailsOf(manager.getRegistry<IGuardrailService>(EXTENSION_KIND_GUARDRAIL));
+          const required = requiredGuardsOf(opts.guardrails);
+          assertRequiredGuardrails(active, required);
+          // The kinds the GMI path applies are tools and guardrails; any other kind a pack registered is named once.
+          const unapplied = [...kinds].filter((kind) => kind !== EXTENSION_KIND_TOOL && kind !== EXTENSION_KIND_GUARDRAIL).sort();
+          if (unapplied.length > 0) {
+            logger.warn('gmi(): the agent applies the tools and guardrails of its extension packs; descriptors of other kinds are not applied on the GMI path', { kinds: unapplied });
+          }
+          return {
+            manager,
+            tools: manager.getRegistry<ITool>(EXTENSION_KIND_TOOL).listActive().map((descriptor) => descriptor.payload),
+            guards: active.map(({ id, service }) => {
+              const spec = required.find((r) => r.id === id);
+              return spec ? withRequiredPosture(id, service, spec) : service;
+            }),
+          };
+        } catch (error) {
+          await manager.shutdown({ logger }).catch(() => undefined);
+          throw error;
+        }
+      })
+    : undefined;
+  /** The agent's guards, for each turn: the guardrails its packs registered. */
+  const guardServices = extensions ? async (): Promise<readonly IGuardrailService[]> => (await extensions.get()).guards : undefined;
+  /** The tools of the agent's packs it offers, once loaded: each build's orchestrator registers them beside the agent's own. */
+  const packTools = new Set<ITool>();
+  // Put first in the system prompt of every call that offers tools, as generateText puts it. Read again once the
+  // packs' tools have joined the agent's.
+  let chainOfThought = tools.length > 0 ? resolveChainOfThought(opts.chainOfThought ?? true) : undefined;
   const maxSteps = opts.maxSteps ?? DEFAULT_MAX_STEPS;
   const gateway = gatewayFor(opts);
   // One budget for the agent, as agent() keeps one: every turn with no budget of its own is checked against it.
   const agentBudget: SpendBudget | undefined = asSpendBudget(opts.budget);
 
   const shared = retryingOnce<Shared>(async () => {
+    // The packs first: their tools decide the personas' capabilities and are offered with the agent's own. A tool of
+    // the agent's own keeps its name: a pack tool of the same name is not offered beside it.
+    const loaded = extensions ? await extensions.get() : undefined;
+    if (loaded) {
+      for (const tool of loaded.tools) {
+        if (packTools.has(tool) || tools.some((own) => own.name === tool.name)) continue;
+        packTools.add(tool);
+        tools.push(tool);
+      }
+      chainOfThought = tools.length > 0 ? resolveChainOfThought(opts.chainOfThought ?? true) : undefined;
+    }
     // Throws, as generateText throws, when no provider or model resolves.
     // Both personas take the soul loaded at build.
     const [persona, lightPersona] = withOneSoulWarning(() => [
@@ -814,6 +961,10 @@ export function gmi(opts: GmiOptions): GmiHandle {
     await orchestrator.initialize(
       { orchestratorId: `gmi-tools-${persona.id}`, defaultToolCallTimeoutMs: 30_000, maxConcurrentToolCalls: 10, logToolCalls: false, globalDisabledTools: [] },
       permissions,
+      // Each build's executor has a registry of its own, holding exactly the tools the model is offered, each under its
+      // name: the agent's own and the packs' it kept. A pack tool that shares a name with one of the agent's is in
+      // neither list, whatever priority its pack gives it, and a build that fails leaves nothing behind in the packs'
+      // registry for the next one.
       toolExecutorWithoutBuiltIns(),
       tools,
     );
@@ -1022,6 +1173,9 @@ export function gmi(opts: GmiOptions): GmiHandle {
       // another's memories. `GMI.shutdown()` shuts down the memory it was given;
       // on the view that does nothing, and `agent.close()` closes the manager.
       ...(mem ? { cognitiveMemory: mem.manager.forSession() } : {}),
+      // The host's retrieval augmentor, shared by every GMI of the agent: the GMI retrieves with it before the turn's
+      // first model call, as a GMI of the full runtime does, and never shuts it down.
+      ...(ragAugmentor ? { retrievalAugmentor: ragAugmentor } : {}),
       // The agent's traits, which the GMI renders itself: with learning on, on a turn its learner session does not
       // prepare; with learning off, on every turn, since the base prompt then holds no personality section.
       ...(layer
@@ -1240,11 +1394,11 @@ export function gmi(opts: GmiOptions): GmiHandle {
   const agentTally = createEmptyUsageAggregate();
 
   /**
-   * A call's `guards` with a stage other than `'input'`, or with no `stages`, throws before any turn starts: the input
-   * stage is the only one the GMI path enforces.
+   * A call's `guards` the GMI path cannot enforce as given throws before any turn starts: a `stages` that names no
+   * stage, or `output: 'stream'` with the output stage on (`assertTurnGuards`).
    */
   function refuseGuards(callOpts: { guards?: unknown } | undefined): void {
-    assertTurnInputGuards(callOpts?.guards);
+    assertTurnGuards(callOpts?.guards);
   }
 
   /** The per-call overrides as completion options; throws naming an override the GMI path does not take. */
@@ -1264,6 +1418,7 @@ export function gmi(opts: GmiOptions): GmiHandle {
     return {
       sessionId: callId,
       opts,
+      ...(guardServices ? { guardServices } : {}),
       userId: callId,
       useMemoryProviderContext: true,
       providerTokenBudget: resolvedRecall.providerTokenBudget,
@@ -1515,6 +1670,8 @@ export function gmi(opts: GmiOptions): GmiHandle {
           // opened and the user id (that session id unless the caller named one).
           sessionId,
           opts,
+          // The agent's guards judge a seat's turns too: a seat's turn is the agent's.
+          ...(guardServices ? { guardServices } : {}),
           userId,
           // The turn's memory scope comes with its GMI (gmiFor), once the session has read it.
           // The named user: tools and a team the turn launches run as it; withheld, no request carries it.

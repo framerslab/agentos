@@ -37,7 +37,7 @@ export const LISTED_ERROR_TYPES: ReadonlySet<string> = closedList([
   'Error', 'TypeError', 'RangeError', 'SyntaxError', 'ReferenceError', 'EvalError', 'URIError', 'AggregateError',
   'AbortError', 'TimeoutError', 'DataCloneError',
   'AgencyConfigError', 'AgencyPanelError', 'AgencyQuorumError', 'AgencySeatingError', 'AgentCoreError',
-  'AgentFactoryError', 'AgentOSServiceError', 'AggregateVoiceError', 'AnthropicProviderError', 'AppError',
+  'AgentFactoryError', 'AgentOSServiceError', 'AgentOptionUnsupportedError', 'AggregateVoiceError', 'AnthropicProviderError', 'AppError',
   'AttemptBudgetExhaustedError', 'AuthenticationError', 'AvatarProviderError', 'CLISubprocessError',
   'CapabilityManifestRefusedError', 'CeilingError', 'CircuitOpenError', 'ClaudeCodeProviderError', 'CompileStopped',
   'ContentKeyError',
@@ -75,7 +75,7 @@ export const LISTED_ERROR_TYPES: ReadonlySet<string> = closedList([
 export const LISTED_ERROR_CODES: ReadonlySet<string> = closedList([
   'ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'ENOTFOUND', 'EAI_AGAIN', 'EPIPE', 'ABORT_ERR',
   'GUARDRAIL_BLOCKED', 'GUARDRAIL_HELD', 'GUARDRAIL_UNAVAILABLE',
-  'AGENT_CONFIG_INVALID', 'AGENT_NOT_INITIALIZED', 'ALL_KEYS_FAILED', 'ALREADY_EXISTS', 'API_CLIENT_ERROR',
+  'AGENT_CONFIG_INVALID', 'AGENT_NOT_INITIALIZED', 'AGENT_OPTION_UNSUPPORTED', 'ALL_KEYS_FAILED', 'ALREADY_EXISTS', 'API_CLIENT_ERROR',
   'API_ERROR', 'API_KEY_MISSING', 'API_REQUEST_FAILED', 'API_RESPONSE_MALFORMED', 'API_SERVER_ERROR',
   'AUTH_ACCESS_DENIED', 'AUTH_AUTHENTICATION_REQUIRED', 'AUTH_PERMISSION_DENIED', 'AUTH_SUBSCRIPTION_ERROR',
   'AUTONOMY_ACTION_BLOCKED', 'AUTONOMY_CONFIG_EDIT_BLOCKED', 'AUTONOMY_HUMAN_PROMPT_BLOCKED',

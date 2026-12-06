@@ -11,7 +11,7 @@ import {
  * A config the capability contract is read against: the fields of {@link BaseAgentConfig}, and `agencies`, which
  * `agent()` and `gmi()` declare on their own options.
  */
-export type CapabilityConfig = Partial<BaseAgentConfig> & { agencies?: unknown };
+export type CapabilityConfig = Partial<BaseAgentConfig> & { agencies?: unknown; extensions?: unknown };
 
 /**
  * Whether a config value sets anything. `undefined`, `null`, `false`, a blank
@@ -20,14 +20,23 @@ export type CapabilityConfig = Partial<BaseAgentConfig> & { agencies?: unknown }
  * when an entry other than `enabled` is set, so `{ enabled: false }` is unset.
  */
 export function isMeaningfullyConfigured(value: unknown): boolean {
+  return configuredWithin(value, new WeakSet<object>());
+}
+
+/** {@link isMeaningfullyConfigured} over a value that may hold itself: an object already being read counts as unset. */
+function configuredWithin(value: unknown, reading: WeakSet<object>): boolean {
   if (value == null) return false;
   if (typeof value === 'boolean') return value;
   if (typeof value === 'string') return value.trim().length > 0;
-  if (Array.isArray(value)) return value.some((entry) => isMeaningfullyConfigured(entry));
+  if (typeof value === 'object') {
+    if (reading.has(value)) return false;
+    reading.add(value);
+  }
+  if (Array.isArray(value)) return value.some((entry) => configuredWithin(entry, reading));
   if (value instanceof Map || value instanceof Set) return value.size > 0;
   if (typeof value === 'object') {
     const entries = Object.entries(value).filter(([, entryValue]) => entryValue !== undefined);
-    return entries.some(([key, entryValue]) => (key === 'enabled' ? entryValue === true : isMeaningfullyConfigured(entryValue)));
+    return entries.some(([key, entryValue]) => (key === 'enabled' ? entryValue === true : configuredWithin(entryValue, reading)));
   }
   return true;
 }
@@ -37,13 +46,21 @@ export function isMeaningfullyConfigured(value: unknown): boolean {
  * (`accepted_but_deferred` in {@link BASE_AGENT_CONFIG_CAPABILITY_CONTRACT}),
  * plus, on the `agent` surface, memory settings beyond the default runtime's
  * working callback and `recall` and a set `voice` (`agent()` passes its config without a
- * configured `voice.session`, the one voice binding it applies).
+ * configured `voice.session`, the one voice binding it applies), and, on the
+ * `gmi` surface, the two fields it applies only with their source: `rag`
+ * without `rag.retrievalAugmentor`, and `guardrails` on an agent with no
+ * extension packs to supply the guards its ids name.
  */
 export function getDeferredCapabilities(
   config: CapabilityConfig,
   surface: CapabilitySurface,
 ): CapabilityKey[] {
   return CAPABILITY_KEYS.filter((key) => {
+    // gmi() retrieves only through the augmentor the host built, and resolves guardrail ids only against the
+    // guardrails its extension packs register.
+    // The augmentor is checked first: it is a live object the host built, never walked.
+    if (key === 'rag' && surface === 'gmi') return !config.rag?.retrievalAugmentor && isMeaningfullyConfigured(config.rag);
+    if (key === 'guardrails' && surface === 'gmi') return isMeaningfullyConfigured(config.guardrails) && !isMeaningfullyConfigured(config.extensions);
     // agent() applies voice only through a configured voice.session, which it removes before
     // this check; every other voice field it receives is accepted and not applied.
     if (key === 'voice' && surface === 'agent') return isMeaningfullyConfigured(config.voice);

@@ -607,6 +607,13 @@ export class GMI implements IGMI {
   private turnRagSources: import('../rag/IRetrievalAugmentor.js').RagRetrievedChunk[] | undefined;
 
   /**
+   * The context text the user turn's retrieval returned, when it retrieved any: a tool continuation of the turn sends
+   * it with each of its model calls, as the turn's own calls did. Cleared with {@link turnRagSources}; a continuation
+   * whose sources were restored (`hydrateTurnContext`) and whose text the GMI does not hold sends their content.
+   */
+  private turnRetrievedContext: string | undefined;
+
+  /**
    * The first message the input of the last turn added to the history, which
    * `getLastTurnHistory()` reads the history from. A tool continuation belongs
    * to the turn it continues, so it leaves this as it is.
@@ -1815,6 +1822,7 @@ export class GMI implements IGMI {
     this.reasoningTrace.entries.length = 0;
     this.lastTurnInput = undefined;
     this.turnRagSources = undefined;
+    this.turnRetrievedContext = undefined;
     this.cognitiveMemory?.getWorkingMemory().clearSlots();
     // After the scrub clearHistory() started, so the tracker's delete is the last write of the two.
     const forgetting = this.historyForgetting.then(async () => {
@@ -1864,6 +1872,7 @@ export class GMI implements IGMI {
         this.turnModelSelection = {};
         this.turnLearning = undefined;
         this.turnRagSources = undefined;
+        this.turnRetrievedContext = undefined;
       }
       this.reasoningTrace.conversationId = conversationId;
     }
@@ -1872,6 +1881,12 @@ export class GMI implements IGMI {
     }
     if (Array.isArray(context.ragSources)) {
       this.turnRagSources = context.ragSources.length > 0 ? [...context.ragSources] : undefined;
+      // The restored sources' own text, unless the GMI still holds the text its retrieval of them returned.
+      if (!this.turnRagSources) this.turnRetrievedContext = undefined;
+      else if (this.turnRetrievedContext === undefined) {
+        const text = this.turnRagSources.map((chunk) => chunk.content).filter((content) => typeof content === 'string' && content.trim()).join('\n\n');
+        this.turnRetrievedContext = text || undefined;
+      }
     }
   }
 
@@ -2102,6 +2117,7 @@ export class GMI implements IGMI {
       this.turnModelSelection = modelSelectionOf(turnInput);
       this.turnLaunchFrame = launchFrameOf(turnInput);
       this.turnRagSources = undefined;
+      this.turnRetrievedContext = undefined;
     } else {
       // A continuation that names another model or provider than its turn's (a resume whose host passed others) runs
       // on that pair from here on: the hop of the turn's last step serves another route, so the route is resolved
@@ -2133,6 +2149,8 @@ export class GMI implements IGMI {
     // A continuation retrieves nothing of its own: the gate is asked about its calls with the sources the turn it
     // continues retrieved.
     const continuedTurnSources = turnInput.metadata?.isToolContinuation === true ? this.turnRagSources : undefined;
+    // And the text that retrieval returned, which each of the continuation's model calls sends as the turn's did.
+    const continuedTurnContext = turnInput.metadata?.isToolContinuation === true ? this.turnRetrievedContext : undefined;
     this.stateOwnerTurn = turnNumber;
     // False once a newer turn has started; lifecycle writes below check it.
     const ownsState = (): boolean => this.stateOwnerTurn === turnNumber;
@@ -2383,15 +2401,19 @@ export class GMI implements IGMI {
       }
       let structuredAttempts = 0;
       let structuredResult: StructuredReplyOutput | undefined;
+      // The context the turn's one retrieval returned: every model call of the turn sends it, the call after a tool
+      // round or a repair as the first call did, since the system prompt is built again for each call.
+      let turnRetrievedContext = continuedTurnContext ?? "";
       main_processing_loop: while (safetyBreak < maxToolLoopIterations || schemaRepairPrompt !== undefined) {
         safetyBreak++;
-        let augmentedContextFromRAG = "";
+        let augmentedContextFromRAG = turnRetrievedContext;
         const injectedLongTermMemoryContext =
           typeof turnInput.metadata?.longTermMemoryContext === 'string'
             ? turnInput.metadata.longTermMemoryContext.trim()
             : "";
         // Retrieval and memory recall run for a user turn's first model call only. A later call (after a tool round
-        // or a repair) recalls nothing: it sends the block of the turn's one recall again, sized for its own request.
+        // or a repair) retrieves and recalls nothing: it sends the turn's one retrieval and the block of its one recall
+        // again, sized for its own request.
         const isUserInitiatedTurn = currentUserMessage !== undefined && turnMessages.length === 0;
         // A model call of the turn after its first: the turn has added messages after its own user message.
         const isLaterCall = turnMessages.length > 0;
@@ -2413,8 +2435,12 @@ export class GMI implements IGMI {
             };
             const ragResult = await this.retrievalAugmentor.retrieveContext(currentQueryForRag, retrievalOptions);
             augmentedContextFromRAG = ragResult.augmentedContext;
+            turnRetrievedContext = augmentedContextFromRAG ?? "";
             lastRagSources = ragResult.retrievedChunks;
-            if (ownsState()) this.turnRagSources = ragResult.retrievedChunks;
+            if (ownsState()) {
+              this.turnRagSources = ragResult.retrievedChunks;
+              this.turnRetrievedContext = turnRetrievedContext || undefined;
+            }
             this.addTraceEntry(ReasoningEntryType.RAG_QUERY_RESULT, 'RAG context retrieved.', {
               length: augmentedContextFromRAG.length,
               chunkCount: ragResult.retrievedChunks?.length ?? 0,

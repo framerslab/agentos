@@ -226,23 +226,29 @@ const result = await generateText({
 
 ### On the GMI runtime
 
-An agent with `runtime: 'gmi'`, and `gmi()`, enforces the input stage on its `generate()` and `stream()` and on a session's `send()` and `stream()` when `guards` names that stage alone:
+An agent with `runtime: 'gmi'`, and `gmi()`, enforces `guards` on its `generate()` and `stream()` and on a session's `send()` and `stream()`, at the input, tool-call and output stages:
 
 ```typescript
 const reply = await session.send(message, {
-  guards: { services: [hardBan, classifier], context: { userId: user.id, sessionId: thread.id }, stages: ['input'] },
+  guards: { services: [hardBan, classifier], context: { userId: user.id, sessionId: thread.id } },
 });
 ```
 
+The guardrails an agent's extension packs register (`extensions`) judge every turn of the agent the same way, before a call's own `guards`, and `guardrails` names the guards those packs must have registered ([Extensions, guardrails and retrieval](../GMI.md#extensions-guardrails-and-retrieval)).
+
 On a souled agent with cognitive memory, a blocked turn sends no query text to the embedding provider. A sanitized turn uses the replacement text for its recall query. The soul's `screen` runs on filing and compilation, after the decision about which query to send.
 
-- **When.** The turn's input, its text and its images, is judged once, after the turn takes the session's lock and before the session's GMI is built or any model call is made. A turn whose signal aborted, or whose session closed, while it waited for the lock ends there, and its input reaches no guard. A stop while the guards judge ends the turn at once with the stop's reason, even when a guard never answers, so the session's lock and its `close()` wait for no guard.
+- **Input: when.** The turn's input, its text and its images, is judged once, after the turn takes the session's lock and before the session's GMI is built or any model call is made. A turn whose signal aborted, or whose session closed, while it waited for the lock ends there, and its input reaches no guard. A stop while the guards judge ends the turn at once with the stop's reason, even when a guard never answers, so the session's lock and its `close()` wait for no guard.
 - **A stop** rejects the call with `GuardrailStopError`; a stream yields it as its one `error` part. Nothing of the turn is sent to the model, added to the session's history, passed to a memory provider or filed in memory.
 - **A replacement** (a `BLOCK` with a non-empty `replacementText`) is the reply, with no model call and zero usage. The turn adds nothing to the history, and nothing of it is passed to a memory provider or filed in memory.
 - **A rewrite** (a `SANITIZE` that changed the text) runs the turn on the rewritten text: the model, the session's history, a memory provider's `getContext()` and `observe()`, cognitive memory and `verifyCitations` get that text, and the caller's text reaches none of them. A stream's rewritten turn is added to the history as a send's is.
 - **The report.** `guardReport` is on the result, a promise on a stream, and a stop's error carries it; its `result` says `passed`, `sanitized`, `replaced` or `stopped`.
 - **Closed by default.** A guard that throws or times out follows its posture, as under the text functions: closed unless its config says `failClosed: false`.
-- **Other stages.** `guards` whose `stages` holds `'toolCalls'` or `'output'`, is empty, or is unset (every stage) throws before any turn starts, naming `guards`: the tool-call and output stages run on the default runtime.
+- **Tool calls.** Each call is judged before any hook, on the arguments the model sent, by the guards whose config sets `evaluateToolCalls`. A refused call is not run: its result tells the model it was refused, with the guard's reason code, and the turn goes on.
+- **Output.** Each step's text is judged when the step ends, before the turn commits. A stop rejects the call with `GuardrailStopError` (`stage: 'output'`, with the turn's usage); nothing of the turn is added to the session's history, handed to a memory provider's `observe()` or filed in memory, and a stream's `text` resolves without the stopped step's text. The stop comes after the model call, so the turn's input has already reached a memory provider's `getContext()`, which runs before the first model call. A rewrite or a replacement is the text the caller, the history and memory get. A schema answer and the model's refusal message are judged too, and a rewrite of either stops the turn, since neither can be delivered rewritten.
+- **Streams hold text.** With an enforced output stage, a step's text is held until its guards have judged it. `guards.output: 'stream'` is refused before any turn starts with an `AgentOptionUnsupportedError` (`option: 'guards.output'`) when the output stage runs (`stages` unset, or naming `'output'`): `streamText()` and `agent()` on its default runtime deliver text before the final verdict. With `stages` that leave out `'output'`, `output: 'stream'` is accepted.
+- **A dry run** (`mode: 'dryRun'`) applies to the call's own `guards`: at the stages it selects, its guards judge, each verdict is reported, and the set changes nothing. The agent's own guards (those of its extension packs) still enforce: a pack guard that stops the input ends the turn before the call's guards run.
+- **Refused shapes.** A `stages` that is empty, is not a list, or names anything but `'input'`, `'toolCalls'` and `'output'` throws before any turn starts, naming `guards`.
 
 ## The Dry Run
 

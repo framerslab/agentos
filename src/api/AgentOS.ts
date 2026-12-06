@@ -122,6 +122,7 @@ import type { IGuardrailService, GuardrailContext } from '../safety/guardrails/I
 import type { GuardrailOutputVerdict } from '../safety/guardrails/guardrailDispatcher';
 import { MessageRole } from '../core/conversation/ConversationMessage';
 import {
+  activeGuardrailsOf,
   assertRequiredGuardrails,
   checkRequiredGuardrails,
   withRequiredPosture,
@@ -1633,11 +1634,7 @@ export class AgentOS implements IAgentOS {
     const active: ActiveGuardrail[] = [];
 
     if (this.extensionManager) {
-      const registry =
-        this.extensionManager.getRegistry<IGuardrailService>(EXTENSION_KIND_GUARDRAIL);
-      for (const descriptor of registry.listActive()) {
-        active.push({ id: descriptor.payload?.id ?? descriptor.id, service: descriptor.payload });
-      }
+      active.push(...activeGuardrailsOf(this.extensionManager.getRegistry<IGuardrailService>(EXTENSION_KIND_GUARDRAIL)));
     }
 
     if (this.guardrailService && !this.configGuardrailDisabled() && !active.some((a) => a.service === this.guardrailService)) {

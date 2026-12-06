@@ -30,6 +30,15 @@ export interface ActiveGuardrail {
   service: IGuardrailService;
 }
 
+/**
+ * The guards a guardrail registry holds active, each under the id a requirement names it by: its own `id`, else the id
+ * of the descriptor it was registered under. The full runtime and `gmi()` both read their extension manager's
+ * guardrail registry through this.
+ */
+export function activeGuardrailsOf(registry: { listActive(): ReadonlyArray<{ id: string; payload: IGuardrailService }> }): ActiveGuardrail[] {
+  return registry.listActive().map((descriptor) => ({ id: descriptor.payload?.id ?? descriptor.id, service: descriptor.payload }));
+}
+
 export interface RequiredGuardrailReport {
   ok: boolean;
   /** Required ids with no active guard. */
@@ -91,13 +100,15 @@ function settled(evaluation: GuardrailEvaluationResult | null, guardrailId: stri
 }
 
 /**
- * The guard as a required one runs: under its id, fail-closed, with the spec's deadline, and with a malformed answer
- * turned into a block. The original service is not changed.
+ * The guard as a required one runs: under its id, fail-closed, with the spec's deadline, with a malformed answer
+ * turned into a block, and at the stages it declares (`stages`), so a guard that implements both methods but declares
+ * one stage is not run at the other. The original service is not changed.
  */
 export function withRequiredPosture(id: string, svc: IGuardrailService, spec: RequiredGuardrailSpec): IGuardrailService {
   const wrapped: IGuardrailService = {
     id,
     config: { ...svc.config, failClosed: true, timeoutMs: spec.timeoutMs },
+    ...(svc.stages !== undefined ? { stages: svc.stages } : {}),
   };
   if (typeof svc.evaluateInput === 'function') {
     wrapped.evaluateInput = async (payload) => settled(await svc.evaluateInput!(payload), id, 'input', true);

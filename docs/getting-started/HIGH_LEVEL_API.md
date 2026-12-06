@@ -1000,16 +1000,21 @@ const live = session.stream(message, { guards });
 - `verifyCitations` retrieves with the turn as it was sent, a rewritten turn's
   text included, and does not run for a turn a guard replaced.
 - The `guardrails` ids in an `agent()` or `agency()` config are stored and not
-  applied: a call is guarded by its `guards`. A panel agency's call cannot
+  applied: a call is guarded by its `guards`. An agent with `runtime: 'gmi'`
+  and `extensions` reads each id as a guard its extension packs must have
+  registered ([Extensions, guardrails and retrieval](../GMI.md#extensions-guardrails-and-retrieval)). A panel agency's call cannot
   carry `guards`.
-- An agent with `runtime: 'gmi'` enforces the input stage alone: `guards`
-  with `stages: ['input']` is judged on its `generate()`, `stream()` and a
-  session's `send()` and `stream()`, after the turn takes the session's lock
-  and before any model call. A turn whose input a guard rewrote runs on the
-  rewritten text, and the history keeps that text on a stream too; a replaced
-  turn adds nothing ([On the GMI runtime](../safety/GUARDRAILS_USAGE.md#on-the-gmi-runtime)).
-  `guards` with any other stage, or with no `stages`, throws before any turn
-  starts.
+- An agent with `runtime: 'gmi'` enforces every stage: `guards` is judged
+  on its `generate()`, `stream()` and a session's `send()` and `stream()`.
+  The input is judged after the turn takes the session's lock and before any
+  model call, each tool call before any hook, and each step's text before the
+  turn commits. A turn whose input a guard rewrote runs on the rewritten
+  text, and the history keeps that text on a stream too; a replaced turn adds
+  nothing; a reply an output guard stops is kept nowhere. A stream holds each
+  step's text until its guards have judged it, and `output: 'stream'` is
+  refused there while the output stage runs ([On the GMI runtime](../safety/GUARDRAILS_USAGE.md#on-the-gmi-runtime)).
+  The guardrails of the agent's extension packs judge every turn the same
+  way, before the call's own `guards`.
 
 ### Citation verification
 

@@ -297,7 +297,8 @@ export {
   buildFallbackChain,
   buildPolicyAwareFallbackChain,
 } from './api/generateText.js';
-export { GuardrailStopError } from './api/errors.js';
+export { AgentOptionUnsupportedError, GuardrailStopError } from './api/errors.js';
+export type { AgentRuntimeName } from './api/errors.js';
 export { CONTEXT_WINDOW_EXCEEDED_CODE } from './core/llm/providers/errors/errorCodes.js';
 export { ContextWindowExceededError } from './core/llm/providers/errors/ContextWindowExceededError.js';
 export { checkContextFit, type ContextFit, type ContextFitRequest } from './api/runtime/contextWindowFit.js';

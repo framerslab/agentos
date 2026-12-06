@@ -60,7 +60,9 @@ import {
   accumulateUsage,
   mergeAggregates,
 } from './runtime/usageAccumulator.js';
-import { warnOnDeferredLightweightAgentCapabilities } from './runtime/lightweightAgentDiagnostics.js';
+import { isMeaningfullyConfigured, warnOnDeferredLightweightAgentCapabilities } from './runtime/lightweightAgentDiagnostics.js';
+import { extensionsRefusedOnLegacy, refusedOnGmi } from './runtime/unsupportedOptions.js';
+import type { ExtensionManifest } from '../extensions/manifest.js';
 import type { BaseAgentConfig, MemoryRecallConfig } from './types.js';
 import {
   exportAgentConfig,
@@ -444,6 +446,16 @@ export interface AgentOptions extends BaseAgentConfig {
    * applies none of them.
    */
   agencies?: AgencyLaunchOptions;
+  /**
+   * Extension packs for this agent, with `runtime: 'gmi'`: the manifest the full runtime takes as
+   * `extensionManifest`, loaded on the agent's first use through the same extension manager. The tools the packs
+   * register join the agent's tools, and the guardrails they register judge every turn of the agent at the input,
+   * tool-call and output stages each implements, before a call's own `guards`. `guardrails` then names guards the
+   * packs must have registered. A pack that does not load fails the turn. Descriptors of other kinds are not applied
+   * on this path and are named in one warning. The default runtime has no extension manager and throws an
+   * `AgentOptionUnsupportedError` when packs are set.
+   */
+  extensions?: ExtensionManifest;
   /** Explicit runtime binding. No provider is discovered from the process environment for this path. */
   voice?: BaseAgentConfig['voice'] & { session?: { factory: VoiceSessionFactory; agent: VoiceAgent } };
 }
@@ -542,8 +554,10 @@ export interface SessionSendOptions<S extends ZodType | undefined = undefined> {
   cache?: GenerateTextOptions['cache'];
   maxTokens?: number;
   /**
-   * Guards enforced on this send, as on generateText(). With `runtime: 'gmi'`, only `stages: ['input']` is taken: the
-   * send's input is judged before any model call, and `guards` with any other stage, or with no `stages`, throws.
+   * Guards enforced on this send, as on generateText(). With `runtime: 'gmi'`, every stage is enforced after the
+   * agent's own guards: the send's input before any model call, each tool call before any hook, and each step's text
+   * before the turn commits. `output: 'stream'` throws an `AgentOptionUnsupportedError` there while the output stage
+   * runs, since that runtime holds each step's text until its guards have judged it.
    */
   guards?: GenerateTextOptions['guards'];
   /**
@@ -663,8 +677,9 @@ export interface AgentSession {
    *   send: the provider's stream stops and the stream ends with an `error` part. The session stays open. `budget`
    *   takes the agent's place for this stream, as {@link SessionSendOptions.budget} takes it for a send. `guards`
    *   are enforced on this stream, as on streamText(); a turn whose input a guard rewrote or replaced is not added to
-   *   the history. With `runtime: 'gmi'`, only `stages: ['input']` is taken, as on a send: a rewritten turn is added
-   *   to the history as it was sent, and a replaced one is not added. `applicationNote` is the host's text for this
+   *   the history. With `runtime: 'gmi'`, every stage is enforced, as on a send, and each step's text is held until
+   *   its output guards have judged it: a rewritten turn is added to the history as it was sent, a replaced one is not
+   *   added, and `output: 'stream'` throws while the output stage runs. `applicationNote` is the host's text for this
    *   reply, as {@link SessionSendOptions.applicationNote} is for a send: with `runtime: 'gmi'` it rides each request
    *   of the turn and is kept nowhere; the default runtime throws when it is set at all. `at` is the time this turn's
    *   words were said, as {@link SessionSendOptions.at} is for a send; a time it refuses throws when `stream()` is
@@ -1264,10 +1279,14 @@ export function agent(opts: AgentOptions): AgentWithOptionalVoiceSession;
 export function agent(opts: AgentOptions): Agent {
   if (opts.voice?.session) {
     const keys = Object.keys(opts.voice);
-    if (opts.runtime === 'gmi' || opts.voice.enabled !== true || keys.some((key) => !['enabled', 'session'].includes(key)) || Object.keys(opts.voice.session).some((key) => !['factory', 'agent'].includes(key))) throw new Error('configured voice fields refused');
+    // A configured voice session is the default runtime's: the GMI path names it and the runtime that applies it.
+    if (opts.runtime === 'gmi') throw refusedOnGmi('voice');
+    if (opts.voice.enabled !== true || keys.some((key) => !['enabled', 'session'].includes(key)) || Object.keys(opts.voice.session).some((key) => !['factory', 'agent'].includes(key))) throw new Error('configured voice fields refused');
   }
   // Before anything of the legacy path runs: its diagnostics and warnings describe that path.
   if (opts.runtime === 'gmi') return gmi(opts);
+  // The default runtime has no extension manager: packs set here would load nothing.
+  if (isMeaningfullyConfigured(opts.extensions)) throw extensionsRefusedOnLegacy();
   // A legacy agent has no tool loop of a GMI to run launch_agency in; taking the option would offer no tool.
   if (opts.agencies?.launch === true) {
     throw new Error("agent(): agencies.launch runs on the GMI path; set runtime: 'gmi' or use gmi().");
