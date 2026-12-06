@@ -437,8 +437,8 @@ interface LoadedExtensions {
  * The guards an agent's `guardrails` option names, as the full runtime's `requiredGuardrails` writes them: each id
  * with the stages its lists name. A plain list is the output list, as `agency()` reads it.
  *
- * @throws {GMIError} `CONFIGURATION_ERROR` for an entry that is not a non-empty string: it names no guard, so the
- *   requirement it stands for could never be met.
+ * @throws {GMIError} `GMIErrorCode.CONFIGURATION_ERROR` (`SYS_CONFIGURATION_ERROR`) for an entry that is not a
+ *   non-empty string: it names no guard, so the requirement it stands for could never be met.
  */
 function requiredGuardsOf(guardrails: AgentOptions['guardrails']): RequiredGuardrailSpec[] {
   if (!guardrails) return [];
