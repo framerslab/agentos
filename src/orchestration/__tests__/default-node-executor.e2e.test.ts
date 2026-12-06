@@ -17,6 +17,7 @@ import { reply, script, systemTextOf } from '../../api/__tests__/helpers/stubPro
 import type { ChatMessage } from '../../core/llm/providers/IProvider';
 import { globalLLMProviderHealth } from '../../core/safety/LLMProviderHealthRegistry';
 import { clearProviderPriority, setProviderPriority } from '../../api/runtime/provider-priority';
+import { clearDefaultProvider, setDefaultProvider } from '../../api/runtime/global-default';
 import {
   GuardrailAction,
   type GuardrailEvaluationResult,
@@ -101,6 +102,7 @@ beforeEach(() => globalLLMProviderHealth.reset());
 afterEach(() => {
   vi.unstubAllEnvs();
   clearProviderPriority();
+  clearDefaultProvider();
 });
 
 describe('a graph compiled without a host executor runs its GMI, tool and guardrail nodes', () => {
@@ -156,6 +158,29 @@ describe('a graph compiled without a host executor runs its GMI, tool and guardr
     expect(events.some((e) => e.type === 'interrupt')).toBe(false);
     const runEnd = events.find((e) => e.type === 'run_end') as Extract<GraphEvent, { type: 'run_end' }>;
     expect(runEnd.finalOutput).toMatchObject({ draft: 'All systems normal.' });
+  });
+
+  it('a gmi node whose tool rounds run out hands the next node its tool results, not an empty string', async () => {
+    const openai = script('openai', oneProviderKey(), {
+      whole: true,
+      replies: [reply.tools([{ id: 'call_1', name: 'get_status', args: {} }])],
+    });
+    const getStatus = vi.fn(async () => ({ healthy: true }));
+
+    const graph = new AgentGraph({ input: z.object({ service: z.string() }), scratch: z.object({}), artifacts: z.object({ draft: z.string().optional() }) })
+      .addNode('draft', gmiNode({ instructions: 'Check the service, then write one status line.', maxInternalIterations: 1 }))
+      .addEdge(START, 'draft')
+      .addEdge('draft', END)
+      .compile({ tools: statusTool(getStatus) });
+    const events = await collect(graph.stream({ service: 'billing' }));
+
+    expect(getStatus).toHaveBeenCalledTimes(1);
+    expect(openai.seen).toHaveLength(1);
+    const draftEnd = events.find((e) => e.type === 'node_end' && e.nodeId === 'draft') as Extract<GraphEvent, { type: 'node_end' }>;
+    expect(draftEnd).toMatchObject({ telemetry: { toolCalls: 1, toolErrors: 0, iterationsExhausted: true } });
+    expect(draftEnd.output).toEqual(expect.stringContaining('[max_iterations_reached before final summary; surfacing raw tool activity]'));
+    expect(draftEnd.output).toEqual(expect.stringContaining('Tool: get_status'));
+    expect(draftEnd.output).toEqual(expect.stringContaining('healthy'));
   });
 
   it('AgentGraph: a guardrail node stops the run when its guard blocks the model output', async () => {
@@ -268,6 +293,39 @@ describe('a graph compiled without a host executor runs its GMI, tool and guardr
     expect(result.lookup).toBe('host tool output');
     expect(result.summarize).toBe('Summary.');
     expect(openai.seen).toHaveLength(1);
+  });
+
+  it('a provider set with setDefaultProvider() and no key in the environment runs the gmi node', async () => {
+    const key = providerKey();
+    setProviderPriority([]);
+    setDefaultProvider({ provider: 'openai', apiKey: key });
+    const openai = script('openai', key, { whole: true, replies: [reply.text('From the global default.')] });
+    const wf = workflow('global')
+      .input(z.object({}))
+      .returns(z.record(z.string(), z.unknown()))
+      .step('think', { gmi: { instructions: 'Think.' } })
+      .compile();
+
+    const result = (await wf.invoke({})) as Record<string, unknown>;
+
+    expect(result.think).toBe('From the global default.');
+    expect(openai.seen).toHaveLength(1);
+  });
+
+  it('a host that passes only providerCall keeps the placeholder, and the graph state goes to no provider', async () => {
+    const openai = script('openai', oneProviderKey(), { whole: true, replies: [reply.text('unused')] });
+    const providerCall = vi.fn();
+    const wf = workflow('half-wired')
+      .input(z.object({}))
+      .returns(z.record(z.string(), z.unknown()))
+      .step('think', { gmi: { instructions: 'Think.' } })
+      .compile({ deps: { providerCall } });
+
+    const result = (await wf.invoke({})) as Record<string, unknown>;
+
+    expect(result.think).toBe('gmi-placeholder');
+    expect(openai.seen).toHaveLength(0);
+    expect(providerCall).not.toHaveBeenCalled();
   });
 
   it('with no provider configured, a gmi node keeps the placeholder output and calls no model', async () => {

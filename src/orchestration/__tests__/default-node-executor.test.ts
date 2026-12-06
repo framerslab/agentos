@@ -92,11 +92,11 @@ describe('default executor: guardrail nodes fail closed', () => {
     expect(evaluateOutput).toHaveBeenCalledTimes(1);
   });
 
-  it('sanitize and flag verdicts pass, and the results keep each verdict in node order', async () => {
+  it('flag, allow and empty verdicts pass, and the results keep each verdict in node order', async () => {
     const executor = createDefaultNodeExecutor({
       guardrails: {
-        a: { evaluateInput: async () => ({ action: GuardrailAction.SANITIZE, reasonCode: 'PII', reason: 'redacted' }) },
-        b: { evaluateInput: async () => ({ action: GuardrailAction.FLAG }) },
+        a: { evaluateInput: async () => ({ action: GuardrailAction.ALLOW }) },
+        b: { evaluateInput: async () => ({ action: GuardrailAction.FLAG, reasonCode: 'TONE', reason: 'curt' }) },
         c: { evaluateInput: async () => null },
       },
     });
@@ -105,10 +105,61 @@ describe('default executor: guardrail nodes fail closed', () => {
     expect(result.success).toBe(true);
     expect(output.results.map((r) => [r.guardrailId, r.action])).toEqual([
       ['b', GuardrailAction.FLAG],
-      ['a', GuardrailAction.SANITIZE],
+      ['a', GuardrailAction.ALLOW],
       ['c', GuardrailAction.ALLOW],
     ]);
-    expect(output.results[1]).toMatchObject({ reasonCode: 'PII', reason: 'redacted' });
+    expect(output.results[0]).toMatchObject({ reasonCode: 'TONE', reason: 'curt' });
+  });
+
+  it('an answer with no known action fails the check', async () => {
+    for (const answer of [{ action: 'approve' }, {}, 'allow']) {
+      const { result, output } = await judgeWith({ evaluateInput: async () => answer as never });
+      expect(result.success).toBe(false);
+      expect(output.results[0]).toMatchObject({ action: GuardrailAction.BLOCK, reasonCode: 'GUARDRAIL_MALFORMED_RESULT' });
+    }
+  });
+
+  it('a guard whose stages name input only, with only an evaluateOutput method, fails the check unjudged', async () => {
+    const evaluateOutput = vi.fn(async () => ({ action: GuardrailAction.ALLOW }));
+    const { result, output } = await judgeWith({ stages: ['input'], evaluateOutput });
+    expect(result.success).toBe(false);
+    expect(output.results[0].reasonCode).toBe('GUARDRAIL_NOT_EVALUABLE');
+    expect(evaluateOutput).not.toHaveBeenCalled();
+  });
+
+  it('a sanitize verdict fails the check: the rewritten text has no single place in the graph state', async () => {
+    const { result, output } = await judgeWith({
+      evaluateInput: async () => ({ action: GuardrailAction.SANITIZE, modifiedText: '[redacted]', reasonCode: 'PII' }),
+    });
+    expect(result.success).toBe(false);
+    expect(output.results[0]).toMatchObject({ action: GuardrailAction.SANITIZE, reasonCode: 'PII' });
+  });
+
+  it('a guard judges the whole text: a secret after a result longer than the prompt cap still blocks', async () => {
+    const executor = createDefaultNodeExecutor({ guardrails: { g: { evaluateInput: async ({ input }) => (
+      input.textInput?.includes('SECRET-123') ? { action: GuardrailAction.BLOCK } : { action: GuardrailAction.ALLOW }
+    ) } } });
+    const result = await executor.execute(guardNode(['g']), {
+      input: {},
+      artifacts: { notes: 'x'.repeat(20_000), draft: 'The key is SECRET-123.' },
+    });
+    expect(result.success).toBe(false);
+  });
+
+  it("the human node's approval check runs the registered guards it names and skips the rest", async () => {
+    const humanNode: GraphNode = {
+      id: 'approve',
+      type: 'human',
+      executorConfig: { type: 'human', prompt: 'Ship it?', autoAccept: true },
+      executionMode: 'single_turn',
+      effectClass: 'pure',
+      checkpoint: 'none',
+    };
+    const unrelated = createDefaultNodeExecutor({ guardrails: { 'no-secrets': { evaluateInput: async () => ({ action: GuardrailAction.BLOCK }) } } });
+    expect((await unrelated.execute(humanNode, state)).output).toMatchObject({ approved: true, decidedBy: 'auto-accept' });
+
+    const pii = createDefaultNodeExecutor({ guardrails: { 'pii-redaction': { evaluateInput: async () => ({ action: GuardrailAction.BLOCK, reason: 'holds an email' }) } } });
+    expect((await pii.execute(humanNode, state)).output).toMatchObject({ approved: false, decidedBy: 'guardrail-override' });
   });
 
   it('a guard in the array without an id is never matched', async () => {
@@ -121,6 +172,22 @@ describe('default executor: guardrail nodes fail closed', () => {
 });
 
 describe('default executor: tool nodes', () => {
+  it('arguments the tool schema rejects fail the node, and the tool does not run', async () => {
+    const execute = vi.fn(async () => ({ success: true, output: 'charged' }));
+    const charge: ITool = {
+      id: 'charge-v1',
+      name: 'charge',
+      displayName: 'Charge',
+      description: 'Charges an amount.',
+      inputSchema: { type: 'object', properties: { amount: { type: 'number' } }, required: ['amount'] },
+      execute,
+    };
+    const executor = createDefaultNodeExecutor({ tools: { charge } });
+    const result = await executor.execute(toolNodeOf('charge'), state);
+    expect(result.success).toBe(false);
+    expect(execute).not.toHaveBeenCalled();
+  });
+
   it('a tool that throws fails the node with an error naming the tool', async () => {
     const explode: ITool = {
       id: 'explode-v1',
@@ -133,7 +200,7 @@ describe('default executor: tool nodes', () => {
     const executor = createDefaultNodeExecutor({ tools: { explode } });
     const result = await executor.execute(toolNodeOf('explode'), state);
     expect(result.success).toBe(false);
-    expect(result.error).toBe('Tool "explode" failed: kaboom');
+    expect(result.error).toContain('explode');
   });
 
   it('a tool that reports a failure fails the node with its error', async () => {
@@ -150,6 +217,11 @@ describe('default executor: host deps', () => {
     const deps = defaultNodeExecutorDeps({}, { toolOrchestrator: undefined, guardrailEngine: undefined });
     expect(deps.toolOrchestrator).toBeDefined();
     expect(deps.gmiExecutor).toBeDefined();
+  });
+
+  it('a host providerCall alone turns the default gmi executor off', () => {
+    const deps = defaultNodeExecutorDeps({}, { providerCall: (async function* () { return { responseText: '', toolCalls: [], finishReason: 'stop' }; }) as never });
+    expect(deps.gmiExecutor).toBeUndefined();
   });
 
   it('host loopController and providerCall leave no default gmi executor', () => {
@@ -176,6 +248,12 @@ describe('renderGraphPrompt', () => {
 
   it('cuts a long section and marks the cut', () => {
     const text = renderGraphPrompt({ input: { body: 'x'.repeat(20_000) } });
+    expect(text).toContain('[truncated]');
+    expect(text.length).toBeLessThan(16_100);
+  });
+
+  it('cuts a long string input too', () => {
+    const text = renderGraphPrompt({ input: 'y'.repeat(20_000) });
     expect(text).toContain('[truncated]');
     expect(text.length).toBeLessThan(16_100);
   });

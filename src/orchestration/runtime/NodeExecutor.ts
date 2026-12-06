@@ -195,6 +195,73 @@ export interface NodeExecutorDeps {
 }
 
 // ---------------------------------------------------------------------------
+// Tool activity a gmi node outputs when its model wrote no text
+// ---------------------------------------------------------------------------
+
+/** Longest tool result {@link toolActivityText} keeps, so one large result does not crowd out the rest. */
+const TOOL_RESULT_CAP = 4000;
+/** Longest tool error {@link toolActivityText} keeps. */
+const TOOL_ERROR_CAP = 1000;
+/** Longest text {@link toolActivityText} returns, so it cannot swell later prompts. */
+const TOOL_ACTIVITY_CAP = 16000;
+
+/** A tool's output as text: a string as it is, anything else as JSON, else `String()`. */
+export function toolOutputText(out: unknown): string {
+  if (typeof out === 'string') return out;
+  try {
+    // JSON.stringify returns undefined for top-level undefined or a function.
+    return JSON.stringify(out) ?? String(out ?? '');
+  } catch {
+    return String(out ?? '');
+  }
+}
+
+/**
+ * The output of a `gmi` node whose model called tools and wrote no text (it used up its
+ * tool rounds, or its provider leaves text out beside tool calls): a header naming the
+ * case, then each successful result and each error. A result is cut at 4,000 characters,
+ * an error at 1,000, and the text at 16,000, where it ends with `[fallback truncated]`.
+ * Tool names lose backticks and line breaks and are cut at 80 characters, because the
+ * text is read as conversation and rendered into mission reports.
+ */
+export function toolActivityText(
+  results: ReadonlyArray<{ name: string; content: string }>,
+  errors: ReadonlyArray<{ name: string; error: string }>,
+  iterationsExhausted: boolean,
+): string {
+  const safeToolName = (raw: string): string =>
+    String(raw).replace(/[`\r\n]+/g, ' ').replace(/\s{2,}/g, ' ').trim().slice(0, 80) || 'unnamed-tool';
+  const header = iterationsExhausted
+    ? '[max_iterations_reached before final summary; surfacing raw tool activity]'
+    : '[no text response from model; surfacing raw tool activity]';
+  const lines: string[] = [header, ''];
+  // A chunk is added whole or not at all, so no "Tool: X" header is left without its content.
+  let currentLength = lines.join('\n').length;
+  let truncated = false;
+  const pushChunk = (chunk: string[]): boolean => {
+    // The chunk's length counts the '\n' before each of its lines.
+    const chunkLength = chunk.reduce((sum, line) => sum + line.length + 1, 0);
+    if (currentLength + chunkLength > TOOL_ACTIVITY_CAP) {
+      truncated = true;
+      return false;
+    }
+    lines.push(...chunk);
+    currentLength += chunkLength;
+    return true;
+  };
+  for (const r of results) {
+    if (!pushChunk([`Tool: ${safeToolName(r.name)}`, 'Result:', r.content.slice(0, TOOL_RESULT_CAP), ''])) break;
+  }
+  if (!truncated) {
+    for (const e of errors) {
+      if (!pushChunk([`Tool: ${safeToolName(e.name)}`, `Error: ${e.error.slice(0, TOOL_ERROR_CAP)}`, ''])) break;
+    }
+  }
+  if (truncated) lines.push('[fallback truncated]');
+  return lines.join('\n').trimEnd();
+}
+
+// ---------------------------------------------------------------------------
 // NodeExecutor
 // ---------------------------------------------------------------------------
 
@@ -672,13 +739,6 @@ export class NodeExecutor {
         },
       };
 
-      // Bounds for the empty-output fallback. Per-item caps keep any single
-      // tool from dominating; the total cap keeps the synthesised string from
-      // blowing up downstream prompts.
-      const PER_RESULT_CAP = 4000;
-      const PER_ERROR_CAP = 1000;
-      const TOTAL_FALLBACK_CAP = 16000;
-
       let accumulatedText = '';
       // Capture tool activity so we can fall back to it if the LLM never emits
       // a final text response — e.g. max_iterations exhausted mid-research, or
@@ -702,21 +762,9 @@ export class NodeExecutor {
         } else if (event.type === 'loop_complete') {
           iterations = event.totalIterations;
         } else if (event.type === 'tool_result' && event.result?.success) {
-          const out = event.result.output;
-          const content: string = typeof out === 'string'
-            ? out
-            : (() => {
-                try {
-                  // JSON.stringify returns undefined for top-level undefined or
-                  // a function — coerce those to a fallback string.
-                  return JSON.stringify(out) ?? String(out ?? '');
-                } catch {
-                  return String(out ?? '');
-                }
-              })();
-          toolResults.push({ name: event.toolName, content: content.slice(0, PER_RESULT_CAP) });
+          toolResults.push({ name: event.toolName, content: toolOutputText(event.result.output).slice(0, TOOL_RESULT_CAP) });
         } else if (event.type === 'tool_error') {
-          toolErrors.push({ name: event.toolName, error: String(event.error).slice(0, PER_ERROR_CAP) });
+          toolErrors.push({ name: event.toolName, error: String(event.error).slice(0, TOOL_ERROR_CAP) });
         } else if (event.type === 'max_iterations_reached') {
           iterationsExhausted = true;
           iterations = event.iteration;
@@ -728,45 +776,7 @@ export class NodeExecutor {
       // of an empty string. Successful results take priority; if there are only
       // errors, surface those so the user can see what went wrong.
       if (!accumulatedText.trim() && (toolResults.length > 0 || toolErrors.length > 0)) {
-        // Tool names come from a registry but third-party extensions can in
-        // principle register names containing newlines, backticks, or other
-        // markdown-breaking characters. The fallback string is consumed both
-        // as plain conversation context and rendered into mission report
-        // markdown — sanitising defensively keeps a malformed tool name from
-        // breaking either path. Cap to 80 chars to bound pathological names.
-        const safeToolName = (raw: string): string =>
-          String(raw).replace(/[`\r\n]+/g, ' ').replace(/\s{2,}/g, ' ').trim().slice(0, 80) || 'unnamed-tool';
-        const header = iterationsExhausted
-          ? '[max_iterations_reached before final summary; surfacing raw tool activity]'
-          : '[no text response from model; surfacing raw tool activity]';
-        const lines: string[] = [header, ''];
-        // Track running length manually so each chunk insertion is O(chunk),
-        // and so partial chunks are never appended (a chunk is all-or-nothing
-        // to avoid orphaned "Tool: X" headers without their content).
-        let currentLength = lines.join('\n').length;
-        let truncated = false;
-        const pushChunk = (chunk: string[]): boolean => {
-          // chunkLength includes the leading '\n' separator before the chunk
-          // plus '\n' between each chunk line.
-          const chunkLength = chunk.reduce((sum, line) => sum + line.length + 1, 0);
-          if (currentLength + chunkLength > TOTAL_FALLBACK_CAP) {
-            truncated = true;
-            return false;
-          }
-          lines.push(...chunk);
-          currentLength += chunkLength;
-          return true;
-        };
-        for (const r of toolResults) {
-          if (!pushChunk([`Tool: ${safeToolName(r.name)}`, 'Result:', r.content, ''])) break;
-        }
-        if (!truncated) {
-          for (const e of toolErrors) {
-            if (!pushChunk([`Tool: ${safeToolName(e.name)}`, `Error: ${e.error}`, ''])) break;
-          }
-        }
-        if (truncated) lines.push('[fallback truncated]');
-        accumulatedText = lines.join('\n').trimEnd();
+        accumulatedText = toolActivityText(toolResults, toolErrors, iterationsExhausted);
       }
 
       return {

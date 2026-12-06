@@ -9,27 +9,50 @@
  *   system prompt; the run's input, its results so far and its notes are the user
  *   message ({@link renderGraphPrompt}); it may call the tools in `tools`, up to
  *   `maxInternalIterations` tool rounds (default 10). The node's own `llm`
- *   assignment picks the provider and model before `provider` and `model` do.
- *   With no provider configured (none of those, and no provider key in the
- *   environment) the node does not call a model: it logs a warning and succeeds
- *   with the output `'gmi-placeholder'`.
- * - A `tool` node runs the tool of that name from `tools` with the node's `args`.
- *   A name that is not in `tools` fails the node with an error naming the tool.
- * - A `guardrail` node judges the same text a `gmi` node receives with the guards
- *   in `guardrails` whose ids it names, in the order it names them. A `block`
- *   verdict, a hold, a guard that throws and an id with no guard registered each
- *   fail the check. Without `guardrails` the node passes and logs a warning.
+ *   assignment picks the provider and model before `provider` and `model` do;
+ *   `apiKey` and `baseUrl` belong to the executor's provider (`provider`, else
+ *   the prefix of `model`), so a node assigned another provider calls it with
+ *   that provider's own key, base URL and default model unless the assignment
+ *   names a model. When the model calls tools and writes no text, the node's
+ *   output lists the tool results and errors under a header naming the case
+ *   (the same text a host `loopController` path gives).
+ *   With no provider configured (none of those, no `setDefaultProvider()`
+ *   default and no provider key in the environment) the node does not call a
+ *   model: it logs a warning and succeeds with the output `'gmi-placeholder'`.
+ * - A `tool` node runs the tool of that name from `tools` with the node's `args`,
+ *   checked against the tool's `inputSchema` first (the library's `ToolExecutor`
+ *   runs it). A name that is not in `tools` fails the node with an error naming
+ *   the tool, and so do arguments the schema rejects. A graph has no persona and
+ *   no approver, so a tool runs with the capabilities it names and no approval
+ *   step; a host that needs its permission or approval rules passes
+ *   `toolOrchestrator`.
+ * - A `guardrail` node judges the same text a `gmi` node receives, uncut, with
+ *   the guards in `guardrails` whose ids it names, in the order it names them.
+ *   A `block` or `sanitize` verdict, a hold, an answer with no known action, a
+ *   guard that throws, a guard with no method for the stages it declares and an
+ *   id with no guard registered each fail the check: the graph's state is
+ *   structured, so a guard's rewritten text has no single place to go back to.
+ *   Without `guardrails` the node passes and logs a warning.
  *
  * Each dependency the host passes in `deps` replaces the default for its node
- * type: `toolOrchestrator` for `tool` nodes (and the tools a default `gmi` node
- * runs stay those in `tools`), `guardrailEngine` for `guardrail` nodes,
- * `loopController` with `providerCall` (or `gmiExecutor`) for `gmi` nodes.
+ * type: `toolOrchestrator` for `tool` nodes (the tools a default `gmi` node calls
+ * stay those in `tools`), `guardrailEngine` for `guardrail` nodes, and
+ * `loopController` with `providerCall`, or `gmiExecutor`, for `gmi` nodes. A host
+ * that passes only one of `loopController` and `providerCall` turns the default
+ * `gmi` executor off, so its nodes keep the `'gmi-placeholder'` output.
  */
 
 import type { GraphNode, GraphState } from '../ir/types.js';
-import { NodeExecutor, type NodeExecutionResult, type NodeExecutorDeps } from './NodeExecutor.js';
+import {
+  NodeExecutor,
+  toolActivityText,
+  toolOutputText,
+  type NodeExecutionResult,
+  type NodeExecutorDeps,
+} from './NodeExecutor.js';
 import type { AdaptableToolInput } from '../../api/runtime/toolAdapter.js';
-import type { ITool, ToolExecutionContext } from '../../core/tools/ITool.js';
+import type { ITool } from '../../core/tools/ITool.js';
+import type { ToolExecutor } from '../../core/tools/ToolExecutor.js';
 import {
   GuardrailAction,
   type GuardrailContext,
@@ -85,7 +108,10 @@ export interface DefaultNodeExecutorOptions {
 export interface GraphGuardrailResult {
   /** The id the node named. */
   guardrailId: string;
-  /** The guard's action; `block` for an id with no guard, a guard that threw and a guard with no evaluate method. */
+  /**
+   * The guard's action; `block` for an id with no guard, a guard that threw and a guard with no
+   * evaluate method. `block` and `sanitize` fail the check, and so does a hold.
+   */
   action: GuardrailAction;
   /** Whether the guard kept the content back for a person's review. */
   held?: boolean;
@@ -132,11 +158,14 @@ export function defaultNodeExecutorDeps(
   const hostDeps = Object.fromEntries(
     Object.entries(deps).filter(([, value]) => value !== undefined),
   ) as NodeExecutorDeps;
-  const hostRunsGmi = Boolean(hostDeps.loopController && hostDeps.providerCall);
+  // A host that wires either half of its own GMI path keeps the default off, so
+  // graph state never goes to a provider the host did not choose.
+  const hostRunsGmi = Boolean(hostDeps.loopController || hostDeps.providerCall);
+  const loadTools = toolSetLoader(options.tools);
   return {
-    toolOrchestrator: createToolOrchestrator(options.tools),
+    toolOrchestrator: createToolOrchestrator(loadTools),
     ...(options.guardrails ? { guardrailEngine: createGuardrailEngine(options.guardrails) } : {}),
-    ...(hostRunsGmi ? {} : { gmiExecutor: createGmiExecutor(options) }),
+    ...(hostRunsGmi ? {} : { gmiExecutor: createGmiExecutor(options, options.tools !== undefined ? loadTools : undefined) }),
     ...hostDeps,
   };
 }
@@ -163,7 +192,7 @@ export function pickDefaultNodeExecutorOptions(
 /** Longest rendering of one state section; a longer one is cut and marked. */
 const SECTION_CAP = 16_000;
 
-function renderValue(value: unknown): string {
+function renderValue(value: unknown, cap: number = SECTION_CAP): string {
   let text: string;
   if (typeof value === 'string') {
     text = value;
@@ -174,7 +203,7 @@ function renderValue(value: unknown): string {
       text = String(value);
     }
   }
-  return text.length > SECTION_CAP ? `${text.slice(0, SECTION_CAP)}\n[truncated]` : text;
+  return text.length > cap ? `${text.slice(0, cap)}\n[truncated]` : text;
 }
 
 /** A state partition without its runtime keys (`_`-prefixed), or undefined when nothing is left. */
@@ -185,24 +214,29 @@ function visiblePartition(partition: unknown): Record<string, unknown> | undefin
 }
 
 /**
- * The user message a default `gmi` node sends, and the text a default
- * `guardrail` node judges: the run's input (a string as it is, anything else as
- * JSON), then its results so far (`artifacts`) and its notes (`scratch`) as
- * JSON when they hold anything. Keys starting with `_` are left out, and each
- * section is cut at 16,000 characters.
+ * The user message a default `gmi` node sends: the run's input (a string as it
+ * is, anything else as JSON), then its results so far (`artifacts`) and its
+ * notes (`scratch`) as JSON when they hold anything. Keys starting with `_` are
+ * left out, and each section is cut at 16,000 characters. A default `guardrail`
+ * node judges the same text uncut.
  */
 export function renderGraphPrompt(state: Partial<GraphState>): string {
+  return renderGraphText(state, SECTION_CAP);
+}
+
+/** {@link renderGraphPrompt} with each section cut at `cap` characters (`Infinity`: uncut, as a guard judges it). */
+function renderGraphText(state: Partial<GraphState>, cap: number): string {
   const sections: string[] = [];
   const input = state.input;
   if (typeof input === 'string') {
-    if (input.trim()) sections.push(input);
+    if (input.trim()) sections.push(renderValue(input, cap));
   } else if (input !== undefined && input !== null) {
-    sections.push(`Input:\n${renderValue(input)}`);
+    sections.push(`Input:\n${renderValue(input, cap)}`);
   }
   const results = visiblePartition(state.artifacts);
-  if (results) sections.push(`Results so far:\n${renderValue(results)}`);
+  if (results) sections.push(`Results so far:\n${renderValue(results, cap)}`);
   const notes = visiblePartition(state.scratch);
-  if (notes) sections.push(`Notes so far:\n${renderValue(notes)}`);
+  if (notes) sections.push(`Notes so far:\n${renderValue(notes, cap)}`);
   return sections.length > 0 ? sections.join('\n\n') : 'Begin.';
 }
 
@@ -224,46 +258,68 @@ function warn(message: string, meta: Record<string, unknown>): void {
 // tool nodes
 // ---------------------------------------------------------------------------
 
-let toolCallCounter = 0;
+/** The tools of `tools`, adapted once: a single-use registry (a generator) is read one time for every node. */
+interface ToolSet {
+  tools: ITool[];
+  byName: Map<string, ITool>;
+  executor: ToolExecutor;
+}
 
-function toolContext(): ToolExecutionContext {
-  const id = ++toolCallCounter;
-  return {
-    gmiId: 'graph-runtime',
-    personaId: 'graph-runtime',
-    userContext: { userId: 'system', source: 'graph-runtime' },
-    correlationId: `graph-runtime:tool:${id}`,
-    sessionData: { sessionId: 'graph-runtime', source: 'graph-runtime' },
+function toolSetLoader(input: AdaptableToolInput | undefined): () => Promise<ToolSet> {
+  let loaded: Promise<ToolSet> | undefined;
+  return () => {
+    loaded ??= (async () => {
+      const [{ adaptTools }, { ToolExecutor: Executor }] = await Promise.all([
+        import('../../api/runtime/toolAdapter.js'),
+        import('../../core/tools/ToolExecutor.js'),
+      ]);
+      const tools = adaptTools(input);
+      const executor = new Executor(undefined, undefined, undefined, { builtInTools: false });
+      for (const tool of tools) await executor.registerTool(tool);
+      return { tools, byName: new Map(tools.map((tool) => [tool.name, tool] as const)), executor };
+    })();
+    return loaded;
   };
 }
+
+let toolCallCounter = 0;
 
 function errorText(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
 function createToolOrchestrator(
-  tools: AdaptableToolInput | undefined,
+  loadTools: () => Promise<ToolSet>,
 ): NonNullable<NodeExecutorDeps['toolOrchestrator']> {
-  let registry: Promise<Map<string, ITool>> | undefined;
-  const load = (): Promise<Map<string, ITool>> => {
-    registry ??= import('../../api/runtime/toolAdapter.js').then(({ adaptTools }) =>
-      new Map(adaptTools(tools).map((tool) => [tool.name, tool] as const)),
-    );
-    return registry;
-  };
-
   return {
     async processToolCall({ toolCallRequest }) {
       const { toolName } = toolCallRequest;
-      const tool = (await load()).get(toolName);
+      let toolSet: ToolSet;
+      try {
+        toolSet = await loadTools();
+      } catch (err) {
+        return { success: false, error: `The graph's tools could not be registered: ${errorText(err)}` };
+      }
+      const tool = toolSet.byName.get(toolName);
       if (!tool) {
         return {
           success: false,
           error: `Tool "${toolName}" is not registered with this graph runtime: pass it in \`tools\`.`,
         };
       }
+      const id = ++toolCallCounter;
       try {
-        const result = await tool.execute(toolCallRequest.arguments ?? {}, toolContext());
+        // The ToolExecutor checks the arguments against the tool's inputSchema before it runs the tool.
+        // A graph has no persona, so a tool the host passed runs with the capabilities it names.
+        const result = await toolSet.executor.executeTool({
+          toolCallRequest: { id: `graph-runtime-tool-${id}`, name: toolName, arguments: toolCallRequest.arguments ?? {} },
+          gmiId: 'graph-runtime',
+          personaId: 'graph-runtime',
+          personaCapabilities: tool.requiredCapabilities ?? [],
+          userContext: { userId: 'system', source: 'graph-runtime' },
+          correlationId: `graph-runtime:tool:${id}`,
+          sessionData: { sessionId: 'graph-runtime', source: 'graph-runtime' },
+        });
         return {
           success: result.success,
           output: result.output,
@@ -282,14 +338,61 @@ function createToolOrchestrator(
 
 type GmiNodeConfig = Parameters<NonNullable<NodeExecutorDeps['gmiExecutor']>>[0];
 
-function createGmiExecutor(options: DefaultNodeExecutorOptions): NonNullable<NodeExecutorDeps['gmiExecutor']> {
+/** What a default `gmi` node passes to `generateText()` to pick its provider. */
+interface GmiCallTarget {
+  provider?: string;
+  model?: string;
+  apiKey?: string;
+  baseUrl?: string;
+}
+
+/** A non-empty string, else undefined: a planner's node assignment is not type-checked when it is read. */
+function nonEmpty(value: unknown): string | undefined {
+  return typeof value === 'string' && value.length > 0 ? value : undefined;
+}
+
+/** The provider the executor's options name: `provider`, else the `provider:` prefix of `model`. */
+function optionsProvider(options: DefaultNodeExecutorOptions): string | undefined {
+  if (options.provider !== undefined) return options.provider;
+  const colon = options.model?.indexOf(':') ?? -1;
+  return colon > 0 ? options.model?.slice(0, colon) : undefined;
+}
+
+/**
+ * The provider, model and credentials a default `gmi` node calls. The node's own `llm`
+ * assignment wins. `apiKey`, `baseUrl` and `model` belong to the executor's provider: a
+ * node assigned another provider leaves them behind, so that provider is called with its
+ * own key and base URL (the `setDefaultProvider()` default naming it, else its
+ * environment variables) and the assignment's model, else its default model.
+ */
+function gmiCallTarget(options: DefaultNodeExecutorOptions, node: GraphNode | undefined): GmiCallTarget {
+  const assignedProvider = nonEmpty(node?.llm?.providerId);
+  const assignedModel = nonEmpty(node?.llm?.model);
+  const otherProvider = assignedProvider !== undefined && assignedProvider !== optionsProvider(options);
+  const provider = assignedProvider ?? options.provider;
+  const model = assignedModel ?? (otherProvider ? undefined : options.model);
+  return {
+    ...(provider !== undefined ? { provider } : {}),
+    ...(model !== undefined ? { model } : {}),
+    ...(!otherProvider && options.apiKey !== undefined ? { apiKey: options.apiKey } : {}),
+    ...(!otherProvider && options.baseUrl !== undefined ? { baseUrl: options.baseUrl } : {}),
+  };
+}
+
+function createGmiExecutor(
+  options: DefaultNodeExecutorOptions,
+  loadTools: (() => Promise<ToolSet>) | undefined,
+): NonNullable<NodeExecutorDeps['gmiExecutor']> {
   return async (config: GmiNodeConfig, state: Partial<GraphState>, node?: GraphNode): Promise<NodeExecutionResult> => {
     // A node's own assignment (a mission's provider strategy writes one) wins over the executor's.
-    const provider = node?.llm?.providerId ?? options.provider;
-    const model = node?.llm?.model ?? options.model;
-    if (provider === undefined && model === undefined) {
-      const { autoDetectProvider } = await import('../../api/runtime/provider-defaults.js');
-      if (!autoDetectProvider('text')) {
+    const target = gmiCallTarget(options, node);
+    if (target.provider === undefined && target.model === undefined) {
+      const [{ autoDetectProvider }, { getDefaultProvider }] = await Promise.all([
+        import('../../api/runtime/provider-defaults.js'),
+        import('../../api/runtime/global-default.js'),
+      ]);
+      const globalDefault = getDefaultProvider();
+      if (!globalDefault?.provider && !globalDefault?.model && !autoDetectProvider('text')) {
         warn('A gmi node ran without a model: no provider is configured. Set a provider key or pass `provider` or `model`.', {
           event: 'graph.gmi.no_provider',
         });
@@ -299,27 +402,37 @@ function createGmiExecutor(options: DefaultNodeExecutorOptions): NonNullable<Nod
 
     const { generateText } = await import('../../api/generateText.js');
     try {
+      const toolSet = loadTools ? await loadTools() : undefined;
+      const tools = toolSet && toolSet.tools.length > 0
+        ? Object.fromEntries(toolSet.tools.map((tool) => [tool.name, tool] as const))
+        : undefined;
       const result = await generateText({
-        ...(provider !== undefined ? { provider } : {}),
-        ...(model !== undefined ? { model } : {}),
-        ...(options.apiKey !== undefined ? { apiKey: options.apiKey } : {}),
-        ...(options.baseUrl !== undefined ? { baseUrl: options.baseUrl } : {}),
+        ...target,
         system: config.instructions,
         prompt: renderGraphPrompt(state),
-        ...(options.tools !== undefined
-          ? { tools: options.tools, maxSteps: config.maxInternalIterations ?? 10 }
-          : {}),
+        ...(tools ? { tools, maxSteps: config.maxInternalIterations ?? 10 } : {}),
         ...(config.temperature !== undefined ? { temperature: config.temperature } : {}),
         ...(config.maxTokens !== undefined ? { maxTokens: config.maxTokens } : {}),
       });
-      const toolErrors = result.toolCalls.filter((call) => call.error !== undefined).length;
+      const failed = result.toolCalls.filter((call) => call.error !== undefined);
+      const succeeded = result.toolCalls.filter((call) => call.error === undefined);
+      const iterationsExhausted = result.finishReason === 'tool-calls';
+      // A model that called tools and wrote no text (its rounds ran out, or its provider sends
+      // no text beside tool calls) still hands the next node what its tools found.
+      const output = !result.text.trim() && result.toolCalls.length > 0
+        ? toolActivityText(
+            succeeded.map((call) => ({ name: call.name, content: toolOutputText(call.result) })),
+            failed.map((call) => ({ name: call.name, error: String(call.error) })),
+            iterationsExhausted,
+          )
+        : result.text;
       return {
         success: true,
-        output: result.text,
+        output,
         metadata: {
-          toolCalls: result.toolCalls.length - toolErrors,
-          toolErrors,
-          iterationsExhausted: result.finishReason === 'tool-calls',
+          toolCalls: succeeded.length,
+          toolErrors: failed.length,
+          iterationsExhausted,
         },
       };
     } catch (err) {
@@ -334,6 +447,9 @@ function createGmiExecutor(options: DefaultNodeExecutorOptions): NonNullable<Nod
 
 const GUARD_CONTEXT: GuardrailContext = { userId: 'system', sessionId: 'graph-runtime' };
 
+/** The actions a guard's answer may carry; any other answer fails the check. */
+const KNOWN_ACTIONS: ReadonlySet<string> = new Set<string>(Object.values(GuardrailAction));
+
 function finalChunkOf(text: string): AgentOSFinalResponseChunk {
   return {
     type: AgentOSResponseChunkType.FINAL_RESPONSE,
@@ -347,19 +463,21 @@ function finalChunkOf(text: string): AgentOSFinalResponseChunk {
 }
 
 /**
- * One guard's verdict on `text`: its `evaluateInput` when it judges input (no
- * `stages`, or `stages` naming `input`), else its `evaluateOutput` on the text
- * as a final reply; `'not-evaluable'` when it has neither.
+ * One guard's verdict on `text`: its `evaluateInput` when it judges input, else its
+ * `evaluateOutput` on the text as a final reply when it judges replies; `'not-evaluable'`
+ * when it has no method for a stage it judges. A guard without `stages` judges each
+ * stage it has a method for.
  */
 async function judge(guard: IGuardrailService, text: string): Promise<GuardrailEvaluationResult | null | 'not-evaluable'> {
   const { evaluateInput, evaluateOutput } = guard;
-  if (typeof evaluateInput === 'function' && (!guard.stages || guard.stages.includes('input'))) {
+  const judges = (stage: 'input' | 'output'): boolean => !guard.stages || guard.stages.includes(stage);
+  if (typeof evaluateInput === 'function' && judges('input')) {
     return (await evaluateInput.call(guard, {
       context: GUARD_CONTEXT,
       input: { userId: 'system', sessionId: 'graph-runtime', textInput: text },
     })) ?? null;
   }
-  if (typeof evaluateOutput === 'function') {
+  if (typeof evaluateOutput === 'function' && judges('output')) {
     return (await evaluateOutput.call(guard, { context: GUARD_CONTEXT, chunk: finalChunkOf(text) })) ?? null;
   }
   return 'not-evaluable';
@@ -379,12 +497,16 @@ function createGuardrailEngine(guardrails: GraphGuardrails): NonNullable<NodeExe
 
   return {
     async evaluate(content: unknown, guardrailIds: string[], state?: Partial<GraphState>) {
-      const text = state ? renderGraphPrompt(state) : renderValue(content);
+      // A guardrail node passes its state. The human node's post-approval check passes none and
+      // names its own ids (`pii-redaction`, `code-safety`): it runs those that are registered.
+      const fromGuardrailNode = state !== undefined;
+      const text = fromGuardrailNode ? renderGraphText(state, Infinity) : renderValue(content, Infinity);
       const results: GraphGuardrailResult[] = [];
       let passed = true;
       for (const guardrailId of guardrailIds) {
         const guard = byId.get(guardrailId);
         if (!guard) {
+          if (!fromGuardrailNode) continue;
           passed = false;
           results.push({
             guardrailId,
@@ -417,9 +539,22 @@ function createGuardrailEngine(guardrails: GraphGuardrails): NonNullable<NodeExe
           });
           continue;
         }
+        // No answer (null) passes. An answer is an object with a known action; anything else is
+        // a guard that did not judge, and fails the check like one that threw.
+        const answer = verdict as unknown;
+        if (answer !== null && (typeof answer !== 'object' || !KNOWN_ACTIONS.has(String((answer as { action?: unknown }).action)))) {
+          passed = false;
+          results.push({
+            guardrailId,
+            action: GuardrailAction.BLOCK,
+            reasonCode: 'GUARDRAIL_MALFORMED_RESULT',
+            reason: `Guardrail "${guardrailId}" answered without a known action.`,
+          });
+          continue;
+        }
         const action = verdict?.action ?? GuardrailAction.ALLOW;
         const held = verdict?.hold !== undefined && verdict?.hold !== null;
-        if (action === GuardrailAction.BLOCK || held) passed = false;
+        if (action === GuardrailAction.BLOCK || action === GuardrailAction.SANITIZE || held) passed = false;
         results.push({
           guardrailId,
           action,

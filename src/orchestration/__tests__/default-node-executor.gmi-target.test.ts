@@ -1,0 +1,123 @@
+/**
+ * @file default-node-executor.gmi-target.test.ts
+ * Which provider, model and credentials a default `gmi` node hands
+ * `generateText()`. A node's own `llm` assignment wins; the executor's `apiKey`,
+ * `baseUrl` and `model` belong to the executor's provider, so a node assigned
+ * another provider never carries them to it. `generateText()` is replaced with
+ * a recorder: the call's options are the observable result.
+ */
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import type { GraphNode, GraphState, NodeLlmConfig } from '../ir/types';
+import { createDefaultNodeExecutor, type DefaultNodeExecutorOptions } from '../runtime/DefaultNodeExecutor';
+
+const mockGenerateText = vi.fn();
+
+vi.mock('../../api/generateText.js', () => ({
+  generateText: (...args: unknown[]) => mockGenerateText(...args),
+}));
+
+const state: Partial<GraphState> = { input: { topic: 'billing' }, scratch: {}, artifacts: {} };
+
+const gmiNodeWith = (llm?: Partial<NodeLlmConfig>): GraphNode => ({
+  id: 'think',
+  type: 'gmi',
+  executorConfig: { type: 'gmi', instructions: 'Think.' },
+  executionMode: 'react_bounded',
+  effectClass: 'read',
+  checkpoint: 'none',
+  ...(llm ? { llm: llm as NodeLlmConfig } : {}),
+});
+
+/** Runs one gmi node and returns the options it passed to generateText(). */
+async function callOptions(options: DefaultNodeExecutorOptions, llm?: Partial<NodeLlmConfig>): Promise<Record<string, unknown>> {
+  const result = await createDefaultNodeExecutor(options).execute(gmiNodeWith(llm), state);
+  expect(result.success).toBe(true);
+  expect(mockGenerateText).toHaveBeenCalledTimes(1);
+  return mockGenerateText.mock.calls[0][0] as Record<string, unknown>;
+}
+
+const openaiRuntime: DefaultNodeExecutorOptions = {
+  provider: 'openai',
+  model: 'gpt-4o',
+  apiKey: 'sk-openai-runtime',
+  baseUrl: 'https://openai-proxy.example',
+};
+
+beforeEach(() => {
+  mockGenerateText.mockReset();
+  mockGenerateText.mockResolvedValue({ text: 'Done.', toolCalls: [], finishReason: 'stop' });
+});
+
+describe('default gmi executor: the provider a node calls', () => {
+  it('a node assigned another provider calls it without the runtime key, base URL or model', async () => {
+    const options = await callOptions(openaiRuntime, { providerId: 'anthropic', model: 'claude-node-model' });
+    expect(options).toMatchObject({ provider: 'anthropic', model: 'claude-node-model' });
+    expect(options).not.toHaveProperty('apiKey');
+    expect(options).not.toHaveProperty('baseUrl');
+  });
+
+  it("a node assigned only another provider gets that provider's default model, not the runtime's", async () => {
+    const options = await callOptions(openaiRuntime, { providerId: 'anthropic' });
+    expect(options.provider).toBe('anthropic');
+    expect(options).not.toHaveProperty('model');
+    expect(options).not.toHaveProperty('apiKey');
+  });
+
+  it("a node assigned the runtime's own provider keeps the runtime key and base URL", async () => {
+    const options = await callOptions(openaiRuntime, { providerId: 'openai', model: 'gpt-4o-mini' });
+    expect(options).toMatchObject({
+      provider: 'openai',
+      model: 'gpt-4o-mini',
+      apiKey: 'sk-openai-runtime',
+      baseUrl: 'https://openai-proxy.example',
+    });
+  });
+
+  it("the runtime's provider is read from its model's prefix when `provider` is not set", async () => {
+    const options = await callOptions({ model: 'openai:gpt-4o', apiKey: 'sk-openai-runtime' }, { providerId: 'openai', model: 'gpt-4o-mini' });
+    expect(options).toMatchObject({ provider: 'openai', model: 'gpt-4o-mini', apiKey: 'sk-openai-runtime' });
+  });
+
+  it('a node with no assignment calls the runtime provider with its key, base URL and model', async () => {
+    const options = await callOptions(openaiRuntime);
+    expect(options).toMatchObject(openaiRuntime);
+  });
+});
+
+describe('default gmi executor: a model that wrote no text', () => {
+  it('lists the tool results and errors when the tool rounds ran out', async () => {
+    mockGenerateText.mockResolvedValue({
+      text: '',
+      finishReason: 'tool-calls',
+      toolCalls: [
+        { name: 'get_status', args: {}, result: { healthy: true } },
+        { name: 'get_owner', args: {}, error: 'owner service down' },
+      ],
+    });
+    const result = await createDefaultNodeExecutor({ provider: 'openai' }).execute(gmiNodeWith(), state);
+    expect(result.success).toBe(true);
+    expect(result.output).toBe(
+      [
+        '[max_iterations_reached before final summary; surfacing raw tool activity]',
+        '',
+        'Tool: get_status',
+        'Result:',
+        '{"healthy":true}',
+        '',
+        'Tool: get_owner',
+        'Error: owner service down',
+      ].join('\n'),
+    );
+    expect(result.metadata).toMatchObject({ toolCalls: 1, toolErrors: 1, iterationsExhausted: true });
+  });
+
+  it('keeps the model text when there is some', async () => {
+    mockGenerateText.mockResolvedValue({
+      text: 'Billing is healthy.',
+      finishReason: 'stop',
+      toolCalls: [{ name: 'get_status', args: {}, result: { healthy: true } }],
+    });
+    const result = await createDefaultNodeExecutor({ provider: 'openai' }).execute(gmiNodeWith(), state);
+    expect(result.output).toBe('Billing is healthy.');
+  });
+});
