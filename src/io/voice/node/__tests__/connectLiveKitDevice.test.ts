@@ -99,6 +99,7 @@ describe('connectLiveKitDevice', () => {
     await expect(connectLiveKitDevice({ url: 'wss://livekit.example.test', token: 'not-a-real-token', backend: f.backend, importer: r.importer })).rejects.toThrow('publish refused');
     expect(r.tracks).toHaveLength(1);
     expect(r.tracks[0]!.close).toHaveBeenCalledOnce();
+    expect(r.tracks[0]!.close).toHaveBeenCalledWith(false);
     expect(r.tracks[0]!.sourceClosedFirst).toBe(false);
     expect(FakeAudioSource.created[0]!.closed).toBe(true);
     expect(f.backend.startCapture).not.toHaveBeenCalled();

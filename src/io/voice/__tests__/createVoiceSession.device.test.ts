@@ -317,6 +317,44 @@ describe('createVoiceSession on the device', () => {
     } finally { p.unregister(); }
   });
 
+  it('waits for the word again after a synthesis failure cuts a reply that a false interruption paused and resumed', async () => {
+    const p = providers(); const f = fakeBackend();
+    let heard = 0;
+    const wake = { id: 'fake-wake', detect: vi.fn(async () => (++heard === 1 ? { keyword: 'hey agent' } : null)) };
+    try {
+      const session = await createVoiceSession({ agent: p.agent, stt: ['device-stt'], tts: ['device-tts'], transport: { kind: 'device', backend: f.backend, wake }, turnHandling: { turnDetection: 'manual' } });
+      try {
+        const actions: string[] = [];
+        session.on('barge_in', ({ action }) => actions.push(action));
+        session.on('session_error', () => {});
+        f.speak(new Int16Array(320).fill(1_000));
+        await vi.waitFor(() => expect(wake.detect).toHaveBeenCalledOnce());
+        const release = f.holdDrain();
+        const prompt = session.say('a long answer').catch(() => {});
+        await vi.waitFor(() => expect(session.state).toBe('speaking'), { timeout: 5_000 });
+        f.speak(new Int16Array(320).fill(1_000));
+        await vi.waitFor(() => expect(p.stt.pushAudio).toHaveBeenCalledOnce());
+        // A false interruption: speech pauses the reply, and an empty final resumes it.
+        p.stt.emit('speech_start');
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        await vi.waitFor(() => expect(actions).toEqual(['pause']));
+        p.stt.emit('transcript', { text: '', isFinal: true, confidence: 1, words: [] });
+        p.stt.emit('speech_end');
+        await vi.waitFor(() => expect(actions).toEqual(['pause', 'resume']), { timeout: 5_000 });
+        expect(session.state).toBe('speaking');
+        // Then the synthesis provider fails partway: that cancel is not the user's cut.
+        p.tts.emit('warning', Object.assign(new Error('synthesis stopped'), { name: 'PartialSynthesisError' }));
+        await vi.waitFor(() => expect(actions).toEqual(['pause', 'resume', 'cancel']), { timeout: 5_000 });
+        await vi.waitFor(() => expect(session.state).toBe('listening'), { timeout: 5_000 });
+        release();
+        await prompt;
+        f.speak(new Int16Array(320).fill(1_000));
+        await vi.waitFor(() => expect(wake.detect).toHaveBeenCalledTimes(2));
+        expect(p.stt.pushAudio).toHaveBeenCalledOnce();
+      } finally { await session.close(); }
+    } finally { p.unregister(); }
+  });
+
   it("waits for the word again after the host's own interrupt() cuts a reply", async () => {
     const p = providers(); const f = fakeBackend();
     let heard = 0;

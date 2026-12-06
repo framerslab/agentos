@@ -313,18 +313,11 @@ async function startVoiceSession(config: VoiceSessionConfig, replayCarrier?: () 
       const device = wake.device;
       let userSpeaking = false;
       let cutByUser = false;
-      // Set while the host's own interrupt() runs: the reply it cuts was not cut by the user.
-      let hostCut = false;
-      // What the agent does, and whether the user has spoken over the reply it is preparing or speaking.
-      let agentState = 'listening';
-      let spokeOver = false;
-      voiceSession.on('user_state_changed', ({ newState }) => {
-        userSpeaking = newState === 'speaking';
-        if (userSpeaking && (agentState === 'speaking' || agentState === 'thinking')) spokeOver = true;
-      });
-      // The user's speech cut the reply (a final with words after a pause, or speech past the handler's limit). A
-      // cancel with no speech over the reply, such as a synthesis failure's, is not the user's cut.
-      voiceSession.on('barge_in', ({ action }) => { if (action === 'cancel' && spokeOver && !hostCut) cutByUser = true; });
+      voiceSession.on('user_state_changed', ({ newState }) => { userSpeaking = newState === 'speaking'; });
+      // The user's speech cut the reply (a final with words after a pause, or speech past the handler's limit): its
+      // barge_in carries that speech. A cancel with none, a synthesis failure's or the host's interrupt(), is not the
+      // user's cut; a cut at the very start of speech is the user's still speaking.
+      voiceSession.on('barge_in', ({ action, speechDurationMs }) => { if (action === 'cancel' && speechDurationMs > 0) cutByUser = true; });
       const startUserTurn = voiceSession.startUserTurn;
       voiceSession.startUserTurn = () => {
         if (voiceSession.state !== 'listening') cutByUser = true;
@@ -332,19 +325,12 @@ async function startVoiceSession(config: VoiceSessionConfig, replayCarrier?: () 
         device.disarmWake();
         startUserTurn();
       };
-      const interrupt = voiceSession.interrupt;
-      voiceSession.interrupt = () => {
-        hostCut = true;
-        try { return interrupt(); } finally { hostCut = false; }
-      };
       // With the microphone's audio disabled the agent ends a reply `idle` rather than `listening`; either ends it.
       voiceSession.on('agent_state_changed', ({ oldState, newState }) => {
-        agentState = newState;
         if (oldState !== 'speaking' && oldState !== 'thinking') return;
         if (newState !== 'listening' && newState !== 'idle') return;
         const cut = cutByUser || userSpeaking;
         cutByUser = false;
-        spokeOver = false;
         if (!cut) device.armWake();
       });
     }
