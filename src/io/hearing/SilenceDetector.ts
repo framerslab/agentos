@@ -12,6 +12,10 @@ import { VADResult } from './AdaptiveVAD'; // VADResult from AdaptiveVAD.ts
 
 /**
  * Configuration for the SilenceDetector.
+ *
+ * Every setting is optional. An absent setting takes its default; a value the host passes is kept as given, 0
+ * included, except that a setting which contradicts the order of the one above it is lowered under that one (see the
+ * constructor).
  */
 export interface SilenceDetectorConfig {
   /**
@@ -42,6 +46,7 @@ export interface SilenceDetectorConfig {
   /**
    * Polling interval in milliseconds to check silence duration if no new VAD events occur.
    * This ensures long silences are detected even if VAD remains in a 'no_voice_activity' state.
+   * 0 checks on every timer tick (about once a millisecond in Node).
    * @default 250 ms
    */
   silenceCheckIntervalMs?: number;
@@ -61,6 +66,10 @@ export interface SilenceDetectorEvents {
 
 /**
  * SilenceDetector - Interprets VAD events to detect meaningful conversational silences.
+ *
+ * `AcousticEndpointDetector` runs one to end a turn: its `utterance_end_detected` becomes the detector's
+ * `turn_complete` with `reason: 'silence_timeout'`. `HeuristicEndpointDetector` and the call profile's audio endpoint
+ * detector do not use it.
  */
 export class SilenceDetector extends EventEmitter {
   private config: Required<SilenceDetectorConfig>;
@@ -85,21 +94,35 @@ export class SilenceDetector extends EventEmitter {
    */
   constructor(config: SilenceDetectorConfig = {}) {
     super();
+    // `??`, not `||`: 0 is a value a host can set, and only an absent setting takes its default.
     this.config = {
-      significantPauseThresholdMs: config.significantPauseThresholdMs || 1500,
-      utteranceEndThresholdMs: config.utteranceEndThresholdMs || 3000,
-      minSilenceTimeToConsiderAfterSpeech: config.minSilenceTimeToConsiderAfterSpeech || 500,
-      silenceCheckIntervalMs: config.silenceCheckIntervalMs || 250,
+      significantPauseThresholdMs: config.significantPauseThresholdMs ?? 1500,
+      utteranceEndThresholdMs: config.utteranceEndThresholdMs ?? 3000,
+      minSilenceTimeToConsiderAfterSpeech: config.minSilenceTimeToConsiderAfterSpeech ?? 500,
+      silenceCheckIntervalMs: config.silenceCheckIntervalMs ?? 250,
     };
 
-    if (this.config.significantPauseThresholdMs >= this.config.utteranceEndThresholdMs) {
+    // A setting that contradicts the order of the one above it is lowered: to 500 ms under the utterance end (at least
+    // 500 ms) for the pause, and to 200 ms under the pause (at least 100 ms) for the wait after speech, never above the
+    // setting it must stay under. Equal values of 0 already hold that order and are kept.
+    const pause = Math.max(Math.min(500, this.config.utteranceEndThresholdMs), this.config.utteranceEndThresholdMs - 500);
+    if (this.config.significantPauseThresholdMs >= this.config.utteranceEndThresholdMs && pause !== this.config.significantPauseThresholdMs) {
       console.warn("SilenceDetectorConfig: significantPauseThresholdMs should be less than utteranceEndThresholdMs. Adjusting.");
-      this.config.significantPauseThresholdMs = Math.max(500, this.config.utteranceEndThresholdMs - 500);
+      this.config.significantPauseThresholdMs = pause;
     }
-    if (this.config.minSilenceTimeToConsiderAfterSpeech >= this.config.significantPauseThresholdMs) {
+    const wait = Math.max(Math.min(100, this.config.significantPauseThresholdMs), this.config.significantPauseThresholdMs - 200);
+    if (this.config.minSilenceTimeToConsiderAfterSpeech >= this.config.significantPauseThresholdMs && wait !== this.config.minSilenceTimeToConsiderAfterSpeech) {
         console.warn("SilenceDetectorConfig: minSilenceTimeToConsiderAfterSpeech should be less than significantPauseThresholdMs. Adjusting.");
-        this.config.minSilenceTimeToConsiderAfterSpeech = Math.max(100, this.config.significantPauseThresholdMs - 200);
+        this.config.minSilenceTimeToConsiderAfterSpeech = wait;
     }
+  }
+
+  /**
+   * The settings the detector runs with: each one the host passed, 0 included, or its default, after the order
+   * adjustment the constructor makes.
+   */
+  public getConfig(): Readonly<Required<SilenceDetectorConfig>> {
+    return { ...this.config };
   }
 
   // --- Public methods to be called by AudioProcessor based on VAD events ---

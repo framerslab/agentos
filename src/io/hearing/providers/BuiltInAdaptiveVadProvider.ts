@@ -55,13 +55,18 @@ export interface BuiltInAdaptiveVadProviderConfig {
  *
  * ## How It Works
  *
- * 1. The `EnvironmentalCalibrator` continuously estimates the ambient
- *    noise floor and spectral profile from incoming audio frames.
- * 2. The `AdaptiveVAD` uses the calibrator's noise profile to set
- *    dynamic thresholds for speech detection — louder environments get
+ * 1. The constructor seeds the `EnvironmentalCalibrator` for raw PCM
+ *    (`initializeForPcm()`: a quiet room, a noise floor of 0.005 RMS), so the
+ *    `AdaptiveVAD` starts from that profile's thresholds and no Web Audio is needed.
+ * 2. Each frame the VAD judges as not speech goes to the calibrator's
+ *    `continuousAdaptation()`, which re-estimates the noise floor from those
+ *    frames (no spectral analysis) and updates the profile when the room changes.
+ *    Speech frames are left out, so the user's voice does not raise the floor.
+ * 3. The `AdaptiveVAD` takes each new profile's thresholds — louder rooms get
  *    higher thresholds to avoid false positives.
- * 3. Each `processFrame()` call returns a {@link SpeechVadDecision} with
- *    `isSpeech`, `confidence`, the raw VAD result, and the current noise profile.
+ * 4. Each `processFrame()` call returns a {@link SpeechVadDecision} with
+ *    `isSpeech`, the frame's `confidence` (0.5 to 1, see `VADResult.confidence`),
+ *    the raw VAD result, and the current noise profile.
  *
  * ## Configuration Defaults
  *
@@ -135,6 +140,8 @@ export class BuiltInAdaptiveVadProvider implements SpeechVadProvider {
       sampleRate: config.sampleRate ?? 16_000,
       ...(config.calibration ?? {}),
     });
+    // Seeded before the VAD is made, so the VAD starts from the seed's thresholds.
+    this.calibrator.initializeForPcm();
     this.vad = new AdaptiveVAD(config.vad ?? {}, this.calibrator, config.frameDurationMs ?? 20);
   }
 
@@ -149,7 +156,8 @@ export class BuiltInAdaptiveVadProvider implements SpeechVadProvider {
    *   length is `sampleRate * frameDurationMs / 1000` (e.g. 320 for 16kHz/20ms).
    *   Samples should be normalized to the range [-1.0, 1.0].
    * @returns A decision object with `isSpeech`, `confidence`, the raw VAD result,
-   *   and the current environmental noise profile.
+   *   and the current environmental noise profile. A frame judged not to be
+   *   speech is also fed to the calibrator's continuous adaptation.
    *
    * @example
    * ```ts
@@ -161,6 +169,8 @@ export class BuiltInAdaptiveVadProvider implements SpeechVadProvider {
    */
   processFrame(frame: Float32Array): SpeechVadDecision {
     const result = this.vad.processFrame(frame);
+    // Only non-speech frames describe the room's noise.
+    if (!result.isSpeech) this.calibrator.continuousAdaptation(frame);
     return {
       isSpeech: result.isSpeech,
       confidence: result.confidence,
@@ -190,17 +200,18 @@ export class BuiltInAdaptiveVadProvider implements SpeechVadProvider {
   /**
    * Returns the current environmental noise profile estimated by the calibrator.
    *
-   * The noise profile includes the estimated noise floor RMS, spectral shape,
-   * and confidence metrics. Returns `null` if insufficient audio has been
-   * processed for a reliable estimate.
+   * The noise profile holds the noise floor (`baselineRMS`), its spread
+   * (`noiseStdDev`), the room's class (`environmentType`), the thresholds it
+   * suggests and a confidence. The provider seeds it when it is made, so it is
+   * never `null` here; the type keeps `null` from the calibrator's signature.
    *
-   * @returns The current noise profile, or `null` if not yet calibrated.
+   * @returns The current noise profile.
    *
    * @example
    * ```ts
    * const profile = vad.getNoiseProfile();
    * if (profile) {
-   *   console.log(`Noise floor: ${profile.noiseFloorRms}`);
+   *   console.log(`Noise floor: ${profile.baselineRMS} (${profile.environmentType})`);
    * }
    * ```
    */

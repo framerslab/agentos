@@ -116,5 +116,61 @@ describe('AdaptiveVAD', () => {
       expect(event.frameEnergy).toBeGreaterThan(event.currentSilenceThreshold);
     });
   });
-});
 
+  it('runs with the defaults its docs state when given nothing', () => {
+    expect(createVAD().getConfig()).toEqual({
+      minSpeechDurationMs: 120,
+      maxSilenceDurationMsInSpeech: 400,
+      vadSensitivityFactor: 1,
+      energySmoothingFrames: 3,
+      thresholdRatio: 1.5,
+    });
+  });
+
+  it.each([
+    'minSpeechDurationMs',
+    'maxSilenceDurationMsInSpeech',
+    'vadSensitivityFactor',
+    'energySmoothingFrames',
+    'thresholdRatio',
+  ] as const)('holds 0 when %s is set to 0', (key) => {
+    const config: AdaptiveVADConfig = {};
+    config[key] = 0;
+    expect(createVAD(config, createNoiseProfile()).getConfig()[key]).toBe(0);
+  });
+
+  it('judges each frame on its own energy when energySmoothingFrames is 0', () => {
+    const vad = createVAD({ energySmoothingFrames: 0 }, createNoiseProfile());
+    expect(vad.processFrame(new Float32Array(160)).frameEnergy).toBe(0);
+    expect(vad.processFrame(Float32Array.from({ length: 160 }, () => 0.5)).frameEnergy).toBeCloseTo(0.5, 6);
+  });
+
+  it("sets confidence on every frame from the deciding energy's margin over the threshold it was compared with", () => {
+    // Thresholds: silence 0.01, speech 0.025. No smoothing, so each frame's own energy decides it.
+    const profile = createNoiseProfile({ suggestedSilenceThreshold: 0.01, suggestedSpeechThreshold: 0.025 });
+    const waiting = createVAD({ energySmoothingFrames: 1, minSpeechDurationMs: 10_000 }, profile);
+    const level = (value: number) => Float32Array.from({ length: 160 }, () => value);
+
+    const silent = waiting.processFrame(level(0));
+    expect(silent.isSpeech).toBe(false);
+    expect(silent.confidence).toBe(1);
+    const loud = waiting.processFrame(level(0.03125)); // a quarter of the speech threshold above it
+    expect(loud.isSpeech).toBe(true);
+    expect(loud.confidence).toBeCloseTo(0.625, 5);
+    const quiet = waiting.processFrame(level(0.0125)); // half of the speech threshold below it
+    expect(quiet.isSpeech).toBe(false);
+    expect(quiet.confidence).toBeCloseTo(0.75, 5);
+    expect(waiting.processFrame(new Float32Array(0)).confidence).toBe(1);
+
+    // While speech is in progress the silence threshold decides.
+    const speaking = createVAD({ energySmoothingFrames: 1, minSpeechDurationMs: 0, maxSilenceDurationMsInSpeech: 10_000 }, profile);
+    expect(speaking.processFrame(level(0.05)).isSpeech).toBe(true);
+    expect(speaking.getCurrentState().isSpeaking).toBe(true);
+    const held = speaking.processFrame(level(0.015));
+    expect(held.isSpeech).toBe(true);
+    expect(held.confidence).toBeCloseTo(0.75, 5);
+    const dropped = speaking.processFrame(level(0.005));
+    expect(dropped.isSpeech).toBe(false);
+    expect(dropped.confidence).toBeCloseTo(0.75, 5);
+  });
+});

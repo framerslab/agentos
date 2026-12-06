@@ -252,4 +252,17 @@ describe('AudioWorkletCapture', () => {
     }
     expect(() => new AudioWorkletCapture({ context, stream: {} as MediaStream, moduleUrl: '/w.js', blockSize: 1 })).not.toThrow();
   });
+
+  it("leaves the stream's tracks running when it stops: the stream is the host's", async () => {
+    vi.stubGlobal('AudioWorkletNode', FakeNode);
+    const track = { stop: vi.fn(), readyState: 'live' };
+    const stream = { getTracks: () => [track], getAudioTracks: () => [track] } as unknown as MediaStream;
+    const capture = new AudioWorkletCapture({ context: fakeContext() as unknown as AudioContext, stream, moduleUrl: '/w.js' });
+    await capture.start();
+    capture.stop();
+    expect(track.stop).not.toHaveBeenCalled();
+    // The host ends the microphone itself, as the docs show.
+    stream.getTracks().forEach((t) => t.stop());
+    expect(track.stop).toHaveBeenCalledTimes(1);
+  });
 });

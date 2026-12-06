@@ -133,6 +133,7 @@ describe('a voice node on a started session', () => {
       transcript: 'Book a table for two.',
       turnIndex: 1,
       endpointReason: 'punctuation',
+      speakers: ['user'],
     });
     expect(call.orchestrator.state).toBe('closed');
   }, 15_000);

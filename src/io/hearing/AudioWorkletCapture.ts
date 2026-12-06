@@ -20,7 +20,10 @@ import { CAPTURE_PROCESSOR_NAME, CAPTURE_STOP_MESSAGE } from './capture-worklet.
 export interface AudioWorkletCaptureOptions {
   /** The page's audio context. */
   context: AudioContext;
-  /** The stream to hear: a microphone's, or a mix the page made. */
+  /**
+   * The stream to hear: a microphone's, or a mix the page made. It stays the caller's: the capture never stops its
+   * tracks, `stop()` included.
+   */
   stream: MediaStream;
   /** Where the host serves `capture-worklet.js`, the module beside this entry in the package's `dist`. */
   moduleUrl: string;
@@ -122,6 +125,9 @@ export class AudioWorkletCapture {
    * Stops: every node disconnected, the worklet's processor told to end, every listener removed, and no block handed
    * on after it; a start still loading the module builds nothing. A capture started again hands its blocks to the
    * listeners added after the stop.
+   *
+   * The stream belongs to the caller, so its tracks stay open: a microphone stays open until the host stops them with
+   * `stream.getTracks().forEach((track) => track.stop())`.
    */
   stop(): void {
     this.generation += 1;

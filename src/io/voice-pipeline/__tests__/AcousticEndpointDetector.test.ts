@@ -248,4 +248,12 @@ describe('AcousticEndpointDetector', () => {
     expect(event.durationMs).toBeGreaterThanOrEqual(0);
     expect(event.durationMs).toBe(400);
   });
+
+  it('waits for a 0 ms utterance end as configured, not for the 3000 ms default', () => {
+    const quick = new AcousticEndpointDetector({ utteranceEndThresholdMs: 0 });
+    // The 500 ms floor plus one 250 ms poll: the drain wait of a listen session.
+    expect(quick.turnCompletionTimeoutMs).toBe(750);
+    expect(new AcousticEndpointDetector().turnCompletionTimeoutMs).toBe(3250);
+    quick.reset();
+  });
 });
