@@ -104,6 +104,8 @@ jobs:
         uses: pnpm/action-setup@v6
         with:
           version: 10
+          # Restores the pnpm store keyed on pnpm-lock.yaml, so the install links instead of downloading.
+          cache: true
 
       - name: Install dependencies
         run: pnpm install
@@ -541,6 +543,8 @@ jobs:
         uses: pnpm/action-setup@v6
         with:
           version: 10
+          # Restores the pnpm store keyed on pnpm-lock.yaml, so the install links instead of downloading.
+          cache: true
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
@@ -584,6 +588,8 @@ jobs:
         uses: pnpm/action-setup@v6
         with:
           version: 10
+          # Restores the pnpm store keyed on pnpm-lock.yaml, so the install links instead of downloading.
+          cache: true
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
@@ -615,6 +621,8 @@ jobs:
         uses: pnpm/action-setup@v6
         with:
           version: 10
+          # Restores the pnpm store keyed on pnpm-lock.yaml, so the install links instead of downloading.
+          cache: true
 
       - name: Install dependencies
         run: pnpm install
@@ -666,6 +674,8 @@ jobs:
         uses: pnpm/action-setup@v6
         with:
           version: 10
+          # Restores the pnpm store keyed on pnpm-lock.yaml, so the install links instead of downloading.
+          cache: true
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
@@ -718,6 +728,8 @@ jobs:
         uses: pnpm/action-setup@v6
         with:
           version: 10
+          # Restores the pnpm store keyed on pnpm-lock.yaml, so the install links instead of downloading.
+          cache: true
 
       - name: Install dependencies
         run: pnpm install
