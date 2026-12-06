@@ -1030,7 +1030,7 @@ Without `capabilities`, a forge request names the APIs it needs in `implementati
 
 ## Self-Improvement Tools
 
-When `emergentConfig.selfImprovement.enabled` is `true`, the engine registers four additional meta-tools that let agents modify their own behavior at runtime; with `emergent` unset and `emergentConfig.enabled` not `false`, that switch also turns emergent tooling on ([Turning it on](#turning-it-on)), so `forge_tool` is registered beside them. All four are bounded by configurable limits to prevent runaway self-modification.
+When emergent tooling is on and `emergentConfig.selfImprovement.enabled` is `true`, the engine registers four additional meta-tools that let agents modify their own behavior at runtime; with `emergent` unset and `emergentConfig.enabled` not `false`, that switch also turns emergent tooling on ([Turning it on](#turning-it-on)), so `forge_tool` is registered beside them. All four are bounded by configurable limits to prevent runaway self-modification.
 
 | Tool | What it does |
 |------|-------------|

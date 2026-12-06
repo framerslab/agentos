@@ -243,9 +243,16 @@ export const DEFAULT_SELF_IMPROVEMENT_CONFIG: Readonly<SelfImprovementConfig> = 
   },
 } as const;
 
-/** A copy of `defaults` with each field `given` sets to a value other than `undefined` in its place. */
+/**
+ * A copy of `defaults` with each field `given` sets to a value other than `undefined` in its place. A default list is
+ * copied too, so a caller that changes the list it gets back leaves the defaults as they are.
+ */
 function definedOver<T extends object>(defaults: Readonly<T>, given: Partial<T> | undefined): T {
   const merged = { ...defaults } as T;
+  for (const key of Object.keys(merged) as Array<keyof T>) {
+    const value = merged[key];
+    if (Array.isArray(value)) merged[key] = [...value] as T[keyof T];
+  }
   if (!given) return merged;
   for (const key of Object.keys(given) as Array<keyof T>) {
     const value = given[key];

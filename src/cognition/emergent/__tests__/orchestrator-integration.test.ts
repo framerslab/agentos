@@ -344,6 +344,14 @@ describe('ToolOrchestrator — emergent engine integration', () => {
       allowlist: ['*'],
       requireApprovalForNewCategories: false,
     });
+
+    // A caller that changes a list it got back leaves the defaults, and the next resolution, as they were.
+    const changed = resolveSelfImprovementConfig({});
+    changed.skills.allowlist.splice(0, 1, 'category:writing');
+    changed.workflows.allowedTools.push('shell_execute');
+    changed.selfEval.adjustableParams.length = 0;
+    expect(resolveSelfImprovementConfig({})).toEqual(DEFAULT_SELF_IMPROVEMENT_CONFIG);
+    expect(DEFAULT_SELF_IMPROVEMENT_CONFIG.skills.allowlist).toEqual(['*']);
   });
 
   // -------------------------------------------------------------------------
