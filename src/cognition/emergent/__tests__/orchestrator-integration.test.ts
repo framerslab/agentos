@@ -346,12 +346,13 @@ describe('ToolOrchestrator — emergent engine integration', () => {
     });
 
     // A caller that changes a list it got back leaves the defaults, and the next resolution, as they were.
+    const baseline = structuredClone(DEFAULT_SELF_IMPROVEMENT_CONFIG);
     const changed = resolveSelfImprovementConfig({});
     changed.skills.allowlist.splice(0, 1, 'category:writing');
     changed.workflows.allowedTools.push('shell_execute');
     changed.selfEval.adjustableParams.length = 0;
-    expect(resolveSelfImprovementConfig({})).toEqual(DEFAULT_SELF_IMPROVEMENT_CONFIG);
-    expect(DEFAULT_SELF_IMPROVEMENT_CONFIG.skills.allowlist).toEqual(['*']);
+    expect(DEFAULT_SELF_IMPROVEMENT_CONFIG).toEqual(baseline);
+    expect(resolveSelfImprovementConfig({})).toEqual(baseline);
   });
 
   // -------------------------------------------------------------------------
