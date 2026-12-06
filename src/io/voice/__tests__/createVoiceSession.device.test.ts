@@ -299,8 +299,8 @@ describe('createVoiceSession on the device', () => {
         turnHandling: { turnDetection: 'manual', interruption: { mode: 'hard-cut', minSpeechMs: 0 } },
       });
       try {
-        const cuts: number[] = [];
-        session.on('barge_in', ({ action, speechDurationMs }) => { if (action === 'cancel') cuts.push(speechDurationMs); });
+        const cuts: string[] = [];
+        session.on('barge_in', ({ action, speechDurationMs, cause }) => { if (action === 'cancel') cuts.push(`${speechDurationMs} ${cause}`); });
         f.speak(new Int16Array(320).fill(1_000));
         await vi.waitFor(() => expect(wake.detect).toHaveBeenCalledOnce());
         const release = f.holdDrain();
@@ -313,7 +313,7 @@ describe('createVoiceSession on the device', () => {
         try {
           p.stt.emit('speech_start');
           p.stt.emit('speech_end');
-          await vi.waitFor(() => expect(cuts).toEqual([0]), { timeout: 5_000 });
+          await vi.waitFor(() => expect(cuts).toEqual(['0 speech']), { timeout: 5_000 });
         } finally { now.mockRestore(); }
         await vi.waitFor(() => expect(session.state).toBe('listening'), { timeout: 5_000 });
         release();
@@ -322,6 +322,45 @@ describe('createVoiceSession on the device', () => {
         f.speak(new Int16Array(320).fill(1_000));
         await vi.waitFor(() => expect(p.stt.pushAudio).toHaveBeenCalledTimes(2));
         expect(wake.detect).toHaveBeenCalledOnce();
+      } finally { await session.close(); }
+    } finally { p.unregister(); }
+  });
+
+  it('waits for the word again after a synthesis failure cuts a reply whose short interruption was ignored', async () => {
+    const p = providers(); const f = fakeBackend();
+    let heard = 0;
+    const wake = { id: 'fake-wake', detect: vi.fn(async () => (++heard === 1 ? { keyword: 'hey agent' } : null)) };
+    try {
+      const session = await createVoiceSession({ agent: p.agent, stt: ['device-stt'], tts: ['device-tts'], transport: { kind: 'device', backend: f.backend, wake }, turnHandling: { turnDetection: 'manual' } });
+      try {
+        const actions: string[] = [];
+        session.on('barge_in', ({ action, cause }) => actions.push(`${action} ${cause}`));
+        session.on('session_error', () => {});
+        f.speak(new Int16Array(320).fill(1_000));
+        await vi.waitFor(() => expect(wake.detect).toHaveBeenCalledOnce());
+        const release = f.holdDrain();
+        const prompt = session.say('a long answer').catch(() => {});
+        await vi.waitFor(() => expect(session.state).toBe('speaking'), { timeout: 5_000 });
+        f.speak(new Int16Array(320).fill(1_000));
+        await vi.waitFor(() => expect(p.stt.pushAudio).toHaveBeenCalledOnce());
+        // Speech shorter than the soft fade's floor: the handler ignores it, and the interruption ends with no resume.
+        const now = vi.spyOn(Date, 'now').mockReturnValue(Date.now());
+        try {
+          p.stt.emit('speech_start');
+          p.stt.emit('speech_end');
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        } finally { now.mockRestore(); }
+        expect(actions).toEqual([]);
+        expect(session.state).toBe('speaking');
+        // Then the synthesis provider fails partway: that cancel is not the user's cut.
+        p.tts.emit('warning', Object.assign(new Error('synthesis stopped'), { name: 'PartialSynthesisError' }));
+        await vi.waitFor(() => expect(actions).toEqual(['cancel other']), { timeout: 5_000 });
+        await vi.waitFor(() => expect(session.state).toBe('listening'), { timeout: 5_000 });
+        release();
+        await prompt;
+        f.speak(new Int16Array(320).fill(1_000));
+        await vi.waitFor(() => expect(wake.detect).toHaveBeenCalledTimes(2));
+        expect(p.stt.pushAudio).toHaveBeenCalledOnce();
       } finally { await session.close(); }
     } finally { p.unregister(); }
   });

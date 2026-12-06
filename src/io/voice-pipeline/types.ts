@@ -1952,7 +1952,7 @@ export type PipelineState =
  * | `'user_input_transcribed'` | `{ transcript, isFinal, ... }`            | A transcript of the user's speech arrived.   |
  * | `'conversation_item_added'`| `{ item, createdAt }`                     | A user turn or an agent reply joined the conversation. |
  * | `'speech_created'`         | `{ source, userInitiated, createdAt }`    | A reply or a host prompt began to speak.     |
- * | `'barge_in'`               | `{ speechDurationMs, action, ... }`       | The user's speech paused, resumed or cut the reply, or typed text cut it. |
+ * | `'barge_in'`               | `{ speechDurationMs, action, cause, ... }` | The user's speech paused, resumed or cut the reply, or typed text cut it. |
  * | `'error'`                  | `Error`                                   | The session ended on a failure (content-free). |
  * | `'session_error'`          | `{ error, recoverable, source, createdAt }` | A failure, with where it came from and whether the session goes on. |
  * | `'close'`                  | `{ reason, error?, createdAt }`           | The session closed.                          |
@@ -2163,6 +2163,12 @@ export interface VoiceSessionEventMap {
     playedDurationMs: number;
     /** What the speech did to the reply. */
     action: BargeinAction['type'];
+    /**
+     * What acted on the reply: the user's `'speech'` (every `'pause'` and `'resume'`, and a `'cancel'` the speech
+     * decided, even one measured at 0 ms), the user's typed `'text'`, or `'other'`, a `'cancel'` no user input decided:
+     * a synthesis failure, a prompt whose synthesis failed, or the host's `interrupt()`.
+     */
+    cause: 'speech' | 'text' | 'other';
     /** When it happened, in milliseconds since the epoch. */
     createdAt: number;
   };

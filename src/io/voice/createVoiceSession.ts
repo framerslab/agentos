@@ -313,19 +313,11 @@ async function startVoiceSession(config: VoiceSessionConfig, replayCarrier?: () 
       const device = wake.device;
       let userSpeaking = false;
       let cutByUser = false;
-      // Whether the user started speaking over the reply being spoken, and no resume has let that speech go since.
-      let speechOver = false;
-      voiceSession.on('user_state_changed', ({ newState }) => {
-        userSpeaking = newState === 'speaking';
-        if (userSpeaking && voiceSession.state === 'speaking') speechOver = true;
-      });
-      // The user's speech cut the reply (a final with words after a pause, or speech past the handler's limit): its
-      // barge_in carries that speech, or comes while that speech holds the reply (a cut measured at 0 ms). A cancel with
-      // neither, a synthesis failure's (after a false interruption too) or the host's interrupt(), is not the user's cut.
-      voiceSession.on('barge_in', ({ action, speechDurationMs }) => {
-        if (action === 'resume') speechOver = false;
-        else if (action === 'cancel' && (speechDurationMs > 0 || speechOver)) cutByUser = true;
-      });
+      voiceSession.on('user_state_changed', ({ newState }) => { userSpeaking = newState === 'speaking'; });
+      // The user cut the reply: a cancel the user's speech decided (a final with words after a pause, speech past the
+      // handler's limit, even measured at 0 ms) or the user's typed text. A cancel no user input decided (`cause:
+      // 'other'`: a synthesis failure, or the host's interrupt()) is not the user's cut.
+      voiceSession.on('barge_in', ({ action, cause }) => { if (action === 'cancel' && cause !== 'other') cutByUser = true; });
       const startUserTurn = voiceSession.startUserTurn;
       voiceSession.startUserTurn = () => {
         if (voiceSession.state !== 'listening') cutByUser = true;
@@ -339,7 +331,6 @@ async function startVoiceSession(config: VoiceSessionConfig, replayCarrier?: () 
         if (newState !== 'listening' && newState !== 'idle') return;
         const cut = cutByUser || userSpeaking;
         cutByUser = false;
-        speechOver = false;
         if (!cut) device.armWake();
       });
     }
