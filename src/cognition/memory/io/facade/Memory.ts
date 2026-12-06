@@ -894,7 +894,13 @@ export class Memory {
       throw error;
     }
 
-    return new Memory(brain, merged, forgotten, leaveAdapterOpen);
+    const memory = new Memory(brain, merged, forgotten, leaveAdapterOpen);
+    // A PostgreSQL store with a ledger finishes the facade's own opening work before it is handed over. That work runs
+    // its statements on the pool, and a holder of the store's write barrier runs on one connection of it and waits for
+    // that work in its first call on the facade: on a pool of one connection each would wait for the other. A failure
+    // of that work is thrown by the first call that needs it, as on any other store.
+    if (forgotten?.barrierStore !== undefined) await memory._initPromise.catch(() => undefined);
+    return memory;
   }
 
   /**
