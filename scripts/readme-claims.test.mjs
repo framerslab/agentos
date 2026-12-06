@@ -49,8 +49,8 @@ const KEY_VALUES = Object.fromEntries(Object.values(PROVIDERS).map((p) => [p.key
  * tildes, indented up to three spaces, and closes on a line of the same character, at least
  * as long, with nothing after it but spaces (CommonMark's fenced code blocks).
  */
-function readmeBlocks() {
-  const lines = readFileSync(path.join(root, 'README.md'), 'utf8').split('\n');
+function fencedBlocks(markdown) {
+  const lines = markdown.split('\n');
   const blocks = [];
   let proseStart = 0;
   for (let i = 0; i < lines.length; i += 1) {
@@ -67,10 +67,47 @@ function readmeBlocks() {
   return blocks;
 }
 
+const readmeBlocks = () => fencedBlocks(readFileSync(path.join(root, 'README.md'), 'utf8'));
+
+/**
+ * `code` as the import check reads it: comments removed, and the text of every string or
+ * template literal blanked except a quoted specifier right after `from`, `import` or
+ * `import(`, so an import in a comment or inside a string selects nothing.
+ */
+function importSyntax(code) {
+  let out = '';
+  let i = 0;
+  while (i < code.length) {
+    const ch = code[i];
+    const next = code[i + 1];
+    if (ch === '/' && next === '/') {
+      while (i < code.length && code[i] !== '\n') i += 1;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      const end = code.indexOf('*/', i + 2);
+      i = end < 0 ? code.length : end + 2;
+      out += ' ';
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      let j = i + 1;
+      while (j < code.length && code[j] !== ch && (ch === '`' || code[j] !== '\n')) j += code[j] === '\\' ? 2 : 1;
+      const specifier = ch !== '`' && /(?:\bfrom|\bimport)\s*\(?\s*$/.test(out);
+      out += specifier ? code.slice(i, j + 1) : `${ch}${ch}`;
+      i = j + 1;
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
 const PACKAGE_SPECIFIER = `['"]${PACKAGE_NAME.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')}(?:/[^'"]*)?['"]`;
 /** Whether code imports the package or a subpath: `import ... from`, a side-effect import, or `import()`. */
 const importsPackage = (code) =>
-  new RegExp(`\\bfrom\\s+${PACKAGE_SPECIFIER}|^\\s*import\\s+${PACKAGE_SPECIFIER}|\\bimport\\s*\\(\\s*${PACKAGE_SPECIFIER}\\s*\\)`, 'm').test(code);
+  new RegExp(`\\bfrom\\s+${PACKAGE_SPECIFIER}|^\\s*import\\s+${PACKAGE_SPECIFIER}|\\bimport\\s*\\(\\s*${PACKAGE_SPECIFIER}\\s*\\)`, 'm').test(importSyntax(code));
 
 const programs = readmeBlocks().filter((b) => ['js', 'mjs', 'javascript', 'ts', 'typescript'].includes(b.lang) && importsPackage(b.code));
 
@@ -143,6 +180,45 @@ function resultProbe(names) {
     .map((name) => `process.stderr.write('\\n[readme-claims] ${name}=' + JSON.stringify(${name}?.text ?? null) + '\\n');`)
     .join('\n');
 }
+
+test('a block is selected by an import of the package, never by one in a comment or a string', () => {
+  for (const code of [
+    "import { agent } from '@framers/agentos';",
+    "import { x } from '@framers/agentos/orchestration';",
+    "import '@framers/agentos';",
+    "const { agent } = await import('@framers/agentos');",
+    "export { agent } from \"@framers/agentos\";",
+  ]) assert.equal(importsPackage(code), true, code);
+  for (const code of [
+    "// await import('@framers/agentos');",
+    "/* import { agent } from '@framers/agentos'; */\nconst a = 1;",
+    "const s = \"import { agent } from '@framers/agentos'\";",
+    "const t = `await import('@framers/agentos')`;",
+    "import { agent } from '@framers/agentos-extensions';",
+    "import { z } from 'zod';",
+  ]) assert.equal(importsPackage(code), false, code);
+});
+
+test('fenced blocks open and close as CommonMark fences do', () => {
+  const blocks = fencedBlocks([
+    '~~~js title=example',
+    'const a = `x`;',
+    '```',
+    '~~~',
+    '````ts',
+    '```',
+    'still inside',
+    '````  ',
+    '``` js',
+    'spaced',
+    '```',
+  ].join('\n'));
+  assert.deepEqual(blocks.map((b) => [b.lang, b.code]), [
+    ['js', 'const a = `x`;\n```'],
+    ['ts', '```\nstill inside'],
+    ['js', 'spaced'],
+  ]);
+});
 
 test('README.md has code that imports the package', () => {
   assert.ok(programs.length > 0, `README.md has no js or ts block that imports ${PACKAGE_NAME}`);
