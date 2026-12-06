@@ -1,16 +1,29 @@
 /**
  * @module memory/suppression/guardedWrite
  *
- * One write of a subject's memory, checked against the forgotten-user ledger before it is made and again after it
- * lands, so a write that was already running when the subject was forgotten does not stay.
+ * One write of a subject's memory, checked against the forgotten-user ledger so that a write of a forgotten subject
+ * does not stay: under the store's write barrier on PostgreSQL, and before and after the write on any other store.
  */
-import type { ForgottenLedger, SuppressionSubject } from './ForgottenLedger.js';
+import { withBarrier } from '../retrieval/store/barrierSpan.js';
+import { ForgottenLedger, type SuppressionSubject } from './ForgottenLedger.js';
 
 /**
- * One write of a subject's memory: the tombstone is read, the write is made, the tombstone is read again, and a write
- * that landed after a tombstone is taken back. A second read that fails takes the write back and rethrows.
+ * One write of a subject's memory.
  *
- * @param ledger - Where the subject's tombstone is read.
+ * On a {@link ForgottenLedger} over a PostgreSQL store, the write holds the store's write barrier shared, in one
+ * transaction on one connection: the tombstone is read after the lock is granted, and `write` runs in the same
+ * transaction, so a deletion in any process either committed before the read (the write is refused, and `write` is not
+ * called) or starts after the write's commit and erases it. A write that throws leaves nothing: its transaction rolls
+ * back. `takeBack` is never called there.
+ *
+ * On any other store the tombstone is read, the write is made, the tombstone is read again, and a write that landed
+ * after a tombstone is taken back. A second read that fails takes the write back and rethrows.
+ *
+ * With a {@link ForgottenLedger}, a subject the ledger cannot answer for counts as forgotten: a side holds the marker
+ * of a tombstone key the handle was not given, so a tombstone written with that key cannot be matched.
+ *
+ * @param ledger - Where the subject's tombstone is read: a {@link ForgottenLedger}, or a reader of one with the
+ *   ledger beside it (`ledger`), whose barrier and keys are then the ones used.
  * @param subject - Whose memory the write is.
  * @param write - Makes the write; not called when the subject is already forgotten.
  * @param takeBack - Deletes what `write` made, for good.
@@ -20,16 +33,27 @@ import type { ForgottenLedger, SuppressionSubject } from './ForgottenLedger.js';
  *   the write is taken back.
  */
 export async function guardedWrite<T>(
-  ledger: Pick<ForgottenLedger, 'isForgotten'>,
+  ledger: Pick<ForgottenLedger, 'isForgotten'> & { ledger?: ForgottenLedger },
   subject: SuppressionSubject,
   write: () => Promise<T>,
   takeBack: (result: T) => Promise<void>,
 ): Promise<{ status: 'written'; result: T } | { status: 'refused' }> {
-  if (await ledger.isForgotten(subject)) return { status: 'refused' };
+  const full = ledger instanceof ForgottenLedger ? ledger : ledger.ledger;
+  /** Whether the subject's memory is not to be written: a tombstone of theirs, or a key this handle cannot read. */
+  const suppressed = async (): Promise<boolean> =>
+    (await ledger.isForgotten(subject)) || (full !== undefined && (await full.holdsUnknownKey()));
+  const store = full?.barrierStore;
+  if (store !== undefined) {
+    return withBarrier(store, 'shared', async (): Promise<{ status: 'written'; result: T } | { status: 'refused' }> => {
+      if (await suppressed()) return { status: 'refused' };
+      return { status: 'written', result: await write() };
+    });
+  }
+  if (await suppressed()) return { status: 'refused' };
   const result = await write();
   let forgotten: boolean;
   try {
-    forgotten = await ledger.isForgotten(subject);
+    forgotten = await suppressed();
   } catch (error) {
     // Unknown whether the subject was forgotten meanwhile: the write does not stay.
     await takeBack(result);

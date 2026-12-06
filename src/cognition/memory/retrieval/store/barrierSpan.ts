@@ -276,8 +276,14 @@ export function prepareBarrier(adapter: StorageAdapter): Promise<string> {
       throw new Error('the memory write barrier has no schema to go in: the connection has no current schema');
     }
     const table = `${quoted(schema)}.${BARRIER_TABLE}`;
-    await physical.exec(`CREATE TABLE IF NOT EXISTS ${table} (id INTEGER PRIMARY KEY, held_at TEXT NOT NULL)`);
-    await physical.run(`INSERT INTO ${table} (id, held_at) VALUES (1, ?) ON CONFLICT (id) DO NOTHING`, [new Date().toISOString()]);
+    // A table and a row already there are left as they are: a role that may not create in the schema still opens.
+    const made = await physical.get<{ made: boolean }>('SELECT to_regclass(?) IS NOT NULL AS made', [table]);
+    if (made?.made !== true) {
+      await physical.exec(`CREATE TABLE IF NOT EXISTS ${table} (id INTEGER PRIMARY KEY, held_at TEXT NOT NULL)`);
+    }
+    if ((await physical.get(`SELECT id FROM ${table} WHERE id = 1`)) == null) {
+      await physical.run(`INSERT INTO ${table} (id, held_at) VALUES (1, ?) ON CONFLICT (id) DO NOTHING`, [new Date().toISOString()]);
+    }
     return table;
   });
   prepared.set(physical, ready);
@@ -291,25 +297,51 @@ export function prepareBarrier(adapter: StorageAdapter): Promise<string> {
 const UPGRADE_REFUSED =
   'the memory write barrier is held shared by this work, which asked for it exclusively: an exclusive holder starts outside shared work';
 
+/** The ledger table's lock a holder that writes or reconciles the ledger takes before any content row lock. */
+const LOCK_LEDGER = 'LOCK TABLE agentos_learning_forgotten IN SHARE ROW EXCLUSIVE MODE';
+
+/** How a holder opens its transaction. */
+export interface BarrierOptions {
+  /**
+   * Takes the forgotten-user ledger table's write lock right after the barrier, before any content row is locked: for a
+   * holder that writes or reconciles the ledger. The table must exist.
+   */
+  ledger?: boolean;
+  /**
+   * The transaction's isolation: `read committed` (the default), where each statement reads what was committed before
+   * it, so a suppression read after the lock sees every tombstone published before the grant; or `repeatable read`,
+   * one snapshot taken at the holder's first query after its locks, for an export.
+   */
+  isolation?: 'read committed' | 'repeatable read';
+}
+
 /**
  * Runs `work` holding the barrier of `adapter`'s PostgreSQL store, in one transaction on one connection: `shared` beside
  * other shared holders, `exclusive` alone. Every statement `work` sends through the store's routing view runs on that
  * transaction, and commits when `work` resolves; when `work` rejects, nothing it wrote through the view stays.
  *
  * Work that already holds the barrier of the same store joins it: shared inside shared or exclusive, exclusive inside
- * exclusive. The transaction is opened after the transactions the library opened earlier on the same adapter object in
- * this process ({@link withAdapterTransactionLock}), so holders of one process take one connection at a time.
+ * exclusive; `options` then change nothing. The transaction is opened after the transactions the library opened
+ * earlier on the same adapter object in this process ({@link withAdapterTransactionLock}) where the adapter's
+ * transactions run one at a time, so the holders of one process then take one connection at a time.
  *
- * @param adapter - The store's routing view.
+ * @param adapter - The store's adapter or its routing view.
  * @param mode - `shared` or `exclusive`.
  * @param work - The work, which reaches the store through its routing view.
+ * @param options - The ledger table's lock and the isolation level.
  * @returns What `work` resolves with, once the transaction has committed.
- * @throws Error when work holding the barrier shared asks for it exclusively, before anything runs; what preparing
- *   the table, taking the lock, `work` or the commit throws.
+ * @throws Error for an adapter that is not PostgreSQL, and when work holding the barrier shared asks for it
+ *   exclusively, before anything runs; what preparing the table, taking the lock, `work` or the commit throws.
  * @internal
  */
-export async function withBarrier<T>(adapter: StorageAdapter, mode: BarrierMode, work: () => Promise<T>): Promise<T> {
+export async function withBarrier<T>(
+  adapter: StorageAdapter,
+  mode: BarrierMode,
+  work: () => Promise<T>,
+  options: BarrierOptions = {},
+): Promise<T> {
   const physical = physicalAdapterOf(adapter);
+  if (!isPostgres(physical)) throw new Error('the memory write barrier of a table lock needs a PostgreSQL adapter');
   const held = heldOn(physical);
   if (held) {
     if (held.span.mode === 'shared' && mode === 'exclusive') throw new Error(UPGRADE_REFUSED);
@@ -322,7 +354,9 @@ export async function withBarrier<T>(adapter: StorageAdapter, mode: BarrierMode,
     open.call(
       physical,
       async (handle: StorageAdapter) => {
+        // The locks come before the transaction's first query: under repeatable read its snapshot is taken after them.
         await handle.exec(`LOCK TABLE ${table} IN ${mode === 'shared' ? 'SHARE' : 'EXCLUSIVE'} MODE`);
+        if (options.ledger) await handle.exec(LOCK_LEDGER);
         const span: Span = { physical, handle, mode, active: true, savepoints: 0, root: { tail: Promise.resolve() } };
         try {
           const result = await context.run([...outer, { span, frame: span.root }], work);
@@ -333,7 +367,7 @@ export async function withBarrier<T>(adapter: StorageAdapter, mode: BarrierMode,
           span.active = false;
         }
       },
-      { isolationLevel: 'read committed' },
+      { isolationLevel: options.isolation ?? 'read committed' },
     ),
   );
 }

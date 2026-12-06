@@ -23,6 +23,13 @@
  * Each step that changes rows runs two short transactions, the copy's and then the store's, never one inside the
  * other; each takes the table's write lock with its first statement. A handle's steps run one at a time.
  *
+ * On a PostgreSQL store the ledger also holds the store's write barrier, a one-row table `agentos_memory_barrier`
+ * beside the ledger's own, locked in the holder's transaction. A step that changes rows holds it exclusively, from
+ * before its write to the copy until its write to the store commits, so it runs alone among the writers of every
+ * process that opened the store; a write of a subject's memory holds it shared and reads the subject's tombstone after
+ * the lock ({@link guardedWrite}). A holder runs all its statements on the store in its one transaction, on one
+ * connection, and its write to the copy is a transaction of the copy's own that ends before the store's write.
+ *
  * The ledger also records each trace a correction or a single deletion deleted, as a marker row `t1:<trace id>` on
  * both sides, so a store put back from a backup taken before the deletion has that trace deleted again. The copy keeps
  * one more table, `memory_corrections`, made in the copy alone and never copied into the store: the text of each live
@@ -33,7 +40,10 @@ import type { StorageAdapter } from '@framers/sql-storage-adapter';
 import { listedErrorFields } from '../../../core/logging/events.js';
 import { canonicalJson, sha256Hex } from '../../learning/ledger/canonical.js';
 import { memoryLog } from '../log.js';
+import { physicalAdapterOf } from '../retrieval/store/adapterAlias.js';
 import { withAdapterTransactionLock } from '../retrieval/store/adapterTransactionLock.js';
+import { heldBarrier, isRoutedAdapter, routedAdapter, withBarrier } from '../retrieval/store/barrierSpan.js';
+import { retryLostCreate } from '../retrieval/store/migrations/lost-create.js';
 import { parseConversationScopeKey } from '../retrieval/store/conversationScopeKey.js';
 import {
   IDENTITY_MARKER,
@@ -82,6 +92,12 @@ const IN_BATCH = 400;
 
 /** Who a tombstone is of: a named user or an anonymous session. */
 export type SuppressionSubject = { kind: 'user' | 'session'; id: string };
+/**
+ * What the ledger says of a subject: `forgotten` when a side holds a tombstone of theirs, `unknown` when a side holds
+ * the marker of a key this handle was not given (a tombstone written with that key cannot be matched, so the subject
+ * may be forgotten), and `clear` otherwise. A managed write or read treats `unknown` as `forgotten`.
+ */
+export type Suppression = 'forgotten' | 'unknown' | 'clear';
 /** A correction whose text the copy keeps: its trace's id, the key it is filed under, its words and its time (ms). */
 export interface KeptCorrection {
   traceId: string;
@@ -457,32 +473,73 @@ export async function assertSeparateSqlJsCopy(primary: StorageAdapter | undefine
   throw new ForgottenLedgerError('COPY_UNAVAILABLE', 'openForgottenCopy: the tombstone copy must use a separate database from the primary');
 }
 
-/** Where an unqualified ledger table resolves on a Postgres connection: its database, and the table's oid there. */
-const TABLE_PLACE_POSTGRES = "SELECT current_database() AS db, 'agentos_learning_forgotten'::regclass::oid AS oid";
+/** Where an unqualified ledger table resolves on a Postgres connection: its database, its schema and its oid there. */
+const TABLE_PLACE_POSTGRES = `SELECT current_database() AS db, n.nspname AS schema, c.oid::text AS oid
+  FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+ WHERE c.oid = to_regclass('agentos_learning_forgotten')`;
+
+/** The one-row table the pair check writes its nonce to, in the primary ledger's schema. No barrier holder locks it. */
+const PAIR_PROBE_TABLE = 'agentos_memory_pair_probe';
+
+/** An identifier, quoted for PostgreSQL. */
+const quotedName = (name: string): string => `"${name.replace(/"/g, '""')}"`;
+
+/** Whether a failed read says the relation or its schema is not there, as against a read that was denied or failed. */
+function isAbsentRelation(error: unknown): boolean {
+  const code = (error as { code?: unknown } | null | undefined)?.code;
+  return code === '42P01' || code === '3F000';
+}
+
+/** A fresh nonce: 16 random bytes as hex, from the runtime's secure source. */
+function freshNonce(): string {
+  const bytes = new Uint8Array(16);
+  globalThis.crypto.getRandomValues(bytes);
+  return hexOf(bytes.buffer);
+}
 
 /**
- * Whether two Postgres adapters reach one ledger table. The copy takes a transaction-level advisory lock on a random
- * key, which the primary cannot take while the copy's transaction holds it when both are on one server and database;
- * the database's name and the table's oid then tell a second schema of that database apart. Nothing is written, and
- * the lock ends with the copy's transaction.
+ * Whether two Postgres adapters reach one ledger table. Each side's place (its database's name, and the schema and oid
+ * its ledger table resolves to) is read in a statement of its own; places that differ are two tables. Places that
+ * match can still be two clusters that number alike, so a fresh nonce is written to a one-row table in the primary
+ * ledger's schema and read back through the copy: the copy reads the nonce exactly when both reach one table. Every
+ * statement runs on its own, and no connection of one side is held while the other is asked, so the check never waits
+ * on a connection its own caller holds.
+ *
+ * @throws {ForgottenLedgerError} `COPY_UNAVAILABLE` when a place or the nonce cannot be read, or other openers
+ *   overwrote the nonce on every attempt: the pair cannot be told apart, and is not opened.
  */
 async function samePostgresTable(primary: StorageAdapter, copy: StorageAdapter): Promise<boolean> {
   if (!primary.kind.includes('postgres') || !copy.kind.includes('postgres')) return false;
-  const tryLock = (key: number): string => `SELECT pg_try_advisory_xact_lock(${key}) AS held`;
-  return copy.transaction(async (trx) => {
-    // A key another session holds proves nothing: the next one is tried.
-    let key = 0;
-    for (let attempt = 0; attempt < 3 && key === 0; attempt += 1) {
-      const candidate = 1 + Math.floor(Math.random() * 2 ** 52);
-      if ((await trx.get<{ held: boolean }>(tryLock(candidate)))?.held === true) key = candidate;
+  type Place = { db: string; schema: string; oid: string };
+  const primaryPlace = await primary.get<Place>(TABLE_PLACE_POSTGRES);
+  const copyPlace = await copy.get<Place>(TABLE_PLACE_POSTGRES);
+  if (!primaryPlace || !copyPlace) throw copyUnavailableError();
+  if (primaryPlace.db !== copyPlace.db || String(primaryPlace.oid) !== String(copyPlace.oid)) return false;
+  const written = `${quotedName(primaryPlace.schema)}.${PAIR_PROBE_TABLE}`;
+  const read = `${quotedName(copyPlace.schema)}.${PAIR_PROBE_TABLE}`;
+  await retryLostCreate(() =>
+    primary.exec(`CREATE TABLE IF NOT EXISTS ${written} (id INTEGER PRIMARY KEY, nonce TEXT NOT NULL, written_at TEXT NOT NULL)`),
+  );
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const nonce = freshNonce();
+    await primary.run(
+      `INSERT INTO ${written} (id, nonce, written_at) VALUES (1, ?, ?)
+       ON CONFLICT (id) DO UPDATE SET nonce = excluded.nonce, written_at = excluded.written_at`,
+      [nonce, new Date().toISOString()],
+    );
+    let seen: string | undefined;
+    try {
+      seen = (await copy.get<{ nonce: string }>(`SELECT nonce FROM ${read} WHERE id = 1`))?.nonce;
+    } catch (error) {
+      // A table that is not there on the copy's side is another database; a read that was denied proves nothing.
+      if (!isAbsentRelation(error)) throw copyUnavailableError();
     }
-    if (key === 0) throw copyUnavailableError();
-    if ((await primary.get<{ held: boolean }>(tryLock(key)))?.held !== false) return false;
-    const copyPlace = await trx.get<{ db: string; oid: unknown }>(TABLE_PLACE_POSTGRES);
-    const primaryPlace = await primary.get<{ db: string; oid: unknown }>(TABLE_PLACE_POSTGRES);
-    if (!copyPlace || !primaryPlace) return false;
-    return copyPlace.db === primaryPlace.db && String(copyPlace.oid) === String(primaryPlace.oid);
-  });
+    const still = (await primary.get<{ nonce: string }>(`SELECT nonce FROM ${written} WHERE id = 1`))?.nonce;
+    // Another open wrote its own nonce meanwhile: what the copy read proves nothing, and the check runs again.
+    if (still !== nonce) continue;
+    return seen === nonce;
+  }
+  throw copyUnavailableError();
 }
 
 /**
@@ -506,6 +563,11 @@ export class ForgottenLedger {
   private queue: Promise<void> = Promise.resolve();
   /** The key markers of the keys this handle was given, made once. */
   private givenMarkers: Promise<Set<string>> | undefined;
+  /**
+   * The routing view of a PostgreSQL store, which its write barrier is held on; undefined on any other store, whose
+   * writes are ordered by the one handle that makes them.
+   */
+  private readonly barrier: StorageAdapter | undefined;
 
   private constructor(
     private readonly primary: StorageAdapter,
@@ -516,6 +578,39 @@ export class ForgottenLedger {
   ) {
     this.namespaces = namespaces;
     this.keyed = keys.length > 0;
+    this.barrier = isRoutedAdapter(primary) ? primary : undefined;
+  }
+
+  /**
+   * The routing view of the PostgreSQL store this ledger's write barrier is held on; undefined on any other store.
+   *
+   * @internal
+   */
+  get barrierStore(): StorageAdapter | undefined {
+    return this.barrier;
+  }
+
+  /**
+   * How the caller's work holds the store's write barrier: `shared`, `exclusive`, or undefined when it holds none or
+   * the store has no barrier (any store but PostgreSQL).
+   *
+   * @internal
+   */
+  heldBarrier(): 'shared' | 'exclusive' | undefined {
+    return this.barrier === undefined ? undefined : heldBarrier(this.barrier);
+  }
+
+  /**
+   * Runs `work` alone among the writers of a PostgreSQL store, in every process that opened it: holding the store's
+   * write barrier exclusively and the ledger table's write lock, in one transaction on one connection that `work`'s
+   * statements on the store run in. Work that already holds the barrier exclusively runs at once, inside it. On any
+   * other store `work` runs as it is.
+   *
+   * @throws Error when the caller's work holds the barrier shared: an exclusive holder starts outside shared work.
+   * @internal
+   */
+  exclusively<T>(work: () => Promise<T>): Promise<T> {
+    return this.barrier === undefined ? work() : withBarrier(this.barrier, 'exclusive', work, { ledger: true });
   }
 
   /**
@@ -556,7 +651,10 @@ export class ForgottenLedger {
 
   /** The open, whose refusals {@link ForgottenLedger.open} logs. */
   private static async opened(options: ForgottenLedgerOptions): Promise<ForgottenLedger> {
-    const { primary, copy } = options;
+    // A PostgreSQL store is reached through its routing view: a holder of the store's write barrier then runs the
+    // ledger's statements on the store in its own transaction.
+    const primary = routedAdapter(options.primary);
+    const { copy } = options;
     const keys = options.key ? [options.key.current, ...(options.key.previous ?? [])] : [];
     if (keys.some((key) => bytesOf(key).byteLength === 0)) {
       throw new TypeError('ForgottenLedger: each current or previous key must contain at least one byte');
@@ -564,7 +662,7 @@ export class ForgottenLedger {
     if (copy) {
       let same: boolean;
       try {
-        same = copy === primary ||
+        same = physicalAdapterOf(copy) === physicalAdapterOf(primary) ||
           (primary.kind === 'better-sqlite3' && copy.kind === 'better-sqlite3' && await sameSqliteFile(primary, copy));
       } catch {
         throw copyUnavailableError();
@@ -634,7 +732,6 @@ export class ForgottenLedger {
     // Repair an older copy too: primary tombstones must survive a later restore of the primary. Do this only
     // after both ledgers' markers have been checked, so a refused open still copies nothing.
     const ledger = new ForgottenLedger(primary, copy, keys, [...namespaces]);
-    await ledger.settleAtOpen(sideOf(primaryRows));
     if (copy) {
       // The kept corrections' table, in the copy alone, once the open has checked the pair.
       try {
@@ -644,7 +741,12 @@ export class ForgottenLedger {
         throw copyUnavailableError();
       }
     }
-    await ledger.writeNamespaceMarkers(missingMarkers);
+    // On PostgreSQL the open's writes hold the store's barrier alone, and read the store again once they hold it: a
+    // second process opening the same new store finds the identity the first one wrote.
+    await ledger.exclusively(async () => {
+      await ledger.settleAtOpen(ledger.barrier === undefined ? sideOf(primaryRows) : sideOf(await ForgottenLedger.rowsOf(primary)));
+      await ledger.writeNamespaceMarkers(missingMarkers);
+    });
     return ledger;
   }
 
@@ -785,13 +887,25 @@ export class ForgottenLedger {
 
   /**
    * Runs one step of this handle's work on rows after the steps before it, and writes the line of a refusal it throws.
+   * On a PostgreSQL store the step holds the store's write barrier exclusively ({@link exclusively}), taken once the
+   * step's turn in the handle's queue has come. A step started by work that already holds the barrier runs at once, on
+   * that holder's transaction, without waiting for the queue: a queued step is waiting for the barrier the holder has.
+   *
+   * @param alone - Whether the step must hold the barrier exclusively: a tombstone's write. Such a step started by
+   *   work that holds the barrier shared is refused before it writes anything.
    */
-  private step<T>(work: () => Promise<T>): Promise<T> {
-    const run = this.queue.then(work);
-    this.queue = run.then(
-      () => undefined,
-      () => undefined,
-    );
+  private step<T>(work: () => Promise<T>, alone = false): Promise<T> {
+    const held = this.heldBarrier();
+    let run: Promise<T>;
+    if (held !== undefined) {
+      run = alone ? this.exclusively(work) : work();
+    } else {
+      run = this.queue.then(() => this.exclusively(work));
+      this.queue = run.then(
+        () => undefined,
+        () => undefined,
+      );
+    }
     return run.catch((error: unknown) => {
       logRefusal(error);
       throw error;
@@ -922,7 +1036,7 @@ export class ForgottenLedger {
             dropped = await deleteKept(trx, 'scope_id', dropOf);
           }
         : undefined;
-    const { written } = await this.step(() => this.unite({ tombstone, markers, inCopy }));
+    const { written } = await this.step(() => this.unite({ tombstone, markers, inCopy }), true);
     const form = current === undefined ? 'unkeyed' : 'keyed';
     return dropOf === undefined ? { form, written } : { form, written, correctionsDropped: dropped };
   }
@@ -1067,6 +1181,39 @@ export class ForgottenLedger {
     const statement = `SELECT hash FROM agentos_learning_forgotten WHERE hash IN (${forms.map(() => '?').join(', ')})`;
     if ((await this.primary.get<{ hash: string }>(statement, forms)) != null) return true;
     return this.copy !== undefined && (await this.copy.get<{ hash: string }>(statement, forms)) != null;
+  }
+
+  /**
+   * What the ledger says of a subject, for a write or a read of their memory: `forgotten` when either side holds a
+   * tombstone of theirs in any form ({@link isForgotten}); `unknown` when neither does and a side holds the marker of a
+   * key this handle was not given ({@link holdsUnknownKey}); `clear` otherwise. Read fresh from both sides on every
+   * call; inside a holder of the store's write barrier the store's side is read in the holder's transaction.
+   *
+   * @throws {TypeError} For a subject with another kind or no id.
+   * @internal
+   */
+  async suppressionOf(subject: SuppressionSubject): Promise<Suppression> {
+    if (await this.isForgotten(subject)) return 'forgotten';
+    return (await this.holdsUnknownKey()) ? 'unknown' : 'clear';
+  }
+
+  /**
+   * Whether either side holds the marker of a tombstone key this handle was not given, as after another process wrote
+   * a tombstone with a new key. A tombstone written with that key cannot be matched here, so no subject can be told
+   * from a forgotten one until the handle is opened again with the key.
+   *
+   * @internal
+   */
+  async holdsUnknownKey(): Promise<boolean> {
+    this.givenMarkers ??= Promise.all(this.keys.map((key) => ForgottenLedger.keyMarker(key))).then((markers) => new Set(markers));
+    const given = await this.givenMarkers;
+    const statement = `SELECT hash FROM agentos_learning_forgotten WHERE hash LIKE '${KEY_MARKER_PREFIX}%'`;
+    for (const side of this.copy ? [this.primary, this.copy] : [this.primary]) {
+      for (const { hash } of await side.all<{ hash: string }>(statement)) {
+        if (hash.startsWith(KEY_MARKER_PREFIX) && !given.has(hash)) return true;
+      }
+    }
+    return false;
   }
 
   /**
