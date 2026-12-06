@@ -289,6 +289,43 @@ describe('createVoiceSession on the device', () => {
     } finally { p.unregister(); }
   });
 
+  it('keeps the microphone open when a hard cut measures the user\'s speech at 0 ms', async () => {
+    const p = providers(); const f = fakeBackend();
+    let heard = 0;
+    const wake = { id: 'fake-wake', detect: vi.fn(async () => (++heard === 1 ? { keyword: 'hey agent' } : null)) };
+    try {
+      const session = await createVoiceSession({
+        agent: p.agent, stt: ['device-stt'], tts: ['device-tts'], transport: { kind: 'device', backend: f.backend, wake },
+        turnHandling: { turnDetection: 'manual', interruption: { mode: 'hard-cut', minSpeechMs: 0 } },
+      });
+      try {
+        const cuts: number[] = [];
+        session.on('barge_in', ({ action, speechDurationMs }) => { if (action === 'cancel') cuts.push(speechDurationMs); });
+        f.speak(new Int16Array(320).fill(1_000));
+        await vi.waitFor(() => expect(wake.detect).toHaveBeenCalledOnce());
+        const release = f.holdDrain();
+        const prompt = session.say('a long answer');
+        await vi.waitFor(() => expect(session.state).toBe('speaking'), { timeout: 5_000 });
+        f.speak(new Int16Array(320).fill(1_000));
+        await vi.waitFor(() => expect(p.stt.pushAudio).toHaveBeenCalledOnce());
+        // The speech starts and ends in the same millisecond, before the handler's answer cuts the reply.
+        const now = vi.spyOn(Date, 'now').mockReturnValue(Date.now());
+        try {
+          p.stt.emit('speech_start');
+          p.stt.emit('speech_end');
+          await vi.waitFor(() => expect(cuts).toEqual([0]), { timeout: 5_000 });
+        } finally { now.mockRestore(); }
+        await vi.waitFor(() => expect(session.state).toBe('listening'), { timeout: 5_000 });
+        release();
+        await prompt;
+        // The rest of the user's turn reaches the recognizer, not the detector.
+        f.speak(new Int16Array(320).fill(1_000));
+        await vi.waitFor(() => expect(p.stt.pushAudio).toHaveBeenCalledTimes(2));
+        expect(wake.detect).toHaveBeenCalledOnce();
+      } finally { await session.close(); }
+    } finally { p.unregister(); }
+  });
+
   it('waits for the word again after a synthesis failure cuts a reply nobody spoke over', async () => {
     const p = providers(); const f = fakeBackend();
     let heard = 0;

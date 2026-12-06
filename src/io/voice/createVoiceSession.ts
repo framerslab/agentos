@@ -313,11 +313,19 @@ async function startVoiceSession(config: VoiceSessionConfig, replayCarrier?: () 
       const device = wake.device;
       let userSpeaking = false;
       let cutByUser = false;
-      voiceSession.on('user_state_changed', ({ newState }) => { userSpeaking = newState === 'speaking'; });
+      // Whether the user started speaking over the reply being spoken, and no resume has let that speech go since.
+      let speechOver = false;
+      voiceSession.on('user_state_changed', ({ newState }) => {
+        userSpeaking = newState === 'speaking';
+        if (userSpeaking && voiceSession.state === 'speaking') speechOver = true;
+      });
       // The user's speech cut the reply (a final with words after a pause, or speech past the handler's limit): its
-      // barge_in carries that speech. A cancel with none, a synthesis failure's or the host's interrupt(), is not the
-      // user's cut; a cut at the very start of speech is the user's still speaking.
-      voiceSession.on('barge_in', ({ action, speechDurationMs }) => { if (action === 'cancel' && speechDurationMs > 0) cutByUser = true; });
+      // barge_in carries that speech, or comes while that speech holds the reply (a cut measured at 0 ms). A cancel with
+      // neither, a synthesis failure's (after a false interruption too) or the host's interrupt(), is not the user's cut.
+      voiceSession.on('barge_in', ({ action, speechDurationMs }) => {
+        if (action === 'resume') speechOver = false;
+        else if (action === 'cancel' && (speechDurationMs > 0 || speechOver)) cutByUser = true;
+      });
       const startUserTurn = voiceSession.startUserTurn;
       voiceSession.startUserTurn = () => {
         if (voiceSession.state !== 'listening') cutByUser = true;
@@ -331,6 +339,7 @@ async function startVoiceSession(config: VoiceSessionConfig, replayCarrier?: () 
         if (newState !== 'listening' && newState !== 'idle') return;
         const cut = cutByUser || userSpeaking;
         cutByUser = false;
+        speechOver = false;
         if (!cut) device.armWake();
       });
     }
