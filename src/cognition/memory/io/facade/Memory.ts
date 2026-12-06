@@ -66,7 +66,7 @@ import type {
 import type { LoaderRegistry } from '../ingestion/LoaderRegistry.js';
 import type { FolderScanner } from '../ingestion/FolderScanner.js';
 
-import { Brain } from '../../retrieval/store/Brain.js';
+import { Brain, publishWithoutReplacing } from '../../retrieval/store/Brain.js';
 import {
   bindingsFor,
   buildNaturalLanguageFtsQuery,
@@ -84,7 +84,7 @@ import {
 import { fillScopeIds } from '../../retrieval/store/migrations/v2-to-v3.js';
 import { ForgottenLedger, type SuppressionSubject } from '../../suppression/ForgottenLedger.js';
 import { writeBarrierFor } from '../../suppression/writeBarrier.js';
-import { heldBarrier } from '../../retrieval/store/barrierSpan.js';
+import { heldBarrier, withBarrier } from '../../retrieval/store/barrierSpan.js';
 import { CONVERSATION_SCOPE, conversationScopeKey, parseConversationScopeKey } from '../../retrieval/store/conversationScopeKey.js';
 import { notFiledByMindCondition } from '../../retrieval/store/mindFiled.js';
 import { listSqlLearningUserIds } from '../../../learning/store/SqlLearningStore.js';
@@ -3414,6 +3414,13 @@ export class Memory {
       case 'json': {
         const { JsonExporter } = await import('../JsonExporter.js');
         const exporter = new JsonExporter(this._brain);
+        if (this._replaysBeforeExport()) {
+          // The file is written once the transaction its rows were read in has committed.
+          const text = await this._afterReplay(() => exporter.exportToString(options));
+          const fs = await import('node:fs/promises');
+          await fs.writeFile(outputPath, text, 'utf8');
+          return { refused: [] };
+        }
         await exporter.export(outputPath, options);
         return { refused: [] };
       }
@@ -3430,6 +3437,24 @@ export class Memory {
       case 'sqlite': {
         const { SqliteExporter } = await import('../SqliteExporter.js');
         const exporter = new SqliteExporter(this._brain);
+        if (this._replaysBeforeExport()) {
+          const fs = await import('node:fs/promises');
+          // Refused before the replay, as an export refuses a target that is already there.
+          if (await fs.lstat(outputPath).then(() => true, () => false)) {
+            throw new Error(`Brain.exportToSqlite: target already exists: ${outputPath}`);
+          }
+          // The file is made under a name of its own and moved into place once the transaction its rows were read in
+          // has committed: a replay that fails, or a commit that fails, leaves no file at the target.
+          const staged = `${outputPath}.staged-${uuid()}`;
+          try {
+            await this._afterReplay(() => exporter.export(staged, options));
+            await publishWithoutReplacing(staged, outputPath);
+          } catch (error) {
+            await fs.rm(staged, { force: true }).catch(() => undefined);
+            throw error;
+          }
+          return { refused: [] };
+        }
         await exporter.export(outputPath, options);
         return { refused: [] };
       }
@@ -3563,7 +3588,101 @@ export class Memory {
   async exportToString(options?: ExportOptions): Promise<string> {
     await this._initPromise;
     const { JsonExporter } = await import('../JsonExporter.js');
-    return new JsonExporter(this._brain).exportToString(options);
+    const exporter = new JsonExporter(this._brain);
+    return this._afterReplay(() => exporter.exportToString(options));
+  }
+
+  /** Whether an export of this store first deletes again what its ledger covers: a PostgreSQL store with a ledger. */
+  private _replaysBeforeExport(): boolean {
+    return this._forgotten?.barrierStore !== undefined;
+  }
+
+  /**
+   * Runs an export's read of a PostgreSQL store that has a forgotten-user ledger: the store's write barrier is held
+   * exclusively in one `REPEATABLE READ` transaction, the ledger is brought up to date from its copy, every row the
+   * store still holds of a forgotten subject and every trace the ledger records as deleted is deleted again
+   * ({@link _replayForgotten}), and `read` then reads the store in that same transaction. So no write of any process
+   * lands between the replay and the read, and what `read` returns holds nothing the ledger covers. `read`'s result is
+   * returned once the transaction has committed. On any other store `read` runs as it is.
+   *
+   * A writer that does not take the barrier (a facade without a ledger on the same tables) can change a row after the
+   * transaction's snapshot; the replay's delete of that row then fails with a serialization failure (`40001`), or
+   * PostgreSQL ends a deadlock between the two by aborting this transaction (`40P01`). Either is a write conflict:
+   * the attempt is rolled back, nothing is returned, and a new attempt reconciles, replays and reads again. After
+   * the third attempt in a row that ends this way, the database's error is thrown as it is.
+   *
+   * @throws {ForgottenLedgerError} `KEY_REQUIRED` when the ledger holds the marker of a tombstone key the store was
+   *   not opened with: nothing is read, and nothing is returned.
+   */
+  private async _afterReplay<T>(read: () => Promise<T>): Promise<T> {
+    const ledger = this._forgotten;
+    const store = ledger?.barrierStore;
+    if (ledger === undefined || store === undefined) return read();
+    for (let attempt = 1; ; attempt += 1) {
+      try {
+        return await withBarrier(
+          store,
+          'exclusive',
+          async () => {
+            await this._replayForgotten(ledger);
+            return read();
+          },
+          { ledger: true, isolation: 'repeatable read' },
+        );
+      } catch (error) {
+        const code = (error as { code?: unknown } | null | undefined)?.code;
+        if (attempt >= 3 || (code !== '40001' && code !== '40P01')) throw error;
+      }
+    }
+  }
+
+  /**
+   * Deletes again what the ledger covers and the store still holds, in the caller's transaction: the ledger is brought
+   * up to date from its copy; for each forgotten subject the Brain holds a conversation key of, the traces, pages and
+   * registry row under every such key, whichever agent's, and for a user among them the traces that name the user
+   * under other scopes; and each trace the ledger records as deleted. Rows a souled agent keeps outside this Brain (its learning store, what open sessions
+   * hold) are that agent's own re-application's.
+   *
+   * @throws {ForgottenLedgerError} `KEY_REQUIRED` for a key marker of a key the ledger was not given.
+   */
+  private async _replayForgotten(ledger: ForgottenLedger): Promise<void> {
+    await ledger.reconcile();
+    if ((await ledger.size()) > 0) {
+      const brainId = this._brain.brainId;
+      /** The conversation keys the Brain holds a row under, in its registry, its traces or its pages. */
+      const keys = new Set<string>();
+      for (const table of [this._brain.tables.memory_scopes, this._brain.tables.memory_traces, this._brain.tables.memory_pages]) {
+        const rows = await this._brain.all<{ scope_id: string | null }>(
+          `SELECT DISTINCT scope_id FROM ${table} WHERE brain_id = ? AND scope = ?`,
+          [brainId, CONVERSATION_SCOPE],
+        );
+        for (const row of rows) if (typeof row.scope_id === 'string' && row.scope_id !== '') keys.add(row.scope_id);
+      }
+      /** Whether each subject met so far is forgotten, by kind and id. */
+      const forgotten = new Map<string, boolean>();
+      const users = new Set<string>();
+      for (const key of keys) {
+        const owner = parseConversationScopeKey(key)?.subject;
+        if (owner === undefined || owner.kind === 'operator' || typeof owner.id !== 'string' || owner.id === '') continue;
+        const name = `${owner.kind}\u0000${owner.id}`;
+        let gone = forgotten.get(name);
+        if (gone === undefined) {
+          gone = await ledger.isForgotten({ kind: owner.kind, id: owner.id });
+          forgotten.set(name, gone);
+        }
+        if (!gone) continue;
+        if (owner.kind === 'user') users.add(owner.id);
+        const ids = await this.tracesStoredBefore(CONVERSATION_SCOPE, key, Number.MAX_SAFE_INTEGER);
+        await this.deleteTraces(ids, { documentChunks: 'delete' });
+        await this.deletePageRows(key);
+        await this.deleteScope(CONVERSATION_SCOPE, key);
+      }
+      for (const userId of users) await this.deleteTracesNamingUser(userId);
+    }
+    const marked = await ledger.deletedTraceIds();
+    if (marked.length === 0) return;
+    const held = (await this.storedTracesAmong(marked)).map((row) => row.id);
+    if (held.length > 0) await this.deleteTraces(held);
   }
 
   // =========================================================================

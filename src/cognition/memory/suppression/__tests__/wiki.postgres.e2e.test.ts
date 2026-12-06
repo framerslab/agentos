@@ -14,6 +14,9 @@
  * - B6, pools: a store on one connection opens, writes, reapplies an empty ledger, closes and opens again; three
  *   stores open at once on a pool of three, through one adapter and through three adapters over one pool; a writer
  *   queued behind an exclusive holder on a pool of two is refused once the holder's ledger step has committed.
+ * - B6, exports: a JSON string, a JSON file and a SQLite file export of a store with a ledger delete a forgotten
+ *   person's rows again before they read, on one connection, and a store that lacks a tombstone key another handle
+ *   wrote with exports nothing and leaves no file.
  * - B5, placement: a tombstone copy on the store's own table, through a second adapter over the same one-connection
  *   pool, is refused `COPY_UNAVAILABLE` at once; a copy in another database of the same cluster pairs on one connection
  *   a side, and an open beside a guarded write finishes; a copy on another cluster whose database and schema are named
@@ -60,6 +63,9 @@ let admin: StorageAdapter;
 /** The part of pg's `Pool` the cases construct: read through `require`, as the package ships no types here. */
 type PoolClass = new (config: Record<string, unknown>) => { end(): Promise<void> };
 const { Pool } = createRequire(import.meta.url)('pg') as { Pool: PoolClass };
+/** better-sqlite3, to read a SQLite export with a connection of the test's own. */
+type SqliteFile = { prepare(sql: string): { all(): unknown[] }; close(): void };
+const Database = createRequire(import.meta.url)('better-sqlite3') as new (file: string, options?: { readonly?: boolean }) => SqliteFile;
 
 /** One answer line of a child. */
 interface Answer {
@@ -229,21 +235,38 @@ async function untilWaiters(schema: string, count: number): Promise<void> {
 }
 
 /** A memory store with a ledger on `adapter`, whose copy is `copy`; closed after the case, its adapter left open. */
-async function storeOn(adapter: StorageAdapter, copy: StorageAdapter, brainId = AGENT): Promise<Memory> {
+async function storeOn(
+  adapter: StorageAdapter,
+  copy: StorageAdapter,
+  brainId = AGENT,
+  key: { current: string; previous?: string[] } = { current: 'k1' },
+): Promise<Memory> {
   const memory = await Memory.createWithAdapter(adapter, {
     brainId,
     graph: false,
     selfImprove: false,
-    forgotten: { copy, key: { current: 'k1' } },
+    forgotten: { copy, key },
     leaveAdapterOpen: true,
   });
   memories.push(memory);
   return memory;
 }
 
+/** The file of each tombstone copy a case opened, by its adapter. */
+const copyFiles = new WeakMap<StorageAdapter, string>();
+
 /** A tombstone copy on a SQLite file of the case's own. */
 async function sqliteCopy(): Promise<StorageAdapter> {
-  const { adapter } = await openForgottenCopy(path.join(folder(), 'forgotten.sqlite'));
+  const file = path.join(folder(), 'forgotten.sqlite');
+  const { adapter } = await openForgottenCopy(file);
+  adapters.push(adapter);
+  copyFiles.set(adapter, file);
+  return adapter;
+}
+
+/** A second connection to the file of a tombstone copy the case opened, as a second handle of the store holds one. */
+async function openCopyAgain(copy: StorageAdapter): Promise<StorageAdapter> {
+  const { adapter } = await openForgottenCopy(copyFiles.get(copy)!);
   adapters.push(adapter);
   return adapter;
 }
@@ -474,6 +497,56 @@ describe.skipIf(!RUNS)('per-user wiki memory on PostgreSQL', () => {
     expect((await within(holder, 'the holder')).written).toBe(true);
     expect((await within(writer, 'the queued writer')).status).toBe('refused');
     expect(await adapter.all('SELECT id FROM memory_traces WHERE brain_id = ?', [AGENT])).toEqual([]);
+  });
+
+  it(gateTitle('B6', "an export deletes a forgotten person's rows again before it reads, on one connection, and a store without the key exports nothing", 'postgres'), async () => {
+    const schema = newSchema();
+    const adapter = await postgres(schema, 1);
+    const copy = await sqliteCopy();
+    const memory = await storeOn(adapter, copy);
+    expect((await write(memory, ALICE, 'LARK-7')).status).toBe('written');
+    expect((await write(memory, BOB, 'WREN-2')).status).toBe('written');
+    // Her tombstone is written and nothing has erased her rows, as after a deletion that stopped at its tombstone.
+    await memory.forgotten!.markForgotten(ALICE);
+    const contents = async (): Promise<string[]> =>
+      (await adapter.all<{ content: string }>('SELECT content FROM memory_traces WHERE brain_id = ?', [AGENT])).map((row) => row.content).sort();
+    expect(await contents()).toEqual(['LARK-7', 'WREN-2']);
+
+    const text = await within(memory.exportToString(), 'the JSON string export');
+    expect(text).toContain('WREN-2');
+    expect(text).not.toContain('LARK-7');
+    // The replay removed her rows from the store itself.
+    expect(await contents()).toEqual(['WREN-2']);
+
+    const dir = folder();
+    const jsonFile = path.join(dir, 'export.json');
+    await within(memory.export(jsonFile, { format: 'json' }), 'the JSON file export');
+    expect(fs.readFileSync(jsonFile, 'utf8')).toContain('WREN-2');
+    expect(fs.readFileSync(jsonFile, 'utf8')).not.toContain('LARK-7');
+    const sqliteFile = path.join(dir, 'export.sqlite');
+    await within(memory.export(sqliteFile, { format: 'sqlite' }), 'the SQLite file export');
+    const exported = new Database(sqliteFile, { readonly: true });
+    try {
+      expect((exported.prepare('SELECT content FROM memory_traces').all() as Array<{ content: string }>).map((row) => row.content)).toEqual(['WREN-2']);
+    } finally {
+      exported.close();
+    }
+    // No staged file is left beside the export.
+    expect(fs.readdirSync(dir).sort()).toEqual(['export.json', 'export.sqlite']);
+
+    // Another handle writes a tombstone with a key this store was not opened with: the store exports nothing.
+    const rotated = await storeOn(await postgres(schema, 1), await openCopyAgain(copy), AGENT, { current: 'k2', previous: ['k1'] });
+    await rotated.forgotten!.markForgotten(BOB);
+    await expect(within(memory.exportToString(), 'the refused string export')).rejects.toMatchObject({ code: 'KEY_REQUIRED' });
+    const refused = path.join(dir, 'refused.json');
+    await expect(within(memory.export(refused, { format: 'json' }), 'the refused file export')).rejects.toMatchObject({ code: 'KEY_REQUIRED' });
+    const refusedSqlite = path.join(dir, 'refused.sqlite');
+    await expect(within(memory.export(refusedSqlite, { format: 'sqlite' }), 'the refused SQLite export')).rejects.toMatchObject({ code: 'KEY_REQUIRED' });
+    expect(fs.readdirSync(dir).sort()).toEqual(['export.json', 'export.sqlite']);
+    // The handle that holds both keys exports, and its export holds nothing of either forgotten person.
+    const after = await within(rotated.exportToString(), 'the export with both keys');
+    expect(after).not.toContain('WREN-2');
+    expect(after).not.toContain('LARK-7');
   });
 
   it(gateTitle('B5', "a copy on the store's own table, through a second adapter over one one-connection pool, is refused at once", 'postgres'), async () => {

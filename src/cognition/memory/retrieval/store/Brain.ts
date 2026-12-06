@@ -204,8 +204,9 @@ async function entryExists(entry: string): Promise<boolean> {
  * be replaced there.
  *
  * @throws {Error} Naming `to` when a file is already there.
+ * @internal
  */
-async function publishWithoutReplacing(from: string, to: string): Promise<void> {
+export async function publishWithoutReplacing(from: string, to: string): Promise<void> {
   const taken = (): Error => new Error(`Brain.exportToSqlite: target already exists: ${to}`);
   try {
     await fs.link(from, to);
