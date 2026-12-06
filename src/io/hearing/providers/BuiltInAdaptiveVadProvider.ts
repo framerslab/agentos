@@ -4,6 +4,13 @@ import type { AdaptiveVADConfig } from '../AdaptiveVAD.js';
 import type { CalibrationConfig } from '../EnvironmentalCalibrator.js';
 import type { SpeechVadDecision, SpeechVadProvider } from '../../speech/types.js';
 
+/** Root mean square energy of one frame, the measure `AdaptiveVAD` and `EnvironmentalCalibrator` use. */
+function frameRms(frame: Float32Array): number {
+  let sumOfSquares = 0;
+  for (let i = 0; i < frame.length; i++) sumOfSquares += frame[i] * frame[i];
+  return frame.length === 0 ? 0 : Math.sqrt(sumOfSquares / frame.length);
+}
+
 /**
  * Configuration for the {@link BuiltInAdaptiveVadProvider}.
  *
@@ -175,7 +182,12 @@ export class BuiltInAdaptiveVadProvider implements SpeechVadProvider {
     const result = this.vad.processFrame(frame);
     // Only the room's noise adapts the floor: no frame judged speech, none while speech is in progress, and none whose
     // own energy clears the speech threshold, such as the onset of speech the smoothing has not caught up with yet.
-    if (!result.isSpeech && !this.vad.getCurrentState().isSpeaking && result.frameEnergy <= result.currentSpeechThreshold) {
+    // `result.frameEnergy` is the smoothed energy, so the frame's own RMS is measured here.
+    if (
+      !result.isSpeech &&
+      !this.vad.getCurrentState().isSpeaking &&
+      frameRms(frame) <= result.currentSpeechThreshold
+    ) {
       this.calibrator.continuousAdaptation(frame);
     }
     return {

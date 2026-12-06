@@ -63,7 +63,10 @@ describe('BuiltInAdaptiveVadProvider in Node, with no Web Audio', () => {
     // Smoothed over three frames the onset is 0.01, under the seed's speech threshold, though the frame itself is 0.03.
     const onset = vad.processFrame(level(0.03));
     expect(onset.isSpeech).toBe(false);
-    expect(onset.result!.frameEnergy).toBeGreaterThan(onset.result!.currentSpeechThreshold);
+    // `frameEnergy` reports the smoothed energy, under the threshold; the frame's own RMS (0.03) is over it.
+    expect(onset.result!.frameEnergy).toBeCloseTo(0.01, 6);
+    expect(onset.result!.frameEnergy).toBeLessThan(onset.result!.currentSpeechThreshold);
+    expect(0.03).toBeGreaterThan(onset.result!.currentSpeechThreshold);
     expect(vad.getNoiseProfile()!.baselineRMS).toBe(seed.baselineRMS);
     // So the speech that follows is still heard as speech.
     expect(vad.processFrame(level(0.03)).isSpeech).toBe(true);

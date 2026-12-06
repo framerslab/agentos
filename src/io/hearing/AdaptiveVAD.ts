@@ -17,7 +17,10 @@ import { EnvironmentalCalibrator, NoiseProfile } from './EnvironmentalCalibrator
 export interface VADResult {
   /** Indicates whether speech is currently detected in the frame. */
   isSpeech: boolean;
-  /** The calculated energy (RMS) of the current audio frame. */
+  /**
+   * The energy (RMS) the VAD judged this frame by: the moving average of the last `energySmoothingFrames` frames' RMS,
+   * or the frame's own RMS when `energySmoothingFrames` is 0 or 1.
+   */
   frameEnergy: number;
   /** The speech detection threshold used for this frame, adapted from the noise profile. */
   currentSpeechThreshold: number;
