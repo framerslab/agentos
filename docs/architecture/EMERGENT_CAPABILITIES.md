@@ -16,7 +16,7 @@ The full runtime reads two fields of its configuration, `emergent` and `emergent
 | Configuration | Emergent tooling |
 |---|---|
 | `emergent: true` | on |
-| `emergent` unset, and `emergentConfig` sets `enabled`, `allowSandboxTools` or `selfImprovement.enabled` to `true` | on |
+| `emergent` unset, `emergentConfig.enabled` not `false`, and `emergentConfig` sets `enabled`, `allowSandboxTools` or `selfImprovement.enabled` to `true` | on |
 | `emergent: false` | off, whatever `emergentConfig` holds |
 | `emergent` unset and `emergentConfig.enabled: false` | off, whatever the other switches hold |
 | neither field set, or an `emergentConfig` that sets none of those three switches | off |
@@ -28,7 +28,7 @@ The runtime says what it decided through its logger, naming configuration fields
 - Turned on by `emergentConfig`: one `info` line, `Emergent tooling is on by emergentConfig; forge_tool is registered`, with `enabledBy` (the switches set to `true`).
 - A switch set to `true` beside an explicit off: one `warn` line, `Emergent tooling is off; these emergentConfig switches are not applied`, with `disabledBy` (`emergent` or `emergentConfig.enabled`) and `notApplied`.
 
-`emergentConfig` takes any part of the engine's settings, and `emergentConfig.selfImprovement` any part of its own (`EmergentConfigOverrides`): `{ selfImprovement: { enabled: true } }` is a whole configuration, and each field left unset takes its default.
+Each top-level field of `emergentConfig` is optional (`EmergentConfigOverrides`), and `emergentConfig.selfImprovement` takes any part of each of its sections: `{ selfImprovement: { enabled: true } }` is a whole configuration, and each self-improvement field left unset, or set to `undefined`, takes its default (`resolveSelfImprovementConfig`). The engine's other nested settings are given whole: `promotionThreshold` takes both `uses` and `confidence`.
 
 A host that initializes its own `ToolOrchestrator` passes `emergentOptions.enabled` itself; `resolveEmergentTooling({ emergent, emergentConfig }).enabled` gives it the same answer the runtime uses.
 
@@ -56,7 +56,7 @@ const agentos = await AgentOS.create({
   // Compose mode (chaining existing tools) is always available once emergent is on.
   // Sandbox mode (agent-written code) stays off until you set
   // emergentConfig.allowSandboxTools, which also turns emergent tooling on when
-  // `emergent` is unset. Read "Sandbox allowlists" below first:
+  // `emergent` is unset and emergentConfig.enabled is not false. Read "Sandbox allowlists" below first:
   // sandboxed fetch is unrestricted, and reads cover the working directory.
 });
 
@@ -1030,7 +1030,7 @@ Without `capabilities`, a forge request names the APIs it needs in `implementati
 
 ## Self-Improvement Tools
 
-When `emergentConfig.selfImprovement.enabled` is `true`, the engine registers four additional meta-tools that let agents modify their own behavior at runtime; with `emergent` unset, that switch also turns emergent tooling on ([Turning it on](#turning-it-on)), so `forge_tool` is registered beside them. All four are bounded by configurable limits to prevent runaway self-modification.
+When `emergentConfig.selfImprovement.enabled` is `true`, the engine registers four additional meta-tools that let agents modify their own behavior at runtime; with `emergent` unset and `emergentConfig.enabled` not `false`, that switch also turns emergent tooling on ([Turning it on](#turning-it-on)), so `forge_tool` is registered beside them. All four are bounded by configurable limits to prevent runaway self-modification.
 
 | Tool | What it does |
 |------|-------------|

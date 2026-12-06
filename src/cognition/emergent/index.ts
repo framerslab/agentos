@@ -36,7 +36,12 @@ export type {
   ForgeTraceSizes,
   ForgeTrace,
 } from './ForgeTrace.js';
-export { type SelfImprovementConfig, type SelfImprovementOverrides, DEFAULT_SELF_IMPROVEMENT_CONFIG } from './SelfImprovementConfig.js';
+export {
+  type SelfImprovementConfig,
+  type SelfImprovementOverrides,
+  DEFAULT_SELF_IMPROVEMENT_CONFIG,
+  resolveSelfImprovementConfig,
+} from './SelfImprovementConfig.js';
 export { ComposableToolBuilder } from './ComposableToolBuilder.js';
 export { createStepGate, checkChainable, COMPOSE_NEEDS_GATE_MESSAGE, MAX_COMPOSITION_DEPTH } from './StepGate.js';
 export type { StepGate, StepGateOptions, Chainability, ChainRefusalCode } from './StepGate.js';

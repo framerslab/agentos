@@ -48,7 +48,7 @@ import type {
 } from '../../orchestration/hitl/IHumanInteractionManager';
 import type { EmergentConfig, EmergentConfigOverrides, EmergentTool } from '../../cognition/emergent/types.js';
 import { DEFAULT_EMERGENT_CONFIG } from '../../cognition/emergent/types.js';
-import { DEFAULT_SELF_IMPROVEMENT_CONFIG, type SelfImprovementConfig } from '../../cognition/emergent/SelfImprovementConfig.js';
+import { resolveSelfImprovementConfig, type SelfImprovementConfig } from '../../cognition/emergent/SelfImprovementConfig.js';
 import { EmergentCapabilityEngine } from '../../cognition/emergent/EmergentCapabilityEngine.js';
 import { ComposableToolBuilder } from '../../cognition/emergent/ComposableToolBuilder.js';
 import { EmergentJudge } from '../../cognition/emergent/EmergentJudge.js';
@@ -286,28 +286,10 @@ export class ToolOrchestrator implements IToolOrchestrator {
     // Emergent Capability Engine (optional: only when emergentOptions.enabled is true)
     // -----------------------------------------------------------------------
     if (emergentOptions?.enabled) {
-      // The host's self-improvement settings are any part of the whole: each section is merged over its defaults.
+      // The host's self-improvement settings are any part of the whole: each field it leaves unset keeps its default.
       const { selfImprovement: givenSelfImprovement, ...givenEmergentConfig } = emergentOptions.config ?? {};
       const selfImprovementConfig: SelfImprovementConfig | undefined = givenSelfImprovement
-        ? {
-            enabled: givenSelfImprovement.enabled ?? DEFAULT_SELF_IMPROVEMENT_CONFIG.enabled,
-            personality: {
-              ...DEFAULT_SELF_IMPROVEMENT_CONFIG.personality,
-              ...(givenSelfImprovement.personality ?? {}),
-            },
-            skills: {
-              ...DEFAULT_SELF_IMPROVEMENT_CONFIG.skills,
-              ...(givenSelfImprovement.skills ?? {}),
-            },
-            workflows: {
-              ...DEFAULT_SELF_IMPROVEMENT_CONFIG.workflows,
-              ...(givenSelfImprovement.workflows ?? {}),
-            },
-            selfEval: {
-              ...DEFAULT_SELF_IMPROVEMENT_CONFIG.selfEval,
-              ...(givenSelfImprovement.selfEval ?? {}),
-            },
-          }
+        ? resolveSelfImprovementConfig(givenSelfImprovement)
         : undefined;
       const emergentConfig: EmergentConfig = {
         ...DEFAULT_EMERGENT_CONFIG,

@@ -242,3 +242,33 @@ export const DEFAULT_SELF_IMPROVEMENT_CONFIG: Readonly<SelfImprovementConfig> = 
     maxEvaluationsPerSession: 10,
   },
 } as const;
+
+/** A copy of `defaults` with each field `given` sets to a value other than `undefined` in its place. */
+function definedOver<T extends object>(defaults: Readonly<T>, given: Partial<T> | undefined): T {
+  const merged = { ...defaults } as T;
+  if (!given) return merged;
+  for (const key of Object.keys(given) as Array<keyof T>) {
+    const value = given[key];
+    if (value !== undefined) merged[key] = value as T[keyof T];
+  }
+  return merged;
+}
+
+/**
+ * The whole self-improvement configuration a host's overrides describe. Each section is merged over
+ * {@link DEFAULT_SELF_IMPROVEMENT_CONFIG}, and a field the host omits or sets to `undefined` keeps its default, so
+ * `{ skills: { requireApprovalForNewCategories: undefined } }` still asks for approval of a new skill category.
+ *
+ * @param overrides - Any part of the self-improvement settings.
+ * @returns The settings the self-improvement tools are built with.
+ */
+export function resolveSelfImprovementConfig(overrides: SelfImprovementOverrides): SelfImprovementConfig {
+  const defaults = DEFAULT_SELF_IMPROVEMENT_CONFIG;
+  return {
+    enabled: overrides.enabled ?? defaults.enabled,
+    personality: definedOver(defaults.personality, overrides.personality),
+    skills: definedOver(defaults.skills, overrides.skills),
+    workflows: definedOver(defaults.workflows, overrides.workflows),
+    selfEval: definedOver(defaults.selfEval, overrides.selfEval),
+  };
+}

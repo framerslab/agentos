@@ -25,7 +25,10 @@ export type EmergentConfigSwitch = (typeof EMERGENT_CONFIG_SWITCHES)[number];
 export interface EmergentToolingConfig {
   /** The runtime's flag: `true` turns emergent tooling on, `false` keeps it off, unset leaves it to `emergentConfig`. */
   emergent?: boolean | null;
-  /** The engine's settings. With `emergent` unset, a switch set to `true` here turns emergent tooling on. */
+  /**
+   * The engine's settings. With `emergent` unset, a switch set to `true` here turns emergent tooling on, unless
+   * `enabled` is `false`.
+   */
   emergentConfig?: EmergentConfigOverrides | null;
 }
 
