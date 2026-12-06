@@ -53,8 +53,46 @@ session.commitUserTurn();
 - **Capture.** The default backend reads the recorder one frame at a time and converts it to 16 kHz when the device runs at another rate. Frames are timed as Unix epoch milliseconds from the moment capture started, on the sample count. A read that fails while capture is on (the device lost) ends the capture and frees the device; the transport reports it as `error` and closes, so the session ends rather than listen to nothing.
 - **Playback.** The transport keeps the agent's audio in its own queue and writes it to the backend at most `leadMs` (200 by default) ahead of the speaker. While more than `maxQueuedMs` (10,000 by default) waits unwritten, `sendAudio()` waits for the speaker to take some. A write that fails drops the rest of the reply and makes the playout wait reject. It is also reported as `error`, which ends the session, as a lost microphone does, so the program opens another session. A barge-in's `cancel` drops the queue, lets a write already in flight land, then stops the speaker, so nothing of the cancelled reply plays after it; a chunk of the next reply waits for the stop. A `pause` stops writing, so at most `leadMs` more plays, and `resume` writes the rest. The session stays `speaking` until the queue is written and the backend has drained.
 - **The default speaker.** It writes into a ten-second buffer, writing again whatever the buffer could not take once it has room, and drains on a playout clock kept from the samples the speaker took and their rate. A block at another rate waits for the audio before it to play, then opens a speaker at its rate. Stopping it releases the device, which drops what it holds, and the next reply opens it again.
-- **Manual turns.** `startUserTurn()` opens a user turn: a reply that is speaking or still being prepared is interrupted, what was heard toward the turn is discarded, and the microphone's audio is admitted. `commitUserTurn()` submits the turn and `clearUserTurn()` discards it.
+- **Manual turns.** `startUserTurn()` opens a user turn: a reply that is speaking or still being prepared is interrupted, what was heard toward the turn is discarded, and the microphone's audio is admitted, with a wake word armed or not. `commitUserTurn()` submits the turn and `clearUserTurn()` discards it.
 - **Other messages.** The session's messages for its user (its state, transcripts) are emitted by the transport as `control` events for the program to show.
+
+Push-to-talk on the terminal drives those manual turns from a key:
+
+```ts
+import { pushToTalk } from '@framers/agentos/io/voice/node';
+
+const stop = pushToTalk(session, { key: ' ', mode: 'toggle' });
+// stop() restores standard input; the session's close calls it too.
+```
+
+- **Modes.** `pushToTalk(session, options)` puts standard input in raw mode. In `'toggle'` mode (the default) the first press of `key` (the space bar by default) opens a turn with `startUserTurn()` and the next commits it. In `'hold'` mode the press opens the turn, the keyboard's auto-repeat keeps it open, and the turn is committed once no repeat has come for `releaseMs` (600 by default), since a terminal sends nothing when a key is let go.
+- **Other keys.** Escape discards the open turn, or one let go and still waiting for a delayed commit. Several presses in one read each count. Ctrl+C restores the terminal and raises `SIGINT`, or calls `onInterrupt`.
+- **Late words.** `commitDelayMs` waits before committing, for a recognizer whose last words arrive after the key is let go.
+
+A wake word gates the microphone instead: pass a `WakeWordProvider` (for example the keyless openWakeWord pack's) as `wake`.
+
+```ts
+const session = await createVoiceSession({ agent, transport: { kind: 'device', wake: wakeWordProvider } });
+```
+
+- The session hears nothing until the provider detects its word: frames go to `detect()` one at a time, in order, and none reaches the recognizer. A frame that comes while earlier frames wait for the detector goes behind them, so the frames after the word reach the session in order. While about a second of frames waits for a slow detector, newer frames are dropped; when the word's own frame is among those still waiting, frames spoken just after the word can be dropped too, so a slow detector can cut the start of the request.
+- The detection opens a user turn (`startUserTurn()`), and the frames that follow reach the session. A word heard while the session is still starting opens the turn once it has started.
+- A turn opened by hand (`startUserTurn()`, or a push-to-talk key) is heard without the word, at the session's start or while the transport waits for it: the frames that follow reach the session at once, and the frames still waiting for the detector, heard before the turn opened, are dropped. `NodeAudioDeviceTransport.disarmWake()` opens the microphone this way.
+- Once a reply has ended on its own (played out, or ended with nothing to say), the transport waits for the word again, whether the microphone's audio is enabled or not. A reply the user cut leaves the microphone open for the user's turn: one the user's speech cut (a `barge_in` `cancel` with `cause: 'speech'`, including a paused reply cancelled once the user's words came in and a hard cut measured at 0 ms) or one a turn opened by hand cut. A reply cancelled with `cause: 'other'`, by a synthesis failure (also after an interruption that was ignored or resumed from) or by the host's `interrupt()`, is not the user's cut: the transport waits for the word again. `NodeAudioDeviceTransport.armWake()` re-arms it by hand.
+
+A program can also join a LiveKit room as the user, to talk to an agent running there (a LiveKit Agents job, or a session with `{ kind: 'livekit' }`):
+
+```ts
+import { connectLiveKitDevice, loadNodeAudioBackend } from '@framers/agentos/io/voice/node';
+
+const device = await connectLiveKitDevice({ url, token, backend: await loadNodeAudioBackend(), agentIdentity: 'agent' });
+// ...
+await device.close();
+```
+
+`connectLiveKitDevice` loads `@livekit/rtc-node` and connects with automatic subscription. It publishes the microphone as the participant's audio track at 16 kHz, captured frame by frame in order. It plays the agent's audio on the speaker one track at a time. A newer track replaces the one before once that one has left the speaker, and what it left queued there is dropped. The agent is `agentIdentity` when given, else a participant of rtc-node's agent kind.
+- **Failures.** `onError` hears of a speaker write that failed, of a lost microphone, and of a microphone frame the room's audio source refused. After a failed write that track stops and the agent's next track plays. A lost microphone or a refused frame closes the device; a frame refused because the device is already closing is not reported.
+- **Leaving.** `close()` ends the track reader, frees the devices, closes the published track and then its source, and leaves the room, and every caller waits for that one teardown. A microphone still starting is freed once its start has settled, so a backend whose release does not cancel a start leaves no microphone open. The room disconnecting (the server removed the participant, or the connection was lost) runs the same teardown. A refused connection, a refused publication, or a disconnect or lost microphone while the device joins does the same before the join rejects.
 
 ## Browser call client
 

@@ -1357,8 +1357,10 @@ export class VoicePipelineOrchestrator extends EventEmitter {
    * @param parts - The session's parts.
    * @param action - The `cancel` the transport is sent.
    * @param open - The interruption whose speech cuts the reply; none for typed text, which has no speech.
+   * @param cause - What cut the reply when no speech did (`barge_in`'s `cause`): `'text'` for the user's typed text,
+   *   `'other'` for a synthesis failure or `interrupt()`.
    */
-  private _cancelReply(parts: ReplyParts, action: BargeinAction, open?: Interruption): Promise<void> {
+  private _cancelReply(parts: ReplyParts, action: BargeinAction, open?: Interruption, cause: 'text' | 'other' = 'other'): Promise<void> {
     const ending = open ?? this.interruption;
     if (ending) this._closeInterruption(ending);
     // A reply waiting for its audio to play out waits no more: what is left of it is cut.
@@ -1368,7 +1370,7 @@ export class VoicePipelineOrchestrator extends EventEmitter {
     parts.agent.abort?.();
     const sent = this._watchSend(() => parts.transport.sendControl({ type: 'barge_in', action }));
     // A listener of barge_in may have stopped the session.
-    this._bargedIn(open, action);
+    this._bargedIn(open, action, cause);
     if (this.current === 'closed') return sent;
     // The cut reply joins the conversation as interrupted; which of its words were heard is not known here.
     if (this.text) this.events.emit('conversation_item_added', { item: { role: 'assistant', text: this.text, playedText: '', interrupted: true }, createdAt: Date.now() });
@@ -1426,13 +1428,15 @@ export class VoicePipelineOrchestrator extends EventEmitter {
    *
    * @param open - The interruption whose speech it was; none for typed text, whose `speechDurationMs` is 0.
    * @param action - What the speech or the text did to the reply.
+   * @param cause - What cut the reply when no speech did: the user's typed `'text'`, or `'other'`.
    */
-  private _bargedIn(open: Interruption | undefined, action: BargeinAction): void {
+  private _bargedIn(open: Interruption | undefined, action: BargeinAction, cause: 'text' | 'other' = 'other'): void {
     this.events.emit('barge_in', {
       speechDurationMs: open ? this._spokenMs(open) : 0,
       interruptedText: this.text,
       playedDurationMs: this.playedMs,
       action: action.type,
+      cause: open ? 'speech' : cause,
       createdAt: Date.now(),
     });
   }
@@ -2265,7 +2269,7 @@ export class VoicePipelineOrchestrator extends EventEmitter {
   private async _onClientText(text: string, parts: ReplyParts, lines: ClientLines): Promise<void> {
     for (;;) {
       if (this.protectedPrompt === this._currentReply) return;
-      if (this.current === 'speaking') this._cancelReply(parts, { type: 'cancel' });
+      if (this.current === 'speaking') this._cancelReply(parts, { type: 'cancel' }, undefined, 'text');
       else if (this.current === 'processing') {
         parts.agent.abort?.();
         this._replyEnded(parts.endpoint);
@@ -3504,7 +3508,7 @@ class CallPipelineRuntime extends EventEmitter implements VoicePipelineSession {
     cleared?.catch(() => {});
     if (cause === 'speech' || (cause === 'text' && this.replying)) {
       // Speech while the call processes a turn cuts no reply: the text of the last one, which played, is not reported.
-      this.events.emit('barge_in', { speechDurationMs, interruptedText: this.replying ? this.replyText : '', playedDurationMs: queue?.stats().playedMs ?? 0, action: 'cancel', createdAt: Date.now() });
+      this.events.emit('barge_in', { speechDurationMs, interruptedText: this.replying ? this.replyText : '', playedDurationMs: queue?.stats().playedMs ?? 0, action: 'cancel', cause, createdAt: Date.now() });
     }
     if (this.replying) {
       this.replying = false;
