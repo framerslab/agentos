@@ -3423,8 +3423,7 @@ export class Memory {
         if (this._replaysBeforeExport()) {
           // The file is written once the transaction its rows were read in has committed.
           const text = await this._afterReplay(() => exporter.exportToString(options));
-          const fs = await import('node:fs/promises');
-          await fs.writeFile(outputPath, text, 'utf8');
+          await exporter.writeExport(outputPath, text);
           return { refused: [] };
         }
         await exporter.export(outputPath, options);

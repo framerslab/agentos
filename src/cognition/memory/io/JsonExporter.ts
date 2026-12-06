@@ -191,6 +191,18 @@ export class JsonExporter {
   }
 
   /**
+   * Writes an export that {@link exportToString} built to a JSON file at `outputPath`: for a caller that reads the
+   * brain in a transaction of its own and writes the file once that transaction has committed.
+   *
+   * @param outputPath - Absolute path to write the JSON output.
+   * @param text - The export, as {@link exportToString} returned it.
+   */
+  async writeExport(outputPath: string, text: string): Promise<void> {
+    const fs = await import('node:fs/promises');
+    await fs.writeFile(outputPath, text, 'utf8');
+  }
+
+  /**
    * Export the full brain state as a JSON string without filesystem access.
    *
    * @param options - Optional export configuration (embeddings, conversations).
