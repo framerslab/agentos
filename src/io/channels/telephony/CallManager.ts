@@ -371,8 +371,14 @@ export class CallManager {
     if (inFlight) return inFlight.completion;
 
     const target: HangupTarget = { providerCallId: call.providerCallId, store: this.durableStores.get(callId), endState };
-    const completion = this.finishHangup(call, target);
+    // The attempt is registered before it starts: ending the call aborts its capabilities' signals synchronously, and
+    // a capability that hangs up from its abort listener joins this attempt instead of asking the carrier again.
+    let settle!: { resolve: () => void; reject: (error: unknown) => void };
+    const completion = new Promise<void>((resolve, reject) => {
+      settle = { resolve, reject };
+    });
     this.hangupsInFlight.set(callId, { target, completion });
+    this.finishHangup(call, target).then(settle.resolve, settle.reject);
     return completion;
   }
 
