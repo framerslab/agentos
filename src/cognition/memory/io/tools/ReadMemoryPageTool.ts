@@ -60,6 +60,11 @@ type ReadMemoryPageOutput = ReadMemoryPageContent | { pages: ReadMemoryPageListi
  */
 const CALLER_FILTERS = ['scope', 'scopeId', 'userId', 'turnUserId', 'subject'] as const;
 
+/** The start of the answer for a page the asker cannot read, the same whether it is missing or another subject's. */
+const NOT_FOUND_PREFIX = 'No memory page found with id';
+/** Tells a reader that guessed an id how to find the real ones, so its next call can recover. */
+const NOT_FOUND_HINT = 'Call read_memory_page with { "list": true } to see the pages you can read.';
+
 const INVALID_ARGS_ERROR =
   'read_memory_page takes { "id": "<page id>" } or { "list": true } and no scope or user argument.';
 
@@ -108,8 +113,9 @@ export class ReadMemoryPageTool implements ITool<ReadMemoryPageInput, ReadMemory
   readonly name = 'read_memory_page';
   readonly displayName = 'Read Memory Page';
   readonly description =
-    'Read a page from your long-term memory by id (e.g. "concepts/billing"), or pass { "list": true } to list the ' +
-    'pages you can read: the notes kept for the person you are talking with, and the shared pages.';
+    'Read a page from your long-term memory by id, or pass { "list": true } to list the pages you can read: the ' +
+    'notes kept for the person you are talking with, and the shared pages. Use only an id shown in your memory ' +
+    'notes or returned by the list; never guess one. When your memory notes already answer, answer from them.';
   readonly category = 'memory';
   readonly hasSideEffects = false;
   readonly inputSchema: JSONSchemaObject = {
@@ -117,7 +123,7 @@ export class ReadMemoryPageTool implements ITool<ReadMemoryPageInput, ReadMemory
     properties: {
       id: {
         type: 'string',
-        description: 'Page id, without the .md extension (e.g. "entities/johnny").',
+        description: 'Page id, without the .md extension, exactly as your memory notes or the list show it.',
       },
       list: {
         type: 'boolean',
@@ -153,7 +159,7 @@ export class ReadMemoryPageTool implements ITool<ReadMemoryPageInput, ReadMemory
         return { success: false, error: err.message, details: { code: err.code, problem: err.problem } };
       }
       if (!page) {
-        return { success: false, error: `No memory page found with id "${id}".` };
+        return { success: false, error: `${NOT_FOUND_PREFIX} "${id}". ${NOT_FOUND_HINT}` };
       }
       return {
         success: true,
