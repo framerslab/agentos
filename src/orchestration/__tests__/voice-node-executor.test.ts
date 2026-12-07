@@ -515,6 +515,31 @@ describe('VoiceNodeExecutor exit keywords and silence', () => {
     expect(manager.listenerCount('event')).toBe(0);
   });
 
+  it('ends a speak-only line interrupted when its abort signal fires while the line plays, cutting it without waiting', async () => {
+    const executor = new VoiceNodeExecutor(vi.fn());
+    const { session, transport } = startedSession();
+    // The line never finishes playing, and the cut never settles.
+    const say = vi.fn(() => new Promise<void>(() => {}));
+    const interrupt = vi.fn(() => new Promise<void>(() => {}));
+    Object.assign(session, { say, interrupt });
+    const controller = new AbortController();
+    const state = { scratch: { voiceSession: session, voiceTransport: transport, abortSignal: controller.signal } } as any;
+    const line = createVoiceNode({ mode: 'speak-only', speakText: 'Please hold.' }, { completed: 'next', interrupted: 'stopped' });
+
+    const run = executor.execute(line, state);
+    await vi.waitFor(() => expect(say).toHaveBeenCalledOnce());
+    controller.abort(new Error('Node voice-1 timeout'));
+    const result = await run;
+    expect(result.routeTarget).toBe('stopped');
+    expect(result.output).toMatchObject({ exitReason: 'interrupted' });
+    await vi.waitFor(() => expect(interrupt).toHaveBeenCalledOnce());
+
+    // A signal aborted before the node starts speaks nothing.
+    const silent = await executor.execute(line, state);
+    expect(silent.routeTarget).toBe('stopped');
+    expect(say).toHaveBeenCalledOnce();
+  });
+
   it('speaks a speak-only line as node output while the session speaks a reply, and reports a spoken prompt once', async () => {
     const events: any[] = [];
     const executor = new VoiceNodeExecutor((event) => events.push(event));
