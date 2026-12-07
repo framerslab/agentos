@@ -669,7 +669,7 @@ describe('turn capture under a call profile', () => {
     }
   });
 
-  it('fails the call when the fence of a reply a capture cuts fails', async () => {
+  it('fails the call when the fence of a reply a capture cuts fails, and the close still releases the call', async () => {
     // The cut's fence is refused; the close that follows fences again, and that one succeeds.
     const fenceInference = vi.fn<CallPipelineProfile['fenceInference']>()
       .mockRejectedValueOnce(new Error('fence refused'))
@@ -681,8 +681,10 @@ describe('turn capture under a call profile', () => {
     expect(fenceInference).not.toHaveBeenCalled();
     capture(f.session, vi.fn());
     await vi.waitFor(() => expect(f.profile.onFailure).toHaveBeenCalledWith('provider_failure'));
+    // The close completes: the failed cut, reported as the call's failure, does not fail it again.
     await f.runtime.stopSession();
     expect(fenceInference.mock.calls.length).toBeGreaterThanOrEqual(2);
+    expect(f.transport.close).toHaveBeenCalledWith(1000, 'session closed');
   });
 
   it("drops the language of a captured turn that never completed when the release moves the recognition on", async () => {

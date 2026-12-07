@@ -3919,7 +3919,9 @@ class CallPipelineRuntime extends EventEmitter implements VoicePipelineSession {
       await this.clearPlayback();
       this.stt?.close();
       await this.profile.fenceInference(old);
-      await this.transition;
+      // A cut whose fence or input reset failed has failed the call already (each caller of interrupt() reports its
+      // rejection), so the close waits for the cut to settle and goes on: the call's parts and transport are released.
+      await this.transition.catch(() => undefined);
       // A cut reply's agent stream that does not end holds the close at most abortGraceMs.
       await this.unwound(this.response);
       await this.transcriptWork;
