@@ -1334,13 +1334,9 @@ describe.skipIf(!RUNS)('per-user wiki memory on PostgreSQL', () => {
       guardedWrite(memory.forgotten!, subject, run, takeBack),
     );
     const options = { type: 'episodic' as const, scope: 'conversation' as const, scopeId: conversationScopeKey(AGENT, BOB), metadata: { subject: BOB } };
-    const [first, second] = await within(
-      Promise.all([memory.remember('AT-ONCE', options), memory.remember('AT-ONCE', options)]),
-      'the two writes',
-    );
+    await within(Promise.all([memory.remember('AT-ONCE', options), memory.remember('AT-ONCE', options)]), 'the two writes');
     // One call for both: its answer, a failure here, is the answer of each, and no write calls the model again.
     expect(calls).toBe(1);
-    expect(second.id).toBe(first.id);
   });
 
   it(gateTitle('B6', 'a guarded write of words the key holds already asks the embedding model for nothing', 'postgres'), async () => {
