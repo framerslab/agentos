@@ -367,45 +367,77 @@ export class VoiceNodeExecutor {
     // scratch by `VoiceTransportAdapter.init()`.
     if (voiceConfig.mode === 'speak-only') {
       const adapter = (state as any)?.scratch?.voiceAdapter as
-        | { deliverNodeOutput?: (nodeId: string, out: string) => Promise<void>; speakPrompt?: (text: string) => Promise<void> }
+        | {
+            deliverNodeOutput?: (nodeId: string, out: string) => Promise<void>;
+            speakPrompt?: (text: string) => Promise<void>;
+            interruptOutput?: () => Promise<void>;
+          }
         | undefined;
       const speaker = startedSession as GatherSession | undefined;
-      if (voiceConfig.speakText) {
+      // The node's abort signal (a timeout, a cancel) ends it `interrupted`: one aborted before it starts speaks nothing,
+      // and one that fires while the line plays cuts the line and ends the node without waiting for the cut.
+      const parentSignal = (state as any)?.scratch?.abortSignal as AbortSignal | undefined;
+      let interrupted = parentSignal?.aborted === true;
+      if (voiceConfig.speakText && !interrupted) {
         const text = voiceConfig.speakText;
         // A prompt starts only on a session that listens; one busy with a reply gets the line as node output through
         // the adapter, which adds it to the speech under way, when the adapter delivers node output.
         const sessionState = (speaker as { state?: unknown } | undefined)?.state;
         const ready = sessionState === undefined || sessionState === 'listening';
         const asOutput = !ready && typeof adapter?.deliverNodeOutput === 'function';
-        try {
-          // The line is spoken as a prompt, which plays while the session listens: the session's own say(), then the
-          // adapter's orchestrator; an adapter that only delivers node output gets it as before. Node output reports
-          // its own outbound `voice_audio`; a prompt reports it once spoken.
-          let spoken = false;
-          if (asOutput) await adapter!.deliverNodeOutput!(node.id, text);
-          else if (typeof speaker?.say === 'function') {
-            await speaker.say(text);
-            spoken = true;
-          } else if (adapter?.speakPrompt) {
-            await adapter.speakPrompt(text);
-            spoken = true;
-          } else if (adapter?.deliverNodeOutput) await adapter.deliverNodeOutput(node.id, text);
-          if (spoken) this.eventSink({ type: 'voice_audio', nodeId: node.id, direction: 'outbound', format: 'tts', durationMs: 0 });
-        } catch {
-          // Best-effort: a TTS delivery failure must not strand the graph.
+        const speaking = (async () => {
+          try {
+            // The line is spoken as a prompt, which plays while the session listens: the session's own say(), then the
+            // adapter's orchestrator; an adapter that only delivers node output gets it as before. Node output reports
+            // its own outbound `voice_audio`; a prompt reports it once spoken.
+            let spoken = false;
+            if (asOutput) await adapter!.deliverNodeOutput!(node.id, text);
+            else if (typeof speaker?.say === 'function') {
+              await speaker.say(text);
+              spoken = true;
+            } else if (adapter?.speakPrompt) {
+              await adapter.speakPrompt(text);
+              spoken = true;
+            } else if (adapter?.deliverNodeOutput) await adapter.deliverNodeOutput(node.id, text);
+            if (spoken && !parentSignal?.aborted) this.eventSink({ type: 'voice_audio', nodeId: node.id, direction: 'outbound', format: 'tts', durationMs: 0 });
+          } catch {
+            // Best-effort: a TTS delivery failure must not strand the graph.
+          }
+        })();
+        if (parentSignal) {
+          let onAbort!: () => void;
+          const aborted = new Promise<void>((resolve) => {
+            onAbort = resolve;
+            parentSignal.addEventListener('abort', onAbort, { once: true });
+          });
+          try {
+            await Promise.race([speaking, aborted]);
+          } finally {
+            parentSignal.removeEventListener('abort', onAbort);
+          }
+          if (parentSignal.aborted) {
+            interrupted = true;
+            // The line still playing is cut; a cut that stalls holds nothing up.
+            void Promise.resolve()
+              .then(() => (typeof speaker?.interrupt === 'function' ? speaker.interrupt() : adapter?.interruptOutput?.()))
+              .catch(() => undefined);
+          }
+        } else {
+          await speaking;
         }
       }
       const speakEdges = (node as any).edges ?? {};
+      const speakExit = interrupted ? 'interrupted' : 'completed';
       this.eventSink({
         type: 'voice_session',
         nodeId: node.id,
         action: 'ended',
-        exitReason: 'completed',
+        exitReason: speakExit,
       });
       return {
         success: true,
-        output: { transcript: [], turns: 0, exitReason: 'completed' },
-        routeTarget: typeof speakEdges === 'object' ? speakEdges['completed'] : undefined,
+        output: { transcript: [], turns: 0, exitReason: speakExit },
+        routeTarget: typeof speakEdges === 'object' ? speakEdges[speakExit] : undefined,
       };
     }
 
