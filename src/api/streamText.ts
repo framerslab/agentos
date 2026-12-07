@@ -549,6 +549,11 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
   let shimRanTool = false;
 
   async function* runStream(): AsyncGenerator<StreamPart> {
+    // A session's history, read once its turn check has run: before planning, a prompt-mode tool round or any model call.
+    if (opts.__historyAtStart) {
+      const history = await opts.__historyAtStart();
+      opts = { ...opts, messages: [...history, ...(opts.messages ?? [])], __historyAtStart: undefined };
+    }
     // A tool's error text as the call's mask leaves it (an agency seat's), one
     // redacted string for the call record, the tool-result part and the tool
     // turn. Declared first so the prompt shim and the native loop both see it.

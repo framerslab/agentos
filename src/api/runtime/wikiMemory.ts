@@ -1492,8 +1492,9 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
       return result;
     },
   };
-  // On the default runtime a session turn's model calls ask the session's check first: a session of a person another
-  // process forgot is emptied before any of its earlier turns is sent. The GMI runtime asks it through the session.
+  // On the legacy runtime a session asks the session's check before it reads its history (agent.ts): a session of a
+  // person another process forgot is emptied before any model call of the turn. The GMI runtime asks it through the
+  // session's lock (registerSessionTurnCheck).
   if (runtime !== 'gmi') {
     (provider as TurnCheckedMemoryProvider)[MEMORY_TURN_CHECK] = async (context) => {
       if (context.call !== 'session') return 'keep';
@@ -1965,7 +1966,7 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
      *
      * - forgotten, in another process or this one, and the session still holds what it held before the deletion: the
      *   session's history goes before the turn (`'drop'`), and from then on the session counts as one a deletion
-     *   emptied, so its later turns keep their history. On the default runtime the session is cleared here; on the GMI
+     *   emptied, so its later turns keep their history. On the legacy runtime the session is cleared here; on the GMI
      *   runtime the session empties its messages and its GMI's hold of the person ({@link registerSessionTurnCheck}).
      * - unknown (a tombstone key this process was not given, or a ledger read that failed): nothing is cleared, and no
      *   memory write of the session is made until a later turn's check finds the subject clear. The ledger is read
