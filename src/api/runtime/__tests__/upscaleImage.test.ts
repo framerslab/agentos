@@ -76,7 +76,7 @@ describe('upscaleImage', () => {
 
     await expect(
       upscaleImage({
-        model: 'openai:gpt-image-1',
+        model: 'openai:gpt-image-2.6-sunburst',
         image: TINY_PNG,
         scale: 2,
         apiKey: 'test-key',

@@ -7,6 +7,8 @@ import { ensureMemoryDir } from '../../../substrate/memory/wiki/index.js';
 import { Memory } from '../facade/Memory.js';
 import type { Brain } from '../../retrieval/store/Brain.js';
 import { conversationScopeKey } from '../../retrieval/store/conversationScopeKey.js';
+import pino from 'pino';
+import { resetLoggerFactory, setLogger } from '../../../../core/logging/loggerFactory.js';
 
 let dir: string;
 let memoryDir: string;
@@ -76,23 +78,57 @@ describe('attachMemoryWiki', () => {
       const agentId = 'a1';
       const subject = conversationScopeKey(agentId, { kind: 'user', id: 'ana' });
       const { storeFor } = await attachMemoryWiki({ memory, memoryDir, agentId, llm: async () => 'merged body', chunk: (t) => [{ text: t }] });
-      await memory.remember('Johnny likes green tea', { type: 'episodic', scope: 'conversation', scopeId: subject });
+      // The page's day is the trace's stored UTC day, so it is named from the time the trace is stored with.
+      const storedAt = Date.now();
+      await memory.remember('Johnny likes green tea', { type: 'episodic', scope: 'conversation', scopeId: subject, createdAt: storedAt });
 
+      const day = 'log/' + new Date(storedAt).toISOString().slice(0, 10);
       const before = Date.now();
       await memory.compileWiki();
       const after = Date.now();
 
       // The page is the subject's own: a row of the store, read through the store of the subject's scope.
-      const page = await storeFor(subject).readPage('concepts/notes');
+      const page = await storeFor(subject).readPage(day);
       expect(page?.body.trim()).toBe('merged body');
       expect(fs.existsSync(path.join(memoryDir, 'concepts', 'notes.md'))).toBe(false);
-      const row = await memory.readPageRow(subject, 'concepts/notes');
+      const row = await memory.readPageRow(subject, day);
       const updated = /^updated: ['"]?([^'"\n]+)['"]?$/m.exec(row!.content)?.[1];
       expect(updated).toBeDefined();
       const at = Date.parse(updated!);
       expect(at).toBeGreaterThanOrEqual(before);
       expect(at).toBeLessThanOrEqual(after);
     } finally {
+      await memory.close();
+    }
+  });
+
+  it("gives a turn the operator's catalog alone when a subject's listing fails, and says so once", async () => {
+    const logged: Array<Record<string, unknown>> = [];
+    setLogger(pino({ level: 'debug', base: undefined }, { write(line: string) { logged.push(JSON.parse(line)); } }));
+    const memory = await Memory.createSqlite(path.join(dir, 'memory.sqlite'), { graph: false, selfImprove: false, decay: false });
+    try {
+      fs.mkdirSync(path.join(memoryDir, 'notes'), { recursive: true });
+      fs.writeFileSync(path.join(memoryDir, 'notes', 'hours.md'), '---\nsummary: Opening hours\n---\nOpen nine to five.\n');
+      const { catalogFor } = await attachMemoryWiki({
+        memory,
+        memoryDir,
+        agentId: 'a1',
+        llm: async () => 'merged body',
+        chunk: (t) => [{ text: t }],
+        legacyOwnerKey: async () => {
+          throw new Error('the attribution cannot be read');
+        },
+      });
+
+      expect(await catalogFor({ kind: 'user', id: 'ana' })).toEqual({
+        operator: [{ id: 'notes/hours', summary: 'Opening hours' }],
+        own: [],
+      });
+      const skipped = logged.filter((line) => line.event === 'memory.wiki_step_skipped');
+      expect(skipped).toEqual([expect.objectContaining({ step: 'catalog' })]);
+      expect(JSON.stringify(skipped)).not.toContain('attribution');
+    } finally {
+      resetLoggerFactory();
       await memory.close();
     }
   });

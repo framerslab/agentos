@@ -185,6 +185,64 @@ describe('LiteLLMProvider', () => {
       vi.unstubAllGlobals();
     });
 
+    it('sends one key of a comma-separated apiKey at a time, and lists with the first key the proxy answers', async () => {
+      const mockFetch = vi.fn(async (_url: string, init: { headers: Record<string, string> }) =>
+        init.headers.Authorization === 'Bearer sk-second'
+          ? { ok: true, json: async () => ({ data: [{ id: 'gpt-4o-mini' }] }) }
+          : { ok: false, json: async () => ({}) },
+      );
+      vi.stubGlobal('fetch', mockFetch);
+
+      await provider.initialize({ apiKey: 'sk-first, sk-second,sk-third' });
+      const models = await provider.listAvailableModels();
+
+      expect(models.map((m) => m.modelId)).toEqual(['gpt-4o-mini']);
+      expect(mockFetch.mock.calls.map(([, init]) => init.headers.Authorization)).toEqual(['Bearer sk-first', 'Bearer sk-second']);
+
+      vi.unstubAllGlobals();
+    });
+
+    it('tries the next key when a proxy answers 200 with a catalog that is not a list, and returns an empty list when none is', async () => {
+      const mockFetch = vi.fn(async (_url: string, init: { headers: Record<string, string> }) =>
+        init.headers.Authorization === 'Bearer sk-second'
+          ? { ok: true, json: async () => ({ data: [{ id: 'gpt-4o-mini' }] }) }
+          : { ok: true, json: async () => ({ data: {} }) },
+      );
+      vi.stubGlobal('fetch', mockFetch);
+
+      await provider.initialize({ apiKey: 'sk-first,sk-second' });
+      expect((await provider.listAvailableModels()).map((m) => m.modelId)).toEqual(['gpt-4o-mini']);
+
+      // A 200 with no catalog at all, or a null one, is no answer either.
+      for (const body of [{}, { data: null }]) {
+        mockFetch.mockImplementationOnce(async () => ({ ok: true, json: async () => body }) as never);
+        expect((await provider.listAvailableModels()).map((m) => m.modelId)).toEqual(['gpt-4o-mini']);
+      }
+
+      await provider.initialize({ apiKey: 'sk-first' });
+      await expect(provider.listAvailableModels()).resolves.toEqual([]);
+      await expect(provider.getModelInfo('gpt-4o-mini')).resolves.toBeUndefined();
+
+      vi.unstubAllGlobals();
+    });
+
+    it('moves on to the next key when the first key\'s answer stalls past the request timeout', async () => {
+      const mockFetch = vi.fn((_url: string, init: { headers: Record<string, string>; signal?: AbortSignal }) =>
+        init.headers.Authorization === 'Bearer sk-stalled'
+          ? new Promise((_resolve, reject) => init.signal?.addEventListener('abort', () => reject(init.signal?.reason)))
+          : Promise.resolve({ ok: true, json: async () => ({ data: [{ id: 'gpt-4o-mini' }] }) }),
+      );
+      vi.stubGlobal('fetch', mockFetch);
+
+      await provider.initialize({ apiKey: 'sk-stalled,sk-live', requestTimeout: 50 });
+      const models = await provider.listAvailableModels();
+
+      expect(models.map((m) => m.modelId)).toEqual(['gpt-4o-mini']);
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+
+      vi.unstubAllGlobals();
+    });
+
     it('returns empty array on fetch error', async () => {
       const mockFetch = vi.fn().mockResolvedValue({ ok: false });
       vi.stubGlobal('fetch', mockFetch);

@@ -208,7 +208,14 @@ export type {
 } from './cognition/memory/io/tools/ReadMemoryPageTool.js';
 // The forgotten-user ledger: who a store was told to forget, kept as hashes, with a copy outside the store
 export { ForgottenLedger, ForgottenLedgerError, openForgottenCopy, guardMemoryProvider } from './cognition/memory/suppression/index.js';
-export type { ForgottenLedgerOptions, SuppressionSubject, TombstoneKey } from './cognition/memory/suppression/index.js';
+export type {
+  BorrowedForgottenCopy,
+  ForgottenCopyInput,
+  ForgottenLedgerOptions,
+  OwnedForgottenCopy,
+  SuppressionSubject,
+  TombstoneKey,
+} from './cognition/memory/suppression/index.js';
 // One person's memory deleted for good, with a report of every store reached and not reached
 export { forgetUserMemory, reapplyTombstones } from './cognition/memory/io/forgetUserMemory.js';
 export { sweepRetention } from './cognition/memory/io/retentionSweep.js';
@@ -290,7 +297,8 @@ export {
   buildFallbackChain,
   buildPolicyAwareFallbackChain,
 } from './api/generateText.js';
-export { GuardrailStopError } from './api/errors.js';
+export { AgentOptionUnsupportedError, GuardrailStopError } from './api/errors.js';
+export type { AgentRuntimeName } from './api/errors.js';
 export { CONTEXT_WINDOW_EXCEEDED_CODE } from './core/llm/providers/errors/errorCodes.js';
 export { ContextWindowExceededError } from './core/llm/providers/errors/ContextWindowExceededError.js';
 export { checkContextFit, type ContextFit, type ContextFitRequest } from './api/runtime/contextWindowFit.js';
@@ -333,6 +341,8 @@ export { GatewayProviderManager } from './api/runtime/gatewayProviderManager.js'
 export { agent } from './api/agent.js';
 export { souledAgent } from './api/souledAgent.js';
 export type { SouledAgentOptions, SouledAgent, MemoryPolicy, MemoryRetention } from './api/souledAgent.js';
+export { WikiMemoryError } from './api/runtime/wikiMemoryError.js';
+export type { WikiMemoryErrorCode } from './api/runtime/wikiMemoryError.js';
 export type { MemoryRecipient } from './api/runtime/memoryRecipients.js';
 export type { MemoryShownItem, MemoryWriteEntry, MemoryWriteRecord } from './api/runtime/memoryWriteRecord.js';
 export type {
@@ -613,6 +623,8 @@ export type { TaskType, ModelOption } from './api/model.js';
 export { adaptTools, adaptToolsToMap, mergeAdaptableTools } from './api/runtime/toolAdapter.js';
 export type { AdaptableToolInput, ToolDefinitionMap } from './api/runtime/toolAdapter.js';
 export {
+  SqlUsageLedger,
+  importUsageLedgerJsonl,
   getDefaultAgentOSUsageLedgerPath,
   resolveAgentOSUsageLedgerPath,
   readRecordedAgentOSUsageEvents,

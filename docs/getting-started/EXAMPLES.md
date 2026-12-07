@@ -940,18 +940,21 @@ for await (const chunk of agentos.processRequest({
 }
 ```
 
-Compose-mode `forge_tool` requests work as soon as `emergent` is on; code-forged tools stay off until `emergentConfig.allowSandboxTools` is set ([Emergent Capabilities](/features/emergent-capabilities)).
+Compose-mode `forge_tool` requests work as soon as emergent tooling is on; code-forged tools stay off until `emergentConfig.allowSandboxTools` is set, which also turns emergent tooling on when `emergent` is unset and `emergentConfig.enabled` is not `false` ([Emergent Capabilities](/features/emergent-capabilities)).
 
 ---
 
 ## Runnable Example Files
 
-The `examples/` directory of the repository contains standalone `.mjs` files. They import the built package, from `../dist` or by its name through the package's `exports` map, so build once and run them with Node:
+The `examples/` directory of the repository holds standalone `.mjs` scripts. They import the package's build, from `../dist` or by the package's name through its `exports` map, which points into `dist/`. Run one from a clone with Node.js 22.13 or later and pnpm 10 ([development setup](https://github.com/framerslab/agentos/blob/master/CONTRIBUTING.md#development-setup)):
 
 ```bash
-pnpm install && pnpm run build
-node examples/<file>.mjs
+git clone https://github.com/framerslab/agentos.git && cd agentos
+pnpm install                       # installs, and builds dist/ through the prepare script
+OPENAI_API_KEY="sk-..." pnpm example agency-graph
 ```
+
+`pnpm example <file>` takes the file's name without `.mjs`, builds the package first when `dist/` is missing, and runs the script with Node; `pnpm example` alone lists the scripts. After a change under `src/`, run `pnpm run build` again. Each script's header names its command and what it needs. A script that calls a model and finds no key for its provider stops before its first call and prints the variable to set (`No API key for openai. Set OPENAI_API_KEY or pass apiKey.`). `node examples/<file>.mjs` runs a script the same way once `dist/` is built.
 
 | File | Description | Key APIs |
 |------|-------------|----------|
@@ -984,6 +987,28 @@ node examples/<file>.mjs
 | [`transcript-files.mjs`](../../examples/transcript-files.mjs) | One call written as SubRip, WebVTT, Otter's text, Fireflies's JSON and plain lines, each named by its bytes and read into the same turns with the speakers apart, its passages searched on the device, an archive's entries planned and two copies of one text found by their hash, or the transcript files named on the command line; no API key | [`readTranscript`](https://github.com/framerslab/agentos/blob/master/src/cognition/library/transcripts/index.ts), `transcriptFormatOf`, `readWordTranscript`, [`planEntries`](https://github.com/framerslab/agentos/blob/master/src/cognition/library/planEntries.ts), `sha256Hex`, `chunkTurns`, `LexicalIndex` |
 
 ---
+
+### Mars Genesis
+
+[`examples/mars-genesis`](../../examples/mars-genesis) runs a 50-year Mars colony simulation under two commanders, as TypeScript scripts that `pnpm example` runs with tsx. Each needs `OPENAI_API_KEY`:
+
+```bash
+OPENAI_API_KEY="sk-..." pnpm example mars-genesis/mars-genesis-visionary 3
+OPENAI_API_KEY="sk-..." pnpm example mars-genesis/mars-genesis-engineer 3
+```
+
+Its [README](../../examples/mars-genesis/README.md) describes a run and its options.
+
+### Integration samples
+
+The files in [`examples/voice-platform`](../../examples/voice-platform) are integration samples, not scripts: each exports a `run(options)` function for a host to call with its own connector, endpoint lookup, registered endpoint and credentials, and has nothing to run on its own (`pnpm example` names one as a sample and exits). Their imports are package subpaths that resolve to `dist/` through the `exports` map, so a host in a clone builds first. In CI, `src/io/voice-platform/__tests__/own-endpoint-examples.test.ts` calls each `run(options)` with fixtures. [Voice platform](../features/VOICE_PLATFORM.md) describes the host's part.
+
+| File | What a host passes to `run(options)` |
+|------|-------------|
+| [`own-endpoint-local.ts`](../../examples/voice-platform/own-endpoint-local.ts) | A voice scope under the local policy; an endpoint registered for that scope as local, which may be a loopback or private address; the attempt limits; the text and the prompt; and the resolver's `lookup`, `connector`, `countInput` and `fence` |
+| [`own-endpoint-hosted.ts`](../../examples/voice-platform/own-endpoint-hosted.ts) | A voice scope under the hosted policy; an endpoint registered for that scope with a credential reference; the attempt limits; the text and the prompt; a credit store and its hold id; the sealing keys and the store of sealed credentials; and the same resolver functions |
+
+[`scripts/examples-run-from-clone.test.mjs`](https://github.com/framerslab/agentos/blob/master/scripts/examples-run-from-clone.test.mjs) checks this page against the README in CI, after the build: every example the README links is a script `pnpm example` runs or a sample listed here; each script's header names its command and what it needs; every package import of each linked file resolves to a built file; each script whose header names an API key, run with no provider key, exits with code 2 and names the variable; and each script that needs no key and no network runs and exits 0.
 
 ## Related Guides
 

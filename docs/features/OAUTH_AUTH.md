@@ -99,7 +99,21 @@ interface OpenAIOAuthFlowOptions {
 }
 ```
 
+## SQL token storage
+
+`createSqlTokenStore(adapter, { namespace, keys, table })` stores refreshable OAuth grants in a SQLite or Postgres table whose values are sealed. Supply a stable namespace for the account and the active sealing key, plus any read keys needed to open earlier grants. The optional table defaults to `agentos_oauth_tokens`.
+
+`load(providerId)` returns `null` when the namespace has no grant for the provider or the grant has been cleared.
+
+The store keeps a grant's refresh token and metadata, never its access token, so a loaded grant has `accessToken: ''` and `expiresAt: 0`. `OpenAIOAuthFlow` and the browser flows keep the access token they obtained in memory and return it from `getAccessToken()` until it expires, while the stored grant's refresh token and metadata still match it. A different grant in the store, or none, makes the flow drop the token it holds. A grant without a refresh token never matches, because two such logins cannot be told apart.
+
+Give the returned store to the flow as `tokenStore`. To move grants from a file store, call `importFileTokens(directory, store)` before starting the flow on the destination. It verifies each copied grant, keeps the source files, and skips providers that already have a destination entry.
+
+When provider IDs contain characters that the file store replaces with underscores, pass their original IDs in `importFileTokens(directory, store, { providerIds })`. The import copies only those providers and uses the original IDs as SQL keys. It refuses a list with two distinct IDs for the same file before copying any grant.
+
 ## FileTokenStore
+
+The file-backed store is deprecated. OAuth flows accept a SQL token store through their `tokenStore` option.
 
 Stores tokens as JSON files at `~/.wunderland/auth/{providerId}.json` with `0o600` permissions.
 
@@ -237,7 +251,7 @@ The [`FileTokenStore`](https://github.com/framerslab/agentos/blob/master/src/cor
 | Provider | OAuth Status | CLI Provider Alternative |
 |----------|-------------|------------------------|
 | OpenAI | **Supported**: the Codex CLI's browser PKCE flow with public client ID `app_EMoamEEZ73f0CkXaXp7hrann`. OpenAI maintainers have [confirmed](https://github.com/openai/codex/discussions/8338) permissive terms for third-party usage. | N/A (OAuth works directly) |
-| Anthropic | Not available — no consumer OAuth API | **`claude-code-cli`** — use Claude Code CLI with Max subscription. Anthropic [explicitly supports](https://code.claude.com/docs/en/headless) programmatic `claude -p` calls. See [CLI Providers](../getting-started/CLI_PROVIDERS.md). |
+| Anthropic | Not available — no consumer OAuth API | **`claude-code-cli`** — runs Claude Code CLI in [bare mode](https://code.claude.com/docs/en/headless#start-faster-with-bare-mode), which does not use the subscription login and authenticates with `ANTHROPIC_API_KEY`, an `apiKeyHelper` or cloud provider credentials. See [CLI Providers](../getting-started/CLI_PROVIDERS.md). |
 | Google Gemini | Not available — API keys only | **`gemini-cli`** — use Gemini CLI with Google account. **WARNING**: Google's ToS may prohibit third-party CLI invocation with OAuth auth. Use at your own risk. See [CLI Providers](../getting-started/CLI_PROVIDERS.md). |
 
 ### Authentication Strategy by Use Case
@@ -245,7 +259,7 @@ The [`FileTokenStore`](https://github.com/framerslab/agentos/blob/master/src/cor
 | Use Case | Recommended Auth | Provider |
 |----------|-----------------|----------|
 | Production deployment | API key (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`) | `anthropic`, `openai` |
-| Personal development (Claude) | Claude Code CLI login | `claude-code-cli` |
+| Personal development (Claude) | API key (`ANTHROPIC_API_KEY`) through Claude Code in bare mode | `claude-code-cli` |
 | Personal development (Gemini) | API key from AI Studio (free) | `gemini` |
 | ChatGPT subscription users | OpenAI OAuth (Codex flow) | `openai` with OAuth |
 | Multi-provider fallback | OpenRouter API key | `openrouter` |

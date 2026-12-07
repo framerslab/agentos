@@ -6,16 +6,22 @@
  * setting `AGENTOS_USAGE_LEDGER_PATH` / `WUNDERLAND_USAGE_LEDGER_PATH`. When disabled, helper APIs keep their
  * current behavior and do not write to disk.
  */
+import type { StorageAdapter } from '@framers/sql-storage-adapter';
+import { randomUUID } from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
 
+import { sha256Hex } from '../../core/utils/sha256.js';
+import { retryLostCreate } from '../../cognition/memory/retrieval/store/migrations/lost-create.js';
 import { UsageLedger } from '../../core/utils/usage/UsageLedger.js';
 
 export interface AgentOSUsageLedgerOptions {
-  /** Enable persistence using the shared default path under `~/.framers/usage-ledger.jsonl`. */
+  /** Shared SQL usage ledger. */
+  ledger?: SqlUsageLedger;
+  /** @deprecated Pass a SQL ledger. Enables the default file ledger when selected. */
   enabled?: boolean;
-  /** Explicit path to the append-only JSONL ledger file. */
+  /** @deprecated Pass a SQL ledger to keep usage events. */
   path?: string;
   /** Session identifier used to group related helper calls. Defaults to `"global"`. */
   sessionId?: string;
@@ -65,7 +71,126 @@ export interface AgentOSUsageRecordInput {
 }
 
 // eslint-disable-next-line @typescript-eslint/no-empty-object-type
-interface ReadAgentOSUsageOptions extends Pick<AgentOSUsageLedgerOptions, 'enabled' | 'path' | 'sessionId' | 'personaId'> {}
+interface ReadAgentOSUsageOptions extends Pick<AgentOSUsageLedgerOptions, 'enabled' | 'path' | 'sessionId' | 'personaId' | 'ledger'> {}
+
+type UsageScope = Pick<AgentOSUsageLedgerOptions, 'sessionId' | 'personaId'>;
+
+/** Append-only usage events on a caller's shared SQLite or Postgres adapter. */
+export class SqlUsageLedger {
+  private opening?: Promise<void>;
+
+  constructor(private readonly adapter: StorageAdapter) {}
+
+  private async open(): Promise<void> {
+    this.opening ??= retryLostCreate(() => this.adapter.exec(`
+      CREATE TABLE IF NOT EXISTS agentos_usage_events (
+        id TEXT PRIMARY KEY,
+        recorded_at TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        persona_id TEXT,
+        event_json TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_agentos_usage_recorded ON agentos_usage_events (recorded_at, id);
+      CREATE INDEX IF NOT EXISTS idx_agentos_usage_session ON agentos_usage_events (session_id, recorded_at, id);
+      CREATE INDEX IF NOT EXISTS idx_agentos_usage_persona ON agentos_usage_events (persona_id, recorded_at, id);
+    `)).catch((error: unknown) => {
+      this.opening = undefined;
+      throw error;
+    });
+    await this.opening;
+  }
+
+  /** Stores one event. A caller-supplied id makes retries idempotent. */
+  async append(event: AgentOSUsageEvent, id: string = randomUUID()): Promise<boolean> {
+    await this.open();
+    const result = await this.adapter.run(
+      `INSERT INTO agentos_usage_events (id, recorded_at, session_id, persona_id, event_json)
+       VALUES (?, ?, ?, ?, ?) ON CONFLICT (id) DO NOTHING`,
+      [id, event.recordedAt, event.sessionId, event.personaId ?? null, JSON.stringify(event)],
+    );
+    return result.changes > 0;
+  }
+
+  /** Reads usage history in timestamp order, optionally scoped to a session or persona. */
+  async readAll(scope: UsageScope = {}): Promise<AgentOSUsageEvent[]> {
+    await this.open();
+    const predicates: string[] = [];
+    const params: string[] = [];
+    if (scope.sessionId) {
+      predicates.push('session_id = ?');
+      params.push(scope.sessionId);
+    }
+    if (scope.personaId) {
+      predicates.push('persona_id = ?');
+      params.push(scope.personaId);
+    }
+    const where = predicates.length ? ` WHERE ${predicates.join(' AND ')}` : '';
+    const rows = await this.adapter.all<{ event_json: string }>(
+      `SELECT event_json FROM agentos_usage_events${where} ORDER BY recorded_at, id`, params,
+    );
+    // A row that does not decode as a usage event is skipped, as the JSONL ledger skips an unreadable line.
+    return rows.flatMap((row) => readUsageEvent(row.event_json) ?? []);
+  }
+
+  /** Removes the events in this ledger. */
+  async clear(): Promise<void> {
+    await this.open();
+    await this.adapter.run('DELETE FROM agentos_usage_events');
+  }
+}
+
+/** The optional fields of a usage event that hold text: present, each is a string. */
+const OPTIONAL_TEXT_FIELDS = ['personaId', 'providerId', 'modelId', 'userId', 'tenantId', 'source'] as const;
+
+/**
+ * Decodes one stored usage event: its session and time as strings, its token counts and any cost as finite numbers,
+ * and each optional text field absent or a string. Anything else is not a usage event and answers undefined.
+ */
+function readUsageEvent(line: string): AgentOSUsageEvent | undefined {
+  try {
+    const event = JSON.parse(line) as AgentOSUsageEvent | null;
+    if (!event || typeof event !== 'object' || typeof event.sessionId !== 'string' || typeof event.recordedAt !== 'string') return undefined;
+    if (OPTIONAL_TEXT_FIELDS.some((field) => event[field] !== undefined && typeof event[field] !== 'string')) return undefined;
+    if (![event.promptTokens, event.completionTokens, event.totalTokens].every(Number.isFinite)) return undefined;
+    if (event.costUSD !== undefined && !Number.isFinite(event.costUSD)) return undefined;
+    return event;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Copies a JSONL ledger into SQL. Repeating the import skips rows already copied from the same file. */
+export async function importUsageLedgerJsonl(
+  file: string,
+  ledger: SqlUsageLedger,
+): Promise<{ imported: number; skipped: number }> {
+  const source = await fs.realpath(file);
+  const handle = await fs.open(source, 'r');
+  const lines = handle.readLines({ encoding: 'utf8', autoClose: false });
+  const result = { imported: 0, skipped: 0 };
+  try {
+    let lineNumber = 0;
+    for await (const raw of lines) {
+      lineNumber++;
+      const line = raw.trim();
+      if (!line) continue;
+      const event = readUsageEvent(line);
+      if (!event) {
+        result.skipped++;
+        continue;
+      }
+      // The source is append-only. File identity and physical line position preserve repeated identical events
+      // while preventing a retry or an edit of an already imported line from counting that position twice.
+      const id = sha256Hex(JSON.stringify([source, lineNumber]));
+      if (await ledger.append(event, id)) result.imported++;
+      else result.skipped++;
+    }
+  } finally {
+    lines.close();
+    await handle.close();
+  }
+  return result;
+}
 
 const DEFAULT_LEDGER_DIR = '.framers';
 const DEFAULT_LEDGER_FILE = 'usage-ledger.jsonl';
@@ -150,6 +275,7 @@ export function resolveAgentOSUsageLedgerPath(options?: Pick<AgentOSUsageLedgerO
 }
 
 export async function readRecordedAgentOSUsageEvents(options?: ReadAgentOSUsageOptions): Promise<AgentOSUsageEvent[]> {
+  if (options?.ledger) return options.ledger.readAll();
   const ledgerPath = resolveAgentOSUsageLedgerPath(options);
   if (!ledgerPath) return [];
 
@@ -178,8 +304,9 @@ export async function readRecordedAgentOSUsageEvents(options?: ReadAgentOSUsageO
 }
 
 export async function recordAgentOSUsage(input: AgentOSUsageRecordInput): Promise<boolean> {
-  const ledgerPath = resolveAgentOSUsageLedgerPath(input.options);
-  if (!ledgerPath) return false;
+  const ledger = input.options?.ledger;
+  const ledgerPath = ledger ? undefined : resolveAgentOSUsageLedgerPath(input.options);
+  if (!ledger && !ledgerPath) return false;
   if (!input.providerId && !input.modelId) return false;
   if (!hasMeaningfulUsage(input.usage)) return false;
 
@@ -198,12 +325,18 @@ export async function recordAgentOSUsage(input: AgentOSUsageRecordInput): Promis
     costUSD: input.usage?.costUSD,
   };
 
+  if (ledger) return ledger.append(event);
+  if (!ledgerPath) return false;
+
   await fs.mkdir(path.dirname(ledgerPath), { recursive: true, mode: 0o700 });
   await fs.appendFile(ledgerPath, `${JSON.stringify(event)}\n`, { encoding: 'utf8', mode: 0o600 });
   return true;
 }
 
 export async function getRecordedAgentOSUsage(options?: ReadAgentOSUsageOptions): Promise<AgentOSUsageAggregate> {
+  if (options?.ledger) {
+    return toAggregate(await options.ledger.readAll(options), options.sessionId, options.personaId);
+  }
   const events = await readRecordedAgentOSUsageEvents(options);
   const filtered = events.filter((event) => {
     if (options?.sessionId && event.sessionId !== options.sessionId) return false;
@@ -214,7 +347,8 @@ export async function getRecordedAgentOSUsage(options?: ReadAgentOSUsageOptions)
   return toAggregate(filtered, options?.sessionId, options?.personaId);
 }
 
-export async function clearRecordedAgentOSUsage(options?: Pick<AgentOSUsageLedgerOptions, 'enabled' | 'path'>): Promise<void> {
+export async function clearRecordedAgentOSUsage(options?: Pick<AgentOSUsageLedgerOptions, 'enabled' | 'path' | 'ledger'>): Promise<void> {
+  if (options?.ledger) return options.ledger.clear();
   const ledgerPath = resolveAgentOSUsageLedgerPath(options);
   if (!ledgerPath) return;
   await fs.rm(ledgerPath, { force: true });

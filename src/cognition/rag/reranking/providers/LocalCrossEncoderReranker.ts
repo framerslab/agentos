@@ -1,5 +1,5 @@
 /**
- * @fileoverview Local cross-encoder reranker run in process through Transformers.js.
+ * @fileoverview Local cross-encoder reranker backed by Transformers.js.
  * Runs reranking models locally without external API calls.
  *
  * @module backend/agentos/rag/reranking/providers/LocalCrossEncoderReranker
@@ -12,9 +12,17 @@ import type {
   RerankerRequestConfig,
   RerankerProviderConfig,
 } from '../IRerankerService';
+import { createLogger } from '../../../../core/logging/loggerFactory.js';
 import { importOptional } from '../../../../core/utils/importOptional.js';
+import {
+  acquireLocalRerankWorker,
+  localRerankTimeout,
+  LocalRerankWorkerError,
+  type LocalRerankCacheSettings,
+  type LocalRerankWorkerClient,
+} from './localRerankWorkerClient.js';
 
-/** Transformers.js 3.x, the preferred package. */
+/** Transformers.js 3.x and 4.x, the preferred package (the optional dependency is 4.x). */
 const TRANSFORMERS = '@huggingface/transformers';
 /** Transformers.js 2.x, the fallback. */
 const TRANSFORMERS_V2 = '@xenova/transformers';
@@ -26,7 +34,7 @@ async function suppliedTransformers(config: LocalCrossEncoderConfig): Promise<an
 }
 
 /**
- * Transformers.js 3.x data types. The dtype picks the suffix Transformers.js
+ * Transformers.js 3.x and 4.x data types. The dtype picks the suffix Transformers.js
  * appends to the weights file name: `fp32` none, `fp16` `_fp16`, `q8`
  * `_quantized`, `int8` `_int8`, `uint8` `_uint8`, `q4` `_q4`, `bnb4` `_bnb4`,
  * `q4f16` `_q4f16`.
@@ -63,10 +71,17 @@ export interface LocalCrossEncoderConfig extends RerankerProviderConfig {
    */
   maxSequenceLength?: number;
   /**
-   * Pairs scored in one forward pass of the model.
+   * Maximum pairs scored in one forward pass. Pairs with very different
+   * token lengths go in separate passes.
    * Default: 32
    */
   batchSize?: number;
+  /**
+   * Maximum rerank requests waiting behind the active request in Node. A full
+   * queue refuses new requests with a timeout. Zero allows only the active
+   * request. Default: 4.
+   */
+  maxQueuedPasses?: number;
   /**
    * Folder Transformers.js caches downloaded model files in, passed to each
    * load as `cache_dir`.
@@ -86,22 +101,22 @@ export interface LocalCrossEncoderConfig extends RerankerProviderConfig {
    * A path in that folder or a name with the extension names the same file:
    * `'onnx/model_qint8_arm64.onnx'` and `'model_qint8_arm64.onnx'` load
    * `onnx/model_qint8_arm64.onnx` (a leading `onnx/` and a trailing `.onnx`
-   * are dropped). Transformers.js 3.x appends the `dtype` suffix to it (none
+   * are dropped). Transformers.js 3.x and 4.x append the `dtype` suffix to it (none
    * for `fp32`).
    *
    * Default: the model's entry in {@link LOCAL_RERANKER_DEFAULT_WEIGHTS}
-   * (for `cross-encoder/ms-marco-MiniLM-L6-v2`, `'model_quint8_avx2'`), else
+   * (for the MiniLM L6 and L12 models, `'model_quint8_avx2'`), else
    * `'model'` (`onnx/model.onnx`, full precision).
    */
   modelFileName?: string;
   /**
-   * Transformers.js 3.x data type of the weights, which picks the suffix of
+   * Transformers.js 3.x and 4.x data type of the weights, which picks the suffix of
    * the file loaded. `'q8'` loads `onnx/<modelFileName>_quantized.onnx`, a
    * file the `cross-encoder/*` repositories do not hold: name their
    * quantized files with `modelFileName` instead.
    *
    * The provider always passes a dtype (`'fp32'` unless set). In a browser,
-   * where Transformers.js 3.x would otherwise default the WASM backend to
+   * where Transformers.js 3.x and 4.x would otherwise default the WASM backend to
    * `'q8'`, the file loaded is still `onnx/<modelFileName>.onnx` unless
    * `dtype` says otherwise. Transformers.js 2.x reads no dtype: it loads
    * `onnx/<modelFileName>_quantized.onnx` for `'q8'` and
@@ -121,7 +136,7 @@ export interface LocalCrossEncoderConfig extends RerankerProviderConfig {
    * whole machine (on Linux pinning a thread to each core), whatever CPU
    * limit the process runs under, so inside a limit its threads contend for
    * the few cores the process has. Read by onnxruntime-node (Transformers.js
-   * 3.x on Node); onnxruntime-web and Transformers.js 2.x do not read it.
+   * 3.x and 4.x on Node); onnxruntime-web and Transformers.js 2.x do not read it.
    *
    * A whole number from 1 (a fraction is rounded down); any other value
    * leaves the count to onnxruntime.
@@ -196,17 +211,20 @@ export type LocalRerankerModel = (typeof LOCAL_RERANKER_MODELS)[number];
  * time on a 2-vCPU x86 host. It loads and runs on ARM hosts too; the
  * repository's `onnx/model_qint8_arm64.onnx` (the same bytes as
  * `model_qint8_avx512`) is the file quantized for ARM, which
- * `modelFileName` can name.
+ * `modelFileName` can name. Both MiniLM L12 IDs select their repository's
+ * `onnx/model_quint8_avx2.onnx` by default as well.
  */
 export const LOCAL_RERANKER_DEFAULT_WEIGHTS: Readonly<Record<string, string>> = Object.freeze({
   'cross-encoder/ms-marco-MiniLM-L-6-v2': 'model_quint8_avx2',
   'cross-encoder/ms-marco-MiniLM-L6-v2': 'model_quint8_avx2',
+  'cross-encoder/ms-marco-MiniLM-L-12-v2': 'model_quint8_avx2',
+  'cross-encoder/ms-marco-MiniLM-L12-v2': 'model_quint8_avx2',
 });
 
 /** Labels that name the relevant class of a model with two or more logits. */
 const POSITIVE_LABELS = new Set(['label_1', 'positive', '1', 'relevant', 'true', 'yes', 'entailment']);
 
-/** The DTYPE suffix Transformers.js 3.x appends to a weights file name. */
+/** The DTYPE suffix Transformers.js 3.x and 4.x append to a weights file name. */
 const DTYPE_SUFFIX: Record<LocalCrossEncoderDtype, string> = {
   fp32: '',
   fp16: '_fp16',
@@ -363,13 +381,13 @@ interface LoadedCrossEncoder {
  * browser page passes it in `providerOptions.transformers`, as the module or
  * a function that imports it (`() => import('@huggingface/transformers')`),
  * so the page's bundler takes the package in; the provider then uses only
- * that, and reads 2.x from 3.x by the module's `env.version`.
+ * that, and tells 2.x from 3.x and 4.x by the module's `env.version`.
  *
- * Each batch of up to `batchSize` documents is tokenized as (query,
- * document) pairs, padded and truncated to `maxSequenceLength`, and scored in
- * one forward pass. With `pieceMaxChars`, a long document is split into
- * pieces, every piece is a pair in those batches, and the document scores its
- * best piece's score. A model with one logit (the `cross-encoder/*` and
+ * The reranker takes up to `batchSize` (query, document) pairs at a time and
+ * groups them by truncated token length. Each group is padded to its own
+ * longest pair and scored in one forward pass. With `pieceMaxChars`, a long
+ * document is split into pieces, every piece is a pair, and the document
+ * scores its best piece's score. A model with one logit (the `cross-encoder/*` and
  * `BAAI/bge-reranker-*` models) scores a pair with the sigmoid of that
  * logit; a model with two or more logits scores it with the softmax
  * probability of its relevant class (a label `LABEL_1`, `POSITIVE`,
@@ -379,8 +397,8 @@ interface LoadedCrossEncoder {
  *
  * What loads: the model's tokenizer files and one ONNX weights file, picked
  * by `modelFileName` and `dtype` (by default
- * `onnx/model_quint8_avx2.onnx` for the default model, `onnx/model.onnx` for
- * the others; see {@link LOCAL_RERANKER_DEFAULT_WEIGHTS}). Transformers.js
+ * `onnx/model_quint8_avx2.onnx` for the MiniLM L6 and L12 models and
+ * `onnx/model.onnx` for unlisted models; see {@link LOCAL_RERANKER_DEFAULT_WEIGHTS}). Transformers.js
  * fetches them on the first load and reads them from its cache (`cacheDir`)
  * after that; `revision` pins the commit of the model's repository they come
  * from, and `localFilesOnly` loads from the cache alone. The model loads once, for the model of the first `rerank()` or
@@ -388,6 +406,7 @@ interface LoadedCrossEncoder {
  * session gets `intraOpNumThreads` and `interOpNumThreads` when they are set;
  * a host on a CPU limit sets `intraOpNumThreads` to its cores.
  *
+ * @internal
  * @example
  * ```typescript
  * const reranker = new LocalCrossEncoderReranker({
@@ -404,10 +423,10 @@ interface LoadedCrossEncoder {
  * );
  * ```
  */
-export class LocalCrossEncoderReranker implements IRerankerProvider {
+export class LocalCrossEncoderSession implements IRerankerProvider {
   public readonly providerId = 'local' as const;
 
-  private readonly config: LocalCrossEncoderConfig;
+  protected readonly config: LocalCrossEncoderConfig;
   /** The model reranks use; a rerank holds on to the one it started with. */
   private loaded: LoadedCrossEncoder | null = null;
   /** The tail of the queue that loads and unloads run in, one at a time. */
@@ -415,7 +434,7 @@ export class LocalCrossEncoderReranker implements IRerankerProvider {
   /** The disposal of a model that a failed load left loading; the next queued task waits for it. */
   private lateModelCleanup: Promise<void> | null = null;
 
-  constructor(config: LocalCrossEncoderConfig) {
+  constructor(config: LocalCrossEncoderConfig, private readonly cacheSettings?: LocalRerankCacheSettings) {
     this.config = {
       ...config,
       defaultModelId: config.defaultModelId ?? 'cross-encoder/ms-marco-MiniLM-L6-v2',
@@ -517,7 +536,7 @@ export class LocalCrossEncoderReranker implements IRerankerProvider {
     /** Transformers.js 2.x (`@xenova/transformers`), which reads `quantized` and not `dtype`. */
     let version2 = false;
     try {
-      // The module the host passes, as a bundled browser page does; its env.version tells 2.x from 3.x.
+      // The module the host passes, as a bundled browser page does; its env.version tells 2.x from 3.x and 4.x.
       // Otherwise loaded at run time by a specifier a bundler does not follow, so a host bundles this module without
       // them. Prefer `@huggingface/transformers` (Transformers.js v3+) but support `@xenova/transformers` for
       // back-compat.
@@ -547,9 +566,11 @@ export class LocalCrossEncoderReranker implements IRerankerProvider {
     if (!AutoTokenizer?.from_pretrained || !AutoModelForSequenceClassification?.from_pretrained) {
       throw new Error(
         'LocalCrossEncoderReranker: the installed Transformers.js has no AutoTokenizer or ' +
-          'AutoModelForSequenceClassification; install @huggingface/transformers 3.x.',
+          'AutoModelForSequenceClassification; install @huggingface/transformers 4.x.',
       );
     }
+
+    if (this.cacheSettings && env) Object.assign(env, this.cacheSettings);
 
     // Configure device
     if (this.config.device === 'gpu' && env?.backends?.onnx?.wasm) {
@@ -572,7 +593,7 @@ export class LocalCrossEncoderReranker implements IRerankerProvider {
     const tokenizerLoad: Promise<any> = AutoTokenizer.from_pretrained(modelId, cacheOptions);
     const modelLoad: Promise<any> = AutoModelForSequenceClassification.from_pretrained(modelId, {
       ...cacheOptions,
-      // Transformers.js 3.x: the file is onnx/<model_file_name><dtype suffix>.onnx.
+      // Transformers.js 3.x and 4.x: the file is onnx/<model_file_name><dtype suffix>.onnx.
       model_file_name: modelFileName,
       dtype,
       // Transformers.js 2.x (@xenova/transformers) reads `quantized` instead of `dtype`.
@@ -653,6 +674,36 @@ export class LocalCrossEncoderReranker implements IRerankerProvider {
    */
   public getSupportedModels(): string[] {
     return [...LOCAL_RERANKER_MODELS];
+  }
+
+  /** Group a window of pairs by truncated token length, with indices in that window. */
+  private groupByTokenLength(loaded: LoadedCrossEncoder, query: string, texts: string[]): number[][] {
+    const indices = texts.map((_, index) => index);
+    // An injected tokenizer can supply only the callable interface used for scoring.
+    if (texts.length < 2 || typeof loaded.tokenizer.encode !== 'function') return [indices];
+    const inputIds: unknown = loaded.tokenizer(new Array(texts.length).fill(query), {
+      text_pair: texts,
+      padding: false,
+      truncation: true,
+      max_length: this.config.maxSequenceLength,
+      return_tensor: false,
+    })?.input_ids;
+    if (!Array.isArray(inputIds) || inputIds.length !== texts.length || !inputIds.every(Array.isArray)) return [indices];
+
+    const lengths = inputIds.map((ids) => ids.length);
+    indices.sort((a, b) => lengths[a] - lengths[b]);
+    const groups: number[][] = [];
+    let group: number[] = [];
+    for (const index of indices) {
+      // Split at a twofold difference in length so nearby lengths can still share a pass.
+      if (group.length > 0 && lengths[index] >= 2 * Math.max(1, lengths[group[0]])) {
+        groups.push(group);
+        group = [];
+      }
+      group.push(index);
+    }
+    groups.push(group);
+    return groups;
   }
 
   /** Scores for one batch of documents: one forward pass over the (query, document) pairs. */
@@ -741,16 +792,19 @@ export class LocalCrossEncoderReranker implements IRerankerProvider {
     const scores: number[] = new Array(input.documents.length).fill(Number.NEGATIVE_INFINITY);
     let forwardPasses = 0;
     let pairsScored = 0;
-    // The batch being filled: pair k's text and the index of its document. Pairs are made as batches fill,
+    // The window being filled: pair k's text and the index of its document. Pairs are made as windows fill,
     // so a long document's pieces never all sit in memory with every other document's.
     let texts: string[] = [];
     let owners: number[] = [];
     const scorePending = async (): Promise<void> => {
-      const batchScores = await this.scoreBatch(loaded, input.query, texts);
-      batchScores.forEach((score, j) => {
-        if (score > scores[owners[j]]) scores[owners[j]] = score;
-      });
-      forwardPasses++;
+      for (const group of this.groupByTokenLength(loaded, input.query, texts)) {
+        const batchScores = await this.scoreBatch(loaded, input.query, group.map((index) => texts[index]));
+        batchScores.forEach((score, j) => {
+          const owner = owners[group[j]];
+          if (score > scores[owner]) scores[owner] = score;
+        });
+        forwardPasses++;
+      }
       pairsScored += texts.length;
       texts = [];
       owners = [];
@@ -816,6 +870,240 @@ export class LocalCrossEncoderReranker implements IRerankerProvider {
       const entry = this.loaded;
       this.loaded = null;
       if (entry) await this.retire(entry);
+    });
+  }
+}
+
+const useNodeWorker = typeof process !== 'undefined' && !!process.versions?.node &&
+  !process.versions.bun && !process.versions.deno;
+const DEFAULT_MAX_QUEUED_PASSES = 4;
+const CACHE_SETTINGS = [
+  'cacheDir', 'localModelPath', 'allowRemoteModels', 'allowLocalModels',
+  'useFSCache', 'useFS', 'remoteHost', 'remotePathTemplate', 'useCustomCache',
+] as const;
+
+interface LocalRerankLease {
+  modelId: string;
+  session: Promise<LocalRerankWorkerClient | undefined>;
+  calls: Set<Promise<RerankerOutput>>;
+  host?: LocalCrossEncoderSession;
+  superseded?: boolean;
+}
+
+let warnedWorkerUnavailable = false;
+
+/** Stop waiting at the caller's deadline or signal, leaving the underlying work to settle. */
+async function waitForLocalRerank<T>(
+  work: Promise<T>,
+  timeoutMs: number | undefined,
+  signal?: AbortSignal,
+): Promise<T> {
+  if (timeoutMs === undefined && !signal) return work;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let abort: (() => void) | undefined;
+  try {
+    return await new Promise<T>((resolve, reject) => {
+      work.then(resolve, reject);
+      abort = () => reject(signal?.reason);
+      if (signal?.aborted) {
+        abort();
+        return;
+      }
+      signal?.addEventListener('abort', abort, { once: true });
+      if (timeoutMs !== undefined) {
+        timer = setTimeout(() => reject(localRerankTimeout()), Math.max(1, Math.min(timeoutMs, 2_147_483_647)));
+      }
+    });
+  } finally {
+    if (abort) signal?.removeEventListener('abort', abort);
+    if (timer) clearTimeout(timer);
+  }
+}
+
+/** A local cross-encoder. On Node it uses a shared worker when the host can run it. */
+export class LocalCrossEncoderReranker extends LocalCrossEncoderSession {
+  private readonly runInWorker: boolean;
+  private readonly maxQueuedPasses: number;
+  private current?: LocalRerankLease;
+  private changes: Promise<void> = Promise.resolve();
+
+  constructor(config: LocalCrossEncoderConfig) {
+    super(config);
+    // A host-supplied module or callable belongs to the calling runtime.
+    this.runInWorker = useNodeWorker && config.providerOptions?.transformers === undefined;
+    const bound = config.maxQueuedPasses;
+    this.maxQueuedPasses = bound !== undefined && Number.isSafeInteger(bound) && bound >= 0
+      ? bound : DEFAULT_MAX_QUEUED_PASSES;
+  }
+
+  /** Load a model, sharing the load with other providers using the same model and options. */
+  public override async initialize(modelId?: string): Promise<void> {
+    if (!this.runInWorker) return super.initialize(modelId);
+    const target = modelId || this.config.defaultModelId!;
+    return this.change(async () => {
+      const previous = this.current;
+      const next = previous?.modelId === target ? previous : this.lease(target);
+      if (!previous) this.current = next;
+      try {
+        const session = await next.session;
+        if (session && !next.host) {
+          await session.ready().catch((error: unknown) => {
+            if (!(error instanceof LocalRerankWorkerError) || error.reason !== 'worker_unavailable') throw error;
+            return this.initializeInHost(next, true);
+          });
+        } else {
+          await this.initializeInHost(next);
+        }
+      } catch (error) {
+        if (previous && next !== previous) void this.release(next);
+        throw error;
+      }
+      this.current = next;
+      if (previous && next !== previous) {
+        previous.superseded = true;
+        void this.release(previous);
+      }
+    });
+  }
+
+  /** Score documents, keeping their metadata on the calling thread. */
+  public override rerank(input: RerankerInput, config: RerankerRequestConfig): Promise<RerankerOutput> {
+    if (!this.runInWorker) return super.rerank(input, config);
+    const call = this.score(input, config);
+    if (this.current) this.track(this.current, call);
+    return call;
+  }
+
+  private async score(input: RerankerInput, config: RerankerRequestConfig): Promise<RerankerOutput> {
+    const started = performance.now();
+    const timeoutMs = config.timeoutMs ?? this.config.defaultTimeoutMs;
+    const remaining = (): number | undefined => {
+      config.signal?.throwIfAborted();
+      if (timeoutMs === undefined) return undefined;
+      const remainingMs = timeoutMs - (performance.now() - started);
+      if (remainingMs <= 0) throw localRerankTimeout();
+      return remainingMs;
+    };
+    remaining();
+    const modelId = config.modelId || this.config.defaultModelId!;
+    const current = this.current ??= this.lease(modelId);
+    const scoreInHost = (workerUnavailable = false): Promise<RerankerOutput> => {
+      const remainingMs = remaining();
+      if (current.superseded) throw new LocalRerankWorkerError('worker_unavailable');
+      let abandoned: unknown;
+      const work = (async () => {
+        const host = await this.initializeInHost(current, workerUnavailable);
+        if (abandoned !== undefined) throw abandoned;
+        remaining();
+        const output = await host.rerank(input, config);
+        remaining();
+        if (output.diagnostics) output.diagnostics.latencyMs = Math.round(performance.now() - started);
+        return output;
+      })();
+      this.track(current, work);
+      return waitForLocalRerank(work, remainingMs, config.signal).catch((error: unknown) => {
+        abandoned = error;
+        throw error;
+      });
+    };
+    if (current.host) return scoreInHost();
+    const session = await waitForLocalRerank(current.session, remaining(), config.signal);
+    if (!session) return scoreInHost();
+    let result;
+    try {
+      result = await session.rerank(
+        { query: input.query, texts: input.documents.map(({ content }) => content), topN: config.topN },
+        this.maxQueuedPasses,
+        remaining(),
+        config.signal,
+      );
+    } catch (error) {
+      if (!(error instanceof LocalRerankWorkerError) || error.reason !== 'worker_unavailable') throw error;
+      return scoreInHost(true);
+    }
+    return {
+      results: result.scores.map(({ index, relevanceScore }) => {
+        const { id, content, originalScore, metadata } = input.documents[index];
+        return { id, content, originalScore, metadata, relevanceScore };
+      }),
+      diagnostics: result.diagnostics && {
+        ...result.diagnostics,
+        latencyMs: Math.round(performance.now() - started),
+      },
+    };
+  }
+
+  /** Release this provider's share of the model. In-flight work can finish before the last worker closes. */
+  public override async dispose(): Promise<void> {
+    if (!this.runInWorker) return super.dispose();
+    return this.change(async () => {
+      const current = this.current;
+      this.current = undefined;
+      if (current) await this.release(current);
+    });
+  }
+
+  private change(task: () => Promise<void>): Promise<void> {
+    const run = this.changes.then(task);
+    this.changes = run.catch(() => undefined);
+    return run;
+  }
+
+  private lease(modelId: string): LocalRerankLease {
+    return { modelId, session: this.acquire(modelId), calls: new Set() };
+  }
+
+  private track(lease: LocalRerankLease, call: Promise<RerankerOutput>): void {
+    lease.calls.add(call);
+    const finished = () => { lease.calls.delete(call); };
+    void call.then(finished, finished);
+  }
+
+  private async release(lease: LocalRerankLease): Promise<void> {
+    // A call waiting for the worker may start a host load before it settles.
+    while (lease.calls.size) await Promise.allSettled(lease.calls);
+    try {
+      await (await lease.session)?.release();
+    } finally {
+      await lease.host?.dispose();
+    }
+  }
+
+  private async initializeInHost(lease: LocalRerankLease, workerUnavailable = false): Promise<LocalCrossEncoderSession> {
+    // A host load only changes the model on its own lease.
+    const host = lease.host ??= new LocalCrossEncoderSession(this.config);
+    await host.initialize(lease.modelId);
+    if (workerUnavailable && !warnedWorkerUnavailable) {
+      warnedWorkerUnavailable = true;
+      createLogger('rag.reranking.local').warn('Local reranker worker unavailable; scoring in the host process');
+    }
+    return host;
+  }
+
+  private async acquire(modelId: string): Promise<LocalRerankWorkerClient | undefined> {
+    const {
+      providerId, revision, device, maxSequenceLength, batchSize, cacheDir, localFilesOnly,
+      modelFileName, dtype, intraOpNumThreads, interOpNumThreads, pieceMaxChars,
+    } = this.config;
+    // Keep the host's Transformers.js cache and offline settings. The model
+    // itself is loaded by the worker, which has its own module globals.
+    const transformers = await importOptional(TRANSFORMERS).catch(() => importOptional(TRANSFORMERS_V2)).catch(() => undefined);
+    if (transformers?.env?.useCustomCache === true) {
+      // Cache objects and their methods belong to the host's runtime.
+      return undefined;
+    }
+    const cacheSettings: LocalRerankCacheSettings = {};
+    for (const setting of CACHE_SETTINGS) {
+      const value: unknown = transformers?.env?.[setting];
+      if (typeof value === 'string' || typeof value === 'boolean') cacheSettings[setting] = value;
+    }
+    return acquireLocalRerankWorker({
+      modelId,
+      config: {
+        providerId, revision, device, maxSequenceLength, batchSize, cacheDir, localFilesOnly,
+        modelFileName, dtype, intraOpNumThreads, interOpNumThreads, pieceMaxChars,
+      },
+      cacheSettings,
     });
   }
 }

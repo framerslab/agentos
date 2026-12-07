@@ -342,7 +342,7 @@ export interface ICognitiveMemoryManager {
    * ones it holds: for a host or a bench that is handed a manager it did
    * not construct. The values are checked as at construction. A `rerank`
    * builds that provider and starts its load, and the call resolves when
-   * the load has settled (loaded or unavailable); until then turns run
+   * the load has settled or that reranker is stopped. While it loads, turns run
    * unreranked, reason `loading`. This is the only way to change `rerank`
    * on a built manager: its provider is built once.
    *
@@ -784,7 +784,7 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
     const own: Pick<ICognitiveMemoryManager, 'encode' | 'retrieve' | 'assembleForPrompt' | 'getWorkingMemory' | 'shutdown'> = {
       encode: (input, mood, gmiMood, options) => this.encodeInto(workingMemory, input, mood, gmiMood, options),
       retrieve: (query, mood, options) => this.retrieveWith(workingMemory, query, mood, options),
-      assembleForPrompt: (query, tokenBudget, mood, options) => this.assembleWith(workingMemory, own.retrieve, query, tokenBudget, mood, options),
+      assembleForPrompt: (query, tokenBudget, mood, options) => this.assembleWith(own.retrieve, query, tokenBudget, mood, options),
       getWorkingMemory: () => workingMemory,
       shutdown: async () => undefined,
     };
@@ -1191,7 +1191,6 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
     options: CognitiveRetrievalOptions = {}
   ): Promise<AssembledMemoryContext> {
     return this.assembleWith(
-      this.workingMemory,
       (q, m, o) => this.retrieve(q, m, o),
       query,
       tokenBudget,
@@ -1201,11 +1200,14 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
   }
 
   /**
-   * {@link assembleForPrompt}, with `workingMemory` as the active context and
-   * `retrieve` as the recall that focuses traces in it.
+   * {@link assembleForPrompt}, with `retrieve` as the recall, which focuses the
+   * traces it returns in its working memory. The block shows no Active Context
+   * section: working memory holds trace ids and activations without the traces'
+   * words, and a line naming a memory the model cannot read tells it nothing it
+   * can use (through 0.21.8 every block listed six or seven such ids). The
+   * traces in focus reach the block through recall, with their text.
    */
   private async assembleWith(
-    workingMemory: CognitiveWorkingMemory,
     retrieve: ICognitiveMemoryManager['retrieve'],
     query: string,
     tokenBudget: number,
@@ -1278,10 +1280,6 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
     ]);
     const recalledAt = capturing ? performance.now() : 0;
 
-    // Get working memory state (sync; after retrieval so it reflects the
-    // focus/decay updates retrieval just applied — same order as before).
-    const wmText = workingMemory.formatForPrompt();
-
     // A hybrid recall's pool is shown as one Relevant Memories section. Its report says which recall ran; under
     // `recall.capture: 'off'` there is none, and the setting says.
     const recallReport = result.diagnostics.recall;
@@ -1346,7 +1344,6 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
       totalTokenBudget: tokenBudget,
       allocation: this.config.tokenBudget,
       traits: this.config.traits,
-      workingMemoryText: wmText,
       persistentMemoryText,
       retrievedTraces: result.retrieved,
       ...(hybrid ? { recallTraces: result.retrieved } : {}),
@@ -2091,6 +2088,8 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
     this.config.recall = next;
     // The provider is rebuilt only when the call names a rerank: another field leaves the loaded model as it is.
     if (recall != null && 'rerank' in recall) this.recall.configureRerank();
+    // GMI shutdown waits for the synchronous configuration write above, then
+    // disposing the reranker can settle this readiness wait.
     await this.recall.ready();
   }
 

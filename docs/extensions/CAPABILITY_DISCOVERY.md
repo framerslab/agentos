@@ -379,6 +379,12 @@ const taskOutcomeTelemetryStore = new SqlTaskOutcomeTelemetryStore({
 });
 ```
 
+The store saves one window per scope with an atomic upsert on SQLite and Postgres.
+New tables store update timestamps in milliseconds in a `BIGINT` column. On
+Postgres, opening an existing table widens a 32-bit `updated_at` column in place
+and preserves its rows. Existing SQLite tables already support millisecond
+timestamps in their `INTEGER` column.
+
 Adaptive recovery can be configured under `orchestratorConfig.adaptiveExecution`:
 
 - `enabled` (default `true`)

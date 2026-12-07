@@ -88,43 +88,51 @@ Preferred providers receive priorities 50, 51, 52, … (lower number = higher pr
 
 ## Provider Table
 
+The streaming loader uses core modules and catalogue-named packs. The Loader column names that path. A pack supplies the streaming descriptor for its catalogue ID. `SpeechRuntime` registers the configured batch providers on construction and initializes each one when a session first uses it or a host requests its voice list.
+
+`probeSpeechProvider`, exported by `@framers/agentos/io/speech`, checks the entry's environment variables, optional peer packages and declared executables. It returns the missing names under `missing.keys`, `missing.packages` and `missing.binaries`. The `importer` option checks package resolution and the `which` option checks executables. These checks run without a provider session. Executable requirements need a host-supplied `which` check.
+
 ### Speech-to-Text (STT)
 
-| ID | Label | Env Vars | Local | Streaming | Features |
-|---|---|---|---|---|---|
-| `openai-whisper` | OpenAI Whisper | `OPENAI_API_KEY` | No | No | cloud, timestamps, transcription |
-| `deepgram-batch` | Deepgram Batch | `DEEPGRAM_API_KEY` | No | No | cloud, diarization, timestamps |
-| `deepgram` | Deepgram | `DEEPGRAM_API_KEY` | No | Yes | cloud, streaming |
-| `deepgram-streaming` | Deepgram Streaming | `DEEPGRAM_API_KEY` | No | Yes | streaming, interim-results, diarization, punctuation, endpointing, keepalive on paused audio (silence first when none has gone out) |
-| `assemblyai` | AssemblyAI | `ASSEMBLYAI_API_KEY` | No | Yes | cloud, streaming, diarization |
-| `google-cloud-stt` | Google Cloud STT | `GOOGLE_STT_CREDENTIALS` | No | No | batch transcription through the installed provider |
-| `azure-speech-stt` | Azure Speech STT | `AZURE_SPEECH_KEY`, `AZURE_SPEECH_REGION` | No | No | cloud, streaming |
-| `whisper-chunked` | Whisper Chunked Streaming | `OPENAI_API_KEY` | No | Chunked | a stream-shaped adapter over bounded file requests, not an intrinsically streaming acoustic model |
-| `openai-realtime-transcription` | OpenAI Realtime Transcription | `OPENAI_API_KEY` | No | Yes | streaming, interim-results, endpointing, item-ids, long-sessions |
-| `whisper-local` | Whisper.cpp | — | Yes | No | local, offline _(unavailable: no implementation)_ |
-| `vosk` | Vosk | none | Yes | No | local, offline, batch provider |
-| `moonshine-browser` | Moonshine (in the browser) | — | Yes | Yes | local, offline, streaming, browser |
-| `nvidia-nemo` | NVIDIA NeMo | — | Yes | No | local, offline _(unavailable — not yet integrated)_ |
+| ID | Label | Env Vars | Local | Streaming | Features | Loader |
+|---|---|---|---|---|---|---|
+| `openai-whisper` | OpenAI Whisper | `OPENAI_API_KEY` | No | No | cloud, timestamps, transcription | — |
+| `deepgram-batch` | Deepgram Batch | `DEEPGRAM_API_KEY` | No | No | cloud, diarization, timestamps | — |
+| `deepgram` | Deepgram | `DEEPGRAM_API_KEY` | No | Yes | cloud, streaming | — |
+| `deepgram-streaming` | Deepgram Streaming | `DEEPGRAM_API_KEY` | No | Yes | streaming, interim-results, diarization, punctuation, endpointing, keepalive on paused audio | Core |
+| `assemblyai` | AssemblyAI | `ASSEMBLYAI_API_KEY` | No | No | cloud, batch transcription, diarization | — |
+| `google-cloud-stt` | Google Cloud STT | `GOOGLE_STT_CREDENTIALS` | No | No | batch transcription through the installed provider | — |
+| `azure-speech-stt` | Azure Speech STT | `AZURE_SPEECH_KEY`, `AZURE_SPEECH_REGION` | No | No | cloud, batch transcription | — |
+| `whisper-chunked` | Whisper Chunked Streaming | `OPENAI_API_KEY` | No | Chunked | stream-shaped adapter over bounded file requests | Pack |
+| `openai-realtime-transcription` | OpenAI Realtime Transcription | `OPENAI_API_KEY` | No | Yes | streaming, interim-results, endpointing, item-ids, long-sessions | Core |
+| `elevenlabs-streaming-stt` | ElevenLabs Streaming STT | `ELEVENLABS_API_KEY` | No | Yes | streaming, interim results | Core |
+| `whisper-local` | Whisper.cpp | — | Yes | No | local, offline _(unavailable)_ | — |
+| `vosk` | Vosk | — | Yes | No | local, offline, batch provider | — |
+| `moonshine-browser` | Moonshine (in the browser) | — | Yes | Yes | local, offline, streaming, browser | Core |
+| `nvidia-nemo` | NVIDIA NeMo | — | Yes | No | local, offline _(unavailable)_ | — |
 
 `moonshine-browser` is a streaming provider for a browser page or worker on the user's own device; [Speech-to-text in the browser](./VOICE_PIPELINE.md#speech-to-text-in-the-browser) shows it. An entry marked unavailable stays in the catalogue, so a lookup by its id finds it, and `isSpeechProviderConfigured()` reports it as not configured.
 
 ### Text-to-Speech (TTS)
 
-| ID | Label | Env Vars | Local | Streaming | Features |
-|---|---|---|---|---|---|
-| `openai-tts` | OpenAI TTS | `OPENAI_API_KEY` | No | Yes | cloud, tts |
-| `openai-streaming-tts` | OpenAI Streaming TTS | `OPENAI_API_KEY` | No | Yes | streaming, sentence-chunking |
-| `elevenlabs` | ElevenLabs | `ELEVENLABS_API_KEY` | No | Yes | cloud, tts, voice-cloning |
-| `elevenlabs-streaming-tts` | ElevenLabs Streaming TTS | `ELEVENLABS_API_KEY` | No | Yes | streaming, websocket, continuation-hints |
-| `deepgram-aura` | Deepgram Aura | `DEEPGRAM_API_KEY` | No | Yes | catalog entry; runtime construction requires a configured provider |
-| `minimax-tts` | MiniMax TTS | `MINIMAX_API_KEY` | No | Yes | catalog entry; runtime construction requires a configured provider |
-| `google-cloud-tts` | Google Cloud TTS | `GOOGLE_TTS_CREDENTIALS` | No | No | cloud, tts |
-| `amazon-polly` | Amazon Polly | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | No | Yes | cloud, tts |
-| `azure-speech-tts` | Azure Speech TTS | `AZURE_SPEECH_KEY`, `AZURE_SPEECH_REGION` | No | Yes | cloud, tts |
-| `piper` | Piper | — | Yes | No | local, offline, tts |
-| `coqui` | Coqui XTTS | — | Yes | Yes | local, tts, voice-cloning _(unavailable — not yet integrated)_ |
-| `bark` | Bark | — | Yes | No | local, tts _(unavailable — not yet integrated)_ |
-| `styletts2` | StyleTTS2 | — | Yes | No | local, tts _(unavailable — not yet integrated)_ |
+| ID | Label | Env Vars | Local | Streaming | Features | Loader |
+|---|---|---|---|---|---|---|
+| `openai-tts` | OpenAI TTS | `OPENAI_API_KEY` | No | Yes | cloud, tts | — |
+| `openai-streaming-tts` | OpenAI Streaming TTS | `OPENAI_API_KEY` | No | Yes | streaming, sentence-chunking | Pack |
+| `openai-realtime` | OpenAI Realtime TTS | `OPENAI_API_KEY` | No | Yes | streaming, WebSocket | Core |
+| `elevenlabs` | ElevenLabs | `ELEVENLABS_API_KEY` | No | Yes | cloud, tts, voice-cloning | Pack |
+| `elevenlabs-streaming-tts` | ElevenLabs Streaming TTS | `ELEVENLABS_API_KEY` | No | Yes | streaming, WebSocket, continuation hints | Core |
+| `deepgram-aura` | Deepgram Aura | `DEEPGRAM_API_KEY` | No | Yes | streaming synthesis | Core |
+| `cartesia-sonic-stream` | Cartesia Sonic Streaming | `CARTESIA_API_KEY`, `CARTESIA_VOICE_ID` | No | Yes | streaming synthesis with configured voice | Core |
+| `hume-octave-stream` | Hume Octave Streaming | `HUME_API_KEY` | No | Yes | streaming synthesis by explicit selection | Core |
+| `minimax-tts` | MiniMax TTS | `MINIMAX_API_KEY` | No | Yes | cloud, tts | — |
+| `google-cloud-tts` | Google Cloud TTS | `GOOGLE_TTS_CREDENTIALS` | No | No | cloud, tts | — |
+| `amazon-polly` | Amazon Polly | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | No | Yes | cloud, tts | — |
+| `azure-speech-tts` | Azure Speech TTS | `AZURE_SPEECH_KEY`, `AZURE_SPEECH_REGION` | No | Yes | cloud, tts | — |
+| `piper` | Piper | — | Yes | No | local, offline, tts | — |
+| `coqui` | Coqui XTTS | — | Yes | Yes | local, tts, voice-cloning _(unavailable)_ | — |
+| `bark` | Bark | — | Yes | No | local, tts _(unavailable)_ | — |
+| `styletts2` | StyleTTS2 | — | Yes | No | local, tts _(unavailable)_ | — |
 
 #### Deepgram key rotation
 

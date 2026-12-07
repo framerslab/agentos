@@ -5,6 +5,7 @@
  * @module agentos/cognition/memory/retrieval/recall/budget
  */
 import type { ManagerRecallConfig } from '../../core/config.js';
+import type { LocalCrossEncoderDtype } from '../../../rag/reranking/providers/LocalCrossEncoderReranker.js';
 import { recallLog } from './log.js';
 
 /**
@@ -80,6 +81,17 @@ const COMMIT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
  */
 const MAX_TIMEOUT_MS = 2_147_483_647;
 
+const LOCAL_RERANK_DTYPES: Readonly<Record<LocalCrossEncoderDtype, true>> = {
+  fp32: true,
+  fp16: true,
+  q8: true,
+  int8: true,
+  uint8: true,
+  q4: true,
+  bnb4: true,
+  q4f16: true,
+};
+
 /**
  * Checks `recall.rerank`: `'none'`, or an object whose `kind` is `'local'` (a non-blank `model`, and a `revision` that
  * is a whole commit id in lower case) or `'llm'` (a non-blank `model` and an `invoke` function), with `timeoutMs`
@@ -111,6 +123,22 @@ function assertRerankSetting(rerank: unknown, where: string): void {
       'invalid_value',
       `${where}: memory.recall.rerank.revision must be a commit id of the model's repository (40 hexadecimal characters, or 64 for a SHA-256 repository, in lower case). A branch, a tag or a shortened id can name other weights later.`,
     );
+  }
+  if (setting.kind === 'local') {
+    const queueBound = setting.maxQueuedPasses;
+    if (queueBound != null && !(typeof queueBound === 'number' && Number.isSafeInteger(queueBound) && queueBound >= 0)) {
+      rejectRecallOption('rerank.maxQueuedPasses', 'invalid_value', `${where}: memory.recall.rerank.maxQueuedPasses must be a nonnegative integer.`);
+    }
+    for (const field of ['maxSequenceLength', 'batchSize', 'intraOpNumThreads', 'interOpNumThreads'] as const) {
+      const value = setting[field];
+      if (value != null && !(typeof value === 'number' && Number.isSafeInteger(value) && value >= 1)) {
+        rejectRecallOption(`rerank.${field}`, 'invalid_value', `${where}: memory.recall.rerank.${field} must be a positive safe integer.`);
+      }
+    }
+    const dtype = setting.dtype;
+    if (dtype != null && !(typeof dtype === 'string' && Object.prototype.hasOwnProperty.call(LOCAL_RERANK_DTYPES, dtype))) {
+      rejectRecallOption('rerank.dtype', 'invalid_value', `${where}: memory.recall.rerank.dtype must be a supported local provider dtype.`);
+    }
   }
   if (setting.kind === 'llm' && typeof setting.invoke !== 'function') {
     rejectRecallOption('rerank.invoke', 'invalid_value', `${where}: memory.recall.rerank.invoke must be a function (system, user, model) that returns the model's reply.`);

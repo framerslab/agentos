@@ -1,8 +1,14 @@
 /**
  * @fileoverview IProvider implementation that invokes the Claude Code CLI
- * as a subprocess, allowing users to leverage their personal Max subscription
- * without an API key. Completely separate from the `anthropic` provider
- * (which uses ANTHROPIC_API_KEY for pay-per-token access).
+ * as a subprocess in bare mode (`claude --bare -p`). Bare mode never reads
+ * the subscription login, OAuth credentials or the system keychain: for the
+ * Anthropic API it authenticates with `ANTHROPIC_API_KEY` from the
+ * environment or an `apiKeyHelper` in the `--settings` JSON, and with Amazon
+ * Bedrock, Google Cloud or Microsoft Foundry it reads that provider's own
+ * credentials (https://code.claude.com/docs/en/headless). The subprocess
+ * inherits the host's environment, so calls bill that key or that cloud
+ * account. Separate from the `anthropic` provider, which calls the Messages
+ * API directly.
  *
  * Two-class architecture:
  * - **ClaudeCodeProvider** (this file) — IProvider contract, message formatting,
@@ -25,6 +31,7 @@ import {
   type ProviderEmbeddingResponse,
 } from '../IProvider';
 import { requestedModel } from '../responseModel';
+import { cliMessagesTextOf, cliToolPromptOf } from '../cliRequestText';
 import { ClaudeCodeCLIBridge, type CLIBridgeOptions, type StreamEvent } from './ClaudeCodeCLIBridge';
 import { ClaudeCodeProviderError } from '../errors/ClaudeCodeProviderError';
 
@@ -45,29 +52,25 @@ export interface ClaudeCodeProviderConfig {
 /* ------------------------------------------------------------------ */
 
 /**
- * Static catalog of Claude models available through Claude Code CLI.
- * All prices are $0 because the user is on a subscription.
+ * Static catalog of Claude models available through Claude Code CLI: the
+ * current model of each tier. Prices are listed as 0 because this provider
+ * does not compute cost; the calls are billed to the credentials bare mode
+ * uses (an Anthropic API key or a cloud provider account) at that
+ * provider's rates.
+ *
+ * Earlier models are not listed. The 2025-05-14 Claude Opus 4 and Sonnet 4
+ * snapshots were retired on 2026-06-15 and Claude Sonnet 4.5 on 2026-11-30;
+ * Claude Fable 5.1 and 5, Opus 5, Sonnet 5 and 4.6 and Haiku 4.5 are served
+ * but cost more through the API than the model that follows each. A caller
+ * that names one still reaches the CLI: ClaudeCodeCLIBridge passes the model
+ * id as given, and getModelInfo answers undefined for it.
  */
 const CLAUDE_CODE_MODELS: ModelInfo[] = [
   {
-    modelId: 'claude-fable-5-1',
+    modelId: 'claude-fable-5-2',
     providerId: 'claude-code-cli',
-    displayName: 'Claude Fable 5.1',
+    displayName: 'Claude Fable 5.2',
     description: 'Most capable Claude model, for demanding reasoning and long-horizon agentic work',
-    capabilities: ['chat', 'vision_input', 'tool_use'],
-    contextWindowSize: 1_000_000,
-    inputTokenLimit: 1_000_000,
-    outputTokenLimit: 128_000,
-    pricePer1MTokensInput: 0,
-    pricePer1MTokensOutput: 0,
-    supportsStreaming: true,
-    isDefaultModel: false,
-  },
-  {
-    modelId: 'claude-fable-5',
-    providerId: 'claude-code-cli',
-    displayName: 'Claude Fable 5',
-    description: 'Previous Fable generation, superseded by Claude Fable 5.1',
     capabilities: ['chat', 'vision_input', 'tool_use'],
     contextWindowSize: 1_000_000,
     inputTokenLimit: 1_000_000,
@@ -106,69 +109,6 @@ const CLAUDE_CODE_MODELS: ModelInfo[] = [
     isDefaultModel: true,
   },
   {
-    modelId: 'claude-sonnet-5',
-    providerId: 'claude-code-cli',
-    displayName: 'Claude Sonnet 5',
-    description: 'Near-Opus Sonnet for coding and agentic work',
-    capabilities: ['chat', 'vision_input', 'tool_use'],
-    contextWindowSize: 1_000_000,
-    inputTokenLimit: 1_000_000,
-    outputTokenLimit: 128_000,
-    pricePer1MTokensInput: 0,
-    pricePer1MTokensOutput: 0,
-    supportsStreaming: true,
-    isDefaultModel: false,
-  },
-  {
-    modelId: 'claude-sonnet-4-6',
-    providerId: 'claude-code-cli',
-    displayName: 'Claude Sonnet 4.6',
-    description: 'Balanced intelligence, cost and speed; the default before Claude Sonnet 5.5',
-    capabilities: ['chat', 'vision_input', 'tool_use'],
-    contextWindowSize: 1_000_000,
-    inputTokenLimit: 1_000_000,
-    outputTokenLimit: 128_000,
-    pricePer1MTokensInput: 0,
-    pricePer1MTokensOutput: 0,
-    supportsStreaming: true,
-    isDefaultModel: false,
-  },
-  // The 2025-05-14 Claude Opus 4 and Sonnet 4 snapshots were retired by
-  // Anthropic on 2026-06-15 and return HTTP 404 on the Messages API (probed
-  // 2026-09-29). ClaudeCodeCLIBridge passes the model id to the CLI as given.
-  // Kept as `deprecated` so a caller holding either id still sees a catalog
-  // row.
-  {
-    modelId: 'claude-opus-4-20250514',
-    providerId: 'claude-code-cli',
-    displayName: 'Claude Opus 4',
-    description: 'Retired 2026-06-15 and no longer served. Use claude-opus-5-5',
-    capabilities: ['chat', 'vision_input', 'tool_use'],
-    contextWindowSize: 200_000,
-    inputTokenLimit: 200_000,
-    outputTokenLimit: 32_000,
-    pricePer1MTokensInput: 0,
-    pricePer1MTokensOutput: 0,
-    supportsStreaming: true,
-    isDefaultModel: false,
-    status: 'deprecated',
-  },
-  {
-    modelId: 'claude-sonnet-4-20250514',
-    providerId: 'claude-code-cli',
-    displayName: 'Claude Sonnet 4',
-    description: 'Retired 2026-06-15 and no longer served. Use claude-sonnet-5-5',
-    capabilities: ['chat', 'vision_input', 'tool_use'],
-    contextWindowSize: 200_000,
-    inputTokenLimit: 200_000,
-    outputTokenLimit: 16_000,
-    pricePer1MTokensInput: 0,
-    pricePer1MTokensOutput: 0,
-    supportsStreaming: true,
-    isDefaultModel: false,
-    status: 'deprecated',
-  },
-  {
     modelId: 'claude-haiku-5-5',
     providerId: 'claude-code-cli',
     displayName: 'Claude Haiku 5.5',
@@ -177,20 +117,6 @@ const CLAUDE_CODE_MODELS: ModelInfo[] = [
     contextWindowSize: 1_000_000,
     inputTokenLimit: 1_000_000,
     outputTokenLimit: 128_000,
-    pricePer1MTokensInput: 0,
-    pricePer1MTokensOutput: 0,
-    supportsStreaming: true,
-    isDefaultModel: false,
-  },
-  {
-    modelId: 'claude-haiku-4-5-20251001',
-    providerId: 'claude-code-cli',
-    displayName: 'Claude Haiku 4.5',
-    description: 'Previous Haiku, for lightweight tasks and high throughput',
-    capabilities: ['chat', 'vision_input', 'tool_use'],
-    contextWindowSize: 200_000,
-    inputTokenLimit: 200_000,
-    outputTokenLimit: 64_000,
     pricePer1MTokensInput: 0,
     pricePer1MTokensOutput: 0,
     supportsStreaming: true,
@@ -233,12 +159,13 @@ const TOOL_RESPONSE_SCHEMA = {
 /* ------------------------------------------------------------------ */
 
 /**
- * LLM provider that wraps the locally-installed Claude Code CLI.
- * Users authenticate Claude Code separately (via `claude` in terminal);
- * this provider detects that installation and uses it for completions.
+ * LLM provider that wraps the locally-installed Claude Code CLI and runs
+ * it in bare mode for completions.
  *
- * No API key required — the user's Max subscription handles billing.
- * `costUSD` is always 0 since there is no per-token charge.
+ * Bare mode authenticates with `ANTHROPIC_API_KEY` or an `apiKeyHelper`
+ * (or a cloud provider's credentials), never with the subscription login
+ * that `claude` in a terminal sets up. `costUSD` is always 0 because this
+ * provider does not compute cost, not because the calls are free.
  */
 export class ClaudeCodeProvider implements IProvider {
   public readonly providerId: string = 'claude-code-cli';
@@ -273,7 +200,7 @@ export class ClaudeCodeProvider implements IProvider {
       throw new ClaudeCodeProviderError(
         'Claude Code CLI is not installed.',
         'BINARY_NOT_FOUND',
-        'Install Claude Code: npm install -g @anthropic-ai/claude-code — or download from https://claude.ai/download\n\nThen log in by running "claude" in your terminal.\n\nAlternatively, switch to a different provider:\n  wunderland login',
+        'Install Claude Code: npm install -g @anthropic-ai/claude-code — or download from https://claude.ai/download\n\nThis provider runs Claude Code in bare mode, which needs ANTHROPIC_API_KEY in the environment (or an apiKeyHelper, or cloud provider credentials).\n\nAlternatively, switch to a different provider:\n  wunderland login',
         false,
       );
     }
@@ -282,9 +209,9 @@ export class ClaudeCodeProvider implements IProvider {
     const isAuth = await this.bridge.checkAuthenticated();
     if (!isAuth) {
       throw new ClaudeCodeProviderError(
-        'Claude Code is installed but not logged in.',
+        'Claude Code is installed but not logged in for bare mode.',
         'NOT_AUTHENTICATED',
-        'Open your terminal and run:\n  claude\n\nComplete the login flow with your Anthropic account, then restart your agent.',
+        'This provider runs Claude Code in bare mode, which does not use the subscription login. Set ANTHROPIC_API_KEY to a key from the Claude Console (or supply an apiKeyHelper, or cloud provider credentials), then restart your agent.',
         false,
       );
     }
@@ -608,7 +535,7 @@ export class ClaudeCodeProvider implements IProvider {
         authenticated: isAuth,
         ...(isAuth ? {} : {
           error: 'NOT_AUTHENTICATED',
-          guidance: 'Run "claude" in your terminal to log in.',
+          guidance: 'Bare mode does not use the subscription login. Set ANTHROPIC_API_KEY (or supply an apiKeyHelper, or cloud provider credentials).',
         }),
       },
     };
@@ -617,119 +544,21 @@ export class ClaudeCodeProvider implements IProvider {
   /* ---- Private: message formatting ------------------------------ */
 
   /**
-   * Split ChatMessage[] into a system prompt string and a conversation
-   * prompt serialized as XML.
+   * Split ChatMessage[] into a system prompt string and the conversation
+   * text ({@link cliMessagesTextOf}).
    */
   private formatMessages(messages: ChatMessage[]): { systemPrompt: string; conversationPrompt: string } {
-    let systemPrompt = '';
-    const nonSystemMessages: ChatMessage[] = [];
-
-    for (const msg of messages) {
-      if (msg.role === 'system') {
-        systemPrompt += (typeof msg.content === 'string' ? msg.content : this.contentPartsToText(msg.content)) + '\n';
-      } else {
-        nonSystemMessages.push(msg);
-      }
-    }
-
-    const conversationPrompt = this.serializeConversationXml(nonSystemMessages);
-    return { systemPrompt: systemPrompt.trim(), conversationPrompt };
-  }
-
-  /**
-   * Serialize non-system messages as XML for piping to Claude Code stdin.
-   * Single user messages are passed through as plain text (no XML wrapper).
-   */
-  private serializeConversationXml(messages: ChatMessage[]): string {
-    if (messages.length === 0) return '';
-    if (messages.length === 1 && messages[0].role === 'user') {
-      /* Single user message — no XML wrapper needed */
-      return typeof messages[0].content === 'string'
-        ? messages[0].content
-        : this.contentPartsToText(messages[0].content);
-    }
-
-    const lines: string[] = ['<conversation>'];
-    for (const msg of messages) {
-      const content = typeof msg.content === 'string'
-        ? msg.content
-        : this.contentPartsToText(msg.content);
-
-      if (msg.role === 'tool') {
-        lines.push(`<message role="tool" tool_call_id="${msg.tool_call_id ?? ''}">${content}</message>`);
-      } else if (msg.role === 'assistant' && msg.tool_calls?.length) {
-        const toolCallXml = msg.tool_calls.map(tc =>
-          `<tool_call name="${tc.function.name}">${tc.function.arguments}</tool_call>`
-        ).join('');
-        lines.push(`<message role="assistant">${toolCallXml}</message>`);
-      } else {
-        lines.push(`<message role="${msg.role}">${content}</message>`);
-      }
-    }
-    lines.push('</conversation>');
-    return lines.join('\n');
-  }
-
-  /** Convert MessageContentPart[] to plain text (best-effort). */
-  private contentPartsToText(content: any): string {
-    if (!content) return '';
-    if (typeof content === 'string') return content;
-    if (Array.isArray(content)) {
-      return content
-        .filter((p: any) => p.type === 'text')
-        .map((p: any) => p.text)
-        .join('');
-    }
-    return String(content);
+    return cliMessagesTextOf(messages);
   }
 
   /* ---- Private: tool schema injection --------------------------- */
 
   /**
-   * Append tool schemas and calling instructions to the system prompt.
-   * Tools are formatted as XML blocks that Claude handles natively.
+   * Append the tools and the calling instructions to the system prompt
+   * ({@link cliToolPromptOf}).
    */
-  private injectToolSchemas(
-    systemPrompt: string,
-    tools: any[],
-    toolChoice?: any,
-  ): string {
-    const toolsXml = tools.map(t => {
-      const fn = t.function ?? t;
-      return `<tool name="${fn.name}" description="${fn.description ?? ''}">\n  <parameters>${JSON.stringify(fn.parameters ?? {})}</parameters>\n</tool>`;
-    }).join('\n');
-
-    const choiceInstruction = this.toolChoiceInstruction(toolChoice);
-
-    return `${systemPrompt}
-
-<available_tools>
-${toolsXml}
-</available_tools>
-
-<instructions>
-${choiceInstruction}
-When calling tools, respond with response_type "tool_calls" and include an array of tool calls.
-When responding with text, respond with response_type "text" and include your response in the "text" field.
-Each tool call must include "id" (unique string), "name" (tool name), and "arguments" (object matching the tool's parameters schema).
-</instructions>`;
-  }
-
-  /** Map toolChoice to a natural language instruction. */
-  private toolChoiceInstruction(toolChoice: any): string {
-    if (!toolChoice || toolChoice === 'auto') {
-      return 'Use tools if helpful to answer the user, otherwise respond with text.';
-    }
-    if (toolChoice === 'required') {
-      return 'You MUST call at least one tool. Do not respond with text only.';
-    }
-    if (toolChoice === 'none') {
-      return 'Do not use any tools. Respond with text only.';
-    }
-    if (typeof toolChoice === 'object' && toolChoice.function?.name) {
-      return `You MUST call the tool named "${toolChoice.function.name}".`;
-    }
-    return 'Use tools if helpful to answer the user, otherwise respond with text.';
+  private injectToolSchemas(systemPrompt: string, tools: any[], toolChoice?: any): string {
+    return `${systemPrompt}${cliToolPromptOf('claude-code-cli', tools, toolChoice)}`;
   }
 
   /* ---- Private: response builders ------------------------------- */
@@ -854,7 +683,7 @@ Each tool call must include "id" (unique string), "name" (tool name), and "argum
     };
   }
 
-  /** Convert raw usage from CLI bridge to ModelUsage. Always costUSD: 0. */
+  /** Convert raw usage from CLI bridge to ModelUsage. Always costUSD: 0: this provider does not compute cost. */
   private buildUsage(raw?: { input_tokens: number; output_tokens: number }): ModelUsage {
     if (!raw) return { totalTokens: 0, costUSD: 0 };
     return {

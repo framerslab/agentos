@@ -39,8 +39,7 @@ const { transformersStub } = vi.hoisted(() => ({ transformersStub: () => {
   };
 } }));
 
-vi.mock('@huggingface/transformers', () => transformersStub());
-vi.mock('@xenova/transformers', () => transformersStub());
+const providerOptions = { transformers: transformersStub };
 
 describe('Reranking Integration', () => {
   describe('RerankerService with Multiple Providers', () => {
@@ -68,6 +67,7 @@ describe('Reranking Integration', () => {
 
       localProvider = new LocalCrossEncoderReranker({
         providerId: 'local',
+        providerOptions,
         defaultModelId: 'cross-encoder/ms-marco-MiniLM-L-6-v2',
       });
 
@@ -135,6 +135,7 @@ describe('Reranking Integration', () => {
       service.registerProvider(
         new LocalCrossEncoderReranker({
           providerId: 'local',
+          providerOptions,
           defaultModelId: 'cross-encoder/ms-marco-MiniLM-L-6-v2',
         }),
       );
@@ -254,7 +255,7 @@ describe('Reranking Integration', () => {
       });
 
       service.registerProvider(
-        new LocalCrossEncoderReranker({ providerId: 'local' }),
+        new LocalCrossEncoderReranker({ providerId: 'local', providerOptions }),
       );
 
       // Create 200 chunks

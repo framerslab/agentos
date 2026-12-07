@@ -19,6 +19,7 @@ import {
   type ProviderEmbeddingResponse,
 } from '../IProvider';
 import { requestedModel } from '../responseModel';
+import { cliMessagesTextOf, cliToolPromptOf } from '../cliRequestText';
 import { GeminiCLIBridge, type BridgeOptions, type StreamEvent } from './GeminiCLIBridge';
 import { GeminiCLIProviderError } from '../errors/GeminiCLIProviderError';
 
@@ -61,7 +62,7 @@ const GEMINI_CLI_MODELS: ModelInfo[] = [
     supportsStreaming: true,
     isDefaultModel: true,
   },
-  // Each of the next three answered as the model requested through Gemini CLI
+  // Both of the next two answered as the model requested through Gemini CLI
   // (probed 2026-09-29 and again 2026-09-30 with --output-format json).
   {
     modelId: 'gemini-3.1-pro-preview',
@@ -82,20 +83,6 @@ const GEMINI_CLI_MODELS: ModelInfo[] = [
     providerId: 'gemini-cli',
     displayName: 'Gemini 3.5 Flash-Lite',
     description: 'Lowest-cost Gemini 3.5 tier, for high-volume and latency-sensitive work',
-    capabilities: ['chat', 'vision_input', 'tool_use'],
-    contextWindowSize: 1_048_576,
-    inputTokenLimit: 1_048_576,
-    outputTokenLimit: 65_536,
-    pricePer1MTokensInput: 0,
-    pricePer1MTokensOutput: 0,
-    supportsStreaming: true,
-    isDefaultModel: false,
-  },
-  {
-    modelId: 'gemini-2.5-flash-lite',
-    providerId: 'gemini-cli',
-    displayName: 'Gemini 2.5 Flash-Lite',
-    description: 'Cheapest Gemini model, and the cheap tier for this provider',
     capabilities: ['chat', 'vision_input', 'tool_use'],
     contextWindowSize: 1_048_576,
     inputTokenLimit: 1_048_576,
@@ -609,7 +596,7 @@ export class GeminiCLIProvider implements IProvider {
   /* ---- Model catalog -------------------------------------------- */
 
   async listAvailableModels(): Promise<ModelInfo[]> {
-    return [...GEMINI_CLI_MODELS];
+    return GEMINI_CLI_MODELS.filter(m => m.status !== 'deprecated');
   }
 
   async getModelInfo(modelId: string): Promise<ModelInfo | undefined> {
@@ -649,103 +636,22 @@ export class GeminiCLIProvider implements IProvider {
 
   /* ---- Private: message formatting ------------------------------ */
 
+  /**
+   * Split ChatMessage[] into a system prompt string and the conversation
+   * text ({@link cliMessagesTextOf}).
+   */
   private formatMessages(messages: ChatMessage[]): { systemPrompt: string; conversationPrompt: string } {
-    let systemPrompt = '';
-    const nonSystemMessages: ChatMessage[] = [];
-
-    for (const msg of messages) {
-      if (msg.role === 'system') {
-        systemPrompt += (typeof msg.content === 'string' ? msg.content : this.contentPartsToText(msg.content)) + '\n';
-      } else {
-        nonSystemMessages.push(msg);
-      }
-    }
-
-    const conversationPrompt = this.serializeConversationXml(nonSystemMessages);
-    return { systemPrompt: systemPrompt.trim(), conversationPrompt };
-  }
-
-  private serializeConversationXml(messages: ChatMessage[]): string {
-    if (messages.length === 0) return '';
-    if (messages.length === 1 && messages[0].role === 'user') {
-      return typeof messages[0].content === 'string'
-        ? messages[0].content
-        : this.contentPartsToText(messages[0].content);
-    }
-
-    const lines: string[] = ['<conversation>'];
-    for (const msg of messages) {
-      const content = typeof msg.content === 'string'
-        ? msg.content
-        : this.contentPartsToText(msg.content);
-
-      if (msg.role === 'tool') {
-        lines.push(`<message role="tool" tool_call_id="${msg.tool_call_id ?? ''}">${content}</message>`);
-      } else if (msg.role === 'assistant' && msg.tool_calls?.length) {
-        const toolCallXml = msg.tool_calls.map(tc =>
-          `<tool_call name="${tc.function.name}">${tc.function.arguments}</tool_call>`
-        ).join('');
-        lines.push(`<message role="assistant">${toolCallXml}</message>`);
-      } else {
-        lines.push(`<message role="${msg.role}">${content}</message>`);
-      }
-    }
-    lines.push('</conversation>');
-    return lines.join('\n');
-  }
-
-  private contentPartsToText(content: any): string {
-    if (!content) return '';
-    if (typeof content === 'string') return content;
-    if (Array.isArray(content)) {
-      return content
-        .filter((p: any) => p.type === 'text')
-        .map((p: any) => p.text)
-        .join('');
-    }
-    return String(content);
+    return cliMessagesTextOf(messages);
   }
 
   /* ---- Private: tool schema injection --------------------------- */
 
+  /**
+   * Append the tools and the calling instructions to the system prompt
+   * ({@link cliToolPromptOf}).
+   */
   private injectToolSchemas(systemPrompt: string, tools: any[], toolChoice?: any): string {
-    const toolsXml = tools.map(t => {
-      const fn = t.function ?? t;
-      return `<tool name="${fn.name}" description="${fn.description ?? ''}">\n  <parameters>${JSON.stringify(fn.parameters ?? {})}</parameters>\n</tool>`;
-    }).join('\n');
-
-    const choiceInstruction = this.toolChoiceInstruction(toolChoice);
-
-    return `${systemPrompt}
-
-<available_tools>
-${toolsXml}
-</available_tools>
-
-<response_format>
-${choiceInstruction}
-When you want to call a tool, respond with XML:
-<tool_call id="unique-id" name="tool_name">{"arg": "value"}</tool_call>
-When responding with text, respond normally without XML tags.
-You may include multiple tool_call blocks in one response.
-Each tool_call must include id (unique string), name (tool name), and a JSON body matching the tool's parameters schema.
-</response_format>`;
-  }
-
-  private toolChoiceInstruction(toolChoice: any): string {
-    if (!toolChoice || toolChoice === 'auto') {
-      return 'Use tools if helpful to answer the user, otherwise respond with text.';
-    }
-    if (toolChoice === 'required') {
-      return 'You MUST call at least one tool. Do not respond with text only.';
-    }
-    if (toolChoice === 'none') {
-      return 'Do not use any tools. Respond with text only.';
-    }
-    if (typeof toolChoice === 'object' && toolChoice.function?.name) {
-      return `You MUST call the tool named "${toolChoice.function.name}".`;
-    }
-    return 'Use tools if helpful to answer the user, otherwise respond with text.';
+    return `${systemPrompt}${cliToolPromptOf('gemini-cli', tools, toolChoice)}`;
   }
 
   /* ---- Private: response builders ------------------------------- */

@@ -186,7 +186,12 @@ describe('a souled agent with no runtime set', () => {
 
     await expect(
       souledAgent({ provider: 'openai', model: 'stub-model', apiKey: k, fallbackProviders: [], soul: soulDir(), ...extra } as unknown as SouledAgentOptions),
-    ).rejects.toThrow(`gmi(): '${option}' is not available on the GMI path; remove it or use runtime: 'legacy'.`);
+    ).rejects.toMatchObject({
+      name: 'AgentOptionUnsupportedError',
+      option,
+      runtime: 'gmi',
+      message: expect.stringContaining(`gmi(): '${option}' is not available on the GMI path; `),
+    });
   });
 
   it('validates generate() and repairs an invalid reply without offering tools again', async () => {

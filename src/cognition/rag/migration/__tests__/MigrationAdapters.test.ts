@@ -2,52 +2,58 @@
  * @fileoverview Unit tests for migration adapters with fully mocked backends.
  *
  * Tests the Postgres, Qdrant, and Pinecone migration adapters without
- * requiring any external services. pg is vi.mock()'d and global fetch is
- * stubbed for Qdrant/Pinecone HTTP adapters.
+ * requiring any external services. The shared Postgres adapter and the
+ * Qdrant/Pinecone HTTP requests are mocked.
  *
  * @module rag/migration/__tests__/MigrationAdapters.test
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { resolveStorageAdapter } from '@framers/sql-storage-adapter';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import Database from 'better-sqlite3';
 
 // ---------------------------------------------------------------------------
-// Mock pg module for Postgres adapters
+// Mock the shared Postgres adapter.
 // ---------------------------------------------------------------------------
 
 const pgQueryCalls: Array<{ sql: string; params?: unknown[] }> = [];
-let pgQueryResult: { rows: any[]; rowCount?: number } = { rows: [], rowCount: 0 };
-const pgQueryResultQueue: Array<{ rows: any[]; rowCount?: number }> = [];
+const pgQueryResultQueue: Array<{ rows: Record<string, unknown>[] }> = [];
 
-const pgMockClient = {
-  query: vi.fn(async (sql: string, params?: unknown[]) => {
-    pgQueryCalls.push({ sql, params });
-    if (pgQueryResultQueue.length > 0) return pgQueryResultQueue.shift()!;
-    return pgQueryResult;
+async function queryPostgres(sql: string, params?: unknown[]): Promise<Record<string, unknown>[]> {
+  pgQueryCalls.push({ sql, params });
+  if (sql === 'SELECT current_schema() AS schema') return [{ schema: 'public' }];
+  if (sql.startsWith('SELECT 1 FROM information_schema.tables')) return [];
+  return pgQueryResultQueue.shift()?.rows ?? [];
+}
+
+const mockTransaction = {
+  run: vi.fn(async (sql: string, params?: unknown[]) => {
+    await queryPostgres(sql, params);
+    return { changes: 1 };
   }),
-  release: vi.fn(),
 };
 
-const pgMockPool = {
-  query: vi.fn(async (sql: string, params?: unknown[]) => {
-    pgQueryCalls.push({ sql, params });
-    if (pgQueryResultQueue.length > 0) return pgQueryResultQueue.shift()!;
-    return pgQueryResult;
-  }),
-  connect: vi.fn(async () => pgMockClient),
-  end: vi.fn(async () => {}),
+const mockPostgresAdapter = {
+  kind: 'postgres',
+  open: vi.fn().mockResolvedValue(undefined),
+  close: vi.fn().mockResolvedValue(undefined),
+  exec: vi.fn(async (sql: string) => { await queryPostgres(sql); }),
+  get: vi.fn(async (sql: string, params?: unknown[]) => (await queryPostgres(sql, params))[0] ?? null),
+  all: vi.fn(queryPostgres),
+  transaction: vi.fn(async (fn: (trx: typeof mockTransaction) => Promise<unknown>) => fn(mockTransaction)),
 };
 
-vi.mock('pg', () => ({
-  default: {
-    Pool: vi.fn(function () {
-      return pgMockPool;
-    }),
-  },
-}));
+vi.mock('@framers/sql-storage-adapter', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@framers/sql-storage-adapter')>();
+  return {
+    ...actual,
+    createPostgresAdapter: () => mockPostgresAdapter,
+    resolveStorageAdapter: vi.fn(actual.resolveStorageAdapter),
+  };
+});
 
 // ---------------------------------------------------------------------------
 // Mock global fetch for Qdrant & Pinecone adapters
@@ -94,6 +100,7 @@ vi.stubGlobal('fetch', mockFetch);
 
 import { PostgresSourceAdapter } from '../adapters/PostgresSourceAdapter.js';
 import { PostgresTargetAdapter } from '../adapters/PostgresTargetAdapter.js';
+import { SqliteTargetAdapter } from '../adapters/SqliteTargetAdapter.js';
 import { QdrantSourceAdapter } from '../adapters/QdrantSourceAdapter.js';
 import { QdrantTargetAdapter } from '../adapters/QdrantTargetAdapter.js';
 import { PineconeSourceAdapter } from '../adapters/PineconeSourceAdapter.js';
@@ -103,16 +110,32 @@ import { PineconeSourceAdapter } from '../adapters/PineconeSourceAdapter.js';
 // ---------------------------------------------------------------------------
 
 function resetAll() {
+  vi.mocked(resolveStorageAdapter).mockClear();
   pgQueryCalls.length = 0;
   pgQueryResultQueue.length = 0;
-  pgQueryResult = { rows: [], rowCount: 0 };
-  pgMockPool.query.mockClear();
-  pgMockClient.query.mockClear();
-  pgMockClient.release.mockClear();
+  mockPostgresAdapter.transaction.mockClear();
+  mockTransaction.run.mockClear();
   fetchCalls.length = 0;
   fetchResponseQueue.length = 0;
   mockFetch.mockClear();
 }
+
+it('opens an existing file-backed SQLite migration target through the native adapter only', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'migration-native-target-'));
+  const filePath = join(dir, 'target.sqlite');
+  new Database(filePath).close();
+  const target = new SqliteTargetAdapter(filePath);
+  try {
+    await target.ensureTable('documents', { id: 'a' });
+    expect(resolveStorageAdapter).toHaveBeenCalledWith(expect.objectContaining({ filePath, priority: ['better-sqlite3'] }));
+  } finally {
+    try {
+      await target.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
 
 // ---------------------------------------------------------------------------
 // PostgresSourceAdapter
@@ -130,7 +153,7 @@ describe('PostgresSourceAdapter', () => {
     await adapter.close();
   });
 
-  it('listTables() queries information_schema for public tables', async () => {
+  it('listTables() queries information_schema for tables in the active schema', async () => {
     pgQueryResultQueue.push({
       rows: [
         { table_name: 'memory_traces' },
@@ -148,9 +171,9 @@ describe('PostgresSourceAdapter', () => {
     expect(tables).toContain('documents');
     expect(tables).not.toContain('unrelated_table');
 
-    const call = pgQueryCalls.find(c => c.sql.includes('information_schema'));
+    const call = pgQueryCalls.find(c => c.sql.startsWith('SELECT table_name FROM information_schema.tables'));
     expect(call).toBeDefined();
-    expect(call!.sql).toContain("table_schema = 'public'");
+    expect(call!.sql).toContain('table_schema = current_schema()');
   });
 
   it('countRows() returns parsed count', async () => {
@@ -243,14 +266,11 @@ describe('PostgresTargetAdapter', () => {
       { id: '2', content: 'second' },
     ]);
 
-    const beginIdx = pgQueryCalls.findIndex(c => c.sql === 'BEGIN');
-    const commitIdx = pgQueryCalls.findIndex(c => c.sql === 'COMMIT');
-    expect(beginIdx).toBeGreaterThanOrEqual(0);
-    expect(commitIdx).toBeGreaterThan(beginIdx);
-
-    const inserts = pgQueryCalls.filter(c => c.sql.includes('INSERT INTO'));
-    expect(inserts.length).toBe(2);
-    expect(inserts[0].sql).toContain('ON CONFLICT DO NOTHING');
+    expect(mockPostgresAdapter.transaction).toHaveBeenCalledTimes(1);
+    expect(mockTransaction.run).toHaveBeenCalledTimes(2);
+    expect(mockTransaction.run).toHaveBeenNthCalledWith(
+      1, expect.stringContaining('ON CONFLICT DO NOTHING'), ['1', 'first'],
+    );
   });
 });
 
@@ -354,6 +374,7 @@ describe('QdrantSourceAdapter', () => {
     db.exec(`INSERT INTO documents (id, title) VALUES ('doc-1', 'hello')`);
     db.close();
 
+    const originalBytes = readFileSync(sidecarPath);
     const sidecarAdapter = new QdrantSourceAdapter('http://localhost:6333', 'test-key', sidecarPath);
 
     try {
@@ -368,6 +389,13 @@ describe('QdrantSourceAdapter', () => {
       expect(await sidecarAdapter.readBatch('documents', 0, 10)).toEqual([
         { id: 'doc-1', title: 'hello' },
       ]);
+      expect(resolveStorageAdapter).toHaveBeenCalledWith(expect.objectContaining({
+        filePath: sidecarPath,
+        priority: ['better-sqlite3'],
+        openOptions: { readOnly: true },
+      }));
+      await sidecarAdapter.close();
+      expect(readFileSync(sidecarPath)).toEqual(originalBytes);
     } finally {
       await sidecarAdapter.close();
       rmSync(tempDir, { recursive: true, force: true });
@@ -467,6 +495,11 @@ describe('QdrantTargetAdapter', () => {
         { id: 'doc-1', title: 'hello', metadata: { source: 'test' }, isActive: true },
       ]);
       expect(count).toBe(1);
+      expect(resolveStorageAdapter).toHaveBeenCalledWith(expect.objectContaining({
+        filePath: sidecarPath,
+        priority: ['better-sqlite3'],
+      }));
+      await sidecarAdapter.close();
 
       const db = new Database(sidecarPath, { readonly: true });
       const rows = db.prepare('SELECT * FROM documents').all() as Array<Record<string, unknown>>;

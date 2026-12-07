@@ -55,4 +55,62 @@ describe('Plivo request and call identity', () => {
     await p.hangupCall({ providerCallId: 'request:request-a' });
     expect(String(fetcher.mock.calls[0]![0])).toContain('/Request/request-a/');
   });
+
+  it.each([
+    { handling: 'in-process', status: 204 },
+    { handling: 'durable', status: 204 },
+    { handling: 'in-process', status: 503 },
+    { handling: 'durable', status: 503 },
+  ])('hangs up a leg bound during request cancellation ($handling, HTTP $status)', async ({ handling, status }) => {
+    const fetcher = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response('{"request_uuid":"request-a"}'));
+    let resolveCancellation!: (response: Response) => void;
+    const cancellation = new Promise<Response>((resolve) => { resolveCancellation = resolve; });
+    fetcher.mockReturnValueOnce(cancellation).mockResolvedValueOnce(new Response(null, { status }));
+    const provider = new PlivoVoiceProvider({ authId: 'account', authToken: 'fixture', fetchImpl: fetcher, protocol: 'carrier' });
+    const manager = new CallManager({ provider: { provider: 'plivo', config: { authId: 'account', authToken: 'fixture', fromNumber: '+15550000001' } }, eventHandling: 'carrier', webhookBaseUrl: 'https://example.test' });
+    manager.registerProvider(provider);
+    const store = new InMemoryTelephonyCallStore();
+    try {
+      const call = await manager.initiateCall({ toNumber: '+15550000002' });
+      if (handling === 'durable') await manager.persistCall(call.callId, store);
+      const hangup = manager.hangupCall(call.callId);
+      await vi.waitFor(() => expect(String(fetcher.mock.calls[1]?.[0])).toContain('/Request/request-a/'));
+
+      const url = 'https://example.test/status';
+      const fields = { CallUUID: 'call-a', RequestUUID: 'request-a', CallStatus: 'in-progress' };
+      const nonce = 'fixture-nonce';
+      const context: WebhookContext = {
+        method: 'POST', url, body: new URLSearchParams(fields).toString(),
+        headers: { 'x-plivo-signature-v3-nonce': nonce, 'x-plivo-signature-v3': computePlivoV3Signature('POST', url, nonce, 'fixture', fields) },
+      };
+      const webhook = handling === 'durable'
+        ? manager.processWebhookDurable('plivo', context, store)
+        : manager.processWebhook('plivo', context);
+      const webhookResult = Promise.resolve(webhook).then(() => undefined, (error: unknown) => error);
+      await vi.waitFor(() => expect(manager.getCall(call.callId)?.providerCallId).toBe('call-a'));
+      expect(fetcher).toHaveBeenCalledTimes(2);
+
+      resolveCancellation(new Response(null, { status: 204 }));
+      if (status === 503) {
+        await expect(hangup).rejects.toThrow('Plivo hangup failed: 503');
+        const callbackError = await webhookResult;
+        if (handling === 'durable') expect(callbackError).toEqual(new Error('Plivo hangup failed: 503'));
+        expect(manager.getCall(call.callId)).toMatchObject({ providerCallId: 'call-a', pendingCarrierHangup: true });
+        expect(fetcher).toHaveBeenCalledTimes(3);
+        return;
+      }
+      await hangup;
+      await webhook;
+      await vi.waitFor(() => expect(String(fetcher.mock.calls[2]?.[0])).toContain('/Call/call-a/'));
+      await vi.waitFor(() => expect(manager.getCall(call.callId)).not.toHaveProperty('pendingCarrierHangup'));
+      if (handling === 'durable') {
+        expect(await store.withProvider('plivo', (tx) => tx.get(call.callId))).not.toHaveProperty('pendingCarrierHangup');
+      }
+      expect(fetcher).toHaveBeenCalledTimes(3);
+    } finally {
+      resolveCancellation(new Response(null, { status: 204 }));
+      manager.dispose();
+    }
+  });
 });

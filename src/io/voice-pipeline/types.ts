@@ -33,6 +33,7 @@
  */
 
 import type { EventEmitterLike, VoiceEventListener } from './VoiceEventEmitter.js';
+import type { TransportDtmfEvent } from './dtmf.js';
 
 // ============================================================================
 // Section 1 -- Raw audio types
@@ -265,6 +266,7 @@ export type TransportControlMessage =
  * |-------------|-----------------------|----------------------------------------|
  * | `'audio'`   | {@link AudioFrame}    | Inbound audio from the remote client.  |
  * | `'message'` | {@link ClientTextMessage} | Inbound JSON control from the client. |
+ * | `'dtmf'`    | {@link TransportDtmfEvent} | A telephone key, on transports that receive them. |
  * | `'close'`   | *(none)*              | Transport has been closed (either side). |
  * | `'error'`   | `Error`               | Fatal transport error.                 |
  *
@@ -292,6 +294,8 @@ export interface IStreamTransport extends EventEmitterLike {
    * of sending it. Absent when the remote client decodes what it receives.
    */
   readonly playbackFormat?: 'pcm' | 'mp3' | 'opus';
+  /** Admission reason when this transport's current configuration lacks acknowledged playback. */
+  readonly playbackUnavailableReason?: string;
 
   /**
    * Send a synthesised audio chunk to the remote client for playback.
@@ -311,6 +315,9 @@ export interface IStreamTransport extends EventEmitterLike {
    * @throws {Error} If the transport is not in `'open'` state.
    */
   sendControl(message: ServerTextMessage): Promise<void>;
+
+  /** Sends telephone keys to the far end, one event per character, in order. */
+  sendDtmf?(digits: string): Promise<void>;
 
   /**
    * Resolves once the audio handed to `sendAudio()` has played out at the far end, as far as the transport can tell,
@@ -744,8 +751,8 @@ export interface StreamingSTTSession extends EventEmitterLike {
 /**
  * Factory interface for streaming speech-to-text providers.
  *
- * Implementations are registered via the `EXTENSION_KIND_STREAMING_STT`
- * extension kind and resolved by the voice pipeline at session creation time.
+ * The provider loader resolves catalogue IDs to built-in or registered factories.
+ * Packs register factories under the `EXTENSION_KIND_STREAMING_STT` extension kind.
  *
  * See {@link StreamingSTTSession} for the session interface returned by `startSession()`.
  */
@@ -1005,6 +1012,9 @@ export interface IEndpointDetector extends EventEmitterLike {
    * @param event - Transcript event from the STT session.
    */
   pushTranscript(event: TranscriptEvent): void;
+
+  /** Handles a client's finalized snapshot of the entire pending turn, when the detector distinguishes snapshots. */
+  pushCumulativeTranscript?(event: TranscriptEvent): void;
 
   /**
    * Reset all internal state (timers, partial transcripts) without destroying
@@ -1800,16 +1810,14 @@ export interface VoiceTurnMetadata {
  */
 export interface VoicePipelineConfig {
   /**
-   * Identifier of the streaming STT provider to use (must be registered via
-   * `EXTENSION_KIND_STREAMING_STT`).
-   * Examples: `'deepgram'`, `'whisper-live'`, `'whisper-chunked'`.
+   * Catalogue ID for streaming STT, for example `deepgram-streaming` or `whisper-chunked`.
+   * Resolve the ID with `resolveStreamingProvider` to supply a factory to the orchestrator.
    */
   stt: string;
 
   /**
-   * Identifier of the streaming TTS provider to use (must be registered via
-   * `EXTENSION_KIND_STREAMING_TTS`).
-   * Examples: `'openai'`, `'elevenlabs'`, `'cartesia'`.
+   * Catalogue ID for streaming TTS, for example `openai-realtime` or `elevenlabs-streaming-tts`.
+   * Resolve the ID with `resolveStreamingProvider` to supply a factory to the orchestrator.
    */
   tts: string;
 
@@ -1944,7 +1952,7 @@ export type PipelineState =
  * | `'user_input_transcribed'` | `{ transcript, isFinal, ... }`            | A transcript of the user's speech arrived.   |
  * | `'conversation_item_added'`| `{ item, createdAt }`                     | A user turn or an agent reply joined the conversation. |
  * | `'speech_created'`         | `{ source, userInitiated, createdAt }`    | A reply or a host prompt began to speak.     |
- * | `'barge_in'`               | `{ speechDurationMs, action, ... }`       | The user's speech paused, resumed or cut the reply, or typed text cut it. |
+ * | `'barge_in'`               | `{ speechDurationMs, action, cause, ... }` | The user's speech paused, resumed or cut the reply, or typed text cut it. |
  * | `'error'`                  | `Error`                                   | The session ended on a failure (content-free). |
  * | `'session_error'`          | `{ error, recoverable, source, createdAt }` | A failure, with where it came from and whether the session goes on. |
  * | `'close'`                  | `{ reason, error?, createdAt }`           | The session closed.                          |
@@ -2155,6 +2163,12 @@ export interface VoiceSessionEventMap {
     playedDurationMs: number;
     /** What the speech did to the reply. */
     action: BargeinAction['type'];
+    /**
+     * What acted on the reply: the user's `'speech'` (every `'pause'` and `'resume'`, and a `'cancel'` the speech
+     * decided, even one measured at 0 ms), the user's typed `'text'`, or `'other'`, a `'cancel'` no user input decided:
+     * a synthesis failure, a prompt whose synthesis failed, or the host's `interrupt()`.
+     */
+    cause: 'speech' | 'text' | 'other';
     /** When it happened, in milliseconds since the epoch. */
     createdAt: number;
   };

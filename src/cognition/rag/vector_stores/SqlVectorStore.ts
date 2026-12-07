@@ -62,9 +62,13 @@ import {
   MetadataScalarValue,
 } from '../IVectorStore.js';
 import { GMIError, GMIErrorCode } from '../../../core/utils/errors.js';
+import { errorFields } from '../../../core/logging/events.js';
+import { createLogger } from '../../../core/logging/loggerFactory.js';
+import { initializeStorageTables } from '../../../core/storage/tableInitialization.js';
 import { uuidv4 } from '../../../core/utils/uuid.js';
 import { getNaturalStopWords } from '../../nlp/filters/StopWordFilter.js';
 import type { HnswIndexSidecar } from '../vector-search/HnswIndexSidecar.js';
+import { SqlHnswIndexStorage } from '../vector-search/SqlHnswIndexStorage.js';
 
 // ============================================================================
 // Configuration Types
@@ -137,6 +141,12 @@ export interface SqlVectorStoreConfig extends VectorStoreProviderConfig {
    * @default 1536
    */
   hnswDimensions?: number;
+
+  /** Base path for per-collection HNSW files when the adapter has no file path. */
+  hnswIndexPath?: string;
+
+  /** Persist derived HNSW indexes in the SQL adapter. Takes precedence over the file path. */
+  persistHnswInAdapter?: boolean;
 
   /**
    * Optional custom HNSW sidecar factory.
@@ -231,6 +241,13 @@ export class SqlVectorStore implements IVectorStore {
 
   /** Per-collection HNSW sidecars for accelerated vector search. */
   private sidecars: Map<string, HnswIndexSidecar> = new Map();
+  private openingSidecars = new Map<string, Promise<HnswIndexSidecar | null>>();
+  /** Counts shutdowns, so an opening or upsert step that outlives one changes nothing in the next initialization. */
+  private lifetime = 0;
+  /** True while `shutdown()` runs: no sidecar opens then. */
+  private closing = false;
+  /** The last sidecar step of each collection's upserts; each step starts once the one before it has settled. */
+  private sidecarSteps = new Map<string, Promise<void>>();
 
   /** Cached HNSW sidecar constructor when the dependency is available. */
   private hnswSidecarClass: (new () => HnswIndexSidecar) | null | undefined;
@@ -288,7 +305,7 @@ export class SqlVectorStore implements IVectorStore {
     this.features = createStorageFeatures(this.adapter);
 
     // Create schema
-    await this.createSchema();
+    await initializeStorageTables(this.adapter, () => this.createSchema());
 
     // Store pipeline reference
     this.pipeline = this.config.pipeline;
@@ -311,8 +328,8 @@ export class SqlVectorStore implements IVectorStore {
         dimension INTEGER NOT NULL,
         similarity_metric TEXT NOT NULL DEFAULT 'cosine',
         document_count INTEGER NOT NULL DEFAULT 0,
-        created_at INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL
+        created_at BIGINT NOT NULL,
+        updated_at BIGINT NOT NULL
       );
     `);
 
@@ -324,8 +341,8 @@ export class SqlVectorStore implements IVectorStore {
         embedding_blob TEXT NOT NULL,
         text_content TEXT,
         metadata_json TEXT,
-        created_at INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL,
+        created_at BIGINT NOT NULL,
+        updated_at BIGINT NOT NULL,
         PRIMARY KEY (collection_name, id),
         FOREIGN KEY (collection_name) REFERENCES ${this.tablePrefix}collections(name) ON DELETE CASCADE
       );
@@ -336,6 +353,8 @@ export class SqlVectorStore implements IVectorStore {
       CREATE INDEX IF NOT EXISTS idx_${this.tablePrefix}docs_updated 
         ON ${this.tablePrefix}documents(updated_at);
     `);
+
+    await this.widenPostgresTimestamps();
 
     // Full-text search index
     if (this.config.enableFullTextSearch !== false) {
@@ -352,6 +371,26 @@ export class SqlVectorStore implements IVectorStore {
       } catch (error: any) {
         console.warn(`SqlVectorStore (ID: ${this.providerId}): search index not available: ${error.message}`);
       }
+    }
+  }
+
+  private async widenPostgresTimestamps(): Promise<void> {
+    if (this.features.dialect.name !== 'postgres') return;
+    const collections = `${this.tablePrefix}collections`.toLowerCase();
+    const documents = `${this.tablePrefix}documents`.toLowerCase();
+    const narrow = await this.adapter.all<{ table_schema: string; table_name: string; column_name: string }>(
+      `SELECT table_schema, table_name, column_name FROM information_schema.columns
+       WHERE table_schema = current_schema() AND data_type = 'integer'
+         AND table_name IN (?, ?) AND column_name IN ('created_at', 'updated_at')`,
+      [collections, documents],
+    );
+    for (const tableName of [collections, documents]) {
+      const columns = narrow.filter((column) => column.table_name === tableName);
+      if (columns.length === 0) continue;
+      const quote = (name: string) => `"${name.replaceAll('"', '""')}"`;
+      const table = `${quote(columns[0]!.table_schema)}.${quote(tableName)}`;
+      const changes = columns.map(({ column_name }) => `ALTER COLUMN ${quote(column_name)} TYPE BIGINT`);
+      await this.adapter.exec(`ALTER TABLE ${table} ${changes.join(', ')}`);
     }
   }
 
@@ -453,9 +492,13 @@ export class SqlVectorStore implements IVectorStore {
       [collectionName]
     );
 
-    const sidecar = this.sidecars.get(collectionName);
+    const snapshotStorage = this.snapshotStorage(collectionName);
+    if (this.config.persistHnswInAdapter) await snapshotStorage.clear();
+    else await snapshotStorage.clearIfPresent();
+    const sidecar = await this.openingSidecars.get(collectionName) ?? this.sidecars.get(collectionName);
     if (sidecar) {
-      await sidecar.shutdown();
+      if (this.config.persistHnswInAdapter) sidecar.discard();
+      else await sidecar.shutdown();
       this.sidecars.delete(collectionName);
     }
 
@@ -485,8 +528,8 @@ export class SqlVectorStore implements IVectorStore {
       dimension: row.dimension,
       similarityMetric: row.similarity_metric as 'cosine' | 'euclidean' | 'dotproduct',
       documentCount: row.document_count,
-      createdAt: row.created_at,
-      updatedAt: row.updated_at,
+      createdAt: Number(row.created_at),
+      updatedAt: Number(row.updated_at),
     };
   }
 
@@ -579,34 +622,42 @@ export class SqlVectorStore implements IVectorStore {
     );
 
     // ── HNSW sidecar: add upserted vectors + check threshold ──────────
-    const sidecar = await this.getOrCreateSidecar(collection);
-    if (sidecar?.isAvailable() && upsertedIds.length > 0) {
-      const docsWithEmbeddings = documents
-        .filter(d => upsertedIds.includes(d.id) && d.embedding?.length > 0)
-        .map(d => ({ id: d.id, embedding: d.embedding }));
+    // One upsert's sidecar step at a time per collection: a rebuild reads the rows after the step before it settled,
+    // so it never replaces an index with rows older than the ones that index was built from.
+    await this.onSidecarStep(collectionName, async (lifetime) => {
+      const sidecar = await this.getOrCreateSidecar(collection);
+      if (lifetime !== this.lifetime) return;
+      if (sidecar?.isAvailable() && upsertedIds.length > 0) {
+        const docsWithEmbeddings = documents
+          .filter(d => upsertedIds.includes(d.id) && d.embedding?.length > 0)
+          .map(d => ({ id: d.id, embedding: d.embedding }));
 
-      if (sidecar.isActive()) {
-        await sidecar.upsertBatch(docsWithEmbeddings);
-      } else {
-        // Check if we just crossed the activation threshold
-        const docCount = countResult?.count ?? 0;
-        const threshold = this.config.hnswThreshold ?? 1000;
-        if (docCount >= threshold) {
-          // Load ALL embeddings from SQLite and rebuild the HNSW index
-          const allRows = await this.adapter.all<DocumentRow>(
-            `SELECT id, embedding_blob FROM ${this.tablePrefix}documents WHERE collection_name = ?`,
+        if (sidecar.isActive()) {
+          await sidecar.upsertBatch(docsWithEmbeddings);
+        } else {
+          // Check if we just crossed the activation threshold
+          const docCount = (await this.adapter.get<{ count: number }>(
+            `SELECT COUNT(*) as count FROM ${this.tablePrefix}documents WHERE collection_name = ?`,
             [collectionName],
-          );
-          const allItems = allRows
-            .map(row => ({
-              id: row.id,
-              embedding: this.decodeStoredEmbedding(row.embedding_blob),
-            }))
-            .filter(item => item.embedding.length > 0);
-          await sidecar.rebuildFromData(allItems);
+          ))?.count ?? 0;
+          const threshold = this.config.hnswThreshold ?? 1000;
+          if (docCount >= threshold) {
+            // Load ALL embeddings from SQLite and rebuild the HNSW index
+            const allRows = await this.adapter.all<DocumentRow>(
+              `SELECT id, embedding_blob FROM ${this.tablePrefix}documents WHERE collection_name = ?`,
+              [collectionName],
+            );
+            const allItems = allRows
+              .map(row => ({
+                id: row.id,
+                embedding: this.decodeStoredEmbedding(row.embedding_blob),
+              }))
+              .filter(item => item.embedding.length > 0);
+            await sidecar.rebuildFromData(allItems);
+          }
         }
       }
-    }
+    });
 
     return {
       upsertedCount: upsertedIds.length,
@@ -690,7 +741,8 @@ export class SqlVectorStore implements IVectorStore {
           (options?.filter !== undefined || options?.minSimilarityScore !== undefined)
           && results.length < topK;
 
-        if (results.length > 0 && !requiresExactFallback) {
+        if (results.length > 0 && !requiresExactFallback
+          && (!this.config.persistHnswInAdapter || await sidecar.isCurrent())) {
           return {
             documents: results,
             queryId: `sql-hnsw-query-${uuidv4()}`,
@@ -1221,25 +1273,58 @@ export class SqlVectorStore implements IVectorStore {
   }
 
   /**
-   * Gracefully shuts down the vector store.
+   * Gracefully shuts down the vector store: shuts down every HNSW sidecar, then closes an adapter the store opened.
+   *
+   * @throws The first error a sidecar's shutdown rejected with, after every sidecar's shutdown has run. The sidecars
+   * that failed stay, the store stays initialized and its adapter open, and calling `shutdown()` again retries them.
    */
   public async shutdown(): Promise<void> {
     if (!this.isInitialized) {
       return;
     }
 
-    for (const sidecar of this.sidecars.values()) {
-      await sidecar.shutdown();
+    this.closing = true;
+    this.lifetime++;
+    this.openingSidecars.clear();
+    this.sidecarSteps.clear();
+    // Every sidecar's shutdown runs. One that finished leaves the map; one whose shutdown rejected stays, with its
+    // unsaved vectors, for the next `shutdown()` to retry.
+    const failures: unknown[] = [];
+    for (const [collectionName, sidecar] of [...this.sidecars]) {
+      try {
+        await sidecar.shutdown();
+        if (this.sidecars.get(collectionName) === sidecar) this.sidecars.delete(collectionName);
+      } catch (error) {
+        failures.push(error);
+        createLogger('SqlVectorStore').warn(
+          'Could not shut down an HNSW sidecar; it stays for the next shutdown.',
+          errorFields(error),
+        );
+      }
     }
-    this.sidecars.clear();
+    if (failures.length > 0) {
+      // The store stays initialized, and its adapter open, so the retry can still save the sidecars that remain.
+      this.reopenSidecars();
+      throw failures[0];
+    }
     this.hnswSidecarClass = undefined;
 
-    if (this.ownsAdapter && this.adapter) {
-      await this.adapter.close();
+    try {
+      // Openings stay fenced until an owned adapter has closed, so none starts on the adapter being closed.
+      if (this.ownsAdapter && this.adapter) {
+        await this.adapter.close();
+      }
+      this.isInitialized = false;
+    } finally {
+      this.reopenSidecars();
     }
-
-    this.isInitialized = false;
     console.log(`SqlVectorStore (ID: ${this.providerId}) shut down.`);
+  }
+
+  /** Ends a shutdown's fence: an opening or step that began while the store shut down belongs to no initialization. */
+  private reopenSidecars(): void {
+    this.lifetime++;
+    this.closing = false;
   }
 
   /**
@@ -1314,10 +1399,51 @@ export class SqlVectorStore implements IVectorStore {
    * stay isolated between collections.
    */
   private async getOrCreateSidecar(collection: CollectionMetadata): Promise<HnswIndexSidecar | null> {
+    if (this.closing) return null;
+    const opening = this.openingSidecars.get(collection.name);
+    if (opening) return opening;
+    const pending = this.openSidecar(collection, this.lifetime);
+    this.openingSidecars.set(collection.name, pending);
+    try {
+      return await pending;
+    } finally {
+      if (this.openingSidecars.get(collection.name) === pending) this.openingSidecars.delete(collection.name);
+    }
+  }
+
+  /**
+   * Runs `step` once the collection's previous sidecar step has settled, with the lifetime it was queued in. A step
+   * whose lifetime a shutdown ended does not start, and the step checks it again after each wait. A step that throws
+   * rejects only its caller.
+   */
+  private onSidecarStep(collectionName: string, step: (lifetime: number) => Promise<void>): Promise<void> {
+    const lifetime = this.lifetime;
+    const previous = this.sidecarSteps.get(collectionName) ?? Promise.resolve();
+    const current = previous.then(() => (lifetime === this.lifetime ? step(lifetime) : undefined));
+    const settled = current.catch(() => undefined);
+    this.sidecarSteps.set(collectionName, settled);
+    void settled.then(() => {
+      if (this.sidecarSteps.get(collectionName) === settled) this.sidecarSteps.delete(collectionName);
+    });
+    return current;
+  }
+
+  private async openSidecar(collection: CollectionMetadata, lifetime: number): Promise<HnswIndexSidecar | null> {
     const existing = this.sidecars.get(collection.name);
     if (existing) {
-      return existing;
+      // An unreadable generation keeps the index, with its unsaved vectors, for the next check; queries search
+      // exactly until then. Only a generation another instance's erasure changed discards it.
+      if (!this.config.persistHnswInAdapter) return existing;
+      const state = await existing.checkCurrent();
+      if (lifetime !== this.lifetime) return null;
+      if (state !== 'stale') return existing;
+      existing.discard();
+      if (this.sidecars.get(collection.name) === existing) this.sidecars.delete(collection.name);
     }
+
+    const snapshotStorage = this.config.persistHnswInAdapter ? this.snapshotStorage(collection.name) : undefined;
+    const indexPath = snapshotStorage ? undefined : this.getSidecarIndexPath(collection.name);
+    if (!snapshotStorage && !indexPath) return null;
 
     const sidecar = this.config.hnswSidecarFactory
       ? this.config.hnswSidecarFactory()
@@ -1331,11 +1457,17 @@ export class SqlVectorStore implements IVectorStore {
     }
 
     await sidecar.initialize({
-      indexPath: this.getSidecarIndexPath(collection.name),
+      ...(snapshotStorage ? { snapshotStorage } : { indexPath: indexPath! }),
       dimensions: this.config.hnswDimensions ?? collection.dimension,
       metric: collection.similarityMetric,
       activationThreshold: this.config.hnswThreshold ?? 1000,
     });
+
+    if (lifetime !== this.lifetime) {
+      // The store shut down while this opened: the sidecar belongs to no initialization.
+      sidecar.discard();
+      return null;
+    }
 
     if (!sidecar.isAvailable()) {
       this.hnswSidecarClass = null;
@@ -1346,19 +1478,28 @@ export class SqlVectorStore implements IVectorStore {
     return sidecar;
   }
 
+  private snapshotStorage(collectionName: string): SqlHnswIndexStorage {
+    // The prefix names tables without quotes, and SQLite and PostgreSQL fold the ASCII letters of an unquoted name:
+    // one physical table has one key, however a store spells its prefix, and names other letters keep apart stay
+    // apart.
+    const prefix = this.tablePrefix.replace(/[A-Z]/g, (letter) => letter.toLowerCase());
+    return new SqlHnswIndexStorage(this.adapter, 'rag', JSON.stringify([prefix, collectionName]));
+  }
+
   /**
    * Derive a stable per-collection sidecar path from the configured SQL store.
    */
-  private getSidecarIndexPath(collectionName: string): string {
+  private getSidecarIndexPath(collectionName: string): string | undefined {
     const storageConfig = this.config.storage as
       | { filePath?: string; database?: string }
       | undefined;
-    const storagePath = storageConfig?.filePath ?? storageConfig?.database;
+    const storagePath = this.config.hnswIndexPath
+      ?? (this.adapter.kind.includes('postgres') ? undefined : storageConfig?.filePath ?? storageConfig?.database);
     const safeCollectionName = collectionName.replace(/[^a-z0-9._-]+/gi, '_');
 
-    return storagePath
+    return storagePath && storagePath !== ':memory:'
       ? `${storagePath}.${safeCollectionName}.hnsw`
-      : `/tmp/agentos-rag-${this.providerId}-${safeCollectionName}.hnsw`;
+      : undefined;
   }
 
   /**

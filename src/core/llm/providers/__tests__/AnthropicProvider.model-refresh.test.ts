@@ -94,6 +94,52 @@ describe('AnthropicProvider request shape for the refreshed models', () => {
     expect(sentBody()).not.toHaveProperty('temperature');
   });
 
+  it.each([
+    { content: 'Partial reply' },
+    { content: [{ type: 'text' as const, text: 'Partial reply' }] },
+  ])('converts Sonnet 5.5 assistant prefill to a user instruction', async ({ content }) => {
+    await provider.generateCompletion('claude-sonnet-5-5', [
+      { role: 'user', content: 'Answer the question.' },
+      { role: 'assistant', content },
+    ], { cache: false });
+
+    expect(sentBody().messages).toEqual([
+      { role: 'user', content: 'Answer the question.' },
+      { role: 'user', content: 'Begin your response with this text: Partial reply' },
+    ]);
+  });
+
+  it('uses low effort for an Opus 5.5 request that used raw disabled thinking', async () => {
+    await provider.generateCompletion('claude-opus-5-5', [{ role: 'user', content: 'Say hello.' }], {
+      customModelParams: { thinking: { type: 'disabled' }, output_config: { effort: 'max' } },
+    });
+
+    expect(sentBody()).not.toHaveProperty('thinking');
+    expect(sentBody().output_config).toEqual({ effort: 'low' });
+  });
+
+  it('appends a named tool instruction to a passthrough system prompt', async () => {
+    await provider.generateCompletion('claude-sonnet-5-5', [{ role: 'user', content: 'Help.' }], {
+      tools: [aTool],
+      toolChoice: { type: 'function', function: { name: aTool.name } },
+      customModelParams: { system: 'Keep your answer short.' },
+    });
+
+    expect(sentBody().system).toBe('Keep your answer short.\n\nCall the doThing tool now.');
+    expect(sentBody().tool_choice).toEqual({ type: 'auto' });
+  });
+
+  it('uses the Haiku 5.5 health-check fallback at low effort', async () => {
+    fetchMock.mockImplementationOnce(async () => Response.json({ id: 'msg_health' }));
+
+    expect(await provider.checkHealth()).toEqual({ isHealthy: true });
+    expect(sentBody()).toMatchObject({
+      model: 'claude-haiku-5-5',
+      max_tokens: 1,
+      output_config: { effort: 'low' },
+    });
+  });
+
   it('sends the JSON output format on Claude Sonnet 5.5, with no tool and no tool_choice', async () => {
     await provider.generateCompletion('claude-sonnet-5-5', [{ role: 'user', content: 'answer' }], {
       responseFormat: {
@@ -185,13 +231,23 @@ describe('ANTHROPIC_MODELS rows', () => {
     });
   });
 
-  it('keeps the retired Claude 4 snapshots listed as deprecated', async () => {
+  it('keeps retired Claude 4 metadata out of current discovery', async () => {
     // Both ids return HTTP 404 not_found_error (probed 2026-09-29). A deleted
     // row and a row that never existed both read as undefined, so the status
     // is what tells a caller holding one of these ids that it is gone.
+    const available = (await provider.listAvailableModels()).map(model => model.modelId);
     for (const id of ['claude-opus-4-20250514', 'claude-sonnet-4-20250514']) {
+      expect(available).not.toContain(id);
       expect((await provider.getModelInfo(id))?.status).toBe('deprecated');
     }
+  });
+
+  it('keeps Claude Sonnet 4.5, retired on 2026-11-30, listed as deprecated and still priced', async () => {
+    expect(await provider.getModelInfo('claude-sonnet-4-5')).toMatchObject({
+      status: 'deprecated',
+      pricePer1MTokensInput: 3,
+      pricePer1MTokensOutput: 15,
+    });
   });
 });
 

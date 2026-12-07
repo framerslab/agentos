@@ -173,16 +173,17 @@ export interface PromptComponents {
   /**
    * The turn's cognitive memory block, set by the GMI: the text of the rendering the serving model's budget allows.
    * PromptEngine counts it into the prompt's tokens and never summarises or truncates it; when the prompt must be
-   * reduced, only `retrievedContext` is. After the budget step it is placed before `retrievedContext`, joined to it
-   * with `\n\n---\n\n` (as the first entry, with `source: 'cognitive_memory'`, when `retrievedContext` is a list).
+   * reduced, only `retrievedContext` is. With `assembledMemoryContext` the built-in chat templates send the block in
+   * a framed user message immediately before the current user message. Other builds receive the block at the front
+   * of `retrievedContext`.
    * The GMI sets it only on an engine whose `acceptsMemoryContextText` is true; on any other it joins the block in
    * front of `retrievedContext`.
    */
   memoryContextText?: string;
   /**
    * The host's note for this reply (`AgentOSInput.applicationNote`), set by the GMI on each request of the turn. The
-   * templates send it first in the application note of the newest user message, before the memory block and the other
-   * retrieved context, joined to them with `\n\n---\n\n`. PromptEngine counts it into the prompt's tokens with the
+   * templates send it first in the application note of the newest user message, before the other
+   * retrieved context, joined to it with `\n\n---\n\n`. PromptEngine counts it into the prompt's tokens with the
    * user's message, never into the retrieved context's share, and never summarises, truncates or drops it. An engine
    * that does not read it sends no host note.
    */
@@ -199,7 +200,7 @@ export interface PromptComponents {
    * nothing.
    */
   reservedTokens?: number;
-  /** Assembled cognitive memory context (personality-affected, token-budgeted). Not read by PromptEngine: the GMI passes its text as `memoryContextText`. */
+  /** Assembled cognitive memory context (personality-affected, token-budgeted). The GMI passes its rendered text as `memoryContextText`. */
   assembledMemoryContext?: import('../../cognition/memory/core/types.js').AssembledMemoryContext;
   /** Task-specific data or parameters that need to be included in the prompt. */
   taskSpecificData?: Record<string, unknown>;
@@ -577,6 +578,8 @@ export interface IPromptEngine {
    * sends the block.
    */
   readonly acceptsMemoryContextText?: boolean;
+  /** True if the engine charges CLI history as tagged text and releases that cost when it drops messages. */
+  readonly countsCliHistoryTokens?: boolean;
 
   /**
    * Initializes the PromptEngine with its configuration and an optional utility AI service.
@@ -779,6 +782,12 @@ export interface IPromptEngine {
     >; // e.g., timers for evaluateCriteria, templateFormatting
   }>;
 }
+
+/**
+ * The tokens PromptEngine counts for one chat message beside its text: its role, its name and the message's own
+ * framing. A caller that counts a message it adds to a built prompt counts this with the message's text.
+ */
+export const PROMPT_MESSAGE_OVERHEAD_TOKENS = 5;
 
 /**
  * Custom error class for all errors originating from the PromptEngine.

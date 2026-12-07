@@ -450,6 +450,7 @@ export class ExternalToolResultHandler {
    * @param toolResults - Array of tool results to process.
    * @param toolCallGate - The output guardrails' tool-call gate, which the GMI asks before each call it runs itself in
    *   the continuation.
+   * @param onContinuationTaken - Lets the caller claim the conversation before this continuation takes its pause.
    * @throws {GMIError} If the stream context is missing or processing fails; `INVALID_STATE`, with nothing changed,
    *   when an output guardrail blocked the stream or the stream does not wait on every one of the results.
    */
@@ -457,6 +458,7 @@ export class ExternalToolResultHandler {
     agentOSStreamId: StreamId,
     toolResults: AgentOSToolResultInput[],
     toolCallGate?: GuardrailToolCallGate,
+    onContinuationTaken?: (conversationId: string) => void,
   ): Promise<void> {
     if (!Array.isArray(toolResults) || toolResults.length === 0) {
       throw new GMIError(
@@ -491,7 +493,7 @@ export class ExternalToolResultHandler {
         })),
       });
     }
-    const takenPause = this.takeStreamPause(agentOSStreamId, streamContext, toolResults);
+    const takenPause = this.takeStreamPause(agentOSStreamId, streamContext, toolResults, onContinuationTaken);
 
     await this.continueWithToolResults(agentOSStreamId, streamContext, takenPause, toolResults, toolCallGate);
   }
@@ -511,6 +513,7 @@ export class ExternalToolResultHandler {
     agentOSStreamId: StreamId,
     streamContext: ActiveStreamContext,
     toolResults: AgentOSToolResultInput[],
+    onContinuationTaken?: (conversationId: string) => void,
   ): AgentOSPendingExternalToolRequest {
     const { conversationContext } = streamContext;
     const held = conversationContext?.getMetadata(AGENTOS_PENDING_EXTERNAL_TOOL_REQUEST_METADATA_KEY) as
@@ -537,6 +540,7 @@ export class ExternalToolResultHandler {
           streamPause && Array.isArray(streamPause.toolCalls) ? streamPause.toolCalls.map((call) => call.id) : [],
       });
     }
+    onContinuationTaken?.(streamContext.conversationId);
     conversationContext.setMetadata(AGENTOS_PENDING_EXTERNAL_TOOL_REQUEST_METADATA_KEY, undefined);
     return streamPause;
   }
@@ -1096,6 +1100,7 @@ export class ExternalToolResultHandler {
    *
    * @param pendingRequest - The snapshot the host resumes.
    * @param toolResults - The results the resume passes: each must answer a call of the pause, as on the pause's stream.
+   * @param onContinuationTaken - Lets the caller claim the conversation before the resume claims its pause.
    * @returns The release, called when the resume ends.
    * @throws {GMIError} `INVALID_STATE` when the pause is not taken: answered on
    *   its stream, dropped after an output guardrail blocked its stream (or being
@@ -1105,6 +1110,7 @@ export class ExternalToolResultHandler {
   async claimPendingExternalToolRequest(
     pendingRequest: AgentOSPendingExternalToolRequest,
     toolResults?: readonly AgentOSToolResultInput[],
+    onContinuationTaken?: (conversationId: string) => void,
   ): Promise<() => void> {
     const conversation = await this.dependencies.conversationManager.getConversation(pendingRequest.conversationId);
     const heldRequest = conversation?.getMetadata(AGENTOS_PENDING_EXTERNAL_TOOL_REQUEST_METADATA_KEY) as
@@ -1130,6 +1136,7 @@ export class ExternalToolResultHandler {
         resultToolCallIds: toolResults.map((tr) => tr.toolCallId),
       });
     }
+    onContinuationTaken?.(pendingRequest.conversationId);
     this.resumingPauses.add(pauseKey);
     let released = false;
     return () => {
@@ -1254,8 +1261,7 @@ export class ExternalToolResultHandler {
       conversationContext,
       toolCallGate,
     );
-    // the resume takes the pause in the same step as the check, so a result on the pause's stream or a new turn that
-    // comes while the resume waits below finds no pause to continue or end
+    // Remove the claimed pause before closing the old stream, which can wait on its clients.
     conversationContext.setMetadata(AGENTOS_PENDING_EXTERNAL_TOOL_REQUEST_METADATA_KEY, undefined);
     // the pause goes on on this stream, so the stream that stopped for it ends and no result on it continues it again
     await this.endPausedStream(

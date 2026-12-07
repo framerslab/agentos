@@ -45,7 +45,7 @@ export async function recencyLeg(deps: { store: MemoryStore }, q: LegQuery): Pro
     const gated = await readGatedPages(deps.store, q, async (offset, size) =>
       (
         await brain.all<{ id: string }>(
-          `SELECT mt.id FROM memory_traces mt
+          `SELECT mt.id FROM ${brain.tables.memory_traces} mt
             WHERE mt.brain_id = ? AND mt.deleted = 0 AND ${filter.sql}
             ORDER BY mt.created_at DESC, mt.id ASC LIMIT ? OFFSET ?`,
           [brain.brainId, ...filter.params, size, offset],

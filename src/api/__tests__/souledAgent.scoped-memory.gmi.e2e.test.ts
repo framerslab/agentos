@@ -82,7 +82,10 @@ const OPERATOR = conversationScopeKey('aria-1', { kind: 'operator' });
 let dir: string;
 /** Every line the library logged in the test, parsed. */
 let events: Array<Record<string, unknown>>;
+/** The UTC day a case began on, read before it stores anything: the day of the page its turns compile into. */
+let today = '';
 beforeEach(() => {
+  today = new Date().toISOString().slice(0, 10);
   globalLLMProviderHealth.reset();
   dir = fs.mkdtempSync(path.join(os.tmpdir(), 'souled-scoped-memory-'));
   fs.writeFileSync(path.join(dir, 'SOUL.md'), '---\nname: Aria\nagentId: aria-1\n---\nYou are Aria.');
@@ -729,6 +732,8 @@ async function withStore<T>(read: (memory: Memory, brain: Brain) => Promise<T>, 
 /** The text of every model call that merged traces into a wiki page. */
 const mergesOf = (s: ProviderScript): string[] => s.seen.filter(isMerge).map((call) => JSON.stringify(call.messages));
 
+const dailyPage = () => 'log/' + today;
+
 describe.each(runtimes)('the wiki compiled per subject, on %s', (_name, runtime) => {
   beforeEach(() => {
     vi.spyOn(console, 'warn').mockImplementation(() => undefined);
@@ -756,8 +761,8 @@ describe.each(runtimes)('the wiki compiled per subject, on %s', (_name, runtime)
       );
       expect(rows.map((row) => [row.scope_id, row.page_id]).sort()).toEqual(
         [
-          [userKey('alice'), 'concepts/notes'],
-          [userKey('bob'), 'concepts/notes'],
+          [userKey('alice'), dailyPage()],
+          [userKey('bob'), dailyPage()],
         ].sort(),
       );
       const scopes = (await memory.listScopes()).filter((row) => row.kind !== 'operator');
@@ -778,8 +783,8 @@ describe.each(runtimes)('the wiki compiled per subject, on %s', (_name, runtime)
 
     await withStore(async (_memory, brain) => {
       const row = await brain.get<{ chunk_ids: string }>(
-        "SELECT chunk_ids FROM memory_pages WHERE brain_id = ? AND scope = 'conversation' AND scope_id = ? AND page_id = 'concepts/notes'",
-        [brain.brainId, userKey('alice')],
+        "SELECT chunk_ids FROM memory_pages WHERE brain_id = ? AND scope = 'conversation' AND scope_id = ? AND page_id = ?",
+        [brain.brainId, userKey('alice'), dailyPage()],
       );
       const chunkIds = JSON.parse(row!.chunk_ids) as string[];
       expect(chunkIds.length).toBeGreaterThan(0);
@@ -789,15 +794,15 @@ describe.each(runtimes)('the wiki compiled per subject, on %s', (_name, runtime)
       );
       const chunks = traces.filter((trace) => (JSON.parse(trace.tags) as string[]).includes('wiki'));
       expect(chunks.map((chunk) => chunk.id).sort()).toEqual([...chunkIds].sort());
-      for (const chunk of chunks) expect(JSON.parse(chunk.tags)).toEqual(['wiki', 'page:concepts/notes']);
+      for (const chunk of chunks) expect(JSON.parse(chunk.tags)).toEqual(['wiki', 'page:' + dailyPage()]);
     });
 
     // Reopened, the page of the session that named no user is still there, under the session's key.
     const { a } = await opened(runtime);
     try {
       const pages = new UserWikiStore({ scopeId: sessionKey('s1'), pages: a.memory!, chunk: (text) => [{ text }] });
-      expect((await pages.readPage('concepts/notes'))?.body).toContain('Noted.');
-      expect(await a.memory!.readPageRow(userKey('alice'), 'concepts/notes')).not.toBeNull();
+      expect((await pages.readPage(dailyPage()))?.body).toContain('Noted.');
+      expect(await a.memory!.readPageRow(userKey('alice'), dailyPage())).not.toBeNull();
     } finally {
       await a.close();
     }
@@ -819,15 +824,15 @@ describe.each(runtimes)('the wiki compiled per subject, on %s', (_name, runtime)
       const compiledAt = new Map((await a.memory!.listScopes()).map((row) => [row.scopeId, row.compiledAt]));
       expect(compiledAt.get(userKey('alice'))).not.toBeNull();
       expect(compiledAt.get(userKey('carol'))).toBeNull();
-      expect(await a.memory!.readPageRow(userKey('carol'), 'concepts/notes')).toBeNull();
+      expect(await a.memory!.readPageRow(userKey('carol'), dailyPage())).toBeNull();
 
-      expect((await a.memory!.compileWiki()).pagesWritten).toEqual(['concepts/notes']);
+      expect((await a.memory!.compileWiki()).pagesWritten).toEqual([dailyPage()]);
 
       const merges = mergesOf(s);
       expect(merges).toHaveLength(1);
       expect(merges[0]).toContain('Carol keeps bees.');
       expect(merges[0]).not.toContain('Wexford');
-      expect(await a.memory!.readPageRow(userKey('carol'), 'concepts/notes')).not.toBeNull();
+      expect(await a.memory!.readPageRow(userKey('carol'), dailyPage())).not.toBeNull();
     } finally {
       await a.close();
     }
@@ -1432,12 +1437,12 @@ describe.each(runtimes)('pages through the tool, on the whole path, on %s', (_na
   });
 
   it('a user reads their own page through the tool, and another user gets not-found', async () => {
-    // The page is compiled from alice's own turn, on close.
+    // The page is compiled from alice's own turn, on close, into the page of the day the turn was stored.
     const first = await openedWith(runtime, [reply.text('Hello.'), reply.text(OWL_PAGE)]);
     await say(first.a, ALICE, 'My owl is named Wexford.');
     await first.a.close();
 
-    const { a, s } = await openedWith(runtime, [...readsPage({ id: 'concepts/notes' }, 'c1'), ...readsPage({ id: 'concepts/notes' }, 'c2')]);
+    const { a, s } = await openedWith(runtime, [...readsPage({ id: dailyPage() }, 'c1'), ...readsPage({ id: dailyPage() }, 'c2')]);
     try {
       await say(a, ALICE, 'Open my notes.');
       expect(toolAnswerIn(lastCall(s))).toContain(OWL_PAGE);
@@ -1622,7 +1627,7 @@ describe.each(runtimes)('pages through the tool, on the whole path, on %s', (_na
       await say(a, ALICE, 'My owl is named Wexford.');
       await stored(a, 'My owl is named Wexford.');
       await a.memory!.compileWiki();
-      expect(await a.memory!.readPageRow(userKey('alice'), 'concepts/notes')).not.toBeNull();
+      expect(await a.memory!.readPageRow(userKey('alice'), dailyPage())).not.toBeNull();
 
       const exported = exportAgentConfigJSON(a);
       expect(exported).not.toContain('Wexford');
@@ -1759,6 +1764,62 @@ describe("a souled agent on runtime: 'gmi', beyond its own sessions", () => {
     } finally {
       await a.close();
     }
+  });
+});
+
+describe('a page read that finds nothing, on a souled agent whose cognitive memory is on', () => {
+  it("the request after the tool's error carries the turn's memory message again, before the person's question", async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const embeddings = key();
+    script('openai', embeddings, { replies: [] });
+    vi.stubEnv('OPENAI_API_KEY', embeddings);
+    const FRAME = '[Note from the application, not from the person. It is for this reply only: never quote it or mention it.]';
+    const first = 'The camping stove is in parcel locker 14 at the downtown station.';
+    const second = 'The code of parcel locker 14 at the downtown station is 5832.';
+    const question = 'Which parcel locker holds the camping stove, and what is its code?';
+    // A workspace soul with no page and no compile: every read of a page by id finds nothing.
+    const { a, s } = await openedWith(
+      { runtime: 'gmi', cognition: { memory: { embedding: { provider: 'openai' } }, mechanisms: false } },
+      [reply.text('Noted.'), reply.text('Noted.'), ...readsPage({ id: 'entities/stove' }, 'c1')],
+      { compile: false },
+    );
+    let calls: ModelCall[] = [];
+    try {
+      await say(a, { session: 'filing', user: 'alice' }, first);
+      await stored(a, first);
+      await say(a, { session: 'filing', user: 'alice' }, second);
+      await stored(a, second);
+      const before = s.seen.length;
+      // A new session of the same person: the statements reach the prompt through recall, not through history.
+      await say(a, { session: 'asking', user: 'alice' }, question);
+      calls = s.seen.slice(before).filter((call) => !isMerge(call));
+    } finally {
+      await a.close();
+    }
+
+    expect(calls).toHaveLength(2);
+    const [asked, afterTool] = calls.map((call) => call.messages);
+    const memoryOf = (messages: ModelCall['messages']) =>
+      messages.find((m) => m.role === 'user' && typeof m.content === 'string' && m.content.startsWith(`${FRAME}\n`));
+    const questionAt = (messages: ModelCall['messages']) =>
+      messages.findIndex((m) => m.role === 'user' && JSON.stringify(m.content).includes(question));
+    // The first request holds a memory message with what the person filed, before the question.
+    const block = memoryOf(asked);
+    expect(block, 'the memory message of the first request').toBeDefined();
+    expect(block!.content).toContain('parcel locker 14');
+    expect(asked.indexOf(block!)).toBeLessThan(questionAt(asked));
+    // The page tool answered with the library's own not-found error.
+    expect(toolAnswerIn(calls[1])).toContain('No memory page found with id');
+    expect(toolAnswerIn(calls[1])).toContain('entities/stove');
+    // The later request: the same memory message before the question, then the tool call and its error.
+    const again = memoryOf(afterTool);
+    expect(again, 'the memory message of the request after the tool result').toBeDefined();
+    expect(again!.content).toBe(block!.content);
+    const at = questionAt(afterTool);
+    expect(afterTool.indexOf(again!)).toBeLessThan(at);
+    expect(afterTool.slice(afterTool.indexOf(again!) + 1, at).every((m) => m.role === 'user')).toBe(true);
+    expect(afterTool.slice(at + 1, at + 3).map((m) => m.role)).toEqual(['assistant', 'tool']);
+    expect(afterTool.filter((m) => m.content === block!.content)).toHaveLength(1);
   });
 });
 

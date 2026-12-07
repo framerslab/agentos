@@ -9,7 +9,7 @@
  * capability matches its need, it calls `forge_tool` with a name, description,
  * schemas, implementation (compose or sandbox), and test cases.
  *
- * Only registered when the agent is configured with `emergent: true`.
+ * Registered when the runtime's configuration turns emergent tooling on (`resolveEmergentTooling`).
  * Adds ~120 tokens to the tool list.
  */
 
@@ -158,7 +158,7 @@ function forgingAgentAuthor(
 /**
  * Meta-tool enabling agents to create new tools at runtime.
  *
- * Only registered when the agent is configured with `emergent: true`.
+ * Registered when the runtime's configuration turns emergent tooling on (`resolveEmergentTooling`).
  * Adds ~120 tokens to the tool list. Agents provide: name, description,
  * schemas, implementation (compose existing tools or write sandboxed code),
  * and test cases.

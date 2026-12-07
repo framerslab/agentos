@@ -56,7 +56,7 @@ const classifier = new LLMMemoryClassifier({
   llm: {
     invoke: async (req) => {
       const res = await openai.chat.completions.create({
-        model: 'gpt-5-mini',
+        model: 'gpt-6-luna',
         messages: [
           { role: 'system', content: req.system },
           { role: 'user', content: req.user },

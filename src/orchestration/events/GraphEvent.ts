@@ -235,6 +235,10 @@ export type GraphEvent =
    *   checkpoint-restored turns when resuming from a checkpoint).
    * - `endpointReason` describes why the endpoint was detected (e.g. `'punctuation'`,
    *   `'silence'`, `'acoustic'`, `'unknown'`).
+   * - `speakers` lists the distinct speaker labels of the turn's final transcripts, in
+   *   the order each first spoke (`'user'` for a final with no label; empty when the
+   *   turn had no final). `VoiceTurnCollector` always sets it; the voice transport
+   *   adapter's `getNodeInput()` events, which see no transcript lines, leave it out.
    *
    * See `VoiceTurnCollector` for turn counting and event emission.
    */
@@ -244,6 +248,7 @@ export type GraphEvent =
       transcript: string;
       turnIndex: number;
       endpointReason: string;
+      speakers?: string[];
     }
 
   /**

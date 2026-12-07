@@ -73,12 +73,14 @@ const store = new PostgresVectorStore({
 await store.initialize();
 ```
 
+With a `connectionString`, the store owns a shared Postgres storage adapter. `poolSize` limits its connection pool, and `close()` closes it. Initialization requested during a close waits for that close to finish before opening a new connection. Set `tablePrefix` to separate the store's tables in a shared database. A store with an empty prefix logs one warning.
+
 ### Configuration options
 
 | Option | Type | Default | Description |
 |---|---|---|---|
 | `connectionString` | `string` | required unless `pool` or `adapter` is given | Standard Postgres connection URI |
-| `pool` | `PgPoolLike` (a `pg.Pool`) | none | A pool you own: the store opens none, and `close()` leaves it open |
+| `pool` | `PgPoolLike` (a `pg.Pool`) | none | Deprecated. The shared storage adapter uses the caller’s pool and leaves it open when the store closes |
 | `adapter` | `StorageAdapter` (an open PostgreSQL adapter of `@framers/sql-storage-adapter`) | none | An adapter you own, given without `pool` and `connectionString`: the store opens no pool, `close()` leaves it open, and `withStorageTransaction()` runs the store's statements in one of its transactions ([An adapter you own, and its transactions](#an-adapter-you-own-and-its-transactions)) |
 | `poolSize` | `number` | `10` | Max concurrent connections in the pool the store opens |
 | `defaultDimension` | `number` | `1536` | Embedding vector dimensions for new collections |
@@ -148,7 +150,7 @@ const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL, max: 10 }
 const store = new PostgresVectorStore({ id: 'docs', type: 'postgres', pool, manageSchema: false });
 ```
 
-With `pool`, the store opens no pool of its own and `close()` leaves yours open; `connectionString` is then not needed. With none of `pool`, `adapter` and `connectionString`, `initialize()` throws.
+The deprecated `pool` option wraps the caller’s pool with the shared Postgres storage adapter. Queries and batch transactions use that adapter. `close()` closes the wrapper and leaves the caller’s pool open. Use an explicit `adapter` for `withStorageTransaction()`. `initialize()` requires an `adapter`, a `pool`, or a `connectionString`.
 
 ### An adapter you own, and its transactions
 

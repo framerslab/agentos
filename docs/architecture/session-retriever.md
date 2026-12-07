@@ -12,8 +12,10 @@ All three classes are exported from `@framers/agentos/memory`. The caller builds
 
 ```ts
 import { SessionRetriever, SessionSummarizer, SessionSummaryStore } from '@framers/agentos/memory';
+import { createSqlKeyValueStore } from '@framers/sql-storage-adapter/kv';
 
-const summarizer = new SessionSummarizer({ invoker, modelId: 'gpt-5-mini', cacheDir: './.session-summaries' });
+const cache = await createSqlKeyValueStore(adapter, { table: 'agentos_session_summary_cache' });
+const summarizer = new SessionSummarizer({ invoker, modelId, cache });
 const summaryStore = new SessionSummaryStore({ vectorStore, embeddingManager });
 const mood = { valence: 0, arousal: 0, dominance: 0 };
 
@@ -41,6 +43,9 @@ const result = await retriever.retrieve(
 
 `invoker` is a function `(system, user) => Promise<{ text, tokensIn, tokensOut, model }>` that calls your summarization model. The summarizer returns the summary only; storing it, and prepending it to the session's chunks before embedding if you want contextual embeddings, is up to the caller.
 
+
+The `cache` option accepts a key-value store, including one over a SQLite or Postgres adapter. Summary text is keyed by a hash of the input text, model and template version. `cacheDir` remains available for file-backed caches and is deprecated. A supplied `cache` takes precedence. Cache failures still allow a generated summary to reach the caller. Warnings include recognized error types and codes and exclude input, paths, and driver messages.
+
 ## Two-stage flow
 
 1. **Stage 1**: `summaryStore.querySessions(query, topK=K)` embeds the query and selects the top-K sessions by the vector store's similarity between the query embedding and the indexed session summaries. K is `topSessions`, default 5 (`defaultTopSessions`).
@@ -59,7 +64,7 @@ const result = await retriever.retrieve(
 
 - Long-term conversational memory where answers span multiple sessions (LongMemEval multi-session, LoCoMo multi-hop).
 - Deployments where per-session topical coherence is high and session boundaries are semantically meaningful.
-- Configurations with an LLM budget for ingest-time summary generation (one [`SessionSummarizer`](https://github.com/framerslab/agentos/blob/master/src/cognition/memory/ingest/SessionSummarizer.ts) call per unique session; with `cacheDir`, a summary already on disk costs nothing).
+- Configurations with an LLM budget for ingest-time summary generation (one [`SessionSummarizer`](https://github.com/framerslab/agentos/blob/master/src/cognition/memory/ingest/SessionSummarizer.ts) call per unique session; a matching cached summary avoids another generation).
 
 ## When NOT to use
 

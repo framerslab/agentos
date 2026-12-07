@@ -232,13 +232,16 @@ const publicationManifest = [
   agentosDoc('PII_REDACTION.md', 'features/pii-redaction.md', 'PII Redaction (and PHI scrubbing)', 'Guardrails & Safety', 1.9),
   agentosDoc('CREATING_GUARDRAILS.md', 'features/creating-guardrails.md', 'Creating Custom Guardrails', 'Guardrails & Safety', 2),
   agentosDoc('SAFETY_PRIMITIVES.md', 'features/safety-primitives.md', 'Safety Primitives', 'Guardrails & Safety', 3),
+  agentosDoc('safety/CLAIM_EVIDENCE.md', 'features/claim-evidence.md', 'Claim Evidence', 'Guardrails & Safety', 3.25),
   agentosDoc('MEMORY_HOST_DUTIES.md', 'features/memory-host-duties.md', 'Your Duties as the Controller', 'Guardrails & Safety', 3.5),
 
   agentosDoc('features/VOICE_PLATFORM.md', 'features/voice-platform.md', 'Voice Platform Runtime', 'Voice & Speech', 0.5),
   agentosDoc('VOICE_PIPELINE.md', 'features/voice-pipeline.md', 'Voice Pipeline', 'Voice & Speech', 1),
+  agentosDoc('features/VOICE_SESSION.md', 'features/voice-session.md', 'Voice Sessions', 'Voice & Speech', 1.5),
   agentosDoc('SPEECH_PROVIDERS.md', 'features/speech-providers.md', 'Speech Providers', 'Voice & Speech', 2),
   agentosDoc('MEETING_BOTS.md', 'features/meeting-bots.md', 'Meeting Bots', 'Voice & Speech', 4),
   agentosDoc('TELEPHONY_PROVIDERS.md', 'features/telephony-providers.md', 'Telephony Providers', 'Voice & Speech', 3),
+  agentosDoc('features/IVR.md', 'features/ivr.md', 'IVR Menus', 'Voice & Speech', 3.5),
   agentosDoc('features/REALTIME_AVATARS.md', 'features/realtime-avatars.md', 'Realtime Avatars', 'Voice & Speech', 5),
 
   agentosDoc('IMAGE_GENERATION.md', 'features/image-generation.md', 'Image Generation', 'Media Generation', 1),

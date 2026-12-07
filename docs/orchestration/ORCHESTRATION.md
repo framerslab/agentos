@@ -22,19 +22,50 @@ Every compiled graph exposes its IR (`toIR()`, and `toWorkflow()` on a mission),
 
 ## How a Run Works
 
-### Executors come from the host
+### Executors: the default, or the host's
 
-The runtime calls no model and no tool of its own. `compile({ deps })` passes the node executors to it ([`WorkflowRuntimeDeps`](https://github.com/framerslab/agentos/blob/master/src/orchestration/builders/WorkflowBuilder.ts)), and each node type needs its own:
+A graph compiled without `deps` runs its `gmi`, `tool` and `guardrail` nodes on the default node executor ([`createDefaultNodeExecutor()`](https://github.com/framerslab/agentos/blob/master/src/orchestration/runtime/DefaultNodeExecutor.ts)). `compile()` takes what it runs them with, and so does `new GraphRuntime()` when it is given no `nodeExecutor`:
 
-| Node type | Needs | Without it |
+```typescript
+import { AgentGraph, END, START, gmiNode, guardrailNode } from '@framers/agentos/orchestration';
+import { GuardrailAction, type IGuardrailService } from '@framers/agentos';
+import { z } from 'zod';
+
+// Blocks any text that holds an API key.
+const noSecretsGuard: IGuardrailService = {
+  id: 'no-secrets',
+  evaluateInput: async ({ input }) =>
+    /sk-[A-Za-z0-9]{16,}/.test(input.textInput ?? '')
+      ? { action: GuardrailAction.BLOCK, reasonCode: 'SECRET_FOUND' }
+      : { action: GuardrailAction.ALLOW },
+};
+
+// With OPENAI_API_KEY (or another provider key) set:
+const graph = new AgentGraph({ input: z.object({ service: z.string() }), scratch: z.object({}), artifacts: z.object({}) })
+  .addNode('draft', gmiNode({ instructions: 'Write one status line for the service.' }))
+  .addNode('check', guardrailNode(['no-secrets'], { onViolation: 'block' }))
+  .addEdge(START, 'draft')
+  .addEdge('draft', 'check')
+  .addEdge('check', END)
+  .compile({
+    tools: { get_status: { description: 'Reports service health.', parameters: { type: 'object', properties: {} }, execute: async () => ({ healthy: true }) } },
+    guardrails: [noSecretsGuard],
+  });
+
+const artifacts = await graph.invoke({ service: 'billing' });
+```
+
+| Node type | Default executor | Host dependency that replaces it |
 |---|---|---|
-| `gmi` | `deps.loopController` and `deps.providerCall` | Succeeds with the output `'gmi-placeholder'` |
-| `tool` | `deps.toolOrchestrator` | Fails (`success: false`) |
-| `guardrail` | `deps.guardrailEngine` | Passes |
-| `subgraph` | `deps.subgraphResolver` and `deps.createSubgraphRuntime` | Succeeds with the output `'subgraph-placeholder'` |
-| `extension` | `deps.extensionExecutor` | Succeeds with the output `'extension-not-configured'` |
-| `voice` | `deps.voiceExecutor` | Fails |
-| `router`, `human` | Nothing | |
+| `gmi` | Calls `generateText()`: the node's `instructions` are the system prompt, the run's input, results so far (`artifacts`) and notes (`scratch`) are the user message, and the model may call the tools in `tools` for up to `maxInternalIterations` rounds (default 10), each call's arguments checked against the tool's `inputSchema` before the tool runs, as a `tool` node's are (a call the schema rejects does not run the tool, and the model receives the error). The provider and model come from the node's own `llm` assignment (a mission's provider strategy writes one), then `provider` and `model`, else from the provider key set in the environment. `apiKey` and `baseUrl` go with the provider `provider` and `model` reach as `generateText()` resolves them (`provider`, else the prefix of `model`, else the `setDefaultProvider()` default or the provider key in the environment): a node assigned another provider calls it with that provider's own key and base URL, and with the assignment's model, else that provider's default model. With none of those, no `setDefaultProvider()` default naming a provider and no key, the node logs a warning and succeeds with the output `'gmi-placeholder'`; a `provider` or `model` that `generateText()` cannot reach fails the node with its error. When the model calls tools and writes no text (its rounds run out), the node's output lists each tool result and error under a header naming the case. | `deps.loopController` and `deps.providerCall` together, or `deps.gmiExecutor`. A host that passes only one of the pair, without `deps.gmiExecutor`, turns the default off, and the node succeeds with `'gmi-placeholder'`. |
+| `tool` | Runs the tool of the node's `toolName` from `tools` with the node's `args`, after checking them against the tool's `inputSchema`. A name not in `tools`, and arguments the schema rejects, fail the node. A graph has no persona and no approver: a tool runs with the capabilities it names and no approval step. | `deps.toolOrchestrator`, for a host that applies its permission and approval rules to graph tools |
+| `guardrail` | Judges the text a `gmi` node would receive, uncut, with the guards in `guardrails` (an array matched by each guard's `id`, or a record keyed by id), in the order the node names them: `evaluateInput`, or `evaluateOutput` for a guard that judges replies only. A `block` or `sanitize` verdict, a hold, an answer without a known action, a guard that throws, a guard with no method for the stages it declares and an id with no guard fail the check; a `sanitize` verdict fails because the graph's state is structured and the rewritten text has no single place to go. Route a recovery branch with `onViolation: 'reroute'`. Without `guardrails`, the node passes and logs a warning. A `human` node's post-approval check runs the guards registered under `pii-redaction` and `code-safety` and skips those ids when they are not registered. | `deps.guardrailEngine` |
+| `subgraph` | Succeeds with the output `'subgraph-placeholder'` | `deps.subgraphResolver` with `deps.createSubgraphRuntime` |
+| `extension` | Succeeds with the output `'extension-not-configured'` | `deps.extensionExecutor` |
+| `voice` | Fails | `deps.voiceExecutor` |
+| `router`, `human` | Run on their own | |
+
+Each dependency in `deps` ([`WorkflowRuntimeDeps`](https://github.com/framerslab/agentos/blob/master/src/orchestration/builders/WorkflowBuilder.ts)) replaces the default for its node type only, with `loopController` and `providerCall` as one pair, and a `nodeExecutor` passed to `new GraphRuntime()` runs every node.
 
 The examples on this page share one set of host bindings:
 

@@ -13,8 +13,10 @@
 
 import { createHash } from 'node:crypto';
 import { existsSync, rmSync, unlinkSync } from 'node:fs';
+import { access, readFile } from 'node:fs/promises';
 import { basename, join, dirname } from 'node:path';
 import { HnswIndexSidecar } from '../../../rag/vector-search/HnswIndexSidecar.js';
+import type { SqlHnswIndexStorage } from '../../../rag/vector-search/SqlHnswIndexStorage.js';
 
 // ---------------------------------------------------------------------------
 // Types (kept for backward compatibility)
@@ -32,6 +34,8 @@ export interface HnswSidecarConfig {
    * index file. Without one the index is `brain.hnsw`, one per directory.
    */
   brainId?: string;
+  /** Physical table prefix of the indexed Brain. */
+  tablePrefix?: string;
   /** Embedding dimensions. */
   dimensions: number;
   /** Auto-build threshold. Below this count, brute-force is used. @default 1000 */
@@ -43,6 +47,10 @@ export interface HnswSidecarConfig {
   /** HNSW efSearch (query quality). @default 50 */
   efSearch?: number;
 }
+
+type SqlSidecarConfig = Omit<HnswSidecarConfig, 'sqlitePath' | 'brainId' | 'tablePrefix'> & {
+  snapshotStorage: SqlHnswIndexStorage;
+};
 
 /** Result from a KNN query. */
 export interface HnswQueryResult {
@@ -64,15 +72,51 @@ export interface HnswQueryResult {
  *
  * @internal
  */
-export function hnswIndexPath(config: Pick<HnswSidecarConfig, 'sqlitePath' | 'brainId'>): string {
+export function hnswIndexPath(config: Pick<HnswSidecarConfig, 'sqlitePath' | 'brainId' | 'tablePrefix'>): string {
   const directory = dirname(config.sqlitePath);
   if (config.brainId === undefined) return join(directory, 'brain.hnsw');
   const databaseFile = basename(config.sqlitePath);
   const digest = createHash('sha256')
-    .update(`${databaseFile}\u0000${config.brainId}`, 'utf8')
+    .update(config.tablePrefix
+      ? JSON.stringify([databaseFile, config.brainId, config.tablePrefix])
+      : `${databaseFile}\u0000${config.brainId}`, 'utf8')
     .digest('hex')
     .slice(0, 32);
   return join(directory, `${databaseFile.replace(/[^A-Za-z0-9._-]/g, '_')}.${digest}.hnsw`);
+}
+
+/**
+ * Removes the index file and label map that {@link hnswIndexPath} names for `config`, when present.
+ *
+ * @returns Whether either file existed.
+ * @throws When a file exists and cannot be removed.
+ * @internal
+ */
+export function removeHnswFiles(config: Pick<HnswSidecarConfig, 'sqlitePath' | 'brainId' | 'tablePrefix'>): boolean {
+  const indexPath = hnswIndexPath(config);
+  const mapPath = `${indexPath}.map.json`;
+  const existed = existsSync(indexPath) || existsSync(mapPath);
+  rmSync(indexPath, { force: true });
+  rmSync(mapPath, { force: true });
+  return existed;
+}
+
+/** Reads the ids in an older directory-wide index, when both cache files exist. */
+export async function legacyHnswIds(sqlitePath: string): Promise<string[]> {
+  const index = hnswIndexPath({ sqlitePath });
+  try {
+    await access(index);
+    const map = JSON.parse(await readFile(`${index}.map.json`, 'utf8')) as { entries?: unknown };
+    if (!Array.isArray(map.entries)) return [];
+    const ids: string[] = [];
+    for (const entry of map.entries) {
+      if (!Array.isArray(entry) || typeof entry[0] !== 'number' || typeof entry[1] !== 'string') return [];
+      ids.push(entry[1]);
+    }
+    return ids;
+  } catch {
+    return [];
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -88,11 +132,10 @@ export function hnswIndexPath(config: Pick<HnswSidecarConfig, 'sqlitePath' | 'br
  */
 export class HnswSidecar {
   private _delegate: HnswIndexSidecar;
-  private readonly _indexPath: string;
-  private readonly _mapPath: string;
-  private readonly _config: Required<Omit<HnswSidecarConfig, 'brainId'>>;
+  private readonly storage: { indexPath: string; mapPath: string } | { snapshotStorage: SqlHnswIndexStorage };
+  private readonly _config: Required<Omit<SqlSidecarConfig, 'snapshotStorage'>>;
 
-  constructor(config: HnswSidecarConfig) {
+  constructor(config: HnswSidecarConfig | SqlSidecarConfig) {
     this._config = {
       autoThreshold: 1000,
       m: 16,
@@ -100,14 +143,28 @@ export class HnswSidecar {
       efSearch: 50,
       ...config,
     };
-    this._indexPath = hnswIndexPath(config);
-    this._mapPath = this._indexPath + '.map.json';
+    if ('snapshotStorage' in config) {
+      this.storage = { snapshotStorage: config.snapshotStorage };
+    } else {
+      const indexPath = hnswIndexPath(config);
+      this.storage = { indexPath, mapPath: indexPath + '.map.json' };
+    }
     this._delegate = new HnswIndexSidecar();
   }
 
   /** Whether the HNSW index is currently active and queryable. */
   get isActive(): boolean {
     return this._delegate.isActive();
+  }
+
+  /** Whether the native index codec is available to load or build the cache. */
+  get isAvailable(): boolean {
+    return this._delegate.isAvailable();
+  }
+
+  /** Whether an existing SQL snapshot needs repair from the live vectors. */
+  get needsRebuild(): boolean {
+    return this._delegate.needsRebuild();
   }
 
   /** Number of vectors currently indexed. */
@@ -125,7 +182,7 @@ export class HnswSidecar {
    */
   async init(): Promise<void> {
     await this._delegate.initialize({
-      indexPath: this._indexPath,
+      ...this.storage,
       dimensions: this._config.dimensions,
       metric: 'cosine',
       activationThreshold: this._config.autoThreshold,
@@ -223,21 +280,52 @@ export class HnswSidecar {
    * delete only marks a vector in the index, which keeps its numbers until the index is written again. With no
    * vector left the files stay removed.
    *
+   * Pass a function that reads the vectors for a SQL snapshot: the snapshot's generation is read before it, and the
+   * snapshot is cleared only while that generation holds, so an erasure another instance finishes between the read and
+   * the clear sends the rewrite back to read the vectors again, and a vector it deleted is not written back. The
+   * rebuilt index saves only under the generation that clear opened.
+   *
    * Vectors of another dimension than the configured one are left out, as {@link rebuildFromData} leaves them out.
    *
-   * @param data - Every vector the index is to hold.
+   * @param data - Every vector the index is to hold, or a function that reads them.
    * @returns How many vectors the index holds: 0 where `hnswlib-node` is not installed, and then no file is written.
-   * @throws When an index file cannot be removed, or when the rebuilt index did not save.
+   * @throws When an index file cannot be removed, when the snapshot kept changing through five reads, or when the
+   *   rebuilt index did not save.
    */
-  async rewrite(data: { id: string; embedding: number[] }[]): Promise<{ vectors: number }> {
+  async rewrite(
+    data: { id: string; embedding: number[] }[] | (() => Promise<{ id: string; embedding: number[] }[]>),
+  ): Promise<{ vectors: number }> {
     const dim = this._config.dimensions;
-    const filtered = data.filter((item) => item.embedding.length === dim);
+    const read = typeof data === 'function' ? data : async () => data;
+    let vectors: { id: string; embedding: number[] }[] = [];
+    let generation: string | undefined;
     // Keep the initialized delegate if removal fails, so later adds and threshold rebuilds still work. The caller
     // receives the failure and can retry erasure once the file is writable.
-    rmSync(this._indexPath, { force: true });
-    rmSync(this._mapPath, { force: true });
+    if ('snapshotStorage' in this.storage) {
+      const storage = this.storage.snapshotStorage;
+      for (let attempt = 1; ; attempt++) {
+        const observed = await storage.readGeneration();
+        vectors = await read();
+        const opened = await storage.clearFrom(observed);
+        if (opened !== null) {
+          generation = opened;
+          break;
+        }
+        if (attempt === 5) throw new Error('HnswSidecar: the vector snapshot kept changing while it was rewritten');
+      }
+    } else {
+      vectors = await read();
+      rmSync(this.storage.indexPath, { force: true });
+      rmSync(this.storage.mapPath, { force: true });
+    }
+    const filtered = vectors.filter((item) => item.embedding.length === dim);
+    this._delegate.discard();
     this._delegate = new HnswIndexSidecar();
     await this.init();
+    // What the open loaded is dropped: another instance may have saved since this rewrite's clear, and the index
+    // holds only the vectors this rewrite read.
+    this._delegate.discard();
+    if (generation !== undefined) this._delegate.useSnapshotGeneration(generation);
     if (filtered.length === 0) return { vectors: 0 };
     await this._delegate.rebuildFromData(filtered);
     if (this._delegate.hasUnsavedChanges()) throw new Error('HnswSidecar: the rebuilt vector index did not save');
@@ -276,14 +364,15 @@ export class HnswSidecar {
     void this._delegate.save();
   }
 
-  /**
-   * Delete index files from disk and deactivate.
-   */
-  destroy(): void {
-    void this._delegate.shutdown();
+  /** Deactivates the index and removes its files or returns the pending SQL erasure. */
+  destroy(): void | Promise<void> {
+    this._delegate.discard();
+    if ('snapshotStorage' in this.storage) {
+      return this.storage.snapshotStorage.clear();
+    }
     try {
-      if (existsSync(this._indexPath)) unlinkSync(this._indexPath);
-      if (existsSync(this._mapPath)) unlinkSync(this._mapPath);
+      if (existsSync(this.storage.indexPath)) unlinkSync(this.storage.indexPath);
+      if (existsSync(this.storage.mapPath)) unlinkSync(this.storage.mapPath);
     } catch {
       // Best effort cleanup
     }
@@ -307,7 +396,8 @@ export class HnswSidecar {
 
     if (!index || labelToId.size === 0) return [];
 
-    const k = Math.min(topK, labelToId.size);
+    // A removal waiting for a save has left the maps but not yet the graph: ask for enough neighbours past it.
+    const k = this._delegate.searchWidth(topK);
     try {
       const result = index.searchKnn(embedding, k);
       const hits: HnswQueryResult[] = [];
@@ -320,7 +410,7 @@ export class HnswSidecar {
         }
       }
 
-      return hits;
+      return hits.slice(0, topK);
     } catch {
       return [];
     }

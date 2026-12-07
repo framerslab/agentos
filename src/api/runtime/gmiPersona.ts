@@ -106,7 +106,7 @@ export function agentStableIdOf(opts: Partial<AgentOptions>, soul: LoadedSoul | 
  *
  * @param soul - The soul loaded from `opts.soul`, or `null` for none.
  */
-function basePrompt(
+export function basePrompt(
   opts: AgentOptions,
   leaveOutPersonality: boolean,
   soul: LoadedSoul | null,
@@ -195,6 +195,20 @@ export function personaFromAgentOptions(
     ...(cognition.metaprompts === false ? { metaPrompts: [] } : {}),
     // The memory's recall settings (memory.recall): the only memory setting the persona carries.
     ...(cognition.memory && cognition.memory.recall ? { cognitiveMemoryConfig: { recall: cognition.memory.recall } } : {}),
+    // Retrieval through the host's augmentor (rag.retrievalAugmentor): the GMI retrieves for each turn a user starts,
+    // with rag.topK when it is a positive integer, else the GMI's own default.
+    ...(opts.rag?.retrievalAugmentor
+      ? {
+          memoryConfig: {
+            enabled: true,
+            ragConfig: {
+              enabled: true,
+              retrievalTriggers: { onUserQuery: true },
+              ...(Number.isInteger(opts.rag.topK) && (opts.rag.topK as number) > 0 ? { defaultRetrievalTopK: opts.rag.topK } : {}),
+            },
+          },
+        }
+      : {}),
   } as IPersonaDefinition;
   return normalizePersonaDefinition(persona);
 }

@@ -167,9 +167,20 @@ export interface MemoryConfig {
 
 /**
  * Retrieval-Augmented Generation configuration.
- * Attaches a vector store and optional document loaders to the agent.
+ *
+ * `gmi()` and `agent({ runtime: 'gmi' })` retrieve through `retrievalAugmentor`, the augmentor the host built (the
+ * one the full runtime takes as `AgentOSConfig.retrievalAugmentor`), with `topK`. The other fields describe a store
+ * and its documents; no runtime builds a retrieval pipeline from them, and a runtime that receives them without an
+ * augmentor names `rag` in its construction warning.
  */
 export interface RagConfig {
+  /**
+   * The retrieval augmentor the agent's GMIs retrieve with, on the GMI path: before a turn's first model call the GMI
+   * asks it for the context of the turn's text (`retrieveContext`, with `topK`), and the prompt carries what it
+   * returns. The host builds it, ingests its documents and shuts it down; the agent shares it between its sessions
+   * and never shuts it down. `agent()` on its default runtime and `agency()` do not retrieve.
+   */
+  retrievalAugmentor?: import('../cognition/rag/IRetrievalAugmentor.js').IRetrievalAugmentor;
   /** Vector store provider and embedding model selection. */
   vectorStore?: {
     /** Provider identifier (e.g. `"pinecone"`, `"weaviate"`, `"in-memory"`). */
@@ -245,8 +256,13 @@ export interface DiscoveryConfig {
  *
  * `agency()` evaluates none of these ids: it reports each one through
  * `on.guardrailResult` with `enforced: false` and passes the text on
- * unchanged. `agent()` does not apply them either, and logs a warning when
- * any is set.
+ * unchanged. `agent()` on its default runtime does not apply them either, and
+ * logs a warning when any is set. `gmi()` and `agent({ runtime: 'gmi' })` with
+ * `extensions` read each id as a guard the agent's extension packs must have
+ * registered, at the stage its list names: the guard then runs closed with a
+ * deadline, and a missing one fails the agent's first turn. Without
+ * `extensions` no pack can supply a guard, and the ids are named in the
+ * construction warning.
  */
 export interface GuardrailsConfig {
   /** Guardrail ids for each prompt `agency()` receives; reported as not enforced. */
@@ -451,7 +467,7 @@ export interface EmergentPlannerConfig {
    * provider:
    * - `openai`     → `gpt-4o-mini`
    * - `anthropic`  → `claude-haiku-5-5`
-   * - `gemini`     → `gemini-2.5-flash`
+   * - `gemini`     → `gemini-3.8-flash`
    * - `groq`       → `llama-3.3-70b-versatile`
    * - other        → falls back to the agency-level model
    *
@@ -1540,7 +1556,7 @@ export interface BaseAgentConfig {
    * // Cap a roleplay agent at 1024 — short turns, fast feedback.
    * const companion = agent({
    *   provider: 'anthropic',
-   *   model: 'claude-sonnet-4-6',
+   *   model: 'claude-sonnet-5-5',
    *   instructions: 'Reply in character. 2-3 sentences.',
    *   maxTokens: 1024,
    * });
@@ -1549,7 +1565,7 @@ export interface BaseAgentConfig {
    * // output doesn't truncate mid-token. Opus 4.7 supports 32000.
    * const codegen = agent({
    *   provider: 'anthropic',
-   *   model: 'claude-opus-4-7',
+   *   model: 'claude-opus-5-5',
    *   tools: { GenerateCode, RunTests, JudgeOutput },
    *   maxTokens: 16000,
    * });
@@ -1569,7 +1585,7 @@ export interface BaseAgentConfig {
    * ```ts
    * const codegen = agent({
    *   provider: 'anthropic',
-   *   model: 'claude-opus-5',
+   *   model: 'claude-opus-5-5',
    *   tools: { GenerateCode, RunTests, JudgeOutput },
    *   maxTokens: 24000,
    *   thinking: { budgetTokens: 8000 },
@@ -1611,15 +1627,16 @@ export interface BaseAgentConfig {
    * session's message history is set by `history`, not by this field.
    */
   memory?: boolean | MemoryConfig;
-  /** Retrieval-Augmented Generation configuration. */
+  /** Retrieval-Augmented Generation configuration. With `runtime: 'gmi'`, `rag.retrievalAugmentor` is applied (see {@link RagConfig}). */
   rag?: RagConfig;
   /** Runtime capability discovery configuration. */
   discovery?: DiscoveryConfig;
   /**
    * Guardrail policy identifiers or structured config. `agency()` evaluates
-   * none of them (see {@link GuardrailsConfig}), and `agent()` does not apply
-   * them.
-   * - `string[]` — shorthand; `agency()` reads it as the output list.
+   * none of them (see {@link GuardrailsConfig}), and `agent()` on its default
+   * runtime does not apply them. With `runtime: 'gmi'` and `extensions`, each
+   * id is a guard the agent's extension packs must have registered.
+   * - `string[]` — shorthand for the output list.
    * - `GuardrailsConfig` — separate input and output lists.
    */
   guardrails?: string[] | GuardrailsConfig;

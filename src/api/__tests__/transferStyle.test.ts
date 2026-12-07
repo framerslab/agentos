@@ -35,7 +35,7 @@ describe('transferStyle', () => {
 
     const result = await transferStyle({
       provider: 'openai',
-      model: 'gpt-image-1',
+      model: 'gpt-image-2.6-sunburst',
       image: TINY_PNG,
       styleReference: TINY_PNG,
       prompt: 'Paint it in the style of the reference.',
@@ -60,7 +60,7 @@ describe('transferStyle', () => {
     );
 
     const result = await transferStyle({
-      model: 'openai:gpt-image-1',
+      model: 'openai:gpt-image-2.6-sunburst',
       image: TINY_PNG,
       styleReference: TINY_PNG,
       prompt: 'Paint it in the style of the reference.',

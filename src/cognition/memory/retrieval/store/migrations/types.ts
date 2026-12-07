@@ -5,6 +5,7 @@
  */
 
 import type { StorageAdapter, StorageFeatures } from '@framers/sql-storage-adapter';
+import type { BrainTableNames } from '../brain-tables.js';
 
 /**
  * A single schema migration. The runner handles transaction wrapping, advisory
@@ -24,6 +25,7 @@ export interface Migration {
    * @param adapter - Transactional storage adapter (do NOT BEGIN/COMMIT inside).
    * @param features - Platform-aware feature bundle.
    * @param brainId - The brain identifier to scope writes to.
+   * @param tables - The physical table names used for this Brain.
    */
-  up(adapter: StorageAdapter, features: StorageFeatures, brainId: string): Promise<void>;
+  up(adapter: StorageAdapter, features: StorageFeatures, brainId: string, tables?: BrainTableNames): Promise<void>;
 }

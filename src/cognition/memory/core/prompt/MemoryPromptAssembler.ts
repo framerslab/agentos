@@ -190,7 +190,10 @@ export interface MemoryAssemblerInput {
   traits: HexacoTraits;
 
   // --- Data sources ---
-  /** Working memory formatted string. */
+  /**
+   * The Active Context section's lines, one a line. `CognitiveMemoryManager.assembleForPrompt` passes none: its working
+   * memory holds trace ids without their words, and a line the model cannot read tells it nothing.
+   */
   workingMemoryText?: string;
   /**
    * Scored semantic/episodic traces from retrieval. Episodic traces are shown in Recent Experiences, the others in

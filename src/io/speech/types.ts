@@ -192,6 +192,10 @@ export interface SpeechProviderCatalogEntry {
   streaming?: boolean;
   description: string;
   extensionName?: string;
+  /** Optional packages the provider needs to load on this host. */
+  peers?: readonly string[];
+  /** Executables the provider needs on the host's PATH. */
+  binaries?: readonly string[];
   defaultModel?: string;
   defaultVoice?: string;
   features?: readonly string[];
@@ -356,6 +360,8 @@ export interface SpeechRuntimeConfig {
   env?: Record<string, string | undefined>;
   preferredSttProviderId?: string;
   preferredTtsProviderId?: string;
+  /** Optional resolver for the batch speech implementations used by this runtime. */
+  importer?: import('./probe.js').ModuleImporter;
 }
 
 // Backward-compatible aliases for the Rabbithole backend speech contracts.

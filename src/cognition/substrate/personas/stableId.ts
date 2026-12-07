@@ -10,11 +10,13 @@ import { createHash } from 'node:crypto';
  * @param name - The name; not blank.
  */
 export function stableIdOfName(name: string): string {
-  const slug = name
+  let slug = name
     .normalize('NFKD')
     .replace(/[̀-ͯ]/g, '')
     .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '');
+    .replace(/[^a-z0-9]+/g, '-');
+  // Each separator run has collapsed to one hyphen.
+  if (slug.startsWith('-')) slug = slug.slice(1);
+  if (slug.endsWith('-')) slug = slug.slice(0, -1);
   return slug || `agent-${createHash('sha256').update(name).digest('hex').slice(0, 12)}`;
 }

@@ -15,6 +15,7 @@
  * @module memory/io/importPages
  */
 import type { Brain } from '../retrieval/store/Brain.js';
+import { brainTableNames, type BrainTableNames } from '../retrieval/store/brain-tables.js';
 import { CONVERSATION_SCOPE, parseConversationScopeKey } from '../retrieval/store/conversationScopeKey.js';
 import { reopenCompiledScopes } from '../retrieval/store/conversationScopes.js';
 
@@ -80,6 +81,7 @@ export async function splitImportedPages(
   trx: { get: Brain['get'] },
   brainId: string,
   pages: readonly ImportedPageRow[],
+  tables: BrainTableNames = brainTableNames(),
 ): Promise<{ pagesIn: ImportedPageRow[]; chunksIn: Set<string>; chunksLeftOut: Set<string>; kept: number }> {
   const pagesIn: ImportedPageRow[] = [];
   const chunksIn = new Set<string>();
@@ -87,7 +89,7 @@ export async function splitImportedPages(
   let kept = 0;
   for (const page of pages) {
     const held = await trx.get<{ page_id: string }>(
-      'SELECT page_id FROM memory_pages WHERE brain_id = ? AND scope = ? AND scope_id = ? AND page_id = ?',
+      `SELECT page_id FROM ${tables.memory_pages} WHERE brain_id = ? AND scope = ? AND scope_id = ? AND page_id = ?`,
       [brainId, page.scope, page.scope_id, page.page_id],
     );
     for (const id of chunkIdsOfPage(page)) (held ? chunksLeftOut : chunksIn).add(id);
@@ -101,10 +103,14 @@ export async function splitImportedPages(
  * The scopes this brain registers before an import writes: a message the import stores under one of them older than
  * its compile is read by its next compile. Read before the import's traces are written.
  */
-export async function registeredConversationScopes(trx: { all: Brain['all'] }, brainId: string): Promise<Set<string>> {
+export async function registeredConversationScopes(
+  trx: { all: Brain['all'] },
+  brainId: string,
+  tables: BrainTableNames = brainTableNames(),
+): Promise<Set<string>> {
   return new Set(
     (
-      await trx.all<{ scope_id: string }>('SELECT scope_id FROM memory_scopes WHERE brain_id = ? AND scope = ?', [
+      await trx.all<{ scope_id: string }>(`SELECT scope_id FROM ${tables.memory_scopes} WHERE brain_id = ? AND scope = ?`, [
         brainId,
         CONVERSATION_SCOPE,
       ])
@@ -136,8 +142,9 @@ export async function mergeImportedScopesAndPages(
     stored: Iterable<{ scope?: unknown; scope_id?: unknown; created_at?: unknown; tags?: unknown }>;
   },
   errors: string[],
+  tables: BrainTableNames = brainTableNames(),
 ): Promise<number> {
-  await reopenCompiledScopes(trx, brainId, input.held, input.stored);
+  await reopenCompiledScopes(trx, brainId, input.held, input.stored, tables);
   for (const row of input.scopes) {
     // Only a key the key builder wrote names a scope; any other row is left out.
     const parsed =
@@ -148,7 +155,7 @@ export async function mergeImportedScopesAndPages(
     const compiledAt = row.compiled_at === null || row.compiled_at === undefined ? null : timeOf(row.compiled_at, 0);
     try {
       await trx.run(
-        `INSERT INTO memory_scopes (brain_id, scope, scope_id, kind, agent_id, created_at, compiled_at)
+        `INSERT INTO ${tables.memory_scopes} (brain_id, scope, scope_id, kind, agent_id, created_at, compiled_at)
          VALUES (?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT (brain_id, scope, scope_id) DO NOTHING`,
         [brainId, CONVERSATION_SCOPE, row.scope_id, parsed.subject.kind, parsed.agentId, timeOf(row.created_at, Date.now()), compiledAt],
@@ -165,7 +172,7 @@ export async function mergeImportedScopesAndPages(
     try {
       // The page's scope is registered even when the source's registry does not name it.
       await trx.run(
-        `INSERT INTO memory_scopes (brain_id, scope, scope_id, kind, agent_id, created_at)
+        `INSERT INTO ${tables.memory_scopes} (brain_id, scope, scope_id, kind, agent_id, created_at)
          VALUES (?, ?, ?, ?, ?, ?)
          ON CONFLICT (brain_id, scope, scope_id) DO NOTHING`,
         [brainId, CONVERSATION_SCOPE, page.scope_id, parsed.subject.kind, parsed.agentId, updatedAt],
@@ -174,7 +181,7 @@ export async function mergeImportedScopesAndPages(
         .map((id) => input.written.get(id))
         .filter((id): id is string => id !== undefined);
       await trx.run(
-        `INSERT INTO memory_pages (brain_id, scope, scope_id, page_id, content, content_hash, chunk_ids, updated_at)
+        `INSERT INTO ${tables.memory_pages} (brain_id, scope, scope_id, page_id, content, content_hash, chunk_ids, updated_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
         [brainId, CONVERSATION_SCOPE, page.scope_id, page.page_id, page.content, page.content_hash, JSON.stringify(chunkIds), updatedAt],
       );
@@ -200,6 +207,7 @@ export async function mergeImportedLegacyOwners(
   brainId: string,
   rows: readonly unknown[],
   errors: string[],
+  tables: BrainTableNames = brainTableNames(),
 ): Promise<number> {
   let imported = 0;
   for (const row of rows) {
@@ -210,7 +218,7 @@ export async function mergeImportedLegacyOwners(
     if (!subject || subject.kind === 'operator') continue;
     try {
       const written = await trx.run(
-        `INSERT INTO memory_legacy_owner (brain_id, agent_id, owner_key, attributed_at) VALUES (?, ?, ?, ?)
+        `INSERT INTO ${tables.memory_legacy_owner} (brain_id, agent_id, owner_key, attributed_at) VALUES (?, ?, ?, ?)
          ON CONFLICT (brain_id, agent_id) DO NOTHING`,
         [brainId, owner.agent_id, owner.owner_key, timeOf(owner.attributed_at, Date.now())],
       );

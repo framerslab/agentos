@@ -297,12 +297,23 @@ export const SPEECH_PROVIDER_CATALOG: readonly SpeechProviderCatalogEntry[] = [
     features: ['streaming', 'interim-results', 'endpointing', 'item-ids', 'long-sessions'],
   },
   {
+    id: 'elevenlabs-streaming-stt',
+    kind: 'stt',
+    label: 'ElevenLabs Streaming STT',
+    envVars: ['ELEVENLABS_API_KEY'],
+    local: false,
+    streaming: true,
+    description: 'Streaming recognition with interim results.',
+    features: ['streaming', 'interim-results'],
+  },
+  {
     id: 'moonshine-browser',
     kind: 'stt',
     label: 'Moonshine (in the browser)',
     envVars: [],
     local: true,
     streaming: true,
+    peers: ['@moonshine-ai/moonshine-wasm'],
     description:
       "On-device streaming STT in the browser: Moonshine's streaming models through @moonshine-ai/moonshine-wasm on the user's own processor, so the audio stays on the device.",
     features: ['local', 'offline', 'streaming', 'browser'],
@@ -330,6 +341,36 @@ export const SPEECH_PROVIDER_CATALOG: readonly SpeechProviderCatalogEntry[] = [
     extensionName: 'streaming-tts-elevenlabs',
     features: ['streaming', 'websocket', 'continuation-hints'],
   },
+  {
+    id: 'openai-realtime',
+    kind: 'tts',
+    label: 'OpenAI Realtime TTS',
+    envVars: ['OPENAI_API_KEY'],
+    local: false,
+    streaming: true,
+    description: 'Streaming synthesis through the Realtime API.',
+    features: ['streaming', 'websocket'],
+  },
+  {
+    id: 'cartesia-sonic-stream',
+    kind: 'tts',
+    label: 'Cartesia Sonic Streaming',
+    envVars: ['CARTESIA_API_KEY', 'CARTESIA_VOICE_ID'],
+    local: false,
+    streaming: true,
+    description: 'Streaming synthesis with a configured voice.',
+    features: ['streaming', 'websocket'],
+  },
+  {
+    id: 'hume-octave-stream',
+    kind: 'tts',
+    label: 'Hume Octave Streaming',
+    envVars: ['HUME_API_KEY'],
+    local: false,
+    streaming: true,
+    description: 'Octave streaming synthesis for explicit provider selection.',
+    features: ['streaming', 'websocket'],
+  },
 ] as const;
 
 export function getSpeechProviderCatalog(
@@ -350,10 +391,9 @@ export function findSpeechProviderCatalogEntry(
 }
 
 /**
- * Whether an entry can be used with the given environment: an entry marked
- * unavailable (`available: false`, which nothing implements) never is, as
- * `SpeechProviderResolver` already treats it; a local entry needs no key; any
- * other needs every one of its environment variables.
+ * Checks environment configuration only. Local entries pass without keys,
+ * and unavailable entries fail. Use `probeSpeechProvider` for declared
+ * package and executable requirements as well.
  */
 export function isSpeechProviderConfigured(
   entry: SpeechProviderCatalogEntry,

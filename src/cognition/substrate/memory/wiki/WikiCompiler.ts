@@ -85,9 +85,16 @@ const MERGE_PROMPT = (currentBody: string, records: MergeRecord[]): string =>
 
 /** A trace as a record: its text and tags, with its speaker and the day it was stored (UTC) when it carries them. */
 function recordOf(trace: TraceLike): MergeRecord {
-  const stored =
-    typeof trace.createdAt === 'number' && Number.isFinite(trace.createdAt) ? new Date(trace.createdAt).toISOString().slice(0, 10) : undefined;
+  const stored = wikiUtcDay(trace.createdAt);
   return { ...(trace.speaker ? { speaker: trace.speaker } : {}), ...(stored ? { when: stored } : {}), tags: trace.tags, text: trace.content };
+}
+
+/** The date component used in a daily wiki page ID. */
+export function wikiUtcDay(stored: unknown): string | undefined {
+  if (typeof stored !== 'number' || !Number.isFinite(stored)) return undefined;
+  const date = new Date(stored);
+  const year = date.getUTCFullYear();
+  return year >= 0 && year <= 9999 ? date.toISOString().slice(0, 10) : undefined;
 }
 
 export class WikiCompiler {

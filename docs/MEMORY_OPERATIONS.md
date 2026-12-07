@@ -761,6 +761,17 @@ content,type,tags
 A row's scope id is its `metadata` cell's `scopeId`, else its `scope_id` cell, which is then written into the metadata too. The `metadata` cell is read before the duplicate check: a cell that is not valid JSON, or whose JSON is not an object (an array or `null`, say), makes the row an error, listed in `errors` and not imported, even when a trace of the same scope already holds the row's text.
 
 
+### Compiling wiki pages
+
+`memory.compileWiki()` groups conversation traces by subject and stored UTC day.
+A trace with a supplied entity goes into its entity page. The compiler merges each
+page once per 500-trace batch. Multiple batches for one day can update the same
+page in one compile. The scope watermark advances with each completed batch.
+
+### Retention by agent ID
+
+On a folder-backed `souledAgent()`, `sweepRetention()` and the sweep at close expire user and session memory under the current agent ID. Scopes under any other ID stay in the store. The low-level `sweepRetention({ memory, wiki, retention, agentId })` accepts the same filter. Omit `agentId` to sweep all user and session scopes in that Brain.
+
 ### One person's memory
 
 `await agent.exportUserMemory(userId)` on a `souledAgent()` returns that person's conversation traces (id, time, speaker, text, tags) and compiled pages (id, summary, updated, sources, body) as one JSON object. It reads the person's own scope alone: operator pages, other people's memory and a `gmi()` session's history are not in it. A person the store has forgotten gets an export that holds nothing of them: no `policyDays`, and `profiling.sentiment` `'off'`. The export reads after the memory writes of the person's turns already sent, so a turn whose `send()` resolved before the call is in it.

@@ -129,7 +129,10 @@ beforeEach(() => {
   outside.length = 0;
   routes = {};
   // The probe reads the key it is given and nothing from the environment.
-  for (const name of ['ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'GEMINI_API_KEY', 'OPENROUTER_API_KEY', 'REQUESTY_API_KEY']) vi.stubEnv(name, '');
+  for (const name of [
+    'ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'GEMINI_API_KEY', 'OPENROUTER_API_KEY', 'REQUESTY_API_KEY', 'GROQ_API_KEY',
+    'TOGETHER_API_KEY', 'MISTRAL_API_KEY', 'XAI_API_KEY', 'MINIMAX_API_KEY', 'LITELLM_API_KEY',
+  ]) vi.stubEnv(name, '');
   vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
     const url = input instanceof Request ? input.url : String(input);
     if (!url.startsWith(`${origin}/`)) {
@@ -187,25 +190,25 @@ describe('probeProviderKey on Anthropic', () => {
     expect(request.headers['x-api-key']).toBe(KEY);
     expect(request.headers['anthropic-version']).toBe('2023-06-01');
     expect(request.headers['content-type']).toBe('application/json');
-    expect(jsonOf(request)).toEqual({ model: 'claude-haiku-4-5-20251001', max_tokens: 1, messages: PING });
+    expect(jsonOf(request)).toEqual({ model: 'claude-haiku-5-5', max_tokens: 1, output_config: { effort: 'low' }, messages: PING });
     expect(result).toEqual({
       state: 'ok',
-      detail: 'key accepted: HTTP 200 on claude-haiku-4-5-20251001',
+      detail: 'key accepted: HTTP 200 on claude-haiku-5-5',
       provider: 'anthropic',
       fingerprint: api.keyFingerprint(KEY),
       httpStatus: 200,
-      model: 'claude-haiku-4-5-20251001',
+      model: 'claude-haiku-5-5',
     });
   });
 
   it('sends the billable request to the model the caller names', async () => {
     routes['POST /v1/messages'] = () => json({ id: 'msg_1', type: 'message', content: [] });
 
-    const result = await probe({ model: 'claude-haiku-5-5' });
+    const result = await probe({ model: 'claude-sonnet-5-5' });
 
-    expect(jsonOf(received[0]).model).toBe('claude-haiku-5-5');
+    expect(jsonOf(received[0]).model).toBe('claude-sonnet-5-5');
     expect(result.state).toBe('ok');
-    expect(result.model).toBe('claude-haiku-5-5');
+    expect(result.model).toBe('claude-sonnet-5-5');
   });
 
   it('reads the credit-balance 400 as exhausted, with the vendor message', async () => {
@@ -414,7 +417,7 @@ describe('probeProviderKey on OpenAI', () => {
 
 describe('probeProviderKey on Gemini', () => {
   const KEY = 'AIzaSy-probe-key-3';
-  const GENERATE = '/v1beta/models/gemini-2.5-flash:generateContent';
+  const GENERATE = '/v1beta/models/gemini-3.5-flash-lite:generateContent';
   const probe = (extra: Partial<ProbeOptions> = {}) => api.probeProviderKey({ provider: 'gemini', apiKey: KEY, baseUrl: `${origin}/v1beta`, ...extra });
 
   it('sends a one-token generateContent with the key in x-goog-api-key and reads a 200 as ok', async () => {
@@ -426,7 +429,7 @@ describe('probeProviderKey on Gemini', () => {
     expect(received[0].headers['x-goog-api-key']).toBe(KEY);
     expect(received[0].search).toBe('');
     expect(jsonOf(received[0])).toEqual({ contents: [{ role: 'user', parts: [{ text: 'ping' }] }], generationConfig: { maxOutputTokens: 1 } });
-    expect(result).toMatchObject({ state: 'ok', provider: 'gemini', httpStatus: 200, model: 'gemini-2.5-flash' });
+    expect(result).toMatchObject({ state: 'ok', provider: 'gemini', httpStatus: 200, model: 'gemini-3.5-flash-lite' });
   });
 
   it("reads the invalid-key 400 and a 401 as invalid", async () => {
@@ -613,6 +616,138 @@ describe('probeProviderKey on Requesty', () => {
 
     routes['POST /v1/chat/completions'] = () => json({ error: { origin: 'router', message: 'Invalid authorization token' } }, 403);
     expect((await probe({ model: 'openai/gpt-4o-mini' })).state).toBe('invalid');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The providers that send through an OpenAI-compatible client
+// ---------------------------------------------------------------------------
+
+describe('probeProviderKey on the OpenAI-compatible providers', () => {
+  const KEY = 'compat-probe-key-7';
+  const PROVIDERS = [
+    ['groq', 'llama-3.3-70b-versatile', 'https://api.groq.com/openai/v1/chat/completions'],
+    ['together', 'meta-llama/Llama-3.3-70B-Instruct-Turbo', 'https://api.together.xyz/v1/chat/completions'],
+    ['mistral', 'mistral-large-latest', 'https://api.mistral.ai/v1/chat/completions'],
+    ['xai', 'grok-2', 'https://api.x.ai/v1/chat/completions'],
+    ['minimax', 'MiniMax-M3.1-Flash', 'https://api.minimax.io/v1/chat/completions'],
+  ] as const;
+
+  it.each(PROVIDERS)('sends %s a one-token completion to its default text model with the key as a bearer token', async (provider, model) => {
+    routes['POST /v1/chat/completions'] = () => json({ id: 'chatcmpl-1', object: 'chat.completion', choices: [] });
+
+    const result = await api.probeProviderKey({ provider, apiKey: KEY, baseUrl: `${origin}/v1` });
+
+    expect(received).toHaveLength(1);
+    expect(received[0].headers.authorization).toBe(`Bearer ${KEY}`);
+    expect(jsonOf(received[0])).toEqual({ model, max_tokens: 1, messages: PING });
+    expect(result).toMatchObject({ state: 'ok', provider, httpStatus: 200, model });
+  });
+
+  it.each(PROVIDERS)('reads a 401, a 402 and a 429 from %s as invalid, exhausted and throttled', async (provider) => {
+    const probe = () => api.probeProviderKey({ provider, apiKey: KEY, baseUrl: `${origin}/v1`, model: 'm' });
+    routes['POST /v1/chat/completions'] = () => json({ error: { message: 'Invalid API Key' } }, 401);
+    expect((await probe()).state).toBe('invalid');
+    routes['POST /v1/chat/completions'] = () => json({ error: { message: 'Insufficient balance' } }, 402);
+    expect((await probe()).state).toBe('exhausted');
+    routes['POST /v1/chat/completions'] = () => json({ error: { message: 'Rate limit reached' } }, 429);
+    expect((await probe()).state).toBe('throttled');
+  });
+
+  it.each(PROVIDERS)("sends %s's probe to its own endpoint when baseUrl is unset", async (provider, _model, endpoint) => {
+    const result = await api.probeProviderKey({ provider, apiKey: KEY });
+
+    // The test refuses every URL outside its server: the probe tried the vendor's own endpoint, and nothing else.
+    expect(outside).toEqual([endpoint]);
+    outside.length = 0;
+    expect(result.state).toBe('unknown');
+  });
+
+  it("probes a LiteLLM proxy with the first chat model it lists, at the proxy's address", async () => {
+    routes['GET /v1/models'] = () => json({ object: 'list', data: [{ id: 'text-embedding-3-small' }, { id: 'gpt-4o-mini' }] });
+    routes['POST /v1/chat/completions'] = () => json({ id: 'chatcmpl-1', choices: [] });
+
+    const result = await api.probeProviderKey({ provider: 'litellm', apiKey: KEY, baseUrl: `${origin}/v1` });
+
+    expect(received.map((r) => `${r.method} ${r.path}`)).toEqual(['GET /v1/models', 'POST /v1/chat/completions']);
+    expect(received[1].headers.authorization).toBe(`Bearer ${KEY}`);
+    expect(jsonOf(received[1])).toEqual({ model: 'gpt-4o-mini', max_tokens: 1, messages: PING });
+    expect(result).toMatchObject({ state: 'ok', provider: 'litellm', model: 'gpt-4o-mini' });
+  });
+
+  it('probes a LiteLLM proxy that lists its models with provider prefixes, on the GPT model as the proxy names it', async () => {
+    routes['GET /v1/models'] = () =>
+      json({ object: 'list', data: [{ id: 'openai/text-embedding-3-small' }, { id: 'anthropic/claude-haiku-5-5' }, { id: 'openai/gpt-4o-mini' }] });
+    routes['POST /v1/chat/completions'] = () => json({ id: 'chatcmpl-1', choices: [] });
+
+    const result = await api.probeProviderKey({ provider: 'litellm', apiKey: KEY, baseUrl: `${origin}/v1` });
+
+    expect(received.map((r) => `${r.method} ${r.path}`)).toEqual(['GET /v1/models', 'POST /v1/chat/completions']);
+    expect(jsonOf(received[1])).toEqual({ model: 'openai/gpt-4o-mini', max_tokens: 1, messages: PING });
+    expect(result).toMatchObject({ state: 'ok', provider: 'litellm', model: 'openai/gpt-4o-mini' });
+  });
+
+  it('probes a LiteLLM proxy that lists no GPT model on its first chat model', async () => {
+    routes['GET /v1/models'] = () => json({ object: 'list', data: [{ id: 'cohere/embed-english-v3.0' }, { id: 'anthropic/claude-haiku-5-5' }] });
+    routes['POST /v1/chat/completions'] = () => json({ id: 'chatcmpl-1', choices: [] });
+
+    const result = await api.probeProviderKey({ provider: 'litellm', apiKey: KEY, baseUrl: `${origin}/v1` });
+
+    expect(jsonOf(received[1])).toEqual({ model: 'anthropic/claude-haiku-5-5', max_tokens: 1, messages: PING });
+    expect(result).toMatchObject({ state: 'ok', model: 'anthropic/claude-haiku-5-5' });
+  });
+
+  it('passes over image and speech models a proxy lists before its GPT chat model', async () => {
+    routes['GET /v1/models'] = () =>
+      json({ object: 'list', data: [{ id: 'openai/gpt-image-2.5-flare' }, { id: 'gpt-4o-mini-tts' }, { id: 'openai/gpt-4o-mini' }] });
+    routes['POST /v1/chat/completions'] = () => json({ id: 'chatcmpl-1', choices: [] });
+
+    const result = await api.probeProviderKey({ provider: 'litellm', apiKey: KEY, baseUrl: `${origin}/v1` });
+
+    expect(jsonOf(received[1])).toEqual({ model: 'openai/gpt-4o-mini', max_tokens: 1, messages: PING });
+    expect(result.state).toBe('ok');
+  });
+
+  it("carries the operation id header on the LiteLLM catalog read, and refuses a header name the providers refuse before any request", async () => {
+    vi.stubEnv('AGENTOS_OPERATION_ID_HEADER', 'X-Operation-Id');
+    routes['GET /v1/models'] = () => json({ object: 'list', data: [{ id: 'gpt-4o-mini' }] });
+    routes['POST /v1/chat/completions'] = () => json({ id: 'chatcmpl-1', choices: [] });
+
+    await api.probeProviderKey({ provider: 'litellm', apiKey: KEY, baseUrl: `${origin}/v1` });
+
+    expect(received.map((r) => typeof r.headers['x-operation-id'])).toEqual(['string', 'string']);
+
+    received.length = 0;
+    vi.stubEnv('AGENTOS_OPERATION_ID_HEADER', 'Authorization');
+    expect(await rejectionOf(api.probeProviderKey({ provider: 'litellm', apiKey: KEY, baseUrl: `${origin}/v1` }))).toBeInstanceOf(RangeError);
+    expect(received).toHaveLength(0);
+  });
+
+  it('keeps a LiteLLM probe within one timeout across the catalog read and the billable request', async () => {
+    routes['GET /v1/models'] = () => ({ ...json({ object: 'list', data: [{ id: 'gpt-4o-mini' }] }), delayMs: 250 });
+    routes['POST /v1/chat/completions'] = () => ({ ...json({ id: 'chatcmpl-1', choices: [] }), delayMs: 300 });
+
+    const result = await api.probeProviderKey({ provider: 'litellm', apiKey: KEY, baseUrl: `${origin}/v1`, timeoutMs: 400 });
+
+    // 250 ms of the 400 went to the catalog: the completion, answered at 300 ms, comes after the timeout.
+    expect(result).toMatchObject({ state: 'unknown', detail: 'no answer within 400 ms' });
+  });
+
+  it('reads a LiteLLM key the proxy refuses as invalid', async () => {
+    routes['GET /v1/models'] = () => json({ error: { message: 'Authentication Error, Invalid proxy server token passed.' } }, 401);
+
+    const result = await api.probeProviderKey({ provider: 'litellm', apiKey: KEY, baseUrl: `${origin}/v1` });
+
+    expect(result).toMatchObject({ state: 'invalid', provider: 'litellm', httpStatus: 401 });
+  });
+
+  it("sends a LiteLLM probe to the proxy's default address when baseUrl is unset", async () => {
+    const result = await api.probeProviderKey({ provider: 'litellm', apiKey: KEY });
+
+    // The proxy's catalog is read, then the OpenAI-compatible probe reads it again for its own answer.
+    expect(outside).toEqual(['http://localhost:4000/v1/models', 'http://localhost:4000/v1/models']);
+    outside.length = 0;
+    expect(result.state).toBe('unknown');
   });
 });
 

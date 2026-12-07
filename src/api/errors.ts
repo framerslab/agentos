@@ -74,3 +74,31 @@ export class GuardrailStopError extends Error {
     Object.setPrototypeOf(this, GuardrailStopError.prototype);
   }
 }
+
+/** The runtimes an agent option can name: `agent()` on its default runtime, the GMI path, and the full runtime. */
+export type AgentRuntimeName = 'legacy' | 'gmi' | 'full';
+
+/**
+ * An option was set on a runtime that cannot honour it. Thrown at construction, before any provider call, so the
+ * option is never accepted and left unapplied. `option` is the option as the caller wrote it, `runtime` the runtime
+ * that refused it, and `supportedOn` the runtimes that apply it (`'full'` is `AgentOS.create()`), empty when none
+ * does. `howTo` says, in one sentence, how to get the behaviour there. The message holds the option's name and those
+ * runtimes, and none of the option's value.
+ */
+export class AgentOptionUnsupportedError extends Error {
+  override readonly name = 'AgentOptionUnsupportedError';
+  readonly code = 'AGENT_OPTION_UNSUPPORTED' as const;
+  readonly option: string;
+  readonly runtime: AgentRuntimeName;
+  readonly supportedOn: readonly AgentRuntimeName[];
+  readonly howTo: string;
+
+  constructor(init: { message: string; option: string; runtime: AgentRuntimeName; supportedOn: readonly AgentRuntimeName[]; howTo: string }) {
+    super(init.message);
+    this.option = init.option;
+    this.runtime = init.runtime;
+    this.supportedOn = [...init.supportedOn];
+    this.howTo = init.howTo;
+    Object.setPrototypeOf(this, AgentOptionUnsupportedError.prototype);
+  }
+}

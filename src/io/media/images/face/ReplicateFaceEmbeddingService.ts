@@ -23,8 +23,10 @@ export interface ReplicateFaceEmbeddingConfig {
   apiKey: string;
   /** Override the Replicate API base URL (default: https://api.replicate.com/v1). */
   baseUrl?: string;
-  /** Override the InsightFace model version identifier. */
+  /** Replicate model version identifier. Required for extraction. */
   modelId?: string;
+  /** Send the legacy return_embedding input (defaults to true). Set false for image-only models. */
+  sendReturnEmbedding?: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -40,7 +42,6 @@ interface ReplicatePrediction {
 }
 
 const DEFAULT_BASE_URL = 'https://api.replicate.com/v1';
-const DEFAULT_MODEL_ID = 'daanelson/insightface:da3ed9bc348e12dfe81e7cb3adcdee5a2ce23e2e854ec45e4109990f5132653b';
 const POLL_INTERVAL_MS = 1_500;
 const POLL_TIMEOUT_MS = 120_000;
 
@@ -57,11 +58,14 @@ function sleep(ms: number): Promise<void> {
  *
  * Sends a prediction request with the provided image URL, polls until the
  * prediction completes, then parses the embedding vector from the response.
+ * The deployer must hold a licence for the configured model's weights that
+ * covers their use, including commercial use where applicable.
  */
 export class ReplicateFaceEmbeddingService implements IFaceEmbeddingService {
   private readonly apiKey: string;
   private readonly baseUrl: string;
-  private readonly modelId: string;
+  private readonly modelId: string | undefined;
+  private readonly sendReturnEmbedding: boolean;
 
   constructor(config: ReplicateFaceEmbeddingConfig) {
     if (!config.apiKey) {
@@ -69,7 +73,8 @@ export class ReplicateFaceEmbeddingService implements IFaceEmbeddingService {
     }
     this.apiKey = config.apiKey;
     this.baseUrl = config.baseUrl?.replace(/\/+$/, '') ?? DEFAULT_BASE_URL;
-    this.modelId = config.modelId ?? DEFAULT_MODEL_ID;
+    this.modelId = config.modelId?.trim();
+    this.sendReturnEmbedding = config.sendReturnEmbedding ?? true;
   }
 
   /**
@@ -79,11 +84,15 @@ export class ReplicateFaceEmbeddingService implements IFaceEmbeddingService {
    * @returns Face embedding with 512-dim vector and optional bounding box.
    */
   async extractEmbedding(imageUrl: string): Promise<FaceEmbedding> {
+    if (!this.modelId) {
+      throw new Error('Set ReplicateFaceEmbeddingConfig.modelId to a licensed model version before extracting embeddings.');
+    }
+
     const body = {
       version: this.modelId,
       input: {
         image: imageUrl,
-        return_embedding: true,
+        ...(this.sendReturnEmbedding ? { return_embedding: true } : {}),
       },
     };
 
@@ -99,13 +108,7 @@ export class ReplicateFaceEmbeddingService implements IFaceEmbeddingService {
     });
 
     if (!createResponse.ok) {
-      // Replicate pulled the public `daanelson/insightface` model —
-      // calls now 422 with "Invalid version or not permitted". Rather
-      // than throwing and blocking every downstream stage (expression
-      // sheet, full body), return a synthetic unit-vector embedding so
-      // the AvatarPipeline can proceed with reference-image-based
-      // generation. Drift detection becomes a no-op (all comparisons
-      // return similarity=1.0), but expressions still render.
+      // Let reference-image generation proceed when embeddings are unavailable.
       const errorText = await createResponse.text().catch(() => '');
       console.warn(
         `[face-embedding] Replicate ${createResponse.status} — returning synthetic embedding so pipeline proceeds. Body: ${errorText.slice(0, 160)}`,
@@ -207,12 +210,14 @@ export class ReplicateFaceEmbeddingService implements IFaceEmbeddingService {
   /**
    * Parse the Replicate InsightFace output into a {@link FaceEmbedding}.
    *
-   * InsightFace returns an array of detected faces. Each face object contains
-   * an `embedding` array and optionally a `bbox` array [x1, y1, x2, y2].
+   * A model can wrap detected faces in a JSON string or return face objects directly. Each face contains an `embedding` array
+   * and optionally a `bbox` array [x1, y1, x2, y2].
    */
   private parseEmbeddingOutput(output: unknown): FaceEmbedding {
-    // The output is typically an array of face objects
-    const faces = Array.isArray(output) ? output : [output];
+    const faceOutput = typeof output === 'string'
+      ? (JSON.parse(output) as { faces?: unknown } | null)?.faces
+      : output;
+    const faces = Array.isArray(faceOutput) ? faceOutput : [faceOutput];
 
     if (faces.length === 0 || !faces[0]) {
       throw new Error('No face detected in the image.');

@@ -10,6 +10,12 @@ import { join } from 'node:path';
 import { homedir } from 'node:os';
 import type { IOAuthTokenStore, OAuthTokenSet } from './types.js';
 
+/** Converts a provider ID to the path-safe grant filename used by the file store. @internal */
+export function fileTokenName(providerId: string): string {
+  return `${providerId.replace(/[^a-zA-Z0-9_-]/g, '_')}.json`;
+}
+
+/** @deprecated Use createSqlTokenStore to store OAuth grants on a SQL adapter. */
 export class FileTokenStore implements IOAuthTokenStore {
   private readonly baseDir: string;
 
@@ -18,9 +24,7 @@ export class FileTokenStore implements IOAuthTokenStore {
   }
 
   private tokenPath(providerId: string): string {
-    // Sanitize provider ID to prevent path traversal
-    const safe = providerId.replace(/[^a-zA-Z0-9_-]/g, '_');
-    return join(this.baseDir, `${safe}.json`);
+    return join(this.baseDir, fileTokenName(providerId));
   }
 
   async load(providerId: string): Promise<OAuthTokenSet | null> {

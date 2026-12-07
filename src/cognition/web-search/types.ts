@@ -5,6 +5,7 @@
  */
 import type { RerankChainStage } from '../rag/reranking/IRerankerService';
 import type { RerankerService } from '../rag/reranking/RerankerService';
+import type { ILogger } from '../../core/logging/ILogger';
 
 /** A single raw result from a search provider. */
 export interface WebSearchResult {
@@ -49,6 +50,11 @@ export interface WebSearchConfig {
   dedupThreshold?: number;
   /** Max results to return (default 12). */
   maxResults?: number;
+  /**
+   * Logger for one warn line per provider whose search rejects (a refused key, a spent plan, a timeout), naming the
+   * provider and its error. Defaults to the library's logger, `createLogger('WebSearchService')`.
+   */
+  logger?: ILogger;
 }
 
 /** Internal candidate during RRF fusion. */

@@ -122,6 +122,7 @@ import type { IGuardrailService, GuardrailContext } from '../safety/guardrails/I
 import type { GuardrailOutputVerdict } from '../safety/guardrails/guardrailDispatcher';
 import { MessageRole } from '../core/conversation/ConversationMessage';
 import {
+  activeGuardrailsOf,
   assertRequiredGuardrails,
   checkRequiredGuardrails,
   withRequiredPosture,
@@ -140,7 +141,8 @@ import {
   type ResolvedStructuredReply,
   type StructuredReplySpec,
 } from './runtime/structuredReply';
-import type { EmergentConfig } from '../cognition/emergent/types.js';
+import type { EmergentConfigOverrides } from '../cognition/emergent/types.js';
+import { resolveEmergentTooling } from '../cognition/emergent/emergentTooling.js';
 import type { ForgeTrace } from '../cognition/emergent/ForgeTrace.js';
 // SelfImprovementToolDeps reserved for emergent capability integration
 import { GuardrailAction } from '../safety/guardrails/IGuardrailService';
@@ -332,14 +334,8 @@ function wrapStorageAdapterWithWriteHooks(
  * @returns The prefixed names the policy leaves out; empty when the policy enforces nothing, the conversations are not
  *   persisted, there is no prefix, or the prefix is not a plain name (the conversation manager refuses that itself).
  */
-function conversationTablesLeftUnprotected(policy: StoragePolicyConfig, config: ConversationManagerConfig | undefined): string[] {
-  if (policy.mode === 'mutable' || config?.persistenceEnabled === false) return [];
-  let names: ConversationTableNames;
-  try {
-    names = conversationTableNames(config?.tablePrefix ?? '');
-  } catch {
-    return [];
-  }
+function conversationTablesLeftUnprotected(policy: StoragePolicyConfig, names: ConversationTableNames): string[] {
+  if (policy.mode === 'mutable') return [];
   const plain = conversationTableNames();
   return (['conversations', 'messages'] as const)
     .filter(
@@ -600,23 +596,8 @@ export interface AgentOSConfig {
   modelProviderManagerConfig: AIModelProviderManagerConfig;
   /** The default Persona ID to use if none is specified in an interaction. */
   defaultPersonaId: string;
-  /** An instance of the Prisma client for database interactions.
-   *
-   * **Optional when `storageAdapter` is provided:**
-   * - If `storageAdapter` is provided, Prisma is only used for server-side features (auth, subscriptions).
-   * - If `storageAdapter` is omitted, Prisma is required for all database operations.
-   *
-   * **Client-side usage:**
-   * ```typescript
-   * const storage = await createAgentOSStorage({ platform: 'web' });
-   * await agentos.initialize({
-   *   storageAdapter: storage.getAdapter(),
-   *   prisma: mockPrisma,  // Stub for compatibility (can be minimal mock)
-   *   // ...
-   * });
-   * ```
-   */
-  prisma: PrismaClient;
+  /** @deprecated Accepted for compatibility. Configure a storageAdapter for durable conversations. */
+  prisma?: PrismaClient;
   /** Optional authentication service implementing `IAuthService`. Provide via the auth extension or your own adapter. */
   authService?: IAuthService;
   /** Optional subscription service implementing `ISubscriptionService`. Provide via the auth extension or your own adapter. */
@@ -798,20 +779,24 @@ export interface AgentOSConfig {
   storageAdapter?: StorageAdapter;
 
   /**
-   * Enable emergent capability creation. When true, the agent gains access
-   * to the `forge_tool` meta-tool and can create new tools at runtime.
-   * @default false
+   * Emergent capability creation. `true` registers the `forge_tool` meta-tool on this runtime, so its agents can
+   * create new tools at runtime. `false` keeps it off, whatever `emergentConfig` holds. Unset, `emergentConfig`
+   * decides (see {@link AgentOSConfig.emergentConfig}).
+   * @default unset
    */
   emergent?: boolean;
 
   /**
-   * Configuration for the emergent capability engine.
-   * Only applies when `emergent: true`.
+   * Configuration for the emergent capability engine. With `emergent` unset, setting `enabled`, `allowSandboxTools`
+   * or `selfImprovement.enabled` to `true` here turns emergent tooling on and registers `forge_tool` on this runtime,
+   * unless `enabled` is `false`. With `emergent: false`, or with `enabled: false` and `emergent` unset, emergent
+   * tooling stays off, and the runtime logs one warning that names each of those switches it did not apply
+   * (`resolveEmergentTooling`).
    */
-  emergentConfig?: Partial<EmergentConfig>;
+  emergentConfig?: EmergentConfigOverrides;
 
   /**
-   * Receives every forge's trace when `emergent` is on: once a forge, after its outcome is final, whatever the
+   * Receives every forge's trace when emergent tooling is on: once a forge, after its outcome is final, whatever the
    * outcome. On the full runtime it is the one carrier of a trace, since the runtime's stream carries no tool result.
    * The promise it returns is awaited up to 1,000 ms; its synchronous work runs to its end before that bound starts,
    * and no timer cuts it short. A throw or rejection is caught and never changes the forge's result. The model reads
@@ -926,6 +911,8 @@ export interface AgentOSRuntimeSnapshot {
  */
 export class AgentOS implements IAgentOS {
   private initialized: boolean = false;
+  private readonly runningContinuations = new Map<string, Set<symbol>>();
+  private readonly personaRefreshes = new Set<string>();
   private config!: Readonly<AgentOSConfig>;
   private selfImprovementManager!: SelfImprovementSessionManager;
 
@@ -954,7 +941,7 @@ export class AgentOS implements IAgentOS {
   private authService?: IAuthService;
 
   private subscriptionService?: ISubscriptionService;
-  private prisma!: PrismaClient;
+  private warnedAboutMissingStorageAdapter = false;
   /** Where `AgentOS.create()` took the persistence setting from; unset on a direct `initialize()`. */
   private persistenceFrom?: 'host' | 'environment' | 'default';
 
@@ -969,7 +956,7 @@ export class AgentOS implements IAgentOS {
    * default configuration in a single call.
    *
    * The factory uses {@link createAgentOSConfig} under the hood, which reads
-   * from the standard environment (`DATABASE_URL`, provider API keys, etc.)
+   * from the standard environment (provider API keys and runtime settings)
    * and wires up sane defaults for every sub-system. Overrides replace
    * generated fields one level deep. When the host's `orchestratorConfig`
    * omits `enableConversationalPersistence`, that field keeps the generated
@@ -979,6 +966,11 @@ export class AgentOS implements IAgentOS {
    *
    * A persona that names no provider or model runs on the default provider
    * entry and its default model (`gmiManagerConfig.defaultGMIBaseConfigDefaults`).
+   * From the environment, the default entry is the first text provider
+   * configured in `FACTORY_PROVIDER_ORDER` (OpenAI, OpenRouter, Requesty,
+   * MiniMax, an Ollama URL the host set, Anthropic, Gemini, Groq, Together,
+   * Mistral, xAI, then Ollama on its localhost URL), so one key of any of them
+   * is enough.
    * When `overrides.modelProviderManagerConfig` replaces the providers the
    * environment configures, that default is taken from the providers given,
    * unless the host writes a `defaultGMIBaseConfigDefaults` of its own, which
@@ -1006,7 +998,7 @@ export class AgentOS implements IAgentOS {
    * ```ts
    * import { AgentOS } from '@framers/agentos';
    *
-   * // Defaults — reads DATABASE_URL + provider keys from env.
+   * // Read provider keys and runtime settings from the environment.
    * const os = await AgentOS.create();
    *
    * // With tracing turned on.
@@ -1145,17 +1137,7 @@ export class AgentOS implements IAgentOS {
     // Assign core services from configuration
     this.authService = this.config.authService;
     this.subscriptionService = this.config.subscriptionService;
-    this.prisma = this.config.prisma; // Optional - only needed for auth/subscriptions
     this.guardrailService = this.config.guardrailService;
-
-    // Validate that either storageAdapter or prisma is provided
-    if (!this.config.storageAdapter && !this.config.prisma) {
-      throw new AgentOSServiceError(
-        'Either storageAdapter or prisma must be provided. Use storageAdapter for client-side (IndexedDB/SQLite) or prisma for server-side (PostgreSQL).',
-        GMIErrorCode.CONFIGURATION_ERROR,
-        'AgentOS.initialize'
-      );
-    }
 
     this.logger.info('AgentOS initialization sequence started');
 
@@ -1214,8 +1196,17 @@ export class AgentOS implements IAgentOS {
     );
 
     let storageAdapter = this.config.storageAdapter;
+    let conversationConfig = this.config.conversationManagerConfig;
+    if (!storageAdapter) {
+      const persistRequested = this.conversationalPersistenceOn() && (conversationConfig?.persistenceEnabled ?? true);
+      if (persistRequested && !this.warnedAboutMissingStorageAdapter) {
+        this.logger.warn('Conversation persistence requires a storageAdapter. Conversations are held in memory.');
+        this.warnedAboutMissingStorageAdapter = true;
+      }
+      conversationConfig = { ...conversationConfig, persistenceEnabled: false };
+    }
+    let provenancePolicy: StoragePolicyConfig | undefined;
     if (storageAdapter) {
-      let provenancePolicy: StoragePolicyConfig | undefined;
       try {
         const provenanceDescriptor = this.extensionManager
           .getRegistry<any>(EXTENSION_KIND_PROVENANCE)
@@ -1232,17 +1223,6 @@ export class AgentOS implements IAgentOS {
         this.logger.warn?.('[AgentOS][Provenance] Failed to apply storage write hooks', {
           error: error?.message ?? error,
         });
-      }
-      // The policy names its tables exactly: under a prefix the conversation tables would lose the protection it gives
-      // them by their default names, so the runtime does not start.
-      const unprotected = provenancePolicy ? conversationTablesLeftUnprotected(provenancePolicy, this.config.conversationManagerConfig) : [];
-      if (provenancePolicy && unprotected.length > 0) {
-        throw new AgentOSServiceError(
-          `The provenance storage policy (mode '${provenancePolicy.mode}') protects the conversation tables by their default names, and conversationManagerConfig.tablePrefix keeps them as ${unprotected.join(', ')}: add ${unprotected.join(', ')} to the policy's storagePolicy.protectedTables, or set no prefix.`,
-          GMIErrorCode.CONFIGURATION_ERROR,
-          { unprotectedTables: unprotected },
-          'AgentOS.initialize',
-        );
       }
     }
 
@@ -1304,8 +1284,21 @@ export class AgentOS implements IAgentOS {
       // The emergent judge's provider: the default provider when each review request is sent. The request and the
       // provider its trace names both read it through this one function.
       const judgeProvider = () => this.modelProviderManager.getDefaultProvider();
-      // Build emergent options from config when emergent: true.
-      const emergentOptions = this.config.emergent
+      // Emergent tooling is on when the config asks for it: `emergent: true`, or, with `emergent` unset, an
+      // `emergentConfig` switch (resolveEmergentTooling). The log names fields of the config only.
+      const emergentTooling = resolveEmergentTooling(this.config);
+      if (emergentTooling.enabled && !this.config.emergent) {
+        this.logger.info('[AgentOS] Emergent tooling is on by emergentConfig; forge_tool is registered', {
+          enabledBy: emergentTooling.enabledBy,
+        });
+      }
+      if (emergentTooling.notApplied.length > 0) {
+        this.logger.warn('[AgentOS] Emergent tooling is off; these emergentConfig switches are not applied', {
+          disabledBy: emergentTooling.disabledBy,
+          notApplied: emergentTooling.notApplied,
+        });
+      }
+      const emergentOptions = emergentTooling.enabled
         ? {
             enabled: true,
             config: this.config.emergentConfig,
@@ -1340,7 +1333,7 @@ export class AgentOS implements IAgentOS {
                     // The GMI that made the tool call, never whichever GMI happens to be first.
                     getGMIForContext: (context) => resolveGMIForToolContext(this.gmiManager, context),
                     getToolOrchestrator: () => this.toolOrchestrator,
-                  })
+                  }, this.config.emergentConfig.selfImprovement.personality?.tablePrefix)
                 : undefined,
             onForgeTrace: this.config.onForgeTrace,
             // Read by the judge as each review request is sent, with no await before generateText above reads the
@@ -1399,12 +1392,29 @@ export class AgentOS implements IAgentOS {
         });
       }
 
-      // Initialize Conversation Manager
+      // Resolve the names under the same adapter lock as schema creation so the policy checks the selected family.
       this.conversationManager = new ConversationManager();
+      const policy = provenancePolicy;
+      const schema = this.config.storageAdapter ? {
+        adapter: this.config.storageAdapter,
+        beforeCreate: (tables: ConversationTableNames): void => {
+          if (!policy) return;
+          const unprotected = conversationTablesLeftUnprotected(policy, tables);
+          if (unprotected.length > 0) {
+            throw new AgentOSServiceError(
+              `The provenance storage policy (mode '${policy.mode}') protects the conversation tables by their default names, and conversationManagerConfig.tablePrefix keeps them as ${unprotected.join(', ')}: add ${unprotected.join(', ')} to the policy's storagePolicy.protectedTables, or set conversationManagerConfig.tablePrefix to the empty string.`,
+              GMIErrorCode.CONFIGURATION_ERROR,
+              { unprotectedTables: unprotected },
+              'AgentOS.initialize',
+            );
+          }
+        },
+      } : undefined;
       await this.conversationManager.initialize(
-        this.config.conversationManagerConfig,
-        this.utilityAIService, // General IUtilityAI for conversation tasks
-        storageAdapter // Use storageAdapter instead of Prisma
+        conversationConfig,
+        this.utilityAIService,
+        storageAdapter,
+        schema,
       );
       console.log('AgentOS: ConversationManager initialized.');
 
@@ -1462,6 +1472,8 @@ export class AgentOS implements IAgentOS {
         longTermMemoryRetriever: this.config.longTermMemoryRetriever,
         taskOutcomeTelemetryStore: this.config.taskOutcomeTelemetryStore,
         spendMeter: this.config.spendMeter?.meter,
+        assertContinuationIdle: (conversationId) => this.assertContinuationIdle(conversationId),
+        holdPersonaRefresh: (conversationId) => this.holdPersonaRefresh(conversationId),
       };
       this.agentOSOrchestrator = new AgentOSOrchestrator();
       await this.agentOSOrchestrator.initialize(
@@ -1546,10 +1558,6 @@ export class AgentOS implements IAgentOS {
         if (!config[key]) {
           missingParams.push(String(key));
         }
-      }
-      // Either storageAdapter or prisma must be provided
-      if (!config.storageAdapter && !config.prisma) {
-        missingParams.push('storageAdapter or prisma (at least one required)');
       }
       if (config.memoryTools && config.memoryTools.enabled !== false) {
         if (
@@ -1644,11 +1652,7 @@ export class AgentOS implements IAgentOS {
     const active: ActiveGuardrail[] = [];
 
     if (this.extensionManager) {
-      const registry =
-        this.extensionManager.getRegistry<IGuardrailService>(EXTENSION_KIND_GUARDRAIL);
-      for (const descriptor of registry.listActive()) {
-        active.push({ id: descriptor.payload?.id ?? descriptor.id, service: descriptor.payload });
-      }
+      active.push(...activeGuardrailsOf(this.extensionManager.getRegistry<IGuardrailService>(EXTENSION_KIND_GUARDRAIL)));
     }
 
     if (this.guardrailService && !this.configGuardrailDisabled() && !active.some((a) => a.service === this.guardrailService)) {
@@ -2031,7 +2035,7 @@ export class AgentOS implements IAgentOS {
     const perPersona: LoopState = { live: 'varies', detail: 'set per persona' };
     const off = (detail: string): LoopState => ({ live: false, detail });
     const memory = Boolean(this.config.gmiManagerConfig.cognitiveMemoryFactory);
-    const emergent = this.config.emergent === true;
+    const emergent = resolveEmergentTooling(this.config).enabled;
     return {
       memory: memory ? { live: true } : off('no gmiManagerConfig.cognitiveMemoryFactory'),
       memory_mechanisms: memory ? perFactory : off('no cognitive memory'),
@@ -2153,13 +2157,16 @@ export class AgentOS implements IAgentOS {
    * that yields response chunks. The generator completes when the interaction is finalized
    * or a terminal error occurs.
    * @throws {AgentOSServiceError} If a critical error occurs during setup or if the
-   * service is not initialized. Errors during GMI processing are typically yielded as
-   * `AgentOSErrorChunk`s.
+   * service is not initialized, or a tool-result continuation or resume has an open stream
+   * for the conversation (`SYS_INVALID_STATE`). Errors during GMI processing are typically
+   * yielded as `AgentOSErrorChunk`s.
    */
   public async *processRequest(
     input: AgentOSInput
   ): AsyncGenerator<AgentOSResponse, void, undefined> {
     this.ensureInitialized();
+    // Match the GMI manager's conversation ID when the caller omits one.
+    this.assertContinuationIdle(input.conversationId || input.sessionId);
     // Authentication and detailed authorization would typically happen here or be delegated.
     // For example:
     // if (!await this.authService.isUserAuthenticated(input.sessionId, input.userId)) {
@@ -2440,6 +2447,13 @@ export class AgentOS implements IAgentOS {
         await this.agentOSOrchestrator.waitForTurnCompletion(streamIdToListen);
       }
     } catch (error: unknown) {
+      if (
+        error instanceof AgentOSServiceError &&
+        error.code === GMIErrorCode.INVALID_STATE &&
+        error.component === 'AgentOS.processRequest'
+      ) {
+        throw error;
+      }
       const serviceError = AgentOSServiceError.wrap(
         error,
         GMIErrorCode.GMI_PROCESSING_ERROR, // Default code for facade-level processing errors
@@ -2551,6 +2565,51 @@ export class AgentOS implements IAgentOS {
     ]);
   }
 
+  private assertContinuationIdle(conversationId: string): void {
+    if (this.runningContinuations.has(conversationId)) {
+      throw new AgentOSServiceError(
+        'A tool-result continuation is running for this conversation. Retry once its producer finishes.',
+        GMIErrorCode.INVALID_STATE,
+        undefined,
+        'AgentOS.processRequest'
+      );
+    }
+  }
+
+  /** Holds the conversation from the start of persona shutdown until turn setup finishes. */
+  private holdPersonaRefresh(conversationId: string): () => void {
+    this.assertContinuationIdle(conversationId);
+    this.assertPersonaRefreshIdle(conversationId);
+    this.personaRefreshes.add(conversationId);
+    return () => { this.personaRefreshes.delete(conversationId); };
+  }
+
+  private assertPersonaRefreshIdle(conversationId: string): void {
+    if (this.personaRefreshes.has(conversationId)) {
+      throw new AgentOSServiceError(
+        'A persona refresh is preparing a turn for this conversation. Retry after setup finishes.',
+        GMIErrorCode.INVALID_STATE,
+        undefined,
+        'AgentOS.processRequest'
+      );
+    }
+  }
+
+  /** Claims this conversation for the producer before its pause is taken. */
+  private markContinuationRunning(conversationId: string): () => void {
+    this.assertPersonaRefreshIdle(conversationId);
+    const token = Symbol();
+    const active = this.runningContinuations.get(conversationId) ?? new Set<symbol>();
+    active.add(token);
+    this.runningContinuations.set(conversationId, active);
+    return () => {
+      const remaining = this.runningContinuations.get(conversationId);
+      if (remaining?.delete(token) && remaining.size === 0) {
+        this.runningContinuations.delete(conversationId);
+      }
+    };
+  }
+
   public async *handleToolResults(
     streamId: StreamId,
     toolResults: AgentOSToolResultInput[]
@@ -2569,6 +2628,7 @@ export class AgentOS implements IAgentOS {
     const bridge = new AsyncStreamClientBridge(
       `client-toolRes-${streamId.substring(0, 8)}-${toolResults[0]!.toolCallId.substring(0, 8)}`
     );
+    let releaseContinuation: (() => void) | undefined;
 
     try {
       console.log(
@@ -2601,11 +2661,12 @@ export class AgentOS implements IAgentOS {
       // and push new chunks to the StreamingManager for the given streamId. The output guards that evaluate tool
       // calls judge each call the continuation runs itself, before it runs.
       const continuationGate = createToolCallGate(continuationServices, continuationContext);
-      if (continuationGate) {
-        await this.agentOSOrchestrator.orchestrateToolResults(streamId, toolResults, { toolCallGate: continuationGate });
-      } else {
-        await this.agentOSOrchestrator.orchestrateToolResults(streamId, toolResults);
-      }
+      await this.agentOSOrchestrator.orchestrateToolResults(streamId, toolResults, {
+        toolCallGate: continuationGate,
+        onContinuationTaken: (conversationId) => {
+          releaseContinuation = this.markContinuationRunning(conversationId);
+        },
+      }).finally(() => releaseContinuation?.());
 
       // Yield new chunks received by our bridge client on the same stream, through the same output guards a turn has
       const continuationKey = identity?.conversationId || identity?.sessionId || streamId;
@@ -2651,20 +2712,16 @@ export class AgentOS implements IAgentOS {
       };
       yield errorChunk;
     } finally {
-      console.log(
-        `AgentOS.handleToolResults: Deregistering bridge client ${bridge.id} from stream ${streamId}.`
-      );
-      const activeStreamIds = await this.streamingManager
-        .getActiveStreamIds()
-        .catch(() => [] as string[]);
-      if (activeStreamIds.includes(streamId)) {
-        await this.streamingManager.deregisterClient(streamId, bridge.id).catch((deregError) => {
-          console.error(
-            `AgentOS.handleToolResults: Error deregistering bridge client ${bridge.id}: ${(deregError as Error).message}`
-          );
-        });
+      try {
+        const activeStreamIds = await this.streamingManager.getActiveStreamIds().catch(() => [] as string[]);
+        if (activeStreamIds.includes(streamId)) {
+          await this.streamingManager.deregisterClient(streamId, bridge.id).catch(() => {
+            this.logger.warn('Failed to deregister tool-result bridge client', { bridgeId: bridge.id, streamId });
+          });
+        }
+      } finally {
+        bridge.forceClose();
       }
-      bridge.forceClose();
     }
   }
 
@@ -2848,7 +2905,9 @@ export class AgentOS implements IAgentOS {
     this.ensureInitialized();
 
     let streamIdToListen: StreamId | undefined;
-    let shouldDeregisterBridge = false;
+    let registeredBridge = false;
+    let releaseContinuation: (() => void) | undefined;
+    let producerCompletion: Promise<void> | undefined;
     const bridge = new AsyncStreamClientBridge(
       `client-resumeToolReq-${pendingRequest.conversationId}-${Date.now()}`
     );
@@ -2869,12 +2928,21 @@ export class AgentOS implements IAgentOS {
       const resumeServices = this.getActiveGuardrailServices();
       // the output guards that evaluate tool calls judge each call the resumed turn runs itself, before it runs
       const resumeGate = createToolCallGate(resumeServices, resumeContext);
-      streamIdToListen = resumeGate
-        ? await this.agentOSOrchestrator.orchestrateResumedToolResults(pendingRequest, toolResults, options, {
-            toolCallGate: resumeGate,
-          })
-        : await this.agentOSOrchestrator.orchestrateResumedToolResults(pendingRequest, toolResults, options);
+      streamIdToListen = await this.agentOSOrchestrator.orchestrateResumedToolResults(
+        pendingRequest,
+        toolResults,
+        options,
+        {
+          toolCallGate: resumeGate,
+          onContinuationTaken: (conversationId) => {
+            releaseContinuation = this.markContinuationRunning(conversationId);
+          },
+        }
+      );
+      producerCompletion = this.agentOSOrchestrator.waitForTurnCompletion(streamIdToListen)
+        .finally(() => releaseContinuation?.());
       await this.streamingManager.registerClient(streamIdToListen, bridge);
+      registeredBridge = true;
 
       const guardedResume = wrapOutputGuardrails(resumeServices, resumeContext, bridge.consume(), {
         streamId: streamIdToListen,
@@ -2883,16 +2951,14 @@ export class AgentOS implements IAgentOS {
         onVerdict: (verdict) => this.onOutputVerdict(pendingRequest.conversationId, verdict),
       });
       for await (const chunk of guardedResume) {
+        const endsRead = isActionableToolCallRequestChunk(chunk) ||
+          (chunk.isFinal && chunk.type !== AgentOSResponseChunkType.ERROR);
+        if (endsRead) await producerCompletion;
         yield chunk;
-        if (isActionableToolCallRequestChunk(chunk)) {
-          shouldDeregisterBridge = true;
-          break;
-        }
-        if (chunk.isFinal && chunk.type !== AgentOSResponseChunkType.ERROR) {
-          break;
-        }
+        if (endsRead) break;
       }
     } catch (error: unknown) {
+      if (!producerCompletion) releaseContinuation?.();
       // a resume of a pause the conversation no longer holds is refused before its stream is made, and keeps its code
       const refused = error instanceof GMIError && error.code === GMIErrorCode.INVALID_STATE;
       const serviceError = AgentOSServiceError.wrap(
@@ -2922,23 +2988,22 @@ export class AgentOS implements IAgentOS {
       };
       yield errorChunk;
     } finally {
-      if (streamIdToListen && shouldDeregisterBridge) {
-        const activeStreamIds = await this.streamingManager
-          .getActiveStreamIds()
-          .catch(() => [] as string[]);
-        if (activeStreamIds.includes(streamIdToListen)) {
-          await this.streamingManager
-            .deregisterClient(streamIdToListen, bridge.id)
-            .catch((deregError) => {
+      try {
+        if (streamIdToListen && registeredBridge) {
+          const activeStreamIds = await this.streamingManager.getActiveStreamIds().catch(() => [] as string[]);
+          if (activeStreamIds.includes(streamIdToListen)) {
+            await this.streamingManager.deregisterClient(streamIdToListen, bridge.id).catch(() => {
               this.logger.warn('Failed to deregister resume bridge client', {
                 bridgeId: bridge.id,
                 streamId: streamIdToListen,
-                error: (deregError as Error).message,
               });
             });
+          }
         }
+      } finally {
+        bridge.forceClose();
+        await producerCompletion;
       }
-      bridge.forceClose();
     }
   }
 
@@ -3058,7 +3123,7 @@ export class AgentOS implements IAgentOS {
         console.log('AgentOS: ExtensionManager shut down.');
       }
       // Standalone memory closers are handled by ragMemoryInitializer.shutdown() above.
-      // Other services like authService, subscriptionService, prisma might not have explicit async shutdown methods
+      // Authentication and subscription services may provide their own shutdown methods
       // if they manage connections passively or are handled by process exit.
 
       console.log('AgentOS Service: Graceful shutdown completed successfully.');
@@ -3074,6 +3139,8 @@ export class AgentOS implements IAgentOS {
       console.error(`${serviceError.name}: ${serviceError.message}`, serviceError.toJSON());
       throw serviceError; // Re-throw to indicate shutdown was problematic.
     } finally {
+      this.runningContinuations.clear();
+      this.personaRefreshes.clear();
       this.initialized = false; // Mark as uninitialized regardless of shutdown errors.
     }
   }

@@ -114,11 +114,14 @@ describe('Gemini model catalog', () => {
     }
   });
 
+  it('keeps gemini-2.5-flash listed but deprecated, since Google answers it with gemini-3.5-flash-lite', async () => {
+    expect((await provider.getModelInfo('gemini-2.5-flash'))?.status).toBe('deprecated');
+  });
+
   it('marks every other row active', async () => {
-    const retired = new Set(['gemini-2.0-flash', 'gemini-1.5-pro']);
-    for (const m of await provider.listAvailableModels()) {
-      expect(m.status).toBe(retired.has(m.modelId) ? 'deprecated' : 'active');
-    }
+    const models = await provider.listAvailableModels();
+    expect(models.every(m => m.status === 'active')).toBe(true);
+    expect(models.map(m => m.modelId)).not.toContain('gemini-2.5-flash-lite');
   });
 });
 

@@ -587,17 +587,15 @@ describe('PlivoVoiceProvider', () => {
       });
     }
 
-    it('should emit a call-dtmf event when Digits param is present (from <GetDigits> callback)', () => {
+    it('emits the status, key and gather result together for a single GetDigits key', () => {
       const body = 'CallUUID=uuid-002&CallStatus=in-progress&Digits=9';
       const ctx = makeWebhookCtx(url, body);
       const result = provider.parseWebhookEvent(ctx);
-      // Both call-answered and call-dtmf events should be emitted.
-      expect(result.events).toHaveLength(2);
-      const dtmf = result.events.find(e => e.kind === 'call-dtmf');
-      expect(dtmf).toBeDefined();
-      if (dtmf?.kind === 'call-dtmf') {
-        expect(dtmf.digit).toBe('9');
-      }
+      expect(result.events).toMatchObject([
+        { kind: 'call-answered' },
+        { kind: 'call-dtmf', digit: '9' },
+        { kind: 'call-gather-result', input: 'dtmf', digits: '9' },
+      ]);
     });
 
     it('should emit no events for unknown CallStatus values like "queued"', () => {

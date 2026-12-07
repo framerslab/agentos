@@ -3,14 +3,15 @@
  * @description Factory that creates an `llmCaller` function for any provider.
  *
  * Supports all 16+ AgentOS providers including CLI-based providers
- * (claude-code-cli, gemini-cli) that don't use API keys. Uses the
+ * (claude-code-cli, gemini-cli), which take no apiKey option (claude-code-cli
+ * runs bare mode and reads ANTHROPIC_API_KEY itself). Uses the
  * existing `resolveModelOption → resolveProvider → createProviderManager`
  * chain so all provider-specific logic (auth, subprocess, fallback) is
  * handled transparently.
  *
  * Usage:
  * ```ts
- * const caller = await buildLlmCaller({ provider: 'claude-code-cli', model: 'claude-opus-4-6' });
+ * const caller = await buildLlmCaller({ provider: 'claude-code-cli', model: 'claude-opus-5-5' });
  * const response = await caller('You are a planner.', 'Research AI papers');
  * ```
  */
@@ -26,7 +27,7 @@ import type { PlannerConfig } from './types.js';
 export interface BuildLlmCallerOptions {
   /** Provider ID: 'openai', 'anthropic', 'claude-code-cli', 'gemini-cli', etc. */
   provider?: string;
-  /** Model ID: 'gpt-4o', 'claude-opus-4-6', 'gemini-2.5-flash', etc. */
+  /** Model ID: 'gpt-4o', 'claude-opus-5-5', 'gemini-3.8-flash', etc. */
   model?: string;
   /** API key override (not needed for CLI providers). */
   apiKey?: string;
@@ -49,7 +50,8 @@ export type LlmCallerFn = PlannerConfig['llmCaller'];
  *
  * Works with all provider types:
  * - API providers (openai, anthropic, groq, together, mistral, xai, openrouter)
- * - CLI providers (claude-code-cli, gemini-cli) — no API key needed
+ * - CLI providers (claude-code-cli, gemini-cli) — take no apiKey option; claude-code-cli
+ *   runs bare mode, which reads ANTHROPIC_API_KEY, an apiKeyHelper or cloud credentials
  * - Local providers (ollama) — requires OLLAMA_BASE_URL
  *
  * The returned function has the signature `(system: string, user: string) => Promise<string>`.
@@ -123,14 +125,14 @@ export async function buildLlmCaller(options: BuildLlmCallerOptions = {}): Promi
  * @example
  * ```ts
  * const { plannerCaller, executionCaller } = await buildSplitCallers(
- *   { provider: 'claude-code-cli', model: 'claude-opus-4-6' },   // Strong for planning
+ *   { provider: 'claude-code-cli', model: 'claude-opus-5-5' },   // Strong for planning
  *   { provider: 'openai', model: 'gpt-4o' },                      // Fast for execution
  * );
  *
  * const planner = new MissionPlanner({
  *   llmCaller: executionCaller,
  *   plannerLlmCaller: plannerCaller,
- *   plannerModel: 'claude-opus-4-6',
+ *   plannerModel: 'claude-opus-5-5',
  *   executionModel: 'gpt-4o',
  *   ...
  * });

@@ -148,4 +148,8 @@ export interface AgentOSOrchestratorDependencies {
   taskOutcomeTelemetryStore?: ITaskOutcomeTelemetryStore;
   /** The spend meter `processRequest` reserved against; the turn heartbeats and settles the reservation by `input.operationId`. */
   spendMeter?: ISpendMeter;
+  /** Refuses a new turn while a continuation owns the conversation. */
+  assertContinuationIdle?: (conversationId: string) => void;
+  /** Claims the conversation before a turn shuts down its session's GMI. Returns the setup release. */
+  holdPersonaRefresh?: (conversationId: string) => () => void;
 }

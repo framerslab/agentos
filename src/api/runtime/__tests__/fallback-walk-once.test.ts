@@ -60,7 +60,7 @@ const UNAVAILABLE = { status: 503, message: 'HTTP 503: Service Unavailable' } as
 
 /** Two pinned legs behind an OpenAI primary. */
 const CHAIN = [
-  { provider: 'openrouter', model: 'openai/gpt-5.6-sol' },
+  { provider: 'openrouter', model: 'openai/gpt-6.2-sol' },
   { provider: 'gemini', model: 'gemini-3.1-pro-preview' },
 ];
 
@@ -115,7 +115,7 @@ describe('the generateText fallback walker', () => {
     // The failed primary is the first hop, then each leg once.
     expect(result.fallback?.hops).toEqual([
       expect.objectContaining({ provider: 'openai', ok: false }),
-      { provider: 'openrouter', model: 'openai/gpt-5.6-sol', ok: false },
+      { provider: 'openrouter', model: 'openai/gpt-6.2-sol', ok: false },
       expect.objectContaining({ provider: 'gemini', ok: true }),
     ]);
   });

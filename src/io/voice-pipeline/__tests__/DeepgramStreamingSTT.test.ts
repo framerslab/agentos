@@ -72,6 +72,18 @@ describe('DeepgramStreamingSTT', () => {
     expect(typeof session.close).toBe('function');
   });
 
+  it('sends recognition frames on the injected socket', async () => {
+    const socketFactory = vi.fn(async (url: string) => new MockedWs(url));
+    const provider = new DeepgramStreamingSTT({ apiKey: 'fixture', model: 'nova-2', socketFactory });
+    const session = await provider.startSession({ language: 'en-US' });
+    try {
+      expect(socketFactory).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('/v1/listen?'));
+      const socket = await socketFactory.mock.results[0]?.value;
+      session.pushAudio({ samples: new Float32Array(320), sampleRate: 16000, timestamp: 0 });
+      expect(socket?.send).toHaveBeenCalledWith(expect.any(Buffer));
+    } finally { session.close(); }
+  });
+
   it('should emit transcript events when receiving Results messages', async () => {
     const session = await stt.startSession();
     const transcriptListener = vi.fn();

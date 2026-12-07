@@ -19,7 +19,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { EventEmitter } from 'node:events';
 import type { IncomingMessage } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { OpenAIRealtimeTTS, type OpenAIRealtimeReplyTranscript } from '../providers/OpenAIRealtimeTTS.js';
+import { checkedWebSocket, localEgressPolicy } from '../../../safety/egress/CheckedEgress.js';
+import {
+  OpenAIRealtimeTTS,
+  type OpenAIRealtimeReplyTranscript,
+  type OpenAIRealtimeTTSConfig,
+} from '../providers/OpenAIRealtimeTTS.js';
 import { StreamingTTSChain } from '../providers/StreamingTTSChain.js';
 import { VoicePipelineOrchestrator } from '../VoicePipelineOrchestrator.js';
 import { createVoiceProvidersFromEnv } from '../env-constructor.js';
@@ -419,6 +424,18 @@ describe('OpenAIRealtimeTTS against a local Realtime server', () => {
   });
 
   describe('protocol', () => {
+    it('opens the Realtime session through an injected checked socket', async () => {
+      const socketFactory = vi.fn((url: string) => checkedWebSocket({ url, policy: localEgressPolicy(),
+        headers: { authorization: 'Bearer test-key' } }));
+      tts = new OpenAIRealtimeTTS({ apiKey: 'unused-fixture', baseUrl: server.url, socketFactory });
+      const session = await tts.startSession();
+      try {
+        expect(socketFactory).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('/v1/realtime?'));
+        expect(server.requests[0]?.headers.authorization).toBe('Bearer test-key');
+        expect(server.frames[0]?.type).toBe('session.update');
+      } finally { session.close(); }
+    });
+
     it('opens the current Realtime interface with the current model', async () => {
       await start();
 
@@ -1248,10 +1265,18 @@ describe('OpenAIRealtimeTTS against a local Realtime server', () => {
   describe('as createVoiceProvidersFromEnv builds it from OPENAI_API_KEY alone', () => {
     /** The bundle, with its Realtime provider pointed at the local server. */
     const openAIOnly = () => {
-      const bundle = createVoiceProvidersFromEnv({ env: { OPENAI_API_KEY: 'test-key' } });
-      const realtime = bundle.tts.providers.find((provider) => provider.providerId === 'openai-realtime');
-      (realtime as unknown as { config: { baseUrl?: string } }).config.baseUrl = server.url;
-      return bundle;
+      class LocalRealtimeTTS extends OpenAIRealtimeTTS {
+        constructor(options: OpenAIRealtimeTTSConfig) {
+          super({ ...options, baseUrl: server.url });
+        }
+      }
+      return createVoiceProvidersFromEnv({
+        env: { OPENAI_API_KEY: 'test-key' },
+        importer: async (specifier) => {
+          expect(specifier).toBe('./providers/OpenAIRealtimeTTS.js');
+          return { OpenAIRealtimeTTS: LocalRealtimeTTS };
+        },
+      });
     };
 
     it('speaks a reply', async () => {

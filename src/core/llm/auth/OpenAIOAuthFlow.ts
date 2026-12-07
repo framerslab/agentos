@@ -22,6 +22,7 @@ import type {
   OAuthTokenSet,
 } from './types.js';
 import { FileTokenStore } from './FileTokenStore.js';
+import { sameStoredGrant } from './utils.js';
 
 /** OpenAI's public Codex CLI client ID. */
 const OPENAI_CLIENT_ID = 'app_EMoamEEZ73f0CkXaXp7hrann';
@@ -60,6 +61,8 @@ export class OpenAIOAuthFlow implements IOAuthFlow {
   private readonly clientId: string;
   private readonly onBrowserOpen: (authUrl: string) => void;
   private refreshPromise: Promise<OAuthTokenSet> | null = null;
+  /** The last token set this flow obtained. Its access token serves calls while the stored grant still matches it. */
+  private held: OAuthTokenSet | null = null;
 
   constructor(opts?: OpenAIOAuthFlowOptions) {
     this.store = opts?.tokenStore ?? new FileTokenStore();
@@ -142,6 +145,7 @@ export class OpenAIOAuthFlow implements IOAuthFlow {
       };
 
       await this.store.save(this.providerId, tokens);
+      this.held = tokens;
       return tokens;
     } finally {
       // Force-close the callback server and all open connections
@@ -212,6 +216,7 @@ export class OpenAIOAuthFlow implements IOAuthFlow {
     };
 
     await this.store.save(this.providerId, refreshed);
+    this.held = refreshed;
     return refreshed;
   }
 
@@ -223,12 +228,14 @@ export class OpenAIOAuthFlow implements IOAuthFlow {
   }
 
   /**
-   * Get a usable access token. Loads from store, refreshes if needed.
+   * Get a usable access token: the stored one while it is valid, else the one this flow holds while the stored grant
+   * still matches it (a store that keeps no access token loads `expiresAt: 0`), else a refreshed one.
    * Uses a mutex to prevent concurrent refresh races.
    */
   async getAccessToken(): Promise<string> {
     const tokens = await this.store.load(this.providerId);
     if (!tokens) {
+      this.held = null;
       throw new Error(
         'No OpenAI OAuth tokens found. Run `wunderland login` to authenticate with your OpenAI subscription.',
       );
@@ -237,6 +244,11 @@ export class OpenAIOAuthFlow implements IOAuthFlow {
     if (this.isValid(tokens)) {
       return tokens.accessToken;
     }
+    const held = this.held;
+    if (held !== null && sameStoredGrant(tokens, held) && this.isValid(held)) {
+      return held.accessToken;
+    }
+    this.held = null;
 
     // Need refresh — use mutex to prevent concurrent refreshes
     if (!this.refreshPromise) {

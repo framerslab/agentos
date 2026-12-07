@@ -24,7 +24,7 @@ const DEFAULTS: Record<string, { text: string; cheap: string }> = {
   openai: { text: 'gpt-4o', cheap: 'gpt-4o-mini' },
   anthropic: { text: 'claude-sonnet-5-5', cheap: 'claude-haiku-5-5' },
   // gemini-2.0-flash is retired (HTTP 404, probed 2026-09-29).
-  gemini: { text: 'gemini-2.5-flash', cheap: 'gemini-2.5-flash-lite' },
+  gemini: { text: 'gemini-3.8-flash', cheap: 'gemini-3.5-flash-lite' },
   ollama: { text: 'llama3.2', cheap: 'llama3.2' },
   openrouter: { text: 'openai/gpt-4o', cheap: 'openai/gpt-4o-mini' },
   groq: { text: 'llama-3.3-70b-versatile', cheap: 'gemma2-9b-it' },

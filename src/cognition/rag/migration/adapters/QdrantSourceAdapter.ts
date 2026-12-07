@@ -8,9 +8,8 @@
  */
 
 import type { IMigrationSource } from '../types.js';
-import Database from 'better-sqlite3';
 import type { BrainScopeIdForm } from '../../../memory/retrieval/store/scopeIdForm.js';
-import { sidecarScopeIdForms } from './sidecarScopeIdForms.js';
+import { QdrantSidecarSource } from './sidecarScopeIdForms.js';
 
 /** Tables stored as Qdrant collections (vector data). */
 const QDRANT_COLLECTIONS = ['memory_traces', 'document_chunks'];
@@ -23,10 +22,10 @@ const SIDECAR_TABLES = [
 ];
 
 export class QdrantSourceAdapter implements IMigrationSource {
-  private sidecarDb: any = null; // better-sqlite3 Database for non-vector tables
+  private readonly sidecar?: QdrantSidecarSource;
 
   /**
-   * The brains the sidecar names, with their scope-id forms ({@link sidecarScopeIdForms}); set only with a sidecar,
+   * The brains the sidecar names, with their scope-id forms; set only with a sidecar,
    * since a source with none names no brain.
    */
   readonly scopeIdForms?: () => Promise<Map<string, BrainScopeIdForm>>;
@@ -40,11 +39,12 @@ export class QdrantSourceAdapter implements IMigrationSource {
     private readonly url: string,
     private readonly apiKey?: string,
     sidecarPath?: string,
+    tablePrefix?: string,
   ) {
     if (sidecarPath) {
-      const sidecar = new Database(sidecarPath, { readonly: true });
-      this.sidecarDb = sidecar;
-      this.scopeIdForms = () => sidecarScopeIdForms(sidecar);
+      const sidecar = new QdrantSidecarSource(sidecarPath, tablePrefix);
+      this.sidecar = sidecar;
+      this.scopeIdForms = () => sidecar.scopeIdForms();
     }
   }
 
@@ -76,11 +76,8 @@ export class QdrantSourceAdapter implements IMigrationSource {
       // Qdrant not reachable — skip vector tables.
     }
 
-    if (this.sidecarDb) {
-      const rows = this.sidecarDb
-        .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
-        .all() as { name: string }[];
-      const existing = new Set(rows.map((row) => row.name));
+    if (this.sidecar) {
+      const existing = new Set(await this.sidecar.listTables());
       for (const table of SIDECAR_TABLES) {
         if (existing.has(table)) tables.push(table);
       }
@@ -98,9 +95,8 @@ export class QdrantSourceAdapter implements IMigrationSource {
         return data.result.points_count;
       }
     }
-    if (this.sidecarDb && SIDECAR_TABLES.includes(table)) {
-      const row = this.sidecarDb.prepare(`SELECT COUNT(*) as c FROM "${table}"`).get() as { c: number };
-      return row.c;
+    if (this.sidecar && SIDECAR_TABLES.includes(table)) {
+      return this.sidecar.countRows(table);
     }
     return 0;
   }
@@ -110,10 +106,8 @@ export class QdrantSourceAdapter implements IMigrationSource {
    * Converts Qdrant point format to flat row objects.
    */
   async readBatch(table: string, offset: number, limit: number): Promise<Record<string, unknown>[]> {
-    if (this.sidecarDb && SIDECAR_TABLES.includes(table)) {
-      return this.sidecarDb
-        .prepare(`SELECT * FROM "${table}" LIMIT ? OFFSET ?`)
-        .all(limit, offset) as Record<string, unknown>[];
+    if (this.sidecar && SIDECAR_TABLES.includes(table)) {
+      return this.sidecar.readBatch(table, offset, limit);
     }
     if (!QDRANT_COLLECTIONS.includes(table)) return [];
 
@@ -146,9 +140,6 @@ export class QdrantSourceAdapter implements IMigrationSource {
 
   /** Close connections. */
   async close(): Promise<void> {
-    if (this.sidecarDb) {
-      this.sidecarDb.close();
-      this.sidecarDb = null;
-    }
+    await this.sidecar?.close();
   }
 }

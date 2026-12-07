@@ -11,7 +11,7 @@
  *   its passages, a count, an explicit rank, a page by a key and a one-edit match drawn from the stored words
  * - Hybrid search combining both with RRF fusion in a single SQL query
  * - JSONB metadata filtering with GIN indexes, array fields included
- * - Connection pooling via pg.Pool, or a pool the caller owns
+ * - Connection pooling through the shared storage adapter, or a pool the caller owns
  * - An open PostgreSQL `StorageAdapter` the caller owns, and a view of the store bound to one of the adapter's
  *   transactions (`withStorageTransaction`), so vector writes commit or roll back with the caller's own
  * - Tables made by the caller's migrations (`manageSchema: false` with `schemaSql()`)
@@ -22,7 +22,7 @@
  * @see ../../IVectorStore.ts for the interface definition.
  */
 
-import type { StorageAdapter } from '@framers/sql-storage-adapter';
+import { createPostgresAdapter, type StorageAdapter } from '@framers/sql-storage-adapter';
 import type {
   IVectorStore,
   VectorStoreProviderConfig,
@@ -50,6 +50,7 @@ import type {
   SourcePassageRow,
   StoredVector,
 } from '../IVectorStore.js';
+import { createLogger } from '../../../core/logging/loggerFactory.js';
 import { sha256Hex } from '../../../core/utils/sha256.js';
 import {
   LEXICAL_GROUP_EXPANSION_MAX as EXPANSION_MAX,
@@ -83,7 +84,7 @@ export interface PostgresVectorStoreConfig extends VectorStoreProviderConfig {
   type: 'postgres';
   /** Postgres connection string. Required unless `pool` or `adapter` is given. */
   connectionString?: string;
-  /** A pool the caller owns. The store opens none of its own, and `close()` leaves this one open. */
+  /** @deprecated Pass a shared adapter. The pool stays open when this store closes. */
   pool?: PgPoolLike;
   /**
    * Open PostgreSQL adapter owned by the caller; exclusive with pool/connectionString. The store opens no pool of
@@ -334,11 +335,14 @@ function trimmedDecimal(text: string): string {
  * lexical search through its `tsv` column, and both fused in one statement.
  */
 export class PostgresVectorStore implements IVectorStore {
-  private pool: any = null; // pg.Pool, the caller's pool, or the statements of an adapter
+  private pool: any = null; // The caller's pool or the statements of an adapter
   private config: PostgresVectorStoreConfig;
   private prefix: string;
   private isInitialized = false;
-  private ownsPool = false;
+  private ownedAdapter?: StorageAdapter;
+  private initializing?: Promise<void>;
+  private closing?: Promise<void>;
+  private warnedAboutPrefix = false;
   /**
    * Set on a view of a caller's transaction when its callback ends; the view then runs no statement again (see
    * {@link PostgresVectorStore.withStorageTransaction} for the calls that still answer).
@@ -430,7 +434,7 @@ export class PostgresVectorStore implements IVectorStore {
 
   /**
    * Initialize the selected connection and optionally manage collection metadata: take the caller's adapter or
-   * pool, or open a pool from the connection string; then, unless `manageSchema` is false, ensure the pgvector
+   * pool, or open an owned adapter from the connection string; then, unless `manageSchema` is false, ensure the pgvector
    * extension exists and create the collections metadata table.
    *
    * @throws `vector_connection_ambiguous` when an adapter is given with a pool or a connection string, without
@@ -440,39 +444,73 @@ export class PostgresVectorStore implements IVectorStore {
    */
   async initialize(): Promise<void> {
     if (this.borrowedEnded) throw new Error('vector_transaction_closed');
+    while (this.closing) await this.closing;
     if (this.isInitialized) return;
+    this.initializing ??= this.open().finally(() => { this.initializing = undefined; });
+    await this.initializing;
+  }
+
+  private async open(): Promise<void> {
     if (this.config.adapter) {
       if (this.config.pool || this.config.connectionString) throw new Error('vector_connection_ambiguous');
       this.pool = adapterExecutor(this.config.adapter);
-      this.ownsPool = false;
     } else if (this.config.pool) {
-      this.pool = this.config.pool;
-      this.ownsPool = false;
+      const pool = this.config.pool;
+      const borrowed = pool.end
+        ? pool as Required<PgPoolLike>
+        : { query: pool.query.bind(pool), connect: pool.connect.bind(pool), async end() {} };
+      this.ownedAdapter = createPostgresAdapter({ pool: borrowed, ownsPool: false });
     } else {
       if (!this.config.connectionString) throw new Error('PostgresVectorStore needs a connectionString or a pool.');
-      const pg = await import('pg');
-      this.pool = new pg.default.Pool({ connectionString: this.config.connectionString, max: this.config.poolSize ?? 10 });
-      this.ownsPool = true;
+      this.ownedAdapter = createPostgresAdapter({
+        connectionString: this.config.connectionString,
+        max: this.config.poolSize ?? 10,
+      });
     }
-    if (this.manageSchema) {
-      await this.pool.query('CREATE EXTENSION IF NOT EXISTS vector');
-      await this.pool.query(`
-        CREATE TABLE IF NOT EXISTS ${this._t('_collections')} (
-          name TEXT PRIMARY KEY,
-          dimension INTEGER NOT NULL,
-          metric TEXT NOT NULL DEFAULT 'cosine',
-          created_at BIGINT NOT NULL DEFAULT (EXTRACT(EPOCH FROM NOW()) * 1000)::BIGINT
-        )
-      `);
+    try {
+      if (this.ownedAdapter) {
+        await this.ownedAdapter.open();
+        this.pool = adapterExecutor(this.ownedAdapter);
+      }
+      if (this.manageSchema) {
+        await this.pool.query('CREATE EXTENSION IF NOT EXISTS vector');
+        await this.pool.query(`
+          CREATE TABLE IF NOT EXISTS ${this._t('_collections')} (
+            name TEXT PRIMARY KEY,
+            dimension INTEGER NOT NULL,
+            metric TEXT NOT NULL DEFAULT 'cosine',
+            created_at BIGINT NOT NULL DEFAULT (EXTRACT(EPOCH FROM NOW()) * 1000)::BIGINT
+          )
+        `);
+      }
+      if (!this.prefix && !this.warnedAboutPrefix) {
+        createLogger('PostgresVectorStore').warn('PostgresVectorStore uses unprefixed tables. Set tablePrefix to separate its tables.');
+        this.warnedAboutPrefix = true;
+      }
+      this.isInitialized = true;
+    } catch (error) {
+      await this.ownedAdapter?.close().catch(() => undefined);
+      this.ownedAdapter = undefined;
+      this.pool = null;
+      throw error;
     }
-    this.isInitialized = true;
   }
 
-  /** Close the pool the store opened; a caller's pool or adapter is left open. */
+  /** Close the adapter the store opened. Caller-supplied connections stay open. */
   async close(): Promise<void> {
-    if (this.pool && this.ownsPool) await this.pool.end();
-    this.pool = null;
-    this.isInitialized = false;
+    this.closing ??= this.closeConnection().finally(() => { this.closing = undefined; });
+    await this.closing;
+  }
+
+  private async closeConnection(): Promise<void> {
+    await this.initializing?.catch(() => undefined);
+    try {
+      await this.ownedAdapter?.close();
+    } finally {
+      this.ownedAdapter = undefined;
+      this.pool = null;
+      this.isInitialized = false;
+    }
   }
 
   /** Gracefully shut down the store (alias for close). */
@@ -1704,7 +1742,7 @@ export class PostgresVectorStore implements IVectorStore {
 
   /** Ensure the store is initialized before any operation. */
   private async _ensureInit(): Promise<void> {
-    if (!this.isInitialized) await this.initialize();
+    if (this.closing || !this.isInitialized) await this.initialize();
   }
 
   /**
@@ -1756,36 +1794,12 @@ export class PostgresVectorStore implements IVectorStore {
     return settings;
   }
 
-  /**
-   * One transaction using the configured adapter or the existing pool path. On a view of a caller's transaction
-   * the adapter's `transaction` runs `work` on that same transaction, which commits when the caller's does.
-   */
+  /** Run through the selected adapter or an already open transaction. */
   private async _transaction<T>(work: (sql: VectorSqlExecutor) => Promise<T>): Promise<T> {
     if (this.boundSql) return work(this.boundSql);
-    if (this.config.adapter) {
-      return this.config.adapter.transaction((tx) => work(adapterExecutor(tx)));
-    }
-    const client = await this.pool.connect();
-    try {
-      await client.query('BEGIN');
-      const result = await work({
-        async query(sql, params = []) {
-          const result = await client.query(sql, params);
-          return { rows: result.rows, rowCount: result.rowCount ?? 0 };
-        },
-      });
-      await client.query('COMMIT');
-      return result;
-    } catch (error) {
-      try {
-        await client.query('ROLLBACK');
-      } catch {
-        // Preserve the operation failure if the connection was lost.
-      }
-      throw error;
-    } finally {
-      client.release();
-    }
+    const adapter = this.config.adapter ?? this.ownedAdapter;
+    if (!adapter) throw new Error('PostgresVectorStore has no open storage adapter.');
+    return adapter.transaction((tx) => work(adapterExecutor(tx)));
   }
 
   /**

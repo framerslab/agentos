@@ -1,4 +1,5 @@
 import type { ITool, ToolExecutionResult, ToolExecutionContext, JSONSchemaObject } from '../../../../core/tools/ITool.js';
+import type { KeyValueStore } from '@framers/sql-storage-adapter/kv';
 import type { MarkdownWorkingMemory } from './MarkdownWorkingMemory.js';
 
 interface ReadOutput {
@@ -27,13 +28,13 @@ export class ReadWorkingMemoryTool implements ITool<Record<string, never>, ReadO
     properties: {},
   };
 
-  constructor(private readonly memory: MarkdownWorkingMemory) {}
+  constructor(private readonly memory: MarkdownWorkingMemory<string | KeyValueStore>) {}
 
   async execute(_args: Record<string, never>, _context: ToolExecutionContext): Promise<ToolExecutionResult<ReadOutput>> {
-    const content = this.memory.read();
+    const content = await this.memory.read();
     return {
       success: true,
-      output: { content, tokensUsed: this.memory.estimateTokens() },
+      output: { content, tokensUsed: this.memory.estimateTokens(content) },
     };
   }
 }

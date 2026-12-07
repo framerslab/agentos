@@ -792,7 +792,9 @@ describe("agent({ runtime: 'gmi' }) memory budget on a response-schema turn of a
       expect(budget.fixedPromptTokens).toBeLessThan(toolTokens);
       expect(budget.fixedPromptTokens).toBeGreaterThanOrEqual(engineTokensOf(systemTextOf(request.messages)) + engineTokensOf(question) + beside.payload);
       const block = memoryBlockOf(s, call);
-      expect(tokensOf(block)).toBeGreaterThan(900);
+      // Every statement fits: the block is as long as its memories, far more than a block squeezed by 7,000 tokens of
+      // tool schemas would hold (895 tokens since the block names no working-memory ids).
+      expect(tokensOf(block)).toBeGreaterThan(800);
       expect(tokensOf(block)).toBeLessThanOrEqual(budget.effective);
       const texts = request.messages.flatMap(textPartsOf).reduce((sum, text) => sum + engineTokensOf(text), 0);
       expect(texts + beside.payload, `the request: ${texts} tokens of text and a schema payload of ${beside.payload}`).toBeLessThanOrEqual(WINDOW);

@@ -22,7 +22,7 @@ keywords:
 
 This page covers two layers:
 
-1. **Storage adapter**: [`@framers/sql-storage-adapter`](https://github.com/framerslab/sql-storage-adapter) and its [`StorageAdapter`](https://github.com/framerslab/sql-storage-adapter/blob/master/src/core/contracts/index.ts) interface. AgentOS's SQL-backed stores run on it: the memory facade's `Brain`, `SqlVectorStore`, `SqlStorageMemoryArchive`, `ConversationManager` persistence, `SqlTaskOutcomeTelemetryStore` and `SqlSpendMeter`; `PostgresVectorStore` does too when it is given a PostgreSQL adapter.
+1. **Storage adapter**: [`@framers/sql-storage-adapter`](https://github.com/framerslab/sql-storage-adapter) and its [`StorageAdapter`](https://github.com/framerslab/sql-storage-adapter/blob/master/src/core/contracts/index.ts) interface. AgentOS's SQL-backed stores run on it: the memory facade's `Brain`, `SqlVectorStore`, `SqlStorageMemoryArchive`, `ConversationManager` persistence, `SqlTaskOutcomeTelemetryStore` and `SqlSpendMeter`; `PostgresVectorStore` uses a shared adapter when it owns the connection or is given a PostgreSQL adapter.
 2. **Scaling path**: a memory brain starts as one SQLite file, with an HNSW index file beside it, and moves to Postgres or Qdrant through `MigrationEngine.migrate()`.
 
 ---
@@ -128,6 +128,8 @@ const memory = await Memory.createWithAdapter(storage, { brainId: 'support-agent
 // Postgres: Memory.createPostgres(process.env.DATABASE_URL!, { brainId: 'support-agent' })
 ```
 
+A store on an adapter you pass keeps the `secure_delete` setting the adapter has. Turn it on (`await storage.exec('PRAGMA secure_delete = ON')`) so the bytes of a deleted row are overwritten in the file. A tombstone copy you pass as an adapter gets the setting checked by `openForgottenCopy`, and you close its adapter. For a sql.js copy, use `openForgottenCopy({ adapter, primary })` so the opener can verify that the copy is separate before running the pragma. A copy that fails this check is refused with `COPY_UNAVAILABLE`. A SQLite connection that cannot keep `secure_delete` on is refused with `WIKI_BACKEND_UNPROVED`.
+
 [`SqlStorageMemoryArchive`](https://github.com/framerslab/agentos/blob/master/src/cognition/memory/archive/SqlStorageMemoryArchive.ts) takes an adapter, its storage features and a brain id. `CognitiveMemoryManager` does not take an adapter: its `initialize()` takes a vector store, a knowledge graph, an embedding manager and a working memory. [`AgencyMemoryManager`](https://github.com/framerslab/agentos/blob/master/src/agents/agency/AgencyMemoryManager.ts) takes a vector store manager.
 
 ## Conversation storage
@@ -196,7 +198,7 @@ await restarted.initialize({ persistenceEnabled: true }, undefined, db);
 const again = await restarted.getConversation('conv-1');
 ```
 
-- `tablePrefix` (`conversationManagerConfig.tablePrefix` on the runtime), unset by default, names the two tables `<prefix>conversations` and `<prefix>conversation_messages`, with their indexes. Set one where the database holds another component's table of either name: a memory Brain on the same adapter makes a `conversations` table of its own, with other columns, and so does `SqlStorageAdapter`. `initialize()` refuses a database whose table of either name it did not make, with an error whose `code` is `'SYS_CONFIGURATION_ERROR'` and whose message names `conversationManagerConfig.tablePrefix`, before it changes anything; `AgentOS.initialize()` fails with it. A prefix is letters, digits and underscores, starting with a letter or an underscore, at most 32 characters (`'agentos_'`, for one). Setting one on a database that holds conversations leaves those in the tables of the old name. A provenance policy names the tables it protects exactly: where it protects `conversations` or `conversation_messages` and not the prefixed name, `AgentOS.initialize()` refuses to start, naming the tables to add to `storagePolicy.protectedTables` ([Provenance](../safety/PROVENANCE.md#storage-policies)). Set the prefix before the runtime first starts on a database that will also hold a Brain: the check runs when the manager starts, so a Brain opened later beside the unprefixed tables finds a `conversations` table that is not its own. On PostgreSQL that Brain does not open (its `messages` table's foreign key names `conversations` columns the runtime's table lacks); on SQLite it opens, and its conversation export and import fail.
+- `tablePrefix` (`conversationManagerConfig.tablePrefix` on the runtime), unset by default, names the two tables `<prefix>conversations` and `<prefix>conversation_messages`, with their indexes. Omitting it opens existing `agentos_` conversation tables in the active database scope when present, or uses the unprefixed names. If both table families exist, set the prefix explicitly. An explicit empty string selects the unprefixed tables. The runtime resolves the selected names before creating the schema and checks those names against the provenance policy. Managers initializing on the same adapter resolve and create their tables in order. Set a prefix where the database holds another component's table of either name: a memory Brain on the same adapter makes a `conversations` table of its own, with other columns, and so does `SqlStorageAdapter`. `initialize()` refuses a database whose table of either name it did not make, with an error whose `code` is `'SYS_CONFIGURATION_ERROR'` and whose message names `conversationManagerConfig.tablePrefix`, before it changes anything; `AgentOS.initialize()` fails with it. A prefix is letters, digits and underscores, starting with a letter or an underscore, at most 32 characters (`'agentos_'`, for one). Setting one on a database that holds conversations leaves those in the tables of the old name. A provenance policy names the tables it protects exactly: where it protects `conversations` or `conversation_messages` and not the prefixed name, `AgentOS.initialize()` refuses to start, naming the tables to add to `storagePolicy.protectedTables` ([Provenance](../safety/PROVENANCE.md#storage-policies)). Set the prefix before the runtime first starts on a database that will also hold a Brain: the check runs when the manager starts, so a Brain opened later beside the unprefixed tables finds a `conversations` table that is not its own. On PostgreSQL that Brain does not open (its `messages` table's foreign key names `conversations` columns the runtime's table lacks); on SQLite it opens, and its conversation export and import fail.
 - `initialize()` creates the `conversations` and `conversation_messages` tables and brings a database an earlier version made up to date: it adds the `content_type`, `name`, `thinking_blocks`, `summarized_count` and `seq` columns, and on PostgreSQL widens INTEGER timestamp columns to BIGINT. A millisecond time does not fit PostgreSQL's INTEGER, so such a table refused every save.
 - `saveConversation()` writes the conversation and its messages in one transaction. A conversation evicted from memory (`maxActiveConversationsInMemory`) and every conversation still in memory at `shutdown()` are saved first. `getOrCreateConversationContext()` and `getConversation()` load a conversation that is not in memory.
 - A message reads back with its role, content, time, tool calls, tool call id, name, thinking blocks, summarized count, metadata and the voice fields (`audioUrl`, `audioTranscript`, `voiceSettings`, `multimodalData`). Text reads back as text, so a tool result that holds JSON stays a string; null content and an array of content parts read back as they were. A row an earlier version wrote has no `content_type` and reads back as that version read it: text that starts and ends with braces or brackets is parsed when it parses.
@@ -245,7 +247,7 @@ A brain is one `brain.sqlite` file. With the optional `hnswlib-node` package ins
 
 ### Postgres
 
-`Memory.createPostgres(connectionString, { brainId })` opens a brain in Postgres. For the vector-store layer, `PostgresVectorStore` (from `@framers/agentos/cognition/rag`) uses pgvector, on its own pool, a pool of yours or an open PostgreSQL adapter, whose transactions it can join; see [Postgres Backend](../memory/POSTGRES_BACKEND.md#an-adapter-you-own-and-its-transactions).
+`Memory.createPostgres(connectionString, { brainId })` opens a brain in Postgres. For the vector-store layer, `PostgresVectorStore` (from `@framers/agentos/cognition/rag`) uses pgvector through its own PostgreSQL adapter, a pool of yours, or an open PostgreSQL adapter whose transactions it can join; see [Postgres Backend](../memory/POSTGRES_BACKEND.md#an-adapter-you-own-and-its-transactions).
 
 ### Qdrant and Pinecone
 
@@ -256,6 +258,12 @@ A brain is one `brain.sqlite` file. With the optional `hnswlib-node` package ins
 ### Migration
 
 [`MigrationEngine.migrate()`](https://github.com/framerslab/agentos/blob/master/src/cognition/rag/migration/MigrationEngine.ts) (from `@framers/agentos/cognition/rag`) copies a brain's tables from one backend to another:
+
+SQLite and Postgres migrations read and write through `@framers/sql-storage-adapter`.
+Migration files use the native SQLite adapter, with source files opened read-only.
+Postgres discovery, scope-ID checks and row access use the connection's active schema.
+A Postgres source whose scope-ID marker and data resolve to different schemas is refused.
+Each target batch uses one transaction. Postgres counts rows inserted after conflict handling.
 
 ```typescript
 import { MigrationEngine } from '@framers/agentos/cognition/rag';
@@ -300,7 +308,7 @@ await MigrationEngine.migrate({
 ```
 
 - A backend is `{ type: 'sqlite' | 'postgres' | 'qdrant' | 'pinecone' }` with `path` (SQLite), `connectionString` (Postgres), or `url` and `apiKey` (Qdrant, Pinecone), plus `sidecarPath` for Qdrant and `collectionPrefix` for Pinecone. The engine reads no environment variable and provisions nothing: every backend must be running and named in the call.
-- A Qdrant target writes `memory_traces` and `document_chunks` as Qdrant collections of those names and every other table into the SQLite file at `sidecarPath`. Without `sidecarPath`, each of those other tables fails and lands in `errors`. A Qdrant source reads the same two collections, plus the sidecar's tables when `sidecarPath` is set.
+- A Qdrant target writes `memory_traces` and `document_chunks` as Qdrant collections of those names and every other table into the SQLite file at `sidecarPath`. Without `sidecarPath`, each of those other tables fails and lands in `errors`. A Qdrant source reads the same two collections, plus the sidecar's tables when `sidecarPath` is set. The SQL sidecar uses the shared SQLite migration adapter. Sources open the file read-only and targets write journaled batches.
 - Pinecone is a source only; a Pinecone target throws. The source reads one namespace, the `collectionPrefix` value as given (default: the default namespace, `''`), into the `memory_traces` table. Pass the exact namespace: when the index stats do not list it, the row count is the whole index's vector count. Each batch lists the namespace's first `batchSize` vector IDs and sends no pagination token, so a namespace with more vectors than `batchSize` migrates only that first page, written again for each batch and counted again in `totalRows`.
 - The result is `{ tablesProcessed, totalRows, durationMs, verified, errors }`. An error in one table is collected in `errors`, and the other tables still migrate.
 - From SQLite and Postgres the engine copies the brain tables that exist: `brain_meta`, `memory_traces`, `knowledge_nodes`, `knowledge_edges`, `documents`, `document_chunks`, `document_images`, `consolidation_log`, `retrieval_feedback`, `conversations` and `messages`.
@@ -312,7 +320,7 @@ await MigrationEngine.migrate({
 
 `QdrantSetup.detect(config?)` and `PostgresSetup.detect(config?)` (from `@framers/agentos/cognition/rag`) find or start a local backend and return `{ status, url, containerName, source, error }`:
 
-1. With `config.url`, or else `QDRANT_URL` / `DATABASE_URL`, set, the helper checks that backend and returns its URL when it answers.
+1. With `config.url`, or else `QDRANT_URL` / `DATABASE_URL`, set, the helper checks that backend and returns its URL when it answers. Postgres setup checks for pgvector through the shared Postgres adapter and installs the extension when it is missing. If the server is reachable but the role cannot install the extension, setup returns a pgvector setup error.
 2. Otherwise, with Docker available, a stopped container named `wunderland-qdrant` or `wunderland-postgres` is started, or a new one is pulled and run (`qdrant/qdrant:latest`, `postgres:16`; `imageTag` changes the tag).
 3. The helper waits for the backend to answer, polling every 500 ms for Qdrant.
 

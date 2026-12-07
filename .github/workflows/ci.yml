@@ -131,6 +131,12 @@ jobs:
       - name: Package exports point at built files
         run: pnpm run verify:exports
 
+      # Each example README.md links runs from a clone with `pnpm example <name>`, or is an
+      # integration sample the examples guide lists; with no provider key a script stops and
+      # names the variable. No model call and no network.
+      - name: The README's linked examples run from a clone
+        run: node --test scripts/examples-run-from-clone.test.mjs
+
       # The tags module as an application installs it: the packed candidate in an empty project, imported through
       # its subpath, @framers/agentos/cognition/library/tags, compiled against the installed declarations under
       # NodeNext and run with network access refused (scripts/fixtures/tags-consumer.ts).
@@ -635,6 +641,15 @@ jobs:
           src/cognition/emergent/__tests__/decay-for-agent.test.ts
           src/cognition/emergent/__tests__/adapt-personality.test.ts
           src/cognition/rag/__tests__/neo4j-graphrag-export.test.ts
+
+  # The backend proofs of per-user wiki memory (.github/workflows/wiki-memory.yml): its checks are "Wiki memory /
+  # SQLite" and, from the PostgreSQL proofs on, "Wiki memory / PostgreSQL". The release's suite runs it too.
+  wiki-memory:
+    name: Wiki memory
+    if: github.event_name != 'push' || github.ref != 'refs/heads/master'
+    uses: ./.github/workflows/wiki-memory.yml
+    permissions:
+      contents: read
 
   # Scores the tag suggestion module on the fixture texts under tests/fixtures/tags and reports each figure; a part the
   # module does not hold reads "missing". The hard checks (quotes found, nothing refused proposed, no asked tag in an

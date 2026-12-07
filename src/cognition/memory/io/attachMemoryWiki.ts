@@ -1,7 +1,13 @@
 /** @fileoverview Wire a markdown memory wiki onto a Memory facade + soul workspace. */
-import { messageOf } from '../../../api/runtime/memoryObserveFailures.js';
-import { WikiMemoryStore, WikiCompiler, UserWikiStore, originOfPage } from '../../substrate/memory/wiki/index.js';
-import type { UserWikiPagesPort } from '../../substrate/memory/wiki/index.js';
+import type { StorageAdapter } from '@framers/sql-storage-adapter';
+import { WikiMemoryError } from '../../../api/runtime/wikiMemoryError.js';
+import { errorFields } from '../../../core/logging/events.js';
+import { WriteChains } from '../../learning/writeChains.js';
+import { WikiCompiler, wikiUtcDay } from '../../substrate/memory/wiki/WikiCompiler.js';
+import { UserWikiStore, type UserWikiPagesPort } from '../../substrate/memory/wiki/UserWikiStore.js';
+import type { WikiMemoryStore } from '../../substrate/memory/wiki/WikiMemoryStore.js';
+import { originOfPage, renderCatalog } from '../../substrate/memory/wiki/WikiPageCodec.js';
+import type { WikiPage, WikiPageStorePort } from '../../substrate/memory/wiki/types.js';
 import type { AttachedWiki } from './facade/Memory.js';
 import { conversationScopeKey, parseConversationScopeKey } from '../retrieval/store/conversationScopeKey.js';
 import { memoryLog } from '../log.js';
@@ -14,6 +20,7 @@ interface TraceLike {
   content: string;
   tags: string[];
   entities: string[];
+  createdAt?: number;
 }
 
 interface ClusterAssignment {
@@ -38,11 +45,14 @@ export interface WikiAttachableMemory extends UserWikiPagesPort {
   deleteTraces(ids: readonly string[]): Promise<unknown>;
   /** Takes the wiki: a page store per conversation scope, the compiler, and the two optional compile hooks. */
   attachWiki(wiki: AttachedWiki): void;
+  useFolderWikiPages?(agentId: string, source?: 'folder' | 'adapter'): void;
 }
 
 export interface AttachMemoryWikiOptions {
   memory: WikiAttachableMemory;
-  memoryDir: string;
+  memoryDir?: string;
+  /** Adapter for operator wiki pages. The caller owns the adapter. */
+  operatorAdapter?: StorageAdapter;
   agentId: string;
   /** LLM merge caller for the compiler (caller supplies its configured model). */
   llm: (prompt: string) => Promise<string>;
@@ -103,35 +113,43 @@ export interface AttachMemoryWikiOptions {
   legacyOwnerKey?: () => Promise<string | undefined>;
 }
 
-export interface AttachMemoryWikiResult {
-  /** The operator's pages: the markdown files under memory/. */
-  store: WikiMemoryStore;
+export interface CatalogEntry {
+  id: string;
+  summary: string;
+}
+
+type CatalogSubject = { kind: 'user' | 'session'; id: string };
+type AttachmentOptions = Omit<AttachMemoryWikiOptions, 'memoryDir' | 'operatorAdapter'>;
+interface OperatorPageSource extends WikiPageStorePort {
+  load(): Promise<WikiPage[]>;
+  refreshForRead?(): Promise<WikiPage[]>;
+  refreshCatalog?(): Promise<void>;
+  pageOrigin?(id: string): ReturnType<WikiMemoryStore['pageOrigin']>;
+  withheldPages?(): ReturnType<WikiMemoryStore['withheldPages']>;
+}
+
+export interface AttachMemoryWikiResult<S extends OperatorPageSource = WikiMemoryStore> {
+  /** The operator's page source. */
+  store: S;
   /** The store of one subject's own pages, which are rows of the Memory facade: a user's or a session's scope key. */
   storeFor: (scopeId: string) => UserWikiStore;
   tools: unknown[];
+  catalogFor(subject?: CatalogSubject): Promise<{ operator: CatalogEntry[]; own: CatalogEntry[] }>;
+  operatorIndex(): Promise<string>;
 }
 
-/** Slugify an entity name into a page-id-safe segment. */
-function slug(s: string): string {
-  return (
-    s
-      .toLowerCase()
-      .trim()
-      .replace(/[^a-z0-9]+/g, '-')
-      .replace(/^-+|-+$/g, '')
-      .slice(0, 60) || 'misc'
-  );
-}
-
-/** Default heuristic: group traces by their first entity, else a shared notes page. */
+/** Group by the first usable entity, or by the trace's stored UTC day. */
 async function defaultCluster(traces: TraceLike[]): Promise<ClusterAssignment[]> {
   const byPage = new Map<string, string[]>();
-  for (const t of traces) {
-    const entity = t.entities[0];
-    const pageId = entity ? `entities/${slug(entity)}` : 'concepts/notes';
-    const arr = byPage.get(pageId) ?? [];
-    arr.push(t.id);
-    byPage.set(pageId, arr);
+  for (const trace of traces) {
+    const day = wikiUtcDay(trace.createdAt);
+    if (!day) continue;
+    const entity = trace.entities[0]?.toLowerCase().trim().replace(/[^a-z0-9]+/g, '-');
+    const slug = entity?.replace(/^-/, '').replace(/-$/, '').slice(0, 60);
+    const pageId = slug ? 'entities/' + slug : 'log/' + day;
+    const ids = byPage.get(pageId) ?? [];
+    ids.push(trace.id);
+    byPage.set(pageId, ids);
   }
   return [...byPage.entries()].map(([pageId, traceIds]) => ({ pageId, traceIds }));
 }
@@ -143,8 +161,7 @@ async function defaultCluster(traces: TraceLike[]): Promise<ClusterAssignment[]>
  *
  * The write-back loop compiles one conversation scope at a time into that scope's own pages, which are rows of the
  * facade (`storeFor`) and never files: the compiler is given each scope's store with its traces, and writes nothing
- * under memory/. The default clusterer runs over one scope's traces at a time, so `concepts/notes` is one page a
- * subject.
+ * under memory/. The default clusterer runs over one scope's traces at a time, so new pages group by UTC day or supplied entity within a subject.
  *
  * The pages under memory/ are the operator's. At attach, `index.md` is written again from them, so a line an earlier
  * version wrote for a page it compiled is gone from it; a failure to write it is a warning, and the attach goes on,
@@ -169,9 +186,12 @@ export async function attachMemoryWiki(opts: AttachMemoryWikiOptions): Promise<A
   if (typeof opts.agentId !== 'string' || opts.agentId === '') {
     throw new TypeError('attachMemoryWiki: agentId must be a non-empty string');
   }
+  const { WikiMemoryStore } = await import('../../substrate/memory/wiki/WikiMemoryStore.js');
   const store = new WikiMemoryStore({
     memoryDir: opts.memoryDir,
+    adapter: opts.operatorAdapter,
     agentId: opts.agentId,
+    managedCompilation: opts.compile !== false,
     port: {
       remember: (content, options) => opts.memory.remember(content, options),
       forget: (id) => opts.memory.forget(id),
@@ -180,6 +200,22 @@ export async function attachMemoryWiki(opts: AttachMemoryWikiOptions): Promise<A
     },
   });
 
+  try {
+    await store.checkManagedPageIds();
+  } catch (error) {
+    if (error instanceof WikiMemoryError) memoryLog.warn('memory.wiki_refused', { code: error.code });
+    throw error;
+  }
+  const attached = await attachWikiWithOperatorPages(opts, store);
+  opts.memory.useFolderWikiPages?.(opts.agentId, opts.operatorAdapter ? 'adapter' : 'folder');
+  return attached;
+}
+
+/** Attaches conversation pages over a supplied operator page source. @internal */
+export async function attachWikiWithOperatorPages<S extends OperatorPageSource>(
+  opts: AttachmentOptions,
+  store: S,
+): Promise<AttachMemoryWikiResult<S>> {
   // One compiler for every scope, with no store of its own: each compile is given the store of the scope it runs for.
   const compiler = new WikiCompiler({
     llm: opts.llm,
@@ -192,30 +228,62 @@ export async function attachMemoryWiki(opts: AttachMemoryWikiOptions): Promise<A
     opts.memory.attachWiki({
       ...compileGuardsOf(opts, storeFor),
       compiler,
+      validateStoredDay: opts.cluster === undefined,
       ...(opts.compileSkipReasonOf ? { compileSkipReasonOf: opts.compileSkipReasonOf } : {}),
     });
   }
 
-  // index.md lists the operator's pages alone, whatever an earlier version wrote into it.
   try {
-    await store.refreshCatalog();
-  } catch (err) {
-    console.warn(
-      '[agentos] attachMemoryWiki: memory/index.md could not be refreshed (' +
-        messageOf(err) +
-        '); the prompt index is rendered from the pages and is not affected.',
-    );
+    await store.refreshCatalog?.();
+  } catch (error) {
+    memoryLog.warn('memory.wiki_step_skipped', { step: 'index', ...errorFields(error) });
   }
-
-  // Boot sync: the operator's markdown is the source of truth → index it into the store.
   await store.index();
 
-  // Pages a compile of an earlier version wrote, and pages that cannot be read, are left as they are and counted.
-  const withheld = await store.withheldPages();
-  if (withheld.length > 0) memoryLog.warn('memory.legacy_pages', { count: withheld.length });
+  const withheld = await store.withheldPages?.();
+  if (withheld?.length) memoryLog.warn('memory.legacy_pages', { count: withheld.length });
 
-  const tools = [...(opts.tools ?? []), new ReadMemoryPageTool(pagePortOf(opts, store))];
-  return { store, storeFor, tools };
+  const reads = new WriteChains();
+  const refreshPages = () => reads.run('operator', async () => {
+    try {
+      return await (store.refreshForRead?.() ?? store.load());
+    } catch (error) {
+      memoryLog.warn('memory.wiki_step_skipped', { step: 'catalog', ...errorFields(error) });
+      return [];
+    }
+  });
+  const port = pagePortOf(opts, store, refreshPages);
+  const tools = [...(opts.tools ?? []), new ReadMemoryPageTool(port)];
+  return {
+    store,
+    storeFor,
+    tools,
+    catalogFor: async (subject) => {
+      const operator: CatalogEntry[] = [];
+      const own: CatalogEntry[] = [];
+      const operatorPages = async (): Promise<void> => {
+        for (const page of await refreshPages()) {
+          if (originOfPage(page) === 'operator') operator.push({ id: page.id, summary: page.summary });
+        }
+      };
+      if (!subject) {
+        await operatorPages();
+        return { operator, own };
+      }
+      let listed: Awaited<ReturnType<ReadMemoryPagePort['listPages']>>;
+      try {
+        listed = await port.listPages({ subject });
+      } catch (error) {
+        // A subject's listing that fails gives the turn the operator's pages alone, never another subject's.
+        memoryLog.warn('memory.wiki_step_skipped', { step: 'catalog', ...errorFields(error) });
+        await operatorPages();
+        return { operator, own };
+      }
+      for (const { id, summary, owner } of listed) (owner === 'operator' ? operator : own).push({ id, summary });
+      return { operator, own };
+    },
+    operatorIndex: async () => renderCatalog(await refreshPages()).trim(),
+  };
 }
 
 /**
@@ -228,7 +296,7 @@ export async function attachMemoryWiki(opts: AttachMemoryWikiOptions): Promise<A
  * page cannot be deleted from inside it).
  */
 function compileGuardsOf(
-  opts: AttachMemoryWikiOptions,
+  opts: AttachmentOptions,
   storeFor: (scopeId: string) => UserWikiStore,
 ): Pick<AttachedWiki, 'storeFor' | 'beforeScopeCompile' | 'runScope'> {
   const isForgotten = opts.isForgotten;
@@ -299,7 +367,11 @@ function compileGuardsOf(
  * `memory.page_read_refused` line with its reason. A forgotten asker (`isForgotten`) is answered no page and an
  * empty listing.
  */
-function pagePortOf(opts: AttachMemoryWikiOptions, operatorStore: WikiMemoryStore): ReadMemoryPagePort {
+function pagePortOf(
+  opts: AttachmentOptions,
+  operatorStore: OperatorPageSource,
+  refreshPages: () => Promise<WikiPage[]>,
+): ReadMemoryPagePort {
   const refused = (reason: 'other_user' | 'no_user' | 'legacy' | 'forgotten'): null => {
     memoryLog.warn('memory.page_read_refused', { reason });
     return null;
@@ -320,12 +392,12 @@ function pagePortOf(opts: AttachMemoryWikiOptions, operatorStore: WikiMemoryStor
   return {
     readPage: async (id, asker) => {
       if (asker.subject && (await forgotten(asker.subject))) return refused('forgotten');
-      const shared = await operatorStore.readPage(id);
+      const shared = (await refreshPages()).find((page) => page.id === id) ?? null;
       if (!asker.subject) {
         // Nobody: the operator's folder as it is, the pages an earlier version compiled among them.
         if (shared) return shared;
         // A file that cannot be parsed reads as no page, with no line.
-        if ((await operatorStore.pageOrigin(id)) !== null) return null;
+        if ((await (operatorStore.pageOrigin?.(id) ?? Promise.resolve(null))) !== null) return null;
         return (await opts.memory.pageExistsOutside(null, id)) ? refused('no_user') : null;
       }
       const { key, own } = ownPages(asker.subject);
@@ -338,7 +410,7 @@ function pagePortOf(opts: AttachMemoryWikiOptions, operatorStore: WikiMemoryStor
       if (served && shared && originOfPage(shared) === 'compiled' && (await ownsLegacy(key))) return shared;
       // A page an earlier version compiled, or one that cannot be told from one, may hold what someone else said:
       // no user is served it.
-      const origin = shared ? originOfPage(shared) : await operatorStore.pageOrigin(id);
+      const origin = shared ? originOfPage(shared) : await (operatorStore.pageOrigin?.(id) ?? Promise.resolve(null));
       if (origin === 'compiled' || origin === 'uncertain') return refused('legacy');
       return (await opts.memory.pageExistsOutside(key, id)) ? refused('other_user') : null;
     },
@@ -347,15 +419,23 @@ function pagePortOf(opts: AttachMemoryWikiOptions, operatorStore: WikiMemoryStor
         memoryLog.warn('memory.page_read_refused', { reason: 'forgotten' });
         return [];
       }
-      const shared = await operatorStore.load();
+      const shared = await refreshPages();
       if (!asker.subject) {
         return shared.map((page) => ({ id: page.id, summary: page.summary, owner: 'operator' as const }));
       }
       const { key, own } = ownPages(asker.subject);
       const served = opts.ownPagesServed ? await opts.ownPagesServed(key) : true;
       const legacy = served && (await ownsLegacy(key)) ? shared.filter((page) => originOfPage(page) === 'compiled') : [];
+      let pages: WikiPage[] = [];
+      if (served) {
+        try {
+          pages = await own.listPages();
+        } catch (error) {
+          memoryLog.warn('memory.wiki_step_skipped', { step: 'catalog', ...errorFields(error) });
+        }
+      }
       return [
-        ...(served ? await own.listPages() : []).map((page) => ({ id: page.id, summary: page.summary, owner: 'own' as const })),
+        ...pages.map((page) => ({ id: page.id, summary: page.summary, owner: 'own' as const })),
         ...legacy.map((page) => ({ id: page.id, summary: page.summary, owner: 'own' as const })),
         ...shared
           .filter((page) => originOfPage(page) === 'operator')

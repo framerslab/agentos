@@ -151,6 +151,12 @@ describe('TwilioVoiceProvider', () => {
   // ── hangupCall ─────────────────────────────────────────────────────────
 
   describe('hangupCall()', () => {
+    it('throws when Twilio refuses the hangup', async () => {
+      fetchMock.mockResolvedValue(makeResponse({}, 422));
+
+      await expect(provider.hangupCall({ providerCallId: 'CA999' })).rejects.toThrow('Twilio hangup failed: 422');
+    });
+
     it('should POST Status=completed to /Accounts/{sid}/Calls/{callSid}.json', async () => {
       fetchMock.mockResolvedValue(makeResponse({}));
 
@@ -299,19 +305,17 @@ describe('TwilioVoiceProvider', () => {
       });
     }
 
-    it('should emit a call-dtmf event alongside the status event when Digits param is present', () => {
+    it('emits the status, key and gather result together for a single gathered key', () => {
       // Twilio can include DTMF digits in the same webhook as a status update
       // (e.g., from a <Gather> verb that also reports call status).
       const body = 'CallSid=CA002&CallStatus=in-progress&Digits=5';
       const ctx = makeWebhookCtx(url, body);
       const result = provider.parseWebhookEvent(ctx);
-      // Both call-answered and call-dtmf events should be emitted.
-      expect(result.events).toHaveLength(2);
-      const dtmf = result.events.find(e => e.kind === 'call-dtmf');
-      expect(dtmf).toBeDefined();
-      if (dtmf?.kind === 'call-dtmf') {
-        expect(dtmf.digit).toBe('5');
-      }
+      expect(result.events).toMatchObject([
+        { kind: 'call-answered' },
+        { kind: 'call-dtmf', digit: '5' },
+        { kind: 'call-gather-result', input: 'dtmf', digits: '5' },
+      ]);
     });
 
     it('should emit no events for unknown CallStatus values like "queued"', () => {

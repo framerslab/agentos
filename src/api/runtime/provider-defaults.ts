@@ -94,10 +94,16 @@ export const PROVIDER_DEFAULTS: Record<string, ProviderDefaults> = {
     cheap: 'gpt-4o-mini',
   },
   gemini: {
-    text: 'gemini-2.5-flash',
-    // gemini-2.0-flash returns HTTP 404 "no longer available" (probed
-    // 2026-09-29). gemini-2.5-flash-lite is the cheapest Gemini model served.
-    cheap: 'gemini-2.5-flash-lite',
+    // Google's current Flash model ($0.75 input / $3.75 output per 1M through
+    // 2026-12-31, $1.50 / $7.50 from 2027-01-01). Since 2026-12-01 the API
+    // answers a request for gemini-2.5-flash with gemini-3.5-flash-lite
+    // (ai.google.dev/gemini-api/docs/deprecations, read 2026-12-02), so a
+    // default left on that id ran on a smaller model without saying so.
+    text: 'gemini-3.8-flash',
+    // Google's current Flash-Lite ($0.30 / $2.50 per 1M). gemini-2.5-flash-lite
+    // is still served, but only to a project that has used a Gemini 2.5 model
+    // before (same page), so a new key could not call it.
+    cheap: 'gemini-3.5-flash-lite',
   },
   'claude-code-cli': {
     // The models of the `anthropic` entry. The CLI takes a full model name
@@ -109,10 +115,7 @@ export const PROVIDER_DEFAULTS: Record<string, ProviderDefaults> = {
     // The CLI answers gemini-2.5-flash with gemini-3.5-flash (probed
     // 2026-09-30), so the default names the model that runs.
     text: 'gemini-3.5-flash',
-    // gemini-2.0-flash-lite fails in the CLI with ModelNotFoundError (probed
-    // 2026-09-29), while gemini-2.5-flash-lite is served as requested
-    // (re-probed 2026-09-30).
-    cheap: 'gemini-2.5-flash-lite',
+    cheap: 'gemini-3.5-flash-lite',
   },
   stability: {
     image: 'stable-diffusion-xl-1024-v1-0',

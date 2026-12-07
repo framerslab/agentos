@@ -16,6 +16,8 @@
  * minutes; and a write whose writer decides it while the recovery reads its traces stays as its writer decided it.
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { randomUUID } from 'node:crypto';
+import { createPostgresAdapter, type StorageAdapter } from '@framers/sql-storage-adapter';
 import { Memory } from '../../memory/io/facade/Memory';
 import { KnowledgeGraph } from '../../memory/retrieval/graph/knowledge/KnowledgeGraph';
 import { Brain } from '../../memory/retrieval/store/Brain';
@@ -36,6 +38,7 @@ import { adapterAt, closeMemory, facadeAt, liveContents, managerOnBrain, manager
 
 const PERSONA = { honesty: 0.9, extraversion: 0.8 };
 const KEY: LearnerKey = { namespace: 'A', agentKey: 'tutor', userId: '42' };
+const postgresUrl = process.env.AGENTOS_TEST_POSTGRES_URL;
 const context = (over: Partial<LearnerContext> = {}): LearnerContext => ({ sessionId: 's-1', personaId: 'tutor', authoredTraits: PERSONA, ...over });
 const turn = (over: Partial<TurnInputForLearning> = {}): TurnInputForLearning => ({
   turnId: 't-1',
@@ -120,7 +123,65 @@ const ledgerIdOf = (result: ProposalResult): string => {
   return result.ledgerId;
 };
 
+async function forgetFromCustomPrefix(adapter: StorageAdapter): Promise<void> {
+  await Brain.openWithAdapter(adapter, { brainId: 'other-brain', tablePrefix: '' });
+  await adapter.exec('CREATE TABLE host_memory_traces (brain_id TEXT, value TEXT)');
+  await adapter.run('INSERT INTO host_memory_traces VALUES (?, ?)', ['tools-brain', 'fixture host row']);
+  const memory = await Memory.createWithAdapter(adapter, {
+    brainId: 'tools-brain', tablePrefix: 'tenant_', selfImprove: false, leaveAdapterOpen: true,
+  });
+  const store = new InMemoryLearningStore();
+  try {
+    const writer = createLearningLayer({ store, memoryTools: memory });
+    const session = await writer.forLearner(KEY, context());
+    await session.recordSelfChange!(addThrough(memory, 'Fixture memory.', 'user', learnerScopeIds(KEY, 'tutor').userScopeId), {
+      learner: 'bound',
+      namespace: 'A',
+    });
+    expect(await store.sessionRowsOf('A', '42')).not.toEqual([]);
+  } finally {
+    await memory.close();
+  }
+  const deleting = createLearningLayer({ store, storageAdapter: adapter });
+  await Brain.openWithAdapter(adapter, { brainId: 'tools-brain', tablePrefix: '' });
+  const ambiguous = await deleting.forgetUser('42', { namespace: 'A' });
+  expect(ambiguous.stores).toContainEqual(expect.objectContaining({ store: 'learning store', reached: false }));
+  expect(await store.sessionRowsOf('A', '42')).not.toEqual([]);
+  expect(await adapter.all('SELECT content FROM tenant_memory_traces WHERE deleted = 0')).toEqual([{ content: 'Fixture memory.' }]);
+  await adapter.run('DELETE FROM brain_meta WHERE brain_id = ?', ['tools-brain']);
+
+  const report = await deleting.forgetUser('42', { namespace: 'A' });
+  expect(report.stores).toContainEqual(expect.objectContaining({
+    store: 'brain tools-brain on the host\'s storage adapter', reached: true, deleted: 1,
+  }));
+  expect(await adapter.all('SELECT content FROM tenant_memory_traces WHERE deleted = 0')).toEqual([]);
+  expect(await adapter.all('SELECT value FROM host_memory_traces')).toEqual([{ value: 'fixture host row' }]);
+  expect(await store.sessionRowsOf('A', '42')).toEqual([]);
+}
+
 describe('forgetUser', () => {
+  it('finds a released custom-prefix Brain on a shared SQLite adapter', async () => {
+    await forgetFromCustomPrefix(await adapterAt(tempFile()));
+  });
+
+  it.skipIf(!postgresUrl)('finds a released custom-prefix Brain on a shared PostgreSQL adapter', async () => {
+    const segment = `learn_forget_${randomUUID().replaceAll('-', '')}`;
+    const adapter = createPostgresAdapter({ connectionString: postgresUrl!, segment, typeParsers: { int8: 'number' } });
+    const admin = createPostgresAdapter({ connectionString: postgresUrl! });
+    try {
+      await adapter.open();
+      await forgetFromCustomPrefix(adapter);
+    } finally {
+      await adapter.close();
+      await admin.open();
+      try {
+        await admin.exec(`DROP SCHEMA IF EXISTS "${segment}" CASCADE`);
+      } finally {
+        await admin.close();
+      }
+    }
+  });
+
   it("deletes the user's traces in every manager and facade, then the user's learning rows, and keeps another tenant's", async () => {
     quiet();
     const { manager, brain: managerBrain } = await managerOver(tempFile(), 'agent-1');

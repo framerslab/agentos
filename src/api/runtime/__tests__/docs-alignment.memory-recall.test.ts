@@ -127,19 +127,32 @@ describe('memory recall docs', () => {
     expect(hybrid.filter((line) => line.startsWith('- (')).sort()).toEqual([...lines].sort());
   });
 
-  it("say a gmi() agent builds its memory manager inside its first session's first turn and has no recallReady(), wherever recallReady() is the warm-up", () => {
-    // gmi() and agent({ runtime: 'gmi' }) build the manager on first use (src/api/gmi.ts, memoryForSessions) and
-    // expose no recallReady(): a server that builds an agent per request with rerank { kind: 'local' } loads the model
-    // again for each agent, and each turn whose recall ends before the load records { provider: 'none', reason: 'loading' }.
+  it('describes on-demand memory startup and explicit reranker warm-up on a GMI agent', () => {
+    // The first session turn or a host recall update opens the shared manager. Turns can record loading while
+    // the model starts, and the host update waits for the load to settle.
     const loadingRow = lineOf('docs/text/RERANKING.md', '| `loading` |');
     expect(loadingRow).toContain('`recallReady()`');
-    expect(loadingRow).toContain("A `gmi()` or `agent({ runtime: 'gmi' })` agent builds its manager inside its first session's first turn and has no `recallReady()`");
-    expect(loadingRow).toContain('keeps one agent per process');
+    expect(loadingRow).toContain('the first session turn opens the manager on demand');
+    expect(loadingRow).toContain('An earlier `agent.applyRecallConfig()` call can open it and wait for the load to settle');
+    expect(loadingRow).toContain('Matching Node rerankers share a worker process');
 
     const rerankRow = lineOf('docs/getting-started/HIGH_LEVEL_API.md', '| `rerank` |');
-    expect(rerankRow).toContain("The agent builds its memory manager, and starts the local model's load, inside its first session's first turn, and has no `recallReady()`");
-    expect(rerankRow).toContain('keep one agent per process');
+    expect(rerankRow).toContain("the agent starts the local model's load during its first session turn");
+    expect(rerankRow).toContain('Matching Node rerankers share a worker process');
     expect(rerankRow).toContain("`reranker: { provider: 'none', reason: 'loading' }`");
+  });
+
+  it('describes per-turn recall and when it incurs a rerank pass', () => {
+    const turn = 'each user-initiated turn with text when the memory policy allows recall';
+    const inference = 'a configured, available reranker scores eligible candidates';
+    for (const paragraph of [
+      lineOf('docs/text/RERANKING.md', '**What a turn does.**'),
+      lineOf('docs/memory/COGNITIVE_MEMORY.md', '**Rerank.**'),
+      lineOf('docs/getting-started/HIGH_LEVEL_API.md', '| `rerank` |'),
+    ]) {
+      expect(paragraph).toContain(turn);
+      expect(paragraph).toContain(inference);
+    }
   });
 
   it("names the hybrid exception where docs/GMI.md gives the rerank blend: under 'hybrid' a rerank changes the order and no score", () => {
@@ -207,5 +220,28 @@ describe('memory recall docs', () => {
     );
     expect(RERANK_DEFAULTS.failuresToBackOff).toBe(3);
     expect(lineOf(reranking, '| `backoff` | ')).toContain(`Three failures or timeouts in a row: the provider is not called for ${RERANK_DEFAULTS.backoffMs / 1000} seconds`);
+  });
+});
+
+describe("the docs on the memory message of a turn's later model calls", () => {
+  it('say every model call of a turn carries its memory message, sized per call, and what that costs', () => {
+    const memory = doc('docs/memory/COGNITIVE_MEMORY.md');
+    expect(memory).toContain("every model call of that turn carries the memory message right before the turn's own user message");
+    expect(memory).toContain('so it spends more input tokens than a turn with one call');
+    expect(memory).toContain('No later call retrieves or embeds again');
+    expect(memory).not.toContain('A tool continuation carries no cognitive memory message');
+    expect(memory).not.toContain("rides the turn's first request and its fallback hops");
+    const gmi = doc('docs/GMI.md');
+    expect(gmi).toContain('on every model call of the turn');
+    expect(gmi).toContain('so it spends more input tokens');
+    expect(gmi).not.toContain("before the person's message on the first request and its fallback hops");
+    const lifecycle = doc('docs/TURN_LIFECYCLE.md');
+    expect(lifecycle).toContain('## Memory on each model call of a turn');
+    expect(lifecycle).toContain('spends its input tokens on each of them');
+  });
+
+  it('name the setting a later call reads what the model-call hook adds from, as the source declares it', () => {
+    expect(doc('docs/memory/COGNITIVE_MEMORY.md')).toContain('`GMIBaseConfig.modelCallAdditions`');
+    expect(doc('src/cognition/substrate/IGMI.ts')).toContain('modelCallAdditions?:');
   });
 });

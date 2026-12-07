@@ -557,7 +557,7 @@ export class OpenRouterProvider implements IProvider {
     if (apiModel.architecture?.modality === 'multimodal') {
       capabilities.push('vision_input');
     }
-    const knownAdvancedModelPatterns = ['gpt-3.5', 'gpt-4', 'claude-2', 'claude-3', 'gemini', 'mistral', 'llama'];
+    const knownAdvancedModelPatterns = ['gpt-3.5', 'gpt-4', 'gpt-6', 'claude-', 'gemini', 'mistral', 'llama'];
     if (knownAdvancedModelPatterns.some(pattern => apiModel.id.toLowerCase().includes(pattern))) {
       capabilities.push('tool_use', 'json_mode');
     }
@@ -848,6 +848,13 @@ export class OpenRouterProvider implements IProvider {
       // over to OpenRouter still carries them); routing controls stay.
       ...(stripGeminiOnlyParams(options.customModelParams) || {}),
     };
+    if (modelId === 'openai/gpt-6.2-sol') {
+      // OpenRouter lists tool support and max_tokens for this slug. Its
+      // upstream does not accept these sampling and stop controls.
+      for (const key of ['temperature', 'top_p', 'stop', 'n', 'presence_penalty', 'frequency_penalty']) {
+        delete payload[key];
+      }
+    }
     this.applyDefaultProviderPrefs(payload);
     this.applySchemaRoutingPrefs(payload, options);
     this.applyRememberedSchemaRefusal(payload);
@@ -1092,6 +1099,13 @@ export class OpenRouterProvider implements IProvider {
       // over to OpenRouter still carries them); routing controls stay.
       ...(stripGeminiOnlyParams(options.customModelParams) || {}),
     };
+    if (modelId === 'openai/gpt-6.2-sol') {
+      // OpenRouter lists tool support and max_tokens for this slug. Its
+      // upstream does not accept these sampling and stop controls.
+      for (const key of ['temperature', 'top_p', 'stop', 'n', 'presence_penalty', 'frequency_penalty']) {
+        delete payload[key];
+      }
+    }
     this.applyDefaultProviderPrefs(payload);
     this.applySchemaRoutingPrefs(payload, options);
     // A schema a Claude model refused earlier in the process goes in JSON-object mode at once; the chunks say so.

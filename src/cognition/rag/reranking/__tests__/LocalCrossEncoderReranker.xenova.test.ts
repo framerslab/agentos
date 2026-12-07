@@ -10,7 +10,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { LocalCrossEncoderReranker, type LocalCrossEncoderConfig } from '../providers/LocalCrossEncoderReranker';
+import { LocalCrossEncoderSession as LocalCrossEncoderReranker, type LocalCrossEncoderConfig } from '../providers/LocalCrossEncoderReranker';
 
 const tokenizerStub = vi.fn((_texts: string[], options: { text_pair: string[] }) => ({ __documents: options.text_pair }));
 const modelStub: any = vi.fn(async (inputs: { __documents: string[] }) => {

@@ -21,7 +21,7 @@ graph LR
     Bargein -->|cancel| TTS
 ```
 
-The legacy injected entry takes its components from the caller: `startSession(transport, agentSession, overrides)` requires explicit STT, TTS, endpoint and barge-in components. It throws when `overrides` lacks `streamingSTT` or `streamingTTS`, and, without `overrides.callProfile`, when it lacks `endpointDetector` or `bargeinHandler`; it resolves no provider from configuration or from installed extension packs. One orchestrator runs one session; start another with a new instance. `overrides.callProfile` runs the session as one scoped call ([Call profile](#call-profile)). The scoped call profile is constructed by `VoiceSessionFactory`, which uses `SpeechProviderResolver.resolveVoicePlan` and owns VAD, audio endpointing, generations and bounded acknowledged playback; a host can also pass the profile itself. The behavior described in State Machine, Quick Start, Endpointing, Barge-in, WebSocket Messages and Failures below is the legacy injected profile unless a paragraph explicitly says call profile. See [Voice platform runtime](VOICE_PLATFORM.md) for scoped calls. `overrides.diarizationEngine` is accepted and not used: neither profile makes legacy `diarizationEngine` wiring into a hosted diarization feature.
+For a one-call setup, see [Voice sessions](VOICE_SESSION.md). The component entry `startSession(transport, agentSession, overrides)` uses injected streaming providers or resolves the configuration IDs `stt` and `tts` through the streaming provider loader. Give `overrides.providerContext` to supply a host registry or extension manager. A session without a call profile requires `endpointDetector` and `bargeinHandler`. One orchestrator runs one session; start another with a new instance. `overrides.callProfile` runs the session as one scoped call ([Call profile](#call-profile)). The scoped call profile is constructed by `VoiceSessionFactory`, which uses `SpeechProviderResolver.resolveVoicePlan` and owns VAD, audio endpointing, generations and bounded acknowledged playback; a host can also pass the profile itself. The behavior described in State Machine, Quick Start, Endpointing, Barge-in, WebSocket Messages and Failures below is the legacy injected profile unless a paragraph explicitly says call profile. See [Voice platform runtime](VOICE_PLATFORM.md) for scoped calls. `overrides.diarizationEngine` is accepted and not used: neither profile makes legacy `diarizationEngine` wiring into a hosted diarization feature.
 
 ## State Machine
 
@@ -59,7 +59,7 @@ Both runtimes emit the events of [`VoiceSessionEventMap`](https://github.com/fra
 | `user_input_transcribed` | `{ transcript, isFinal, confidence?, language?, speakerId?, itemId?, createdAt }` | each interim and final transcript with words, from the STT session or a client's line; `speakerId` when every word that names a speaker names the same one | `user_input_transcribed` |
 | `conversation_item_added` | `{ item, createdAt }`, the item a `VoiceConversationItem` | a user item as the agent takes the turn, with its `source` (`speech`, `client`, or `text` for typed text), its `language` and its `endpointReason`; an assistant item as the reply ends, with `playedText` equal to `text` once its audio has played, or with `interrupted: true` when a barge-in or typed text cut it, the transport's `waitForPlayout()` rejected, a pause discarded audio it held or its TTS session warned while it spoke ([State Machine](#state-machine)), its `playedText` then holding only what is proven heard: under a call profile, the contiguous prefix of the sentence segments whose last frame the transport acknowledged ([Text boundaries](#text-boundaries)); otherwise none, since which of its words were heard is not known | `conversation_item_added` |
 | `speech_created` | `{ source, userInitiated, createdAt }` | the first word of a reply (`source: 'reply'`), or of a prompt `pushToTTS()` speaks (`source: 'say'`, `userInitiated: true`): under a call profile each prompt, which the call speaks as a reply of its own; without one, a prompt pushed while a reply is speaking, whose audio goes out with the reply's | `speech_created` |
-| `barge_in` | `{ speechDurationMs, interruptedText, playedDurationMs, action, createdAt }` | the user's speech paused (`pause`), resumed (`resume`) or cut (`cancel`) the reply, as the transport is sent its `barge_in` message, or the user's typed text cut it (`cancel`, with `speechDurationMs: 0`; under a call profile, a reply or a prompt being spoken); under a call profile, `cancel` | none |
+| `barge_in` | `{ speechDurationMs, interruptedText, playedDurationMs, action, cause, createdAt }` | the user's speech paused (`pause`), resumed (`resume`) or cut (`cancel`) the reply, as the transport is sent its `barge_in` message, or the user's typed text cut it (`cancel`, with `speechDurationMs: 0`; under a call profile, a reply or a prompt being spoken); under a call profile, `cancel`. `cause` says what acted: `'speech'` (every `pause` and `resume`, and a `cancel` the speech decided, even at 0 ms), `'text'`, or `'other'` for a `cancel` no user input decided (a synthesis failure, a prompt whose synthesis failed, `interrupt()`) | none |
 | `error` | `Error` | the failure the session ends on, content-free (`Error('voice pipeline failed')`, or `Error('voice call failed (<code>)')` under a call profile), to the session's `errorMonitor` listeners, whether or not it has an `'error'` listener, and then to its `'error'` listeners | none: Node's `'error'` |
 | `session_error` | `{ error, recoverable, source, createdAt }` | each failure, with the part it came from (`stt`, `tts`, `agent`, `transport`, `vad`, `endpoint` or `session`): the one the session ends on, with the `Error` of `error`, before `close` (`recoverable: false`), though an `'error'` listener stops the session, and one it goes on after (`recoverable: true`), such as a `text_input` dropped with its reason (`session`), a TTS session's `'warning'` (`tts`) or, under a call profile, a cut reply's agent stream still open `abortGraceMs` after `abort()` (`agent`) | `error` |
 | `close` | `{ reason, error?, createdAt }` | the session closed: the reason the stop was given, `transport_closed` or `closed`, with the `Error` it ended on, if any | `close` |
@@ -132,6 +132,26 @@ wunderland chat \
   --voice-barge-in=hard-cut \
   --voice-port=8765
 ```
+
+## Providers by catalogue ID
+
+Import `resolveStreamingProvider` from `@framers/agentos/io/voice-pipeline/loader` to select a streaming provider by ID. Importing that entry leaves the provider modules unloaded. Selection imports and constructs the chosen provider, and the host opens a session separately.
+
+```typescript
+import { resolveStreamingProvider } from '@framers/agentos/io/voice-pipeline/loader';
+
+const selected = await resolveStreamingProvider('deepgram-streaming');
+if (selected.kind === 'stt') {
+  const session = await selected.provider.startSession({ language: 'en' });
+  await session.close();
+}
+```
+
+Pass `{ kind: 'stt' }` or `{ kind: 'tts' }` to select a local provider. Host rows in `context.registry` take precedence over core entries. `moonshine-browser` uses its optional package by default. A browser host can pass a module or async module loader in `options.moonshine`. An explicit selection falls back to a local row when its key, dependency check or load fails. Set `fallbackToLocal: false` to require the explicit selection. A fallback gets its own configuration and reports `fellBackFrom` on the result. A supplied logger receives the requested and selected IDs and the fixed reason.
+
+After checking the entry's configuration, the loader uses a matching active streaming registration from `context.extensionManager`. It loads the catalogue pack when the manager has no matching active provider. If selection fails, `VoiceProviderUnavailableError.install` lists missing configuration and dependency names. The [speech provider table](./SPEECH_PROVIDERS.md#provider-table) lists the core and pack entries.
+
+`createVoiceProvidersFromEnv()` and `createSttChainFromEnv()` return their chains synchronously. Their provider IDs, priorities and capabilities are available on construction. A provider checks its declared peers and loads its implementation when a session first opens or the host explicitly calls its health check. Concurrent requests share the load for that configured provider. A failed load can be retried. The builders can include host-registered local rows through the `registry` option.
 
 ## Components
 
@@ -226,6 +246,39 @@ The number rule: a run of digits, and a run of the language's cardinal words tha
 Without an `llmCall`, the semantic pack's classifier answers `INCOMPLETE` and the silence timeout ends every turn without terminal punctuation.
 
 Without a call profile, the orchestrator feeds the detectors the STT session's `speech_start` and `speech_end` events; it runs no voice activity detection of its own. A call profile takes a VAD session and an audio endpoint detector instead ([Call profile](#call-profile)).
+
+### Which classes end a turn
+
+| Path | Voice activity | What ends the turn |
+|---|---|---|
+| A voice session's default (`turnDetection: 'heuristic'`) and the semantic pack | the STT session's `speech_start` and `speech_end` | `HeuristicEndpointDetector`: punctuation, or its `silenceTimeoutMs` after a speech end |
+| `turnDetection: 'acoustic'` | the STT session's `speech_start` and `speech_end` | `AcousticEndpointDetector`, whose `SilenceDetector` ends the turn when silence reaches `utteranceEndThresholdMs` |
+| The call profile's built-in parts | `AdaptiveVadSession`: an `AdaptiveVAD` on an `EnvironmentalCalibrator` seeded for raw PCM, which takes the frames the VAD judges not to be speech | `defaultAudioEndpoint()`: a `HeuristicEndpointDetector` fed the VAD's speech starts and ends |
+| `SpeechSession` (`@framers/agentos/io/speech`) | its own `AdaptiveVAD`, or a `SpeechVadProvider` | its `SilenceDetector`: an utterance is finalized with reason `silence-timeout` |
+
+`SilenceDetector` runs only on the two paths that name it. The default path and the call profile end a turn after silence too, through `HeuristicEndpointDetector`'s own `silenceTimeoutMs` after a speech end, not through `SilenceDetector`.
+
+### Hearing settings
+
+`AdaptiveVAD` and `SilenceDetector` (in `@framers/agentos/io/hearing`) keep each setting a host passes, 0 included; an absent setting takes its default. `getConfig()` on each returns the settings it runs with.
+
+| Class | Setting | Default | At 0 |
+|---|---|---|---|
+| `AdaptiveVAD` | `minSpeechDurationMs` | `120` | speech starts on the first frame above the speech threshold |
+| `AdaptiveVAD` | `maxSilenceDurationMsInSpeech` | `400` | speech ends on the first frame below the silence threshold |
+| `AdaptiveVAD` | `vadSensitivityFactor` | `1.0` | both thresholds drop to their floors: silence 0.0001, speech 0.0002 |
+| `AdaptiveVAD` | `energySmoothingFrames` | `3` | no smoothing: each frame is judged on its own energy (as at 1) |
+| `AdaptiveVAD` | `thresholdRatio` | `1.5` | the speech threshold is the noise profile's suggestion alone (with no profile yet, 0, so every frame with energy is speech) |
+| `SilenceDetector` | `significantPauseThresholdMs` | `1500` | a pause is reported at the first check after speech |
+| `SilenceDetector` | `utteranceEndThresholdMs` | `3000` | the utterance ends at the first check after speech |
+| `SilenceDetector` | `minSilenceTimeToConsiderAfterSpeech` | `500` | silence counts from the moment speech ends |
+| `SilenceDetector` | `silenceCheckIntervalMs` | `250` | silence is checked on every timer tick |
+
+`SilenceDetector` keeps its three thresholds in order: a pause at or past the utterance end is lowered to `max(min(500, utteranceEnd), utteranceEnd - 500)`, and a wait after speech at or past the pause to `max(min(100, pause), pause - 200)`. So an utterance end of 1200 ms gives a pause of 700 ms, and one of 200 ms gives a pause of 200 ms (the floor of 500 ms never lifts the pause above the utterance end). Settings of 0 already hold that order and are kept.
+
+Each `AdaptiveVAD` result carries `confidence`, from 0.5 to 1: 0.5 when the energy that decided the frame sits on the threshold it was compared with, rising linearly to 1 as it moves a full threshold's width away. While speech is in progress the smoothed energy is compared with the silence threshold; otherwise the lower of the frame's and the smoothed energy is compared with the speech threshold. `BuiltInAdaptiveVadProvider` reports the same value as its decision's `confidence`.
+
+`BuiltInAdaptiveVadProvider` needs no Web Audio. Its constructor seeds its calibrator with `initializeForPcm()` (a quiet room, a noise floor of 0.005 RMS), and each frame of the room's noise goes to the calibrator's `continuousAdaptation()`, which moves the noise floor, and the VAD's thresholds with it, when the room gets louder or quieter. A frame the VAD judges speech, a frame while speech is in progress, and a frame whose own energy clears the speech threshold (the onset of speech, before the smoothing catches it) are left out, so the user's voice does not raise the floor. `getNoiseProfile()` returns that profile (`baselineRMS`, `noiseStdDev`, `environmentType`, the suggested thresholds). An `EnvironmentalCalibrator` keeps the newest `NOISE_PROFILE_HISTORY_LIMIT` (50) profiles it produced, read through `getProfileHistory()`, so a long session holds a fixed number. `getProfileHistory()` and `getCurrentProfile()` return copies, each `frequencyProfile` included.
 
 ## Barge-in
 
@@ -345,7 +398,17 @@ The source opens rtc-node's `AudioStream` on the participant's microphone track 
 
 When a consumer emits `'pause'` on the transport, it holds up to two seconds of audio (`bufferMs`, default `2000`, a finite number of zero or more; the constructor throws otherwise), drops the oldest frames beyond that limit, and on `'resume'` reports any dropped audio as `'gap'` with `{ droppedMs, reason: 'paused' }` before emitting the held frames in order. A consumer that pauses again while the held frames are emitted stops them there, and the rest stay held for the next `'resume'`. `close()` drops what the transport held: a closed transport emits no held audio and no gap.
 
-`@framers/agentos/io/hearing/livekit` exports both, with `loadLiveKitRtc()` and the structural types the two accept (`LiveKitRoomLike`, `LiveKitRtcModule` and their parts), which a real rtc-node `Room` and module satisfy as they are, and the publisher's `LiveKitAudioPublisherOptions`, `LiveKitPlayout`, `LIVEKIT_PLAYOUT_ATTRIBUTE`, `isLiveKitSipParticipant()`, `SpeechMark` and `LIVEKIT_SPEECH_MARK_ATTRIBUTES` ([The speech mark](#speaking-in-the-room)); `@framers/agentos/io/voice-pipeline` exports the last two as well. It also exports `LiveKitRoomAudioOutput`, `ROOM_AUDIO_NO_SUBSCRIBER`, `pcmChunks()` and their types ([A room's audio output](#a-rooms-audio-output)).
+`@framers/agentos/io/voice-pipeline/livekit` is the Node entry for `LiveKitStreamTransport`, `LiveKitAudioPublisher`, `LiveKitRoomAudioSource`, their option types and the RTC loaders. The transport and publisher load the optional `@livekit/rtc-node` SDK on demand or use a host-supplied SDK. The structural types `LiveKitRoomLike` and `LiveKitRtcModule` accept a real rtc-node room and module. The entry also exports `isLiveKitSipParticipant()`, `LIVEKIT_PLAYOUT_ATTRIBUTE`, and the [speech mark](#speaking-in-the-room) type and attributes.
+
+The hearing entry `@framers/agentos/io/hearing/livekit` also exposes the transport and audio source, along with transcription, translation and [room audio output](#a-rooms-audio-output).
+
+### Keys pressed in the room
+
+Transports that receive telephone keys emit `dtmf` with a `TransportDtmfEvent`. A LiveKit room event includes `digit`, its RFC 4733 `code`, and `source: 'room'`. The event reaches the transport only for the linked participant, including a SIP caller. Switching participants moves the key listener to the new identity. Closing the transport removes the room listener. Key values can contain PINs and should stay out of logs. [LiveKit DTMF](https://docs.livekit.io/telephony/features/dtmf/)
+
+`LiveKitStreamTransport.sendDtmf(digits)` validates the entire sequence, then publishes one event per key in order using the local participant. Concurrent requests on the transport send whole sequences in call order. It works with or without an audio publisher and requires `@livekit/rtc-node` 1.1.0 or later. Outbound events are published to the room, so use a room scoped to the intended call. An empty sequence sends nothing. A failed publication rejects the request and stops the sequence. Queued sequences can still run while the transport is open.
+
+`DTMF_EVENT_CODES`, `dtmfCode()` and `isDtmfDigit()` are available from the voice pipeline's server and browser entries. The accepted keys are `0` through `9`, `*`, `#`, and uppercase `A` through `D`, in code order from 0 through 15. `dtmfCode()` throws a `RangeError` for a value outside that set. [RFC 4733, Table 3](https://www.rfc-editor.org/rfc/rfc4733.html#section-3.2)
 
 ### LiveKit Agents' room options
 
@@ -353,7 +416,7 @@ With `participant` in place of `participantIdentity`, `LiveKitStreamTransport` r
 
 ```typescript
 import * as rtc from '@livekit/rtc-node';
-import { LiveKitStreamTransport } from '@framers/agentos/io/hearing/livekit';
+import { LiveKitStreamTransport } from '@framers/agentos/io/voice-pipeline/livekit';
 
 const transport = new LiveKitStreamTransport({
   room, // a connected rtc-node Room the agent joined
@@ -402,7 +465,7 @@ A phone caller on a call profile:
 
 ```typescript
 import * as rtc from '@livekit/rtc-node';
-import { LiveKitStreamTransport, isLiveKitSipParticipant } from '@framers/agentos/io/hearing/livekit';
+import { LiveKitStreamTransport, isLiveKitSipParticipant } from '@framers/agentos/io/voice-pipeline/livekit';
 
 // The participant LiveKit SIP created for the caller.
 const caller = [...room.remoteParticipants.values()].find((participant) => isLiveKitSipParticipant(participant))!;
@@ -700,11 +763,13 @@ await capture.start(); // loads the module, once per context, and builds the pat
 
 capture.setStream(otherStream); // another microphone, or a mix the page made, on the same node
 capture.stop(); // every node disconnected and every listener removed; no block is handed on after it
+// The streams are the page's: it ends each microphone it opened itself, and leaves a shared stream to its owner.
+for (const opened of [stream, otherStream]) opened.getTracks().forEach((track) => track.stop());
 ```
 
 The blocks keep the context's sample rate, which a frame built from them carries in `sampleRate`. `ElevenLabsStreamingSTT` reads its audio as 16 kHz whatever a frame's `sampleRate` says, so blocks bound for it are resampled to 16 kHz first; `DeepgramStreamingSTT` and `OpenAIRealtimeTranscriptionSTT` convert each frame from its own `sampleRate`.
 
-A second `start()` leaves a running capture as it is, and a `stop()` while the module loads leaves nothing built. `stop()` removes the listeners as well, so a capture started again hands its blocks to the listeners added after it. `stop()` also posts the worklet's processor a stop message: its `process()` then answers `false`, so the browser can end the node, which no longer has an input. A `start()` that fails, on a module that did not load or a stream with no audio track, leaves nothing connected, and the next `start()` tries again. A `setStream()` keeps the samples the worklet holds toward its next block, which open the first block after the change, so no sample the worklet took in before the change is dropped. Given a stream with no audio track, `setStream()` throws, and the capture keeps hearing the stream it had.
+A second `start()` leaves a running capture as it is, and a `stop()` while the module loads leaves nothing built. `stop()` removes the listeners as well, so a capture started again hands its blocks to the listeners added after it. `stop()` also posts the worklet's processor a stop message: its `process()` then answers `false`, so the browser can end the node, which no longer has an input. A `start()` that fails, on a module that did not load or a stream with no audio track, leaves nothing connected, and the next `start()` tries again. A `setStream()` keeps the samples the worklet holds toward its next block, which open the first block after the change, so no sample the worklet took in before the change is dropped. Given a stream with no audio track, `setStream()` throws, and the capture keeps hearing the stream it had. The stream stays the page's: `stop()` and `setStream()` never stop its tracks, so a microphone the page opened stays open, its indicator on, until the page stops the tracks, and a stream the page shares with a recorder or a call keeps running.
 
 The worklet module is `capture-worklet.js`, the file beside the entry's own in the package's `dist`. It imports nothing, so the host copies it into its static files at build time and passes its address as `moduleUrl`. A worklet's module is a script to the page's content security policy, so a page whose policy allows scripts from its own origin alone serves the file there.
 
@@ -1074,6 +1139,12 @@ The `Transcription package` workflow ([`transcription-package.yml`](https://gith
 
 ## Call profile
 
+The Node pipeline entry exports `scopeStreamingSTT()` for identity-bound recognition and `pullStreamingTTS()` for PCM16 delivery through an awaited sink. Recognition accepts scoped input frames. Reset flushes and replaces the underlying stream and discards its late output. The synthesis adapter reports final accepted characters and generated samples on completion, cancellation or failure. A producer that emits more than two seconds of pending PCM stops with a synthesis failure. Use an awaited native sink for a producer that cannot pace its output within that bound.
+
+`AdaptiveVadSession` and `defaultAudioEndpoint()` supply the classical detector parts for a call profile. They consume the scoped PCM frame and transcript events. The [built-in descriptors](VOICE_PLATFORM.md#built-in-adapters) register these parts with a managed voice session.
+
+The built-in WebSocket providers accept `socketFactory` for callers that own connection setup. The callback receives the protocol URL without provider-supplied credentials and returns a connecting socket. It supplies its own upgrade authentication. The chunked REST recognizer uses its HTTP path.
+
 `overrides.callProfile` ([`CallPipelineProfile`](https://github.com/framerslab/agentos/blob/master/src/io/voice-pipeline/VoicePipelineOrchestrator.ts)) runs the session as one scoped call. `startSession()` then returns the call's own session and reads neither `endpointDetector` nor `bargeinHandler`. It throws when the config sets `diarization: true`, when the agent session has no `abort()`, when `minSpeechMs`, `maxTextCharacters` or `maxSynthesisRequests` is not a positive safe integer, when `abortGraceMs` is given and is not a finite number of zero or more, and when the transport lacks `waitForPlayback()` and `clearPlayback()` ([`IPlaybackTransport`](https://github.com/framerslab/agentos/blob/master/src/io/voice-pipeline/types.ts)). `LiveKitStreamTransport` has both and speaks only with its `publisher` option ([Speaking in the room](#speaking-in-the-room)), in native playout to a SIP caller or a plain LiveKit page, whose track acknowledges each chunk by playing it out; without the option, the first reply's send rejects and fails the call. An STT session without `pushAudioScoped()` and `reset()` ([`ScopedStreamingSTTSession`](https://github.com/framerslab/agentos/blob/master/src/io/voice-pipeline/types.ts)) closes the call, and `startSession()` rejects.
 
 - **Input.** Each transport frame must be normalized 16 kHz mono PCM; a frame that is not ends the call. One sequenced queue, bounded by `maxInputFrames` and `maxInputSamples`, hands each frame to the STT session, the profile's audio endpoint detector and its VAD session, in that order, stamped with the call's scope, call, recognition turn and fences. An overflow, an out-of-order frame, or a gap the transport (`gap`) or the STT session (`stt:gap`) reports is emitted as `gap` and handled as an interruption, so recognition from before the gap never completes a turn.
@@ -1180,7 +1251,7 @@ await adapter.init(state); // state.scratch.voiceSession is the started session
 | `voice_session` (action `started`) | the executor starts a listening node, or the adapter's `init()` runs |
 | `voice_transcript` (`isFinal: false`) | each interim transcript: an interim `user_input_transcribed` of the started session, or a relayed `interim_transcript` |
 | `voice_transcript` (`isFinal: true`) | each final transcript: a final `user_input_transcribed`, its speaker `user` unless it names one, or a relayed `final_transcript` |
-| `voice_turn_complete` | each user turn: a user item of `conversation_item_added`, with its `endpointReason` or `unknown`, or a relayed `turn_complete`; and each `getNodeInput()` result |
+| `voice_turn_complete` | each user turn: a user item of `conversation_item_added`, with its `endpointReason` or `unknown`, or a relayed `turn_complete`; and each `getNodeInput()` result. A voice node's turn carries `speakers`, the distinct speaker labels of the turn's final transcripts in the order each first spoke (`user` for a final that names none, empty for a turn with no final); the adapter's `getNodeInput()` turn leaves it out |
 | `voice_audio` (direction `outbound`) | `deliverNodeOutput()` |
 | `voice_barge_in` | each `barge_in` of the started session that cut the reply (`action: 'cancel'`), or a relayed `barge_in` |
 | `voice_session` (action `ended`) | the node exits, with its `exitReason`, or the adapter is disposed |
@@ -1211,6 +1282,10 @@ interface VoiceNodeCheckpoint {
 ```
 
 When the node runs again, the executor reads `state.scratch[nodeId].turnIndex` and continues the turn count from it, so a call that spans several graph runs (for example around a human approval) counts its turns across them.
+
+The executor makes one `VoiceTurnCollector` (in `@framers/agentos/orchestration/runtime/VoiceTurnCollector`) for each run of a node, so the buffered transcript lasts one run and goes into that run's checkpoint. A host that runs a collector on a session of its own keeps its transcript until it calls `clearTranscript()`: `dispose()` removes the collector's listeners and leaves the transcript readable. `clearTranscript()` keeps the turn count and the last speaker, so `turnIndex` and `maxTurns` go on counting, and the next turn's `speakers` come from the finals after it. A long session that clears the transcript once it has kept each turn holds no more than one turn's lines.
+
+The collector counts one turn for the whole session: a turn is the endpoint detector's, so lines from several speakers before one endpoint are one turn, with each speaker named in its `speakers`.
 
 ### YAML workflows (Wunderland)
 
@@ -1390,7 +1465,7 @@ The existing listen-only session remains separate: it requires no TTS or reasoni
 
 `TranscriptEvent`, `ClientTranscriptMessage`, `LedgerEvent` and `LedgerItem` accept optional `speaker` and `runOf` fields. A string speaker names one voice on one connection. Null means diarization was requested but the line's words do not name exactly one voice; an absent field means no speaker information was requested. `runOf` names the original item on a later run of a split final. These fields are additive.
 
-`lineSpeaker(words, diarized)` returns a raw label only if every word has that same label. Mixed labels, a labelled word beside an unlabelled one, and no labels return null when diarization was requested. The existing orchestrator speaker selection is unchanged.
+`lineSpeaker(words, diarized)` returns a raw label only if every word has that same label. Mixed labels, a labelled word beside an unlabelled one, and no labels return null when diarization was requested: the core never picks a majority label for a mixed line, and `splitFinalBySpeaker()` below gives each voice's run its own line instead. The existing orchestrator speaker selection is unchanged. A voice node's `VoiceTurnCollector` records a final whose speaker is null or absent as `user`.
 
 Deepgram's `providerOptions.diarize_model` sends its string value and suppresses the legacy `diarize` parameter. Use `latest` or `v1` for streaming. The existing `providerOptions.diarize: true` still sends `diarize=true`. `latest` may resolve to a newer streaming diarizer later. Source: https://developers.deepgram.com/docs/diarization, read 22 October 2026. Line labels use `<connectionId>:<rawLabel>`; per-word labels remain raw provider values. No word-level speaker confidence is assumed. OpenAI does not set the new line field.
 

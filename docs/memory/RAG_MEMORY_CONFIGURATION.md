@@ -483,14 +483,22 @@ console.log(result.augmentedContext);
 
 | `type` | Store | Notes |
 |---|---|---|
-| `in_memory` | [`InMemoryVectorStore`](https://github.com/framerslab/agentos/blob/master/src/cognition/rag/vector_stores/InMemoryVectorStore.ts) | Lost on exit |
-| `sql` | [`SqlVectorStore`](https://github.com/framerslab/agentos/blob/master/src/cognition/rag/vector_stores/SqlVectorStore.ts) | Through `@framers/sql-storage-adapter` (`storage` or `adapter`); embeddings as base64 Float32 text; `hybridSearch()` fuses dense and lexical rankings (RRF by default); with `hnswlib-node` installed, an HNSW index per collection once an upsert leaves it with `hnswThreshold` documents (default 1000) |
+| `in_memory` | [`InMemoryVectorStore`](https://github.com/framerslab/agentos/blob/master/src/cognition/rag/vector_stores/InMemoryVectorStore.ts) | Ephemeral by default. The deprecated `persistPath` keeps JSON data across restarts and warns once per store instance. Use `sql` with a SQLite file or IndexedDB adapter for persistence. |
+| `sql` | [`SqlVectorStore`](https://github.com/framerslab/agentos/blob/master/src/cognition/rag/vector_stores/SqlVectorStore.ts) | Through `@framers/sql-storage-adapter` (`storage` or `adapter`); embeddings as base64 Float32 text; `hybridSearch()` fuses dense and lexical rankings (RRF by default); with `hnswlib-node` installed and an index path available, an HNSW index per collection once an upsert leaves it with `hnswThreshold` documents (default 1000) |
 | `hnswlib` | [`HnswlibVectorStore`](https://github.com/framerslab/agentos/blob/master/src/cognition/rag/vector_stores/HnswlibVectorStore.ts) | Deprecated in the manager (it logs a warning and points to `sql`); needs `hnswlib-node`. With `persistDirectory` it keeps `hnswlib.manifest.json` there and two files per collection, named after the collection; a manifest entry whose `fileBase` is not that name is skipped with a warning, so the manifest cannot point the store's reads, writes or deletes outside the folder |
 | `qdrant` | [`QdrantVectorStore`](https://github.com/framerslab/agentos/blob/master/src/cognition/rag/vector_stores/QdrantVectorStore.ts) | Qdrant over HTTP; BM25 sparse vectors and `hybridSearch()` unless `enableBm25: false` |
 | `pinecone` | [`PineconeVectorStore`](https://github.com/framerslab/agentos/blob/master/src/cognition/rag/vector_stores/PineconeVectorStore.ts) | See [Pinecone Backend](./PINECONE_BACKEND.md) |
 | `neo4j` | `Neo4jVectorStore` | The manager loads it with `require()`, which the ES-module build of `@framers/agentos` does not define, so this type fails to load through the manager; construct the store directly |
 
 [`PostgresVectorStore`](https://github.com/framerslab/agentos/blob/master/src/cognition/rag/vector_stores/PostgresVectorStore.ts) has no manager type; construct it directly (see [Postgres Backend](./POSTGRES_BACKEND.md)). Any other `type` throws.
+
+File persistence failures in `InMemoryVectorStore` log the error type and supported filesystem codes without logging the path or exception message.
+
+`SqlVectorStore` uses the SQLite file as the base for per-collection HNSW files. With an in-memory or remote database it searches SQL rows directly. Set `hnswIndexPath` to supply an explicit base path for the local index files.
+
+Collection and document timestamps are stored as 64-bit milliseconds. Opening the store widens 32-bit PostgreSQL timestamp columns in the current schema and preserves their existing values.
+
+Set `persistHnswInAdapter: true` to store the binary HNSW index and its label map in one row of `agentos_rag_hnsw`. The row is scoped to the store's table prefix and collection. Deleting the collection removes both payloads and invalidates sidecars opened before the deletion, including when the deleting store has SQL snapshots disabled. A SQL-mode query checks the generation before returning index scores and searches the current vectors directly if its index was invalidated, or if the generation cannot be read; an index whose check could not be read keeps its unsaved vectors for the next check. The prefix's ASCII letters are matched without regard to case, as the database matches unquoted table names. One collection's upserts update its index one at a time, so a threshold rebuild never replaces the index with fewer rows than it held. No sidecar opens while `shutdown()` runs, and an opening or upsert step that a shutdown overtook changes nothing in the next initialization. `shutdown()` shuts down every collection's sidecar; when one rejects, it throws the first error after the others have finished, and the failed sidecars stay, with the store initialized and its adapter open, so calling `shutdown()` again retries them. The built-in sidecar writes its snapshot or index files when an upsert crosses `hnswThreshold` and when it shuts down. A write that fails at shutdown is logged and the index is released, in both modes, so the store still closes. Vectors upserted after the last write are then missing from HNSW results in the next process, as after a process that ended without `shutdown()`, until the SQL snapshot is cleared (deleting the collection clears it) or, in file mode, the index files are removed. Each store's index follows the upserts and deletes made through that store: another store's upserts to the same collection reach it when it next loads the snapshot (after an erasure or a restart), and until then its HNSW results can miss them, as with index files. SQL snapshot mode takes precedence over `hnswIndexPath`. Deleting a collection leaves file-mode index files in place, in either mode, and a file-mode store that recreates the collection loads them until it rebuilds.
 
 ### Qdrant Provider (Remote or Self-Hosted)
 
@@ -520,6 +528,8 @@ const vsmConfig: VectorStoreManagerConfig = {
 ## GraphRAG (Optional)
 
 [`GraphRAGEngine`](https://github.com/framerslab/agentos/blob/master/src/cognition/memory/retrieval/graph/graphrag/GraphRAGEngine.ts) is a TypeScript implementation built on `graphology` and Louvain community detection (`graphology` and `graphology-communities-louvain` are optional peer dependencies). GMIs do not use it; a host that wants entity and relationship structure constructs it.
+
+A persistent graph logs one warning per engine when it uses the generic `graphrag_` prefix or the empty prefix. Set `tablePrefix` to give the graph its own tables in a shared database.
 
 - If you use non-OpenAI embedding models (e.g., Ollama), set `GraphRAGConfig.embeddingDimension`, or provide an `embeddingManager` so the engine can probe the embedding dimension at runtime.
 - `GraphRAGEngine` can run without embeddings and/or without an LLM:
@@ -612,7 +622,7 @@ If `RetrievalAugmentorServiceConfig.rerankerServiceConfig` is provided, the augm
 
 | Provider id | Class | What it does |
 |---|---|---|
-| `local` | `LocalCrossEncoderReranker` | A cross-encoder run in process through Transformers.js; scoring sends nothing over the network. Default model `cross-encoder/ms-marco-MiniLM-L6-v2` (`LOCAL_RERANKER_MODELS` lists three model ids, each with its licence in [Reranking](../text/RERANKING.md#local-a-cross-encoder-in-process)) |
+| `local` | `LocalCrossEncoderReranker` | A cross-encoder run locally through Transformers.js; scoring sends nothing over the network. Default model `cross-encoder/ms-marco-MiniLM-L6-v2` (`LOCAL_RERANKER_MODELS` lists three model ids, each with its licence in [Reranking](../text/RERANKING.md#local-cross-encoder)) |
 | `cohere` | `CohereReranker` | Cohere's rerank API with the `apiKey` in its config: one POST per request carrying the query and the full text of every passage. Default model `rerank-v3.5` (`COHERE_RERANKER_MODELS` lists seven model ids) |
 | `llm-judge` | `LlmJudgeReranker` | Your `llmCallFn(system, user, model?)`, on whatever model it calls; each call carries the query and the first 200 characters of each passage. Phase 1 scores up to `maxPointwiseDocuments` (100) documents 0-10 in batches of `batchSize` (10) with `scoringModel`; phase 2 ranks the best `pointwiseTopK` (20) with `rankingModel`, falling back to the phase-1 order when it fails or runs past `timeoutMs`. It answers every scored document, the ranked ones first and each once, unless the request's `topN` (a stage's `topK`) cuts it ([`llm-judge`](../text/RERANKING.md#llm-judge-an-llm-as-the-judge)) |
 

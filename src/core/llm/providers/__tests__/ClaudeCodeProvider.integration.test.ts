@@ -29,13 +29,13 @@ describe.skipIf(SKIP)('ClaudeCodeProvider integration', () => {
     }
 
     provider = new ClaudeCodeProvider();
-    await provider.initialize({ defaultModelId: 'claude-haiku-4-5-20251001' });
+    await provider.initialize({ defaultModelId: 'claude-haiku-5-5' });
   });
 
   it('generates a text completion', async () => {
     if (!provider) return;
     const response = await provider.generateCompletion(
-      'claude-haiku-4-5-20251001',
+      'claude-haiku-5-5',
       [{ role: 'user', content: 'Reply with exactly: hello' }],
       {},
     );
@@ -51,7 +51,7 @@ describe.skipIf(SKIP)('ClaudeCodeProvider integration', () => {
     if (!provider) return;
     const chunks: any[] = [];
     for await (const chunk of provider.generateCompletionStream(
-      'claude-haiku-4-5-20251001',
+      'claude-haiku-5-5',
       [{ role: 'user', content: 'Count from 1 to 3, one number per line.' }],
       {},
     )) {
@@ -80,7 +80,7 @@ describe.skipIf(SKIP)('ClaudeCodeProvider integration', () => {
     }];
 
     const response = await provider.generateCompletion(
-      'claude-haiku-4-5-20251001',
+      'claude-haiku-5-5',
       [{ role: 'user', content: 'What is the weather in Tokyo?' }],
       { tools, toolChoice: 'required' },
     );
@@ -103,10 +103,10 @@ describe.skipIf(SKIP)('ClaudeCodeProvider integration', () => {
     expect((health.details as any).cliVersion).toBeDefined();
   });
 
-  it('listAvailableModels() returns 10 Claude models', async () => {
+  it('listAvailableModels() returns the 4 current Claude models', async () => {
     if (!provider) return;
     const models = await provider.listAvailableModels();
-    expect(models).toHaveLength(10);
+    expect(models).toHaveLength(4);
     expect(models.every(m => m.pricePer1MTokensInput === 0)).toBe(true);
   });
 });

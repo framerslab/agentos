@@ -29,8 +29,10 @@ import {
   ContextualElementType,
   PromptEngineError,
   IPromptEngineUtilityAI,
+  PROMPT_MESSAGE_OVERHEAD_TOKENS,
 } from './IPromptEngine';
 import { resolveCacheCapabilities } from './providers/model-cache-capabilities';
+import { cliTaggedMessageTextOf, escapeCliText, isCliTextProvider } from './providers/cliRequestText';
 import {
   ContextualPromptElement,
   ContextualPromptElementCriteria,
@@ -116,17 +118,21 @@ interface EngineStatisticsInternal {
  * @implements {IPromptEngine}
  */
 /**
- * The memory block as the prompt sends it: beside a list of retrieved context it is the list's first entry, which the
- * chat template renders with its `Source:` and `Content:` labels, so the labels are counted with it.
- *
- * @param memory - The memory block (`memoryContextText`).
- * @param retrievedContext - The other retrieved context it is sent beside.
- * @returns The text to count for the block.
+ * Cognitive memory text as counted with the context. Chat templates send it in a framed message.
+ * Other templates put it ahead of retrieved context, with source labels when the context is a list.
  */
-function memoryTextAsSent(memory: string, retrievedContext: PromptComponents['retrievedContext']): string {
+function memoryTextAsSent(
+  memory: string,
+  retrievedContext: PromptComponents['retrievedContext'],
+  separateMemoryMessage: boolean,
+): string {
+  if (separateMemoryMessage) return applicationNoteOf(memory);
   if (!Array.isArray(retrievedContext)) return memory;
   return `Source: cognitive_memory\nContent: ${memory}${retrievedContext.length > 0 ? '\n\n' : ''}`;
 }
+
+/** Message overhead charged by the token estimator, excluding the message text. */
+const MEMORY_MESSAGE_OVERHEAD_TOKENS = PROMPT_MESSAGE_OVERHEAD_TOKENS;
 
 /**
  * Retrieved context as the templates send it: the text, or a list's entries with their `Source:` and `Content:` labels.
@@ -185,6 +191,34 @@ function applicationNoteOf(text: string): string {
 }
 
 /**
+ * Whether the target's provider writes the request as CLI text, whose serializer escapes `&`, `<` and `>` in the text
+ * of every message ({@link escapeCliText}).
+ *
+ * @param modelInfo - The target model.
+ * @returns True for a built-in CLI provider that writes its own request.
+ */
+function sendsCliText(modelInfo: Readonly<ModelTargetInfo>): boolean {
+  return modelInfo.requestWrittenByProvider === true && isCliTextProvider(modelInfo.providerId);
+}
+
+/**
+ * Whether a CLI target escapes the text of the prompt's messages: it sends a request of tagged messages escaped, and a
+ * request of one user message as that message's raw text (`cliConversationTextOf`).
+ *
+ * @param components - The prompt's components.
+ * @param modelInfo - The target model.
+ * @param memoryMessage - Whether the prompt sends a memory block as a message of its own.
+ * @returns True on a CLI target whose request holds more than one message, or one that is not a user message.
+ */
+function escapesCliText(components: Readonly<PromptComponents>, modelInfo: Readonly<ModelTargetInfo>, memoryMessage: boolean): boolean {
+  if (!sendsCliText(modelInfo)) return false;
+  const tagged = (components.conversationHistory ?? []).filter((msg) => msg.role !== MessageRole.SYSTEM && msg.role !== MessageRole.SUMMARY);
+  const sent = tagged.length + (components.userInput ? 1 : 0) + (memoryMessage ? 1 : 0);
+  const loneUser = sent === 1 && (Boolean(components.userInput) || tagged[0]?.role === MessageRole.USER);
+  return !loneUser;
+}
+
+/**
  * The host's note of a prompt (`applicationNote`) as it is sent: whole, never trimmed or cut.
  *
  * @param components - The prompt's components.
@@ -216,10 +250,11 @@ function noteTextOf(components: Readonly<PromptComponents>): string {
  * @param components - The prompt's components: before the budget step, or after it to count the note as reduced.
  * @returns The text to count for the note.
  */
-function hostNoteAsSent(note: string, components: Readonly<PromptComponents>): string {
+function hostNoteAsSent(note: string, components: Readonly<PromptComponents>, separateMemoryMessage: boolean): string {
   const other = retrievedContextAsText(components.retrievedContext);
-  const beside = Boolean(components.memoryContextText) || Boolean(other);
-  const between = Boolean(components.memoryContextText) && typeof components.retrievedContext === 'string' && Boolean(other);
+  const blockInNote = !separateMemoryMessage && Boolean(components.memoryContextText);
+  const beside = blockInNote || Boolean(other);
+  const between = blockInNote && typeof components.retrievedContext === 'string' && Boolean(other);
   if (!beside) return applicationNoteOf(note);
   return between ? `${applicationNoteOf(note)}\n\n---\n\n\n\n---\n\n` : `${applicationNoteOf(note)}\n\n---\n\n`;
 }
@@ -233,9 +268,10 @@ function hostNoteAsSent(note: string, components: Readonly<PromptComponents>): s
  * @param components - The prompt's components: before the budget step, or as it has reduced them.
  * @returns The text to count; '' when the prompt has a host note, or neither a memory block nor other retrieved text.
  */
-function noteFrameAsSent(components: Readonly<PromptComponents>): string {
+function noteFrameAsSent(components: Readonly<PromptComponents>, separateMemoryMessage: boolean): string {
   if (hostNoteOf(components)) return '';
-  const sendsNote = Boolean(components.memoryContextText) || Boolean(retrievedContextAsText(components.retrievedContext));
+  const sendsNote = (!separateMemoryMessage && Boolean(components.memoryContextText)) ||
+    Boolean(retrievedContextAsText(components.retrievedContext));
   return sendsNote ? applicationNoteOf('') : '';
 }
 
@@ -248,6 +284,99 @@ function noteFrameAsSent(components: Readonly<PromptComponents>): string {
 function reservedTokensOf(components: Readonly<PromptComponents>): number {
   const reserved: unknown = components.reservedTokens;
   return typeof reserved === 'number' && Number.isFinite(reserved) && reserved > 0 ? reserved : 0;
+}
+
+/**
+ * Where the turn's own user message stands in a prompt for a later model call of a turn: how many messages from the
+ * end of `conversationHistory` it is. A later call is a prompt whose history ends with messages the turn added after
+ * its own user message (a tool round, a repair exchange): `currentTurnMessageCount` is at least 2, the first of those
+ * messages is a user's, and the prompt carries no `userInput` of its own. That message is the turn anchor: the chat
+ * template sends the cognitive memory message right before it, so a later call's memory stands where the first
+ * call's stood, before the turn's tool calls and results.
+ *
+ * The offset is read from the components as the caller passed them, before any contextual element runs: an element
+ * that augments the user prompt fills `userInput` on a later call, and the template then sends that text as a user
+ * message after the tool results, which is never the turn's own. It counts from the end of the history because the
+ * budget step drops or summarises only the messages before the turn's and keeps the turn's whole, so the same offset
+ * finds the message in the reduced history.
+ *
+ * @param components - The prompt's components as the caller passed them.
+ * @returns The offset; undefined on every other prompt (a first call, a continuation with no user message of its
+ *   own), which keeps the template's own rule: memory right before the newest user message.
+ */
+function turnAnchorOffsetOf(components: Readonly<PromptComponents>): number | undefined {
+  if (components.userInput) return undefined;
+  const history = components.conversationHistory ?? [];
+  const turnCount = Math.min(Math.max(0, Math.floor(components.currentTurnMessageCount ?? 0)), history.length);
+  if (turnCount < 2) return undefined;
+  return history[history.length - turnCount]?.role === MessageRole.USER ? turnCount : undefined;
+}
+
+/**
+ * The index of the turn anchor ({@link turnAnchorOffsetOf}) in a history, the reduced one included.
+ *
+ * @param history - The conversation history the prompt sends.
+ * @param turnAnchorOffset - The anchor's offset from the end of the history.
+ * @returns The index; -1 with no offset, or when the message there is not a user's.
+ */
+function turnAnchorIndexOf(history: readonly Message[] | undefined, turnAnchorOffset: number | undefined): number {
+  if (turnAnchorOffset === undefined || !history) return -1;
+  const at = history.length - turnAnchorOffset;
+  return at >= 0 && history[at]?.role === MessageRole.USER ? at : -1;
+}
+
+/**
+ * The blank line (`\n\n`, two characters) that a provider taking the user message as one string puts between the note
+ * and the text the note rides in front of ({@link withApplicationNote}): one token by the estimate, at any rate of
+ * characters a token.
+ */
+const NOTE_JOIN_TOKENS = 1;
+
+/**
+ * What a later model call of a turn sends that no part's own count holds:
+ * - a contextual element's user text (`userInput` on such a call) is a user message of its own after the tool
+ *   results, so one message's overhead;
+ * - the note (the host's note and the other retrieved text; the memory message has a seat of its own) goes in front
+ *   of the newest message when that is a user's (the element's text, a repair prompt). On a provider that takes the
+ *   user message as one string the two are joined with a blank line ({@link NOTE_JOIN_TOKENS}); a provider that takes
+ *   text parts sends the note as a part of its own. Otherwise the note is a user message of its own after the tool
+ *   results, so one message's overhead.
+ * A note the budget step left no text for is not sent, so the count is taken again after that step.
+ *
+ * @param components - The prompt's components, with the contextual elements applied: before the budget step, or as
+ *   it has reduced them.
+ * @param turnAnchorOffset - The turn anchor ({@link turnAnchorOffsetOf}); undefined on every other prompt.
+ * @param separateMemoryMessage - Whether the memory block is sent in a message of its own; where it is not, the block
+ *   is part of the note's text.
+ * @param takesParts - Whether the target provider's adapter sends each text part of a user message on as a part of
+ *   its own ({@link USER_TEXT_PART_PROVIDERS}).
+ * @returns The tokens; 0 where the prompt is no later call, or sends neither an element's text nor a note.
+ */
+function laterCallMessageTokens(
+  components: Readonly<PromptComponents>,
+  turnAnchorOffset: number | undefined,
+  separateMemoryMessage: boolean,
+  takesParts: boolean,
+): number {
+  if (turnAnchorOffset === undefined) return 0;
+  // The turn anchor is read before the contextual elements run, so `userInput` here is an element's text.
+  const elementMessage = components.userInput ? PROMPT_MESSAGE_OVERHEAD_TOKENS : 0;
+  const blockInNote = !separateMemoryMessage && Boolean(components.memoryContextText);
+  if (!hostNoteOf(components) && !blockInNote && !retrievedContextAsText(components.retrievedContext)) return elementMessage;
+  const history = components.conversationHistory ?? [];
+  const newest = history[history.length - 1];
+  const ridesUserMessage = Boolean(components.userInput) || newest?.role === MessageRole.USER;
+  if (!ridesUserMessage) return elementMessage + PROMPT_MESSAGE_OVERHEAD_TOKENS;
+  const content = components.userInput || newest?.content;
+  const joinsText = Array.isArray(content) ? applicationNoteTextPartIndex(content) !== -1 : Boolean(content);
+  return elementMessage + (!takesParts && joinsText ? NOTE_JOIN_TOKENS : 0);
+}
+
+function applicationNoteTextPartIndex(parts: readonly unknown[]): number {
+  return parts.findIndex((part) =>
+    typeof part === 'object' && part !== null && 'type' in part && part.type === 'text' &&
+    'text' in part && typeof part.text === 'string',
+  );
 }
 
 /**
@@ -269,7 +398,7 @@ function withApplicationNote(content: ChatMessage['content'], note: string, take
   const notePart: MessageContentPart = { type: 'text', text: note };
   if (Array.isArray(content)) {
     if (!takesParts) {
-      const at = content.findIndex((part) => part?.type === 'text' && typeof part.text === 'string');
+      const at = applicationNoteTextPartIndex(content);
       const words = at === -1 ? undefined : content[at];
       if (words?.type === 'text' && typeof words.text === 'string') {
         return [...content.slice(0, at), { ...words, text: `${note}\n\n${words.text}` }, ...content.slice(at + 1)];
@@ -340,6 +469,8 @@ function systemMessagesOf(components: Readonly<PromptComponents>, model: Readonl
 export class PromptEngine implements IPromptEngine {
   /** PromptEngine reads `memoryContextText`: it counts the memory block and never reduces it. */
   public readonly acceptsMemoryContextText = true;
+  public readonly countsCliHistoryTokens = true;
+  private readonly chatTemplate = this.createOpenAIChatTemplate();
   private config!: Readonly<PromptEngineConfig>;
   private utilityAI?: IPromptEngineUtilityAI;
   private isInitialized: boolean = false;
@@ -357,11 +488,11 @@ export class PromptEngine implements IPromptEngine {
 
   constructor() {
     this.defaultTemplates = {
-      'openai_chat': this.createOpenAIChatTemplate(),
+      'openai_chat': this.chatTemplate,
       // GeminiProvider takes OpenAI-style ChatMessage[] and converts it to
       // Gemini contents itself, so a caller that names this format gets the
       // chat template rather than an empty prompt.
-      'google_gemini': this.createOpenAIChatTemplate(),
+      'google_gemini': this.chatTemplate,
       'anthropic_messages': this.createAnthropicMessagesTemplate(),
       'generic_completion': this.createGenericCompletionTemplate(),
     };
@@ -452,7 +583,8 @@ export class PromptEngine implements IPromptEngine {
       },
     };
 
-    if (this.config.performance.enableCaching) {
+    // A recall block belongs to this turn. Keep it out of the engine's reusable prompt cache.
+    if (this.config.performance.enableCaching && !baseComponents.memoryContextText) {
       const cacheKey = this.generateCacheKey(baseComponents, modelTargetInfo, executionContext, result.metadata.templateUsed);
       result.cacheKey = cacheKey;
       const cached = this.cache.get(cacheKey);
@@ -469,6 +601,8 @@ export class PromptEngine implements IPromptEngine {
       // await, so the key and the prompt describe the same input even when
       // the caller changes its components object while this call runs.
       const components = JSON.parse(JSON.stringify(baseComponents)) as PromptComponents;
+      // Read before the contextual elements run: one of them can fill `userInput` on a later call of a turn.
+      const laterCallAnchorOffset = turnAnchorOffsetOf(components);
       let selectedElements: ContextualPromptElement[] = [];
       // Corrected: use contextualPromptElements directly from IPersonaDefinition
       if (executionContext?.activePersona?.contextualPromptElements) {
@@ -490,43 +624,48 @@ export class PromptEngine implements IPromptEngine {
       const timerIdBudget = 'tokenBudgeting';
       const budgetStart = Date.now();
       this.startPerformanceTimer(timerIdBudget);
+      const templateFn = this.config.availableTemplates[result.metadata.templateUsed];
+      const separateMemoryMessage = templateFn === this.chatTemplate && Boolean(augmentedComponents.assembledMemoryContext);
+      // The built-in chat template alone places by the turn anchor; every other template keeps its own rule.
+      const turnAnchorOffset = templateFn === this.chatTemplate ? laterCallAnchorOffset : undefined;
       const { optimizedComponents, modifications, contextTokens } = await this.applyTokenBudget(
         augmentedComponents,
         modelTargetInfo,
         result.issues || [],
         result.metadata.templateUsed,
+        separateMemoryMessage,
+        turnAnchorOffset,
       );
       result.wasTruncatedOrSummarized = modifications.wasModified;
       result.modificationDetails = modifications.details;
       result.metadata.contextTokens = contextTokens;
       this.recordPerformanceTimer(timerIdBudget, Date.now() - budgetStart);
 
-      // The memory block goes before the other retrieved context, as the GMI joined them before PromptEngine took the
-      // block on its own, so a prompt nothing was reduced in is the same byte for byte.
-      if (optimizedComponents.memoryContextText) {
+      // Keep the retrieved-context contract for standalone prompt builds and custom templates.
+      if (!separateMemoryMessage && optimizedComponents.memoryContextText) {
         const memory = optimizedComponents.memoryContextText;
         const other = optimizedComponents.retrievedContext;
         optimizedComponents.retrievedContext = Array.isArray(other)
           ? [{ source: 'cognitive_memory', content: memory }, ...other]
           : [memory, other].filter(Boolean).join('\n\n---\n\n');
+        delete optimizedComponents.memoryContextText;
       }
-      delete optimizedComponents.memoryContextText;
-
 
       const timerIdTemplate = 'templateApplication';
       const templateStart = Date.now();
       this.startPerformanceTimer(timerIdTemplate);
-      const templateFn = this.config.availableTemplates[result.metadata.templateUsed];
       if (!templateFn) {
         throw new PromptEngineError(`Template '${result.metadata.templateUsed}' not found.`, 'TEMPLATE_NOT_FOUND', 'TemplateApplication');
       }
-      result.prompt = await templateFn(
-        optimizedComponents,
-        modelTargetInfo,
-        selectedElements,
-        this.config,
-        (content, modelId) => this.estimateTokenCount(content, modelId || modelTargetInfo.modelId)
-      );
+      result.prompt = templateFn === this.chatTemplate
+        ? this.chatMessagesOf(optimizedComponents, modelTargetInfo, turnAnchorOffset)
+        : await templateFn(
+            optimizedComponents,
+            modelTargetInfo,
+            selectedElements,
+            this.config,
+            (content, modelId) => this.estimateTokenCount(content, modelId || modelTargetInfo.modelId)
+          );
       this.recordPerformanceTimer(timerIdTemplate, Date.now() - templateStart);
 
       result.estimatedTokenCount = await this.estimateTokenCount(
@@ -678,11 +817,18 @@ export class PromptEngine implements IPromptEngine {
     executionContext?: Readonly<PromptExecutionContext>,
   ): Promise<number> {
     this.ensureInitialized();
+    const { assembledMemoryContext, ...fixedInput } = baseComponents;
+    // Read before the contextual elements run, as `constructPrompt` reads it.
+    const laterCallAnchorOffset = turnAnchorOffsetOf(fixedInput);
     const components = this.augmentBaseComponents(
-      JSON.parse(JSON.stringify(baseComponents)) as PromptComponents,
+      JSON.parse(JSON.stringify(fixedInput)) as PromptComponents,
       executionContext ? await this.selectContextualElements(executionContext) : [],
       executionContext,
     );
+    const templateName = modelTargetInfo.promptFormatType || this.config.defaultTemplateName;
+    const chatTemplate = this.config.availableTemplates[templateName] === this.chatTemplate;
+    const separateMemoryMessage = chatTemplate && Boolean(assembledMemoryContext);
+    const turnAnchorOffset = chatTemplate ? laterCallAnchorOffset : undefined;
     const history = components.conversationHistory ?? [];
     let turnStart = this.turnStartOf(history, components.currentTurnMessageCount);
     if (turnStart >= history.length && history.length > 0 && !components.userInput) {
@@ -696,22 +842,32 @@ export class PromptEngine implements IPromptEngine {
       memoryContextText: undefined,
       retrievedContext: undefined,
     };
+    // Escaped where the whole prompt goes as tagged messages, whatever part of it is counted here.
+    const escaped = escapesCliText(components, modelTargetInfo, separateMemoryMessage);
     const partsTokens = await this.calculateTotalTokens(
       fixed,
-      modelTargetInfo.modelId,
+      modelTargetInfo,
       this.thinkingSentFor(history, modelTargetInfo),
-      this.toolCallsAsSent(modelTargetInfo.promptFormatType || this.config.defaultTemplateName, modelTargetInfo),
+      this.toolCallsAsSent(templateName, modelTargetInfo),
+      separateMemoryMessage,
+      escaped,
     );
     const hostNote = hostNoteOf(components);
-    const noteBesideBlock = hostNote
-      ? hostNoteAsSent(hostNote, { ...components, memoryContextText: components.memoryContextText || ' ' })
-      : applicationNoteOf('');
-    // Beside a list, the memory block is sent as the list's first entry, under labels the block's own count leaves out.
-    const listLabels = Array.isArray(components.retrievedContext) ? memoryTextAsSent('', components.retrievedContext) : '';
+    const withBlock = { ...components, memoryContextText: components.memoryContextText || ' ' };
+    const noteText = hostNote
+      ? hostNoteAsSent(hostNote, withBlock, separateMemoryMessage)
+      : noteFrameAsSent(withBlock, separateMemoryMessage);
+    const memoryWrapperTokens = separateMemoryMessage
+      ? (await this.estimateTokenCount(applicationNoteOf(''), modelTargetInfo.modelId)) + MEMORY_MESSAGE_OVERHEAD_TOKENS
+      : Array.isArray(components.retrievedContext)
+        ? await this.estimateTokenCount(memoryTextAsSent('', components.retrievedContext, false), modelTargetInfo.modelId)
+        : 0;
     return (
       partsTokens +
-      (await this.estimateTokenCount(noteBesideBlock, modelTargetInfo.modelId)) +
-      (await this.estimateTokenCount(listLabels, modelTargetInfo.modelId)) +
+      (await this.estimateMessageTextTokens(noteText, modelTargetInfo, escaped)) +
+      memoryWrapperTokens +
+      // On a later call of a turn, an element's user text after the tool results and the note's seat.
+      laterCallMessageTokens(withBlock, turnAnchorOffset, separateMemoryMessage, USER_TEXT_PART_PROVIDERS.has(modelTargetInfo.providerId)) +
       reservedTokensOf(components)
     );
   }
@@ -775,11 +931,14 @@ export class PromptEngine implements IPromptEngine {
 
     let estimatedTokens = 0;
     if (components.systemPrompts) estimatedTokens += (await Promise.all(components.systemPrompts.map(sp => this.estimateTokenCount(sp.content, modelTargetInfo.modelId)))).reduce((a,b) => a+b, 0);
-    if (components.userInput) estimatedTokens += await this.estimateTokenCount(components.userInput, modelTargetInfo.modelId);
-    if (components.conversationHistory) estimatedTokens += await this.calculateTokensForMessages(components.conversationHistory, modelTargetInfo.modelId, this.thinkingSentFor(components.conversationHistory, modelTargetInfo), this.toolCallsAsSent(modelTargetInfo.promptFormatType || this.config.defaultTemplateName, modelTargetInfo));
+    const template = this.config.availableTemplates[modelTargetInfo.promptFormatType || this.config.defaultTemplateName];
+    const separateMemoryMessage = template === this.chatTemplate && Boolean(components.assembledMemoryContext);
+    const escaped = escapesCliText(components, modelTargetInfo, separateMemoryMessage && Boolean(components.memoryContextText));
+    if (components.userInput) estimatedTokens += await this.estimateMessageTextTokens(components.userInput, modelTargetInfo, escaped);
+    if (components.conversationHistory) estimatedTokens += await this.calculateTokensForMessages(components.conversationHistory, modelTargetInfo, this.thinkingSentFor(components.conversationHistory, modelTargetInfo), this.toolCallsAsSent(modelTargetInfo.promptFormatType || this.config.defaultTemplateName, modelTargetInfo), escaped);
     // The host's note counts as it is sent, as the budget step counts it.
     const hostNote = hostNoteOf(components);
-    if (hostNote) estimatedTokens += await this.estimateTokenCount(hostNoteAsSent(hostNote, components), modelTargetInfo.modelId);
+    if (hostNote) estimatedTokens += await this.estimateMessageTextTokens(hostNoteAsSent(hostNote, components, separateMemoryMessage), modelTargetInfo, escaped);
 
 
     if (estimatedTokens > modelTargetInfo.maxContextTokens) {
@@ -1144,9 +1303,13 @@ export class PromptEngine implements IPromptEngine {
    * @param modelInfo - The model the prompt is built for.
    * @returns The tokens the prompt may hold; never below 0.
    */
-  private async promptBudgetOf(components: Readonly<PromptComponents>, modelInfo: Readonly<ModelTargetInfo>): Promise<number> {
+  private async promptBudgetOf(
+    components: Readonly<PromptComponents>,
+    modelInfo: Readonly<ModelTargetInfo>,
+    separateMemoryMessage: boolean,
+  ): Promise<number> {
     const budget = modelInfo.optimalContextTokens || modelInfo.maxContextTokens;
-    const frameTokens = await this.estimateTokenCount(noteFrameAsSent(components), modelInfo.modelId);
+    const frameTokens = await this.estimateTokenCount(noteFrameAsSent(components, separateMemoryMessage), modelInfo.modelId);
     return Math.max(0, budget - reservedTokensOf(components) - frameTokens);
   }
 
@@ -1154,7 +1317,9 @@ export class PromptEngine implements IPromptEngine {
     components: PromptComponents,
     modelInfo: Readonly<ModelTargetInfo>,
     issues: PromptEngineResult['issues'],
-    templateName?: string,
+    templateName: string,
+    separateMemoryMessage: boolean,
+    turnAnchorOffset?: number,
   ): Promise<{
     optimizedComponents: PromptComponents;
     modifications: { wasModified: boolean; details: PromptEngineResult['modificationDetails'] };
@@ -1178,6 +1343,10 @@ export class PromptEngine implements IPromptEngine {
      *  earlier history and `retrievedContext` are reduced to fit what is left; the shares above stay shares of the
      *  model's whole budget. The over-budget warning compares the prompt as reduced with its budget as sent: a prompt
      *  whose retrieved text was removed, with no memory block and no host note, sends no note and no frame line.
+     * Later call of a turn: `turnAnchorOffset` names the turn's own user message from the end of the history
+     *  (turnAnchorOffsetOf). The turn's messages are never reduced, so the offset holds for the reduced history. The
+     *  note of such a call is a user message of its own after the tool results; its message overhead counts toward
+     *  the prompt while a note is sent, and comes off when the reductions leave the note no text.
      * Failure Handling: On summarization errors pushes warning issue & falls back to truncation.
      * Returns cloned optimized components plus modification descriptors for telemetry.
      */
@@ -1191,10 +1360,15 @@ export class PromptEngine implements IPromptEngine {
     // What the prompt itself may hold: the budget less what the request carries beside it, and less the note's frame
     // line where no part's count holds it.
     const reservedTokens = reservedTokensOf(optimized);
-    const promptBudget = await this.promptBudgetOf(optimized, modelInfo);
+    const promptBudget = await this.promptBudgetOf(optimized, modelInfo, separateMemoryMessage);
     const sendsThinking = this.thinkingSentFor(optimized.conversationHistory, modelInfo);
     const sendsToolCalls = this.toolCallsAsSent(templateName ?? modelInfo.promptFormatType ?? this.config.defaultTemplateName, modelInfo);
-    let currentTokens = await this.calculateTotalTokens(optimized, modelInfo.modelId, sendsThinking, sendsToolCalls);
+    const takesParts = USER_TEXT_PART_PROVIDERS.has(modelInfo.providerId);
+    // Whether the provider escapes the prompt's message text, read once from the prompt as it comes in: a reduction that
+    // leaves one user message only makes the count err high.
+    const escaped = escapesCliText(optimized, modelInfo, separateMemoryMessage && Boolean(optimized.memoryContextText));
+    let currentTokens = (await this.calculateTotalTokens(optimized, modelInfo, sendsThinking, sendsToolCalls, separateMemoryMessage, escaped))
+      + laterCallMessageTokens(optimized, turnAnchorOffset, separateMemoryMessage, takesParts);
     modifications.details!.originalEstimatedTokenCount = currentTokens;
 
     const budgets = {
@@ -1206,7 +1380,7 @@ export class PromptEngine implements IPromptEngine {
     };
 
     if (optimized.conversationHistory && optimized.conversationHistory.length > 0) {
-      const historyTokens = await this.calculateTokensForMessages(optimized.conversationHistory, modelInfo.modelId, sendsThinking, sendsToolCalls);
+      const historyTokens = await this.calculateTokensForMessages(optimized.conversationHistory, modelInfo, sendsThinking, sendsToolCalls, escaped);
       if (historyTokens > budgets.history || currentTokens > promptBudget) {
         // The turn being answered stays whole: summarizing or truncating it
         // would drop the request itself (a structured user message has no
@@ -1218,7 +1392,7 @@ export class PromptEngine implements IPromptEngine {
         const turnStart = this.turnStartOf(history, optimized.currentTurnMessageCount);
         const turnMessages = history.slice(turnStart);
         const earlier = history.slice(0, turnStart);
-        const turnTokens = await this.calculateTokensForMessages(turnMessages, modelInfo.modelId, sendsThinking, sendsToolCalls);
+        const turnTokens = await this.calculateTokensForMessages(turnMessages, modelInfo, sendsThinking, sendsToolCalls, escaped);
         const earlierTokens = historyTokens - turnTokens;
         // The earlier history keeps its share of the history budget, and no
         // more than fits beside everything else in the prompt.
@@ -1251,12 +1425,12 @@ export class PromptEngine implements IPromptEngine {
               modifications.wasModified = true;
             } catch (e) {
               issues?.push({type: 'warning', code: 'HISTORY_SUMMARIZATION_FAILED', message: `History summarization failed: ${e instanceof Error ? e.message : String(e)}`});
-              reducedEarlier = await this.truncateMessages([...earlier], earlierTarget, modelInfo.modelId, minEarlierKept, sendsThinking, sendsToolCalls);
+              reducedEarlier = await this.truncateMessages([...earlier], earlierTarget, modelInfo, minEarlierKept, sendsThinking, sendsToolCalls);
               modifications.details!.truncatedComponents!.push('conversationHistory');
               modifications.wasModified = true;
             }
           } else {
-            reducedEarlier = await this.truncateMessages([...earlier], earlierTarget, modelInfo.modelId, minEarlierKept, sendsThinking, sendsToolCalls);
+            reducedEarlier = await this.truncateMessages([...earlier], earlierTarget, modelInfo, minEarlierKept, sendsThinking, sendsToolCalls);
             if (reducedEarlier.length < earlier.length) {
               modifications.details!.truncatedComponents!.push('conversationHistory');
               modifications.wasModified = true;
@@ -1264,7 +1438,7 @@ export class PromptEngine implements IPromptEngine {
           }
         }
         optimized.conversationHistory = [...reducedEarlier, ...turnMessages];
-        const newEarlierTokens = await this.calculateTokensForMessages(reducedEarlier, modelInfo.modelId, sendsThinking, sendsToolCalls);
+        const newEarlierTokens = await this.calculateTokensForMessages(reducedEarlier, modelInfo, sendsThinking, sendsToolCalls, escaped);
         currentTokens = currentTokens - earlierTokens + newEarlierTokens;
         // Truncation keeps the newest messages, so what it dropped is the
         // oldest `dropped` of them; the report counts them as the budget did.
@@ -1272,22 +1446,27 @@ export class PromptEngine implements IPromptEngine {
         if (dropped > 0) {
           modifications.details!.historyOmitted = {
             messages: dropped,
-            tokens: await this.calculateTokensForMessages(earlier.slice(0, dropped), modelInfo.modelId, sendsThinking, sendsToolCalls),
+            tokens: await this.calculateTokensForMessages(earlier.slice(0, dropped), modelInfo, sendsThinking, sendsToolCalls),
           };
         }
       }
     }
 
-    // The memory block counts against the rag share and is never reduced: what the share must lose comes from the
-    // other retrieved context alone.
-    const memoryTokens = optimized.memoryContextText
-      ? await this.estimateTokenCount(memoryTextAsSent(optimized.memoryContextText, optimized.retrievedContext), modelInfo.modelId)
+    // The retrieved-context share covers the block itself. A separate message's frame and overhead
+    // belong to the whole prompt budget, alongside the frame for any other retrieved text.
+    const memoryText = optimized.memoryContextText;
+    const memoryTokens = memoryText
+      ? await this.estimateMessageTextTokens(
+          separateMemoryMessage ? memoryText : memoryTextAsSent(memoryText, optimized.retrievedContext, false),
+          modelInfo,
+          escaped,
+        )
       : 0;
     let otherBefore = 0;
     let otherAfter = 0;
     if (optimized.retrievedContext) {
       const contextStr = typeof optimized.retrievedContext === 'string' ? optimized.retrievedContext : optimized.retrievedContext.map(r => r.content).join('\n');
-      let ragTokens = await this.estimateTokenCount(contextStr, modelInfo.modelId);
+      let ragTokens = await this.estimateMessageTextTokens(contextStr, modelInfo, escaped);
       otherBefore = ragTokens;
       if (ragTokens + memoryTokens > budgets.rag || currentTokens > promptBudget) {
         // What the other context may keep: the share less the memory block, less the overrun when the prompt is over
@@ -1297,16 +1476,26 @@ export class PromptEngine implements IPromptEngine {
         // takes no frame line off. Where the prompt is over without the other context too, giving it up does not make
         // the prompt fit, and the share less the overrun alone applies.
         const overrun = Math.max(0, currentTokens - promptBudget);
+        // Without the other context a later call's note may have no text left, and then is no message either.
+        const noteMessageWithout = laterCallMessageTokens(optimized, turnAnchorOffset, separateMemoryMessage, takesParts)
+          - laterCallMessageTokens({ ...optimized, retrievedContext: undefined }, turnAnchorOffset, separateMemoryMessage, takesParts);
         const fitsWithout =
-          overrun > 0 && currentTokens - ragTokens <= (await this.promptBudgetOf({ ...optimized, retrievedContext: undefined }, modelInfo));
+          overrun > 0 && currentTokens - ragTokens - noteMessageWithout <= (await this.promptBudgetOf({ ...optimized, retrievedContext: undefined }, modelInfo, separateMemoryMessage));
         const target = Math.max(0, Math.floor(
           fitsWithout ? Math.min(budgets.rag - memoryTokens, ragTokens - overrun) : budgets.rag - memoryTokens - overrun,
         ));
         // A target the other context already fits leaves it as it is: nothing is cut, summarised or reported cut.
         if (target < ragTokens) {
           const retrievedBefore = optimized.retrievedContext;
-          const truncate = (): void => {
-            optimized.retrievedContext = ragTokens > 0 ? contextStr.substring(0, Math.floor(contextStr.length * (target / ragTokens))) : '';
+          const truncate = async (): Promise<void> => {
+            let kept = ragTokens > 0 ? contextStr.substring(0, Math.floor(contextStr.length * (target / ragTokens))) : '';
+            // Escaped, a prefix can count for more than its share of the whole: it is cut again until it fits the target.
+            if (escaped) {
+              for (let tokens = await this.estimateMessageTextTokens(kept, modelInfo, true); tokens > target && kept.length > 0; tokens = await this.estimateMessageTextTokens(kept, modelInfo, true)) {
+                kept = kept.substring(0, Math.min(kept.length - 1, Math.floor(kept.length * (target / tokens))));
+              }
+            }
+            optimized.retrievedContext = kept;
             modifications.details!.truncatedComponents!.push('retrievedContext');
           };
           if (target === 0) {
@@ -1324,15 +1513,15 @@ export class PromptEngine implements IPromptEngine {
               modifications.details!.summarizedComponents!.push('retrievedContext');
             } catch(e){
               issues?.push({type: 'warning', code: 'RAG_SUMMARIZATION_FAILED', message: `RAG summarization failed: ${e instanceof Error ? e.message : String(e)}`});
-              truncate();
+              await truncate();
             }
           } else {
-            truncate();
+            await truncate();
           }
           modifications.wasModified = true;
           const reduced = optimized.retrievedContext;
           const newRagTokens = reduced
-            ? await this.estimateTokenCount(typeof reduced === 'string' ? reduced : reduced.map(r => r.content).join('\n'), modelInfo.modelId)
+            ? await this.estimateMessageTextTokens(typeof reduced === 'string' ? reduced : reduced.map(r => r.content).join('\n'), modelInfo, escaped)
             : 0;
           currentTokens = currentTokens - ragTokens + newRagTokens;
           ragTokens = newRagTokens;
@@ -1341,13 +1530,18 @@ export class PromptEngine implements IPromptEngine {
           // between them, so its count is taken again.
           const hostNote = hostNoteOf(optimized);
           if (hostNote) {
-            const noteBefore = await this.estimateTokenCount(
-              hostNoteAsSent(hostNote, { ...optimized, retrievedContext: retrievedBefore }),
-              modelInfo.modelId,
+            const noteBefore = await this.estimateMessageTextTokens(
+              hostNoteAsSent(hostNote, { ...optimized, retrievedContext: retrievedBefore }, separateMemoryMessage),
+              modelInfo,
+              escaped,
             );
-            const noteAfter = await this.estimateTokenCount(hostNoteAsSent(hostNote, optimized), modelInfo.modelId);
+            const noteAfter = await this.estimateMessageTextTokens(hostNoteAsSent(hostNote, optimized, separateMemoryMessage), modelInfo, escaped);
             currentTokens = currentTokens - noteBefore + noteAfter;
           }
+          // A later call's note with no text left is not sent, so its message's overhead comes off the count.
+          currentTokens = currentTokens
+            - laterCallMessageTokens({ ...optimized, retrievedContext: retrievedBefore }, turnAnchorOffset, separateMemoryMessage, takesParts)
+            + laterCallMessageTokens(optimized, turnAnchorOffset, separateMemoryMessage, takesParts);
         }
       }
       otherAfter = ragTokens;
@@ -1355,7 +1549,7 @@ export class PromptEngine implements IPromptEngine {
 
     // The budget as the reduced prompt is sent: one whose retrieved text was removed, with no memory block and no host
     // note, sends no note, so no frame line comes off it.
-    const sentBudget = await this.promptBudgetOf(optimized, modelInfo);
+    const sentBudget = await this.promptBudgetOf(optimized, modelInfo, separateMemoryMessage);
     if (currentTokens > sentBudget && issues) {
       const reservedNote = reservedTokens > 0 ? `; ${reservedTokens} of the model's ${budget} tokens are reserved for what the request carries beside the prompt` : '';
       issues.push({ type: 'warning', code: 'TOKEN_BUDGET_EXCEEDED_POST_OPT', message: `Prompt still exceeds budget (${currentTokens}/${sentBudget}${reservedNote}) after initial optimizations. Quality may be affected.`});
@@ -1396,24 +1590,43 @@ export class PromptEngine implements IPromptEngine {
       : 'whole';
   }
 
+  /**
+   * The tokens of text the prompt sends inside a message (the user's input, the host's note, the memory block, the
+   * other retrieved context), as the target receives it: escaped where a CLI provider escapes the prompt's messages
+   * ({@link escapesCliText}), so `&`, `<` and `>` count as the entities the provider sends.
+   *
+   * @param text - The text.
+   * @param modelInfo - The target model.
+   * @param escaped - Whether the provider escapes the text.
+   * @returns The engine's estimate of the text as sent.
+   */
+  private async estimateMessageTextTokens(text: string, modelInfo: Readonly<ModelTargetInfo>, escaped: boolean): Promise<number> {
+    return this.estimateTokenCount(escaped ? escapeCliText(text) : text, modelInfo.modelId);
+  }
+
   private async calculateTotalTokens(
     components: PromptComponents,
-    modelId: string,
-    sendsThinking: (msg: Message) => boolean = () => false,
-    sendsToolCalls: ToolCallsAsSent = 'whole',
+    modelInfo: Readonly<ModelTargetInfo>,
+    sendsThinking: (msg: Message) => boolean,
+    sendsToolCalls: ToolCallsAsSent,
+    separateMemoryMessage: boolean,
+    escaped: boolean = escapesCliText(components, modelInfo, separateMemoryMessage && Boolean(components.memoryContextText)),
   ): Promise<number> {
     let total = 0;
+    const { modelId } = modelInfo;
     if(components.systemPrompts) total += (await Promise.all(components.systemPrompts.map(sp => this.estimateTokenCount(sp.content, modelId)))).reduce((a,b) => a+b, 0);
-    if(components.userInput) total += await this.estimateTokenCount(components.userInput, modelId);
+    if(components.userInput) total += await this.estimateMessageTextTokens(components.userInput, modelInfo, escaped);
     // The host's note is counted with the user's message, as it is sent: never in the retrieved context's share, and
     // never reduced.
     const hostNote = hostNoteOf(components);
-    if (hostNote) total += await this.estimateTokenCount(hostNoteAsSent(hostNote, components), modelId);
-    if(components.memoryContextText) total += await this.estimateTokenCount(memoryTextAsSent(components.memoryContextText, components.retrievedContext), modelId);
-    if(components.conversationHistory) total += await this.calculateTokensForMessages(components.conversationHistory, modelId, sendsThinking, sendsToolCalls);
+    if (hostNote) total += await this.estimateMessageTextTokens(hostNoteAsSent(hostNote, components, separateMemoryMessage), modelInfo, escaped);
+    if(components.memoryContextText) total += await this.estimateMessageTextTokens(memoryTextAsSent(components.memoryContextText, components.retrievedContext, separateMemoryMessage), modelInfo, escaped);
+    // A block sent in a message of its own is one more message, with a message's overhead.
+    if (components.memoryContextText && separateMemoryMessage) total += MEMORY_MESSAGE_OVERHEAD_TOKENS;
+    if(components.conversationHistory) total += await this.calculateTokensForMessages(components.conversationHistory, modelInfo, sendsThinking, sendsToolCalls, escaped);
     if(components.retrievedContext) {
       const contextStr = typeof components.retrievedContext === 'string' ? components.retrievedContext : components.retrievedContext.map(r => r.content).join('\n');
-      total += await this.estimateTokenCount(contextStr, modelId);
+      total += await this.estimateMessageTextTokens(contextStr, modelInfo, escaped);
     }
     if(components.tools) total += components.tools.length * 50;
     return total;
@@ -1453,13 +1666,24 @@ export class PromptEngine implements IPromptEngine {
 
   private async calculateTokensForMessages(
     messages: Message[],
-    modelId: string,
+    modelInfo: Readonly<ModelTargetInfo>,
     sendsThinking: (msg: Message) => boolean = () => false,
     sendsToolCalls: ToolCallsAsSent = 'whole',
+    cli: boolean = sendsCliText(modelInfo),
   ): Promise<number> {
     if (!messages) return 0;
+    const { modelId } = modelInfo;
     let sum = 0;
     for (const msg of messages) {
+      if (cli && msg.role !== MessageRole.SYSTEM && msg.role !== MessageRole.SUMMARY) {
+        const content = msg.content && typeof msg.content === 'object' && !Array.isArray(msg.content)
+          ? JSON.stringify(msg.content)
+          : msg.content;
+        const tool_calls = sendsToolCalls === 'none' ? undefined : this.normalizeToolCalls(msg.tool_calls);
+        const line = cliTaggedMessageTextOf({ role: msg.role, content, tool_call_id: msg.tool_call_id, tool_calls });
+        sum += await this.estimateTokenCount(`${line}\n`, modelId);
+        continue;
+      }
       // Corrected: Handle different types of msg.content
       if (typeof msg.content === 'string') {
         sum += await this.estimateTokenCount(msg.content, modelId);
@@ -1492,7 +1716,7 @@ export class PromptEngine implements IPromptEngine {
           sum += await this.estimateTokenCount(block.type === 'thinking' ? block.thinking : block.data, modelId);
         }
       }
-      sum += 5; // Overhead for role, name, etc.
+      sum += PROMPT_MESSAGE_OVERHEAD_TOKENS; // Overhead for role, name, etc.
     }
     return sum;
   }
@@ -1513,13 +1737,13 @@ export class PromptEngine implements IPromptEngine {
   private async truncateMessages(
     messages: Message[],
     targetTokenCount: number,
-    modelId: string,
+    modelInfo: Readonly<ModelTargetInfo>,
     minKept = 1,
     sendsThinking: (msg: Message) => boolean = () => false,
     sendsToolCalls: ToolCallsAsSent = 'whole',
   ): Promise<Message[]> {
     const tokens: number[] = [];
-    for (const msg of messages) tokens.push(await this.calculateTokensForMessages([msg], modelId, sendsThinking, sendsToolCalls));
+    for (const msg of messages) tokens.push(await this.calculateTokensForMessages([msg], modelInfo, sendsThinking, sendsToolCalls));
     let currentTokens = tokens.reduce((sum, count) => sum + count, 0);
     const rounds = toolRoundBounds(messages);
     // `first` is always the first message of a tool round or a message outside every round.
@@ -1641,10 +1865,33 @@ export class PromptEngine implements IPromptEngine {
   }
 
   private createOpenAIChatTemplate(): PromptTemplateFunction {
-    return async (components, modelInfo, _selectedElements, _config, _estimateTokenCountFn) => {
+    return async (components, modelInfo, _selectedElements, _config, _estimateTokenCountFn) =>
+      this.chatMessagesOf(components, modelInfo, undefined);
+  }
+
+  /**
+   * The messages of the built-in chat template. `constructPrompt` calls it with the turn anchor of a later model call
+   * of a turn ({@link turnAnchorOffsetOf}); the template function, which a host can call through its registered name,
+   * passes none and keeps the rule of every other prompt.
+   *
+   * @param components - The prompt's components, after the budget step.
+   * @param modelInfo - The model the prompt is built for.
+   * @param turnAnchorOffset - On a later call of a turn, how many messages from the end of the history the turn's own
+   *   user message stands: the cognitive memory message goes right before it. Undefined on every other prompt, where
+   *   it goes right before the newest user message.
+   * @returns The chat messages.
+   */
+  private chatMessagesOf(
+    components: Readonly<PromptComponents>,
+    modelInfo: Readonly<ModelTargetInfo>,
+    turnAnchorOffset: number | undefined,
+  ): ChatMessage[] {
       const messages: ChatMessage[] = [];
       // One system message, or the fixed entries and the rest as two when the caller asked for a cache marker.
       messages.push(...systemMessagesOf(components, modelInfo).messages);
+      // Each history message becomes one chat message, in order, so the turn anchor stands this far into `messages`.
+      const anchorInHistory = turnAnchorIndexOf(components.conversationHistory, turnAnchorOffset);
+      const anchorAt = anchorInHistory >= 0 ? messages.length + anchorInHistory : -1;
       if (components.conversationHistory) {
         components.conversationHistory.forEach(msg => {
           let role: ChatMessage['role'] = 'user';
@@ -1699,8 +1946,7 @@ export class PromptEngine implements IPromptEngine {
       if (userMessageParts.length > 0) {
         messages.push({ role: 'user', content: userMessageParts.length === 1 && userMessageParts[0].type === 'text' ? userMessageParts[0].text! : userMessageParts });
       }
-      // The host's note and the retrieved text (the memory block first, when one was given) go in the newest user
-      // message as a note from the application, in front of the person's words, which are sent exactly as written.
+      // Keep the host's note and other retrieved text with the current user message.
       const noteText = noteTextOf(components);
       if (noteText) {
         const note = applicationNoteOf(noteText);
@@ -1712,8 +1958,16 @@ export class PromptEngine implements IPromptEngine {
           messages.push({ role: 'user', content: note });
         }
       }
+      // Prompt-only memory goes immediately before the turn's own user message: on a later call of a turn that is
+      // the turn anchor, with the turn's tool calls, results and repair exchange after it; on every other prompt it
+      // is the newest user message.
+      if (components.memoryContextText) {
+        const at = anchorAt >= 0
+          ? anchorAt
+          : messages[messages.length - 1]?.role === 'user' ? messages.length - 1 : messages.length;
+        messages.splice(at, 0, { role: 'user', content: applicationNoteOf(components.memoryContextText) });
+      }
       return messages;
-    };
   }
 
   private createAnthropicMessagesTemplate(): PromptTemplateFunction {

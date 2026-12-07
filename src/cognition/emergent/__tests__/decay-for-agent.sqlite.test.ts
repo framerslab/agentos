@@ -5,11 +5,11 @@
  * opened through @framers/sql-storage-adapter with each of its SQLite engines,
  * better-sqlite3 and sql.js.
  */
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, expectTypeOf, it, vi } from 'vitest';
 import { resolveStorageAdapter, type StorageAdapter } from '@framers/sql-storage-adapter';
 import { SelfImprovementSessionManager } from '../../../api/runtime/SelfImprovementSessionManager.js';
 import type { ILogger } from '../../../core/logging/ILogger.js';
-import type { PersonalityMutationStore } from '../PersonalityMutationStore.js';
+import { PersonalityMutationStore } from '../PersonalityMutationStore.js';
 
 const silentLogger: ILogger = { info: () => undefined, warn: () => undefined, error: () => undefined };
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -71,9 +71,16 @@ afterEach(async () => {
   for (const db of databases.splice(0)) await db.close();
 });
 
+it('uses the shared adapter contract for personality persistence', () => {
+  expectTypeOf<ConstructorParameters<typeof PersonalityMutationStore>[0]>().toEqualTypeOf<
+    Pick<StorageAdapter, 'run' | 'get' | 'all' | 'exec' | 'transaction'>
+  >();
+});
+
 describe.each(['better-sqlite3', 'sqljs'] as const)('PersonalityMutationStore.decayForAgent on SQLite (%s)', (engine) => {
   it('a replay in the same millisecond is refused: Date.now() 1793194099407 with the Math.random() draws 0.5 and 0.50006103515625', async () => {
-    const store = await storeWithOneMutation(await openDatabase(engine));
+    const db = await openDatabase(engine);
+    const store = await storeWithOneMutation(db);
     // The two draws added to one millisecond give one number.
     const now = 1_793_194_099_407;
     const draws = [0.5, 0.5 + 2 ** -14];
@@ -88,6 +95,7 @@ describe.each(['better-sqlite3', 'sqljs'] as const)('PersonalityMutationStore.de
     expect(first).toEqual({ decayed: 1, pruned: 0 });
     expect(replay).toEqual({ decayed: 0, pruned: 0, skipped: true });
     expect(await strengthOf(store)).toBeCloseTo(0.95);
+    expect(await new PersonalityMutationStore(db).loadForAgent('a1')).toEqual(await store.loadForAgent('a1'));
   });
 
   it('a cycle an earlier release applied stays applied: its guard row holds the stamp 1793194099407.37, which no token equals', async () => {

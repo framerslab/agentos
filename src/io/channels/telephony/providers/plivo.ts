@@ -62,12 +62,13 @@
  * | Plivo `CallStatus`  | Normalised `kind`    |
  * |---------------------|----------------------|
  * | `ringing`           | `call-ringing`       |
+ * | Answer request with `Direction=inbound` | `call-incoming` |
  * | `in-progress`       | `call-answered`      |
  * | `completed`         | `call-completed`     |
  * | `busy`              | `call-busy`          |
  * | `no-answer`         | `call-no-answer`     |
  * | `failed`            | `call-failed`        |
- * | (+ `Digits` param)  | `call-dtmf`          |
+ * | Input action        | `call-gather-result` and `call-dtmf` for a single key |
  *
  * @module @framers/agentos/voice/providers/plivo
  */
@@ -79,6 +80,7 @@ import type {
   InitiateCallInput,
   InitiateCallResult,
   HangupCallInput,
+  AnswerCallInput,
   PlayTtsInput,
 } from '../IVoiceCallProvider.js';
 
@@ -90,6 +92,8 @@ import type {
 } from '../types.js';
 
 import { stableCarrierEvents, callbackOccurrence } from '../CarrierEventIdentity.js';
+import { isGatherCallback, normalizeGatherInput } from '../gatherResult.js';
+import { plivoRejectXml, plivoStreamXml } from '../twiml.js';
 
 // ============================================================================
 // Config
@@ -412,7 +416,20 @@ function readPlivoRequest(ctx: WebhookContext): PlivoRequestContent {
 }
 
 /** The fields that decide which call event a callback produces, its request and, in carrier mode, its occurrence. */
-const PLIVO_EVENT_FIELDS = ['CallUUID', 'call_uuid', 'CallStatus', 'call_status', 'Digits', 'RequestUUID', 'request_uuid', 'Timestamp', 'SequenceNumber', 'Event'];
+const PLIVO_EVENT_FIELDS = [
+  'CallUUID', 'call_uuid', 'CallStatus', 'call_status', 'Digits', 'InputType', 'Speech',
+  'SpeechConfidenceScore', 'RequestUUID', 'request_uuid', 'Timestamp', 'SequenceNumber', 'Event',
+  'Direction', 'From', 'To',
+];
+
+/**
+ * A number from a Plivo request in E.164: Plivo writes phone numbers with their country code and without the `+`
+ * (`14155550100`), so a run of digits gains one. Other text (a SIP URI) is kept as it is.
+ */
+function plivoNumber(value: string | undefined): string {
+  if (!value) return '';
+  return /^[1-9]\d{1,14}$/.test(value) ? `+${value}` : value;
+}
 
 /**
  * The fields events are read from. For a JSON body only {@link PLIVO_EVENT_FIELDS}
@@ -847,8 +864,8 @@ export class PlivoVoiceProvider implements IVoiceCallProvider {
    *
    * In carrier mode each event carries a stable id from
    * {@link stableCarrierEvents} and the callback's `RequestUUID`; a DTMF
-   * event's occurrence is the signed `SequenceNumber` or `Timestamp`, else
-   * the callback URL's `event_key`, and a DTMF event with none throws.
+   * input event's occurrence is the signed `SequenceNumber` or `Timestamp`,
+   * else the callback URL's `event_key`. Input without an occurrence throws.
    *
    * @param ctx - Raw webhook request context.
    * @returns Parsed result containing zero or more normalized events.
@@ -867,6 +884,8 @@ export class PlivoVoiceProvider implements IVoiceCallProvider {
     const callUuid = field('CallUUID') ?? field('call_uuid') ?? '';
     const callStatus = field('CallStatus') ?? field('call_status') ?? '';
     const digits = field('Digits');
+    const speech = field('Speech');
+    const inputType = field('InputType');
 
     const timestamp = Date.now();
     const events: NormalizedCallEvent[] = [];
@@ -878,8 +897,14 @@ export class PlivoVoiceProvider implements IVoiceCallProvider {
       timestamp,
     });
 
-    // Map Plivo CallStatus values to normalized event kinds.
-    switch (callStatus) {
+    const gathered = Boolean(callUuid) && (digits !== undefined || speech !== undefined || inputType !== undefined || isGatherCallback(ctx.url));
+    const event = field('Event');
+    // The answer request for a call to the host's number: no input, and no event other than the application's start.
+    if (field('Direction') === 'inbound' && (callStatus === 'ringing' || callStatus === 'in-progress') && !gathered && (event === undefined || event === 'StartApp')) {
+      events.push({ ...base(), kind: 'call-incoming', direction: 'inbound', from: plivoNumber(field('From')), to: plivoNumber(field('To')) });
+      // An answer request for a call already up also answers the admitted call.
+      if (callStatus === 'in-progress') events.push({ ...base(), kind: 'call-answered' });
+    } else switch (callStatus) {
       case 'ringing':
         events.push({ ...base(), kind: 'call-ringing' });
         break;
@@ -903,9 +928,14 @@ export class PlivoVoiceProvider implements IVoiceCallProvider {
         break;
     }
 
-    // DTMF digit input (from <GetDigits> XML element callback).
-    if (digits != null && digits !== '') {
-      events.push({ ...base(), kind: 'call-dtmf', digit: digits });
+    if (gathered) {
+      const result = normalizeGatherInput(
+        inputType === 'speech' ? undefined : digits,
+        inputType === 'dtmf' ? undefined : speech,
+        field('SpeechConfidenceScore'),
+      );
+      if (result.digits?.length === 1) events.push({ ...base(), kind: 'call-dtmf', digit: result.digits });
+      events.push({ ...base(), kind: 'call-gather-result', ...result });
     }
 
     if (this.config.protocol !== 'carrier') return { events };
@@ -936,10 +966,33 @@ export class PlivoVoiceProvider implements IVoiceCallProvider {
     const response = await this.fetch(`${this.baseUrl}/Account/${this.config.authId}/${pending ? 'Request' : 'Call'}/${encodeURIComponent(id)}/`, { method: 'DELETE', headers: { Authorization: this.authHeader } });
     if (this.config.protocol === 'carrier' && !response.ok) throw new Error(`Plivo hangup failed: ${response.status}`);
   }
-  /** Refuses pending request ids; speaks only to a bound carrier call. */
+  /**
+   * The XML an answer route returns to admit an inbound call: a bidirectional `<Stream>` to the media stream URL
+   * (PCMU at 8 kHz in the carrier profile). Without a media stream URL the host writes its own XML.
+   *
+   * @param input - The admitted call and its media stream URL.
+   * @returns The XML, or `undefined` without a media stream URL.
+   * @throws In the carrier profile, when the URL is not `wss:`.
+   */
+  inboundAnswerXml(input: AnswerCallInput): string | undefined {
+    if (!input.mediaStreamUrl) return undefined;
+    return plivoStreamXml(input.mediaStreamUrl, { protocol: this.config.protocol === 'carrier' ? 'carrier' : 'legacy' });
+  }
+
+  /** The XML an answer route returns to refuse an inbound call: `<Hangup reason="rejected"/>`. */
+  inboundRejectXml(): string {
+    return plivoRejectXml();
+  }
+
+  /**
+   * Speaks text over the running call with Plivo's Speak API, in `input.language` (default `en-US`). Refuses pending
+   * request ids; speaks only to a bound carrier call.
+   *
+   * @throws When Plivo answers with a status outside 2xx, in either profile.
+   */
   async playTts(input: PlayTtsInput): Promise<void> {
     if (this.config.protocol === 'carrier' && input.providerCallId.startsWith('request:')) throw new Error('Plivo call identity pending');
-    const response = await this.fetch(`${this.baseUrl}/Account/${this.config.authId}/Call/${encodeURIComponent(input.providerCallId)}/Speak/`, { method: 'POST', headers: { Authorization: this.authHeader, 'Content-Type': 'application/json' }, body: JSON.stringify({ text: input.text, voice: input.voice ?? 'WOMAN', language: 'en-US' }) });
-    if (this.config.protocol === 'carrier' && !response.ok) throw new Error(`Plivo speech failed: ${response.status}`);
+    const response = await this.fetch(`${this.baseUrl}/Account/${this.config.authId}/Call/${encodeURIComponent(input.providerCallId)}/Speak/`, { method: 'POST', headers: { Authorization: this.authHeader, 'Content-Type': 'application/json' }, body: JSON.stringify({ text: input.text, voice: input.voice ?? 'WOMAN', language: input.language ?? 'en-US' }) });
+    if (!response.ok) throw new Error(`Plivo speech failed: ${response.status}`);
   }
 }

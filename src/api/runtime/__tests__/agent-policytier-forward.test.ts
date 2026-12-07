@@ -197,7 +197,7 @@ describe('agent policyTier passthrough', () => {
         throw new Error('[429] rate limited');
       })
       .mockImplementationOnce(async function* () {
-        yield finalChunk('served by leg', 'openai/gpt-5.6-sol');
+        yield finalChunk('served by leg', 'openai/gpt-6.2-sol');
       });
     const a = agent({ provider: 'openai', model: 'gpt-5.5', memory: false });
     const text = await drain(a.stream('hello').textStream);
@@ -212,6 +212,6 @@ describe('agent policyTier passthrough', () => {
       expect(legModels).not.toContain(uncensored);
     }
     expect(hoisted.resolveProvider.mock.calls[1]![0]).toBe('openrouter');
-    expect(hoisted.resolveProvider.mock.calls[1]![1]).toBe('openai/gpt-5.6-sol');
+    expect(hoisted.resolveProvider.mock.calls[1]![1]).toBe('openai/gpt-6.2-sol');
   });
 });

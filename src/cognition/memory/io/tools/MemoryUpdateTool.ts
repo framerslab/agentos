@@ -191,7 +191,7 @@ export class MemoryUpdateTool implements ITool<MemoryUpdateInput, MemoryUpdateOu
       const brainId = this.brain.brainId;
       const current = await this.brain.get<{ content: string; tags: string; metadata: string }>(
         `SELECT content, tags, metadata
-         FROM memory_traces
+         FROM ${this.brain.tables.memory_traces}
          WHERE brain_id = ? AND id = ? AND deleted = 0`,
         [brainId, traceId],
       );
@@ -211,10 +211,10 @@ export class MemoryUpdateTool implements ITool<MemoryUpdateInput, MemoryUpdateOu
 
       const nextMetadata = JSON.stringify(nextMetadataObject);
       const sql = content !== undefined
-        ? `UPDATE memory_traces
+        ? `UPDATE ${this.brain.tables.memory_traces}
              SET content = ?, tags = ?, metadata = ?, embedding = NULL
              WHERE brain_id = ? AND id = ? AND deleted = 0`
-        : `UPDATE memory_traces
+        : `UPDATE ${this.brain.tables.memory_traces}
              SET content = ?, tags = ?, metadata = ?
              WHERE brain_id = ? AND id = ? AND deleted = 0`;
 
@@ -263,7 +263,7 @@ export class MemoryUpdateTool implements ITool<MemoryUpdateInput, MemoryUpdateOu
       delete nextMetadata.import_hash;
     }
     const unchanged = stillAsRead(before);
-    const sql = `UPDATE memory_traces
+    const sql = `UPDATE ${this.brain.tables.memory_traces}
          SET content = ?, tags = ?, metadata = ?${content !== undefined ? ', embedding = NULL' : ''}
          WHERE brain_id = ? AND id = ?${unchanged.sql}`;
     const brainId = this.brain.brainId;

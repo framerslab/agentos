@@ -13,11 +13,6 @@ import { keyPoolConfigFor, keyPoolDefaultsVersion } from './keyPoolDefaults.js';
 import { AIModelProviderManager } from '../core/llm/providers/AIModelProviderManager.js';
 import { baseUrlCredentials } from '../core/llm/providers/url-secrets.js';
 import { PROVIDER_DEFAULTS, autoDetectProvider } from './runtime/provider-defaults.js';
-import {
-  ANTHROPIC_FORCED_TOOL_SONNET,
-  modelSupportsForcedToolChoice,
-  toolChoiceForcesTool,
-} from '../core/llm/providers/model-forced-tool-choice.js';
 import { getDefaultProvider } from './runtime/global-default.js';
 import { createContentSafeConsole } from '../core/logging/contentSafeConsole.js';
 
@@ -233,7 +228,7 @@ export function routedProviderOf(opts: { provider?: string; model?: string }): s
  * non-empty.
  *
  * @param model - A `provider:model` string such as `"openai:gpt-4o"`,
- *   `"ollama:llama3.2"`, or `"openrouter:anthropic/claude-sonnet-4-6"`.
+ *   `"ollama:llama3.2"`, or `"openrouter:anthropic/claude-sonnet-5.5"`.
  * @returns A `ParsedModel` with `providerId` and `modelId` fields.
  * @throws {Error} When the string is missing, not a string, or does not match
  *   the expected `provider:model` format.
@@ -548,47 +543,6 @@ export interface ModelOption {
 }
 
 /**
- * The model a text call that names Anthropic and no model takes when its
- * `toolChoice` forces a tool and the default model refuses a forced choice.
- *
- * Claude Sonnet 5.5, the default, answers `tool_choice` `any` or `tool` with
- * a 400, and AnthropicProvider sends such a choice to it as `auto`, under
- * which the model may answer with no tool run. Claude Sonnet 4.6, the default
- * before it, took the forced choice. Claude Sonnet 5 takes it: the Sonnet 5.5
- * migration guide says "Every earlier model on this page accepts a
- * `tool_choice` of type `any` or `tool`" and shows a forced call to
- * `claude-sonnet-5`
- * (https://platform.claude.com/docs/en/models/sonnet-5-5/migration-guide#forced-tool-use).
- * It is Active, with retirement not sooner than June 30, 2027
- * (https://platform.claude.com/docs/en/about-claude/model-deprecations), and
- * costs what Claude Sonnet 5.5 does, $2 input and $10 output per million
- * tokens (https://platform.claude.com/docs/en/models/overview); all read
- * 2026-11-19. Of the latest four models only Claude Haiku 5.5 takes a forced
- * choice (https://platform.claude.com/docs/en/models/haiku-5-5/migration-guide),
- * a smaller model than the text default stands for. A caller that names a
- * model keeps it.
- */
-const ANTHROPIC_FORCED_TOOL_MODEL = ANTHROPIC_FORCED_TOOL_SONNET;
-
-/**
- * The provider's default model for `task`, or {@link ANTHROPIC_FORCED_TOOL_MODEL}
- * for an Anthropic text call that forces a tool the default would not force.
- */
-function providerDefaultModel(providerId: string, task: TaskType, opts: ModelOption): string | undefined {
-  const modelId = PROVIDER_DEFAULTS[providerId]?.[task];
-  if (
-    providerId === 'anthropic' &&
-    task === 'text' &&
-    modelId &&
-    !modelSupportsForcedToolChoice(modelId) &&
-    toolChoiceForcesTool((opts as { toolChoice?: unknown }).toolChoice)
-  ) {
-    return ANTHROPIC_FORCED_TOOL_MODEL;
-  }
-  return modelId;
-}
-
-/**
  * Resolves a `{ providerId, modelId }` pair from flexible caller-supplied options.
  *
  * Resolution priority:
@@ -601,10 +555,6 @@ function providerDefaultModel(providerId: string, task: TaskType, opts: ModelOpt
  *    in {@link PROVIDER_DEFAULTS}.
  * 3. **Neither** — auto-detect the first provider with a set API key/URL env
  *    var and use its default model for the requested `task`.
- *
- * In 2 and 3, a text call to Anthropic whose `toolChoice` forces a tool takes
- * {@link ANTHROPIC_FORCED_TOOL_MODEL} when the default model refuses a forced
- * tool choice, so the tool stays required.
  *
  * @param opts - Caller options containing optional `provider` and/or `model`.
  * @param task - Task type used to select the correct default model. Defaults to `"text"`.
@@ -633,7 +583,7 @@ export function resolveModelOption(opts: ModelOption, task: TaskType = 'text'): 
     // first "/" is a known provider ID. This avoids misinterpreting OpenRouter
     // model paths like "meta-llama/llama-3.1-8b" as provider "meta-llama".
     // An explicit provider wins over another provider's prefix: a gateway
-    // names models `vendor/model` (OpenRouter's `openai/gpt-5.6-sol`), and
+    // names models `vendor/model` (OpenRouter's `openai/gpt-6.2-sol`), and
     // that id belongs to the gateway, not to the vendor's own API. A prefix
     // that repeats the explicit provider is dropped.
     // A colon id that no known prefix split (an Ollama tag, an OpenRouter
@@ -674,7 +624,7 @@ export function resolveModelOption(opts: ModelOption, task: TaskType = 'text'): 
         `Unknown provider "${opts.provider}". Known providers: ${Object.keys(PROVIDER_DEFAULTS).join(', ')}.`
       );
     }
-    const modelId = providerDefaultModel(opts.provider, task, opts);
+    const modelId = PROVIDER_DEFAULTS[opts.provider]?.[task];
     if (!modelId) {
       throw new Error(
         `Provider "${opts.provider}" has no default ${task} model. Specify model explicitly.`
@@ -686,7 +636,7 @@ export function resolveModelOption(opts: ModelOption, task: TaskType = 'text'): 
   // 3. Neither — auto-detect provider from environment
   const detected = autoDetectProvider(task);
   if (detected) {
-    const modelId = providerDefaultModel(detected, task, opts);
+    const modelId = PROVIDER_DEFAULTS[detected]?.[task];
     if (modelId) return { providerId: detected, modelId };
   }
 
@@ -764,10 +714,12 @@ const PROVIDER_API_ROOTS: Record<string, readonly string[]> = {
  * or the URL does not parse.
  */
 function normalizedBaseUrl(url: string): string | undefined {
-  const trimmed = url.trim().replace(/\/+$/, '');
-  if (!trimmed) return undefined;
+  const trimmed = url.trim();
+  let end = trimmed.length;
+  while (end > 0 && trimmed[end - 1] === '/') end -= 1;
+  if (end === 0) return undefined;
   try {
-    return new URL(trimmed).href;
+    return new URL(trimmed.slice(0, end)).href;
   } catch {
     return undefined;
   }

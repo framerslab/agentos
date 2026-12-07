@@ -108,11 +108,19 @@ alone: the operator's, and the pages an earlier version compiled. Each refusal w
 one `memory.page_read_refused` log line that carries its reason (`other_user`,
 `no_user`, `legacy` or `caller_filter`) and no id.
 
-The traces a `souledAgent`'s own observer stores carry no entities, so the default
-clusterer merges them into the page `concepts/notes`: one such page a subject, since
-the clusterer runs over one subject's traces at a time. Entity pages come from traces
-stored with entities through `agent.memory.remember()` under a subject's key, or
-from a clusterer passed to `attachMemoryWiki()`.
+The observer's conversation traces compile into `log/YYYY-MM-DD` using their stored
+UTC date. Each user and each session has its own pages. Traces filed with an entity
+through `agent.memory.remember()` under a subject's key compile into an entity page.
+Apply your own screening to those direct writes. Existing `concepts/notes` pages
+remain readable. Use daily page IDs or the catalog to find new material.
+
+A wiki-only turn receives the current catalog as data in its recall block. The
+catalog uses that turn's memory token budget and drops whole entries when space is
+limited. A cognitive-memory turn reads the current operator index in its fixed
+system prompt and lists its own pages through `read_memory_page({ list: true })`.
+The page tool also reads the current operator pages. Managed compilation presents
+migrated `MEMORY.md` text as the read-only operator page `operator/memory-md`.
+That ID is reserved when managed compilation is active.
 
 Each trace the observer stores records who spoke it in the trace's metadata
 (`speaker: 'user'` or `speaker: 'assistant'`), outside its text and its tags, which
@@ -126,17 +134,17 @@ else now, which is also when its recall's access is recorded. A trace dated at o
 before its key's last wiki compile is read by the key's next compile, and one dated
 after a compile began waits for a compile that begins after its time.
 A chunk of a wiki page has the speaker `note` and its page id
-(`"speaker":"note","page":"concepts/notes"`), and is dated when its page was written,
+(`"speaker":"note","page":"log/2026-10-14"`), and is dated when its page was written,
 its age measured from now whatever `at` the turn names; a trace stored before speakers were
 recorded carries the date alone. A trace's text is a JSON string with each run of
 whitespace, line breaks included, sent as `^`, so what someone said can never open a
 record of its own. The block keeps to the turn's memory token budget, whole traces
-first; when even the first trace's label is larger than the budget, its record is the
-trace's text alone.
+after the catalog; when the available space cannot hold a trace's label, its record
+can carry the trace's text alone.
 
 A page the compiler creates gets a summary named from its page id, never copied from
-a trace: `concepts/notes` is `Notes compiled from conversations`, and
-`entities/johnny` is `Notes on johnny compiled from conversations`. A page that has a
+a trace. For example, `log/2026-10-14` has the summary `Log 2026-10-14 compiled from
+conversations`. A page that has a
 summary keeps it, whoever wrote it, and a compile rewrites no existing summary.
 
 The pages `index.md` lists are the operator's: markdown files written by hand under
@@ -156,6 +164,25 @@ indexed for recall. This is the rule for pages an earlier version compiled into 
 folder, whose summary or body could carry what one person said into the prompt of
 every agent built from the soul. When a souled agent starts and the folder holds such
 files, one `memory.legacy_pages` log line gives their count.
+
+For a programmatic attachment, pass the caller's SQLite or PostgreSQL adapter as
+`operatorAdapter` to `attachMemoryWiki()`. Operator pages and their metadata
+are stored in `agentos_wiki_pages` and `agentos_wiki_meta`, scoped by agent ID.
+A `WikiMemoryStore` opened with that adapter can copy operator pages with
+`importFromFolder()` before the destination serves edits. An import keeps the
+source files and rolls back if the destination already has a different version
+of a page. Imports of one agent's pages run one after another, on PostgreSQL
+through separate connections too, so of two imports with different versions of
+a page the second refuses. `exportToFolder()` writes Markdown and a catalog without replacing
+files with different contents.
+
+Edit operator pages through the attached wiki store. The Memory facade refuses
+operator-page writes for an agent whose attachment owns those pages. SQL catalogs
+include migrated note text and keep readable pages available when a row cannot
+be parsed. When the folder's indexed traces stay in the same memory store, pass
+`{ reuseIndex: true }` to the import to carry over its recall index and compile
+watermark. A destination with a different index or watermark refuses the copy,
+and so does a destination with a watermark when the folder has none.
 
 Memory an earlier version stored is left where it is and read by no user's turn: the
 traces it filed under the agent's plain id (one `memory.legacy_traces` log line counts
@@ -298,6 +325,9 @@ refresh running at that moment can then read it half written. A symbolic link at
 leaves the link's target as it is. An `index.md` the wiki cannot read for any
 other reason is left as it is: the page write that would refresh it fails. A
 compile writes each subject's pages as rows of the store and refreshes no catalog.
+When `index.md` cannot be written as the agent starts, the start goes on and
+writes one `memory.wiki_step_skipped` log line with `step: 'index'` and the
+error's type and code.
 
 ## SOUL.md Format
 
@@ -416,13 +446,16 @@ The exceptions:
 - A seat session on a souled agent runs without cognitive memory. A seat of a launched team uses neither memory hook (no recall from the provider, nothing stored with it) and is refused the memory tools, `read_memory_page` among them.
 - `souledAgent()`'s `memoryPolicy`, `screen` and `sharedMemory` act on the wiki's store, which a souled agent with cognitive memory on files into and recalls from on both paths, so they hold on both. They stay refused, with a `TypeError` and nothing opened, where `souledAgent()` builds a plain agent on the GMI runtime with cognitive memory on: an inline soul, and an optional soul that did not load. That agent's GMI files and recalls in a store of its own that none of them reaches.
 - A souled agent's memory is kept apart per subject on every path this page tables: recall, the page tool, the compile and the store's own reads take one subject's key and match it by equality. The agent's export (`exportAgentConfig`) carries its configuration and no trace and no page.
+- A folder-backed agent's config export uses markers for its tombstone key, screen and memory-policy hooks, shared and legacy user IDs, and host-provided ledger adapters. Construct the folder preset in code with the protected values. See [Memory protections](./getting-started/AGENT_CONFIG_EXPORT.md#memory-protections).
 - A `memoryProvider`'s recall is sent as a `<memory_recall>` block of JSON in a user-role message before the turn's own, each text datamarked, with one static line of the system prompt that says it is data. It is never a system message, so the hard limits stay the last system text. The framing lowers the chance that a stored sentence is followed as an instruction; it does not remove it. Cognitive memory's own block is rendered by the GMI and is not this block.
 - `agent.session(id, { userId })` scopes what the hooks and the tools are told on both runtimes: the user id, else the session id (an anonymous id such as `system`, `anonymous` or `guest`, or one `learning.anonymousUserIds` lists, counts as none). One session is one user; for a conversation several people share, pass one id for the group. On a souled agent that subject is the key the turn's memory is filed and recalled under, so two users, or two sessions that name none, never read each other's.
 - Hard limits are a block of prompt text every path renders last, after `systemBlocks` too, with one exception: the plan of a call with `planning` on is a system message after the limits. A memory provider's recall (the wiki's recall on a souled agent) is a data block in a user-role message, never a system message. It tells the model; it is not a check that enforces the limits.
 - A `personality` or `name` option set in code wins over the soul's `hexaco` and `name`. The id is the exception: the soul's `agentId` wins over the agent's `name`, since the id keys the agent's memory and must not move when the agent is renamed.
-- `gmi()` warns about deferred construction options. A call can enforce [input guards](./safety/GUARDRAILS_USAGE.md#on-the-gmi-runtime) with `stages: ['input']`.
+- `gmi()` warns about deferred construction options. A call can enforce [guards](./safety/GUARDRAILS_USAGE.md#on-the-gmi-runtime) at the input, tool-call and output stages.
 - A soul that fails to load throws `SoulLoadError` when the agent is built, unless it is given as `{ path, optional: true }` or `{ content, optional: true }`.
 - On the full runtime, the trait paragraph from the `hexaco:` scores reaches the prompt with or without a learning layer; with one, the layer prepares it each turn ([GMI.md](./GMI.md#learning)).
+
+`sweepRetention()` and the sweep at close use the current agent ID's conversation scopes. Startup also uses those scopes when counting subjects and checking `sharedMemory`. To keep the same scopes when renaming a soul, set `agentId` in `SOUL.md` to its existing ID before the rename. `forgetUser()` reaches a person's scopes under the other IDs in the store.
 
 For retention, restore procedures and the stores a deletion reaches, see [Your Duties as the Controller](./safety/MEMORY_HOST_DUTIES.md).
 

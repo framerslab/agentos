@@ -226,15 +226,15 @@ export class MigrationEngine {
     switch (config.type) {
       case 'sqlite': {
         const { SqliteSourceAdapter } = await import('./adapters/SqliteSourceAdapter.js');
-        return new SqliteSourceAdapter(config.path!);
+        return new SqliteSourceAdapter(config.path!, config.tablePrefix);
       }
       case 'postgres': {
         const { PostgresSourceAdapter } = await import('./adapters/PostgresSourceAdapter.js');
-        return new PostgresSourceAdapter(config.connectionString!);
+        return new PostgresSourceAdapter(config.connectionString!, config.tablePrefix);
       }
       case 'qdrant': {
         const { QdrantSourceAdapter } = await import('./adapters/QdrantSourceAdapter.js');
-        return new QdrantSourceAdapter(config.url!, config.apiKey, config.sidecarPath);
+        return new QdrantSourceAdapter(config.url!, config.apiKey, config.sidecarPath, config.tablePrefix);
       }
       case 'pinecone': {
         const { PineconeSourceAdapter } = await import('./adapters/PineconeSourceAdapter.js');
@@ -253,15 +253,15 @@ export class MigrationEngine {
     switch (config.type) {
       case 'sqlite': {
         const { SqliteTargetAdapter } = await import('./adapters/SqliteTargetAdapter.js');
-        return new SqliteTargetAdapter(config.path!);
+        return new SqliteTargetAdapter(config.path!, config.tablePrefix);
       }
       case 'postgres': {
         const { PostgresTargetAdapter } = await import('./adapters/PostgresTargetAdapter.js');
-        return new PostgresTargetAdapter(config.connectionString!);
+        return new PostgresTargetAdapter(config.connectionString!, config.tablePrefix);
       }
       case 'qdrant': {
         const { QdrantTargetAdapter } = await import('./adapters/QdrantTargetAdapter.js');
-        return new QdrantTargetAdapter(config.url!, config.apiKey, config.sidecarPath);
+        return new QdrantTargetAdapter(config.url!, config.apiKey, config.sidecarPath, config.tablePrefix);
       }
       case 'pinecone': {
         // Pinecone as a target: upsert vectors via the same PineconeVectorStore.

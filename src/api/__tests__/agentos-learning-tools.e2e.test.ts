@@ -39,6 +39,10 @@ vi.mock('../../core/llm/providers/implementations/OpenAIProvider', () => {
 });
 
 import { AgentOS } from '../AgentOS';
+import { randomUUID } from 'node:crypto';
+import { createPostgresAdapter, resolveStorageAdapter, type StorageAdapter } from '@framers/sql-storage-adapter';
+import { PersonalityMutationStore } from '../../cognition/emergent/PersonalityMutationStore.js';
+import { DEFAULT_SELF_IMPROVEMENT_CONFIG } from '../../cognition/emergent/SelfImprovementConfig.js';
 import type { IPersonaDefinition } from '../../cognition/substrate/personas/IPersonaDefinition';
 import { renderPersonalitySection } from '../../cognition/substrate/personas/personalityPrompt';
 
@@ -79,6 +83,26 @@ const toolMessages = (messages: Array<{ role: string; content: unknown }> | unde
   (messages ?? []).filter((m) => m.role === 'tool').map((m) => String(m.content));
 const systemTextOf = (messages: Array<{ role: string; content: unknown }> | undefined): string =>
   (messages ?? []).filter((m) => m.role === 'system').map((m) => String(m.content)).join('\n\n');
+const postgresUrl = process.env.AGENTOS_TEST_POSTGRES_URL;
+
+async function persistInSelectedPersonalityFamily(db: StorageAdapter) {
+  const seeded = { agentId: 'fixture', trait: 'extraversion', delta: 0.1, reasoning: 'fixture', baselineValue: 0.5, mutatedValue: 0.6 };
+  await new PersonalityMutationStore(db, { tablePrefix: '' }).record(seeded);
+  await new PersonalityMutationStore(db, { tablePrefix: 'agentos_' }).record(seeded);
+
+  booted = await boot({
+    storageAdapter: db,
+    emergentConfig: { selfImprovement: {
+      enabled: true,
+      personality: { ...DEFAULT_SELF_IMPROVEMENT_CONFIG.personality, tablePrefix: 'agentos_' },
+    } },
+  });
+  provider.replies.push(toolCall('adapt_personality', { trait: 'openness', delta: 0.1, reasoning: 'Fixture.' }));
+  await send(booted, { userId: 'ana', sessionId: 'personality-prefix' });
+  expect(toolMessages(provider.seenMessages[1])[0]).toContain('"newValue"');
+  expect(await db.all("SELECT trait FROM agentos_personality_mutations WHERE trait = 'openness'")).toEqual([{ trait: 'openness' }]);
+  expect(await db.all("SELECT trait FROM personality_mutations WHERE trait = 'openness'")).toEqual([]);
+}
 
 let booted: AgentOS | undefined;
 afterEach(async () => {
@@ -90,6 +114,37 @@ afterEach(async () => {
 });
 
 describe('the self-modification tools on the full runtime', () => {
+  it('persists personality adjustments into the selected family on SQLite', async () => {
+    const db = await resolveStorageAdapter({ filePath: ':memory:', priority: ['better-sqlite3'] });
+    try {
+      await persistInSelectedPersonalityFamily(db);
+    } finally {
+      await booted?.shutdown();
+      booted = undefined;
+      await db.close();
+    }
+  });
+
+  it.skipIf(!postgresUrl)('persists personality adjustments into the selected family on Postgres', async () => {
+    const segment = `agentos_adapt_${randomUUID().replaceAll('-', '')}`;
+    const db = createPostgresAdapter({ connectionString: postgresUrl!, segment });
+    const admin = createPostgresAdapter({ connectionString: postgresUrl! });
+    await db.open();
+    try {
+      await persistInSelectedPersonalityFamily(db);
+    } finally {
+      await booted?.shutdown();
+      booted = undefined;
+      await db.close();
+      await admin.open();
+      try {
+        await admin.exec(`DROP SCHEMA IF EXISTS "${segment}" CASCADE`);
+      } finally {
+        await admin.close();
+      }
+    }
+  });
+
   it("refuse on a placeholder user's turn with the learning flag on", async () => {
     vi.spyOn(console, 'log').mockImplementation(() => undefined);
     booted = await boot({ learning: true });

@@ -27,6 +27,7 @@ Three providers ship in [`src/io/channels/telephony/providers/`](https://github.
 12. [Callback identity and persistence](#callback-identity-and-persistence)
 13. [Host manager binding](#host-manager-binding)
 14. [Speech XML compatibility](#speech-xml-compatibility)
+15. [Testing calls](#testing-calls)
 
 ---
 
@@ -148,9 +149,21 @@ const notifyXml = twilioNotifyTwiml('Your order has shipped.');
 
 `plivoStreamXml(streamUrl)` and `plivoNotifyXml(text, voice?)` build the same two answers for Plivo.
 
-A Telnyx call goes through Telnyx's Call Control API, which posts the call's events (`call.initiated`, `call.answered`, `call.hangup` and the others) to the webhook URL and takes [commands](https://developers.telnyx.com/docs/voice/programmable-voice/voice-api-fundamentals) that control the call. With a provider constructed with `protocol: 'carrier'`, AgentOS sets up an outbound call when it is answered. The dial request carries the media stream URL, so a conversation call's stream starts without a command. When the `call.answered` webhook first moves a notify call to `answered` (through `processWebhook`, or `processWebhookDurable` once the event commits), `CallManager` calls the provider's `onCallAnswered`, which speaks the message passed to `initiateCall` with Telnyx's [`speak`](https://developers.telnyx.com/api-reference/call-commands/speak-text) command: voice `tts.voice` (`female` when unset), language `en-US`, and a `command_id` named after the call, so Telnyx ignores the command if it is sent again for that call. A retried webhook sends nothing more. The manager does not wait for the command: a refused one is written to the console. The `speak` also carries a `client_state` tag, which Telnyx sends back on the call's later webhooks. When the command's `call.speak.ended` webhook arrives with that tag and `status: completed`, the provider reports a `notify-message-spoken` event and the manager hangs the call up as `hangupCall` does: the call ends `hangup-bot`, the provider sends Telnyx's [`hangup`](https://developers.telnyx.com/api-reference/call-commands/hangup-call) command, and `call:ended` follows. `processWebhook` does not wait for the hangup and writes a failed one to the console. `processWebhookDurable` commits the end in a store transaction of its own after the event's and resolves once the carrier has been asked, rejecting when the end does not commit; a hangup Telnyx refuses after the end has committed is written to the console, and nothing asks again; it does not record the event as processed, so a `call.speak.ended` redelivered because the hangup did not commit hangs the call up. Two deliveries of one `call.speak.ended` handled at once both find the call open; the hangup whose commit ends the call asks Telnyx, and the other, finding the call ended in the store, sends nothing. Once the call has ended, a retried `call.speak.ended` hangs nothing up again, and a message cut short (`call_hangup`, `cancelled_amd`) or the end of a `speak` the host sent hangs nothing up. Telnyx reports the end of a `speak` without its `command_id`, so the tag the end is matched by is the call's `client_state`: a host that sends its own `speak`, or sets the call's `client_state`, on a carrier-profile notify call before the message has ended can have the call hung up early or not at all. An inbound call is answered by `manager.answerInboundCall(callId)` once the host has admitted it ([Inbound calls](#inbound-calls)): the provider sends Telnyx's [`answer`](https://developers.telnyx.com/api-reference/call-commands/answer-call) command with a `command_id` named after the call and, when `streaming.enabled` is set, the media stream URL, the PCMU stream and the bidirectional PCMU settings the dial request carries, so the stream starts with the answer and no [`streaming_start`](https://developers.telnyx.com/api-reference/call-commands/streaming-start) is needed. The `call.answered` webhook that follows moves the call to `listening`.
+A Telnyx call goes through Telnyx's Call Control API, which posts the call's events (`call.initiated`, `call.answered`, `call.hangup` and the others) to the webhook URL and takes [commands](https://developers.telnyx.com/docs/voice/programmable-voice/voice-api-fundamentals) that control the call. With a provider constructed with `protocol: 'carrier'`, AgentOS sets up an outbound call when it is answered. The dial request carries the media stream URL, so a conversation call's stream starts without a command. When the `call.answered` webhook first moves a notify call to `answered` (through `processWebhook`, or `processWebhookDurable` once the event commits), `CallManager` calls the provider's `onCallAnswered`, which speaks the message passed to `initiateCall` with Telnyx's [`speak`](https://developers.telnyx.com/api-reference/call-commands/speak-text) command: voice `tts.voice` (`female` when unset), language `en-US`, and a `command_id` named after the call, so Telnyx ignores the command if it is sent again for that call. A retried webhook sends nothing more. The manager does not wait for the command: a refused one is written to the console. The `speak` also carries a `client_state` tag, which Telnyx sends back on the call's later webhooks. When the command's `call.speak.ended` webhook arrives with that tag and `status: completed`, the provider reports a `notify-message-spoken` event. The manager ends the call as `hangup-bot` and sends Telnyx's [`hangup`](https://developers.telnyx.com/api-reference/call-commands/hangup-call) command. A message cut short (`call_hangup`, `cancelled_amd`) or the end of a `speak` the host sent does not initiate a hangup. See [durable callbacks](#callback-identity-and-persistence) for how redelivery retries the command. Telnyx reports the end of a `speak` without its `command_id`, so the tag the end is matched by is the call's `client_state`: a host that sends its own `speak`, or sets the call's `client_state`, on a carrier-profile notify call before the message has ended can have the call hung up early or not at all. An inbound call admitted from its `call.initiated` webhook is answered by the manager, and one the host registered itself by `manager.answerInboundCall(callId)` ([Inbound calls](#inbound-calls)): the provider sends Telnyx's [`answer`](https://developers.telnyx.com/api-reference/call-commands/answer-call) command with a `command_id` named after the call and, when `streaming.enabled` is set, the media stream URL, the PCMU stream and the bidirectional PCMU settings the dial request carries, so the stream starts with the answer and no [`streaming_start`](https://developers.telnyx.com/api-reference/call-commands/streaming-start) is needed. The `call.answered` webhook that follows moves the call to `listening`.
 
 In the legacy profile AgentOS sends no command when a Telnyx call connects. For a conversation, the host starts the media stream after `call.answered` with `streaming_start`. For a notify call, it speaks the message with `TelnyxVoiceProvider.playTts({ providerCallId, text, voice })`, which sends the `speak` command (voice `female` unless one is given, language `en-US`) and does not hang up. `telnyxStreamXml(streamUrl)` returns `<Response><Stream url="…" /></Response>`, and there is no Telnyx notify helper.
+
+### Prompts on a live call
+
+`provider.playTts({ providerCallId, text, voice?, language?, continuationUrl? })` speaks a prompt into a live call with the carrier's own speech, in `language` (BCP-47; the carrier's `en-US` when omitted), and rejects when the carrier refuses the request, in either profile:
+
+| Carrier | Request | After the prompt |
+|---|---|---|
+| Twilio | updates the call with `<Say language="…">` TwiML | The TwiML replaces the call's running TwiML, a `<Connect><Stream>` included. A `<Redirect>` to `continuationUrl` continues the call; without one, a conversation call the provider dialled continues at its answer URL, which starts its stream again, and any other call (an inbound call included: pass the route's answer URL) ends when the TwiML runs out. The answered status Twilio sends with that request changes nothing on a call already answered |
+| Telnyx | the `speak` command with `language` | the call goes on |
+| Plivo | the Speak API with `language` | the call goes on |
+
+On a call whose media stream carries the conversation, speak through the voice session instead, so the prompt streams like any other reply.
 
 ---
 
@@ -175,7 +188,7 @@ All three providers sign their webhook payloads:
 | Telnyx | Ed25519 over the timestamp and the raw body; a timestamp more than 300 seconds old is rejected | `telnyx-signature-ed25519`, `telnyx-timestamp` |
 | Plivo | HMAC-SHA256 (V3) over the URL, its query, the sorted form params and the nonce | `x-plivo-signature-v3` or `x-plivo-signature-ma-v3`, `x-plivo-signature-v3-nonce` |
 
-`CallManager.processWebhook()` verifies before parsing: it calls the provider's `verifyWebhook()` before it parses any event, and drops a webhook that fails. A Telnyx provider without `publicKey` refuses every webhook, in the legacy and carrier profiles alike. For local development without a key, construct it with `allowUnverifiedWebhooks: true`: it then accepts every webhook unverified, so anyone who can reach the webhook URL can post call events to `CallManager`, and it logs one warning, to the `logger` it is given or else through `createLogger` from `@framers/agentos/logging`; when that write fails, the warning goes to the console instead. Whether it accepts webhooks unverified is decided when it is constructed: setting the flag, or removing `publicKey`, on its config object afterwards does not open the webhook. With `publicKey` set, the key is checked whatever the flag says. `webhookToleranceSec` (300 by default, 0 turns it off) sets the timestamp window. Use `processWebhookDurable` and a persisted admitted call for restart-safe processing ([Callback identity and persistence](#callback-identity-and-persistence)). Authentication, call admission and callback retention remain host responsibilities.
+`CallManager.processWebhook()` verifies the signature before applying any event. Telnyx's legacy and carrier profiles require `publicKey` by default. For local development, `allowUnverifiedWebhooks: true` permits other events without a key and writes a warning through the supplied `logger` or the library logger, with the console as a fallback. The provider fixes that opt-in at construction. A `call.gather.ended` webhook always requires a valid signature. With `publicKey` set, signature verification applies to every webhook. `webhookToleranceSec` defaults to 300 seconds. Set it to zero to disable the timestamp window. Use `processWebhookDurable` and a persisted admitted call for restart-safe processing ([Callback identity and persistence](#callback-identity-and-persistence)). The host configures authentication, call admission and callback retention.
 
 ### Provider console settings
 
@@ -191,52 +204,100 @@ With `webhookBaseUrl` set to `https://your-domain.com`:
 
 ## Inbound calls
 
-`processWebhook()` applies events only to calls the manager knows; an event for an unknown call is logged and dropped. For an inbound call, the host's answer route registers the call first:
+A call to one of the host's numbers arrives as a webhook: Twilio's voice request (`Direction=inbound`, `CallStatus=ringing`), Telnyx's `call.initiated` (`direction: incoming`) and Plivo's answer request (`Direction=inbound`). Each provider parses it to a `call-incoming` event with the caller's and the called numbers in E.164 (Plivo writes numbers without the `+`; the provider adds it). `CallManager` decides the caller under the inbound policy only after the webhook's signature has been verified; a request that fails verification changes nothing. The host route makes one call and returns what the decision says:
 
 ```typescript
-const record = manager.handleInboundCall({
-  providerCallId: 'CA123',          // the provider's call id from the webhook
-  provider: 'twilio',
-  fromNumber: '+15550001111',
-  toNumber: '+15551234567',
-});
-// null: the inbound policy refused the caller
+// Twilio or Plivo answer route (carrier profile, durable store)
+const { accepted, inbound } = await manager.processWebhookDurable('twilio', webhookContext, store);
+if (!accepted) return reply.status(403).send();
+if (inbound?.answerXml) return reply.type('text/xml').send(inbound.answerXml);
+return reply.status(200).send();
+
+// In process, without a store
+const pending = manager.processWebhook('plivo', webhookContext).inbound;
+const decision = pending && await pending;
 ```
 
-`inboundPolicy` decides: `'disabled'` (the default) refuses every call, `'allowlist'` accepts the numbers in `allowedNumbers`, and `'pairing'` and `'open'` accept every number. An accepted call starts in the `ringing` state in `conversation` mode and emits `call:ringing`.
+| Carrier | Admitted caller | Refused caller |
+|---|---|---|
+| Twilio | `answerXml`: `<Connect><Stream>` to the media stream URL (the stream token as a custom parameter in the carrier profile) | `answerXml`: `<Reject/>` |
+| Plivo | `answerXml`: a bidirectional `<Stream>` (PCMU at 8 kHz in the carrier profile) | `answerXml`: `<Hangup reason="rejected"/>` |
+| Telnyx (carrier profile) | the [`answer`](https://developers.telnyx.com/api-reference/call-commands/answer-call) command, sent before the decision resolves, with the stream settings when `streaming.enabled` is set | the [`reject`](https://developers.telnyx.com/api-reference/call-commands/reject-a-call) command with `cause: CALL_REJECTED` (SIP 603) |
 
-A Twilio or Plivo call is answered by the XML the answer route returns. A Telnyx call is answered by a command: with a provider constructed with `protocol: 'carrier'`, the route answers the admitted call after registering it (and, for `processWebhookDurable`, persisting it):
+Without `streaming.enabled` an admitted Twilio or Plivo call gets no `answerXml`, and the route returns its own document. A legacy-profile Telnyx provider sends neither command: its host answers or rejects the call.
+
+An admitted caller gets a record in the `ringing` state, `conversation` mode, `direction: 'inbound'`, with `admission` saying why it was admitted, and the manager emits `call:ringing`. A Twilio or Plivo call is answered by the document the route returns, so when the decision carries `answerXml` the call moves on to `answered` and `listening` (`answeredAt` set, `maxDurationSeconds` counted from it); a Telnyx call moves on with its `call.answered` webhook. Twilio's request to the answer URL again after a prompt's `<Redirect>` (`CallStatus=in-progress`) gets the same decision, so the route returns the stream document again and the stream resumes. With a store the record is committed before the carrier is answered. A redelivered webhook, or one that arrives while the first is still being decided, finds that call and answers it again (Telnyx ignores the repeated `answer`, which carries the same `command_id`); it never creates a second record. When the Telnyx command fails, `processWebhookDurable` rejects (and `processWebhook`'s `inbound` promise rejects), so the route answers with an error and Telnyx delivers the webhook again.
+
+### The policy
+
+| `inboundPolicy` | Admits | Refuses |
+|---|---|---|
+| `disabled` (the default) | nobody | every caller (`disabled`) |
+| `allowlist` | a number in `allowedNumbers` (`allowed`) | any other caller (`not-allowed`) |
+| `pairing` | a number in the pairing store (`paired`); with `pairingCode` set, any other phone number, only to pair (`pairing-required`) | without `pairingCode`, unpaired callers (`not-allowed`) |
+| `open` | every caller (`open`) | nobody |
+
+Numbers are compared in E.164 after `normalizePhoneNumber`: spaces, dots, dashes and parentheses are dropped, `00` reads as `+`, and a number written without a country code (`(555) 000-0001`) takes `defaultCallingCode`, its trunk prefix 0 dropped (kept for Italy, San Marino and Vatican City); with code `1`, eleven digits starting with 1 already hold it. An inbound webhook redelivered after its call ended gets no stream document. A caller whose number is not a phone number (`anonymous`, `client:name`) is refused by `allowlist` and `pairing`. Two limits apply on top of an admitting policy, per manager: `inboundRateLimit` (`{ calls, windowSeconds }` per caller number) refuses a caller past it as `rate-limited`, and `maxConcurrentInboundCalls` refuses new callers as `busy` while that many inbound calls are live or being admitted. An admission whose call could not be stored does not count against the caller's rate. A refused call's later events (Telnyx's `call.hangup` after the reject) are acknowledged and change nothing, and an event that arrives while its call is still being admitted applies once the admission settles. Decisions are made offline, and the manager logs a refusal by its reason word alone: no number, code or caller audio reaches a log line.
+
+### Pairing
+
+Under `pairing`, an unpaired caller with `pairingCode` configured is admitted with `pairing: 'required'`. The host's call flow gathers the code (keys or speech) and passes it to `completePairing`:
 
 ```typescript
-if (record) {
-  await manager.persistCall(record.callId, store);                    // for processWebhookDurable
-  await manager.processWebhookDurable('telnyx', webhookContext, store);
-  await manager.answerInboundCall(record.callId);                     // Telnyx `answer`, with the media stream when streaming is enabled
-}
+const paired = await manager.completePairing(decision.callId!, gatheredDigits);
+// true: the number is in the pairing store, the call's admission is `paired`, and later calls are admitted as `paired`
 ```
 
-`answerInboundCall` waits for the command and rejects when Telnyx refuses it, or when the manager holds no inbound call with that id. A call that is no longer ringing is not answered again. On Twilio and Plivo, and with a legacy-profile Telnyx provider, it sends nothing: the legacy host answers with `answer` and starts the stream with `streaming_start` itself.
+The manager keeps only the code's SHA-256 digest (its retained configuration leaves the code out) and compares entered codes against it in constant time, after trimming surrounding spaces. After `maxPairingAttempts` wrong codes (3 by default) on one call, every further code on that call is refused; a stored call counts them in its store, so another manager or a restart continues the count. A stored call is marked paired only by a committed write: a failed write leaves it waiting to pair, and a retry pairs again. Paired numbers live in `pairingStore`: an `InMemoryPairingStore` by default, or a `SqlPairingStore` on the host's SQLite or PostgreSQL adapter from `@framers/sql-storage-adapter` after running `pairingStoreDdl(prefix)` once:
+
+```typescript
+import { SqlPairingStore, pairingStoreDdl } from '@framers/agentos/io/channels/telephony';
+
+await db.exec(pairingStoreDdl('telephony'));
+const manager = new CallManager({ ...config, inboundPolicy: 'pairing', pairingCode: process.env.PAIRING_CODE, pairingStore: new SqlPairingStore(db, 'telephony') });
+```
+
+### LiveKit SIP callers
+
+A LiveKit SIP caller reaches the room already admitted by LiveKit's inbound trunk and dispatch rule. `admitSipParticipant(participant, policy, paired)` applies the same policy on top, reading the caller's number from the participant's `sip.phoneNumber` attribute; a participant of another kind is refused. The host removes a refused participant from the room.
+
+```typescript
+import { admitSipParticipant } from '@framers/agentos/io/channels/telephony';
+
+const decision = admitSipParticipant(participant, { policy: 'allowlist', allowedNumbers: ['+15550000001'] }, new Set());
+```
+
+### Hosts that register calls themselves
+
+`handleInboundCall()` registers a call from a request the host parsed itself, for a route that does not pass the webhook to the manager first. It applies `disabled` and `allowlist` (numbers compared in E.164); `pairing` and `open` admit every caller there. It returns the call the manager already holds for that carrier call id instead of creating a second one. A webhook for a call registered this way is answered by the host: the decision says `admitted` and carries no answer. A Telnyx call registered this way is answered with `manager.answerInboundCall(callId)` once the host has admitted (and, for `processWebhookDurable`, persisted) it: the provider sends Telnyx's `answer` with a `command_id` named after the call and, when `streaming.enabled` is set, the media stream URL, the PCMU stream and the bidirectional PCMU settings the dial request carries. `answerInboundCall` waits for the command and rejects when Telnyx refuses it, or when the manager holds no inbound call with that id. A call that is no longer ringing is not answered again. On Twilio and Plivo, and with a legacy-profile Telnyx provider, it sends nothing.
 
 ---
 
 ## DTMF Handling
 
-Key presses reach `CallManager` as `call-dtmf` webhook events (Twilio `<Gather>`, Telnyx call events, Plivo `<GetDigits>`) and come out as `call:dtmf`:
+Use `call:dtmf` for an individual key delivered by webhook. The event's `digit` is one of the sixteen RFC 4733 keys. Use `call:gather` for the completed input collected by a carrier. Its `CallGatherResult` payload has `input: 'dtmf' | 'speech' | 'none'` and carries the applicable `digits`, `speech`, `confidence` or `status` fields.
 
 ```typescript
+import type { CallGatherResult } from '@framers/agentos/io/channels/telephony';
+
 manager.on((event) => {
-  if (event.type === 'call:dtmf') {
-    const { digit, durationMs } = event.data as { digit: string; durationMs?: number };
-    console.log(`Caller pressed: ${digit}`);
-  }
+  if (event.type !== 'call:gather') return;
+  const result = event.data as CallGatherResult;
+  // Use the result to choose the next step of the call.
 });
 ```
 
-A DTMF event does not change call state. All three carrier-profile parsers emit stream DTMF. Legacy parsers retain their earlier behavior: the Twilio parser reports key presses in both profiles, and the Telnyx and Plivo parsers report them only when constructed with `{ protocol: 'carrier' }`. On a media stream, [`TelephonyStreamTransport`](https://github.com/framerslab/agentos/blob/master/src/io/channels/telephony/TelephonyStreamTransport.ts) also emits `dtmf` for each key press its parser reports, with `durationMs` when the message carries a duration. Choose either the authenticated stream or verified webhook path for each IVR action so a physical key press is not handled twice across delivery channels. A duration absent from the carrier message remains absent, and the Telnyx and Plivo webhooks carry no duration.
+- Twilio reads `Digits` or `SpeechResult` with optional `Confidence` from the [Gather action](https://www.twilio.com/docs/voice/twiml/gather). To receive an empty gather, set `actionOnEmptyResult="true"` and include `gather=1` on the action URL.
+- Plivo reads `InputType`, `Digits`, `Speech` and optional `SpeechConfidenceScore` from the [GetInput action](https://www.plivo.com/docs/voice/xml/input). GetDigits actions provide `Digits`. An input action with empty input fields, or with `gather=1` on its URL, can report an empty result.
+- Telnyx reads `digits` and `status` from [`call.gather.ended`](https://developers.telnyx.com/api-reference/callbacks/call-gather-ended). The result carries the carrier's status unchanged and reports `input: 'none'` when there are no valid keys. The carrier sends individual keys as `call.dtmf.received`.
+
+Twilio and Plivo also emit `call:dtmf` when the gather contains exactly one key. When a callback carries both input events, the manager applies both before calling the input handlers. A handler that ends the call can still receive the gather result for that callback. A complete multi-key entry is available on `call:gather`. These input events leave the call lifecycle in its current state. The call record's `inputs` counts gathers that collected keys or speech. Gather content is delivered to the handler and stays out of the call record and diagnostic logs.
+
+On a media stream, `TelephonyStreamTransport` emits `dtmf` for each key its parser reports. The event carries the key, its RFC 4733 `code`, `source: 'stream'` and the duration in milliseconds when the carrier supplies it. Twilio supports stream keys in both profiles. Telnyx and Plivo support them in the carrier profile. Choose one input path per IVR action.
 
 ```typescript
-transport.on('dtmf', ({ digit, durationMs }) => {
-  // a key press during a Twilio media stream
+transport.on('dtmf', ({ digit, code, source, durationMs }) => {
+  // Use the media-stream key to route the call.
 });
 ```
 
@@ -287,6 +348,8 @@ flowchart TD
 4. `MediaStreamParser.formatOutgoing()` wraps it in the provider envelope (e.g., Twilio JSON).
 5. The formatted payload is sent over the WebSocket.
 
+Carrier streams can supply playback to a voice call profile. Each sequenced chunk is followed by a carrier checkpoint. The call advances when the carrier echoes that checkpoint. See [Carrier protocol profile](#carrier-protocol-profile).
+
 ---
 
 ## CallManager configuration
@@ -298,13 +361,17 @@ flowchart TD
 | `provider` | `{ provider: 'twilio' \| 'telnyx' \| 'plivo' \| 'mock', config }` | The default provider's name and, in `config.fromNumber`, the default caller number |
 | `webhookBaseUrl` | `string` | Base of the webhook, status and media stream URLs (`http://localhost:3000` when unset) |
 | `defaultMode` | `'conversation' \| 'notify'` | Mode of a call that names none (`'conversation'` when unset) |
-| `inboundPolicy` | `'disabled' \| 'allowlist' \| 'pairing' \| 'open'` | `handleInboundCall()` (see [Inbound calls](#inbound-calls)) |
+| `inboundPolicy` | `'disabled' \| 'allowlist' \| 'pairing' \| 'open'` | Inbound calls from webhooks and `handleInboundCall()` (see [Inbound calls](#inbound-calls)); `disabled` when unset |
 | `allowedNumbers` | `string[]` | The `'allowlist'` policy |
+| `pairingCode`, `pairingStore`, `maxPairingAttempts` | `string`, `IPairingStore`, `number` | The `'pairing'` policy (see [Pairing](#pairing)) |
+| `defaultCallingCode` | `string` | The country calling code for numbers written without one |
+| `inboundRateLimit`, `maxConcurrentInboundCalls` | `{ calls, windowSeconds }`, `number` | Limits on admitted inbound calls, per manager |
 | `streaming.enabled`, `streaming.wsPath` | `boolean`, `string` | With `streaming.enabled` true, each call is passed a media stream URL: `webhookBaseUrl` with `http` replaced by `ws`, plus `wsPath` (`/voice/media-stream` by default). `wsPath` alone passes none. In the legacy profile no provider sends it; a Telnyx provider constructed with `protocol: 'carrier'` sends it as `stream_url` when dialing and when `answerInboundCall` answers an inbound call |
+| `maxDurationSeconds` | `number` | The longest a call may last, counted from its answer (`answeredAt` on the record). A call still up at the limit ends in the `timeout` state, emits `call:ended` and its carrier is asked to hang up; a stored call read by another manager keeps the time it has left. Unset, calls have no limit |
 | `eventHandling` | `'legacy' \| 'carrier'` | `'carrier'` makes `processWebhook()` and `processNormalizedEvent()` apply each event through the carrier transitions in process, with no restart durability (see [Callback identity and persistence](#callback-identity-and-persistence)); omitted or `'legacy'` keeps the original handling. `processWebhookDurable()` uses the carrier transitions whatever this field says |
 | `tts.voice` | `string` | The voice a carrier-profile Telnyx provider speaks a notify call's message with; Twilio and Plivo do not send it |
 
-`tts.provider`, `tts.speed`, `tts.options`, `stt` and `maxDurationSeconds` are part of the type and are not read.
+`tts.provider`, `tts.speed`, `tts.options` and `stt` are part of the type and are not read.
 
 ---
 
@@ -338,19 +405,33 @@ Carrier output accepts raw or WAV-wrapped PCM16 mono at 8, 16, 24 or 48 kHz. Chu
 
 The stream adapters are direct-carrier transports. The hosted web-call and room transports have their own authority and generation contracts. A successful fixture does not certify live carrier latency, phone audio quality or SIP behavior. Verify those against the deployment's selected carriers before advertising phone support.
 
+Call profiles use carrier mode with `TelephonyStreamTransport`. A direct call profile waits for the authorized start through `readyForPlayback()` before entering listening. A refused start reports a transport failure before closing the session. The call profile supplies a sequence on every output chunk. `waitForPlayback(generation, sequence, signal)` returns the source sample count and rate after the matching checkpoint. The transport also accepts generation-bearing sends without a sequence and completes those sends on their carrier checkpoints. The transport retains the latest 2,048 sequenced receipts in the current generation and clears them on an interruption or generation change. `clearPlayback(generation)` discards unplayed audio and writes the carrier clear, ignoring late calls for older generations. `waitForPlayout(signal)` waits for admitted audio, including chunks sent during the wait. A successful clear drains discarded audio from the wait while the discarded sends reject. A failed clear rejects the playout wait. Legacy mode refuses call-profile admission with a carrier-mode error.
+
 ---
 
 ## Callback identity and persistence
 
-Provider `protocol: 'carrier'` enables stable callback ids and advertises `webhookIdentity: 'stable-v1'`. A lifecycle fact is identified by provider, account, call and event kind. Repeatable DTMF needs an occurrence id: a provider event id or signed sequence/timestamp, or a distinct `event_key` in each Gather/GetDigits callback URL. If the provider gives no such field, generate that callback occurrence key on the host before issuing the gather operation. Reuse it for retries of that operation and rotate it for the next operation. A missing occurrence id is an error. Retry signature nonces and callback receipt times are not event identities. Choose one DTMF delivery channel for each action.
+Provider `protocol: 'carrier'` enables stable callback ids and advertises `webhookIdentity: 'stable-v1'`. A lifecycle fact is identified by provider, account, call and event kind. Repeatable key and gather events also require an occurrence id. Twilio and Plivo use a signed sequence or timestamp, or a distinct `event_key` in each gather action URL. Give each gather operation its own callback key and reuse it for retries. Telnyx gather completion uses the event id or timestamp from its signed body. A missing occurrence id is an error. The durable manager commits each gather occurrence once with the call record before notifying handlers.
 
-Use `CallManager.persistCall` to persist admitted call identity before acknowledging callbacks. Use `processWebhookDurable` with an `ITelephonyCallStore` for restart-safe callbacks. It verifies the provider request first and commits call state, aliases and processed event ids together. The PostgreSQL adapter exports `telephonyCallStoreDdl` for the host migration and uses provider-partition locks. Give each carrier account a separate configured storage namespace. The memory adapter is only for a single process and tests. `InMemoryTelephonyCallStore`, `SqlTelephonyCallStore` and `telephonyCallStoreDdl` are imported from `@framers/agentos/io/channels/telephony/TelephonyCallStore`.
+Use `CallManager.persistCall` to persist admitted call identity before acknowledging callbacks. Use `processWebhookDurable` with an `ITelephonyCallStore` for restart-safe callbacks. It verifies the provider request first and commits call state, aliases and processed event ids together. Run `telephonyCallStoreDdl` on the account's SQLite or PostgreSQL adapter. SQLite takes its write lock before reading call state and retries once if another connection holds that lock before the callback begins. PostgreSQL locks the provider's anchor row. Give each carrier account a separate configured storage namespace. The memory adapter is only for a single process and tests. `InMemoryTelephonyCallStore`, `SqlTelephonyCallStore` and `telephonyCallStoreDdl` are imported from `@framers/agentos/io/channels/telephony/TelephonyCallStore`.
+
+`SqlTelephonyCallStore` warns once per instance when it uses the generic `telephony` prefix. Pass the same account prefix to the store and to `telephonyCallStoreDdl`.
 
 A callback arriving before admission is persisted throws `unknown carrier call`; return a retryable response and preserve the callback. Never acknowledge it as processed. A failed signature is refused without touching storage. After commit, a duplicate callback has no second state effect or terminal notification. Event handlers run after commit and are best-effort notifications. External delivery and billing must use durable records and idempotent delivery, not a handler's invocation count. The synchronous legacy API is still available; `eventHandling: 'carrier'` applies repaired in-process transitions but supplies no restart durability by itself.
 
-The manager's own changes to a call it has persisted, or read through `processWebhookDurable`, go to that call's store as well. `hangupCall` commits the `hangup-bot` end there before it asks the carrier to hang up, and emits `call:ended` after that request returns, so the completion callback the hangup causes, like any callback after the commit, changes neither the outcome nor the notifications, whichever manager processes it. The carrier is asked even when that commit fails, and the promise then rejects; a call the store already holds as ended, while the manager's record still reads it as live, keeps its stored outcome, and `hangupCall` still asks the carrier. A hangup request that fails is written to the console and is not retried; with a carrier-profile Telnyx or Plivo provider that includes one the carrier refuses. `speakText` keeps its synchronous transcript and `speaking` change, and commits them to the store behind the manager's earlier transactions; until one commits them, every later transaction for the call carries them, so a callback's refresh of the manager's record keeps them. When another manager has ended the call in the store meanwhile, the entries still commit to its transcript and the call keeps its stored outcome. A failed commit of speech is written to the console and left to the next transaction. One manager runs its store transactions one at a time, in the order they were requested. A transaction still in flight when the manager is disposed commits without refilling the disposed manager's records, and a hangup that is committing then still asks its carrier.
+The manager's own changes to a call it has persisted, or read through `processWebhookDurable`, go to that call's store as well. `hangupCall` commits the `hangup-bot` end and `pendingCarrierHangup: true` together before it asks the carrier to hang up. It emits `call:ended` once, after the first attempt finishes. The carrier is asked even when the initial end fails to commit, and the promise then rejects with the store error.
 
-Plivo's creation response identifies a request, not its call leg. Carrier mode returns `providerRequestId` and a `request:`-prefixed pending identity. A verified callback binds that request to its `CallUUID`. Until binding, speech is refused and hangup uses the Request cancellation endpoint. After binding, operations use the Call endpoint. A second call leg cannot silently replace the first. This profile supports one destination per creation request.
+A refused hangup or failed request rejects `hangupCall` and leaves the command pending. Twilio and carrier-profile Telnyx and Plivo report HTTP statuses outside 2xx as errors. Overlapping attempts on one manager share a request. If a leg binds while a request cancellation is in flight, the original `hangupCall` also waits for the bound leg's hangup and rejects if that command fails. Separate managers may each send the command while it is pending.
+
+A host timer retries a known call with `hangupCall(callId)`. After a restart, use `hangupCall(callId, store)` to load the pending command from the configured provider's partition. If the call belongs to another registered provider, pass its name as the third argument. The store-backed retry rejects for a missing record and returns without sending a request for a stored call whose hangup is no longer pending.
+
+A verified callback such as a redelivered `call.speak.ended` can retry the command on any manager using the same store. `processWebhookDurable` waits for the attempt and rejects when it fails, so the host can return a retryable response. Either carrier acceptance or a verified ending callback for the current call leg clears the pending flag. For durable callbacks this happens in the store transaction. A retry or acknowledgment preserves the `hangup-bot` outcome and emits no additional `call:ended` notification.
+
+`processWebhook` starts the same attempt without waiting and logs failures through the library logger. For calls held only in memory, the flag stays in memory until the carrier accepts the command or the manager shuts down.
+
+`speakText` keeps its synchronous transcript and `speaking` change, and commits them to the store behind the manager's earlier transactions; until one commits them, every later transaction for the call carries them, so a callback's refresh of the manager's record keeps them. When another manager has ended the call in the store meanwhile, the entries still commit to its transcript and the call keeps its stored outcome. A failed commit of speech is written to the console and left to the next transaction. One manager runs its store transactions one at a time, in the order they were requested. A transaction still in flight when the manager is disposed commits without refilling the disposed manager's records, and a hangup that is committing then still asks its carrier.
+
+Plivo's creation response identifies a request, not its call leg. Carrier mode returns `providerRequestId` and a `request:`-prefixed pending identity. A verified callback binds that request to its `CallUUID`. Until binding, speech is refused and hangup uses the Request cancellation endpoint. After binding, operations use the Call endpoint. If a retry targets a leg that binds during request cancellation, the manager waits for cancellation to settle before sending the leg's hangup. A second call leg cannot silently replace the first. This profile supports one destination per creation request.
 
 Retain terminal records and processed ids for the configured callback and accounting recovery horizon. The stores never evict them automatically. A call exceeding 10000 retained event ids fails explicitly instead of forgetting deduplication state. Store admission does not solve an ambiguous outbound dial response after a process crash; the host still needs carrier dispatch reconciliation before retrying such an external operation.
 
@@ -367,3 +448,40 @@ The handler's `speakText` retains its transcript/state semantics. Connect the re
 ## Speech XML compatibility
 
 Twilio `playTts` escapes text and voice values by default. `speechXml: 'legacy-raw'` preserves raw interpolation only for trusted compatibility integrations that intentionally supply their own markup. It must not receive untrusted text. No speech text or voice can introduce an XML element in the default mode.
+
+---
+
+## Testing calls
+
+`@framers/agentos/io/channels/telephony/testing` runs calls in a test without a carrier, a network or a real number:
+
+| Export | What it is |
+|---|---|
+| `createFakeCall(options?)` | A `CallManager` on the mock carrier with one call, admitted from an inbound webhook (or dialled with `direction: 'outbound'`) and answered, plus the carrier's media-stream socket for it |
+| `FakeCarrierSocket` | A media-stream WebSocket that speaks Twilio's, Telnyx's or Plivo's stream frames (`start` declaring PCMU at 8 kHz, `media`, `dtmf`, checkpoint echoes, `stop`) and records every frame written to it |
+| `MockVoiceProvider` | The mock carrier: outbound calls that ring and answer on timers, `receiveCall()` for an inbound call and its webhook, `pressKey()`, `completeGather()`, `transcribe()`, `callerHangup()` |
+
+A fake inbound call with key presses, on a carrier-mode transport:
+
+```typescript
+import { TelephonyStreamTransport, TwilioMediaStreamParser } from '@framers/agentos/io/channels/telephony';
+import { createFakeCall } from '@framers/agentos/io/channels/telephony/testing';
+
+const call = await createFakeCall({ carrier: 'twilio' });       // 'telnyx' and 'plivo' speak their own frames
+const transport = new TelephonyStreamTransport(call.socket, new TwilioMediaStreamParser({ protocol: 'carrier' }), {
+  protocol: 'carrier',
+  authorizeStart: (start) => start.callSid === call.providerCallId,
+});
+transport.on('dtmf', (event) => { /* event.digit, event.source === 'stream' */ });
+
+call.socket.start();
+await call.pressKeys('12');               // stream dtmf frames: the transport emits `dtmf`
+await call.pressKeys('34', 'webhook');    // one carrier key event each: the manager emits `call:dtmf`
+await call.pressKeys('56', 'gather');     // one gather result: the manager emits `call:gather`
+await transport.sendAudio(chunk);         // resolves when the socket echoes the checkpoint after the audio
+await call.hangup();                      // the stream stops and the manager ends the call as `hangup-user`
+```
+
+`call.events` lists the manager's events for the call in order, with transcript text and gathered speech left out. `call.socket.written` lists what the transport wrote (`media` with its PCMU byte count, `mark` with its name, `clear`). `echoMarks: false` keeps checkpoints unechoed, so a test can interrupt audio still waiting to play; a number echoes each one after that many milliseconds. `config` sets the manager's configuration over the harness's (`provider: mock`, `inboundPolicy: 'open'`), and `createFakeCall` rejects when the inbound policy refuses the fake caller.
+
+The fakes use only plainly fake identities (`+15550000001`, `+15550000002`, `CA00000000000000000000000000000000`). Tests pass fake numbers too, never a real one. The mock carrier's webhooks carry no signature and always verify, so it is never registered where real carriers post.

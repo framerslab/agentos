@@ -48,7 +48,7 @@ describe('editImage', () => {
     );
 
     const result = await editImage({
-      model: 'openai:gpt-image-1',
+      model: 'openai:gpt-image-2.6-sunburst',
       image: TINY_PNG,
       prompt: 'Add sunglasses to the cat.',
       apiKey: 'test-key',
@@ -59,7 +59,7 @@ describe('editImage', () => {
     expect(String(url)).toContain('/images/edits');
 
     expect(result.provider).toBe('openai');
-    expect(result.model).toBe('gpt-image-1');
+    expect(result.model).toBe('gpt-image-2.6-sunburst');
     expect(result.images).toHaveLength(1);
     expect(result.images[0]).toMatchObject({
       mimeType: 'image/png',
@@ -79,7 +79,7 @@ describe('editImage', () => {
     );
 
     const result = await editImage({
-      model: 'openai:gpt-image-1',
+      model: 'openai:gpt-image-2.6-sunburst',
       image: TINY_PNG,
       mask: TINY_MASK,
       prompt: 'Replace the sky with northern lights.',
@@ -155,7 +155,7 @@ describe('editImage', () => {
     // The editImage function should accept a data URL and convert it to a Buffer.
     const dataUrl = `data:image/png;base64,${TINY_PNG.toString('base64')}`;
     const result = await editImage({
-      model: 'openai:gpt-image-1',
+      model: 'openai:gpt-image-2.6-sunburst',
       image: dataUrl,
       prompt: 'Crop the borders.',
       apiKey: 'test-key',

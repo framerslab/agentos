@@ -1247,10 +1247,8 @@ describe('the Anthropic default models through the public API', () => {
     }
   });
 
-  it('generateText with no model and a required tool choice sends Claude Sonnet 5 the forced tool_choice, never auto', async () => {
-    // Claude Sonnet 5.5 refuses a forced tool_choice, and the provider would send it `auto`, under which the call can
-    // succeed with no tool run. A call that names no model and forces a tool goes to Claude Sonnet 5, which takes it.
-    route({ 'claude-sonnet-5': [textTurn('claude-sonnet-5', 'Checking.'), textTurn('claude-sonnet-5', 'Checking.')] });
+  it('uses instructed strict tools on Sonnet 5.5 for required and named choices', async () => {
+    route({ 'claude-sonnet-5-5': [textTurn('claude-sonnet-5-5', 'Checking.'), textTurn('claude-sonnet-5-5', 'Checking.')] });
     const { tools } = weatherTools();
 
     await generateText({ provider: 'anthropic', prompt: 'Weather in Paris?', tools, toolChoice: 'required', fallbackProviders: [] });
@@ -1263,10 +1261,26 @@ describe('the Anthropic default models through the public API', () => {
     });
 
     const [required, named] = postedBodies();
-    expect(required.model).toBe('claude-sonnet-5');
-    expect(required.tool_choice).toEqual({ type: 'any' });
-    expect(named.model).toBe('claude-sonnet-5');
-    expect(named.tool_choice).toEqual({ type: 'tool', name: 'get_weather' });
+    expect(required.model).toBe('claude-sonnet-5-5');
+    expect(required.tool_choice).toEqual({ type: 'auto' });
+    expect(JSON.stringify(required.system)).toContain('Call one of the available tools now.');
+    expect(required.tools).toEqual([expect.objectContaining({ name: 'get_weather', strict: true })]);
+    expect(named.model).toBe('claude-sonnet-5-5');
+    expect(named.tool_choice).toEqual({ type: 'auto' });
+    expect(JSON.stringify(named.system)).toContain('Call the get_weather tool now.');
+  });
+
+  it('translates a raw disabled thinking override on the Sonnet 5.5 default', async () => {
+    route({ 'claude-sonnet-5-5': [textTurn('claude-sonnet-5-5', 'Hello.')] });
+    await generateText({
+      provider: 'anthropic',
+      prompt: 'Say hello.',
+      customModelParams: { thinking: { type: 'disabled' }, output_config: { effort: 'max' } },
+      fallbackProviders: [],
+    });
+    const [body] = postedBodies();
+    expect(body.thinking).toEqual({ type: 'between_tools' });
+    expect(body.output_config).toEqual({ effort: 'high' });
   });
 
   it('sends a legacy thinking budget passed to the default as adaptive thinking, and leaves it alone on Claude Sonnet 4.6', async () => {

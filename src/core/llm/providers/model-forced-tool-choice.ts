@@ -85,8 +85,7 @@ export function toolChoiceForcesTool(choice: unknown): boolean {
 }
 
 /**
- * The Claude model a Sonnet-class call that forces a tool takes in place of
- * one that refuses a forced choice ({@link modelSupportsForcedToolChoice}).
+ * The older Sonnet model that accepts a vendor-enforced tool choice ({@link modelSupportsForcedToolChoice}).
  *
  * Claude Sonnet 5.5 answers `tool_choice` `any` or `tool` with a 400, and
  * AnthropicProvider sends such a choice to it as `auto`, under which the
@@ -96,5 +95,7 @@ export function toolChoiceForcesTool(choice: unknown): boolean {
  * call to `claude-sonnet-5`
  * (https://platform.claude.com/docs/en/models/sonnet-5-5/migration-guide#forced-tool-use,
  * read 2026-11-19).
+ *
+ * @deprecated Prefer Claude Sonnet 5.5 with an instructed strict tool.
  */
 export const ANTHROPIC_FORCED_TOOL_SONNET = 'claude-sonnet-5';

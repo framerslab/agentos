@@ -1,7 +1,7 @@
 {
   "name": "@framers/agentos",
   "version": "0.13.150",
-  "description": "AgentOS: open-source TypeScript framework for autonomous AI agents. Unified graph orchestration, cognitive memory, runtime tool forging, multi-tier guardrails, voice pipeline, and 11 LLM providers.",
+  "description": "AgentOS: open-source TypeScript AI agent framework. Agents with long-term cognitive memory, multi-agent orchestration, runtime tool forging, RAG, guardrails and voice, across 14 LLM providers through one API.",
   "homepage": "https://agentos.sh",
   "repository": {
     "type": "git",
@@ -315,6 +315,11 @@
       "default": "./dist/io/channels/telephony/index.js",
       "types": "./dist/io/channels/telephony/index.d.ts"
     },
+    "./io/channels/telephony/testing": {
+      "import": "./dist/io/channels/telephony/testing/index.js",
+      "default": "./dist/io/channels/telephony/testing/index.js",
+      "types": "./dist/io/channels/telephony/testing/index.d.ts"
+    },
     "./io/channels/meetings": {
       "import": "./dist/io/channels/meetings/index.js",
       "default": "./dist/io/channels/meetings/index.js",
@@ -380,10 +385,50 @@
       "default": "./dist/io/voice-pipeline/index.js",
       "types": "./dist/io/voice-pipeline/index.d.ts"
     },
+    "./io/voice": {
+      "types": "./dist/io/voice/index.d.ts",
+      "import": "./dist/io/voice/index.js",
+      "default": "./dist/io/voice/index.js"
+    },
+    "./io/ivr": {
+      "import": "./dist/io/ivr/index.js",
+      "default": "./dist/io/ivr/index.js",
+      "types": "./dist/io/ivr/index.d.ts"
+    },
+    "./io/voice/node": {
+      "types": "./dist/io/voice/node/index.d.ts",
+      "import": "./dist/io/voice/node/index.js",
+      "default": "./dist/io/voice/node/index.js"
+    },
+    "./io/voice-platform": {
+      "types": "./dist/io/voice-platform/index.d.ts",
+      "import": "./dist/io/voice-platform/index.js",
+      "default": "./dist/io/voice-platform/index.js"
+    },
+    "./io/voice-platform/adapters": {
+      "types": "./dist/io/voice-platform/adapters/index.d.ts",
+      "import": "./dist/io/voice-platform/adapters/index.js",
+      "default": "./dist/io/voice-platform/adapters/index.js"
+    },
+    "./io/voice-platform/contracts": {
+      "types": "./dist/io/voice-platform/contracts/index.d.ts",
+      "import": "./dist/io/voice-platform/contracts/index.js",
+      "default": "./dist/io/voice-platform/contracts/index.js"
+    },
     "./io/voice-pipeline/browser": {
       "import": "./dist/io/voice-pipeline/browser.js",
       "default": "./dist/io/voice-pipeline/browser.js",
       "types": "./dist/io/voice-pipeline/browser.d.ts"
+    },
+    "./io/voice-pipeline/livekit": {
+      "types": "./dist/io/voice-pipeline/livekit.d.ts",
+      "import": "./dist/io/voice-pipeline/livekit.js",
+      "default": "./dist/io/voice-pipeline/livekit.js"
+    },
+    "./io/voice-pipeline/loader": {
+      "import": "./dist/io/voice-pipeline/providerLoader.js",
+      "default": "./dist/io/voice-pipeline/providerLoader.js",
+      "types": "./dist/io/voice-pipeline/providerLoader.d.ts"
     },
     "./io/voice-pipeline/providers": {
       "import": "./dist/io/voice-pipeline/providers/index.js",
@@ -449,6 +494,16 @@
       "import": "./dist/safety/validation/index.js",
       "default": "./dist/safety/validation/index.js",
       "types": "./dist/safety/validation/index.d.ts"
+    },
+    "./safety/claims": {
+      "types": "./dist/safety/claims/index.d.ts",
+      "import": "./dist/safety/claims/index.js",
+      "default": "./dist/safety/claims/index.js"
+    },
+    "./safety/claims/tooling": {
+      "types": "./dist/safety/claims/tooling/index.d.ts",
+      "import": "./dist/safety/claims/tooling/index.js",
+      "default": "./dist/safety/claims/tooling/index.js"
     },
     "./safety/auth": {
       "import": "./dist/safety/auth/index.js",
@@ -641,21 +696,6 @@
       "import": "./dist/*.js",
       "default": "./dist/*.js",
       "types": "./dist/*.d.ts"
-    },
-    "./*/*": {
-      "import": "./dist/*/*.js",
-      "default": "./dist/*/*.js",
-      "types": "./dist/*/*.d.ts"
-    },
-    "./*/*/*": {
-      "import": "./dist/*/*/*.js",
-      "default": "./dist/*/*/*.js",
-      "types": "./dist/*/*/*.d.ts"
-    },
-    "./*/*/*/*": {
-      "import": "./dist/*/*/*/*.js",
-      "default": "./dist/*/*/*/*.js",
-      "types": "./dist/*/*/*/*.d.ts"
     }
   },
   "files": [
@@ -672,6 +712,7 @@
     "prepare": "test -d dist || npm run build",
     "build": "npm run clean && tsc -p tsconfig.build.json && tsc-alias -p tsconfig.build.json && node scripts/fix-esm-imports.mjs",
     "build:knowledge": "node scripts/build-knowledge-corpus.mjs",
+    "example": "node scripts/run-example.mjs",
     "verify:exports": "node --test scripts/package-exports.test.mjs scripts/meeting-package.test.mjs",
     "prepublishOnly": "npm run build:knowledge && npm run build && npm run verify:exports",
     "typecheck": "tsc --noEmit",
@@ -736,7 +777,14 @@
     "agent-memory",
     "ai-agent-memory",
     "tool-forging",
-    "longmemeval"
+    "longmemeval",
+    "typescript-ai-agent-framework",
+    "llm-agents",
+    "tool-calling",
+    "voice-agents",
+    "gemini",
+    "ollama",
+    "openrouter"
   ],
   "author": {
     "name": "Frame.dev",
@@ -748,7 +796,7 @@
     "node": ">=22"
   },
   "optionalDependencies": {
-    "@huggingface/transformers": "^3.8.1",
+    "@huggingface/transformers": "^4.4.0-next.1",
     "compromise": "^14.15.0"
   },
   "devDependencies": {
@@ -771,8 +819,9 @@
     "@types/node": "^22.20.1",
     "@types/ws": "^8.18.1",
     "@types/pg": "^8.20.0",
-    "@vitest/browser-playwright": "5.0.3",
-    "@vitest/coverage-v8": "5.0.3",
+    "@vitest/browser-playwright": "5.0.5",
+    "@vitest/coverage-v8": "5.0.5",
+    "@whiskeysockets/baileys": "~6.7.22",
     "better-sqlite3": "^13.0.3",
     "conventional-changelog-conventionalcommits": "^9.3.1",
     "eslint": "^10.12.0",
@@ -784,7 +833,7 @@
     "playwright": "1.63.0",
     "prettier": "^3.3.2",
     "quickjs-emscripten-core": "0.32.0",
-    "rimraf": "^6.1.3",
+    "rimraf": "^6.1.4",
     "semantic-release": "^25.0.9",
     "ts-morph": "^28.0.0",
     "ts-node": "^10.9.2",
@@ -794,7 +843,8 @@
     "typedoc": "^0.25.13",
     "typescript": "^5.4.5",
     "typescript-eslint": "^8.0.0",
-    "vitest": "^5.0.3"
+    "vite": "^7.3.7",
+    "vitest": "5.0.5"
   },
   "dependencies": {
     "@framers/sql-storage-adapter": "^0.9.9",
@@ -807,16 +857,16 @@
     "gray-matter": "^4.0.3",
     "lru-cache": "^11.1.0",
     "mammoth": "^1.12.0",
-    "minimatch": "^10.2.6",
+    "minimatch": "^11.0.10",
     "natural": "^6.12.0",
     "openredaction": "^1.1.2",
     "pg": "^8.20.0",
     "pino": "^10.4.0",
     "unpdf": "^1.4.0",
     "uuid": "^14.0.2",
-    "ws": "^8.18.0",
+    "ws": "^8.23.0",
     "yaml": "^2.8.1",
-    "zod": "^4.3.6",
+    "zod": "^4.6.6",
     "zod-to-json-schema": "^3.25.2"
   },
   "peerDependencies": {
@@ -882,7 +932,32 @@
       "sharp",
       "bcrypt",
       "tesseract.js"
-    ]
+    ],
+    "overrides": {
+      "@azure/identity": "4.14.1",
+      "@azure/msal-node@^7.0.0": "7.1.0",
+      "@huggingface/transformers@^3.0.0": "4.4.0-next.1",
+      "basic-ftp": "6.2.4",
+      "bcrypt@^5.0.0": "6.0.0",
+      "cross-spawn@^7.0.0": "7.1.1",
+      "fast-uri": "3.1.9",
+      "follow-redirects": "1.16.2",
+      "form-data@^2.0.0": "2.5.6",
+      "glob@^14.0.0": "14.0.6",
+      "handlebars": "4.7.10",
+      "ip-address": "10.7.4",
+      "minimatch@^11.0.0": "11.0.10",
+      "mongoose": "8.24.10",
+      "nodemailer": "10.1.4",
+      "qs@^6.0.0": "6.17.1",
+      "sharp": "0.35.5",
+      "tough-cookie@<4.1.3": "4.1.4",
+      "undici@^6.0.0": "6.29.1",
+      "undici@^7.0.0": "7.30.1",
+      "ws@<5.2.8": "5.2.8",
+      "ws@^7.0.0": "7.5.14",
+      "ws@^8.0.0": "8.23.0"
+    }
   },
   "sideEffects": false
 }

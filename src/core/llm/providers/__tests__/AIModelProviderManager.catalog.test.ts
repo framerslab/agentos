@@ -79,7 +79,7 @@ describe('AIModelProviderManager catalog with overlapping model ids', () => {
       {
         rules: [{ id: 'pro-api', conditions: {}, action: { providerId: 'gemini', modelId: SHARED_ID } }],
         defaultProviderId: 'gemini-cli',
-        defaultModelId: 'gemini-2.5-flash-lite',
+        defaultModelId: 'gemini-3.5-flash-lite',
       },
       manager,
     );
@@ -95,7 +95,7 @@ describe('AIModelProviderManager catalog with overlapping model ids', () => {
     const manager = await managerWith(['gemini-cli', 'gemini']);
     const router = new ModelRouter();
     await router.initialize(
-      { rules: [], defaultProviderId: 'gemini', defaultModelId: 'gemini-2.5-flash-lite' },
+      { rules: [], defaultProviderId: 'gemini', defaultModelId: 'gemini-3.5-flash-lite' },
       manager,
     );
 
@@ -111,7 +111,7 @@ describe('AIModelProviderManager catalog with overlapping model ids', () => {
       {
         rules: [{ id: 'pro-cli', conditions: {}, action: { providerId: 'gemini-cli', modelId: SHARED_ID } }],
         defaultProviderId: 'gemini',
-        defaultModelId: 'gemini-2.5-flash-lite',
+        defaultModelId: 'gemini-3.5-flash-lite',
       },
       manager,
     );

@@ -1,0 +1,64 @@
+/** Owns one local cross-encoder session. The parent sends at most one pass at a time. */
+import { LocalCrossEncoderSession } from './LocalCrossEncoderReranker.js';
+import type {
+  LocalRerankWorkerMessage,
+  LocalRerankWorkerOptions,
+  LocalRerankWorkerRequest,
+} from './localRerankWorkerClient.js';
+
+async function serve(): Promise<void> {
+  const send = process.send?.bind(process);
+  if (!send) return;
+  // An idle parent may exit without explicitly disposing the provider.
+  process.once('disconnect', () => process.exit());
+  const options = await new Promise<LocalRerankWorkerOptions>((resolve) => process.once('message', resolve));
+  const reply = (message: LocalRerankWorkerMessage): void => {
+    if (process.connected) send(message, (error) => {
+      if (error && process.connected) process.disconnect?.();
+    });
+  };
+  const model = new LocalCrossEncoderSession(options.config, options.cacheSettings);
+  const dispose = async (): Promise<void> => {
+    try {
+      await model.dispose();
+    } catch {
+      // This worker is closing even if the backend could not dispose its session.
+    } finally {
+      if (process.connected) process.disconnect?.();
+    }
+  };
+  try {
+    await model.initialize(options.modelId);
+  } catch {
+    reply({ kind: 'load_failed' });
+    await dispose();
+    return;
+  }
+
+  process.on('message', async (message: LocalRerankWorkerRequest | 'dispose') => {
+    if (message === 'dispose') {
+      await dispose();
+      return;
+    }
+    const { id, query, texts, topN } = message;
+    try {
+      const output = await model.rerank(
+        { query, documents: texts.map((content, index) => ({ id: String(index), content })) },
+        { providerId: 'local', modelId: options.modelId, topN },
+      );
+      reply({
+        kind: 'result',
+        id,
+        value: {
+          scores: output.results.map(({ id: index, relevanceScore }) => ({ index: Number(index), relevanceScore })),
+          diagnostics: output.diagnostics,
+        },
+      });
+    } catch {
+      reply({ kind: 'error', id });
+    }
+  });
+  reply({ kind: 'ready' });
+}
+
+void serve();

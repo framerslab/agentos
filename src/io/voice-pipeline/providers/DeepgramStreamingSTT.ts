@@ -41,6 +41,7 @@
 
 import { EventEmitter } from 'node:events';
 import WebSocket from 'ws';
+import { attachStreamingSocket, discardStreamingSocket, type StreamingSocketFactory } from './streamingSocket.js';
 import type { ApiKeyPool, ApiKeyPoolConfig } from '../../../core/providers/ApiKeyPool.js';
 import {
   createDeepgramKeyPool,
@@ -86,6 +87,8 @@ export type VoiceHealthProbe = (
  * Configuration for the {@link DeepgramStreamingSTT} provider.
  */
 export interface DeepgramStreamingSTTConfig {
+  /** Optional connecting socket factory. It supplies its own upgrade authentication. */
+  socketFactory?: StreamingSocketFactory;
   /** Deepgram API key, sent only in the upgrade Authorization header. */
   apiKey: string;
   /** Options for this provider's Deepgram key pool, or an existing pool to share. */
@@ -410,36 +413,33 @@ class DeepgramStreamingSTTSession extends EventEmitter implements StreamingSTTSe
         this.finish();
         socket?.terminate();
       };
-      let socket: WebSocket;
-      try {
-        socket = new WebSocket(url.toString(), { headers: { Authorization: `Token ${this.config.apiKey}` } });
+      attachStreamingSocket(url.href, this.config.socketFactory, () => new WebSocket(url.href,
+        { headers: { Authorization: `Token ${this.config.apiKey}` } }), (socket) => {
+        if (settled || this.closed) { discardStreamingSocket(socket); return; }
         this.ws = socket;
-      } catch (error) {
-        fail(error instanceof Error ? error : new Error('deepgram socket construction failed'));
-        return;
-      }
-      socket.on('unexpected-response', (_request, response) => {
-        readDeepgramUpgradeRefusal(response, 'deepgram stt ws rejected', fail);
-      });
-      socket.on('open', () => {
-        if (settled || this.closed) return;
-        settled = true;
-        clearTimeout(timer);
-        if ((this.config.usageIntervalMs ?? 0) > 0) {
-          this.usageTimer = setInterval(() => this.reportUsage(false), this.config.usageIntervalMs);
-        }
-        this.scheduleKeepAlive();
-        resolve();
-      });
-      socket.on('error', (error) => fail(error as Error));
-      socket.on('message', (data: Buffer | string) => {
-        this._handleMessage(typeof data === 'string' ? data : data.toString('utf-8'));
-      });
-      socket.on('close', () => {
-        if (!settled) fail(new Error('deepgram stt ws closed before the upgrade completed'));
-        this.ws = null;
-        this.finish();
-      });
+        socket.on('unexpected-response', (_request, response) => {
+          readDeepgramUpgradeRefusal(response, 'deepgram stt ws rejected', fail);
+        });
+        socket.on('open', () => {
+          if (settled || this.closed) return;
+          settled = true;
+          clearTimeout(timer);
+          if ((this.config.usageIntervalMs ?? 0) > 0) {
+            this.usageTimer = setInterval(() => this.reportUsage(false), this.config.usageIntervalMs);
+          }
+          this.scheduleKeepAlive();
+          resolve();
+        });
+        socket.on('error', (error) => fail(error as Error));
+        socket.on('message', (data: Buffer | string) => {
+          this._handleMessage(typeof data === 'string' ? data : data.toString('utf-8'));
+        });
+        socket.on('close', () => {
+          if (!settled) fail(new Error('deepgram stt ws closed before the upgrade completed'));
+          this.ws = null;
+          this.finish();
+        });
+      }, fail);
     });
     // An open followed by a close in the same turn leaves nothing to adopt.
     if (!this.isOpen) throw new Error('deepgram closed before adoption');

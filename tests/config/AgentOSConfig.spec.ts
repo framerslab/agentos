@@ -1,25 +1,12 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { createAgentOSConfig, createTestAgentOSConfig } from '../../src/core/config/AgentOSConfig';
 
 describe('AgentOSConfig factory helpers', () => {
-  const originalEnv = { ...process.env };
-  const createdPrismaClients: Array<{ $disconnect?: () => Promise<unknown> }> = [];
-
-  afterEach(async () => {
-    process.env = { ...originalEnv };
-
-    for (const prisma of createdPrismaClients.splice(0)) {
-      try {
-        await prisma.$disconnect?.();
-      } catch {
-        // best effort cleanup for config factory tests
-      }
-    }
-  });
+  afterEach(() => vi.unstubAllEnvs());
 
   it('passes runtime tools and externalTools through createAgentOSConfig()', async () => {
-    process.env.DATABASE_URL = 'file:./test.db';
+    vi.stubEnv('DATABASE_URL', 'file:./test.db');
 
     const tools = new Map([
       [
@@ -52,13 +39,14 @@ describe('AgentOSConfig factory helpers', () => {
       tools,
       externalTools,
     });
-    createdPrismaClients.push(config.prisma as any);
-
     expect(config.tools).toBe(tools);
     expect(config.externalTools).toBe(externalTools);
+    expect(process.env.DATABASE_URL).toBe('file:./test.db');
+    expect(config.prisma).toBeUndefined();
   });
 
   it('forwards runtime tools through createTestAgentOSConfig()', async () => {
+    vi.stubEnv('DATABASE_URL', undefined);
     const tools = [
       {
         name: 'open_profile',
@@ -74,9 +62,7 @@ describe('AgentOSConfig factory helpers', () => {
     ];
 
     const config = await createTestAgentOSConfig({ tools });
-    createdPrismaClients.push(config.prisma as any);
-
     expect(config.tools).toBe(tools);
-    expect(process.env.DATABASE_URL).toBe('file:./test.db');
+    expect(process.env.DATABASE_URL).toBeUndefined();
   });
 });

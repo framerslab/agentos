@@ -36,7 +36,15 @@ console.log(await assistant.usage()); // every call this agent made
 // { promptTokens, completionTokens, totalTokens, costUSD, calls }
 ```
 
-These totals live in process memory. To keep them across restarts, turn on the usage ledger, an append-only JSONL file:
+To keep usage events across restarts, pass a `SqlUsageLedger` over a SQLite or PostgreSQL adapter to `usageLedger: { ledger }`. Agent and session totals read their events from the agent's configured ledger. The database filters totals by session and persona before decoding the events. Each independent usage history has its own SQLite database or PostgreSQL schema. A per-call ledger override keeps that call in the selected ledger, and the call result includes its own usage.
+
+```typescript
+import { SqlUsageLedger, importUsageLedgerJsonl } from '@framers/agentos';
+const ledger = new SqlUsageLedger(adapter);
+await importUsageLedgerJsonl('./usage.jsonl', ledger);
+```
+
+The import reads the append-only source one line at a time and keeps the source file. The real path and physical line identify each entry. Repeating the import skips copied positions even if their lines have been edited. Identical events on different lines remain separate. A line that is not a usage event is skipped: it needs a string session and time, finite token counts and cost, and a string or no value in each text field (persona, provider, model, user, tenant, source). Reads from the SQL ledger skip a stored row the same way. Existing callers can still use the deprecated JSONL options.
 
 ```typescript
 const assistant = agent({
@@ -49,7 +57,7 @@ const assistant = agent({
 
 `generateText()` and `streamText()` take the same `usageLedger` option. Setting `AGENTOS_USAGE_LEDGER_PATH` makes every helper call write to that file without a code change. With `enabled: true`, `usage()` returns the ledger's totals instead of the in-memory tally: a session's total covers the events recorded under its session id, and the agent's total covers every event in the file. Set `enabled: true` whenever a ledger path is in effect, by option or by environment variable, so the in-memory tally and the ledger are not added together.
 
-[`getRecordedAgentOSUsage()`](https://github.com/framerslab/agentos/blob/master/src/api/runtime/usageLedger.ts) reads the same file outside an agent, and `readRecordedAgentOSUsageEvents()` returns the individual events, each with its provider, model, source and session id.
+Pass an explicit ledger to `getRecordedAgentOSUsage({ ledger })` to read its totals outside an agent, including totals for a ledger selected on an individual call. The reader also accepts a JSONL path. `readRecordedAgentOSUsageEvents()` returns the individual events, each with its provider, model, source and session id.
 
 ## Limit one call
 
@@ -292,11 +300,11 @@ const hard = await assistant.generate('Work through this proof.', { model: 'gpt-
 
 To choose per request in code, pass a `router`. `generateText()`, `streamText()` and `agent()` call its `selectModel()` at the start of a call with the task hint, required capabilities and `routerParams`, and use the provider and model it returns. A router that returns `null` or throws leaves the configured model in place. A structured session send the router moves to another provider or model is sent the structured-output format of the router's pick, as a fallback provider is ([Tool Calling Support](../features/LLM_PROVIDERS.md#tool-calling-support)). [`IModelRouter`](https://github.com/framerslab/agentos/blob/master/src/core/llm/routing/IModelRouter.ts) is the interface, and [`ModelRouter`](https://github.com/framerslab/agentos/blob/master/src/core/llm/routing/ModelRouter.ts) is a rule-based implementation.
 
-Two providers cost nothing per token: the [CLI providers](../getting-started/CLI_PROVIDERS.md) run on a Claude or Google subscription, and Ollama runs models on your own hardware.
+Ollama costs nothing per token: it runs models on your own hardware. The Gemini CLI provider runs on a Google account login. The Claude Code provider runs bare mode, which bills `ANTHROPIC_API_KEY`, an `apiKeyHelper`'s key or a cloud account, though it reports `costUSD: 0` ([CLI providers](../getting-started/CLI_PROVIDERS.md)). Because of that, `controls.maxCostUSD` counts its calls as zero. A `budget` has no price row for `claude-code-cli`, so it refuses those calls unless the host registers one with `registerModelPricing()` or sets `unpriced: 'allow'`, which counts them as zero. Cap a `claude-code-cli` run with `controls.maxTotalTokens`, a registered price, or the key's own spend limit in the Claude Console.
 
 ## Know what a fallback costs
 
-When a call fails with a retryable error, the fallback chain retries it on another provider. The chain AgentOS builds from the environment uses flagship models: `gpt-6.2-sol` on OpenAI, `openai/gpt-5.6-sol` on OpenRouter, `claude-sonnet-5-5` on Anthropic and `gemini-3.1-pro-preview` on Gemini ([Fallback Behavior](../features/LLM_PROVIDERS.md#fallback-behavior)). A primary on a small model can therefore fail over to a model that costs many times more per token. Set the chain yourself to keep fallbacks in the same price class, or pass an empty array to turn fallback off:
+When a call fails with a retryable error, the fallback chain retries it on another provider. The chain AgentOS builds from the environment uses flagship models on its first four legs: `gpt-6.2-sol` on OpenAI, `openai/gpt-6.2-sol` on OpenRouter, `claude-sonnet-5-5` on Anthropic and `gemini-3.1-pro-preview` on Gemini; Groq, Together, Mistral, xAI, Requesty and MiniMax, when their keys are set, follow on their default text models ([Fallback Behavior](../features/LLM_PROVIDERS.md#fallback-behavior)). Each hop caches its prompt as the call does, so a call that sets `cache: false` keeps its hops uncached too. A primary on a small model can therefore fail over to a model that costs many times more per token. Set the chain yourself to keep fallbacks in the same price class, or pass an empty array to turn fallback off:
 
 ```typescript
 const assistant = agent({
@@ -307,7 +315,7 @@ const assistant = agent({
 });
 ```
 
-An entry whose model id carries a provider prefix goes to that provider, and a structured call is sent that provider's format there: `{ provider: 'anthropic', model: 'openrouter:anthropic/claude-sonnet-4.5' }` is an OpenRouter call at OpenRouter's price ([Tool Calling Support](../features/LLM_PROVIDERS.md#tool-calling-support)).
+An entry whose model id carries a provider prefix goes to that provider, and a structured call is sent that provider's format there: `{ provider: 'anthropic', model: 'openrouter:anthropic/claude-sonnet-5.5' }` is an OpenRouter call at OpenRouter's price ([Tool Calling Support](../features/LLM_PROVIDERS.md#tool-calling-support)).
 
 ## Send fewer tokens
 

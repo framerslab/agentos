@@ -12,8 +12,8 @@ import path from 'node:path';
 import pino from 'pino';
 vi.mock('../../core/llm/providers/implementations/OpenAIProvider', async () => ({ OpenAIProvider: (await import('./helpers/stubProviders')).stubProviderClass('openai') }));
 vi.mock('../../core/llm/providers/implementations/AnthropicProvider', async () => ({ AnthropicProvider: (await import('./helpers/stubProviders')).stubProviderClass('anthropic') }));
-// Trace ids from a counter that `turn()` starts again for each agent: the block's Active Context lists the ids of the
-// traces in focus, so two agents fed the same statements send the same block only when their ids match.
+// Trace ids from a counter that `turn()` starts again for each agent, so two agents fed the same statements file the
+// same ids and their blocks can be compared line for line.
 const ids = vi.hoisted(() => ({ next: 0 }));
 vi.mock('../../cognition/memory/core/util/crossPlatformCrypto', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../cognition/memory/core/util/crossPlatformCrypto')>();
@@ -23,6 +23,7 @@ import { agent, type AgentOptions } from '../agent';
 import { reply, script, type ProviderScript } from './helpers/stubProviders';
 import { globalLLMProviderHealth } from '../../core/safety/LLMProviderHealthRegistry';
 import { resetLoggerFactory, setLogger } from '../../core/logging/loggerFactory';
+import { LocalCrossEncoderReranker } from '../../cognition/rag/reranking/providers/LocalCrossEncoderReranker.js';
 import { resetRecallLogOnce } from '../../cognition/memory/retrieval/recall/log';
 import type { ChatMessage } from '../../core/llm/providers/IProvider';
 
@@ -487,6 +488,15 @@ describe("agent({ runtime: 'gmi' }) memory.recall.rerank", () => {
     [{ rerank: { kind: 'llm', invoke: emptyRanking, model: 'm', timeoutMs: 2_147_483_648 } }, 'rerank.timeoutMs', 'invalid_value'],
     [{ rerank: { kind: 'local', model: 'cross-encoder/ms-marco-MiniLM-L6-v2', revision: '233902D25C440F23AF6F7D6E94D2946BAC0BEE0A' } }, 'rerank.revision', 'invalid_value'],
     [{ rerank: { kind: 'llm', invoke: emptyRanking, model: 'm', maxCandidates: 2.5 } }, 'rerank.maxCandidates', 'invalid_value'],
+    ...([
+      ['maxSequenceLength', 0],
+      ['batchSize', 1.5],
+      ['intraOpNumThreads', -1],
+      ['interOpNumThreads', 'two'],
+      ['dtype', 'invalid'],
+    ] as const).map(([field, value]): [Record<string, unknown>, string, string] => [{
+      rerank: { kind: 'local', model: 'fixture/options', revision: 'a'.repeat(40), [field]: value },
+    }, `rerank.${field}`, 'invalid_value']),
     [{ rerank: 'cohere' }, 'rerank', 'invalid_value'],
   ];
   it.each(refused)('rejects %j at construction, naming memory.recall.%s', (recall, field, reason) => {
@@ -522,6 +532,119 @@ describe("agent({ runtime: 'gmi' }) memory.recall.rerank", () => {
     expect(record.candidates.some((c) => typeof c.rerankScore === 'number')).toBe(true);
     expect(seen.join('\n')).toContain('XQ7Z');
     expect(out.block).toContain('XQ7Z');
+  });
+
+  it('changes reranking for an open session without discarding its memory or other recall settings', async () => {
+    const k = key();
+    const emb = key();
+    const s = script('openai', k, { replies: Array.from({ length: 5 }, () => reply.text('Noted.')) });
+    script('openai', emb, { replies: [] });
+    vi.stubEnv('OPENAI_API_KEY', emb);
+    const a = agent({
+      runtime: 'gmi',
+      name: 'Shed',
+      provider: 'openai',
+      model: 'stub-model',
+      apiKey: k,
+      fallbackProviders: [],
+      cognition: {
+        memory: { embedding: { provider: 'openai' }, recall: { retrieval: 'hybrid', budget: { totalTokens: 1200 } } },
+        mechanisms: false,
+      },
+    } as unknown as AgentOptions);
+    const invoke = vi.fn(async (system: string, user: string) =>
+      system.includes('relevance scorer')
+        ? JSON.stringify((user.match(/^\[\d+\]/gm) ?? []).map(() => 5))
+        : JSON.stringify([...user.matchAll(/^\[([^\]]+)\]/gm)].map((match) => match[1])),
+    );
+    try {
+      const session = a.session('s');
+      for (const statement of STATEMENTS) await session.send(statement);
+      session.clear();
+
+      const { applyRecallConfig } = a;
+      if (!applyRecallConfig) throw new Error('Expected the cognitive memory agent to expose applyRecallConfig()');
+      await applyRecallConfig({ rerank: { kind: 'llm', model: 'judge-model', invoke, maxCandidates: 1 } });
+      await expect(applyRecallConfig({
+        rerank: {
+          kind: 'local',
+          model: 'fixture/options',
+          revision: 'a'.repeat(40),
+          timeoutMs: 1500,
+          maxCandidates: 1,
+          maxQueuedPasses: 0,
+          maxSequenceLength: 128,
+          batchSize: 0,
+          intraOpNumThreads: 1,
+          interOpNumThreads: 1,
+          dtype: 'q8',
+        },
+      })).rejects.toMatchObject({ option: 'rerank.batchSize', reason: 'invalid_value' });
+
+      const ranked = await session.send('What is the bike shed code?');
+      expect(ranked).toMatchObject({
+        memoryRecall: { retrieval: 'hybrid', budget: { requested: 1200 }, reranker: { provider: 'llm', model: 'judge-model', candidates: 1 } },
+      });
+      expect(invoke).toHaveBeenCalled();
+      expect(memoryBlockOf(s, 3)).toContain('XQ7Z');
+
+      invoke.mockClear();
+      await applyRecallConfig({ rerank: 'none' });
+      session.clear();
+      const unranked = await session.send('What is the bike shed code?');
+      expect(unranked).toMatchObject({
+        memoryRecall: { retrieval: 'hybrid', budget: { requested: 1200 }, reranker: { provider: 'none', reason: 'none_configured' } },
+      });
+      expect(invoke).not.toHaveBeenCalled();
+      expect(memoryBlockOf(s, 4)).toContain('XQ7Z');
+    } finally {
+      await a.close();
+    }
+  });
+
+  it.each(['close', 'replace'] as const)('settles a recall update during a stalled model load on %s', async (operation) => {
+    const k = key();
+    const emb = key();
+    script('openai', k, { replies: [] });
+    script('openai', emb, { replies: [] });
+    vi.stubEnv('OPENAI_API_KEY', emb);
+    const a = agent({
+      runtime: 'gmi',
+      name: 'Shed',
+      provider: 'openai',
+      model: 'stub-model',
+      apiKey: k,
+      fallbackProviders: [],
+      cognition: { memory: { embedding: { provider: 'openai' } }, mechanisms: false },
+    } as unknown as AgentOptions);
+    const { applyRecallConfig } = a;
+    if (!applyRecallConfig) throw new Error('Expected the cognitive memory agent to expose applyRecallConfig()');
+
+    let releaseLoad!: () => void;
+    const stalled = new Promise<void>((resolve) => { releaseLoad = resolve; });
+    vi.spyOn(LocalCrossEncoderReranker.prototype, 'isAvailable').mockResolvedValue(true);
+    const initialize = vi.spyOn(LocalCrossEncoderReranker.prototype, 'initialize').mockReturnValue(stalled);
+    const model = 'fixture/stalled';
+    const updated = vi.fn();
+    const update = applyRecallConfig({ rerank: { kind: 'local', model, revision: 'a'.repeat(40) } }).then(updated);
+    void update.catch(() => undefined);
+    let stopped: Promise<void> | undefined;
+    try {
+      await vi.waitFor(() => expect(initialize).toHaveBeenCalledWith(model));
+      expect(updated).not.toHaveBeenCalled();
+      const stop = operation === 'close' ? a.close() : applyRecallConfig({ rerank: 'none' });
+      const finished = vi.fn();
+      stopped = stop.then(finished);
+      void stopped.catch(() => undefined);
+      await vi.waitFor(() => {
+        expect(finished, 'shutdown or replacement must finish while the model is loading').toHaveBeenCalled();
+        expect(updated, 'the abandoned recall update must settle').toHaveBeenCalled();
+      }, { timeout: 1000 });
+    } finally {
+      releaseLoad();
+      await Promise.allSettled([update, stopped]);
+      if (operation !== 'close' || !stopped) await a.close();
+    }
   });
 
   // The largest timeoutMs the setting takes is a delay a timer keeps: a judge that answers 30 ms into each call of the

@@ -34,7 +34,20 @@ export interface MemoryRecallItem {
 export interface MemoryRecallBlock {
   kind: 'memory_recall';
   note: typeof MEMORY_RECALL_NOTE;
+  catalog?: Array<{ id: string; summary: string }>;
   items: Omit<MemoryRecallItem, 'id'>[];
+}
+
+type WikiCatalogEntry = NonNullable<MemoryRecallBlock['catalog']>[number];
+const recallCatalogs = new WeakMap<object, WikiCatalogEntry[]>();
+
+/** Associates the managed wiki's catalog with the recall it accompanies. */
+export function shareRecallCatalog(recall: object, catalog: WikiCatalogEntry[]): void {
+  if (catalog.length > 0) recallCatalogs.set(recall, catalog);
+}
+
+export function recallCatalogOf(recall: object | null | undefined): WikiCatalogEntry[] {
+  return recall ? recallCatalogs.get(recall) ?? [] : [];
 }
 
 const ESCAPES: Record<string, string> = {
@@ -67,10 +80,16 @@ function renderItem({ speaker, page, when, text }: MemoryRecallItem): RenderedRe
  *
  * @param items - The recalled entries, in the order they are shown.
  */
-export function renderMemoryRecallBlock(items: readonly MemoryRecallItem[]): string {
+export function renderMemoryRecallBlock(
+  items: readonly MemoryRecallItem[],
+  catalog: readonly WikiCatalogEntry[] = [],
+): string {
   const block: MemoryRecallBlock = {
     kind: 'memory_recall',
     note: MEMORY_RECALL_NOTE,
+    ...(catalog.length > 0 ? {
+      catalog: catalog.map(({ id, summary }) => ({ id, summary: summary.replace(/\s+/g, MEMORY_DATA_MARK) })),
+    } : {}),
     items: items.map(renderItem),
   };
   return `<${MEMORY_RECALL_TAG}>${safeJson(block)}</${MEMORY_RECALL_TAG}>`;
@@ -115,8 +134,12 @@ export function shownMemoryRecallItems(items: readonly MemoryRecallItem[], messa
     if (whole) intactBlocks += text.split(whole).length - 1;
     for (const [, json] of text.matchAll(/<memory_recall>([\s\S]*?)<\/memory_recall>/g)) {
       try {
-        const block = parseJsonWithDistinctKeys(json) as { items?: unknown } | null;
+        const block = parseJsonWithDistinctKeys(json) as { items?: unknown; catalog?: unknown } | null;
         if (!Array.isArray(block?.items)) continue;
+        if (whole && Array.isArray(block.catalog)) {
+          const withoutCatalog = { ...block, catalog: undefined };
+          if (`<${MEMORY_RECALL_TAG}>${safeJson(withoutCatalog)}</${MEMORY_RECALL_TAG}>` === whole) intactBlocks += 1;
+        }
         for (const item of block.items) {
           if (!isRenderedItem(item)) continue;
           const key = itemKey(item);

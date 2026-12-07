@@ -26,7 +26,7 @@ import { assertModerationContext } from '../../safety/guardrails/ModerationConte
 import { namedGuard, withModerationPosture } from '../../safety/guardrails/requiredGuardrails.js';
 import { pickModerationOutcome, writeVerdictLine } from '../../safety/guardrails/contentModeration.js';
 import { guardrailLog } from '../../safety/guardrails/log.js';
-import { GuardrailStopError } from '../errors.js';
+import { AgentOptionUnsupportedError, GuardrailStopError } from '../errors.js';
 import type { FallbackSignal, GenerateTextOptions, GenerateTextResult, MessageContent, MessageContentPart, TokenUsage, ToolCallRecord } from '../generateText.js';
 import type { StreamFinishReason, StreamPart, StreamTextResult } from '../streamText.js';
 
@@ -307,6 +307,22 @@ class GuardRun implements TextGuardRun {
     });
   }
 
+  /** Whether a guard of the run judges the output stage. */
+  get judgesOutput(): boolean {
+    return this.outputGuards.length > 0;
+  }
+
+  /** Whether a guard of the run judges tool calls. */
+  get judgesToolCalls(): boolean {
+    return this.toolGuards.length > 0;
+  }
+
+  /** The stop of a reply a guard rewrote where the rewrite cannot be delivered: the reply is withheld whole. */
+  refuseRewrite(usage?: TokenUsage): GuardrailStopError {
+    this.report.result = 'stopped';
+    return new GuardrailStopError({ code: 'GUARDRAIL_BLOCKED', stage: 'output', report: this.report, ...(usage ? { usage } : {}) });
+  }
+
   /** The input stage: once per call, before the first provider request. */
   async judgeInput(turn: UserTurn | undefined): Promise<{ kind: 'pass'; text?: string } | { kind: 'replaced'; text: string } | { kind: 'stopped'; error: GuardrailStopError }> {
     if (!turn || this.inputGuards.length === 0) {
@@ -567,6 +583,141 @@ export async function judgeTurnInput(guards: NonNullable<GenerateTextOptions['gu
   const run = new GuardRun(guards);
   const judged = await run.judgeInput({ text: textOf(input), images: imagesOf(input) });
   return { ...judged, report: run.report };
+}
+
+/** What the output stage decided for one piece of text a GMI turn is about to deliver and keep. */
+export type TurnReplyJudgement =
+  /** `text`: the text as a guard rewrote or replaced it; unset when it goes as the model wrote it. */
+  | { kind: 'pass'; text?: string }
+  | { kind: 'stopped'; error: GuardrailStopError };
+
+/**
+ * The guards of one turn of the GMI runtime: every guard set that applies to it (the agent's own, from its extension
+ * packs, then the call's `guards`), each a run of its own, judged in that order at every stage.
+ */
+export interface TurnGuards {
+  /** The report the turn's result carries: the last set's (the call's own `guards` when it gave any, else the agent's). */
+  readonly report: TextGuardrailReport;
+  /** Whether a set enforces an output stage: the turn then holds each step's text until the guards have judged it. */
+  readonly holdsOutput: boolean;
+  /** Whether a set judges the output stage, enforced or in a dry run. */
+  readonly judgesOutput: boolean;
+  /** Whether a set judges tool calls. */
+  readonly judgesToolCalls: boolean;
+  /** The input stage over the turn's own user message, once, before any model call. */
+  judgeInput(input: MessageContent): Promise<TurnInputJudgement>;
+  /** The tool-call stage over one call, before any hook. Null lets the call run. */
+  judgeToolCall(call: { name: string; args: unknown; step: number; index: number; registered: boolean }): Promise<ToolCallRefusal | null>;
+  /**
+   * The output stage over one piece of text the model wrote (a step's text, or its refusal message). `rewritable`
+   * false means the text cannot be delivered rewritten (a schema answer, a refusal message): a guard's rewrite then
+   * stops the turn. `usage` is what the turn had spent, which a stop's error carries.
+   */
+  judgeReply(text: string, rewritable: boolean, usage?: TokenUsage): Promise<TurnReplyJudgement>;
+}
+
+/** The stages a `guards` option can name. */
+const GUARD_STAGES: ReadonlySet<unknown> = new Set(['input', 'toolCalls', 'output']);
+
+/**
+ * @internal Throws unless the GMI runtime can enforce `guards` as given: `stages`, when set, must be a list of at
+ * least one known stage, and `output: 'stream'` is refused when the output stage runs, since that runtime holds each
+ * step's text until its guards have judged it.
+ *
+ * @throws {Error} For a `stages` that names no stage or an unknown one.
+ * @throws {AgentOptionUnsupportedError} For `output: 'stream'` with the output stage on.
+ */
+export function assertTurnGuards(guards: unknown): void {
+  if (guards === undefined) return;
+  const given = (typeof guards === 'object' && guards !== null ? guards : {}) as { stages?: unknown; output?: unknown };
+  const stages = given.stages;
+  if (stages !== undefined) {
+    // A spread reads a sparse array's holes as undefined, which every() alone would skip.
+    if (!Array.isArray(stages) || stages.length === 0 || ![...stages].every((stage) => GUARD_STAGES.has(stage))) {
+      throw new Error("gmi(): the per-call option 'guards' needs stages to be unset or a list of 'input', 'toolCalls' and 'output'.");
+    }
+  }
+  const judgesOutput = stages === undefined || (stages as unknown[]).includes('output');
+  if (given.output === 'stream' && judgesOutput) {
+    const howTo = "leave guards.output unset: the GMI path holds each step's text until its output guards have judged it. streamText() and agent() on its default runtime deliver text before the final verdict.";
+    throw new AgentOptionUnsupportedError({
+      message: `gmi(): the per-call option 'guards' with output: 'stream' is not available on the GMI path; ${howTo}`,
+      option: 'guards.output',
+      runtime: 'gmi',
+      supportedOn: ['legacy'],
+      howTo,
+    });
+  }
+}
+
+/**
+ * The guards of one GMI turn, from the guard sets that apply to it, in order. Each set is one run, as
+ * `generateText()` makes one for its `guards`: the same dispatchers judge each stage.
+ *
+ * @param sets - At least one guard set: the agent's, then the call's own when it gave one.
+ * @throws The error `generateText()` gives for a `mode` or `services` it cannot take.
+ */
+export function beginTurnGuards(sets: ReadonlyArray<NonNullable<GenerateTextOptions['guards']>>): TurnGuards {
+  const runs = sets.map((set) => new GuardRun(set as TextGuardrailOptions));
+  const last = runs[runs.length - 1];
+  // The strongest change any set made to any of the turn's replies: a later step a set only rewrote never makes the
+  // report forget an earlier step another set replaced.
+  let outputChange: 'sanitized' | 'replaced' | undefined;
+  return {
+    report: last.report,
+    holdsOutput: runs.some((run) => run.mode === 'enforce' && run.judgesOutput),
+    judgesOutput: runs.some((run) => run.judgesOutput),
+    judgesToolCalls: runs.some((run) => run.judgesToolCalls),
+    async judgeInput(input) {
+      const images = imagesOf(input);
+      let text = textOf(input);
+      let rewritten: string | undefined;
+      for (const run of runs) {
+        const judged = await run.judgeInput({ text, images });
+        // A set that stops or replaces the turn ends it: the sets after it judge nothing, and the report is its own.
+        if (judged.kind !== 'pass') return { ...judged, report: run.report };
+        if (judged.text !== undefined) {
+          text = judged.text;
+          rewritten = judged.text;
+        }
+      }
+      // The report the result carries says what the sets together did with the turn's text.
+      inputDecisions.set(last.report, rewritten !== undefined ? 'sanitized' : 'passed');
+      if (rewritten !== undefined && last.report.result === 'passed') last.report.result = 'sanitized';
+      return { kind: 'pass', ...(rewritten !== undefined ? { text: rewritten } : {}), report: last.report };
+    },
+    async judgeToolCall(call) {
+      for (const run of runs) {
+        const refusal = await run.judgeToolCall(call);
+        if (refusal) return refusal;
+      }
+      return null;
+    },
+    async judgeReply(text, rewritable, usage) {
+      let current = text;
+      // What the sets did to the reply: a replacement outranks a rewrite, so the report never calls a reply another
+      // set replaced merely sanitized.
+      let changed: 'sanitized' | 'replaced' | undefined;
+      for (const run of runs) {
+        if (!run.judgesOutput) continue;
+        const judged = await run.judgeReply(current);
+        // A dry run reports and changes nothing.
+        if (run.mode === 'dryRun') continue;
+        if (judged.end.kind === 'stopped') return { kind: 'stopped', error: run.stop('output', judged.end.decided, usage) };
+        if (judged.end.kind === 'failed') throw judged.end.error;
+        if (judged.end.kind === 'replaced' || judged.end.kind === 'sanitized') {
+          if (!rewritable) return { kind: 'stopped', error: run.refuseRewrite(usage) };
+          current = judged.text;
+          if (changed !== 'replaced') changed = judged.end.kind;
+        }
+      }
+      if (changed === 'replaced' || (changed === 'sanitized' && outputChange === undefined)) outputChange = changed;
+      if (outputChange && (last.report.result === 'passed' || (outputChange === 'replaced' && last.report.result === 'sanitized'))) {
+        last.report.result = outputChange;
+      }
+      return { kind: 'pass', ...(changed ? { text: current } : {}) };
+    },
+  };
 }
 
 /** generateText() with `guards`: the input stage, the call itself with the run handle in place of the option, the output stage. */

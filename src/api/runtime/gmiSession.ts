@@ -27,6 +27,7 @@ import {
 import { addModelUsage, extractTextFromContent, type GenerateTextOptions, type GenerateTextResult, type MessageContent, type TokenUsage } from '../generateText.js';
 import { normalizeStreamFinishReason, type StreamTextResult } from '../streamText.js';
 import { ObjectGenerationError } from '../generateObject.js';
+import { GuardrailStopError } from '../errors.js';
 import { lowerZodToJsonSchema } from '../../orchestration/compiler/SchemaLowering.js';
 import { buildSchemaInstructionText, dropNullsForOptionalFields, parseJsonWithDistinctKeys } from './structuredReply.js';
 import { validateAgentReply, validationRepairPrompt } from './agentResponseValidation.js';
@@ -35,7 +36,7 @@ import type { SessionHistoryBuffer, SessionTurnWriter } from '../sessionHistory.
 import type { SessionTranscriptMessage } from '../sessionTranscript.js';
 import type { AgentMemoryProvider, AgentOptions, MemoryHookContext } from '../agent.js';
 import { recallForTurn } from './memoryProviderHooks.js';
-import { memoryItemsOf, renderMemoryRecallBlock, shownMemoryRecallItems, type MemoryRecallItem } from './memoryDataBlock.js';
+import { memoryItemsOf, recallCatalogOf, renderMemoryRecallBlock, shownMemoryRecallItems, type MemoryRecallItem } from './memoryDataBlock.js';
 import type { AgentOSUsageLedgerOptions } from './usageLedger.js';
 import type { LateAttemptUsage } from './completionGateway.js';
 import { costOfUsageUSD, type SpendBudget } from './spendBudget.js';
@@ -45,7 +46,8 @@ import { GmiTurnFolder, streamFromGmiTurn } from './gmiResults.js';
 import { stepToTranscript, transcriptToConversation } from './gmiTranscript.js';
 import { observeWithoutWaiting } from './memoryObserveFailures.js';
 import { emptyMemoryWriteRecord, memoryWriteRecordOf, type MemoryShownItem, type MemoryWriteEntry, type MemoryWriteRecord } from './memoryWriteRecord.js';
-import { contentWithTurnText, judgeTurnInput } from './textGuardrails.js';
+import { beginTurnGuards, contentWithTurnText, type TurnGuards } from './textGuardrails.js';
+import type { IGuardrailService } from '../../safety/guardrails/IGuardrailService.js';
 import { hostApplicationNote } from './applicationNote.js';
 import type { SoulTurnMemory } from '../../cognition/substrate/soulTurnMemory.js';
 
@@ -184,11 +186,17 @@ export interface GmiTurnOptions {
    */
   launchFrame?: AgencyLaunchFrame;
   /**
-   * Guards whose input stage judges the turn's input once the turn holds the session's lock, before its GMI is built
-   * or any model call is made; `stages` must be `['input']` (the caller checks it, {@link judgeTurnInput} again). A
-   * stop rejects the turn with the `GuardrailStopError` and nothing is sent, kept or filed; a replacement is the
-   * turn's reply, with no model call and no history; a rewritten text is what the model, the history, the memory
-   * provider's recall and `observe` get. The report goes on the result as `guardReport`.
+   * The call's own guards, run after the agent's ({@link GmiSessionDeps.guardServices}), each set a run of its own.
+   * - Input: judged once the turn holds the session's lock, before its GMI is built or any model call is made. A stop
+   *   rejects the turn with the `GuardrailStopError` and nothing is sent, kept or filed; a replacement is the turn's
+   *   reply, with no model call and no history; a rewritten text is what the model, the history, the memory
+   *   provider's recall and `observe` get.
+   * - Tool calls: each call is judged before any hook; a refused call is not run and the model is told so.
+   * - Output: each step's text is judged when the step ends, before the turn commits: a stop rejects the turn and
+   *   nothing of it is kept or filed; a rewritten text is what the caller, the history and memory get. With an
+   *   enforced output stage the step's text is held until then.
+   *
+   * The caller has checked the option with `assertTurnGuards`. The report goes on the result as `guardReport`.
    */
   guards?: GenerateTextOptions['guards'];
   /**
@@ -242,6 +250,8 @@ export interface GmiTurnContext {
   withholdUserId?: boolean;
   /** The turn's stop ({@link GmiTurnOptions.abortSignal}): every tool call of the turn carries it. */
   abortSignal?: AbortSignal;
+  /** The tool-call stage of the turn's guards: asked about each call before any hook; a refusal is the call's result. */
+  judgeToolCall?: TurnGuards['judgeToolCall'];
 }
 
 /** The GMI that serves one turn. */
@@ -262,6 +272,12 @@ export interface GmiForTurn {
 export interface GmiSessionDeps {
   sessionId: string;
   opts: AgentOptions;
+  /**
+   * The agent's own guards (the guardrails its extension packs registered), resolved before the turn's input stage:
+   * they judge every turn at each stage they implement, before the call's own `guards`. A load that fails rejects the
+   * turn, so no turn runs without the agent's guards. Unset or empty: the agent has none.
+   */
+  guardServices?(): Promise<readonly IGuardrailService[]>;
   /** The GMI that serves the next turn: the session's own, or one made for the turn when the session keeps no history. */
   gmiFor(): Promise<GmiForTurn>;
   /** The user the GMI runs the turn as: tools and the user context see it, and it scopes cognitive memory unless `memoryScope` names another. */
@@ -560,6 +576,8 @@ export async function* runGmiTurn(
   const validation = turn.validation;
   let repairsLeft = validation?.maxRetries ?? 0;
   let validationFailure: { error: unknown } | undefined;
+  // True once an output guard stopped the turn: nothing of the turn is kept.
+  let guardStopped = false;
   // The input as the turn sends it: the caller's, or the text an input guard rewrote it to.
   let input = given;
   let userMessage: SessionTranscriptMessage = { role: 'user', content: input };
@@ -592,12 +610,22 @@ export async function* runGmiTurn(
     const epochAtStart = deps.history?.epoch();
     const priorMessages = deps.history?.messages() ?? [];
 
-    if (turn.guards) {
+    // The turn's guards: the agent's own, from its extension packs, then the call's. Each set is a run of its own.
+    let guards: TurnGuards | undefined;
+    if (deps.guardServices || turn.guards) {
       // A turn stopped while it waited for the lock ends here: its input reaches no guard.
+      turn.abortSignal?.throwIfAborted();
+      const agentServices = deps.guardServices ? await untilStopped(deps.guardServices(), turn.abortSignal) : [];
+      const sets: Array<NonNullable<GenerateTextOptions['guards']>> = [];
+      if (agentServices.length > 0) sets.push({ services: [...agentServices], context: { userId: deps.userId, sessionId: deps.sessionId } });
+      if (turn.guards) sets.push(turn.guards);
+      if (sets.length > 0) guards = beginTurnGuards(sets);
+    }
+    if (guards) {
       turn.abortSignal?.throwIfAborted();
       // The input stage, before the GMI is built and before any model call. A stop of the turn meanwhile ends it there,
       // so a guard that never answers holds neither the session's lock nor its close().
-      const judged = await untilStopped(judgeTurnInput(turn.guards, input), turn.abortSignal);
+      const judged = await untilStopped(guards.judgeInput(input), turn.abortSignal);
       folder.guarded(judged.report);
       // A stop while the guards judged (the caller's signal, a session's close()) ends the turn before anything else.
       turn.abortSignal?.throwIfAborted();
@@ -634,7 +662,8 @@ export async function* runGmiTurn(
       }), turn.abortSignal);
     }
     const items = memoryItemsOf(recalled);
-    const memoryContext = items.length > 0 ? renderMemoryRecallBlock(items) : undefined;
+    const catalog = recallCatalogOf(recalled);
+    const memoryContext = items.length > 0 || catalog.length > 0 ? renderMemoryRecallBlock(items, catalog) : undefined;
     // A fallback hop replaces the failed hop's items. Each finished step keeps the items its serving hop was sent.
     let providerShownInStep: MemoryRecallItem[] = [];
     const providerShownInTurn = new Set<MemoryRecallItem>();
@@ -659,6 +688,7 @@ export async function* runGmiTurn(
       providerUserId: deps.providerUserId,
       ...(deps.withholdUserId ? { withholdUserId: true } : {}),
       abortSignal: turn.abortSignal,
+      ...(guards?.judgesToolCalls ? { judgeToolCall: guards.judgeToolCall } : {}),
       // The bill a provider reports for a call this turn stopped (close() during
       // the call) arrives after the turn has ended: it is metered, counted and
       // charged to the turn's budget as a failed attempt's, as a billed failure
@@ -696,7 +726,13 @@ export async function* runGmiTurn(
       content: input as GMITurnInput['content'],
       metadata: {
         onTurnCommitted: () => folder.markCommitted(),
-        onTurnReply: validation ? (canRepair) => {
+        onTurnReply: validation || guards?.judgesOutput ? (canRepair) => {
+          // With no validation, the reply is accepted as the session keeps the last step's text: an output guard's
+          // rewrite of it (or the host hook's replacement the guards judged) is what the GMI's own history and memory get.
+          if (!validation) {
+            const last = folder.steps.at(-1);
+            return { kind: 'accepted', text: last ? folder.stepText(last) : '' };
+          }
           try {
             const invalid = validation.check(folder);
             if (!invalid) return { kind: 'accepted', text: folder.replyText() };
@@ -732,6 +768,9 @@ export async function* runGmiTurn(
     };
 
     let stepCalls: ToolCallRequest[] = [];
+    // With an enforced output stage, a step's text deltas wait here until the step's text has been judged.
+    const holdText = guards?.holdsOutput === true;
+    let heldText: GMIOutputChunk[] = [];
     // The GMI's output, the generator's return value, carries the turn's recall capture to the result.
     for await (const chunk of withReturn(gmi.processTurnStream(turnInput), (output) => {
       if (!output || (providerShownInTurn.size === 0 && providerShownInStep.length === 0)) {
@@ -750,6 +789,12 @@ export async function* runGmiTurn(
       folder.finish({ ...output, memoryShown: [...(output.memoryShown ?? []), ...providerItems] });
     })) {
       folder.push(chunk);
+      // The text a judged step delivers, yielded before the step's own chunk.
+      let released: GMIOutputChunk[] = [];
+      if (holdText && chunk.type === GMIOutputChunkType.TEXT_DELTA) {
+        heldText.push(chunk);
+        continue;
+      }
       switch (chunk.type) {
         case GMIOutputChunkType.TOOL_CALL_REQUEST:
           stepCalls.push(...((chunk.content as ToolCallRequest[]) ?? []));
@@ -774,6 +819,47 @@ export async function* runGmiTurn(
             }, usageAccount),
           );
           chargeBudget(turn.budget, step.providerId, step.modelId, step.usage, 'gmi.step');
+          if (guards?.judgesOutput) {
+            // The output stage, over the step's text as the result reports it (after the host's hook), while the GMI
+            // waits before its commit point: a stop ends the turn here, and nothing of it is kept or filed.
+            const text = folder.stepText(step);
+            const spent = folder.totalUsage();
+            let delivered = text;
+            try {
+              if (text) {
+                // A schema answer (the step's structured output, or the JSON a schema turn asks for) is checked as
+                // written: a guard's rewrite of it stops the turn.
+                const schemaTurn = step.structuredOutput !== undefined || turn.responseSchema !== undefined || turn.schemaInstruction !== undefined;
+                const judged = await untilStopped(guards.judgeReply(text, !schemaTurn, spent), turn.abortSignal);
+                if (judged.kind === 'stopped') throw judged.error;
+                if (judged.text !== undefined) {
+                  folder.overrideStepText(step.stepIndex, judged.text);
+                  delivered = judged.text;
+                }
+              }
+              // The model's refusal message is text the model wrote: judged as the reply is, and never rewritten.
+              if (step.refused === true && step.refusal) {
+                const judged = await untilStopped(guards.judgeReply(step.refusal, false, spent), turn.abortSignal);
+                if (judged.kind === 'stopped') throw judged.error;
+              }
+            } catch (error) {
+              guardStopped = error instanceof GuardrailStopError;
+              // A step whose judgment did not finish (a guard's stop, the turn's abort, a guard that failed) reaches no
+              // result and no history: its text is withheld (a stream's text resolves after the stop), and no pending
+              // step of it is left for the turn's end to write.
+              folder.withholdStep(step.stepIndex);
+              pending = undefined;
+              throw error;
+            }
+            if (holdText) {
+              // The held deltas go out as they came when they are the judged text; else the judged text, as one piece.
+              const streamed = heldText.map((held) => String(held.content ?? '')).join('');
+              released = streamed === delivered
+                ? heldText
+                : delivered ? [{ type: GMIOutputChunkType.TEXT_DELTA, content: delivered, interactionId: chunk.interactionId, timestamp: new Date() }] : [];
+              heldText = [];
+            }
+          }
           callStartedAt = Date.now();
           break;
         }
@@ -803,6 +889,7 @@ export async function* runGmiTurn(
         default:
           break;
       }
+      for (const held of released) yield held;
       yield chunk;
     }
     if (validationFailure) throw validationFailure.error;
@@ -835,9 +922,10 @@ export async function* runGmiTurn(
     return recorded;
   } catch (error) {
     folder.fail(error);
-    if (!validationFailure) flush();
+    // A turn an output guard stopped keeps none of its steps: the step it judged is not written.
+    if (!validationFailure && !guardStopped) flush();
     ended = true;
-    writer?.abort({ partial: validationFailure === undefined });
+    writer?.abort({ partial: validationFailure === undefined && !guardStopped });
     throw error;
   } finally {
     // A turn that did not reach the line that keeps it files nothing of itself.
@@ -1039,7 +1127,7 @@ export function streamGmiTurn(deps: GmiSessionDeps, input: MessageContent, turn:
   // A stream whose caller's signal has already aborted starts no turn, as streamText ends before anything is set up:
   // no lock, GMI, memory context, hook or budget check, and one error part that carries the signal's reason.
   const callerSignal = turn.callerSignal;
-  const guarded = turn.guards !== undefined;
+  const guarded = turn.guards !== undefined || deps.guardServices !== undefined;
   const observed = carriesWriteRecord(deps);
   const captureMemoryText = deps.captureMemoryText;
   if (callerSignal?.aborted) {

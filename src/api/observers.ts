@@ -50,7 +50,7 @@ const console = createContentSafeConsole('observers');
 export interface LlmUsageEvent {
   /** Resolved provider id (e.g. 'openai', 'anthropic', 'openrouter'). */
   provider: string;
-  /** Resolved model id (e.g. 'gpt-4o', 'claude-sonnet-4-6'). */
+  /** Resolved model id (e.g. 'gpt-4o', 'claude-sonnet-5-5'). */
   model: string;
   /**
    * Aggregated token usage for the call — promptTokens, completionTokens,

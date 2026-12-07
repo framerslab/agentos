@@ -231,9 +231,9 @@ describe('resolveModelOption', () => {
   });
 
   it('keeps a gateway model id under the provider the caller named', () => {
-    expect(resolveModelOption({ provider: 'openrouter', model: 'openai/gpt-5.6-sol' }, 'text')).toEqual({
+    expect(resolveModelOption({ provider: 'openrouter', model: 'openai/gpt-6.2-sol' }, 'text')).toEqual({
       providerId: 'openrouter',
-      modelId: 'openai/gpt-5.6-sol',
+      modelId: 'openai/gpt-6.2-sol',
     });
     expect(resolveModelOption({ provider: 'openrouter', model: 'anthropic/claude-sonnet-5' }, 'text')).toEqual({
       providerId: 'openrouter',

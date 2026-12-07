@@ -64,6 +64,7 @@ const opened: SouledAgent[] = [];
 /** Every line the library logged in the test, parsed. */
 let events: Array<Record<string, unknown>>;
 beforeEach(() => {
+  today = new Date().toISOString().slice(0, 10);
   globalLLMProviderHealth.reset();
   dir = fs.mkdtempSync(path.join(os.tmpdir(), 'souled-deletion-e2e-'));
   fs.writeFileSync(path.join(dir, 'SOUL.md'), '---\nname: Aria\nagentId: aria-1\n---\nYou are Aria.');
@@ -196,6 +197,10 @@ const toolAnswerIn = (call: ProviderScript['seen'][number]): string =>
     .map((m) => (typeof m.content === 'string' ? m.content : JSON.stringify(m.content)))
     .join('\n');
 
+/** The UTC day a case began on, read before it stores anything: the day of the page its turns compile into. */
+let today = '';
+const dailyPage = () => 'log/' + today;
+
 describe.each(RUNTIMES)('with %s', (_name, runtime) => {
   beforeAll(() => {
     RUNTIME = runtime;
@@ -256,20 +261,20 @@ describe.each(RUNTIMES)('with %s', (_name, runtime) => {
       const { a, s } = await open({}, [
         reply.text('Noted.'),
         reply.text('The user keeps a canary.'),
-        reply.tools([{ id: 'c1', name: 'read_memory_page', args: { id: 'concepts/notes' } }]),
+        reply.tools([{ id: 'c1', name: 'read_memory_page', args: { id: dailyPage() } }]),
         reply.text('Done.'),
       ]);
       await turn(a, 's1', 'alice', 'My canary is LARK-7.');
       await a.memory!.compileWiki();
       expect(rows(storeFile(), 'SELECT page_id FROM memory_pages WHERE scope_id = ?', [keyOf(alice)])).toEqual([
-        { page_id: 'concepts/notes' },
+        { page_id: dailyPage() },
       ]);
       await a.memory!.markForgotten(alice);
 
       await a.session('s5', { userId: 'alice' }).send('Read my notes.');
       const answered = toolAnswerIn(s.seen.at(-1)!);
       expect(answered).toContain('No memory page found with id');
-      expect(answered).toContain('concepts/notes');
+      expect(answered).toContain(dailyPage());
       expect(answered).not.toContain('canary');
       const refused = lines('memory.page_read_refused');
       expect(refused).toHaveLength(1);
@@ -647,7 +652,7 @@ describe.each(RUNTIMES)('with %s', (_name, runtime) => {
       vi.spyOn(UserWikiStore.prototype, 'deletePage').mockRejectedValueOnce(new Error('disk I/O error'));
 
       const first = await a.forgetUser!('bob');
-      expect(first.pages.failed).toEqual([{ id: 'concepts/notes', reason: expect.any(String) }]);
+      expect(first.pages.failed).toEqual([{ id: dailyPage(), reason: expect.any(String) }]);
       expect(first.complete).toBe(false);
       // What he said stays while the page is left, so the deletion made again finds the page by it.
       expect(rows(storeFile(), "SELECT id FROM memory_traces WHERE content = 'Bob says his canary is WREN-2.'")).toHaveLength(1);
@@ -699,6 +704,32 @@ describe.each(RUNTIMES)('with %s', (_name, runtime) => {
     /** The state mark a ledger file holds, as the number it is. */
     const stateIn = (file: string): bigint =>
       BigInt(`0x${rows<{ forgotten_at: string }>(file, "SELECT forgotten_at FROM agentos_learning_forgotten WHERE hash = 's1:state'")[0]?.forgotten_at ?? ''}`);
+
+    if (!('runtime' in runtime)) {
+      it('reapplies a learning namespace tombstone after reopening without learning', async () => {
+        const { a } = await open({ learning: { agentKey: 'aria-1', namespace: 'fixture-team' } });
+        await turn(a, 's1', 'ana', 'I keep a garden.');
+        const subject = { kind: 'user', id: 'ana' } as const;
+        expect(saidOf(keyOf(subject))).toHaveLength(2);
+        await a.close();
+
+        const hash = await tombstoneHash('fixture-team', subject.id);
+        const db = new Database(storeFile(), { fileMustExist: true });
+        try {
+          db.prepare('INSERT INTO agentos_learning_forgotten (hash, namespace, forgotten_at) VALUES (?, ?, ?)')
+            .run(hash, 'fixture-team', new Date().toISOString());
+        } finally {
+          db.close();
+        }
+        expect(ledgerRows()).not.toContain(await ForgottenLedger.hash('', subject, SUITE_KEY));
+
+        events.length = 0;
+        const { a: reopened } = await open();
+        expect(await reopened.memory!.forgotten!.isForgotten(subject)).toBe(true);
+        expect(tracesOf(keyOf(subject))).toEqual([]);
+        expect(lines('memory.tombstone_reapplied')).toHaveLength(1);
+      });
+    }
 
     it('cleans a store put back from before the deletion, at the next open', async () => {
       // Unkeyed tombstones: a ledger that already holds one lets a second user in with no key.
@@ -888,7 +919,7 @@ describe.each(RUNTIMES)('with %s', (_name, runtime) => {
       const { a, s } = await open({}, [
         reply.text('Noted.'),
         reply.text('The user keeps a canary.'),
-        reply.tools([{ id: 'c1', name: 'read_memory_page', args: { id: 'concepts/notes' } }]),
+        reply.tools([{ id: 'c1', name: 'read_memory_page', args: { id: dailyPage() } }]),
         reply.text('Done.'),
       ]);
       await turn(a, 's1', 'alice', 'My canary is LARK-7.');
@@ -896,7 +927,7 @@ describe.each(RUNTIMES)('with %s', (_name, runtime) => {
       vi.spyOn(UserWikiStore.prototype, 'deletePage').mockRejectedValueOnce(new Error('disk I/O error'));
 
       const report = await a.forgetUser!('alice');
-      expect(report.pages.failed).toEqual([{ id: 'concepts/notes', reason: expect.any(String) }]);
+      expect(report.pages.failed).toEqual([{ id: dailyPage(), reason: expect.any(String) }]);
       expect(report.complete).toBe(false);
       expect(pagesOf(keyOf(alice))).toHaveLength(1);
 
@@ -1028,6 +1059,40 @@ describe.each(RUNTIMES)('with %s', (_name, runtime) => {
       expect(() => renamed.session('s2', { userId: 'bob' })).toThrow(NEEDED);
     });
 
+    it('sweeps the current agent while keeping scopes under an earlier id and another agent id', async () => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      const start = Date.now();
+      const retention = { traces: { days: 1 } };
+      const { a } = await open({ retention });
+      await turn(a, 's1', 'alice', 'I keep a garden.');
+      const otherKey = conversationScopeKey('other-agent', { kind: 'user', id: 'carol' });
+      await a.memory!.remember('A fixture about bees.', { type: 'episodic', scope: 'conversation', scopeId: otherKey });
+      await a.close();
+
+      fs.writeFileSync(path.join(dir, 'SOUL.md'), '---\nname: Aria\nagentId: aria-2\n---\nYou are Aria.');
+      const { a: renamed } = await open({ retention });
+      const currentKey = conversationScopeKey('aria-2', bob);
+      await renamed.session('s2', { userId: bob.id }).send('I keep a canary.');
+      await vi.waitFor(() => expect(saidOf(currentKey)).toHaveLength(2));
+
+      at(start + 2 * DAY);
+      expect(await renamed.sweepRetention!()).toEqual({ traces: 2, pages: 0, scopes: 1 });
+      expect(saidOf(currentKey)).toEqual([]);
+      expect(saidOf(keyOf(alice))).toHaveLength(2);
+      expect(tracesOf(otherKey)).toHaveLength(1);
+    });
+
+    it('opens with shared memory beside another agent’s user in the same store', async () => {
+      const { a } = await open();
+      const otherKey = conversationScopeKey('other-agent', { kind: 'user', id: 'carol' });
+      await a.memory!.remember('A fixture about bees.', { type: 'episodic', scope: 'conversation', scopeId: otherKey });
+      await a.close();
+
+      const { a: shared } = await open({ sharedMemory: { as: 'me', reason: 'one-persons-machine' } });
+      expect(shared.session('s1').id).toBe('s1');
+      expect(tracesOf(otherKey)).toHaveLength(1);
+    });
+
     it('refuses a period that is not a positive number', async () => {
       await expect(open({ retention: { traces: { days: 0 } } })).rejects.toThrow(TypeError);
       await expect(open({ retention: { traces: 'until-deletion', sessions: { days: Number.NaN } } })).rejects.toThrow(TypeError);
@@ -1120,6 +1185,8 @@ describe.each(RUNTIMES)('with %s', (_name, runtime) => {
 
     it('rebuilds a page from the traces that survive, in one model call', async () => {
       vi.useFakeTimers({ toFake: ['Date'] });
+      // Both turns fall on one UTC day, so they compile into one daily page whatever time the suite runs.
+      at(Date.UTC(2026, 0, 10, 1));
       const start = Date.now();
       const { a, s } = await open({ retention: { traces: { days: 1 }, pages: 'rebuild' } });
       await turn(a, 's1', 'alice', 'My canary is LARK-7.');
@@ -1237,7 +1304,7 @@ describe.each(RUNTIMES)('with %s', (_name, runtime) => {
       }
       expect(doc.pages).toHaveLength(1);
       const [page] = doc.pages;
-      expect(page.id).toBe('concepts/notes');
+      expect(page.id).toBe(dailyPage());
       expect([...page.sources].sort()).toEqual([...said].sort());
       expect(typeof page.summary).toBe('string');
       expect(Number.isNaN(Date.parse(page.updated))).toBe(false);

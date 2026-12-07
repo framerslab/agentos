@@ -1,6 +1,6 @@
 /** @fileoverview Parse/serialize wiki pages (gray-matter) and render the index.md catalog. */
 import { readFrontMatter, writeFrontMatter } from '../../../../core/utils/frontMatter.js';
-import { migratedBlockOf, withMigratedText, withoutMigratedEndMarker } from './migrateMemoryMd.js';
+import { migratedBlockOf, withMigratedText, withoutMigratedEndMarker } from './wikiCatalogText.js';
 import { type WikiPage, type WikiPageOrigin, type WikiPageType, isWikiPageType } from './types.js';
 
 const WIKILINK_RE = /\[\[\s*([^\]]+?)\s*\]\]/g;

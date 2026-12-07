@@ -123,6 +123,7 @@
 
 import { EventEmitter } from 'node:events';
 import { randomUUID } from 'node:crypto';
+import type { ILogger } from '../../core/logging/ILogger.js';
 
 import { AudioFanout } from './AudioFanout.js';
 import { PlaybackQueue, type PlaybackQueueLimits } from './PlaybackQueue.js';
@@ -174,6 +175,7 @@ import { isClientTextInputMessage, MAX_TEXT_INPUT_LENGTH } from './clientTextInp
 import { describeReason, isError } from './describeReason.js';
 import { speechEdgeItem, sttSpeechEvent } from './speechEdgeItem.js';
 import type { VoiceEventListener } from './VoiceEventEmitter.js';
+import type { ResolveStreamingProviderContext } from './providerLoader.js';
 
 /**
  * How long a client's open transcript line lasts with no message before it is
@@ -605,6 +607,8 @@ interface ClientLines {
 
 /** What a session without a call profile keeps of the reply being spoken. */
 interface ReplyRecord {
+  /** The failure of an active host prompt. */
+  failure?: Error;
   /** Whether a refused chunk of the reply has been reported; the rest of its refusals are not. */
   audioRefusalReported: boolean;
   /**
@@ -785,6 +789,8 @@ export interface CallPipelineProfile {
  * ```
  */
 export interface VoicePipelineOverrides {
+  /** Host context for resolving provider IDs when no instance is injected. */
+  providerContext?: ResolveStreamingProviderContext;
   /** Pre-built streaming STT provider (bypasses ExtensionManager resolution). */
   streamingSTT?: IStreamingSTT;
   /** Pre-built streaming TTS provider (bypasses ExtensionManager resolution). */
@@ -851,6 +857,16 @@ export class VoicePipelineOrchestrator extends EventEmitter {
    */
   private agentRequest: Promise<void> = Promise.resolve();
   private publicSession?: VoicePipelineSession;
+  private opening = false;
+  private audioEnabled = true;
+  private discardRecognition = false;
+  private waitForSpeechStart = false;
+  private recognitionSpeaking = false;
+  private readonly heardRecognitionItems = new Set<string>();
+  private readonly clearedRecognitionItems = new Set<string>();
+  private replyParts?: ReplyParts;
+  private protectedPrompt?: ReplyRecord;
+  private dropClientTurn?: () => void;
   /** The session events of a session without a call profile; a call profile's runtime has its own. */
   private readonly events: SessionEvents;
   /** Ends the wait of a reply whose synthesis completed for its audio to play out (`_finishReply`). */
@@ -917,7 +933,7 @@ export class VoicePipelineOrchestrator extends EventEmitter {
    * @throws {RangeError} When `config.falseInterruptionMs` or `config.maxPlayoutWaitMs` is given and is not a finite
    *   number of zero or more, or `config.userAwayTimeoutMs` is given and is not a finite number greater than zero.
    */
-  constructor(private readonly config: VoicePipelineConfig) {
+  constructor(private readonly config: VoicePipelineConfig, private readonly logger?: ILogger) {
     super();
     const falseInterruptionMs = config.falseInterruptionMs ?? DEFAULT_FALSE_INTERRUPTION_MS;
     // NaN or Infinity is no time to wait, and a negative number is no duration; zero waits for no final.
@@ -974,7 +990,7 @@ export class VoicePipelineOrchestrator extends EventEmitter {
     }
     // A call profile's runtime reports its own agent states, which the orchestrator emits as they come.
     if (this.call || this.current !== to) return;
-    if (to === 'listening') this.events.agentTo('listening');
+    if (to === 'listening') this.events.agentTo(this.audioEnabled ? 'listening' : 'idle');
     else if (to === 'processing') this.events.agentTo('thinking');
   }
 
@@ -1278,7 +1294,7 @@ export class VoicePipelineOrchestrator extends EventEmitter {
           open.holding = true;
           // A transport that plays the audio itself discards what its track held at the pause (a speaking
           // LiveKitStreamTransport's publisher does): which of the reply's words were heard is not known from here.
-          if (typeof parts.transport.waitForPlayout === 'function' && this._currentReply.audioSent) this._currentReply.discarded = true;
+          if (!parts.transport.playbackUnavailableReason && typeof parts.transport.waitForPlayout === 'function' && this._currentReply.audioSent) this._currentReply.discarded = true;
           this._watchSend(() => parts.transport.sendControl({ type: 'barge_in', action }));
           this._bargedIn(open, action);
         }
@@ -1341,8 +1357,10 @@ export class VoicePipelineOrchestrator extends EventEmitter {
    * @param parts - The session's parts.
    * @param action - The `cancel` the transport is sent.
    * @param open - The interruption whose speech cuts the reply; none for typed text, which has no speech.
+   * @param cause - What cut the reply when no speech did (`barge_in`'s `cause`): `'text'` for the user's typed text,
+   *   `'other'` for a synthesis failure or `interrupt()`.
    */
-  private _cancelReply(parts: ReplyParts, action: BargeinAction, open?: Interruption): void {
+  private _cancelReply(parts: ReplyParts, action: BargeinAction, open?: Interruption, cause: 'text' | 'other' = 'other'): Promise<void> {
     const ending = open ?? this.interruption;
     if (ending) this._closeInterruption(ending);
     // A reply waiting for its audio to play out waits no more: what is left of it is cut.
@@ -1350,18 +1368,19 @@ export class VoicePipelineOrchestrator extends EventEmitter {
     this.stateTo('interrupting');
     parts.tts.cancel();
     parts.agent.abort?.();
-    this._watchSend(() => parts.transport.sendControl({ type: 'barge_in', action }));
+    const sent = this._watchSend(() => parts.transport.sendControl({ type: 'barge_in', action }));
     // A listener of barge_in may have stopped the session.
-    this._bargedIn(open, action);
-    if (this.current === 'closed') return;
+    this._bargedIn(open, action, cause);
+    if (this.current === 'closed') return sent;
     // The cut reply joins the conversation as interrupted; which of its words were heard is not known here.
     if (this.text) this.events.emit('conversation_item_added', { item: { role: 'assistant', text: this.text, playedText: '', interrupted: true }, createdAt: Date.now() });
     // Cast needed because TypeScript keeps `this.current` narrowed by the check above; a listener may have stopped it.
-    if ((this.current as PipelineState) === 'closed') return;
+    if ((this.current as PipelineState) === 'closed') return sent;
     parts.endpoint.reset();
     this._replyEnded(parts.endpoint);
     this.stateTo('listening');
     this.resetWatchdog();
+    return sent;
   }
 
   /**
@@ -1409,13 +1428,15 @@ export class VoicePipelineOrchestrator extends EventEmitter {
    *
    * @param open - The interruption whose speech it was; none for typed text, whose `speechDurationMs` is 0.
    * @param action - What the speech or the text did to the reply.
+   * @param cause - What cut the reply when no speech did: the user's typed `'text'`, or `'other'`.
    */
-  private _bargedIn(open: Interruption | undefined, action: BargeinAction): void {
+  private _bargedIn(open: Interruption | undefined, action: BargeinAction, cause: 'text' | 'other' = 'other'): void {
     this.events.emit('barge_in', {
       speechDurationMs: open ? this._spokenMs(open) : 0,
       interruptedText: this.text,
       playedDurationMs: this.playedMs,
       action: action.type,
+      cause: open ? 'speech' : cause,
       createdAt: Date.now(),
     });
   }
@@ -1500,7 +1521,7 @@ export class VoicePipelineOrchestrator extends EventEmitter {
     };
     let playout: Promise<void> | undefined;
     try {
-      playout = parts.transport.waitForPlayout?.(wait.signal);
+      if (!parts.transport.playbackUnavailableReason) playout = parts.transport.waitForPlayout?.(wait.signal);
     } catch (err) {
       playout = Promise.reject(err);
     }
@@ -1647,11 +1668,29 @@ export class VoicePipelineOrchestrator extends EventEmitter {
    * @throws {Error} If a required component is missing, or a call profile's contracts are not met.
    */
   async startSession(transport: IStreamTransport, agent: IVoicePipelineAgentSession, overrides: VoicePipelineOverrides = {}): Promise<VoicePipelineSession> {
-    if (this.current !== 'idle' || this.transport) throw new Error('Cannot start session: expected idle');
-    if (!overrides.streamingSTT) throw new Error('streamingSTT is required');
-    if (!overrides.streamingTTS) throw new Error('streamingTTS is required');
+    if (this.current !== 'idle' || this.transport || this.opening) throw new Error('Cannot start session: expected idle');
+    let { streamingSTT, streamingTTS } = overrides;
+    const discoversProviders = !streamingSTT || !streamingTTS;
+    if (discoversProviders) {
+      this.opening = true;
+      try {
+        const { resolveStreamingProvider } = await import('./providerLoader.js');
+        const context = { logger: this.logger, ...overrides.providerContext };
+        const [recognition, synthesis] = await Promise.all([
+          streamingSTT ? undefined : resolveStreamingProvider({ kind: 'stt', id: this.config.stt }, this.config.sttOptions, context),
+          streamingTTS ? undefined : resolveStreamingProvider({ kind: 'tts', id: this.config.tts }, this.config.ttsOptions, context),
+        ]);
+        if (recognition?.kind === 'stt') streamingSTT = recognition.provider;
+        if (synthesis?.kind === 'tts') streamingTTS = synthesis.provider;
+      } finally {
+        this.opening = false;
+      }
+    }
+    if (!streamingSTT || !streamingTTS) throw new Error('Speech providers are required');
+    if (this.state !== 'idle') throw new Error('Session closed during start');
+    if (discoversProviders && (transport.state === 'closing' || transport.state === 'closed')) throw new Error('Transport closed during start');
     if (overrides.callProfile) {
-      const call = new CallPipelineRuntime(this.config, transport, agent, overrides.streamingSTT, overrides.streamingTTS, overrides.callProfile, (err, what, target, warnUnheard, withText) => this._reportError(err, what, target, warnUnheard, withText));
+      const call = new CallPipelineRuntime(this.config, transport, agent, streamingSTT, streamingTTS, overrides.callProfile, (err, what, target, warnUnheard, withText) => this._reportError(err, what, target, warnUnheard, withText));
       this.call = call;
       this.transport = transport;
       call.on('state_change', (state: PipelineState) => this.stateTo(state));
@@ -1687,12 +1726,15 @@ export class VoicePipelineOrchestrator extends EventEmitter {
     this.agent = agent;
     this.endpoint = overrides.endpointDetector;
     this.watch(transport, 'transport');
+    transport.on('close', () => {
+      this.supervise(() => this.stopSession('transport_closed'));
+    });
     // As watch() does for the other parts, and recorded: the detector is the host's and outlives the session.
     this._onEndpoint(this.endpoint, 'error', () => this.reportFailure('endpoint'));
     // A track published as the session starts has its subscriber before the first reply plays. Not waited for: a
     // failure fails the first reply's send, which reports it.
     const playback = transport as Partial<IPlaybackTransport>;
-    if (typeof playback.readyForPlayback === 'function') {
+    if (!transport.playbackUnavailableReason && typeof playback.readyForPlayback === 'function') {
       try {
         void Promise.resolve(playback.readyForPlayback()).catch(() => {});
       } catch {
@@ -1700,7 +1742,11 @@ export class VoicePipelineOrchestrator extends EventEmitter {
       }
     }
     try {
-      this.stt = await overrides.streamingSTT.startSession({ language: this.config.language, providerOptions: this.config.sttOptions });
+      this.stt = await streamingSTT.startSession({ language: this.config.language, providerOptions: this.config.sttOptions });
+      if ((this.current as PipelineState) === 'closed') {
+        this.stt.close();
+        throw new Error('session closed during start');
+      }
       this.watch(this.stt, 'stt');
       this._observeSttFlush(this.stt);
       // An STT session that closes on its own has failed as surely as one that reports 'error': a provider whose socket
@@ -1720,7 +1766,7 @@ export class VoicePipelineOrchestrator extends EventEmitter {
         }
         this.reportFailure('stt');
       });
-      this.tts = await overrides.streamingTTS.startSession({ voice: this.config.voice, format: transport.playbackFormat ?? this.config.format, providerOptions: this.config.ttsOptions, expressiveness: this.config.ttsExpressiveness });
+      this.tts = await streamingTTS.startSession({ voice: this.config.voice, format: transport.playbackFormat ?? this.config.format, language: this.config.language, providerOptions: this.config.ttsOptions, expressiveness: this.config.ttsExpressiveness });
       this.watch(this.tts, 'tts');
       // A TTS session that closes on its own has failed: every later reply would go to a closed session and stay
       // speaking. The close a stop makes finds the session closed already, and so does the one after a failure.
@@ -1738,6 +1784,7 @@ export class VoicePipelineOrchestrator extends EventEmitter {
     const tts = this.tts;
     const endpoint = this.endpoint;
     const parts: ReplyParts = { transport, agent, tts, endpoint, bargein: overrides.bargeinHandler };
+    this.replyParts = parts;
     // The user's speech: the STT session's speech_start, speech_end and transcripts, or a client's transcript lines
     // (_wireClientTranscripts). Each edge moves the user's state (`user_state_changed`) and goes to the endpoint
     // detector as a synthetic VAD event, and a start while the agent speaks interrupts the reply until the floor is
@@ -1745,7 +1792,7 @@ export class VoicePipelineOrchestrator extends EventEmitter {
     // speech waits for the decision.
     const speech: SpeechEdges = {
       start: async (itemId) => {
-        if (this.current === 'closed') return;
+        if (this.current === 'closed' || this.protectedPrompt === this._currentReply) return;
         this.events.userTo('speaking');
         if ((this.current as PipelineState) === 'closed') return;
         const event: VadEvent = sttSpeechEvent('speech_start', itemId);
@@ -1757,7 +1804,7 @@ export class VoicePipelineOrchestrator extends EventEmitter {
           await this._askBargein(open, parts);
         } else {
           endpoint.pushVadEvent(event);
-          if (this.current === 'speaking') await this._interrupt(parts);
+          if (this.current === 'speaking' && this.config.bargeIn !== 'disabled') await this._interrupt(parts);
         }
       },
       end: (itemId) => {
@@ -1787,17 +1834,15 @@ export class VoicePipelineOrchestrator extends EventEmitter {
       },
     };
     transport.on('audio', (frame: AudioFrame) => {
-      if (this.current === 'closed' || this.sttEnded || !this._takesSpeechFrom('audio')) return;
+      if (this.current === 'closed' || !this.audioEnabled || this.protectedPrompt === this._currentReply || this.sttEnded || !this._takesSpeechFrom('audio')) return;
+      this.discardRecognition = false;
       // New input: a close from here on is the session's failure again, though a flush() came before, unless the session
       // reports that the flush ended its stream (read at the close). A session that does drops this frame.
       this.sttEndRequested = false;
       this.supervise(() => stt.pushAudio(frame), 'stt');
     });
-    transport.on('close', () => {
-      this.supervise(() => this.stopSession('transport_closed'));
-    });
     stt.on('transcript', (event: TranscriptEvent) => {
-      if (this.current === 'closed') return;
+      if (this.current === 'closed' || this.protectedPrompt === this._currentReply || !this.acceptRecognition(event.itemId)) return;
       this._transcribed({ text: event.text, isFinal: event.isFinal, confidence: event.confidence, language: event.language, itemId: event.itemId, speakerId: speakerOf(event.words) });
       if ((this.current as PipelineState) === 'closed') return;
       this.supervise(() => speech.tell(() => endpoint.pushTranscript(event)), 'endpoint');
@@ -1824,7 +1869,7 @@ export class VoicePipelineOrchestrator extends EventEmitter {
       });
     });
     const playbackFormat = transport.playbackFormat;
-    const ttsProvider = overrides.streamingTTS.providerId;
+    const ttsProvider = streamingTTS.providerId;
     let formatRefusalReported = false;
     tts.on('audio', (chunk: EncodedAudioChunk) => {
       if (this.current !== 'speaking') return;
@@ -1849,7 +1894,11 @@ export class VoicePipelineOrchestrator extends EventEmitter {
       if (this.current === 'closed') return;
       if (this.current === 'speaking') this._currentReply.discarded = true;
       const error = this._reportError(warning, 'a TTS warning');
+      if (error.name === 'PartialSynthesisError') this._currentReply.failure = error;
       this._sessionError(error, true, 'tts');
+      if (error.name === 'PartialSynthesisError' && this.current === 'speaking') {
+        void this._cancelReply(parts, { type: 'cancel' });
+      }
     });
     tts.on('flush_complete', () => {
       if (this.current !== 'speaking') return;
@@ -1864,8 +1913,18 @@ export class VoicePipelineOrchestrator extends EventEmitter {
       this._finishReply(parts);
     });
     // Each edge carries the item the transcriber named for it, so the detector pairs a speech end with that item's final.
-    stt.on('speech_start', (edge?: unknown) => this.supervise(() => speech.start(speechEdgeItem(edge))));
-    stt.on('speech_end', (edge?: unknown) => this.supervise(() => speech.end(speechEdgeItem(edge))));
+    stt.on('speech_start', (edge?: unknown) => {
+      const item = speechEdgeItem(edge);
+      if (!this.acceptRecognition(item, true)) return;
+      this.recognitionSpeaking = true;
+      this.supervise(() => speech.start(item));
+    });
+    stt.on('speech_end', (edge?: unknown) => {
+      const item = speechEdgeItem(edge);
+      if (!this.acceptRecognition(item)) return;
+      this.recognitionSpeaking = false;
+      this.supervise(() => speech.end(item));
+    });
     this._wireClientTranscripts(transport, endpoint, speech, parts);
     const publicSession = Object.assign(new EventEmitter(), { sessionId: randomUUID(), transport, close: (reason?: string) => this.stopSession(reason) });
     // A getter, so the session reads the state of the moment rather than a copy taken here.
@@ -2028,6 +2087,7 @@ export class VoicePipelineOrchestrator extends EventEmitter {
    */
   private _wireClientTranscripts(transport: IStreamTransport, endpoint: IEndpointDetector, speech: SpeechEdges, parts: ReplyParts): void {
     const lines: ClientLines = { open: new Map(), dropped: new Map(), finals: [] };
+    this.dropClientTurn = () => { this._dropClientLines(lines); lines.finals = []; };
     this.endClientLines = () => {
       for (const timer of lines.open.values()) clearTimeout(timer);
       lines.open.clear();
@@ -2050,7 +2110,7 @@ export class VoicePipelineOrchestrator extends EventEmitter {
       chain(() => this._onClientTranscript(message, lines, handle, endpoint, speech));
     };
     transport.on('message', (message: ClientTextMessage) => {
-      if (this.current === 'closed') return;
+      if (this.current === 'closed' || this.protectedPrompt === this._currentReply) return;
       if (isClientTextInputMessage(message)) chain(() => this._onClientText(message.text, parts, lines));
       else if ((message as { type?: unknown } | null)?.type === 'text_input') this._textInputRefused(message as { text?: unknown });
       else if (isClientTranscriptMessage(message) && this._takesSpeechFrom('client')) handle(message);
@@ -2158,6 +2218,7 @@ export class VoicePipelineOrchestrator extends EventEmitter {
       // Joined as the detector is told it: during an interruption, once the floor is decided, so a final that cut the
       // reply starts the user's turn.
       speech.tell(() => {
+        let cumulative = false;
         if (message.isFinal) {
           // A backchannel the detector would drop reaches it on its own, so the detector drops and reports it; joined
           // with the turn's finals, it would be words of the turn.
@@ -2165,12 +2226,14 @@ export class VoicePipelineOrchestrator extends EventEmitter {
             // A turn's text stops growing at CLIENT_TURN_MAX_TEXT: later finals are left out.
             if (lines.finals.join(' ').length < CLIENT_TURN_MAX_TEXT) lines.finals.push(text);
             event.text = lines.finals.join(' ').slice(0, CLIENT_TURN_MAX_TEXT);
+            cumulative = true;
           }
           // The text is the turn's, or a lone backchannel's, not the line's: with the line's itemId, a detector
           // that keeps finals per item would join the turn's lines a second time.
           delete event.itemId;
         }
-        endpoint.pushTranscript(event);
+        if (cumulative && endpoint.pushCumulativeTranscript) endpoint.pushCumulativeTranscript(event);
+        else endpoint.pushTranscript(event);
       });
     }
     // An empty final closes its line with no words: an interruption counts it as a final.
@@ -2205,7 +2268,8 @@ export class VoicePipelineOrchestrator extends EventEmitter {
    */
   private async _onClientText(text: string, parts: ReplyParts, lines: ClientLines): Promise<void> {
     for (;;) {
-      if (this.current === 'speaking') this._cancelReply(parts, { type: 'cancel' });
+      if (this.protectedPrompt === this._currentReply) return;
+      if (this.current === 'speaking') this._cancelReply(parts, { type: 'cancel' }, undefined, 'text');
       else if (this.current === 'processing') {
         parts.agent.abort?.();
         this._replyEnded(parts.endpoint);
@@ -2326,6 +2390,10 @@ export class VoicePipelineOrchestrator extends EventEmitter {
     const error = isError(err) ? err : new Error(describeReason(err));
     const told = (reason: unknown): string => (withText ? describeReason(reason) : kindOf(reason));
     const warnListenerFailed = (thrown: unknown): void => {
+      if (this.logger) {
+        try { this.logger.warn('A voice error listener failed'); } catch { /* Ignore logger failures. */ }
+        return;
+      }
       console.warn(`[voice-pipeline-orchestrator] ${what}:`, told(error), `(an 'error' listener failed: ${told(thrown)})`);
     };
     const handToListeners = (event: string | symbol): void => {
@@ -2341,7 +2409,11 @@ export class VoicePipelineOrchestrator extends EventEmitter {
     };
     handToListeners(EventEmitter.errorMonitor);
     if (target.listenerCount('error') === 0) {
-      if (warnUnheard) console.warn(`[voice-pipeline-orchestrator] ${what}:`, told(error));
+      if (warnUnheard) {
+        if (this.logger) {
+          try { this.logger.warn(`Voice pipeline: ${what}`); } catch { /* Ignore logger failures. */ }
+        } else console.warn(`[voice-pipeline-orchestrator] ${what}:`, told(error));
+      }
       return error;
     }
     handToListeners('error');
@@ -2364,8 +2436,8 @@ export class VoicePipelineOrchestrator extends EventEmitter {
    * @param send - Calls `sendControl()` or `sendAudio()`; it is called at once, unless the session has closed.
    * @param reply - For an audio chunk, the reply it belongs to (`_currentReply` when it was sent).
    */
-  private _watchSend(send: () => Promise<void>, reply?: ReplyRecord): void {
-    if (this.current === 'closed') return;
+  private _watchSend(send: () => Promise<void>, reply?: ReplyRecord): Promise<void> {
+    if (this.current === 'closed') return Promise.resolve();
     let sent: Promise<void>;
     try {
       // Promise.resolve() also takes a transport whose send returns no promise, as a plain JavaScript one may.
@@ -2373,7 +2445,7 @@ export class VoicePipelineOrchestrator extends EventEmitter {
     } catch (err) {
       sent = Promise.reject(err);
     }
-    sent.catch((err: unknown) => {
+    return sent.catch((err: unknown) => {
       if (reply) {
         // The rest of a reply's refusals are not reported. Each reply keeps its own record, so the first refusal of
         // an earlier reply is reported even when it settles after a later reply's.
@@ -2599,6 +2671,114 @@ export class VoicePipelineOrchestrator extends EventEmitter {
     await this.tts.flush();
   }
 
+  /** Speaks a standalone host prompt and waits for the pipeline to give up its floor. */
+  async say(text: string, options?: { allowInterruptions?: boolean }): Promise<void> {
+    const parts = this.replyParts;
+    if (this.current !== 'listening' || !parts) throw new Error('Voice session is not listening');
+    if (!text.trim()) return;
+    const reply: ReplyRecord = { audioRefusalReported: false, playsUntil: 0, started: true, audioSent: false };
+    this._currentReply = reply;
+    this.protectedPrompt = options?.allowInterruptions === false ? reply : undefined;
+    this.text = text;
+    this.playedMs = 0;
+    let settle!: () => void;
+    let fail!: (error: Error) => void;
+    const finished = new Promise<void>((resolve, reject) => { settle = resolve; fail = reject; });
+    const changed = ({ to }: { to: PipelineState }) => {
+      if (to !== 'listening' && to !== 'closed') return;
+      const failure = reply.failure ?? (to === 'closed' ? this.failure : undefined);
+      if (failure) fail(failure);
+      else settle();
+    };
+    this.on('state_changed', changed);
+    try {
+      parts.endpoint.setAgentContext?.({ speaking: true });
+      this.stateTo('speaking');
+      if (this.state !== 'speaking' || this._currentReply !== reply) return;
+      this.events.agentTo('speaking');
+      if (this.state !== 'speaking' || this._currentReply !== reply) return;
+      this._watchSend(() => parts.transport.sendControl({ type: 'agent_speaking', text: '' }));
+      const synthesis = this.pushToTTS(text).catch(() => {
+        reply.failure ??= new Error('Voice prompt synthesis failed');
+        if (this.state === 'speaking' && this._currentReply === reply) void this._cancelReply(parts, { type: 'cancel' });
+        throw reply.failure;
+      });
+      await Promise.race([synthesis.then(() => finished), finished]);
+    } finally {
+      this.off('state_changed', changed);
+      if (this.protectedPrompt === reply) this.protectedPrompt = undefined;
+    }
+  }
+
+  /**
+   * Cuts the active response: one that is speaking is cancelled and the cut control reaches the transport before this
+   * resolves; one still being prepared (`processing`) is abandoned before it speaks, its agent request aborted, and the
+   * session listens again. A prompt that holds the floor (`say(text, { allowInterruptions: false })`) is left as it is
+   * while it is prepared.
+   */
+  async interrupt(): Promise<void> {
+    const parts = this.replyParts;
+    if (!parts) return;
+    if (this.current === 'speaking') { await this._cancelReply(parts, { type: 'cancel' }); return; }
+    if (this.current === 'processing' && this.protectedPrompt !== this._currentReply) {
+      parts.agent.abort?.();
+      this._replyEnded(parts.endpoint);
+      this.stateTo('listening');
+      this.resetWatchdog();
+    }
+  }
+
+  /** Drops the detector's pending turn and any pending client transcript lines. */
+  clearUserTurn(): void {
+    this.discardRecognition = true;
+    this.waitForSpeechStart ||= this.recognitionSpeaking;
+    this.recognitionSpeaking = false;
+    for (const item of this.heardRecognitionItems) {
+      this.clearedRecognitionItems.add(item);
+      if (this.clearedRecognitionItems.size > 256) this.clearedRecognitionItems.delete(this.clearedRecognitionItems.values().next().value!);
+    }
+    this.heardRecognitionItems.clear();
+    this.dropClientTurn?.();
+    this.turnLanguage = undefined;
+    this.endpoint?.reset();
+    if (this.events.user === 'speaking') this.events.userTo('listening');
+    const open = this.interruption;
+    if (open && this.replyParts) {
+      open.told.length = 0;
+      open.finals = open.segments;
+      open.lingering = false;
+      this._resumeReply(open, this.replyParts);
+    }
+  }
+
+  private acceptRecognition(item?: string, starts = false): boolean {
+    if (!this.audioEnabled || this.discardRecognition || (item !== undefined && this.clearedRecognitionItems.has(item))) return false;
+    if (starts) this.waitForSpeechStart = false;
+    if (this.waitForSpeechStart) return false;
+    if (item !== undefined) {
+      this.heardRecognitionItems.add(item);
+      if (this.heardRecognitionItems.size > 256) this.heardRecognitionItems.delete(this.heardRecognitionItems.values().next().value!);
+    }
+    return true;
+  }
+
+  /** Announces a successful recognition failover without forwarding provider error text. */
+  reportRecognitionFailover(): void {
+    if (this.current !== 'closed') this._sessionError(new Error('Streaming recognition changed provider'), true, 'stt');
+  }
+
+  /** Enables or disables recognition of incoming transport audio. */
+  setAudioEnabled(enabled: boolean): void {
+    if (this.current === 'closed' || this.audioEnabled === enabled) return;
+    this.audioEnabled = enabled;
+    if (!enabled) {
+      this.discardRecognition = true;
+      this.clearUserTurn();
+      this.events.userTo('listening');
+    }
+    if (this.current === 'listening') this.events.agentTo(enabled ? 'listening' : 'idle');
+  }
+
   /**
    * Transient loss on the stable logical transport. The authenticated binding calls this before replacement.
    *
@@ -2708,6 +2888,7 @@ class CallPipelineRuntime extends EventEmitter implements VoicePipelineSession {
     if (!Number.isFinite(abortGraceMs) || abortGraceMs < 0) throw new Error('invalid call profile');
     this.abortGraceMs = abortGraceMs;
     const playback = transport as Partial<IPlaybackTransport>;
+    if (playback.playbackUnavailableReason) throw new Error(playback.playbackUnavailableReason);
     if (!playback.waitForPlayback || !playback.clearPlayback) throw new Error('acknowledged playback required');
   }
 
@@ -2831,12 +3012,33 @@ class CallPipelineRuntime extends EventEmitter implements VoicePipelineSession {
   async start(): Promise<void> {
     this.watch(this.profile.vadSession, 'vad');
     this.watch(this.profile.audioEndpointDetector, 'endpoint');
-    this.transport.on('error', () => this.fail('transport_failure', 'transport'));
+    const playback = this.transport as IPlaybackTransport;
+    let ready = !playback.readyForPlayback;
+    let failedDuringReadiness = false;
+    this.transport.on('error', () => {
+      if (!ready) failedDuringReadiness = true;
+      else this.fail('transport_failure', 'transport');
+    });
     this.transport.on('close', () => {
+      // The readiness barrier reports startup failure before closing the call.
+      if (!ready) { failedDuringReadiness = true; return; }
       if (this.current === 'closed') return;
       if (this.profile.managerOwned) this.fail('transport_failure', 'transport');
       else void this.close('transport_closed').catch(() => this.profile.onFailure('cleanup_incomplete'));
     });
+    try {
+      await playback.readyForPlayback?.();
+      if (failedDuringReadiness) throw new Error('transport closed during playback setup');
+      ready = true;
+    } catch (error) {
+      this.fail('transport_failure', 'transport');
+      await this.close('transport_failure');
+      throw error;
+    }
+    if (this.stopping) {
+      await this.close();
+      throw new Error('session closed during start');
+    }
     try {
       const stt = await this.sttProvider.startSession({ language: this.config.language, providerOptions: this.config.sttOptions, call: this.identity });
       this.watch(stt, 'stt');
@@ -3306,7 +3508,7 @@ class CallPipelineRuntime extends EventEmitter implements VoicePipelineSession {
     cleared?.catch(() => {});
     if (cause === 'speech' || (cause === 'text' && this.replying)) {
       // Speech while the call processes a turn cuts no reply: the text of the last one, which played, is not reported.
-      this.events.emit('barge_in', { speechDurationMs, interruptedText: this.replying ? this.replyText : '', playedDurationMs: queue?.stats().playedMs ?? 0, action: 'cancel', createdAt: Date.now() });
+      this.events.emit('barge_in', { speechDurationMs, interruptedText: this.replying ? this.replyText : '', playedDurationMs: queue?.stats().playedMs ?? 0, action: 'cancel', cause, createdAt: Date.now() });
     }
     if (this.replying) {
       this.replying = false;

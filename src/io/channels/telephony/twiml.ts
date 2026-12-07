@@ -70,6 +70,16 @@ export function twilioNotifyTwiml(text: string, voice?: string): string {
   return `<?xml version="1.0" encoding="UTF-8"?>\n<Response><Say${voiceAttr}>${escapeXml(text)}</Say><Hangup/></Response>`;
 }
 
+/**
+ * Generate TwiML that refuses an incoming call with Twilio's `<Reject>`: the caller hears a rejection and the call
+ * is not answered.
+ *
+ * @returns A complete TwiML XML document string.
+ */
+export function twilioRejectTwiml(): string {
+  return `<?xml version="1.0" encoding="UTF-8"?>\n<Response><Reject/></Response>`;
+}
+
 // ============================================================================
 // Telnyx XML
 // ============================================================================
@@ -129,4 +139,14 @@ export function plivoStreamXml(streamUrl: string, options: CarrierProtocolOption
 export function plivoNotifyXml(text: string, voice?: string): string {
   const voiceAttr = voice ? ` voice="${escapeXml(voice)}"` : '';
   return `<?xml version="1.0" encoding="UTF-8"?>\n<Response><Speak${voiceAttr}>${escapeXml(text)}</Speak><Hangup/></Response>`;
+}
+
+/**
+ * Generate Plivo XML that refuses an incoming call: `<Hangup reason="rejected"/>`, so the caller hears a rejection
+ * tone.
+ *
+ * @returns A complete Plivo XML document string.
+ */
+export function plivoRejectXml(): string {
+  return `<?xml version="1.0" encoding="UTF-8"?>\n<Response><Hangup reason="rejected"/></Response>`;
 }

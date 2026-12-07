@@ -247,17 +247,15 @@ export class MemoryAddTool implements ITool<MemoryAddInput, MemoryAddOutput> {
       const insert = async (): Promise<string> => {
         await this.brain.transaction(async (trx) => {
           await trx.run(
-            `INSERT INTO memory_traces
+            `INSERT INTO ${this.brain.tables.memory_traces}
                (brain_id, id, type, scope, content, embedding, strength, created_at,
                 last_accessed, retrieval_count, tags, emotions, metadata, deleted, scope_id)
              VALUES (?, ?, ?, ?, ?, NULL, 1.0, ?, NULL, 0, ?, '{}', ?, 0, ?)`,
             [this.brain.brainId, traceId, type, scope, args.content, now, tags, metadata, scopeId ?? ''],
           );
 
-          await trx.run(
-            this.brain.features.fts.syncInsert('memory_traces_fts', '(SELECT rowid FROM memory_traces WHERE id = ?)', ['content', 'tags']),
-            [traceId, args.content, tags],
-          );
+          const write = this.brain.fullTextSyncForTrace(traceId, args.content, tags);
+          await trx.run(write.sql, write.params);
         });
         return traceId;
       };

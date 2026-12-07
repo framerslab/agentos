@@ -60,8 +60,10 @@ import {
   accumulateUsage,
   mergeAggregates,
 } from './runtime/usageAccumulator.js';
-import { warnOnDeferredLightweightAgentCapabilities } from './runtime/lightweightAgentDiagnostics.js';
-import type { BaseAgentConfig } from './types.js';
+import { isMeaningfullyConfigured, warnOnDeferredLightweightAgentCapabilities } from './runtime/lightweightAgentDiagnostics.js';
+import { extensionsRefusedOnLegacy, refusedOnGmi } from './runtime/unsupportedOptions.js';
+import type { ExtensionManifest } from '../extensions/manifest.js';
+import type { BaseAgentConfig, MemoryRecallConfig } from './types.js';
 import {
   exportAgentConfig,
   exportAgentConfigJSON,
@@ -90,7 +92,9 @@ import type { CognitionConfig, CognitionProfile } from './runtime/gmiCognition.j
 import { gmi } from './gmi.js';
 import { agentStableIdOf } from './runtime/gmiPersona.js';
 import type { VoiceSessionFactory, StartVoiceSession, ManagedVoiceSession } from '../io/voice-platform/VoiceSessionFactory.js';
+import type { VoiceSession, VoiceSessionConfig } from '../io/voice/types.js';
 import type { VoiceAgent } from '../io/voice-platform/contracts/index.js';
+import { wikiPromptOf } from './runtime/wikiPrompt.js';
 
 /** Who a memory hook serves: filled by the runtime on every call of `getContext` and `observe`. */
 export interface MemoryHookContext {
@@ -442,6 +446,16 @@ export interface AgentOptions extends BaseAgentConfig {
    * applies none of them.
    */
   agencies?: AgencyLaunchOptions;
+  /**
+   * Extension packs for this agent, with `runtime: 'gmi'`: the manifest the full runtime takes as
+   * `extensionManifest`, loaded on the agent's first use through the same extension manager. The tools the packs
+   * register join the agent's tools, and the guardrails they register judge every turn of the agent at the input,
+   * tool-call and output stages each implements, before a call's own `guards`. `guardrails` then names guards the
+   * packs must have registered. A pack that does not load fails the turn. Descriptors of other kinds are not applied
+   * on this path and are named in one warning. The default runtime has no extension manager and throws an
+   * `AgentOptionUnsupportedError` when packs are set.
+   */
+  extensions?: ExtensionManifest;
   /** Explicit runtime binding. No provider is discovered from the process environment for this path. */
   voice?: BaseAgentConfig['voice'] & { session?: { factory: VoiceSessionFactory; agent: VoiceAgent } };
 }
@@ -540,8 +554,10 @@ export interface SessionSendOptions<S extends ZodType | undefined = undefined> {
   cache?: GenerateTextOptions['cache'];
   maxTokens?: number;
   /**
-   * Guards enforced on this send, as on generateText(). With `runtime: 'gmi'`, only `stages: ['input']` is taken: the
-   * send's input is judged before any model call, and `guards` with any other stage, or with no `stages`, throws.
+   * Guards enforced on this send, as on generateText(). With `runtime: 'gmi'`, every stage is enforced after the
+   * agent's own guards: the send's input before any model call, each tool call before any hook, and each step's text
+   * before the turn commits. `output: 'stream'` throws an `AgentOptionUnsupportedError` there while the output stage
+   * runs, since that runtime holds each step's text until its guards have judged it.
    */
   guards?: GenerateTextOptions['guards'];
   /**
@@ -661,8 +677,9 @@ export interface AgentSession {
    *   send: the provider's stream stops and the stream ends with an `error` part. The session stays open. `budget`
    *   takes the agent's place for this stream, as {@link SessionSendOptions.budget} takes it for a send. `guards`
    *   are enforced on this stream, as on streamText(); a turn whose input a guard rewrote or replaced is not added to
-   *   the history. With `runtime: 'gmi'`, only `stages: ['input']` is taken, as on a send: a rewritten turn is added
-   *   to the history as it was sent, and a replaced one is not added. `applicationNote` is the host's text for this
+   *   the history. With `runtime: 'gmi'`, every stage is enforced, as on a send, and each step's text is held until
+   *   its output guards have judged it: a rewritten turn is added to the history as it was sent, a replaced one is not
+   *   added, and `output: 'stream'` throws while the output stage runs. `applicationNote` is the host's text for this
    *   reply, as {@link SessionSendOptions.applicationNote} is for a send: with `runtime: 'gmi'` it rides each request
    *   of the turn and is kept nowhere; the default runtime throws when it is set at all. `at` is the time this turn's
    *   words were said, as {@link SessionSendOptions.at} is for a send; a time it refuses throws when `stream()` is
@@ -773,6 +790,13 @@ export interface Agent {
    * @returns The session object for this ID.
    */
   session(id?: string, options?: AgentSessionOptions): AgentSession;
+  /**
+   * Updates recall settings on the cognitive memory manager shared by this agent's sessions.
+   * Available on the GMI runtime with cognitive memory enabled. Await the update before sending a turn that uses it.
+   * @param recall - Settings to replace on the current manager. Omitted fields keep their values, and the layout is fixed.
+   * @returns A promise that resolves when the configured reranker's load settles or it is stopped.
+   */
+  applyRecallConfig?(recall: MemoryRecallConfig): Promise<void>;
   /** Returns persisted usage totals for the whole agent or a single session. */
   usage(sessionId?: string): Promise<AgentOSUsageAggregate>;
   /** Releases all in-memory session state held by this agent. */
@@ -801,9 +825,38 @@ export interface Agent {
   getAvatarBindings(): import('./types').AvatarBindingInputs & Record<string, unknown>;
   /** Inject game-specific binding overrides (healthBand, combatMode, etc.). */
   setAvatarBindingOverrides(overrides: Record<string, unknown>): void;
-  /** Prepares the configured scoped voice call; present only with voice.session. */
+  /** Prepares the configured scoped voice call when given a voice.session factory. */
   voiceSession?(request: Omit<StartVoiceSession, 'agent'>): Promise<ManagedVoiceSession>;
 }
+
+/** Requests accepted by a configured agent's voice session method. */
+export interface AgentVoiceSessionMethod {
+  /** Opens a voice session using this agent for the conversation. */
+  (request: Omit<VoiceSessionConfig, 'agent'>): Promise<VoiceSession>;
+  /** A scoped request requires a configured scoped factory. */
+  (request: Omit<StartVoiceSession, 'agent'>): Promise<ManagedVoiceSession>;
+}
+
+/** Agent with voice settings supplied by the host. */
+export interface AgentWithOptionalVoiceSession extends Agent {
+  /** Opens the session when voice is enabled. */
+  voiceSession?: AgentVoiceSessionMethod;
+}
+
+/** Agent with voice enabled for a host-supplied transport. */
+export interface AgentWithVoiceSession extends AgentWithOptionalVoiceSession {
+  /** Opens a voice session using this agent for the conversation. */
+  voiceSession: AgentVoiceSessionMethod;
+}
+
+const VOICE_RECOGNITION_IDS = new Map([
+  ['deepgram', 'deepgram-streaming'],
+  ['whisper', 'whisper-chunked'],
+]);
+const VOICE_SYNTHESIS_IDS = new Map([
+  ['elevenlabs', 'elevenlabs-streaming-tts'],
+  ['openai-tts', 'openai-realtime'],
+]);
 
 function mergeUsageLedgerOptions(
   ...parts: Array<AgentOSUsageLedgerOptions | undefined>
@@ -813,7 +866,7 @@ function mergeUsageLedgerOptions(
 }
 
 async function loadRecordedAgentOSUsage(
-  options?: Pick<AgentOSUsageLedgerOptions, 'enabled' | 'path' | 'sessionId' | 'personaId'>
+  options?: Pick<AgentOSUsageLedgerOptions, 'enabled' | 'path' | 'sessionId' | 'personaId' | 'ledger'>
 ): Promise<AgentOSUsageAggregate> {
   const { getRecordedAgentOSUsage } = await import('./runtime/usageLedger.js');
   return getRecordedAgentOSUsage(options);
@@ -848,20 +901,18 @@ export function buildSystemPrompt(
     if (loaded.styleContent) {
       sections.push(`## Style\n\n${loaded.styleContent}`);
     }
-    // The memory wiki's index.md catalog. The agent reads it to know what it
-    // remembers, then pulls full pages via the read_memory_page tool. Skip the
-    // empty catalog (a bare "# Memory Index") so agents with no memory yet keep
-    // a clean prompt.
-    // The loader leaves out the end marker of text migrated from a legacy MEMORY.md, the wiki's own bookkeeping.
-    const wikiIndex = loaded.wikiIndex ?? '';
-    if (wikiIndex && wikiIndex !== '# Memory Index') {
-      sections.push(
-        '## Long-Term Memory (index)\n\n' +
-          'You maintain a memory wiki. This is its index. ' +
-          'Use the `read_memory_page` tool to open any page by id.\n\n' +
-          wikiIndex,
-      );
-    }
+  }
+
+  // Wiki-only turns take the catalog in their memory block. A cognitive turn can replace the operator index alone.
+  const wiki = wikiPromptOf(opts);
+  const wikiIndex = wiki?.recallCatalog ? '' : wiki?.operatorIndex ?? loaded?.wikiIndex ?? '';
+  if (wikiIndex && wikiIndex !== '# Memory Index') {
+    sections.push(
+      '## Long-Term Memory (index)\n\n' +
+        'You maintain a memory wiki. This is its index. ' +
+        'Use the `read_memory_page` tool to open any page by id.\n\n' +
+        wikiIndex,
+    );
   }
 
   if (opts.instructions?.trim()) {
@@ -1200,8 +1251,8 @@ async function generateWithValidation(
  * these options, and the construction checks and diagnostics of that path.
  *
  * @param opts - Agent configuration. Deferred fields are reported at construction.
- *   Voice is applied only through an explicit `voice.session` binding and the
- *   returned `voiceSession()` method. Ordinary generate/stream/session calls
+ *   Voice is opened explicitly with `voiceSession()`, using either a supplied
+ *   transport or a configured scoped factory. Ordinary generate/stream/session calls
  *   remain text calls. The full runtime does not apply the voice flag.
  * @returns An {@link Agent} instance with `generate`, `stream`, `session`, and `close` methods.
  * @throws {Error} With `runtime: 'gmi'`, at construction, naming an option the GMI path
@@ -1218,13 +1269,24 @@ async function generateWithValidation(
  *
  * @category Core
  */
+export function agent(opts: AgentOptions & { runtime?: 'legacy'; voice: { enabled: true; session?: undefined } }): AgentWithVoiceSession;
+/** Creates an agent with a voice method when its supplied configuration enables voice. */
+export function agent(opts: AgentOptions & { runtime?: 'legacy'; voice: { enabled: boolean; session?: undefined } }): AgentWithOptionalVoiceSession;
+/** Creates an agent whose voice method opens a scoped call through the configured factory. */
+export function agent(opts: AgentOptions & { voice: { session: { factory: VoiceSessionFactory; agent: VoiceAgent } } }): Agent;
+/** Creates an agent with a voice method when its supplied configuration enables voice. */
+export function agent(opts: AgentOptions): AgentWithOptionalVoiceSession;
 export function agent(opts: AgentOptions): Agent {
   if (opts.voice?.session) {
     const keys = Object.keys(opts.voice);
-    if (opts.runtime === 'gmi' || opts.voice.enabled !== true || keys.some((key) => !['enabled', 'session'].includes(key)) || Object.keys(opts.voice.session).some((key) => !['factory', 'agent'].includes(key))) throw new Error('configured voice fields refused');
+    // A configured voice session is the default runtime's: the GMI path names it and the runtime that applies it.
+    if (opts.runtime === 'gmi') throw refusedOnGmi('voice');
+    if (opts.voice.enabled !== true || keys.some((key) => !['enabled', 'session'].includes(key)) || Object.keys(opts.voice.session).some((key) => !['factory', 'agent'].includes(key))) throw new Error('configured voice fields refused');
   }
   // Before anything of the legacy path runs: its diagnostics and warnings describe that path.
   if (opts.runtime === 'gmi') return gmi(opts);
+  // The default runtime has no extension manager: packs set here would load nothing.
+  if (isMeaningfullyConfigured(opts.extensions)) throw extensionsRefusedOnLegacy();
   // A legacy agent has no tool loop of a GMI to run launch_agency in; taking the option would offer no tool.
   if (opts.agencies?.launch === true) {
     throw new Error("agent(): agencies.launch runs on the GMI path; set runtime: 'gmi' or use gmi().");
@@ -1277,7 +1339,17 @@ export function agent(opts: AgentOptions): Agent {
   // costs a session records from outside AgentOS.
   const agentBudget = asSpendBudget(opts.budget);
   let avatarBindingOverrides: Record<string, unknown> = {};
-  warnOnDeferredLightweightAgentCapabilities(opts.voice?.session ? { ...opts, voice: undefined } : opts);
+  const voiceConfig = opts.voice?.enabled ? { ...opts.voice } : undefined;
+  warnOnDeferredLightweightAgentCapabilities({ ...opts, voice: undefined });
+  if (voiceConfig && !voiceConfig.session) {
+    const unsupported = [
+      ...(voiceConfig.diarization ? ['diarization'] : []),
+      ...(voiceConfig.telephony ? ['telephony'] : []),
+      ...(voiceConfig.endpointing && !['heuristic', 'acoustic', 'stt', 'manual', 'semantic'].includes(voiceConfig.endpointing) ? ['endpointing'] : []),
+      ...(voiceConfig.bargeIn && !['soft-fade', 'hard-cut', 'off', 'disabled'].includes(voiceConfig.bargeIn) ? ['bargeIn'] : []),
+    ];
+    if (unsupported.length) createLogger('api').warn(`Voice session settings not applied: ${unsupported.join(', ')}`);
+  }
 
   /*
    * The cognitive mechanisms run inside a CognitiveMemoryManager, which this
@@ -1690,11 +1762,18 @@ export function agent(opts: AgentOptions): Agent {
           // The turn's write record, which settles when its memory writes do: the turn does not wait for them.
           if (memoryWrite) result.memoryWrite = memoryWrite;
           if (retried) {
-            // the user turn as the first attempt sent it: a guard may have rewritten it, or replaced the turn outright
+            // The turn a retry keeps is the user turn as the first attempt sent it (a guard may have rewritten it, or
+            // replaced the turn outright) and the answering attempt's whole exchange: its delta holds what that
+            // attempt added after the repair prompt, the assistant message with its signed thinking and content
+            // parts. The failed attempts and the repair prompts are left out. An attempt with no delta keeps the
+            // final reply's text.
             const sent = firstAttempt?.transcriptDelta?.find((m) => (m as { role?: string }).role === 'user');
+            const answering = result.transcriptDelta?.length
+              ? result.transcriptDelta
+              : [{ role: 'assistant', content: result.text } as SessionTranscriptMessage];
             result.transcriptDelta = [
               ...(firstAttempt?.transcriptDelta && !sent ? [] : [(sent ?? userMessage) as unknown as SessionTranscriptMessage]),
-              { role: 'assistant', content: result.text },
+              ...answering,
             ];
           }
           const query = opts.verifyCitations ? verificationQuery(textForMemory, tookInput, sentTurn?.sent) : undefined;
@@ -1839,13 +1918,14 @@ export function agent(opts: AgentOptions): Agent {
           const persisted = await loadRecordedAgentOSUsage({
             enabled: baseOpts.usageLedger?.enabled,
             path: baseOpts.usageLedger?.path,
+            ledger: baseOpts.usageLedger?.ledger,
             sessionId,
           });
           // When the persisted ledger is enabled it already records every
           // send, so it is authoritative; merging the in-memory tally would
           // double-count. The in-memory tally is only the fallback used when
           // the ledger is disabled.
-          return baseOpts.usageLedger?.enabled
+          return (baseOpts.usageLedger?.ledger || baseOpts.usageLedger?.enabled)
             ? persisted
             : mergeAggregates(sessionUsageTally, persisted);
         },
@@ -1881,6 +1961,7 @@ export function agent(opts: AgentOptions): Agent {
       const persisted = await loadRecordedAgentOSUsage({
         enabled: baseOpts.usageLedger?.enabled,
         path: baseOpts.usageLedger?.path,
+        ledger: baseOpts.usageLedger?.ledger,
         sessionId,
       });
       // When a sessionId is requested, only that session's tally is in scope.
@@ -1890,7 +1971,7 @@ export function agent(opts: AgentOptions): Agent {
         : agentUsageTally;
       // The enabled persisted ledger is authoritative; merging the in-memory
       // tally would double-count (the tally is only a disabled-ledger fallback).
-      return baseOpts.usageLedger?.enabled
+      return (baseOpts.usageLedger?.ledger || baseOpts.usageLedger?.enabled)
         ? persisted
         : mergeAggregates(inMemory, persisted);
     },
@@ -1957,5 +2038,44 @@ export function agent(opts: AgentOptions): Agent {
     configurable: true,
   });
 
+  if (!voiceConfig || voiceConfig.session) return agentInstance;
+  const defaults = voiceConfig;
+  function openVoiceSession(request: Omit<VoiceSessionConfig, 'agent'>): Promise<VoiceSession>;
+  function openVoiceSession(request: Omit<StartVoiceSession, 'agent'>): Promise<ManagedVoiceSession>;
+  async function openVoiceSession(request: Omit<VoiceSessionConfig, 'agent'> | Omit<StartVoiceSession, 'agent'>): Promise<VoiceSession | ManagedVoiceSession> {
+    if (!('transport' in request)) throw new Error('Scoped voice sessions require a configured factory');
+    if (!request.transport) throw new Error('Voice session transport is required');
+    if (defaults.transport === 'telephony' && request.transport.kind !== 'telephony' && request.transport.kind !== 'livekit' && request.transport.kind !== 'transport') {
+      throw new Error('Voice session requires a phone-capable transport');
+    }
+    const { createVoiceSession } = await import('../io/voice/index.js');
+    const { AgentSessionVoiceAdapter } = await import('../io/voice-pipeline/providers/AgentSessionVoiceAdapter.js');
+    const session = agentInstance.session();
+    const turnDetection = defaults.endpointing;
+    const interruption = defaults.bargeIn === 'disabled' ? 'off' : defaults.bargeIn;
+    try {
+      const voice = await createVoiceSession({
+        stt: defaults.stt ? [VOICE_RECOGNITION_IDS.get(defaults.stt) ?? defaults.stt] : undefined,
+        tts: defaults.tts ? [VOICE_SYNTHESIS_IDS.get(defaults.tts) ?? defaults.tts] : undefined,
+        voice: defaults.ttsVoice,
+        language: defaults.language,
+        ...request,
+        turnHandling: {
+          turnDetection: turnDetection === 'acoustic' || turnDetection === 'stt' || turnDetection === 'manual' || turnDetection === 'semantic'
+            ? turnDetection : 'heuristic',
+          interruption: interruption === 'hard-cut' || interruption === 'off' ? { mode: interruption } : undefined,
+          ...request.turnHandling,
+        },
+        agent: new AgentSessionVoiceAdapter(session),
+      });
+      if (voice.state === 'closed') await session.close();
+      else voice.once('close', () => { void session.close(); });
+      return voice;
+    } catch (error) {
+      await session.close();
+      throw error;
+    }
+  }
+  agentInstance.voiceSession = openVoiceSession;
   return agentInstance;
 }

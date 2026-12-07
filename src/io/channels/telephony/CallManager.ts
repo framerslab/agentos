@@ -12,21 +12,30 @@
  * @module @framers/agentos/voice/CallManager
  */
 
-import { randomUUID } from 'node:crypto';
-import type { IVoiceCallProvider, InitiateCallInput } from './IVoiceCallProvider.js';
+import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
+import type { AnswerCallInput, IVoiceCallProvider, InitiateCallInput } from './IVoiceCallProvider.js';
 import type {
   CallDirection,
+  CallGatherResult,
   CallId,
   CallMode,
   CallRecord,
   CallState,
+  InboundAdmission,
+  InboundDecision,
+  InboundDecisionReason,
+  InboundPolicyConfig,
+  IPairingStore,
   ITelephonyCallStore,
   NormalizedCallEvent,
+  NormalizedCallIncoming,
   TranscriptEntry,
   VoiceCallConfig,
   VoiceProviderName,
   WebhookContext,
 } from './types.js';
+import { evaluateInboundPolicy, normalizePhoneNumber } from './inbound.js';
+import { InMemoryPairingStore } from './PairingStore.js';
 import {
   CONVERSATION_STATES,
   STATE_ORDER,
@@ -61,6 +70,7 @@ export type CallManagerEventType =
   | 'call:transcript'
   | 'call:speech-start'
   | 'call:dtmf'
+  | 'call:gather'
   | 'media:connected';
 
 export interface CallManagerEvent {
@@ -72,12 +82,71 @@ export interface CallManagerEvent {
 
 export type CallManagerEventHandler = (event: CallManagerEvent) => void | Promise<void>;
 
+/** What {@link CallManager.processWebhook} reports about one webhook. */
+export interface WebhookProcessResult {
+  /**
+   * Set for a webhook that announced an inbound call: the manager's decision. It settles once the call is admitted
+   * or refused and any carrier command (Telnyx `answer` or `reject`) has been sent, and rejects when the pairing
+   * store or that command fails.
+   */
+  inbound?: Promise<InboundDecision>;
+}
+
+/** What {@link CallManager.processWebhookDurable} reports about one webhook. */
+export interface DurableWebhookResult {
+  /** Whether the webhook's signature was verified. */
+  accepted: boolean;
+  /** Events that changed a stored call, an admitted inbound call included. */
+  applied: number;
+  /** Set for a webhook that announced an inbound call: the manager's decision. */
+  inbound?: InboundDecision;
+}
+
+/** The SHA-256 digest a pairing code is kept and compared as. */
+function pairingDigest(code: string): Buffer {
+  return createHash('sha256').update(code.trim(), 'utf8').digest();
+}
+
+/** The longest delay a timer takes (2^31 - 1 ms); a longer one fires at once. */
+const MAX_TIMER_MS = 2_147_483_647;
+
+/** Entries the inbound rate limit's history holds before it drops callers with no call inside the window. */
+const INBOUND_HISTORY_BOUND = 10_000;
+
+function logCallDiagnostic(level: 'warn' | 'error', message: string): void {
+  void import('../../../core/logging/loggerFactory.js')
+    .then(({ createLogger }) => createLogger('CallManager')[level](message))
+    .catch(() => { /* A host logger failure must leave callback processing and sibling handlers running. */ });
+}
+
+function recordGatherResult(call: CallRecord, result: CallGatherResult): CallGatherResult {
+  const { input, digits, speech, confidence, status } = result;
+  if (input !== 'none') call.inputs = (call.inputs ?? 0) + 1;
+  return { input, digits, speech, confidence, status };
+}
+
+/** A place held for an inbound admission until its call is published. */
+interface InboundReservation {
+  /** Frees the place; the published call (if any) counts from now on. */
+  release(): void;
+  /** Removes the caller's charge against `inboundRateLimit`. */
+  rollback(): void;
+}
+
+interface HangupTarget {
+  providerCallId: CallRecord['providerCallId'];
+  store?: ITelephonyCallStore;
+  /** The state the hangup ends a live call in: `hangup-bot`, or `timeout` at the maximum duration. */
+  endState: CallState;
+}
+
 // ============================================================================
 // CallManager
 // ============================================================================
 
 export class CallManager {
   private readonly activeCalls = new Map<CallId, CallRecord>();
+  private readonly hangupsInFlight = new Map<CallId, { target: HangupTarget; completion: Promise<void> }>();
   private readonly providerCallIdMap = new Map<string, CallId>();
   private readonly processedEventIds = new Set<string>();
   private readonly providers = new Map<VoiceProviderName, IVoiceCallProvider>();
@@ -91,9 +160,27 @@ export class CallManager {
   private durableTail: Promise<void> = Promise.resolve();
   /** Set by {@link dispose}: a store transaction still in flight then commits, but changes none of the manager's records. */
   private disposed = false;
+  /** Where paired numbers are kept. */
+  private readonly pairingStore: IPairingStore;
+  /** The pairing code's digest, read once from the config; the code itself is not kept. */
+  private readonly pairingCodeDigest?: Buffer;
+  /** Admissions that passed the limits and have not yet published their call, held against `maxConcurrentInboundCalls`. */
+  private reservedInbound = 0;
+  /** Carrier calls the policy refused, newest last: their later events are acknowledged and change nothing. */
+  private readonly refusedInbound = new Set<string>();
+  /** When each caller's admitted calls arrived, for `inboundRateLimit`. */
+  private readonly inboundHistory = new Map<string, number[]>();
+  /** Each live answered call's `maxDurationSeconds` timer. */
+  private readonly durationTimers = new Map<CallId, ReturnType<typeof setTimeout>>();
+  /** Inbound calls being decided, by provider and carrier call id. */
+  private readonly admissionsInFlight = new Map<string, Promise<{ decision: InboundDecision; created: boolean }>>();
 
   constructor(config: VoiceCallConfig) {
-    this.config = config;
+    // The pairing code is kept only as its digest: the retained configuration leaves it out.
+    const { pairingCode, ...retained } = config;
+    this.config = retained;
+    this.pairingStore = config.pairingStore ?? new InMemoryPairingStore();
+    if (pairingCode) this.pairingCodeDigest = pairingDigest(pairingCode);
   }
 
   // ── Provider Management ──
@@ -128,16 +215,18 @@ export class CallManager {
   }
 
   private emit(event: CallManagerEvent): void {
+    // An ended call needs no duration limit.
+    if (event.type === 'call:ended' || event.type === 'call:error') this.clearDurationGuard(event.callId);
     for (const handler of this.handlers) {
       try {
         const result = handler(event);
         if (result instanceof Promise) {
-          result.catch((err) => {
-            console.error('[CallManager] Event handler error:', err);
+          result.catch(() => {
+            logCallDiagnostic('error', 'Call event handler failed');
           });
         }
-      } catch (err) {
-        console.error('[CallManager] Event handler error:', err);
+      } catch {
+        logCallDiagnostic('error', 'Call event handler failed');
       }
     }
   }
@@ -231,48 +320,101 @@ export class CallManager {
   // ── Call Control ──
 
   /**
-   * Hang up a call. Transitions to 'hangup-bot' terminal state.
-   *
-   * The call ends before the carrier is asked to hang up, so a callback processed while that request is pending, such
-   * as the completion the hangup causes, finds the call ended: with `eventHandling: 'carrier'` it changes nothing and
-   * emits nothing. `call:ended` is emitted after the request returns.
-   *
-   * A call persisted with {@link persistCall} or read by {@link processWebhookDurable} ends in its store: the
-   * end, with any bot speech not yet committed, commits there before the carrier is asked to hang up, so the
-   * completion callback the hangup causes, like any callback after the commit, finds the call ended and changes
-   * nothing, whichever manager processes it. `call:ended` is emitted after the carrier request returns. The carrier
-   * is asked even when that commit fails, and the promise then rejects with the commit's error. A call the store
-   * already holds as ended, while the manager's record still reads it as live (another manager ended it), keeps its
-   * stored outcome and emits nothing; the carrier is still asked. A carrier request that fails is written to the
-   * console and is not retried: the call has ended here, and in its store.
+   * End a call as `hangup-bot` and ask its carrier to hang up. A stored call commits the end and the pending
+   * hangup together before the request. `call:ended` is emitted once, after the first attempt finishes.
+   * A refused or failed request rejects the promise and leaves the hangup pending. Calling this method again
+   * retries the command on the ended call. The flag clears when the carrier accepts the command or reports
+   * that the current call leg ended. Pass the store after a restart to recover a pending hangup by call ID.
+   * The store is read under the configured provider unless `providerName` selects another provider.
+   * Concurrent requests for the same carrier identity share an attempt. A request for a newly bound leg waits
+   * for the active attempt to finish before asking the carrier to hang up that leg.
+   * If the initial end fails to commit, the carrier is still asked and the promise rejects with the store error.
    */
-  async hangupCall(callId: CallId): Promise<void> {
-    await this.hangUp(callId, true);
+  async hangupCall(callId: CallId, store?: ITelephonyCallStore, providerName = this.config.provider.provider): Promise<void> {
+    if (store && !this.activeCalls.has(callId)) {
+      await this.durable(async () => {
+        if (this.activeCalls.has(callId)) return;
+        const stored = await store.withProvider(providerName, (tx) => tx.get(callId));
+        if (!stored) throw new Error('unknown durable call');
+        if (stored.pendingCarrierHangup) this.refreshDurable(stored, store, []);
+      });
+      if (this.disposed) throw new Error('call manager disposed before the carrier hangup');
+    }
+    return this.beginHangup(callId, 'hangup-bot');
   }
 
-  /**
-   * Hangs a call up as {@link hangupCall} describes. `askWhenStoredEnded` says whether the carrier is asked when the
-   * call's store already holds it as ended: {@link hangupCall} asks; a notify call's own hangup asks only when its
-   * commit ends the call, so two deliveries of one `notify-message-spoken` event handled at once ask the carrier once.
-   */
-  private async hangUp(callId: CallId, askWhenStoredEnded: boolean): Promise<void> {
+  /** Starts, or joins, the hangup of a call the manager holds, ending a live call in `endState`. */
+  private beginHangup(callId: CallId, endState: CallState): Promise<void> {
     const call = this.activeCalls.get(callId);
-    if (!call) return;
-    if (TERMINAL_CALL_STATES.has(call.state)) return;
+    if (!call) return Promise.resolve();
+    const inFlight = this.hangupsInFlight.get(callId);
+    if (inFlight) return inFlight.completion;
 
-    const store = this.durableStores.get(callId);
-    if (store) {
-      await this.hangupDurable(call, store, askWhenStoredEnded);
-      return;
+    const target: HangupTarget = { providerCallId: call.providerCallId, store: this.durableStores.get(callId), endState };
+    const completion = this.finishHangup(call, target);
+    this.hangupsInFlight.set(callId, { target, completion });
+    return completion;
+  }
+
+  private async finishHangup(initialCall: CallRecord, target: HangupTarget): Promise<void> {
+    const { callId } = initialCall;
+    let call = initialCall;
+    try {
+      for (;;) {
+        const attempt = target.store
+          ? this.hangupDurable(call, target.store, target)
+          : this.hangupLocal(call, target);
+        const outcome = await attempt.then(
+          () => ({ accepted: true } as const),
+          (error: unknown) => ({ accepted: false, error } as const),
+        );
+        const current = this.activeCalls.get(callId);
+        if (current?.pendingCarrierHangup && current.providerCallId !== target.providerCallId) {
+          // Cancellation applies to the request identity even if a call leg binds while it is in flight.
+          call = current;
+          target.providerCallId = current.providerCallId;
+          continue;
+        }
+        if (!outcome.accepted) throw outcome.error;
+        return;
+      }
+    } catch (error) {
+      try {
+        const { createLogger } = await import('../../../core/logging/loggerFactory.js');
+        createLogger('CallManager').error('Carrier hangup attempt failed');
+      } catch {
+        // A host logger failure must not replace the original hangup error.
+      }
+      throw error;
+    } finally {
+      this.hangupsInFlight.delete(callId);
     }
+  }
 
-    const provider = this.getProvider(call.provider);
-    const providerCallId = call.providerCallId;
-    this.transitionState(call, 'hangup-bot');
+  private async hangupLocal(call: CallRecord, target: HangupTarget): Promise<void> {
+    const ended = !TERMINAL_CALL_STATES.has(call.state);
+    if (!ended && !call.pendingCarrierHangup) return;
+    if (ended) this.markHangupPending(call, target.endState);
+    try {
+      const providerCallId = target.providerCallId;
+      if (call.pendingCarrierHangup && providerCallId) {
+        await this.requestCarrierHangup(this.getProvider(call.provider), providerCallId);
+        // A persistence transaction queued during the request may have installed a stored record.
+        await this.durable(async () => {
+          if (target.store) await this.clearStoredHangup(call, target.store, providerCallId);
+          if (call.providerCallId === providerCallId) delete call.pendingCarrierHangup;
+        });
+      }
+      if (!target.store && !call.pendingCarrierHangup) this.finalizeCall(call);
+    } finally {
+      if (ended) this.emit({ type: 'call:ended', callId: call.callId, call });
+    }
+  }
+
+  private markHangupPending(call: CallRecord, endState: CallState = 'hangup-bot'): void {
+    this.transitionState(call, endState);
     call.endedAt = Date.now();
-    await this.requestCarrierHangup(provider, providerCallId);
-    this.finalizeCall(call);
-    this.emit({ type: 'call:ended', callId, call });
+    if (call.providerCallId) call.pendingCarrierHangup = true;
   }
 
   /**
@@ -304,28 +446,51 @@ export class CallManager {
    * Process an incoming webhook from a telephony provider.
    *
    * Verifies the signature, parses events, and applies state transitions.
-   * Idempotent — duplicate event IDs are silently skipped.
+   * Idempotent — duplicate event IDs are silently skipped. A webhook that fails
+   * verification changes nothing and returns `{}`.
+   *
+   * A webhook announcing an inbound call (`call-incoming`) is decided under the
+   * inbound policy (see {@link CallManager.processWebhookDurable}); the result's
+   * `inbound` promise carries the decision, whose `answerXml` the host route
+   * returns to Twilio or Plivo.
    */
-  processWebhook(providerName: VoiceProviderName, ctx: WebhookContext): void {
+  processWebhook(providerName: VoiceProviderName, ctx: WebhookContext): WebhookProcessResult {
     const provider = this.providers.get(providerName);
     if (!provider) {
-      console.warn(`[CallManager] Unknown provider: ${providerName}`);
-      return;
+      logCallDiagnostic('warn', 'Unknown voice provider');
+      return {};
     }
 
     // Verify webhook signature
     const verification = provider.verifyWebhook(ctx);
     if (!verification.valid) {
-      console.warn(`[CallManager] Webhook verification failed: ${verification.error}`);
-      return;
+      logCallDiagnostic('warn', 'Webhook verification failed');
+      return {};
     }
 
     // Parse events
-    const { events } = provider.parseWebhookEvent(ctx);
+    const parsed = provider.parseWebhookEvent(ctx).events;
+    const incoming = parsed.find((event): event is NormalizedCallIncoming => event.kind === 'call-incoming');
+    const events = parsed.filter((event) => event.kind !== 'call-incoming');
+    // The admission starts first, so the webhook's other events for the call (Plivo's answer) wait for its record.
+    const inbound = incoming ? this.admitInbound(provider, { ...incoming, provider: providerName }).then(({ decision }) => decision) : undefined;
+    // The host may ignore the result: a failure is logged here and still rejects the promise it holds.
+    if (inbound) void inbound.catch(() => logCallDiagnostic('error', 'Inbound call admission failed'));
 
-    for (const event of events) {
-      this.processNormalizedEvent({ ...event, provider: providerName });
+    // Apply both views of a gathered key before an input handler can end the call.
+    const inputNotifications: CallManagerEvent[] | undefined =
+      events.some((event) => event.kind === 'call-gather-result')
+      && events.some((event) => event.kind === 'call-dtmf') ? [] : undefined;
+    try {
+      for (const event of events) {
+        const normalized = { ...event, provider: providerName };
+        if (inputNotifications) this.applyNormalizedEvent(normalized, inputNotifications);
+        else this.processNormalizedEvent(normalized);
+      }
+    } finally {
+      inputNotifications?.forEach((notification) => this.emit(notification));
     }
+    return inbound ? { inbound } : {};
   }
 
   /**
@@ -339,34 +504,71 @@ export class CallManager {
    * durability; see {@link processWebhookDurable}. Otherwise the original
    * handling below applies, except that an event ending a call that has
    * already ended (the carrier's report of a hangup the manager asked for,
-   * say) changes nothing and emits no second `call:ended`.
+   * say) only acknowledges any pending carrier hangup and emits no second `call:ended`.
    *
    * In either handling, the first `notify-message-spoken` event for a notify
-   * call hangs it up as {@link hangupCall} does, without waiting for it.
+   * call requests a hangup. Later non-ending events retry a pending hangup.
+   * Processing continues without waiting for either attempt.
    */
   processNormalizedEvent(event: NormalizedCallEvent): void {
+    if (event.kind === 'call-incoming') {
+      // An inbound call is decided under the inbound policy; the decision is not returned here.
+      const provider = this.getProvider(event.provider);
+      if (!provider) {
+        logCallDiagnostic('warn', 'Unknown voice provider');
+        return;
+      }
+      void this.admitInbound(provider, event).catch(() => logCallDiagnostic('error', 'Inbound call admission failed'));
+      return;
+    }
+    this.applyNormalizedEvent(event);
+  }
+
+  private applyNormalizedEvent(event: NormalizedCallEvent, inputNotifications?: CallManagerEvent[]): void {
+    // A refused call's later events (its hangup after a reject) change nothing.
+    if (this.isRefusedInbound(event)) return;
+    // An event for a call still being admitted applies once the admission settles, so it is not lost.
+    const admitting = this.admissionsInFlight.get(JSON.stringify([event.provider ?? this.config.provider.provider, event.providerCallId]));
+    if (admitting) {
+      const apply = (): void => this.applyNormalizedEvent(event);
+      void admitting.then(apply, apply);
+      return;
+    }
     if (this.config.eventHandling === 'carrier') {
       const call = [...this.activeCalls.values()].find((candidate) => (!event.provider || candidate.provider === event.provider) && (candidate.providerCallId === event.providerCallId || (event.providerRequestId !== undefined && candidate.providerRequestId === event.providerRequestId)));
       if (!call) return;
       this.bindCarrierIdentity(call, event);
+      if (call.pendingCarrierHangup) {
+        this.handlePendingHangupEvent(call, event);
+        return;
+      }
       const spoken = this.isNotifyMessageSpoken(call, event);
       const notifications = this.applyCarrierEvent(call, event);
-      for (const notification of notifications) this.emit(notification);
+      for (const notification of notifications) {
+        if (notification.type === 'call:dtmf' || notification.type === 'call:gather') {
+          this.emitInput(notification, inputNotifications);
+        } else {
+          this.emit(notification);
+        }
+      }
       if (notifications.some((notification) => notification.type === 'call:answered')) this.setUpAnsweredCall(call);
-      if (spoken) this.hangUpSpokenNotifyCall(call.callId);
+      if (spoken) this.hangUpFromWebhook(call.callId);
+      return;
+    }
+    const call = this.findCallByProviderCallId(event.providerCallId);
+    if (call?.pendingCarrierHangup) {
+      if ((!event.provider || event.provider === call.provider) && call.providerCallId === event.providerCallId) {
+        this.handlePendingHangupEvent(call, event);
+      }
       return;
     }
     // Idempotency check
     if (this.processedEventIds.has(event.eventId)) return;
     this.processedEventIds.add(event.eventId);
 
-    // Look up call by provider call ID
-    const call = this.findCallByProviderCallId(event.providerCallId);
     if (!call) {
       // Could be an inbound call — create record if policy allows
-      console.warn(
-        `[CallManager] Event for unknown call: ${event.providerCallId} (kind: ${event.kind})`,
-      );
+      logCallDiagnostic('warn', 'Event for unknown call');
       return;
     }
 
@@ -389,6 +591,9 @@ export class CallManager {
         const before = call.state;
         this.transitionState(call, 'answered');
         const answeredNow = before !== 'answered' && call.state === 'answered';
+        // A repeated answered status (Twilio's answer URL requested again after a prompt's redirect) changes nothing.
+        if (!answeredNow) break;
+        call.answeredAt = Date.now();
         this.emit({ type: 'call:answered', callId: call.callId, call });
         // Auto-transition to active then listening for conversation mode
         if (call.mode === 'conversation') {
@@ -397,7 +602,7 @@ export class CallManager {
           this.transitionState(call, 'listening');
           this.emit({ type: 'call:listening', callId: call.callId, call });
         }
-        if (answeredNow) this.setUpAnsweredCall(call);
+        this.setUpAnsweredCall(call);
         break;
       }
 
@@ -490,18 +695,42 @@ export class CallManager {
         // The `durationMs` field is set only when the provider's message carries
         // one: Twilio's documented media-stream `dtmf` message does not, and
         // Telnyx and Plivo webhooks omit it.
-        this.emit({
+        this.emitInput({
           type: 'call:dtmf',
           callId: call.callId,
           call,
           data: { digit: event.digit, durationMs: event.durationMs },
-        });
+        }, inputNotifications);
+        break;
+
+      case 'call-gather-result':
+        if (!TERMINAL_CALL_STATES.has(call.state)) {
+          this.emitInput(
+            { type: 'call:gather', callId: call.callId, call, data: recordGatherResult(call, event) },
+            inputNotifications,
+          );
+        }
         break;
 
       case 'notify-message-spoken':
         // The carrier has spoken a notify call's message to the end: the call has done its work.
-        if (call.mode === 'notify') this.hangUpSpokenNotifyCall(call.callId);
+        if (call.mode === 'notify') this.hangUpFromWebhook(call.callId);
         break;
+    }
+  }
+
+  private emitInput(notification: CallManagerEvent, inputNotifications?: CallManagerEvent[]): void {
+    if (inputNotifications) inputNotifications.push(notification);
+    else this.emit(notification);
+  }
+
+  /** A matched end event acknowledges a pending local hangup without changing the call's outcome. */
+  private handlePendingHangupEvent(call: CallRecord, event: NormalizedCallEvent): void {
+    if (ENDING_EVENT_KINDS.has(event.kind)) {
+      delete call.pendingCarrierHangup;
+      this.finalizeCall(call);
+    } else {
+      this.hangUpFromWebhook(call.callId);
     }
   }
 
@@ -525,9 +754,11 @@ export class CallManager {
     const end = (state: CallState, error?: string): void => { this.transitionState(call, state); call.endedAt = event.timestamp; if (error) call.errorMessage = error; emit(error ? 'call:error' : 'call:ended', error ? { error } : undefined); };
     switch (event.kind) {
       case 'call-ringing': move('ringing', 'call:ringing'); break;
-      case 'call-answered':
+      case 'call-answered': {
+        if (!TERMINAL_CALL_STATES.has(call.state) && STATE_ORDER.indexOf(call.state) < STATE_ORDER.indexOf('answered')) call.answeredAt = event.timestamp;
         if (move('answered', 'call:answered') && call.mode === 'conversation') { move('active', 'call:active'); move('listening', 'call:listening'); }
         break;
+      }
       case 'call-completed': end('completed'); break;
       case 'call-failed': end('failed', event.reason ?? 'call failed'); break;
       case 'call-busy': end('busy'); break;
@@ -541,6 +772,7 @@ export class CallManager {
       case 'speech-start': emit('call:speech-start'); break;
       case 'media-stream-connected': call.streamSid = event.streamSid; emit('media:connected', { streamSid: event.streamSid }); break;
       case 'call-dtmf': emit('call:dtmf', { digit: event.digit, durationMs: event.durationMs }); break;
+      case 'call-gather-result': emit('call:gather', recordGatherResult(call, event)); break;
     }
     return out;
   }
@@ -562,47 +794,69 @@ export class CallManager {
    * commit and are best-effort; financial/external effects must consume durable records, not handlers.
    * A call's bot speech not yet committed commits first, and the manager's record of each call becomes the
    * committed one with the speech recorded since on top; the manager's store transactions run one at a time.
-   * A `notify-message-spoken` event counts as applied and is not recorded as processed: after the commit, outside
-   * the store queue, its notify call hangs up as {@link hangupCall} does, and the returned promise waits for that
-   * hangup and rejects with its error, or when the manager was disposed before it. A webhook acknowledged on that
-   * promise has had its hangup committed and asked of the carrier; one redelivered because the hangup did not commit
-   * (the worker stopped, or the commit failed) finds the call still open and hangs it up. Two deliveries of the event
-   * handled at once both find the call open: the hangup whose commit ends the call asks the carrier, and the other,
-   * finding the call ended in the store, asks nothing.
+   * A `notify-message-spoken` event on a live notify call counts as applied and requests a hangup after the commit.
+   * A callback can also retry a pending hangup on an ended record, without counting as applied. Ending callbacks
+   * clear the pending flag for the matched identity. The promise waits for the hangup and rejects with its error, or if the manager was
+   * disposed before the attempt. Any carrier request runs outside the store transaction.
+   *
+   * A webhook announcing an inbound call (`call-incoming`) is decided under the inbound policy (`inboundPolicy`,
+   * `allowedNumbers`, the pairing store, `inboundRateLimit`, `maxConcurrentInboundCalls`), after its signature has
+   * been verified. An admitted caller gets a `ringing` record in `conversation` mode, committed to the store, and
+   * `call:ringing`; the result's `inbound` decision carries the carrier's answer: the stream TwiML or XML for Twilio
+   * and Plivo, or, for a carrier-profile Telnyx provider, the `answer` command already sent. A refused caller gets no
+   * record: the decision carries the rejecting TwiML or XML, or Telnyx's `reject` command is sent. A redelivered
+   * inbound webhook finds the stored call and answers it again without a second record; a failed carrier command
+   * rejects the promise, so the host returns an error and the carrier retries.
    */
-  async processWebhookDurable(providerName: VoiceProviderName, context: WebhookContext, store: ITelephonyCallStore): Promise<{ accepted: boolean; applied: number }> {
+  async processWebhookDurable(providerName: VoiceProviderName, context: WebhookContext, store: ITelephonyCallStore): Promise<DurableWebhookResult> {
     const provider = this.providers.get(providerName);
     if (!provider || provider.webhookIdentity !== 'stable-v1') throw new Error('stable carrier provider required');
     if (!provider.verifyWebhook(context).valid) return { accepted: false, applied: 0 };
-    const events = provider.parseWebhookEvent(context).events;
+    const parsed = provider.parseWebhookEvent(context).events;
+    const incoming = parsed.find((event): event is NormalizedCallIncoming => event.kind === 'call-incoming');
+    const events = parsed.filter((event) => event.kind !== 'call-incoming');
+    let admission: { decision: InboundDecision; created: boolean } | undefined;
+    if (incoming) {
+      if (incoming.provider !== providerName || !incoming.eventId.startsWith(`${providerName}:v1:`)) throw new Error('unstable carrier event');
+      admission = await this.admitInbound(provider, incoming, store);
+    }
     const result = await this.durable(async () => {
       const committed = await store.withProvider(providerName, async (tx) => {
-        const notifications: CallManagerEvent[] = []; const calls = new Map<string, CallRecord>(); const speech = new Map<string, TranscriptEntry[]>(); const spoken: CallId[] = []; let applied = 0;
+        const notifications: CallManagerEvent[] = []; const calls = new Map<string, CallRecord>(); const speech = new Map<string, TranscriptEntry[]>(); const hangups = new Set<CallId>(); let applied = 0;
         for (const event of events) {
           if (event.provider !== providerName || !event.eventId.startsWith(`${providerName}:v1:`)) throw new Error('unstable carrier event');
+          // A refused call's later events (its hangup after a reject) are acknowledged and change nothing.
+          if (this.isRefusedInbound(event)) continue;
           const call = await tx.find(event.providerCallId) ?? (event.providerRequestId ? await tx.find(`request:${event.providerRequestId}`) : undefined);
           if (!call) throw new Error('unknown carrier call');
           if (!speech.has(call.callId)) speech.set(call.callId, this.applyUnsavedSpeech(call));
           this.bindCarrierIdentity(call, event);
           // The hangup below ends the call; until it commits, a redelivery of the event is not a duplicate.
-          const ends = this.isNotifyMessageSpoken(call, event); if (ends) spoken.push(call.callId);
+          const ends = this.isNotifyMessageSpoken(call, event);
+          if (call.pendingCarrierHangup && ENDING_EVENT_KINDS.has(event.kind)) {
+            delete call.pendingCarrierHangup;
+            hangups.delete(call.callId);
+          } else if (ends || call.pendingCarrierHangup) {
+            hangups.add(call.callId);
+          }
           const changed = ends ? [] : this.applyCarrierEvent(call, event); if (changed.length || ends) applied += 1;
           await tx.put(call); calls.set(call.callId, call); notifications.push(...changed);
         }
-        return { applied, notifications, calls: [...calls.values()], speech, spoken };
+        return { applied, notifications, calls: [...calls.values()], speech, hangups };
       });
       for (const call of committed.calls) this.refreshDurable(call, store, committed.speech.get(call.callId) ?? []);
       for (const event of committed.notifications) this.emit(event);
       for (const event of committed.notifications) if (event.type === 'call:answered') this.setUpAnsweredCall(event.call);
-      return { applied: committed.applied, spoken: committed.spoken };
+      return { applied: committed.applied, hangups: committed.hangups };
     });
     // Outside the store queue: each hangup commits the call's end in a transaction of its own, then asks the carrier.
-    for (const callId of result.spoken) {
+    for (const callId of result.hangups) {
       // A disposed manager no longer holds the call and cannot hang it up: refuse the webhook so it is redelivered.
-      if (this.disposed) throw new Error('call manager disposed before the notify hangup');
-      await this.hangUp(callId, false);
+      if (this.disposed) throw new Error('call manager disposed before the carrier hangup');
+      await this.hangupCall(callId);
     }
-    return { accepted: true, applied: result.applied };
+    const applied = result.applied + (admission?.created ? 1 : 0);
+    return admission ? { accepted: true, applied, inbound: admission.decision } : { accepted: true, applied };
   }
   /** Runs `work` once this manager's earlier store transactions, and the refreshes after them, have finished. */
   private durable<T>(work: () => Promise<T>): Promise<T> {
@@ -625,6 +879,8 @@ export class CallManager {
    * state. A disposed manager takes no record: a transaction in flight at {@link dispose} commits without refilling it.
    */
   private refreshDurable(call: CallRecord, store: ITelephonyCallStore, committed: TranscriptEntry[]): void {
+    const inFlight = this.hangupsInFlight.get(call.callId);
+    if (inFlight) inFlight.target.store = store;
     if (this.disposed) return;
     const unsaved = (this.unsavedSpeech.get(call.callId) ?? []).filter((entry) => !committed.includes(entry));
     if (unsaved.length) this.unsavedSpeech.set(call.callId, unsaved); else this.unsavedSpeech.delete(call.callId);
@@ -632,6 +888,8 @@ export class CallManager {
     for (const entry of unsaved) { local.transcript.push(structuredClone(entry)); this.transitionState(local, 'speaking'); }
     this.activeCalls.set(call.callId, local); this.durableStores.set(call.callId, store);
     if (local.providerCallId) this.providerCallIdMap.set(local.providerCallId, local.callId);
+    // A stored call answered before this manager read it keeps its limit, for the time it has left.
+    if (local.answeredAt !== undefined) this.armDurationGuard(local);
   }
   /** Commits the call's unsaved bot speech after the manager's earlier store transactions; a failure leaves it unsaved. */
   private async saveSpeech(provider: VoiceProviderName, callId: CallId, store: ITelephonyCallStore): Promise<void> {
@@ -650,32 +908,56 @@ export class CallManager {
     }
   }
   /**
-   * Ends a call held in a store. The end commits first, behind the manager's earlier store transactions, so the
-   * completion callback the carrier sends for the hangup finds the call ended. The carrier is asked next, outside the
-   * store queue and also when the commit failed, and `call:ended` follows the request. Rejects with the commit's error.
-   * The provider is resolved before the commit, so a {@link dispose} while it commits does not cancel the request.
-   * After a failed commit the request names the carrier call of the manager's current record, which a callback
-   * committed while the hangup waited may have bound to its call leg. When the store already holds the call as ended,
-   * the carrier is asked only with `askWhenStoredEnded`.
+   * Commits and refreshes the pending hangup before sending it. The provider is resolved before the commit
+   * so disposing the manager during that commit does not cancel the request.
    */
-  private async hangupDurable(call: CallRecord, store: ITelephonyCallStore, askWhenStoredEnded: boolean): Promise<void> {
+  private async hangupDurable(call: CallRecord, store: ITelephonyCallStore, target: HangupTarget): Promise<void> {
     const provider = this.getProvider(call.provider);
     const committed = await this.durable(async () => {
       const result = await store.withProvider(call.provider, async (tx) => {
         const stored = await tx.get(call.callId);
         if (!stored) throw new Error('unknown durable call');
         const speech = this.applyUnsavedSpeech(stored); const ended = !TERMINAL_CALL_STATES.has(stored.state);
-        if (ended) { this.transitionState(stored, 'hangup-bot'); stored.endedAt = Date.now(); }
+        if (ended) this.markHangupPending(stored, target.endState);
         await tx.put(stored); return { stored, speech, ended };
       });
       this.refreshDurable(result.stored, store, result.speech);
       return result;
     }).catch(async (error: unknown) => {
-      await this.requestCarrierHangup(provider, this.activeCalls.get(call.callId)?.providerCallId ?? call.providerCallId);
+      // A callback committed ahead of this attempt may have bound the current carrier leg.
+      const providerCallId = this.activeCalls.get(call.callId)?.providerCallId ?? call.providerCallId;
+      if (providerCallId && !TERMINAL_CALL_STATES.has(call.state)) {
+        target.providerCallId = providerCallId;
+        await this.requestCarrierHangup(provider, providerCallId).catch(() => undefined);
+      }
       throw error;
     });
-    if (committed.ended || askWhenStoredEnded) await this.requestCarrierHangup(provider, committed.stored.providerCallId);
-    if (committed.ended) this.emit({ type: 'call:ended', callId: call.callId, call: structuredClone(committed.stored) });
+    let stored = committed.stored;
+    const providerCallId = stored.providerCallId;
+    target.providerCallId = providerCallId;
+    try {
+      if (stored.pendingCarrierHangup && providerCallId) {
+        await this.requestCarrierHangup(provider, providerCallId);
+        stored = await this.durable(() => this.clearStoredHangup(call, store, providerCallId));
+      }
+    } finally {
+      if (committed.ended) this.emit({ type: 'call:ended', callId: call.callId, call: structuredClone(stored) });
+    }
+  }
+
+  private async clearStoredHangup(call: CallRecord, store: ITelephonyCallStore, providerCallId: string): Promise<CallRecord> {
+    const current = await store.withProvider(call.provider, async (tx) => {
+      const record = await tx.get(call.callId);
+      if (!record) throw new Error('unknown durable call');
+      // An accepted request cancellation does not acknowledge a newly bound call leg.
+      if (record.pendingCarrierHangup && record.providerCallId === providerCallId) {
+        delete record.pendingCarrierHangup;
+        await tx.put(record);
+      }
+      return record;
+    });
+    this.refreshDurable(current, store, []);
+    return current;
   }
   /**
    * Hands a call that has just reached `answered` to its provider's {@link IVoiceCallProvider.onCallAnswered}, with
@@ -683,6 +965,7 @@ export class CallManager {
    * processing goes on, and a provider that throws or rejects is written to the console, as a failed hangup is.
    */
   private setUpAnsweredCall(call: CallRecord): void {
+    this.armDurationGuard(this.activeCalls.get(call.callId) ?? call);
     const provider = this.getProvider(call.provider);
     if (!provider?.onCallAnswered || !call.providerCallId) return;
     const report = (err: unknown): void => console.error('[CallManager] Setting up the answered call failed:', err);
@@ -709,24 +992,15 @@ export class CallManager {
     return event.kind === 'notify-message-spoken' && call.mode === 'notify' && !call.processedEventIds.includes(event.eventId) && !TERMINAL_CALL_STATES.has(call.state);
   }
 
-  /**
-   * Hangs up a notify call whose message the carrier has spoken to the end, as {@link hangupCall} does: the call ends
-   * `hangup-bot`, committed to its store first when it has one, and `call:ended` follows the carrier request; a call
-   * its store already holds as ended asks the carrier nothing. It does not wait for the hangup: a failed one is
-   * written to the console.
-   */
-  private hangUpSpokenNotifyCall(callId: CallId): void {
-    this.hangUp(callId, false).catch((err: unknown) => console.error('[CallManager] Hanging up the notify call failed:', err));
+  /** Starts a synchronous webhook's hangup without waiting. {@link hangupCall} logs any failure. */
+  private hangUpFromWebhook(callId: CallId): void {
+    void this.hangupCall(callId).catch(() => undefined);
   }
 
-  /** Asks the call's carrier to hang up. A failed request is written to the console; the call ends here regardless. */
-  private async requestCarrierHangup(provider: IVoiceCallProvider | undefined, providerCallId: string | undefined): Promise<void> {
-    if (!provider || !providerCallId) return;
-    try {
-      await provider.hangupCall({ providerCallId });
-    } catch (err) {
-      console.error('[CallManager] Hangup failed:', err);
-    }
+  /** Lets a carrier refusal or transport failure reach the caller. */
+  private async requestCarrierHangup(provider: IVoiceCallProvider | undefined, providerCallId: string): Promise<void> {
+    if (!provider) throw new Error('carrier provider unavailable for hangup');
+    await provider.hangupCall({ providerCallId });
   }
 
   // ── Query ──
@@ -756,8 +1030,11 @@ export class CallManager {
   // ── Inbound Call Handling ──
 
   /**
-   * Handle an inbound call based on the configured policy.
-   * Creates a CallRecord if the call is accepted.
+   * Handle an inbound call based on the configured policy, for a host that parses the carrier's request itself.
+   * Creates a CallRecord if the call is accepted; a call the manager already holds for that carrier call id is
+   * returned as it is. It applies `disabled` and `allowlist` (numbers compared in E.164); `pairing` and `open` admit
+   * every caller here. Webhook admission ({@link processWebhook}, {@link processWebhookDurable}) applies the whole
+   * policy, pairing and the rate limits included.
    */
   handleInboundCall(params: {
     providerCallId: string;
@@ -770,9 +1047,13 @@ export class CallManager {
 
     if (policy === 'disabled') return null;
 
+    // A call already admitted, by an earlier call or from its webhook, is returned as it is.
+    const existing = this.findCallByProviderCallId(params.providerCallId);
+    if (existing && existing.provider === params.provider) return existing;
+
     if (policy === 'allowlist') {
-      const allowed = this.config.allowedNumbers || [];
-      if (!allowed.includes(params.fromNumber)) return null;
+      const decision = evaluateInboundPolicy(params.fromNumber, this.inboundPolicyConfig(), new Set());
+      if (!decision.accept) return null;
     }
 
     const callId = randomUUID();
@@ -818,7 +1099,333 @@ export class CallManager {
     await provider.answerCall({ callId, providerCallId: call.providerCallId, mediaStreamUrl: this.mediaStreamUrl(), mediaStreamToken: callId });
   }
 
-  // ── State Machine ──
+  /**
+   * Pairs the caller of an inbound call admitted to pair (its decision said `pairing: 'required'`): when `code` is the
+   * configured `pairingCode`, the caller's number goes into the pairing store, the call's admission becomes `paired`
+   * (committed to the call's store when it has one), and later calls from the number are admitted as `paired`.
+   *
+   * The code is compared with the configured one's SHA-256 digest in constant time, after surrounding spaces are
+   * trimmed. After `maxPairingAttempts` wrong codes (3 by default) on one call, every further code is refused.
+   * Neither the code nor the number is logged.
+   *
+   * @param callId - The admitted call.
+   * @param code - The code the caller entered (gathered keys or speech).
+   * @returns Whether the caller is now paired; `false` for a wrong code, a used-up call, or a call not waiting to pair.
+   * @throws When the pairing store or the call's store fails.
+   */
+  async completePairing(callId: CallId, code: string): Promise<boolean> {
+    const call = this.activeCalls.get(callId);
+    if (!call || call.direction !== 'inbound' || TERMINAL_CALL_STATES.has(call.state)) return false;
+    const expected = this.pairingCodeDigest;
+    if (!expected) return false;
+    const matches = timingSafeEqual(pairingDigest(code), expected);
+    const number = normalizePhoneNumber(call.fromNumber, this.config.defaultCallingCode);
+    if (matches && !number) return false;
+    const maxAttempts = this.config.maxPairingAttempts ?? 3;
+    /** Counts the attempt on a record; a wrong code is kept on the record so every manager sees it. */
+    const attempt = (record: CallRecord): 'paired' | 'refused' | 'closed' => {
+      const admission = record.admission;
+      if (record.direction !== 'inbound' || admission?.pairing !== 'required' || TERMINAL_CALL_STATES.has(record.state)) return 'closed';
+      const attempts = admission.pairingAttempts ?? 0;
+      if (attempts >= maxAttempts) return 'closed';
+      if (matches) return 'paired';
+      record.admission = { ...admission, pairingAttempts: attempts + 1 };
+      return 'refused';
+    };
+    const completed: InboundAdmission = { reason: 'paired', pairing: 'completed' };
+    const store = this.durableStores.get(callId);
+    if (!store) {
+      const outcome = attempt(call);
+      if (outcome === 'refused') logCallDiagnostic('warn', 'Pairing code refused');
+      if (outcome !== 'paired') return false;
+      await this.pairingStore.add(number!);
+      call.admission = completed;
+      return true;
+    }
+    // A stored call counts its attempts in its store, so another manager or a restart starts from the same count.
+    const outcome = await this.updateStoredCall(store, call.provider, callId, attempt);
+    if (outcome === 'refused') logCallDiagnostic('warn', 'Pairing code refused');
+    if (outcome !== 'paired') return false;
+    await this.pairingStore.add(number!);
+    // Completion is published by the commit: a failed commit leaves the call waiting to pair, and a retry pairs again.
+    await this.updateStoredCall(store, call.provider, callId, (record) => {
+      if (record.admission?.pairing === 'required') record.admission = completed;
+    });
+    return true;
+  }
+
+  /** Changes a stored call in one transaction, with its unsaved speech, and makes the committed record the manager's. */
+  private updateStoredCall<T>(store: ITelephonyCallStore, provider: VoiceProviderName, callId: CallId, change: (record: CallRecord) => T): Promise<T> {
+    return this.durable(async () => {
+      const committed = await store.withProvider(provider, async (tx) => {
+        const stored = await tx.get(callId);
+        if (!stored) throw new Error('unknown durable call');
+        const result = change(stored);
+        const speech = this.applyUnsavedSpeech(stored);
+        await tx.put(stored);
+        return { stored, speech, result };
+      });
+      this.refreshDurable(committed.stored, store, committed.speech);
+      return committed.result;
+    });
+  }
+
+  /**
+   * Decides an inbound call announced by a verified webhook, creates its record when it is admitted, and gives the
+   * carrier its answer. A call the manager or its store already holds is answered again, never created twice; a
+   * redelivery that arrives while the first delivery is still being decided shares that decision.
+   */
+  private admitInbound(
+    provider: IVoiceCallProvider,
+    event: NormalizedCallIncoming,
+    store?: ITelephonyCallStore,
+  ): Promise<{ decision: InboundDecision; created: boolean }> {
+    const key = JSON.stringify([provider.name, event.providerCallId]);
+    const running = this.admissionsInFlight.get(key);
+    if (running) {
+      return running.then(async ({ decision }) => {
+        // A durable delivery joining an in-process admission stores the call it admitted.
+        if (store && decision.accept && decision.callId && !this.durableStores.has(decision.callId)) await this.persistCall(decision.callId, store);
+        return { decision, created: false };
+      });
+    }
+    const admission = this.decideInbound(provider, event, store).finally(() => this.admissionsInFlight.delete(key));
+    this.admissionsInFlight.set(key, admission);
+    return admission;
+  }
+
+  /** {@link admitInbound}'s work for one delivery. */
+  private async decideInbound(
+    provider: IVoiceCallProvider,
+    event: NormalizedCallIncoming,
+    store?: ITelephonyCallStore,
+  ): Promise<{ decision: InboundDecision; created: boolean }> {
+    const existing = await this.findInbound(provider.name, event.providerCallId, store);
+    if (existing) {
+      if (store && !this.durableStores.has(existing.callId)) await this.persistCall(existing.callId, store);
+      this.refusedInbound.delete(JSON.stringify([provider.name, event.providerCallId]));
+      return { decision: await this.answerAdmitted(provider, this.activeCalls.get(existing.callId) ?? existing), created: false };
+    }
+
+    const policy = this.inboundPolicyConfig();
+    const caller = normalizePhoneNumber(event.from, policy.defaultCallingCode);
+    const paired = new Set<string>();
+    if (policy.policy === 'pairing' && caller && (await this.pairingStore.has(caller))) paired.add(caller);
+    if (this.disposed) throw new Error('call manager disposed before the admission');
+    let verdict = evaluateInboundPolicy(event.from, policy, paired);
+    let reservation: InboundReservation | undefined;
+    if (verdict.accept) {
+      const limited = this.reserveInbound(caller ?? event.from);
+      if (typeof limited === 'string') verdict = { accept: false, reason: limited };
+      else reservation = limited;
+    }
+    if (!verdict.accept) {
+      this.rememberRefused(provider.name, event.providerCallId);
+      logCallDiagnostic('warn', `Inbound call refused: ${verdict.reason}`);
+      await provider.rejectCall?.({ providerCallId: event.providerCallId });
+      const answerXml = provider.inboundRejectXml?.();
+      return { decision: { accept: false, reason: verdict.reason, ...(answerXml !== undefined ? { answerXml } : {}) }, created: false };
+    }
+
+    const call: CallRecord = {
+      callId: randomUUID(),
+      providerCallId: event.providerCallId,
+      ...(event.providerRequestId ? { providerRequestId: event.providerRequestId } : {}),
+      provider: provider.name,
+      state: 'ringing',
+      direction: 'inbound',
+      mode: 'conversation',
+      fromNumber: caller ?? event.from,
+      toNumber: normalizePhoneNumber(event.to, policy.defaultCallingCode) ?? event.to,
+      transcript: [],
+      processedEventIds: [],
+      createdAt: Date.now(),
+      admission: { reason: verdict.reason, ...(verdict.pairing ? { pairing: verdict.pairing } : {}) },
+    };
+    let record = call;
+    let created = true;
+    try {
+      if (store) {
+        const saved = await this.durable(async () => {
+          const result = await store.withProvider(provider.name, async (tx) => {
+            // A redelivery admitted by another manager meanwhile keeps that manager's record.
+            const found = await tx.find(event.providerCallId);
+            if (found) return { record: found, created: false };
+            await tx.put(call);
+            return { record: call, created: true };
+          });
+          this.refreshDurable(result.record, store, []);
+          return result;
+        });
+        record = this.activeCalls.get(saved.record.callId) ?? saved.record;
+        created = saved.created;
+      } else {
+        this.activeCalls.set(call.callId, call);
+        this.providerCallIdMap.set(event.providerCallId, call.callId);
+      }
+    } catch (error) {
+      // No call was admitted: the caller's arrival is not charged, and the carrier's retry is decided afresh.
+      reservation?.rollback();
+      throw error;
+    } finally {
+      // The call is now in the manager's records (or was not admitted): it counts there, not as a reservation.
+      reservation?.release();
+    }
+    if (!created) reservation?.rollback();
+    // An admitted call's events count again, should an earlier delivery have been refused.
+    this.refusedInbound.delete(JSON.stringify([provider.name, event.providerCallId]));
+    if (this.disposed) throw new Error('call manager disposed before the admission');
+    if (created) this.emit({ type: 'call:ringing', callId: record.callId, call: record });
+    return { decision: await this.answerAdmitted(provider, record), created };
+  }
+
+  /** The admitted call the manager, or the store, holds for a carrier call id. */
+  private async findInbound(providerName: VoiceProviderName, providerCallId: string, store?: ITelephonyCallStore): Promise<CallRecord | undefined> {
+    if (!store) {
+      const call = this.findCallByProviderCallId(providerCallId);
+      return call && call.provider === providerName ? call : undefined;
+    }
+    return this.durable(async () => {
+      const found = await store.withProvider(providerName, (tx) => tx.find(providerCallId));
+      if (found) {
+        this.refreshDurable(found, store, []);
+        return this.activeCalls.get(found.callId) ?? found;
+      }
+      // A call this manager admitted in process and the store does not hold yet keeps its identity.
+      const local = this.findCallByProviderCallId(providerCallId);
+      return local && local.provider === providerName ? local : undefined;
+    });
+  }
+
+  /**
+   * The decision for an admitted call, with the carrier's answer: the stream document for an XML carrier and, while
+   * the call still rings, the answer command for a carrier answered by command. A call the host admitted itself
+   * ({@link handleInboundCall}) is the host's to answer.
+   */
+  private async answerAdmitted(provider: IVoiceCallProvider, call: CallRecord): Promise<InboundDecision> {
+    const admission = call.admission;
+    const decision: InboundDecision = { accept: true, reason: admission?.reason ?? 'admitted', callId: call.callId };
+    if (admission?.pairing === 'required') decision.pairing = 'required';
+    if (!admission || call.direction !== 'inbound' || !call.providerCallId) return decision;
+    // An ended call gets no stream: a late redelivery of its inbound webhook is answered with nothing.
+    if (TERMINAL_CALL_STATES.has(call.state)) return decision;
+    const input: AnswerCallInput = { callId: call.callId, providerCallId: call.providerCallId, mediaStreamUrl: this.mediaStreamUrl(), mediaStreamToken: call.callId };
+    const answerXml = provider.inboundAnswerXml?.(input);
+    let current = call;
+    if (answerXml !== undefined) {
+      decision.answerXml = answerXml;
+      // An XML carrier answers the call with this document, so the call counts as answered from here.
+      if (call.state === 'ringing') await this.answerByDocument(call);
+      current = this.activeCalls.get(call.callId) ?? call;
+      // The committed call may have ended meanwhile (another manager's callback): an ended call gets no stream.
+      if (TERMINAL_CALL_STATES.has(current.state)) delete decision.answerXml;
+    }
+    if (current.state === 'ringing' && provider.answerCall) await provider.answerCall(input);
+    return decision;
+  }
+
+  /**
+   * Moves a ringing inbound call to `answered` (and, in conversation mode, `listening`) when its answer document is
+   * returned, committing the change for a stored call, and sets it up as answered (the duration limit included).
+   */
+  private async answerByDocument(call: CallRecord): Promise<void> {
+    const answer = (record: CallRecord): CallManagerEvent[] => {
+      if (record.state !== 'ringing') return [];
+      const out: CallManagerEvent[] = [];
+      // Read when the update runs, so time spent waiting behind earlier store work is not counted against the limit.
+      record.answeredAt = Date.now();
+      this.transitionState(record, 'answered');
+      out.push({ type: 'call:answered', callId: record.callId, call: structuredClone(record) });
+      if (record.mode === 'conversation') {
+        this.transitionState(record, 'active');
+        out.push({ type: 'call:active', callId: record.callId, call: structuredClone(record) });
+        this.transitionState(record, 'listening');
+        out.push({ type: 'call:listening', callId: record.callId, call: structuredClone(record) });
+      }
+      return out;
+    };
+    const store = this.durableStores.get(call.callId);
+    const notifications = store ? await this.updateStoredCall(store, call.provider, call.callId, answer) : answer(call);
+    for (const notification of notifications) this.emit(notification);
+    if (notifications.length) this.setUpAnsweredCall(this.activeCalls.get(call.callId) ?? call);
+  }
+
+  /** The inbound policy as {@link evaluateInboundPolicy} reads it. */
+  private inboundPolicyConfig(): InboundPolicyConfig {
+    return {
+      policy: this.config.inboundPolicy ?? 'disabled',
+      ...(this.config.allowedNumbers ? { allowedNumbers: this.config.allowedNumbers } : {}),
+      ...(this.pairingCodeDigest ? { pairingCode: 'configured' } : {}),
+      ...(this.config.defaultCallingCode ? { defaultCallingCode: this.config.defaultCallingCode } : {}),
+    };
+  }
+
+  /**
+   * Checks an admissible caller against the manager's limits and reserves its place: `busy` at
+   * `maxConcurrentInboundCalls` live or reserved inbound calls, `rate-limited` past `inboundRateLimit` calls from the
+   * caller in its window. The reservation counts until the call is published or refused; `rollback` also removes the
+   * caller's charge, for an admission that stored nothing.
+   */
+  private reserveInbound(caller: string): InboundDecisionReason | InboundReservation {
+    const maxLive = this.config.maxConcurrentInboundCalls;
+    if (maxLive !== undefined) {
+      let live = this.reservedInbound;
+      for (const call of this.activeCalls.values()) if (call.direction === 'inbound' && !TERMINAL_CALL_STATES.has(call.state)) live += 1;
+      if (live >= maxLive) return 'busy';
+    }
+    const limit = this.config.inboundRateLimit;
+    const now = Date.now();
+    let charged = false;
+    if (limit) {
+      const windowMs = limit.windowSeconds * 1000;
+      const recent = (this.inboundHistory.get(caller) ?? []).filter((at) => now - at < windowMs);
+      if (recent.length >= limit.calls) {
+        this.inboundHistory.set(caller, recent);
+        return 'rate-limited';
+      }
+      recent.push(now);
+      charged = true;
+      this.inboundHistory.set(caller, recent);
+      if (this.inboundHistory.size > INBOUND_HISTORY_BOUND) {
+        for (const [key, times] of this.inboundHistory) if (!times.some((at) => now - at < windowMs)) this.inboundHistory.delete(key);
+        // Still over the bound with every caller inside the window: the callers seen longest ago go first.
+        for (const key of this.inboundHistory.keys()) {
+          if (this.inboundHistory.size <= INBOUND_HISTORY_BOUND) break;
+          if (key !== caller) this.inboundHistory.delete(key);
+        }
+      }
+    }
+    this.reservedInbound += 1;
+    let held = true;
+    return {
+      release: () => {
+        if (!held) return;
+        held = false;
+        this.reservedInbound -= 1;
+      },
+      rollback: () => {
+        if (!charged) return;
+        charged = false;
+        // The caller's history may have been replaced by a later arrival: remove the charge from the one it holds now.
+        const current = this.inboundHistory.get(caller);
+        const at = current?.indexOf(now) ?? -1;
+        if (current && at >= 0) current.splice(at, 1);
+      },
+    };
+  }
+
+  /** Remembers a refused carrier call, so its later events (its hangup after a reject) are acknowledged. */
+  private rememberRefused(provider: VoiceProviderName, providerCallId: string): void {
+    const key = JSON.stringify([provider, providerCallId]);
+    this.refusedInbound.delete(key);
+    this.refusedInbound.add(key);
+    if (this.refusedInbound.size > INBOUND_HISTORY_BOUND) this.refusedInbound.delete(this.refusedInbound.values().next().value!);
+  }
+
+  /** Whether an event belongs to a carrier call this manager refused. */
+  private isRefusedInbound(event: NormalizedCallEvent): boolean {
+    return this.refusedInbound.size > 0 && this.refusedInbound.has(JSON.stringify([event.provider ?? this.config.provider.provider, event.providerCallId]));
+  }
 
   /**
    * Transition call state with monotonic enforcement.
@@ -913,6 +1520,44 @@ export class CallManager {
     this.handlers.length = 0;
     this.durableStores.clear();
     this.unsavedSpeech.clear();
+    this.refusedInbound.clear();
+    this.inboundHistory.clear();
+    for (const timer of this.durationTimers.values()) clearTimeout(timer);
+    this.durationTimers.clear();
+  }
+
+  /**
+   * Arms the call's `maxDurationSeconds` limit, counted from its answer, once: a live call still up when it passes is
+   * ended in the `timeout` state and its carrier is asked to hang up.
+   */
+  private armDurationGuard(call: CallRecord): void {
+    const limit = this.config.maxDurationSeconds;
+    if (limit === undefined || this.disposed || this.durationTimers.has(call.callId) || TERMINAL_CALL_STATES.has(call.state)) return;
+    const answeredAt = call.answeredAt ?? Date.now();
+    const left = Math.max(0, answeredAt + limit * 1000 - Date.now());
+    // A timer holds at most about 24.8 days; a longer wait is taken in steps, checking the limit again after each.
+    this.durationTimers.set(call.callId, setTimeout(() => {
+      this.durationTimers.delete(call.callId);
+      if (left > MAX_TIMER_MS) this.armDurationGuard(this.activeCalls.get(call.callId) ?? call);
+      else this.endAtMaxDuration(call.callId);
+    }, Math.min(left, MAX_TIMER_MS)));
+  }
+
+  private clearDurationGuard(callId: CallId): void {
+    const timer = this.durationTimers.get(callId);
+    if (timer === undefined) return;
+    clearTimeout(timer);
+    this.durationTimers.delete(callId);
+  }
+
+  /** Ends a call that reached `maxDurationSeconds`: state `timeout`, then the carrier's hangup. */
+  private endAtMaxDuration(callId: CallId): void {
+    this.durationTimers.delete(callId);
+    const call = this.activeCalls.get(callId);
+    if (!call || TERMINAL_CALL_STATES.has(call.state)) return;
+    logCallDiagnostic('warn', 'Call reached its maximum duration');
+    // A failed carrier hangup is logged by the hangup and stays pending for a retry.
+    void this.beginHangup(callId, 'timeout').catch(() => undefined);
   }
 }
 

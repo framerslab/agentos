@@ -17,7 +17,7 @@ export interface LegacyGmiStore {
 /** Counts the live rows under each scope without reading their words. */
 export function countLegacyGmiScopes({ brain }: LegacyGmiStore) {
   return brain.all<{ scope: string; scope_id: string; traces: number | string }>(
-    `SELECT scope, scope_id, COUNT(*) AS traces FROM memory_traces
+    `SELECT scope, scope_id, COUNT(*) AS traces FROM ${brain.tables.memory_traces}
       WHERE brain_id = ? AND deleted = 0 GROUP BY scope, scope_id ORDER BY scope, scope_id`,
     [brain.brainId],
   );
@@ -27,7 +27,7 @@ export function countLegacyGmiScopes({ brain }: LegacyGmiStore) {
 export function readLegacyGmiRows(store: LegacyGmiStore, userId: string, includeSoftDeleted = false) {
   const scopeId = learnerUserScopeId({ namespace: store.namespace, userId });
   return store.brain.all<{ id: string; type: string; content: string; created_at: number; tags: string; deleted: number }>(
-    `SELECT id, type, content, created_at, tags, deleted FROM memory_traces
+    `SELECT id, type, content, created_at, tags, deleted FROM ${store.brain.tables.memory_traces}
       WHERE brain_id = ? AND scope = 'user' AND scope_id = ? ${includeSoftDeleted ? '' : 'AND deleted = 0'}
       ORDER BY created_at, id`,
     [store.brain.brainId, scopeId],
@@ -88,7 +88,7 @@ export async function legacyGmiTraceIdsOf(store: LegacyGmiStore, userId: string)
   const ids = new Set<string>();
   for (const { scope, scopeId } of scopes.values()) {
     const rows = await brain.all<{ id: string }>(
-      'SELECT id FROM memory_traces WHERE brain_id = ? AND scope = ? AND scope_id = ?',
+      `SELECT id FROM ${brain.tables.memory_traces} WHERE brain_id = ? AND scope = ? AND scope_id = ?`,
       [brain.brainId, scope, scopeId],
     );
     for (const row of rows) ids.add(row.id);
@@ -97,7 +97,7 @@ export async function legacyGmiTraceIdsOf(store: LegacyGmiStore, userId: string)
   // prefix is compared here, since SQLite's LIKE ignores the case of ASCII letters.
   const prefix = `${userScope}::`;
   const personaRows = await brain.all<{ id: string; scope_id: string | null }>(
-    `SELECT id, scope_id FROM memory_traces WHERE brain_id = ? AND scope = 'persona' AND scope_id LIKE ? ESCAPE '!'`,
+    `SELECT id, scope_id FROM ${brain.tables.memory_traces} WHERE brain_id = ? AND scope = 'persona' AND scope_id LIKE ? ESCAPE '!'`,
     [brain.brainId, `${prefix.replace(/[!%_]/g, (character) => `!${character}`)}%`],
   );
   for (const row of personaRows) if (row.scope_id?.startsWith(prefix)) ids.add(row.id);
@@ -110,7 +110,7 @@ export async function legacyGmiTraceIdsOf(store: LegacyGmiStore, userId: string)
   const { dialect } = brain.features;
   const isJson = dialect.name === 'sqlite' ? ' AND json_valid(metadata)' : '';
   const named = await brain.all<{ id: string; scope_id: string | null }>(
-    `SELECT id, scope_id FROM memory_traces WHERE brain_id = ? AND scope_id LIKE ? ESCAPE '!'
+    `SELECT id, scope_id FROM ${brain.tables.memory_traces} WHERE brain_id = ? AND scope_id LIKE ? ESCAPE '!'
       AND (CASE WHEN metadata LIKE ?${isJson} THEN ${dialect.jsonExtract('metadata', '$.turnUserId')} END) = ?`,
     [brain.brainId, `${sessionForm.replace(/[!%_]/g, (character) => `!${character}`)}%`, '%"turnUserId"%', userId],
   );
@@ -134,7 +134,7 @@ export async function readLegacyGmiRowsOf(
     const slice = ids.slice(offset, offset + 400);
     rows.push(
       ...(await store.brain.all<Row>(
-        `SELECT id, type, content, created_at, tags, metadata FROM memory_traces
+        `SELECT id, type, content, created_at, tags, metadata FROM ${store.brain.tables.memory_traces}
           WHERE brain_id = ? AND deleted = 0 AND id IN (${slice.map(() => '?').join(', ')})`,
         [store.brain.brainId, ...slice],
       )),

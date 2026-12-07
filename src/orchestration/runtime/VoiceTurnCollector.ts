@@ -32,6 +32,19 @@
  * A started session emits `turn_complete` as well, as a deprecated alias of its user items, so a collector reads it
  * under one set of names and never both: each turn counts once.
  *
+ * ## Speakers of a turn
+ *
+ * Each `voice_turn_complete` carries `speakers`: the distinct speaker labels of the final transcripts buffered since the
+ * previous turn (or since `clearTranscript()`), in the order each first spoke. A final with no
+ * speaker label counts as `'user'`. A turn with no final transcript before it has `speakers: []`. The collector keeps
+ * one turn counter for the whole session: a turn is the endpoint detector's, not a speaker's.
+ *
+ * ## Transcript lifetime
+ *
+ * The buffered transcript lives until `clearTranscript()` empties it; `dispose()` removes listeners and leaves it
+ * readable. A host that runs a long session clears it once it has kept what it needs, so the buffer does not grow for
+ * the life of the session.
+ *
  * ## Checkpoint restore
  *
  * The `initialTurnCount` constructor parameter enables checkpoint restore:
@@ -135,14 +148,18 @@ export interface VoiceTurnCollectorOptions {
  * console.log(collector.getTranscript());  // full buffered transcript
  * console.log(collector.getLastSpeaker()); // last identified speaker
  * collector.dispose();
+ * collector.clearTranscript(); // once the transcript is kept elsewhere
  * ```
  *
  * @see {@link TranscriptEntry} -- shape of each buffered transcript entry.
  * See `VoiceNodeExecutor` for the executor that creates and queries the collector.
  */
 export class VoiceTurnCollector {
-  /** Buffered confirmed utterances in chronological order. Append-only. */
+  /** Buffered confirmed utterances in chronological order. Appended to, and emptied by {@link clearTranscript}. */
   private transcript: TranscriptEntry[] = [];
+
+  /** Index in {@link transcript} of the first final of the turn in progress: the lines its speakers are read from. */
+  private turnStart = 0;
 
   /** Running count of completed turns (endpoint-detected). */
   private turnCount: number;
@@ -190,10 +207,20 @@ export class VoiceTurnCollector {
 
   /**
    * Removes every listener this collector added to its session. Safe to call more than once; the collector's state
-   * stays readable.
+   * stays readable, the transcript included, until {@link clearTranscript} empties it.
    */
   dispose(): void {
     for (const { event, listener } of this.subscriptions.splice(0)) this.session.off(event, listener);
+  }
+
+  /**
+   * Empties the buffered transcript. The turn count and the last speaker are kept, so `maxTurns` and `turnIndex` go on
+   * counting; the next turn's `speakers` come from the finals after the call. Safe to call at any time, before or
+   * after {@link dispose}.
+   */
+  clearTranscript(): void {
+    this.transcript = [];
+    this.turnStart = 0;
   }
 
   /**
@@ -320,12 +347,20 @@ export class VoiceTurnCollector {
    */
   private turn(transcript: string, reason: string | undefined): void {
     this.turnCount++;
+    // The distinct speakers of this turn's finals, in the order each first spoke.
+    const speakers: string[] = [];
+    for (let i = this.turnStart; i < this.transcript.length; i++) {
+      const who = this.transcript[i].speaker;
+      if (!speakers.includes(who)) speakers.push(who);
+    }
+    this.turnStart = this.transcript.length;
     this.eventSink({
       type: 'voice_turn_complete',
       nodeId: this.nodeId,
       transcript,
       turnIndex: this.turnCount,
       endpointReason: reason ?? 'unknown',
+      speakers,
     });
   }
 
@@ -361,10 +396,11 @@ export class VoiceTurnCollector {
    * Returns a shallow copy of the buffered transcript entries.
    *
    * A copy is returned to prevent external callers from mutating the internal
-   * buffer -- entries are append-only and must remain in chronological order
-   * for correct checkpoint persistence.
+   * buffer -- entries must remain in chronological order for correct
+   * checkpoint persistence.
    *
-   * @returns A new array containing all confirmed transcript entries in order.
+   * @returns A new array containing the confirmed transcript entries since construction or the last
+   *   {@link clearTranscript}, in order.
    */
   getTranscript(): TranscriptEntry[] {
     return [...this.transcript];

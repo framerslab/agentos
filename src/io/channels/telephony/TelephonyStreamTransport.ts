@@ -10,11 +10,15 @@ import { EventEmitter } from 'node:events';
 import { randomUUID } from 'node:crypto';
 import type { MediaStreamParser, MediaStreamIncoming } from './MediaStreamParser.js';
 import { convertPcmToMulaw8k, convertMulawToPcm16 } from './telephony-audio.js';
+import { dtmfCode, isDtmfDigit, type TransportDtmfEvent } from '../../voice-pipeline/dtmf.js';
 import type {
   AudioFrame,
   EncodedAudioChunk,
+  IPlaybackTransport,
   IStreamTransport,
+  PlaybackReceipt,
   ServerTextMessage,
+  VoiceGeneration,
 } from '../../voice-pipeline/types.js';
 
 // ============================================================================
@@ -386,10 +390,15 @@ function telephonePcm(chunk: EncodedAudioChunk): Buffer {
 function generationCompare(a: TelephonyPlaybackGeneration, b: TelephonyPlaybackGeneration): number {
   return a.workerGeneration - b.workerGeneration || a.transportEpoch - b.transportEpoch || a.inferenceGeneration - b.inferenceGeneration;
 }
+function checkGeneration(generation: VoiceGeneration): void {
+  if (![generation.workerGeneration, generation.inferenceGeneration, generation.transportEpoch].every((n) => Number.isSafeInteger(n) && n >= 0)) throw new Error('invalid generation');
+}
 /** A chunk awaiting its carrier checkpoint, with the clear epoch it was sent in; its timer runs once it is the oldest awaited. */
 interface PendingCarrierPlayback {
   name: string; epoch: number; samples: number; sampleRate: number;
   resolve(): void; reject(error: Error): void; timer?: ReturnType<typeof setTimeout>;
+  checkpoint?: { receipt: PlaybackReceipt; played: Promise<void> };
+  markIssued?: boolean;
 }
 /** A chunk without a generation, converted to PCMU and waiting to be written behind the chunks before it. */
 interface QueuedCarrierOutput {
@@ -398,8 +407,26 @@ interface QueuedCarrierOutput {
 }
 /** Most PCMU bytes of chunks without a generation that wait unwritten: 24.576 seconds at 8 kHz. */
 const MAX_QUEUED_CARRIER_BYTES = 196608;
-/** Opt-in carrier transport; the no-option construction retains the original transport behavior. */
-export class TelephonyStreamTransport extends EventEmitter implements IStreamTransport {
+const MAX_CARRIER_RECEIPTS = 2048;
+const CARRIER_MODE_REQUIRED = 'carrier mode required for acknowledged playback';
+
+/** A caller can leave its wait without cancelling the carrier's output. */
+async function waitForCarrier<T>(work: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return work;
+  let abort!: () => void;
+  const cancelled = new Promise<never>((_resolve, reject) => {
+    abort = () => reject(new Error('playback cancelled'));
+    signal.addEventListener('abort', abort, { once: true });
+    if (signal.aborted) abort();
+  });
+  try { return await Promise.race([cancelled, work]); }
+  finally { signal.removeEventListener('abort', abort); }
+}
+/**
+ * Opt-in carrier transport with legacy compatibility construction.
+ * Both profiles emit `dtmf` with a {@link TransportDtmfEvent} for each received key.
+ */
+export class TelephonyStreamTransport extends EventEmitter implements IPlaybackTransport {
   /** Stable connection identifier. */
   readonly id: string;
   private readonly legacy?: LegacyTelephonyStreamTransport;
@@ -407,7 +434,13 @@ export class TelephonyStreamTransport extends EventEmitter implements IStreamTra
   private streamSid?: string;
   private readonly rate: number;
   private readonly timeoutMs: number;
-  private pending?: PendingCarrierPlayback; private sending = false; private clearing = false;
+  private pending?: PendingCarrierPlayback;
+  private sending = false;
+  private clearing?: Promise<void>;
+  private readonly playing = new Map<Promise<void>, (clear: Promise<void>) => void>();
+  /** Only the current generation's recent source-sample receipts are retained. */
+  private readonly receipts = new Map<number, PlaybackReceipt>();
+  private lastSequence = 0;
   /** Chunks without a generation, admitted in order and not yet written. */
   private queued: QueuedCarrierOutput[] = [];
   private queuedBytes = 0;
@@ -421,6 +454,7 @@ export class TelephonyStreamTransport extends EventEmitter implements IStreamTra
   private lastSourceEnd?: number;
   private inputClock = 0;
   private startTimer?: ReturnType<typeof setTimeout>;
+  private startFailure?: Error;
   private readonly ws: TelephonySocket;
   /**
    * Delegates compatibility construction, or installs bounded carrier I/O.
@@ -432,7 +466,8 @@ export class TelephonyStreamTransport extends EventEmitter implements IStreamTra
     super(); this.ws = ws as TelephonySocket; this.rate = config.outputSampleRate ?? 16000; this.timeoutMs = config.playbackTimeoutMs ?? 10000;
     if (config.protocol !== 'carrier') {
       this.legacy = new LegacyTelephonyStreamTransport(ws, parser, config); this.id = this.legacy.id;
-      for (const event of ['audio', 'dtmf', 'mark', 'close', 'error']) this.legacy.on(event, (...args: unknown[]) => this.emit(event, ...args));
+      for (const event of ['audio', 'mark', 'close', 'error']) this.legacy.on(event, (...args: unknown[]) => this.emit(event, ...args));
+      this.legacy.on('dtmf', ({ digit, durationMs }: { digit: string; durationMs?: number }) => this.emitDtmf(digit, durationMs));
       return;
     }
     this.id = randomUUID();
@@ -448,6 +483,24 @@ export class TelephonyStreamTransport extends EventEmitter implements IStreamTra
   }
   /** The physical transport state, with start authority required before carrier mode opens. */
   get state(): 'connecting' | 'open' | 'closing' | 'closed' { return this.legacy?.state ?? this.current; }
+
+  /** Legacy media framing does not carry playback checkpoints. */
+  get playbackUnavailableReason(): string | undefined { return this.legacy ? CARRIER_MODE_REQUIRED : undefined; }
+
+  /** The carrier path accepts declared PCM16 audio. */
+  get playbackFormat(): 'pcm' | undefined { return this.legacy ? undefined : 'pcm'; }
+
+  private emitDtmf(digit: string, durationMs?: number): void {
+    if (!isDtmfDigit(digit)) return;
+    const event: TransportDtmfEvent = {
+      digit,
+      code: dtmfCode(digit),
+      source: 'stream',
+      ...(durationMs === undefined ? {} : { durationMs }),
+    };
+    this.emit('dtmf', event);
+  }
+
   private receive(frame: MediaStreamIncoming): void {
     if (frame.type === 'start') {
       if (this.current !== 'connecting' || this.config.authorizeStart!(frame) !== true) throw new Error('carrier start refused');
@@ -455,14 +508,20 @@ export class TelephonyStreamTransport extends EventEmitter implements IStreamTra
     }
     if (this.current !== 'open' || frame.streamSid !== this.streamSid) return;
     if (frame.type === 'stop') { this.close(); return; }
-    if (frame.type === 'dtmf') { this.emit('dtmf', { digit: frame.digit, durationMs: frame.durationMs }); return; }
+    if (frame.type === 'dtmf') { this.emitDtmf(frame.digit, frame.durationMs); return; }
     if (frame.type === 'mark') {
       const p = this.pending?.name === frame.name ? this.pending : this.unplayed.find((u) => u.name === frame.name);
-      if (!p || p.epoch !== this.epoch) return;
+      if (!p || p.epoch !== this.epoch || (p === this.pending && !p.markIssued)) return;
       if (p === this.pending) this.pending = undefined;
       else { this.unplayed.splice(this.unplayed.indexOf(p), 1); this.armOldest(); }
       clearTimeout(p.timer);
-      this.emit('mark', { name: frame.name }); this.emit('playback', { name: frame.name, playedSamples: p.samples, sampleRate: p.sampleRate }); p.resolve(); return;
+      if (p.checkpoint) {
+        const { receipt } = p.checkpoint;
+        this.receipts.set(receipt.sequence, receipt);
+        if (this.receipts.size > MAX_CARRIER_RECEIPTS) this.receipts.delete(this.receipts.keys().next().value!);
+      }
+      p.resolve();
+      this.emit('mark', { name: frame.name }); this.emit('playback', { name: frame.name, playedSamples: p.samples, sampleRate: p.sampleRate }); return;
     }
     if (frame.mediaChunk !== undefined && this.lastChunk !== undefined && frame.mediaChunk <= this.lastChunk) return;
     const missing = frame.mediaChunk !== undefined && this.lastChunk !== undefined ? Math.max(0, frame.mediaChunk - this.lastChunk - 1) : 0;
@@ -498,26 +557,54 @@ export class TelephonyStreamTransport extends EventEmitter implements IStreamTra
    */
   async sendAudio(chunk: EncodedAudioChunk): Promise<void> {
     if (this.legacy) return this.legacy.sendAudio(chunk);
+    const epoch = this.epoch;
+    const work = this.sendCarrierAudio(chunk);
+    if (this.epoch === epoch) {
+      let cleared!: (clear: Promise<void>) => void;
+      const drained = new Promise<void>((resolve, reject) => {
+        cleared = resolve;
+        void work.then(resolve, reject);
+      });
+      this.playing.set(drained, cleared);
+      const finished = () => this.playing.delete(drained);
+      void drained.then(finished, finished);
+    }
+    return work;
+  }
+  private async sendCarrierAudio(chunk: EncodedAudioChunk): Promise<void> {
     if (this.current !== 'open' || !this.streamSid) throw new Error('carrier output unavailable');
     if (!chunk.generation && !this.latestGeneration) return this.sendInOrder(chunk);
     if (this.pending || this.sending || this.clearing || this.queued.length || this.unplayed.length) throw new Error('concurrent producer');
     const pcm = telephonePcm(chunk); const generation = chunk.generation;
     if (!generation) throw new Error('missing generation');
-    if (![generation.workerGeneration, generation.inferenceGeneration, generation.transportEpoch].every((n) => Number.isSafeInteger(n) && n >= 0)) throw new Error('invalid generation');
+    checkGeneration(generation);
     if ((this.fencedGeneration && generationCompare(generation, this.fencedGeneration) <= 0) || (this.latestGeneration && generationCompare(generation, this.latestGeneration) < 0)) throw new Error('stale generation');
+    const isNewGeneration = !this.latestGeneration || generationCompare(generation, this.latestGeneration) > 0;
+    const { sequence } = chunk;
+    if (sequence !== undefined && (!Number.isSafeInteger(sequence) || sequence <= (isNewGeneration ? 0 : this.lastSequence))) throw new Error('invalid playback sequence');
+    if (isNewGeneration) { this.receipts.clear(); this.lastSequence = 0; }
     this.latestGeneration = { ...generation };
     const name = `audio-${this.epoch}-${++this.serial}`; const epoch = this.epoch;
     let resolve!: () => void; let reject!: (error: Error) => void;
     const played = new Promise<void>((yes, no) => { resolve = yes; reject = no; });
     void played.catch(() => undefined);
     const timer = setTimeout(() => this.fail(new Error('carrier playback timeout')), this.timeoutMs);
-    this.sending = true; this.pending = { name, epoch, samples: pcm.length / 2, sampleRate: chunk.sampleRate, resolve, reject, timer };
+    const samples = pcm.length / 2;
+    this.sending = true;
+    const pending: PendingCarrierPlayback = { name, epoch, samples, sampleRate: chunk.sampleRate, resolve, reject, timer };
+    this.pending = pending;
+    if (sequence !== undefined) {
+      this.lastSequence = sequence;
+      const receipt = { generation: { ...generation }, sequence, playedSamples: samples, sampleRate: chunk.sampleRate };
+      pending.checkpoint = { receipt, played };
+    }
     try {
       const mulaw = convertPcmToMulaw8k(pcm, chunk.sampleRate);
       await this.write(this.parser.formatOutgoing(mulaw, this.streamSid));
       if (epoch !== this.epoch || this.current !== 'open') throw new Error('carrier playback cleared');
       const mark = this.parser.formatMark!(this.streamSid, name);
       if (!mark) throw new Error('carrier mark unavailable');
+      pending.markIssued = true;
       await this.write(mark); await played;
     } catch (error) {
       const failure = error instanceof Error ? error : new Error('carrier output failed');
@@ -578,14 +665,92 @@ export class TelephonyStreamTransport extends EventEmitter implements IStreamTra
     for (const q of this.queued.splice(0)) q.reject(error);
     this.queuedBytes = 0;
   }
+  /** Resolves when the carrier echoes a matching checkpoint for this generation and sequence. */
+  async waitForPlayback(generation: VoiceGeneration, sequence: number, signal: AbortSignal): Promise<PlaybackReceipt> {
+    if (this.legacy) throw new Error(CARRIER_MODE_REQUIRED);
+    checkGeneration(generation);
+    if (signal.aborted) throw new Error('playback cancelled');
+    if (this.isFenced(generation)) throw new Error('carrier playback cleared');
+    const pending = this.pending?.checkpoint;
+    if (pending && pending.receipt.sequence === sequence && generationCompare(pending.receipt.generation, generation) === 0) {
+      await waitForCarrier(pending.played, signal);
+    }
+    if (signal.aborted) throw new Error('playback cancelled');
+    if (this.isFenced(generation)) throw new Error('carrier playback cleared');
+    const receipt = this.receipts.get(sequence);
+    if (!receipt || generationCompare(generation, receipt.generation) !== 0) throw new Error('missing playback receipt');
+    return { ...receipt, generation: { ...receipt.generation } };
+  }
+
+  /** Waits for the authorized carrier start without allowing media around that authorization. */
+  async readyForPlayback(): Promise<void> {
+    if (this.legacy) throw new Error(CARRIER_MODE_REQUIRED);
+    if (this.current === 'open') return;
+    if (this.current !== 'connecting') throw this.startFailure ?? new Error('carrier closed');
+    await new Promise<void>((resolve, reject) => {
+      const release = () => { this.off('start', started); this.off('close', closed); };
+      const started = () => { release(); resolve(); };
+      const closed = () => { release(); reject(this.startFailure ?? new Error('carrier closed')); };
+      this.once('start', started);
+      this.once('close', closed);
+    });
+  }
+
+  /** Waits for all admitted audio to play or be cleared, including audio admitted during the wait. */
+  async waitForPlayout(signal?: AbortSignal): Promise<void> {
+    if (this.legacy) throw new Error(CARRIER_MODE_REQUIRED);
+    do {
+      await waitForCarrier(Promise.all([...this.playing.keys(), this.clearing]), signal);
+    } while (this.playing.size || this.clearing);
+  }
+
+  private isFenced(generation: VoiceGeneration): boolean {
+    return this.fencedGeneration !== undefined && generationCompare(generation, this.fencedGeneration) <= 0;
+  }
+
+  /** Clears this generation once. A delayed clear for an older generation leaves newer audio alone. */
+  async clearPlayback(generation: VoiceGeneration): Promise<void> {
+    if (this.legacy) throw new Error(CARRIER_MODE_REQUIRED);
+    checkGeneration(generation);
+    const current = this.latestGeneration;
+    if (current && generationCompare(generation, current) < 0) return;
+    if (this.isFenced(generation)) {
+      if (this.fencedGeneration && generationCompare(generation, this.fencedGeneration) === 0) await this.clearing;
+      return;
+    }
+    await this.clearCarrier(generation);
+  }
+
   /** Cancels pending playback before sending clear. All other pipeline controls remain local. */
   async sendControl(message: ServerTextMessage): Promise<void> {
     if (this.legacy) return this.legacy.sendControl(message);
     if (message.type !== 'barge_in' || (message.action.type !== 'cancel' && message.action.type !== 'pause') || this.current !== 'open' || !this.streamSid) return;
-    if (this.clearing) throw new Error("concurrent clear"); this.clearing = true; this.epoch += 1; if (this.latestGeneration) this.fencedGeneration = { ...this.latestGeneration };
+    if (this.latestGeneration && this.lastSequence > 0) {
+      await this.clearPlayback(this.latestGeneration);
+      return;
+    }
+    await this.clearCarrier(this.latestGeneration);
+  }
+  private async clearCarrier(generation?: VoiceGeneration): Promise<void> {
+    const sid = this.streamSid;
+    if (this.current !== 'open' || !sid) return;
+    if (this.clearing) throw new Error('concurrent clear');
+    this.epoch += 1;
+    if (generation && !this.isFenced(generation)) this.fencedGeneration = { ...generation };
+    this.receipts.clear();
+    this.clearing = Promise.resolve().then(async () => {
+      const clear = this.parser.formatClear!(sid);
+      if (!clear) throw new Error('carrier clear unavailable');
+      await this.write(clear);
+    }).catch((error: unknown) => {
+      this.fail(error instanceof Error ? error : new Error('carrier clear failed'));
+      throw error;
+    }).finally(() => { this.clearing = undefined; void this.writeQueued(); });
+    // The producer still sees a discarded send. Playout waits follow the result of the physical clear.
+    for (const cleared of this.playing.values()) cleared(this.clearing);
+    this.playing.clear();
     this.discard(new Error('carrier playback cleared'));
-    try { const clear = this.parser.formatClear!(this.streamSid); if (!clear) throw new Error('carrier clear unavailable'); await this.write(clear); }
-    catch (error) { this.fail(error instanceof Error ? error : new Error('carrier clear failed')); throw error; } finally { this.clearing = false; void this.writeQueued(); }
+    await this.clearing;
   }
   private fail(error: Error): void {
     if (this.current === 'closed') return;
@@ -595,7 +760,10 @@ export class TelephonyStreamTransport extends EventEmitter implements IStreamTra
   }
   private finish(error: Error): void {
     if (this.current === 'closed') return;
+    if (this.current === 'connecting') this.startFailure = error;
     this.current = 'closed'; this.epoch += 1; clearTimeout(this.startTimer); this.startTimer = undefined;
+    this.receipts.clear();
+    this.playing.clear();
     this.discard(error);
     this.emit('close');
   }

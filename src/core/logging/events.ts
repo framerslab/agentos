@@ -77,6 +77,9 @@ export const AGENTOS_EVENTS = {
   // A dropped GMI sentiment analysis' store write landed, or one landed after a forget it did not see, and putting
   // the store back failed: the error's listed type and code, never its message.
   'gmi.sentiment_take_back_failed': { type: 'word', code: 'word' },
+  // A GMI turn failed and ended with an error chunk: the error's code, never its message or details, which can carry
+  // the request's messages (a provider's rejected message).
+  'gmi.turn_failed': { code: 'word' },
   'http.request': { method: { enum: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS', 'CONNECT', 'TRACE', 'OTHER'] }, route: 'path', status: 'int', ms: 'int', outcome: { enum: ['ok', 'aborted', 'error'] } },
   'http.handler_failed': { type: 'word', code: 'word' },
   'llm.provider_ready': { provider, count: 'int' },
@@ -105,7 +108,7 @@ export const AGENTOS_EVENTS = {
   'llm.fallback_skipped': { ...fallback, fallbackModel: 'path', reason: { enum: ['duplicate', 'excluded', 'capability', 'refusal', 'refill', 'unknown'] } },
   'llm.fallback_circuit_open': fallback,
   // `fallbackModel` is the model id the leg is sent as, `unknown` when it is not a valid path.
-  'llm.fallback_fired': { ...fallback, fallbackModel: 'path', type: 'word', code: 'word' },
+  'llm.fallback_fired': { ...fallback, fallbackModel: 'path', cacheSetting: { enum: ['on', 'off'] }, type: 'word', code: 'word' },
   'llm.fallback_succeeded': fallback,
   'llm.fallback_failed_after_output': fallback,
   'llm.fallback_exhausted': { api, primaryProvider: provider, attempts: 'int', type: 'word', code: 'word' },
@@ -117,11 +120,11 @@ export const AGENTOS_EVENTS = {
   // A one-shot generate() or stream() on a souled agent names no user: nothing is filed for it and it recalls the operator's pages alone. Written once an agent.
   'memory.one_shot_unfiled': {},
   // A scope's wiki compile did not run in a compile call: a spend budget refused its model call, the account's memory policy keeps raw traces only, the screen hook failed or had no turn of the scope to run for, the agent compiles no wiki at all, the scope's subject is forgotten (its traces are not compiled, and a page a compile made after the tombstone is taken back), or the account is a minor's and no compile target is named for minors. The scope's traces wait for a later compile, a forgotten subject's for its deletion. Written once a reason a call, and once for each page taken back, with no scope.
-  'memory.compile_skipped': { reason: { enum: ['budget', 'policy_raw', 'compile_off', 'screen_failed', 'forgotten', 'minor_no_compile'] } },
+  'memory.compile_skipped': { reason: { enum: ['budget', 'policy_raw', 'compile_off', 'screen_failed', 'forgotten', 'minor_no_compile', 'invalid_page'] } },
   // A souled agent did not file a turn's text, or left a trace out of a compile: the account's memory policy keeps no memory (said once a session), the account is a minor's on a store that would keep their memory until deletion (said once a session), the policy hook failed, the screen hook dropped the text, the screen hook failed, the turn's subject is forgotten (a write that landed after the tombstone is taken back), or a correction or a deletion of named traces changed the subject's memory while the turn ran (its reply is not filed; what the person said is); or a correction or such a deletion named a trace that is not one of the person's own live traces, and changed nothing.
   'memory.write_refused': { reason: { enum: ['policy_off', 'minor_no_retention', 'policy_failed', 'screened', 'screen_failed', 'forgotten', 'corrected', 'foreign_trace'] } },
   // read_memory_page answered a page as not found, or a call as invalid, for a page the asker may not read: another subject's page, a user's page asked with no user, a page an earlier version compiled asked by a user, a call that named a scope or a user, or any page or listing asked by a forgotten subject.
-  'memory.page_read_refused': { reason: { enum: ['other_user', 'no_user', 'legacy', 'caller_filter', 'forgotten'] } },
+  'memory.page_read_refused': { reason: { enum: ['other_user', 'no_user', 'legacy', 'caller_filter', 'forgotten', 'invalid_id'] } },
   // A subject's memory was deleted for good, or a deletion was run again for a subject already forgotten: how many stores the call reached and did not reach, the pages deleted and the pages that could not be, the subject's pending writes it waited for and those still running at its deadline, and whether the deletion is complete. Never the subject's id.
   'memory.forget_done': { stores: 'int', unreached: 'int', pages: 'int', pagesFailed: 'int', drained: 'int', pendingAtDeadline: 'int', complete: { enum: ['yes', 'no'] } },
   // A deletion of one subject ended incomplete: each of its four parts (the tombstone, the mind's copies, the store's own pass, the open sessions) reached or missed, how many of the subject's writes were still running at its deadline, and how many pages it could not delete. Written once a deletion whose report says complete: false, after its memory.forget_done line; a complete deletion writes none. Never the subject's id or any text. The next open, applyTombstones() or the deletion made again resumes it.
@@ -137,6 +140,14 @@ export const AGENTOS_EVENTS = {
   'memory.tombstones_unkeyed': {},
   // A forgotten-user ledger refused to open, or refused a call on an open handle: its tombstone copy is missing or is another store's, a key it needs was not given, its identity or state rows are damaged, or the adapter has no transactions or the runtime no secure random source. Written once, where the refusal is thrown, with the error's listed type and code.
   'memory.ledger_refused': { type: 'word', code: 'word' },
+  // A config import refused missing memory protection values or settings it cannot apply.
+  'memory.wiki_config_refused': { code: { enum: ['WIKI_REQUIRED_VALUE', 'WIKI_RUNTIME_UNSUPPORTED'] } },
+  // A wiki store refused construction. Only an ID collision includes the two Brain IDs, when they fit a log field.
+  'memory.wiki_refused': { code: 'word', wikiBrainId: 'word', otherBrainId: 'word' },
+  // A wiki step failed and the work around it went on: part of the page catalog of a turn or a page-tool call could not be read (the turn goes on with the entries that could be, and never with another subject's), index.md could not be written at attach, or an operator row could not be parsed and was left out. The error's listed type and code; never a path, a page id or page text.
+  'memory.wiki_step_skipped': { step: { enum: ['catalog', 'index', 'page_parse'] }, type: 'word', code: 'word' },
+  // A wiki-only turn's memory budget could not hold the whole page catalog: the number of whole entries left out. Written once a turn that leaves entries out.
+  'memory.wiki_catalog_truncated': { count: 'int' },
   // A retention sweep ran over at least one subject with a period: the traces it deleted for good, the pages compiled from them that it deleted, and the subjects it removed from the registry because nothing of them was left.
   'memory.retention_swept': { traces: 'int', pages: 'int', scopes: 'int' },
   // A rewrite of the vector index, or a checkpoint of the store's write-ahead log, that deletes for good left owed failed where no report names it: in a correction, in a re-application of the tombstones, or at an open whose check of the index file found a trace that is gone. The deleted vectors or bytes stay in the files until the next deletion, sweep or re-application of the tombstones runs it. Also written when a re-application could not list the people of a passed GMI store or delete there the traces the ledger records as deleted (counted in memory.tombstone_reapplied's legacyFailures); the next one tries again. Written once a failure, with the error's listed type and code.
@@ -318,7 +329,7 @@ export function safeWord(value: unknown): string { return valid('word', value) ?
 /**
  * A value as a path, or `unknown` when it is not a valid path.
  *
- * @param value - The value to write, such as a model id (`anthropic/claude-sonnet-4.5`).
+ * @param value - The value to write, such as a model id (`anthropic/claude-sonnet-5.5`).
  * @returns The value when it is a valid path, otherwise `'unknown'`.
  */
 export function safePath(value: unknown): string { return valid('path', value) ? value as string : 'unknown'; }

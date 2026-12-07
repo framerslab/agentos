@@ -116,6 +116,25 @@ describe('OpenRouter options.effort', () => {
     expect(payload.reasoning).toEqual({ effort: 'low' });
   });
 
+  it.each([sendCompletion, sendStream])('omits unsupported Sol controls and keeps tools on OpenRouter', async (send) => {
+    const payload = await send('openai/gpt-6.2-sol', {
+      effort: 'low',
+      maxTokens: 64,
+      temperature: 0.3,
+      topP: 0.8,
+      stopSequences: ['END'],
+      frequencyPenalty: 0.4,
+      presencePenalty: 0.2,
+      customModelParams: { n: 2 },
+      tools,
+    });
+
+    expect(payload).toMatchObject({ max_tokens: 64, reasoning: { effort: 'low' }, tools });
+    for (const field of ['temperature', 'top_p', 'stop', 'n', 'frequency_penalty', 'presence_penalty']) {
+      expect(payload).not.toHaveProperty(field);
+    }
+  });
+
   it('passes every agentos level through unchanged (OpenRouter maps to the nearest supported level)', async () => {
     for (const effort of ['low', 'medium', 'high', 'xhigh', 'max']) {
       const payload = await sendCompletion('openai/gpt-6.2-astra', { effort });

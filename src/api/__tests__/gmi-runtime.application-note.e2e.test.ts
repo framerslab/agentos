@@ -123,7 +123,7 @@ describe.each(METHODS)("a host's note on a GMI session's %s()", (method) => {
     expect(occurrences(JSON.stringify(request), NOTE_ONE)).toBe(1);
   });
 
-  it('with cognitive memory and a memory recalled: the frame line, the note, the separator and the memory block, then the words', async () => {
+  it('with cognitive memory and a memory recalled: the host note and words share a message after the cognitive memory block', async () => {
     const k = key(); const emb = key();
     const s = script('openai', k, { replies: [reply.text('Noted.'), reply.text('Bother away.')] });
     script('openai', emb, { replies: [] });
@@ -139,10 +139,10 @@ describe.each(METHODS)("a host's note on a GMI session's %s()", (method) => {
       await a.close();
     }
     const parts = textPartsOf(newestUser(s.seen[1].messages));
-    expect(parts).toHaveLength(2);
-    expect(parts[0].startsWith(`${FRAME}\n${NOTE_ONE}\n\n---\n\n${PREAMBLE_HEADING}`), `the note part:\n${parts[0]}`).toBe(true);
-    expect(parts[0]).toContain(EARLIER_MARK);
-    expect(parts[1]).toBe(WORDS_ONE);
+    expect(parts).toEqual([`${FRAME}\n${NOTE_ONE}`, WORDS_ONE]);
+    const users = s.seen[1].messages.filter((message) => message.role === 'user');
+    expect(users.at(-2)?.content).toEqual(expect.stringContaining(`${FRAME}\n${PREAMBLE_HEADING}`));
+    expect(users.at(-2)?.content).toEqual(expect.stringContaining(EARLIER_MARK));
     expect(systemTextOf(s.seen[1].messages)).not.toContain(NOTE_ONE);
   });
 

@@ -16,6 +16,7 @@
  */
 
 import { v4 as uuidv4 } from 'uuid';
+import { contentSafeConsole } from '../../../../../core/logging/contentSafeConsole.js';
 
 // Lazy-loaded graphology (optional peer dependency)
 type GraphInstance = import('graphology').default;
@@ -137,6 +138,7 @@ export class GraphRAGEngine implements IGraphRAGEngine {
   private persistenceAdapter?: PersistenceAdapter;
 
   private tablePrefix: string = 'graphrag_';
+  private warnedAboutPrefix = false;
 
   constructor(deps?: {
     vectorStore?: IVectorStore;
@@ -232,6 +234,10 @@ export class GraphRAGEngine implements IGraphRAGEngine {
     if (this.persistenceAdapter) {
       await this.createPersistenceSchema();
       await this.loadFromPersistence();
+      if (!this.warnedAboutPrefix && (this.tablePrefix === 'graphrag_' || this.tablePrefix === '')) {
+        contentSafeConsole.warn('GraphRAGEngine uses a generic table prefix. Set tablePrefix to separate its tables.');
+        this.warnedAboutPrefix = true;
+      }
     }
 
     // Initialize vector store collections

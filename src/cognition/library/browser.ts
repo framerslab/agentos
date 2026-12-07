@@ -32,6 +32,19 @@ export {
   type TagUse,
   type TagResolution,
 } from './tags.js';
+export { findTagQuotes, tagLabelHeld, type TagQuote } from './tagEvidence.js';
+export { tagLanguageOf } from './tagLanguage.js';
+export {
+  extractTagCandidates,
+  type TagCandidate,
+  type TagCandidateInput,
+  type TagCandidateOptions,
+  type TagCandidateSpan,
+} from './tagCandidates.js';
+export { extractTagKeywords } from './tagKeywords.js';
+export { extractTagPhrases, TAG_ENGINE_REVISION } from './tagPhrases.js';
+export { suggestTags, type TagProposal, type TagSuggestion, type TagSuggestionOptions } from './tagSuggestions.js';
+export { refusalOf, type TagRefusal } from './tagRefusal.js';
 // The shapes of a grouped search and its answer, for a page that shows one: types alone, so the index stays out of the page.
 export type {
   LibraryGroup,

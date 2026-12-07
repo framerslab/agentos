@@ -8,6 +8,7 @@
  * @module backend/agentos/api/AgentOSOrchestrator
  */
 
+import { createLogger } from '../../core/logging/loggerFactory.js';
 import { AgentOSInput, ProcessingOptions } from '../types/AgentOSInput';
 import {
   TaskOutcomeTelemetryManager,
@@ -245,7 +246,7 @@ function buildToolCallChunkMetadata(
   return metadata;
 }
 
-/** What AgentOS hands a turn, a continuation or a resumed turn from its output guardrails. */
+/** Guardrail and lifecycle options for turns and continuations. */
 export interface AgentOSOrchestratorGuards {
   /**
    * Judges the calls the GMI runs itself before any call of their model step runs: each call alone as a
@@ -260,6 +261,8 @@ export interface AgentOSOrchestratorGuards {
    * the caller retried) leaves the newer reservation to the retry. Read by `orchestrateTurn` alone.
    */
   spendAttempt?: number;
+  /** Called synchronously immediately before a continuation or resume takes its pause. */
+  onContinuationTaken?: (conversationId: string) => void;
 }
 
 type ResolvedAgentOSOrchestratorConfig = Required<
@@ -308,6 +311,8 @@ export class AgentOSOrchestrator {
    * it stops for, so a verdict on that call waits for the run before it reads the pause.
    */
   private readonly streamRuns: Map<string, Promise<void>> = new Map();
+
+  private readonly logger = createLogger('AgentOSOrchestrator');
 
   constructor() {}
 
@@ -527,6 +532,15 @@ export class AgentOSOrchestrator {
   public async orchestrateTurn(input: AgentOSInput, guards: AgentOSOrchestratorGuards = {}): Promise<StreamId> {
     this.ensureInitialized();
     const agentOSStreamId = await this.dependencies.streamingManager.createStream();
+    try {
+      // A continuation can take the pause while the turn waits in the facade or for stream setup.
+      this.dependencies.assertContinuationIdle?.(input.conversationId || input.sessionId);
+    } catch (error) {
+      await this.dependencies.streamingManager
+        .closeStream(agentOSStreamId, 'The conversation is continuing.')
+        .catch(() => undefined);
+      throw error;
+    }
     console.log(
       `AgentOSOrchestrator: Starting turn for AgentOS Stream ${agentOSStreamId}, User ${input.userId}, Session ${input.sessionId}`
     );
@@ -597,7 +611,11 @@ export class AgentOSOrchestrator {
     guards: AgentOSOrchestratorGuards = {}
   ): Promise<StreamId> {
     this.ensureInitialized();
-    const releasePause = await this.toolResultHandler.claimPendingExternalToolRequest(pendingRequest, toolResults);
+    const releasePause = await this.toolResultHandler.claimPendingExternalToolRequest(
+      pendingRequest,
+      toolResults,
+      guards.onContinuationTaken
+    );
     let agentOSStreamId: StreamId;
     try {
       agentOSStreamId = await this.dependencies.streamingManager.createStream();
@@ -622,7 +640,13 @@ export class AgentOSOrchestrator {
 
     const run = async () => {
       try {
-        await this.toolResultHandler.resumeToolResultsInternal(agentOSStreamId, pendingRequest, toolResults, options, guards.toolCallGate);
+        await this.toolResultHandler.resumeToolResultsInternal(
+          agentOSStreamId,
+          pendingRequest,
+          toolResults,
+          options,
+          guards.toolCallGate
+        );
       } finally {
         releasePause();
       }
@@ -821,7 +845,10 @@ export class AgentOSOrchestrator {
 
     try {
       // --- Pre-LLM pipeline (phases 1-12) delegated to TurnExecutionPipeline ---
-      const prepared = await this.turnPipeline.prepareTurn(agentOSStreamId, input);
+      let releasePersonaRefresh: (() => void) | undefined;
+      const prepared = await this.turnPipeline.prepareTurn(agentOSStreamId, input, () => {
+        releasePersonaRefresh = this.dependencies.holdPersonaRefresh?.(input.conversationId || input.sessionId);
+      }).finally(() => releasePersonaRefresh?.());
 
       gmi = prepared.gmi;
       conversationContext = prepared.conversationContext;
@@ -1186,6 +1213,26 @@ export class AgentOSOrchestrator {
       // the stream's context goes and the turn settles as a failed turn
       keepStreamContextActive = false;
       errorReportOwed = true;
+      const continuationRefusal =
+        error instanceof GMIError &&
+        error.code === GMIErrorCode.INVALID_STATE &&
+        error.component === 'AgentOS.processRequest';
+      if (continuationRefusal) {
+        this.logger.warn('Turn setup refused while the conversation is busy', {
+          streamId: agentOSStreamId,
+          code: error.code,
+        });
+        await this.chunks.pushError(
+          agentOSStreamId,
+          currentPersonaId ?? 'unknown_persona',
+          gmiInstanceIdForChunks,
+          error.code,
+          error.message,
+          error.details
+        );
+        errorReportOwed = false;
+        return;
+      }
       recordExceptionOnActiveSpan(error, `Error in orchestrateTurn for stream ${agentOSStreamId}`);
       const gmiErr =
         GMIError.wrap?.(
@@ -1331,7 +1378,12 @@ export class AgentOSOrchestrator {
     guards: AgentOSOrchestratorGuards = {}
   ): Promise<void> {
     this.ensureInitialized();
-    return this.toolResultHandler.orchestrateToolResults(agentOSStreamId, toolResults, guards.toolCallGate);
+    return this.toolResultHandler.orchestrateToolResults(
+      agentOSStreamId,
+      toolResults,
+      guards.toolCallGate,
+      guards.onContinuationTaken
+    );
   }
 
   // processGMIOutput, transformAndPushGMIChunk, constructGMITurnInput, and

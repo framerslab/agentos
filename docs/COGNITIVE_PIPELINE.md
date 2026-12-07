@@ -22,7 +22,7 @@ The pipeline replaces single-path retrieval (embed → vector search → top-K �
 
 ## What it actually does
 
-Every message goes through a chain of decisions. Each decision is a small `gpt-5-mini`-style classifier call that picks the best strategy for that specific message, except the reader-tier lookup, which reuses a category the recall stage already produced. The first decision can be whether memory should be touched at all — single-path retrieval treats this as implicit ("always retrieve"), which means paying full embedding+rerank+reader cost on greetings, small-talk turns, and general-knowledge questions answerable from context.
+Every message goes through a chain of decisions. Each decision is a small `gpt-6-luna`-style classifier call that picks the best strategy for that specific message, except the reader-tier lookup, which reuses a category the recall stage already produced. The first decision can be whether memory should be touched at all — single-path retrieval treats this as implicit ("always retrieve"), which means paying full embedding+rerank+reader cost on greetings, small-talk turns, and general-knowledge questions answerable from context.
 
 For incoming content:
 
@@ -75,7 +75,7 @@ The cognitive pipeline is the three orchestrator stages on the left. Output guar
 Imagine a user types: *"What's my current job title?"*
 
 1. **Recall stage** receives the query.
-   - The [`MemoryRouter`](https://github.com/framerslab/agentos/blob/master/src/orchestration/pipeline/memory/MemoryRouter.ts)'s classifier (`gpt-5-mini`, ~$0.0002 per call) reads the query and emits `knowledge-update` (because "current X" with a state-evolution implication).
+   - The [`MemoryRouter`](https://github.com/framerslab/agentos/blob/master/src/orchestration/pipeline/memory/MemoryRouter.ts)'s classifier (`gpt-6-luna`) reads the query and emits `knowledge-update` (because "current X" with a state-evolution implication).
    - The routing table for the `minimize-cost` preset says `knowledge-update → canonical-hybrid` — because Phase B measurements show canonical wins on this category.
    - The dispatcher invokes the canonical-hybrid backend (BM25 + dense + the reranker the host wires: [local, Cohere or LLM judge](./text/RERANKING.md)). Returns top-K retrieved traces.
 
@@ -143,15 +143,15 @@ import {
 // shape every classifier expects. Provider-agnostic — wire OpenAI,
 // Anthropic, local, or a mock.
 const adapter = {
-  async invoke(req: { system: string; user: string; maxTokens: number; temperature: number }) {
+  async invoke(req: { system: string; user: string; maxTokens: number }) {
     const res = await openai.chat.completions.create({
-      model: 'gpt-5-mini',
+      model: 'gpt-6-luna',
       messages: [
         { role: 'system', content: req.system },
         { role: 'user', content: req.user },
       ],
-      max_tokens: req.maxTokens,
-      temperature: req.temperature,
+      max_completion_tokens: req.maxTokens,
+      reasoning_effort: 'none',
     });
     return {
       text: res.choices[0]?.message.content ?? '',

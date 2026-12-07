@@ -9,6 +9,10 @@
 import type { IRerankerProvider } from '../../../rag/reranking/IRerankerService.js';
 import { RerankerService } from '../../../rag/reranking/RerankerService.js';
 import { LlmJudgeReranker } from '../../../rag/reranking/providers/LlmJudgeReranker.js';
+import {
+  LOCAL_RERANK_BACKOFF_MS,
+  LocalRerankWorkerError,
+} from '../../../rag/reranking/providers/localRerankWorkerClient.js';
 import type { MemoryRecallConfig } from '../../core/config.js';
 import type { MemoryRecallReranker, RerankSkipReason } from './capture.js';
 import { oncePerProcess, recallLog } from './log.js';
@@ -24,7 +28,7 @@ export const RERANK_DEFAULTS = {
   llmTimeoutMs: 10_000,
   maxCandidates: 20,
   failuresToBackOff: 3,
-  backoffMs: 60_000,
+  backoffMs: LOCAL_RERANK_BACKOFF_MS,
   blendScore: 0.7,
   blendRerank: 0.3,
 } as const;
@@ -97,6 +101,12 @@ function localProvider(setting: Extract<RerankSetting, { kind: 'local' }>, deps:
           providerId: 'local',
           defaultModelId: setting.model,
           revision: setting.revision,
+          maxQueuedPasses: setting.maxQueuedPasses,
+          maxSequenceLength: setting.maxSequenceLength ?? undefined,
+          batchSize: setting.batchSize ?? undefined,
+          intraOpNumThreads: setting.intraOpNumThreads ?? undefined,
+          interOpNumThreads: setting.interOpNumThreads ?? undefined,
+          dtype: setting.dtype ?? undefined,
           ...(deps.cacheDir ? { cacheDir: deps.cacheDir } : {}),
           ...(deps.localFilesOnly ? { localFilesOnly: true } : {}),
         }),
@@ -127,11 +137,9 @@ function isMissingDependency(error: unknown): boolean {
  * the host's `invoke`, which sends the query and the first 200 characters of each candidate to whatever model the
  * host calls.
  *
- * `start()` begins the local model's load; turns before it settles run unreranked (`loading`). A load that fails, or
- * a missing Transformers.js, marks the reranker unavailable for good: no retry and no second download. A call is
- * bounded by `timeoutMs`; one that runs past it is dropped when it arrives, and the judge starts no further model call
- * for it. The local model's forward pass runs on the calling thread, so its deadline cannot fire while the pass runs:
- * a call that answers after `timeoutMs` is read as a timeout when it returns, and its order is not used. A provider
+ * `start()` begins the local model's load; turns before it settles run unreranked (`loading`). On Node a failed
+ * worker can be replaced on demand after the back-off. A call is bounded by `timeoutMs`; its late answer is
+ * dropped, and the judge starts no further model call for it. A provider
  * that put a score in for one it could not compute (`providerMetrics.scoringFailures`, `listwiseFailed`) is read as failed. After
  * {@link RERANK_DEFAULTS}`.failuresToBackOff` failures or timeouts in a row the provider is not called for
  * `backoffMs`. `rerank()` never throws.
@@ -142,6 +150,8 @@ export class RecallReranker {
   private readonly provider: RecallRerankProvider;
   private state: 'idle' | 'loading' | 'ready' | 'unavailable' = 'idle';
   private settled: Promise<void> = Promise.resolve();
+  private loading: Promise<void> = Promise.resolve();
+  private resolveReady?: () => void;
   private disposed = false;
   private failures = 0;
   private backoffUntil = 0;
@@ -183,23 +193,40 @@ export class RecallReranker {
     const unavailable = (reason: 'missing_dependency' | 'load_failed'): void => {
       if (this.disposed) return;
       this.state = 'unavailable';
-      oncePerProcess(`rerank_unavailable:${reason}`, () => recallLog.warn('memory.recall.rerank_unavailable', { provider: 'local', reason }));
+      this.logUnavailable(reason);
     };
-    this.settled = (async () => {
+    this.settled = new Promise<void>((resolve) => { this.resolveReady = resolve; });
+    this.loading = (async () => {
       try {
-        if (!(await this.provider.isAvailable())) {
+        const available = await this.provider.isAvailable();
+        if (this.disposed) return;
+        if (!available) {
           unavailable('missing_dependency');
           return;
         }
         await this.provider.initialize?.(this.setting.model);
         if (this.state === 'loading') this.state = 'ready';
       } catch (error) {
-        unavailable(isMissingDependency(error) ? 'missing_dependency' : 'load_failed');
+        if (error instanceof LocalRerankWorkerError && !this.disposed) {
+          this.logUnavailable('load_failed');
+          this.state = 'ready';
+        } else {
+          unavailable(isMissingDependency(error) ? 'missing_dependency' : 'load_failed');
+        }
       }
-    })();
+    })().finally(() => {
+      this.resolveReady?.();
+      this.resolveReady = undefined;
+    });
   }
 
-  /** Resolves when the load has settled, loaded or not. For a deploy step that warms the model, and for tests. */
+  private logUnavailable(reason: 'missing_dependency' | 'load_failed'): void {
+    oncePerProcess(`rerank_unavailable:${reason}`, () =>
+      recallLog.warn('memory.recall.rerank_unavailable', { provider: 'local', reason }),
+    );
+  }
+
+  /** Resolves when the load settles or this reranker is stopped. For deploy warm-up and tests. */
   ready(): Promise<void> {
     return this.settled;
   }
@@ -213,12 +240,13 @@ export class RecallReranker {
     if (this.disposed) return;
     this.disposed = true;
     this.state = 'unavailable';
+    this.resolveReady?.();
     for (const [signal, stop] of this.running) {
       signal.abort();
       stop();
     }
     try {
-      await this.settled;
+      await this.loading;
       await this.provider.dispose?.();
     } catch {
       // A model that fails to release is nothing a turn can act on.
@@ -252,9 +280,9 @@ export class RecallReranker {
     });
     if (documents.length === 0) return { record: answered(0, 0), scores: new Map() };
 
-    const failed = (reason: 'timeout' | 'error'): RerankOutcome => {
+    const failed = (reason: 'timeout' | 'error' | 'unavailable'): RerankOutcome => {
       this.failures += 1;
-      const outcome = skipped(reason);
+      const outcome = reason === 'unavailable' ? kept(reason) : skipped(reason);
       if (this.failures >= RERANK_DEFAULTS.failuresToBackOff) {
         this.failures = 0;
         this.backoffUntil = Date.now() + RERANK_DEFAULTS.backoffMs;
@@ -288,7 +316,7 @@ export class RecallReranker {
       const call = this.service.rerank(
         { query, documents: batch.map((d) => ({ id: d.id, content: d.content, originalScore: d.score })) },
         // Every candidate of the batch is scored: the service sends a provider at most 100 documents when told no limit.
-        { timeoutMs, maxDocuments: batch.length, params: { signal: abandoned.signal } },
+        { timeoutMs, maxDocuments: batch.length, signal: abandoned.signal, params: { signal: abandoned.signal } },
       );
       // The loser of the race must not reject unhandled.
       call.catch(() => undefined);
@@ -298,10 +326,7 @@ export class RecallReranker {
       if (this.disposed || output === 'stopped') return kept('unavailable');
       // The provider's work is abandoned; its late answer is dropped.
       if (output === 'timeout') return failed('timeout');
-      // An answer that came after the deadline is a timeout too. A provider that holds the thread for its whole call
-      // (the local cross-encoder: onnxruntime-node runs a forward pass synchronously inside one setImmediate) wins the
-      // race whatever it took, since the deadline's timer cannot run until the call returns and its answer settles
-      // first; read on the same clock, its order is dropped, so a recall does not depend on how the thread was shared.
+      // A provider can return late before a delayed timer runs. Drop that answer too.
       if (performance.now() - started > timeoutMs) {
         abandoned.abort();
         return failed('timeout');
@@ -326,8 +351,13 @@ export class RecallReranker {
       if (scores.size !== sent.size) return failed('error');
       this.failures = 0;
       return { record: answered(batch.length, Math.round(performance.now() - started)), scores };
-    } catch {
-      return this.disposed ? kept('unavailable') : failed('error');
+    } catch (error) {
+      if (this.disposed) return kept('unavailable');
+      if (error instanceof LocalRerankWorkerError && error.reason === 'load_failed') {
+        this.logUnavailable('load_failed');
+        return failed('unavailable');
+      }
+      return failed(error instanceof Error && error.name === 'TimeoutError' ? 'timeout' : 'error');
     } finally {
       if (timer) clearTimeout(timer);
       this.running.delete(abandoned);

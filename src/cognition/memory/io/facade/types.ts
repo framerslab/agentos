@@ -202,6 +202,8 @@ export interface IngestionConfig {
  * with graph + self-improvement enabled.
  */
 export interface MemoryConfig {
+  /** Prefix for the physical Brain tables in a shared SQLite or PostgreSQL database. */
+  tablePrefix?: string;
   /**
    * Reserved for the conversational extraction pipeline. It has no effect in
    * this release: `remember()` stores the text it is given, literally,
@@ -250,6 +252,9 @@ export interface MemoryConfig {
 
   /** Embedding model configuration (provider name + optional model). */
   embeddings?: EmbeddingConfig;
+
+  /** Persist the derived HNSW index in the Brain's adapter. */
+  persistHnswInAdapter?: boolean;
 
   /**
    * Optional embedding function for generating vectors at remember/recall time.

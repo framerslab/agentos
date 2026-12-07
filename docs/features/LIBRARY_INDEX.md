@@ -47,6 +47,24 @@ if (hit) console.log(hit.title, snippetAround(hit.text, lexicalTokens('budget'))
 
 The module is `@framers/agentos/cognition/library`; its names are also exported from `@framers/agentos/cognition/rag` and the package root. Nothing in it imports a Node module but `SqlSourceDerivationStore`, which imports `node:crypto`; a page imports the [browser entry](#on-a-device).
 
+### Tag evidence
+
+Both library entries export `findTagQuotes(text, quotes)`, `tagLabelHeld(label, quotes)` and the `TagQuote` type. Pass the complete source text to `findTagQuotes` to verify the supplied quotes and get their original source offsets. For a new label, pass the verified quote texts to `tagLabelHeld` to check its words and negation. See [Checking evidence](TAG_SUGGESTIONS.md#checking-evidence).
+
+Both entries also export `tagLanguageOf(text)`, which returns the detector's top language code or `und` for undetermined text.
+
+`refusalOf(label, evidence)` and the `TagRefusal` type are available from both entries. Pass the source evidence with a proposed new label to check it against the sensitive-topic list and names in the evidence.
+
+### Vocabulary candidates
+
+Both entries export `extractTagCandidates(item, vocabulary, options?)` and its input, options, candidate and span types. It reads bounded prefixes of `text`, `title`, `headings` and `path` and returns existing vocabulary labels with the key, stem or one-edit match that found them. Each half-open span uses UTF-16 offsets into the NFC form of its named field. Use the complete body text when verifying a proposal's quote.
+
+### Tag suggestions
+
+Both entries export `suggestTags(item, vocabulary, options?)` and the `TagProposal`, `TagSuggestion` and `TagSuggestionOptions` types. Pass the same item and vocabulary accepted by the extractor and optional `heldKeys` and `declinedKeys`. The suggester returns at most five verified proposals. Existing labels rank first. Pass `proposals` to supply labels and quotes in place of the candidates from `extractTagKeywords` and [`extractTagPhrases`](TAG_SUGGESTIONS.md#ranking-phrases). `TAG_ENGINE_REVISION` identifies the engine used to produce the fixture scores.
+
+The library entry exports `modelTagProposer(call)`, `tagModelInput(item, vocabulary)`, `TagModelCall` and `TagModelProposer`. The [model proposer](TAG_SUGGESTIONS.md#proposing-tags-with-a-host-model) calls the host with a JSON input capped at 4,000 UTF-8 bytes and checks the returned labels and quotes before offering suggestions.
+
 ## Sources
 
 A source is an id unique in the collection (`session:<id>`, `document:<id>`), a kind, a tenant, the access groups that may see it, an optional folder, tags and title, metadata copied onto every passage, and its passages.

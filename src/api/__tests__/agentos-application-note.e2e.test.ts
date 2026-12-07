@@ -7,7 +7,7 @@
  * reached the model is read from the request the stub received. A spy on the real memory assembler keeps the block
  * each turn assembled.
  *
- * The note rides the newest user message in the application note, before the memory block, in each request the turn's
+ * The note rides the newest user message in each request the turn's
  * own model calls send. It never enters the system text or the stored history, it is counted in the prompt's budget,
  * and it is never cut to fit. The budget cases run on PromptEngine directly.
  */
@@ -259,14 +259,18 @@ async function notedTurns(providerId: 'anthropic' | 'ollama') {
 }
 
 describe('a host note through processRequest(): a provider that takes text parts (anthropic)', () => {
-  it("each turn's newest user message opens with the frame, that turn's note and the memory block, then holds the words byte for byte; a later turn holds no earlier note", async () => {
+  it("keeps each turn's host note with its words after the separate memory message", async () => {
     const { one, two } = await notedTurns('anthropic');
+    for (const { request, block } of [one, two]) {
+      const users = request.filter((message) => message.role === 'user');
+      expect(users.at(-2)?.content).toBe(`${FRAME}\n${block}`);
+    }
     expect(newestUser(one.request).content).toEqual([
-      { type: 'text', text: `${FRAME}\nNote one.\n\n---\n\n${one.block}` },
+      { type: 'text', text: `${FRAME}\nNote one.` },
       { type: 'text', text: WORDS_ONE },
     ]);
     expect(newestUser(two.request).content).toEqual([
-      { type: 'text', text: `${FRAME}\nNote two.\n\n---\n\n${two.block}` },
+      { type: 'text', text: `${FRAME}\nNote two.` },
       { type: 'text', text: WORDS_TWO },
     ]);
     expect(JSON.stringify(two.request)).not.toContain('Note one.');
@@ -406,9 +410,11 @@ describe('a host note through processRequest(): a provider that takes text parts
 });
 
 describe('a host note through processRequest(): a provider that takes one string (ollama)', () => {
-  it('the newest user message is one string: the frame, the note, the memory block, a blank line, then the words', async () => {
+  it('the host note and words share a string after the separate memory message', async () => {
     const { one } = await notedTurns('ollama');
-    expect(newestUser(one.request).content).toBe(`${FRAME}\nNote one.\n\n---\n\n${one.block}\n\n${WORDS_ONE}`);
+    const users = one.request.filter((message) => message.role === 'user');
+    expect(users.at(-2)?.content).toBe(`${FRAME}\n${one.block}`);
+    expect(newestUser(one.request).content).toBe(`${FRAME}\nNote one.\n\n${WORDS_ONE}`);
   });
 });
 

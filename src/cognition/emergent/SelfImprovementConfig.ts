@@ -42,6 +42,8 @@ export interface SelfImprovementConfig {
    * values during consolidation cycles.
    */
   personality: {
+    /** Table prefix for the persisted mutation and decay-cycle rows. */
+    tablePrefix?: string;
     /**
      * Maximum absolute delta per trait per session.
      *
@@ -189,6 +191,25 @@ export interface SelfImprovementConfig {
   };
 }
 
+/**
+ * A {@link SelfImprovementConfig} as a host writes it: every field is optional,
+ * the fields of each section included, so `{ enabled: true }` alone is a whole
+ * setting. A field left unset takes its value in
+ * {@link DEFAULT_SELF_IMPROVEMENT_CONFIG}.
+ */
+export interface SelfImprovementOverrides {
+  /** Master switch for the self-improvement tools. */
+  enabled?: boolean;
+  /** Overrides for bounded personality trait mutation. */
+  personality?: Partial<SelfImprovementConfig['personality']>;
+  /** Overrides for runtime skill management. */
+  skills?: Partial<SelfImprovementConfig['skills']>;
+  /** Overrides for runtime workflow composition. */
+  workflows?: Partial<SelfImprovementConfig['workflows']>;
+  /** Overrides for self-evaluation. */
+  selfEval?: Partial<SelfImprovementConfig['selfEval']>;
+}
+
 // ============================================================================
 // DEFAULT CONFIGURATION
 // ============================================================================
@@ -221,3 +242,40 @@ export const DEFAULT_SELF_IMPROVEMENT_CONFIG: Readonly<SelfImprovementConfig> = 
     maxEvaluationsPerSession: 10,
   },
 } as const;
+
+/**
+ * A copy of `defaults` with each field `given` sets to a value other than `undefined` in its place. A default list is
+ * copied too, so a caller that changes the list it gets back leaves the defaults as they are.
+ */
+function definedOver<T extends object>(defaults: Readonly<T>, given: Partial<T> | undefined): T {
+  const merged = { ...defaults } as T;
+  for (const key of Object.keys(merged) as Array<keyof T>) {
+    const value = merged[key];
+    if (Array.isArray(value)) merged[key] = [...value] as T[keyof T];
+  }
+  if (!given) return merged;
+  for (const key of Object.keys(given) as Array<keyof T>) {
+    const value = given[key];
+    if (value !== undefined) merged[key] = value as T[keyof T];
+  }
+  return merged;
+}
+
+/**
+ * The whole self-improvement configuration a host's overrides describe. Each section is merged over
+ * {@link DEFAULT_SELF_IMPROVEMENT_CONFIG}, and a field the host omits or sets to `undefined` keeps its default, so
+ * `{ skills: { requireApprovalForNewCategories: undefined } }` still asks for approval of a new skill category.
+ *
+ * @param overrides - Any part of the self-improvement settings.
+ * @returns The settings the self-improvement tools are built with.
+ */
+export function resolveSelfImprovementConfig(overrides: SelfImprovementOverrides): SelfImprovementConfig {
+  const defaults = DEFAULT_SELF_IMPROVEMENT_CONFIG;
+  return {
+    enabled: overrides.enabled ?? defaults.enabled,
+    personality: definedOver(defaults.personality, overrides.personality),
+    skills: definedOver(defaults.skills, overrides.skills),
+    workflows: definedOver(defaults.workflows, overrides.workflows),
+    selfEval: definedOver(defaults.selfEval, overrides.selfEval),
+  };
+}

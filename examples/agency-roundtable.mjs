@@ -11,12 +11,18 @@
 // inherits the agency-level model, the chair's here, and a Gemini or xAI seat
 // asked for a Claude model fails.
 //
-// Usage (any subset of keys works; two or more providers recommended):
+// Run it from a clone, after `pnpm install`, with the keys of at least two seats; the chair
+// runs on Anthropic, else on OpenAI, so one of those two keys is among them:
 //   export OPENAI_API_KEY="sk-..."      # aggressive PM + devil's advocate (gpt-5.6 @ xhigh)
 //   export ANTHROPIC_API_KEY="sk-..."   # risk-averse PM + risk officer (opus @ max) + chair
 //   export GEMINI_API_KEY="..."         # macro analyst
 //   export XAI_API_KEY="..."            # flow analyst (grok)
-//   node examples/agency-roundtable.mjs "BTC funding flipped negative while spot holds the range."
+//   pnpm example agency-roundtable "BTC funding flipped negative while spot holds the range."
+// The script imports the package's build (../dist): `pnpm install` builds it, `pnpm example`
+// builds it when it is missing, and `pnpm run build` rebuilds it after a change under src/.
+// Needs: OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY or XAI_API_KEY for at least two
+// seats, with ANTHROPIC_API_KEY or OPENAI_API_KEY for the chair. Without them the script stops
+// and prints the variables to set.
 
 import { agency } from '../dist/index.js';
 
@@ -98,8 +104,15 @@ async function main() {
 
   const providersSeated = new Set(Object.values(seated).map((s) => s.provider));
   if (Object.keys(seated).length < 2) {
-    console.error('❌ quorum not met: fewer than two seats have configured providers. Set more API keys.');
-    process.exit(1);
+    console.error(
+      '❌ quorum not met: fewer than two seats have a key. Set the keys of at least two seats: ' +
+        'OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY, XAI_API_KEY.',
+    );
+    process.exit(2);
+  }
+  if (!available.anthropic && !available.openai) {
+    console.error('❌ no chair: the chair runs on Anthropic or OpenAI. Set ANTHROPIC_API_KEY or OPENAI_API_KEY.');
+    process.exit(2);
   }
   if (providersSeated.size < 2) {
     console.warn('⚠️  single-provider table — panel diversity is degraded; verdict carries a monoculture caveat.');

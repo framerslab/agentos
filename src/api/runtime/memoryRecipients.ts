@@ -126,7 +126,7 @@ export function routeRecipient(role: MemoryRecipient['role'], route: NamedRoute)
 
 /** Every route recorded in the store, as `recipient:` rows of its `brain_meta`, in key order. */
 export async function recordedRecipients(brain: Brain): Promise<MemoryRecipient[]> {
-  const rows = await brain.all<{ key: string }>('SELECT key FROM brain_meta WHERE brain_id = ?', [brain.brainId]);
+  const rows = await brain.all<{ key: string }>(`SELECT key FROM ${brain.tables.brain_meta} WHERE brain_id = ?`, [brain.brainId]);
   return rows
     .map((row) => row.key)
     .filter((key) => typeof key === 'string' && key.startsWith(RECIPIENT_KEY_PREFIX))

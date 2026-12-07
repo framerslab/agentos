@@ -12,6 +12,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import Database from 'better-sqlite3';
+import { resolveStorageAdapter } from '@framers/sql-storage-adapter';
 import { QdrantTargetAdapter } from '../adapters/QdrantTargetAdapter.js';
 import { SqliteTargetAdapter } from '../adapters/SqliteTargetAdapter.js';
 import { sidecarScopeIdForms } from '../adapters/sidecarScopeIdForms.js';
@@ -81,17 +82,18 @@ describe("a Qdrant sidecar's brains", () => {
     const busy = (): never => {
       throw new Error('database is locked');
     };
-    const failing = { prepare: () => ({ get: busy, all: busy }) } as unknown as Database.Database;
+    const failing: ScopeIdFormReader = { get: busy, all: busy };
     await expect(sidecarScopeIdForms(failing, ['b'])).rejects.toThrow(/database is locked/);
     // A Qdrant source lists the brains its sidecar names: a list that fails stops the handshake too.
     await expect(sidecarScopeIdForms(failing)).rejects.toThrow(/database is locked/);
 
     const empty = tempPath('empty.sqlite');
-    const db = new Database(empty);
+    new Database(empty).close();
+    const db = await resolveStorageAdapter({ filePath: empty, priority: ['better-sqlite3'] });
     try {
       expect(await sidecarScopeIdForms(db, ['b'])).toEqual(new Map([['b', { encoded: false, rows: false, reserved: false }]]));
     } finally {
-      db.close();
+      await db.close();
     }
   });
 });

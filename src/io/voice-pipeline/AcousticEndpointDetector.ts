@@ -165,7 +165,7 @@ export class AcousticEndpointDetector extends EventEmitter implements IEndpointD
     };
 
     this.silenceDetector = new SilenceDetector(sdConfig);
-    this.turnCompletionTimeoutMs = Math.max(500, sdConfig.utteranceEndThresholdMs || 3000) + 250;
+    this.turnCompletionTimeoutMs = Math.max(500, sdConfig.utteranceEndThresholdMs ?? 3000) + 250;
 
     // When SilenceDetector decides the utterance has ended (silence exceeded
     // utteranceEndThresholdMs), translate that into a TurnCompleteEvent.

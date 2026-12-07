@@ -210,7 +210,7 @@ console.log(result.text);
 ```
 
 Set `OPENAI_API_KEY` (or another provider's key) and the agency auto-detects
-the provider.  Pass `provider: 'openai', model: 'gpt-6-astra'` (or any other
+the provider.  Pass `provider: 'openai', model: 'gpt-6.2-astra'` (or any other
 provider/model pair) to control the model explicitly.
 
 ---
@@ -238,9 +238,9 @@ enforced per call, on config seats and pre-built seats alike (see
 ```typescript
 const team = agency({
   // Default for seats that set nothing, and the chair for parallel, debate and hierarchical.
-  provider: 'openai', model: 'gpt-6-astra',
+  provider: 'openai', model: 'gpt-6.2-astra',
   agents: {
-    drafter: { instructions: 'Draft the answer.' },                                  // openai / gpt-6-astra
+    drafter: { instructions: 'Draft the answer.' },                                  // openai / gpt-6.2-astra
     checker: { provider: 'anthropic', model: 'claude-opus-5-5', effort: 'high',
                instructions: 'Check every claim in the draft.' },
     local:   { provider: 'ollama', model: 'llama3.2', baseUrl: 'http://127.0.0.1:11434',
@@ -256,7 +256,7 @@ Because the four values are inherited one by one, set `provider`, `model` and
 the key together on every seat of a multi-vendor roster:
 
 - A seat that sets `provider` but not `model` inherits the agency's model id. An
-  Anthropic seat that inherits `gpt-6-astra` gets a 404 from Anthropic, which is
+  Anthropic seat that inherits `gpt-6.2-astra` gets a 404 from Anthropic, which is
   not retried on another provider, and the seat fails.
 - An agency-level `apiKey` or `baseUrl` belongs to the provider the agency's
   own calls go to. A config seat that sets none inherits them only when its
@@ -315,7 +315,7 @@ Each seat keeps the default provider failover. When a seat's call fails with a
 retryable error (HTTP 401, 402, 403, 429, 500, 502, 503, 504 or 529, a network
 error or a timeout), the call is retried on the providers whose keys are in the
 environment. With no `policyTier` set, the order and models are: OpenAI
-`gpt-6.2-sol`, Anthropic `claude-sonnet-5-5` (effort `low`), OpenRouter `openai/gpt-5.6-sol`,
+`gpt-6.2-sol`, Anthropic `claude-sonnet-5-5` (effort `low`), OpenRouter `openai/gpt-6.2-sol`,
 Gemini `gemini-3.1-pro-preview`; the seat's own provider is skipped. The
 seat's result and its `agentCalls` record then name the provider and model
 that answered, and the record carries `fallback`. To pin every seat and the chair to their
@@ -350,7 +350,7 @@ const team = agency({
   strategy: 'panel',
   modelPool: {
     opus:   { provider: 'anthropic', model: 'claude-opus-5-5' },
-    astra:  { provider: 'openai',    model: 'gpt-6-astra' },
+    astra:  { provider: 'openai',    model: 'gpt-6.2-astra' },
     gemini: { provider: 'gemini',    model: 'gemini-3.1-pro-preview' },
   },
   seating: { policy: 'preferred', distinct: 'vendor' },
@@ -627,7 +627,7 @@ const panel = agency({
   provider: 'anthropic', model: 'claude-opus-5-5',
   agents: {
     claude: { provider: 'anthropic', model: 'claude-opus-5-5',        effort: 'high', instructions: 'Review the change for defects.' },
-    gpt:    { provider: 'openai',    model: 'gpt-6-astra',            effort: 'high', instructions: 'Review the change for defects.' },
+    gpt:    { provider: 'openai',    model: 'gpt-6.2-astra',            effort: 'high', instructions: 'Review the change for defects.' },
     gemini: { provider: 'gemini',    model: 'gemini-3.1-pro-preview', effort: 'high', instructions: 'Review the change for defects.' },
   },
   strategy: 'parallel',
@@ -655,7 +655,7 @@ console.log(agentCalls.map((c) => c.agent)); // the seats that answered
   provider that answered: a seat served by its failover chain counts as the
   failover provider. Ids are not vendors: OpenRouter is one provider whatever
   model it serves, so an `openai` seat plus a seat that failed over to
-  OpenRouter's `openai/gpt-5.6-sol` leg passes `minProviders: 2` on one vendor.
+  OpenRouter's `openai/gpt-6.2-sol` leg passes `minProviders: 2` on one vendor.
 - `onShortfall`: `'error'` (default) throws [`AgencyQuorumError`](https://github.com/framerslab/agentos/blob/master/src/api/types.ts) before
   synthesis, with the first failed seat's error as its `cause` when a seat
   failed; `'proceed'` writes `parallel_quorum_shortfall` through the
@@ -686,7 +686,7 @@ the two sides on different vendors keeps one model from arguing with itself:
 
 ```typescript
 const debaters = agency({
-  provider: 'openai', model: 'gpt-6-astra',                           // the judge
+  provider: 'openai', model: 'gpt-6.2-astra',                           // the judge
   agents: {
     proponent: { provider: 'anthropic', model: 'claude-opus-5-5',
                  instructions: 'Defend your position vigorously.' },
@@ -713,7 +713,7 @@ one; such a reviewer leaves the current draft standing.
 ```typescript
 const loop = agency({
   agents: {
-    drafter:  { provider: 'openai', model: 'gpt-6-astra',
+    drafter:  { provider: 'openai', model: 'gpt-6.2-astra',
                 instructions: 'Draft a press release.' },
     reviewer: { provider: 'anthropic', model: 'claude-opus-5-5',
                 instructions: 'Review for brand voice and accuracy. Request changes if needed.' },
@@ -739,11 +739,11 @@ property set on a handle); any other agent reads "General purpose".
 
 ```typescript
 const team = agency({
-  provider: 'openai', model: 'gpt-6-astra',                           // the coordinator
+  provider: 'openai', model: 'gpt-6.2-astra',                           // the coordinator
   agents: {
     researcher: { provider: 'gemini', model: 'gemini-3.1-pro-preview', instructions: 'Find factual information.' },
     coder:      { provider: 'anthropic', model: 'claude-opus-5-5',     instructions: 'Write and explain code.' },
-    writer:     { instructions: 'Produce polished prose.' },          // inherits openai / gpt-6-astra
+    writer:     { instructions: 'Produce polished prose.' },          // inherits openai / gpt-6.2-astra
   },
   strategy: 'hierarchical',
 });
@@ -947,7 +947,7 @@ manager calls it.
 | `maxSpecialists` | `5` | Hard cap on **successful** synthesis count per run. Past the cap, `spawn_specialist` returns an error to the manager. |
 | `requireJustification` | `false` | Forces the manager to supply a `justification` string explaining why no static agent fits. Surfaces on the `emergentForge` callback's [`ForgeEvent`](https://github.com/framerslab/agentos/blob/master/src/api/types.ts). |
 | `maxJudgeCalls` | `maxSpecialists * 2` | Bounds the judge LLM cost — counts rejected spawns too (the judge already ran). Has no effect when `judge: false`. |
-| `judgeModel` | small-model default per provider (`gpt-4o-mini`, `claude-haiku-5-5`, `gemini-2.5-flash`, `llama-3.3-70b-versatile`) → falls back to agency model | Override when you want a more capable judge or the small-model default does not exist for your provider. |
+| `judgeModel` | small-model default per provider (`gpt-4o-mini`, `claude-haiku-5-5`, `gemini-3.8-flash`, `llama-3.3-70b-versatile`) → falls back to agency model | Override when you want a more capable judge or the small-model default does not exist for your provider. |
 
 Tested rejection paths (each surfaces a structured tool-result error the manager can recover from): empty instructions, reserved role name (e.g. `spawn_specialist`, `final_answer`), invalid identifier (spaces / leading digit), missing justification when required, `maxSpecialists` cap reached, `maxJudgeCalls` cap reached, role collision with existing roster entry, HITL `beforeEmergent` rejection, judge rejection, judge LLM error / malformed JSON.
 
@@ -1560,7 +1560,7 @@ const arxivTool = {
 // The coordinator is not a roster entry: it is built from the agency-level
 // model and provider, and the agency-level `instructions` are added to its brief.
 const dynamicTeam = agency({
-  provider: 'openai', model: 'gpt-6-astra',
+  provider: 'openai', model: 'gpt-6.2-astra',
   instructions: 'Delegate research, analysis, and writing tasks to the specialists.',
   agents: {
     researcher: {
@@ -1573,7 +1573,7 @@ const dynamicTeam = agency({
       instructions: 'Analyze data and extract insights.',
     },
     writer: {
-      instructions: 'Write polished content based on research and analysis.',   // inherits openai / gpt-6-astra
+      instructions: 'Write polished content based on research and analysis.',   // inherits openai / gpt-6.2-astra
     },
   },
   strategy: 'hierarchical',

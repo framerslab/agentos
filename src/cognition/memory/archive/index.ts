@@ -14,4 +14,4 @@ export type {
   MemoryArchiveRetentionConfig,
 } from './IMemoryArchive.js';
 
-export { SqlStorageMemoryArchive } from './SqlStorageMemoryArchive.js';
+export { SqlStorageMemoryArchive, type SqlStorageMemoryArchiveOptions } from './SqlStorageMemoryArchive.js';

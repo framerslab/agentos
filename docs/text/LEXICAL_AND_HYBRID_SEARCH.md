@@ -198,6 +198,17 @@ fuseRanked([notes, call], { idOf: (item) => item.id, weights: [1, 0.8], groupOf:
 
 `WebSearchService` records each provider's ranks from 0 and weighs each provider by its `weight`, so a provider's first result adds `weight / 60`.
 
+`new WebSearchService(config)` takes these options, each optional:
+
+| Option | What it does |
+|---|---|
+| `reranker`, `rerankChain` | A `RerankerService` and the stages it runs over the fused results, unless a search passes `rerank: false` ([Reranking](./RERANKING.md#where-a-reranker-plugs-in)). |
+| `dedupThreshold` | The cosine `semanticDedup` merges at; 0.85 by default. |
+| `maxResults` | How many fused results a search returns; 12 by default, and a search's own `maxResults` wins. |
+| `logger` | An `ILogger` for one warn line per provider whose search rejects; the library's logger, `createLogger('WebSearchService')`, by default. |
+
+A search runs every available provider at once and leaves out each one whose search rejects (a refused key, a spent plan, a throttle, a timeout), so the others' results still come back. For each one it writes a `web_search.provider_failed` warn line with the provider's `providerId`, `error`, `status` when one is known, and `answered` and `providers`, the counts of providers that answered and that were asked. The line copies no text from the error's message, since a message can quote the answer's body (the bundled providers append it, and the runtime's JSON parse error on a malformed body repeats it) or the query. `error` is the error's kind: its name, and its code or its cause's code where one is set, as `Error`, `SyntaxError` or `TypeError (ECONNRESET)`. Only the standard names (`Error`, `TypeError`, `SyntaxError`, `RangeError`, `AbortError`, `TimeoutError` and the like) and the common network codes (`ECONNRESET`, `ECONNREFUSED`, `ETIMEDOUT`, `ENOTFOUND`, undici's `UND_ERR_*` timeouts, certificate failures) are written as given, so a value a provider sets in those fields never reaches the line: another name is written as `Error`, and another code is left out. A rejection that is not an Error is written as `non-error rejection`, and one that cannot be read as `unprintable rejection`. `status` is a numeric `status` or `statusCode` field on the error, else the status of the bundled providers' form `Tavily search failed (401): <body>` at the start of the message, either one only from 100 to 599; a number elsewhere in a message is not taken as a status. A logger that throws is passed over, so the search still returns the other providers' results.
+
 ## Other lexical search in the package
 
 - [`LibraryIndex`](../features/LIBRARY_INDEX.md) searches the sources of a library over a vector store, lexical, dense or hybrid, inside a tenant and access groups.
