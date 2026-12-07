@@ -25,6 +25,27 @@ export interface ImportedScopeRow {
   scope_id: string;
   created_at?: number | string | null;
   compiled_at?: number | string | null;
+  /** The ids of the traces the scope's next compile reads whatever their time: a JSON array of strings, or NULL. */
+  rebuild_sources?: string | null;
+}
+
+/**
+ * The ids an imported scope row lists in `rebuild_sources`, each as the import wrote its trace (`written`), as a JSON
+ * array: null when it lists none, or none the import wrote.
+ */
+function rebuildSourcesOf(row: ImportedScopeRow, written: ReadonlyMap<string, string>): string | null {
+  if (typeof row.rebuild_sources !== 'string') return null;
+  let listed: unknown;
+  try {
+    listed = JSON.parse(row.rebuild_sources);
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(listed)) return null;
+  const ids = [
+    ...new Set(listed.filter((id): id is string => typeof id === 'string').flatMap((id) => written.get(id) ?? [])),
+  ];
+  return ids.length > 0 ? JSON.stringify(ids) : null;
 }
 
 /** One wiki page row of a source. */
@@ -153,12 +174,24 @@ export async function mergeImportedScopesAndPages(
         : undefined;
     if (!parsed) continue;
     const compiledAt = row.compiled_at === null || row.compiled_at === undefined ? null : timeOf(row.compiled_at, 0);
+    // The traces the scope's next compile reads whatever their time, as after a page was deleted: with the source's
+    // watermark, one older than it would otherwise never be read again, and the page never built again.
+    const rebuildSources = rebuildSourcesOf(row, input.written);
     try {
       await trx.run(
-        `INSERT INTO ${tables.memory_scopes} (brain_id, scope, scope_id, kind, agent_id, created_at, compiled_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO ${tables.memory_scopes} (brain_id, scope, scope_id, kind, agent_id, created_at, compiled_at, rebuild_sources)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT (brain_id, scope, scope_id) DO NOTHING`,
-        [brainId, CONVERSATION_SCOPE, row.scope_id, parsed.subject.kind, parsed.agentId, timeOf(row.created_at, Date.now()), compiledAt],
+        [
+          brainId,
+          CONVERSATION_SCOPE,
+          row.scope_id,
+          parsed.subject.kind,
+          parsed.agentId,
+          timeOf(row.created_at, Date.now()),
+          compiledAt,
+          rebuildSources,
+        ],
       );
     } catch (err) {
       errors.push(`Scope merge error: ${String(err)}`);

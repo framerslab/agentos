@@ -25,7 +25,8 @@
  * }
  * ```
  *
- * `scopes` holds the brain's registry of conversation scopes (`memory_scopes`, each with its compile watermark),
+ * `scopes` holds the brain's registry of conversation scopes (`memory_scopes`, each with its compile watermark and
+ * the traces its next compile reads whatever their time, `rebuild_sources`),
  * `pages` each subject's wiki pages (`memory_pages`, each listing the ids of its chunks among `traces`), and
  * `legacyOwners` the user each agent's memory from before per-user scope is attributed to (`memory_legacy_owner`).
  *
@@ -199,6 +200,10 @@ export class JsonExporter {
    * file already there as {@link export} does. A write that fails leaves the target as it was: no file where none
    * was, and the earlier file, whole, where one was.
    *
+   * The staged file is made readable and writable by its owner alone, so nobody else can read the export while it is
+   * written. A file it replaces passes its permission bits on to it (never more than read and write, and no
+   * set-id or sticky bits); a new file keeps owner-only access.
+   *
    * @param outputPath - Absolute path to write the JSON output.
    * @param text - The export, as {@link exportToString} returned it.
    * @throws What the write or the move throws; the file written so far is removed.
@@ -206,8 +211,14 @@ export class JsonExporter {
   async writeExport(outputPath: string, text: string): Promise<void> {
     const fs = await import('node:fs/promises');
     const staged = `${outputPath}.staged-${uuidv4()}`;
+    /** The permission bits of the file this replaces: read and write bits only; undefined where there is none. */
+    const earlier = await fs
+      .stat(outputPath)
+      .then((stats) => (stats.isFile() ? stats.mode & 0o666 : undefined))
+      .catch(() => undefined);
     try {
-      await fs.writeFile(staged, text, 'utf8');
+      await fs.writeFile(staged, text, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+      if (earlier !== undefined && earlier !== 0o600) await fs.chmod(staged, earlier);
       await fs.rename(staged, outputPath);
     } catch (error) {
       await fs.rm(staged, { force: true }).catch(() => undefined);
@@ -301,7 +312,7 @@ export class JsonExporter {
     // The registry of conversation scopes and each subject's wiki pages: a page's row lists its chunks among the
     // traces, so a restore without the rows would leave chunks no row lists.
     const scopes = await source.all<Record<string, unknown>>(
-      `SELECT scope, scope_id, kind, agent_id, created_at, compiled_at FROM ${this.brain.tables.memory_scopes} WHERE brain_id = ?`,
+      `SELECT scope, scope_id, kind, agent_id, created_at, compiled_at, rebuild_sources FROM ${this.brain.tables.memory_scopes} WHERE brain_id = ?`,
       [brainId],
     );
     const pages = await source.all<Record<string, unknown>>(

@@ -40,6 +40,11 @@ export const BARRIER_TABLE = 'agentos_memory_barrier';
 /** The work queued at one savepoint depth of a holder's transaction: each item after the one before it. */
 interface Frame {
   tail: Promise<unknown>;
+  /**
+   * True once the library transaction of this depth has stopped taking work, before its savepoint is released or
+   * rolled back: a statement or a transaction sent at this depth after that is refused ({@link refuseOnceClosed}).
+   */
+  closed?: boolean;
 }
 
 /** One holder of the barrier: its transaction, and whether it is still open. */
@@ -49,6 +54,8 @@ interface Span {
   /** The transaction's own handle, as the adapter gave it. */
   readonly handle: StorageAdapter;
   readonly mode: BarrierMode;
+  /** The transaction's isolation level. */
+  readonly isolation: 'read committed' | 'repeatable read';
   /** False once the holder's work has settled: a view call made after it goes to the pool. */
   active: boolean;
   /**
@@ -115,13 +122,31 @@ function refuseOnceFailed(span: Span): void {
   if (span.failed) throw new Error(HOLDER_FAILED);
 }
 
-/** Waits until nothing is queued at `frame`, the work queued while it waited included. */
-async function settled(frame: Frame): Promise<void> {
-  let tail: Promise<unknown>;
-  do {
-    tail = frame.tail;
+/** The error of a statement sent in a library transaction inside a holder once that transaction has ended. */
+const TRANSACTION_ENDED =
+  'the memory write barrier transaction this statement was sent in has ended: the statement is refused, not run in the transaction around it';
+
+/**
+ * Refuses work sent at a depth whose library transaction has ended: run in the transaction around it, outside the
+ * savepoint that took the work, it would not be waited for before that transaction ends.
+ */
+function refuseOnceClosed(frame: Frame): Promise<never> | undefined {
+  return frame.closed ? Promise.reject(new Error(TRANSACTION_ENDED)) : undefined;
+}
+
+/**
+ * Waits until nothing is queued at `frame`, the work queued while it waited included, and closes the frame in the
+ * same synchronous step as that last check, as {@link drained} closes a holder: work sent at the depth from then on is
+ * refused, so none is queued behind a savepoint that is being released or rolled back.
+ */
+async function closeOnceSettled(frame: Frame): Promise<void> {
+  for (;;) {
+    const tail = frame.tail;
     await tail;
-  } while (tail !== frame.tail);
+    if (tail !== frame.tail) continue;
+    frame.closed = true;
+    return;
+  }
 }
 
 /**
@@ -168,6 +193,8 @@ async function undo(span: Span, name: string): Promise<void> {
  */
 function statementIn<T>(held: Held, statement: (handle: StorageAdapter) => Promise<T>): Promise<T> {
   const { span, frame } = held;
+  const ended = refuseOnceClosed(frame);
+  if (ended) return ended;
   const store = holders();
   if (frame !== span.root) {
     return enqueue(frame, () =>
@@ -197,10 +224,13 @@ function statementIn<T>(held: Held, statement: (handle: StorageAdapter) => Promi
 /**
  * Runs a library transaction inside a holder, as a savepoint of the holder's transaction: after the work queued at
  * the same depth, with the work inside it queued at its own depth. It commits with the holder, and a failure rolls
- * the savepoint back and passes on.
+ * the savepoint back and passes on. Once its work has settled it takes no more: a statement its work started and did
+ * not wait for that is sent after that is refused, never run in the holder's transaction outside the savepoint.
  */
 function savepointIn<T>(held: Held, fn: (trx: StorageAdapter) => Promise<T>, view: StorageAdapter): Promise<T> {
   const { span, frame } = held;
+  const ended = refuseOnceClosed(frame);
+  if (ended) return ended;
   const child: Frame = { tail: Promise.resolve() };
   const inside = at(held, child);
   return enqueue(frame, () =>
@@ -210,12 +240,13 @@ function savepointIn<T>(held: Held, fn: (trx: StorageAdapter) => Promise<T>, vie
       await span.handle.exec(`SAVEPOINT ${name}`);
       try {
         const result = await fn(view);
-        // Work the transaction queued and did not wait for ends before its savepoint is released.
-        await settled(child);
+        // Work the transaction queued and did not wait for ends before its savepoint is released, and the transaction
+        // takes no more from that moment.
+        await closeOnceSettled(child);
         await span.handle.exec(`RELEASE SAVEPOINT ${name}`);
         return result;
       } catch (error) {
-        await settled(child);
+        await closeOnceSettled(child);
         await undo(span, name);
         throw error;
       }
@@ -314,6 +345,17 @@ export function isRoutedAdapter(adapter: StorageAdapter): boolean {
  */
 export function heldBarrier(adapter: StorageAdapter): BarrierMode | undefined {
   return heldOn(physicalAdapterOf(adapter))?.span.mode;
+}
+
+/**
+ * The isolation level of the transaction of the holder of `adapter`'s store the caller's async context runs inside:
+ * `read committed` or `repeatable read`, or undefined when it holds none (or the holder has ended).
+ *
+ * @param adapter - The store's adapter or its view.
+ * @internal
+ */
+export function heldIsolation(adapter: StorageAdapter): 'read committed' | 'repeatable read' | undefined {
+  return heldOn(physicalAdapterOf(adapter))?.span.isolation;
 }
 
 /**
@@ -469,6 +511,7 @@ export async function withBarrier<T>(
           physical,
           handle,
           mode,
+          isolation: options.isolation ?? 'read committed',
           active: true,
           failed: false,
           savepoints: 0,

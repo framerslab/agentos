@@ -272,12 +272,18 @@ async function deleteWhatTheUserSaidElsewhere(input: {
    */
   later?: (task: () => Promise<void>) => void;
   /**
-   * Records traces as deleted in the ledger ({@link ForgottenLedger.markTracesDeleted}). Called when a page a compile
-   * wrote from the deleted traces is left: the next re-application finds that page by the ids it lists.
+   * Whether the deletion's report is still being built. A task `later` took that runs once it has been returned counts
+   * its pages apart, so the report the caller holds does not change after it was returned. Unset: always.
+   */
+  reporting?: () => boolean;
+  /**
+   * Records traces as deleted in the ledger ({@link ForgottenLedger.markTracesDeleted}). Called before a scope's
+   * traces are deleted, in the deletion's transaction: a page a compile writes from them afterwards is found by the ids
+   * it lists at the next re-application, even when the process ends before the page is deleted.
    */
   recordDeleted: (ids: readonly string[]) => Promise<void>;
 }): Promise<void> {
-  const { memory, wiki, pages, tally, mind, mindTally } = input;
+  const { memory, wiki, tally, mind, mindTally } = input;
   const named = (await memory.tracesNamingUser(input.userId)).filter(
     (trace) => !(trace.scope === CONVERSATION_SCOPE && input.kept.has(trace.scopeId)),
   );
@@ -293,8 +299,14 @@ async function deleteWhatTheUserSaidElsewhere(input: {
     }
   }
 
-  /** Deletes the scope's pages compiled from what the user said; the first failure when one of them is left. */
-  const deletePagesBuiltFrom = async (scopeId: string): Promise<{ error: unknown } | undefined> => {
+  /**
+   * Deletes the scope's pages compiled from what the user said, counted in `pages` (the report's, unless given); the
+   * first failure when one of them is left.
+   */
+  const deletePagesBuiltFrom = async (
+    scopeId: string,
+    pages: ForgetMemoryReport['pages'] = input.pages,
+  ): Promise<{ error: unknown } | undefined> => {
     const store = wiki.storeFor(scopeId);
     let left: { error: unknown } | undefined;
     for (const page of await store.listPages()) {
@@ -318,29 +330,30 @@ async function deleteWhatTheUserSaidElsewhere(input: {
   for (const [scopeId, ids] of byScope) {
     // A page left keeps the traces it was compiled from, so a later deletion or re-application still finds them.
     if ((await deletePagesBuiltFrom(scopeId)) !== undefined) continue;
+    // Recorded as deleted before they go, in the deletion's transaction: a compile of the scope that read them before
+    // they went writes its page when it ends, and a page left then, or one whose delete a process that ended never
+    // made, is found by the ids it lists at the next re-application. A record that fails leaves the traces in place,
+    // and the deletion says so in its report.
+    await input.recordDeleted(ids);
     tally.deleted += await deleteTracesThroughMind(memory, mind, ids, mindTally);
-    // A compile of the scope that read them before they went writes its page when it ends: that page goes too. A
-    // compile that starts after the delete no longer finds them. A page left then lists traces the store no longer
-    // holds: they are recorded as deleted, so the next re-application finds the page by the ids it lists.
-    const afterItsCompile = async (): Promise<{ error: unknown } | undefined> => {
+    // That compile's page goes too. A compile that starts after the delete no longer finds the traces.
+    const afterItsCompile = async (into?: ForgetMemoryReport['pages']): Promise<{ error: unknown } | undefined> => {
       await memory.waitForScopeChanges(scopeId);
-      const left = await deletePagesBuiltFrom(scopeId);
-      if (left !== undefined) await input.recordDeleted(ids);
-      return left;
+      return deletePagesBuiltFrom(scopeId, into);
     };
     if (input.later) {
       input.later(async () => {
+        // Run once the report has been returned, its pages are counted apart: the report the caller holds stays as
+        // it was returned, and what is left is said in one line.
+        const reporting = input.reporting?.() ?? true;
+        const into = reporting ? input.pages : { deleted: 0, failed: [] };
         try {
-          const left = await afterItsCompile();
-          // The deletion's report has been returned: a page left is said in one line.
-          if (left !== undefined) memoryLog.warn('memory.erasure_unfinished', errorFields(left.error));
+          const left = await afterItsCompile(into);
+          if (left !== undefined && !reporting) memoryLog.warn('memory.erasure_unfinished', errorFields(left.error));
         } catch (error) {
-          pages.failed.push({ id: '(all pages)', reason: messageOf(error) });
+          if (reporting) input.pages.failed.push({ id: '(all pages)', reason: messageOf(error) });
+          // The traces are recorded as deleted: the next re-application looks for a page left.
           memoryLog.warn('memory.erasure_unfinished', errorFields(error));
-          // Whether a page was left is not known: the traces are recorded as deleted, so the next re-application looks.
-          await input.recordDeleted(ids).catch((recordError: unknown) => {
-            memoryLog.warn('memory.erasure_unfinished', errorFields(recordError));
-          });
         }
       });
     } else {
@@ -414,6 +427,8 @@ export async function forgetUserMemory(options: ForgetUserMemoryOptions): Promis
   };
   /** What waits for work of this process that can itself be waiting for the store's write barrier: run once it is released. */
   const afterRelease: Array<() => Promise<void>> = [];
+  /** Whether the report is still being built: false once the tasks that run before it is returned have run. */
+  let reporting = true;
 
   const pages: ForgetMemoryReport['pages'] = { deleted: 0, failed: [] };
   const mind = options.mind;
@@ -486,6 +501,7 @@ export async function forgetUserMemory(options: ForgetUserMemoryOptions): Promis
           mind,
           mindTally,
           recordDeleted: (ids) => ledger.markTracesDeleted(ids),
+          reporting: () => reporting,
           ...(ledger.heldBarrier() === 'exclusive'
             ? {
                 later: (task: () => Promise<void>): void => {
@@ -580,11 +596,30 @@ export async function forgetUserMemory(options: ForgetUserMemoryOptions): Promis
     }
 
     // A delete only marks a vector in the index: the index is written again from the traces that are left.
-    try {
-      await memory.rebuildVectorIndex();
-      stores.push({ store: 'vector index', reached: true, deleted: traces });
-    } catch (error) {
-      stores.push({ store: 'vector index', reached: false, reason: messageOf(error) });
+    if (ledger.heldBarrier() === undefined) {
+      try {
+        await memory.rebuildVectorIndex();
+        stores.push({ store: 'vector index', reached: true, deleted: traces });
+      } catch (error) {
+        stores.push({ store: 'vector index', reached: false, reason: messageOf(error) });
+      }
+    } else {
+      // In a holder of a PostgreSQL store's write barrier the rewrite runs once the holder's transaction has ended, as
+      // the deletes' marks in the index do: a rewrite queued before it reads on the store's pool, and waiting for it
+      // here would keep the connection that rewrite waits for. The part stays missed until the rewrite has run; one
+      // that runs after the report was returned says a failure in one line, and is owed to the next re-application.
+      const at = stores.length;
+      stores.push({ store: 'vector index', reached: false, reason: "the vector index is written again once the store's write barrier is released" });
+      const counted = traces;
+      afterRelease.push(async () => {
+        try {
+          await memory.rebuildVectorIndex();
+          if (reporting) stores[at] = { store: 'vector index', reached: true, deleted: counted };
+        } catch (error) {
+          if (reporting) stores[at] = { store: 'vector index', reached: false, reason: messageOf(error) };
+          else memoryLog.warn('memory.erasure_unfinished', errorFields(error));
+        }
+      });
     }
 
     // The log still holds the pages written before the deletes until it is moved into the store's file.
@@ -615,6 +650,8 @@ export async function forgetUserMemory(options: ForgetUserMemoryOptions): Promis
     return { tombstone: written, ran: done };
   });
   await runOnceReleased(ledger, afterRelease);
+  // From here on the report is the caller's: a task deferred past the end of an outer holder counts its pages apart.
+  reporting = false;
 
   // What open sessions hold of the subject goes once the tombstone is written and the deletes are done.
   let sessions: PartOutcome = { reached: true, deleted: 0 };
@@ -787,9 +824,10 @@ interface DeletedTracesReapplied {
  * through a souled agent's mind first when there is one (`mind`).
  * Under a conversation key, each page built from one goes first and is named for the next compile to build again from
  * the traces of it that are left, as in a correction; a key whose page cannot be deleted keeps its traces, so the next
- * re-application finds the page by them. A page that lists a recorded trace the store no longer holds, as one a compile
- * wrote from the trace after it was deleted, is found by the ids it lists ({@link Memory.pagesCitingTraces}) and goes
- * the same way, so a page whose delete failed once is found again by the next re-application.
+ * re-application finds the page by them. A page under any key that lists a recorded trace, as one under another
+ * person's key or one a compile wrote from the trace after it was deleted, is found by the ids it lists
+ * ({@link Memory.pagesCitingTraces}) and goes the same way, so a page whose delete failed once is found again by the
+ * next re-application.
  */
 async function reapplyDeletedTraces(
   options: Pick<ReapplyTombstonesOptions, 'memory' | 'wiki' | 'onKey' | 'changing' | 'mind' | 'sessionsOf'>,
@@ -834,6 +872,8 @@ async function reapplyDeletedTraces(
   // key's turn is waiting for the barrier. A compile of the key that read a trace before it went writes its page once
   // the barrier is released: that page is deleted then (`later`).
   const alone = ledger.heldBarrier() === 'exclusive';
+  /** The pages a key's own pass below reached, deleted or not, by key and id: the pass across keys leaves them. */
+  const reached = new Set<string>();
   for (const [key, ids] of byKey) {
     const gone = new Set(ids);
     /** Deletes each page of the key built from one of the traces, after naming its other sources for the next compile. */
@@ -841,6 +881,7 @@ async function reapplyDeletedTraces(
       const store = options.wiki.storeFor(key);
       for (const page of await store.listPages()) {
         if (!page.sources.some((id) => gone.has(id))) continue;
+        reached.add(`${key}\u0000${page.id}`);
         // Named before the page goes, so a page deleted is always rebuilt.
         await memory.addRebuildSources(
           key,
@@ -880,16 +921,17 @@ async function reapplyDeletedTraces(
   }
   if (elsewhere.length > 0) await remove(elsewhere);
 
-  // Pages that list a recorded trace the store no longer holds: a compile that read the trace before it went wrote the
-  // page afterwards, and the delete of that page failed or ran in no process that is still alive.
-  const held = new Set(stored.map((row) => row.id));
-  const absent = new Set(marked.filter((id) => !held.has(id)));
-  if (absent.size > 0) {
+  // Pages under any key that list a recorded trace: one under another key than the trace's, which the key's own pass
+  // does not read, and one a compile that read the trace before it went wrote afterwards, whose delete failed or ran
+  // in no process that is still alive. Found by the ids they list, whether or not the store held the trace when this
+  // began; a page whose delete fails is found by them again at the next re-application, since the ids stay recorded.
+  const listed = new Set(marked);
+  {
     let citing: Awaited<ReturnType<Memory['pagesCitingTraces']>> = [];
     try {
-      citing = await memory.pagesCitingTraces([...absent]);
+      citing = (await memory.pagesCitingTraces([...listed])).filter((page) => !reached.has(`${page.scopeId}\u0000${page.pageId}`));
     } catch (error) {
-      done.missed += absent.size;
+      done.missed += listed.size;
       memoryLog.warn('memory.erasure_unfinished', errorFields(error));
     }
     for (const page of citing) {
@@ -897,10 +939,10 @@ async function reapplyDeletedTraces(
         options.changing?.(page.scopeId);
         try {
           // Named before the page goes, so a page deleted is always rebuilt.
-          await memory.addRebuildSources(page.scopeId, page.sources.filter((id) => !absent.has(id)));
+          await memory.addRebuildSources(page.scopeId, page.sources.filter((id) => !listed.has(id)));
           await options.wiki.storeFor(page.scopeId).deletePage(page.pageId);
         } catch (error) {
-          done.missed += page.sources.filter((id) => absent.has(id)).length;
+          done.missed += page.sources.filter((id) => listed.has(id)).length;
           memoryLog.warn('memory.erasure_unfinished', errorFields(error));
         } finally {
           options.changing?.(page.scopeId);

@@ -18,6 +18,7 @@
  * @module memory/facade/Memory
  */
 
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { sha256 as crossSha256, uuid } from '../../core/util/crossPlatformCrypto.js';
 
 const _isNode = typeof process !== 'undefined' && !!process.versions?.node;
@@ -402,6 +403,17 @@ function oneAtATime<T>(queue: Map<string, Promise<void>>, key: string, work: () 
   });
   return run;
 }
+
+/** A scope's page-write turn the running work holds, until that work settles. */
+interface PageTurn {
+  readonly queue: Map<string, Promise<void>>;
+  readonly scopeId: string;
+  /** False once the work that took the turn has settled: work it started and did not wait for queues as any other. */
+  active: boolean;
+}
+
+/** The page-write turns the running work holds. Made by the first turn taken. */
+let pageTurns: AsyncLocalStorage<readonly PageTurn[]> | undefined;
 
 /** The error a page write throws when other writers changed the row under each of its attempts. */
 function pageChangedUnderEveryAttempt(): Error {
@@ -1507,7 +1519,9 @@ export class Memory {
    * finds them again.
    *
    * A delete only marks a trace's vector in the vector index, which keeps the numbers in its files until it is
-   * written again: {@link rebuildVectorIndex} writes it from the traces that are left.
+   * written again: {@link rebuildVectorIndex} writes it from the traces that are left. Called by work that holds a
+   * PostgreSQL store's write barrier, the marks are made once that holder's transaction has ended, and the rewrite is
+   * owed from the call on.
    *
    * @returns How many trace rows it deleted, so a call made again counts none.
    * @throws When the knowledge graph cannot delete the copies: no row is deleted, so a later call deletes them.
@@ -1536,11 +1550,23 @@ export class Memory {
     // After a rewrite already running, so the index it writes does not keep the vectors as live.
     const sidecar = this._hnswSidecar;
     if (sidecar) {
-      await this._onVectorIndex(async () => {
-        for (const id of ids) sidecar.remove(id);
-        // After a rewrite already running: that rewrite may have written these vectors, so the next one is owed.
-        if (deleted > 0) this._erasureOwed.vectorIndex = true;
+      const remove = () =>
+        this._onVectorIndex(async () => {
+          for (const id of ids) sidecar.remove(id);
+          // After a rewrite already running: that rewrite may have written these vectors, so the next one is owed.
+          if (deleted > 0) this._erasureOwed.vectorIndex = true;
+        });
+      // Inside a holder of a PostgreSQL store's write barrier the removal runs once the holder's transaction has ended:
+      // the index's steps run one after another, and a rewrite queued before this one reads on the store's pool, so a
+      // holder that waited for the removal while keeping its connection would wait for a rewrite that waits for that
+      // connection. The rewrite is owed from now on, so a rewrite that runs meanwhile does not clear the debt.
+      if (deleted > 0 && heldBarrier(this._brain.adapter) !== undefined) this._erasureOwed.vectorIndex = true;
+      const deferred = onBarrierEnd(this._brain.adapter, () => {
+        remove().catch((error: unknown) => {
+          memoryLog.warn('memory.vector_index_unfinished', errorFields(error));
+        });
       });
+      if (!deferred) await remove();
     }
     // Postgres keeps the index in each row's own column, which went with the row. On SQLite the index keeps the words
     // of a deleted row until it is rebuilt: a rebuild that fails stays owed, for finishFullTextIndex().
@@ -1791,6 +1817,10 @@ export class Memory {
    * long as the page is stored. A page whose text does not parse lists no source and is not returned. 100 ids a
    * statement.
    *
+   * The ids are matched as the page's front matter parses, whatever their spelling: a page is read when its text holds
+   * an id as it is, and also when its text holds a backslash (a double-quoted YAML escape), a `!!` or `!<` tag, or a
+   * `%TAG` directive, the spellings in which an id's text need not appear.
+   *
    * @internal
    */
   async pagesCitingTraces(
@@ -1802,12 +1832,15 @@ export class Memory {
     const found = new Map<string, { scopeId: string; pageId: string; sources: string[] }>();
     /** A LIKE pattern that matches the id as it is: its wildcards and the escape character escaped. */
     const contains = (id: string): string => `%${id.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
+    /** Texts in which an id can be spelled without its own characters: an escape, a tag, a tag directive. */
+    const respelled = ['%\\\\%', '%!!%', '%!<%', '%\\%TAG%'];
     for (let offset = 0; offset < ids.length; offset += 100) {
       const slice = ids.slice(offset, offset + 100);
+      const patterns = [...slice.map(contains), ...(offset === 0 ? respelled : [])];
       const rows = await this._brain.all<{ scope_id: string; page_id: string; content: string }>(
         `SELECT scope_id, page_id, content FROM ${this._brain.tables.memory_pages}
-          WHERE brain_id = ? AND scope = ? AND (${slice.map(() => "content LIKE ? ESCAPE '\\'").join(' OR ')})`,
-        [this._brain.brainId, CONVERSATION_SCOPE, ...slice.map(contains)],
+          WHERE brain_id = ? AND scope = ? AND (${patterns.map(() => "content LIKE ? ESCAPE '\\'").join(' OR ')})`,
+        [this._brain.brainId, CONVERSATION_SCOPE, ...patterns],
       );
       for (const row of rows) {
         const owner = parseConversationScopeKey(row.scope_id)?.subject;
@@ -2513,7 +2546,31 @@ export class Memory {
    */
   private _onePageWriteAtATime<T>(scopeId: string, work: () => Promise<T>): Promise<T> {
     if (heldBarrier(this._brain.adapter) === 'exclusive') return work();
-    return oneAtATime(coordinationOf(this._brain.coordinationToken).pageWrites, scopeId, work);
+    const queue = coordinationOf(this._brain.coordinationToken).pageWrites;
+    // Work that holds the scope's turn already runs on in it: queued, it would wait for itself.
+    if (pageTurns?.getStore()?.some((turn) => turn.active && turn.queue === queue && turn.scopeId === scopeId)) return work();
+    return oneAtATime(queue, scopeId, async () => {
+      pageTurns ??= new AsyncLocalStorage<readonly PageTurn[]>();
+      const turn: PageTurn = { queue, scopeId, active: true };
+      try {
+        return await pageTurns.run([...(pageTurns.getStore() ?? []), turn], work);
+      } finally {
+        turn.active = false;
+      }
+    });
+  }
+
+  /**
+   * Runs `work` in the page-write turn of a conversation scope, as {@link writePageRow} and a page delete take it; a
+   * page write or delete of the same scope that `work` makes runs in that turn rather than waiting for it. A caller
+   * that holds a PostgreSQL store's write barrier around a page write takes the turn first, as the store's own guard
+   * does: a write that held the barrier while it waited for the turn would wait for a page delete that needs the
+   * connection the write holds.
+   *
+   * @internal
+   */
+  inPageTurn<T>(scopeId: string, work: () => Promise<T>): Promise<T> {
+    return this._onePageWriteAtATime(scopeId, work);
   }
 
   /**
@@ -3776,8 +3833,8 @@ export class Memory {
    * Deletes again what the ledger covers and the store still holds, in the caller's transaction, after bringing the
    * ledger up to date from its copy:
    *
-   * - for each forgotten subject the Brain holds a conversation key of, the traces, pages and registry row under every
-   *   such key, whichever agent's;
+   * - for each forgotten subject the Brain holds a conversation key of, each page under another key that lists one of
+   *   the traces under such a key, then the traces, pages and registry row under every such key, whichever agent's;
    * - for each forgotten user a trace names as `turnUserId`, under another subject's key or under no conversation key,
    *   whether or not the Brain still holds a key of that user's: each page compiled from such a trace, then the traces;
    * - each trace the ledger records as deleted, after each page compiled from it.
@@ -3818,6 +3875,8 @@ export class Memory {
         if (owner === undefined || owner.kind === 'operator' || typeof owner.id !== 'string' || owner.id === '') continue;
         if (!(await forgotten({ kind: owner.kind, id: owner.id }))) continue;
         const ids = await this.tracesStoredBefore(CONVERSATION_SCOPE, key, Number.MAX_SAFE_INTEGER);
+        // Found while the traces are still stored: a page under another person's key that lists one goes too.
+        await this._deletePagesBuiltFrom(ids);
         await this.deleteTraces(ids, { documentChunks: 'delete' });
         await this.deletePageRows(key);
         await this.deleteScope(CONVERSATION_SCOPE, key);

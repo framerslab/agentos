@@ -557,6 +557,28 @@ describe.skipIf(!RUNS)('per-user wiki memory on PostgreSQL', () => {
     expect((await adapter.all<{ n: number }>('SELECT n FROM nested_probe')).map((row) => Number(row.n))).toEqual([20]);
   });
 
+  it(gateTitle('B6', 'a statement a transaction inside a holder sends after it has ended is refused, and not run in the holder', 'postgres'), async () => {
+    const adapter = await postgres(newSchema(), 1);
+    await adapter.exec('CREATE TABLE late_probe (n INTEGER PRIMARY KEY)');
+    const barrier = writeBarrierFor({ key: 'probe', adapter });
+    let late: Promise<unknown> = Promise.resolve();
+    await within(
+      barrier.shared(async (db) => {
+        await db.transaction(async (inner) => {
+          // Work the transaction starts and does not wait for: it sends a statement once the transaction has ended.
+          late = new Promise((resolve) => setTimeout(resolve, 50)).then(() => inner.run('INSERT INTO late_probe (n) VALUES (1)'));
+          late.catch(() => undefined);
+        });
+        // The holder stays open past that statement, and writes once more.
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        await db.run('INSERT INTO late_probe (n) VALUES (2)');
+      }),
+      'the holder',
+    );
+    await expect(late).rejects.toThrow(/has ended/);
+    expect((await adapter.all<{ n: number }>('SELECT n FROM late_probe')).map((row) => Number(row.n))).toEqual([2]);
+  });
+
   it(gateTitle('B6', 'inside an exclusive holder an export is refused, and a joined guarded write that throws leaves nothing while the holder keeps its own write', 'postgres'), async () => {
     const adapter = await postgres(newSchema(), 1);
     const memory = await storeOn(adapter, await sqliteCopy());
@@ -585,6 +607,25 @@ describe.skipIf(!RUNS)('per-user wiki memory on PostgreSQL', () => {
     expect(rows.map((row) => row.content)).toEqual(['KEPT-1']);
     // Outside any holder the export runs.
     expect(await within(memory.exportToString(), 'the export after the holder')).toContain('KEPT-1');
+  });
+
+  it(gateTitle('B6', 'a consistent read inside a holder of the barrier is refused at read committed and runs in an export at repeatable read', 'postgres'), async () => {
+    const adapter = await postgres(newSchema(), 1);
+    const memory = await storeOn(adapter, await sqliteCopy());
+    await write(memory, BOB, 'KEPT-2');
+    const brain = (memory as unknown as { _brain: { readConsistently<T>(read: (source: StorageAdapter) => Promise<T>): Promise<T> } })._brain;
+    let read = false;
+    const traces = async (source: StorageAdapter) => {
+      read = true;
+      return source.all<{ content: string }>('SELECT content FROM memory_traces WHERE brain_id = ?', [AGENT]);
+    };
+    // A guarded write holds the barrier shared, at read committed: the read is refused before it runs.
+    await expect(
+      within(guardedWrite(memory.forgotten!, BOB, () => brain.readConsistently(traces), async () => undefined), 'the guarded write'),
+    ).rejects.toThrow(/REPEATABLE READ/);
+    expect(read).toBe(false);
+    // An export's holder reads at repeatable read: its read runs in that holder's transaction.
+    expect(await within(memory.exportToString(), 'the export')).toContain('KEPT-2');
   });
 
   it(gateTitle('B6', "an export deletes what a forgotten person said under another person's key and every page that lists a deleted trace, and a reapply deletes such a page", 'postgres'), async () => {
@@ -628,6 +669,81 @@ describe.skipIf(!RUNS)('per-user wiki memory on PostgreSQL', () => {
     expect((await memory.listPageRows(bobKey)).map((row) => row.pageId)).toEqual(['entities/wren']);
   });
 
+  it(gateTitle('B6', "an export deletes a page under another person's key that lists a trace of a forgotten person's own key, in any spelling", 'postgres'), async () => {
+    const adapter = await postgres(newSchema(), 1);
+    const memory = await storeOn(adapter, await sqliteCopy());
+    const aliceKey = conversationScopeKey(AGENT, ALICE);
+    const bobKey = conversationScopeKey(AGENT, BOB);
+    const hers = await memory.remember('LARK-8', { type: 'episodic', scope: 'conversation', scopeId: aliceKey });
+    const his = await memory.remember('WREN-8', { type: 'episodic', scope: 'conversation', scopeId: bobKey });
+    expect(hers.id.startsWith('m')).toBe(true);
+    // Two pages of Bob's that list her trace: one by its id as it is, one in a double-quoted YAML escape of its first
+    // letter, so the text holds no copy of the id.
+    await memory.writePageRow(bobKey, { pageId: 'entities/lark', content: pageText('PAGE-LARK-8', [hers.id, his.id]), contentHash: 'lark-8' });
+    const escaped = `---\ntype: entity\nsummary: ''\nupdated: ''\nsources:\n  - "\\u006d${hers.id.slice(1)}"\n---\nPAGE-ESCAPED-8\n`;
+    expect(escaped).not.toContain(hers.id);
+    await memory.writePageRow(bobKey, { pageId: 'entities/escaped', content: escaped, contentHash: 'escaped-8' });
+    await memory.writePageRow(bobKey, { pageId: 'entities/wren', content: pageText('PAGE-WREN-8', [his.id]), contentHash: 'wren-8' });
+    await memory.forgotten!.markForgotten(ALICE);
+
+    const text = await within(memory.exportToString(), 'the export');
+    for (const gone of ['LARK-8', 'PAGE-LARK-8', 'PAGE-ESCAPED-8']) expect(text).not.toContain(gone);
+    for (const kept of ['WREN-8', 'PAGE-WREN-8']) expect(text).toContain(kept);
+    expect((await memory.listPageRows(bobKey)).map((row) => row.pageId)).toEqual(['entities/wren']);
+  });
+
+  it(gateTitle('B6', 'a reapply deletes a page under another key that lists a recorded trace a restore brought back', 'postgres'), async () => {
+    const adapter = await postgres(newSchema(), 1);
+    const memory = await storeOn(adapter, await sqliteCopy());
+    const aliceKey = conversationScopeKey(AGENT, ALICE);
+    const bobKey = conversationScopeKey(AGENT, BOB);
+    const restored = await memory.remember('FINCH-9', { type: 'episodic', scope: 'conversation', scopeId: aliceKey });
+    const his = await memory.remember('WREN-9', { type: 'episodic', scope: 'conversation', scopeId: bobKey });
+    await memory.writePageRow(bobKey, { pageId: 'entities/finch', content: pageText('PAGE-FINCH-9', [restored.id, his.id]), contentHash: 'finch-9' });
+    await memory.writePageRow(bobKey, { pageId: 'entities/wren', content: pageText('PAGE-WREN-9', [his.id]), contentHash: 'wren-9' });
+    // Recorded as deleted while the store holds it, as after a restore from a backup taken before its deletion.
+    await memory.forgotten!.markTracesDeleted([restored.id]);
+    const wiki = {
+      storeFor: (key: string) => ({
+        listPages: async () => [],
+        deletePage: async (id: string) => {
+          await memory.deletePageRows(key, id);
+        },
+      }),
+    };
+    await within(reapplyTombstones({ memory, agentId: AGENT, wiki }), 'the reapply');
+    expect(await adapter.all('SELECT id FROM memory_traces WHERE id = ?', [restored.id])).toEqual([]);
+    expect((await memory.listPageRows(bobKey)).map((row) => row.pageId)).toEqual(['entities/wren']);
+  });
+
+  it(gateTitle('B6', "a JSON export carries the traces a scope's next compile reads after its replay deleted a page, and an import into another store keeps them", 'postgres'), async () => {
+    const adapter = await postgres(newSchema(), 1);
+    const memory = await storeOn(adapter, await sqliteCopy());
+    const bobKey = conversationScopeKey(AGENT, BOB);
+    const said = await memory.remember('HERON-7', { type: 'episodic', scope: 'conversation', scopeId: bobKey, metadata: { turnUserId: ALICE.id } });
+    const own = await memory.remember('WREN-7', { type: 'episodic', scope: 'conversation', scopeId: bobKey });
+    await memory.writePageRow(bobKey, { pageId: 'entities/heron', content: pageText('PAGE-HERON-7', [said.id, own.id]), contentHash: 'heron-7' });
+    await memory.forgotten!.markForgotten(ALICE);
+
+    const text = await within(memory.exportToString(), 'the export');
+    expect(text).not.toContain('PAGE-HERON-7');
+    const scopes = (JSON.parse(text) as { scopes: Array<{ scope_id: string; rebuild_sources: string | null }> }).scopes;
+    expect(JSON.parse(scopes.find((row) => row.scope_id === bobKey)?.rebuild_sources ?? 'null')).toEqual([own.id]);
+
+    // Imported into a store that holds no row of the scope: the scope comes in with the file's watermark, and its next
+    // compile reads the trace whatever its time.
+    const into = await postgres(newSchema(), 1);
+    const target = await storeOn(into, await sqliteCopy());
+    await within(target.importFromString(text, 'json'), 'the import');
+    const [stored] = await into.all<{ id: string }>('SELECT id FROM memory_traces WHERE brain_id = ? AND content = ?', [AGENT, 'WREN-7']);
+    expect(stored).toBeDefined();
+    const [row] = await into.all<{ rebuild_sources: string | null }>(
+      'SELECT rebuild_sources FROM memory_scopes WHERE brain_id = ? AND scope_id = ?',
+      [AGENT, bobKey],
+    );
+    expect(JSON.parse(row?.rebuild_sources ?? 'null')).toEqual([stored!.id]);
+  });
+
   it(gateTitle('B6', "a page a compile wrote from what a forgotten user said on another person's session, left by the deletion, goes at the next reapply", 'postgres'), async () => {
     const adapter = await postgres(newSchema(), 1);
     const memory = await storeOn(adapter, await sqliteCopy());
@@ -662,6 +778,44 @@ describe.skipIf(!RUNS)('per-user wiki memory on PostgreSQL', () => {
     };
     await within(reapplyTombstones({ memory, agentId: AGENT, wiki }), 'the reapply');
     expect(await memory.listPageRows(bobKey)).toEqual([]);
+  });
+
+  it(gateTitle('B6', "a deletion inside a holder records what a forgotten user said elsewhere as deleted before it goes, and a clean-up after the holder leaves its report as returned", 'postgres'), async () => {
+    const adapter = await postgres(newSchema(), 1);
+    const memory = await storeOn(adapter, await sqliteCopy());
+    const bobKey = conversationScopeKey(AGENT, BOB);
+    const said = await memory.remember('HERON-6', { type: 'episodic', scope: 'conversation', scopeId: bobKey, metadata: { turnUserId: ALICE.id } });
+    // The page store the deletion is given: the compile's page is there only at the second look, and cannot be deleted.
+    let looks = 0;
+    const busy = {
+      storeFor: (key: string) => ({
+        listPages: async () => (key === bobKey && ++looks > 1 ? [{ id: 'entities/heron', sources: [said.id] }] : []),
+        deletePage: async (): Promise<void> => {
+          throw new Error('the page store is busy');
+        },
+      }),
+    };
+    let returned = '';
+    let recorded: string[] = [];
+    let report: Awaited<ReturnType<typeof forgetUserMemory>> | undefined;
+    await within(
+      memory.forgotten!.exclusively(async () => {
+        report = await forgetUserMemory({ memory, wiki: busy, subject: ALICE, agentId: AGENT });
+        returned = JSON.stringify(report);
+        // Recorded in the deletion's transaction, before the clean-up that waits for the holder to end has run.
+        recorded = await memory.forgotten!.deletedTraceIds([said.id]);
+      }),
+      'the outer holder',
+    );
+    expect(recorded).toEqual([said.id]);
+    // The clean-up runs once the holder has ended, and fails: the report the caller holds is as it was returned.
+    const deadline = Date.now() + 5_000;
+    while (looks < 2 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(looks).toBe(2);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(JSON.stringify(report)).toBe(returned);
+    expect(report!.pages.failed).toEqual([]);
+    expect(await adapter.all('SELECT id FROM memory_traces WHERE id = ?', [said.id])).toEqual([]);
   });
 
   it(gateTitle('B6', "a guarded write on a pool's one connection and a vector index rebuild queued before its trace's index step both finish", 'postgres'), async () => {
@@ -712,6 +866,63 @@ describe.skipIf(!RUNS)('per-user wiki memory on PostgreSQL', () => {
     // the facade's vector queue in turn, and read on the pool.)
     const [row] = await adapter.all<{ embedding: unknown }>('SELECT embedding FROM memory_traces WHERE brain_id = ? AND content = ?', [AGENT, 'VECTOR-1']);
     expect(row?.embedding).toBeTruthy();
+    await within(memory.rebuildVectorIndex(), 'a rebuild after both');
+  });
+
+  it(gateTitle('B6', "a deletion on a pool's one connection and a vector index rebuild started outside it while it holds the connection both finish", 'postgres'), async () => {
+    const adapter = await postgres(newSchema(), 1);
+    const memory = await Memory.createWithAdapter(adapter, {
+      brainId: AGENT,
+      graph: false,
+      selfImprove: false,
+      forgotten: { copy: await sqliteCopy(), key: { current: 'k1' } },
+      leaveAdapterOpen: true,
+      persistHnswInAdapter: true,
+      embeddings: { provider: 'fixture', dimensions: 2 },
+      embed: async () => [1, 0],
+    });
+    memories.push(memory);
+    expect(await within(memory.rebuildVectorIndex(), 'the first rebuild')).toEqual({ vectors: 0 });
+    expect((memory as unknown as { _hnswSidecar: unknown })._hnswSidecar).toBeTruthy();
+    // What Bob said on Alice's session: the deletion reaches it after it has looked at that session's pages.
+    await memory.remember('VECTOR-2', {
+      type: 'episodic',
+      scope: 'conversation',
+      scopeId: conversationScopeKey(AGENT, ALICE),
+      metadata: { turnUserId: BOB.id },
+    });
+    let entered: () => void = () => undefined;
+    const inside = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    let go: () => void = () => undefined;
+    const proceed = new Promise<void>((resolve) => {
+      go = resolve;
+    });
+    let looked = false;
+    const wiki = {
+      storeFor: () => ({
+        listPages: async () => {
+          if (!looked) {
+            looked = true;
+            entered();
+            await proceed;
+          }
+          return [];
+        },
+        deletePage: async () => undefined,
+      }),
+    };
+    const deleting = forgetUserMemory({ memory, wiki, subject: BOB, agentId: AGENT });
+    await inside;
+    // Started outside the deletion while it holds the pool's one connection: the rebuild takes the index's turn first
+    // and waits for that connection. The deletion's marks in the index and its own rewrite run once it has released it.
+    const rebuilding = memory.rebuildVectorIndex();
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    go();
+    const [report] = await within(Promise.all([deleting, rebuilding]), 'the deletion and the rebuild');
+    expect(report.stores).toContainEqual({ store: 'vector index', reached: true, deleted: expect.any(Number) });
+    expect(await adapter.all('SELECT id FROM memory_traces WHERE brain_id = ? AND content = ?', [AGENT, 'VECTOR-2'])).toEqual([]);
     await within(memory.rebuildVectorIndex(), 'a rebuild after both');
   });
 
@@ -785,6 +996,27 @@ describe.skipIf(!RUNS)('per-user wiki memory on PostgreSQL', () => {
       'a page delete and a guarded page write made at once',
     );
     expect(deleted.pages).toBe(1);
+    expect((await memory.readPageRow(key, 'entities/canary'))?.content).toBe('second body');
+  });
+
+  it(gateTitle('B6', "a page write a caller holds the barrier around inside the scope's page turn, and a page delete of that scope made at once, both finish on one connection", 'postgres'), async () => {
+    const adapter = await postgres(newSchema(), 1);
+    // No subject guard on the store: the caller holds the barrier around the write itself, as a wiki attached to such
+    // a store with the ledger does.
+    const memory = await storeOn(adapter, await sqliteCopy());
+    const key = conversationScopeKey(AGENT, BOB);
+    const page = (body: string) => ({ pageId: 'entities/canary', content: body, contentHash: body });
+    await within(memory.writePageRow(key, page('first body')), 'the first page write');
+    const deleting = memory.deletePageRows(key);
+    await new Promise((resolve) => setImmediate(resolve));
+    // The page's turn first, then the barrier: the write inside runs in that turn, and never holds the pool's one
+    // connection while it waits for the delete.
+    const writing = memory.inPageTurn(key, () =>
+      guardedWrite(memory.forgotten!, BOB, () => memory.writePageRow(key, page('second body')), async () => undefined),
+    );
+    const [deleted, outcome] = await within(Promise.all([deleting, writing]), 'a page delete and a page write under the barrier');
+    expect(deleted.pages).toBe(1);
+    expect(outcome.status).toBe('written');
     expect((await memory.readPageRow(key, 'entities/canary'))?.content).toBe('second body');
   });
 

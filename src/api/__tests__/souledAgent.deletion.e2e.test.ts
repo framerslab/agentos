@@ -463,6 +463,24 @@ describe.each(RUNTIMES)('with %s', (_name, runtime) => {
       expect(saidOf(scopeId)).toEqual([]);
     });
 
+    it("checks a direct write made inside a guarded write of the same person against another ledger with its own ledger", async () => {
+      const { a } = await open({ compile: false });
+      const memory = a.memory!;
+      const scopeId = keyOf(alice);
+      await a.forgetUser!('alice');
+      // A guarded write of hers checked against a ledger that holds no tombstone of hers: another agent's, say.
+      const elsewhere = { isForgotten: async () => false };
+      const written = guardedWrite(
+        elsewhere,
+        alice,
+        () => memory.remember('Written through another ledger', { scope: 'conversation', scopeId }),
+        async () => undefined,
+      );
+      // This agent's ledger holds her tombstone: its guard checks the write and refuses it.
+      await expect(written).rejects.toThrow(/forgotten/i);
+      expect(tracesOf(scopeId)).toEqual([]);
+    });
+
     it('deletes one user for good and leaves the other', async () => {
       // Unkeyed tombstones: a ledger that already holds one lets a second user in with no key.
       const { a } = await open({ tombstoneKey: undefined });
