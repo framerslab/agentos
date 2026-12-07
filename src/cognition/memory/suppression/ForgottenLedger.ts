@@ -859,7 +859,8 @@ export class ForgottenLedger {
     identity?: string;
     mark?: string;
     rows: readonly LedgerRow[];
-    own?: string;
+    /** The tombstones the step writes itself: not counted as brought back from the copy. */
+    own?: ReadonlySet<string>;
     named?: boolean;
   }): Promise<{ identity: string; mark: string }> {
     const done = await locked('store', this.primary, async (trx) => {
@@ -869,7 +870,7 @@ export class ForgottenLedger {
       const gained: string[] = [];
       for (const row of markersFirst(step.rows)) {
         if (held.rows.has(row.hash) || !(await ForgottenLedger.insert(trx, row))) continue;
-        if (!isMarker(row.hash) && row.hash !== step.own) gained.push(row.hash);
+        if (!isMarker(row.hash) && !step.own?.has(row.hash)) gained.push(row.hash);
       }
       if (held.identity === undefined) {
         const named = { identity: step.identity ?? freshIdentity(), mark: step.mark ?? nextMark(undefined) };
@@ -950,25 +951,28 @@ export class ForgottenLedger {
    * With no copy the store's transaction does it all, and `inCopy` does not run.
    */
   private async unite(write?: {
-    tombstone: LedgerRow;
+    /** The tombstones of one logical write: the state mark advances once for them. */
+    tombstones: readonly LedgerRow[];
     markers: readonly LedgerRow[];
     /** A change to the copy's own tables, in the copy's transaction. */
     inCopy?: (trx: StorageAdapter) => Promise<void>;
-  }): Promise<{ written: boolean; identity: string; mark: string }> {
+  }): Promise<{ written: ReadonlySet<string>; identity: string; mark: string }> {
     const copy = this.copy;
-    const added = write ? [...write.markers, write.tombstone] : [];
+    const tombstones = write?.tombstones ?? [];
+    const added = write ? [...write.markers, ...tombstones] : [];
+    const own = new Set(tombstones.map((row) => row.hash));
     if (!copy) {
       return locked('store', this.primary, async (trx) => {
         const held = sideOf(await ForgottenLedger.rowsOf(trx));
         await this.checkHeld(held);
-        let written = false;
+        const written = new Set<string>();
         let mark = held.mark!;
         for (const row of added) {
           if (held.rows.has(row.hash)) continue;
           const inserted = await ForgottenLedger.insert(trx, row);
-          if (row === write?.tombstone) written = inserted;
+          if (own.has(row.hash) && inserted) written.add(row.hash);
         }
-        if (write?.tombstone) {
+        if (tombstones.length > 0) {
           mark = nextMark(mark);
           await ForgottenLedger.setMark(trx, held.mark!, mark);
         }
@@ -984,17 +988,17 @@ export class ForgottenLedger {
       const union = new Map<string, LedgerRow>([...held.rows, ...store.rows]);
       let mark = higherMark(store.mark!, held.mark!);
       if (foundOutside(store, held)) mark = nextMark(mark);
-      let written = false;
-      if (write?.tombstone) written = !store.rows.has(write.tombstone.hash) || !held.rows.has(write.tombstone.hash);
+      const written = new Set<string>();
+      for (const row of tombstones) if (!store.rows.has(row.hash) || !held.rows.has(row.hash)) written.add(row.hash);
       // A row either side already holds keeps its row and its time.
       for (const row of added) if (!union.has(row.hash)) union.set(row.hash, row);
-      if (write?.tombstone) mark = nextMark(mark);
+      if (tombstones.length > 0) mark = nextMark(mark);
       for (const row of markersFirst(union.values())) if (!held.rows.has(row.hash)) await ForgottenLedger.insert(trx, row);
       if (mark !== held.mark) await ForgottenLedger.setMark(trx, held.mark!, mark);
       await write?.inCopy?.(trx);
       return { written, mark, rows: [...union.values()] };
     });
-    const done = await this.writeStore({ identity: this.identity, mark: plan.mark, rows: plan.rows, own: write?.tombstone?.hash, named: true });
+    const done = await this.writeStore({ identity: this.identity, mark: plan.mark, rows: plan.rows, own, named: true });
     return { written: plan.written, ...done };
   }
 
@@ -1043,24 +1047,73 @@ export class ForgottenLedger {
       throw new TypeError('ForgottenLedger.markForgotten: each key of dropCorrectionsOf must be a non-empty string');
     }
     const dropOf = keys === undefined ? undefined : [...new Set(keys as string[])];
+    const { form, written, correctionsDropped } = await this.markTogether([who], dropOf ?? []);
+    return dropOf === undefined ? { form, written: written[0]! } : { form, written: written[0]!, correctionsDropped };
+  }
+
+  /**
+   * Writes the tombstones of several subjects as one write: one transaction on the copy, which holds all of them or
+   * none, and then one on the store, as {@link markForgotten} writes one. The state mark advances once. The copy's kept
+   * corrections filed under `dropCorrectionsOf`, and those filed under any conversation key of one of the subjects
+   * (whichever agent's), read under the copy's lock, go in the copy's same transaction. A deletion of a person with the
+   * sessions linked to them writes their tombstones so before it deletes anything: once the copy has committed, every
+   * subject of the set is forgotten (`reconcile()` brings a store that missed its write up to date), and a copy that
+   * refuses the write leaves every subject as it was.
+   *
+   * @returns The form, and for each subject, in order, whether either side lacked its tombstone before.
+   * @throws {TypeError} For a subject with another kind or no id, or a key that is not a non-empty string.
+   * @throws {ForgottenLedgerError} As {@link markForgotten}.
+   * @internal
+   */
+  async markForgottenTogether(
+    subjects: readonly SuppressionSubject[],
+    options: { dropCorrectionsOf?: readonly string[] } = {},
+  ): Promise<{ form: 'keyed' | 'unkeyed'; written: boolean[]; correctionsDropped: number }> {
+    const who = subjects.map(checked);
+    const keys: unknown = options?.dropCorrectionsOf ?? [];
+    if (!Array.isArray(keys) || keys.some((key) => typeof key !== 'string' || key === '')) {
+      throw new TypeError('ForgottenLedger.markForgottenTogether: each key of dropCorrectionsOf must be a non-empty string');
+    }
+    return this.markTogether(who, [...new Set(keys as string[])], true);
+  }
+
+  /** The write of {@link markForgotten} and {@link markForgottenTogether}, for subjects already checked. */
+  private async markTogether(
+    who: readonly SuppressionSubject[],
+    dropOf: readonly string[],
+    ofSubjects = false,
+  ): Promise<{ form: 'keyed' | 'unkeyed'; written: boolean[]; correctionsDropped: number }> {
     const current = this.keys[0];
     const forgottenAt = new Date().toISOString();
     const marker: LedgerRow | undefined =
       current === undefined ? undefined : { hash: await ForgottenLedger.keyMarker(current), namespace: '', forgotten_at: forgottenAt };
-    const tombstone: LedgerRow = { hash: await ForgottenLedger.hash('', who, current), namespace: '', forgotten_at: forgottenAt };
+    const tombstones: LedgerRow[] = [];
+    for (const subject of who) {
+      const hash = await ForgottenLedger.hash('', subject, current);
+      if (!tombstones.some((row) => row.hash === hash)) tombstones.push({ hash, namespace: '', forgotten_at: forgottenAt });
+    }
     const markers: LedgerRow[] = marker
-      ? [marker, { hash: `${KEYED_RECEIPT_PREFIX}${tombstone.hash}`, namespace: '', forgotten_at: marker.hash }]
+      ? [marker, ...tombstones.map((row) => ({ hash: `${KEYED_RECEIPT_PREFIX}${row.hash}`, namespace: '', forgotten_at: marker.hash }))]
       : [];
     let dropped = 0;
     const inCopy =
-      dropOf !== undefined && dropOf.length > 0
+      dropOf.length > 0 || ofSubjects
         ? async (trx: StorageAdapter) => {
-            dropped = await deleteKept(trx, 'scope_id', dropOf);
+            const keys = new Set(dropOf);
+            if (ofSubjects) {
+              // Read under the copy's lock, so a correction filed before the tombstones' write goes with them.
+              for (const row of await trx.all<{ scope_id: string }>('SELECT DISTINCT scope_id FROM memory_corrections')) {
+                const owner = parseConversationScopeKey(row.scope_id)?.subject;
+                if (owner === undefined || owner.kind === 'operator') continue;
+                if (who.some((subject) => subject.kind === owner.kind && subject.id === owner.id)) keys.add(row.scope_id);
+              }
+            }
+            if (keys.size > 0) dropped = await deleteKept(trx, 'scope_id', [...keys]);
           }
         : undefined;
-    const { written } = await this.step(() => this.unite({ tombstone, markers, inCopy }), true);
-    const form = current === undefined ? 'unkeyed' : 'keyed';
-    return dropOf === undefined ? { form, written } : { form, written, correctionsDropped: dropped };
+    const { written } = await this.step(() => this.unite({ tombstones, markers, inCopy }), true);
+    const hashes = await Promise.all(who.map((subject) => ForgottenLedger.hash('', subject, current)));
+    return { form: current === undefined ? 'unkeyed' : 'keyed', written: hashes.map((hash) => written.has(hash)), correctionsDropped: dropped };
   }
 
   /**
