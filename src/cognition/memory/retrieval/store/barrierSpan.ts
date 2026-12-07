@@ -14,9 +14,13 @@
  *
  * A statement the view runs directly in the holder (outside a library transaction) runs under a savepoint of its own,
  * so a statement that fails, and whose failure its caller catches, leaves the holder's transaction usable as a
- * failed statement outside a transaction leaves the pool. Work that runs at one savepoint depth runs one item at a
- * time; a transaction opened inside another runs at once, inside it. When the holder's work rejects, the statements
- * it left queued are refused and the one running ends before the transaction rolls back, so none of them runs after it.
+ * failed statement outside a transaction leaves the pool. Work that runs at one savepoint depth, a statement or a
+ * transaction, runs one item at a time, in the order it was sent; a transaction opened inside another runs inside it,
+ * at a depth of its own. So a statement sent while a transaction of the same depth is open waits for that transaction
+ * to end, and is never rolled back with it. When the holder's work rejects, the statements it left queued are refused
+ * and the one running ends before the transaction rolls back, so none of them runs after it. When the holder's work
+ * resolves, the holder stops taking statements in the same step in which it finds nothing queued: a statement sent
+ * after that runs on the adapter, never on a transaction that is ending.
  *
  * @module memory/retrieval/store/barrierSpan
  * @internal
@@ -111,13 +115,23 @@ function refuseOnceFailed(span: Span): void {
   if (span.failed) throw new Error(HOLDER_FAILED);
 }
 
-/** Waits until nothing is queued directly in the holder, the work queued while it waited included. */
-async function drained(span: Span): Promise<void> {
+/** Waits until nothing is queued at `frame`, the work queued while it waited included. */
+async function settled(frame: Frame): Promise<void> {
   let tail: Promise<unknown>;
   do {
-    tail = span.root.tail;
+    tail = frame.tail;
     await tail;
-  } while (tail !== span.root.tail);
+  } while (tail !== frame.tail);
+}
+
+/**
+ * Waits until nothing is queued directly in the holder, the work queued while it waited included. With `close`, the
+ * holder stops taking statements in the same synchronous step as that last check: a statement that arrives later
+ * finds no holder ({@link heldOn}) and runs on the adapter, so none is left queued on a transaction that then ends.
+ */
+async function drained(span: Span, close = false): Promise<void> {
+  await settled(span.root);
+  if (close) span.active = false;
 }
 
 /** A savepoint name no other savepoint of the transaction has. */
@@ -140,13 +154,22 @@ async function undo(span: Span, name: string): Promise<void> {
 }
 
 /**
- * Runs a statement directly in a holder: under a savepoint of its own at the holder's top level, so a failure its
- * caller catches leaves the transaction usable, and at once inside a library transaction, which is a savepoint already.
+ * Runs a statement in a holder, after the work queued at the same depth before it: under a savepoint of its own at
+ * the holder's top level, so a failure its caller catches leaves the transaction usable, and as it is inside a library
+ * transaction, which is a savepoint already. Queued behind a transaction of the same depth that is still open, it
+ * runs once that one has ended, outside its savepoint.
  */
 function statementIn<T>(held: Held, statement: (handle: StorageAdapter) => Promise<T>): Promise<T> {
   const { span, frame } = held;
-  if (frame !== span.root) return statement(span.handle);
   const store = holders();
+  if (frame !== span.root) {
+    return enqueue(frame, () =>
+      runWith(store, async () => {
+        refuseOnceFailed(span);
+        return statement(span.handle);
+      }),
+    );
+  }
   return enqueue(frame, () =>
     runWith(store, async () => {
       refuseOnceFailed(span);
@@ -180,11 +203,12 @@ function savepointIn<T>(held: Held, fn: (trx: StorageAdapter) => Promise<T>, vie
       await span.handle.exec(`SAVEPOINT ${name}`);
       try {
         const result = await fn(view);
-        await child.tail;
+        // Work the transaction queued and did not wait for ends before its savepoint is released.
+        await settled(child);
         await span.handle.exec(`RELEASE SAVEPOINT ${name}`);
         return result;
       } catch (error) {
-        await child.tail.catch(() => undefined);
+        await settled(child);
         await undo(span, name);
         throw error;
       }
@@ -446,8 +470,9 @@ export async function withBarrier<T>(
         };
         try {
           const result = await runWith([...outer, { span, frame: span.root }], work);
-          // Work the holder queued and did not wait for ends before the commit.
-          await drained(span);
+          // Work the holder queued and did not wait for ends before the commit, and the holder takes no statement
+          // from the moment it finds none queued: one sent after that runs on the adapter.
+          await drained(span, true);
           return result;
         } catch (error) {
           // Work still queued when the holder's work rejected (one statement of several sent together failed) is

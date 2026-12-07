@@ -50,6 +50,7 @@ import { registerUnregisteredConversationScopes, reopenCompiledScopes } from './
 import { CONVERSATION_SCOPE_TABLES, LEGACY_OWNER_TABLE, PORTABLE_TABLES, PORTABLE_TABLE_PRIMARY_KEYS } from './portable-tables.js';
 import { redactPostgresPassword } from './postgresPasswordRedaction.js';
 import { withAdapterTransactionLock } from './adapterTransactionLock.js';
+import { physicalAdapterOf } from './adapterAlias.js';
 import { heldBarrier, routedAdapter } from './barrierSpan.js';
 import { keyTraceCopies } from './SqlKnowledgeGraph.js';
 import {
@@ -329,6 +330,11 @@ function createReference<T extends object>(target: T): ReferenceLike<T> {
 }
 
 const coordinationTokens = new Map<string, ReferenceLike<object>>();
+/**
+ * The token of each brain opened on an adapter object the caller built, by that object. A PostgreSQL adapter and its
+ * routing view (`brain.adapter`) are one store: both are looked up by the adapter object behind the view, so a Brain
+ * opened again on `brain.adapter` shares the first one's scope turns and compile fence.
+ */
 const adapterCoordinationTokens = new WeakMap<StorageAdapter, Map<string, object>>();
 const coordinationTokenFinalizer: FinalizerLike<CoordinationTokenRegistration> | null =
   FinalizationRegistryImplementation
@@ -356,19 +362,21 @@ function rememberAdapterCoordinationToken(
   brainId: string,
   token: object,
 ): void {
-  let tokens = adapterCoordinationTokens.get(adapter);
+  const physical = physicalAdapterOf(adapter);
+  let tokens = adapterCoordinationTokens.get(physical);
   if (!tokens) {
     tokens = new Map();
-    adapterCoordinationTokens.set(adapter, tokens);
+    adapterCoordinationTokens.set(physical, tokens);
   }
   tokens.set(brainId, token);
 }
 
 function coordinationTokenForAdapter(adapter: StorageAdapter, brainId: string): object {
-  let tokens = adapterCoordinationTokens.get(adapter);
+  const physical = physicalAdapterOf(adapter);
+  let tokens = adapterCoordinationTokens.get(physical);
   if (!tokens) {
     tokens = new Map();
-    adapterCoordinationTokens.set(adapter, tokens);
+    adapterCoordinationTokens.set(physical, tokens);
   }
   let token = tokens.get(brainId);
   if (!token) {
@@ -382,7 +390,7 @@ function rememberedAdapterCoordinationToken(
   adapter: StorageAdapter,
   brainId: string,
 ): object | undefined {
-  return adapterCoordinationTokens.get(adapter)?.get(brainId);
+  return adapterCoordinationTokens.get(physicalAdapterOf(adapter))?.get(brainId);
 }
 
 async function sqliteCoordinationIdentity(

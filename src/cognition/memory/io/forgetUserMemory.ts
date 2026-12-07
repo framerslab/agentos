@@ -15,6 +15,7 @@ import { memoryLog } from '../log.js';
 import { CONVERSATION_SCOPE, conversationScopeKey, parseConversationScopeKey } from '../retrieval/store/conversationScopeKey.js';
 import type { ForgottenLedger, SuppressionSubject } from '../suppression/ForgottenLedger.js';
 import { guardedWrite } from '../suppression/guardedWrite.js';
+import { onBarrierEnd } from '../retrieval/store/barrierSpan.js';
 import { listNamedMemoryUsers, readStoredTraceRefs, type Memory } from './facade/Memory.js';
 import { LEGACY_GMI_STORE, type LegacyGmiStore } from './legacyGmiStore.js';
 import { LEGACY_SCOPE } from './legacyMemory.js';
@@ -324,6 +325,7 @@ async function deleteWhatTheUserSaidElsewhere(input: {
           await afterItsCompile();
         } catch (error) {
           pages.failed.push({ id: '(all pages)', reason: messageOf(error) });
+          memoryLog.warn('memory.erasure_unfinished', errorFields(error));
         }
       });
     } else {
@@ -596,7 +598,7 @@ export async function forgetUserMemory(options: ForgetUserMemoryOptions): Promis
     const done = !alone && options.onChain && pendingAtDeadline === 0 ? await options.onChain(deletes) : await deletes();
     return { tombstone: written, ran: done };
   });
-  for (const task of afterRelease) await task();
+  await runOnceReleased(ledger, afterRelease);
 
   // What open sessions hold of the subject goes once the tombstone is written and the deletes are done.
   let sessions: PartOutcome = { reached: true, deleted: 0 };
@@ -749,7 +751,10 @@ export type TombstoneReplayResult = ForgetMemoryReport[] & {
 interface DeletedTracesReapplied {
   /** The rows deleted again. */
   traces: number;
-  /** The rows still stored because a page built from one, or the delete, failed: the next re-application tries again. */
+  /**
+   * The rows still stored because a page built from one, or the delete, failed, and the ids a page left in the store
+   * lists of traces already gone: the next re-application tries again.
+   */
   missed: number;
 }
 
@@ -759,7 +764,9 @@ interface DeletedTracesReapplied {
  * through a souled agent's mind first when there is one (`mind`).
  * Under a conversation key, each page built from one goes first and is named for the next compile to build again from
  * the traces of it that are left, as in a correction; a key whose page cannot be deleted keeps its traces, so the next
- * re-application finds the page by them.
+ * re-application finds the page by them. A page that lists a recorded trace the store no longer holds, as one a compile
+ * wrote from the trace after it was deleted, is found by the ids it lists ({@link Memory.pagesCitingTraces}) and goes
+ * the same way, so a page whose delete failed once is found again by the next re-application.
  */
 async function reapplyDeletedTraces(
   options: Pick<ReapplyTombstonesOptions, 'memory' | 'wiki' | 'onKey' | 'changing' | 'mind' | 'sessionsOf'>,
@@ -772,7 +779,8 @@ async function reapplyDeletedTraces(
   if (marked.length === 0) return done;
   const byKey = new Map<string, string[]>();
   const elsewhere: string[] = [];
-  for (const row of await memory.storedTracesAmong(marked)) {
+  const stored = await memory.storedTracesAmong(marked);
+  for (const row of stored) {
     if (row.scope === CONVERSATION_SCOPE && row.scopeId !== '') byKey.set(row.scopeId, [...(byKey.get(row.scopeId) ?? []), row.id]);
     else elsewhere.push(row.id);
   }
@@ -848,7 +856,61 @@ async function reapplyDeletedTraces(
     }
   }
   if (elsewhere.length > 0) await remove(elsewhere);
+
+  // Pages that list a recorded trace the store no longer holds: a compile that read the trace before it went wrote the
+  // page afterwards, and the delete of that page failed or ran in no process that is still alive.
+  const held = new Set(stored.map((row) => row.id));
+  const absent = new Set(marked.filter((id) => !held.has(id)));
+  if (absent.size > 0) {
+    let citing: Awaited<ReturnType<Memory['pagesCitingTraces']>> = [];
+    try {
+      citing = await memory.pagesCitingTraces([...absent]);
+    } catch (error) {
+      done.missed += absent.size;
+      memoryLog.warn('memory.erasure_unfinished', errorFields(error));
+    }
+    for (const page of citing) {
+      const work = async (): Promise<void> => {
+        options.changing?.(page.scopeId);
+        try {
+          // Named before the page goes, so a page deleted is always rebuilt.
+          await memory.addRebuildSources(page.scopeId, page.sources.filter((id) => !absent.has(id)));
+          await options.wiki.storeFor(page.scopeId).deletePage(page.pageId);
+        } catch (error) {
+          done.missed += page.sources.filter((id) => absent.has(id)).length;
+          memoryLog.warn('memory.erasure_unfinished', errorFields(error));
+        } finally {
+          options.changing?.(page.scopeId);
+        }
+      };
+      await (options.onKey && !alone ? options.onKey(page.scopeId, work) : work());
+    }
+  }
   return done;
+}
+
+/**
+ * Runs what waits for work of this process that can itself be waiting for the store's write barrier: a compile that
+ * read a deleted trace before it went, and the page it writes. When the caller's work holds no barrier, the tasks run
+ * here, one after another. When it still holds one (it called this inside a holder of its own, which the deletion's
+ * holder joined), they run once that holder's transaction has ended, and this returns at once: run here, a task would
+ * wait for a compile that waits for the barrier the caller keeps. Each task catches and logs its own failure.
+ */
+async function runOnceReleased(ledger: ForgottenLedger, tasks: ReadonlyArray<() => Promise<void>>): Promise<void> {
+  if (tasks.length === 0) return;
+  const run = async (): Promise<void> => {
+    for (const task of tasks) await task();
+  };
+  const store = ledger.barrierStore;
+  if (store !== undefined && ledger.heldBarrier() !== undefined) {
+    const deferred = onBarrierEnd(store, () => {
+      run().catch((error: unknown) => {
+        memoryLog.warn('memory.erasure_unfinished', errorFields(error));
+      });
+    });
+    if (deferred) return;
+  }
+  await run();
 }
 
 /** Whether a stored tags column holds a tag. */
@@ -1100,7 +1162,7 @@ export async function reapplyTombstones(options: ReapplyTombstonesOptions): Prom
     traces: await reapplyDeletedTraces(options, ledger, afterRelease),
     corrections: await refileKeptCorrections(options, ledger),
   }));
-  for (const task of afterRelease) await task();
+  await runOnceReleased(ledger, afterRelease);
   try {
     // A rewrite of the vector index or a checkpoint of the log that a deletion could not finish runs again, though
     // the store may hold nothing more of the subject to find it by.

@@ -5,29 +5,47 @@
  * does not stay: under the store's write barrier on PostgreSQL, and before and after the write on any other store.
  */
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { withBarrier } from '../retrieval/store/barrierSpan.js';
+import { heldBarrier, routedAdapter, withBarrier } from '../retrieval/store/barrierSpan.js';
 import { ForgottenLedger, type SuppressionSubject } from './ForgottenLedger.js';
 
-/** The subjects whose guarded write the running work is inside, each as a key. Made by the first guarded write. */
-let guarding: AsyncLocalStorage<readonly string[]> | undefined;
+/** One guarded write: whose it is, and whether it still runs. */
+interface Guard {
+  /** The write's subject, as a key. */
+  readonly key: string;
+  /** False once the write has settled: work it started and did not wait for is inside no guarded write any more. */
+  active: boolean;
+}
+
+/** The guarded writes the running work is inside. Made by the first guarded write. */
+let guarding: AsyncLocalStorage<readonly Guard[]> | undefined;
 
 /** A subject as one string: no kind holds a NUL. */
 const keyOf = (subject: SuppressionSubject): string => `${subject.kind}\u0000${subject.id}`;
 
-/** Runs `write` as the guarded write of `subject`: {@link insideGuardedWrite} answers true inside it. */
-function asGuardOf<T>(subject: SuppressionSubject, write: () => Promise<T>): Promise<T> {
-  guarding ??= new AsyncLocalStorage<readonly string[]>();
-  return guarding.run([...(guarding.getStore() ?? []), keyOf(subject)], write);
+/**
+ * Runs `write` as the guarded write of `subject`: {@link insideGuardedWrite} answers true inside it, until `write`
+ * settles. Work that `write` started and did not wait for keeps its async context and runs on after it; from the
+ * moment `write` settles that work is checked against the ledger as any other caller is.
+ */
+async function asGuardOf<T>(subject: SuppressionSubject, write: () => Promise<T>): Promise<T> {
+  guarding ??= new AsyncLocalStorage<readonly Guard[]>();
+  const guard: Guard = { key: keyOf(subject), active: true };
+  try {
+    return await guarding.run([...(guarding.getStore() ?? []), guard], write);
+  } finally {
+    guard.active = false;
+  }
 }
 
 /**
- * Whether the caller's work runs inside a {@link guardedWrite} of `subject`: the write was checked against the ledger
- * already, so a check made by code it calls would only repeat it.
+ * Whether the caller's work runs inside a {@link guardedWrite} of `subject` that has not settled: the write was
+ * checked against the ledger already, so a check made by code it calls would only repeat it.
  *
  * @internal
  */
 export function insideGuardedWrite(subject: SuppressionSubject): boolean {
-  return guarding?.getStore()?.includes(keyOf(subject)) ?? false;
+  const key = keyOf(subject);
+  return guarding?.getStore()?.some((guard) => guard.active && guard.key === key) ?? false;
 }
 
 /**
@@ -37,7 +55,9 @@ export function insideGuardedWrite(subject: SuppressionSubject): boolean {
  * transaction on one connection: the tombstone is read after the lock is granted, and `write` runs in the same
  * transaction, so a deletion in any process either committed before the read (the write is refused, and `write` is not
  * called) or starts after the write's commit and erases it. A write that throws leaves nothing: its transaction rolls
- * back. `takeBack` is never called there.
+ * back. A write made by work that already holds the barrier (a re-application that files a kept correction again)
+ * joins that holder's transaction as a savepoint of it, so a write that throws still leaves nothing, and the holder
+ * that catches the failure keeps what it did before. `takeBack` is never called there.
  *
  * On any other store the tombstone is read, the write is made, the tombstone is read again, and a write that landed
  * after a tombstone is taken back. A second read that fails takes the write back and rethrows.
@@ -67,10 +87,14 @@ export async function guardedWrite<T>(
     (await ledger.isForgotten(subject)) || (full !== undefined && (await full.holdsUnknownKey()));
   const store = full?.barrierStore;
   if (store !== undefined) {
-    return withBarrier(store, 'shared', async (): Promise<{ status: 'written'; result: T } | { status: 'refused' }> => {
+    const checked = async (): Promise<{ status: 'written'; result: T } | { status: 'refused' }> => {
       if (await suppressed()) return { status: 'refused' };
       return { status: 'written', result: await asGuardOf(subject, write) };
-    });
+    };
+    // A write that opens the holder is that holder's whole transaction. One that joins a holder runs in a savepoint
+    // of its own on that transaction: the statements it made before it threw are rolled back with it.
+    const joins = heldBarrier(store) !== undefined;
+    return withBarrier(store, 'shared', () => (joins ? routedAdapter(store).transaction(checked) : checked()));
   }
   if (await suppressed()) return { status: 'refused' };
   const result = await asGuardOf(subject, write);

@@ -40,6 +40,7 @@
 import type { ExportOptions } from './facade/types.js';
 import type { Brain } from '../retrieval/store/Brain.js';
 import type { StorageAdapter } from '@framers/sql-storage-adapter';
+import { v4 as uuidv4 } from 'uuid';
 import { asBinaryBytes, bytesToBase64 } from './base64.js';
 import { brainHoldsScopeIdFormRecord, readInOneScopeIdForm } from '../retrieval/store/scopeIdForm.js';
 
@@ -194,12 +195,24 @@ export class JsonExporter {
    * Writes an export that {@link exportToString} built to a JSON file at `outputPath`: for a caller that reads the
    * brain in a transaction of its own and writes the file once that transaction has committed.
    *
+   * The text is written under a name of its own beside the target and moved into place once it is whole, replacing a
+   * file already there as {@link export} does. A write that fails leaves the target as it was: no file where none
+   * was, and the earlier file, whole, where one was.
+   *
    * @param outputPath - Absolute path to write the JSON output.
    * @param text - The export, as {@link exportToString} returned it.
+   * @throws What the write or the move throws; the file written so far is removed.
    */
   async writeExport(outputPath: string, text: string): Promise<void> {
     const fs = await import('node:fs/promises');
-    await fs.writeFile(outputPath, text, 'utf8');
+    const staged = `${outputPath}.staged-${uuidv4()}`;
+    try {
+      await fs.writeFile(staged, text, 'utf8');
+      await fs.rename(staged, outputPath);
+    } catch (error) {
+      await fs.rm(staged, { force: true }).catch(() => undefined);
+      throw error;
+    }
   }
 
   /**

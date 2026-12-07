@@ -92,6 +92,7 @@ import { ensureScopeRow, registerUnregisteredConversationScopes } from '../../re
 import { memoryLog } from '../../log.js';
 import { errorFields } from '../../../../core/logging/events.js';
 import { assertWikiPageId } from '../../../substrate/memory/wiki/WikiPageId.js';
+import { parsePage } from '../../../substrate/memory/wiki/WikiPageCodec.js';
 import { OperatorWikiStore } from '../../../substrate/memory/wiki/OperatorWikiStore.js';
 import { wikiUtcDay } from '../../../substrate/memory/wiki/WikiCompiler.js';
 import type { WikiPage } from '../../../substrate/memory/wiki/types.js';
@@ -953,11 +954,12 @@ export class Memory {
     /** Whether the write stored a new trace: a trace the store already held under the words is not this write's. */
     const made = { created: false };
     return this._asSubjectWrite(options?.scope, key, () => this._remember(content, options, made), async (trace) => {
-      // Only a trace this write stored is taken back: words the key already held stay, so a ledger read that fails
-      // loses none of them. The trace goes, and the registry row it made again.
+      // Only the trace this write stored is taken back: every other trace of the key stays, and so do words the key
+      // already held, so a ledger read that fails loses none of them. The key's registry row goes with the trace only
+      // when the key holds no trace and no page any more, as after a deletion that ran while the write was in flight.
       if (!made.created) return;
       await this.deleteTraces([trace.id]);
-      await this.deleteScope(CONVERSATION_SCOPE, key).catch(() => undefined);
+      await this._dropScopeRowIfEmpty(key).catch(() => undefined);
     });
   }
 
@@ -1470,20 +1472,26 @@ export class Memory {
     // The scope's registry row goes last, so a call that failed above is made again and finds it. A scope that still
     // holds a wiki page keeps its row, so whoever walks the registry still finds the page; the row goes with the call
     // made once the pages are deleted. A trace stored under the scope after the rows above were read keeps the row too.
-    if (only === undefined && scope === CONVERSATION_SCOPE) {
-      await this._brain.run(
-        `DELETE FROM ${this._brain.tables.memory_scopes}
-          WHERE brain_id = ? AND scope = ? AND scope_id = ?
-            AND NOT EXISTS (
-              SELECT 1 FROM ${this._brain.tables.memory_pages} p
-               WHERE p.brain_id = ${this._brain.tables.memory_scopes}.brain_id AND p.scope = ${this._brain.tables.memory_scopes}.scope AND p.scope_id = ${this._brain.tables.memory_scopes}.scope_id)
-            AND NOT EXISTS (
-              SELECT 1 FROM ${this._brain.tables.memory_traces} t
-               WHERE t.brain_id = ${this._brain.tables.memory_scopes}.brain_id AND t.scope = ${this._brain.tables.memory_scopes}.scope AND t.scope_id = ${this._brain.tables.memory_scopes}.scope_id)`,
-        [this._brain.brainId, scope, scopeId],
-      );
-    }
+    if (only === undefined && scope === CONVERSATION_SCOPE) await this._dropScopeRowIfEmpty(scopeId);
     return result;
+  }
+
+  /**
+   * Removes a conversation scope's registry row when the scope holds no trace and no wiki page, and leaves it
+   * otherwise: one statement, so a trace or a page stored meanwhile keeps the row.
+   */
+  private async _dropScopeRowIfEmpty(scopeId: string): Promise<void> {
+    await this._brain.run(
+      `DELETE FROM ${this._brain.tables.memory_scopes}
+        WHERE brain_id = ? AND scope = ? AND scope_id = ?
+          AND NOT EXISTS (
+            SELECT 1 FROM ${this._brain.tables.memory_pages} p
+             WHERE p.brain_id = ${this._brain.tables.memory_scopes}.brain_id AND p.scope = ${this._brain.tables.memory_scopes}.scope AND p.scope_id = ${this._brain.tables.memory_scopes}.scope_id)
+          AND NOT EXISTS (
+            SELECT 1 FROM ${this._brain.tables.memory_traces} t
+             WHERE t.brain_id = ${this._brain.tables.memory_scopes}.brain_id AND t.scope = ${this._brain.tables.memory_scopes}.scope AND t.scope_id = ${this._brain.tables.memory_scopes}.scope_id)`,
+      [this._brain.brainId, CONVERSATION_SCOPE, scopeId],
+    );
   }
 
   /**
@@ -1774,6 +1782,47 @@ export class Memory {
       [this._brain.brainId, userId],
     );
     return rows.map((row) => ({ id: row.id, scope: row.scope, scopeId: row.scope_id ?? '' }));
+  }
+
+  /**
+   * The wiki pages of users' and sessions' conversation keys whose sources name one of `traceIds`, each once, with its
+   * key, its id and every source it lists. A page is found by the ids its text lists, whether or not the store still
+   * holds those traces: a page a compile wrote from a trace after the trace was deleted is found by the trace's id as
+   * long as the page is stored. A page whose text does not parse lists no source and is not returned. 100 ids a
+   * statement.
+   *
+   * @internal
+   */
+  async pagesCitingTraces(
+    traceIds: readonly string[],
+  ): Promise<Array<{ scopeId: string; pageId: string; sources: string[] }>> {
+    await this._initPromise;
+    const ids = [...new Set(traceIds.filter((id) => typeof id === 'string' && id !== ''))];
+    const wanted = new Set(ids);
+    const found = new Map<string, { scopeId: string; pageId: string; sources: string[] }>();
+    /** A LIKE pattern that matches the id as it is: its wildcards and the escape character escaped. */
+    const contains = (id: string): string => `%${id.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
+    for (let offset = 0; offset < ids.length; offset += 100) {
+      const slice = ids.slice(offset, offset + 100);
+      const rows = await this._brain.all<{ scope_id: string; page_id: string; content: string }>(
+        `SELECT scope_id, page_id, content FROM ${this._brain.tables.memory_pages}
+          WHERE brain_id = ? AND scope = ? AND (${slice.map(() => "content LIKE ? ESCAPE '\\'").join(' OR ')})`,
+        [this._brain.brainId, CONVERSATION_SCOPE, ...slice.map(contains)],
+      );
+      for (const row of rows) {
+        const owner = parseConversationScopeKey(row.scope_id)?.subject;
+        if (owner === undefined || owner.kind === 'operator') continue;
+        let sources: readonly string[];
+        try {
+          sources = parsePage(row.page_id, row.content).sources;
+        } catch {
+          continue;
+        }
+        if (!sources.some((id) => wanted.has(id))) continue;
+        found.set(`${row.scope_id}\u0000${row.page_id}`, { scopeId: row.scope_id, pageId: row.page_id, sources: [...sources] });
+      }
+    }
+    return [...found.values()];
   }
 
   /**
@@ -2093,32 +2142,44 @@ export class Memory {
     if (before.id !== traceId) {
       throw new Error(`Memory.restoreTrace: the snapshot of trace ${before.id} cannot restore ${traceId}`);
     }
-    /** Whether the store held a row of the trace before the restore: such a row is not this restore's to take back. */
-    let held = true;
+    /**
+     * Whether the restore stored a row the store did not hold: only such a row is this restore's to take back. It is
+     * read in the restore's own transaction, so a deletion that removes the row lands before that read or after the
+     * restore's write, never between the two.
+     */
+    const made = { inserted: false };
     return this._asSubjectWrite(
       before.scope,
       before.scopeId,
       async () => {
-        held = this._subjectGuard === undefined || (await this.readTrace(traceId)) !== undefined;
-        return this._restoreTrace(traceId, before);
+        made.inserted = (await this._restoreTrace(traceId, before)).inserted;
       },
       async () => {
-        if (!held) await this.deleteTraces([traceId]);
+        if (made.inserted) await this.deleteTraces([traceId]);
       },
     );
   }
 
-  /** {@link restoreTrace}, its snapshot checked and past the store's subject guard. */
-  private async _restoreTrace(traceId: string, before: TraceSnapshot): Promise<void> {
+  /**
+   * {@link restoreTrace}, its snapshot checked and past the store's subject guard.
+   *
+   * @returns Whether the store held no row of the trace when the restore wrote it, read in the write's transaction.
+   */
+  private async _restoreTrace(traceId: string, before: TraceSnapshot): Promise<{ inserted: boolean }> {
     const { dialect } = this._brain.features;
     const brainId = this._brain.brainId;
-    await this._brain.transaction(async (trx) => {
+    const inserted = await this._brain.transaction(async (trx) => {
+      const held = await trx.get<{ id: string }>(
+        `SELECT id FROM ${this._brain.tables.memory_traces} WHERE brain_id = ? AND id = ?`,
+        [brainId, traceId],
+      );
       let snapshot = before;
       if (before.scopeIdForm === 'plain') {
         if (dialect.name === 'postgres') await takeScopeIdFormLock(trx, brainId, this._brain.tables.brain_meta);
         if (await holdsEncodedScopeIdForm(trx, brainId, this._brain.tables.brain_meta)) snapshot = snapshotInEncodedForm(before);
       }
       await writeTraceSnapshot(trx, dialect.insertOrReplace.bind(dialect), brainId, snapshot, this._brain.tables);
+      return held == null;
     });
     if (dialect.name === 'postgres') {
       // The index is the row's own `_tsv` column, which the upsert leaves as it was: re-index the restored row alone.
@@ -2128,9 +2189,10 @@ export class Memory {
       } catch {
         // Best-effort, as every full-text sync of the facade is; an open fills a column left null.
       }
-      return;
+      return { inserted };
     }
     await this._rebuildFtsIndex();
+    return { inserted };
   }
 
   /**
@@ -2322,20 +2384,21 @@ export class Memory {
     assertPageOwnerKey(scopeId);
     assertWikiPageId(page.pageId);
     await this._initPromise;
-    /** Whether the scope held the page before the write: such a page is not this write's to take back. */
-    let held = true;
+    /**
+     * Whether the write stored a page the scope did not hold: only such a page is this write's to take back. It is the
+     * answer of the attempt that wrote the row, so a page a deletion removed while an earlier attempt ran, and this
+     * write then stored again, is taken back.
+     */
+    const made = { inserted: false };
     // The page's turn first and the store's subject guard second, as a page delete takes them: a write that holds a
     // PostgreSQL store's write barrier never waits for a page delete that needs the connection the write holds.
     return this._onePageWriteAtATime(scopeId, () =>
       this._asSubjectWrite(
         CONVERSATION_SCOPE,
         scopeId,
+        () => this._writePageRow(scopeId, page, made),
         async () => {
-          held = this._subjectGuard === undefined || (await this._readPageRecord(scopeId, page.pageId)) !== null;
-          return this._writePageRow(scopeId, page);
-        },
-        async () => {
-          if (!held) await this._deletePageRows(scopeId, page.pageId);
+          if (made.inserted) await this._deletePageRows(scopeId, page.pageId);
         },
       ),
     );
@@ -2478,7 +2541,10 @@ export class Memory {
     return row ?? null;
   }
 
-  /** {@link writePageRow}, once the scope's earlier page writes have settled: read, write, and read again on a change. */
+  /**
+   * {@link writePageRow}, once the scope's earlier page writes have settled: read, write, and read again on a change.
+   * `made.inserted` is set by the attempt that wrote the row: true when that attempt found no row of the page.
+   */
   private async _writePageRow(
     scopeId: string,
     page: {
@@ -2488,11 +2554,15 @@ export class Memory {
       chunks?: ReadonlyArray<MemoryPageChunk>;
       keepChunksIfUnchanged?: boolean;
     },
+    made?: { inserted: boolean },
   ): Promise<{ chunkIds: string[] }> {
     for (let attempt = 1; ; attempt += 1) {
       const prior = await this._readPageRecord(scopeId, page.pageId);
       const written = await this._replacePageRow(scopeId, page, prior);
-      if (written) return written;
+      if (written) {
+        if (made) made.inserted = prior === null;
+        return written;
+      }
       if (attempt >= PAGE_WRITE_ATTEMPTS) throw pageChangedUnderEveryAttempt();
     }
   }
@@ -3667,13 +3737,23 @@ export class Memory {
    * the attempt is rolled back, nothing is returned, and a new attempt reconciles, replays and reads again. After
    * the third attempt in a row that ends this way, the database's error is thrown as it is.
    *
+   * An export starts outside any holder of the store's write barrier. Inside one it would join that holder's
+   * transaction and hand back what it read before that transaction has committed; a holder that then fails rolls the
+   * replay back while the caller already holds the export. Such a call is refused before anything is read.
+   *
    * @throws {ForgottenLedgerError} `KEY_REQUIRED` when the ledger holds the marker of a tombstone key the store was
    *   not opened with: nothing is read, and nothing is returned.
+   * @throws Error when the caller's work holds the store's write barrier: nothing is read, and nothing is returned.
    */
   private async _afterReplay<T>(read: () => Promise<T>): Promise<T> {
     const ledger = this._forgotten;
     const store = ledger?.barrierStore;
     if (ledger === undefined || store === undefined) return read();
+    if (heldBarrier(store) !== undefined) {
+      throw new Error(
+        "Memory: an export of a PostgreSQL store with a forgotten-user ledger starts outside a holder of the store's write barrier",
+      );
+    }
     for (let attempt = 1; ; attempt += 1) {
       try {
         return await withBarrier(
@@ -3693,11 +3773,18 @@ export class Memory {
   }
 
   /**
-   * Deletes again what the ledger covers and the store still holds, in the caller's transaction: the ledger is brought
-   * up to date from its copy; for each forgotten subject the Brain holds a conversation key of, the traces, pages and
-   * registry row under every such key, whichever agent's, and for a user among them the traces that name the user
-   * under other scopes; and each trace the ledger records as deleted. Rows a souled agent keeps outside this Brain (its learning store, what open sessions
-   * hold) are that agent's own re-application's.
+   * Deletes again what the ledger covers and the store still holds, in the caller's transaction, after bringing the
+   * ledger up to date from its copy:
+   *
+   * - for each forgotten subject the Brain holds a conversation key of, the traces, pages and registry row under every
+   *   such key, whichever agent's;
+   * - for each forgotten user a trace names as `turnUserId`, under another subject's key or under no conversation key,
+   *   whether or not the Brain still holds a key of that user's: each page compiled from such a trace, then the traces;
+   * - each trace the ledger records as deleted, after each page compiled from it.
+   *
+   * A page goes whole, after its other sources are named for its key's next compile to build it again from, as a
+   * person's deletion and a correction do: no page outlives a trace its text came from. Rows a souled agent keeps
+   * outside this Brain (its learning store, what open sessions hold) are that agent's own re-application's.
    *
    * @throws {ForgottenLedgerError} `KEY_REQUIRED` for a key marker of a key the ledger was not given.
    */
@@ -3715,30 +3802,66 @@ export class Memory {
         for (const row of rows) if (typeof row.scope_id === 'string' && row.scope_id !== '') keys.add(row.scope_id);
       }
       /** Whether each subject met so far is forgotten, by kind and id. */
-      const forgotten = new Map<string, boolean>();
-      const users = new Set<string>();
+      const answers = new Map<string, boolean>();
+      /** Whether the ledger holds a tombstone of the subject: asked once a subject. */
+      const forgotten = async (subject: SuppressionSubject): Promise<boolean> => {
+        const name = `${subject.kind}\u0000${subject.id}`;
+        let gone = answers.get(name);
+        if (gone === undefined) {
+          gone = await ledger.isForgotten(subject);
+          answers.set(name, gone);
+        }
+        return gone;
+      };
       for (const key of keys) {
         const owner = parseConversationScopeKey(key)?.subject;
         if (owner === undefined || owner.kind === 'operator' || typeof owner.id !== 'string' || owner.id === '') continue;
-        const name = `${owner.kind}\u0000${owner.id}`;
-        let gone = forgotten.get(name);
-        if (gone === undefined) {
-          gone = await ledger.isForgotten({ kind: owner.kind, id: owner.id });
-          forgotten.set(name, gone);
-        }
-        if (!gone) continue;
-        if (owner.kind === 'user') users.add(owner.id);
+        if (!(await forgotten({ kind: owner.kind, id: owner.id }))) continue;
         const ids = await this.tracesStoredBefore(CONVERSATION_SCOPE, key, Number.MAX_SAFE_INTEGER);
         await this.deleteTraces(ids, { documentChunks: 'delete' });
         await this.deletePageRows(key);
         await this.deleteScope(CONVERSATION_SCOPE, key);
       }
-      for (const userId of users) await this.deleteTracesNamingUser(userId);
+      // What a forgotten user said under scopes that are not theirs is found by the traces that name them, so a user
+      // whose own keys are all gone is still reached. Their own keys were emptied above.
+      const namings = await this._brain.all<{ user_id: unknown }>(
+        `SELECT DISTINCT ${this._brain.features.dialect.jsonExtract('metadata', '$.turnUserId')} AS user_id
+           FROM ${this._brain.tables.memory_traces} WHERE brain_id = ?`,
+        [brainId],
+      );
+      const namedUsers = new Set<string>();
+      for (const { user_id: id } of namings) {
+        if (typeof id === 'number') namedUsers.add(String(id));
+        else if (typeof id === 'string' && id !== '') namedUsers.add(id);
+      }
+      for (const userId of namedUsers) {
+        if (!(await forgotten({ kind: 'user', id: userId }))) continue;
+        const named = (await this.tracesNamingUser(userId)).map((trace) => trace.id);
+        if (named.length === 0) continue;
+        await this._deletePagesBuiltFrom(named);
+        await this.deleteTraces(named, { documentChunks: 'delete' });
+      }
     }
     const marked = await ledger.deletedTraceIds();
     if (marked.length === 0) return;
-    const held = (await this.storedTracesAmong(marked)).map((row) => row.id);
-    if (held.length > 0) await this.deleteTraces(held);
+    // A page is found by the ids it lists, so one a compile wrote from a trace after the trace was deleted goes too.
+    await this._deletePagesBuiltFrom(marked);
+    const held = await this.storedTracesAmong(marked);
+    if (held.length > 0) await this.deleteTraces(held.map((row) => row.id));
+  }
+
+  /**
+   * Deletes each wiki page of a user's or a session's conversation key whose sources name one of `traceIds`
+   * ({@link pagesCitingTraces}), after naming the page's other sources for that key's next compile to build the page
+   * again from. The traces need not be stored any more.
+   */
+  private async _deletePagesBuiltFrom(traceIds: readonly string[]): Promise<void> {
+    const gone = new Set(traceIds);
+    for (const page of await this.pagesCitingTraces(traceIds)) {
+      // Named before the page goes, so a page deleted is always rebuilt.
+      await this.addRebuildSources(page.scopeId, page.sources.filter((id) => !gone.has(id)));
+      await this.deletePageRows(page.scopeId, page.pageId);
+    }
   }
 
   // =========================================================================
@@ -4049,7 +4172,7 @@ export class Memory {
     // traces before this row existed does not drop it from the index.
     const sidecar = this._hnswSidecar;
     if (sidecar) {
-      await this._onVectorIndex(async () => {
+      const step = (): Promise<void> => this._onVectorIndex(async () => {
         // A trace whose metadata names a souled agent's mind as its filer keeps its vector out of this index.
         const own = this._ownVectorCondition();
         const stored = await this._brain.get<{ embedding: Buffer | null }>(
@@ -4090,6 +4213,16 @@ export class Memory {
           }
         }
       });
+      // Inside a holder of a PostgreSQL store's write barrier the step runs once the holder's transaction has ended.
+      // The index's steps run one after another, and a rebuild queued before this step reads on the store's pool: a
+      // holder that waited for its step while keeping its connection would wait for a rebuild that waits for that
+      // connection. After a rollback the step finds no row and adds nothing.
+      const deferred = onBarrierEnd(this._brain.adapter, () => {
+        step().catch((error: unknown) => {
+          memoryLog.warn('memory.vector_index_unfinished', errorFields(error));
+        });
+      });
+      if (!deferred) await step();
     }
   }
 
