@@ -36,6 +36,9 @@ const PANEL_DECISION: Record<keyof GenerateTextOptions, 'allow' | 'deny'> = {
   // Added later, and denied: guards would judge the one prompt once per seat and the chair, and each seat's reply
   // apart from the panel's answer; __guardRun and __emptyPrompt are set by the guards wrapper alone.
   guards: 'deny', __guardRun: 'deny', __emptyPrompt: 'deny',
+  // Added later, and denied: a session sets it to read its own history once its memory check has run; a panel call has
+  // no session history.
+  __historyAtStart: 'deny',
 };
 
 describe('the pooled guard (deny list, presence not value)', () => {
