@@ -167,6 +167,16 @@ describe('JsonExporter + JsonImporter', () => {
     // The earlier file is replaced whole, and no staged file is left beside it.
     expect(fs.readFileSync(target, 'utf8')).toBe(text);
     expect(fs.readdirSync(dir)).toEqual(['backup.json']);
+    if (process.platform !== 'win32') {
+      // A new file is the owner's alone; a file it replaces keeps its own permission bits.
+      const fresh = path.join(dir, 'fresh.json');
+      await exporter.writeExport(fresh, text);
+      expect(fs.statSync(fresh).mode & 0o777).toBe(0o600);
+      fs.chmodSync(target, 0o640);
+      await exporter.writeExport(target, text);
+      expect(fs.statSync(target).mode & 0o777).toBe(0o640);
+      fs.rmSync(fresh);
+    }
     // A target the move cannot replace (a folder that holds a file): the call throws, and the folder and the earlier
     // backup are as they were, with no staged file beside them.
     const taken = path.join(dir, 'taken');
