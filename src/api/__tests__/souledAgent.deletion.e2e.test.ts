@@ -806,7 +806,7 @@ describe.each(RUNTIMES)('with %s', (_name, runtime) => {
       expect(pagesOf(keyOf(alice))).toEqual([]);
     });
 
-    it("deletes the page another user's compile writes from what the user said while the deletion runs", async () => {
+    it("leaves no page another user's compile makes from what the user said while the deletion runs", async () => {
       let release!: () => void;
       const gate = new Promise<void>((resolve) => {
         release = resolve;
@@ -823,15 +823,21 @@ describe.each(RUNTIMES)('with %s', (_name, runtime) => {
       await vi.waitFor(() => expect(s.seen).toHaveLength(calls + 1));
 
       const forgetting = a.forgetUser!('bob');
-      // The deletion lists her pages and deletes what he said before her compile writes its page.
-      await new Promise((resolve) => setTimeout(resolve, 200));
+      // The deletion lists her pages and deletes what he said before her compile writes its page: the model answers
+      // once his trace is gone from the store.
+      await vi.waitFor(() => expect(rows(storeFile(), "SELECT id FROM memory_traces WHERE content LIKE '%WREN-2%'")).toEqual([]), {
+        timeout: 10_000,
+      });
       release();
       await compiling;
       const report = await forgetting;
 
       expect(rows(storeFile(), "SELECT page_id FROM memory_pages WHERE content LIKE '%WREN-2%'")).toEqual([]);
       expect(rows(storeFile(), "SELECT id FROM memory_traces WHERE content LIKE '%WREN-2%'")).toEqual([]);
-      expect(report.pages).toEqual({ deleted: 1, failed: [] });
+      // Her compile's page lists what he said, which the deletion removed while the model ran: the page is not written,
+      // so the deletion has no page of hers to delete.
+      expect(lines('memory.compile_skipped')).toContainEqual(expect.objectContaining({ reason: 'sources_gone' }));
+      expect(report.pages).toEqual({ deleted: 0, failed: [] });
       expect(report.complete).toBe(true);
     });
   });

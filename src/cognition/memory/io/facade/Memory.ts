@@ -1877,6 +1877,41 @@ export class Memory {
   }
 
   /**
+   * Deletes one wiki page row of a user's or a session's conversation key, with its chunks, while it lists a trace the
+   * store no longer holds (live or marked deleted counts as held), or its text does not parse. The row is read in the
+   * scope's turn and the page's, as {@link deletePageRows} takes them: a page another compile of the scope wrote meanwhile
+   * from traces the store holds is kept.
+   *
+   * @returns Whether the page was deleted.
+   * @throws TypeError when `scopeId` is not the conversation key of a user or of a session.
+   * @throws InvalidWikiPageIdError for a refused page id.
+   * @internal
+   */
+  async deletePageListingGoneTraces(scopeId: string, pageId: string): Promise<boolean> {
+    assertPageOwnerKey(scopeId);
+    assertWikiPageId(pageId);
+    await this._initPromise;
+    return this._oneScopeChangeAtATime(scopeId, () =>
+      this._onePageWriteAtATime(scopeId, async () => {
+        const row = await this._readPageRecord(scopeId, pageId);
+        if (!row) return false;
+        let sources: readonly string[] | undefined;
+        try {
+          sources = parsePage(pageId, row.content).sources;
+        } catch {
+          sources = undefined;
+        }
+        if (sources !== undefined) {
+          const listed = [...new Set(sources)];
+          const held = new Set((await readStoredTraceRefs(this._brain, listed)).map((ref) => ref.id));
+          if (listed.every((id) => held.has(id))) return false;
+        }
+        return (await this._deletePageRows(scopeId, pageId)).pages > 0;
+      }),
+    );
+  }
+
+  /**
    * Resolves once every compile, scope delete and page delete of one conversation scope that this store's facades in
    * this process started before the call has settled. A person's deletion waits with it for a compile of another
    * person's conversation that read what the person said before it was deleted, and then deletes the page that compile
