@@ -14,6 +14,8 @@
  * - B6, pools: a store on one connection opens, writes, reapplies an empty ledger, closes and opens again; three
  *   stores open at once on a pool of three, through one adapter and through three adapters over one pool; a writer
  *   queued behind an exclusive holder on a pool of two is refused once the holder's ledger step has committed.
+ * - B6, table families: a deletion names a Brain table family of the ledger's schema the store's role may not read as
+ *   not reached, and is incomplete; once the role may read it, the deletion names it no more.
  * - B6, embeddings: a guarded write works the vector of a trace or of a page's chunk out before it takes the barrier,
  *   so a deletion on the pool's one connection finishes while the embedding model runs; words the key already holds
  *   ask the model for nothing.
@@ -546,6 +548,58 @@ describe.skipIf(!RUNS)('per-user wiki memory on PostgreSQL', () => {
     expect((await within(holder, 'the holder')).written).toBe(true);
     expect((await within(writer, 'the queued writer')).status).toBe('refused');
     expect(await adapter.all('SELECT id FROM memory_traces WHERE brain_id = ?', [AGENT])).toEqual([]);
+  });
+
+  it(gateTitle('B6', "a deletion names a Brain table family the store's role may not read as not reached, and is incomplete", 'postgres'), async () => {
+    const schema = newSchema();
+    const role = `wiki_pg_family_${RUN}`;
+    const database = (await admin.get<{ name: string }>('SELECT current_database() AS name'))!.name;
+    await admin.exec(`CREATE ROLE "${role}" LOGIN PASSWORD 'wiki-family'`);
+    let narrow: StorageAdapter | undefined;
+    let memory: Memory | undefined;
+    try {
+      await admin.exec(`GRANT CREATE ON DATABASE "${database}" TO "${role}"`);
+      await admin.exec(`CREATE SCHEMA "${schema}" AUTHORIZATION "${role}"`);
+      // Another Brain table family in the store's schema, made by another role: the store's role may not read it.
+      await admin.exec(`CREATE TABLE "${schema}".y_brain_meta (brain_id TEXT, key TEXT, value TEXT)`);
+      await admin.exec(
+        `CREATE TABLE "${schema}".y_memory_traces (brain_id TEXT, id TEXT, type TEXT, scope TEXT, scope_id TEXT, content TEXT, created_at BIGINT)`,
+      );
+      const url = new URL(POSTGRES_URL);
+      url.username = role;
+      url.password = 'wiki-family';
+      narrow = createPostgresAdapter({
+        connectionString: url.href,
+        segment: schema,
+        max: 2,
+        connectionTimeoutMillis: 5_000,
+        typeParsers: { int8: 'number' },
+      });
+      await narrow.open();
+      assertBackend(narrow, 'postgres');
+      expect((await narrow.get<{ ok: boolean }>(`SELECT has_table_privilege('"${schema}".y_brain_meta', 'SELECT') AS ok`))?.ok).toBe(false);
+      memory = await storeOn(narrow, await sqliteCopy());
+      expect((await within(write(memory, ALICE, 'LARK-7'), "alice's write")).status).toBe('written');
+
+      const report = await within(forgetUserMemory({ memory, wiki: NO_PAGES, subject: ALICE, agentId: AGENT }), 'the deletion');
+      expect(report.stores).toContainEqual({ store: 'Brain tables "y_"', reached: false, reason: expect.any(String) });
+      expect(report.parts.find(({ part }) => part === 'store')?.reached).toBe(false);
+      expect(report.complete).toBe(false);
+      // The store's own rows of alice are deleted all the same.
+      expect(await narrow.all('SELECT id FROM memory_traces WHERE brain_id = ?', [AGENT])).toEqual([]);
+
+      // Once the role may read the family, the deletion made again names it no more.
+      await admin.exec(`GRANT SELECT ON "${schema}".y_brain_meta, "${schema}".y_memory_traces TO "${role}"`);
+      const again = await within(forgetUserMemory({ memory, wiki: NO_PAGES, subject: ALICE, agentId: AGENT }), 'the deletion made again');
+      expect(again.stores.filter(({ store }) => store.startsWith('Brain tables'))).toEqual([]);
+      expect(again.complete).toBe(true);
+    } finally {
+      await memory?.close().catch(() => undefined);
+      await narrow?.close().catch(() => undefined);
+      await admin.exec(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`).catch(() => undefined);
+      await admin.exec(`DROP OWNED BY "${role}"`).catch(() => undefined);
+      await admin.exec(`DROP ROLE IF EXISTS "${role}"`);
+    }
   });
 
   it(gateTitle('B6', 'a holder that fails leaves nothing of a statement that was queued behind the one that failed', 'postgres'), async () => {
