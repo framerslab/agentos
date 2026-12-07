@@ -933,6 +933,12 @@ export class CallManager {
           if (!stored) throw new Error('unknown durable call');
           const speech = this.applyUnsavedSpeech(stored); await tx.put(stored); return { stored, speech };
         });
+        // A call the manager let go of while the save ran (finalizeCall drops an ended call's record) stays let go:
+        // refreshing would install its record and its carrier lookup again, with no end to drop them.
+        if (!this.activeCalls.has(callId)) {
+          this.unsavedSpeech.delete(callId);
+          return;
+        }
         this.refreshDurable(committed.stored, store, committed.speech);
       });
     } catch (err) {
@@ -1631,8 +1637,9 @@ export class CallManager {
     const call = this.activeCalls.get(callId);
     if (!call || TERMINAL_CALL_STATES.has(call.state)) throw new Error('The call is not live');
     // The API created for this call is the call's until it ends, whatever media path is attached or detached since.
-    const cached = this.callCapabilities.get(callId)?.created.get(name);
-    if (cached) return cached;
+    const existing = this.callCapabilities.get(callId);
+    const cached = existing?.created.get(name);
+    if (cached) return this.whileLive(cached, existing!.ended.signal);
     const packs = this.capabilityPacks.get(name) ?? [];
     if (packs.length === 0) throw new CallCapabilityUnavailableError(name, 'not-installed');
     const kind = this.callMedia.get(callId)?.kind ?? 'webhook';
@@ -1660,7 +1667,17 @@ export class CallManager {
     } catch (error) {
       fail(error);
     }
-    return created;
+    return this.whileLive(created, entry.ended.signal);
+  }
+
+  /**
+   * A capability's API, refused when the call ended while it was created: the call's end stopped the capability (its
+   * signal aborted), so its API is handed to no one, as a later `useCapability` refuses it.
+   */
+  private async whileLive(created: Promise<unknown>, ended: AbortSignal): Promise<unknown> {
+    const api = await created;
+    if (ended.aborted) throw new Error('The call is not live');
+    return api;
   }
 
   /**
@@ -1718,9 +1735,11 @@ export class CallManager {
         await path.playAudio(source, options);
       },
       onDtmf: (listener) => {
+        // A listener added after the call ended hears nothing; one added before stops at the call's end, whether or not
+        // the capability removes it.
+        if (signal.aborted) return () => undefined;
         const path = media();
-        if (path?.onDtmf) return path.onDtmf(listener);
-        return this.on((event) => {
+        const remove = path?.onDtmf ? path.onDtmf(listener) : this.on((event) => {
           if (event.callId !== callId || event.type !== 'call:dtmf') return;
           const data = event.data as { digit?: unknown; durationMs?: unknown } | undefined;
           const digit = data?.digit;
@@ -1728,6 +1747,15 @@ export class CallManager {
           const durationMs = data?.durationMs;
           listener({ digit, source: 'webhook', ...(typeof durationMs === 'number' ? { durationMs } : {}) } satisfies TransportDtmfEvent);
         });
+        let removed = false;
+        const stop = (): void => {
+          if (removed) return;
+          removed = true;
+          signal.removeEventListener('abort', stop);
+          remove();
+        };
+        signal.addEventListener('abort', stop, { once: true });
+        return stop;
       },
       record: (entry) => {
         const current = this.activeCalls.get(callId);

@@ -14,7 +14,8 @@ import { InMemoryTelephonyCallStore } from '../TelephonyCallStore.js';
 import { CallCapabilityUnavailableError, type CallCapabilityContext, type CallCapabilityPayload } from '../capabilities.js';
 import { createFakeCall, MockVoiceProvider } from '../testing/index.js';
 import type { TransportDtmfEvent } from '../../../voice-pipeline/dtmf.js';
-import type { ICallControl } from '../ICallControl.js';
+import { isCallControl, type CallControlCapability, type ICallControl } from '../ICallControl.js';
+import type { ITelephonyCallStore } from '../TelephonyCallStore.js';
 import type { AnswerCallInput, IVoiceCallProvider, RejectCallInput } from '../IVoiceCallProvider.js';
 
 /** A pack offering `call-hold`, whose factory counts its calls and keeps the context it was given. */
@@ -310,7 +311,119 @@ describe('call capabilities', () => {
   });
 });
 
+describe('a capability across its call\'s end', () => {
+  it('refuses the API of a capability whose call ended while it was created', async () => {
+    const call = await createFakeCall({ carrier: 'twilio' });
+    let finish!: (api: unknown) => void;
+    const create = vi.fn(() => new Promise<unknown>((resolve) => { finish = resolve; }));
+    call.manager.registerCapability({ capability: 'call-hold', package: '@example/call-hold', create });
+    try {
+      const using = call.manager.useCapability(call.callId, 'call-hold');
+      call.manager.processNormalizedEvent({ kind: 'call-completed', eventId: 'evt-ended-1', providerCallId: call.providerCallId, timestamp: Date.now() });
+      finish({ hold: async () => undefined });
+      await expect(using).rejects.toThrow(/not live/);
+    } finally {
+      call.manager.dispose();
+    }
+  });
+
+  it('removes the key listeners a capability added when its call ends, on the media path and on webhooks', async () => {
+    const call = await createFakeCall({ carrier: 'twilio' });
+    const pack = holdPack();
+    call.manager.registerCapability(pack.payload);
+    const pathRemoved = vi.fn();
+    const removals: Array<ReturnType<typeof vi.fn>> = [];
+    const on = call.manager.on.bind(call.manager);
+    vi.spyOn(call.manager, 'on').mockImplementation((handler) => {
+      const remove = vi.fn(on(handler));
+      removals.push(remove);
+      return remove;
+    });
+    try {
+      await call.manager.useCapability(call.callId, 'call-hold');
+      const context = pack.contexts[0]!;
+      context.onDtmf(vi.fn());
+      const detach = call.manager.attachCallMedia(call.callId, { kind: 'livekit', handle: 'room', onDtmf: () => pathRemoved });
+      context.onDtmf(vi.fn());
+      expect(removals).toHaveLength(1);
+      expect(removals[0]).not.toHaveBeenCalled();
+      detach();
+      call.manager.processNormalizedEvent({ kind: 'call-completed', eventId: 'evt-ended-2', providerCallId: call.providerCallId, timestamp: Date.now() });
+      expect(removals[0]).toHaveBeenCalledOnce();
+      expect(pathRemoved).toHaveBeenCalledOnce();
+      // A listener added after the end hears nothing and holds nothing.
+      context.onDtmf(vi.fn())();
+      expect(removals).toHaveLength(1);
+    } finally {
+      call.manager.dispose();
+    }
+  });
+
+  it('keeps a line that settles after the call ended out of a record the manager has let go of', async () => {
+    const call = await createFakeCall({ carrier: 'twilio' });
+    const pack = holdPack();
+    call.manager.registerCapability(pack.payload);
+    const inner = new InMemoryTelephonyCallStore();
+    let holdSaves = false;
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => { release = resolve; });
+    const store: ITelephonyCallStore = {
+      withProvider: async (name, work) => {
+        const hold = holdSaves;
+        return inner.withProvider(name, async (tx) => {
+          if (hold) await released;
+          return work(tx);
+        });
+      },
+    };
+    try {
+      await call.manager.persistCall(call.callId, store);
+      await call.manager.useCapability(call.callId, 'call-hold');
+      const context = pack.contexts[0]!;
+      let played!: () => void;
+      call.manager.attachCallMedia(call.callId, { kind: 'livekit', handle: 'room', say: () => new Promise<void>((resolve) => { played = resolve; }) });
+      const line = context.say('One moment.');
+      vi.useFakeTimers();
+      // The carrier reports the call over while the line plays; the manager lets go of the ended call 30 s later.
+      call.manager.processNormalizedEvent({ kind: 'call-completed', eventId: 'evt-ended-3', providerCallId: call.providerCallId, timestamp: Date.now() });
+      holdSaves = true;
+      played();
+      await line;
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(call.manager.getCall(call.callId)).toBeUndefined();
+      vi.useRealTimers();
+      // The save of the line commits after that: the line reaches the store, and the record is not brought back.
+      release();
+      await vi.waitFor(async () => {
+        const stored = await inner.withProvider('mock', (tx) => tx.get(call.callId));
+        expect(stored?.transcript.map((entry) => entry.text)).toContain('One moment.');
+      });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(call.manager.getCall(call.callId)).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+      call.manager.dispose();
+    }
+  });
+});
+
 describe('call control beside the provider contract', () => {
+  it('reads capabilities structurally, so a read-only wrapper of a set is call control', () => {
+    const inner = new Set<CallControlCapability>(['transfer']);
+    const wrapper: ReadonlySet<CallControlCapability> = {
+      get size() { return inner.size; },
+      has: (value) => inner.has(value),
+      forEach: (callback, thisArg) => inner.forEach((value) => callback.call(thisArg, value, value, wrapper)),
+      entries: () => inner.entries(),
+      keys: () => inner.keys(),
+      values: () => inner.values(),
+      [Symbol.iterator]: () => inner.values(),
+    } as ReadonlySet<CallControlCapability>;
+    expect(isCallControl({ capabilities: wrapper })).toBe(true);
+    expect(isCallControl({ capabilities: ['transfer'] })).toBe(false);
+    expect(isCallControl({ capabilities: undefined })).toBe(false);
+  });
+
   it('takes the provider contract\'s answer and reject inputs, so one provider object serves both', () => {
     // The manager hands a provider that carries `capabilities` to a capability as its `control`: the same method
     // answers for both contracts, so its input is the same type.

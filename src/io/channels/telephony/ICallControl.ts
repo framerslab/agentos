@@ -67,11 +67,16 @@ export interface ICallControl {
 }
 
 /**
- * Whether a provider or a transport offers call control: it carries a `capabilities` set.
+ * Whether a provider or a transport offers call control: it carries `capabilities`, a set read structurally (a `has`
+ * method and an iterator), so a read-only wrapper of a set or a set of another realm counts as one.
  *
  * @param value - The provider or the transport.
  * @returns `true` when it has `capabilities` as a set.
  */
 export function isCallControl(value: unknown): value is ICallControl {
-  return typeof value === 'object' && value !== null && (value as { capabilities?: unknown }).capabilities instanceof Set;
+  if (typeof value !== 'object' || value === null) return false;
+  const capabilities = (value as { capabilities?: unknown }).capabilities;
+  return typeof capabilities === 'object' && capabilities !== null
+    && typeof (capabilities as { has?: unknown }).has === 'function'
+    && typeof (capabilities as { [Symbol.iterator]?: unknown })[Symbol.iterator] === 'function';
 }
