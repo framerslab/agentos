@@ -267,6 +267,36 @@ import { admitSipParticipant } from '@framers/agentos/io/channels/telephony';
 const decision = admitSipParticipant(participant, { policy: 'allowlist', allowedNumbers: ['+15550000001'] }, new Set());
 ```
 
+The LiveKit entry (`@framers/agentos/io/hearing/livekit`) reads a SIP caller as LiveKit SIP sets it up, with the attribute names of LiveKit's [protocol](https://github.com/livekit/protocol/blob/main/livekit/attrs.go):
+
+- `isSipParticipant(participant)` is `true` for a participant of kind SIP (3).
+- `sipCallInfo(participant.attributes)` reads the call's fields that are set:
+
+  | Field | Attribute |
+  |---|---|
+  | `callId` | `sip.callID` |
+  | `callStatus` | `sip.callStatus`: `ringing`, `dialing`, `automation`, `active` (the participant is ready) or `hangup` |
+  | `phoneNumber` | `sip.phoneNumber`: the caller on an inbound call, the called number on an outbound one. It is content, never logged |
+  | `trunkPhoneNumber` | `sip.trunkPhoneNumber` |
+  | `hostname` | `sip.hostname` |
+  | `trunkId` | `sip.trunkID` |
+  | `ruleId` | `sip.ruleID` |
+
+  It also returns the SIP headers mapped to `sip.h.*` attributes, by name, in `headers`. A standard participant's attributes give no fields and no headers.
+- `sipEndReason(participant.disconnectReason)` maps the [`DisconnectReason`](https://github.com/livekit/protocol/blob/main/protobufs/livekit_models.proto) the caller left the room with to how the call ended:
+
+| Code | `DisconnectReason` | `endReason` | `endedBy` |
+|---|---|---|---|
+| 1 | `CLIENT_INITIATED` | `hangup-user` | `caller` |
+| 4 | `PARTICIPANT_REMOVED` | `hangup-bot` | `agent` |
+| 5 | `ROOM_DELETED` | `hangup-bot` | `agent` |
+| 11 | `USER_UNAVAILABLE` | `no-answer` | `caller` |
+| 12 | `USER_REJECTED` | `busy` | `caller` |
+| 13, 14, 15 | `SIP_TRUNK_FAILURE`, `CONNECTION_TIMEOUT`, `MEDIA_FAILURE` | `failed` | `system` |
+| any other | | `unknown` | `unknown` |
+
+A telephony pack registers its provider under a name of its own and the manager is configured `{ provider: 'custom', name }` with that name (see [CallManager configuration](#callmanager-configuration)).
+
 ### Hosts that register calls themselves
 
 `handleInboundCall()` registers a call from a request the host parsed itself, for a route that does not pass the webhook to the manager first. It applies `disabled` and `allowlist` (numbers compared in E.164); `pairing` and `open` admit every caller there. It returns the call the manager already holds for that carrier call id instead of creating a second one. A webhook for a call registered this way is answered by the host: the decision says `admitted` and carries no answer. A Telnyx call registered this way is answered with `manager.answerInboundCall(callId)` once the host has admitted (and, for `processWebhookDurable`, persisted) it: the provider sends Telnyx's `answer` with a `command_id` named after the call and, when `streaming.enabled` is set, the media stream URL, the PCMU stream and the bidirectional PCMU settings the dial request carries. `answerInboundCall` waits for the command and rejects when Telnyx refuses it, or when the manager holds no inbound call with that id. A call that is no longer ringing is not answered again. On Twilio and Plivo, and with a legacy-profile Telnyx provider, it sends nothing.
@@ -358,7 +388,7 @@ Carrier streams can supply playback to a voice call profile. Each sequenced chun
 
 | Field | Type | Used for |
 |---|---|---|
-| `provider` | `{ provider: 'twilio' \| 'telnyx' \| 'plivo' \| 'mock', config }` | The default provider's name and, in `config.fromNumber`, the default caller number |
+| `provider` | `{ provider: 'twilio' \| 'telnyx' \| 'plivo' \| 'mock', config }`, or `{ provider: 'custom', name, config? }` | The default provider's name and, in `config.fromNumber`, the default caller number. A custom provider is the one registered under `name`, as a telephony pack's (`voice-livekit-sip`); its `config` is the pack's own, and a call names its caller number itself |
 | `webhookBaseUrl` | `string` | Base of the webhook, status and media stream URLs (`http://localhost:3000` when unset) |
 | `defaultMode` | `'conversation' \| 'notify'` | Mode of a call that names none (`'conversation'` when unset) |
 | `inboundPolicy` | `'disabled' \| 'allowlist' \| 'pairing' \| 'open'` | Inbound calls from webhooks and `handleInboundCall()` (see [Inbound calls](#inbound-calls)); `disabled` when unset |
