@@ -106,6 +106,13 @@ export interface ForgetUserMemoryOptions {
   drain?: () => Promise<{ drained: number; pendingAtDeadline: number }>;
   /** Runs the deletes in the subject's turn, after its writes and compiles. Unset: they run at once. */
   onChain?: <T>(work: () => Promise<T>) => Promise<T>;
+  /**
+   * How many of the subject's writes are running that `drain` did not count: those started after its wait was read.
+   * It is read in the same step that places the deletes, with nothing awaited between, so no write starts between the
+   * count and the placing. One running counts as running at the deadline: the deletes then run at once rather than
+   * behind it on the subject's turn, and its guard takes it back when it lands. Unset: none.
+   */
+  runningSinceDrain?: () => number;
   /** False when a tombstone that is already written is being applied again, at open or on demand. Default true. */
   writeTombstone?: boolean;
   /**
@@ -435,7 +442,10 @@ export async function forgetUserMemory(options: ForgetUserMemoryOptions): Promis
   if (!ledger) throw new Error('forgetUserMemory: the store has no forgotten-user ledger');
   const ownKey = conversationScopeKey(agentId, subject);
 
-  const { drained, pendingAtDeadline } = (await options.drain?.()) ?? { drained: 0, pendingAtDeadline: 0 };
+  const waited = (await options.drain?.()) ?? { drained: 0, pendingAtDeadline: 0 };
+  const { drained } = waited;
+  /** The writes the wait left running, with those the caller counts as started since, read as the deletes are placed. */
+  let pendingAtDeadline = waited.pendingAtDeadline;
 
   /**
    * The tombstone, with the corrections the ledger's copy keeps under each of the subject's keys deleted in its own
@@ -685,6 +695,10 @@ export async function forgetUserMemory(options: ForgetUserMemoryOptions): Promis
           ? { form: ledger.keyed ? 'keyed' : 'unkeyed', written: false }
           : await writeTombstone();
     const alone = ledger.heldBarrier() === 'exclusive';
+    // Counted in the step that places the deletes, nothing awaited between: a write of the subject that started while
+    // the deletion waited for the ledger is counted, and it cannot start between the count and the placing. Set, not
+    // added to, so a holder that runs this again counts once.
+    pendingAtDeadline = waited.pendingAtDeadline + (options.runningSinceDrain?.() ?? 0);
     const done = !alone && options.onChain && pendingAtDeadline === 0 ? await options.onChain(deletes) : await deletes();
     return { tombstone: written, ran: done };
   });

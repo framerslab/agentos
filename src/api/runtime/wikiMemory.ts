@@ -2567,17 +2567,21 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
     };
     /** What the wait of a deletion set found of one subject: its counts, and the writes still running when it ended. */
     type SetWait = { drained: number; pendingAtDeadline: number; left: ReadonlySet<Promise<unknown>> };
-    /** Waits for a subject's pending writes as {@link drainSubject} does, and notes those still running after it. */
+    /**
+     * Waits for a subject's pending writes as {@link drainSubject} does, and notes those still running after it. The
+     * writes still running and their count are read in one step, so each write is in the count or started after it.
+     */
     const waitForSet = async (key: string): Promise<SetWait> => {
-      const counts = await drainSubject(key);
-      return { ...counts, left: new Set(pendingBySubject.get(key) ?? []) };
+      const { drained } = await drainSubject(key);
+      const left = new Set(pendingBySubject.get(key) ?? []);
+      return { drained, pendingAtDeadline: left.size, left };
     };
     /**
      * Deletes one subject's memory on its own chain, after its pending writes. With `written`, the deletion of a set
      * already waited for the subject's pending writes and wrote its tombstone before it started: the deletion reports
      * that wait and that tombstone, and writes none. A write of the subject that started after that wait and is still
-     * running counts as one running at the deadline: the deletes do not wait for it, and its guard takes it back when
-     * it lands.
+     * running when the deletes are placed counts as one running at the deadline: it is counted in the step that places
+     * them, the deletes do not wait for it, and its guard takes it back when it lands.
      */
     const forgetSubject = async (
       subject: SuppressionSubject,
@@ -2594,11 +2598,11 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
         ...(written
           ? {
               writtenTombstone: written.tombstone,
-              drain: async () => {
-                const running = [...(pendingBySubject.get(conversationScopeKey(agentId, subject)) ?? [])];
-                const since = running.filter((write) => !written.waited.left.has(write)).length;
-                return { drained: written.waited.drained, pendingAtDeadline: written.waited.pendingAtDeadline + since };
-              },
+              drain: async () => ({ drained: written.waited.drained, pendingAtDeadline: written.waited.pendingAtDeadline }),
+              runningSinceDrain: () =>
+                [...(pendingBySubject.get(conversationScopeKey(agentId, subject)) ?? [])].filter(
+                  (write) => !written.waited.left.has(write),
+                ).length,
             }
           : {}),
         legacyUnattributed,
