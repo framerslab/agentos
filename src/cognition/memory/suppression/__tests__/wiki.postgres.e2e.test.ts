@@ -17,6 +17,9 @@
  * - B6, exports: a JSON string, a JSON file and a SQLite file export of a store with a ledger delete a forgotten
  *   person's rows again before they read, on one connection, and a store that lacks a tombstone key another handle
  *   wrote with exports nothing and leaves no file.
+ * - B5, the wiki field's placement check: a copy in another database of the store's cluster, or on its own database,
+ *   is refused `WIKI_BACKEND_UNPROVED`, as is a sql.js copy and a store whose role may not read its cluster's
+ *   identifier; a copy on another cluster and a native SQLite file pass.
  * - B5, placement: a tombstone copy on the store's own table, through a second adapter over the same one-connection
  *   pool, is refused `COPY_UNAVAILABLE` at once; a copy in another database of the same cluster pairs on one connection
  *   a side, and an open beside a guarded write finishes; a copy on another cluster whose database and schema are named
@@ -30,7 +33,7 @@ import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
-import { createPostgresAdapter, type StorageAdapter } from '@framers/sql-storage-adapter';
+import { createPostgresAdapter, resolveStorageAdapter, type StorageAdapter } from '@framers/sql-storage-adapter';
 import { Memory } from '../../io/facade/Memory.js';
 import { attachMemoryWiki } from '../../io/attachMemoryWiki.js';
 import { routedAdapter } from '../../retrieval/store/barrierSpan.js';
@@ -39,6 +42,7 @@ import { forgetUserMemory, reapplyTombstones } from '../../io/forgetUserMemory.j
 import { conversationScopeKey } from '../../retrieval/store/conversationScopeKey.js';
 import { ForgottenLedger, type SuppressionSubject } from '../ForgottenLedger.js';
 import { openForgottenCopy } from '../forgottenCopy.js';
+import { checkWikiCopyPlacement } from '../backendAdmission.js';
 import { guardedWrite } from '../guardedWrite.js';
 import { writeBarrierFor } from '../writeBarrier.js';
 import { assertBackend, assertPassReady, gateTitle, PASS } from './helpers/backendPass.js';
@@ -1161,6 +1165,62 @@ describe.skipIf(!RUNS)('per-user wiki memory on PostgreSQL', () => {
     expect(written).toEqual({ status: 'written', result: 'kept' });
     expect(await beside.isForgotten(ALICE)).toBe(true);
     expect(await guardedWrite(beside, ALICE, async () => 'kept', async () => undefined)).toEqual({ status: 'refused' });
+  });
+
+  it(gateTitle('B5', "the wiki field's placement check refuses a copy on the store's own cluster, and admits one on another cluster and a native SQLite file", 'postgres'), async () => {
+    const schema = newSchema();
+    const database = `wiki_pg_place_${RUN}`;
+    await admin.exec(`CREATE DATABASE "${database}"`);
+    databases.push(database);
+    const sameClusterUrl = new URL(POSTGRES_URL);
+    sameClusterUrl.pathname = `/${database}`;
+    const store = await postgres(schema, 1);
+    // Another database of the store's cluster: a restore of the cluster takes it back with the store.
+    const sameCluster = await postgres(schema, 1, sameClusterUrl.href);
+    await expect(checkWikiCopyPlacement(store, sameCluster)).rejects.toMatchObject({ code: 'WIKI_BACKEND_UNPROVED' });
+    // The store's own database through a second adapter: the same cluster too.
+    await expect(checkWikiCopyPlacement(store, await postgres(schema, 1))).rejects.toMatchObject({ code: 'WIKI_BACKEND_UNPROVED' });
+    // An independent cluster, whose database and schema are named alike.
+    await expect(checkWikiCopyPlacement(store, await postgres(schema, 1, COPY_CLUSTER_URL))).resolves.toBeUndefined();
+    // A native SQLite file opened for a PostgreSQL store's copy.
+    const { adapter: native } = await openForgottenCopy({ path: path.join(folder(), 'forgotten.sqlite'), native: true });
+    adapters.push(native);
+    expect(native.kind).toBe('better-sqlite3');
+    await expect(checkWikiCopyPlacement(store, native)).resolves.toBeUndefined();
+    // A sql.js copy of a PostgreSQL store is refused.
+    const sqljs = await resolveStorageAdapter({ filePath: path.join(folder(), 'forgotten-sqljs.sqlite'), priority: ['sqljs'], quiet: true });
+    adapters.push(sqljs);
+    expect(sqljs.kind).toBe('sqljs');
+    await expect(checkWikiCopyPlacement(store, sqljs)).rejects.toMatchObject({ code: 'WIKI_BACKEND_UNPROVED' });
+  });
+
+  it(gateTitle('B5', "the wiki field's placement check refuses a store whose role may not read its cluster's identifier", 'postgres'), async () => {
+    const role = `wiki_pg_noctl_${RUN}`;
+    await admin.exec(`CREATE ROLE "${role}" LOGIN PASSWORD 'wiki-probe'`);
+    const granted = async (): Promise<boolean> =>
+      Boolean((await admin.get<{ ok: boolean }>("SELECT has_function_privilege(?, 'pg_control_system()', 'EXECUTE') AS ok", [role]))?.ok);
+    // The function is open to every role by default: it is taken from PUBLIC for this case, and given back after it.
+    const revoked = await granted();
+    if (revoked) await admin.exec('REVOKE EXECUTE ON FUNCTION pg_control_system() FROM PUBLIC');
+    let narrow: StorageAdapter | undefined;
+    try {
+      expect(await granted()).toBe(false);
+      const url = new URL(POSTGRES_URL);
+      url.username = role;
+      url.password = 'wiki-probe';
+      narrow = createPostgresAdapter({ connectionString: url.href, max: 1, connectionTimeoutMillis: 5_000, typeParsers: { int8: 'number' } });
+      await narrow.open();
+      assertBackend(narrow, 'postgres');
+      // The connection the check reads through is the one that may not run the function.
+      expect((await narrow.get<{ ok: boolean }>("SELECT has_function_privilege('pg_control_system()', 'EXECUTE') AS ok"))?.ok).toBe(false);
+      await expect(checkWikiCopyPlacement(narrow, await postgres(newSchema(), 1, COPY_CLUSTER_URL))).rejects.toMatchObject({
+        code: 'WIKI_BACKEND_UNPROVED',
+      });
+    } finally {
+      await narrow?.close().catch(() => undefined);
+      if (revoked) await admin.exec('GRANT EXECUTE ON FUNCTION pg_control_system() TO PUBLIC');
+      await admin.exec(`DROP ROLE IF EXISTS "${role}"`);
+    }
   });
 
   it(gateTitle('B5', 'a copy on another cluster whose database and schema are named alike pairs with the store', 'postgres'), async () => {

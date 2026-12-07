@@ -588,3 +588,24 @@ describe('the write barrier of a SQLite store', () => {
     expect(refusals()).toHaveLength(0);
   });
 });
+
+describe('a tombstone copy that asks for better-sqlite3', () => {
+  it(
+    PASS === 'sqljs-node-single'
+      ? gateTitle('B5', 'is refused before any statement where only sql.js can open its file')
+      : gateTitle('B5', 'opens its file with better-sqlite3'),
+    async () => {
+      const file = path.join(folder(), 'forgotten.sqlite');
+      if (PASS === 'sqljs-node-single') {
+        await expect(openForgottenCopy({ path: file, native: true })).rejects.toMatchObject({ code: 'WIKI_BACKEND_UNPROVED' });
+        expect(refusals()).toHaveLength(1);
+        return;
+      }
+      const { adapter } = await openForgottenCopy({ path: file, native: true });
+      adapters.push(adapter);
+      assertBackend(adapter);
+      expect(adapter.kind).toBe('better-sqlite3');
+      expect(await secureDeleteOf(adapter)).toBe(1);
+    },
+  );
+});

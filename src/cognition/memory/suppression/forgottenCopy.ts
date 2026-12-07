@@ -5,6 +5,8 @@
  * outside the store's database so that a restore of the store does not replace it, or an adapter the host holds.
  */
 import { createStorageFeatures, resolveStorageAdapter, type StorageAdapter } from '@framers/sql-storage-adapter';
+import { WikiMemoryError } from '../../../api/runtime/wikiMemoryError.js';
+import { memoryLog } from '../log.js';
 import { ensureSecureDelete } from './backendAdmission.js';
 import { assertSeparateSqlJsCopy } from './ForgottenLedger.js';
 
@@ -22,8 +24,14 @@ export interface BorrowedForgottenCopy {
   owned: false;
 }
 
-/** What {@link openForgottenCopy} opens: a file by its path, or an adapter the caller holds. */
-export type ForgottenCopyInput = string | { path: string } | { adapter: StorageAdapter; primary?: StorageAdapter };
+/**
+ * What {@link openForgottenCopy} opens: a file by its path, or an adapter the caller holds. With `native`, a file is
+ * opened with better-sqlite3 alone, as the copy of a PostgreSQL store under per-user wiki memory's own field must be.
+ */
+export type ForgottenCopyInput =
+  | string
+  | { path: string; native?: boolean }
+  | { adapter: StorageAdapter; primary?: StorageAdapter };
 
 /**
  * Opens the database that holds the tombstone copy.
@@ -31,18 +39,21 @@ export type ForgottenCopyInput = string | { path: string } | { adapter: StorageA
  * - A file path (a string or `{ path }`): the SQLite file is opened, made when missing, with `secure_delete` on. The
  *   file keeps SQLite's default rollback journal, so a closed copy is one file. `existed` tells whether the file was
  *   there before, and the caller closes the adapter.
+ * - `{ path, native: true }`: the file is opened with better-sqlite3 alone. Where that binding cannot be loaded the
+ *   copy is refused before any statement runs, never opened with sql.js.
  * - `{ adapter }`: an adapter the caller holds and closes (`owned: false`). On SQLite it gets `secure_delete`
  *   set and read back. A sql.js copy also needs `primary` so the files can be checked before its first statement.
  *
  * @throws When the file is there and is not a SQLite database; no handle is left open.
- * @throws {WikiMemoryError} `WIKI_BACKEND_UNPROVED` when a SQLite adapter passed in cannot keep `secure_delete` on.
+ * @throws {WikiMemoryError} `WIKI_BACKEND_UNPROVED` when a SQLite adapter passed in cannot keep `secure_delete` on, or
+ *   when `native` is asked for and better-sqlite3 cannot open the file.
  * @throws {ForgottenLedgerError} `COPY_UNAVAILABLE` when a borrowed sql.js copy cannot be proved separate from its primary.
  *
  * @example
  * const { adapter: copy } = await openForgottenCopy('./memory/.store/forgotten.sqlite');
  * const ledger = await ForgottenLedger.open({ primary: storeAdapter, copy });
  */
-export async function openForgottenCopy(input: string | { path: string }): Promise<OwnedForgottenCopy>;
+export async function openForgottenCopy(input: string | { path: string; native?: boolean }): Promise<OwnedForgottenCopy>;
 export async function openForgottenCopy(input: { adapter: StorageAdapter; primary?: StorageAdapter }): Promise<BorrowedForgottenCopy>;
 export async function openForgottenCopy(input: ForgottenCopyInput): Promise<OwnedForgottenCopy | BorrowedForgottenCopy>;
 export async function openForgottenCopy(input: ForgottenCopyInput): Promise<OwnedForgottenCopy | BorrowedForgottenCopy> {
@@ -52,10 +63,21 @@ export async function openForgottenCopy(input: ForgottenCopyInput): Promise<Owne
     return { adapter: input.adapter, owned: false };
   }
   const filePath = typeof input === 'string' ? input : input.path;
+  const native = typeof input === 'object' && input.native === true;
   // The path form checks whether it needs to create the file.
   const fs = await import('node:fs');
   const existed = fs.existsSync(filePath);
-  const adapter = await resolveStorageAdapter({ filePath, priority: ['better-sqlite3', 'sqljs'], quiet: true });
+  let adapter: StorageAdapter;
+  try {
+    adapter = await resolveStorageAdapter({ filePath, priority: native ? ['better-sqlite3'] : ['better-sqlite3', 'sqljs'], quiet: true });
+  } catch (error) {
+    if (native) refuseNonNative();
+    throw error;
+  }
+  if (native && adapter.kind !== 'better-sqlite3') {
+    await adapter.close().catch(() => undefined);
+    refuseNonNative();
+  }
   try {
     const secure = createStorageFeatures(adapter).dialect.pragma('secure_delete', 'ON');
     if (secure) await adapter.exec(secure);
@@ -65,4 +87,13 @@ export async function openForgottenCopy(input: ForgottenCopyInput): Promise<Owne
     throw error;
   }
   return { adapter, existed, owned: true };
+}
+
+/** Refuses a copy that asked for better-sqlite3 and could not have it, with one `memory.wiki_refused` line. */
+function refuseNonNative(): never {
+  memoryLog.warn('memory.wiki_refused', { code: 'WIKI_BACKEND_UNPROVED' });
+  throw new WikiMemoryError(
+    'WIKI_BACKEND_UNPROVED',
+    'the tombstone copy of a PostgreSQL store needs native better-sqlite3, which cannot open this file here; a sql.js copy is refused',
+  );
 }
