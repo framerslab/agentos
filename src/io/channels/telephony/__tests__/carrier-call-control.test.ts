@@ -182,7 +182,9 @@ describe('carrier call control through a capability context', () => {
     manager.registerProvider(provider);
     const store = new InMemoryTelephonyCallStore();
     const events: unknown[] = [];
-    manager.on((event) => events.push(event));
+    manager.on((event) => {
+      events.push(event);
+    });
     const webhook = (clientState?: string) => ({
       method: 'POST',
       url: 'https://example.test/telnyx',
