@@ -51,6 +51,8 @@ import { InMemoryLearningStore } from '../../../learning/store/InMemoryLearningS
 import { SqlLearningStore } from '../../../learning/store/SqlLearningStore.js';
 import { Memory } from '../../io/facade/Memory.js';
 import { forgetUserMemory } from '../../io/forgetUserMemory.js';
+import { attachMemoryWiki } from '../../io/attachMemoryWiki.js';
+import type { WikiPage } from '../../../substrate/memory/wiki/types.js';
 import { conversationScopeKey } from '../../retrieval/store/conversationScopeKey.js';
 import {
   ADMITTED_WIKI_BACKENDS,
@@ -586,6 +588,43 @@ describe('the write barrier of a SQLite store', () => {
     expect(typeof barrier.shared).toBe('function');
     expect(typeof barrier.exclusive).toBe('function');
     expect(refusals()).toHaveLength(0);
+  });
+});
+
+describe('a compiled page on a SQLite store', () => {
+  it('a page whose listed trace is deleted between the write check and the write is taken back once the compile is done', async () => {
+    const { adapter } = await sqlite();
+    const memory = await facadeOn(await lease(adapter));
+    await attachMemoryWiki({
+      memory,
+      memoryDir: folder(),
+      agentId: AGENT,
+      llm: async () => 'merged body',
+      chunk: (text) => [{ text }],
+      isForgotten: (subject) => memory.isForgotten(subject),
+      ledger: memory.forgotten!,
+    });
+    const wiki = (
+      memory as unknown as {
+        _wiki: {
+          storeFor(scopeId: string): { writePage(page: WikiPage): Promise<void> };
+          runScope(scopeId: string, work: () => Promise<unknown>): Promise<unknown>;
+        };
+      }
+    )._wiki;
+    const live = await memory.remember('WREN-20', { type: 'episodic', scope: 'conversation', scopeId: bobKey });
+    const gone = await memory.remember('FINCH-20', { type: 'episodic', scope: 'conversation', scopeId: bobKey });
+    // The trace goes after the page write's check read it, and before the row is written: a store without the write
+    // barrier reads the page's traces again once it is written.
+    const writeRow = memory.writePageRow.bind(memory);
+    vi.spyOn(memory, 'writePageRow').mockImplementationOnce(async (...args: Parameters<typeof writeRow>) => {
+      await memory.deleteTraces([gone.id]);
+      return writeRow(...args);
+    });
+    const page: WikiPage = { id: 'entities/birds', type: 'entity', summary: '', updated: '', sources: [live.id, gone.id], body: 'PAGE-BIRDS-RACE', links: [] };
+    await wiki.runScope(bobKey, () => wiki.storeFor(bobKey).writePage(page));
+    expect(await memory.readPageRow(bobKey, 'entities/birds')).toBeNull();
+    expect(events).toContainEqual(expect.objectContaining({ event: 'memory.compile_skipped', reason: 'sources_gone' }));
   });
 });
 
