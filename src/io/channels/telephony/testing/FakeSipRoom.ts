@@ -325,9 +325,11 @@ function buildRtc(state: RoomState): FakeSipRoomRtc {
 
     async captureFrame(frame: PublishedAudioFrame): Promise<void> {
       if (this.closed) throw new Error('AudioSource is closed');
+      // Once the caller has left, or the room has disconnected, the agent's audio reaches no one.
+      if (state.gone || !state.connected) return;
       const audio = { samples: frame.samplesPerChannel, sampleRate: frame.sampleRate };
-      if (state.manual && state.connected) this.own.queued.push(audio);
-      else if (state.connected) state.played.push(audio);
+      if (state.manual) this.own.queued.push(audio);
+      else state.played.push(audio);
     }
 
     waitForPlayout(): Promise<void> {
@@ -534,7 +536,8 @@ export class FakeSipRoom {
 
   /**
    * The caller leaves the room: its `sip.callStatus` becomes `hangup`, its track is unsubscribed and its streams end,
-   * and the room emits `participantDisconnected`. A second call changes nothing.
+   * the agent's queued audio is dropped unheard and its playout waits resolve, and the room emits
+   * `participantDisconnected`. Audio the agent sends after it is not heard. A second call changes nothing.
    *
    * @param disconnectReason - rtc-node's `DisconnectReason` for the departure (default 1, `CLIENT_INITIATED`, the
    *   caller hanging up; 4, `PARTICIPANT_REMOVED`, is the host removing the caller).
@@ -551,6 +554,10 @@ export class FakeSipRoom {
       this.emitter.emit('trackUnsubscribed', state.track, publication, this.caller);
     }
     endStreams(state);
+    for (const source of state.sources) {
+      source.queued.length = 0;
+      releasePlayout(source);
+    }
     this.caller.disconnectReason = disconnectReason;
     this.participants.delete(this.callerIdentity);
     this.emitter.emit('participantDisconnected', this.caller);
