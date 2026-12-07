@@ -418,11 +418,12 @@ describe.each(RUNTIMES)('with %s', (_name, runtime) => {
         // Nothing of hers is filed, and the session counts as emptied: a re-application deletes nobody again.
         expect(saidOf(keyOf(alice))).toEqual([]);
         expect(await kept.applyTombstones!()).toEqual([]);
-        // Her turns after that keep the session's history from then on.
+        // Her turns after that keep the session's history from then on, the turn the check emptied it for included.
         const next = s.seen.length;
         await session.send('Still there?');
         expect(s.seen.length).toBeGreaterThan(next);
         for (const call of s.seen.slice(next)) expect(JSON.stringify(call.messages)).not.toContain('HERON-TURN-5');
+        expect(s.seen.slice(next).some((call) => JSON.stringify(call.messages).includes('Anything else?'))).toBe(true);
       });
     }
 
@@ -446,6 +447,42 @@ describe.each(RUNTIMES)('with %s', (_name, runtime) => {
       expect(s.seen.length).toBeGreaterThan(seen);
       for (const call of s.seen.slice(seen)) expect(JSON.stringify(call.messages)).not.toContain('HERON-REOPEN-7');
     });
+
+    // The GMI runtime waits for a session's running turn before it empties the session.
+    if (!('runtime' in runtime)) {
+      it('checks a session opened again under its id after a close that came while a deletion waited for its turn', async () => {
+        let release!: () => void;
+        const gate = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        const { a, s } = await open({ compile: false }, [reply.text('A heron, lovely.'), reply.hold([], gate, reply.text('Noted, still.'))]);
+        await turn(a, 'alice-session', alice.id, 'My canary is HERON-CLOSED-8.');
+        const first = a.session('alice-session', { userId: alice.id });
+        const saved = first.messages();
+        // A turn of hers waits for the model while the same handle deletes her: the deletion empties the session's
+        // messages at once, and waits for the turn before its GMI forgets her.
+        const calls = s.seen.length;
+        const running = first.send('And another thing.').catch(() => undefined);
+        await vi.waitFor(() => expect(s.seen).toHaveLength(calls + 1));
+        const forgetting = a.forgetUser!(alice.id);
+        await vi.waitFor(() => expect(first.messages()).toEqual([]), { timeout: 4_000 });
+        // The host closes the session meanwhile: the close stops the turn, and the deletion's emptying ends after it.
+        const closing = first.close();
+        release();
+        await running;
+        await closing;
+        await forgetting;
+
+        // The host opens the id again and restores what it saved before the deletion: the new opening is checked at
+        // its first turn, and sends none of it.
+        const again = a.session('alice-session', { userId: alice.id });
+        again.reseed(saved);
+        const seen = s.seen.length;
+        await again.send('Still there?');
+        expect(s.seen.length).toBeGreaterThan(seen);
+        for (const call of s.seen.slice(seen)) expect(JSON.stringify(call.messages)).not.toContain('HERON-CLOSED-8');
+      });
+    }
 
     it("keeps a session's history, and files nothing of its turn, when the ledger holds a tombstone key the handle was not given", async () => {
       const { a: stale, s } = await open({ compile: false });

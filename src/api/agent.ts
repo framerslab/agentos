@@ -1860,6 +1860,10 @@ export function agent(opts: AgentOptions): Agent {
           const userMessage: Message = { role: 'user', content: input };
 
           const turn = turnOf(textForMemory, at);
+          // The history epoch the stream's exchange is appended under: a reseed(), clear() or close() while the stream
+          // runs makes the append a stale no-op. A turn check that empties the session moves it to the epoch after
+          // that clear, as send() does, unless the history was reseeded, cleared or closed since the stream began.
+          let epochAtStreamStart = historyBuffer?.epoch();
           // With a memory provider that checks each turn, the history is read in the stream's own run, once the check
           // has run (`__historyAtStart`): before planning, a prompt-mode tool round or any model call.
           const checksTurn = sessionTurnCheck !== undefined;
@@ -1871,7 +1875,11 @@ export function agent(opts: AgentOptions): Agent {
             ...(checksTurn
               ? {
                   __historyAtStart: async () => {
-                    await checkSessionTurn(turn.context, streamOpts?.abortSignal);
+                    const epochBeforeCheck = historyBuffer?.epoch();
+                    const emptiedByCheck = (await checkSessionTurn(turn.context, streamOpts?.abortSignal)) === 'drop';
+                    if (emptiedByCheck && historyBuffer && epochBeforeCheck === epochAtStreamStart) {
+                      epochAtStreamStart = historyBuffer.epoch();
+                    }
                     return historyBuffer ? (historyBuffer.messages() as unknown as Message[]) : [];
                   },
                 }
@@ -1922,7 +1930,6 @@ export function agent(opts: AgentOptions): Agent {
             // Streaming has no lossless delta yet (v1 limitation, documented):
             // append the minimal user/assistant text pair, epoch-guarded so a
             // reseed during the stream discards the stale append.
-            const epochAtStreamStart = historyBuffer.epoch();
             const recorded = Promise.all([result.text, result.finishReason, result.guardReport]).then(([replyText, finishReason, report]) => {
               // A stream that ended in an error (a refusal, a dropped
               // connection) is left out, as send() leaves out a call that

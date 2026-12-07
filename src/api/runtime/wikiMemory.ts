@@ -2030,6 +2030,11 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
     /** The opening each session object this handle gave out belongs to. */
     const openingOfSession = new WeakMap<AgentSession, number>();
     const openingNow = (sessionId: string): number => openingOfId.get(sessionId) ?? 0;
+    /**
+     * Whether a session object belongs to its id's opening now: a session whose close ended its opening, or one handed
+     * out before that close, does not, and a mark set for it would count for a later opening of the id.
+     */
+    const isCurrentOpening = (session: AgentSession): boolean => openingOfSession.get(session) === openingNow(session.id);
     checkSessionTurn = async (key: string, sessionId: string): Promise<SessionTurnAnswer> => {
       const owner = parseConversationScopeKey(key)?.subject;
       if (!owner || owner.kind === 'operator' || typeof owner.id !== 'string') {
@@ -2281,8 +2286,11 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
           evicted += outcome.value.evicted;
           running += outcome.value.running;
           // A session still running a turn is emptied once that turn ends; it is marked by the check of its next turn,
-          // once that one finds it emptied, and a re-application meanwhile asks it again.
-          if (outcome.value.running === 0) emptiedSessions.add(emptiedMark(key, open[at]!));
+          // once that one finds it emptied, and a re-application meanwhile asks it again. A session closed while its
+          // emptying waited is not marked: the mark would count for an opening of its id after the close, whose first
+          // turn is checked whatever history the host gives it.
+          const session = open[at]!;
+          if (outcome.value.running === 0 && isCurrentOpening(session)) emptiedSessions.add(emptiedMark(key, session));
         }
         try {
           if (failed) throw failed.error;
@@ -2301,7 +2309,8 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
       let cleared = 0;
       for (const session of open) {
         session.clear();
-        emptiedSessions.add(emptiedMark(key, session));
+        // A handle of an opening a close ended clears its own history and marks nothing, as on the GMI runtime.
+        if (isCurrentOpening(session)) emptiedSessions.add(emptiedMark(key, session));
         cleared += 1;
       }
       return both({ reached: true, deleted: cleared });
