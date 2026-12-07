@@ -70,10 +70,11 @@ function fencedBlocks(markdown) {
 const readmeBlocks = () => fencedBlocks(readFileSync(path.join(root, 'README.md'), 'utf8'));
 
 /**
- * `code` as the import check reads it: comments removed, the text of every string blanked
- * except a quoted specifier right after `from`, `import` or `import(`, and the literal text
- * of every template blanked while its `${...}` substitutions are read as code. An import in a
- * comment, a string or a template's text selects nothing; one in a substitution counts.
+ * `code` as the import check and the result probes read it: comments removed, the text of every
+ * string blanked except a quoted specifier right after `from`, `import` or `import(`, every
+ * regular expression literal replaced by `/_/` and its flags, and the literal text of every
+ * template blanked while its `${...}` substitutions are read as code. An import in a comment, a
+ * string, a regular expression or a template's text selects nothing; one in a substitution counts.
  */
 const importSyntax = (code) => scanCode(code, 0, false).out;
 
@@ -95,6 +96,14 @@ function scanCode(code, start, inSubstitution) {
       i = end < 0 ? code.length : end + 2;
       out += ' ';
       continue;
+    }
+    if (ch === '/' && startsRegex(out)) {
+      const end = regexEnd(code, i);
+      if (end > 0) {
+        out += `/_/${code.slice(regexBodyEnd(code, i) + 1, end)}`;
+        i = end;
+        continue;
+      }
     }
     if (ch === "'" || ch === '"') {
       let j = i + 1;
@@ -127,6 +136,42 @@ function scanCode(code, start, inSubstitution) {
     i += 1;
   }
   return { out, end: i };
+}
+
+/**
+ * Whether a `/` after the code read so far starts a regular expression literal and not a
+ * division: it does after an operator, an opening bracket, a separator or a keyword such as
+ * `return`, and not after a name, a number or a closing `)` or `]`.
+ */
+function startsRegex(before) {
+  const text = before.trimEnd();
+  return (
+    text === '' ||
+    /[(,=:[!&|?{};+\-*%<>~^]$/.test(text) ||
+    /(?:^|[^\w$])(?:return|typeof|case|do|else|in|of|new|delete|void|throw|instanceof|yield|await)$/.test(text)
+  );
+}
+
+/** The index of the `/` that closes the regular expression literal opening at `start`, or -1 when none closes on its line. */
+function regexBodyEnd(code, start) {
+  let inClass = false;
+  for (let i = start + 1; i < code.length && code[i] !== '\n'; i += 1) {
+    const ch = code[i];
+    if (ch === '\\') i += 1;
+    else if (ch === '[') inClass = true;
+    else if (ch === ']') inClass = false;
+    else if (ch === '/' && !inClass) return i;
+  }
+  return -1;
+}
+
+/** The index right after the regular expression literal opening at `start`, its flags included, or -1 when none closes on its line. */
+function regexEnd(code, start) {
+  const close = regexBodyEnd(code, start);
+  if (close < 0) return -1;
+  let j = close + 1;
+  while (j < code.length && /[a-z]/i.test(code[j])) j += 1;
+  return j;
 }
 
 const PACKAGE_SPECIFIER = `['"]${PACKAGE_NAME.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')}(?:/[^'"]*)?['"]`;
@@ -199,24 +244,27 @@ function modelPrints(code) {
 
 /**
  * The top-level results a block assigns straight from a model call: `const <name> = await
- * <chain>`, where the chain is a name followed by member accesses and calls with any arguments
- * (`tutor.session(String('student-1'))`) and its last segment is a `.send(...)` or
- * `.generate(...)` call. `await Promise.all([tutor.generate('one')])` ends in `.all(...)`, so it
- * is not one. Comments are removed and strings blanked first, so brackets inside them do not count.
+ * <chain>` that ends the declaration, where the chain is a name followed by member accesses and
+ * calls with any arguments (`tutor.session(String('student-1'))`) and its last segment is a
+ * `.send(...)` or `.generate(...)` member call. `await Promise.all([tutor.generate('one')])` ends
+ * in `.all(...)`, a bare `await send()` calls no member, and `await tutor.send('one') + '!'`
+ * transforms the result, so none of them is one. The code is read as `importSyntax()` gives it,
+ * so brackets inside comments, strings and regular expressions do not count.
  */
 function modelResults(code) {
   const masked = importSyntax(code);
   const names = [];
   for (const m of masked.matchAll(/^const\s+([A-Za-z_$][\w$]*)\s*=\s*await\s+/gm)) {
-    if (['send', 'generate'].includes(finalCall(masked, m.index + m[0].length))) names.push(m[1]);
+    const call = finalCall(masked, m.index + m[0].length);
+    if (call && ['send', 'generate'].includes(call.member) && endsStatement(masked, call.end)) names.push(m[1]);
   }
   return names;
 }
 
 /**
- * The member name of the call that ends the chain starting at `start` (`a.b(x).send(y)` gives
- * `send`), or null when the text there is not a name followed by member accesses and calls, or
- * the chain ends in a member access or in a call whose callee is itself a call.
+ * The chain starting at `start`: the member name of the call that ends it (`a.b(x).send(y)` gives
+ * `send`; null when it ends in a member access, in a call on a bare name or in a call whose callee
+ * is itself a call) and the index right after it. Null when the text there does not start with a name.
  */
 function finalCall(code, start) {
   const NAME = /^[A-Za-z_$][\w$]*/;
@@ -226,7 +274,8 @@ function finalCall(code, start) {
   };
   let match = NAME.exec(code.slice(start));
   if (!match) return null;
-  let member = match[0];
+  // Only a name reached through `.` is a member; the chain's first name is not.
+  let member = null;
   let called = null;
   let i = start + match[0].length;
   for (;;) {
@@ -245,9 +294,22 @@ function finalCall(code, start) {
       member = null;
       i = close + 1;
     } else {
-      return called;
+      return { member: called, end: i };
     }
   }
+}
+
+/**
+ * Whether the declaration ends at `i`: a `;`, the end of the code, or a line break after which
+ * the next line does not continue the expression with an operator, a comma or a template.
+ */
+function endsStatement(code, i) {
+  let j = i;
+  while (j < code.length && (code[j] === ' ' || code[j] === '\t')) j += 1;
+  if (j >= code.length || code[j] === ';') return true;
+  if (code[j] !== '\n' && code[j] !== '\r') return false;
+  while (j < code.length && /\s/.test(code[j])) j += 1;
+  return j >= code.length || !/[+\-*/%&|^<>=?:,[(.`]/.test(code[j]);
 }
 
 /** The index of the bracket closing the one at `open`, counting `()`, `[]` and `{}`; -1 when unclosed or mismatched. */
@@ -301,14 +363,22 @@ test('only a declaration assigned straight from send() or generate() is probed a
     "const result = await team.generate('Compare TCP and UDP.');",
     "const reply = await tutor.session(String('student-1')).send('Explain recursion.');",
     "const quoted = await tutor.send('A bracket ( in a prompt');",
+    "const cleaned = await session.send(prompt.replace(/\\(/g, ''));",
+    "const split = await session.send(text.split(/[/(]/).join(' '));",
+    "const ratio = await session.send(String(total / 2));",
     "const chained = await tutor",
     "  .session({ id: 'student-2' })",
     "  .generate(`Explain ${topic}.`);",
+    "async function send() { return 'sent'; }",
+    "const status = await send();",
+    "const exclaimed = await tutor.session(String('student-1')).send('one') + '!';",
+    "const continued = await session.send('one')",
+    "  + '!';",
     "const replies = await Promise.all([tutor.generate('one'), tutor.generate('two')]);",
     "const text = await tutor.send('one').then((r) => r.text);",
     "const field = await tutor.send('one').text;",
     "  const nested = await session.send('indented');",
-  ].join('\n')), ['first', 'second', 'result', 'reply', 'quoted', 'chained']);
+  ].join('\n')), ['first', 'second', 'result', 'reply', 'quoted', 'cleaned', 'split', 'ratio', 'chained']);
 });
 
 test('fenced blocks open and close as CommonMark fences do', () => {
