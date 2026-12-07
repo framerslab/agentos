@@ -5,13 +5,21 @@
  * physical store. Shared holders run together; an exclusive holder runs alone.
  */
 import type { StorageAdapter } from '@framers/sql-storage-adapter';
-import { WikiMemoryError } from '../../../api/runtime/wikiMemoryError.js';
-import { memoryLog } from '../log.js';
+import { routedAdapter, withBarrier } from '../retrieval/store/barrierSpan.js';
 
 /**
- * The barrier of one physical store. On SQLite (one process, one handle) it is an in-process read-write lock keyed by
- * the adapter lease. It opens no database transaction: a holder that awaits a ledger step runs that step on its own.
- * A holder never asks for the same barrier again inside its work; that waits on itself.
+ * The barrier of one physical store.
+ *
+ * On SQLite (one process, one handle) it is an in-process read-write lock keyed by the adapter lease. It opens no
+ * database transaction: a holder that awaits a ledger step runs that step on its own. A holder never asks for the same
+ * barrier again inside its work; that waits on itself.
+ *
+ * On PostgreSQL it is a table lock on the one-row table `agentos_memory_barrier`, taken in the holder's own
+ * transaction: `SHARE` for a shared holder and `EXCLUSIVE` for an exclusive one, so it orders the holders of every
+ * process that opens the store. `work` receives the store's routing view, and every statement it sends through that
+ * view, or through a Brain, ledger or learning store on the same adapter, runs in the holder's one transaction on one
+ * connection and commits when `work` resolves. Work that already holds the barrier joins it; shared work that asks for
+ * it exclusively is refused before anything runs.
  */
 export interface WriteBarrier {
   /** Runs `work` beside other shared holders, after any exclusive holder that came first. */
@@ -90,16 +98,21 @@ async function hold<T>(key: string, exclusive: boolean, work: () => Promise<T>):
 
 /**
  * The barrier of one physical store, by its lease key: two leases of one key share one barrier, and two keys never
- * share a lock. `work` receives the lease's adapter.
- *
- * @throws {WikiMemoryError} `WIKI_BACKEND_UNPROVED` for a PostgreSQL adapter: its barrier is a table lock in the
- *   writer's own transaction, which this in-process lock cannot give across processes.
+ * share a lock. `work` receives the lease's adapter. A PostgreSQL adapter's barrier is the table lock of its database,
+ * whatever the key: every lease of that store, in every process, shares it.
  */
 export function writeBarrierFor(lease: { key: string; adapter: StorageAdapter }): WriteBarrier {
   const { key, adapter } = lease;
   if (typeof adapter.kind === 'string' && adapter.kind.includes('postgres')) {
-    memoryLog.warn('memory.wiki_refused', { code: 'WIKI_BACKEND_UNPROVED' });
-    throw new WikiMemoryError('WIKI_BACKEND_UNPROVED', 'the write barrier of a PostgreSQL store is not available; use a SQLite store');
+    const store = routedAdapter(adapter);
+    return {
+      shared<T>(work: (db: StorageAdapter) => Promise<T>): Promise<T> {
+        return withBarrier(store, 'shared', () => work(store));
+      },
+      exclusive<T>(work: (db: StorageAdapter) => Promise<T>): Promise<T> {
+        return withBarrier(store, 'exclusive', () => work(store));
+      },
+    };
   }
   return {
     shared<T>(work: (db: StorageAdapter) => Promise<T>): Promise<T> {

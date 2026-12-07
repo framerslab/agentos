@@ -481,6 +481,19 @@ describe('the forgotten-user ledger', () => {
     expect(await markersOf(primary, 'c1:')).toEqual([]);
   });
 
+  it('refuses a reconcile with no copy once the store holds the marker of a key the handle was not given', async () => {
+    const primary = await sqliteAt(path.join(folder(), 'memory.sqlite'));
+    const stale = await ForgottenLedger.open({ primary, key: { current: 'k-one' } });
+    await stale.markForgotten(ALICE);
+    // Another handle on the same store writes a tombstone with a new key.
+    const rotated = await ForgottenLedger.open({ primary, key: { current: 'k-two', previous: ['k-one'] } });
+    expect(await rotated.markForgotten(BOB)).toEqual({ form: 'keyed', written: true });
+    expect(await stale.holdsUnknownKey()).toBe(true);
+    await expect(stale.reconcile()).rejects.toMatchObject({ code: 'KEY_REQUIRED' });
+    // The handle given both keys reconciles.
+    await expect(rotated.reconcile()).resolves.toBeDefined();
+  });
+
   it('seeds a new copy with the tombstones the primary already holds', async () => {
     const { primary, copy } = await openPair(folder());
     await primary.exec(TABLE_DDL);

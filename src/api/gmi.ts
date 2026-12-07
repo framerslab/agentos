@@ -1422,6 +1422,7 @@ export function gmi(opts: GmiOptions): GmiHandle {
       userId: callId,
       useMemoryProviderContext: true,
       providerTokenBudget: resolvedRecall.providerTokenBudget,
+      providerMaxTraces: resolvedRecall.providerMaxTraces,
       // A one-shot call is its own session and its own memory subject.
       memoryHook: memoryHookContextOf({ sessionId: callId, agentId: agentStableId, call: 'one-shot' }),
       history: null,
@@ -1686,6 +1687,7 @@ export function gmi(opts: GmiOptions): GmiHandle {
           // provider recalls beside the soul's mind, and the mind files the turn, once: the provider does not.
           useMemoryProviderContext: (!cognition.memory || soulBrain !== undefined) && !seat,
           providerTokenBudget: resolvedRecall.providerTokenBudget,
+          providerMaxTraces: resolvedRecall.providerMaxTraces,
           captureMemoryText: resolvedRecall.managerRecall?.capture === 'metadata+text',
           observeMemoryProvider: !seat,
           ...(soulBrain && !seat ? { mindFilesTurn: true } : {}),
