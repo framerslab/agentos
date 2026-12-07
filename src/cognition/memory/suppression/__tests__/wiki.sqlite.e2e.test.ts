@@ -287,6 +287,48 @@ describe("a person's deletion on a SQLite connection", () => {
     expect(bytesHold(file, 'copper kettle')).toBe(true);
   });
 
+  it("does not place the deletes behind a write of the person that started while the deletion waited for the ledger", async () => {
+    const { adapter } = await sqlite();
+    const memory = await facadeOn(await lease(adapter));
+    await memory.remember('Alice keeps the code QZXV-8842.', { scope: 'conversation', scopeId: aliceKey });
+    const ledger = memory.forgotten!;
+    // A write of alice starts once the deletion has read its wait, while it waits to enter the ledger's section.
+    let running = 0;
+    const exclusively = ledger.exclusively.bind(ledger);
+    vi.spyOn(ledger, 'exclusively').mockImplementation(((work: () => Promise<unknown>) => {
+      running = 1;
+      return exclusively(work);
+    }) as typeof ledger.exclusively);
+    // Her turn holds what is placed on it until that write is released.
+    let release!: () => void;
+    const writeLands = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let placed = 0;
+
+    const report = await forgetUserMemory({
+      memory,
+      wiki: { storeFor: () => ({ listPages: async () => [], deletePage: async () => undefined }) },
+      subject: ALICE,
+      agentId: AGENT,
+      drain: async () => ({ drained: 0, pendingAtDeadline: 0 }),
+      runningSinceDrain: () => running,
+      onChain: async (work) => {
+        placed += 1;
+        await writeLands;
+        return work();
+      },
+    });
+    release();
+
+    // The deletes ran at once rather than behind the write, which the report counts as running at the deadline.
+    expect(placed).toBe(0);
+    expect(report.pendingAtDeadline).toBe(1);
+    expect(report.complete).toBe(false);
+    expect(await adapter.all("SELECT id FROM memory_traces WHERE content LIKE '%QZXV-8842%'")).toEqual([]);
+    expect(await memory.isForgotten(ALICE)).toBe(true);
+  });
+
   it(gateTitle('B3', "a host's SqlLearningStore deletes a forgotten learner's row with no bytes left behind"), async () => {
     const { adapter, file } = await sqlite('learning.sqlite');
     await adapter.exec('PRAGMA secure_delete = OFF');
