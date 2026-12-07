@@ -468,12 +468,12 @@ describe.each(RUNTIMES)('with %s', (_name, runtime) => {
       expect(block).toMatch(/^\[user, [^\]]+\] Tea time\. \[assistant, 30 days ago, 2026-10-10\] You may share/);
     });
 
-    it('keeps a trace whole when its label does not fit the budget and its text does', async () => {
+    it("sends no block when the budget is smaller than the block's own frame, counted on the block as sent", async () => {
       vi.spyOn(console, 'warn').mockImplementation(() => undefined);
       const k = key();
       const s = script('openai', k, { whole: true, replies: [reply.text('It is.'), reply.text('Notes.')] });
-      // 5 tokens are 20 characters: less than the label alone, more than the trace's text. A one-shot call recalls a
-      // user's memory only on an agent that runs as one user.
+      // 5 tokens are 20 characters: more than the trace's text, less than the block's tags and note alone. A one-shot
+      // call recalls a user's memory only on an agent that runs as one user.
       const a = await souledAgent({
         ...stubbed(k, { memoryProviderOptions: { tokenBudget: 5 } }),
         soul: dir,
@@ -489,7 +489,8 @@ describe.each(RUNTIMES)('with %s', (_name, runtime) => {
       } finally {
         await a.close();
       }
-      expect(recallLines(s.seen[0]).find((text) => text.includes('Tea is'))).toBe('Tea is fine');
+      expect(recallLines(s.seen[0]).find((text) => text.includes('Tea is'))).toBeUndefined();
+      expect(JSON.stringify(s.seen[0].messages)).not.toContain('<memory_recall>');
     });
   });
 

@@ -533,6 +533,19 @@ export interface MemoryRecallConfig {
    */
   budget?: { totalTokens?: number };
   /**
+   * The most memories one recall returns for the block: the dense leg's
+   * cut under `retrieval: 'dense'`, the pool's cut under `'hybrid'` (in
+   * place of `constants.topK`). The budget then decides how many of them the
+   * block shows. A call's own `topK`, and a retrieval policy's, come first.
+   * An integer from 1 to 1,000. On `agent()` without `runtime: 'gmi'`, and
+   * on a GMI agent whose cognitive memory is off, it is forwarded to
+   * `memoryProvider.getContext` as `maxTraces`, and the block carries at most
+   * that many of the provider's items.
+   *
+   * @default 20
+   */
+  maxTraces?: number;
+  /**
    * `'metadata'` returns a capture record (`MemoryRecallCapture`) with every assembled
    * context (`AssembledMemoryContext.capture`) and on a GMI turn's result;
    * `'metadata+stream'` also sends it on the runtime stream (a

@@ -33,7 +33,7 @@ export type RecallOptionRejection = 'conflict' | 'unsupported_provider' | 'unsup
 
 /**
  * A recall setting refused at construction. `option` is the field under `memory.recall` (`budget.totalTokens`,
- * `budget`, `capture`, `retrieval`, `order`, `rerank` and its fields such as `rerank.revision`, a manager's
+ * `budget`, `maxTraces`, `capture`, `retrieval`, `order`, `rerank` and its fields such as `rerank.revision`, a manager's
  * `constants`), or `recall` for the setting itself.
  */
 export class RecallOptionError extends Error {
@@ -161,7 +161,7 @@ function assertRerankSetting(rerank: unknown, where: string): void {
 
 /**
  * Checks a recall setting's values: the setting and its `budget` objects, `budget.totalTokens` an integer of at least
- * 0, `capture` one of its four modes, `retrieval` `'dense'` or `'hybrid'`, `order` `'cognitive'` or `'relevance'`, `rerank` `'none'` or a `local` or `llm`
+ * 0, `maxTraces` an integer from 1 to 1,000, `capture` one of its four modes, `retrieval` `'dense'` or `'hybrid'`, `order` `'cognitive'` or `'relevance'`, `rerank` `'none'` or a `local` or `llm`
  * setting with its fields (a non-blank `model`; `local`'s `revision`, a whole commit id in lower case; `llm`'s `invoke`;
  * `timeoutMs` and `maxCandidates` positive integers, `timeoutMs` at most 2,147,483,647), and a manager's `constants` an object of the hybrid recall's constants by name,
  * each a finite number of at least 0, `topK`, `recentTopK` and `overFetch` integers from 1 to 1,000, and
@@ -176,7 +176,7 @@ export function assertRecallConfig(recall: ManagerRecallConfig | null | undefine
   if (recall == null) return;
   // A JavaScript caller's `recall: 'off'` or `budget: 2400` would otherwise read as unset and build on the defaults.
   if (!isSettingsObject(recall)) {
-    rejectRecallOption('recall', 'invalid_value', `${where}: memory.recall must be an object ({ budget?, capture?, retrieval?, order?, rerank? }).`);
+    rejectRecallOption('recall', 'invalid_value', `${where}: memory.recall must be an object ({ budget?, maxTraces?, capture?, retrieval?, order?, rerank? }).`);
   }
   const budget: unknown = recall.budget;
   if (budget != null && !isSettingsObject(budget)) {
@@ -185,6 +185,10 @@ export function assertRecallConfig(recall: ManagerRecallConfig | null | undefine
   const total: unknown = recall.budget?.totalTokens;
   if (total != null && !(typeof total === 'number' && Number.isInteger(total) && total >= 0)) {
     rejectRecallOption('budget.totalTokens', 'invalid_value', `${where}: memory.recall.budget.totalTokens must be an integer of at least 0.`);
+  }
+  const maxTraces: unknown = recall.maxTraces;
+  if (maxTraces != null && !(typeof maxTraces === 'number' && Number.isInteger(maxTraces) && maxTraces >= 1 && maxTraces <= MAX_RECALL_COUNT)) {
+    rejectRecallOption('maxTraces', 'invalid_value', `${where}: memory.recall.maxTraces must be an integer from 1 to ${MAX_RECALL_COUNT}.`);
   }
   if (recall.capture != null && !CAPTURE_MODES.includes(recall.capture)) {
     rejectRecallOption('capture', 'invalid_value', `${where}: memory.recall.capture must be 'off', 'metadata', 'metadata+stream' or 'metadata+text'.`);

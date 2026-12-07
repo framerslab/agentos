@@ -14,12 +14,15 @@ export interface ResolvedRecallOptions {
   managerRecall: MemoryRecallConfig | undefined;
   /** The `tokenBudget` for `memoryProvider.getContext`; undefined keeps `memoryProviderOptions.tokenBudget`, else `DEFAULT_MEMORY_TOKEN_BUDGET`. */
   providerTokenBudget: number | undefined;
+  /** `memory.recall.maxTraces` for `memoryProvider.getContext` when no cognitive memory runs; undefined otherwise. */
+  providerMaxTraces: number | undefined;
   /**
    * Options that were set and are applied nowhere; the caller writes one `memory.recall.option_ignored` line for each.
    * `token_budget`: `memoryProviderOptions.tokenBudget` beside cognitive memory with no `memoryProvider.getContext`.
    * `recall_budget`: `memory.recall.budget.totalTokens` with neither cognitive memory nor a `memoryProvider.getContext`.
+   * `recall_max_traces`: `memory.recall.maxTraces` in the same case.
    */
-  ignored: Array<'token_budget' | 'recall_budget'>;
+  ignored: Array<'token_budget' | 'recall_budget' | 'recall_max_traces'>;
 }
 
 /** What {@link resolveRecallOptions} reads. */
@@ -47,10 +50,12 @@ export interface RecallOptionsInput {
  *   `memoryProviderOptions.tokenBudget` never sizes the block: it is reported in `ignored` when it is set and no
  *   `memoryProvider.getContext` reads it (with one, `generate()` and `stream()` still hand it to the provider).
  * - Without it (the default runtime, or a GMI agent whose memory is off), `budget.totalTokens` is the provider's
- *   `tokenBudget` when `memoryProviderOptions.tokenBudget` is unset, two different values are refused (`conflict`), and
+ *   `tokenBudget` when `memoryProviderOptions.tokenBudget` is unset, two different values are refused (`conflict`),
+ *   `maxTraces` is the provider's `maxTraces` and caps the items a block carries, and
  *   all `capture` modes (including `'metadata+text'`), `retrieval`, `order` and `rerank` are refused
  *   (`unsupported_runtime`).
- *   With no `memoryProvider.getContext` to read it, a set `budget.totalTokens` is reported in `ignored` (`recall_budget`).
+ *   With no `memoryProvider.getContext` to read them, a set `budget.totalTokens` is reported in `ignored`
+ *   (`recall_budget`), and a set `maxTraces` too (`recall_max_traces`).
  * - Either way, a value of the wrong kind, or a setting or a budget that is not an object, is refused (`invalid_value`),
  *   and a `rerank` that names a provider other than `local` or `llm` is refused (`unsupported_provider`).
  *
@@ -63,6 +68,7 @@ export function resolveRecallOptions(o: RecallOptionsInput): ResolvedRecallOptio
     return {
       managerRecall: recall,
       providerTokenBudget: undefined,
+      providerMaxTraces: undefined,
       ignored: o.providerTokenBudget !== undefined && !o.providerContext ? ['token_budget'] : [],
     };
   }
@@ -104,9 +110,14 @@ export function resolveRecallOptions(o: RecallOptionsInput): ResolvedRecallOptio
       `${o.where}: memory.recall.budget.totalTokens (${total}) and memoryProviderOptions.tokenBudget (${o.providerTokenBudget}) are both set and differ; set one.`,
     );
   }
+  const maxTraces = recall?.maxTraces ?? undefined;
+  const ignored: ResolvedRecallOptions['ignored'] = [];
+  if (total !== undefined && !o.providerContext) ignored.push('recall_budget');
+  if (maxTraces !== undefined && !o.providerContext) ignored.push('recall_max_traces');
   return {
     managerRecall: undefined,
     providerTokenBudget: total ?? o.providerTokenBudget,
-    ignored: total !== undefined && !o.providerContext ? ['recall_budget'] : [],
+    providerMaxTraces: maxTraces,
+    ignored,
   };
 }

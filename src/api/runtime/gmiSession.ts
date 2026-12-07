@@ -35,8 +35,8 @@ import { fireLlmUsageObserver, type LlmUsageAccountResolver, type LlmUsageAccoun
 import type { SessionHistoryBuffer, SessionTurnWriter } from '../sessionHistory.js';
 import type { SessionTranscriptMessage } from '../sessionTranscript.js';
 import type { AgentMemoryProvider, AgentOptions, MemoryHookContext } from '../agent.js';
-import { recallForTurn } from './memoryProviderHooks.js';
-import { memoryItemsOf, recallCatalogOf, renderMemoryRecallBlock, shownMemoryRecallItems, type MemoryRecallItem } from './memoryDataBlock.js';
+import { recallBlockOf, recallForTurn } from './memoryProviderHooks.js';
+import { shownMemoryRecallItems, type MemoryRecallItem } from './memoryDataBlock.js';
 import type { AgentOSUsageLedgerOptions } from './usageLedger.js';
 import type { LateAttemptUsage } from './completionGateway.js';
 import { costOfUsageUSD, type SpendBudget } from './spendBudget.js';
@@ -316,6 +316,8 @@ export interface GmiSessionDeps {
    * `memoryProviderOptions.tokenBudget`, else `DEFAULT_MEMORY_TOKEN_BUDGET`.
    */
   providerTokenBudget?: number;
+  /** `memory.recall.maxTraces` on an agent whose cognitive memory is off: handed to `getContext` and the block's item cap. */
+  providerMaxTraces?: number;
   /** True for a GMI session with the host's `'metadata+text'` capture level. */
   captureMemoryText?: boolean;
   /** False on a seat session: the turn calls no `memoryProvider.observe`, which would file a team turn's text in the agent's long-term store. Default true. */
@@ -655,15 +657,18 @@ export async function* runGmiTurn(
     // turn meanwhile ends it there.
     const recallProvider = deps.opts.memoryProvider;
     let recalled: Awaited<ReturnType<typeof recallForTurn>> = null;
+    const recallOptions = {
+      ...deps.opts.memoryProviderOptions,
+      ...(deps.providerTokenBudget !== undefined ? { tokenBudget: deps.providerTokenBudget } : {}),
+      ...(deps.providerMaxTraces !== undefined ? { maxTraces: deps.providerMaxTraces } : {}),
+    };
     if (deps.useMemoryProviderContext && recallProvider) {
-      recalled = await untilStopped(recallForTurn(recallProvider, { userText, context: deps.memoryHook }, {
-        ...deps.opts.memoryProviderOptions,
-        ...(deps.providerTokenBudget !== undefined ? { tokenBudget: deps.providerTokenBudget } : {}),
-      }), turn.abortSignal);
+      recalled = await untilStopped(recallForTurn(recallProvider, { userText, context: deps.memoryHook }, recallOptions), turn.abortSignal);
     }
-    const items = memoryItemsOf(recalled);
-    const catalog = recallCatalogOf(recalled);
-    const memoryContext = items.length > 0 || catalog.length > 0 ? renderMemoryRecallBlock(items, catalog) : undefined;
+    // The block held to the budget, counted on the block as sent; `items` are the ones it carries.
+    const fittedRecall = recallBlockOf(recalled, recallOptions);
+    const items = fittedRecall.items;
+    const memoryContext = fittedRecall.block;
     // A fallback hop replaces the failed hop's items. Each finished step keeps the items its serving hop was sent.
     let providerShownInStep: MemoryRecallItem[] = [];
     const providerShownInTurn = new Set<MemoryRecallItem>();
