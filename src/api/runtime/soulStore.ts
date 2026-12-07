@@ -115,11 +115,12 @@ export function registerSessionEvictor(session: AgentSession, evict: SessionEvic
 }
 
 /**
- * What a souled agent's check of one open session answers before a turn: `'drop'` when the session's person or session
- * is forgotten and the session still holds what it held before the deletion (the turn then starts from an empty
- * session), `'keep'` otherwise.
+ * What a souled agent's check of one open session answers before a turn. `drop: true` when the session's person or
+ * session is forgotten and the session still holds what it held before the deletion: the runtime empties the session
+ * and calls `emptied()` once it has, so the session counts as emptied only when it is. A check answered after the turn
+ * was stopped is not acted on, and the next turn asks again.
  */
-export type SessionTurnCheck = () => Promise<'drop' | 'keep'>;
+export type SessionTurnCheck = () => Promise<{ drop: false } | { drop: true; emptied(): void }>;
 
 /** The turn check of each open session of a souled agent, held for as long as the session object is. */
 const sessionTurnChecks = new WeakMap<AgentSession, SessionTurnCheck>();

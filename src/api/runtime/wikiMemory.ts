@@ -1094,6 +1094,8 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
    * history is to go before the turn. Until then, every turn keeps its session.
    */
   let checkSessionTurn: (key: string, sessionId: string) => Promise<'drop' | 'keep'> = async () => 'keep';
+  /** The legacy runtime's check, which clears and marks the session on a drop; set with {@link checkSessionTurn}. */
+  let legacySessionTurn: (key: string, sessionId: string) => Promise<'drop' | 'keep'> = async () => 'keep';
   /**
    * Files one side of a turn under its subject's key, when the account's policy keeps memory and the screen hook
    * lets the text through, and answers what became of it. A reply is not filed either when a correction or a single
@@ -1506,7 +1508,7 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
       } catch {
         return 'keep';
       }
-      return checkSessionTurn(key, context.sessionId);
+      return legacySessionTurn(key, context.sessionId);
     };
   }
 
@@ -1964,10 +1966,12 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
     /**
      * The check of one open session before its turn, which reads the ledger for the session's person or session:
      *
-     * - forgotten, in another process or this one, and the session still holds what it held before the deletion: the
-     *   session's history goes before the turn (`'drop'`), and from then on the session counts as one a deletion
-     *   emptied, so its later turns keep their history. On the legacy runtime the session is cleared here; on the GMI
-     *   runtime the session empties its messages and its GMI's hold of the person ({@link registerSessionTurnCheck}).
+     * - forgotten, in another process or this one, and the session still holds what it held before the deletion:
+     *   `'drop'`. Whoever empties the session marks it once it has ({@link markSessionEmptied}), and from then on it
+     *   counts as one a deletion emptied, so its later turns keep their history: on the legacy runtime the check that
+     *   clears it ({@link legacySessionTurn}), on the GMI runtime the session once its GMI has forgotten the person
+     *   ({@link registerSessionTurnCheck}). The check itself marks nothing, so an answer that comes after its turn
+     *   was stopped leaves the session to the next turn's check.
      * - unknown (a tombstone key this process was not given, or a ledger read that failed): nothing is cleared, and no
      *   memory write of the session is made until a later turn's check finds the subject clear. The ledger is read
      *   again at the next turn. A process that lacks a key cannot tell whom its tombstones cover, so clearing on that
@@ -1990,10 +1994,24 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
       }
       heldSessionTurns.delete(mark);
       if (state === 'clear' || emptiedSessions.has(mark)) return 'keep';
-      emptiedSessions.add(mark);
-      if (runtime !== 'gmi') {
-        for (const session of sessionsBySubject.get(key) ?? []) if (session.id === sessionId) session.clear();
-      }
+      return 'drop';
+    };
+    /**
+     * Records that a session of `key` with this id was emptied before a turn: from then on it counts as one a deletion
+     * emptied. Called by whoever emptied it, once it has.
+     */
+    const markSessionEmptied = (key: string, sessionId: string): void => {
+      emptiedSessions.add(sessionMark(key, sessionId));
+    };
+    /**
+     * The legacy runtime's check before a session reads its history: on a drop the session is cleared and marked in
+     * one synchronous step, so a turn of the same session that starts meanwhile reads the history after the clear.
+     */
+    legacySessionTurn = async (key: string, sessionId: string): Promise<'drop' | 'keep'> => {
+      const decision = await checkSessionTurn(key, sessionId);
+      if (decision !== 'drop' || emptiedSessions.has(sessionMark(key, sessionId))) return 'keep';
+      for (const session of sessionsBySubject.get(key) ?? []) if (session.id === sessionId) session.clear();
+      markSessionEmptied(key, sessionId);
       return 'drop';
     };
     /**
@@ -2052,7 +2070,11 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
         // On the GMI runtime the session asks its check once a turn holds it, before the turn reads what it holds.
         if (runtime === 'gmi' && subjectKey !== undefined) {
           const key = subjectKey;
-          registerSessionTurnCheck(session, () => checkSessionTurn(key, session.id));
+          registerSessionTurnCheck(session, async () =>
+            (await checkSessionTurn(key, session.id)) === 'drop'
+              ? { drop: true as const, emptied: () => markSessionEmptied(key, session.id) }
+              : { drop: false as const },
+          );
         }
         const send = session.send.bind(session) as (...args: unknown[]) => Promise<unknown>;
         session.send = ((...args: unknown[]) => {
@@ -2069,6 +2091,12 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
             offSaid.delete(session.id);
             sessionCloses.set(session.id, (sessionCloses.get(session.id) ?? 0) + 1);
             for (const [key, held] of sessionsBySubject) {
+              // A closed session's marks go with it: an opening of its id later starts unmarked, and its first turn is
+              // checked again, whatever history the host gives it.
+              if (held.has(session)) {
+                emptiedSessions.delete(emptiedMark(key, session));
+                heldSessionTurns.delete(sessionMark(key, session.id));
+              }
               held.delete(session);
               if (held.size === 0) sessionsBySubject.delete(key);
             }
@@ -2176,8 +2204,9 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
           }
           evicted += outcome.value.evicted;
           running += outcome.value.running;
-          // A session still running a turn is emptied once that turn ends.
-          emptiedSessions.add(emptiedMark(key, open[at]!));
+          // A session still running a turn is emptied once that turn ends; it is marked by the check of its next turn,
+          // once that one finds it emptied, and a re-application meanwhile asks it again.
+          if (outcome.value.running === 0) emptiedSessions.add(emptiedMark(key, open[at]!));
         }
         try {
           if (failed) throw failed.error;

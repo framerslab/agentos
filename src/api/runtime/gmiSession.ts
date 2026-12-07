@@ -282,10 +282,10 @@ export interface GmiSessionDeps {
   gmiFor(): Promise<GmiForTurn>;
   /**
    * Runs once the turn holds the session's lock and before it reads the session's messages: a souled agent's check of
-   * the session's person, which empties the session first when that person was forgotten in another process. A
-   * failure ends the turn before any model call.
+   * the session's person, which empties the session first when that person was forgotten in another process. A stop of
+   * the turn ends the wait for it (`signal`), and a failure ends the turn before any model call.
    */
-  beforeTurn?(): Promise<void>;
+  beforeTurn?(signal?: AbortSignal): Promise<void>;
   /** The user the GMI runs the turn as: tools and the user context see it, and it scopes cognitive memory unless `memoryScope` names another. */
   userId: string;
   /**
@@ -615,7 +615,7 @@ export async function* runGmiTurn(
 
   try {
     // A souled agent's check of the session's person, before anything the session holds is read.
-    await deps.beforeTurn?.();
+    await deps.beforeTurn?.(turn.abortSignal);
     // What the turn starts from, read together before any wait.
     const epochAtStart = deps.history?.epoch();
     const priorMessages = deps.history?.messages() ?? [];

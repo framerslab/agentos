@@ -1650,16 +1650,29 @@ export function gmi(opts: GmiOptions): GmiHandle {
 
       /**
        * A souled agent's check of the session's person, run by the turn once it holds the session's lock and before it
-       * reads the session's messages (`registerSessionTurnCheck`). On `'drop'` (the person was forgotten in another
-       * process, and this session still holds what it held before), the session's messages go at once, and the GMI the
-       * turn takes forgets the person before the turn starts (`forgetOwed`), as after a deletion's own pass. A
-       * forgetting that fails ends the turn, and the next turn tries again.
+       * reads the session's messages (`registerSessionTurnCheck`). On a drop (the person was forgotten in another
+       * process, and this session still holds what it held before), the session's messages go and the session's GMI
+       * forgets the person before the turn starts; the session counts as emptied once it has. A check that answers after
+       * the turn was stopped changes nothing. A forgetting that fails ends the turn, leaves the session unmarked, and has
+       * the GMI the next turn takes forget first (`forgetOwed`).
        */
-      const beforeTurn = async (): Promise<void> => {
+      const beforeTurn = async (signal?: AbortSignal): Promise<void> => {
         const check = sessionTurnCheckOf(session);
-        if (!check || (await check()) !== 'drop') return;
+        if (!check) return;
+        const answer = await untilStopped(check(), signal);
+        if (!answer.drop) return;
         if (history && history.messages().length > 0) history.reseed([]);
-        forgetOwed = true;
+        const built = await own.peek()?.catch(() => undefined);
+        if (built) {
+          built.prepare({ prompt: undefined, memoryContext: undefined });
+          try {
+            await built.gmi.forgetPerson?.();
+          } catch (error) {
+            forgetOwed = true;
+            throw error;
+          }
+        }
+        answer.emptied();
       };
 
       /** Brings the session GMI's own history in line with the store once the running turn ends, so a cleared fact never reaches its sentiment tracker or metaprompts. */
