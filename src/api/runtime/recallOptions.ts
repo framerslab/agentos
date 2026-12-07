@@ -14,7 +14,7 @@ export interface ResolvedRecallOptions {
   managerRecall: MemoryRecallConfig | undefined;
   /** The `tokenBudget` for `memoryProvider.getContext`; undefined keeps `memoryProviderOptions.tokenBudget`, else `DEFAULT_MEMORY_TOKEN_BUDGET`. */
   providerTokenBudget: number | undefined;
-  /** `memory.recall.maxTraces` for `memoryProvider.getContext` when no cognitive memory runs; undefined otherwise. */
+  /** `memory.recall.maxTraces` for `memoryProvider.getContext`, wherever the provider is called; undefined when unset. */
   providerMaxTraces: number | undefined;
   /**
    * Options that were set and are applied nowhere; the caller writes one `memory.recall.option_ignored` line for each.
@@ -68,7 +68,8 @@ export function resolveRecallOptions(o: RecallOptionsInput): ResolvedRecallOptio
     return {
       managerRecall: recall,
       providerTokenBudget: undefined,
-      providerMaxTraces: undefined,
+      // `generate()`, `stream()` and a souled agent's sessions still call the provider beside cognitive memory.
+      providerMaxTraces: recall?.maxTraces ?? undefined,
       ignored: o.providerTokenBudget !== undefined && !o.providerContext ? ['token_budget'] : [],
     };
   }

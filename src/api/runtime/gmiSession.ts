@@ -316,7 +316,7 @@ export interface GmiSessionDeps {
    * `memoryProviderOptions.tokenBudget`, else `DEFAULT_MEMORY_TOKEN_BUDGET`.
    */
   providerTokenBudget?: number;
-  /** `memory.recall.maxTraces` on an agent whose cognitive memory is off: handed to `getContext` and the block's item cap. */
+  /** `memory.recall.maxTraces`: handed to `memoryProvider.getContext` and the cap on the records its block carries. */
   providerMaxTraces?: number;
   /** True for a GMI session with the host's `'metadata+text'` capture level. */
   captureMemoryText?: boolean;

@@ -159,7 +159,7 @@ export function recallBlockOf(result: Recalled, hookOptions?: MemoryProviderReca
   const capped = recalled.length - items.length;
   if (capped > 0 || fitted.itemsDropped > 0 || fitted.catalogDropped > 0 || fitted.textCut) {
     recallLog.info('memory.recall.block_trimmed', {
-      budget: Number.isFinite(budget) ? Math.max(0, Math.floor(budget)) : -1,
+      budget: Number.isFinite(fitted.budget) ? Math.max(0, fitted.budget) : -1,
       tokens: fitted.tokens,
       items_kept: fitted.items.length,
       items_capped: capped,
