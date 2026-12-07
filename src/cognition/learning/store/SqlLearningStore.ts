@@ -20,7 +20,15 @@
  * transaction (on Postgres, on the pool).
  */
 import type { StorageAdapter } from '@framers/sql-storage-adapter';
-import { routedAdapter } from '../../memory/retrieval/store/barrierSpan.js';
+import {
+  barrierInstalled,
+  beforeBarrierMade,
+  heldBarrier,
+  isRoutedAdapter,
+  routedAdapter,
+  withBarrier,
+} from '../../memory/retrieval/store/barrierSpan.js';
+import { withAdapterTransactionLock } from '../../memory/retrieval/store/adapterTransactionLock.js';
 import { isMissingTableError } from '../../memory/retrieval/store/missingTable.js';
 import {
   TransactionalLearningStore,
@@ -29,6 +37,7 @@ import {
   type LearnerDocRow,
   type LearnerDocTable,
   type LearningStoreTx,
+  type LearningTransactionRunner,
   type SessionRow,
   type StoredLedgerRow,
   type StoredTraitRow,
@@ -214,6 +223,11 @@ export async function listSqlLearningUserIds(source: Pick<StorageAdapter, 'all'>
   return [...users];
 }
 
+/** The key of {@link SqlTx}'s step that orders its transaction against the barrier's first making. */
+const BEFORE_BARRIER = Symbol('learning.beforeBarrier');
+/** That step: true when no barrier is made and the transaction goes on without one. */
+type BeforeBarrier = (adapter: StorageAdapter) => Promise<boolean>;
+
 /**
  * One transaction's handle, over the adapter's handle for that transaction. Once the transaction has ended, every call
  * throws.
@@ -226,6 +240,16 @@ class SqlTx implements LearningStoreTx {
   /** Ends the transaction: every later call on this handle throws. */
   end(): void {
     this.ended = true;
+  }
+
+  /**
+   * Orders this transaction against the memory write barrier's first making on `adapter`'s PostgreSQL database
+   * ({@link beforeBarrierMade}). True when no barrier is made, and the transaction goes on without it.
+   *
+   * @internal
+   */
+  [BEFORE_BARRIER](adapter: StorageAdapter): Promise<boolean> {
+    return beforeBarrierMade(adapter, this.db);
   }
 
   /** Throws once the transaction has ended. */
@@ -572,6 +596,35 @@ export class SqlLearningStore extends TransactionalLearningStore {
         tx.end();
       }
     });
+  }
+
+  /**
+   * Runs the library's own write of learning rows (see {@link LearningStore.contentTransaction}). On a PostgreSQL
+   * database a memory store's write barrier guards, the write holds the barrier shared, or runs on the transaction of
+   * the holder the caller runs inside. Where no barrier is made yet, its transaction first takes the advisory lock the
+   * barrier's first making takes alone, shared, and looks for the barrier again under it: a write either commits
+   * before the barrier exists or finds it, and then holds it. That transaction runs on the adapter's transaction lock,
+   * as the memory store's do. A database only a learning store uses gets no barrier. On any other adapter the write
+   * runs in an ordinary transaction.
+   *
+   * @internal
+   */
+  async contentTransaction<T>(fn: (tx: LearningStoreTx) => Promise<T>, run?: LearningTransactionRunner): Promise<T> {
+    const open: LearningTransactionRunner = run ?? (<R>(inner: (tx: LearningStoreTx) => Promise<R>) => this.transaction(inner));
+    if (!isRoutedAdapter(this.adapter) || heldBarrier(this.adapter) !== undefined) return open(fn);
+    await this.whenReady();
+    if (!(await barrierInstalled(this.adapter))) {
+      const outcome = await withAdapterTransactionLock(this.adapter, () =>
+        open(async (tx): Promise<{ ran: true; value: T } | { ran: false }> => {
+          // The step is this store's own; a handle a wrapper of the store made itself has none, and runs as it is.
+          const order = (tx as unknown as Partial<Record<typeof BEFORE_BARRIER, BeforeBarrier>>)[BEFORE_BARRIER];
+          if (typeof order === 'function' && !(await order.call(tx, this.adapter))) return { ran: false };
+          return { ran: true, value: await fn(tx) };
+        }),
+      );
+      if (outcome.ran) return outcome.value;
+    }
+    return withBarrier(this.adapter, 'shared', () => open(fn));
   }
 
   sessionRowsIn(namespace: string, agentKey: string, sessionId: string): Promise<SessionRow[]> {

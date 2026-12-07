@@ -18,7 +18,7 @@
 
 import type { StorageAdapter } from '@framers/sql-storage-adapter';
 import { listNamedMemoryUsers, readStoredTraceRefs, type Memory } from '../cognition/memory/io/facade/Memory.js';
-import { forgetUserMemory, reapplyTombstones, type ForgetMemoryReport, type TombstoneReplayResult } from '../cognition/memory/io/forgetUserMemory.js';
+import { forgetUserMemory, reapplyTombstones, writeTombstonesTogether, type ForgetMemoryReport, type TombstoneReplayResult } from '../cognition/memory/io/forgetUserMemory.js';
 import { assertLegacyMemory, type LegacyMemoryReason } from '../cognition/memory/io/legacyMemory.js';
 import { correctSubjectMemory, exportSubjectMemory, type UserMemoryExport } from '../cognition/memory/io/userMemoryExport.js';
 import { conversationScopeKey } from '../cognition/memory/retrieval/store/conversationScopeKey.js';
@@ -396,15 +396,16 @@ export interface SouledAgentOptions extends AgentOptions {
 export type SouledAgent = Agent & {
   memory?: Memory;
   /**
-   * Deletes one person's memory from this agent's store for good and keeps it deleted: it waits for the person's
-   * pending writes (up to `pendingWritesTimeoutMs`), records a tombstone, deletes their traces, document chunks,
+   * Deletes one person's memory from this agent's store for good and keeps it deleted: it waits for the pending writes
+   * of the person and of each linked session (up to `pendingWritesTimeoutMs`), records their tombstones in one write
+   * (the ledger's copy holds all of them or none), deletes their traces, document chunks,
    * compiled pages and registry row, writes the vector index again, and empties the sessions this handle holds open
    * for them: on the legacy runtime each session's history is cleared; with `runtime: 'gmi'` each session's messages
    * go at once and its GMI drops its history, its reasoning trace, its sentiment trend, its working-memory slots and
    * its metaprompts' imprints once no turn of the session runs, which the call waits for up to
    * `pendingWritesTimeoutMs`. A session still running a turn then leaves the report's `sessions` part missed, and is
-   * emptied when that turn ends. With a learning layer, the layer's own deletion runs first, and
-   * `agent.learning.forgetUser(userId)` runs this same deletion. `linkedSessions` names the anonymous sessions the
+   * emptied when that turn ends. With a learning layer, the layer's own deletion runs once the tombstones are
+   * written and before the store's deletes, and `agent.learning.forgetUser(userId)` runs this same deletion. `linkedSessions` names the anonymous sessions the
    * host has tied to the person: each is deleted the same way, and its counts add into the report's parts.
    *
    * @returns One report for the user and the linked sessions, the receipt a host keeps beside its own record of the
@@ -735,7 +736,7 @@ export async function souledAgent(opts: SouledAgentOptions): Promise<SouledAgent
       model: { generateText, resolveModelOption, resolveProviderRoute, credentialsGoWith, modelNamesAnotherProvider, embeddingRouteOf },
       operations: {
         openAgentMemoryBrain, listNamedMemoryUsers, readStoredTraceRefs,
-        forgetUserMemory, reapplyTombstones, correctSubjectMemory, exportSubjectMemory,
+        forgetUserMemory, reapplyTombstones, writeTombstonesTogether, correctSubjectMemory, exportSubjectMemory,
       },
     });
   } catch (error) {
