@@ -263,12 +263,16 @@ export async function runGather(io: GatherIo, options: GatherOptions = {}): Prom
               const finishKey = options.finishOnKey ?? '#';
               if (digits !== null && finishKey && digits.includes(finishKey)) digits = digits.slice(0, digits.indexOf(finishKey));
               const valid = options.validDigits ?? '0123456789*#';
-              const fits =
-                digits !== null &&
-                digits.length >= minDigits &&
-                (options.numDigits === undefined || digits.length <= options.numDigits) &&
-                [...digits].every((digit) => valid.includes(digit));
-              finish(fits ? { kind: 'answer', result: { exit: 'digits', input: 'speech', digits, transcript } } : { kind: 'no-match' });
+              if (
+                digits === null ||
+                digits.length < minDigits ||
+                (options.numDigits !== undefined && digits.length > options.numDigits) ||
+                ![...digits].every((digit) => valid.includes(digit))
+              ) {
+                finish({ kind: 'no-match' });
+                return;
+              }
+              finish({ kind: 'answer', result: { exit: 'digits', input: 'speech', digits, transcript } });
               return;
             }
             matcher.matchSpeech(transcript, matching.signal).then(
