@@ -11,6 +11,7 @@
  * | Hangup call    | DELETE | `/v1/Account/{authId}/Call/{callUuid}/`       | (none)      |
  * | Cancel request | DELETE | `/v1/Account/{authId}/Request/{requestUuid}/` | (none)      |
  * | Play TTS       | POST   | `/v1/Account/{authId}/Call/{callUuid}/Speak/` | JSON       |
+ * | Send keys      | POST   | `/v1/Account/{authId}/Call/{callUuid}/DTMF/`  | JSON       |
  *
  * All requests use HTTP Basic authentication: `Authorization: Basic base64(authId:authToken)`.
  *
@@ -94,6 +95,8 @@ import type {
 import { stableCarrierEvents, callbackOccurrence } from '../CarrierEventIdentity.js';
 import { isGatherCallback, normalizeGatherInput } from '../gatherResult.js';
 import { plivoRejectXml, plivoStreamXml } from '../twiml.js';
+import type { CallControlCapability, ICallControl } from '../ICallControl.js';
+import { callKeys } from '../callControlInput.js';
 
 // ============================================================================
 // Config
@@ -761,9 +764,17 @@ function signaturesMatch(expected: string, received: string): boolean {
  * });
  * ```
  */
-export class PlivoVoiceProvider implements IVoiceCallProvider {
+export class PlivoVoiceProvider implements IVoiceCallProvider, ICallControl {
   /** Provider identifier, always `'plivo'`. */
   readonly name = 'plivo' as const;
+
+  /**
+   * The call control this provider sends to Plivo: `dtmf`. Plivo answers and refuses an inbound call through the
+   * answer route's XML, and its transfer fetches new XML from a URL the host serves, so neither is offered here.
+   */
+  get capabilities(): ReadonlySet<CallControlCapability> {
+    return new Set<CallControlCapability>(['dtmf']);
+  }
 
   /** Declares whether callback ids satisfy the durable manager contract. */
   get webhookIdentity(): 'legacy' | 'stable-v1' { return this.config.protocol === 'carrier' ? 'stable-v1' : 'legacy'; }
@@ -958,6 +969,26 @@ export class PlivoVoiceProvider implements IVoiceCallProvider {
     if (typeof data.request_uuid !== 'string' || !data.request_uuid) return { providerCallId: '', success: false, error: 'Plivo response missing request identity' };
     return carrier ? { providerCallId: `request:${data.request_uuid}`, providerRequestId: data.request_uuid, success: true } : { providerCallId: data.request_uuid, success: true };
   }
+  /**
+   * Sends keys to the far end of a live call with Plivo's
+   * [Send DTMF](https://www.plivo.com/docs/voice/api/calls#send-dtmf) request, in either profile: `0`-`9`, `*`, `#`,
+   * and the pauses `w` (half a second) and `W` (a second), on the call's first leg (`leg: 'aleg'`).
+   *
+   * @param input - The call and the keys. Keys can be a PIN: nothing logs them.
+   * @throws {TypeError} Before any request, for an empty entry, more than 64 characters or another character; the
+   *   message never holds the keys.
+   * @throws When Plivo answers with a status outside 2xx.
+   */
+  async sendDtmf(input: { providerCallId: string; digits: string }): Promise<void> {
+    const digits = callKeys(input.digits, /[wW]/);
+    const response = await this.fetch(`${this.baseUrl}/Account/${this.config.authId}/Call/${encodeURIComponent(input.providerCallId)}/DTMF/`, {
+      method: 'POST',
+      headers: { Authorization: this.authHeader, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ digits, leg: 'aleg' }),
+    });
+    if (!response.ok) throw new Error(`Plivo send DTMF failed: ${response.status}`);
+  }
+
   /** Cancels pending requests through Request; real call ids use the existing Call endpoint. */
   async hangupCall(input: HangupCallInput): Promise<void> {
     const pending = this.config.protocol === 'carrier' && input.providerCallId.startsWith('request:');

@@ -27,7 +27,8 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import { escapeXml, validateE164 } from './telephony-audio.js';
+import { escapeXml } from './telephony-audio.js';
+import { callDestination } from './callControlInput.js';
 import type { CarrierProtocolOptions } from './MediaStreamParser.js';
 
 const XML_DECLARATION = '<?xml version="1.0" encoding="UTF-8"?>\n';
@@ -257,7 +258,7 @@ export interface CarrierDialOptions {
  * @throws {RangeError} When `timeoutSeconds` is not a whole number from 5 to 600, the range Twilio documents.
  */
 export function twilioDialTwiml(options: CarrierDialOptions): string {
-  const target = dialTarget(options.to);
+  const target = callDestination(options.to);
   const dial = attributes({
     action: options.action === undefined ? undefined : webUrl(options.action, 'action'),
     callerId: options.callerId,
@@ -374,7 +375,7 @@ export function plivoGetInputXml(options: PlivoGetInputOptions): string {
  * @throws {RangeError} When `timeoutSeconds` is not a whole number of 1 or more.
  */
 export function plivoDialXml(options: CarrierDialOptions): string {
-  const target = dialTarget(options.to);
+  const target = callDestination(options.to);
   const dial = attributes({
     action: options.action === undefined ? undefined : webUrl(options.action, 'action'),
     callerId: options.callerId,
@@ -496,21 +497,4 @@ function languageTag(value: string | undefined): string | undefined {
   if (value === undefined) return undefined;
   if (typeof value !== 'string' || !/^[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*$/.test(value)) throw new TypeError('invalid language');
   return value;
-}
-
-/** A dial target: an E.164 number, or a `sip:`/`sips:` URI with no whitespace or control characters. */
-function dialTarget(to: string): { sip: boolean; value: string } {
-  if (typeof to === 'string' && /^sips?:\S+$/i.test(to) && !hasControl(to) && URL.canParse(to)) return { sip: true, value: to };
-  const number = typeof to === 'string' ? validateE164(to) : null;
-  if (number) return { sip: false, value: number };
-  throw new TypeError('invalid dial target');
-}
-
-/** Whether a string holds a C0 control, DEL or a C1 control. */
-function hasControl(value: string): boolean {
-  for (let index = 0; index < value.length; index += 1) {
-    const code = value.charCodeAt(index);
-    if (code < 0x20 || (code >= 0x7f && code <= 0x9f)) return true;
-  }
-  return false;
 }
