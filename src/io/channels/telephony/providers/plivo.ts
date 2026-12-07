@@ -974,13 +974,17 @@ export class PlivoVoiceProvider implements IVoiceCallProvider, ICallControl {
    * [Send DTMF](https://www.plivo.com/docs/voice/api/calls#send-dtmf) request, in either profile: `0`-`9`, `*`, `#`,
    * and the pauses `w` (half a second) and `W` (a second), on the call's first leg (`leg: 'aleg'`).
    *
+   * A call the carrier profile still knows only by its request (`request:<request_uuid>`, before Plivo reports the call's
+   * own id) has no leg to send keys on, and is refused before any request.
+   *
    * @param input - The call and the keys. Keys can be a PIN: nothing logs them.
    * @throws {TypeError} Before any request, for an empty entry, more than 64 characters or another character; the
    *   message never holds the keys.
-   * @throws When Plivo answers with a status outside 2xx.
+   * @throws Before any request, for a call with no leg yet; and when Plivo answers with a status outside 2xx.
    */
   async sendDtmf(input: { providerCallId: string; digits: string }): Promise<void> {
     const digits = callKeys(input.digits, /[wW]/);
+    if (input.providerCallId.startsWith('request:')) throw new Error('Plivo send DTMF refused: the call has no live leg yet');
     const response = await this.fetch(`${this.baseUrl}/Account/${this.config.authId}/Call/${encodeURIComponent(input.providerCallId)}/DTMF/`, {
       method: 'POST',
       headers: { Authorization: this.authHeader, 'Content-Type': 'application/json' },

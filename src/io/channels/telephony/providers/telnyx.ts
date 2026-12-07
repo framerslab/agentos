@@ -240,6 +240,13 @@ const NO_PUBLIC_KEY_ERROR = 'No publicKey configured to verify Telnyx webhooks';
  */
 const NOTIFY_SPEAK_CLIENT_STATE = Buffer.from('agentos:notify').toString('base64');
 
+/**
+ * The `target_leg_client_state` a transfer sets on the leg it dials. Telnyx sends it on every webhook of that leg, so the
+ * provider knows the leg is the transfer's destination, not a call the manager holds, and reports nothing of it: a
+ * durable manager would otherwise refuse each of the leg's webhooks as an unknown call, and Telnyx would retry them.
+ */
+const TRANSFER_LEG_CLIENT_STATE = Buffer.from('agentos:transfer-leg').toString('base64');
+
 /** The warning a provider logs once when it is constructed to accept webhooks unverified. */
 const UNVERIFIED_WEBHOOKS_WARNING =
   'Telnyx webhooks are accepted without verification: allowUnverifiedWebhooks is set and no publicKey is configured. Use it in local development only.';
@@ -482,6 +489,8 @@ export class TelnyxVoiceProvider implements IVoiceCallProvider, ICallControl {
     if (!parsed) return { events: [] };
 
     const { event_type, payload } = parsed.data;
+    // A transfer's destination leg ({@link transferCall} tags it) is no call the manager holds: its webhooks report nothing.
+    if (payload.client_state === TRANSFER_LEG_CLIENT_STATE) return { events: [] };
     const providerCallId = payload.call_control_id ?? '';
     const timestamp = Date.now();
     const events: NormalizedCallEvent[] = [];
@@ -663,7 +672,11 @@ export class TelnyxVoiceProvider implements IVoiceCallProvider, ICallControl {
    *
    * The command's acceptance is not the transfer's success: when the
    * destination does not answer, Telnyx reports the other leg's
-   * `call.hangup` and the call stays up with the agent.
+   * `call.hangup` and the call stays up with the agent. The new leg is
+   * tagged with a `target_leg_client_state`, which Telnyx sends on each of
+   * its webhooks, and the provider reports nothing of that leg, so a durable
+   * manager acknowledges its webhooks instead of refusing them as an unknown
+   * call.
    *
    * @param input - The call, the destination (an E.164 number or a `sip:` URI) and the ringing options.
    * @throws {TypeError} Before any request, for a mode other than `'cold'`, a destination or caller id that is not
@@ -682,7 +695,12 @@ export class TelnyxVoiceProvider implements IVoiceCallProvider, ICallControl {
         Authorization: this.authHeader,
         'Content-Type': 'application/json',
       },
-      body: JSON.stringify({ to, ...(from ? { from } : {}), ...(timeoutSecs === undefined ? {} : { timeout_secs: timeoutSecs }) }),
+      body: JSON.stringify({
+        to,
+        ...(from ? { from } : {}),
+        ...(timeoutSecs === undefined ? {} : { timeout_secs: timeoutSecs }),
+        target_leg_client_state: TRANSFER_LEG_CLIENT_STATE,
+      }),
     });
     if (!response.ok) throw new Error(`Telnyx transfer failed: ${response.status}`);
   }

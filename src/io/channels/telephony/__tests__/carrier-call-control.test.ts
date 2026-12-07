@@ -13,6 +13,10 @@ import { PlivoVoiceProvider } from '../providers/plivo.js';
 import { isCallControl, type ICallControl } from '../ICallControl.js';
 import type { CallCapabilityContext, CallCapabilityPayload } from '../capabilities.js';
 import type { IVoiceCallProvider } from '../IVoiceCallProvider.js';
+import { InMemoryTelephonyCallStore } from '../TelephonyCallStore.js';
+
+/** The tag a Telnyx transfer sets on the leg it dials: `agentos:transfer-leg`, base64. */
+const TRANSFER_LEG = Buffer.from('agentos:transfer-leg').toString('base64');
 
 interface RecordedRequest {
   method: string;
@@ -76,8 +80,8 @@ describe('carrier call control through a capability context', () => {
       await control.sendDtmf!({ providerCallId: context.providerCallId!, digits: '12#w3A' });
 
       expect(http.requests.map(({ method, url, body }) => ({ method, url, body: JSON.parse(body) as unknown }))).toEqual([
-        { method: 'POST', url: 'https://api.telnyx.com/v2/calls/v3:leg-1/actions/transfer', body: { to: '+15550100199', from: '+15550100100', timeout_secs: 21 } },
-        { method: 'POST', url: 'https://api.telnyx.com/v2/calls/v3:leg-1/actions/transfer', body: { to: 'sip:desk@pbx.example.com' } },
+        { method: 'POST', url: 'https://api.telnyx.com/v2/calls/v3:leg-1/actions/transfer', body: { to: '+15550100199', from: '+15550100100', timeout_secs: 21, target_leg_client_state: TRANSFER_LEG } },
+        { method: 'POST', url: 'https://api.telnyx.com/v2/calls/v3:leg-1/actions/transfer', body: { to: 'sip:desk@pbx.example.com', target_leg_client_state: TRANSFER_LEG } },
         { method: 'POST', url: 'https://api.telnyx.com/v2/calls/v3:leg-1/actions/send_dtmf', body: { digits: '12#w3A' } },
       ]);
     } finally {
@@ -170,6 +174,44 @@ describe('carrier call control through a capability context', () => {
       expect(error.message).not.toMatch(/555/);
     }
     expect(http.fetchImpl).toHaveBeenCalledTimes(4);
+  });
+
+  it("acknowledges the webhooks of a Telnyx transfer's destination leg on a durable manager, and reports nothing of them", async () => {
+    const provider = new TelnyxVoiceProvider({ apiKey: 'key', connectionId: 'connection', protocol: 'carrier', allowUnverifiedWebhooks: true, fetchImpl: recordingFetch().fetchImpl });
+    const manager = new CallManager({ provider: { provider: 'mock' }, inboundPolicy: 'open', eventHandling: 'carrier' });
+    manager.registerProvider(provider);
+    const store = new InMemoryTelephonyCallStore();
+    const events: unknown[] = [];
+    manager.on((event) => events.push(event));
+    const webhook = (clientState?: string) => ({
+      method: 'POST',
+      url: 'https://example.test/telnyx',
+      headers: {},
+      body: JSON.stringify({
+        data: {
+          id: `evt-${clientState ? 'tagged' : 'plain'}`,
+          event_type: 'call.hangup',
+          occurred_at: '2026-12-07T21:00:00Z',
+          payload: { call_control_id: 'v3:leg-b', hangup_cause: 'timeout', ...(clientState ? { client_state: clientState } : {}) },
+        },
+      }),
+    });
+    try {
+      // The destination did not answer: Telnyx reports the new leg's hangup, tagged as the transfer set it.
+      await expect(manager.processWebhookDurable('telnyx', webhook(TRANSFER_LEG), store)).resolves.toMatchObject({ accepted: true, applied: 0 });
+      expect(events).toEqual([]);
+      // Untagged, the same leg is an unknown call, refused so Telnyx delivers it again.
+      await expect(manager.processWebhookDurable('telnyx', webhook(), store)).rejects.toThrow('unknown carrier call');
+    } finally {
+      manager.dispose();
+    }
+  });
+
+  it('refuses keys on a Plivo call that has no leg yet, before any request', async () => {
+    const http = recordingFetch();
+    const plivo = new PlivoVoiceProvider({ authId: 'account', authToken: 'token', protocol: 'carrier', fetchImpl: http.fetchImpl });
+    await expect(plivo.sendDtmf({ providerCallId: 'request:7d1f', digits: '1' })).rejects.toThrow(/no live leg/);
+    expect(http.fetchImpl).not.toHaveBeenCalled();
   });
 
   it('refuses a busy caller with USER_BUSY, and names answer and reject on Telnyx only in the carrier profile', async () => {
