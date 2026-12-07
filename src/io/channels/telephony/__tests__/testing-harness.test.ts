@@ -282,6 +282,13 @@ describe('FakeSipRoom', () => {
     }
   });
 
+  it("converts each of the agent's chunks on its own, a one-sample chunk to one sample", () => {
+    const fake = new FakeSipRoom();
+    const resampler = new fake.rtc.AudioResampler(48_000, 16_000, 1);
+    const frames = resampler.push(new fake.rtc.AudioFrame(new Int16Array(1), 48_000, 1, 1));
+    expect(frames.map((frame) => [frame.samplesPerChannel, frame.sampleRate])).toEqual([[1, 16_000]]);
+  });
+
   it('gives each agent track its own queue, and drops the queued audio unheard when the room disconnects', async () => {
     const fake = new FakeSipRoom({ playout: 'manual' });
     const first = new fake.rtc.AudioSource(48_000, 1, 1_000);
