@@ -597,6 +597,12 @@ export class Memory {
   private readonly _preparedVectors = new Map<string, { blob: Uint8Array | null; holds: number }>();
 
   /**
+   * The embedder calls under way for {@link withPreparedEmbeddings}, by text: two writes that prepare one text at once
+   * share one call and its answer, so a failure of one call never replaces a vector another call made.
+   */
+  private readonly _preparingVectors = new Map<string, Promise<Uint8Array | null>>();
+
+  /**
    * The order of the page writes of one page on a store that works their vectors out before its guard, by scope and
    * page id ({@link _pageWriteTicket}): each call takes the next ticket, and a write whose ticket is at or below
    * `cutoff` writes nothing, since a write called after it, or a delete of the page, has taken effect.
@@ -1065,8 +1071,17 @@ export class Memory {
       for (const text of new Set(texts)) {
         let entry = this._preparedVectors.get(text);
         if (!entry) {
-          const blob = await this._embeddingBlobOf(text);
-          // Another write may have worked the same text out meanwhile: its vector is shared.
+          // One embedder call a text at a time: a write that prepares the same text meanwhile waits for this one.
+          let pending = this._preparingVectors.get(text);
+          if (!pending) {
+            const call = this._embeddingBlobOf(text);
+            pending = call;
+            this._preparingVectors.set(text, call);
+            void call.finally(() => {
+              if (this._preparingVectors.get(text) === call) this._preparingVectors.delete(text);
+            });
+          }
+          const blob = await pending;
           entry = this._preparedVectors.get(text) ?? { blob, holds: 0 };
           this._preparedVectors.set(text, entry);
         }

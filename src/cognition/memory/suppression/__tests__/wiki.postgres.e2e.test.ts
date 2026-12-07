@@ -1311,6 +1311,38 @@ describe.skipIf(!RUNS)('per-user wiki memory on PostgreSQL', () => {
     expect(await memory.storedTracesAmong([kept.id])).toHaveLength(1);
   });
 
+  it(gateTitle('B6', 'two guarded writes of the same words at once share one embedding call', 'postgres'), async () => {
+    const adapter = await postgres(newSchema(), 2);
+    let calls = 0;
+    const memory = await Memory.createWithAdapter(adapter, {
+      brainId: AGENT,
+      graph: false,
+      selfImprove: false,
+      forgotten: { copy: await sqliteCopy(), key: { current: 'k1' } },
+      leaveAdapterOpen: true,
+      embeddings: { provider: 'fixture', dimensions: 2 },
+      embed: async () => {
+        calls += 1;
+        // The first call fails after a pause; a second call, if one were made, would succeed.
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        if (calls === 1) throw new Error('the embedding model is down');
+        return [1, 0];
+      },
+    });
+    memories.push(memory);
+    memory.guardSubjectWrites(<T>(subject: SuppressionSubject, run: () => Promise<T>, takeBack: (result: T) => Promise<void>) =>
+      guardedWrite(memory.forgotten!, subject, run, takeBack),
+    );
+    const options = { type: 'episodic' as const, scope: 'conversation' as const, scopeId: conversationScopeKey(AGENT, BOB), metadata: { subject: BOB } };
+    const [first, second] = await within(
+      Promise.all([memory.remember('AT-ONCE', options), memory.remember('AT-ONCE', options)]),
+      'the two writes',
+    );
+    // One call for both: its answer, a failure here, is the answer of each, and no write calls the model again.
+    expect(calls).toBe(1);
+    expect(second.id).toBe(first.id);
+  });
+
   it(gateTitle('B6', 'a guarded write of words the key holds already asks the embedding model for nothing', 'postgres'), async () => {
     const adapter = await postgres(newSchema(), 1);
     const embedded: string[] = [];
