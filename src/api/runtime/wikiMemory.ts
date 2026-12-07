@@ -74,6 +74,12 @@ import type { AgentOSUsageLedgerOptions } from './usageLedger.js';
 import { shareWikiPrompt } from './wikiPrompt.js';
 import { shareRecallCatalog } from './memoryDataBlock.js';
 
+/**
+ * Runs a filing's guarded write (`run`) with what storing `text` needs from outside the store worked out first, such
+ * as its vector, so the write calls no model while it holds a PostgreSQL store's write barrier.
+ */
+type PrepareFiling = <T>(text: string, run: () => Promise<T>) => Promise<T>;
+
 /** One of a deletion's four parts, as its report lists it. */
 type DeletionPart = ForgetMemoryReport['parts'][number];
 
@@ -993,7 +999,7 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
     const filedFor = { kind: subject.kind, id: subject.id };
     return {
       scope: { scope: 'conversation', scopeId },
-      file: (role, content, write, undo) =>
+      file: (role, content, write, undo, prepare) =>
         mindFiling(
           onSubject(scopeId, () =>
             fileTurn(
@@ -1024,6 +1030,9 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
               },
               undo,
               (err) => reportMindWriteFailure(mindFailures, err),
+              // The mind stores through its own manager, which works the vector out (prepare): the store's embedder
+              // has nothing to do with it.
+              prepare ?? ((_text, run) => run()),
             ),
           ),
         ),
@@ -1081,6 +1090,8 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
       return SCREEN_FAILED;
     }
   };
+  /** Runs `run` with the store's vector of `text` worked out first ({@link Memory.withPreparedEmbeddings}). */
+  const prepareOnStore: PrepareFiling = (text, run) => memory.withPreparedEmbeddings([text], run);
   /**
    * Files one side of a turn under its subject's key, when the account's policy keeps memory and the screen hook
    * lets the text through, and answers what became of it. A reply is not filed either when a correction or a single
@@ -1095,6 +1106,9 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
    * @param undo - Deletes a trace `write` stored, for good: a write that landed after the subject was forgotten.
    * @param reportFailure - Counts and logs a throw: the provider's `observe` failure, unless the writer says whose it is
    *   (the soul's mind reports its own).
+   * @param prepare - Runs the guarded write with what storing the screen's text needs from outside the store worked out
+   *   first (its vector), so on a PostgreSQL store no embedding model is called while the write holds the store's
+   *   write barrier. Without one, the store's own embedder is prepared ({@link Memory.withPreparedEmbeddings}).
    */
   const fileTurn = async (
     role: Speaker,
@@ -1105,6 +1119,7 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
     write: (text: string, policy: MemoryPolicy) => Promise<MemoryTrace>,
     undo: (trace: MemoryTrace) => Promise<void>,
     reportFailure: (error: unknown) => void = (error) => reportObserveFailure(provider, error),
+    prepare: PrepareFiling = prepareOnStore,
   ): Promise<MemoryWriteEntry> => {
     try {
       // A forgotten subject's text goes nowhere: not to the host's hooks, not to the store.
@@ -1154,15 +1169,17 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
       // The tombstone is read again once the trace is stored: a trace that landed after the subject was forgotten is
       // deleted again.
       let landed = false;
-      const outcome = await guardedWrite(
-        forgotten,
-        subject,
-        async () => {
-          const trace = await write(filed, policy);
-          landed = true;
-          return trace;
-        },
-        undo,
+      const outcome = await prepare(filed, () =>
+        guardedWrite(
+          forgotten,
+          subject,
+          async () => {
+            const trace = await write(filed, policy);
+            landed = true;
+            return trace;
+          },
+          undo,
+        ),
       );
       if (outcome.status !== 'refused') return { role, outcome: 'written', traceId: outcome.result.id };
       memoryLog.warn('memory.write_refused', { reason: 'forgotten' });
@@ -2591,24 +2608,27 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
                 continue;
               }
               const speaker = legacyGmiSpeaker(row.tags);
-              const filed = await guardedWrite(
-                forgotten,
-                subject,
-                () => {
-                  if (closing || storeClosed) throw new Error('souledAgent: the memory store is closing');
-                  if (sharedUser !== undefined && userId !== sharedUser) throw new Error('souledAgent: sharedMemory has another user');
-                  if (!Number.isSafeInteger(createdAt)) throw new TypeError('souledAgent: a legacy trace has an invalid date');
-                  const count = subjects.has(scopeId) ? subjects.size : subjects.size + 1;
-                  if (retention === undefined && count > 1) throw new Error(RETENTION_REQUIRED);
-                  assertSubjectAllowed(count);
-                  subjects.add(scopeId);
-                  noteUnkeyed(count);
-                  return memory.remember(text, {
-                    id: row.id, type: row.type, scope: 'conversation', scopeId, createdAt, keepDuplicates: true,
-                    metadata: { ...(speaker ? { [SPEAKER_METADATA_KEY]: speaker } : {}), subject, turnUserId: userId, copiedFrom: 'gmi-store' },
-                  });
-                },
-                async (trace) => { await memory.deleteTraces([trace.id]); },
+              // The text's vector is worked out before the guarded write takes the store's write barrier.
+              const filed = await memory.withPreparedEmbeddings([text], () =>
+                guardedWrite(
+                  forgotten,
+                  subject,
+                  () => {
+                    if (closing || storeClosed) throw new Error('souledAgent: the memory store is closing');
+                    if (sharedUser !== undefined && userId !== sharedUser) throw new Error('souledAgent: sharedMemory has another user');
+                    if (!Number.isSafeInteger(createdAt)) throw new TypeError('souledAgent: a legacy trace has an invalid date');
+                    const count = subjects.has(scopeId) ? subjects.size : subjects.size + 1;
+                    if (retention === undefined && count > 1) throw new Error(RETENTION_REQUIRED);
+                    assertSubjectAllowed(count);
+                    subjects.add(scopeId);
+                    noteUnkeyed(count);
+                    return memory.remember(text, {
+                      id: row.id, type: row.type, scope: 'conversation', scopeId, createdAt, keepDuplicates: true,
+                      metadata: { ...(speaker ? { [SPEAKER_METADATA_KEY]: speaker } : {}), subject, turnUserId: userId, copiedFrom: 'gmi-store' },
+                    });
+                  },
+                  async (trace) => { await memory.deleteTraces([trace.id]); },
+                ),
               );
               if (filed.status === 'refused') break;
             }

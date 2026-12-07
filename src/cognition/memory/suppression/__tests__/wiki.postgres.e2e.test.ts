@@ -14,6 +14,9 @@
  * - B6, pools: a store on one connection opens, writes, reapplies an empty ledger, closes and opens again; three
  *   stores open at once on a pool of three, through one adapter and through three adapters over one pool; a writer
  *   queued behind an exclusive holder on a pool of two is refused once the holder's ledger step has committed.
+ * - B6, embeddings: a guarded write works the vector of a trace or of a page's chunk out before it takes the barrier,
+ *   so a deletion on the pool's one connection finishes while the embedding model runs; words the key already holds
+ *   ask the model for nothing.
  * - B6, exports: a JSON string, a JSON file and a SQLite file export of a store with a ledger delete a forgotten
  *   person's rows again before they read, on one connection, and a store that lacks a tombstone key another handle
  *   wrote with exports nothing and leaves no file.
@@ -1110,6 +1113,93 @@ describe.skipIf(!RUNS)('per-user wiki memory on PostgreSQL', () => {
     const after = await within(rotated.exportToString(), 'the export with both keys');
     expect(after).not.toContain('WREN-2');
     expect(after).not.toContain('LARK-7');
+  });
+
+  for (const what of ['a trace', "a page's chunk"] as const) {
+    it(gateTitle('B6', `a guarded write works the vector of ${what} out before it takes the barrier: a deletion on the pool's one connection finishes while the embedding model runs`, 'postgres'), async () => {
+      const adapter = await postgres(newSchema(), 1);
+      let asked: () => void = () => undefined;
+      const inside = new Promise<void>((resolve) => {
+        asked = resolve;
+      });
+      let go: () => void = () => undefined;
+      const proceed = new Promise<void>((resolve) => {
+        go = resolve;
+      });
+      /** The texts the embedding model was sent, in order. */
+      const embedded: string[] = [];
+      const memory = await Memory.createWithAdapter(adapter, {
+        brainId: AGENT,
+        graph: false,
+        selfImprove: false,
+        forgotten: { copy: await sqliteCopy(), key: { current: 'k1' } },
+        leaveAdapterOpen: true,
+        embeddings: { provider: 'fixture', dimensions: 2 },
+        embed: async (text: string) => {
+          embedded.push(text);
+          if (text === 'SLOW') {
+            asked();
+            await proceed;
+          }
+          return [1, 0];
+        },
+      });
+      memories.push(memory);
+      // The check a souled agent's store runs on its direct writes: on PostgreSQL it holds the barrier while the write
+      // runs.
+      memory.guardSubjectWrites(<T>(subject: SuppressionSubject, run: () => Promise<T>, takeBack: (result: T) => Promise<void>) =>
+        guardedWrite(memory.forgotten!, subject, run, takeBack),
+      );
+      const key = conversationScopeKey(AGENT, BOB);
+      try {
+        const writing =
+          what === 'a trace'
+            ? memory.remember('SLOW', { type: 'episodic', scope: 'conversation', scopeId: key, metadata: { subject: BOB } })
+            : memory.writePageRow(key, { pageId: 'p1', content: 'SLOW', contentHash: 'h1', chunks: [{ type: 'semantic', text: 'SLOW' }] });
+        await within(inside, 'the embedding model to be asked');
+        // Alice's deletion holds the barrier exclusively, on the pool's one connection: the write holds neither while
+        // its embedding model runs.
+        const report = await within(
+          forgetUserMemory({ memory, wiki: NO_PAGES, subject: ALICE, agentId: AGENT }),
+          'the deletion while the embedding model runs',
+        );
+        expect(report.complete).toBe(true);
+        go();
+        await within(writing, 'the write');
+        // The write stored the vector worked out before it, and the model was asked for it once.
+        const [row] = await adapter.all<{ embedding: unknown }>('SELECT embedding FROM memory_traces WHERE brain_id = ? AND content = ?', [AGENT, 'SLOW']);
+        expect(row?.embedding).toBeTruthy();
+        expect(embedded.filter((text) => text === 'SLOW')).toEqual(['SLOW']);
+      } finally {
+        go();
+      }
+    });
+  }
+
+  it(gateTitle('B6', 'a guarded write of words the key holds already asks the embedding model for nothing', 'postgres'), async () => {
+    const adapter = await postgres(newSchema(), 1);
+    const embedded: string[] = [];
+    const memory = await Memory.createWithAdapter(adapter, {
+      brainId: AGENT,
+      graph: false,
+      selfImprove: false,
+      forgotten: { copy: await sqliteCopy(), key: { current: 'k1' } },
+      leaveAdapterOpen: true,
+      embeddings: { provider: 'fixture', dimensions: 2 },
+      embed: async (text: string) => {
+        embedded.push(text);
+        return [1, 0];
+      },
+    });
+    memories.push(memory);
+    memory.guardSubjectWrites(<T>(subject: SuppressionSubject, run: () => Promise<T>, takeBack: (result: T) => Promise<void>) =>
+      guardedWrite(memory.forgotten!, subject, run, takeBack),
+    );
+    const options = { type: 'episodic' as const, scope: 'conversation' as const, scopeId: conversationScopeKey(AGENT, BOB), metadata: { subject: BOB } };
+    const first = await within(memory.remember('TWICE', options), 'the first write');
+    const second = await within(memory.remember('TWICE', options), 'the second write');
+    expect(second.id).toBe(first.id);
+    expect(embedded).toEqual(['TWICE']);
   });
 
   it(gateTitle('B5', "a copy on the store's own table, through a second adapter over one one-connection pool, is refused at once", 'postgres'), async () => {

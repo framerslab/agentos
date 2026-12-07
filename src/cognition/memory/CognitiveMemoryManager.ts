@@ -389,6 +389,15 @@ export interface ICognitiveMemoryManager {
   deleteTraces?(traceIds: readonly string[]): Promise<MemoryDeletion>;
 
   /**
+   * Runs `run` with what encoding `text` calls a model for worked out first: its content features and its vector. An
+   * {@link encode} of that text made while `run` runs takes them as they are and calls no model for them. A souled
+   * agent's mind encodes inside a guarded write, which on a PostgreSQL store holds the store's write barrier and a
+   * connection: it works these out here, before the write starts. A model call that fails here is made again by the
+   * encode, as it would be without this. Optional, so a host's own implementation keeps compiling.
+   */
+  withPreparedEncoding?<T>(text: string, run: () => Promise<T>): Promise<T>;
+
+  /**
    * Re-files the Brain's plain `user` and `persona` scope ids that hold a `/`, a `%` or a `:` in the encoded form a
    * learning layer reads, once per Brain, and moves what the manager's store holds of the traces it moved; on a Brain
    * another handle or process re-filed, the store follows the Brain's rows (`MemoryStore.ensureEncodedScopeIds`). The
@@ -423,6 +432,8 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
   private store!: MemoryStore;
   private workingMemory!: CognitiveWorkingMemory;
   private featureDetector!: IContentFeatureDetector;
+  /** Content features worked out before an encode of their text began, by text ({@link withPreparedEncoding}). */
+  private readonly preparedFeatures = new Map<string, { features: ContentFeatures; holds: number }>();
   private initialized = false;
   private lifecycleState: 'uninitialized' | 'initializing' | 'initialized' | 'shutting-down' =
     'uninitialized';
@@ -829,6 +840,38 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
     return this.encodeInto(this.workingMemory, input, mood, gmiMood, options);
   }
 
+  /**
+   * Runs `run` with the content features and the vector of `text` worked out first: an {@link encode} of that text
+   * made meanwhile takes them as they are. A detector or an embedding model that fails here leaves the encode to call
+   * it again. Before {@link initialize} has run, `run` runs as it is.
+   */
+  async withPreparedEncoding<T>(text: string, run: () => Promise<T>): Promise<T> {
+    if (!this.initialized || this.lifecycleState !== 'initialized') return run();
+    const releases: Array<() => void> = [];
+    try {
+      try {
+        const features = await this.featureDetector.detect(text);
+        const entry = this.preparedFeatures.get(text) ?? { features, holds: 0 };
+        entry.holds += 1;
+        this.preparedFeatures.set(text, entry);
+        releases.push(() => {
+          if (--entry.holds <= 0 && this.preparedFeatures.get(text) === entry) this.preparedFeatures.delete(text);
+        });
+      } catch {
+        // The encode detects them itself.
+      }
+      try {
+        const response = await this.config.embeddingManager.generateEmbeddings({ texts: text });
+        releases.push(this.store.holdPreparedEmbedding(text, response.embeddings[0]));
+      } catch {
+        // The store generates the vector itself.
+      }
+      return await run();
+    } finally {
+      for (const release of releases) release();
+    }
+  }
+
   /** {@link encode}, with the new trace focused in `workingMemory`. */
   private async encodeInto(
     workingMemory: CognitiveWorkingMemory,
@@ -852,8 +895,9 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
     const filedAt = at ?? now;
     const encodingConfig = { ...DEFAULT_ENCODING_CONFIG, ...this.config.encoding };
 
-    // Detect content features
-    const features: ContentFeatures = await this.featureDetector.detect(input);
+    // Detect content features, unless they were worked out before the encode began
+    const features: ContentFeatures =
+      this.preparedFeatures.get(input)?.features ?? (await this.featureDetector.detect(input));
 
     // Compute encoding strength
     const encoding = computeEncodingStrength(
@@ -924,8 +968,10 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
     // Cognitive mechanisms: schema encoding (before store, so adjusted strength persists)
     if (this.mechanismsEngine) {
       try {
-        const embResp = await this.config.embeddingManager.generateEmbeddings({ texts: input });
-        this.mechanismsEngine.onEncoding(trace, embResp.embeddings[0]);
+        const embedding =
+          this.store.preparedEmbeddingOf(input) ??
+          (await this.config.embeddingManager.generateEmbeddings({ texts: input })).embeddings[0];
+        this.mechanismsEngine.onEncoding(trace, embedding);
       } catch {
         // Non-critical — schema encoding is best-effort
       }

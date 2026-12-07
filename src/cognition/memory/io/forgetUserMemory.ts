@@ -986,6 +986,22 @@ function holdsTag(tags: string, tag: string): boolean {
 }
 
 /**
+ * The text of each correction the ledger's copy keeps for `agentId` whose trace the store does not hold, read before a
+ * re-application takes the store's write barrier: those are the ones {@link refileKeptCorrections} may file again. A
+ * read that fails answers none, and a filing then embeds its own text.
+ */
+async function unfiledCorrectionTexts(memory: Memory, ledger: ForgottenLedger, agentId: string): Promise<string[]> {
+  try {
+    const kept = (await ledger.keptCorrections()).filter((row) => parseConversationScopeKey(row.scopeId)?.agentId === agentId);
+    if (kept.length === 0) return [];
+    const held = new Set((await memory.storedTracesAmong(kept.map((row) => row.traceId))).map((row) => row.id));
+    return kept.filter((row) => !held.has(row.traceId)).map((row) => row.text);
+  } catch {
+    return [];
+  }
+}
+
+/**
  * Files again each correction the ledger's copy keeps ({@link ForgottenLedger.keepCorrection}) that the store lacks,
  * as after a restore from a backup taken before the correction: under its id, key and time, tagged `correction`, as
  * a trace of the soul's own memory, and named for the next compile to read by id. Where the store holds the same
@@ -1218,12 +1234,16 @@ export async function reapplyTombstones(options: ReapplyTombstonesOptions): Prom
       }),
     );
   }
-  // What a correction or a single deletion recorded: its deleted traces, and the correction's text.
+  // What a correction or a single deletion recorded: its deleted traces, and the correction's text. A kept correction
+  // the store lacks is filed again below while the barrier is held exclusively: its vector is worked out first.
   const afterRelease: Array<() => Promise<void>> = [];
-  const { traces, corrections } = await ledger.exclusively(async () => ({
-    traces: await reapplyDeletedTraces(options, ledger, afterRelease),
-    corrections: await refileKeptCorrections(options, ledger),
-  }));
+  const unfiled = memory.embeds ? await unfiledCorrectionTexts(memory, ledger, agentId) : [];
+  const { traces, corrections } = await memory.withPreparedEmbeddings(unfiled, () =>
+    ledger.exclusively(async () => ({
+      traces: await reapplyDeletedTraces(options, ledger, afterRelease),
+      corrections: await refileKeptCorrections(options, ledger),
+    })),
+  );
   await runOnceReleased(ledger, afterRelease);
   try {
     // A rewrite of the vector index or a checkpoint of the log that a deletion could not finish runs again, though
