@@ -1917,8 +1917,14 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
     };
     const openSession = built.session.bind(built);
     const trackedSessions = new WeakSet<AgentSession>();
-    /** The sessions a deletion of their subject has emptied: a later re-application leaves them as they are. */
-    const emptiedSessions = new WeakSet<AgentSession>();
+    /**
+     * The sessions a deletion of their subject has emptied, by the subject's key and the session's id: a later
+     * re-application leaves them as they are. By id, since a runtime can hand out a new object for an open session each
+     * time it is asked for by its id, over the same history; by key, so an id closed and opened again for another
+     * subject counts as not emptied.
+     */
+    const emptiedSessions = new Set<string>();
+    const emptiedMark = (key: string, session: AgentSession): string => `${key}\u0000${session.id}`;
     /** The sessions this handle gave out and has not closed, by the key of the subject each one's memory is kept under. */
     const sessionsBySubject = new Map<string, Set<AgentSession>>();
     /**
@@ -2079,7 +2085,7 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
         try {
           const { evicted, running } = await soulMind.evictSessions([...open]);
           // A session still running a turn is emptied once that turn ends.
-          for (const session of open) emptiedSessions.add(session);
+          for (const session of open) emptiedSessions.add(emptiedMark(key, session));
           if (running === 0) return both({ reached: true, deleted: evicted });
           return both({
             reached: false,
@@ -2095,7 +2101,7 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
       let cleared = 0;
       for (const session of open) {
         session.clear();
-        emptiedSessions.add(session);
+        emptiedSessions.add(emptiedMark(key, session));
         cleared += 1;
       }
       return both({ reached: true, deleted: cleared });
@@ -2370,7 +2376,7 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
     const liveSubjects = (): SuppressionSubject[] => {
       const live: SuppressionSubject[] = [];
       for (const [key, held] of sessionsBySubject) {
-        if ([...held].every((session) => emptiedSessions.has(session))) continue;
+        if ([...held].every((session) => emptiedSessions.has(emptiedMark(key, session)))) continue;
         const subject = parseConversationScopeKey(key)?.subject;
         if (subject && subject.kind !== 'operator') live.push({ kind: subject.kind, id: subject.id });
       }
