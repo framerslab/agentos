@@ -83,12 +83,11 @@ describe('providerCatalog', () => {
     expect(findSpeechProviderCatalogEntry('deepgram-batch')!.defaultModel).toBe('nova-3');
   });
 
-  it('should keep the OpenAI TTS default on a model /v1/audio/speech accepts', () => {
-    // The speech endpoint's reference lists these models. OpenAI's named
-    // replacement for them, gpt-realtime-2.1-mini, runs only on the Realtime
-    // API, so a default pointing at it would fail every default synthesis.
-    const speechEndpointModels = ['tts-1', 'tts-1-hd', 'gpt-4o-mini-tts', 'gpt-4o-mini-tts-2025-12-15'];
-    expect(speechEndpointModels).toContain(findSpeechProviderCatalogEntry('openai-tts')!.defaultModel);
+  it('should name no OpenAI TTS default model', () => {
+    // Every model /v1/audio/speech takes shuts down on 2027-01-06, and OpenAI's
+    // named replacement, gpt-realtime-2.1-mini, runs only on the Realtime API,
+    // so the host names the model the speech endpoint is sent.
+    expect(findSpeechProviderCatalogEntry('openai-tts')!.defaultModel).toBeUndefined();
   });
 
   it('should list OpenAI Realtime transcription as a streaming STT provider keyed by OPENAI_API_KEY', () => {
