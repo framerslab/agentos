@@ -118,13 +118,18 @@ async function sipCall(playout: 'instant' | 'manual' = 'instant') {
       bargeinHandler: new HardCutBargeinHandler(),
     }
   );
-  /** Calls `then` each time the session listens again after speaking: after each prompt has played or was cut. */
-  const afterEachPrompt = (then: () => void): void => {
+  /**
+   * Calls `then` each time the session listens again after speaking, after each prompt has played or was cut, for the
+   * first `times` prompts.
+   */
+  const afterEachPrompt = (then: () => void, times: number): void => {
     let spoke = false;
+    let left = times;
     orchestrator.on('state_changed', ({ to }: { to: PipelineState }) => {
       if (to === 'speaking') spoke = true;
-      else if (to === 'listening' && spoke) {
+      else if (to === 'listening' && spoke && left > 0) {
         spoke = false;
+        left -= 1;
         setImmediate(then);
       }
     });
@@ -140,18 +145,21 @@ const samplesOf = (frames: readonly { samples: number }[]): number => frames.red
 describe('an IVR flow over a LiveKit SIP caller', () => {
   it('cuts the prompt still queued on the track when the caller presses 2, and routes choice:support', async () => {
     const call = await sipCall('manual');
-    // The caller presses 2 once the prompt's audio waits on the agent's track.
+    // The caller presses 2 once the prompt's audio waits on the agent's track; the support line that follows is played out.
     const pressed = vi
       .waitFor(() => expect(call.fake.pending.length).toBeGreaterThan(0), { timeout: 5_000 })
-      .then(() => call.fake.pressKey('2'));
+      .then(() => call.fake.pressKey('2'))
+      .then(() => vi.waitFor(() => expect(call.fake.pending.length).toBeGreaterThan(0), { timeout: 5_000 }))
+      .then(() => call.fake.playOut());
     try {
       const result = await runIvrFlow(call.session, menuFlow(), { orchestrator: call.orchestrator, onEvent: (event) => call.events.push(event) });
       await pressed;
       expect(result.path).toEqual(['welcome', 'support']);
       expect(call.exitOf('welcome')).toEqual({ exitReason: 'choice:support', tries: 1, input: 'dtmf', choiceId: 'support' });
-      // The prompt was cleared off the track unheard.
+      // The prompt was cleared off the track unheard: the caller heard the support line's 20 ms alone.
       expect(call.fake.clears).toBeGreaterThanOrEqual(1);
-      expect(call.fake.heard).toEqual([]);
+      expect(samplesOf(call.fake.heard)).toBe(960);
+      expect(call.spoken).toEqual([PROMPT, 'Connecting you to support.']);
       expect(call.sendText).not.toHaveBeenCalled();
     } finally {
       await call.orchestrator.stopSession();
@@ -164,7 +172,7 @@ describe('an IVR flow over a LiveKit SIP caller', () => {
       call.stt.emit('speech_start');
       call.stt.emit('transcript', { text: 'I need help.', confidence: 0.93, words: [], isFinal: true });
       call.stt.emit('speech_end');
-    });
+    }, 1);
     try {
       const result = await runIvrFlow(call.session, menuFlow(), { orchestrator: call.orchestrator, onEvent: (event) => call.events.push(event) });
       expect(result.path).toEqual(['welcome', 'support']);
@@ -179,7 +187,7 @@ describe('an IVR flow over a LiveKit SIP caller', () => {
 
   it('exits max-tries after two invalid prompts when the caller presses 9 three times', async () => {
     const call = await sipCall();
-    call.afterEachPrompt(() => call.fake.pressKey('9'));
+    call.afterEachPrompt(() => call.fake.pressKey('9'), 3);
     try {
       const result = await runIvrFlow(call.session, menuFlow(), { orchestrator: call.orchestrator, onEvent: (event) => call.events.push(event) });
       expect(result.path).toEqual(['welcome', 'operator']);
@@ -206,7 +214,7 @@ describe('an IVR flow over a LiveKit SIP caller', () => {
   it('exits hangup when the caller hangs up mid-gather, and leaves no key listener on the transport', async () => {
     const call = await sipCall();
     const keyListeners = call.transport.listenerCount('dtmf');
-    call.afterEachPrompt(() => call.fake.hangup());
+    call.afterEachPrompt(() => call.fake.hangup(), 1);
     try {
       const result = await runIvrFlow(call.session, menuFlow(), { orchestrator: call.orchestrator, onEvent: (event) => call.events.push(event) });
       expect(result.path).toEqual(['welcome', 'goodbye']);
