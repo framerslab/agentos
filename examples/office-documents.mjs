@@ -15,11 +15,15 @@
 //
 // With no file named, it writes an OpenDocument text and an EPUB book from Markdown with
 // officeparser's converter and reads them. Name files to read those instead:
-//   node examples/office-documents.mjs deck.pptx budget.xlsx notes.odt
+//   pnpm example office-documents deck.pptx budget.xlsx notes.odt
 //
-// Usage (no API key, no network; officeparser is an optional peer: npm install officeparser):
-//   pnpm install && pnpm run build
-//   node examples/office-documents.mjs
+// Run it from a clone, after `pnpm install` (officeparser, an optional peer of the package, is a
+// dev dependency of the repository; in your own project, install it with npm install officeparser):
+//   pnpm example office-documents
+// The script imports the package's build: `@framers/agentos/...` resolves to dist/ through the
+// package's exports map. `pnpm install` builds it, `pnpm example` builds it when it is missing,
+// and `pnpm run build` rebuilds it after a change under src/.
+// Needs: no API key and no network.
 
 import { readFile } from 'node:fs/promises';
 import { extname } from 'node:path';

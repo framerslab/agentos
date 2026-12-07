@@ -40,7 +40,11 @@ import { InMemoryCheckpointStore } from '../checkpoint/InMemoryCheckpointStore.j
 import { GraphCompiler } from '../compiler/GraphCompiler.js';
 import { GraphValidator } from '../compiler/Validator.js';
 import { GraphRuntime } from '../runtime/GraphRuntime.js';
-import { NodeExecutor } from '../runtime/NodeExecutor.js';
+import {
+  createDefaultNodeExecutor,
+  pickDefaultNodeExecutorOptions,
+  type DefaultNodeExecutorOptions,
+} from '../runtime/DefaultNodeExecutor.js';
 import type { WorkflowRuntimeDeps } from './WorkflowBuilder.js';
 import type { GraphEvent } from '../events/GraphEvent.js';
 
@@ -288,15 +292,19 @@ export class AgentGraph<TState extends GraphState = GraphState> {
      */
     validate?: boolean;
     /**
-     * Runtime-execution dependencies forwarded to the underlying
-     * `NodeExecutor`. Wire in `toolOrchestrator` for `tool` nodes,
-     * `loopController` + `providerCall` for `gmi` nodes, etc. Without these,
-     * the matching node types fail with `success: false`.
+     * Host executors forwarded to the underlying `NodeExecutor`; each one
+     * replaces the default executor's handling of its node type:
+     * `toolOrchestrator` for `tool` nodes, `guardrailEngine` for `guardrail`
+     * nodes, `loopController` + `providerCall` (or `gmiExecutor`) for `gmi`
+     * nodes, `extensionExecutor` for `extension` nodes, and so on. Without
+     * them, `gmi`, `tool` and `guardrail` nodes run on the default node
+     * executor (`createDefaultNodeExecutor()`) with the `tools`, `guardrails`
+     * and model options passed here.
      *
      * @see {@link WorkflowRuntimeDeps}
      */
     deps?: WorkflowRuntimeDeps;
-  }): CompiledAgentGraph<TState> {
+  } & DefaultNodeExecutorOptions): CompiledAgentGraph<TState> {
     // Step 1 — Compile builder state to IR.
     const ir = GraphCompiler.compile({
       name: 'agent-graph',
@@ -328,7 +336,7 @@ export class AgentGraph<TState extends GraphState = GraphState> {
 
     // Step 3 — Wrap in an executable CompiledAgentGraph.
     const store = options?.checkpointStore ?? new InMemoryCheckpointStore();
-    return new CompiledAgentGraph<TState>(ir, store, options?.deps);
+    return new CompiledAgentGraph<TState>(ir, store, options?.deps, pickDefaultNodeExecutorOptions(options));
   }
 }
 
@@ -356,15 +364,18 @@ export class CompiledAgentGraph<TState extends GraphState = GraphState> {
    * @param checkpointStore - Persistence backend for checkpoint snapshots.
    * @param deps            - Optional runtime executors forwarded to `NodeExecutor`.
    *                          See {@link WorkflowRuntimeDeps}.
+   * @param defaults        - Tools, guards and the model the default node executor
+   *                          runs `tool`, `guardrail` and `gmi` nodes with.
    */
   constructor(
     private readonly ir: CompiledExecutionGraph,
     checkpointStore: ICheckpointStore,
     deps: WorkflowRuntimeDeps = {},
+    defaults: DefaultNodeExecutorOptions = {},
   ) {
     this.runtime = new GraphRuntime({
       checkpointStore,
-      nodeExecutor: new NodeExecutor(deps),
+      nodeExecutor: createDefaultNodeExecutor(defaults, deps),
     });
   }
 

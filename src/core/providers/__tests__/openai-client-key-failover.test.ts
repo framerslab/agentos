@@ -39,7 +39,7 @@ interface Client {
 const clients: Client[] = [
   {
     name: 'speech TTS',
-    request: async (apiKey) => (await new OpenAITextToSpeechProvider({ apiKey }).synthesize('hello')).audioBuffer,
+    request: async (apiKey) => (await new OpenAITextToSpeechProvider({ apiKey, model: 'tts-1' }).synthesize('hello')).audioBuffer,
     response: () => new Response('synthetic audio'),
     output: AUDIO,
   },

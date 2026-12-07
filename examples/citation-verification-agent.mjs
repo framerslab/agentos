@@ -7,11 +7,17 @@
 // step required. The sources are fetched after the model answers and are
 // used only to score the answer; they are not added to the prompt.
 //
-// Usage:
-//   export OPENAI_API_KEY="sk-..."   # the model call is real; the embedder and retriever are mocks
-//   node examples/citation-verification-agent.mjs
+// Run it from a clone, after `pnpm install`:
+//   OPENAI_API_KEY="sk-..." pnpm example citation-verification-agent
+// For another provider, set AGENTOS_PROVIDER (anthropic, gemini, ...) and that provider's key.
+// The model call is real; the embedder and the retriever are stand-ins.
+// The script imports the package's build (../dist): `pnpm install` builds it, `pnpm example`
+// builds it when it is missing, and `pnpm run build` rebuilds it after a change under src/.
+// Needs: OPENAI_API_KEY, or the key of the provider AGENTOS_PROVIDER names. Without it the
+// script stops before its first call and prints the variable to set.
 
 import { agent, formatVerifiedResponse } from '../dist/index.js';
+import { requireProviderKey } from './lib/provider-key.mjs';
 
 // --- Mock embedder + retriever for the example ---
 function mockEmbed(texts) {
@@ -37,7 +43,7 @@ async function mockRetrieve(query) {
 
 // --- Build an agent with citation verification wired in ---
 const docsAgent = agent({
-  provider: process.env.AGENTOS_PROVIDER || 'openai',
+  provider: requireProviderKey(process.env.AGENTOS_PROVIDER || 'openai'),
   verifyCitations: {
     embedFn: mockEmbed,
     retrieve: mockRetrieve,

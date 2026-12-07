@@ -1,4 +1,12 @@
 #!/usr/bin/env node
+// Example: a workflow with a step, a branch, a parallel fan-out and a final step, run on a
+// stubbed node executor.
+//
+// Run it from a clone, after `pnpm install`:
+//   pnpm example workflow-dsl
+// The script imports the package's build (../dist): `pnpm install` builds it, `pnpm example`
+// builds it when it is missing, and `pnpm run build` rebuilds it after a change under src/.
+// Needs: no API key and no network.
 
 import { GraphRuntime, InMemoryCheckpointStore, workflow } from '../dist/index.js';
 import { z } from 'zod';

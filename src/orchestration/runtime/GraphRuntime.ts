@@ -29,6 +29,11 @@ import type { ICheckpointStore, Checkpoint } from '../checkpoint/ICheckpointStor
 import { StateManager, type ParallelBranchWrites } from './StateManager.js';
 import { NodeScheduler } from './NodeScheduler.js';
 import { NodeExecutor, type NodeExecutionResult } from './NodeExecutor.js';
+import {
+  createDefaultNodeExecutor,
+  pickDefaultNodeExecutorOptions,
+  type DefaultNodeExecutorOptions,
+} from './DefaultNodeExecutor.js';
 import { safeEvaluateExpression } from './safeExpressionEvaluator.js';
 
 // ---------------------------------------------------------------------------
@@ -38,14 +43,25 @@ import { safeEvaluateExpression } from './safeExpressionEvaluator.js';
 /**
  * Dependencies required to construct a `GraphRuntime`.
  *
+ * Without `nodeExecutor`, the runtime runs its nodes on the default node
+ * executor (`createDefaultNodeExecutor()`), built from this config's `tools`,
+ * `guardrails`, `provider`, `model`, `apiKey` and `baseUrl`: a `gmi` node calls
+ * a model through `generateText()`, a `tool` node runs the tool of its name from
+ * `tools`, and a `guardrail` node runs the guards of its ids from `guardrails`.
+ * A `nodeExecutor` the host passes runs every node instead, and those fields are
+ * not read.
+ *
  * @property checkpointStore - Persistence backend for checkpoint snapshots.
  * @property nodeExecutor    - Dispatcher that runs individual graph nodes.
  */
-export interface GraphRuntimeConfig {
+export interface GraphRuntimeConfig extends DefaultNodeExecutorOptions {
   /** Persistence backend for checkpoint snapshots. */
   checkpointStore: ICheckpointStore;
-  /** Dispatcher that executes individual `GraphNode` instances. */
-  nodeExecutor: NodeExecutor;
+  /**
+   * Dispatcher that executes individual `GraphNode` instances. Omitted: the
+   * default node executor, built from this config's default-executor fields.
+   */
+  nodeExecutor?: Pick<NodeExecutor, 'execute'>;
   /** Optional mission graph expansion hook applied between node executions. */
   expansionHandler?: GraphExpansionHandler;
   /** Optional periodic planner reevaluation cadence, in completed nodes. */
@@ -156,15 +172,25 @@ function getParallelBatchSizeBeforePlannerReevaluation(
  *
  * @example
  * ```ts
- * const runtime = new GraphRuntime({ checkpointStore, nodeExecutor });
+ * // Nodes run on the default executor: gmi nodes call the provider whose key is set.
+ * const runtime = new GraphRuntime({ checkpointStore, tools: { lookup_user } });
  * const result = await runtime.invoke(compiledGraph, { query: 'hello' });
+ *
+ * // A host executor runs every node instead.
+ * const hosted = new GraphRuntime({ checkpointStore, nodeExecutor });
  * ```
  */
 export class GraphRuntime {
+  /** The executor every node of every run goes through. */
+  private readonly nodeExecutor: Pick<NodeExecutor, 'execute'>;
+
   /**
    * @param config - Injected dependencies shared across all runs handled by this instance.
    */
-  constructor(private readonly config: GraphRuntimeConfig) {}
+  constructor(private readonly config: GraphRuntimeConfig) {
+    this.nodeExecutor = config.nodeExecutor
+      ?? createDefaultNodeExecutor(pickDefaultNodeExecutorOptions(config));
+  }
 
   // ---------------------------------------------------------------------------
   // Public API
@@ -326,7 +352,7 @@ export class GraphRuntime {
             events.push({ type: 'node_start', nodeId, state: { input: branchState.input, scratch: branchState.scratch } });
             const nodeStart = Date.now();
 
-            let result = await this.config.nodeExecutor.execute(node, branchState);
+            let result = await this.nodeExecutor.execute(node, branchState);
             let durationMs = Date.now() - nodeStart;
 
             // Retry logic (same as sequential path).
@@ -338,7 +364,7 @@ export class GraphRuntime {
                 await sleep(calculateBackoff(policy, attempt - 1));
                 events.push({ type: 'node_start', nodeId, state: { input: branchState.input, scratch: branchState.scratch } });
                 const retryStart = Date.now();
-                result = await this.config.nodeExecutor.execute(node, branchState);
+                result = await this.nodeExecutor.execute(node, branchState);
                 durationMs = Date.now() - retryStart;
                 if (result.success || result.interrupt) break;
               }
@@ -687,7 +713,7 @@ export class GraphRuntime {
         const nodeStart = Date.now();
 
         // ── Execute (with retry) ─────────────────────────────────────────────
-        let result = await this.config.nodeExecutor.execute(node, state);
+        let result = await this.nodeExecutor.execute(node, state);
         let durationMs = Date.now() - nodeStart;
 
         if (!result.success && !result.interrupt && node.retryPolicy) {
@@ -698,7 +724,7 @@ export class GraphRuntime {
             await sleep(calculateBackoff(policy, attempt - 1));
             yield { type: 'node_start', nodeId, state: { input: state.input, scratch: state.scratch } };
             const retryStart = Date.now();
-            result = await this.config.nodeExecutor.execute(node, state);
+            result = await this.nodeExecutor.execute(node, state);
             durationMs = Date.now() - retryStart;
             if (result.success || result.interrupt) break;
           }
@@ -1097,7 +1123,7 @@ export class GraphRuntime {
         yield { type: 'node_start', nodeId, state: { input: state.input, scratch: state.scratch } };
         const nodeStart = Date.now();
 
-        let result = await this.config.nodeExecutor.execute(node, state);
+        let result = await this.nodeExecutor.execute(node, state);
         let durationMs = Date.now() - nodeStart;
 
         if (!result.success && !result.interrupt && node.retryPolicy) {
@@ -1108,7 +1134,7 @@ export class GraphRuntime {
             await sleep(calculateBackoff(policy, attempt - 1));
             yield { type: 'node_start', nodeId, state: { input: state.input, scratch: state.scratch } };
             const retryStart = Date.now();
-            result = await this.config.nodeExecutor.execute(node, state);
+            result = await this.nodeExecutor.execute(node, state);
             durationMs = Date.now() - retryStart;
             if (result.success || result.interrupt) break;
           }

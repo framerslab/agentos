@@ -131,6 +131,12 @@ jobs:
       - name: Package exports point at built files
         run: pnpm run verify:exports
 
+      # Each example README.md links runs from a clone with `pnpm example <name>`, or is an
+      # integration sample the examples guide lists; with no provider key a script stops and
+      # names the variable. No model call and no network.
+      - name: The README's linked examples run from a clone
+        run: node --test scripts/examples-run-from-clone.test.mjs
+
       # The tags module as an application installs it: the packed candidate in an empty project, imported through
       # its subpath, @framers/agentos/cognition/library/tags, compiled against the installed declarations under
       # NodeNext and run with network access refused (scripts/fixtures/tags-consumer.ts).

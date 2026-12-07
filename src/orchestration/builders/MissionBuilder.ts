@@ -26,7 +26,11 @@ import type { ICheckpointStore } from '../checkpoint/ICheckpointStore.js';
 import { InMemoryCheckpointStore } from '../checkpoint/InMemoryCheckpointStore.js';
 import { MissionCompiler, type MissionConfig } from '../compiler/MissionCompiler.js';
 import { GraphRuntime } from '../runtime/GraphRuntime.js';
-import { NodeExecutor } from '../runtime/NodeExecutor.js';
+import {
+  createDefaultNodeExecutor,
+  pickDefaultNodeExecutorOptions,
+  type DefaultNodeExecutorOptions,
+} from '../runtime/DefaultNodeExecutor.js';
 import type { WorkflowRuntimeDeps } from './WorkflowBuilder.js';
 import type { GraphEvent } from '../events/GraphEvent.js';
 
@@ -310,12 +314,19 @@ export class MissionBuilder {
     /** Custom checkpoint store; defaults to `InMemoryCheckpointStore`. */
     checkpointStore?: ICheckpointStore;
     /**
-     * Runtime-execution dependencies forwarded to the underlying
-     * `NodeExecutor`. Without these, the matching node types fail with
-     * `success: false`. See {@link WorkflowRuntimeDeps}.
+     * Host executors forwarded to the underlying `NodeExecutor`; each one
+     * replaces the default executor's handling of its node type:
+     * `toolOrchestrator` for `tool` nodes, `guardrailEngine` for `guardrail`
+     * nodes, `loopController` + `providerCall` (or `gmiExecutor`) for `gmi`
+     * nodes, `extensionExecutor` for `extension` nodes, and so on. Without
+     * them, `gmi`, `tool` and `guardrail` nodes run on the default node
+     * executor (`createDefaultNodeExecutor()`) with the `tools`, `guardrails`
+     * and model options passed here.
+     *
+     * @see {@link WorkflowRuntimeDeps}
      */
     deps?: WorkflowRuntimeDeps;
-  }): CompiledMission {
+  } & DefaultNodeExecutorOptions): CompiledMission {
     if (!this._inputSchema) {
       throw new Error('mission() requires .input() — input schema is required');
     }
@@ -348,7 +359,7 @@ export class MissionBuilder {
     };
 
     const store = options?.checkpointStore ?? new InMemoryCheckpointStore();
-    return new CompiledMission(config, store, options?.deps);
+    return new CompiledMission(config, store, options?.deps, pickDefaultNodeExecutorOptions(options));
   }
 }
 
@@ -370,11 +381,14 @@ export class CompiledMission {
    * @param checkpointStore - Checkpoint persistence backend.
    * @param deps            - Optional runtime executors forwarded to `NodeExecutor`.
    *                          See {@link WorkflowRuntimeDeps}.
+   * @param defaults        - Tools, guards and the model the default node executor
+   *                          runs `tool`, `guardrail` and `gmi` nodes with.
    */
   constructor(
     private readonly config: MissionConfig,
     private readonly checkpointStore: ICheckpointStore,
     private readonly deps: WorkflowRuntimeDeps = {},
+    private readonly defaults: DefaultNodeExecutorOptions = {},
   ) {}
 
   // -------------------------------------------------------------------------
@@ -396,7 +410,7 @@ export class CompiledMission {
   private createRuntime(): GraphRuntime {
     return new GraphRuntime({
       checkpointStore: this.checkpointStore,
-      nodeExecutor: new NodeExecutor(this.deps),
+      nodeExecutor: createDefaultNodeExecutor(this.defaults, this.deps),
     });
   }
 
