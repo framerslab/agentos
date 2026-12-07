@@ -1346,6 +1346,26 @@ export class ForgottenLedger {
   }
 
   /**
+   * A digest of everything a replay of this ledger reads: every row of each side (tombstones, key, namespace and
+   * deleted-trace markers, the identity and the state mark) and every correction the copy keeps. While the digest is
+   * the one a replay of the store left, the store holds nothing more for a replay to delete or file again, so an export
+   * that finds it reads the store as it is. Reads only: on a PostgreSQL store inside a holder of its write barrier,
+   * the store's side is read in the holder's transaction.
+   *
+   * @internal
+   */
+  async replayInputs(): Promise<string> {
+    const byHash = (a: LedgerRow, b: LedgerRow): number => (a.hash < b.hash ? -1 : a.hash > b.hash ? 1 : 0);
+    const sides: string[][][] = [];
+    for (const adapter of this.copy ? [this.primary, this.copy] : [this.primary]) {
+      const rows = await adapter.all<LedgerRow>('SELECT hash, namespace, forgotten_at FROM agentos_learning_forgotten');
+      sides.push(rows.sort(byHash).map((row) => [row.hash, row.namespace, String(row.forgotten_at)]));
+    }
+    const kept = (await this.keptCorrections()).map((row) => [row.traceId, row.scopeId, row.text, String(row.createdAt)]);
+    return sha256Hex(JSON.stringify({ sides, kept }));
+  }
+
+  /**
    * How many tombstones of either ledger, markers aside, are none of this subject's forms.
    *
    * @throws {TypeError} For a subject with another kind or no id.

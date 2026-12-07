@@ -70,7 +70,15 @@ import {
   type AgentExportConfig,
   type ExportAgentConfigOptions,
 } from './agentExportCore.js';
-import { applyMemoryProvider, sentTurnText, type MemoryProviderHookOptions, type MemoryProviderRecallOptions, type MemoryTurn } from './runtime/memoryProviderHooks.js';
+import {
+  applyMemoryProvider,
+  MEMORY_TURN_CHECK,
+  sentTurnText,
+  type MemoryProviderHookOptions,
+  type MemoryProviderRecallOptions,
+  type MemoryTurn,
+  type TurnCheckedMemoryProvider,
+} from './runtime/memoryProviderHooks.js';
 import { memoryHookContextOf, namedSessionUser, sessionTurnTimeOf } from './runtime/memorySubject.js';
 import { resolveRecallOptions } from './runtime/recallOptions.js';
 import { recallLog } from '../cognition/memory/retrieval/recall/log.js';
@@ -1616,6 +1624,29 @@ export function agent(opts: AgentOptions): Agent {
         userText,
         context: memoryHookContextOf({ sessionId, namedUser: handleUser, agentId, call: 'session', at }),
       });
+      /** The memory provider's check of a session turn ({@link MEMORY_TURN_CHECK}), when it has one. */
+      const sessionTurnCheck = (opts.memoryProvider as TurnCheckedMemoryProvider | undefined)?.[MEMORY_TURN_CHECK];
+      /**
+       * Runs the provider's turn check, if any, and answers whether it emptied the session. A check that rejects leaves
+       * the session as it is; the turn's stop (`signal`) ends the wait, and the turn with it.
+       */
+      const checkSessionTurn = async (context: MemoryHookContext, signal?: AbortSignal): Promise<'drop' | 'keep'> => {
+        if (!sessionTurnCheck) return 'keep';
+        signal?.throwIfAborted();
+        // The handle the turn runs on: the check acts on that handle's opening of the session.
+        const answer = sessionTurnCheck(context, session).catch(() => 'keep' as const);
+        if (!signal) return answer;
+        let onAbort: () => void = () => undefined;
+        const stopped = new Promise<never>((_, reject) => {
+          onAbort = () => reject(signal.reason ?? new Error('aborted'));
+          signal.addEventListener('abort', onAbort, { once: true });
+        });
+        try {
+          return await Promise.race([answer, stopped]);
+        } finally {
+          signal.removeEventListener('abort', onAbort);
+        }
+      };
 
       const session = {
         id: sessionId,
@@ -1636,10 +1667,16 @@ export function agent(opts: AgentOptions): Agent {
           const textForMemory = typeof input === 'string' ? input : extractTextFromContent(input);
           // Who the turn serves, for its memory hooks and its tools.
           const turn = turnOf(textForMemory, at);
-          const userMessage: Message = { role: 'user', content: input };
+          // The memory provider's check of the session's person, before the history is read: it empties the session of
+          // a person forgotten in another process, so no model call of the turn carries what they said before.
           // History epoch at entry: a reseed() during this send makes the
           // append below a stale no-op (the caller still gets its result).
-          const epochAtStart = historyBuffer?.epoch();
+          // The epoch after the turn check is taken only when the check itself
+          // emptied the session.
+          const epochAtEntry = historyBuffer?.epoch();
+          const emptiedByCheck = sessionTurnCheck ? (await checkSessionTurn(turn.context, sendOpts?.abortSignal)) === 'drop' : false;
+          const userMessage: Message = { role: 'user', content: input };
+          const epochAtStart = emptiedByCheck ? historyBuffer?.epoch() : epochAtEntry;
           const priorHistory = historyBuffer
             ? (historyBuffer.messages() as unknown as Message[])
             : [];
@@ -1824,11 +1861,30 @@ export function agent(opts: AgentOptions): Agent {
           const userMessage: Message = { role: 'user', content: input };
 
           const turn = turnOf(textForMemory, at);
+          // The history epoch the stream's exchange is appended under: a reseed(), clear() or close() while the stream
+          // runs makes the append a stale no-op. A turn check that empties the session moves it to the epoch after
+          // that clear, as send() does, unless the history was reseeded, cleared or closed since the stream began.
+          let epochAtStreamStart = historyBuffer?.epoch();
+          // With a memory provider that checks each turn, the history is read in the stream's own run, once the check
+          // has run (`__historyAtStart`): before planning, a prompt-mode tool round or any model call.
+          const checksTurn = sessionTurnCheck !== undefined;
           const streamBase: Partial<GenerateTextOptions> = {
             ...baseOpts,
-            messages: historyBuffer
+            messages: historyBuffer && !checksTurn
               ? [...(historyBuffer.messages() as unknown as Message[]), userMessage]
               : [userMessage],
+            ...(checksTurn
+              ? {
+                  __historyAtStart: async () => {
+                    const epochBeforeCheck = historyBuffer?.epoch();
+                    const emptiedByCheck = (await checkSessionTurn(turn.context, streamOpts?.abortSignal)) === 'drop';
+                    if (emptiedByCheck && historyBuffer && epochBeforeCheck === epochAtStreamStart) {
+                      epochAtStreamStart = historyBuffer.epoch();
+                    }
+                    return historyBuffer ? (historyBuffer.messages() as unknown as Message[]) : [];
+                  },
+                }
+              : {}),
             usageLedger: mergeUsageLedgerOptions(baseOpts.usageLedger, {
               sessionId,
               source: 'agent.session.stream',
@@ -1875,7 +1931,6 @@ export function agent(opts: AgentOptions): Agent {
             // Streaming has no lossless delta yet (v1 limitation, documented):
             // append the minimal user/assistant text pair, epoch-guarded so a
             // reseed during the stream discards the stale append.
-            const epochAtStreamStart = historyBuffer.epoch();
             const recorded = Promise.all([result.text, result.finishReason, result.guardReport]).then(([replyText, finishReason, report]) => {
               // A stream that ended in an error (a refusal, a dropped
               // connection) is left out, as send() leaves out a call that

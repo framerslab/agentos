@@ -393,6 +393,181 @@ describe.each(RUNTIMES)('with %s', (_name, runtime) => {
       expect(await kept.applyTombstones!()).toEqual([]);
     });
 
+    for (const how of ['send', 'stream'] as const) {
+      it(`empties a handle's open session of a person another handle forgot before that session's next model call (${how}), with no applyTombstones`, async () => {
+        const { a: kept, s } = await open({ compile: false });
+        await turn(kept, 'alice-session', alice.id, 'My canary is HERON-TURN-5.');
+        const { a: other } = await open({ compile: false });
+        await other.forgetUser!(alice.id);
+
+        // Her next turn on the handle that did not make the deletion sends nothing she said before it.
+        const seen = s.seen.length;
+        const session = kept.session('alice-session', { userId: alice.id });
+        if (how === 'send') {
+          await session.send('Anything else?');
+        } else {
+          const streamed = session.stream('Anything else?');
+          const reader = streamed.textStream[Symbol.asyncIterator]();
+          while (!(await reader.next()).done) {
+            // Read to its end.
+          }
+          await streamed.text;
+        }
+        expect(s.seen.length).toBeGreaterThan(seen);
+        for (const call of s.seen.slice(seen)) expect(JSON.stringify(call.messages)).not.toContain('HERON-TURN-5');
+        // Nothing of hers is filed, and the session counts as emptied: a re-application deletes nobody again.
+        expect(saidOf(keyOf(alice))).toEqual([]);
+        expect(await kept.applyTombstones!()).toEqual([]);
+        // Her turns after that keep the session's history from then on, the turn the check emptied it for included.
+        const next = s.seen.length;
+        await session.send('Still there?');
+        expect(s.seen.length).toBeGreaterThan(next);
+        for (const call of s.seen.slice(next)) expect(JSON.stringify(call.messages)).not.toContain('HERON-TURN-5');
+        expect(s.seen.slice(next).some((call) => JSON.stringify(call.messages).includes('Anything else?'))).toBe(true);
+      });
+    }
+
+    it('checks a session opened again under its id after close, whatever history the host gives it', async () => {
+      const { a: kept, s } = await open({ compile: false });
+      const first = kept.session('alice-session', { userId: alice.id });
+      await turn(kept, 'alice-session', alice.id, 'My canary is HERON-REOPEN-7.');
+      const saved = first.messages();
+      const { a: other } = await open({ compile: false });
+      await other.forgetUser!(alice.id);
+      // Her next turn empties the session, which then counts as emptied.
+      await first.send('Anything else?');
+      await first.close();
+
+      // The host opens the id again and restores what it saved before the deletion: the new opening is checked at its
+      // first turn, and sends none of it.
+      const again = kept.session('alice-session', { userId: alice.id });
+      again.reseed(saved);
+      const seen = s.seen.length;
+      await again.send('Still there?');
+      expect(s.seen.length).toBeGreaterThan(seen);
+      for (const call of s.seen.slice(seen)) expect(JSON.stringify(call.messages)).not.toContain('HERON-REOPEN-7');
+    });
+
+    // The GMI runtime waits for a session's running turn before it empties the session.
+    if (!('runtime' in runtime)) {
+      it('checks a session opened again under its id after a close that came while a deletion waited for its turn', async () => {
+        let release!: () => void;
+        const gate = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        const { a, s } = await open({ compile: false }, [reply.text('A heron, lovely.'), reply.hold([], gate, reply.text('Noted, still.'))]);
+        await turn(a, 'alice-session', alice.id, 'My canary is HERON-CLOSED-8.');
+        const first = a.session('alice-session', { userId: alice.id });
+        const saved = first.messages();
+        // A turn of hers waits for the model while the same handle deletes her: the deletion empties the session's
+        // messages at once, and waits for the turn before its GMI forgets her.
+        const calls = s.seen.length;
+        const running = first.send('And another thing.').catch(() => undefined);
+        await vi.waitFor(() => expect(s.seen).toHaveLength(calls + 1));
+        const forgetting = a.forgetUser!(alice.id);
+        await vi.waitFor(() => expect(first.messages()).toEqual([]), { timeout: 4_000 });
+        // The host closes the session meanwhile: the close stops the turn, and the deletion's emptying ends after it.
+        const closing = first.close();
+        release();
+        await running;
+        await closing;
+        await forgetting;
+
+        // The host opens the id again and restores what it saved before the deletion: the new opening is checked at
+        // its first turn, and sends none of it.
+        const again = a.session('alice-session', { userId: alice.id });
+        again.reseed(saved);
+        const seen = s.seen.length;
+        await again.send('Still there?');
+        expect(s.seen.length).toBeGreaterThan(seen);
+        for (const call of s.seen.slice(seen)) expect(JSON.stringify(call.messages)).not.toContain('HERON-CLOSED-8');
+      });
+    }
+
+    it('checks a session opened again with no user after an older handle of its id outlived the close', async () => {
+      const { a: kept, s } = await open({ compile: false });
+      const first = kept.session('visitor-9', { userId: alice.id });
+      // A second handle of the same opening, which the host never closes.
+      const older = kept.session('visitor-9', { userId: alice.id });
+      await first.send('My canary is HERON-STALE-6.');
+      const saved = first.messages();
+      await first.close();
+      // The host opens the id again with no user, gives it what it saved, and another handle forgets the session.
+      const again = kept.session('visitor-9');
+      again.reseed(saved);
+      const { a: other } = await open({ compile: false });
+      await other.forgetUser!('bob', { linkedSessions: ['visitor-9'] });
+
+      const seen = s.seen.length;
+      await again.send('Still there?');
+      expect(s.seen.length).toBeGreaterThan(seen);
+      for (const call of s.seen.slice(seen)) expect(JSON.stringify(call.messages)).not.toContain('HERON-STALE-6');
+      expect(older.id).toBe('visitor-9');
+    });
+
+    // The legacy runtime hands out a handle of its own for each session(id) call over one opening's history.
+    if ('runtime' in runtime) {
+      it("empties a surviving handle's history of a closed opening at its turn, once its person is forgotten", async () => {
+        const { a: kept, s } = await open({ compile: false });
+        const first = kept.session('shared-1', { userId: alice.id });
+        const surviving = kept.session('shared-1', { userId: alice.id });
+        await first.send('Hello.');
+        await first.close();
+        // The surviving handle goes on over the closed opening's history after the close.
+        await surviving.send('My canary is HERON-AFTER-7.');
+        const { a: other } = await open({ compile: false });
+        await other.forgetUser!(alice.id);
+
+        const seen = s.seen.length;
+        await surviving.send('Anything else?');
+        expect(s.seen.length).toBeGreaterThan(seen);
+        for (const call of s.seen.slice(seen)) expect(JSON.stringify(call.messages)).not.toContain('HERON-AFTER-7');
+        // Emptied once: its next turn keeps the turn that found the deletion.
+        const next = s.seen.length;
+        await surviving.send('Still there?');
+        expect(s.seen.slice(next).some((call) => JSON.stringify(call.messages).includes('Anything else?'))).toBe(true);
+      });
+
+      it("leaves a newer opening of a session id as it is when a surviving handle of a closed opening finds its person forgotten", async () => {
+        const { a: kept, s } = await open({ compile: false });
+        const first = kept.session('shared-2', { userId: alice.id });
+        const surviving = kept.session('shared-2', { userId: alice.id });
+        await first.send('My canary is HERON-OLD-2.');
+        await first.close();
+        // The id is opened again for another person, with history of his own.
+        const his = kept.session('shared-2', { userId: bob.id });
+        await his.send('My canary is WREN-NEW-3.');
+        const { a: other } = await open({ compile: false });
+        await other.forgetUser!(alice.id);
+
+        // Her surviving handle's turn finds her forgotten: his opening keeps its history.
+        await surviving.send('Anything else?');
+        const seen = s.seen.length;
+        await his.send('Still there?');
+        expect(s.seen.slice(seen).some((call) => JSON.stringify(call.messages).includes('WREN-NEW-3'))).toBe(true);
+      });
+    }
+
+    it("keeps a session's history, and files nothing of its turn, when the ledger holds a tombstone key the handle was not given", async () => {
+      const { a: stale, s } = await open({ compile: false });
+      await turn(stale, 'bob-session', bob.id, 'My canary is KITE-KEPT-3.');
+      const filed = saidOf(keyOf(bob));
+      const { a: rotated } = await open({
+        compile: false,
+        tombstoneKey: { current: 'k-new', previous: [SUITE_KEY] },
+      });
+      await rotated.forgetUser!(alice.id);
+
+      // The stale handle cannot tell whom the new key's tombstones cover: Bob's session is not cleared, and nothing of
+      // the turn is filed.
+      const seen = s.seen.length;
+      await stale.session('bob-session', { userId: bob.id }).send('What was my canary?');
+      expect(s.seen.length).toBeGreaterThan(seen);
+      expect(s.seen.slice(seen).some((call) => JSON.stringify(call.messages).includes('KITE-KEPT-3'))).toBe(true);
+      expect(saidOf(keyOf(bob))).toEqual(filed);
+      expect(lines('memory.write_refused')).toContainEqual(expect.objectContaining({ reason: 'forgotten' }));
+    });
+
     it("leaves a session a deletion emptied as it is at the next applyTombstones, and empties the person's session opened after it", async () => {
       const { a: kept, s } = await open({ compile: false });
       await turn(kept, 'alice-first', alice.id, 'My canary is HERON-FIRST-9.');
@@ -402,9 +577,10 @@ describe.each(RUNTIMES)('with %s', (_name, runtime) => {
       const first = await kept.applyTombstones!();
       expect(first).toHaveLength(1);
       expect(first[0].parts[3]).toEqual({ part: 'sessions', reached: true, deleted: 1 });
-      // She goes on in that session after the deletion, and opens a second one.
+      // She goes on in that session after the deletion, and a second session of hers is opened and has no turn yet
+      // (a turn would find her forgotten and empty it at once).
       await kept.session('alice-first', { userId: alice.id }).send('Now it is KESTREL-AFTER-2.');
-      await kept.session('alice-second', { userId: alice.id }).send('Here it is OSPREY-SECOND-3.');
+      kept.session('alice-second', { userId: alice.id });
 
       // The second session makes her live again: the re-application empties it, and it alone.
       const again = await kept.applyTombstones!();
@@ -415,10 +591,6 @@ describe.each(RUNTIMES)('with %s', (_name, runtime) => {
       const firstSent = JSON.stringify(s.seen.slice(seen).map((call) => call.messages));
       expect(firstSent).toContain('KESTREL-AFTER-2');
       expect(firstSent).not.toContain('HERON-FIRST-9');
-      const next = s.seen.length;
-      await kept.session('alice-second', { userId: alice.id }).send('And here?');
-      expect(s.seen.length).toBeGreaterThan(next);
-      expect(JSON.stringify(s.seen.slice(next).map((call) => call.messages))).not.toContain('OSPREY-SECOND-3');
     });
 
     // The GMI runtime (no runtime set) empties a session through its GMI.
@@ -432,10 +604,8 @@ describe.each(RUNTIMES)('with %s', (_name, runtime) => {
         const report = await a.forgetUser!(alice.id);
         failing.mockRestore();
         expect(report.parts[3]).toMatchObject({ part: 'sessions', reached: false });
-        // She takes a turn in each after the deletion.
-        await a.session('alice-one', { userId: alice.id }).send('After the deletion, one.');
-        await a.session('alice-two', { userId: alice.id }).send('After the deletion, two.');
-        // The re-application empties the session the deletion could not, and leaves the one it emptied.
+        // With no turn meanwhile (a turn would empty its own session first), the re-application empties the session
+        // the deletion could not, and leaves the one it emptied.
         const again = await a.applyTombstones!();
         expect(again).toHaveLength(1);
         expect(again[0].parts[3]).toEqual({ part: 'sessions', reached: true, deleted: 1 });

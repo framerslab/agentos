@@ -123,7 +123,13 @@ import type {
 } from '../cognition/learning/types.js';
 import type { ICognitiveMemoryManager } from '../cognition/memory/CognitiveMemoryManager.js';
 import { sharedForgottenLedgerOf } from '../cognition/memory/suppression/learnerTombstones.js';
-import { registerSessionEvictor, registerSessionTraceDropper, sharedSoulStoreOf, type SessionEviction } from './runtime/soulStore.js';
+import {
+  registerSessionEvictor,
+  registerSessionTraceDropper,
+  sessionTurnCheckOf,
+  sharedSoulStoreOf,
+  type SessionEviction,
+} from './runtime/soulStore.js';
 import { memoryLog } from '../cognition/memory/log.js';
 import { errorFields } from '../core/logging/events.js';
 import { settlesWithin } from '../cognition/substrate/shutdownBound.js';
@@ -1642,6 +1648,36 @@ export function gmi(opts: GmiOptions): GmiHandle {
         return { ...ownBuilt, memoryScope };
       };
 
+      /**
+       * A souled agent's check of the session's person, run by the turn once it holds the session's lock and before it
+       * reads the session's messages (`registerSessionTurnCheck`). On a drop (the person was forgotten in another
+       * process, and this session still holds what it held before), the session's messages go and the session's GMI
+       * forgets the person before the turn starts; the session counts as emptied once it has. A check that answers after
+       * the turn was stopped changes nothing. A forgetting that fails ends the turn, leaves the session unmarked, and has
+       * the GMI the next turn takes forget first (`forgetOwed`).
+       */
+      const beforeTurn = async (signal?: AbortSignal): Promise<void> => {
+        const check = sessionTurnCheckOf(session);
+        if (!check) return;
+        const answer = await untilStopped(check(), signal);
+        if (!answer.drop) {
+          answer.settle();
+          return;
+        }
+        if (history && history.messages().length > 0) history.reseed([]);
+        const built = await own.peek()?.catch(() => undefined);
+        if (built) {
+          built.prepare({ prompt: undefined, memoryContext: undefined });
+          try {
+            await built.gmi.forgetPerson?.();
+          } catch (error) {
+            forgetOwed = true;
+            throw error;
+          }
+        }
+        answer.emptied();
+      };
+
       /** Brings the session GMI's own history in line with the store once the running turn ends, so a cleared fact never reaches its sentiment tracker or metaprompts. */
       const syncGmiHistory = (): void => {
         void lock
@@ -1694,6 +1730,7 @@ export function gmi(opts: GmiOptions): GmiHandle {
           // Who the turn's memory hooks are told it serves.
           memoryHook,
           gmiFor: gmiFor(closing !== undefined),
+          beforeTurn,
           onUsage: (u) => {
             accumulateUsage(tally, u);
             accumulateUsage(agentTally, u);

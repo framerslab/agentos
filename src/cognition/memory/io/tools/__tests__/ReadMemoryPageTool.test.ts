@@ -31,6 +31,17 @@ describe('ReadMemoryPageTool', () => {
     const res = await tool.execute({ id: 'entities/nobody' }, {} as any);
     expect(res.success).toBe(false);
     expect(res.error).toContain('No memory page');
+    // A reader that guessed an id is told how to find the real ones, so its next call can recover.
+    expect(res.error).toContain('{ "list": true }');
+  });
+
+  it('gives no example page id a model could copy as if it were stored', () => {
+    // Measured: a small reader called read_memory_page with the description's own example id on an empty store,
+    // got "not found", and answered from a continuation with no memory in it.
+    const tool = new ReadMemoryPageTool(portOf(async () => null));
+    const texts = [tool.description, String((tool.inputSchema.properties as Record<string, { description?: string }>).id?.description ?? '')];
+    for (const text of texts) expect(text).not.toMatch(/e\.g\.|concepts\/|entities\//);
+    expect(tool.description).toContain('{ "list": true }');
   });
 
   it('refuses an id without the wiki id form and never asks the port for it', async () => {
