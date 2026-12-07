@@ -56,6 +56,11 @@ export interface WikiAttachableMemory extends UserWikiPagesPort {
   storedTracesAmong?(traceIds: readonly string[]): Promise<ReadonlyArray<{ id: string }>>;
   /** Names traces for a scope's next compile to read whatever their time (`Memory.addRebuildSources`). @internal */
   addRebuildSources?(scopeId: string, traceIds: readonly string[]): Promise<void>;
+  /**
+   * Deletes a page while it lists a trace the store no longer holds, read in the scope's and the page's turns
+   * (`Memory.deletePageListingGoneTraces`): a page a later compile wrote is kept. @internal
+   */
+  deletePageListingGoneTraces?(scopeId: string, pageId: string): Promise<boolean>;
 }
 
 export interface AttachMemoryWikiOptions {
@@ -331,6 +336,17 @@ function compileGuardsOf(
   /** The pages a compile wrote for a subject forgotten while it ran, by scope: deleted once the scope's compile is done. */
   const takenBack = new Map<string, Set<string>>();
   /**
+   * The pages a compile did not write, or took back, because one of the traces they list was deleted, by scope: once the
+   * scope's compile is done, the page of each id goes while it still lists a trace the store no longer holds.
+   */
+  const stalePages = new Map<string, Set<string>>();
+  /** Adds `id` to the set of `scopeId` in `pages`. */
+  const note = (pages: Map<string, Set<string>>, scopeId: string, id: string): void => {
+    const ids = pages.get(scopeId) ?? new Set<string>();
+    ids.add(id);
+    pages.set(scopeId, ids);
+  };
+  /**
    * The traces left of the pages a compile did not write because one of their traces was deleted, by scope: named for
    * the scope's next compile once this one is done, after the compile has cleared the rebuild requests it read.
    */
@@ -348,31 +364,50 @@ function compileGuardsOf(
           ids.add(page.id);
           takenBack.set(scopeId, ids);
         };
+        const listed = [...new Set(page.sources)];
+        /** The traces among those the page lists that the store holds, live or marked deleted. */
+        const storedOf = async (): Promise<Set<string>> =>
+          new Set((await opts.memory.storedTracesAmong!(listed)).map((row) => row.id));
+        /**
+         * The page lists a trace the store no longer holds: the page of that id goes once the compile is done, and the
+         * traces it lists that are left are named for the scope's next compile, which builds the page again from them.
+         * Both are recorded before the rebuild request is written, so a request that fails still takes the page back;
+         * the traces are named again once the compile is done.
+         */
+        const sourcesGone = async (stored: Set<string>): Promise<void> => {
+          const left = listed.filter((id) => stored.has(id));
+          // Named again once the compile is done: a compile that read them as rebuild requests clears its requests
+          // when it ends, though this page was not written.
+          const again = rebuildAfter.get(scopeId) ?? new Set<string>();
+          for (const id of left) again.add(id);
+          rebuildAfter.set(scopeId, again);
+          note(stalePages, scopeId, page.id);
+          memoryLog.warn('memory.compile_skipped', { reason: 'sources_gone' });
+          try {
+            await opts.memory.addRebuildSources!(scopeId, left);
+          } catch (error) {
+            memoryLog.warn('memory.rebuild_sources_unwritten', errorFields(error));
+          }
+        };
         /**
          * Writes the page while every trace it lists is still stored, read inside the write's own check: on a
-         * PostgreSQL store under the write barrier, where no deletion lands between the read and the write. A page
-         * that lists a trace deleted since the compile read it is not written, and the page the scope holds of that id
-         * goes once the compile is done: the traces it lists that are left are named for the scope's next compile,
-         * which builds the page again from them. A trace marked deleted but still stored counts as stored.
+         * PostgreSQL store under the write barrier, where no deletion lands between the read and the write. On a store
+         * without the barrier the traces are read again once the page is written, and a page that lists a trace
+         * deleted meanwhile is taken back. A trace marked deleted but still stored counts as stored. The check runs
+         * on a memory that reads its stored traces and keeps rebuild requests (`storedTracesAmong`, `addRebuildSources`),
+         * as `Memory` does.
          */
         const whileSourcesStored = async (): Promise<void> => {
-          const listed = [...new Set(page.sources)];
-          if (listed.length > 0 && opts.memory.storedTracesAmong && opts.memory.addRebuildSources) {
-            const stored = new Set((await opts.memory.storedTracesAmong(listed)).map((row) => row.id));
-            if (listed.some((id) => !stored.has(id))) {
-              const left = listed.filter((id) => stored.has(id));
-              await opts.memory.addRebuildSources(scopeId, left);
-              // Named again once the compile is done: a compile that read them as rebuild requests clears its requests
-              // when it ends, though this page was not written.
-              const again = rebuildAfter.get(scopeId) ?? new Set<string>();
-              for (const id of left) again.add(id);
-              rebuildAfter.set(scopeId, again);
-              await takeBack();
-              memoryLog.warn('memory.compile_skipped', { reason: 'sources_gone' });
-              return;
-            }
+          const checks = listed.length > 0 && opts.memory.storedTracesAmong !== undefined && opts.memory.addRebuildSources !== undefined;
+          if (checks) {
+            const stored = await storedOf();
+            if (listed.some((id) => !stored.has(id))) return sourcesGone(stored);
           }
           await inner.writePage(page);
+          if (checks && opts.ledger?.barrierStore === undefined) {
+            const stored = await storedOf();
+            if (listed.some((id) => !stored.has(id))) await sourcesGone(stored);
+          }
         };
         const guarded = () =>
           guardedWrite({ isForgotten, ...(opts.ledger ? { ledger: opts.ledger } : {}) }, subject, whileSourcesStored, takeBack);
@@ -398,16 +433,8 @@ function compileGuardsOf(
       try {
         return await work();
       } finally {
-        const ids = takenBack.get(scopeId);
-        takenBack.delete(scopeId);
-        for (const id of ids ?? []) {
-          try {
-            await storeFor(scopeId).deletePage(id);
-          } catch {
-            // The page stays until the subject's deletion, or the next re-application of the tombstones, removes it;
-            // its subject is forgotten, so no read serves it meanwhile.
-          }
-        }
+        // The traces left of a page that was not written are named first: a stop between the two steps leaves them
+        // named for the next compile, never a page gone with nothing to build it again from.
         const again = rebuildAfter.get(scopeId);
         rebuildAfter.delete(scopeId);
         if (again !== undefined && again.size > 0 && opts.memory.addRebuildSources) {
@@ -415,6 +442,24 @@ function compileGuardsOf(
             await opts.memory.addRebuildSources(scopeId, [...again]);
           } catch (error) {
             memoryLog.warn('memory.rebuild_sources_unwritten', errorFields(error));
+          }
+        }
+        // A page whose subject was forgotten goes as it is. A page left by a deleted trace goes while it still lists a
+        // trace the store no longer holds: one another compile of the scope wrote meanwhile from traces the store holds
+        // is kept. A delete that fails is tried again once the scope's next compile is done, and says so in one
+        // `memory.erasure_unfinished` line; the subject's deletion and the next re-application of the tombstones also
+        // find a page that lists a recorded trace.
+        for (const [pages, conditional] of [[takenBack, false], [stalePages, true]] as const) {
+          const ids = pages.get(scopeId);
+          pages.delete(scopeId);
+          for (const id of ids ?? []) {
+            try {
+              if (conditional && opts.memory.deletePageListingGoneTraces) await opts.memory.deletePageListingGoneTraces(scopeId, id);
+              else await storeFor(scopeId).deletePage(id);
+            } catch (error) {
+              note(pages, scopeId, id);
+              memoryLog.warn('memory.erasure_unfinished', errorFields(error));
+            }
           }
         }
       }

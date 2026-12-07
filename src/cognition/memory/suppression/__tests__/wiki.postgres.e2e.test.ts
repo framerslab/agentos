@@ -29,7 +29,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createPostgresAdapter, type StorageAdapter } from '@framers/sql-storage-adapter';
 import { Memory } from '../../io/facade/Memory.js';
 import { attachMemoryWiki } from '../../io/attachMemoryWiki.js';
@@ -1062,7 +1062,8 @@ describe.skipIf(!RUNS)('per-user wiki memory on PostgreSQL', () => {
     expect((await memory.readPageRow(key, 'entities/canary'))?.content).toContain('second body');
   });
 
-  it(gateTitle('B6', 'a compiled page that lists a trace deleted since the compile read it is not written, and the page of that id goes once the compile is done', 'postgres'), async () => {
+  /** A store with a ledger on a pool of one connection, its wiki attached as a souled agent's is, and the wiki's hooks. */
+  async function compiledStore() {
     const adapter = await postgres(newSchema(), 1);
     const memory = await storeOn(adapter, await sqliteCopy());
     await attachMemoryWiki({
@@ -1087,27 +1088,57 @@ describe.skipIf(!RUNS)('per-user wiki memory on PostgreSQL', () => {
     const gone = await memory.remember('FINCH-10', { type: 'episodic', scope: 'conversation', scopeId: key });
     const page = (body: string, sources: string[]): WikiPage => ({ id: 'entities/birds', type: 'entity', summary: '', updated: '', sources, body, links: [] });
     // Every trace it lists is stored: the page is written.
-    await within(wiki.runScope(key, () => wiki.storeFor(key).writePage(page('PAGE-BIRDS-1', [live.id]))), 'the first compile');
+    await within(wiki.runScope(key, () => wiki.storeFor(key).writePage(page('PAGE-BIRDS-1', [live.id, gone.id]))), 'the first compile');
     expect((await memory.readPageRow(key, 'entities/birds'))?.content).toContain('PAGE-BIRDS-1');
-    // A compile that read both traces writes its page after one of them was deleted: the page is not written, the page
-    // of that id goes once the compile is done, and the trace that is left is named for the next compile, after the
-    // compile has cleared the requests it read.
     await memory.deleteTraces([gone.id]);
+    const rebuildSources = async (): Promise<unknown> => {
+      const [row] = await adapter.all<{ rebuild_sources: string | null }>(
+        'SELECT rebuild_sources FROM memory_scopes WHERE brain_id = ? AND scope_id = ?',
+        [AGENT, key],
+      );
+      return JSON.parse(row?.rebuild_sources ?? 'null');
+    };
+    /** Clears the scope's rebuild requests, as a compile that read them does when it ends. */
+    const clearRequests = () => adapter.run('UPDATE memory_scopes SET rebuild_sources = NULL WHERE brain_id = ? AND scope_id = ?', [AGENT, key]);
+    return { memory, wiki, key, live, gone, page, rebuildSources, clearRequests };
+  }
+
+  it(gateTitle('B6', 'a compiled page that lists a trace deleted since the compile read it is not written, and the page of that id goes once the compile is done', 'postgres'), async () => {
+    const { memory, wiki, key, live, gone, page, rebuildSources, clearRequests } = await compiledStore();
+    // The request the page write makes at once fails: the page still goes, and the trace that is left is named again
+    // once the compile is done.
+    const naming = vi.spyOn(memory, 'addRebuildSources').mockRejectedValueOnce(Object.assign(new Error('unwritable'), { code: 'EIO' }));
+    // A compile that read both traces writes its page after one of them was deleted: the page is not written, the page
+    // of that id, which lists the deleted trace, goes once the compile is done, and the trace that is left is named for
+    // the next compile, after the compile has cleared the requests it read.
     await within(
       wiki.runScope(key, async () => {
         await wiki.storeFor(key).writePage(page('PAGE-BIRDS-2', [live.id, gone.id]));
-        // The compile clears the rebuild requests it read when it ends, as a compile that read the trace that is left
-        // as one does.
-        await adapter.run('UPDATE memory_scopes SET rebuild_sources = NULL WHERE brain_id = ? AND scope_id = ?', [AGENT, key]);
+        await clearRequests();
       }),
       'the compile that read a trace since deleted',
     );
+    naming.mockRestore();
     expect(await memory.readPageRow(key, 'entities/birds')).toBeNull();
-    const [row] = await adapter.all<{ rebuild_sources: string | null }>(
-      'SELECT rebuild_sources FROM memory_scopes WHERE brain_id = ? AND scope_id = ?',
-      [AGENT, key],
+    expect(await rebuildSources()).toEqual([live.id]);
+  });
+
+  it(gateTitle('B6', 'a page of that id another write makes from stored traces before the compile is done is kept', 'postgres'), async () => {
+    const { memory, wiki, key, live, gone, page, rebuildSources, clearRequests } = await compiledStore();
+    await within(
+      wiki.runScope(key, async () => {
+        // Not written: it lists the deleted trace.
+        await wiki.storeFor(key).writePage(page('PAGE-BIRDS-2', [live.id, gone.id]));
+        // A later write of the page from the trace that is left, made before the compile is done, as a compile of the
+        // scope queued behind this one makes it.
+        await wiki.storeFor(key).writePage(page('PAGE-BIRDS-LATER', [live.id]));
+        await clearRequests();
+      }),
+      'the compile and the later write',
     );
-    expect(JSON.parse(row?.rebuild_sources ?? 'null')).toEqual([live.id]);
+    // The page lists only stored traces: the clean-up keeps it.
+    expect((await memory.readPageRow(key, 'entities/birds'))?.content).toContain('PAGE-BIRDS-LATER');
+    expect(await rebuildSources()).toEqual([live.id]);
   });
 
   it(gateTitle('B6', "an export deletes a forgotten person's rows again before it reads, on one connection, and a store without the key exports nothing", 'postgres'), async () => {

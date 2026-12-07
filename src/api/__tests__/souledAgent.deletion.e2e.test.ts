@@ -823,8 +823,11 @@ describe.each(RUNTIMES)('with %s', (_name, runtime) => {
       await vi.waitFor(() => expect(s.seen).toHaveLength(calls + 1));
 
       const forgetting = a.forgetUser!('bob');
-      // The deletion lists her pages and deletes what he said before her compile writes its page.
-      await new Promise((resolve) => setTimeout(resolve, 200));
+      // The deletion lists her pages and deletes what he said before her compile writes its page: the model answers
+      // once his trace is gone from the store.
+      await vi.waitFor(() => expect(rows(storeFile(), "SELECT id FROM memory_traces WHERE content LIKE '%WREN-2%'")).toEqual([]), {
+        timeout: 10_000,
+      });
       release();
       await compiling;
       const report = await forgetting;
