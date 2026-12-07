@@ -107,6 +107,7 @@ On a session without a call profile, a prompt is spoken with `say()`, and `barge
 `runIvrFlow(session, graph, options?)` runs a compiled graph on a call session the host started, until the graph ends, and resolves to `{ exit, path }`: the exit of the last node that reported one (`completed` when none did, `error` when a node failed) and the ids of the nodes that ran.
 
 ```typescript
+import { z } from 'zod';
 import { AgentGraph, END, START, voiceNode } from '@framers/agentos/orchestration';
 import { runIvrFlow } from '@framers/agentos/io/ivr';
 
