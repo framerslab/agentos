@@ -2,8 +2,8 @@
  * The README's code, run as the README says to run it, against the built package.
  *
  * Every fenced (```` ``` ```` or `~~~`) `js`, `mjs`, `javascript`, `ts` or `typescript`
- * block in README.md that imports `@framers/agentos` or one of its subpaths (`import ... from`,
- * a side-effect `import '...'`, or `await import('...')`) runs as its own program (`node`, with tsx for TypeScript), from a
+ * block in README.md that imports `@framers/agentos` or one of its subpaths (an `import` or
+ * `export ... from` declaration, or `import('...')`) runs as its own program (`node`, with tsx for TypeScript), from a
  * folder inside this repository, so the package name resolves to `dist/` through the
  * package's `exports` map as it does for an installed package. Before it runs:
  *
@@ -17,11 +17,16 @@
  *   listening (a local Ollama the block does not ask for), and refuses every other request,
  *   so nothing reaches the network and no real key is used.
  *
- * Each block must exit 0 and send no refused request. Each statement that prints a model
- * result (an argument naming `.text` or `textDelta`) adds one copy of the reply the output
- * must hold, and each top-level `const x = await ....send(...)` or `.generate(...)` result
- * must carry the reply in its `text`. When the block calls a model, it must call the
- * providers it names. A README line whose code stops working fails the build.
+ * Each block must exit 0 and send no refused request. Each call that prints a model result
+ * (`console.log(...)` or `process.stdout.write(...)` with an argument reading `.text` or
+ * `textDelta`) adds one copy of the reply the output must hold, and each module-scope
+ * `const x = await <receiver>.send(...)` or `.generate(...)` result must carry the reply in its
+ * `text`. When the block calls a model, it must call the providers it names. A README line
+ * whose code stops working fails the build.
+ *
+ * The test reads each block through the TypeScript parser, so text in a comment, a string, a
+ * regular expression or a template's literal part never counts as an import, a provider, a
+ * print or a model call.
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -29,6 +34,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import ts from 'typescript';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PACKAGE_NAME = JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8')).name;
@@ -69,129 +75,71 @@ function fencedBlocks(markdown) {
 
 const readmeBlocks = () => fencedBlocks(readFileSync(path.join(root, 'README.md'), 'utf8'));
 
-/**
- * `code` as the import check and the result probes read it: comments removed, the text of every
- * string blanked except a quoted specifier right after `from`, `import` or `import(`, every
- * regular expression literal replaced by `/_/` and its flags, and the literal text of every
- * template blanked while its `${...}` substitutions are read as code. An import in a comment, a
- * string, a regular expression or a template's text selects nothing; one in a substitution counts.
- */
-const importSyntax = (code) => scanCode(code, 0, false).out;
+const parsed = new Map();
 
-/** Reads code from `start`; inside a template substitution it stops after the `}` that closes it. */
-function scanCode(code, start, inSubstitution) {
-  let out = '';
-  let depth = 0;
-  let i = start;
-  while (i < code.length) {
-    const ch = code[i];
-    const next = code[i + 1];
-    if (inSubstitution && ch === '}' && depth === 0) return { out, end: i + 1 };
-    if (ch === '/' && next === '/') {
-      while (i < code.length && code[i] !== '\n') i += 1;
-      continue;
-    }
-    if (ch === '/' && next === '*') {
-      const end = code.indexOf('*/', i + 2);
-      i = end < 0 ? code.length : end + 2;
-      out += ' ';
-      continue;
-    }
-    if (ch === '/' && startsRegex(out)) {
-      const end = regexEnd(code, i);
-      if (end > 0) {
-        out += `/_/${code.slice(regexBodyEnd(code, i) + 1, end)}`;
-        i = end;
-        continue;
-      }
-    }
-    if (ch === "'" || ch === '"') {
-      let j = i + 1;
-      while (j < code.length && code[j] !== ch && code[j] !== '\n') j += code[j] === '\\' ? 2 : 1;
-      out += /(?:\bfrom|\bimport)\s*\(?\s*$/.test(out) ? code.slice(i, j + 1) : `${ch}${ch}`;
-      i = j + 1;
-      continue;
-    }
-    if (ch === '`') {
-      out += '`';
-      let j = i + 1;
-      while (j < code.length && code[j] !== '`') {
-        if (code[j] === '\\') {
-          j += 2;
-        } else if (code[j] === '$' && code[j + 1] === '{') {
-          const substitution = scanCode(code, j + 2, true);
-          out += `\${${substitution.out}}`;
-          j = substitution.end;
-        } else {
-          j += 1;
-        }
-      }
-      out += '`';
-      i = j + 1;
-      continue;
-    }
-    if (inSubstitution && ch === '{') depth += 1;
-    if (inSubstitution && ch === '}') depth -= 1;
-    out += ch;
-    i += 1;
+/**
+ * The block's syntax tree, read as an ES module (each block runs as one), so a top-level
+ * `await` is an await expression and comments, strings, regular expressions and template text
+ * are tokens of their own.
+ */
+function syntaxOf(code) {
+  let file = parsed.get(code);
+  if (!file) {
+    file = ts.createSourceFile(
+      'block.mts',
+      code,
+      { languageVersion: ts.ScriptTarget.Latest, setExternalModuleIndicator: (sourceFile) => { sourceFile.externalModuleIndicator = true; } },
+      true,
+      ts.ScriptKind.TS,
+    );
+    parsed.set(code, file);
   }
-  return { out, end: i };
+  return file;
 }
 
-/**
- * Whether a `/` after the code read so far starts a regular expression literal and not a
- * division: it does after an operator, an opening bracket, a separator or a keyword such as
- * `return`, and not after a name, a number or a closing `)` or `]`.
- */
-function startsRegex(before) {
-  const text = before.trimEnd();
-  return (
-    text === '' ||
-    /[(,=:[!&|?{};+\-*%<>~^]$/.test(text) ||
-    /(?:^|[^\w$])(?:return|typeof|case|do|else|in|of|new|delete|void|throw|instanceof|yield|await)$/.test(text)
-  );
-}
-
-/** The index of the `/` that closes the regular expression literal opening at `start`, or -1 when none closes on its line. */
-function regexBodyEnd(code, start) {
-  let inClass = false;
-  for (let i = start + 1; i < code.length && code[i] !== '\n'; i += 1) {
-    const ch = code[i];
-    if (ch === '\\') i += 1;
-    else if (ch === '[') inClass = true;
-    else if (ch === ']') inClass = false;
-    else if (ch === '/' && !inClass) return i;
+/** Every node of the block's syntax tree, in source order. */
+function* nodesOf(code) {
+  const stack = [syntaxOf(code)];
+  while (stack.length > 0) {
+    const node = stack.pop();
+    yield node;
+    const children = [];
+    ts.forEachChild(node, (child) => {
+      children.push(child);
+    });
+    for (let i = children.length - 1; i >= 0; i -= 1) stack.push(children[i]);
   }
-  return -1;
 }
 
-/** The index right after the regular expression literal opening at `start`, its flags included, or -1 when none closes on its line. */
-function regexEnd(code, start) {
-  const close = regexBodyEnd(code, start);
-  if (close < 0) return -1;
-  let j = close + 1;
-  while (j < code.length && /[a-z]/i.test(code[j])) j += 1;
-  return j;
+/** A property's name when it is written as a name or a string (`provider:` or `'provider':`). */
+const propertyName = (node) => (ts.isIdentifier(node.name) || ts.isStringLiteral(node.name) ? node.name.text : undefined);
+
+/** The string values of every `<name>: '<value>'` property in the block. */
+function stringProperties(code, name) {
+  const values = [];
+  for (const node of nodesOf(code)) {
+    if (ts.isPropertyAssignment(node) && propertyName(node) === name && ts.isStringLiteralLike(node.initializer)) values.push(node.initializer.text);
+  }
+  return values;
 }
 
-const PACKAGE_SPECIFIER = `['"]${PACKAGE_NAME.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')}(?:/[^'"]*)?['"]`;
-/**
- * Whether code imports the package or a subpath: `import ... from`, `import()`, or a side-effect
- * import at the start of a statement (a line's start, or after `;` or `}` on the same line).
- */
-const importsPackage = (code) =>
-  new RegExp(`\\bfrom\\s+${PACKAGE_SPECIFIER}|(?:^|[;}])\\s*import\\s+${PACKAGE_SPECIFIER}|\\bimport\\s*\\(\\s*${PACKAGE_SPECIFIER}\\s*\\)`, 'm').test(importSyntax(code));
+const isPackageSpecifier = (node) =>
+  node !== undefined && ts.isStringLiteralLike(node) && (node.text === PACKAGE_NAME || node.text.startsWith(`${PACKAGE_NAME}/`));
+
+/** Whether code imports the package or a subpath: an `import` or `export ... from` declaration, or `import('...')`. */
+function importsPackage(code) {
+  for (const node of nodesOf(code)) {
+    if ((ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) && isPackageSpecifier(node.moduleSpecifier)) return true;
+    if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword && isPackageSpecifier(node.arguments[0])) return true;
+  }
+  return false;
+}
 
 const programs = readmeBlocks().filter((b) => ['js', 'mjs', 'javascript', 'ts', 'typescript'].includes(b.lang) && importsPackage(b.code));
 
-/** The providers a block names with `provider: '<id>'`, outside comments. */
+/** The providers a block names with a `provider: '<id>'` property. */
 function providersOf(code) {
-  const found = new Set();
-  for (const line of code.split('\n')) {
-    const text = line.replace(/\/\/.*$/, '');
-    for (const m of text.matchAll(/\bprovider\s*:\s*['"]([a-z0-9-]+)['"]/g)) found.add(m[1]);
-  }
-  return [...found];
+  return [...new Set(stringProperties(code, 'provider').filter((id) => /^[a-z0-9-]+$/.test(id)))];
 }
 
 /** The environment a block runs in, and the providers whose calls it should make. */
@@ -220,10 +168,11 @@ function environmentFor(block, home) {
   return { env, providers };
 }
 
-/** Makes each soul workspace a block names with `soul: '~/<path>'`: the folder under `home`, with a SOUL.md. */
+/** Makes each soul workspace a block names with a `soul: '~/<path>'` property: the folder under `home`, with a SOUL.md. */
 function makeSouls(code, home) {
-  for (const m of code.matchAll(/\bsoul\s*:\s*['"]~\/([^'"]+)['"]/g)) {
-    const dir = path.join(home, m[1]);
+  for (const soul of stringProperties(code, 'soul')) {
+    if (!soul.startsWith('~/')) continue;
+    const dir = path.join(home, soul.slice(2));
     mkdirSync(dir, { recursive: true });
     const id = path.basename(dir);
     const name = id.charAt(0).toUpperCase() + id.slice(1);
@@ -231,100 +180,68 @@ function makeSouls(code, home) {
   }
 }
 
-const callsModel = (code) => /\.(send|generate|stream|processRequest)\(/.test(code);
+/** The name of the member a call invokes (`tutor.send(...)` gives `send`), or undefined for a call on a bare name. */
+const calledMember = (node) =>
+  ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) ? node.expression.name.text : undefined;
 
-/** How many statements print a model result: `console.log(...)` or `process.stdout.write(...)` whose argument names `.text` or `textDelta`. */
+/** Whether the block calls a model: a `.send(`, `.generate(`, `.stream(` or `.processRequest(` member call. */
+function callsModel(code) {
+  for (const node of nodesOf(code)) {
+    if (['send', 'generate', 'stream', 'processRequest'].includes(calledMember(node))) return true;
+  }
+  return false;
+}
+
+/** Whether a callee is `console.log` or `process.stdout.write`. */
+const isPrint = (callee) =>
+  ts.isPropertyAccessExpression(callee) &&
+  ((callee.name.text === 'log' && ts.isIdentifier(callee.expression) && callee.expression.text === 'console') ||
+    (callee.name.text === 'write' &&
+      ts.isPropertyAccessExpression(callee.expression) &&
+      callee.expression.name.text === 'stdout' &&
+      ts.isIdentifier(callee.expression.expression) &&
+      callee.expression.expression.text === 'process'));
+
+/** Whether an expression reads a model result's text: a `.text` or `.textDelta` property, or a `textDelta` name. */
+function readsModelText(node) {
+  if (ts.isPropertyAccessExpression(node) && ['text', 'textDelta'].includes(node.name.text)) return true;
+  if (ts.isIdentifier(node) && node.text === 'textDelta') return true;
+  return ts.forEachChild(node, readsModelText) === true;
+}
+
+/** How many calls print a model result: `console.log(...)` or `process.stdout.write(...)` with an argument that reads its text. */
 function modelPrints(code) {
   let count = 0;
-  for (const m of code.matchAll(/(?:console\.log|process\.stdout\.write)\(([^;\n]*)\)/g)) {
-    if (/\.text\b|textDelta/.test(m[1])) count += 1;
+  for (const node of nodesOf(code)) {
+    if (ts.isCallExpression(node) && isPrint(node.expression) && node.arguments.some(readsModelText)) count += 1;
   }
   return count;
 }
 
 /**
- * The top-level results a block assigns straight from a model call: `const <name> = await
- * <chain>` that ends the declaration, where the chain is a name followed by member accesses and
- * calls with any arguments (`tutor.session(String('student-1'))`) and its last segment is a
- * `.send(...)` or `.generate(...)` member call. `await Promise.all([tutor.generate('one')])` ends
- * in `.all(...)`, a bare `await send()` calls no member, and `await tutor.send('one') + '!'`
- * transforms the result, so none of them is one. The code is read as `importSyntax()` gives it,
- * so brackets inside comments, strings and regular expressions do not count.
+ * The module-scope results a block assigns straight from a model call: `const <name> = await
+ * <receiver>.send(...)` or `.generate(...)`, with any receiver (`tutor.session(String('student-1'))`).
+ * An initializer that does anything more with the call (`.then(...)`, `.text`, `+ '!'`,
+ * `instanceof Object`), awaits another call (`Promise.all([...])`, a bare `send()`), or a
+ * declaration inside a function or a block, is not one.
  */
 function modelResults(code) {
-  const masked = importSyntax(code);
   const names = [];
-  for (const m of masked.matchAll(/^const\s+([A-Za-z_$][\w$]*)\s*=\s*await\s+/gm)) {
-    const call = finalCall(masked, m.index + m[0].length);
-    if (call && ['send', 'generate'].includes(call.member) && endsStatement(masked, call.end)) names.push(m[1]);
+  for (const statement of syntaxOf(code).statements) {
+    if (!ts.isVariableStatement(statement) || (statement.declarationList.flags & ts.NodeFlags.Const) === 0) continue;
+    for (const declaration of statement.declarationList.declarations) {
+      const init = declaration.initializer;
+      if (
+        ts.isIdentifier(declaration.name) &&
+        init !== undefined &&
+        ts.isAwaitExpression(init) &&
+        ['send', 'generate'].includes(calledMember(init.expression))
+      ) {
+        names.push(declaration.name.text);
+      }
+    }
   }
   return names;
-}
-
-/**
- * The chain starting at `start`: the member name of the call that ends it (`a.b(x).send(y)` gives
- * `send`; null when it ends in a member access, in a call on a bare name or in a call whose callee
- * is itself a call) and the index right after it. Null when the text there does not start with a name.
- */
-function finalCall(code, start) {
-  const NAME = /^[A-Za-z_$][\w$]*/;
-  const skipSpace = (i) => {
-    while (i < code.length && /\s/.test(code[i])) i += 1;
-    return i;
-  };
-  let match = NAME.exec(code.slice(start));
-  if (!match) return null;
-  // Only a name reached through `.` is a member; the chain's first name is not.
-  let member = null;
-  let called = null;
-  let i = start + match[0].length;
-  for (;;) {
-    const at = skipSpace(i);
-    if (code[at] === '.') {
-      const nameAt = skipSpace(at + 1);
-      match = NAME.exec(code.slice(nameAt));
-      if (!match) return null;
-      member = match[0];
-      called = null;
-      i = nameAt + match[0].length;
-    } else if (code[at] === '(') {
-      const close = closingBracket(code, at);
-      if (close < 0) return null;
-      called = member;
-      member = null;
-      i = close + 1;
-    } else {
-      return { member: called, end: i };
-    }
-  }
-}
-
-/**
- * Whether the declaration ends at `i`: a `;`, the end of the code, or a line break after which
- * the next line does not continue the expression with an operator, a comma or a template.
- */
-function endsStatement(code, i) {
-  let j = i;
-  while (j < code.length && (code[j] === ' ' || code[j] === '\t')) j += 1;
-  if (j >= code.length || code[j] === ';') return true;
-  if (code[j] !== '\n' && code[j] !== '\r') return false;
-  while (j < code.length && /\s/.test(code[j])) j += 1;
-  return j >= code.length || !/[+\-*/%&|^<>=?:,[(.`]/.test(code[j]);
-}
-
-/** The index of the bracket closing the one at `open`, counting `()`, `[]` and `{}`; -1 when unclosed or mismatched. */
-function closingBracket(code, open) {
-  const pairs = { ')': '(', ']': '[', '}': '{' };
-  const stack = [];
-  for (let i = open; i < code.length; i += 1) {
-    const ch = code[i];
-    if (ch === '(' || ch === '[' || ch === '{') stack.push(ch);
-    else if (ch in pairs) {
-      if (stack.pop() !== pairs[ch]) return -1;
-      if (stack.length === 0) return i;
-    }
-  }
-  return -1;
 }
 
 /** Code appended to a block: writes each assigned result's text to stderr on one marked line. */
@@ -334,7 +251,7 @@ function resultProbe(names) {
     .join('\n');
 }
 
-test('a block is selected by an import of the package, never by one in a comment or a string', () => {
+test('a block is selected by an import of the package, never by text in a comment, a string or a regular expression', () => {
   for (const code of [
     "import { agent } from '@framers/agentos';",
     "import { x } from '@framers/agentos/orchestration';",
@@ -344,6 +261,7 @@ test('a block is selected by an import of the package, never by one in a comment
     "const loaded = `${typeof (await import('@framers/agentos')).agent}`;",
     "import 'node:fs'; import '@framers/agentos';",
     "function setup() {} import '@framers/agentos/orchestration';",
+    "let n = 4; n++ / 2; const { agent } = await import('@framers/agentos');",
   ]) assert.equal(importsPackage(code), true, code);
   for (const code of [
     "// await import('@framers/agentos');",
@@ -351,13 +269,15 @@ test('a block is selected by an import of the package, never by one in a comment
     "const s = \"import { agent } from '@framers/agentos'\";",
     "const t = `await import('@framers/agentos')`;",
     "const u = 'x'; const v = \"; import '@framers/agentos'\";",
+    "const r = /import '@framers\\/agentos'/;",
     "import { agent } from '@framers/agentos-extensions';",
     "import { z } from 'zod';",
   ]) assert.equal(importsPackage(code), false, code);
 });
 
-test('only a declaration assigned straight from send() or generate() is probed as a model result', () => {
+test('only a module-scope declaration assigned straight from send() or generate() is probed as a model result', () => {
   assert.deepEqual(modelResults([
+    "import { agent } from '@framers/agentos';",
     "const first = await tutor.session('student-1').send('Explain recursion.');",
     "const second = await session.send('More?'); // remembers context",
     "const result = await team.generate('Compare TCP and UDP.');",
@@ -369,16 +289,51 @@ test('only a declaration assigned straight from send() or generate() is probed a
     "const chained = await tutor",
     "  .session({ id: 'student-2' })",
     "  .generate(`Explain ${topic}.`);",
+    "  const indented = await session.send('still module scope');",
     "async function send() { return 'sent'; }",
     "const status = await send();",
     "const exclaimed = await tutor.session(String('student-1')).send('one') + '!';",
     "const continued = await session.send('one')",
     "  + '!';",
+    "const isObject = await tutor.send('one')",
+    "  instanceof Object;",
     "const replies = await Promise.all([tutor.generate('one'), tutor.generate('two')]);",
     "const text = await tutor.send('one').then((r) => r.text);",
     "const field = await tutor.send('one').text;",
-    "  const nested = await session.send('indented');",
-  ].join('\n')), ['first', 'second', 'result', 'reply', 'quoted', 'cleaned', 'split', 'ratio', 'chained']);
+    "async function run() {",
+    "const inner = await tutor.generate('Hi');",
+    "}",
+    "if (ready) {",
+    "const scoped = await tutor.send('Hi');",
+    "}",
+    "let reassigned = await tutor.send('Hi');",
+  ].join('\n')), ['first', 'second', 'result', 'reply', 'quoted', 'cleaned', 'split', 'ratio', 'chained', 'indented']);
+});
+
+test('providers, souls, prints and model calls are read from code, never from comments or strings', () => {
+  assert.deepEqual(providersOf([
+    "/* Alternative: provider: 'ollama' */",
+    "// provider: 'gemini'",
+    "const a = agent({ baseUrl: 'http://localhost:1/v1', provider: 'anthropic' });",
+    "const b = agent({ 'provider': 'openai', note: \"provider: 'mistral'\" });",
+  ].join('\n')), ['anthropic', 'openai']);
+
+  assert.deepEqual(stringProperties([
+    "// const old = souledAgent({ soul: '~/old' });",
+    "const aria = await souledAgent({ provider: 'anthropic', soul: '~/.agentos/agents/aria' });",
+  ].join('\n'), 'soul'), ['~/.agentos/agents/aria']);
+
+  assert.equal(modelPrints([
+    'console.log(reply.text);',
+    '// console.log(reply.text);',
+    "console.log('read .text later');",
+    'console.log(`Answer: ${second.text}`);',
+    'for (const chunk of chunks) process.stdout.write(chunk.textDelta);',
+    'console.log(reply);',
+  ].join('\n')), 3);
+
+  assert.equal(callsModel("// await tutor.send('Hi');\nconst note = 'agent.generate(x)';"), false);
+  assert.equal(callsModel("const parts = agent.stream('Hi');"), true);
 });
 
 test('fenced blocks open and close as CommonMark fences do', () => {
