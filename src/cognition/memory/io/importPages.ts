@@ -25,6 +25,28 @@ export interface ImportedScopeRow {
   scope_id: string;
   created_at?: number | string | null;
   compiled_at?: number | string | null;
+  /** The ids of the traces the scope's next compile reads whatever their time: a JSON array of strings, or NULL. */
+  rebuild_sources?: string | null;
+}
+
+/**
+ * The ids an imported scope row lists in `rebuild_sources`, each as the brain holds its trace after the import
+ * (`resolved`: written by the import, or found already held as a duplicate), as a JSON array: null when it lists none,
+ * or none the brain holds.
+ */
+function rebuildSourcesOf(row: ImportedScopeRow, resolved: ReadonlyMap<string, string>): string | null {
+  if (typeof row.rebuild_sources !== 'string') return null;
+  let listed: unknown;
+  try {
+    listed = JSON.parse(row.rebuild_sources);
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(listed)) return null;
+  const ids = [
+    ...new Set(listed.filter((id): id is string => typeof id === 'string').flatMap((id) => resolved.get(id) ?? [])),
+  ];
+  return ids.length > 0 ? JSON.stringify(ids) : null;
 }
 
 /** One wiki page row of a source. */
@@ -126,6 +148,8 @@ export async function registeredConversationScopes(
  * @param scopes - The source's registry rows.
  * @param pages - The source's pages this brain does not hold.
  * @param written - For each source trace this import wrote, the id it was written under.
+ * @param resolved - For each source trace, the id the brain holds it under after the import, written or found as a
+ *   duplicate: a scope's `rebuild_sources` are mapped through it.
  * @param stored - The source's traces this import wrote; they move back the watermark of a scope in `held` this brain
  *   had compiled past their time.
  * @param errors - Where a row that cannot be written is reported.
@@ -139,6 +163,11 @@ export async function mergeImportedScopesAndPages(
     scopes: readonly ImportedScopeRow[];
     pages: readonly ImportedPageRow[];
     written: ReadonlyMap<string, string>;
+    /**
+     * For each source trace: the id the brain holds it under after the import, whether the import wrote it or found it
+     * already held as a duplicate. A scope's rebuild sources are mapped through it. Unset: `written`.
+     */
+    resolved?: ReadonlyMap<string, string>;
     stored: Iterable<{ scope?: unknown; scope_id?: unknown; created_at?: unknown; tags?: unknown }>;
   },
   errors: string[],
@@ -153,12 +182,24 @@ export async function mergeImportedScopesAndPages(
         : undefined;
     if (!parsed) continue;
     const compiledAt = row.compiled_at === null || row.compiled_at === undefined ? null : timeOf(row.compiled_at, 0);
+    // The traces the scope's next compile reads whatever their time, as after a page was deleted: with the source's
+    // watermark, one older than it would otherwise never be read again, and the page never built again.
+    const rebuildSources = rebuildSourcesOf(row, input.resolved ?? input.written);
     try {
       await trx.run(
-        `INSERT INTO ${tables.memory_scopes} (brain_id, scope, scope_id, kind, agent_id, created_at, compiled_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO ${tables.memory_scopes} (brain_id, scope, scope_id, kind, agent_id, created_at, compiled_at, rebuild_sources)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT (brain_id, scope, scope_id) DO NOTHING`,
-        [brainId, CONVERSATION_SCOPE, row.scope_id, parsed.subject.kind, parsed.agentId, timeOf(row.created_at, Date.now()), compiledAt],
+        [
+          brainId,
+          CONVERSATION_SCOPE,
+          row.scope_id,
+          parsed.subject.kind,
+          parsed.agentId,
+          timeOf(row.created_at, Date.now()),
+          compiledAt,
+          rebuildSources,
+        ],
       );
     } catch (err) {
       errors.push(`Scope merge error: ${String(err)}`);

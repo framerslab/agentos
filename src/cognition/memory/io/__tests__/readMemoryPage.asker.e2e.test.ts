@@ -56,7 +56,10 @@ const ctx = (userId?: string, memorySubject?: Subject) => ({
   userContext: { userId: userId ?? 'system', ...(memorySubject ? { memorySubject } : {}) },
 });
 
-const notFound = (id: string) => ({ success: false, error: `No memory page found with id "${id}".` });
+const notFound = (id: string) => ({
+  success: false,
+  error: `No memory page found with id "${id}". Call read_memory_page with { "list": true } to see the pages you can read.`,
+});
 
 let dir: string;
 let memoryDir: string;

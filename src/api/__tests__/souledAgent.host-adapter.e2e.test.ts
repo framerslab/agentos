@@ -118,12 +118,17 @@ function newSchema(): string {
   schemas.push(schema);
   return schema;
 }
-/** A PostgreSQL adapter whose tables go in `schema`; it reads BIGINT as numbers unless `bigintAsText`. */
-async function postgresAdapter(schema: string, bigintAsText = false): Promise<StorageAdapter> {
+/**
+ * A PostgreSQL adapter whose tables go in `schema`, on a pool of `max` connections; it reads BIGINT as numbers unless
+ * `bigintAsText`. A pool of one connection fails a statement that waits 5 seconds for it, so a statement that waits
+ * for the connection its own caller holds fails the case instead of hanging it.
+ */
+async function postgresAdapter(schema: string, bigintAsText = false, max = 5): Promise<StorageAdapter> {
   const adapter = createPostgresAdapter({
     connectionString: POSTGRES_URL!,
     segment: schema,
-    max: 5,
+    max,
+    ...(max === 1 ? { connectionTimeoutMillis: 5_000 } : {}),
     ...(bigintAsText ? {} : { typeParsers: { int8: 'number' as const } }),
   });
   await adapter.open();
@@ -657,6 +662,42 @@ describe.skipIf(!POSTGRES_URL)(`a souled agent's store on a PostgreSQL adapter, 
     const adapter = await postgresAdapter(newSchema(), true);
     await expect(open('aria-1', { soulStore: { adapter }, tombstoneCopy: copyAt('aria') })).rejects.toThrow(/typeParsers/);
     await answers(adapter);
+  });
+
+  it('serves the agent on a pool of one connection: open, turns, an empty reapply, close, a second open and a deletion', async () => {
+    const adapter = await postgresAdapter(newSchema(), false, 1);
+    const { a } = await open('aria-1', { soulStore: { adapter }, tombstoneCopy: copyAt('aria') });
+    await turn(a, adapter, 's1', 'alice', 'My canary is LARK-7.');
+    await turn(a, adapter, 's2', 'bob', 'My canary is WREN-2.');
+    // A host that never forgot anyone: the reapply holds the store's write barrier on the pool's one connection.
+    expect(await a.applyTombstones!()).toHaveLength(0);
+    await closed(a);
+
+    const { a: again } = await open('aria-1', { soulStore: { adapter }, tombstoneCopy: copyAt('aria') });
+    expect((await again.forgetUser!('alice')).complete).toBe(true);
+    expect(await tracesUnder(adapter, userKey('alice'))).toEqual([]);
+    expect(JSON.stringify(await tracesUnder(adapter, userKey('bob')))).toContain('WREN-2');
+    await closed(again);
+    await answers(adapter);
+  });
+
+  it("refuses, through a second handle on a pool of its own, a turn's write and a direct write for a person the first handle forgot", async () => {
+    const schema = newSchema();
+    const one = await postgresAdapter(schema);
+    const two = await postgresAdapter(schema);
+    const { a } = await open('aria-1', { soulStore: { adapter: one }, tombstoneCopy: copyAt('aria') });
+    const { a: b } = await open('aria-1', { soulStore: { adapter: two }, tombstoneCopy: copyAt('aria') });
+    await turn(a, one, 's1', 'alice', 'My canary is LARK-7.');
+    await turn(b, two, 's2', 'bob', 'My canary is WREN-2.');
+    expect((await a.forgetUser!('alice')).complete).toBe(true);
+
+    // The second handle reads her tombstone after its lock: her turn files nothing, and a direct write throws.
+    await b.session('s3', { userId: 'alice' }).send('My canary is LARK-8.');
+    await expect(b.memory!.remember('LARK-9', { scope: 'conversation', scopeId: userKey('alice') })).rejects.toThrow(/forgotten/i);
+    await turn(b, two, 's4', 'bob', 'My other canary is WREN-3.');
+    expect(await tracesUnder(two, userKey('alice'))).toEqual([]);
+    expect(events.filter((line) => line.event === 'memory.write_refused' && line.reason === 'forgotten').length).toBeGreaterThanOrEqual(2);
+    expect(JSON.stringify(await tracesUnder(one, userKey('bob')))).toContain('WREN-3');
   });
 
   it('refuses at least one of two agents opened at once on one empty database', async () => {

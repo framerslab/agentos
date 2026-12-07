@@ -1262,6 +1262,11 @@ export class MemoryStore {
   private traceCache: Map<string, MemoryTrace> = new Map();
   /** Cache embeddings by trace ID to avoid re-generating on metadata-only updates. */
   private embeddingCache: Map<string, number[]> = new Map();
+  /**
+   * Vectors worked out before a store of their text began, by text, each with the number of stores that still hold it
+   * ({@link holdPreparedEmbedding}): a store of one of these texts takes its vector here and calls no embedding model.
+   */
+  private readonly preparedEmbeddings = new Map<string, { embedding: number[]; holds: number }>();
   /** Process-local deletion barrier for asynchronous vector refreshes and hydration. */
   private tombstonedTraceIds: Set<string> = new Set();
   /** Tombstones whose local delete has not been durably confirmed. */
@@ -2193,6 +2198,36 @@ export class MemoryStore {
   // =========================================================================
 
   /**
+   * The vector held for `text` ({@link holdPreparedEmbedding}), if any.
+   *
+   * @internal
+   */
+  preparedEmbeddingOf(text: string): number[] | undefined {
+    return this.preparedEmbeddings.get(text)?.embedding;
+  }
+
+  /**
+   * Holds `embedding` as the vector of `text` for the stores of that text made until the returned release is called:
+   * such a store calls no embedding model. A caller that stores the text inside a guarded write of a PostgreSQL store
+   * works the vector out first and holds it here, so no model call is made while the write holds the store's write
+   * barrier. An unusable vector (empty) is not held.
+   *
+   * @internal
+   */
+  holdPreparedEmbedding(text: string, embedding: number[] | undefined): () => void {
+    if (!isUsableEmbedding(embedding)) return () => undefined;
+    const entry = this.preparedEmbeddings.get(text) ?? { embedding, holds: 0 };
+    entry.holds += 1;
+    this.preparedEmbeddings.set(text, entry);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      if (--entry.holds <= 0 && this.preparedEmbeddings.get(text) === entry) this.preparedEmbeddings.delete(text);
+    };
+  }
+
+  /**
    * Store a new memory trace: embed content, upsert into vector store,
    * and record as episodic memory in the knowledge graph.
    */
@@ -2241,11 +2276,10 @@ export class MemoryStore {
     };
     const collection = collectionName(this.config.collectionPrefix, trace.scope, trace.scopeId);
 
-    // Generate embedding
-    const embeddingResponse = await this.config.embeddingManager.generateEmbeddings({
-      texts: trace.content,
-    });
-    const embedding = embeddingResponse.embeddings[0];
+    // The vector worked out before the store began, or generated now.
+    const embedding =
+      this.preparedEmbeddings.get(trace.content)?.embedding ??
+      (await this.config.embeddingManager.generateEmbeddings({ texts: trace.content })).embeddings[0];
     if (!isUsableEmbedding(embedding)) {
       // CR4: the embedding manager failed to embed this content (returned []).
       // Refuse rather than persisting a zero-vector that silently corrupts recall.

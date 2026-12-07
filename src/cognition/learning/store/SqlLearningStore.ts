@@ -20,6 +20,7 @@
  * transaction (on Postgres, on the pool).
  */
 import type { StorageAdapter } from '@framers/sql-storage-adapter';
+import { routedAdapter } from '../../memory/retrieval/store/barrierSpan.js';
 import { isMissingTableError } from '../../memory/retrieval/store/missingTable.js';
 import {
   TransactionalLearningStore,
@@ -545,7 +546,9 @@ export class SqlLearningStore extends TransactionalLearningStore {
         `A SQL learning store needs a storage adapter with transactions, so that a change and its ledger row commit together; "${options.adapter.kind}" has none.`,
       );
     }
-    this.adapter = options.adapter;
+    // A PostgreSQL adapter is held through its routing view: a call made by work that holds the memory store's write
+    // barrier on the same adapter runs on that holder's transaction, never on a second connection of the pool.
+    this.adapter = routedAdapter(options.adapter);
     this.ensureSchema = options.ensureSchema !== false;
   }
 
