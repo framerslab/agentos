@@ -1791,6 +1791,10 @@ export class Memory {
    * long as the page is stored. A page whose text does not parse lists no source and is not returned. 100 ids a
    * statement.
    *
+   * The ids are matched as the page's front matter parses, whatever their spelling: a page is read when its text holds
+   * an id as it is, and also when its text holds a backslash (a double-quoted YAML escape), a `!!` or `!<` tag, or a
+   * `%TAG` directive, the spellings in which an id's text need not appear.
+   *
    * @internal
    */
   async pagesCitingTraces(
@@ -1802,12 +1806,15 @@ export class Memory {
     const found = new Map<string, { scopeId: string; pageId: string; sources: string[] }>();
     /** A LIKE pattern that matches the id as it is: its wildcards and the escape character escaped. */
     const contains = (id: string): string => `%${id.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
+    /** Texts in which an id can be spelled without its own characters: an escape, a tag, a tag directive. */
+    const respelled = ['%\\\\%', '%!!%', '%!<%', '%\\%TAG%'];
     for (let offset = 0; offset < ids.length; offset += 100) {
       const slice = ids.slice(offset, offset + 100);
+      const patterns = [...slice.map(contains), ...(offset === 0 ? respelled : [])];
       const rows = await this._brain.all<{ scope_id: string; page_id: string; content: string }>(
         `SELECT scope_id, page_id, content FROM ${this._brain.tables.memory_pages}
-          WHERE brain_id = ? AND scope = ? AND (${slice.map(() => "content LIKE ? ESCAPE '\\'").join(' OR ')})`,
-        [this._brain.brainId, CONVERSATION_SCOPE, ...slice.map(contains)],
+          WHERE brain_id = ? AND scope = ? AND (${patterns.map(() => "content LIKE ? ESCAPE '\\'").join(' OR ')})`,
+        [this._brain.brainId, CONVERSATION_SCOPE, ...patterns],
       );
       for (const row of rows) {
         const owner = parseConversationScopeKey(row.scope_id)?.subject;
@@ -3776,8 +3783,8 @@ export class Memory {
    * Deletes again what the ledger covers and the store still holds, in the caller's transaction, after bringing the
    * ledger up to date from its copy:
    *
-   * - for each forgotten subject the Brain holds a conversation key of, the traces, pages and registry row under every
-   *   such key, whichever agent's;
+   * - for each forgotten subject the Brain holds a conversation key of, each page under another key that lists one of
+   *   the traces under such a key, then the traces, pages and registry row under every such key, whichever agent's;
    * - for each forgotten user a trace names as `turnUserId`, under another subject's key or under no conversation key,
    *   whether or not the Brain still holds a key of that user's: each page compiled from such a trace, then the traces;
    * - each trace the ledger records as deleted, after each page compiled from it.
@@ -3818,6 +3825,8 @@ export class Memory {
         if (owner === undefined || owner.kind === 'operator' || typeof owner.id !== 'string' || owner.id === '') continue;
         if (!(await forgotten({ kind: owner.kind, id: owner.id }))) continue;
         const ids = await this.tracesStoredBefore(CONVERSATION_SCOPE, key, Number.MAX_SAFE_INTEGER);
+        // Found while the traces are still stored: a page under another person's key that lists one goes too.
+        await this._deletePagesBuiltFrom(ids);
         await this.deleteTraces(ids, { documentChunks: 'delete' });
         await this.deletePageRows(key);
         await this.deleteScope(CONVERSATION_SCOPE, key);

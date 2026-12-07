@@ -628,6 +628,29 @@ describe.skipIf(!RUNS)('per-user wiki memory on PostgreSQL', () => {
     expect((await memory.listPageRows(bobKey)).map((row) => row.pageId)).toEqual(['entities/wren']);
   });
 
+  it(gateTitle('B6', "an export deletes a page under another person's key that lists a trace of a forgotten person's own key, in any spelling", 'postgres'), async () => {
+    const adapter = await postgres(newSchema(), 1);
+    const memory = await storeOn(adapter, await sqliteCopy());
+    const aliceKey = conversationScopeKey(AGENT, ALICE);
+    const bobKey = conversationScopeKey(AGENT, BOB);
+    const hers = await memory.remember('LARK-8', { type: 'episodic', scope: 'conversation', scopeId: aliceKey });
+    const his = await memory.remember('WREN-8', { type: 'episodic', scope: 'conversation', scopeId: bobKey });
+    expect(hers.id.startsWith('m')).toBe(true);
+    // Two pages of Bob's that list her trace: one by its id as it is, one in a double-quoted YAML escape of its first
+    // letter, so the text holds no copy of the id.
+    await memory.writePageRow(bobKey, { pageId: 'entities/lark', content: pageText('PAGE-LARK-8', [hers.id, his.id]), contentHash: 'lark-8' });
+    const escaped = `---\ntype: entity\nsummary: ''\nupdated: ''\nsources:\n  - "\\u006d${hers.id.slice(1)}"\n---\nPAGE-ESCAPED-8\n`;
+    expect(escaped).not.toContain(hers.id);
+    await memory.writePageRow(bobKey, { pageId: 'entities/escaped', content: escaped, contentHash: 'escaped-8' });
+    await memory.writePageRow(bobKey, { pageId: 'entities/wren', content: pageText('PAGE-WREN-8', [his.id]), contentHash: 'wren-8' });
+    await memory.forgotten!.markForgotten(ALICE);
+
+    const text = await within(memory.exportToString(), 'the export');
+    for (const gone of ['LARK-8', 'PAGE-LARK-8', 'PAGE-ESCAPED-8']) expect(text).not.toContain(gone);
+    for (const kept of ['WREN-8', 'PAGE-WREN-8']) expect(text).toContain(kept);
+    expect((await memory.listPageRows(bobKey)).map((row) => row.pageId)).toEqual(['entities/wren']);
+  });
+
   it(gateTitle('B6', "a page a compile wrote from what a forgotten user said on another person's session, left by the deletion, goes at the next reapply", 'postgres'), async () => {
     const adapter = await postgres(newSchema(), 1);
     const memory = await storeOn(adapter, await sqliteCopy());
