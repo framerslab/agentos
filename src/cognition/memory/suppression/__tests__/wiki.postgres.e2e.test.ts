@@ -707,8 +707,12 @@ describe.skipIf(!RUNS)('per-user wiki memory on PostgreSQL', () => {
     go();
     const [written] = await within(Promise.all([writing, rebuilding]), 'the write and the rebuild');
     expect(written.status).toBe('written');
-    // The trace was stored with its vector, and the index takes it.
-    expect(await within(memory.rebuildVectorIndex(), 'a rebuild after both')).toEqual({ vectors: 1 });
+    // The trace was stored with its vector. (Where hnswlib-node is not built the index holds no vectors, so a rebuild's
+    // count says nothing here; the order above holds either way: the rebuild's reads and the trace's index step take
+    // the facade's vector queue in turn, and read on the pool.)
+    const [row] = await adapter.all<{ embedding: unknown }>('SELECT embedding FROM memory_traces WHERE brain_id = ? AND content = ?', [AGENT, 'VECTOR-1']);
+    expect(row?.embedding).toBeTruthy();
+    await within(memory.rebuildVectorIndex(), 'a rebuild after both');
   });
 
   it(gateTitle('B6', 'a compile on another connection moves no watermark past a trace whose guarded write has not committed', 'postgres'), async () => {
