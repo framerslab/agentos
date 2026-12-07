@@ -67,6 +67,22 @@ export interface MemoryTurn {
   context: MemoryHookContext;
 }
 
+/**
+ * The key of a memory provider's turn check (a souled agent's): a session of the default runtime calls it with the
+ * turn's hook context and the session handle the turn runs on, once a turn, before it reads the session's history, so
+ * no model call of the turn (planning, a prompt-mode tool round, the reply) carries what the check removes. The check
+ * empties the session when the turn's person or session was forgotten and the session still holds what it held
+ * before. It never rejects.
+ *
+ * @internal
+ */
+export const MEMORY_TURN_CHECK = Symbol.for('agentos.memory.turnCheck');
+
+/** A memory provider with a turn check ({@link MEMORY_TURN_CHECK}). @internal */
+export type TurnCheckedMemoryProvider = AgentMemoryProvider & {
+  [MEMORY_TURN_CHECK]?: (context: MemoryHookContext, session: object) => Promise<'drop' | 'keep'>;
+};
+
 /** The text of the turn a request sends: its `prompt`, else its last user message. */
 export function sentTurnText(ctx: GenerationHookContext): string | undefined {
   if (typeof ctx.prompt === 'string') return ctx.prompt;
