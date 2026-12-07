@@ -980,9 +980,8 @@ async function unreadableFamilies(ledger: ForgottenLedger, memory: Memory): Prom
   try {
     const schema = (await store.get<{ schema: string | null }>(LEDGER_SCHEMA))?.schema;
     if (typeof schema !== 'string' || schema === '') return [];
-    const own = memory.tablePrefix.toLowerCase();
-    return (await findPostgresBrainFamilies(store, schema))
-      .filter(({ prefix, readable }) => !readable && prefix !== own)
+    return (await findPostgresBrainFamilies(store, schema, memory.tablePrefix.toLowerCase()))
+      .filter(({ readable }) => !readable)
       .map(({ prefix }) => ({
         store: prefix === '' ? 'Brain tables with no prefix' : `Brain tables "${prefix}"`,
         reached: false as const,
