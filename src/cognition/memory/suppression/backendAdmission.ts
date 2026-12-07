@@ -88,8 +88,82 @@ export async function classifyBackend(adapter: StorageAdapter): Promise<WikiBack
 }
 
 /**
+ * The system identifier of the PostgreSQL cluster an adapter reaches, read with `pg_control_system()` in a statement of
+ * its own and as text, so every digit is kept; undefined when the role may not run the function or the read fails.
+ */
+async function clusterIdentifierOf(adapter: StorageAdapter): Promise<string | undefined> {
+  try {
+    const row = await adapter.get<{ id: string | null }>('SELECT system_identifier::text AS id FROM pg_control_system()');
+    return typeof row?.id === 'string' && row.id !== '' ? row.id : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The file a SQLite adapter's main database lives in (`PRAGMA database_list`), as SQLite names it; empty for a database
+ * held in memory, or when the list cannot be read.
+ *
+ * @internal
+ */
+export async function sqliteMainFileOf(adapter: StorageAdapter): Promise<string> {
+  try {
+    const rows = await adapter.all<{ name?: unknown; file?: unknown }>('PRAGMA database_list');
+    const main = rows.find((row) => row.name === 'main');
+    return typeof main?.file === 'string' ? main.file : '';
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Checks where a store's tombstone copy lives, as per-user wiki memory's own field requires it to: out of what a
+ * restore of the store replaces.
+ *
+ * - A PostgreSQL store's copy on PostgreSQL is on another cluster, proved by each side's cluster identifier
+ *   (`pg_control_system()`), read in a statement of its own on each adapter, one after the other. Both must be readable
+ *   and differ: a copy in another database or schema of the store's cluster goes back with a restore of that cluster,
+ *   and a physical copy of the cluster shares its identifier.
+ * - A PostgreSQL store's copy on SQLite is a native file (better-sqlite3) whose main database is a file on disk. A
+ *   database held in memory (`:memory:`) is gone when its adapter closes, and a sql.js copy saves its whole image from a
+ *   process's memory, so both are refused.
+ * - A SQLite store's copy is checked when it is opened ({@link ensureSecureDelete}, and a sql.js copy against its
+ *   primary); this check adds nothing for it.
+ *
+ * The legacy folder preset (`souledAgent()` with `soulStore` and `tombstoneCopy`) keeps its own check: a copy's ledger
+ * tables differ from the store's, another database of the same cluster included.
+ *
+ * @throws {WikiMemoryError} `WIKI_BACKEND_UNPROVED`, with one `memory.wiki_refused` line, before any write.
+ * @internal
+ */
+export async function checkWikiCopyPlacement(store: StorageAdapter, copy: StorageAdapter): Promise<void> {
+  if ((await classifyBackend(store)) !== 'postgres') return;
+  const copyBackend = await classifyBackend(copy);
+  if (copyBackend === 'native-sqlite') {
+    if ((await sqliteMainFileOf(copy)) === '') {
+      unproved("a PostgreSQL store's tombstone copy on SQLite must be a file on disk; a database held in memory is refused");
+    }
+    return;
+  }
+  if (copyBackend !== 'postgres') {
+    unproved("a PostgreSQL store's tombstone copy on SQLite needs native better-sqlite3; a sql.js copy is refused");
+  }
+  const storeCluster = await clusterIdentifierOf(store);
+  const copyCluster = await clusterIdentifierOf(copy);
+  if (storeCluster === undefined || copyCluster === undefined) {
+    unproved(
+      "the cluster of the store or of its tombstone copy cannot be read (pg_control_system()); the copy cannot be proved to be on another cluster",
+    );
+  }
+  if (storeCluster === copyCluster) {
+    unproved("the tombstone copy is on the store's own PostgreSQL cluster; put it on another cluster");
+  }
+}
+
+/**
  * Admits an adapter for per-user wiki memory: its backend named and admitted, with transactions, and `secure_delete`
- * read back on SQLite. The copy's adapter is admitted as a pair with the store's.
+ * read back on SQLite. The copy's adapter is admitted as a pair with the store's, placed as
+ * {@link checkWikiCopyPlacement} requires.
  *
  * @throws {WikiMemoryError} `WIKI_BACKEND_UNPROVED`, with one `memory.wiki_refused` line, before any write: no backend
  *   is admitted yet.
@@ -101,6 +175,7 @@ export async function admitWikiBackend(
 ): Promise<BackendAdmission> {
   const backend = await classifyBackend(adapter);
   const copyBackend = copy === undefined ? undefined : await classifyBackend(copy);
+  if (copy !== undefined) await checkWikiCopyPlacement(adapter, copy);
   for (const each of copyBackend === undefined ? [backend] : [backend, copyBackend]) {
     if (!ADMITTED_WIKI_BACKENDS.includes(each)) {
       unproved(`per-user wiki memory is not admitted on the ${each} backend yet`);

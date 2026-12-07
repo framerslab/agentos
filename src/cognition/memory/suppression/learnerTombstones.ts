@@ -24,11 +24,16 @@ export interface NamespacedUser {
 export interface LearnerTombstones {
   /** The hash of the layer's own row: SHA-256 over the canonical JSON `[namespace, userId]`. */
   hashOf(user: NamespacedUser): Promise<string>;
-  /** The layer's own row first, then the shared ledger where one is attached and reads the user's namespace. */
+  /**
+   * The layer's own row first, then the shared ledger where one is attached and reads the user's namespace. A shared
+   * ledger that holds the marker of a tombstone key it was not given answers true for every user: see `sharedHas`.
+   */
   has(rows: { isForgotten(hash: string): Promise<boolean> }, user: NamespacedUser): Promise<boolean>;
   /**
    * The shared ledger alone; false with none attached. For a read made beside a store transaction that reads the
-   * layer's own row itself.
+   * layer's own row itself. True for a forgotten user, and for every user while the ledger holds the marker of a
+   * tombstone key this handle was not given: a tombstone written with that key cannot be matched, so nobody's rows are
+   * read or written until the handle is opened again with the key.
    */
   sharedHas(user: NamespacedUser): Promise<boolean>;
   /**
@@ -50,16 +55,19 @@ export function learnerTombstones(shared?: ForgottenLedger): LearnerTombstones {
   const sharedFor = (user: NamespacedUser): ForgottenLedger | undefined =>
     shared !== undefined && shared.namespaces.includes(user.namespace) ? shared : undefined;
   const hashOf = (user: NamespacedUser): Promise<string> => sha256Hex(canonicalJson([user.namespace, user.userId]));
+  /**
+   * Whether the shared ledger keeps the user's rows from being read or written: it holds a tombstone of theirs, or the
+   * marker of a tombstone key this handle was not given, so a tombstone written with that key cannot be matched.
+   */
   const sharedHas = async (user: NamespacedUser): Promise<boolean> => {
     const ledger = sharedFor(user);
-    return ledger === undefined ? false : await ledger.isForgotten({ kind: 'user', id: user.userId });
+    return ledger === undefined ? false : (await ledger.suppressionOf({ kind: 'user', id: user.userId })) !== 'clear';
   };
   return {
     hashOf,
     async has(rows, user) {
       if (await rows.isForgotten(await hashOf(user))) return true;
-      const ledger = sharedFor(user);
-      return ledger === undefined ? false : await ledger.isForgotten({ kind: 'user', id: user.userId });
+      return sharedHas(user);
     },
     sharedHas,
     async mark(rows, user, forgottenAt) {

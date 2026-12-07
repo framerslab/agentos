@@ -39,12 +39,14 @@ import { ForgottenLedger } from '../../cognition/memory/suppression/ForgottenLed
 import { canonicalJson } from '../../cognition/learning/ledger/canonical';
 import { tombstoneHash } from '../../cognition/learning/ledger/Ledger';
 import { UserWikiStore } from '../../cognition/substrate/memory/wiki/UserWikiStore';
+import { GMI } from '../../cognition/substrate/GMI';
 import type { AgentMemoryProvider, MemoryHookContext } from '../agent';
 import { reply, script, type ProviderScript } from './helpers/stubProviders';
 import { resetLoggerFactory, setLogger } from '../../core/logging/loggerFactory';
 import { globalLLMProviderHealth } from '../../core/safety/LLMProviderHealthRegistry';
 import { conversationScopeKey } from '../../cognition/memory/retrieval/store/conversationScopeKey';
 import { guardMemoryProvider } from '../../cognition/memory/suppression/guardMemoryProvider';
+import { guardedWrite } from '../../cognition/memory/suppression/guardedWrite';
 import { LEARNING_SCHEMA_DDL } from '../../cognition/learning/store/schema';
 
 /**
@@ -318,6 +320,217 @@ describe.each(RUNTIMES)('with %s', (_name, runtime) => {
   });
 
   describe('forgetUser', () => {
+    it("refuses a direct write on agent.memory filed under a forgotten person or their linked session, and writes another person's", async () => {
+      const { a } = await open({ compile: false });
+      const memory = a.memory!;
+      const scopeId = keyOf(alice);
+      const trace = await memory.remember('Snapshot before erasure', { scope: 'conversation', scopeId });
+      const snapshot = (await memory.readTrace(trace.id))!;
+      const session = { kind: 'session' as const, id: 'linked' };
+      await a.forgetUser!('alice', { linkedSessions: [session.id] });
+
+      const page = { pageId: 'entities/canary', content: 'Refused canary page', contentHash: 'canary' };
+      const writes = [
+        () => memory.remember('Refused canary trace', { scope: 'conversation', scopeId, entities: ['Canary'] }),
+        () => memory.writePageRow(scopeId, page),
+        () => memory.reindexPageRow(keyOf(session), page.pageId, () => []),
+        () => memory.restoreTrace(trace.id, snapshot),
+      ];
+      const refusals = lines('memory.write_refused').length;
+      for (const write of writes) await expect(write()).rejects.toThrow(/forgotten/i);
+      // One line a refused write, and nothing of any of them is kept.
+      expect(lines('memory.write_refused').slice(refusals)).toMatchObject(writes.map(() => ({ reason: 'forgotten' })));
+      expect(tracesOf(scopeId)).toEqual([]);
+      expect(pagesOf(scopeId)).toEqual([]);
+      expect(registryOf(scopeId)).toEqual([]);
+      await expect(memory.remember('Other person', { scope: 'conversation', scopeId: keyOf(bob) })).resolves.toBeDefined();
+    });
+
+    it('refuses every direct write through a handle that lacks a tombstone key another handle wrote with, and its reapply needs the key', async () => {
+      const { a: stale } = await open({ compile: false });
+      await turn(stale, 'bob-session', bob.id, 'BOB-HISTORY-CANARY');
+      const { a: rotated } = await open({
+        compile: false,
+        tombstoneKey: { current: 'k-new', previous: [SUITE_KEY] },
+      });
+      await rotated.forgetUser!(alice.id);
+      const before = saidOf(keyOf(bob));
+      expect(before).toHaveLength(2);
+
+      // The stale handle cannot tell whom the new key's tombstones cover: it writes for nobody.
+      for (const who of [alice, bob, { kind: 'session' as const, id: 'unrelated-session' }]) {
+        await expect(
+          stale.memory!.remember('Refused after rotation', { scope: 'conversation', scopeId: keyOf(who) }),
+        ).rejects.toThrow(/forgotten/i);
+      }
+      // Its reapply names the missing key and deletes nothing of anyone.
+      await expect(stale.applyTombstones!()).rejects.toMatchObject({ code: 'KEY_REQUIRED' });
+      expect(saidOf(keyOf(bob))).toEqual(before);
+      // The handle that holds both keys still writes for another person.
+      await expect(
+        rotated.memory!.remember('Allowed after rotation', { scope: 'conversation', scopeId: keyOf(bob) }),
+      ).resolves.toBeDefined();
+    });
+
+    it("empties a handle's open session of a person another handle forgot at its next applyTombstones, though no row of theirs is left", async () => {
+      const { a: kept, s } = await open({ compile: false });
+      await turn(kept, 'alice-session', alice.id, 'My canary is HERON-HISTORY-9.');
+      const { a: other } = await open({ compile: false });
+      await other.forgetUser!(alice.id);
+      expect(saidOf(keyOf(alice))).toEqual([]);
+
+      // The store holds nothing of hers: the re-application deletes her again for the session the handle holds open.
+      const reports = await kept.applyTombstones!();
+      expect(reports).toHaveLength(1);
+      expect(reports[0].parts[3]).toEqual({ part: 'sessions', reached: true, deleted: 1 });
+      // Her next turn sends nothing of what she said before the deletion.
+      const seen = s.seen.length;
+      await kept.session('alice-session', { userId: alice.id }).send('Anything else?');
+      expect(s.seen.length).toBeGreaterThan(seen);
+      for (const call of s.seen.slice(seen)) expect(JSON.stringify(call.messages)).not.toContain('HERON-HISTORY-9');
+      expect(saidOf(keyOf(alice))).toEqual([]);
+      // The emptied session is left as it is from then on: a further re-application deletes nobody again.
+      expect(await kept.applyTombstones!()).toEqual([]);
+    });
+
+    it("leaves a session a deletion emptied as it is at the next applyTombstones, and empties the person's session opened after it", async () => {
+      const { a: kept, s } = await open({ compile: false });
+      await turn(kept, 'alice-first', alice.id, 'My canary is HERON-FIRST-9.');
+      const { a: other } = await open({ compile: false });
+      await other.forgetUser!(alice.id);
+      // The re-application empties her first session.
+      const first = await kept.applyTombstones!();
+      expect(first).toHaveLength(1);
+      expect(first[0].parts[3]).toEqual({ part: 'sessions', reached: true, deleted: 1 });
+      // She goes on in that session after the deletion, and opens a second one.
+      await kept.session('alice-first', { userId: alice.id }).send('Now it is KESTREL-AFTER-2.');
+      await kept.session('alice-second', { userId: alice.id }).send('Here it is OSPREY-SECOND-3.');
+
+      // The second session makes her live again: the re-application empties it, and it alone.
+      const again = await kept.applyTombstones!();
+      expect(again).toHaveLength(1);
+      expect(again[0].parts[3]).toEqual({ part: 'sessions', reached: true, deleted: 1 });
+      const seen = s.seen.length;
+      await kept.session('alice-first', { userId: alice.id }).send('Anything else?');
+      const firstSent = JSON.stringify(s.seen.slice(seen).map((call) => call.messages));
+      expect(firstSent).toContain('KESTREL-AFTER-2');
+      expect(firstSent).not.toContain('HERON-FIRST-9');
+      const next = s.seen.length;
+      await kept.session('alice-second', { userId: alice.id }).send('And here?');
+      expect(s.seen.length).toBeGreaterThan(next);
+      expect(JSON.stringify(s.seen.slice(next).map((call) => call.messages))).not.toContain('OSPREY-SECOND-3');
+    });
+
+    // The GMI runtime (no runtime set) empties a session through its GMI.
+    if (!('runtime' in runtime)) {
+      it("marks a session a deletion emptied when another session of the person could not be emptied, so the next applyTombstones empties only that one", async () => {
+        const { a } = await open({ compile: false });
+        await turn(a, 'alice-one', alice.id, 'My canary is ONE-1.');
+        await turn(a, 'alice-two', alice.id, 'My canary is TWO-2.');
+        // One of her two sessions cannot be emptied by the deletion.
+        const failing = vi.spyOn(GMI.prototype, 'forgetPerson').mockRejectedValueOnce(new Error('the session could not be emptied'));
+        const report = await a.forgetUser!(alice.id);
+        failing.mockRestore();
+        expect(report.parts[3]).toMatchObject({ part: 'sessions', reached: false });
+        // She takes a turn in each after the deletion.
+        await a.session('alice-one', { userId: alice.id }).send('After the deletion, one.');
+        await a.session('alice-two', { userId: alice.id }).send('After the deletion, two.');
+        // The re-application empties the session the deletion could not, and leaves the one it emptied.
+        const again = await a.applyTombstones!();
+        expect(again).toHaveLength(1);
+        expect(again[0].parts[3]).toEqual({ part: 'sessions', reached: true, deleted: 1 });
+      });
+    }
+
+    it('keeps the trace a key already held when a direct write of the same words cannot read the ledger after it', async () => {
+      const { a } = await open({ compile: false });
+      const memory = a.memory!;
+      const scopeId = keyOf(alice);
+      const first = await memory.remember('Kept words', { scope: 'conversation', scopeId });
+      const ledger = memory.forgotten!;
+      const read = ledger.isForgotten.bind(ledger);
+      let reads = 0;
+      // The read before the write answers; the read after it fails.
+      vi.spyOn(ledger, 'isForgotten').mockImplementation(async (who) => {
+        reads += 1;
+        if (reads === 2) throw new Error('the ledger went away');
+        return read(who);
+      });
+      await expect(memory.remember('Kept words', { scope: 'conversation', scopeId })).rejects.toThrow('the ledger went away');
+      // The write stored nothing new, so nothing is taken back: the trace the key held is still there.
+      expect(saidOf(scopeId).map((trace) => trace.id)).toEqual([first.id]);
+      expect(registryOf(scopeId)).toHaveLength(1);
+    });
+
+    it("takes back only the new trace when a direct write cannot read the ledger after it, and keeps the key's earlier traces", async () => {
+      const { a } = await open({ compile: false });
+      const memory = a.memory!;
+      const scopeId = keyOf(alice);
+      const earlier = await memory.remember('Earlier words', { scope: 'conversation', scopeId });
+      const ledger = memory.forgotten!;
+      const read = ledger.isForgotten.bind(ledger);
+      let reads = 0;
+      // The read before the write answers; the read after it fails.
+      vi.spyOn(ledger, 'isForgotten').mockImplementation(async (who) => {
+        reads += 1;
+        if (reads === 2) throw new Error('the ledger went away');
+        return read(who);
+      });
+      await expect(memory.remember('New words', { scope: 'conversation', scopeId })).rejects.toThrow('the ledger went away');
+      // The new trace is taken back; the trace the key held before it, and the key's registry row, stay.
+      expect(saidOf(scopeId).map((trace) => trace.id)).toEqual([earlier.id]);
+      expect(registryOf(scopeId)).toHaveLength(1);
+    });
+
+    it('checks a direct write that work started inside a guarded write makes after that write has settled', async () => {
+      const { a } = await open({ compile: false });
+      const memory = a.memory!;
+      const scopeId = keyOf(alice);
+      let resume: () => void = () => undefined;
+      const resumed = new Promise<void>((resolve) => {
+        resume = resolve;
+      });
+      let late: Promise<unknown> = Promise.resolve();
+      const first = await guardedWrite(
+        memory.forgotten!,
+        alice,
+        async () => {
+          // Work the write starts and does not wait for: it writes again once the person has been forgotten.
+          late = (async () => {
+            await resumed;
+            return memory.remember('Written after the deletion', { scope: 'conversation', scopeId });
+          })();
+          return memory.remember('Written before the deletion', { scope: 'conversation', scopeId });
+        },
+        async (trace) => {
+          await memory.deleteTraces([trace.id]);
+        },
+      );
+      expect(first.status).toBe('written');
+      await a.forgetUser!('alice');
+      resume();
+      await expect(late).rejects.toThrow(/forgotten/i);
+      expect(saidOf(scopeId)).toEqual([]);
+    });
+
+    it("checks a direct write made inside a guarded write of the same person against another ledger with its own ledger", async () => {
+      const { a } = await open({ compile: false });
+      const memory = a.memory!;
+      const scopeId = keyOf(alice);
+      await a.forgetUser!('alice');
+      // A guarded write of hers checked against a ledger that holds no tombstone of hers: another agent's, say.
+      const elsewhere = { isForgotten: async () => false };
+      const written = guardedWrite(
+        elsewhere,
+        alice,
+        () => memory.remember('Written through another ledger', { scope: 'conversation', scopeId }),
+        async () => undefined,
+      );
+      // This agent's ledger holds her tombstone: its guard checks the write and refuses it.
+      await expect(written).rejects.toThrow(/forgotten/i);
+      expect(tracesOf(scopeId)).toEqual([]);
+    });
+
     it('deletes one user for good and leaves the other', async () => {
       // Unkeyed tombstones: a ledger that already holds one lets a second user in with no key.
       const { a } = await open({ tombstoneKey: undefined });
@@ -664,7 +877,7 @@ describe.each(RUNTIMES)('with %s', (_name, runtime) => {
       expect(pagesOf(keyOf(alice))).toEqual([]);
     });
 
-    it("deletes the page another user's compile writes from what the user said while the deletion runs", async () => {
+    it("leaves no page another user's compile makes from what the user said while the deletion runs", async () => {
       let release!: () => void;
       const gate = new Promise<void>((resolve) => {
         release = resolve;
@@ -681,15 +894,21 @@ describe.each(RUNTIMES)('with %s', (_name, runtime) => {
       await vi.waitFor(() => expect(s.seen).toHaveLength(calls + 1));
 
       const forgetting = a.forgetUser!('bob');
-      // The deletion lists her pages and deletes what he said before her compile writes its page.
-      await new Promise((resolve) => setTimeout(resolve, 200));
+      // The deletion lists her pages and deletes what he said before her compile writes its page: the model answers
+      // once his trace is gone from the store.
+      await vi.waitFor(() => expect(rows(storeFile(), "SELECT id FROM memory_traces WHERE content LIKE '%WREN-2%'")).toEqual([]), {
+        timeout: 10_000,
+      });
       release();
       await compiling;
       const report = await forgetting;
 
       expect(rows(storeFile(), "SELECT page_id FROM memory_pages WHERE content LIKE '%WREN-2%'")).toEqual([]);
       expect(rows(storeFile(), "SELECT id FROM memory_traces WHERE content LIKE '%WREN-2%'")).toEqual([]);
-      expect(report.pages).toEqual({ deleted: 1, failed: [] });
+      // Her compile's page lists what he said, which the deletion removed while the model ran: the page is not written,
+      // so the deletion has no page of hers to delete.
+      expect(lines('memory.compile_skipped')).toContainEqual(expect.objectContaining({ reason: 'sources_gone' }));
+      expect(report.pages).toEqual({ deleted: 0, failed: [] });
       expect(report.complete).toBe(true);
     });
   });

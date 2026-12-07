@@ -9,6 +9,7 @@
 import type { SystemContentBlock } from '../generateText.js';
 import type { ChatMessage } from '../../core/llm/providers/IProvider.js';
 import { parseJsonWithDistinctKeys } from './structuredReply.js';
+import { estimateMemoryTokens } from '../../cognition/memory/retrieval/recall/budget.js';
 
 /** The marker datamarking puts in place of each run of whitespace inside recalled text. */
 export const MEMORY_DATA_MARK = '^';
@@ -93,6 +94,172 @@ export function renderMemoryRecallBlock(
     items: items.map(renderItem),
   };
   return `<${MEMORY_RECALL_TAG}>${safeJson(block)}</${MEMORY_RECALL_TAG}>`;
+}
+
+/**
+ * The tokens a rendered `<memory_recall>` block counts against its budget: the GMI's count of its own block
+ * (`estimateMemoryTokens`, about four characters a token) over the whole string as it is sent, tags, note, keys and
+ * escapes included, plus one token for each data mark (`^`). A tokenizer reads a word that follows a mark as a token of
+ * its own beside the mark, where it reads a word after a space as one token with the space, so each mark adds about
+ * one token to what four characters a token counts.
+ *
+ * @param block - The block as {@link renderMemoryRecallBlock} renders it.
+ */
+export function memoryRecallBlockTokens(block: string): number {
+  let marks = 0;
+  for (let i = block.indexOf(MEMORY_DATA_MARK); i !== -1; i = block.indexOf(MEMORY_DATA_MARK, i + 1)) marks += 1;
+  return estimateMemoryTokens(block) + marks;
+}
+
+/** A recall block fitted to its budget: what is sent, and what of the recall it carries. */
+export interface FittedMemoryRecallBlock {
+  /** The block as it is sent; undefined when nothing fits, or there was nothing to send. */
+  block?: string;
+  /** The items the block carries, in their order; the last one's text cut when `textCut` is true. */
+  items: MemoryRecallItem[];
+  /** The catalog entries the block carries. */
+  catalog: WikiCatalogEntry[];
+  /** {@link memoryRecallBlockTokens} of `block`; 0 when there is none. */
+  tokens: number;
+  /** The budget the block was held to: `tokenBudget` floored, or the fallback for one that is not a number. */
+  budget: number;
+  /** Items of the recall the block leaves out. */
+  itemsDropped: number;
+  /** Catalog entries the block leaves out. */
+  catalogDropped: number;
+  /** Whether the one item the block carries is cut to fit. */
+  textCut: boolean;
+}
+
+/** The first `maxUnits` UTF-16 units of `text`, one fewer when the last would be the first half of a surrogate pair. */
+function prefixOf(text: string, maxUnits: number): string {
+  if (maxUnits >= text.length) return text;
+  const code = text.charCodeAt(maxUnits - 1);
+  return text.slice(0, code >= 0xd800 && code <= 0xdbff ? maxUnits - 1 : maxUnits);
+}
+
+/** `text` cut to `maxUnits` units, then back to the last whitespace when the cut falls inside a word that has one. */
+function cutText(text: string, maxUnits: number): string {
+  const cut = prefixOf(text, maxUnits);
+  if (cut.length === text.length || /\s/.test(text.charAt(cut.length))) return cut;
+  const lastSpace = cut.search(/\s\S*$/);
+  return lastSpace > 0 ? cut.slice(0, lastSpace) : cut;
+}
+
+/** The largest `n` in `[lo, hi]` for which `fits(n)` holds, `fits` being monotone (true up to some `n`); `lo - 1` when none. */
+function largestFitting(lo: number, hi: number, fits: (n: number) => boolean): number {
+  let best = lo - 1;
+  while (lo <= hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    if (fits(mid)) {
+      best = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return best;
+}
+
+/**
+ * The `<memory_recall>` block of a recall, held to `tokenBudget` as {@link memoryRecallBlockTokens} counts the exact
+ * string sent. The whole recall when it fits. Otherwise, in this order, the first that fits:
+ *
+ * 1. the whole catalog with the items kept in their order while the block fits;
+ * 2. the catalog's entries kept in their order while the first item still fits whole beside them, with the items kept
+ *    in their order beside those entries;
+ * 3. the first item alone, its text cut to the longest that fits (back to a word boundary where the cut falls inside a
+ *    word, never inside a surrogate pair);
+ * 4. the catalog's entries alone, kept in their order while the block fits.
+ *
+ * A budget of 0 or less sends no block; a budget that is not a number is `fallbackBudget`. Each search renders the block
+ * a logarithmic number of times; the record and catalog searches stop at the prefix whose text, whitespace read as its
+ * marks, is longer than the budget holds at four characters a token.
+ *
+ * @param items - The recall's items, in their order.
+ * @param catalog - The wiki's catalog that goes with them.
+ * @param tokenBudget - The block's ceiling, in tokens.
+ * @param fallbackBudget - The budget a `tokenBudget` that is not a number stands for.
+ */
+export function fitMemoryRecallBlock(
+  items: readonly MemoryRecallItem[],
+  catalog: readonly WikiCatalogEntry[],
+  tokenBudget: number,
+  fallbackBudget: number,
+): FittedMemoryRecallBlock {
+  const budget = Number.isNaN(tokenBudget) ? fallbackBudget : Math.floor(tokenBudget);
+  const none = (): FittedMemoryRecallBlock => ({
+    items: [],
+    catalog: [],
+    tokens: 0,
+    budget,
+    itemsDropped: items.length,
+    catalogDropped: catalog.length,
+    textCut: false,
+  });
+  if (items.length === 0 && catalog.length === 0) return none();
+  // A budget of 0 or less asks for no block: what the recall held is counted as left out.
+  if (!(budget > 0)) return none();
+  const result = (keptItems: MemoryRecallItem[], keptCatalog: WikiCatalogEntry[], textCut: boolean): FittedMemoryRecallBlock => {
+    const block = renderMemoryRecallBlock(keptItems, keptCatalog);
+    return {
+      block,
+      items: keptItems,
+      catalog: keptCatalog,
+      tokens: memoryRecallBlockTokens(block),
+      budget,
+      itemsDropped: items.length - keptItems.length,
+      catalogDropped: catalog.length - keptCatalog.length,
+      textCut,
+    };
+  };
+  const fits = (keptItems: readonly MemoryRecallItem[], keptCatalog: readonly WikiCatalogEntry[]): boolean =>
+    memoryRecallBlockTokens(renderMemoryRecallBlock(keptItems, keptCatalog)) <= budget;
+  // What the budget can hold at four characters a token bounds the record and catalog searches: a prefix whose text,
+  // each run of whitespace read as the one mark it renders as, is longer never fits.
+  const maxChars = Number.isFinite(budget) ? budget * 4 : Number.POSITIVE_INFINITY;
+  const boundedCount = (lengths: readonly number[]): number => {
+    let chars = 0;
+    for (let i = 0; i < lengths.length; i += 1) {
+      chars += lengths[i];
+      if (chars > maxChars) return i;
+    }
+    return lengths.length;
+  };
+  const marked = (text: string): number => text.replace(/\s+/g, MEMORY_DATA_MARK).length;
+  const itemBound = boundedCount(items.map((item) => marked(item.text)));
+  const catalogBound = boundedCount(catalog.map((entry) => entry.id.length + marked(entry.summary)));
+  const itemsBeside = (keptCatalog: WikiCatalogEntry[]): number =>
+    largestFitting(1, itemBound, (n) => fits(items.slice(0, n), keptCatalog));
+  // 1. The whole catalog, with the items that fit beside it.
+  const allCatalog = [...catalog];
+  if (catalogBound >= catalog.length) {
+    const kept = itemsBeside(allCatalog);
+    if (kept >= 1) return result(items.slice(0, kept), allCatalog, false);
+  }
+  if (items.length > 0) {
+    // 2. Fewer catalog entries, so the first item fits whole beside them.
+    if (catalog.length > 0) {
+      const entries = largestFitting(0, Math.min(catalogBound, catalog.length - 1), (c) => fits(items.slice(0, 1), catalog.slice(0, c)));
+      if (entries >= 0) {
+        const kept = catalog.slice(0, entries);
+        return result(items.slice(0, Math.max(1, itemsBeside(kept))), kept, false);
+      }
+    }
+    // 3. The first item alone, cut to fit.
+    const first = items[0];
+    const withText = (units: number): MemoryRecallItem => ({ ...first, text: cutText(first.text, units) });
+    const units = largestFitting(1, first.text.length, (u) => fits([withText(u)], []));
+    if (units >= 1) {
+      const cut = withText(units);
+      // A cut back to a word boundary that leaves nothing keeps the units that fit, mid-word.
+      const item = cut.text.length > 0 ? cut : { ...first, text: prefixOf(first.text, units) };
+      if (item.text.length > 0) return result([item], [], item.text.length < first.text.length);
+    }
+  }
+  // 4. The catalog alone.
+  const entries = largestFitting(1, Math.min(catalogBound, catalog.length), (n) => fits([], catalog.slice(0, n)));
+  return entries >= 1 ? result([], catalog.slice(0, entries), false) : none();
 }
 
 /** The request's text, keeping message and part boundaries so entries cannot match across them. */

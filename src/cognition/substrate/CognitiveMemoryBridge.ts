@@ -960,9 +960,13 @@ export class CognitiveMemoryBridge {
       }
       await this.cognitiveMemory.deleteTraces([trace.id]);
     };
+    // The vector and the content features of the text the soul's gate keeps are worked out before its write takes the
+    // store's write barrier: the manager calls no model while the write holds a connection.
+    const prepare = <T>(text: string, run: () => Promise<T>): Promise<T> =>
+      typeof this.cognitiveMemory.withPreparedEncoding === 'function' ? this.cognitiveMemory.withPreparedEncoding(text, run) : run();
     let filed: Promise<unknown>;
     try {
-      filed = Promise.resolve(soul.file(role, content, write, undo));
+      filed = Promise.resolve(soul.file(role, content, write, undo, prepare));
     } catch (error: unknown) {
       filed = Promise.reject(error);
     }
