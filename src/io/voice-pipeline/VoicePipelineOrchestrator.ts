@@ -2307,6 +2307,9 @@ export class VoicePipelineOrchestrator extends EventEmitter {
    * @param lines - The client's transcript lines, which go with the dropped speech, with the finals joined for it.
    */
   private async _onClientText(text: string, parts: ReplyParts, lines: ClientLines): Promise<void> {
+    // Who takes the text is read as it arrives: a capture released while the text waits for a cut reply to unwind gets
+    // nothing (`_handTurn`), and the text does not fall back to the agent. A capture begun during the wait takes it.
+    const owner = this.turnOwner ?? null;
     for (;;) {
       if (this.protectedPrompt === this._currentReply) return;
       if (this.current === 'speaking') this._cancelReply(parts, { type: 'cancel' }, undefined, 'text');
@@ -2328,7 +2331,7 @@ export class VoicePipelineOrchestrator extends EventEmitter {
     inPart('endpoint', () => parts.endpoint.reset());
     this.turnLanguage = undefined;
     lines.finals = [];
-    this._takeTurn(parts, { text, source: 'text', reason: 'manual', durationMs: 0, confidence: 1 });
+    this._takeTurn(parts, { text, source: 'text', reason: 'manual', durationMs: 0, confidence: 1 }, owner ?? this.turnOwner ?? null);
   }
 
   /**
@@ -2800,16 +2803,13 @@ export class VoicePipelineOrchestrator extends EventEmitter {
         if (this.turnOwner !== owner) return;
         this.turnOwner = undefined;
         if (this.current === 'closed') return;
-        this._dropHeard();
+        // What was heard toward a turn is dropped, as clearUserTurn() drops it: speech over a prompt, kept back while
+        // its floor is decided, is never replayed to the detector, and a prompt that speech paused goes on, since the
+        // end of that speech is no longer taken.
+        this.clearUserTurn();
         // A final that comes late for speech heard during the capture carries no item to tell it from new speech: with
         // a transcriber that reports speech edges, recognition waits for the next speech start.
         if (this.speechEdges) this.waitForSpeechStart = true;
-        // Speech over a prompt the capture held, kept back while its floor is decided, is never replayed to the detector.
-        const open = this.interruption;
-        if (open) {
-          open.told.length = 0;
-          open.lingering = false;
-        }
       },
     };
   }
@@ -2875,6 +2875,11 @@ export class VoicePipelineOrchestrator extends EventEmitter {
 
   /** Announces a successful recognition failover without forwarding provider error text. */
   reportRecognitionFailover(): void {
+    // Speech edges are the provider's: the backup reports its own, if any, and a wait for a start it may never send
+    // would drop every final it gives.
+    this.speechEdges = false;
+    this.waitForSpeechStart = false;
+    this.recognitionSpeaking = false;
     if (this.current !== 'closed') this._sessionError(new Error('Streaming recognition changed provider'), true, 'stt');
   }
 
@@ -2977,6 +2982,11 @@ class CallPipelineRuntime extends EventEmitter implements VoicePipelineSession {
    * turn (`advance`) clears it.
    */
   private fenceOwed = false;
+  /**
+   * Set while the call resets its input after a reply or a prompt has played, a change that keeps the generation and
+   * the recognition turn: a capture released then still owes the move to a new turn (`fenceOwed`).
+   */
+  private keepsTurn = false;
   /** The first failure the call ended on, for its `close` event. */
   private failure?: Error;
   /**
@@ -3152,9 +3162,10 @@ class CallPipelineRuntime extends EventEmitter implements VoicePipelineSession {
         this.turnOwner = undefined;
         // While the call prepares or speaks, speech heard during the capture is in the turn of that reply or prompt,
         // whose generation must not change under it: the move waits for the call to listen. While a generation change
-        // is under way, no input is taken, and the change has moved the recognition on already.
+        // is under way, no input is taken, and the change has moved the recognition on already; the input reset after a
+        // reply or prompt has played keeps the turn (`keepsTurn`), so the move is still owed.
         if (this.current === 'listening') this.fenceTurn();
-        else if (!this.changing && (this.current === 'processing' || this.current === 'speaking')) this.fenceOwed = true;
+        else if ((!this.changing || this.keepsTurn) && (this.current === 'processing' || this.current === 'speaking')) this.fenceOwed = true;
       },
     };
   }
@@ -3455,6 +3466,7 @@ class CallPipelineRuntime extends EventEmitter implements VoicePipelineSession {
    */
   private changed(): void {
     this.changing = false;
+    this.keepsTurn = false;
     for (const wake of this.changeWaiters.splice(0)) wake();
   }
 
@@ -3652,6 +3664,7 @@ class CallPipelineRuntime extends EventEmitter implements VoicePipelineSession {
     await this.send({ type: 'agent_done', text: heard, durationMs: queue.stats().playedMs }, generation);
     if (!this.live(generation)) return;
     this.changing = true;
+    this.keepsTurn = true;
     await this.resetInput();
     this.changed();
     if (this.live(generation)) this.stateTo('listening');
