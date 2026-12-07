@@ -1245,12 +1245,19 @@ export class ForgottenLedger {
    * once. `added` lists the tombstones brought back into the primary since the last `reconcile()` on this handle, its
    * own and those of an open, a deletion or a state read on the way, markers and a deletion's own tombstone left out.
    * With no copy there is nothing to bring back.
+   *
+   * @throws {ForgottenLedgerError} `KEY_REQUIRED` when a side holds the marker of a key this handle was not given, as
+   *   after another process wrote a tombstone with a new key, with a copy or without one: a tombstone written with that
+   *   key cannot be matched here, so nothing that relies on this step (a re-application, an export's replay) goes on.
    */
   async reconcile(): Promise<{ added: string[] }> {
     return this.step(async () => {
       if (this.copy) {
         await this.unite();
         await this.uniteDeletedTraces(this.copy);
+      } else if (await this.holdsUnknownKey()) {
+        // A side read under the lock is checked for such a marker by the copy's step; with no copy, here.
+        throw keyRequired();
       }
       const added = [...this.broughtBack];
       this.broughtBack.clear();
