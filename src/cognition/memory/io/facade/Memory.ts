@@ -2697,17 +2697,35 @@ export class Memory {
         ),
       );
     try {
-      // The chunks' vectors are worked out before the page's turn and the guard, unless the stored row already holds
-      // this text and keeps its chunks: such a write files no chunk.
-      if (!page.chunks || page.chunks.length === 0 || owner === undefined) return await write();
-      if (page.keepChunksIfUnchanged === true) {
-        const stored = await this._readPageRecord(scopeId, page.pageId).catch(() => null);
-        if (stored !== null && stored.content_hash === page.contentHash) return await write();
-      }
-      return await this.withPreparedEmbeddings(page.chunks.map((chunk) => chunk.text), write, owner);
+      // The chunks' vectors are worked out before the page's turn and the guard.
+      if (owner === undefined) return await write();
+      return await this.withPreparedPage(scopeId, page, write, owner);
     } finally {
       order?.done();
     }
+  }
+
+  /**
+   * Runs `work`, a write of `page` under `scopeId`, with the vectors of the chunks it files worked out first
+   * ({@link withPreparedEmbeddings}): unless the page has no chunks, or keeps its chunks (`keepChunksIfUnchanged`) and
+   * the stored row already holds its body, so the write files none. A caller that takes the store's write barrier
+   * around a page write runs it outside, so no embedding model is called while the barrier is held.
+   *
+   * @internal
+   */
+  async withPreparedPage<T>(
+    scopeId: string,
+    page: { pageId: string; contentHash: string; chunks?: ReadonlyArray<MemoryPageChunk>; keepChunksIfUnchanged?: boolean },
+    work: () => Promise<T>,
+    subject?: SuppressionSubject,
+  ): Promise<T> {
+    if (!this._embed || !page.chunks || page.chunks.length === 0) return work();
+    await this._initPromise;
+    if (page.keepChunksIfUnchanged === true) {
+      const stored = await this._readPageRecord(scopeId, page.pageId).catch(() => null);
+      if (stored !== null && stored.content_hash === page.contentHash) return work();
+    }
+    return this.withPreparedEmbeddings(page.chunks.map((chunk) => chunk.text), work, subject);
   }
 
   /**

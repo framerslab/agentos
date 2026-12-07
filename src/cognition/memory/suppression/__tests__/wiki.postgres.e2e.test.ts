@@ -1418,6 +1418,70 @@ describe.skipIf(!RUNS)('per-user wiki memory on PostgreSQL', () => {
     expect(calls).toBe(1);
   });
 
+  it(gateTitle('B6', "a compiled page's chunks get their vectors before its guarded write: a deletion on the pool's one connection finishes while the embedding model runs", 'postgres'), async () => {
+    const adapter = await postgres(newSchema(), 1);
+    let asked: () => void = () => undefined;
+    const inside = new Promise<void>((resolve) => {
+      asked = resolve;
+    });
+    let go: () => void = () => undefined;
+    const proceed = new Promise<void>((resolve) => {
+      go = resolve;
+    });
+    const memory = await Memory.createWithAdapter(adapter, {
+      brainId: AGENT,
+      graph: false,
+      selfImprove: false,
+      forgotten: { copy: await sqliteCopy(), key: { current: 'k1' } },
+      leaveAdapterOpen: true,
+      embeddings: { provider: 'fixture', dimensions: 2 },
+      embed: async (text: string) => {
+        if (text.includes('SLOW-PAGE')) {
+          asked();
+          await proceed;
+        }
+        return [1, 0];
+      },
+    });
+    memories.push(memory);
+    await attachMemoryWiki({
+      memory,
+      memoryDir: folder(),
+      agentId: AGENT,
+      llm: async () => 'merged body',
+      chunk: (text) => [{ text }],
+      isForgotten: (subject) => memory.isForgotten(subject),
+      ledger: memory.forgotten!,
+    });
+    const wiki = (
+      memory as unknown as {
+        _wiki: {
+          storeFor(scopeId: string): { writePage(page: WikiPage): Promise<void> };
+          runScope(scopeId: string, work: () => Promise<unknown>): Promise<unknown>;
+        };
+      }
+    )._wiki;
+    const key = conversationScopeKey(AGENT, BOB);
+    const source = await memory.remember('WREN-30', { type: 'episodic', scope: 'conversation', scopeId: key });
+    const page: WikiPage = { id: 'entities/birds', type: 'entity', summary: '', updated: '', sources: [source.id], body: 'SLOW-PAGE', links: [] };
+    try {
+      const writing = wiki.runScope(key, () => wiki.storeFor(key).writePage(page));
+      await within(inside, 'the embedding model to be asked');
+      // Alice's deletion holds the barrier exclusively on the pool's one connection: the compile's page write holds
+      // neither while its chunk is embedded.
+      const report = await within(
+        forgetUserMemory({ memory, wiki: NO_PAGES, subject: ALICE, agentId: AGENT }),
+        'the deletion while the embedding model runs',
+      );
+      expect(report.complete).toBe(true);
+      go();
+      await within(writing, 'the compile');
+      expect((await memory.readPageRow(key, 'entities/birds'))?.content).toContain('SLOW-PAGE');
+    } finally {
+      go();
+    }
+  });
+
   it(gateTitle('B6', 'a guarded write of words the key holds already asks the embedding model for nothing', 'postgres'), async () => {
     const adapter = await postgres(newSchema(), 1);
     const embedded: string[] = [];
