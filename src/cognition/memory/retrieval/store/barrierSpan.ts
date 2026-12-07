@@ -128,10 +128,17 @@ async function settled(frame: Frame): Promise<void> {
  * Waits until nothing is queued directly in the holder, the work queued while it waited included. With `close`, the
  * holder stops taking statements in the same synchronous step as that last check: a statement that arrives later
  * finds no holder ({@link heldOn}) and runs on the adapter, so none is left queued on a transaction that then ends.
+ * The check is made here rather than through {@link settled}: returning from another async function takes turns of
+ * the microtask queue, in which a statement could be queued after the check and before the close.
  */
 async function drained(span: Span, close = false): Promise<void> {
-  await settled(span.root);
-  if (close) span.active = false;
+  for (;;) {
+    const tail = span.root.tail;
+    await tail;
+    if (tail !== span.root.tail) continue;
+    if (close) span.active = false;
+    return;
+  }
 }
 
 /** A savepoint name no other savepoint of the transaction has. */
