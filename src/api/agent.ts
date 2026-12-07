@@ -70,7 +70,7 @@ import {
   type AgentExportConfig,
   type ExportAgentConfigOptions,
 } from './agentExportCore.js';
-import { applyMemoryProvider, sentTurnText, type MemoryProviderHookOptions, type MemoryTurn } from './runtime/memoryProviderHooks.js';
+import { applyMemoryProvider, sentTurnText, type MemoryProviderHookOptions, type MemoryProviderRecallOptions, type MemoryTurn } from './runtime/memoryProviderHooks.js';
 import { memoryHookContextOf, namedSessionUser, sessionTurnTimeOf } from './runtime/memorySubject.js';
 import { resolveRecallOptions } from './runtime/recallOptions.js';
 import { recallLog } from '../cognition/memory/retrieval/recall/log.js';
@@ -140,7 +140,10 @@ export interface AgentMemoryProvider {
    * Retrieve the memory recalled for a turn. It is called once per turn.
    *
    * @param text - The user input for the current turn.
-   * @param opts - Retrieval options. `tokenBudget` caps the memory block size;
+   * @param opts - Retrieval options. `tokenBudget` is the budget of the whole
+   *   block the recall is sent in, counted on the block as sent; the runtime
+   *   leaves out the items past it. `maxTraces`, set from
+   *   `memory.recall.maxTraces`, is the most items the block carries.
    *   `context` says which session, user and agent the turn serves.
    * @returns The recall, which is sent to the model as a block of data in a
    *   user-role message before the turn's message, not as instructions.
@@ -150,7 +153,7 @@ export interface AgentMemoryProvider {
    */
   getContext?: (
     text: string,
-    opts?: { tokenBudget?: number; context?: MemoryHookContext },
+    opts?: { tokenBudget?: number; maxTraces?: number; context?: MemoryHookContext },
   ) => Promise<{ contextText?: string; items?: MemoryRecallItem[] } | null>;
 
   /**
@@ -329,11 +332,12 @@ export interface AgentOptions extends BaseAgentConfig {
   /**
    * Optional tunables for the automatic {@link memoryProvider} hooks.
    * `timeoutMs` bounds each `getContext` call before the turn ships without
-   * memory (default `MEMORY_TIMEOUT_MS`, 5000); `tokenBudget` is forwarded to
-   * `getContext` as the ceiling of the recalled text (default
-   * `DEFAULT_MEMORY_TOKEN_BUDGET`, 2000). The block the recall is sent in adds
-   * its tags, a note, each record's keys and the escapes of `<`, `>` and `&`
-   * beyond that ceiling. Both fall back to the module constants when omitted.
+   * memory (default `MEMORY_TIMEOUT_MS`, 5000); `tokenBudget` is the budget
+   * of the whole block the recall is sent in, counted on the block as sent
+   * (its tags, its note, each record's keys, the escapes and the data marks
+   * included), and is forwarded to `getContext` (default
+   * `DEFAULT_MEMORY_TOKEN_BUDGET`, 2000). Both fall back to the module
+   * constants when omitted.
    */
   memoryProviderOptions?: MemoryProviderHookOptions;
   /**
@@ -1186,7 +1190,7 @@ async function generateWithValidation(
   maxRetries: number,
   extract: boolean,
   onResult: (result: GenerateTextResult) => void,
-  memory: { provider?: AgentMemoryProvider; turn: MemoryTurn; options?: MemoryProviderHookOptions },
+  memory: { provider?: AgentMemoryProvider; turn: MemoryTurn; options?: MemoryProviderRecallOptions },
 ): Promise<{ result: GenerateTextResult; object: unknown; retried: boolean; tookInput: boolean; memoryWrite?: Promise<MemoryWriteRecord> }> {
   if (schema && (!Number.isInteger(maxRetries) || maxRetries < 0)) {
     throw new RangeError('maxValidationRetries must be a non-negative integer');
@@ -1304,8 +1308,15 @@ export function agent(opts: AgentOptions): Agent {
   });
   for (const option of resolvedRecall.ignored) recallLog.warn('memory.recall.option_ignored', { option });
   const providerBudget = resolvedRecall.providerTokenBudget;
-  const memoryProviderOptions: MemoryProviderHookOptions | undefined =
-    providerBudget === undefined ? opts.memoryProviderOptions : { ...opts.memoryProviderOptions, tokenBudget: providerBudget };
+  const providerMaxTraces = resolvedRecall.providerMaxTraces;
+  const memoryProviderOptions: MemoryProviderRecallOptions | undefined =
+    providerBudget === undefined && providerMaxTraces === undefined
+      ? opts.memoryProviderOptions
+      : {
+          ...opts.memoryProviderOptions,
+          ...(providerBudget !== undefined ? { tokenBudget: providerBudget } : {}),
+          ...(providerMaxTraces !== undefined ? { maxTraces: providerMaxTraces } : {}),
+        };
   // The GMI path warns in gmi(), so an agent on it warns once.
   warnSoulBesideSystemBlocks(opts);
   // Loaded once, at build: a soul that fails to load throws here unless it is optional.

@@ -1,4 +1,5 @@
 {
   "native": ["B3", "B5", "B6"],
-  "sqljs-node-single": ["B3", "B5", "B6"]
+  "sqljs-node-single": ["B3", "B5", "B6"],
+  "postgres": ["B5", "B6"]
 }
