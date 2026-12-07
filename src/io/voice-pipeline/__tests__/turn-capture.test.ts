@@ -428,4 +428,31 @@ describe('turn capture under a call profile', () => {
     await f.runtime.stopSession();
     expect(() => capture(f.session, vi.fn())).toThrow(/not started/);
   });
+
+  it('moves the recognition to a new turn once the call listens again, for a capture released while a prompt plays', async () => {
+    const f = await callSession();
+    const held = capture(f.session, vi.fn());
+    const prompt = f.runtime.pushToTTS('Please hold.');
+    await vi.waitFor(() => expect(f.transport.waitForPlayback).toHaveBeenCalledOnce());
+    expect(f.runtime.state).toBe('speaking');
+    // What the caller says over the prompt is in the prompt's recognition turn.
+    const during = f.identity();
+    held.release();
+    f.ack();
+    await prompt;
+    // Once the prompt has played, the recognition leaves the turn the capture held.
+    await vi.waitFor(() => expect(f.identity().turnId).not.toBe(during.turnId));
+    await vi.waitFor(() => expect(f.runtime.state).toBe('listening'));
+    f.turn('8', during);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(f.agent.sendText).not.toHaveBeenCalled();
+    expect(f.userItems).toEqual([]);
+
+    // The next turn is the agent's.
+    f.turn('what are your hours');
+    await vi.waitFor(() => expect(f.agent.sendText).toHaveBeenCalledOnce());
+    expect(f.agent.sendText).toHaveBeenCalledWith('what are your hours', expect.anything());
+    expect(f.profile.onFailure).not.toHaveBeenCalled();
+    await f.runtime.stopSession();
+  });
 });
