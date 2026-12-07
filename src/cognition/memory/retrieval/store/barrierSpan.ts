@@ -388,10 +388,29 @@ const quoted = (name: string): string => `"${name.replace(/"/g, '""')}"`;
 /** The qualified barrier table of each adapter object, made once; a failed attempt is made again by the next call. */
 const prepared = new WeakMap<StorageAdapter, Promise<string>>();
 
+/** The forgotten-user ledger's table, which the learning store and the memory store share. */
+const LEDGER_TABLE = 'agentos_learning_forgotten';
+
+/** Whether the barrier table is made in the schema {@link BARRIER_SCHEMA} names; false when the connection has none. */
+const BARRIER_MADE = `SELECT CASE WHEN s.schema IS NULL THEN false
+    ELSE to_regclass(format('%I.%I', s.schema, '${BARRIER_TABLE}')) IS NOT NULL END AS made
+  FROM (SELECT COALESCE(
+    (SELECT n.nspname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE c.oid = to_regclass('${LEDGER_TABLE}')),
+    current_schema()) AS schema) s`;
+
+/** The adapters whose database is known to hold the barrier table: once made, it is never dropped. */
+const installed = new WeakSet<StorageAdapter>();
+
 /**
  * Makes the barrier table and its one row where they are missing, in the ledger's schema, and returns the table's
- * qualified name. Runs outside any holder, on statements of its own. Two processes that make it at once both finish:
- * the one that loses the race for the table runs the step again and finds it.
+ * qualified name. Runs outside any holder. Two processes that make it at once both finish: the one that loses the race
+ * for the table runs the step again and finds it.
+ *
+ * The table is first made in a transaction that takes the ledger table's `SHARE ROW EXCLUSIVE` lock before it, where
+ * that table exists. A learning store's own write that began while no barrier existed holds the ledger table's
+ * `ROW EXCLUSIVE` lock through its commit, which that lock waits for: the barrier is made once each such write has
+ * committed, and a learning write that starts after it finds the barrier and holds it.
  *
  * @param adapter - The store's adapter or its view.
  * @returns The quoted, qualified table name.
@@ -411,7 +430,13 @@ export function prepareBarrier(adapter: StorageAdapter): Promise<string> {
     // A table and a row already there are left as they are: a role that may not create in the schema still opens.
     const made = await physical.get<{ made: boolean }>('SELECT to_regclass(?) IS NOT NULL AS made', [table]);
     if (made?.made !== true) {
-      await physical.exec(`CREATE TABLE IF NOT EXISTS ${table} (id INTEGER PRIMARY KEY, held_at TEXT NOT NULL)`);
+      const ledger = `${quoted(schema)}.${LEDGER_TABLE}`;
+      const open = physical.transaction as (fn: (trx: StorageAdapter) => Promise<void>) => Promise<void>;
+      await open.call(physical, async (trx: StorageAdapter) => {
+        const held = await trx.get<{ held: boolean }>('SELECT to_regclass(?) IS NOT NULL AS held', [ledger]);
+        if (held?.held === true) await trx.exec(`LOCK TABLE ${ledger} IN SHARE ROW EXCLUSIVE MODE`);
+        await trx.exec(`CREATE TABLE IF NOT EXISTS ${table} (id INTEGER PRIMARY KEY, held_at TEXT NOT NULL)`);
+      });
     }
     if ((await physical.get(`SELECT id FROM ${table} WHERE id = 1`)) == null) {
       await physical.run(`INSERT INTO ${table} (id, held_at) VALUES (1, ?) ON CONFLICT (id) DO NOTHING`, [new Date().toISOString()]);
@@ -419,11 +444,37 @@ export function prepareBarrier(adapter: StorageAdapter): Promise<string> {
     return table;
   });
   prepared.set(physical, ready);
-  ready.catch(() => {
-    if (prepared.get(physical) === ready) prepared.delete(physical);
-  });
+  void ready.then(
+    () => {
+      installed.add(physical);
+    },
+    () => {
+      if (prepared.get(physical) === ready) prepared.delete(physical);
+    },
+  );
   return ready;
 }
+
+/**
+ * Whether the barrier table is made in the ledger's schema of `adapter`'s database, in one statement that makes
+ * nothing. Uses `via`, a transaction's handle on that database, when given. False for an adapter that is not
+ * PostgreSQL, and for a database no memory store's holder has used, such as one only a learning store uses. A table
+ * found is remembered, since it is never dropped.
+ *
+ * @param adapter - The store's adapter or its view.
+ * @param via - The handle to read through: a transaction of the caller's own.
+ * @internal
+ */
+export async function barrierInstalled(adapter: StorageAdapter, via?: StorageAdapter): Promise<boolean> {
+  const physical = physicalAdapterOf(adapter);
+  if (!isPostgres(physical)) return false;
+  if (installed.has(physical)) return true;
+  const row = await (via ?? physical).get<{ made: boolean | null }>(BARRIER_MADE);
+  if (row?.made !== true) return false;
+  installed.add(physical);
+  return true;
+}
+
 
 /** The error of a shared holder that asks for the barrier alone: it would wait on itself. */
 const UPGRADE_REFUSED =
