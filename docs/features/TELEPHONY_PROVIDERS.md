@@ -472,7 +472,7 @@ The `CallCapabilityContext` a capability is created with holds:
 | `callId`, `provider`, `transport` | The call, its provider's name, and its media path as it is when read (`kind`, `handle`, `participantIdentity`) |
 | `providerCallId` | The call's id at its carrier, which `ICallControl`'s methods take, read as each step runs |
 | `control` | The provider's `ICallControl`; an empty `capabilities` set when it offers none |
-| `say(text)` | Speaks through the media path's `say`, or on a `webhook` call the provider's `playTts` (refused when the provider has neither), and records the line as the call's speech either way, on a call that ended while the line played too (with no `speaking` state and no `call:speaking`) |
+| `say(text)` | Speaks through the media path's `say`, or on a `webhook` call the provider's `playTts` (refused when the provider has neither), and records the line as the call's speech either way, on a call that ended while the line played too (with no `speaking` state and no `call:speaking`), as long as the manager still holds the ended call (30 seconds after its end); a line whose playback settles after that is not recorded |
 | `playAudio(source, options?)` | Plays a URL or PCM16 chunks through the media path; refused with `capability_unavailable` on a path that cannot |
 | `onDtmf(listener)` | The caller's keys, from the media path, or from the call's `call:dtmf` webhooks (`source: 'webhook'`, with `durationMs` when the webhook carries it) when the path reports none |
 | `onInboundAudio`, `onOutboundAudio` | The caller's audio and the agent's audio as it is queued, played and cleared, on one 48 kHz timeline; refused with `capability_unavailable` when the media path does not report them |

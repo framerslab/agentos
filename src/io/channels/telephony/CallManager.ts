@@ -1732,7 +1732,9 @@ export class CallManager {
   /**
    * Records a line a capability played as the call's speech: on a live call as {@link speakText} does; on a call that
    * ended while it played, the entry joins the transcript and its store as speech on a call another manager ended does,
-   * and the call keeps its outcome, with no `speaking` state and no `call:speaking`.
+   * and the call keeps its outcome, with no `speaking` state and no `call:speaking`. A call the manager has let go of
+   * (30 seconds after its end) gets nothing: the manager holds no record or store binding for it then, and recording
+   * would bring back state for a call it has finalized.
    */
   private recordPlayedSpeech(callId: CallId, text: string): void {
     const call = this.activeCalls.get(callId);
