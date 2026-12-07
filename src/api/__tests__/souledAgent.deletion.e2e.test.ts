@@ -800,6 +800,45 @@ describe.each(RUNTIMES)('with %s', (_name, runtime) => {
       expect(() => a.session('bob-session', { userId: bob.id })).not.toThrow();
     });
 
+    if ('runtime' in runtime) {
+      it("does not wait past the deadline for a linked session's write that started after the set's wait", async () => {
+        const { a } = await open({ compile: false });
+        const ledger = a.memory!.forgotten!;
+        const visitorKey = keyOf({ kind: 'session', id: 'visitor-late' });
+        // The visitor's writes wait for the gate; every other write runs.
+        let release!: () => void;
+        const gate = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        let held = 0;
+        const remember = a.memory!.remember.bind(a.memory!);
+        vi.spyOn(a.memory!, 'remember').mockImplementation(async (...args: Parameters<typeof remember>) => {
+          if (args[1]?.scopeId === visitorKey) {
+            held += 1;
+            await gate;
+          }
+          return remember(...args);
+        });
+        // The visitor's turn starts once the set has waited, before its tombstones are written, and its write is held.
+        const together = ledger.markForgottenTogether.bind(ledger);
+        let visitorTurn: Promise<unknown> | undefined;
+        vi.spyOn(ledger, 'markForgottenTogether').mockImplementation(async (...args: Parameters<typeof together>) => {
+          visitorTurn = a.session('visitor-late').send('My canary is WREN-LATE-9.').catch(() => undefined);
+          await vi.waitFor(() => expect(held).toBeGreaterThan(0), { timeout: 4_000 });
+          return together(...args);
+        });
+
+        const report = await a.forgetUser!(alice.id, { linkedSessions: ['visitor-late'] });
+        // The deletion did not wait for the held write: it says a write was still running.
+        expect(report.pendingAtDeadline).toBeGreaterThanOrEqual(1);
+        expect(report.complete).toBe(false);
+        // The write lands after the tombstone, and is taken back.
+        release();
+        await visitorTurn;
+        await vi.waitFor(() => expect(saidOf(visitorKey)).toEqual([]), { timeout: 4_000 });
+      });
+    }
+
     it('a compile and a deletion started together leave no page', async () => {
       const { a } = await open();
       await turn(a, 's1', 'alice', 'My canary is LARK-7.');

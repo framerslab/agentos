@@ -2377,15 +2377,24 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
         legacy: await legacyDeletionOf(),
       };
     };
+    /** What the wait of a deletion set found of one subject: its counts, and the writes still running when it ended. */
+    type SetWait = { drained: number; pendingAtDeadline: number; left: ReadonlySet<Promise<unknown>> };
+    /** Waits for a subject's pending writes as {@link drainSubject} does, and notes those still running after it. */
+    const waitForSet = async (key: string): Promise<SetWait> => {
+      const counts = await drainSubject(key);
+      return { ...counts, left: new Set(pendingBySubject.get(key) ?? []) };
+    };
     /**
      * Deletes one subject's memory on its own chain, after its pending writes. With `written`, the deletion of a set
      * already waited for the subject's pending writes and wrote its tombstone before it started: the deletion reports
-     * that wait and that tombstone, and writes none.
+     * that wait and that tombstone, and writes none. A write of the subject that started after that wait and is still
+     * running counts as one running at the deadline: the deletes do not wait for it, and its guard takes it back when
+     * it lands.
      */
     const forgetSubject = async (
       subject: SuppressionSubject,
       capture?: (learned: ForgetReport | undefined) => void,
-      written?: { tombstone: ForgetMemoryReport['tombstone']; waited: { drained: number; pendingAtDeadline: number } },
+      written?: { tombstone: ForgetMemoryReport['tombstone']; waited: SetWait },
     ): Promise<ForgetMemoryReport> =>
       forgetUserMemory({
         memory,
@@ -2394,7 +2403,16 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
         subject,
         agentId,
         ...(await subjectDeletionOf(subject, capture)),
-        ...(written ? { writtenTombstone: written.tombstone, drain: async () => written.waited } : {}),
+        ...(written
+          ? {
+              writtenTombstone: written.tombstone,
+              drain: async () => {
+                const running = [...(pendingBySubject.get(conversationScopeKey(agentId, subject)) ?? [])];
+                const since = running.filter((write) => !written.waited.left.has(write)).length;
+                return { drained: written.waited.drained, pendingAtDeadline: written.waited.pendingAtDeadline + since };
+              },
+            }
+          : {}),
         legacyUnattributed,
       });
     /**
@@ -2439,7 +2457,7 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
         // every session linked to them are forgotten in one write to the ledger, before anything of theirs is deleted,
         // the learning layer's rows included: a deletion cut short leaves all of them forgotten or none, and a
         // re-application finds each by itself, though the link was given to this call alone.
-        const waited = await Promise.all(forgottenSubjects.map((subject) => drainSubject(conversationScopeKey(agentId, subject))));
+        const waited = await Promise.all(forgottenSubjects.map((subject) => waitForSet(conversationScopeKey(agentId, subject))));
         const tombstones = await writeTombstonesTogether(forgotten, agentId, forgottenSubjects);
         const ofUser = await forgetSubject(
           { kind: 'user', id: userId },
