@@ -51,6 +51,7 @@ import { createIvrMatcher } from '../../io/ivr/matcher.js';
 import type { IIntentClassifier } from '../../io/ivr/types.js';
 import type { GatherIo } from '../../io/ivr/runGather.js';
 import type { ILogger } from '../../core/logging/ILogger.js';
+import { TERMINAL_CALL_STATES, type CallState } from '../../io/channels/telephony/types.js';
 
 /** The silence a `silence-timeout` node waits through, in milliseconds, when it sets no `silenceTimeoutMs`. */
 const SILENCE_TIMEOUT_MS = 30_000;
@@ -67,7 +68,11 @@ interface GatherScratch {
    * A call manager that reports the keys of `voiceCallId`, for a call whose keys come by webhook. Set it only then: keys
    * the transport reports as well would be taken twice.
    */
-  voiceCallManager?: { on(handler: (event: { type: string; callId: string; data?: unknown }) => void): () => void };
+  voiceCallManager?: {
+    on(handler: (event: { type: string; callId: string; call?: { state?: string }; data?: unknown }) => void): () => void;
+    /** The call's record, whose state tells a call that ended before the node subscribed. */
+    getCall?(callId: string): { state?: string } | undefined;
+  };
   /** The call whose keys `voiceCallManager` reports. */
   voiceCallId?: string;
   /**
@@ -151,18 +156,47 @@ function gatherIo(nodeId: string, scratch: GatherScratch, transport: EventEmitte
     onHangup(listener) {
       const removals = [listen(transport, 'close', listener), listen(transport, 'disconnected', listener)];
       if (speaker) removals.push(listen(speaker, 'close', listener));
-      // A webhook-driven call's end comes from its call manager.
+      // A webhook-driven call's end comes from its call manager: its `call:ended`, or a `call:error` that ended it.
       const manager = scratch.voiceCallManager;
       const callId = scratch.voiceCallId;
       if (manager && callId !== undefined) {
         removals.push(manager.on((event) => {
-          if (event.callId === callId && event.type === 'call:ended') listener();
+          if (event.callId !== callId) return;
+          if (event.type === 'call:ended' || (event.type === 'call:error' && isTerminalCallState(event.call?.state))) listener();
         }));
       }
       return () => { for (const remove of removals) remove(); };
     },
-    ended: () => readsClosed(session) || readsClosed(transport),
+    // A webhook-driven call that ended before the gather subscribed reads so in its manager's record.
+    ended: () => readsClosed(session) || readsClosed(transport) || callEnded(scratch),
   };
+}
+
+/**
+ * Whether a call state is one a call ends in.
+ *
+ * @param state - The call record's state.
+ * @returns `true` for a state in `TERMINAL_CALL_STATES`.
+ */
+function isTerminalCallState(state: unknown): boolean {
+  return typeof state === 'string' && TERMINAL_CALL_STATES.has(state as CallState);
+}
+
+/**
+ * Whether the webhook-driven call of `voiceCallManager` and `voiceCallId` has ended, read from the manager's record.
+ *
+ * @param scratch - The node's scratch.
+ * @returns `true` when the manager holds the call in a terminal state.
+ */
+function callEnded(scratch: GatherScratch): boolean {
+  const manager = scratch.voiceCallManager;
+  const callId = scratch.voiceCallId;
+  if (!manager?.getCall || callId === undefined) return false;
+  try {
+    return isTerminalCallState(manager.getCall(callId)?.state);
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -337,12 +371,26 @@ export class VoiceNodeExecutor {
         | undefined;
       const speaker = startedSession as GatherSession | undefined;
       if (voiceConfig.speakText) {
+        const text = voiceConfig.speakText;
+        // A prompt starts only on a session that listens; one busy with a reply gets the line as node output through
+        // the adapter, which adds it to the speech under way, when the adapter delivers node output.
+        const sessionState = (speaker as { state?: unknown } | undefined)?.state;
+        const ready = sessionState === undefined || sessionState === 'listening';
+        const asOutput = !ready && typeof adapter?.deliverNodeOutput === 'function';
         try {
           // The line is spoken as a prompt, which plays while the session listens: the session's own say(), then the
-          // adapter's orchestrator; an adapter that only delivers node output gets it as before.
-          if (typeof speaker?.say === 'function') await speaker.say(voiceConfig.speakText);
-          else if (adapter?.speakPrompt) await adapter.speakPrompt(voiceConfig.speakText);
-          else if (adapter?.deliverNodeOutput) await adapter.deliverNodeOutput(node.id, voiceConfig.speakText);
+          // adapter's orchestrator; an adapter that only delivers node output gets it as before. Node output reports
+          // its own outbound `voice_audio`; a prompt reports it once spoken.
+          let spoken = false;
+          if (asOutput) await adapter!.deliverNodeOutput!(node.id, text);
+          else if (typeof speaker?.say === 'function') {
+            await speaker.say(text);
+            spoken = true;
+          } else if (adapter?.speakPrompt) {
+            await adapter.speakPrompt(text);
+            spoken = true;
+          } else if (adapter?.deliverNodeOutput) await adapter.deliverNodeOutput(node.id, text);
+          if (spoken) this.eventSink({ type: 'voice_audio', nodeId: node.id, direction: 'outbound', format: 'tts', durationMs: 0 });
         } catch {
           // Best-effort: a TTS delivery failure must not strand the graph.
         }
@@ -725,15 +773,19 @@ export class VoiceNodeExecutor {
       // Only armed when exitOn is 'silence-timeout'. A watchdog timer is reset
       // on every speech activity event. If the timer fires without being reset,
       // the user has been silent for too long and the session ends. On a started
-      // session the silence counts while the agent listens: the timer starts
-      // when the agent's speech has ended (agent_state_changed to 'listening'),
-      // and is held while the agent thinks or speaks.
+      // session the silence counts while the agent listens and the user is
+      // quiet: the timer starts when the agent's speech has ended
+      // (agent_state_changed to 'listening'), and is held while the agent
+      // thinks or speaks and while the user speaks.
       if (config.exitOn === 'silence-timeout') {
         const silenceMs = config.silenceTimeoutMs ?? SILENCE_TIMEOUT_MS;
         let silenceTimer: ReturnType<typeof setTimeout> | undefined;
         // Relayed events carry no agent state: the timer runs from the node's start, as it always has.
         const sessionState = (session as { state?: unknown }).state;
         let agentListening = events !== 'session' || sessionState === undefined || sessionState === 'listening';
+        // The user speaking holds the silence too, on a started session, whose user state reports the speech's end;
+        // relayed events report only its start, which resets the timer.
+        let userSpeaking = false;
 
         /**
          * Reset the silence watchdog -- called on any speech activity. Once the race has settled it sets no timer: an
@@ -743,7 +795,7 @@ export class VoiceNodeExecutor {
         const resetTimer = (): void => {
           if (settled) return;
           clearTimeout(silenceTimer);
-          silenceTimer = agentListening ? setTimeout(() => settleWith({ reason: 'silence-timeout' }), silenceMs) : undefined;
+          silenceTimer = agentListening && !userSpeaking ? setTimeout(() => settleWith({ reason: 'silence-timeout' }), silenceMs) : undefined;
         };
         releases.push(() => clearTimeout(silenceTimer));
 
@@ -767,7 +819,9 @@ export class VoiceNodeExecutor {
             resetTimer();
           });
           subscribe(session, 'user_state_changed', (evt: Partial<VoiceSessionEventMap['user_state_changed']> | undefined) => {
-            if (evt?.newState === 'speaking') resetTimer();
+            if (!evt?.newState) return;
+            userSpeaking = evt.newState === 'speaking';
+            resetTimer();
           });
           subscribe(session, 'conversation_item_added', (evt: Partial<VoiceSessionEventMap['conversation_item_added']> | undefined) => {
             if (isUserTurn(evt)) resetTimer();

@@ -188,6 +188,76 @@ describe('turn capture without a call profile', () => {
     await f.orchestrator.stopSession();
     await prompt;
   });
+
+  it('lets a prompt that caller speech paused go on when the release drops that speech', async () => {
+    vi.useFakeTimers();
+    const f = await componentSession();
+    vi.mocked(f.bargein.handleBargein).mockReturnValue({ type: 'pause' });
+    const prompt = f.orchestrator.say('Press one for sales.').catch(() => {});
+    await vi.advanceTimersByTimeAsync(0);
+    const held = capture(f.session, vi.fn());
+    // The caller starts to speak over the prompt, which pauses it until the floor is decided.
+    f.stt.emit('speech_start');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.transport.sendControl).toHaveBeenCalledWith({ type: 'barge_in', action: { type: 'pause' } });
+
+    // The release drops that speech, whose end is then never taken: the prompt resumes rather than waiting for it.
+    held.release();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.transport.sendControl).toHaveBeenCalledWith({ type: 'barge_in', action: { type: 'resume' } });
+    expect(f.orchestrator.state).toBe('speaking');
+    await f.orchestrator.stopSession();
+    await prompt;
+  });
+
+  it('takes the finals of a backup without speech edges after a release, once recognition changed provider', async () => {
+    vi.useFakeTimers();
+    const f = await componentSession();
+    const held = capture(f.session, vi.fn());
+    f.stt.emit('speech_start');
+    f.said('4 2 7 1');
+    f.stt.emit('speech_end');
+    await vi.advanceTimersByTimeAsync(0);
+    held.release();
+
+    // The provider that reported speech edges gives way to a backup that reports none: its finals are new speech.
+    f.orchestrator.reportRecognitionFailover();
+    f.transport.emit('audio', { samples: new Float32Array(2), sampleRate: 16000, timestamp: 1 });
+    f.said('what are your hours');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.finals).toEqual(['4 2 7 1', 'what are your hours']);
+    expect(f.endpoint.pushTranscript).toHaveBeenLastCalledWith(expect.objectContaining({ text: 'what are your hours' }));
+    await f.orchestrator.stopSession();
+  });
+
+  it('gives typed text that waits for a cut reply to unwind to no one when its capture is released meanwhile', async () => {
+    vi.useFakeTimers();
+    const f = await componentSession();
+    // The agent's stream does not end when it is aborted, so a typed text waits out the unwind bound.
+    vi.mocked(f.agent.sendText).mockImplementation(() => ({
+      [Symbol.asyncIterator]: async function* () {
+        yield 'Sure.';
+        await new Promise<never>(() => {});
+      },
+    }));
+    f.said('hello');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.agent.sendText).toHaveBeenCalledOnce();
+    const captured: CapturedTurn[] = [];
+    const held = capture(f.session, (turn) => captured.push(turn));
+    await vi.advanceTimersByTimeAsync(0);
+    f.transport.emit('message', { type: 'text_input', text: 'yes' });
+    await vi.advanceTimersByTimeAsync(0);
+    held.release();
+    await vi.advanceTimersByTimeAsync(3_000);
+
+    expect(captured).toEqual([]);
+    expect(f.agent.sendText).toHaveBeenCalledOnce();
+    expect(f.userItems).not.toContain('yes');
+    const stopped = f.orchestrator.stopSession();
+    await vi.advanceTimersByTimeAsync(5_000);
+    await stopped;
+  });
 });
 
 /** A call over fake parts, as `session-events.call-profile.test.ts` builds it, with the call's identity readable. */
@@ -463,6 +533,39 @@ describe('turn capture under a call profile', () => {
     await f.runtime.stopSession();
   });
 
+  it("drops a cut prompt's floor hold, so speech cuts a prompt that may be cut and starts before the cut one settles", async () => {
+    const f = await callSession({ abortGraceMs: 10 });
+    f.runtime.on('error', vi.fn());
+    // The first prompt's agent_speaking send stalls, so that prompt settles only after the cut stopped waiting for it.
+    const send = f.transport.sendControl;
+    let stalled = false;
+    let releaseSend!: () => void;
+    (f.transport as any).sendControl = vi.fn((message: any) => {
+      if (!stalled && message?.type === 'agent_speaking') {
+        stalled = true;
+        return new Promise<void>((resolve) => { releaseSend = resolve; });
+      }
+      return send(message);
+    });
+    const first = f.runtime.say('Please hold.', { allowInterruptions: false });
+    await vi.waitFor(() => expect(stalled).toBe(true));
+    await f.runtime.interrupt();
+    expect(f.runtime.state).toBe('listening');
+
+    // A prompt speech may cut starts while the first is still pending: speech long enough to cut a reply cuts it.
+    const second = f.runtime.say('Press one for sales.').catch(() => {});
+    await vi.waitFor(() => expect(f.transport.waitForPlayback).toHaveBeenCalledOnce());
+    for (let i = 0; i < 6; i++) {
+      f.audio();
+      await vi.waitFor(() => expect(f.endpoint.pushAudio).toHaveBeenCalledTimes(i + 1));
+    }
+    await vi.waitFor(() => expect(f.runtime.state).not.toBe('speaking'));
+    releaseSend();
+    await first;
+    await second;
+    await f.runtime.stopSession();
+  });
+
   it("cuts the agent's reply under way and refuses a second owner", async () => {
     const f = await callSession();
     f.turn('hello');
@@ -502,6 +605,34 @@ describe('turn capture under a call profile', () => {
     f.turn('what are your hours');
     await vi.waitFor(() => expect(f.agent.sendText).toHaveBeenCalledOnce());
     expect(f.agent.sendText).toHaveBeenCalledWith('what are your hours', expect.anything());
+    expect(f.profile.onFailure).not.toHaveBeenCalled();
+    await f.runtime.stopSession();
+  });
+
+  it('moves the recognition to a new turn for a capture released while the call resets its input after a prompt', async () => {
+    const f = await callSession();
+    const held = capture(f.session, vi.fn());
+    const prompt = f.runtime.pushToTTS('Please hold.');
+    await vi.waitFor(() => expect(f.transport.waitForPlayback).toHaveBeenCalledOnce());
+    const during = f.identity();
+    // The input reset that follows the prompt's playout, which keeps the prompt's turn, waits until the test lets it go.
+    let letGo!: () => void;
+    const gate = new Promise<void>((resolve) => { letGo = resolve; });
+    const resets = vi.mocked(f.stt.reset).mock.calls.length;
+    vi.mocked(f.stt.reset).mockImplementationOnce(async () => { await gate; });
+    f.ack();
+    await vi.waitFor(() => expect(vi.mocked(f.stt.reset).mock.calls.length).toBe(resets + 1));
+    held.release();
+    letGo();
+    await prompt;
+
+    // Once the call listens, the recognition leaves the turn the capture held, and a late turn of it reaches no one.
+    await vi.waitFor(() => expect(f.identity().turnId).not.toBe(during.turnId));
+    await vi.waitFor(() => expect(f.runtime.state).toBe('listening'));
+    f.turn('8', during);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(f.agent.sendText).not.toHaveBeenCalled();
+    expect(f.userItems).toEqual([]);
     expect(f.profile.onFailure).not.toHaveBeenCalled();
     await f.runtime.stopSession();
   });
