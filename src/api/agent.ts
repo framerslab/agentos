@@ -1626,10 +1626,25 @@ export function agent(opts: AgentOptions): Agent {
       });
       /** The memory provider's check of a session turn ({@link MEMORY_TURN_CHECK}), when it has one. */
       const sessionTurnCheck = (opts.memoryProvider as TurnCheckedMemoryProvider | undefined)?.[MEMORY_TURN_CHECK];
-      /** Runs the provider's turn check, if any; a check that rejects leaves the session as it is. */
-      const checkSessionTurn = async (context: MemoryHookContext): Promise<void> => {
-        if (!sessionTurnCheck) return;
-        await sessionTurnCheck(context).catch(() => 'keep');
+      /**
+       * Runs the provider's turn check, if any, and answers whether it emptied the session. A check that rejects leaves
+       * the session as it is; the turn's stop (`signal`) ends the wait, and the turn with it.
+       */
+      const checkSessionTurn = async (context: MemoryHookContext, signal?: AbortSignal): Promise<'drop' | 'keep'> => {
+        if (!sessionTurnCheck) return 'keep';
+        signal?.throwIfAborted();
+        const answer = sessionTurnCheck(context).catch(() => 'keep' as const);
+        if (!signal) return answer;
+        let onAbort: () => void = () => undefined;
+        const stopped = new Promise<never>((_, reject) => {
+          onAbort = () => reject(signal.reason ?? new Error('aborted'));
+          signal.addEventListener('abort', onAbort, { once: true });
+        });
+        try {
+          return await Promise.race([answer, stopped]);
+        } finally {
+          signal.removeEventListener('abort', onAbort);
+        }
       };
 
       const session = {
@@ -1653,11 +1668,14 @@ export function agent(opts: AgentOptions): Agent {
           const turn = turnOf(textForMemory, at);
           // The memory provider's check of the session's person, before the history is read: it empties the session of
           // a person forgotten in another process, so no model call of the turn carries what they said before.
-          if (sessionTurnCheck) await checkSessionTurn(turn.context);
-          const userMessage: Message = { role: 'user', content: input };
           // History epoch at entry: a reseed() during this send makes the
           // append below a stale no-op (the caller still gets its result).
-          const epochAtStart = historyBuffer?.epoch();
+          // The epoch after the turn check is taken only when the check itself
+          // emptied the session.
+          const epochAtEntry = historyBuffer?.epoch();
+          const emptiedByCheck = sessionTurnCheck ? (await checkSessionTurn(turn.context, sendOpts?.abortSignal)) === 'drop' : false;
+          const userMessage: Message = { role: 'user', content: input };
+          const epochAtStart = emptiedByCheck ? historyBuffer?.epoch() : epochAtEntry;
           const priorHistory = historyBuffer
             ? (historyBuffer.messages() as unknown as Message[])
             : [];
@@ -1853,7 +1871,7 @@ export function agent(opts: AgentOptions): Agent {
             ...(checksTurn
               ? {
                   __historyAtStart: async () => {
-                    await checkSessionTurn(turn.context);
+                    await checkSessionTurn(turn.context, streamOpts?.abortSignal);
                     return historyBuffer ? (historyBuffer.messages() as unknown as Message[]) : [];
                   },
                 }

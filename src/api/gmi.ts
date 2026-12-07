@@ -1660,7 +1660,10 @@ export function gmi(opts: GmiOptions): GmiHandle {
         const check = sessionTurnCheckOf(session);
         if (!check) return;
         const answer = await untilStopped(check(), signal);
-        if (!answer.drop) return;
+        if (!answer.drop) {
+          answer.settle();
+          return;
+        }
         if (history && history.messages().length > 0) history.reseed([]);
         const built = await own.peek()?.catch(() => undefined);
         if (built) {

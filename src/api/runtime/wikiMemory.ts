@@ -74,6 +74,15 @@ import type { AgentOSUsageLedgerOptions } from './usageLedger.js';
 import { shareWikiPrompt } from './wikiPrompt.js';
 import { shareRecallCatalog } from './memoryDataBlock.js';
 
+/**
+ * What the check of an open session before its turn found. `drop`: the session's person or session is forgotten and the
+ * session still holds what it held before. `live()`: whether the session's opening is still the one the check read
+ * for. `settle()` applies what was found, once its waiter acts on it: the write hold of an unknown answer, its release
+ * on a clear one, and for a drop the mark that the session was emptied, called once it has been. Nothing is applied for
+ * an opening that closed meanwhile.
+ */
+type SessionTurnAnswer = { drop: boolean; live(): boolean; settle(): void };
+
 /** One of a deletion's four parts, as its report lists it. */
 type DeletionPart = ForgetMemoryReport['parts'][number];
 
@@ -1093,7 +1102,11 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
    * The check of an open session before its turn, set once the agent's sessions are tracked: `'drop'` when the session's
    * history is to go before the turn. Until then, every turn keeps its session.
    */
-  let checkSessionTurn: (key: string, sessionId: string) => Promise<'drop' | 'keep'> = async () => 'keep';
+  let checkSessionTurn: (key: string, sessionId: string) => Promise<SessionTurnAnswer> = async () => ({
+    drop: false,
+    live: () => true,
+    settle: () => undefined,
+  });
   /** The legacy runtime's check, which clears and marks the session on a drop; set with {@link checkSessionTurn}. */
   let legacySessionTurn: (key: string, sessionId: string) => Promise<'drop' | 'keep'> = async () => 'keep';
   /**
@@ -1967,7 +1980,7 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
      * The check of one open session before its turn, which reads the ledger for the session's person or session:
      *
      * - forgotten, in another process or this one, and the session still holds what it held before the deletion:
-     *   `'drop'`. Whoever empties the session marks it once it has ({@link markSessionEmptied}), and from then on it
+     *   `drop`. Whoever empties the session marks it once it has (the answer's `settle()`), and from then on it
      *   counts as one a deletion emptied, so its later turns keep their history: on the legacy runtime the check that
      *   clears it ({@link legacySessionTurn}), on the GMI runtime the session once its GMI has forgotten the person
      *   ({@link registerSessionTurnCheck}). The check itself marks nothing, so an answer that comes after its turn
@@ -1979,10 +1992,21 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
      *   answer would clear every person's sessions.
      * - clear: the session's turn runs as it is, and a hold an earlier turn set is let go.
      */
-    checkSessionTurn = async (key: string, sessionId: string): Promise<'drop' | 'keep'> => {
+    /** The opening of each session id this handle gave out: it moves on only when that opening's session closes. */
+    const openingOfId = new Map<string, number>();
+    /** The opening each session object this handle gave out belongs to. */
+    const openingOfSession = new WeakMap<AgentSession, number>();
+    const openingNow = (sessionId: string): number => openingOfId.get(sessionId) ?? 0;
+    checkSessionTurn = async (key: string, sessionId: string): Promise<SessionTurnAnswer> => {
       const owner = parseConversationScopeKey(key)?.subject;
-      if (!owner || owner.kind === 'operator' || typeof owner.id !== 'string') return 'keep';
+      if (!owner || owner.kind === 'operator' || typeof owner.id !== 'string') {
+        return { drop: false, live: () => true, settle: () => undefined };
+      }
       const mark = sessionMark(key, sessionId);
+      const opening = openingNow(sessionId);
+      // The answer acts only on the opening it was read for: a session closed meanwhile, and opened again, is checked
+      // again at its next turn.
+      const live = (): boolean => openingNow(sessionId) === opening;
       // Read within the memory hooks' timeout: a ledger that does not answer holds no turn, and counts as unknown.
       const read = await within(
         forgotten.suppressionOf({ kind: owner.kind, id: owner.id }).catch(() => 'unknown' as const),
@@ -1990,29 +2014,44 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
       );
       const state: 'forgotten' | 'unknown' | 'clear' = read === TIMED_OUT ? 'unknown' : read;
       if (state === 'unknown') {
-        heldSessionTurns.add(mark);
-        return 'keep';
+        return {
+          drop: false,
+          live,
+          settle: () => {
+            if (live()) heldSessionTurns.add(mark);
+          },
+        };
       }
-      heldSessionTurns.delete(mark);
-      if (state === 'clear' || emptiedSessions.has(mark)) return 'keep';
-      return 'drop';
+      const release = (): void => {
+        if (live()) heldSessionTurns.delete(mark);
+      };
+      if (state === 'clear' || emptiedSessions.has(mark)) return { drop: false, live, settle: release };
+      return {
+        drop: true,
+        live,
+        settle: () => {
+          if (!live()) return;
+          release();
+          emptiedSessions.add(mark);
+        },
+      };
     };
     /**
-     * Records that a session of `key` with this id was emptied before a turn: from then on it counts as one a deletion
-     * emptied. Called by whoever emptied it, once it has.
-     */
-    const markSessionEmptied = (key: string, sessionId: string): void => {
-      emptiedSessions.add(sessionMark(key, sessionId));
-    };
-    /**
-     * The legacy runtime's check before a session reads its history: on a drop the session is cleared and marked in
-     * one synchronous step, so a turn of the same session that starts meanwhile reads the history after the clear.
+     * The legacy runtime's check before a session reads its history: on a drop, the session's opening is cleared and
+     * marked in one synchronous step, so a turn of the same session that starts meanwhile reads the history after the
+     * clear; nothing is cleared or marked for an opening that closed while the ledger was read.
      */
     legacySessionTurn = async (key: string, sessionId: string): Promise<'drop' | 'keep'> => {
-      const decision = await checkSessionTurn(key, sessionId);
-      if (decision !== 'drop' || emptiedSessions.has(sessionMark(key, sessionId))) return 'keep';
-      for (const session of sessionsBySubject.get(key) ?? []) if (session.id === sessionId) session.clear();
-      markSessionEmptied(key, sessionId);
+      const answer = await checkSessionTurn(key, sessionId);
+      if (!answer.drop) {
+        answer.settle();
+        return 'keep';
+      }
+      if (!answer.live() || emptiedSessions.has(sessionMark(key, sessionId))) return 'keep';
+      for (const session of sessionsBySubject.get(key) ?? []) {
+        if (session.id === sessionId && openingOfSession.get(session) === openingNow(sessionId)) session.clear();
+      }
+      answer.settle();
       return 'drop';
     };
     /**
@@ -2059,6 +2098,7 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
       assertSubjectAllowed(count);
       const session = openSession(id, sessionOptions);
       const subjectKey = reopened ?? sessionKeyOf(session.id, sessionOptions?.userId);
+      if (!openingOfSession.has(session)) openingOfSession.set(session, openingNow(session.id));
       if (subjectKey !== undefined) {
         subjects.add(subjectKey);
         const ofSubject = sessionsBySubject.get(subjectKey) ?? new Set<AgentSession>();
@@ -2071,11 +2111,10 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
         // On the GMI runtime the session asks its check once a turn holds it, before the turn reads what it holds.
         if (runtime === 'gmi' && subjectKey !== undefined) {
           const key = subjectKey;
-          registerSessionTurnCheck(session, async () =>
-            (await checkSessionTurn(key, session.id)) === 'drop'
-              ? { drop: true as const, emptied: () => markSessionEmptied(key, session.id) }
-              : { drop: false as const },
-          );
+          registerSessionTurnCheck(session, async () => {
+            const answer = await checkSessionTurn(key, session.id);
+            return answer.drop ? { drop: true as const, emptied: answer.settle } : { drop: false as const, settle: answer.settle };
+          });
         }
         const send = session.send.bind(session) as (...args: unknown[]) => Promise<unknown>;
         session.send = ((...args: unknown[]) => {
@@ -2091,16 +2130,19 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
             mindLoads.delete(session.id);
             offSaid.delete(session.id);
             sessionCloses.set(session.id, (sessionCloses.get(session.id) ?? 0) + 1);
+            // The close of the id's current opening ends it: its marks go, and an opening of the id later starts
+            // unmarked and is checked at its first turn, whatever history the host gives it. A handle of an older
+            // opening that closes later leaves the newer opening's marks as they are.
+            const ending = openingOfSession.get(session) === openingNow(session.id);
             for (const [key, held] of sessionsBySubject) {
-              // A closed session's marks go with it: an opening of its id later starts unmarked, and its first turn is
-              // checked again, whatever history the host gives it.
-              if (held.has(session)) {
+              if (ending && held.has(session)) {
                 emptiedSessions.delete(emptiedMark(key, session));
                 heldSessionTurns.delete(sessionMark(key, session.id));
               }
               held.delete(session);
               if (held.size === 0) sessionsBySubject.delete(key);
             }
+            if (ending) openingOfId.set(session.id, openingNow(session.id) + 1);
             return closeSession(...args);
           };
         }
