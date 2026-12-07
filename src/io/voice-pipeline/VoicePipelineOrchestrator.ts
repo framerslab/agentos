@@ -3154,6 +3154,8 @@ class CallPipelineRuntime extends EventEmitter implements VoicePipelineSession {
       await this.resetInput();
       this.changed();
     })().catch((err: unknown) => {
+      // The change ends with its failure, so nothing waits on it for a call the failure leaves open.
+      if (this.changing) this.changed();
       if (this.live(generation)) this.fail('provider_failure', err instanceof PartFailure ? err.source : 'session');
     });
   }
