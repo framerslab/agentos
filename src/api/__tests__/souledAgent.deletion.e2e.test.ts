@@ -371,6 +371,25 @@ describe.each(RUNTIMES)('with %s', (_name, runtime) => {
       ).resolves.toBeDefined();
     });
 
+    it("empties a handle's open session of a person another handle forgot at its next applyTombstones, though no row of theirs is left", async () => {
+      const { a: kept, s } = await open({ compile: false });
+      await turn(kept, 'alice-session', alice.id, 'My canary is HERON-HISTORY-9.');
+      const { a: other } = await open({ compile: false });
+      await other.forgetUser!(alice.id);
+      expect(saidOf(keyOf(alice))).toEqual([]);
+
+      // The store holds nothing of hers: the re-application deletes her again for the session the handle holds open.
+      const reports = await kept.applyTombstones!();
+      expect(reports).toHaveLength(1);
+      expect(reports[0].parts[3]).toEqual({ part: 'sessions', reached: true, deleted: 1 });
+      // Her next turn sends nothing of what she said before the deletion.
+      const seen = s.seen.length;
+      await kept.session('alice-session', { userId: alice.id }).send('Anything else?');
+      expect(s.seen.length).toBeGreaterThan(seen);
+      for (const call of s.seen.slice(seen)) expect(JSON.stringify(call.messages)).not.toContain('HERON-HISTORY-9');
+      expect(saidOf(keyOf(alice))).toEqual([]);
+    });
+
     it('keeps the trace a key already held when a direct write of the same words cannot read the ledger after it', async () => {
       const { a } = await open({ compile: false });
       const memory = a.memory!;

@@ -2357,7 +2357,20 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
         }));
     }
     /**
-     * Brings the ledger up to date from its copy and retries deletion across the soul, passed GMI and learning stores.
+     * The users and sessions this handle holds open sessions of. A re-application deletes each forgotten one again, so
+     * what its open sessions keep goes even when another process's deletion has erased every row of theirs.
+     */
+    const liveSubjects = (): SuppressionSubject[] => {
+      const live: SuppressionSubject[] = [];
+      for (const key of sessionsBySubject.keys()) {
+        const subject = parseConversationScopeKey(key)?.subject;
+        if (subject && subject.kind !== 'operator') live.push({ kind: subject.kind, id: subject.id });
+      }
+      return live;
+    };
+    /**
+     * Brings the ledger up to date from its copy and retries deletion across the soul, passed GMI and learning stores,
+     * and for every subject this handle holds open sessions of that the ledger holds forgotten.
      */
     const applyTombstones = async (): Promise<TombstoneReplayResult> => {
       /** The subjects deleted again, in the order of their reports. */
@@ -2385,6 +2398,7 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
         },
         mind: soulMind,
         sessionsOf: (scopeId) => sessionsBySubject.get(scopeId) ?? [],
+        live: liveSubjects,
       });
       // A subject the store holds nothing more of no longer counts toward the retention requirement.
       reports.forEach((report, at) => {

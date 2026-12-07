@@ -713,6 +713,13 @@ export interface ReapplyTombstonesOptions
   /** Reads named users in the active learning store. Returns undefined if it cannot enumerate users. @internal */
   listLearningUsers?: () => Promise<readonly string[] | undefined>;
   /**
+   * The users and sessions the caller holds live state for in this process: its open sessions' subjects. Each one the
+   * ledger holds forgotten is deleted again as a subject the stores hold rows of is, with its `forSubject` parts, even
+   * when another process's deletion has already erased every row of theirs: so what those open sessions keep of the
+   * subject goes at this re-application. Unset: none.
+   */
+  live?: () => Iterable<SuppressionSubject>;
+  /**
    * Runs the work on one conversation key in that subject's turn, after its writes and compiles: the deleted traces a
    * restore brought back under the key, and the corrections filed again under it. Unset: at once.
    */
@@ -1129,6 +1136,12 @@ export async function reapplyTombstones(options: ReapplyTombstonesOptions): Prom
           reports.diagnostics = { learningStoreScan: 'failed' };
           memoryLog.warn('memory.erasure_unfinished', errorFields(error));
         }
+      }
+      // The subjects this process holds open sessions of, whether or not the stores still hold rows of theirs.
+      for (const subject of options.live?.() ?? []) {
+        if (subject.kind !== 'user' && subject.kind !== 'session') continue;
+        if (held.some((other) => other.kind === subject.kind && other.id === subject.id)) continue;
+        held.push({ kind: subject.kind, id: subject.id });
       }
       for (const subject of held) {
         try {
