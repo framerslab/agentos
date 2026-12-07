@@ -128,7 +128,7 @@ export const LISTED_ERROR_CODES: ReadonlySet<string> = closedList([
   // The lower-case codes of the library's own classes: a refused or cut capability call, a ceiling the engine cannot
   // build, a content key, a Deepgram usage read and a segmentation request, and the code a provider error is given
   // when a vendor's filter stopped the request or the reply.
-  'aborted', 'audit_needs_storage', 'audit_unavailable', 'body_limit', 'call_ended', 'call_quota_exceeded', 'capability_unavailable', 'conflict',
+  'aborted', 'audit_needs_storage', 'audit_unavailable', 'body_limit', 'call_ended', 'call_quota_exceeded', 'conflict',
   'content_filter', 'contract', 'cut_in_flight', 'duplicate', 'file_exists', 'file_left', 'file_too_large', 'host_not_allowed', 'http',
   'incomplete', 'invalid', 'invalid_approval', 'invalid_audit', 'invalid_bound', 'invalid_domain', 'invalid_headers',
   'invalid_mode', 'invalid_path', 'invalid_request', 'invalid_url', 'method_not_allowed', 'no_such_directory',
