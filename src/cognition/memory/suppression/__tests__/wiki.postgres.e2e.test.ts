@@ -557,6 +557,28 @@ describe.skipIf(!RUNS)('per-user wiki memory on PostgreSQL', () => {
     expect((await adapter.all<{ n: number }>('SELECT n FROM nested_probe')).map((row) => Number(row.n))).toEqual([20]);
   });
 
+  it(gateTitle('B6', 'a statement a transaction inside a holder sends after it has ended is refused, and not run in the holder', 'postgres'), async () => {
+    const adapter = await postgres(newSchema(), 1);
+    await adapter.exec('CREATE TABLE late_probe (n INTEGER PRIMARY KEY)');
+    const barrier = writeBarrierFor({ key: 'probe', adapter });
+    let late: Promise<unknown> = Promise.resolve();
+    await within(
+      barrier.shared(async (db) => {
+        await db.transaction(async (inner) => {
+          // Work the transaction starts and does not wait for: it sends a statement once the transaction has ended.
+          late = new Promise((resolve) => setTimeout(resolve, 50)).then(() => inner.run('INSERT INTO late_probe (n) VALUES (1)'));
+          late.catch(() => undefined);
+        });
+        // The holder stays open past that statement, and writes once more.
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        await db.run('INSERT INTO late_probe (n) VALUES (2)');
+      }),
+      'the holder',
+    );
+    await expect(late).rejects.toThrow(/has ended/);
+    expect((await adapter.all<{ n: number }>('SELECT n FROM late_probe')).map((row) => Number(row.n))).toEqual([2]);
+  });
+
   it(gateTitle('B6', 'inside an exclusive holder an export is refused, and a joined guarded write that throws leaves nothing while the holder keeps its own write', 'postgres'), async () => {
     const adapter = await postgres(newSchema(), 1);
     const memory = await storeOn(adapter, await sqliteCopy());
