@@ -512,12 +512,12 @@ await call.hangup();                      // the caller leaves the room: the tra
 |---|---|
 | `room`, `rtc` | The room and the rtc module a `LiveKitStreamTransport` takes as `room` and `rtc` |
 | `participant`, `callerIdentity` | The caller: kind SIP (3), identity `sip_caller` unless `callerIdentity` names another, with `sip.callID`, `sip.callStatus`, `sip.phoneNumber` and `sip.trunkPhoneNumber`; `attributes` in the options adds or replaces attributes (a `sip.h.*` header, for one) |
-| `sayPcm(pcm16, sampleRate)` | The caller speaks. Each reader of the caller's track gets the audio at its own rate, in frames of its own length (10 ms when it names none); audio said before a reader opened the track goes to the first that does |
+| `sayPcm(pcm16, sampleRate)` | The caller speaks. Each open reader of the caller's track gets the audio at its own rate, in frames of its own length (10 ms when it names none); a reader resamples across calls, so audio said in small pieces keeps its length. Audio said while no reader has the track open (before the first, or after a transport closed) is copied and goes to the next reader that opens it |
 | `pressKey(digit)` | The caller presses one of the sixteen telephone keys: the room emits `dtmfReceived` with the key's RFC 4733 code |
 | `hangup(disconnectReason?)` | The caller leaves: `sip.callStatus` becomes `hangup`, the track's streams end, and the room emits `participantDisconnected` with the participant's `disconnectReason` set (1, `CLIENT_INITIATED`, unless given; `call.hangup('agent')` uses 4, `PARTICIPANT_REMOVED`) |
-| `disconnect()` | The room disconnects: its streams end and it emits `disconnected` |
-| `heard`, `pending`, `clears` | The agent's audio the caller heard and the audio still queued on the agent's track, a frame at a time (`{ samples, sampleRate }`), and how many times the agent cleared the track |
-| `playOut()` | With `playout: 'manual'`, plays out what the track holds, which resolves the transport's playout waits. Without it audio counts as heard as the track takes it |
+| `disconnect()` | The room disconnects: its streams end, the agent's queued audio is dropped unheard, and it emits `disconnected` |
+| `heard`, `pending`, `clears` | The agent's audio the caller heard and the audio still queued on the agent's tracks, a frame at a time (`{ samples, sampleRate }`), and how many times the agent cleared a track. Each audio source the agent opens has its own queue: a clear or close of one leaves the others' audio and playout waits |
+| `playOut()` | With `playout: 'manual'`, plays out what the tracks hold, which resolves the transport's playout waits. Without it audio counts as heard as the track takes it |
 | `keysSent`, `textSent` | The keys the agent sent with `sendDtmf()` and the text streams its participant sent |
 
 `playout: 'manual'` (an option of `FakeSipRoom` and of `createFakeCall`) keeps the agent's audio queued until `playOut()`, so a test can press a key or interrupt while a prompt is still playing and assert that the track was cleared (`clears`) and the rest never heard. On an outbound `livekit-sip` call the participant in the room is the called party: its `sip.phoneNumber` is `to` and its `sip.trunkPhoneNumber` is `from`.

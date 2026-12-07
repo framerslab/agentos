@@ -100,39 +100,67 @@ interface Caller {
   disconnectReason?: number;
 }
 
+/** One agent audio source's queue: its frames not yet played out (`manual` playout) and the waits on them. */
+interface SourceQueue {
+  readonly queued: FakeSipRoomAudio[];
+  readonly playing: Array<() => void>;
+}
+
 /** What the room, its rtc module and the helpers share. */
 interface RoomState {
   readonly track: CallerTrack;
+  /** The open streams of the caller's track; a stream leaves the set when it ends. */
   readonly streams: Set<CallerAudioStream>;
-  /** Audio said before any reader opened the caller's track, delivered to the first stream opened. */
+  /** Audio said while no stream of the caller's track was open, delivered to the next stream opened. */
   early: Array<{ pcm16: Int16Array; sampleRate: number }>;
   readonly manual: boolean;
-  /** The agent's frames on its track and not yet played out (`manual` playout). */
-  readonly queued: FakeSipRoomAudio[];
+  /** The agent's open audio sources, each with its own queue. */
+  readonly sources: Set<SourceQueue>;
   /** The agent's frames that played out. */
   readonly played: FakeSipRoomAudio[];
   readonly texts: FakeSipRoomText[];
-  /** The waits for the agent's audio to play out. */
-  playing: Array<() => void>;
   cleared: number;
   keys: string;
   connected: boolean;
   gone: boolean;
 }
 
-/** Linear-interpolation resampling of mono PCM16; enough for a fake, where lengths matter and fidelity does not. */
-function resample(data: Int16Array, from: number, to: number): Int16Array {
-  if (from === to || data.length === 0) return data;
-  const length = Math.max(1, Math.round((data.length * to) / from));
-  const out = new Int16Array(length);
-  const step = from / to;
-  for (let i = 0; i < length; i++) {
-    const at = i * step;
-    const left = Math.min(data.length - 1, Math.floor(at));
-    const right = Math.min(data.length - 1, left + 1);
-    out[i] = Math.round(data[left] + (data[right] - data[left]) * (at - left));
+/**
+ * Linear-interpolation resampling of mono PCM16 as a stream: the output's length follows the input's total length,
+ * however the input is split across pushes. Enough for a fake, where lengths matter and fidelity does not.
+ */
+class LinearResampler {
+  /** Input samples taken so far. */
+  private taken = 0;
+  /** Output samples made so far. */
+  private made = 0;
+  /** The last input sample taken, read for output that falls before the current push. */
+  private last = 0;
+
+  constructor(
+    readonly from: number,
+    readonly to: number,
+  ) {}
+
+  push(data: Int16Array): Int16Array {
+    if (this.from === this.to) return data;
+    if (data.length === 0) return new Int16Array(0);
+    const start = this.taken;
+    const total = Math.round(((start + data.length) * this.to) / this.from);
+    const out = new Int16Array(Math.max(0, total - this.made));
+    const step = this.from / this.to;
+    const sample = (index: number): number => (index < start ? this.last : data[Math.min(data.length - 1, index - start)]);
+    for (let i = 0; i < out.length; i++) {
+      const at = (this.made + i) * step;
+      const left = Math.floor(at);
+      const a = sample(left);
+      out[i] = Math.round(a + (sample(left + 1) - a) * (at - left));
+    }
+    this.taken += data.length;
+    this.made = Math.max(this.made, total);
+    this.last = data[data.length - 1];
+    return out;
   }
-  return out;
 }
 
 /** What a read of a stream resolves to. */
@@ -143,17 +171,25 @@ class CallerAudioStream implements LiveKitAudioStreamLike {
   private readonly queue: LiveKitAudioFrameLike[] = [];
   private readonly reads: Array<(result: StreamRead) => void> = [];
   private ended = false;
+  private resampler?: LinearResampler;
+  /** Called once when the stream ends, by the track going away or by its reader's cancel. */
+  protected onEnd?: () => void;
 
   constructor(
     readonly sampleRate: number | undefined,
     readonly frameSizeMs: number | undefined,
   ) {}
 
-  /** Delivers PCM16 as frames of the stream's rate and frame length. */
+  /** Delivers PCM16 as frames of the stream's rate and frame length, resampling across deliveries at one input rate. */
   deliver(pcm16: Int16Array, sampleRate: number): void {
     if (this.ended) return;
     const rate = this.sampleRate ?? sampleRate;
-    const data = resample(pcm16, sampleRate, rate);
+    let resampler = this.resampler;
+    if (!resampler || resampler.from !== sampleRate || resampler.to !== rate) {
+      resampler = new LinearResampler(sampleRate, rate);
+      this.resampler = resampler;
+    }
+    const data = resampler.push(pcm16);
     const size = Math.max(1, Math.floor((rate * (this.frameSizeMs ?? DEFAULT_FRAME_MS)) / 1000));
     for (let at = 0; at < data.length; at += size) {
       const samples = data.slice(at, at + size);
@@ -169,6 +205,7 @@ class CallerAudioStream implements LiveKitAudioStreamLike {
     if (this.ended) return;
     this.ended = true;
     for (const read of this.reads.splice(0)) read({ done: true });
+    this.onEnd?.();
   }
 
   getReader(): LiveKitAudioStreamReaderLike {
@@ -190,14 +227,14 @@ class CallerAudioStream implements LiveKitAudioStreamLike {
   }
 }
 
-/** Resolves every wait for the agent's audio to play out. */
-function releasePlayout(state: RoomState): void {
-  for (const done of state.playing.splice(0)) done();
+/** Resolves every wait on one source's audio playing out. */
+function releasePlayout(source: SourceQueue): void {
+  for (const done of source.playing.splice(0)) done();
 }
 
 /** Ends every stream of the caller's track and drops audio no reader took. */
 function endStreams(state: RoomState): void {
-  for (const stream of state.streams) stream.end();
+  for (const stream of [...state.streams]) stream.end();
   state.streams.clear();
   state.early = [];
 }
@@ -239,6 +276,9 @@ function buildRtc(state: RoomState): FakeSipRoomRtc {
         return;
       }
       state.streams.add(this);
+      this.onEnd = (): void => {
+        state.streams.delete(this);
+      };
       for (const { pcm16, sampleRate } of state.early.splice(0)) this.deliver(pcm16, sampleRate);
     }
   }
@@ -252,53 +292,58 @@ function buildRtc(state: RoomState): FakeSipRoomRtc {
     ) {}
   }
 
+  /** An agent audio source: its frames queue on its own track, so a clear or close of one source leaves another's. */
   class AudioSource implements LiveKitPublishingSource {
     private closed = false;
+    private readonly own: SourceQueue = { queued: [], playing: [] };
 
     constructor(
       readonly sampleRate: number,
       readonly channels: number,
       readonly queueSizeMs: number,
-    ) {}
+    ) {
+      state.sources.add(this.own);
+    }
 
     async captureFrame(frame: PublishedAudioFrame): Promise<void> {
       if (this.closed) throw new Error('AudioSource is closed');
       const audio = { samples: frame.samplesPerChannel, sampleRate: frame.sampleRate };
-      if (state.manual) state.queued.push(audio);
-      else state.played.push(audio);
+      if (state.manual && state.connected) this.own.queued.push(audio);
+      else if (state.connected) state.played.push(audio);
     }
 
     waitForPlayout(): Promise<void> {
-      if (state.queued.length === 0) return Promise.resolve();
+      if (this.own.queued.length === 0) return Promise.resolve();
       return new Promise<void>((resolve) => {
-        state.playing.push(resolve);
+        this.own.playing.push(resolve);
       });
     }
 
-    /** As rtc-node's does: drops what is queued and releases the waits, which a caller must not count as playback. */
+    /** As rtc-node's does: drops what this source queued and releases its waits, which a caller must not count as playback. */
     clearQueue(): void {
       state.cleared += 1;
-      state.queued.length = 0;
-      releasePlayout(state);
+      this.own.queued.length = 0;
+      releasePlayout(this.own);
     }
 
     async close(): Promise<void> {
       this.closed = true;
-      state.queued.length = 0;
-      releasePlayout(state);
+      this.own.queued.length = 0;
+      releasePlayout(this.own);
+      state.sources.delete(this.own);
     }
   }
 
   class AudioResampler {
-    constructor(
-      private readonly input: number,
-      private readonly output: number,
-      _channels: number,
-    ) {}
+    private readonly resampler: LinearResampler;
+
+    constructor(input: number, output: number, _channels: number) {
+      this.resampler = new LinearResampler(input, output);
+    }
 
     push(frame: PublishedAudioFrame): PublishedAudioFrame[] {
-      const data = resample(frame.data, this.input, this.output);
-      return [new AudioFrame(data, this.output, 1, data.length)];
+      const data = this.resampler.push(frame.data);
+      return data.length === 0 ? [] : [new AudioFrame(data, this.resampler.to, 1, data.length)];
     }
 
     flush(): PublishedAudioFrame[] {
@@ -363,10 +408,9 @@ export class FakeSipRoom {
       streams: new Set(),
       early: [],
       manual: options.playout === 'manual',
-      queued: [],
+      sources: new Set(),
       played: [],
       texts: [],
-      playing: [],
       cleared: 0,
       keys: '',
       connected: true,
@@ -418,9 +462,9 @@ export class FakeSipRoom {
     return this.state.played;
   }
 
-  /** The agent's audio queued on its track and not yet played out; always empty in `instant` playout. */
+  /** The agent's audio queued on its tracks and not yet played out; always empty in `instant` playout. */
   get pending(): readonly FakeSipRoomAudio[] {
-    return this.state.queued;
+    return [...this.state.sources].flatMap((source) => source.queued);
   }
 
   /** How many times the agent cleared its track's queue, as an interruption does. */
@@ -444,15 +488,15 @@ export class FakeSipRoom {
   }
 
   /**
-   * The caller speaks: PCM16 at `sampleRate`, delivered to every reader of the caller's track at the reader's own rate
-   * and frame length (10 ms when the reader names none). Audio said before a reader opened the track is held and
-   * delivered to the first one that does.
+   * The caller speaks: PCM16 at `sampleRate`, delivered to every open reader of the caller's track at the reader's own
+   * rate and frame length (10 ms when the reader names none). Audio said while no reader has the track open is copied
+   * and held, and delivered to the next reader that opens it.
    */
   sayPcm(pcm16: Int16Array, sampleRate: number): void {
     const state = this.state;
     if (state.gone || !state.connected) return;
     if (state.streams.size === 0) {
-      state.early.push({ pcm16, sampleRate });
+      state.early.push({ pcm16: pcm16.slice(), sampleRate });
       return;
     }
     for (const stream of state.streams) stream.deliver(pcm16, sampleRate);
@@ -493,19 +537,27 @@ export class FakeSipRoom {
     this.emitter.emit('participantDisconnected', this.caller);
   }
 
-  /** In `manual` playout, plays out what the agent's track holds: it joins {@link heard} and every playout wait resolves. */
+  /** In `manual` playout, plays out what the agent's tracks hold: it joins {@link heard} and every playout wait resolves. */
   playOut(): void {
-    this.state.played.push(...this.state.queued.splice(0));
-    releasePlayout(this.state);
+    for (const source of this.state.sources) {
+      this.state.played.push(...source.queued.splice(0));
+      releasePlayout(source);
+    }
   }
 
-  /** The room disconnects: its streams end, playout waits resolve and it emits `disconnected`. */
+  /**
+   * The room disconnects: its streams end, the agent's queued audio is dropped unheard, playout waits resolve, and it
+   * emits `disconnected`.
+   */
   disconnect(): void {
     const state = this.state;
     if (!state.connected) return;
     state.connected = false;
     endStreams(state);
-    releasePlayout(state);
+    for (const source of state.sources) {
+      source.queued.length = 0;
+      releasePlayout(source);
+    }
     this.emitter.emit('disconnected');
   }
 }

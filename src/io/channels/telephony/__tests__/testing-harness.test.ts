@@ -240,6 +240,77 @@ describe('FakeSipRoom', () => {
     }
   });
 
+  it('holds caller audio said after one transport closed for the next transport, as it was said', async () => {
+    const fake = new FakeSipRoom();
+    const first = new LiveKitStreamTransport({ room: fake.room, rtc: fake.rtc, participantIdentity: fake.callerIdentity, sampleRate: 16_000 });
+    await settle();
+    first.close();
+    await first.whenClosed();
+
+    // Said while no transport reads the track; the test then reuses its buffer, which must not change what was said.
+    const said = new Int16Array(160).fill(1000);
+    fake.sayPcm(said, 16_000);
+    said.fill(-1000);
+
+    const second = new LiveKitStreamTransport({ room: fake.room, rtc: fake.rtc, participantIdentity: fake.callerIdentity, sampleRate: 16_000 });
+    const frames: AudioFrame[] = [];
+    second.on('audio', (frame: AudioFrame) => frames.push(frame));
+    try {
+      await settle();
+      expect(frames.reduce((sum, frame) => sum + frame.samples.length, 0)).toBe(160);
+      expect(frames.every((frame) => frame.samples.every((value) => value > 0))).toBe(true);
+    } finally {
+      second.close();
+      await second.whenClosed();
+    }
+  });
+
+  it('keeps the caller audio its length when it is said in small pieces at a rate the reader converts', async () => {
+    const fake = new FakeSipRoom();
+    const transport = new LiveKitStreamTransport({ room: fake.room, rtc: fake.rtc, participantIdentity: fake.callerIdentity, sampleRate: 16_000 });
+    const frames: AudioFrame[] = [];
+    transport.on('audio', (frame: AudioFrame) => frames.push(frame));
+    try {
+      await settle();
+      // Ten one-sample pieces at 11,025 Hz are as long as one ten-sample piece: 15 samples at 16 kHz.
+      for (let i = 0; i < 10; i++) fake.sayPcm(new Int16Array([500]), 11_025);
+      await settle();
+      expect(frames.reduce((sum, frame) => sum + frame.samples.length, 0)).toBe(15);
+    } finally {
+      transport.close();
+      await transport.whenClosed();
+    }
+  });
+
+  it('gives each agent track its own queue, and drops the queued audio unheard when the room disconnects', async () => {
+    const fake = new FakeSipRoom({ playout: 'manual' });
+    const first = new fake.rtc.AudioSource(48_000, 1, 1_000);
+    const second = new fake.rtc.AudioSource(48_000, 1, 1_000);
+    const frame = () => new fake.rtc.AudioFrame(new Int16Array(960), 48_000, 1, 960);
+    await first.captureFrame(frame());
+    await second.captureFrame(frame());
+    expect(samplesOf(fake.pending)).toBe(1920);
+
+    // A clear of the first track leaves the second's audio queued and its playout wait open.
+    let secondPlayed = false;
+    const secondPlayout = second.waitForPlayout().then(() => { secondPlayed = true; });
+    first.clearQueue();
+    await settle();
+    expect(fake.clears).toBe(1);
+    expect(samplesOf(fake.pending)).toBe(960);
+    expect(secondPlayed).toBe(false);
+    fake.playOut();
+    await secondPlayout;
+    expect(samplesOf(fake.heard)).toBe(960);
+
+    // Audio still queued when the room disconnects is never heard, even if the test plays out afterwards.
+    await second.captureFrame(frame());
+    fake.disconnect();
+    expect(fake.pending).toEqual([]);
+    fake.playOut();
+    expect(samplesOf(fake.heard)).toBe(960);
+  });
+
   it('plays the agent audio out as it is captured unless playout is manual, and ends its streams when the room disconnects', async () => {
     const fake = new FakeSipRoom({ callerIdentity: 'sip_other', attributes: { 'sip.h.x-tenant': 'demo' } });
     const transport = new LiveKitStreamTransport({ room: fake.room, rtc: fake.rtc, participantIdentity: 'sip_other', sampleRate: 16_000, publisher: speaking });
