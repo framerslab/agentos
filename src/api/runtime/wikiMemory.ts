@@ -2624,8 +2624,8 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
                 continue;
               }
               const speaker = legacyGmiSpeaker(row.tags);
-              /** The refusals of the move, read before any text goes to a model and again inside the guarded write. */
-              const refusal = (): number => {
+              /** The move's refusals, read before any text goes to a model and again inside the guarded write. */
+              const refuseMove = (): number => {
                 if (closing || storeClosed) throw new Error('souledAgent: the memory store is closing');
                 if (sharedUser !== undefined && userId !== sharedUser) throw new Error('souledAgent: sharedMemory has another user');
                 if (!Number.isSafeInteger(createdAt)) throw new TypeError('souledAgent: a legacy trace has an invalid date');
@@ -2634,7 +2634,7 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
                 assertSubjectAllowed(count);
                 return count;
               };
-              refusal();
+              refuseMove();
               // The text's vector is worked out before the guarded write takes the store's write barrier.
               const filed = await memory.withPreparedEmbeddings(
                 [text],
@@ -2643,7 +2643,7 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
                   forgotten,
                   subject,
                   () => {
-                    const count = refusal();
+                    const count = refuseMove();
                     subjects.add(scopeId);
                     noteUnkeyed(count);
                     return memory.remember(text, {
