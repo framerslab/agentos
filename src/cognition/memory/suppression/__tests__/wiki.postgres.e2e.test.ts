@@ -15,7 +15,9 @@
  *   stores open at once on a pool of three, through one adapter and through three adapters over one pool; a writer
  *   queued behind an exclusive holder on a pool of two is refused once the holder's ledger step has committed.
  * - B6, table families: a deletion names a Brain table family of the ledger's schema the store's role may not read as
- *   not reached, and is incomplete; once the role may read it, the deletion names it no more.
+ *   not reached, and is incomplete; once the role may read it, the deletion names it no more. A re-application of a
+ *   tombstone whose deletion stopped after it was written names the family the same way and deletes the subject's
+ *   rows the store holds; the store opens again beside the family with the ledger that holds the tombstone.
  * - B6, the learning store: its own write on a database a memory store's barrier guards waits for an exclusive
  *   holder, and its read runs beside it; the barrier is first made once a learning write that began without it has
  *   committed, and a database only a learning store uses gets none.
@@ -591,13 +593,21 @@ describe.skipIf(!RUNS)('per-user wiki memory on PostgreSQL', () => {
     expect(await adapter.all('SELECT id FROM memory_traces WHERE brain_id = ?', [AGENT])).toEqual([]);
   });
 
-  it(gateTitle('B6', "a deletion names a Brain table family the store's role may not read as not reached, and is incomplete", 'postgres'), async () => {
+  /**
+   * Runs `work` on an adapter of a role of its own, in a schema that role owns, beside another Brain table family
+   * (`y_`) another role made there, which the role may not read; then drops the schema and the role. Each Memory the
+   * work opens on the adapter is closed first.
+   */
+  async function besideUnreadableFamily(
+    tag: string,
+    work: (narrow: StorageAdapter, grantRead: () => Promise<void>) => Promise<void>,
+  ): Promise<void> {
     const schema = newSchema();
-    const role = `wiki_pg_family_${RUN}`;
+    const role = `wiki_pg_${tag}_${RUN}`;
     const database = (await admin.get<{ name: string }>('SELECT current_database() AS name'))!.name;
     await admin.exec(`CREATE ROLE "${role}" LOGIN PASSWORD 'wiki-family'`);
     let narrow: StorageAdapter | undefined;
-    let memory: Memory | undefined;
+    const opened = memories.length;
     try {
       await admin.exec(`GRANT CREATE ON DATABASE "${database}" TO "${role}"`);
       await admin.exec(`CREATE SCHEMA "${schema}" AUTHORIZATION "${role}"`);
@@ -619,7 +629,21 @@ describe.skipIf(!RUNS)('per-user wiki memory on PostgreSQL', () => {
       await narrow.open();
       assertBackend(narrow, 'postgres');
       expect((await narrow.get<{ ok: boolean }>(`SELECT has_table_privilege('"${schema}".y_brain_meta', 'SELECT') AS ok`))?.ok).toBe(false);
-      memory = await storeOn(narrow, await sqliteCopy());
+      await work(narrow, async () => {
+        await admin.exec(`GRANT SELECT ON "${schema}".y_brain_meta, "${schema}".y_memory_traces TO "${role}"`);
+      });
+    } finally {
+      for (const memory of memories.splice(opened)) await memory.close().catch(() => undefined);
+      await narrow?.close().catch(() => undefined);
+      await admin.exec(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`).catch(() => undefined);
+      await admin.exec(`DROP OWNED BY "${role}"`).catch(() => undefined);
+      await admin.exec(`DROP ROLE IF EXISTS "${role}"`);
+    }
+  }
+
+  it(gateTitle('B6', "a deletion names a Brain table family the store's role may not read as not reached, and is incomplete", 'postgres'), async () => {
+    await besideUnreadableFamily('family', async (narrow, grantRead) => {
+      const memory = await storeOn(narrow, await sqliteCopy());
       expect((await within(write(memory, ALICE, 'LARK-7'), "alice's write")).status).toBe('written');
 
       const report = await within(forgetUserMemory({ memory, wiki: NO_PAGES, subject: ALICE, agentId: AGENT }), 'the deletion');
@@ -630,17 +654,39 @@ describe.skipIf(!RUNS)('per-user wiki memory on PostgreSQL', () => {
       expect(await narrow.all('SELECT id FROM memory_traces WHERE brain_id = ?', [AGENT])).toEqual([]);
 
       // Once the role may read the family, the deletion made again names it no more.
-      await admin.exec(`GRANT SELECT ON "${schema}".y_brain_meta, "${schema}".y_memory_traces TO "${role}"`);
+      await grantRead();
       const again = await within(forgetUserMemory({ memory, wiki: NO_PAGES, subject: ALICE, agentId: AGENT }), 'the deletion made again');
       expect(again.stores.filter(({ store }) => store.startsWith('Brain tables'))).toEqual([]);
       expect(again.complete).toBe(true);
-    } finally {
-      await memory?.close().catch(() => undefined);
-      await narrow?.close().catch(() => undefined);
-      await admin.exec(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`).catch(() => undefined);
-      await admin.exec(`DROP OWNED BY "${role}"`).catch(() => undefined);
-      await admin.exec(`DROP ROLE IF EXISTS "${role}"`);
-    }
+    });
+  });
+
+  it(gateTitle('B6', "a re-application beside a Brain table family the store's role may not read names it as not reached and never fails, and the store opens again", 'postgres'), async () => {
+    await besideUnreadableFamily('replay', async (narrow) => {
+      const copy = await sqliteCopy();
+      const memory = await storeOn(narrow, copy);
+      expect((await within(write(memory, ALICE, 'LARK-7'), "alice's write")).status).toBe('written');
+      expect((await within(write(memory, BOB, 'WREN-2'), "bob's write")).status).toBe('written');
+      // A deletion that stopped once its tombstone was written: the ledger names alice and the store still holds her row.
+      expect((await within(memory.forgotten!.markForgotten(ALICE), 'the tombstone')).written).toBe(true);
+
+      const reports = await within(reapplyTombstones({ memory, agentId: AGENT, wiki: NO_PAGES }), 'the re-application');
+      expect(reports).toHaveLength(1);
+      expect(reports[0]!.stores).toContainEqual({ store: 'Brain tables "y_"', reached: false, reason: expect.any(String) });
+      expect(reports[0]!.parts.find(({ part }) => part === 'store')?.reached).toBe(false);
+      expect(reports[0]!.complete).toBe(false);
+      const left = await narrow.all<{ content: string }>('SELECT content FROM memory_traces WHERE brain_id = ?', [AGENT]);
+      expect(left.map((row) => row.content)).toEqual(['WREN-2']);
+      memories.splice(memories.indexOf(memory), 1);
+      await memory.close();
+
+      // The store opens again beside the family with the ledger that holds alice's tombstone. A re-application with no
+      // subject left to delete returns no report and does not fail; alice's write is refused and bob's goes on.
+      const again = await within(storeOn(narrow, copy), 'the open beside the family');
+      expect(await within(reapplyTombstones({ memory: again, agentId: AGENT, wiki: NO_PAGES }), 'the re-application at open')).toHaveLength(0);
+      expect((await within(write(again, ALICE, 'LARK-8'), "alice's write after the open")).status).toBe('refused');
+      expect((await within(write(again, BOB, 'WREN-3'), "bob's write after the open")).status).toBe('written');
+    });
   });
 
   it(gateTitle('B6', "a learning store's own write on a database a memory store's barrier guards waits for an exclusive holder, and its read does not", 'postgres'), async () => {
