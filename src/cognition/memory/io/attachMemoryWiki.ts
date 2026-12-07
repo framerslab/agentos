@@ -52,6 +52,10 @@ export interface WikiAttachableMemory extends UserWikiPagesPort {
    * PostgreSQL store's write barrier takes it before the barrier. @internal
    */
   inPageTurn?<T>(scopeId: string, work: () => Promise<T>): Promise<T>;
+  /** The traces among `traceIds` the store holds, live or marked deleted (`Memory.storedTracesAmong`). @internal */
+  storedTracesAmong?(traceIds: readonly string[]): Promise<ReadonlyArray<{ id: string }>>;
+  /** Names traces for a scope's next compile to read whatever their time (`Memory.addRebuildSources`). @internal */
+  addRebuildSources?(scopeId: string, traceIds: readonly string[]): Promise<void>;
 }
 
 export interface AttachMemoryWikiOptions {
@@ -333,40 +337,47 @@ function compileGuardsOf(
     return {
       readPage: (id) => inner.readPage(id),
       writePage: async (page) => {
-        if (opts.ledger?.barrierStore !== undefined && (opts.memory as unknown as { guardsSubjectWrites?: boolean }).guardsSubjectWrites === true) {
-          // On a PostgreSQL store the page's write is checked by the store's own guard, which takes the page's turn
-          // first and the store's write barrier second, as a page delete does: a write that held the barrier while
-          // it waited for the page's turn would wait for a delete that needs the connection the write holds.
-          if (await isForgotten(subject)) {
-            memoryLog.warn('memory.compile_skipped', { reason: 'forgotten' });
-            return;
+        /** Takes the page back once the scope's compile is done: the compile holds the scope, so not from inside it. */
+        const takeBack = async (): Promise<void> => {
+          const ids = takenBack.get(scopeId) ?? new Set<string>();
+          ids.add(page.id);
+          takenBack.set(scopeId, ids);
+        };
+        /**
+         * Writes the page while every trace it lists is still stored, read inside the write's own check: on a
+         * PostgreSQL store under the write barrier, where no deletion lands between the read and the write. A page
+         * that lists a trace deleted since the compile read it is not written, and the page the scope holds of that id
+         * goes once the compile is done: the traces it lists that are left are named for the scope's next compile,
+         * which builds the page again from them. A trace marked deleted but still stored counts as stored.
+         */
+        const whileSourcesStored = async (): Promise<void> => {
+          const listed = [...new Set(page.sources)];
+          if (listed.length > 0 && opts.memory.storedTracesAmong && opts.memory.addRebuildSources) {
+            const stored = new Set((await opts.memory.storedTracesAmong(listed)).map((row) => row.id));
+            if (listed.some((id) => !stored.has(id))) {
+              await opts.memory.addRebuildSources(scopeId, listed.filter((id) => stored.has(id)));
+              await takeBack();
+              memoryLog.warn('memory.compile_skipped', { reason: 'sources_gone' });
+              return;
+            }
           }
-          try {
-            await inner.writePage(page);
-          } catch (error) {
-            if ((error as { code?: unknown } | null | undefined)?.code !== 'MEMORY_SUBJECT_FORGOTTEN') throw error;
-            memoryLog.warn('memory.compile_skipped', { reason: 'forgotten' });
-          }
-          return;
-        }
+          await inner.writePage(page);
+        };
         const guarded = () =>
-          guardedWrite(
-            { isForgotten, ...(opts.ledger ? { ledger: opts.ledger } : {}) },
-            subject,
-            () => inner.writePage(page),
-            async () => {
-              const ids = takenBack.get(scopeId) ?? new Set<string>();
-              ids.add(page.id);
-              takenBack.set(scopeId, ids);
-            },
-          );
+          guardedWrite({ isForgotten, ...(opts.ledger ? { ledger: opts.ledger } : {}) }, subject, whileSourcesStored, takeBack);
         // On a PostgreSQL store the guarded write holds the store's write barrier on a connection: it takes the page's
         // turn before that, as a page delete does, so it never holds the connection while it waits for a delete that
-        // needs it.
-        const outcome =
-          opts.ledger?.barrierStore !== undefined && opts.memory.inPageTurn
-            ? await opts.memory.inPageTurn(scopeId, guarded)
-            : await guarded();
+        // needs it. A store that guards its own subject writes finds this write checked already, and writes in it.
+        let outcome: Awaited<ReturnType<typeof guarded>>;
+        try {
+          outcome =
+            opts.ledger?.barrierStore !== undefined && opts.memory.inPageTurn
+              ? await opts.memory.inPageTurn(scopeId, guarded)
+              : await guarded();
+        } catch (error) {
+          if ((error as { code?: unknown } | null | undefined)?.code !== 'MEMORY_SUBJECT_FORGOTTEN') throw error;
+          outcome = { status: 'refused' };
+        }
         if (outcome.status === 'refused') memoryLog.warn('memory.compile_skipped', { reason: 'forgotten' });
       },
     };

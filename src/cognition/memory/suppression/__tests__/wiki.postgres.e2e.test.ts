@@ -1062,6 +1062,48 @@ describe.skipIf(!RUNS)('per-user wiki memory on PostgreSQL', () => {
     expect((await memory.readPageRow(key, 'entities/canary'))?.content).toContain('second body');
   });
 
+  it(gateTitle('B6', 'a compiled page that lists a trace deleted since the compile read it is not written, and the page of that id goes once the compile is done', 'postgres'), async () => {
+    const adapter = await postgres(newSchema(), 1);
+    const memory = await storeOn(adapter, await sqliteCopy());
+    await attachMemoryWiki({
+      memory,
+      memoryDir: folder(),
+      agentId: AGENT,
+      llm: async () => 'merged body',
+      chunk: (text) => [{ text }],
+      isForgotten: (subject) => memory.isForgotten(subject),
+      ledger: memory.forgotten!,
+    });
+    const wiki = (
+      memory as unknown as {
+        _wiki: {
+          storeFor(scopeId: string): { writePage(page: WikiPage): Promise<void> };
+          runScope(scopeId: string, work: () => Promise<unknown>): Promise<unknown>;
+        };
+      }
+    )._wiki;
+    const key = conversationScopeKey(AGENT, BOB);
+    const live = await memory.remember('WREN-10', { type: 'episodic', scope: 'conversation', scopeId: key });
+    const gone = await memory.remember('FINCH-10', { type: 'episodic', scope: 'conversation', scopeId: key });
+    const page = (body: string, sources: string[]): WikiPage => ({ id: 'entities/birds', type: 'entity', summary: '', updated: '', sources, body, links: [] });
+    // Every trace it lists is stored: the page is written.
+    await within(wiki.runScope(key, () => wiki.storeFor(key).writePage(page('PAGE-BIRDS-1', [live.id]))), 'the first compile');
+    expect((await memory.readPageRow(key, 'entities/birds'))?.content).toContain('PAGE-BIRDS-1');
+    // A compile that read both traces writes its page after one of them was deleted: the page is not written, the page
+    // of that id goes once the compile is done, and the trace that is left is named for the next compile.
+    await memory.deleteTraces([gone.id]);
+    await within(
+      wiki.runScope(key, () => wiki.storeFor(key).writePage(page('PAGE-BIRDS-2', [live.id, gone.id]))),
+      'the compile that read a trace since deleted',
+    );
+    expect(await memory.readPageRow(key, 'entities/birds')).toBeNull();
+    const [row] = await adapter.all<{ rebuild_sources: string | null }>(
+      'SELECT rebuild_sources FROM memory_scopes WHERE brain_id = ? AND scope_id = ?',
+      [AGENT, key],
+    );
+    expect(JSON.parse(row?.rebuild_sources ?? 'null')).toEqual([live.id]);
+  });
+
   it(gateTitle('B6', "an export deletes a forgotten person's rows again before it reads, on one connection, and a store without the key exports nothing", 'postgres'), async () => {
     const schema = newSchema();
     const adapter = await postgres(schema, 1);
