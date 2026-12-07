@@ -178,15 +178,6 @@ async function sha256OfKey(key: TombstoneKey): Promise<string> {
   return hexOf(await globalThis.crypto.subtle.digest('SHA-256', bytesOf(key)));
 }
 
-/** SHA-256 of a text's UTF-8 bytes, as lowercase hexadecimal. */
-async function sha256Hex(text: string): Promise<string> {
-  if (isNode) {
-    const { createHash } = await import('node:crypto');
-    return createHash('sha256').update(text, 'utf8').digest('hex');
-  }
-  return hexOf(await globalThis.crypto.subtle.digest('SHA-256', new TextEncoder().encode(text)));
-}
-
 /** The subject, checked: a rejected call names the rule and never the value. */
 function checked(subject: SuppressionSubject): SuppressionSubject {
   const given = subject as { kind?: unknown; id?: unknown } | null | undefined;
