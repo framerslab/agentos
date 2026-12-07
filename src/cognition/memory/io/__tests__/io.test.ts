@@ -155,6 +155,28 @@ afterEach(async () => {
 // ---------------------------------------------------------------------------
 
 describe('JsonExporter + JsonImporter', () => {
+  it('writes a replayed export beside its target and moves it into place, and leaves nothing beside it when the move fails', async () => {
+    const brain = await openBrain();
+    await seedTrace(brain, { content: 'Words of the staged export.' });
+    const exporter = new JsonExporter(brain);
+    const text = await exporter.exportToString();
+    const dir = tempDir();
+    const target = path.join(dir, 'backup.json');
+    fs.writeFileSync(target, 'the earlier backup');
+    await exporter.writeExport(target, text);
+    // The earlier file is replaced whole, and no staged file is left beside it.
+    expect(fs.readFileSync(target, 'utf8')).toBe(text);
+    expect(fs.readdirSync(dir)).toEqual(['backup.json']);
+    // A target the move cannot replace (a folder that holds a file): the call throws, and the folder and the earlier
+    // backup are as they were, with no staged file beside them.
+    const taken = path.join(dir, 'taken');
+    fs.mkdirSync(taken);
+    fs.writeFileSync(path.join(taken, 'inside.txt'), 'kept');
+    await expect(exporter.writeExport(taken, text)).rejects.toThrow();
+    expect(fs.readdirSync(dir).sort()).toEqual(['backup.json', 'taken']);
+    expect(fs.readFileSync(path.join(taken, 'inside.txt'), 'utf8')).toBe('kept');
+  });
+
   it('round-trips memory traces through JSON', async () => {
     const sourceBrain = await openBrain();
     const traceId = await seedTrace(sourceBrain, {

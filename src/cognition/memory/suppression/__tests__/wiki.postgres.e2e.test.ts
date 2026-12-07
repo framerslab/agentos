@@ -286,6 +286,11 @@ function write(memory: Memory, subject: SuppressionSubject, text: string) {
   );
 }
 
+/** A compiled page's text, listing `sources` in its front matter, with `marker` as its body. */
+function pageText(marker: string, sources: readonly string[]): string {
+  return `---\ntype: entity\nsummary: ''\nupdated: ''\nsources:\n${sources.map((id) => `  - '${id}'`).join('\n')}\n---\n${marker}\n`;
+}
+
 const RUNS = PASS === 'postgres';
 
 describe.skipIf(!RUNS)('per-user wiki memory on PostgreSQL', () => {
@@ -516,6 +521,111 @@ describe.skipIf(!RUNS)('per-user wiki memory on PostgreSQL', () => {
     // The barrier and the pool are free again.
     await within(barrier.shared((db) => db.run('INSERT INTO queued_probe (n) VALUES (2)')), 'a holder after the failed one');
     expect((await adapter.all<{ n: number }>('SELECT n FROM queued_probe')).map((row) => Number(row.n))).toEqual([2]);
+  });
+
+  it(gateTitle('B6', "a statement a transaction sends while a transaction inside it is open waits for that one, and is not rolled back with it", 'postgres'), async () => {
+    const adapter = await postgres(newSchema(), 1);
+    await adapter.exec('CREATE TABLE nested_probe (n INTEGER PRIMARY KEY)');
+    const barrier = writeBarrierFor({ key: 'probe', adapter });
+    await within(
+      barrier.shared((db) =>
+        db.transaction(async (parent) => {
+          let opened: () => void = () => undefined;
+          const isOpen = new Promise<void>((resolve) => {
+            opened = resolve;
+          });
+          let go: () => void = () => undefined;
+          const proceed = new Promise<void>((resolve) => {
+            go = resolve;
+          });
+          const child = parent.transaction(async (inner) => {
+            await inner.run('INSERT INTO nested_probe (n) VALUES (10)');
+            opened();
+            await proceed;
+            throw new Error('the inner transaction failed');
+          });
+          await isOpen;
+          // Sent by the outer transaction while the inner one is open: it runs once the inner one has ended.
+          const sent = parent.run('INSERT INTO nested_probe (n) VALUES (20)');
+          go();
+          await expect(child).rejects.toThrow('the inner transaction failed');
+          await sent;
+        }),
+      ),
+      'the holder with a nested transaction',
+    );
+    expect((await adapter.all<{ n: number }>('SELECT n FROM nested_probe')).map((row) => Number(row.n))).toEqual([20]);
+  });
+
+  it(gateTitle('B6', 'inside an exclusive holder an export is refused, and a joined guarded write that throws leaves nothing while the holder keeps its own write', 'postgres'), async () => {
+    const adapter = await postgres(newSchema(), 1);
+    const memory = await storeOn(adapter, await sqliteCopy());
+    const ledger = memory.forgotten!;
+    const key = conversationScopeKey(AGENT, BOB);
+    await within(
+      ledger.exclusively(async () => {
+        await expect(memory.exportToString()).rejects.toThrow(/outside a holder/);
+        expect((await write(memory, BOB, 'KEPT-1')).status).toBe('written');
+        // A filing that throws after its trace is inserted, as a correction's filing whose last step fails.
+        await expect(
+          guardedWrite(
+            ledger,
+            BOB,
+            async () => {
+              await memory.remember('ROLLED-1', { type: 'episodic', scope: 'conversation', scopeId: key, metadata: { subject: BOB } });
+              throw new Error('the filing failed');
+            },
+            async () => undefined,
+          ),
+        ).rejects.toThrow('the filing failed');
+      }),
+      'the exclusive holder',
+    );
+    const rows = await adapter.all<{ content: string }>('SELECT content FROM memory_traces WHERE brain_id = ?', [AGENT]);
+    expect(rows.map((row) => row.content)).toEqual(['KEPT-1']);
+    // Outside any holder the export runs.
+    expect(await within(memory.exportToString(), 'the export after the holder')).toContain('KEPT-1');
+  });
+
+  it(gateTitle('B6', "an export deletes what a forgotten person said under another person's key and every page that lists a deleted trace, and a reapply deletes such a page", 'postgres'), async () => {
+    const adapter = await postgres(newSchema(), 1);
+    const memory = await storeOn(adapter, await sqliteCopy());
+    const bobKey = conversationScopeKey(AGENT, BOB);
+    const filed = (text: string, metadata: Record<string, unknown> = {}) =>
+      memory.remember(text, { type: 'episodic', scope: 'conversation', scopeId: bobKey, metadata });
+    const page = (pageId: string, marker: string, sources: string[]) =>
+      memory.writePageRow(bobKey, { pageId, content: pageText(marker, sources), contentHash: marker });
+    // What Alice said on Bob's session; she holds no key of her own.
+    const said = await filed('HERON-3', { turnUserId: ALICE.id });
+    const own = await filed('WREN-2');
+    // A trace a correction deleted, whose page a compile wrote after it went.
+    const corrected = await filed('FINCH-4');
+    await page('entities/heron', 'PAGE-HERON', [said.id, own.id]);
+    await page('entities/wren', 'PAGE-WREN', [own.id]);
+    await page('entities/finch', 'PAGE-FINCH', [corrected.id]);
+    await memory.deleteTraces([corrected.id]);
+    await memory.forgotten!.markTracesDeleted([corrected.id]);
+    await memory.forgotten!.markForgotten(ALICE);
+
+    const text = await within(memory.exportToString(), 'the export');
+    for (const gone of ['HERON-3', 'PAGE-HERON', 'PAGE-FINCH']) expect(text).not.toContain(gone);
+    for (const kept of ['WREN-2', 'PAGE-WREN']) expect(text).toContain(kept);
+    expect((await memory.listPageRows(bobKey)).map((row) => row.pageId)).toEqual(['entities/wren']);
+    const left = await adapter.all<{ content: string }>('SELECT content FROM memory_traces WHERE brain_id = ?', [AGENT]);
+    expect(left.map((row) => row.content)).toEqual(['WREN-2']);
+
+    // A page written again from the deleted trace is found by its id at the next re-application.
+    await page('entities/finch', 'PAGE-FINCH-AGAIN', [corrected.id, own.id]);
+    const wiki = {
+      storeFor: (key: string) => ({
+        listPages: async () => [],
+        deletePage: async (id: string) => {
+          await memory.deletePageRows(key, id);
+        },
+      }),
+    };
+    await within(reapplyTombstones({ memory, agentId: AGENT, wiki }), 'the reapply');
+    expect((await memory.listPageRows(bobKey)).map((row) => row.pageId)).toEqual(['entities/wren']);
   });
 
   it(gateTitle('B6', 'a compile on another connection moves no watermark past a trace whose guarded write has not committed', 'postgres'), async () => {

@@ -45,6 +45,7 @@ import { resetLoggerFactory, setLogger } from '../../core/logging/loggerFactory'
 import { globalLLMProviderHealth } from '../../core/safety/LLMProviderHealthRegistry';
 import { conversationScopeKey } from '../../cognition/memory/retrieval/store/conversationScopeKey';
 import { guardMemoryProvider } from '../../cognition/memory/suppression/guardMemoryProvider';
+import { guardedWrite } from '../../cognition/memory/suppression/guardedWrite';
 import { LEARNING_SCHEMA_DDL } from '../../cognition/learning/store/schema';
 
 /**
@@ -388,6 +389,57 @@ describe.each(RUNTIMES)('with %s', (_name, runtime) => {
       // The write stored nothing new, so nothing is taken back: the trace the key held is still there.
       expect(saidOf(scopeId).map((trace) => trace.id)).toEqual([first.id]);
       expect(registryOf(scopeId)).toHaveLength(1);
+    });
+
+    it("takes back only the new trace when a direct write cannot read the ledger after it, and keeps the key's earlier traces", async () => {
+      const { a } = await open({ compile: false });
+      const memory = a.memory!;
+      const scopeId = keyOf(alice);
+      const earlier = await memory.remember('Earlier words', { scope: 'conversation', scopeId });
+      const ledger = memory.forgotten!;
+      const read = ledger.isForgotten.bind(ledger);
+      let reads = 0;
+      // The read before the write answers; the read after it fails.
+      vi.spyOn(ledger, 'isForgotten').mockImplementation(async (who) => {
+        reads += 1;
+        if (reads === 2) throw new Error('the ledger went away');
+        return read(who);
+      });
+      await expect(memory.remember('New words', { scope: 'conversation', scopeId })).rejects.toThrow('the ledger went away');
+      // The new trace is taken back; the trace the key held before it, and the key's registry row, stay.
+      expect(saidOf(scopeId).map((trace) => trace.id)).toEqual([earlier.id]);
+      expect(registryOf(scopeId)).toHaveLength(1);
+    });
+
+    it('checks a direct write that work started inside a guarded write makes after that write has settled', async () => {
+      const { a } = await open({ compile: false });
+      const memory = a.memory!;
+      const scopeId = keyOf(alice);
+      let resume: () => void = () => undefined;
+      const resumed = new Promise<void>((resolve) => {
+        resume = resolve;
+      });
+      let late: Promise<unknown> = Promise.resolve();
+      const first = await guardedWrite(
+        memory.forgotten!,
+        alice,
+        async () => {
+          // Work the write starts and does not wait for: it writes again once the person has been forgotten.
+          late = (async () => {
+            await resumed;
+            return memory.remember('Written after the deletion', { scope: 'conversation', scopeId });
+          })();
+          return memory.remember('Written before the deletion', { scope: 'conversation', scopeId });
+        },
+        async (trace) => {
+          await memory.deleteTraces([trace.id]);
+        },
+      );
+      expect(first.status).toBe('written');
+      await a.forgetUser!('alice');
+      resume();
+      await expect(late).rejects.toThrow(/forgotten/i);
+      expect(saidOf(scopeId)).toEqual([]);
     });
 
     it('deletes one user for good and leaves the other', async () => {
