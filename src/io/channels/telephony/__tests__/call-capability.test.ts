@@ -10,6 +10,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { ExtensionManager } from '../../../../extensions/ExtensionManager.js';
 import { EXTENSION_KIND_CALL_CAPABILITY, EXTENSION_KIND_VOICE_CALL_PROVIDER } from '../../../../extensions/types.js';
 import { CallManager } from '../CallManager.js';
+import { InMemoryTelephonyCallStore } from '../TelephonyCallStore.js';
 import { CallCapabilityUnavailableError, type CallCapabilityContext, type CallCapabilityPayload } from '../capabilities.js';
 import { createFakeCall, MockVoiceProvider } from '../testing/index.js';
 import type { TransportDtmfEvent } from '../../../voice-pipeline/dtmf.js';
@@ -155,6 +156,95 @@ describe('call capabilities', () => {
       // A path that arrives after the call ended is not kept.
       call.manager.attachCallMedia(call.callId, media);
       expect(context.transport.kind).toBe('webhook');
+    } finally {
+      call.manager.dispose();
+    }
+  });
+
+  it('stops capabilities as a hangup ends the call, while the carrier is still asked to hang up, with or without a store', async () => {
+    for (const durable of [false, true]) {
+      const call = await createFakeCall({ carrier: 'twilio' });
+      const pack = holdPack();
+      call.manager.registerCapability(pack.payload);
+      const store = new InMemoryTelephonyCallStore();
+      try {
+        if (durable) await call.manager.persistCall(call.callId, store);
+        await call.manager.useCapability(call.callId, 'call-hold');
+        const context = pack.contexts[0]!;
+        let finish!: () => void;
+        const carrier = vi.spyOn(call.provider, 'hangupCall').mockImplementation(() => new Promise<void>((resolve) => { finish = resolve; }));
+        const hanging = durable ? call.manager.hangupCall(call.callId, store) : call.manager.hangupCall(call.callId);
+        await vi.waitFor(() => expect(carrier).toHaveBeenCalledOnce());
+        // The carrier request is still pending: the call has ended, and its capabilities have stopped.
+        expect(context.signal.aborted).toBe(true);
+        finish();
+        await hanging;
+      } finally {
+        call.manager.dispose();
+      }
+    }
+  });
+
+  it('returns the API a call created whatever media is attached since, and shares a creation a factory starts again', async () => {
+    const call = await createFakeCall({ carrier: 'twilio' });
+    const pack = holdPack({ transports: ['livekit'] });
+    call.manager.registerCapability(pack.payload);
+    try {
+      const detach = call.manager.attachCallMedia(call.callId, { kind: 'livekit', handle: 'room' });
+      const first = await call.manager.useCapability(call.callId, 'call-hold');
+      detach();
+      // The webhook path the call is left with is not one the pack works with; the call keeps the API it has.
+      await expect(call.manager.useCapability(call.callId, 'call-hold')).resolves.toBe(first);
+      expect(pack.create).toHaveBeenCalledOnce();
+    } finally {
+      call.manager.dispose();
+    }
+
+    const again = await createFakeCall({ carrier: 'twilio' });
+    let inner: Promise<unknown> | undefined;
+    const create = vi.fn((_context: CallCapabilityContext) => {
+      // An event the factory triggers asks for the same capability before the factory returns.
+      inner ??= again.manager.useCapability(again.callId, 'call-hold');
+      return Promise.resolve({ hold: async () => undefined });
+    });
+    again.manager.registerCapability({ capability: 'call-hold', package: '@example/call-hold', create });
+    try {
+      const outer = await again.manager.useCapability(again.callId, 'call-hold');
+      expect(create).toHaveBeenCalledOnce();
+      await expect(inner).resolves.toBe(outer);
+    } finally {
+      again.manager.dispose();
+    }
+  });
+
+  it("gives a webhook key's duration to the context's key listeners, and keeps a line that finished after the call ended", async () => {
+    const call = await createFakeCall({ carrier: 'twilio' });
+    const pack = holdPack();
+    call.manager.registerCapability(pack.payload);
+    try {
+      await call.manager.useCapability(call.callId, 'call-hold');
+      const context = pack.contexts[0]!;
+      const keys: TransportDtmfEvent[] = [];
+      const stop = context.onDtmf((event) => keys.push(event));
+      call.manager.processNormalizedEvent({ kind: 'call-dtmf', eventId: 'evt-key-1', providerCallId: call.providerCallId, timestamp: Date.now(), digit: '7', durationMs: 120 });
+      call.manager.processNormalizedEvent({ kind: 'call-dtmf', eventId: 'evt-key-2', providerCallId: call.providerCallId, timestamp: Date.now(), digit: '8' });
+      stop();
+      expect(keys).toEqual([{ digit: '7', source: 'webhook', durationMs: 120 }, { digit: '8', source: 'webhook' }]);
+
+      // A line the media path is still playing as the call fails joins the transcript once it has played.
+      let played!: () => void;
+      const media = { kind: 'livekit' as const, handle: 'room', say: vi.fn(() => new Promise<void>((resolve) => { played = resolve; })) };
+      call.manager.attachCallMedia(call.callId, media);
+      const saying = context.say('Goodbye.');
+      await vi.waitFor(() => expect(media.say).toHaveBeenCalledOnce());
+      const speaking = call.events.filter(({ type }) => type === 'call:speaking').length;
+      call.manager.processNormalizedEvent({ kind: 'call-failed', eventId: 'evt-failed-2', providerCallId: call.providerCallId, timestamp: Date.now(), reason: 'carrier failure' });
+      played();
+      await saying;
+      const record = call.manager.getCall(call.callId);
+      expect(record?.state).toBe('failed');
+      expect(record?.transcript.filter((entry) => entry.speaker === 'bot').map((entry) => entry.text)).toContain('Goodbye.');
+      expect(call.events.filter(({ type }) => type === 'call:speaking')).toHaveLength(speaking);
     } finally {
       call.manager.dispose();
     }
