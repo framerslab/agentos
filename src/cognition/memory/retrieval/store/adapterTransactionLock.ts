@@ -15,6 +15,7 @@
  */
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { StorageAdapter } from '@framers/sql-storage-adapter';
+import { physicalAdapterOf } from './adapterAlias.js';
 
 /** A lock held by the work it runs; `held` turns false once that work has settled. */
 interface HeldLock {
@@ -42,13 +43,14 @@ function isPostgres(adapter: StorageAdapter): boolean {
 /**
  * Marks `adapter` as one whose transactions run one at a time through {@link withAdapterTransactionLock}, for as long
  * as the adapter object lives. A souled agent marks the PostgreSQL adapter it keeps its store on, before the store
- * opens. An adapter of any other kind is left unmarked: SQLite adapters order their own transactions.
+ * opens. An adapter of any other kind is left unmarked: SQLite adapters order their own transactions. A routing view
+ * and the adapter behind it share one mark and one lock.
  *
  * @param adapter - The adapter the store is about to open on.
  * @internal
  */
 export function serializeTransactionsOn(adapter: StorageAdapter): void {
-  if (isPostgres(adapter)) serialized.add(adapter);
+  if (isPostgres(adapter)) serialized.add(physicalAdapterOf(adapter));
 }
 
 /**
@@ -63,19 +65,21 @@ export function serializeTransactionsOn(adapter: StorageAdapter): void {
  * @internal
  */
 export function withAdapterTransactionLock<T>(adapter: StorageAdapter, work: () => Promise<T>): Promise<T> {
-  if (!serialized.has(adapter)) return work();
+  // A routing view and the adapter behind it are one store: one lock.
+  const physical = physicalAdapterOf(adapter);
+  if (!serialized.has(physical)) return work();
   holding ??= new AsyncLocalStorage<readonly HeldLock[]>();
   const store = holding;
   const held = store.getStore() ?? [];
-  if (held.some((lock) => lock.adapter === adapter && lock.held)) return work();
-  const lock: HeldLock = { adapter, held: false };
-  const run = (tails.get(adapter) ?? Promise.resolve()).then(() => {
+  if (held.some((lock) => lock.adapter === physical && lock.held)) return work();
+  const lock: HeldLock = { adapter: physical, held: false };
+  const run = (tails.get(physical) ?? Promise.resolve()).then(() => {
     lock.held = true;
     return store.run([...held, lock], work);
   });
   const release = (): void => {
     lock.held = false;
   };
-  tails.set(adapter, run.then(release, release));
+  tails.set(physical, run.then(release, release));
   return run;
 }
