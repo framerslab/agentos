@@ -504,7 +504,7 @@ const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve,
  * Holds tombstone reads at the ledger: every read, or the first alone, waits until `release()`, then reads the ledger.
  * `resumed` settles once the first read has answered; `calls()` counts the reads.
  */
-function holdLedgerReads(which: 'all' | 'first'): { release: () => void; resumed: Promise<void>; calls: () => number } {
+function holdLedgerReads(which: 'all' | 'first', pass = 0): { release: () => void; resumed: Promise<void>; calls: () => number } {
   const original = ForgottenLedger.prototype.isForgotten;
   let release!: () => void;
   const gate = new Promise<void>((resolve) => {
@@ -517,8 +517,11 @@ function holdLedgerReads(which: 'all' | 'first'): { release: () => void; resumed
   let calls = 0;
   vi.spyOn(ForgottenLedger.prototype, 'isForgotten').mockImplementation(async function (this: ForgottenLedger, subject) {
     calls += 1;
-    if (which === 'first' && calls > 1) return original.call(this, subject);
-    const first = calls === 1;
+    // The first `pass` reads go through: the session's own check before its turn reads the ledger first.
+    if (calls <= pass) return original.call(this, subject);
+    const read = calls - pass;
+    if (which === 'first' && read > 1) return original.call(this, subject);
+    const first = read === 1;
     await gate;
     try {
       return await original.call(this, subject);
@@ -635,8 +638,9 @@ describe("the turn's answer on the GMI runtime, with sentiment on and cognitive 
 
   it('a recall that times out and resumes after the turn asked for its answer reads that answer: the host is asked once', async () => {
     vi.spyOn(SentimentTracker.prototype, 'analyzeTurnSentiment').mockResolvedValue(undefined);
-    // The recall's tombstone read waits, so the recall times out and the GMI asks for the turn's answer first.
-    const recall = holdLedgerReads('first');
+    // The recall's tombstone read waits, so the recall times out and the GMI asks for the turn's answer first. The
+    // session's check before the turn reads the ledger before it.
+    const recall = holdLedgerReads('first', 1);
     let asked = 0;
     let askedAgain!: () => void;
     const again = new Promise<void>((resolve) => {
@@ -667,7 +671,8 @@ describe("the turn's answer on the GMI runtime, with sentiment on and cognitive 
 
   it('a person forgotten while the host answers the turn is not scored', async () => {
     const analyze = vi.spyOn(SentimentTracker.prototype, 'analyzeTurnSentiment').mockResolvedValue(undefined);
-    const recall = holdLedgerReads('first');
+    // The session's check before the turn reads the ledger first; the recall's read is the one held.
+    const recall = holdLedgerReads('first', 1);
     let asked = 0;
     let forget: () => Promise<unknown> = async () => undefined;
     const { a } = await open({
