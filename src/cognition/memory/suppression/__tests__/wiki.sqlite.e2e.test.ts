@@ -594,16 +594,7 @@ describe('the write barrier of a SQLite store', () => {
 describe('a compiled page on a SQLite store', () => {
   it('a page whose listed trace is deleted between the write check and the write is taken back once the compile is done', async () => {
     const { adapter } = await sqlite();
-    const { adapter: copy } = await sqlite('copy.sqlite');
-    const memory = await Memory.createWithAdapter(adapter, {
-      brainId: AGENT,
-      graph: false,
-      selfImprove: false,
-      decay: false,
-      forgotten: { copy: (await openForgottenCopy({ adapter: copy, primary: adapter })).adapter },
-      leaveAdapterOpen: true,
-    });
-    memories.push(memory);
+    const memory = await facadeOn(await lease(adapter));
     await attachMemoryWiki({
       memory,
       memoryDir: folder(),
