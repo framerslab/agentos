@@ -620,7 +620,12 @@ export type ProviderConfig =
   | { provider: 'twilio'; config: TwilioProviderConfig }
   | { provider: 'telnyx'; config: TelnyxProviderConfig }
   | { provider: 'plivo'; config: PlivoProviderConfig }
-  | { provider: 'mock'; config?: Record<string, unknown> };
+  | { provider: 'mock'; config?: Record<string, unknown> }
+  /**
+   * A provider registered under a name of its own, as a telephony pack's (`voice-livekit-sip`): the manager uses the
+   * provider registered under `name`. `config` is the pack's own.
+   */
+  | { provider: 'custom'; name: string; config?: unknown };
 
 /** Full voice call system configuration. */
 export interface VoiceCallConfig {
