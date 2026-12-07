@@ -107,6 +107,18 @@ export function createIvrMatcher(choices: Readonly<Record<string, IvrChoice>>, o
   };
 }
 
+/**
+ * The keys an utterance says, as words ("four two seven one", "oh one") or written ("4271", "*9"), in the language's
+ * key words (English when unset); `null` when any word is not a key.
+ *
+ * @param text - The caller's words.
+ * @param language - The caller's language (BCP-47).
+ * @returns The keys, or `null`.
+ */
+export function spokenDigits(text: string, language?: string): string | null {
+  return spokenKeys(keyTokens(text), language);
+}
+
 /** The classifier's time ran out; a symbol, so no choice id can be mistaken for it. */
 const TIMED_OUT: unique symbol = Symbol('classifier timed out');
 /** The caller aborted the match. */

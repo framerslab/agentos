@@ -114,12 +114,12 @@ export class VoiceNodeBuilder {
    *                 introspection by callers that need to reference this
    *                 node before building (e.g. for cross-node edge wiring).
    * @param config - `VoiceNodeConfig` forwarded to the node's `executorConfig`
-   *                 at build time. Immutable after construction.
+   *                 at build time; {@link gather} replaces it with a gather node's.
    */
   constructor(
     /** The node id assigned at construction time. */
     readonly id: string,
-    private readonly config: VoiceNodeConfig
+    private config: VoiceNodeConfig
   ) {}
 
   // -------------------------------------------------------------------------
@@ -159,6 +159,33 @@ export class VoiceNodeBuilder {
    */
   on(exitReason: string, target: string | { id: string }): this {
     this.edgeMap.set(exitReason, typeof target === 'string' ? target : target.id);
+    return this;
+  }
+
+  /**
+   * Makes the node a `gather` node: it plays `prompt`, takes the caller's keys or a spoken answer, retries on silence
+   * or an answer it cannot match, and exits `choice:<id>` (a choice of `choices`), `digits` (no `choices`: the keys),
+   * `max-tries`, `no-input` or `no-match` (the failure of the last try, when `maxTries` is 1), `hangup` or
+   * `interrupted`. The options keep the fields given to {@link voiceNode} that they do not set.
+   *
+   * @param options - The gather's fields (`prompt`, `input`, `choices`, the key and time limits, `maxTries`, the retry
+   *   prompts, `bargeIn`).
+   * @returns `this` for fluent chaining.
+   *
+   * @example
+   * ```typescript
+   * voiceNode('menu', { mode: 'gather' })
+   *   .gather({
+   *     prompt: 'For sales, press 1 or say sales. For support, press 2 or say support.',
+   *     choices: { sales: { digits: '1', keywords: ['sales'] }, support: { digits: '2', keywords: ['support', 'help'] } },
+   *   })
+   *   .on('choice:sales', 'sales')
+   *   .on('choice:support', 'support')
+   *   .on('max-tries', 'operator');
+   * ```
+   */
+  gather(options: Omit<VoiceNodeConfig, 'mode'>): this {
+    this.config = { ...this.config, ...options, mode: 'gather' };
     return this;
   }
 

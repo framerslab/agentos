@@ -2708,8 +2708,16 @@ export class VoicePipelineOrchestrator extends EventEmitter {
     await this.tts.flush();
   }
 
-  /** Speaks a standalone host prompt and waits for the pipeline to give up its floor. */
+  /**
+   * Speaks a standalone host prompt and waits for the pipeline to give up its floor. Under a call profile the call
+   * speaks it as a prompt of its own generation (`pushToTTS()`), and the user's speech can cut it whatever
+   * `allowInterruptions` says.
+   */
   async say(text: string, options?: { allowInterruptions?: boolean }): Promise<void> {
+    if (this.call) {
+      if (text.trim()) await this.call.speak(text);
+      return;
+    }
     const parts = this.replyParts;
     if (this.current !== 'listening' || !parts) throw new Error('Voice session is not listening');
     if (!text.trim()) return;
@@ -2754,6 +2762,7 @@ export class VoicePipelineOrchestrator extends EventEmitter {
    * while it is prepared.
    */
   async interrupt(): Promise<void> {
+    if (this.call) return this.call.interruptOutput();
     const parts = this.replyParts;
     if (!parts) return;
     if (this.current === 'speaking') { await this._cancelReply(parts, { type: 'cancel' }); return; }
@@ -3613,6 +3622,15 @@ class CallPipelineRuntime extends EventEmitter implements VoicePipelineSession {
     await this.resetInput();
     this.changed();
     if (this.live(generation)) this.stateTo('listening');
+  }
+
+  /**
+   * Cuts the reply or the prompt the call is preparing or speaking, as the host's `interrupt()` does, and waits until
+   * the call listens again; nothing when it listens already.
+   */
+  interruptOutput(): Promise<void> {
+    if (this.current !== 'processing' && this.current !== 'speaking') return Promise.resolve();
+    return this.interrupt('other');
   }
 
   /** Speaks graph output as a reply of its own generation; the call must be listening. */

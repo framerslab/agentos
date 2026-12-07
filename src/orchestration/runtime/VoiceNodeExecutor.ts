@@ -46,10 +46,111 @@ import type { GraphEvent } from '../events/GraphEvent.js';
 import type { NodeExecutionResult } from './NodeExecutor.js';
 import { VoiceTurnCollector, type VoiceTurnCollectorEvents } from './VoiceTurnCollector.js';
 import { VoiceInterruptError } from '../../io/voice-pipeline/VoiceInterruptError.js';
-import type { VoiceSessionEventMap } from '../../io/voice-pipeline/types.js';
+import type { CapturedTurn, TurnCapture, VoiceSessionEventMap } from '../../io/voice-pipeline/types.js';
+import { createIvrMatcher } from '../../io/ivr/matcher.js';
+import type { IIntentClassifier } from '../../io/ivr/types.js';
+import type { GatherIo } from '../../io/ivr/runGather.js';
+import type { ILogger } from '../../core/logging/ILogger.js';
 
-/** The silence a `silence-timeout` node waits through, in milliseconds. */
+/** The silence a `silence-timeout` node waits through, in milliseconds, when it sets no `silenceTimeoutMs`. */
 const SILENCE_TIMEOUT_MS = 30_000;
+
+/** What a gather node reads of `state.scratch` beyond the session and the transport. */
+interface GatherScratch {
+  /** `VoiceTransportAdapter`: the prompts and the cut, through the orchestrator. */
+  voiceAdapter?: {
+    speakPrompt?(text: string, options?: { allowInterruptions?: boolean }): Promise<void>;
+    interruptOutput?(): Promise<void>;
+    deliverNodeOutput?(nodeId: string, output: string): Promise<void>;
+  };
+  /**
+   * A call manager that reports the keys of `voiceCallId`, for a call whose keys come by webhook. Set it only then: keys
+   * the transport reports as well would be taken twice.
+   */
+  voiceCallManager?: { on(handler: (event: { type: string; callId: string; data?: unknown }) => void): () => void };
+  /** The call whose keys `voiceCallManager` reports. */
+  voiceCallId?: string;
+  /**
+   * Which of the manager's events carry the keys, one input path per call: `gather` (default), the keys of each
+   * `call:gather` result, the carrier's own gather; or `dtmf`, each `call:dtmf` key. A carrier that reports a one-key
+   * gather as both events has it taken once.
+   */
+  voiceCallInput?: 'gather' | 'dtmf';
+  /** A model fallback for speech no choice of a gather node matched. */
+  ivrClassifier?: IIntentClassifier;
+  /** Receives a gather's content-free warnings: a classifier that failed, a prompt that failed to play. */
+  ivrLogger?: Pick<ILogger, 'warn'>;
+}
+
+/** A started session as a gather node uses it: its turn capture, its prompts and its cut, when it has them. */
+interface GatherSession extends EventEmitter {
+  captureTurns?(onTurn: (turn: CapturedTurn) => void): TurnCapture;
+  say?(text: string, options?: { allowInterruptions?: boolean }): Promise<void>;
+  interrupt?(): Promise<void>;
+}
+
+/**
+ * What a gather node runs over: the prompts through the transport adapter (or the session's own `say()`), keys from
+ * the transport's `dtmf` events and, for a call whose keys come by webhook, from the call manager, the session's turn
+ * capture, and the end of the call from the transport and the session.
+ *
+ * @param nodeId - The node, for an adapter that only delivers node output.
+ * @param scratch - The graph's scratch.
+ * @param transport - The transport.
+ * @param session - The started session, when there is one.
+ * @returns The gather's I/O.
+ */
+function gatherIo(nodeId: string, scratch: GatherScratch, transport: EventEmitter, session: GatherSession | undefined): GatherIo {
+  const adapter = scratch.voiceAdapter;
+  const capture = typeof session?.captureTurns === 'function' ? session.captureTurns.bind(session) : undefined;
+  const speaker: EventEmitter | undefined = session;
+  const listen = (emitter: EventEmitter, event: string, listener: (...args: any[]) => void): (() => void) => {
+    emitter.on(event, listener);
+    return () => emitter.off(event, listener);
+  };
+  return {
+    async playPrompt(text, { allowSpeech }) {
+      if (adapter?.speakPrompt) await adapter.speakPrompt(text, { allowInterruptions: allowSpeech });
+      else if (typeof session?.say === 'function') await session.say(text, { allowInterruptions: allowSpeech });
+      else await adapter?.deliverNodeOutput?.(nodeId, text);
+    },
+    async interruptOutput() {
+      if (adapter?.interruptOutput) await adapter.interruptOutput();
+      else if (typeof session?.interrupt === 'function') await session.interrupt();
+    },
+    onKey(listener) {
+      const removals = [listen(transport, 'dtmf', (event: { digit?: unknown } | undefined) => {
+        if (typeof event?.digit === 'string') listener(event.digit);
+      })];
+      const manager = scratch.voiceCallManager;
+      const callId = scratch.voiceCallId;
+      if (manager && callId !== undefined) {
+        const byKey = scratch.voiceCallInput === 'dtmf';
+        removals.push(manager.on((event) => {
+          if (event.callId !== callId) return;
+          const data = event.data as { digit?: unknown; digits?: unknown } | undefined;
+          if (byKey && event.type === 'call:dtmf' && typeof data?.digit === 'string') listener(data.digit);
+          else if (!byKey && event.type === 'call:gather' && typeof data?.digits === 'string') for (const digit of data.digits) listener(digit);
+        }));
+      }
+      return () => { for (const remove of removals) remove(); };
+    },
+    ...(capture ? { captureTurns: (onTurn: (turn: { transcript: string }) => void) => capture(onTurn) } : {}),
+    ...(speaker
+      ? {
+          onSpeechStart: (listener: () => void) => listen(speaker, 'user_state_changed', (event: Partial<VoiceSessionEventMap['user_state_changed']> | undefined) => {
+            if (event?.newState === 'speaking') listener();
+          }),
+        }
+      : {}),
+    onHangup(listener) {
+      const removals = [listen(transport, 'close', listener), listen(transport, 'disconnected', listener)];
+      if (speaker) removals.push(listen(speaker, 'close', listener));
+      return () => { for (const remove of removals) remove(); };
+    },
+    ended: () => readsClosed(session) || readsClosed(transport),
+  };
+}
 
 /**
  * Whether a session or a transport reads `closed`, as a `VoicePipelineSession` and an `IStreamTransport` report it in
@@ -242,6 +343,11 @@ export class VoiceNodeExecutor {
       };
     }
 
+    // gather nodes play a prompt and take the caller's keys or spoken answer, with retries, through the gather runtime.
+    if (voiceConfig.mode === 'gather') {
+      return this.executeGather(node, voiceConfig, scratch ?? {}, transport, startedSession as GatherSession | undefined);
+    }
+
     // Check for checkpoint restore -- if the node was previously executed and the
     // graph was suspended/restored, the prior turn count is in the checkpoint.
     // This lets the turn counter continue from where it left off rather than
@@ -369,6 +475,76 @@ export class VoiceNodeExecutor {
   // ---------------------------------------------------------------------------
   // Private helpers
   // ---------------------------------------------------------------------------
+
+  /**
+   * Runs a `gather` node through the gather runtime (`runGather`, imported when a gather node first runs): the prompt,
+   * the caller's keys or spoken answer, the retries, and the exit routed through the node's edges. The result goes to
+   * the next node as `scratch.gather`; the node's output carries the exit, the tries, the input kind and the choice,
+   * and no keys or words.
+   *
+   * @param node - The node.
+   * @param config - Its voice config, `mode: 'gather'`.
+   * @param scratch - The graph's scratch.
+   * @param transport - The transport.
+   * @param session - The started session, when there is one.
+   * @returns The node's result.
+   */
+  private async executeGather(
+    node: GraphNode,
+    config: VoiceNodeConfig,
+    scratch: Record<string, unknown>,
+    transport: EventEmitter,
+    session: GatherSession | undefined
+  ): Promise<NodeExecutionResult> {
+    this.eventSink({ type: 'voice_session', nodeId: node.id, action: 'started' });
+    const controller = new AbortController();
+    const parentSignal = scratch.abortSignal as AbortSignal | undefined;
+    const onParentAbort = (): void => controller.abort(parentSignal?.reason);
+    parentSignal?.addEventListener('abort', onParentAbort, { once: true });
+    if (parentSignal?.aborted) controller.abort(parentSignal.reason);
+    const extra = scratch as GatherScratch;
+    try {
+      const { runGather } = await import('../../io/ivr/runGather.js');
+      const result = await runGather(gatherIo(node.id, extra, transport, session), {
+        prompt: config.prompt,
+        input: config.input,
+        numDigits: config.numDigits,
+        minDigits: config.minDigits,
+        finishOnKey: config.finishOnKey,
+        validDigits: config.validDigits,
+        firstInputTimeoutMs: config.firstInputTimeoutMs,
+        interDigitTimeoutMs: config.interDigitTimeoutMs,
+        maxTries: config.maxTries,
+        noInputPrompt: config.noInputPrompt,
+        invalidPrompt: config.invalidPrompt,
+        choices: config.choices,
+        bargeIn: config.bargeIn,
+        language: config.language,
+        classifier: extra.ivrClassifier,
+        classifierTimeoutMs: config.classifierTimeoutMs,
+        logger: extra.ivrLogger,
+        signal: controller.signal,
+      });
+      const edges = (node as any).edges ?? {};
+      this.eventSink({ type: 'voice_session', nodeId: node.id, action: 'ended', exitReason: result.exit });
+      return {
+        success: true,
+        output: {
+          exitReason: result.exit,
+          tries: result.tries,
+          input: result.input,
+          ...(result.choiceId !== undefined ? { choiceId: result.choiceId } : {}),
+        },
+        routeTarget: typeof edges === 'object' ? edges[result.exit] : undefined,
+        scratchUpdate: { gather: result },
+      };
+    } catch (err) {
+      this.eventSink({ type: 'voice_session', nodeId: node.id, action: 'ended', exitReason: 'error' });
+      return { success: false, error: String(err) };
+    } finally {
+      parentSignal?.removeEventListener('abort', onParentAbort);
+    }
+  }
 
   /**
    * Races all configured exit conditions against each other and resolves with
@@ -507,17 +683,15 @@ export class VoiceNodeExecutor {
 
       // -- Keyword detection -----------------------------------------------
       // Only armed when exitOn is 'keyword' and at least one keyword is provided.
-      // The keyword check is case-insensitive and uses substring matching so that
-      // "goodbye" matches "okay goodbye then".
+      // A keyword matches on whole words, case-insensitively, through the IVR
+      // matcher: "goodbye" matches "okay goodbye then", and "no" does not match
+      // "know". The first keyword of the list that the words hold wins.
       if (config.exitOn === 'keyword' && config.exitKeywords?.length) {
+        const keywords = createIvrMatcher(Object.fromEntries(config.exitKeywords.map((kw) => [kw, { keywords: [kw] }])));
         const onFinal = (said: string): void => {
-          const text = said.toLowerCase();
-          for (const kw of config.exitKeywords!) {
-            if (text.includes(kw.toLowerCase())) {
-              settleWith({ reason: `keyword:${kw}` });
-              return;
-            }
-          }
+          void keywords.matchSpeech(said).then((match) => {
+            if (match) settleWith({ reason: `keyword:${match.choiceId}` });
+          });
         };
         if (events === 'session') {
           subscribe(session, 'user_input_transcribed', (evt: Partial<VoiceSessionEventMap['user_input_transcribed']> | undefined) => {
@@ -531,24 +705,37 @@ export class VoiceNodeExecutor {
       // -- Silence timeout (default 30 s) ----------------------------------
       // Only armed when exitOn is 'silence-timeout'. A watchdog timer is reset
       // on every speech activity event. If the timer fires without being reset,
-      // the user has been silent for too long and the session ends.
+      // the user has been silent for too long and the session ends. On a started
+      // session the silence counts while the agent listens: the timer starts
+      // when the agent's speech has ended (agent_state_changed to 'listening'),
+      // and is held while the agent thinks or speaks.
       if (config.exitOn === 'silence-timeout') {
+        const silenceMs = config.silenceTimeoutMs ?? SILENCE_TIMEOUT_MS;
         let silenceTimer: ReturnType<typeof setTimeout> | undefined;
+        // Relayed events carry no agent state: the timer runs from the node's start, as it always has.
+        const sessionState = (session as { state?: unknown }).state;
+        let agentListening = events !== 'session' || sessionState === undefined || sessionState === 'listening';
 
         /**
          * Reset the silence watchdog -- called on any speech activity. Once the race has settled it sets no timer: an
-         * emit under way still calls the listeners it began with, the ones the settle removed included.
+         * emit under way still calls the listeners it began with, the ones the settle removed included. While the agent
+         * thinks or speaks, it only clears the timer.
          */
         const resetTimer = (): void => {
           if (settled) return;
           clearTimeout(silenceTimer);
-          silenceTimer = setTimeout(() => settleWith({ reason: 'silence-timeout' }), SILENCE_TIMEOUT_MS);
+          silenceTimer = agentListening ? setTimeout(() => settleWith({ reason: 'silence-timeout' }), silenceMs) : undefined;
         };
         releases.push(() => clearTimeout(silenceTimer));
 
         // Reset as the user begins to speak and as a turn completes, to cover all
         // speech activity signals.
         if (events === 'session') {
+          subscribe(session, 'agent_state_changed', (evt: Partial<VoiceSessionEventMap['agent_state_changed']> | undefined) => {
+            if (!evt?.newState) return;
+            agentListening = evt.newState === 'listening';
+            resetTimer();
+          });
           subscribe(session, 'user_state_changed', (evt: Partial<VoiceSessionEventMap['user_state_changed']> | undefined) => {
             if (evt?.newState === 'speaking') resetTimer();
           });
@@ -559,7 +746,7 @@ export class VoiceNodeExecutor {
           subscribe(session, 'speech_start', resetTimer);
           subscribe(session, 'turn_complete', resetTimer);
         }
-        resetTimer(); // Start the initial timer immediately.
+        resetTimer(); // Start the initial timer at once while the agent listens.
       }
 
       // -- Abort signal (barge-in or parent cancellation) ------------------

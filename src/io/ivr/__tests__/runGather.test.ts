@@ -1,0 +1,199 @@
+/**
+ * One gather over a fake session (fake timers): the end conditions of the keys (`numDigits`, `finishOnKey`, the
+ * inter-digit time with and without `minDigits`), the first-input time that starts only once the prompt has played, a
+ * key that cuts the prompt and counts, a spoken answer matched to a choice, keys said as words for a gather without
+ * choices, the retry prompts and the `max-tries` exit, and a hangup or an abort that leaves no listener, timer or turn
+ * capture behind.
+ */
+import { EventEmitter } from 'node:events';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { runGather, type GatherIo, type GatherOptions } from '../runGather.js';
+
+/** A session as a gather reads it: prompts that play for `promptMs` unless cut, keys, turns, speech starts and a hangup. */
+function fakeSession(promptMs = 1000) {
+  const events = new EventEmitter();
+  const prompts: string[] = [];
+  let endPrompt: (() => void) | undefined;
+  let owner: ((turn: { transcript: string }) => void) | undefined;
+  const release = vi.fn(() => {
+    owner = undefined;
+  });
+  const io: GatherIo = {
+    playPrompt: vi.fn((text: string) => {
+      prompts.push(text);
+      return new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, promptMs);
+        endPrompt = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+      });
+    }),
+    interruptOutput: vi.fn(() => endPrompt?.()),
+    onKey(listener) {
+      events.on('key', listener);
+      return () => events.off('key', listener);
+    },
+    captureTurns: vi.fn((onTurn: (turn: { transcript: string }) => void) => {
+      owner = onTurn;
+      return { release };
+    }),
+    onSpeechStart(listener) {
+      events.on('speech', listener);
+      return () => events.off('speech', listener);
+    },
+    onHangup(listener) {
+      events.on('hangup', listener);
+      return () => events.off('hangup', listener);
+    },
+  };
+  return {
+    io,
+    prompts,
+    release,
+    press: (keys: string) => {
+      for (const key of keys) events.emit('key', key);
+    },
+    say: (transcript: string) => owner?.({ transcript }),
+    hangup: () => events.emit('hangup'),
+    listeners: () => events.eventNames().reduce((sum, name) => sum + events.listenerCount(name), 0),
+  };
+}
+
+const MENU: GatherOptions = {
+  prompt: 'For sales, press 1. For support, press 2.',
+  noInputPrompt: 'Sorry, I did not hear you.',
+  invalidPrompt: 'Sorry, that is not an option.',
+  choices: { sales: { digits: '1', keywords: ['sales'] }, support: { digits: '2', keywords: ['support', 'help'] } },
+};
+
+describe('runGather', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('ends on the fourth key with numDigits 4, and early on the finish key, leaving nothing behind', async () => {
+    const pin = fakeSession();
+    const four = runGather(pin.io, { prompt: 'Enter your PIN.', numDigits: 4 });
+    await vi.advanceTimersByTimeAsync(1000);
+    pin.press('4271');
+    await expect(four).resolves.toEqual({ exit: 'digits', input: 'dtmf', digits: '4271', tries: 1 });
+    expect(pin.release).toHaveBeenCalledOnce();
+    expect(pin.listeners()).toBe(0);
+    expect(vi.getTimerCount()).toBe(0);
+
+    const early = fakeSession();
+    const finished = runGather(early.io, { prompt: 'Enter your PIN.', numDigits: 4 });
+    await vi.advanceTimersByTimeAsync(1000);
+    early.press('12#');
+    await expect(finished).resolves.toEqual({ exit: 'digits', input: 'dtmf', digits: '12', tries: 1 });
+  });
+
+  it('takes the keys at the inter-digit time with minDigits met, and retries without', async () => {
+    const met = fakeSession();
+    const enough = runGather(met.io, { prompt: 'Enter the code.', minDigits: 2, interDigitTimeoutMs: 3000 });
+    await vi.advanceTimersByTimeAsync(1000);
+    met.press('12');
+    await vi.advanceTimersByTimeAsync(3000);
+    await expect(enough).resolves.toEqual({ exit: 'digits', input: 'dtmf', digits: '12', tries: 1 });
+
+    const short = fakeSession();
+    const retried = runGather(short.io, { prompt: 'Enter the code.', noInputPrompt: 'Enter the whole code.', minDigits: 3, interDigitTimeoutMs: 3000, maxTries: 2 });
+    await vi.advanceTimersByTimeAsync(1000);
+    short.press('12');
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(short.prompts).toEqual(['Enter the code.', 'Enter the whole code.']);
+    await vi.advanceTimersByTimeAsync(1000);
+    short.press('123');
+    await vi.advanceTimersByTimeAsync(3000);
+    await expect(retried).resolves.toEqual({ exit: 'digits', input: 'dtmf', digits: '123', tries: 2 });
+  });
+
+  it('starts the first-input time once the prompt has played, and exits max-tries after three tries without input', async () => {
+    const quiet = fakeSession(3000);
+    let settled = false;
+    const once = runGather(quiet.io, { prompt: 'Enter your PIN.', firstInputTimeoutMs: 5000, maxTries: 1 }).then((result) => {
+      settled = true;
+      return result;
+    });
+    // 3 s of prompt, then 5 s of first-input time.
+    await vi.advanceTimersByTimeAsync(7999);
+    expect(settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    await expect(once).resolves.toEqual({ exit: 'no-input', input: 'none', tries: 1 });
+
+    const silent = fakeSession();
+    const thrice = runGather(silent.io, MENU);
+    await vi.advanceTimersByTimeAsync(3 * 6000);
+    await expect(thrice).resolves.toEqual({ exit: 'max-tries', input: 'none', tries: 3 });
+    expect(silent.prompts).toEqual([MENU.prompt, MENU.noInputPrompt, MENU.noInputPrompt]);
+    expect(silent.release).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('cuts the prompt on a key that counts, routes keys and words to a choice, and retries an answer that matches nothing', async () => {
+    const keyed = fakeSession(5000);
+    const pressed = runGather(keyed.io, { ...MENU, numDigits: 1 });
+    await vi.advanceTimersByTimeAsync(500);
+    keyed.press('2');
+    await expect(pressed).resolves.toEqual({ exit: 'choice:support', input: 'dtmf', digits: '2', choiceId: 'support', matchedBy: 'digits', tries: 1 });
+    expect(keyed.io.interruptOutput).toHaveBeenCalledOnce();
+
+    const spoken = fakeSession();
+    const said = runGather(spoken.io, MENU);
+    await vi.advanceTimersByTimeAsync(1000);
+    spoken.say('I need help with my bill');
+    await expect(said).resolves.toEqual({ exit: 'choice:support', input: 'speech', transcript: 'I need help with my bill', choiceId: 'support', matchedBy: 'keywords', tries: 1 });
+
+    const wrong = fakeSession();
+    const nines = runGather(wrong.io, { ...MENU, numDigits: 1 });
+    for (let attempt = 0; attempt < 3; attempt++) {
+      await vi.advanceTimersByTimeAsync(1000);
+      wrong.press('9');
+    }
+    await expect(nines).resolves.toEqual({ exit: 'max-tries', input: 'none', tries: 3 });
+    expect(wrong.prompts).toEqual([MENU.prompt, MENU.invalidPrompt, MENU.invalidPrompt]);
+  });
+
+  it('takes keys said as words in a gather without choices, and drops a key a prompt it may not be cut by is playing', async () => {
+    const words = fakeSession();
+    const pin = runGather(words.io, { prompt: 'Say or enter your PIN.', numDigits: 4 });
+    await vi.advanceTimersByTimeAsync(1000);
+    words.say('four two seven one');
+    await expect(pin).resolves.toEqual({ exit: 'digits', input: 'speech', digits: '4271', transcript: 'four two seven one', tries: 1 });
+
+    const held = fakeSession(2000);
+    const uncut = runGather(held.io, { ...MENU, numDigits: 1, bargeIn: 'none' });
+    await vi.advanceTimersByTimeAsync(500);
+    held.press('1');
+    expect(held.io.interruptOutput).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1500);
+    held.press('2');
+    await expect(uncut).resolves.toMatchObject({ exit: 'choice:support', digits: '2' });
+  });
+
+  it('ends hangup on a hangup and interrupted on an abort, with no listener, timer or capture left', async () => {
+    const call = fakeSession();
+    const hungUp = runGather(call.io, MENU);
+    await vi.advanceTimersByTimeAsync(1500);
+    call.press('1');
+    call.hangup();
+    await expect(hungUp).resolves.toEqual({ exit: 'hangup', input: 'none', tries: 1 });
+    expect(call.listeners()).toBe(0);
+    expect(call.release).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(0);
+
+    const stopped = fakeSession();
+    const controller = new AbortController();
+    const aborted = runGather(stopped.io, { ...MENU, signal: controller.signal });
+    await vi.advanceTimersByTimeAsync(1500);
+    controller.abort();
+    await expect(aborted).resolves.toEqual({ exit: 'interrupted', input: 'none', tries: 1 });
+    expect(stopped.listeners()).toBe(0);
+    expect(vi.getTimerCount()).toBe(0);
+    await expect(runGather(fakeSession().io, { maxTries: 0 })).rejects.toThrow(RangeError);
+  });
+});

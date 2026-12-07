@@ -424,3 +424,63 @@ describe('VoiceNodeExecutor when the call ended before the node started', () => 
     expect(session.eventNames()).toEqual([]);
   });
 });
+
+// ---------------------------------------------------------------------------
+// Exit keywords on whole words, and the silence counted from the agent's last word
+// ---------------------------------------------------------------------------
+
+describe('VoiceNodeExecutor exit keywords and silence', () => {
+  it('matches an exit keyword on whole words: "no" is not in "know", and is in "No, thanks."', async () => {
+    const executor = new VoiceNodeExecutor(vi.fn());
+    const node = createVoiceNode({ exitOn: 'keyword', exitKeywords: ['no', 'cancel order'] }, { 'keyword:no': 'declined', 'keyword:cancel order': 'cancel' });
+    const { session, transport } = startedSession();
+    const state = { scratch: { voiceSession: session, voiceTransport: transport } } as any;
+
+    let settled = false;
+    const run = executor.execute(node, state).then((result) => {
+      settled = true;
+      return result;
+    });
+    session.emit('user_input_transcribed', { transcript: 'I know the way.', isFinal: true, createdAt: 1 });
+    // A phrase's words must be next to each other, in order.
+    session.emit('user_input_transcribed', { transcript: 'Please cancel my order.', isFinal: true, createdAt: 2 });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(settled).toBe(false);
+    session.emit('user_input_transcribed', { transcript: 'No, thanks.', isFinal: true, createdAt: 3 });
+    expect((await run).routeTarget).toBe('declined');
+  });
+
+  it('counts the silence from the end of the agent speaking, for silenceTimeoutMs', async () => {
+    vi.useFakeTimers();
+    try {
+      const executor = new VoiceNodeExecutor(vi.fn());
+      const node = createVoiceNode({ exitOn: 'silence-timeout', silenceTimeoutMs: 1_000 }, { 'silence-timeout': 'quiet' });
+      const { session, transport } = startedSession();
+      // The agent is still speaking its prompt as the node starts.
+      session.state = 'speaking';
+      const state = { scratch: { voiceSession: session, voiceTransport: transport } } as any;
+
+      let settled = false;
+      const run = executor.execute(node, state).then((result) => {
+        settled = true;
+        return result;
+      });
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(settled).toBe(false);
+
+      session.emit('agent_state_changed', { oldState: 'speaking', newState: 'listening', createdAt: 1 });
+      await vi.advanceTimersByTimeAsync(999);
+      expect(settled).toBe(false);
+      // The agent speaks again: the silence is held, and counts afresh once it listens.
+      session.emit('agent_state_changed', { oldState: 'listening', newState: 'speaking', createdAt: 2 });
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(settled).toBe(false);
+      session.emit('agent_state_changed', { oldState: 'speaking', newState: 'listening', createdAt: 3 });
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect((await run).routeTarget).toBe('quiet');
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
