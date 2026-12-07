@@ -113,13 +113,17 @@ export interface NodeExecutorDeps {
     /**
      * Run all listed guardrails against `content` and return a combined verdict.
      *
-     * @param content      - The payload to evaluate (typically `GraphState.scratch`).
+     * @param content      - The payload to evaluate: `GraphState.scratch` for a `guardrail` node.
      * @param guardrailIds - Ordered list of guardrail identifiers to run.
+     * @param state        - The graph state the node runs on, for an engine that
+     *                       judges more than `scratch` (the default engine judges
+     *                       the run's input, results and notes).
      * @returns Aggregated result with `passed` flag and per-guardrail `results`.
      */
     evaluate(
       content: unknown,
       guardrailIds: string[],
+      state?: Partial<GraphState>,
     ): Promise<{ passed: boolean; results: unknown[] }>;
   };
 
@@ -138,6 +142,22 @@ export interface NodeExecutorDeps {
    * @returns Async generator yielding LoopChunks and returning a LoopOutput.
    */
   providerCall?: (instructions: string, state: Partial<GraphState>) => AsyncGenerator<LoopChunk, LoopOutput, undefined>;
+
+  /**
+   * Runs a whole `gmi` node: the model call, its tool rounds and the node's result.
+   * Used when `loopController` and `providerCall` are not both set; the default
+   * node executor (`createDefaultNodeExecutor()`) sets it to a `generateText()` call.
+   * When neither is available, a `gmi` node succeeds with the output `'gmi-placeholder'`.
+   *
+   * @param config - The node's GMI executor config.
+   * @param state  - Current graph state.
+   * @param node   - The node itself, for its `llm` assignment and its id.
+   */
+  gmiExecutor?: (
+    config: { type: 'gmi'; instructions: string; maxInternalIterations?: number; parallelTools?: boolean; temperature?: number; maxTokens?: number },
+    state: Partial<GraphState>,
+    node?: GraphNode,
+  ) => Promise<NodeExecutionResult>;
 
   /**
    * Resolves a subgraph id to its compiled execution graph for recursive invocation.
@@ -172,6 +192,73 @@ export interface NodeExecutorDeps {
    * and exit-condition racing. When absent, voice nodes return `success: false`.
    */
   voiceExecutor?: VoiceNodeExecutor;
+}
+
+// ---------------------------------------------------------------------------
+// Tool activity a gmi node outputs when its model wrote no text
+// ---------------------------------------------------------------------------
+
+/** Longest tool result {@link toolActivityText} keeps, so one large result does not crowd out the rest. */
+const TOOL_RESULT_CAP = 4000;
+/** Longest tool error {@link toolActivityText} keeps. */
+const TOOL_ERROR_CAP = 1000;
+/** Longest text {@link toolActivityText} returns, so it cannot swell later prompts. */
+const TOOL_ACTIVITY_CAP = 16000;
+
+/** A tool's output as text: a string as it is, anything else as JSON, else `String()`. */
+export function toolOutputText(out: unknown): string {
+  if (typeof out === 'string') return out;
+  try {
+    // JSON.stringify returns undefined for top-level undefined or a function.
+    return JSON.stringify(out) ?? String(out ?? '');
+  } catch {
+    return String(out ?? '');
+  }
+}
+
+/**
+ * The output of a `gmi` node whose model called tools and wrote no text (it used up its
+ * tool rounds, or its provider leaves text out beside tool calls): a header naming the
+ * case, then each successful result and each error. A result is cut at 4,000 characters,
+ * an error at 1,000, and the text at 16,000, where it ends with `[fallback truncated]`.
+ * Tool names lose backticks and line breaks and are cut at 80 characters, because the
+ * text is read as conversation and rendered into mission reports.
+ */
+export function toolActivityText(
+  results: ReadonlyArray<{ name: string; content: string }>,
+  errors: ReadonlyArray<{ name: string; error: string }>,
+  iterationsExhausted: boolean,
+): string {
+  const safeToolName = (raw: string): string =>
+    String(raw).replace(/[`\r\n]+/g, ' ').replace(/\s{2,}/g, ' ').trim().slice(0, 80) || 'unnamed-tool';
+  const header = iterationsExhausted
+    ? '[max_iterations_reached before final summary; surfacing raw tool activity]'
+    : '[no text response from model; surfacing raw tool activity]';
+  const lines: string[] = [header, ''];
+  // A chunk is added whole or not at all, so no "Tool: X" header is left without its content.
+  let currentLength = lines.join('\n').length;
+  let truncated = false;
+  const pushChunk = (chunk: string[]): boolean => {
+    // The chunk's length counts the '\n' before each of its lines.
+    const chunkLength = chunk.reduce((sum, line) => sum + line.length + 1, 0);
+    if (currentLength + chunkLength > TOOL_ACTIVITY_CAP) {
+      truncated = true;
+      return false;
+    }
+    lines.push(...chunk);
+    currentLength += chunkLength;
+    return true;
+  };
+  for (const r of results) {
+    if (!pushChunk([`Tool: ${safeToolName(r.name)}`, 'Result:', r.content.slice(0, TOOL_RESULT_CAP), ''])) break;
+  }
+  if (!truncated) {
+    for (const e of errors) {
+      if (!pushChunk([`Tool: ${safeToolName(e.name)}`, `Error: ${e.error.slice(0, TOOL_ERROR_CAP)}`, ''])) break;
+    }
+  }
+  if (truncated) lines.push('[fallback truncated]');
+  return lines.join('\n').trimEnd();
 }
 
 // ---------------------------------------------------------------------------
@@ -289,7 +376,7 @@ export class NodeExecutor {
         return this.executeHuman(node.id, config);
 
       case 'gmi':
-        return this.executeGmi(config, state);
+        return this.executeGmi(config, state, node);
 
       case 'extension':
         return this.executeExtension(config, state);
@@ -391,14 +478,22 @@ export class NodeExecutor {
     state: Partial<GraphState>,
   ): Promise<NodeExecutionResult> {
     if (!this.deps.guardrailEngine) {
-      // Permissive fallback: no engine means no enforcement.
+      // Permissive fallback: no engine means no enforcement, said once per call in the log.
+      void import('../../core/logging/loggerFactory.js')
+        .then(({ createLogger }) =>
+          createLogger('NodeExecutor').warn('A guardrail node passed without a guardrail engine: its guards did not run.', {
+            event: 'graph.guardrail.not_enforced',
+            guardrailIds: config.guardrailIds,
+          }),
+        )
+        .catch(() => undefined);
       return {
         success: true,
         output: { passed: true, message: 'No guardrail engine configured' },
       };
     }
 
-    const result = await this.deps.guardrailEngine.evaluate(state.scratch, config.guardrailIds);
+    const result = await this.deps.guardrailEngine.evaluate(state.scratch, config.guardrailIds, state);
 
     if (!result.passed && config.onViolation === 'reroute' && config.rerouteTarget) {
       // Soft violation: redirect the graph to the recovery branch.
@@ -604,8 +699,19 @@ export class NodeExecutor {
   private async executeGmi(
     config: { type: 'gmi'; instructions: string; maxInternalIterations?: number; parallelTools?: boolean; temperature?: number; maxTokens?: number },
     state: Partial<GraphState>,
+    node?: GraphNode,
   ): Promise<NodeExecutionResult> {
     if (!this.deps.loopController || !this.deps.providerCall) {
+      if (this.deps.gmiExecutor) {
+        try {
+          return await this.deps.gmiExecutor(config, state, node);
+        } catch (err) {
+          return {
+            success: false,
+            error: `GMI execution failed: ${err instanceof Error ? err.message : String(err)}`,
+          };
+        }
+      }
       // Placeholder: allows the executor to be used before the LLM subsystem is ready.
       return { success: true, output: 'gmi-placeholder' };
     }
@@ -633,13 +739,6 @@ export class NodeExecutor {
         },
       };
 
-      // Bounds for the empty-output fallback. Per-item caps keep any single
-      // tool from dominating; the total cap keeps the synthesised string from
-      // blowing up downstream prompts.
-      const PER_RESULT_CAP = 4000;
-      const PER_ERROR_CAP = 1000;
-      const TOTAL_FALLBACK_CAP = 16000;
-
       let accumulatedText = '';
       // Capture tool activity so we can fall back to it if the LLM never emits
       // a final text response — e.g. max_iterations exhausted mid-research, or
@@ -663,21 +762,9 @@ export class NodeExecutor {
         } else if (event.type === 'loop_complete') {
           iterations = event.totalIterations;
         } else if (event.type === 'tool_result' && event.result?.success) {
-          const out = event.result.output;
-          const content: string = typeof out === 'string'
-            ? out
-            : (() => {
-                try {
-                  // JSON.stringify returns undefined for top-level undefined or
-                  // a function — coerce those to a fallback string.
-                  return JSON.stringify(out) ?? String(out ?? '');
-                } catch {
-                  return String(out ?? '');
-                }
-              })();
-          toolResults.push({ name: event.toolName, content: content.slice(0, PER_RESULT_CAP) });
+          toolResults.push({ name: event.toolName, content: toolOutputText(event.result.output).slice(0, TOOL_RESULT_CAP) });
         } else if (event.type === 'tool_error') {
-          toolErrors.push({ name: event.toolName, error: String(event.error).slice(0, PER_ERROR_CAP) });
+          toolErrors.push({ name: event.toolName, error: String(event.error).slice(0, TOOL_ERROR_CAP) });
         } else if (event.type === 'max_iterations_reached') {
           iterationsExhausted = true;
           iterations = event.iteration;
@@ -689,45 +776,7 @@ export class NodeExecutor {
       // of an empty string. Successful results take priority; if there are only
       // errors, surface those so the user can see what went wrong.
       if (!accumulatedText.trim() && (toolResults.length > 0 || toolErrors.length > 0)) {
-        // Tool names come from a registry but third-party extensions can in
-        // principle register names containing newlines, backticks, or other
-        // markdown-breaking characters. The fallback string is consumed both
-        // as plain conversation context and rendered into mission report
-        // markdown — sanitising defensively keeps a malformed tool name from
-        // breaking either path. Cap to 80 chars to bound pathological names.
-        const safeToolName = (raw: string): string =>
-          String(raw).replace(/[`\r\n]+/g, ' ').replace(/\s{2,}/g, ' ').trim().slice(0, 80) || 'unnamed-tool';
-        const header = iterationsExhausted
-          ? '[max_iterations_reached before final summary; surfacing raw tool activity]'
-          : '[no text response from model; surfacing raw tool activity]';
-        const lines: string[] = [header, ''];
-        // Track running length manually so each chunk insertion is O(chunk),
-        // and so partial chunks are never appended (a chunk is all-or-nothing
-        // to avoid orphaned "Tool: X" headers without their content).
-        let currentLength = lines.join('\n').length;
-        let truncated = false;
-        const pushChunk = (chunk: string[]): boolean => {
-          // chunkLength includes the leading '\n' separator before the chunk
-          // plus '\n' between each chunk line.
-          const chunkLength = chunk.reduce((sum, line) => sum + line.length + 1, 0);
-          if (currentLength + chunkLength > TOTAL_FALLBACK_CAP) {
-            truncated = true;
-            return false;
-          }
-          lines.push(...chunk);
-          currentLength += chunkLength;
-          return true;
-        };
-        for (const r of toolResults) {
-          if (!pushChunk([`Tool: ${safeToolName(r.name)}`, 'Result:', r.content, ''])) break;
-        }
-        if (!truncated) {
-          for (const e of toolErrors) {
-            if (!pushChunk([`Tool: ${safeToolName(e.name)}`, `Error: ${e.error}`, ''])) break;
-          }
-        }
-        if (truncated) lines.push('[fallback truncated]');
-        accumulatedText = lines.join('\n').trimEnd();
+        accumulatedText = toolActivityText(toolResults, toolErrors, iterationsExhausted);
       }
 
       return {

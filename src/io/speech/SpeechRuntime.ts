@@ -88,7 +88,9 @@ export class SpeechRuntime {
         const ttsOptions = {
           apiKey: openaiApiKey,
           // This provider uses the speech endpoint. Realtime synthesis is a separate provider.
-          model: env['OPENAI_TTS_DEFAULT_MODEL'] ?? 'tts-1',
+          // Every model the speech endpoint takes shuts down on 2027-01-06, so the runtime
+          // passes only the model the host names; the provider refuses a call with none.
+          model: env['OPENAI_TTS_DEFAULT_MODEL'] || undefined,
           voice: env['OPENAI_TTS_DEFAULT_VOICE'] ?? 'nova',
           fetchImpl,
         };

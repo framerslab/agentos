@@ -5,12 +5,20 @@
  * agent, four department agents headed by the colonists the commander
  * promotes, emergent tool forging, and HEXACO personality drift.
  *
- * Run from the agentos repository root after `pnpm run build`:
- *   OPENAI_API_KEY=... npx tsx examples/mars-genesis/mars-genesis-visionary.ts [turns]
- *   OPENAI_API_KEY=... SERPER_API_KEY=... npx tsx examples/mars-genesis/mars-genesis-visionary.ts 3 --live
+ * Run it from a clone, after `pnpm install`:
+ *   OPENAI_API_KEY=... pnpm example mars-genesis/mars-genesis-visionary [turns]
+ *   OPENAI_API_KEY=... SERPER_API_KEY=... pnpm example mars-genesis/mars-genesis-visionary 3 --live
+ * The scripts import `@framers/agentos`, which resolves to the package's build (dist/) through its
+ * exports map: `pnpm install` builds it, `pnpm example` builds it when it is missing, and
+ * `pnpm run build` rebuilds it after a change under src/.
+ * Needs: OPENAI_API_KEY (and SERPER_API_KEY with --live). Without it the script stops before its
+ * first call and prints the variable to set.
  */
 
+import { requireOneOf, requireProviderKey } from '../lib/provider-key.mjs';
 import { runSimulation } from './shared/orchestrator.js';
+
+requireProviderKey('openai');
 
 const VISIONARY = {
   name: 'Aria Chen',
@@ -30,6 +38,8 @@ const KEY_PERSONNEL = [
 
 const maxTurns = process.argv[2] ? parseInt(process.argv[2], 10) : undefined;
 const liveSearch = process.argv.includes('--live');
+// --live searches the web through Serper: without its key the run stops here, before any model call.
+if (liveSearch) requireOneOf(['SERPER_API_KEY'], 'for --live web search');
 
 runSimulation(VISIONARY, KEY_PERSONNEL, { maxTurns, liveSearch }).catch((err) => {
   console.error('Simulation failed:', err);

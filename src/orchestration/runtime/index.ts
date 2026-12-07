@@ -18,7 +18,17 @@ export type {
   LoopToolCallResult,
 } from './LoopController.js';
 export { NodeExecutor } from './NodeExecutor.js';
-export type { NodeExecutionResult } from './NodeExecutor.js';
+export type { NodeExecutionResult, NodeExecutorDeps } from './NodeExecutor.js';
+export {
+  createDefaultNodeExecutor,
+  defaultNodeExecutorDeps,
+  renderGraphPrompt,
+} from './DefaultNodeExecutor.js';
+export type {
+  DefaultNodeExecutorOptions,
+  GraphGuardrails,
+  GraphGuardrailResult,
+} from './DefaultNodeExecutor.js';
 export { GraphRuntime } from './GraphRuntime.js';
 export type {
   GraphRuntimeConfig,

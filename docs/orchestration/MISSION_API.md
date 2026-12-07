@@ -20,7 +20,7 @@ const research = mission('deep-research')
 const artifacts = await research.invoke({ topic: 'quantum computing' });
 ```
 
-`loopController`, `providerCall` and `toolOrchestrator` are your runtime's executors (see [Compilation](#compilation)); without them the graph runs placeholders.
+`loopController`, `providerCall` and `toolOrchestrator` are your runtime's executors (see [Compilation](#compilation)). Without them the mission runs on the default node executor: its reasoning nodes call `generateText()` on the provider whose key is set and its tool nodes run the tools passed to `compile()` in `tools`; a reasoning node succeeds with the output `'gmi-placeholder'` only when no provider is configured.
 
 ## Factory Function
 
@@ -119,10 +119,10 @@ const compiled = mission('...')
 
 `compile()` checks the required fields and returns a [`CompiledMission`](https://github.com/framerslab/agentos/blob/master/src/orchestration/builders/MissionBuilder.ts). Each `invoke()`, `stream()`, `resume()`, `explain()` and `toWorkflow()` call compiles the graph again from the builder's config.
 
-`deps` are the node executors' dependencies (`WorkflowRuntimeDeps`):
+`compile()` takes the tools, guards and model the default node executor runs the mission's nodes with (`tools`, `guardrails`, `provider`, `model`, `apiKey`, `baseUrl`), and `deps`, host executors that replace the default for their node type (`WorkflowRuntimeDeps`):
 
-- A reasoning node needs `loopController` and `providerCall`; `providerCall(instructions, state)` makes the model call. Without them the node succeeds with the output `'gmi-placeholder'`.
-- A tool node, and a tool call from a reasoning node, need `toolOrchestrator`; without it they fail.
+- A reasoning node calls `generateText()` on the provider whose key is set, or on `provider` and `model`, and may call the tools in `tools`, each call's arguments checked against the tool's `inputSchema` before the tool runs. A node the planner assigns a provider (its `llm`) calls that provider; `apiKey` and `baseUrl` go only to the provider they were passed with (`provider`, else the provider `model` resolves to), so a node assigned another provider uses that provider's own key. With no provider configured (no `provider` or `model`, no `setDefaultProvider()` default naming a provider and no provider key in the environment) it succeeds with the output `'gmi-placeholder'` and logs a warning; a `model` whose provider cannot be resolved fails the node. `deps.loopController` and `deps.providerCall(instructions, state)` together, or `deps.gmiExecutor`, replace that call; only one of the pair, without `deps.gmiExecutor`, keeps the `'gmi-placeholder'` output.
+- A tool node runs the tool of its name from `tools`, and fails when it is not there; `deps.toolOrchestrator` replaces that lookup.
 
 ## Execution
 

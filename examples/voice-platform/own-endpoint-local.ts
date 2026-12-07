@@ -1,3 +1,10 @@
+// Integration sample, not a script: this file exports run(options) for a host to call with its
+// own connector, lookup, endpoint and credentials, and has nothing to run on its own
+// (`pnpm example` names it as a sample and exits). docs/features/VOICE_PLATFORM.md describes the
+// host's part. Its imports are package subpaths (`@framers/agentos/io/voice-platform`, ...) that
+// resolve to the package's build (dist/) through the exports map, so a host in a clone of this
+// repository runs `pnpm install` (or `pnpm run build`) first.
+
 import {
   ReasoningProviderResolver,
   VoiceToolRegistry,

@@ -48,7 +48,12 @@ import { InMemoryCheckpointStore } from '../checkpoint/InMemoryCheckpointStore.j
 import { GraphCompiler } from '../compiler/GraphCompiler.js';
 import { GraphValidator } from '../compiler/Validator.js';
 import { GraphRuntime } from '../runtime/GraphRuntime.js';
-import { NodeExecutor, type NodeExecutorDeps } from '../runtime/NodeExecutor.js';
+import type { NodeExecutorDeps } from '../runtime/NodeExecutor.js';
+import {
+  createDefaultNodeExecutor,
+  pickDefaultNodeExecutorOptions,
+  type DefaultNodeExecutorOptions,
+} from '../runtime/DefaultNodeExecutor.js';
 import type { GraphEvent } from '../events/GraphEvent.js';
 
 /**
@@ -367,16 +372,19 @@ export class WorkflowBuilder {
     /** Custom checkpoint persistence backend; defaults to `InMemoryCheckpointStore`. */
     checkpointStore?: ICheckpointStore;
     /**
-     * Runtime-execution dependencies forwarded to the underlying
-     * `NodeExecutor`. Wire in `toolOrchestrator` for `tool` nodes,
-     * `loopController` + `providerCall` for `gmi` nodes,
-     * `extensionExecutor` for `extension` nodes, etc. Without these, the
-     * matching node types fail with `success: false`.
+     * Host executors forwarded to the underlying `NodeExecutor`; each one
+     * replaces the default executor's handling of its node type:
+     * `toolOrchestrator` for `tool` nodes, `guardrailEngine` for `guardrail`
+     * nodes, `loopController` + `providerCall` (or `gmiExecutor`) for `gmi`
+     * nodes, `extensionExecutor` for `extension` nodes, and so on. Without
+     * them, `gmi`, `tool` and `guardrail` nodes run on the default node
+     * executor (`createDefaultNodeExecutor()`) with the `tools`, `guardrails`
+     * and model options passed here.
      *
      * @see {@link WorkflowRuntimeDeps}
      */
     deps?: WorkflowRuntimeDeps;
-  }): CompiledWorkflow {
+  } & DefaultNodeExecutorOptions): CompiledWorkflow {
     if (!this.inputSchema) {
       throw new Error('workflow() requires .input() schema — input is required');
     }
@@ -537,7 +545,7 @@ export class WorkflowBuilder {
     }
 
     const store = options?.checkpointStore ?? new InMemoryCheckpointStore();
-    return new CompiledWorkflow(ir, store, options?.deps);
+    return new CompiledWorkflow(ir, store, options?.deps, pickDefaultNodeExecutorOptions(options));
   }
 
   // -------------------------------------------------------------------------
@@ -695,19 +703,21 @@ export class CompiledWorkflow {
   /**
    * @param ir              - The compiled execution graph (produced by `GraphCompiler`).
    * @param checkpointStore - Checkpoint persistence backend.
-   * @param deps            - Optional runtime executors forwarded to `NodeExecutor`.
-   *                          Defaults to an empty object (no executors), in which
-   *                          case `tool` / `gmi` / `extension` nodes degrade to
-   *                          `success: false`. See {@link WorkflowRuntimeDeps}.
+   * @param deps            - Optional host executors forwarded to `NodeExecutor`; each
+   *                          replaces the default executor for its node type.
+   *                          See {@link WorkflowRuntimeDeps}.
+   * @param defaults        - Tools, guards and the model the default node executor
+   *                          runs `tool`, `guardrail` and `gmi` nodes with.
    */
   constructor(
     private readonly ir: CompiledExecutionGraph,
     checkpointStore: ICheckpointStore,
     deps: WorkflowRuntimeDeps = {},
+    defaults: DefaultNodeExecutorOptions = {},
   ) {
     this.runtime = new GraphRuntime({
       checkpointStore,
-      nodeExecutor: new NodeExecutor(deps),
+      nodeExecutor: createDefaultNodeExecutor(defaults, deps),
     });
   }
 
