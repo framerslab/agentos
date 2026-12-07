@@ -317,10 +317,13 @@ async function callSession() {
   session.on('conversation_item_added', ({ item }: VoiceSessionEventMap['conversation_item_added']) => {
     if (item.role === 'user') userItems.push(item.text);
   });
+  let sampleSequence = 0;
+  /** 20 ms of the caller's audio on the transport. */
+  const audio = () => transport.emit('audio', { samples: new Float32Array(320), sampleRate: 16000, channels: 1, timestamp: ++sampleSequence * 20 });
   /** The detector completes a turn of `id`'s recognition turn, the call's current one when not given. */
   const turn = (transcript: string, id: AudioIdentity = identity) =>
     endpoint.emit('turn_complete', { ...id, transcript, confidence: 1, durationMs: 20, reason: 'manual' });
-  return { runtime, session, transport, stt, agent, profile, userItems, turn, identity: () => identity, ack: () => ack() };
+  return { runtime, session, transport, stt, agent, profile, endpoint, userItems, turn, audio, identity: () => identity, ack: () => ack() };
 }
 
 describe('turn capture under a call profile', () => {
@@ -389,6 +392,23 @@ describe('turn capture under a call profile', () => {
     await expect(prompt).resolves.toBeUndefined();
     expect(f.agent.sendText).not.toHaveBeenCalled();
     held.release();
+    expect(f.profile.onFailure).not.toHaveBeenCalled();
+    await f.runtime.stopSession();
+  });
+
+  it('keeps a prompt said with allowInterruptions: false playing through the caller\'s speech', async () => {
+    const f = await callSession();
+    const prompt = f.runtime.say('Please hold.', { allowInterruptions: false });
+    await vi.waitFor(() => expect(f.transport.waitForPlayback).toHaveBeenCalledOnce());
+    // Six 20 ms frames of speech reach the profile's 120 ms, which cut a reply.
+    for (let i = 0; i < 6; i++) {
+      f.audio();
+      await vi.waitFor(() => expect(f.endpoint.pushAudio).toHaveBeenCalledTimes(i + 1));
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(f.runtime.state).toBe('speaking');
+    f.ack();
+    await expect(prompt).resolves.toBeUndefined();
     expect(f.profile.onFailure).not.toHaveBeenCalled();
     await f.runtime.stopSession();
   });

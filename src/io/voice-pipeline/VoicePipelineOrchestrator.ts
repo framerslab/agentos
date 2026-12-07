@@ -2713,12 +2713,12 @@ export class VoicePipelineOrchestrator extends EventEmitter {
 
   /**
    * Speaks a standalone host prompt and waits for the pipeline to give up its floor. Under a call profile the call
-   * speaks it as a prompt of its own generation (`pushToTTS()`), and the user's speech can cut it whatever
-   * `allowInterruptions` says.
+   * speaks it as a prompt of its own generation, and `allowInterruptions: false` keeps the user's speech from cutting
+   * it there too.
    */
   async say(text: string, options?: { allowInterruptions?: boolean }): Promise<void> {
     if (this.call) {
-      if (text.trim()) await this.call.speak(text);
+      if (text.trim()) await this.call.speak(text, options);
       return;
     }
     const parts = this.replyParts;
@@ -2974,6 +2974,8 @@ class CallPipelineRuntime extends EventEmitter implements VoicePipelineSession {
   private replying = false;
   /** What the call is preparing or speaking: the agent's reply to a turn, or a host prompt (`speak()`). */
   private speaking?: 'reply' | 'say';
+  /** Set while a prompt spoken with `allowInterruptions: false` is prepared and spoken: the user's speech does not cut it. */
+  private floorHeld = false;
   /** The owner of the user turns while a gather captures them (`captureTurns()`); the agent takes them otherwise. */
   private turnOwner?: TurnOwner;
   /** The first failure the call ended on, for its `close` event. */
@@ -3281,7 +3283,7 @@ class CallPipelineRuntime extends EventEmitter implements VoicePipelineSession {
         if (event.speech ? this.speechMs >= this.profile.minSpeechMs : this.events.user === 'speaking') this.events.userTo(event.speech ? 'speaking' : 'listening');
         this.vadBusy = true;
         this.vadWork = this.profile.audioEndpointDetector.pushVadEvent(event).then(() => {
-          if (this.matches(event) && this.speechMs >= this.profile.minSpeechMs && ['processing', 'speaking'].includes(this.current)) {
+          if (this.matches(event) && this.speechMs >= this.profile.minSpeechMs && ['processing', 'speaking'].includes(this.current) && !this.floorHeld) {
             void this.interrupt('speech').catch(() => this.fail('provider_failure'));
           }
         }).catch(() => this.fail('provider_failure', 'endpoint')).finally(() => { this.vadBusy = false; });
@@ -3660,11 +3662,25 @@ class CallPipelineRuntime extends EventEmitter implements VoicePipelineSession {
    * Speaks graph output as a reply of its own generation. It waits out a generation change under way, as the one a
    * captured turn starts; the call must then be listening.
    */
-  async speak(text: string | AsyncIterable<string>): Promise<void> {
+  async speak(text: string | AsyncIterable<string>, options?: { allowInterruptions?: boolean }): Promise<void> {
     // A prompt waits out a generation change under way, as one that follows a turn a capture took.
     while (this.changing && !this.stopping && this.current !== 'closed') await this.whenChanged();
     if (this.stopping || this.current !== 'listening' || this.detached || this.changing) throw new Error('session not ready');
     this.speaking = 'say';
+    if (options?.allowInterruptions === false) {
+      this.floorHeld = true;
+      try {
+        await this.speakPrompt(text);
+      } finally {
+        this.floorHeld = false;
+      }
+      return;
+    }
+    await this.speakPrompt(text);
+  }
+
+  /** Speaks a prompt as a reply of its own generation (`speak()`), once the call listens. */
+  private async speakPrompt(text: string | AsyncIterable<string>): Promise<void> {
     this.stateTo('processing');
     // A listener of the agent's move to thinking may have closed the call: a closed call speaks no prompt.
     if ((this.current as PipelineState) !== 'processing') return;

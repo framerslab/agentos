@@ -29,8 +29,10 @@ export interface GatherIo {
    * the gather takes keys alone.
    */
   captureTurns?(onTurn: (turn: { transcript: string }) => void): { release(): void };
-  /** Listens for the caller starting to speak, so an answer still being said is not ended by the first-input time. */
+  /** Listens for the caller starting to speak: an answer still being said is not ended by the first-input time. */
   onSpeechStart?(listener: () => void): () => void;
+  /** Listens for the caller stopping speaking: the first-input time then runs again, for the answer's turn to come. */
+  onSpeechEnd?(listener: () => void): () => void;
   /** Listens for the end of the call; returns the removal. */
   onHangup(listener: () => void): () => void;
   /** Whether the call has ended already. */
@@ -169,6 +171,7 @@ export async function runGather(io: GatherIo, options: GatherOptions = {}): Prom
   let onKey: ((digit: string) => void) | undefined;
   let onTurn: ((transcript: string) => void) | undefined;
   let onSpeech: (() => void) | undefined;
+  let onSpeechEnd: (() => void) | undefined;
   let onEnd: (() => void) | undefined;
   let ended = io.ended?.() ?? false;
   const releases: Array<() => void> = [];
@@ -179,6 +182,7 @@ export async function runGather(io: GatherIo, options: GatherOptions = {}): Prom
     releases.push(io.onKey((digit) => onKey?.(digit)));
     releases.push(io.onHangup(() => { ended = true; endNow(); }));
     if (io.onSpeechStart) releases.push(io.onSpeechStart(() => onSpeech?.()));
+    if (io.onSpeechEnd) releases.push(io.onSpeechEnd(() => onSpeechEnd?.()));
     signal?.addEventListener('abort', endNow);
     releases.push(() => signal?.removeEventListener('abort', endNow));
     // Held across the tries: no answer, a key-only gather's speech included, reaches the agent.
@@ -191,6 +195,8 @@ export async function runGather(io: GatherIo, options: GatherOptions = {}): Prom
         let playing = false;
         // A spoken answer is being matched: the first-input time no longer runs.
         let answering = false;
+        // The caller is speaking: the first-input time waits for the speech to end.
+        let speaking = false;
         let timer: ReturnType<typeof setTimeout> | undefined;
         const matching = new AbortController();
         const keys = takesKeys ? createDigitGather(digitOptions) : undefined;
@@ -206,7 +212,7 @@ export async function runGather(io: GatherIo, options: GatherOptions = {}): Prom
           // A try that ends while its prompt still plays cuts it, a hangup's aside: the call is gone.
           if (playing && outcome.kind !== 'hangup') cut();
           clearTimeout(timer);
-          onKey = onTurn = onSpeech = onEnd = undefined;
+          onKey = onTurn = onSpeech = onSpeechEnd = onEnd = undefined;
           keys?.cancel();
           matching.abort();
           resolve(outcome);
@@ -214,7 +220,7 @@ export async function runGather(io: GatherIo, options: GatherOptions = {}): Prom
         const armFirstInput = (): void => {
           clearTimeout(timer);
           timer = setTimeout(() => {
-            if (!keys?.started && !answering) finish({ kind: 'no-input' });
+            if (!keys?.started && !answering && !speaking) finish({ kind: 'no-input' });
           }, firstInputTimeoutMs);
         };
         onEnd = () => finish({ kind: signal?.aborted ? 'interrupted' : 'hangup' });
@@ -249,8 +255,14 @@ export async function runGather(io: GatherIo, options: GatherOptions = {}): Prom
 
         if (takesSpeech) {
           onSpeech = () => {
-            // An answer under way gets the first-input time again, from its start.
-            if (!playing && !keys?.started && !answering && timer !== undefined) armFirstInput();
+            // An answer under way holds the first-input time until the caller stops speaking.
+            speaking = true;
+            clearTimeout(timer);
+          };
+          onSpeechEnd = () => {
+            speaking = false;
+            // The first-input time runs again from the end of the speech, for its turn to come.
+            if (!done && !playing && !keys?.started && !answering) armFirstInput();
           };
           onTurn = (transcript) => {
             if (!transcript.trim() || keys?.started || answering) return;
@@ -318,7 +330,7 @@ export async function runGather(io: GatherIo, options: GatherOptions = {}): Prom
     }
     return { exit: maxTries === 1 ? last : 'max-tries', input: 'none', tries };
   } finally {
-    onKey = onTurn = onSpeech = onEnd = undefined;
+    onKey = onTurn = onSpeech = onSpeechEnd = onEnd = undefined;
     for (const release of releases.splice(0).reverse()) {
       try {
         release();
