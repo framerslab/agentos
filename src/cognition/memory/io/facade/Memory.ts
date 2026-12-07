@@ -563,6 +563,9 @@ export class Memory {
    */
   private _vectorIndexWork: Promise<unknown> = Promise.resolve();
 
+  /** How many steps of the vector index's work are asked for and not yet settled. */
+  private _vectorStepsQueued = 0;
+
   /**
    * What deletes for good left to do in the store's files ({@link finishErasure}): the vector index is owed a rewrite
    * from a delete until a rewrite succeeds, and from an open whose check of the index failed; the write-ahead log is
@@ -1520,8 +1523,8 @@ export class Memory {
    *
    * A delete only marks a trace's vector in the vector index, which keeps the numbers in its files until it is
    * written again: {@link rebuildVectorIndex} writes it from the traces that are left. Called by work that holds a
-   * PostgreSQL store's write barrier, the marks are made once that holder's transaction has ended, and the rewrite is
-   * owed from the call on.
+   * PostgreSQL store's write barrier while a step of the index is queued, the marks are made once that holder's
+   * transaction has ended, and the rewrite is owed from the call on.
    *
    * @returns How many trace rows it deleted, so a call made again counts none.
    * @throws When the knowledge graph cannot delete the copies: no row is deleted, so a later call deletes them.
@@ -1556,17 +1559,23 @@ export class Memory {
           // After a rewrite already running: that rewrite may have written these vectors, so the next one is owed.
           if (deleted > 0) this._erasureOwed.vectorIndex = true;
         });
-      // Inside a holder of a PostgreSQL store's write barrier the removal runs once the holder's transaction has ended:
-      // the index's steps run one after another, and a rewrite queued before this one reads on the store's pool, so a
-      // holder that waited for the removal while keeping its connection would wait for a rewrite that waits for that
-      // connection. The rewrite is owed from now on, so a rewrite that runs meanwhile does not clear the debt.
-      if (deleted > 0 && heldBarrier(this._brain.adapter) !== undefined) this._erasureOwed.vectorIndex = true;
-      const deferred = onBarrierEnd(this._brain.adapter, () => {
-        remove().catch((error: unknown) => {
-          memoryLog.warn('memory.vector_index_unfinished', errorFields(error));
+      // Inside a holder of a PostgreSQL store's write barrier, with a step of the index queued before it, the removal
+      // runs once the holder's transaction has ended: the index's steps run one after another, and a rewrite queued
+      // before this one reads on the store's pool, so a holder that waited for the removal while keeping its connection
+      // would wait for a rewrite that waits for that connection. The rewrite is owed from now on, so a rewrite that
+      // runs meanwhile does not clear the debt. With no step queued, the removal runs first and is waited for.
+      const inHolder = heldBarrier(this._brain.adapter) !== undefined;
+      if (inHolder && !this.vectorIndexIdle()) {
+        if (deleted > 0) this._erasureOwed.vectorIndex = true;
+        const deferred = onBarrierEnd(this._brain.adapter, () => {
+          remove().catch((error: unknown) => {
+            memoryLog.warn('memory.vector_index_unfinished', errorFields(error));
+          });
         });
-      });
-      if (!deferred) await remove();
+        if (!deferred) await remove();
+      } else {
+        await remove();
+      }
     }
     // Postgres keeps the index in each row's own column, which went with the row. On SQLite the index keeps the words
     // of a deleted row until it is rebuilt: a rebuild that fails stays owed, for finishFullTextIndex().
@@ -2054,9 +2063,29 @@ export class Memory {
    * rejects its own caller and does not stop the steps after it.
    */
   private _onVectorIndex<T>(work: () => Promise<T>): Promise<T> {
+    this._vectorStepsQueued += 1;
     const step = this._vectorIndexWork.then(work);
-    this._vectorIndexWork = step.catch(() => undefined);
+    const settled = step.then(
+      () => undefined,
+      () => undefined,
+    );
+    this._vectorIndexWork = settled;
+    void settled.then(() => {
+      this._vectorStepsQueued -= 1;
+    });
     return step;
+  }
+
+  /**
+   * Whether the vector index has no step asked for and not yet settled, so a step asked for now runs before any other:
+   * work that holds a PostgreSQL store's write barrier on a connection can then wait for its own step, which reads in
+   * that work's transaction, and never for a step queued before it that waits for a connection of the pool. It may
+   * answer false for a moment after the last step has settled, never true while one is pending.
+   *
+   * @internal
+   */
+  vectorIndexIdle(): boolean {
+    return this._vectorStepsQueued === 0;
   }
 
   /**
