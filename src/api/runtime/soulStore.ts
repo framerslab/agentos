@@ -115,6 +115,36 @@ export function registerSessionEvictor(session: AgentSession, evict: SessionEvic
 }
 
 /**
+ * What a souled agent's check of one open session answers before a turn: `'drop'` when the session's person or session
+ * is forgotten and the session still holds what it held before the deletion (the turn then starts from an empty
+ * session), `'keep'` otherwise.
+ */
+export type SessionTurnCheck = () => Promise<'drop' | 'keep'>;
+
+/** The turn check of each open session of a souled agent, held for as long as the session object is. */
+const sessionTurnChecks = new WeakMap<AgentSession, SessionTurnCheck>();
+
+/**
+ * Registers the check a souled agent runs on one of its open sessions before each turn, by the session object
+ * `agent.session()` hands out. The session's runtime asks it once the turn holds the session and before the turn reads
+ * anything the session holds.
+ *
+ * @internal
+ */
+export function registerSessionTurnCheck(session: AgentSession, check: SessionTurnCheck): void {
+  sessionTurnChecks.set(session, check);
+}
+
+/**
+ * The turn check registered for a session ({@link registerSessionTurnCheck}), if any.
+ *
+ * @internal
+ */
+export function sessionTurnCheckOf(session: AgentSession): SessionTurnCheck | undefined {
+  return sessionTurnChecks.get(session);
+}
+
+/**
  * Drops named traces from what one open session holds of them between its turns: the working-memory slots of its
  * GMI's cognitive memory. It does not wait for a turn the session is running: a slot holds a trace's id and no words,
  * and the trace's row and cached copy are gone by then, so a turn recalls it no more. A turn that ranked one of them

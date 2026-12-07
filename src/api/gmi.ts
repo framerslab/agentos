@@ -123,7 +123,13 @@ import type {
 } from '../cognition/learning/types.js';
 import type { ICognitiveMemoryManager } from '../cognition/memory/CognitiveMemoryManager.js';
 import { sharedForgottenLedgerOf } from '../cognition/memory/suppression/learnerTombstones.js';
-import { registerSessionEvictor, registerSessionTraceDropper, sharedSoulStoreOf, type SessionEviction } from './runtime/soulStore.js';
+import {
+  registerSessionEvictor,
+  registerSessionTraceDropper,
+  sessionTurnCheckOf,
+  sharedSoulStoreOf,
+  type SessionEviction,
+} from './runtime/soulStore.js';
 import { memoryLog } from '../cognition/memory/log.js';
 import { errorFields } from '../core/logging/events.js';
 import { settlesWithin } from '../cognition/substrate/shutdownBound.js';
@@ -1642,6 +1648,20 @@ export function gmi(opts: GmiOptions): GmiHandle {
         return { ...ownBuilt, memoryScope };
       };
 
+      /**
+       * A souled agent's check of the session's person, run by the turn once it holds the session's lock and before it
+       * reads the session's messages (`registerSessionTurnCheck`). On `'drop'` (the person was forgotten in another
+       * process, and this session still holds what it held before), the session's messages go at once, and the GMI the
+       * turn takes forgets the person before the turn starts (`forgetOwed`), as after a deletion's own pass. A
+       * forgetting that fails ends the turn, and the next turn tries again.
+       */
+      const beforeTurn = async (): Promise<void> => {
+        const check = sessionTurnCheckOf(session);
+        if (!check || (await check()) !== 'drop') return;
+        if (history && history.messages().length > 0) history.reseed([]);
+        forgetOwed = true;
+      };
+
       /** Brings the session GMI's own history in line with the store once the running turn ends, so a cleared fact never reaches its sentiment tracker or metaprompts. */
       const syncGmiHistory = (): void => {
         void lock
@@ -1694,6 +1714,7 @@ export function gmi(opts: GmiOptions): GmiHandle {
           // Who the turn's memory hooks are told it serves.
           memoryHook,
           gmiFor: gmiFor(closing !== undefined),
+          beforeTurn,
           onUsage: (u) => {
             accumulateUsage(tally, u);
             accumulateUsage(agentTally, u);

@@ -67,6 +67,33 @@ export interface MemoryTurn {
   context: MemoryHookContext;
 }
 
+/**
+ * The key of a memory provider's turn check (a souled agent's): called with the turn's hook context once a turn, before
+ * its first model call. `'drop'` when the turn's person or session was forgotten and the session still holds what it
+ * held before: the turn's model calls then carry none of the session's earlier turns. `'keep'` otherwise. It never
+ * rejects.
+ *
+ * @internal
+ */
+export const MEMORY_TURN_CHECK = Symbol.for('agentos.memory.turnCheck');
+
+/** A memory provider with a turn check ({@link MEMORY_TURN_CHECK}). @internal */
+export type TurnCheckedMemoryProvider = AgentMemoryProvider & {
+  [MEMORY_TURN_CHECK]?: (context: MemoryHookContext) => Promise<'drop' | 'keep'>;
+};
+
+/** Whether the turn's model calls drop the session's earlier turns, as the provider's turn check answers. */
+async function dropsHistory(provider: TurnCheckedMemoryProvider, turn: MemoryTurn): Promise<boolean> {
+  const check = provider[MEMORY_TURN_CHECK];
+  if (typeof check !== 'function') return false;
+  try {
+    return (await check(turn.context)) === 'drop';
+  } catch {
+    // A check never rejects; one that does leaves the session as it is.
+    return false;
+  }
+}
+
 /** The text of the turn a request sends: its `prompt`, else its last user message. */
 export function sentTurnText(ctx: GenerationHookContext): string | undefined {
   if (typeof ctx.prompt === 'string') return ctx.prompt;
@@ -183,13 +210,16 @@ export function recallBlockOf(result: Recalled, hookOptions?: MemoryProviderReca
  *   token budget. Defaults to {@link MEMORY_TIMEOUT_MS} and
  *   {@link DEFAULT_MEMORY_TOKEN_BUDGET} when omitted.
  * @returns A new options object whose onBeforeGeneration recalls once for the
- *   call and inserts the recall on every model call. An existing
+ *   call and inserts the recall on every model call. A provider with a turn
+ *   check ({@link MEMORY_TURN_CHECK}) is asked once, before the first model
+ *   call: on `'drop'` no model call of the turn carries the session's earlier
+ *   turns. An existing
  *   onBeforeGeneration is chained AFTER the memory wiring so the caller's hook
  *   sees the memory-augmented context. onAfterGeneration stays the caller's.
  */
 export function applyMemoryProvider(
   baseOpts: Partial<GenerateTextOptions>,
-  provider: AgentMemoryProvider | undefined,
+  provider: TurnCheckedMemoryProvider | undefined,
   turn: MemoryTurn,
   hookOptions?: MemoryProviderRecallOptions,
 ): Partial<GenerateTextOptions> {
@@ -199,6 +229,8 @@ export function applyMemoryProvider(
   const guarded = baseOpts.guards !== undefined;
   // One recall for the call: its tool steps, its validation attempts and its fallback legs send the same block.
   let recalled: Promise<Recalled> | undefined;
+  // One turn check for the call, asked before its first model call.
+  let dropped: Promise<boolean> | undefined;
   /** The rendered block, once there is one. */
   let block: string | undefined;
   /** How far the turn's own user message sits from the end of the leading system messages, read at the first call. */
@@ -207,15 +239,15 @@ export function applyMemoryProvider(
   const wrappedOnBefore: NonNullable<GenerateTextOptions['onBeforeGeneration']> = async (
     ctx: GenerationHookContext,
   ): Promise<GenerationHookContext | void> => {
+    dropped ??= dropsHistory(provider, turn);
+    const drop = await dropped;
     recalled ??= recallForTurn(provider, guarded ? { ...turn, userText: sentTurnText(ctx) ?? turn.userText } : turn, hookOptions);
     const result = await recalled;
     // Fitted once for the call: the same block goes into every model call of it.
     block ??= recallBlockOf(result, hookOptions).block ?? '';
     let nextCtx: GenerationHookContext = ctx;
-    if (block) {
-      // Recalled text is data in a user-role message right before the turn's own user message, never a system
-      // message: the system prefix and the earlier turns stay as they were, so a cached prefix is still read. The
-      // turn's message is the last user message of the call's first request; its distance from the leading system
+    if (block || drop) {
+      // The turn's message is the last user message of the call's first request; its distance from the leading system
       // messages is kept, since a later attempt or a fallback leg can carry one system message more or fewer.
       let lead = 0;
       while (lead < ctx.messages.length && ctx.messages[lead].role === 'system') lead += 1;
@@ -229,8 +261,21 @@ export function applyMemoryProvider(
         }
         turnOffset = last - lead;
       }
-      const at = Math.min(lead + turnOffset, ctx.messages.length);
-      nextCtx = { ...ctx, messages: [...ctx.messages.slice(0, at), { role: 'user' as const, content: block }, ...ctx.messages.slice(at)] };
+      let messages = ctx.messages;
+      let offset = turnOffset;
+      if (drop) {
+        // The session's earlier turns stand between the system messages and the turn's own message: none of them is
+        // sent, in any model call of the turn.
+        messages = [...messages.slice(0, lead), ...messages.slice(Math.min(lead + turnOffset, messages.length))];
+        offset = 0;
+      }
+      if (block) {
+        // Recalled text is data in a user-role message right before the turn's own user message, never a system
+        // message: the system prefix and the earlier turns stay as they were, so a cached prefix is still read.
+        const at = Math.min(lead + offset, messages.length);
+        messages = [...messages.slice(0, at), { role: 'user' as const, content: block }, ...messages.slice(at)];
+      }
+      nextCtx = { ...ctx, messages };
     }
     if (userOnBefore) {
       const userResult = await userOnBefore(nextCtx);

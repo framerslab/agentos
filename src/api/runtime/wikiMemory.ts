@@ -21,7 +21,7 @@ import type {
 } from '../../cognition/memory/io/forgetUserMemory.js';
 import type { ForgetReport } from '../../cognition/learning/types.js';
 import { shareForgottenLedger } from '../../cognition/memory/suppression/learnerTombstones.js';
-import { createSoulMind, shareSoulStore, type LegacyGmiMemory } from './soulStore.js';
+import { createSoulMind, registerSessionTurnCheck, shareSoulStore, type LegacyGmiMemory } from './soulStore.js';
 import { SOUL_TURN_NOTHING, type SoulFiling, type SoulTurnAnswer, type SoulTurnMemory } from '../../cognition/substrate/soulTurnMemory.js';
 import { guardedWrite, insideGuardedWrite } from '../../cognition/memory/suppression/guardedWrite.js';
 import { retentionDaysOf, sweepRetention, type RetentionPeriod } from '../../cognition/memory/io/retentionSweep.js';
@@ -38,7 +38,7 @@ import { estimateTokens } from '../../core/utils/text-utils.js';
 import { errorFields } from '../../core/logging/events.js';
 import { formatMemoryAge } from '../../cognition/memory/core/prompt/MemoryFormatters.js';
 import { parseTraceMetadata } from '../../cognition/memory/retrieval/store/tracePersistence.js';
-import { DEFAULT_MEMORY_TOKEN_BUDGET, MEMORY_TIMEOUT_MS } from './memoryProviderHooks.js';
+import { DEFAULT_MEMORY_TOKEN_BUDGET, MEMORY_TIMEOUT_MS, MEMORY_TURN_CHECK, type TurnCheckedMemoryProvider } from './memoryProviderHooks.js';
 import { messageOf, reportMindWriteFailure, reportObserveFailure } from './memoryObserveFailures.js';
 import { ensureScopeRow } from '../../cognition/memory/retrieval/store/conversationScopes.js';
 import type { ICognitiveMemoryManager } from '../../cognition/memory/CognitiveMemoryManager.js';
@@ -1082,6 +1082,19 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
     }
   };
   /**
+   * The open sessions whose turn found the ledger unable to answer for their person or session (a tombstone key this
+   * process was not given, or a read that failed), by the subject's key and the session's id: no memory write of that
+   * session is made until a later turn's check finds the subject clear. Nothing the session holds is cleared for it.
+   */
+  const heldSessionTurns = new Set<string>();
+  /** The mark of one open session in {@link heldSessionTurns} and in the emptied sessions: the subject's key and the session's id. */
+  const sessionMark = (key: string, sessionId: string): string => `${key}\u0000${sessionId}`;
+  /**
+   * The check of an open session before its turn, set once the agent's sessions are tracked: `'drop'` when the session's
+   * history is to go before the turn. Until then, every turn keeps its session.
+   */
+  let checkSessionTurn: (key: string, sessionId: string) => Promise<'drop' | 'keep'> = async () => 'keep';
+  /**
    * Files one side of a turn under its subject's key, when the account's policy keeps memory and the screen hook
    * lets the text through, and answers what became of it. A reply is not filed either when a correction or a single
    * deletion has changed its subject's memory since its turn's decision was opened (`corrected`). Each write that is
@@ -1107,8 +1120,12 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
     reportFailure: (error: unknown) => void = (error) => reportObserveFailure(provider, error),
   ): Promise<MemoryWriteEntry> => {
     try {
-      // A forgotten subject's text goes nowhere: not to the host's hooks, not to the store.
-      if (await suppressed(subject)) {
+      // A forgotten subject's text goes nowhere: not to the host's hooks, not to the store. A session whose turn found
+      // the ledger unable to answer for its subject files nothing until a later turn finds the subject clear.
+      if (
+        (context.call === 'session' && heldSessionTurns.has(sessionMark(scopeId, context.sessionId))) ||
+        (await suppressed(subject))
+      ) {
         memoryLog.warn('memory.write_refused', { reason: 'forgotten' });
         return { role, outcome: 'skipped', reason: 'forgotten' };
       }
@@ -1475,6 +1492,22 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
       return result;
     },
   };
+  // On the default runtime a session turn's model calls ask the session's check first: a session of a person another
+  // process forgot is emptied before any of its earlier turns is sent. The GMI runtime asks it through the session.
+  if (runtime !== 'gmi') {
+    (provider as TurnCheckedMemoryProvider)[MEMORY_TURN_CHECK] = async (context) => {
+      if (context.call !== 'session') return 'keep';
+      const subject = turnSubjectOf(context);
+      if (!subject) return 'keep';
+      let key: string;
+      try {
+        key = conversationScopeKey(agentId, subject);
+      } catch {
+        return 'keep';
+      }
+      return checkSessionTurn(key, context.sessionId);
+    };
+  }
 
   // The compile's model calls: the agent's route and fallback settings, its completion cap (the budget's check
   // estimates a call without one at 4,096 output tokens), its budget (checked before each call and charged after it; a
@@ -1924,9 +1957,44 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
      * subject counts as not emptied.
      */
     const emptiedSessions = new Set<string>();
-    const emptiedMark = (key: string, session: AgentSession): string => `${key}\u0000${session.id}`;
+    const emptiedMark = (key: string, session: AgentSession): string => sessionMark(key, session.id);
     /** The sessions this handle gave out and has not closed, by the key of the subject each one's memory is kept under. */
     const sessionsBySubject = new Map<string, Set<AgentSession>>();
+    /**
+     * The check of one open session before its turn, which reads the ledger for the session's person or session:
+     *
+     * - forgotten, in another process or this one, and the session still holds what it held before the deletion: the
+     *   session's history goes before the turn (`'drop'`), and from then on the session counts as one a deletion
+     *   emptied, so its later turns keep their history. On the default runtime the session is cleared here; on the GMI
+     *   runtime the session empties its messages and its GMI's hold of the person ({@link registerSessionTurnCheck}).
+     * - unknown (a tombstone key this process was not given, or a ledger read that failed): nothing is cleared, and no
+     *   memory write of the session is made until a later turn's check finds the subject clear. The ledger is read
+     *   again at the next turn. A process that lacks a key cannot tell whom its tombstones cover, so clearing on that
+     *   answer would clear every person's sessions.
+     * - clear: the session's turn runs as it is, and a hold an earlier turn set is let go.
+     */
+    checkSessionTurn = async (key: string, sessionId: string): Promise<'drop' | 'keep'> => {
+      const owner = parseConversationScopeKey(key)?.subject;
+      if (!owner || owner.kind === 'operator' || typeof owner.id !== 'string') return 'keep';
+      const mark = sessionMark(key, sessionId);
+      let state: 'forgotten' | 'unknown' | 'clear';
+      try {
+        state = await forgotten.suppressionOf({ kind: owner.kind, id: owner.id });
+      } catch {
+        state = 'unknown';
+      }
+      if (state === 'unknown') {
+        heldSessionTurns.add(mark);
+        return 'keep';
+      }
+      heldSessionTurns.delete(mark);
+      if (state === 'clear' || emptiedSessions.has(mark)) return 'keep';
+      emptiedSessions.add(mark);
+      if (runtime !== 'gmi') {
+        for (const session of sessionsBySubject.get(key) ?? []) if (session.id === sessionId) session.clear();
+      }
+      return 'drop';
+    };
     /**
      * The key a session's memory is kept under: its user's when it named one, else the session's own; undefined for an
      * id no key can be built from, whose turns file nothing.
@@ -1980,6 +2048,11 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
       // A runtime that hands the same session object back is wrapped once.
       if (!trackedSessions.has(session)) {
         trackedSessions.add(session);
+        // On the GMI runtime the session asks its check once a turn holds it, before the turn reads what it holds.
+        if (runtime === 'gmi' && subjectKey !== undefined) {
+          const key = subjectKey;
+          registerSessionTurnCheck(session, () => checkSessionTurn(key, session.id));
+        }
         const send = session.send.bind(session) as (...args: unknown[]) => Promise<unknown>;
         session.send = ((...args: unknown[]) => {
           noteCallRoute(args[1]);

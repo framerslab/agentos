@@ -393,6 +393,51 @@ describe.each(RUNTIMES)('with %s', (_name, runtime) => {
       expect(await kept.applyTombstones!()).toEqual([]);
     });
 
+    for (const how of ['send', 'stream'] as const) {
+      it(`empties a handle's open session of a person another handle forgot before that session's next model call (${how}), with no applyTombstones`, async () => {
+        const { a: kept, s } = await open({ compile: false });
+        await turn(kept, 'alice-session', alice.id, 'My canary is HERON-TURN-5.');
+        const { a: other } = await open({ compile: false });
+        await other.forgetUser!(alice.id);
+
+        // Her next turn on the handle that did not make the deletion sends nothing she said before it.
+        const seen = s.seen.length;
+        const session = kept.session('alice-session', { userId: alice.id });
+        if (how === 'send') await session.send('Anything else?');
+        else await session.stream('Anything else?').text;
+        expect(s.seen.length).toBeGreaterThan(seen);
+        for (const call of s.seen.slice(seen)) expect(JSON.stringify(call.messages)).not.toContain('HERON-TURN-5');
+        // Nothing of hers is filed, and the session counts as emptied: a re-application deletes nobody again.
+        expect(saidOf(keyOf(alice))).toEqual([]);
+        expect(await kept.applyTombstones!()).toEqual([]);
+        // Her turns after that keep the session's history from then on.
+        const next = s.seen.length;
+        await session.send('Still there?');
+        expect(s.seen.length).toBeGreaterThan(next);
+        for (const call of s.seen.slice(next)) expect(JSON.stringify(call.messages)).not.toContain('HERON-TURN-5');
+      });
+    }
+
+    it("keeps a session's history, and files nothing of its turn, when the ledger holds a tombstone key the handle was not given", async () => {
+      const { a: stale, s } = await open({ compile: false });
+      await turn(stale, 'bob-session', bob.id, 'My canary is KITE-KEPT-3.');
+      const filed = saidOf(keyOf(bob));
+      const { a: rotated } = await open({
+        compile: false,
+        tombstoneKey: { current: 'k-new', previous: [SUITE_KEY] },
+      });
+      await rotated.forgetUser!(alice.id);
+
+      // The stale handle cannot tell whom the new key's tombstones cover: Bob's session is not cleared, and nothing of
+      // the turn is filed.
+      const seen = s.seen.length;
+      await stale.session('bob-session', { userId: bob.id }).send('What was my canary?');
+      expect(s.seen.length).toBeGreaterThan(seen);
+      expect(s.seen.slice(seen).some((call) => JSON.stringify(call.messages).includes('KITE-KEPT-3'))).toBe(true);
+      expect(saidOf(keyOf(bob))).toEqual(filed);
+      expect(lines('memory.write_refused')).toContainEqual(expect.objectContaining({ reason: 'forgotten' }));
+    });
+
     it("leaves a session a deletion emptied as it is at the next applyTombstones, and empties the person's session opened after it", async () => {
       const { a: kept, s } = await open({ compile: false });
       await turn(kept, 'alice-first', alice.id, 'My canary is HERON-FIRST-9.');
