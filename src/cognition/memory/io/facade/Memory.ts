@@ -18,6 +18,7 @@
  * @module memory/facade/Memory
  */
 
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { sha256 as crossSha256, uuid } from '../../core/util/crossPlatformCrypto.js';
 
 const _isNode = typeof process !== 'undefined' && !!process.versions?.node;
@@ -402,6 +403,17 @@ function oneAtATime<T>(queue: Map<string, Promise<void>>, key: string, work: () 
   });
   return run;
 }
+
+/** A scope's page-write turn the running work holds, until that work settles. */
+interface PageTurn {
+  readonly queue: Map<string, Promise<void>>;
+  readonly scopeId: string;
+  /** False once the work that took the turn has settled: work it started and did not wait for queues as any other. */
+  active: boolean;
+}
+
+/** The page-write turns the running work holds. Made by the first turn taken. */
+let pageTurns: AsyncLocalStorage<readonly PageTurn[]> | undefined;
 
 /** The error a page write throws when other writers changed the row under each of its attempts. */
 function pageChangedUnderEveryAttempt(): Error {
@@ -2520,7 +2532,31 @@ export class Memory {
    */
   private _onePageWriteAtATime<T>(scopeId: string, work: () => Promise<T>): Promise<T> {
     if (heldBarrier(this._brain.adapter) === 'exclusive') return work();
-    return oneAtATime(coordinationOf(this._brain.coordinationToken).pageWrites, scopeId, work);
+    const queue = coordinationOf(this._brain.coordinationToken).pageWrites;
+    // Work that holds the scope's turn already runs on in it: queued, it would wait for itself.
+    if (pageTurns?.getStore()?.some((turn) => turn.active && turn.queue === queue && turn.scopeId === scopeId)) return work();
+    return oneAtATime(queue, scopeId, async () => {
+      pageTurns ??= new AsyncLocalStorage<readonly PageTurn[]>();
+      const turn: PageTurn = { queue, scopeId, active: true };
+      try {
+        return await pageTurns.run([...(pageTurns.getStore() ?? []), turn], work);
+      } finally {
+        turn.active = false;
+      }
+    });
+  }
+
+  /**
+   * Runs `work` in the page-write turn of a conversation scope, as {@link writePageRow} and a page delete take it; a
+   * page write or delete of the same scope that `work` makes runs in that turn rather than waiting for it. A caller
+   * that holds a PostgreSQL store's write barrier around a page write takes the turn first, as the store's own guard
+   * does: a write that held the barrier while it waited for the turn would wait for a page delete that needs the
+   * connection the write holds.
+   *
+   * @internal
+   */
+  inPageTurn<T>(scopeId: string, work: () => Promise<T>): Promise<T> {
+    return this._onePageWriteAtATime(scopeId, work);
   }
 
   /**

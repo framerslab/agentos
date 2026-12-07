@@ -47,6 +47,11 @@ export interface WikiAttachableMemory extends UserWikiPagesPort {
   /** Takes the wiki: a page store per conversation scope, the compiler, and the two optional compile hooks. */
   attachWiki(wiki: AttachedWiki): void;
   useFolderWikiPages?(agentId: string, source?: 'folder' | 'adapter'): void;
+  /**
+   * Runs work in the page-write turn of a conversation scope (`Memory.inPageTurn`): a page write made under a
+   * PostgreSQL store's write barrier takes it before the barrier. @internal
+   */
+  inPageTurn?<T>(scopeId: string, work: () => Promise<T>): Promise<T>;
 }
 
 export interface AttachMemoryWikiOptions {
@@ -344,16 +349,24 @@ function compileGuardsOf(
           }
           return;
         }
-        const outcome = await guardedWrite(
-          { isForgotten, ...(opts.ledger ? { ledger: opts.ledger } : {}) },
-          subject,
-          () => inner.writePage(page),
-          async () => {
-            const ids = takenBack.get(scopeId) ?? new Set<string>();
-            ids.add(page.id);
-            takenBack.set(scopeId, ids);
-          },
-        );
+        const guarded = () =>
+          guardedWrite(
+            { isForgotten, ...(opts.ledger ? { ledger: opts.ledger } : {}) },
+            subject,
+            () => inner.writePage(page),
+            async () => {
+              const ids = takenBack.get(scopeId) ?? new Set<string>();
+              ids.add(page.id);
+              takenBack.set(scopeId, ids);
+            },
+          );
+        // On a PostgreSQL store the guarded write holds the store's write barrier on a connection: it takes the page's
+        // turn before that, as a page delete does, so it never holds the connection while it waits for a delete that
+        // needs it.
+        const outcome =
+          opts.ledger?.barrierStore !== undefined && opts.memory.inPageTurn
+            ? await opts.memory.inPageTurn(scopeId, guarded)
+            : await guarded();
         if (outcome.status === 'refused') memoryLog.warn('memory.compile_skipped', { reason: 'forgotten' });
       },
     };

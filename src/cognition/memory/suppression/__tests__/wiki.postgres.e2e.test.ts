@@ -914,6 +914,27 @@ describe.skipIf(!RUNS)('per-user wiki memory on PostgreSQL', () => {
     expect((await memory.readPageRow(key, 'entities/canary'))?.content).toBe('second body');
   });
 
+  it(gateTitle('B6', "a page write a caller holds the barrier around inside the scope's page turn, and a page delete of that scope made at once, both finish on one connection", 'postgres'), async () => {
+    const adapter = await postgres(newSchema(), 1);
+    // No subject guard on the store: the caller holds the barrier around the write itself, as a wiki attached to such
+    // a store with the ledger does.
+    const memory = await storeOn(adapter, await sqliteCopy());
+    const key = conversationScopeKey(AGENT, BOB);
+    const page = (body: string) => ({ pageId: 'entities/canary', content: body, contentHash: body });
+    await within(memory.writePageRow(key, page('first body')), 'the first page write');
+    const deleting = memory.deletePageRows(key);
+    await new Promise((resolve) => setImmediate(resolve));
+    // The page's turn first, then the barrier: the write inside runs in that turn, and never holds the pool's one
+    // connection while it waits for the delete.
+    const writing = memory.inPageTurn(key, () =>
+      guardedWrite(memory.forgotten!, BOB, () => memory.writePageRow(key, page('second body')), async () => undefined),
+    );
+    const [deleted, outcome] = await within(Promise.all([deleting, writing]), 'a page delete and a page write under the barrier');
+    expect(deleted.pages).toBe(1);
+    expect(outcome.status).toBe('written');
+    expect((await memory.readPageRow(key, 'entities/canary'))?.content).toBe('second body');
+  });
+
   it(gateTitle('B6', "an export deletes a forgotten person's rows again before it reads, on one connection, and a store without the key exports nothing", 'postgres'), async () => {
     const schema = newSchema();
     const adapter = await postgres(schema, 1);
