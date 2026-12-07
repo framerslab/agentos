@@ -938,7 +938,10 @@ export interface CapturedTurn extends TurnCompleteEvent {
 export interface TurnCapture {
   /**
    * Gives the turns back to the agent. What the session heard toward a turn that has not completed is dropped, so a
-   * final that comes late for it never reaches the agent. A second call does nothing.
+   * final that comes late for it does not reach the agent when the session can tell it from new speech: by an item
+   * named for that speech while the capture held it, by a new speech start, or, under a call profile, by the move to a
+   * new recognition turn. Without a call profile, a transcriber that reports neither an item nor speech edges gives no
+   * such boundary, and its late final after the next audio frame is taken as new speech. A second call does nothing.
    */
   release(): void;
 }
