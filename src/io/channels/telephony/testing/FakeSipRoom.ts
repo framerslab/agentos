@@ -163,6 +163,24 @@ class LinearResampler {
   }
 }
 
+/**
+ * Linear-interpolation resampling of one chunk of mono PCM16 on its own, as the publisher converts each chunk with a
+ * resampler of its own: a chunk never comes out empty.
+ */
+function resampleChunk(data: Int16Array, from: number, to: number): Int16Array {
+  if (from === to || data.length === 0) return data;
+  const length = Math.max(1, Math.round((data.length * to) / from));
+  const out = new Int16Array(length);
+  const step = from / to;
+  for (let i = 0; i < length; i++) {
+    const at = i * step;
+    const left = Math.min(data.length - 1, Math.floor(at));
+    const right = Math.min(data.length - 1, left + 1);
+    out[i] = Math.round(data[left] + (data[right] - data[left]) * (at - left));
+  }
+  return out;
+}
+
 /** What a read of a stream resolves to. */
 type StreamRead = { done: boolean; value?: LiveKitAudioFrameLike };
 
@@ -334,16 +352,17 @@ function buildRtc(state: RoomState): FakeSipRoomRtc {
     }
   }
 
+  /** The publisher converts each chunk with a resampler of its own: a chunk is converted on its own, never to nothing. */
   class AudioResampler {
-    private readonly resampler: LinearResampler;
-
-    constructor(input: number, output: number, _channels: number) {
-      this.resampler = new LinearResampler(input, output);
-    }
+    constructor(
+      private readonly input: number,
+      private readonly output: number,
+      _channels: number,
+    ) {}
 
     push(frame: PublishedAudioFrame): PublishedAudioFrame[] {
-      const data = this.resampler.push(frame.data);
-      return data.length === 0 ? [] : [new AudioFrame(data, this.resampler.to, 1, data.length)];
+      const data = resampleChunk(frame.data, this.input, this.output);
+      return [new AudioFrame(data, this.output, 1, data.length)];
     }
 
     flush(): PublishedAudioFrame[] {
