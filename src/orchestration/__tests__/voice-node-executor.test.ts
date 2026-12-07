@@ -485,6 +485,63 @@ describe('VoiceNodeExecutor exit keywords and silence', () => {
     expect(deliverNodeOutput).not.toHaveBeenCalled();
   });
 
+  it("ends a webhook-driven gather on its call's terminal error, and at once for a call that ended before it began", async () => {
+    const executor = new VoiceNodeExecutor(vi.fn());
+    const gather = createVoiceNode(
+      { mode: 'gather', prompt: 'Press 1 or 2.', numDigits: 1, choices: { sales: { digits: '1' }, support: { digits: '2' } } },
+      { hangup: 'end' },
+    );
+    const { session, transport } = startedSession();
+    const manager = new EventEmitter();
+    let callState = 'answered';
+    const callManager = {
+      on: (handler: (event: unknown) => void) => { manager.on('event', handler); return () => manager.off('event', handler); },
+      getCall: (callId: string) => (callId === 'call-1' ? { state: callState } : undefined),
+    };
+    const speakPrompt = vi.fn(async () => undefined);
+    const state = { scratch: { voiceSession: session, voiceTransport: transport, voiceAdapter: { speakPrompt }, voiceCallManager: callManager, voiceCallId: 'call-1' } } as any;
+
+    const failed = executor.execute(gather, state);
+    await vi.waitFor(() => expect(speakPrompt).toHaveBeenCalledOnce());
+    // Another call's error is not this call's end.
+    manager.emit('event', { type: 'call:error', callId: 'call-2', call: { state: 'error' } });
+    manager.emit('event', { type: 'call:error', callId: 'call-1', call: { state: 'error' } });
+    expect((await failed).routeTarget).toBe('end');
+
+    // The carrier ended the call before the node subscribed: the transport still reads open, the manager's record does not.
+    callState = 'hangup-user';
+    expect((await executor.execute(gather, state)).routeTarget).toBe('end');
+    expect(speakPrompt).toHaveBeenCalledOnce();
+    expect(manager.listenerCount('event')).toBe(0);
+  });
+
+  it('speaks a speak-only line as node output while the session speaks a reply, and reports a spoken prompt once', async () => {
+    const events: any[] = [];
+    const executor = new VoiceNodeExecutor((event) => events.push(event));
+    const { session, transport } = startedSession();
+    const say = vi.fn(async () => undefined);
+    const deliverNodeOutput = vi.fn(async () => undefined);
+    Object.assign(session, { say });
+    const state = { scratch: { voiceSession: session, voiceTransport: transport, voiceAdapter: { deliverNodeOutput } } } as any;
+    const line = createVoiceNode({ mode: 'speak-only', speakText: 'One moment.' }, { completed: 'next' });
+
+    // A session busy with a reply starts no prompt: the line joins the speech under way.
+    session.state = 'speaking';
+    expect((await executor.execute(line, state)).routeTarget).toBe('next');
+    expect(deliverNodeOutput).toHaveBeenCalledWith(line.id, 'One moment.');
+    expect(say).not.toHaveBeenCalled();
+    expect(events.filter((event) => event.type === 'voice_audio')).toEqual([]);
+
+    // A listening session speaks it as a prompt, reported once as outbound audio.
+    session.state = 'listening';
+    expect((await executor.execute(line, state)).routeTarget).toBe('next');
+    expect(say).toHaveBeenCalledWith('One moment.');
+    expect(deliverNodeOutput).toHaveBeenCalledOnce();
+    expect(events.filter((event) => event.type === 'voice_audio')).toEqual([
+      { type: 'voice_audio', nodeId: line.id, direction: 'outbound', format: 'tts', durationMs: 0 },
+    ]);
+  });
+
   it("takes a webhook-driven call's keys and its end from the call manager", async () => {
     const executor = new VoiceNodeExecutor(vi.fn());
     const gather = createVoiceNode(
@@ -510,6 +567,32 @@ describe('VoiceNodeExecutor exit keywords and silence', () => {
     const result = await ended;
     expect(result.routeTarget).toBe('end');
     expect(manager.listenerCount('event')).toBe(0);
+  });
+
+  it('holds the silence while the user speaks, and counts it from the end of the speech', async () => {
+    vi.useFakeTimers();
+    try {
+      const executor = new VoiceNodeExecutor(vi.fn());
+      const node = createVoiceNode({ exitOn: 'silence-timeout', silenceTimeoutMs: 2_000 }, { 'silence-timeout': 'quiet' });
+      const { session, transport } = startedSession();
+      const state = { scratch: { voiceSession: session, voiceTransport: transport } } as any;
+      let settled = false;
+      const run = executor.execute(node, state).then((result) => {
+        settled = true;
+        return result;
+      });
+      // The user starts a three-second answer.
+      session.emit('user_state_changed', { oldState: 'listening', newState: 'speaking', createdAt: 1 });
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(settled).toBe(false);
+      session.emit('user_state_changed', { oldState: 'speaking', newState: 'listening', createdAt: 2 });
+      await vi.advanceTimersByTimeAsync(1_999);
+      expect(settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect((await run).routeTarget).toBe('quiet');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('counts the silence from the end of the agent speaking, for silenceTimeoutMs', async () => {
