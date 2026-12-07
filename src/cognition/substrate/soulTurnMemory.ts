@@ -73,11 +73,16 @@ export interface SoulTurnMemory {
    * @param content - The side's text, before the screen.
    * @param write - Stores one filing, and resolves with its trace.
    * @param undo - Deletes a trace `write` stored, for good.
+   * @param prepare - Runs `run` with what storing `text` needs from outside the store worked out first (the vector
+   *   and the content features of the mind's manager, {@link ICognitiveMemoryManager.withPreparedEncoding}). The view
+   *   calls it with the text the screen kept, before the write takes the store's write barrier, so on a PostgreSQL
+   *   store no model is called while the write holds a connection and the barrier.
    */
   file(
     role: 'user' | 'assistant',
     content: string,
     write: (filing: SoulFiling) => Promise<MemoryTrace>,
     undo: (trace: MemoryTrace) => Promise<void>,
+    prepare?: <T>(text: string, run: () => Promise<T>) => Promise<T>,
   ): Promise<MemoryWriteEntry>;
 }

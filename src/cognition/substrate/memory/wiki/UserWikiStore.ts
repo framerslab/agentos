@@ -42,6 +42,16 @@ export interface UserWikiPagesPort {
     chunksOf: (content: string) => ReadonlyArray<PageChunk> | null,
   ): Promise<{ chunkIds: string[]; removed: string[] } | null>;
   deletePageRows(scopeId: string, pageId?: string): Promise<{ pages: number; chunks: number }>;
+  /**
+   * Runs `work` (a write of `page` that holds a store's write barrier) with the vectors of the page's chunks worked out
+   * first, as {@link writePageRow} would file them (`Memory.withPreparedPage`). @internal
+   */
+  withPreparedPage?<T>(
+    scopeId: string,
+    page: { pageId: string; contentHash: string; chunks?: ReadonlyArray<PageChunk>; keepChunksIfUnchanged?: boolean },
+    work: () => Promise<T>,
+    subject?: { kind: 'user' | 'session'; id: string },
+  ): Promise<T>;
 }
 
 export interface UserWikiStoreOptions {
@@ -108,6 +118,24 @@ export class UserWikiStore implements WikiPageStorePort {
       chunks: this.chunksOf(page),
       keepChunksIfUnchanged: true,
     });
+  }
+
+  /**
+   * Runs `work`, a write of `page` that takes a store's write barrier around {@link writePage}, with the vectors of the
+   * chunks that write would file worked out first, so no embedding model is called while the barrier is held. A page
+   * whose body the stored row holds files no chunk and asks for none. On a page store that does not prepare vectors,
+   * `work` runs as it is.
+   *
+   * @internal
+   */
+  async withPreparedWrite<T>(page: WikiPage, work: () => Promise<T>, subject?: { kind: 'user' | 'session'; id: string }): Promise<T> {
+    if (!this.pages.withPreparedPage) return work();
+    return this.pages.withPreparedPage(
+      this.scopeId,
+      { pageId: page.id, contentHash: await sha256(page.body), chunks: this.chunksOf(page), keepChunksIfUnchanged: true },
+      work,
+      subject,
+    );
   }
 
   /** Every page of this subject, by page id. A row whose text does not parse is left out. */

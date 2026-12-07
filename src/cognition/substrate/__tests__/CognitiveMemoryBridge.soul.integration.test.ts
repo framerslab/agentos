@@ -9,6 +9,8 @@
  * - A turn reads the person's key alone, learning layer or not.
  * - A turn files through the view: what the view hands its writer is what is stored and embedded, under the person's
  *   key, marked as the mind's, and nothing goes under an agent-wide scope.
+ * - The bridge hands the view a prepare: the text's vector is worked out through it before the view's write, and the
+ *   write sends the embedding model nothing more for the text.
  * - The turn does not wait for its write: the sync resolves with a record that settles once the view's filings do.
  * - The view names the emotional stamp of what is filed: neutral, or the mind's mood.
  * - On the mind's manager, a filing with no view files nothing and says so in the reasoning trace; on any other manager
@@ -247,6 +249,43 @@ describe('a turn through the soul of its agent', () => {
     expect(sent.some((text) => text.includes('hello'))).toBe(false);
     // Nothing went under an agent-wide scope.
     expect(rows.filter((row) => ['user', 'thread', 'persona', 'organization'].includes(row.scope))).toEqual([]);
+  });
+
+  it("the view works a filing's vector out through prepare before it writes, and the write asks the model for none", async () => {
+    const brain = await openBrain();
+    const { manager, sent } = await managerOn(brain);
+    const { bridge } = bridgeOver(manager);
+    /** What the embedding model had been sent when the write began, and what it was sent while the write ran. */
+    let beforeWrite: string[] | undefined;
+    let duringWrite: string[] | undefined;
+    const seam: SoulTurnMemory = {
+      scope: { scope: 'conversation', scopeId: keyOf('alice') },
+      begin: async () => ({ recall: true, reconsolidation: true, sentiment: true }),
+      file: async (role, content, write, _undo, prepare): Promise<MemoryWriteEntry> => {
+        if (typeof prepare !== 'function') throw new TypeError('the bridge handed the view no prepare');
+        const text = content.toUpperCase();
+        // The view prepares the text it keeps, then makes the write: a souled agent's view takes the store's write
+        // barrier in between.
+        const trace = await prepare(text, async () => {
+          beforeWrite = [...sent];
+          const stored = await write({
+            text,
+            stamp: 'neutral',
+            filing: { filedBy: 'mind', speaker: role, subject: { kind: 'user', id: 'alice' } },
+            turnUserId: 'alice',
+          });
+          duringWrite = sent.slice(beforeWrite.length);
+          return stored;
+        });
+        return { role, outcome: 'written', traceId: trace.id };
+      },
+    };
+    await bridge.encode('hello', { ...encodeUser, soul: seam });
+    expect(beforeWrite).toContain('HELLO');
+    expect(duringWrite).toBeDefined();
+    expect(duringWrite).not.toContain('HELLO');
+    const rows = await rowsOf(brain);
+    expect(rows.map((row) => row.content)).toEqual(['HELLO']);
   });
 
   it('the turn does not wait for its write', async () => {

@@ -417,14 +417,14 @@ function filingOnceKept(view: SoulTurnMemory): { view: SoulTurnMemory; keep: (ve
       ...(view.scope ? { scope: view.scope } : {}),
       keptReply: true,
       begin: (manager, stop) => view.begin(manager, stop),
-      file: async (role, content, write, undo) => {
+      file: async (role, content, write, undo, prepare) => {
         const said = await verdict;
         if (!said.kept) return notKeptEntry(role);
         if (role === 'assistant' && !replyFiled && content === said.gmiReply) {
           replyFiled = true;
-          return said.reply ? view.file(role, said.reply, write, undo) : emptiedReplyEntry;
+          return said.reply ? view.file(role, said.reply, write, undo, prepare) : emptiedReplyEntry;
         }
-        return view.file(role, content, write, undo);
+        return view.file(role, content, write, undo, prepare);
       },
     },
     keep,
