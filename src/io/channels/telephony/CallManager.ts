@@ -186,8 +186,8 @@ export class CallManager {
   private readonly durationTimers = new Map<CallId, ReturnType<typeof setTimeout>>();
   /** Inbound calls being decided, by provider and carrier call id. */
   private readonly admissionsInFlight = new Map<string, Promise<{ decision: InboundDecision; created: boolean }>>();
-  /** The call capabilities packs offer, by name. */
-  private readonly capabilityPacks = new Map<string, CallCapabilityPayload>();
+  /** The call capabilities packs offer, by name: several packs can offer one, each for its providers and media paths. */
+  private readonly capabilityPacks = new Map<string, CallCapabilityPayload[]>();
   /** The media path a host attached to each call. */
   private readonly callMedia = new Map<CallId, CallMediaPath>();
   /** Each call's capabilities, created on first use, and the signal that aborts as the call ends. */
@@ -235,8 +235,8 @@ export class CallManager {
   private emit(event: CallManagerEvent): void {
     // An ended call needs no duration limit.
     if (event.type === 'call:ended' || event.type === 'call:error') this.clearDurationGuard(event.callId);
-    // An ended call's capabilities stop, and its media path is let go.
-    if (event.type === 'call:ended') this.releaseCallCapabilities(event.callId);
+    // A call that ended, by its end or by a terminal error, stops its capabilities and lets go of its media path.
+    if (event.type === 'call:ended' || (event.type === 'call:error' && TERMINAL_CALL_STATES.has(event.call.state))) this.releaseCallCapabilities(event.callId);
     for (const handler of this.handlers) {
       try {
         const result = handler(event);
@@ -1551,12 +1551,16 @@ export class CallManager {
   // ── Call capabilities ──
 
   /**
-   * Registers a call capability a pack offers, under its name; a later one of the same name replaces it.
+   * Registers a call capability a pack offers, under its name. Several packs can offer one name, each for its own
+   * providers and media paths: a call gets the first registered that works with it. The same payload registered again
+   * changes nothing.
    *
    * @param payload - The capability.
    */
   registerCapability(payload: CallCapabilityPayload): void {
-    this.capabilityPacks.set(payload.capability, payload);
+    const packs = this.capabilityPacks.get(payload.capability) ?? [];
+    if (!packs.includes(payload)) packs.push(payload);
+    this.capabilityPacks.set(payload.capability, packs);
   }
 
   /**
@@ -1583,6 +1587,9 @@ export class CallManager {
    * @returns Detaches it.
    */
   attachCallMedia(callId: CallId, media: CallMediaPath): () => void {
+    const call = this.activeCalls.get(callId);
+    // A path that arrives once the call has ended is not kept: nothing would let it go.
+    if (!call || TERMINAL_CALL_STATES.has(call.state)) return () => undefined;
     this.callMedia.set(callId, media);
     return () => {
       if (this.callMedia.get(callId) === media) this.callMedia.delete(callId);
@@ -1605,11 +1612,13 @@ export class CallManager {
   async useCapability(callId: CallId, name: string): Promise<unknown> {
     const call = this.activeCalls.get(callId);
     if (!call || TERMINAL_CALL_STATES.has(call.state)) throw new Error('The call is not live');
-    const pack = this.capabilityPacks.get(name);
-    if (!pack) throw new CallCapabilityUnavailableError(name, 'not-installed');
-    if (pack.providers && !pack.providers.includes(call.provider)) throw new CallCapabilityUnavailableError(name, 'unsupported-provider', pack.package);
-    const media = this.callMedia.get(callId);
-    if (pack.transports && !pack.transports.includes(media?.kind ?? 'webhook')) throw new CallCapabilityUnavailableError(name, 'unsupported-transport', pack.package);
+    const packs = this.capabilityPacks.get(name) ?? [];
+    if (packs.length === 0) throw new CallCapabilityUnavailableError(name, 'not-installed');
+    const kind = this.callMedia.get(callId)?.kind ?? 'webhook';
+    const forProvider = packs.filter((candidate) => !candidate.providers || candidate.providers.includes(call.provider));
+    if (forProvider.length === 0) throw new CallCapabilityUnavailableError(name, 'unsupported-provider', packs[0]!.package);
+    const pack = forProvider.find((candidate) => !candidate.transports || candidate.transports.includes(kind));
+    if (!pack) throw new CallCapabilityUnavailableError(name, 'unsupported-transport', forProvider[0]!.package);
     let entry = this.callCapabilities.get(callId);
     if (!entry) {
       entry = { created: new Map(), ended: new AbortController() };
@@ -1617,7 +1626,7 @@ export class CallManager {
     }
     const existing = entry.created.get(name);
     if (existing) return existing;
-    const created = pack.create(this.capabilityContext(call, media, entry.ended.signal));
+    const created = pack.create(this.capabilityContext(call, entry.ended.signal));
     entry.created.set(name, created);
     // A capability that failed to start is created afresh on the next use.
     created.catch(() => {
@@ -1630,33 +1639,58 @@ export class CallManager {
    * What a capability is given about a call: its provider's call control, its media path, and how to speak, play audio,
    * take keys, record a step and hang up.
    */
-  private capabilityContext(call: CallRecord, media: CallMediaPath | undefined, signal: AbortSignal): CallCapabilityContext {
+  private capabilityContext(call: CallRecord, signal: AbortSignal): CallCapabilityContext {
     const callId = call.callId;
+    const carrierCallId = (): string | undefined => this.activeCalls.get(callId)?.providerCallId;
     const provider = this.getProvider(call.provider);
     const control: ICallControl = isCallControl(provider) ? provider : { capabilities: new Set() };
+    // The media path is read as each step runs, so one attached or detached after the capability was created counts.
+    const media = (): CallMediaPath | undefined => this.callMedia.get(callId);
+    const live = (): CallRecord => {
+      const current = this.activeCalls.get(callId);
+      if (signal.aborted || !current || TERMINAL_CALL_STATES.has(current.state)) throw new Error('The call is not live');
+      return current;
+    };
+    const tap = <L>(name: 'onInboundAudio' | 'onOutboundAudio') => (listener: L): (() => void) => {
+      live();
+      const path = media();
+      const subscribe = path?.[name] as ((listener: L) => () => void) | undefined;
+      if (!subscribe) throw new CallCapabilityUnavailableError(name === 'onInboundAudio' ? 'inbound-audio' : 'outbound-audio', 'unsupported-transport');
+      return subscribe.call(path, listener);
+    };
     return {
       callId,
+      get providerCallId() {
+        return carrierCallId();
+      },
       provider: call.provider,
-      transport: { kind: media?.kind ?? 'webhook', handle: media?.handle, ...(media?.participantIdentity ? { participantIdentity: media.participantIdentity } : {}) },
+      get transport() {
+        const path = media();
+        return { kind: path?.kind ?? 'webhook', handle: path?.handle, ...(path?.participantIdentity ? { participantIdentity: path.participantIdentity } : {}) };
+      },
       control,
-      ...(media?.onInboundAudio ? { onInboundAudio: media.onInboundAudio.bind(media) } : {}),
-      ...(media?.onOutboundAudio ? { onOutboundAudio: media.onOutboundAudio.bind(media) } : {}),
+      onInboundAudio: tap('onInboundAudio'),
+      onOutboundAudio: tap('onOutboundAudio'),
       say: async (text) => {
-        if (media?.say) {
-          await media.say(text);
-          return;
+        const current = live();
+        const path = media();
+        if (path?.say) await path.say(text);
+        else {
+          if (!provider?.playTts || !current.providerCallId) throw new CallCapabilityUnavailableError('say', 'unsupported-transport');
+          await provider.playTts({ providerCallId: current.providerCallId, text });
         }
-        const live = this.activeCalls.get(callId);
-        if (!provider?.playTts || !live?.providerCallId) throw new CallCapabilityUnavailableError('say', 'unsupported-transport');
-        await provider.playTts({ providerCallId: live.providerCallId, text });
+        // The line joins the call's transcript as its speech, whichever path played it.
         this.speakText(callId, text);
       },
       playAudio: async (source, options) => {
-        if (!media?.playAudio) throw new CallCapabilityUnavailableError('play-audio', 'unsupported-transport');
-        await media.playAudio(source, options);
+        live();
+        const path = media();
+        if (!path?.playAudio) throw new CallCapabilityUnavailableError('play-audio', 'unsupported-transport');
+        await path.playAudio(source, options);
       },
       onDtmf: (listener) => {
-        if (media?.onDtmf) return media.onDtmf(listener);
+        const path = media();
+        if (path?.onDtmf) return path.onDtmf(listener);
         return this.on((event) => {
           if (event.callId !== callId || event.type !== 'call:dtmf') return;
           const digit = (event.data as { digit?: unknown } | undefined)?.digit;
@@ -1664,9 +1698,9 @@ export class CallManager {
         });
       },
       record: (entry) => {
-        const live = this.activeCalls.get(callId);
-        if (!live) return;
-        this.emit({ type: 'call:capability', callId, call: live, data: { kind: entry.kind, at: entry.at ?? Date.now(), ...(entry.data ? { data: { ...entry.data } } : {}) } });
+        const current = this.activeCalls.get(callId);
+        if (!current) return;
+        this.emit({ type: 'call:capability', callId, call: current, data: { kind: entry.kind, at: entry.at ?? Date.now(), ...(entry.data ? { data: { ...entry.data } } : {}) } });
       },
       hangup: async () => {
         await this.hangupCall(callId);

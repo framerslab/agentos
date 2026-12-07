@@ -71,17 +71,25 @@ export interface CallMediaPath {
 export interface CallCapabilityContext {
   /** The call's id in its `CallManager`. */
   callId: string;
+  /**
+   * The call's id at its carrier, as `ICallControl`'s methods take it, once the carrier has given one: read it as each
+   * step runs, since a request can bind to its call leg later.
+   */
+  readonly providerCallId?: string;
   /** The call's provider (`twilio`, `telnyx`, `plivo`, `livekit`, ...). */
   provider: string;
-  /** The call's media path. */
-  transport: { kind: CallTransportKind; handle: unknown; participantIdentity?: string };
+  /** The call's media path, as it is when read: a path attached or detached after the capability was created counts. */
+  readonly transport: { kind: CallTransportKind; handle: unknown; participantIdentity?: string };
   /** The call control the call's provider offers; `capabilities` is empty when it offers none. */
   control: ICallControl;
-  /** The caller's audio, when the media path reports it. */
+  /** The caller's audio; refused with `capability_unavailable` when the media path does not report it. */
   onInboundAudio?(listener: (frame: CallAudioFrame) => void): () => void;
-  /** The agent's audio, when the media path reports it. */
+  /** The agent's audio; refused with `capability_unavailable` when the media path does not report it. */
   onOutboundAudio?(listener: (event: CallOutputAudioEvent) => void): () => void;
-  /** Speaks text on the call. */
+  /**
+   * Speaks text on the call, through the media path or the provider's `playTts`, and records it as the call's speech.
+   * Like every step here but `onDtmf` and `record`, it throws once the call is no longer live.
+   */
   say(text: string): Promise<void>;
   /** Plays audio on the call; refused with `capability_unavailable` on a path that cannot. */
   playAudio(source: string | AsyncIterable<Int16Array>, options?: { loop?: boolean; signal?: AbortSignal }): Promise<void>;

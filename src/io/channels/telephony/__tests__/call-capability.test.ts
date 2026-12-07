@@ -127,6 +127,56 @@ describe('call capabilities', () => {
     }
   });
 
+  it('stops a call\'s capabilities on a terminal error, and reads the carrier call id and the media path as each step runs', async () => {
+    const call = await createFakeCall({ carrier: 'twilio' });
+    const pack = holdPack();
+    call.manager.registerCapability(pack.payload);
+    try {
+      await call.manager.useCapability(call.callId, 'call-hold');
+      const context = pack.contexts[0]!;
+      // ICallControl takes the carrier's call id.
+      expect(context.providerCallId).toBe(call.providerCallId);
+
+      // A path attached after the capability was created is the one its steps use; its speech joins the transcript.
+      const media = { kind: 'livekit' as const, handle: 'room', say: vi.fn(async () => undefined) };
+      call.manager.attachCallMedia(call.callId, media);
+      expect(context.transport.kind).toBe('livekit');
+      await context.say('One moment.');
+      expect(media.say).toHaveBeenCalledWith('One moment.');
+      expect(call.manager.getCall(call.callId)?.transcript.map((entry) => entry.speaker)).toContain('bot');
+      expect(() => context.onInboundAudio!(() => undefined)).toThrow(CallCapabilityUnavailableError);
+
+      // The carrier reports the call failed: a terminal error ends it as an end does.
+      call.manager.processNormalizedEvent({ kind: 'call-failed', eventId: 'evt-failed-1', providerCallId: call.providerCallId, timestamp: Date.now(), reason: 'carrier failure' });
+      expect(context.signal.aborted).toBe(true);
+      expect(context.transport.kind).toBe('webhook');
+      await expect(context.say('Still there?')).rejects.toThrow(/not live/);
+      expect(media.say).toHaveBeenCalledOnce();
+      // A path that arrives after the call ended is not kept.
+      call.manager.attachCallMedia(call.callId, media);
+      expect(context.transport.kind).toBe('webhook');
+    } finally {
+      call.manager.dispose();
+    }
+  });
+
+  it('gives a call the first of several packs offering one capability that works with it', async () => {
+    const call = await createFakeCall({ carrier: 'twilio' });
+    const telnyxOnly = holdPack({ providers: ['telnyx'], package: '@example/hold-telnyx' });
+    const anyProvider = holdPack({ package: '@example/hold-any' });
+    call.manager.registerCapability(telnyxOnly.payload);
+    call.manager.registerCapability(anyProvider.payload);
+    // Registering one again changes nothing.
+    call.manager.registerCapability(telnyxOnly.payload);
+    try {
+      await call.manager.useCapability(call.callId, 'call-hold');
+      expect(telnyxOnly.create).not.toHaveBeenCalled();
+      expect(anyProvider.create).toHaveBeenCalledOnce();
+    } finally {
+      call.manager.dispose();
+    }
+  });
+
   it('registers a voice-provider descriptor as the manager’s provider', async () => {
     const provider = new MockVoiceProvider({ ringMs: 0, answerMs: 0 });
     const extensions = new ExtensionManager();

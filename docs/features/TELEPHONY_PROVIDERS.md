@@ -461,23 +461,24 @@ manager.attachCallMedia(callId, { kind: 'livekit', handle: transport, participan
 const hold = await manager.useCapability(callId, 'call-hold');
 ```
 
-- `hydrateFromExtensionManager(extensions)` registers each active `voice-provider` descriptor as a provider and each `call-capability` descriptor as a capability. No capability is created: a pack imports its SDK inside `create()`, so it costs nothing until a call uses it. `registerCapability(payload)` registers one directly.
-- `useCapability(callId, name)` creates the capability with the call's context on its first use and returns the same API for that call until the call ends. It rejects with `CallCapabilityUnavailableError` (`code: 'capability_unavailable'`) when no pack offers the capability (`reason: 'not-installed'`), or when its pack does not work with the call's provider (`unsupported-provider`) or media path (`unsupported-transport`); the error names the pack's package. A capability whose `create()` rejects is created afresh on the next use. A call that is not live is refused.
-- `attachCallMedia(callId, media)` gives the call a `CallMediaPath`: its `kind` (`livekit`, `carrier-stream`), the transport as `handle`, the SIP participant's identity, and what the path can do (`say`, `playAudio`, `onDtmf`, `onInboundAudio`, `onOutboundAudio`). A call with none attached is a `webhook` call. The returned function detaches it, and the call's end lets it go.
+- `hydrateFromExtensionManager(extensions)` registers each active `voice-provider` descriptor as a provider and each `call-capability` descriptor as a capability. No capability is created: a pack imports its SDK inside `create()`, so it costs nothing until a call uses it. `registerCapability(payload)` registers one directly. Several packs can offer one capability, each for its own providers and media paths: a call gets the first registered that works with it, and the same payload registered again changes nothing.
+- `useCapability(callId, name)` creates the capability with the call's context on its first use and returns the same API for that call until the call ends, by its end (`call:ended`) or by a terminal error (`call:error` with a failed or errored call). It rejects with `CallCapabilityUnavailableError` (`code: 'capability_unavailable'`) when no pack offers the capability (`reason: 'not-installed'`), or when its pack does not work with the call's provider (`unsupported-provider`) or media path (`unsupported-transport`); the error names the pack's package. A capability whose `create()` rejects is created afresh on the next use. A call that is not live is refused.
+- `attachCallMedia(callId, media)` gives the call a `CallMediaPath`: its `kind` (`livekit`, `carrier-stream`), the transport as `handle`, the SIP participant's identity, and what the path can do (`say`, `playAudio`, `onDtmf`, `onInboundAudio`, `onOutboundAudio`). A call with none attached is a `webhook` call. The returned function detaches it, and the call's end lets it go; a path attached to a call that has ended is not kept. A capability reads the path as each step runs, so one attached or detached after it was created counts.
 
 The `CallCapabilityContext` a capability is created with holds:
 
 | Member | What it does |
 |---|---|
-| `callId`, `provider`, `transport` | The call, its provider's name, and its media path (`kind`, `handle`, `participantIdentity`) |
+| `callId`, `provider`, `transport` | The call, its provider's name, and its media path as it is when read (`kind`, `handle`, `participantIdentity`) |
+| `providerCallId` | The call's id at its carrier, which `ICallControl`'s methods take, read as each step runs |
 | `control` | The provider's `ICallControl`; an empty `capabilities` set when it offers none |
-| `say(text)` | Speaks through the media path's `say`. On a `webhook` call it uses the provider's `playTts` and records the line as the call's speech, and is refused when the provider has neither |
+| `say(text)` | Speaks through the media path's `say`, or on a `webhook` call the provider's `playTts` (refused when the provider has neither), and records the line as the call's speech either way |
 | `playAudio(source, options?)` | Plays a URL or PCM16 chunks through the media path; refused with `capability_unavailable` on a path that cannot |
 | `onDtmf(listener)` | The caller's keys, from the media path, or from the call's `call:dtmf` webhooks (`source: 'webhook'`) when the path reports none |
-| `onInboundAudio`, `onOutboundAudio` | The caller's audio and the agent's audio as it is queued, played and cleared, on one 48 kHz timeline, when the media path reports them |
+| `onInboundAudio`, `onOutboundAudio` | The caller's audio and the agent's audio as it is queued, played and cleared, on one 48 kHz timeline; refused with `capability_unavailable` when the media path does not report them |
 | `record(entry)` | Emits a `call:capability` manager event with the entry's `kind`, `at` and `data` (ids and flags, never content) |
 | `hangup()` | Hangs the call up through the manager |
-| `signal` | Aborts when the call ends: the capability stops its work then |
+| `signal` | Aborts when the call ends: the capability stops its work then. `say`, `playAudio` and the audio taps throw once the call is no longer live |
 
 A pack adds its API to `CallCapabilityRegistry` by module augmentation, so `useCapability` is typed by name:
 
