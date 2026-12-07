@@ -215,7 +215,7 @@ export class CallManager {
    */
   getProvider(name?: VoiceProviderName): IVoiceCallProvider | undefined {
     if (name) return this.providers.get(name);
-    return this.providers.get(this.config.provider.provider);
+    return this.providers.get(this.configuredProvider());
   }
 
   // ── Event Handlers ──
@@ -270,7 +270,7 @@ export class CallManager {
     const provider = this.getProvider(params.providerName);
     if (!provider) {
       throw new Error(
-        `No provider registered for "${params.providerName || this.config.provider.provider}"`,
+        `No provider registered for "${params.providerName || this.configuredProvider()}"`,
       );
     }
 
@@ -350,7 +350,7 @@ export class CallManager {
    * for the active attempt to finish before asking the carrier to hang up that leg.
    * If the initial end fails to commit, the carrier is still asked and the promise rejects with the store error.
    */
-  async hangupCall(callId: CallId, store?: ITelephonyCallStore, providerName = this.config.provider.provider): Promise<void> {
+  async hangupCall(callId: CallId, store?: ITelephonyCallStore, providerName = this.configuredProvider()): Promise<void> {
     if (store && !this.activeCalls.has(callId)) {
       await this.durable(async () => {
         if (this.activeCalls.has(callId)) return;
@@ -552,7 +552,7 @@ export class CallManager {
     // A refused call's later events (its hangup after a reject) change nothing.
     if (this.isRefusedInbound(event)) return;
     // An event for a call still being admitted applies once the admission settles, so it is not lost.
-    const admitting = this.admissionsInFlight.get(JSON.stringify([event.provider ?? this.config.provider.provider, event.providerCallId]));
+    const admitting = this.admissionsInFlight.get(JSON.stringify([event.provider ?? this.configuredProvider(), event.providerCallId]));
     if (admitting) {
       const apply = (): void => this.applyNormalizedEvent(event);
       void admitting.then(apply, apply);
@@ -1450,7 +1450,7 @@ export class CallManager {
 
   /** Whether an event belongs to a carrier call this manager refused. */
   private isRefusedInbound(event: NormalizedCallEvent): boolean {
-    return this.refusedInbound.size > 0 && this.refusedInbound.has(JSON.stringify([event.provider ?? this.config.provider.provider, event.providerCallId]));
+    return this.refusedInbound.size > 0 && this.refusedInbound.has(JSON.stringify([event.provider ?? this.configuredProvider(), event.providerCallId]));
   }
 
   /**
@@ -1527,8 +1527,14 @@ export class CallManager {
   /** Get the default "from" number from config. */
   private getDefaultFromNumber(): string {
     const prov = this.config.provider;
-    if (prov.provider === 'mock') return '';
+    if (prov.provider === 'mock' || prov.provider === 'custom') return '';
     return prov.config.fromNumber || '';
+  }
+
+  /** The name of the configured provider: a custom provider's `name`, or the carrier's. */
+  private configuredProvider(): VoiceProviderName {
+    const prov = this.config.provider;
+    return prov.provider === 'custom' ? prov.name : prov.provider;
   }
 
   /**

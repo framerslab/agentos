@@ -71,6 +71,14 @@ export {
 } from '../voice-pipeline/LiveKitStreamTransport.js';
 export { DTMF_EVENT_CODES, dtmfCode, isDtmfDigit, type TransportDtmfEvent } from '../voice-pipeline/dtmf.js';
 export {
+  LIVEKIT_PARTICIPANT_KIND_SIP,
+  isSipParticipant,
+  sipCallInfo,
+  sipEndReason,
+  type SipCallInfo,
+  type SipEndReason,
+} from './livekitSip.js';
+export {
   isLiveKitSipParticipant,
   LIVEKIT_PLAYOUT_ATTRIBUTE,
   LIVEKIT_SPEECH_MARK_ATTRIBUTES,
