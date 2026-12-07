@@ -97,7 +97,8 @@ export function sipCallInfo(attributes: Readonly<Record<string, string>> | undef
   const headers: Record<string, string> = {};
   for (const [name, value] of Object.entries(attributes ?? {})) {
     if (name.startsWith(SIP_HEADER_PREFIX) && name.length > SIP_HEADER_PREFIX.length && typeof value === 'string') {
-      headers[name.slice(SIP_HEADER_PREFIX.length)] = value;
+      // An own property whatever the name: a header named `__proto__` is kept as a header, not set as the prototype.
+      Object.defineProperty(headers, name.slice(SIP_HEADER_PREFIX.length), { value, enumerable: true, writable: true, configurable: true });
     }
   }
   const info: SipCallInfo = { headers };

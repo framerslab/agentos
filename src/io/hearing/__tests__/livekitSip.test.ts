@@ -43,6 +43,11 @@ describe('LiveKit SIP participants', () => {
     expect(sipCallInfo(undefined)).toEqual({ headers: {} });
     // An empty attribute is no value.
     expect(sipCallInfo({ 'sip.callStatus': '' })).toEqual({ headers: {} });
+    // A header of any name is kept as its own entry.
+    const odd = sipCallInfo(JSON.parse('{"sip.h.__proto__":"kept","sip.h.constructor":"also"}'));
+    expect(Object.keys(odd.headers)).toEqual(['__proto__', 'constructor']);
+    expect(Object.getOwnPropertyDescriptor(odd.headers, '__proto__')?.value).toBe('kept');
+    expect(Object.getPrototypeOf(odd.headers)).toBe(Object.prototype);
   });
 
   it('maps each disconnect reason of the table to the call end, and any other to unknown', () => {
