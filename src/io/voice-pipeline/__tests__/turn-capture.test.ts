@@ -191,7 +191,7 @@ describe('turn capture without a call profile', () => {
 });
 
 /** A call over fake parts, as `session-events.call-profile.test.ts` builds it, with the call's identity readable. */
-async function callSession() {
+async function callSession(overrides: Partial<CallPipelineProfile> = {}) {
   const initial: AudioIdentity = {
     scopeId: 'scope-a',
     callId: 'call-a',
@@ -261,6 +261,7 @@ async function callSession() {
     onInterrupted: vi.fn(),
     onFailure: vi.fn(),
     fenceInference: vi.fn(async () => {}),
+    ...overrides,
   };
   const runtime = new VoicePipelineOrchestrator({ stt: 'fake', tts: 'fake' });
   const session = await runtime.startSession(transport, agent, {
@@ -410,6 +411,55 @@ describe('turn capture under a call profile', () => {
     f.ack();
     await expect(prompt).resolves.toBeUndefined();
     expect(f.profile.onFailure).not.toHaveBeenCalled();
+    await f.runtime.stopSession();
+  });
+
+  it('cuts a prompt the host interrupts while it is still being prepared, before it speaks', async () => {
+    const f = await callSession();
+    const prompt = f.runtime.say('Please hold.');
+    // The prompt is changing its generation as it is prepared: the cut waits the change out, then cuts the prompt.
+    expect(f.runtime.state).toBe('processing');
+    const cut = f.runtime.interrupt();
+    await vi.waitFor(() => expect(f.runtime.state).toBe('listening'));
+    await cut;
+    await expect(prompt).resolves.toBeUndefined();
+    expect(f.transport.waitForPlayback).not.toHaveBeenCalled();
+    expect(f.profile.onFailure).not.toHaveBeenCalled();
+    await f.runtime.stopSession();
+  });
+
+  it("keeps a floor-holding prompt's hold when an earlier cut prompt settles after it began", async () => {
+    const f = await callSession({ abortGraceMs: 10 });
+    f.runtime.on('error', vi.fn());
+    // The first prompt's agent_speaking send stalls, so that prompt settles only after the cut stopped waiting for it.
+    const send = f.transport.sendControl;
+    let stalled = false;
+    let releaseSend!: () => void;
+    (f.transport as any).sendControl = vi.fn((message: any) => {
+      if (!stalled && message?.type === 'agent_speaking') {
+        stalled = true;
+        return new Promise<void>((resolve) => { releaseSend = resolve; });
+      }
+      return send(message);
+    });
+    const first = f.runtime.say('Please hold.', { allowInterruptions: false });
+    await vi.waitFor(() => expect(stalled).toBe(true));
+    await f.runtime.interrupt();
+    expect(f.runtime.state).toBe('listening');
+
+    const second = f.runtime.say('Your call is important to us.', { allowInterruptions: false });
+    await vi.waitFor(() => expect(f.transport.waitForPlayback).toHaveBeenCalledOnce());
+    releaseSend();
+    await first;
+    // Speech that reaches the length that cuts a reply leaves the second prompt playing.
+    for (let i = 0; i < 6; i++) {
+      f.audio();
+      await vi.waitFor(() => expect(f.endpoint.pushAudio).toHaveBeenCalledTimes(i + 1));
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(f.runtime.state).toBe('speaking');
+    f.ack();
+    await expect(second).resolves.toBeUndefined();
     await f.runtime.stopSession();
   });
 

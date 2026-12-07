@@ -2978,8 +2978,11 @@ class CallPipelineRuntime extends EventEmitter implements VoicePipelineSession {
   private replying = false;
   /** What the call is preparing or speaking: the agent's reply to a turn, or a host prompt (`speak()`). */
   private speaking?: 'reply' | 'say';
-  /** Set while a prompt spoken with `allowInterruptions: false` is prepared and spoken: the user's speech does not cut it. */
-  private floorHeld = false;
+  /**
+   * The hold of the prompt spoken with `allowInterruptions: false` that is prepared and spoken now: the user's speech
+   * does not cut it. Each such prompt has a hold of its own, so a cut prompt that settles late clears no later one's.
+   */
+  private floorHold?: object;
   /** The owner of the user turns while a gather captures them (`captureTurns()`); the agent takes them otherwise. */
   private turnOwner?: TurnOwner;
   /**
@@ -3302,7 +3305,7 @@ class CallPipelineRuntime extends EventEmitter implements VoicePipelineSession {
         if (event.speech ? this.speechMs >= this.profile.minSpeechMs : this.events.user === 'speaking') this.events.userTo(event.speech ? 'speaking' : 'listening');
         this.vadBusy = true;
         this.vadWork = this.profile.audioEndpointDetector.pushVadEvent(event).then(() => {
-          if (this.matches(event) && this.speechMs >= this.profile.minSpeechMs && ['processing', 'speaking'].includes(this.current) && !this.floorHeld) {
+          if (this.matches(event) && this.speechMs >= this.profile.minSpeechMs && ['processing', 'speaking'].includes(this.current) && !this.floorHold) {
             void this.interrupt('speech').catch(() => this.fail('provider_failure'));
           }
         }).catch(() => this.fail('provider_failure', 'endpoint')).finally(() => { this.vadBusy = false; });
@@ -3670,11 +3673,13 @@ class CallPipelineRuntime extends EventEmitter implements VoicePipelineSession {
 
   /**
    * Cuts the reply or the prompt the call is preparing or speaking, as the host's `interrupt()` does, and waits until
-   * the call listens again; nothing when it listens already.
+   * the call listens again; nothing when it listens already. A reply or a prompt still changing its generation as it
+   * is prepared is cut once the change completes, before it speaks.
    */
-  interruptOutput(): Promise<void> {
-    if (this.current !== 'processing' && this.current !== 'speaking') return Promise.resolve();
-    return this.interrupt('other');
+  async interruptOutput(): Promise<void> {
+    while (this.changing && !this.stopping && this.current !== 'closed') await this.whenChanged();
+    if (this.current !== 'processing' && this.current !== 'speaking') return;
+    await this.interrupt('other');
   }
 
   /**
@@ -3687,11 +3692,12 @@ class CallPipelineRuntime extends EventEmitter implements VoicePipelineSession {
     if (this.stopping || this.current !== 'listening' || this.detached || this.changing) throw new Error('session not ready');
     this.speaking = 'say';
     if (options?.allowInterruptions === false) {
-      this.floorHeld = true;
+      const hold = {};
+      this.floorHold = hold;
       try {
         await this.speakPrompt(text);
       } finally {
-        this.floorHeld = false;
+        if (this.floorHold === hold) this.floorHold = undefined;
       }
       return;
     }

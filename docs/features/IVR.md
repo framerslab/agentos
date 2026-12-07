@@ -48,11 +48,11 @@ Both timeouts are whole milliseconds from 0 to 2147483647, the longest a timer c
 
 ## A whole gather
 
-`runGather(io, options?)` runs one gather: the prompt, the caller's keys or spoken answer, matched against the choices, and the retries. `io` is what it reads and drives: `playPrompt(text, { allowSpeech })`, which settles once the prompt has played or was cut; `interruptOutput()`; `onKey(listener)`; `captureTurns(onTurn)`, a session's turn capture; `onSpeechStart(listener)`; `onHangup(listener)`; and `ended()`. A gather node builds it from the session and the transport (below).
+`runGather(io, options?)` runs one gather: the prompt, the caller's keys or spoken answer, matched against the choices, and the retries. `io` is what it reads and drives: `playPrompt(text, { allowSpeech })`, which settles once the prompt has played or was cut; `interruptOutput()`; `onKey(listener)`; `captureTurns(onTurn)`, a session's turn capture; `onSpeechStart(listener)` and `onSpeechEnd(listener)`, read only as a pair; `onHangup(listener)`; and `ended()`. A gather node builds it from the session and the transport (below).
 
 - The gather holds the session's turns ([`captureTurns`](VOICE_SESSION.md#turn-and-playback-controls)) from before its first prompt to its end, across the retries, so no answer reaches the agent or the conversation. With `input: 'dtmf'` the caller's speech is dropped and never reaches the classifier.
-- A try plays its prompt, then starts the first-input time (`firstInputTimeoutMs`). A key allowed to cut the prompt (`bargeIn` `dtmf` or `both`) cuts it through `interruptOutput()`, counts as the first key and starts the inter-digit time; the gather goes on once the cut is done, so the next prompt or node finds the session listening. A key pressed while a prompt it may not cut plays is dropped. The caller starting to speak gives the answer the first-input time again.
-- Keys end the try as `createDigitGather` does (the table above). With `choices`, they are matched by `matchDigits`; without, they are the answer. A finish key or an inter-digit timeout with fewer than `minDigits` keys, and a key outside `validDigits`, are an answer that matches nothing.
+- A try plays its prompt, then starts the first-input time (`firstInputTimeoutMs`). A key allowed to cut the prompt (`bargeIn` `dtmf` or `both`) cuts it through `interruptOutput()`, counts as the first key and starts the inter-digit time; the gather goes on once the cut is done, so the next prompt or node finds the session listening. A key pressed while a prompt it may not cut plays is dropped, and so is a turn said while a prompt speech may not cut (`bargeIn` `dtmf` or `none`) plays. The caller starting to speak holds the first-input time, which runs again from the end of the speech.
+- Keys end the try as `createDigitGather` does (the table above). With `choices`, they are matched by `matchDigits`; without, they are the answer. An inter-digit timeout with fewer than `minDigits` keys, and a finish key with no key before it, are no input. A finish key after fewer than `minDigits` keys, and a key outside `validDigits`, are an answer that matches nothing.
 - A spoken answer is the next completed turn. With `choices`, `matchSpeech` matches it (keywords, keys said as words, then the classifier). Without, it must say keys only ("four two seven one"), at least `minDigits` and at most `numDigits` of them.
 - No input plays `noInputPrompt` and an answer that matches nothing plays `invalidPrompt` (each `prompt` when unset) before the next try, up to `maxTries` (default 3).
 - A hangup ends the gather at once, and so does an abort of `options.signal`. Every listener and timer, and the turn capture, is released as the gather ends, however it ends.
@@ -93,13 +93,13 @@ const welcome = voiceNode('welcome', { mode: 'gather' })
 The `VoiceNodeExecutor` reads, from `state.scratch`:
 
 - the started session (`voiceSession`), whose `captureTurns` takes the spoken answers and whose `user_state_changed` and `close` it listens to;
-- the adapter (`voiceAdapter`), whose `speakPrompt()` plays the prompts and whose `interruptOutput()` cuts them (without it, the session's own `say()` and `interrupt()`);
+- the session's own `say()` and `interrupt()`, which play the prompts and cut them; for a session without them, the adapter (`voiceAdapter`), whose `speakPrompt()` plays the prompts and whose `interruptOutput()` cuts them;
 - the transport (`voiceTransport`, or the session's), whose `dtmf` events are the keys and whose `close` and `disconnected` end the call;
 - for a call whose keys come by webhook, `voiceCallManager` and `voiceCallId`: the `CallManager`'s events for that call are keys too, from one input path, `voiceCallInput`: `'gather'` (default) takes the keys of each `call:gather` result, the carrier's own gather, and `'dtmf'` takes each `call:dtmf` key, so a one-key gather a carrier reports as both events is taken once. Set them only for such a call, since keys the transport also reports would be taken twice. A `call:gather` result's speech is not read;
 - `ivrClassifier`, an `IIntentClassifier` for speech no choice matched, and `ivrLogger`, which gets the gather's content-free warnings.
 
 The node imports the gather runtime when a gather node first runs. Its output carries `exitReason`, `tries`, `input` and `choiceId`, and never the keys or the words. The whole `GatherResult` goes to the next node as `scratch.gather`.
 
-On a session without a call profile, a prompt is spoken with `say()`, and `bargeIn: 'dtmf'` or `'none'` keeps the caller's speech from cutting it. Under a call profile the call speaks it (`pushToTTS()`), and speech can cut it whatever `bargeIn` says.
+A prompt is spoken with the session's `say()`, and `bargeIn: 'dtmf'` or `'none'` keeps the caller's speech from cutting it (`allowInterruptions: false`). Under a call profile the call speaks it as a prompt of its own generation and holds the floor the same way.
 
 Keys and the caller's words are caller content: the matcher, the gather and the gather node never log them, and a classifier sees the words only when the classical matcher found no choice.

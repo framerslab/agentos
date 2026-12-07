@@ -222,6 +222,49 @@ describe('runGather', () => {
     expect(long.prompts).toEqual([MENU.prompt]);
   });
 
+  it('listens to the speech edges as a pair: a speech start with no end does not hold the try', async () => {
+    const f = fakeSession();
+    const io: GatherIo = { ...f.io, onSpeechEnd: undefined };
+    let outcome: unknown;
+    void runGather(io, { prompt: 'Say or enter your account number.', maxTries: 1, firstInputTimeoutMs: 2000 }).then((result) => {
+      outcome = result;
+    });
+    await vi.advanceTimersByTimeAsync(1000);
+    f.speechStart();
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(outcome).toEqual({ exit: 'no-input', input: 'none', tries: 1 });
+    expect(f.listeners()).toBe(0);
+  });
+
+  it('drops a turn said over a prompt speech may not cut, and takes the answer said once it has played', async () => {
+    const f = fakeSession();
+    const result = runGather(f.io, { ...MENU, bargeIn: 'dtmf' });
+    await vi.advanceTimersByTimeAsync(500);
+    f.say('support');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.io.interruptOutput).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(500);
+    f.say('sales');
+    await expect(result).resolves.toMatchObject({ exit: 'choice:sales', input: 'speech', choiceId: 'sales', tries: 1 });
+    expect(f.io.interruptOutput).not.toHaveBeenCalled();
+  });
+
+  it('ends hangup when the call ends while a key cuts the prompt, though the key matched a choice', async () => {
+    const f = fakeSession();
+    let finishCut!: () => void;
+    const io: GatherIo = { ...f.io, interruptOutput: vi.fn(() => new Promise<void>((resolve) => { finishCut = resolve; })) };
+    const result = runGather(io, { ...MENU, numDigits: 1 });
+    await vi.advanceTimersByTimeAsync(500);
+    f.press('2');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(io.interruptOutput).toHaveBeenCalledOnce();
+    f.hangup();
+    finishCut();
+    await expect(result).resolves.toEqual({ exit: 'hangup', input: 'none', tries: 1 });
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(f.listeners()).toBe(0);
+  });
+
   it('ends hangup on a hangup and interrupted on an abort, with no listener, timer or capture left', async () => {
     const call = fakeSession();
     const hungUp = runGather(call.io, MENU);
