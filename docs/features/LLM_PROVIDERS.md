@@ -343,8 +343,9 @@ Every provider reports each call's token usage. Whether the result also carries 
 |----------|-----------------|
 | OpenAI, Anthropic, Gemini | Priced from the provider's own table of the vendor's list prices ([`openaiPricing.ts`](https://github.com/framerslab/agentos/blob/master/src/core/llm/providers/implementations/openaiPricing.ts), [`anthropicCatalog.ts`](https://github.com/framerslab/agentos/blob/master/src/core/llm/providers/implementations/anthropicCatalog.ts), [`GeminiProvider.ts`](https://github.com/framerslab/agentos/blob/master/src/core/llm/providers/implementations/GeminiProvider.ts)). A model the table has no row for reports no cost. |
 | OpenRouter, Requesty | The cost the gateway returns with the response |
+| Opper | The cost Opper reports with the response (the `X-Opper-Cost` header, or `cost` on a streamed answer's usage chunk); none when the response reports none. A spend budget prices a call with no reported cost at the row a host registered for `opper` with `registerModelPricing()`, where it registered one |
 | Ollama, Claude Code CLI, Gemini CLI | `0` |
-| Groq, Together, Mistral, xAI, LiteLLM, Opper, MiniMax | These providers send their calls through the OpenAI provider (MiniMax extends it), which prices a call from OpenAI's table ([`openaiPricing.ts`](https://github.com/framerslab/agentos/blob/master/src/core/llm/providers/implementations/openaiPricing.ts)) by the model id the response names, exact or with a trailing `-YYYY-MM-DD` removed; an id the table has no row for reports no cost. The table lists only OpenAI's models, so a call to the default model of Groq, Together, Mistral, xAI or MiniMax reports no cost, and a LiteLLM or Opper call whose response names an OpenAI model, such as `gpt-4o-mini`, is priced at OpenAI's list price. A spend budget charges such a call at the row a host registered for the provider with `registerModelPricing()`, where it registered one, instead of the cost reported. |
+| Groq, Together, Mistral, xAI, LiteLLM, MiniMax | These providers send their calls through the OpenAI provider (MiniMax extends it), which prices a call from OpenAI's table ([`openaiPricing.ts`](https://github.com/framerslab/agentos/blob/master/src/core/llm/providers/implementations/openaiPricing.ts)) by the model id the response names, exact or with a trailing `-YYYY-MM-DD` removed; an id the table has no row for reports no cost. The table lists only OpenAI's models, so a call to the default model of Groq, Together, Mistral, xAI or MiniMax reports no cost, and a LiteLLM call whose response names an OpenAI model, such as `gpt-4o-mini`, is priced at OpenAI's list price. A spend budget charges such a call at the row a host registered for the provider with `registerModelPricing()`, where it registered one, instead of the cost reported. |
 
 Prices for a host: `openAIModelPricing(modelId)` and `anthropicModelPricing(modelId)`, exported from `@framers/agentos/safety/runtime` and from the package root with the types `OpenAIModelPrice` and `AnthropicModelPrice`, give a spend guard a call's list price in USD per 1K tokens before the call is made, without loading a provider: `{ input, output, cachedInput? }` for OpenAI, `cachedInput` being the cached-input rate [OpenAI's pricing page](https://developers.openai.com/api/docs/pricing) lists for the model (absent where it lists none, for the pro models, or no longer lists the model; such a model's cache reads are billed at `input`), and `{ input, output, cacheRead, cacheWrite, cacheWriteOneHour, longContext? }` for Claude, `cacheWrite` and `cacheWriteOneHour` being the 5-minute and 1-hour prompt-cache writes at 1.25x and 2x the input rate. `modelPricing(providerId, modelId)` reads both tables, and a table a host registers for any other provider with `registerModelPricing()`, in one shape in USD per million tokens with every tier a request can reach; `estimateMaxCallCostUSD()` bounds a call's cost with it ([Pricing a call before it is sent](../safety/SAFETY_PRIMITIVES.md#pricing-a-call-before-it-is-sent)). `anthropicModelPricing` resolves an exact catalog id, a dated snapshot of a bare id (`claude-sonnet-5-5-20261001`) and the bare alias of a dated row (`claude-opus-4-5`), and answers `undefined` for any other id (`claude-opus-4`, `claude-sonnet-4`, `claude`), never a prefix guess; a retired snapshot (`claude-opus-4-20250514`) prices by its exact id alone. `longContext` is present on a model priced by prompt length (Claude Haiku 5.5: `{ fromTokens: 100000, input, output, cacheRead, cacheWrite, cacheWriteOneHour }`) and names the prompt size above which its long `input`, `output` and `cacheRead` rates apply; `estimateAnthropicCostUSD` bills a response whose prompt, cached tokens included, is over that size at the same long rates.
 
@@ -667,7 +668,27 @@ A `vendor/model` id goes to Opper when the call names Opper, with
 `provider: 'opper'` or as `opper:anthropic/claude-sonnet-4-6`. Without a
 provider, a prefix that is a provider id agentos knows names that provider,
 as it does for an OpenRouter or Requesty id, so `anthropic/claude-sonnet-4-6`
-alone goes to Anthropic.
+alone goes to Anthropic. In an AgentOS runtime whose provider manager has
+Opper as its default provider (`isDefault: true`), a `vendor/model` id with
+no provider goes to Opper instead, never to the vendor's own provider and its
+key, and a bare id that Opper's catalog and another provider's both list,
+such as `gpt-4o`, goes to Opper as the default.
+
+`OPPER_API_KEY` and a `setDefaultProvider()` key for Opper go only to Opper's
+own root, to `OPPER_BASE_URL` or to the global default's `baseUrl`: a call
+that names a `baseUrl` of its own passes its own `apiKey` with it, or is
+refused before any request. `OPPER_API_KEY` can hold several keys separated
+by commas; chat calls and `embedText()` each send one key of the pool per
+request, ordered by `AGENTOS_KEY_POOL_STRATEGY_OPPER`.
+
+A call's `usage.costUSD` is the cost Opper reported for it: the
+`X-Opper-Cost` response header on an answer read whole, or the `cost` on a
+streamed answer's usage chunk
+([Opper's OpenAPI document](https://api.opper.ai/v3/openapi.yaml)). An answer
+that reports none has no cost: Opper bills the rate of the route that served
+the call, which OpenAI's price table does not hold. Retries, malformed
+streams and the other transport events are logged under the provider
+`opper`.
 
 ### LiteLLM
 

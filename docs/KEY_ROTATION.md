@@ -174,7 +174,7 @@ The variable names Anthropic alone, so a product that also holds a list of OpenA
 - **Speech TTS:** ElevenLabs, OpenAI TTS, Deepgram, MiniMax
 - **Speech STT:** OpenAI Whisper, Deepgram, AssemblyAI
 - **Voice Pipeline:** OpenAI batch TTS, Whisper batch STT, Realtime TTS and Realtime transcription STT, ElevenLabs batch and streaming TTS and streaming STT, Cartesia batch and streaming TTS, Hume batch and streaming TTS, Deepgram Aura batch and streaming TTS, Deepgram streaming STT and Deepgram pre-recorded batch STT
-- **Embeddings and translation:** OpenAI
+- **Embeddings and translation:** OpenAI; `embedText()` on Opper too, which sends each request one key of a comma-separated `OPPER_API_KEY` and reads `AGENTOS_KEY_POOL_STRATEGY_OPPER` first
 - **Image:** OpenAI, Stability, Flux, Fal, Replicate, OpenRouter
 - **Video:** Fal, Replicate, Runway, Gemini
 - **Audio:** ElevenLabs SFX, Suno, Udio, Stable Audio, Fal, Replicate
