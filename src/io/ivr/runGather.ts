@@ -167,13 +167,14 @@ export async function runGather(io: GatherIo, options: GatherOptions = {}): Prom
   const bargeIn = options.bargeIn ?? 'both';
   const keysCut = bargeIn === 'both' || bargeIn === 'dtmf' || bargeIn === 'hard-cut' || bargeIn === 'soft-fade';
   const speechCuts = bargeIn === 'both' || bargeIn === 'speech' || bargeIn === 'hard-cut' || bargeIn === 'soft-fade';
-  // Keys said as words follow the rules keys pressed do: a finish key ends them and is not kept, and a key outside
-  // validDigits matches nothing.
+  // Keys said as words follow the rules keys pressed do: a finish key ends them and is not kept, a key outside
+  // validDigits matches nothing, and fewer than minDigits or more than numDigits keys are no answer.
   const finishKey = options.finishOnKey ?? '#';
   const validKeys = options.validDigits ?? '0123456789*#';
   const keyRules = (said: string): string | null => {
     const keys = finishKey && said.includes(finishKey) ? said.slice(0, said.indexOf(finishKey)) : said;
-    return keys.length > 0 && [...keys].every((key) => validKeys.includes(key)) ? keys : null;
+    if (keys.length === 0 || keys.length < minDigits || (options.numDigits !== undefined && keys.length > options.numDigits)) return null;
+    return [...keys].every((key) => validKeys.includes(key)) ? keys : null;
   };
   const matcher = options.choices
     ? createIvrMatcher(options.choices, { language: options.language, classifier: options.classifier, classifierTimeoutMs: options.classifierTimeoutMs, logger: options.logger, readKeys: keyRules })
@@ -231,13 +232,13 @@ export async function runGather(io: GatherIo, options: GatherOptions = {}): Prom
         let playout: Promise<void> | undefined;
         const cut = (): void => {
           playing = false;
-          const playedOut = playout;
           cutting = Promise.resolve()
             .then(() => io.interruptOutput())
             .catch(() => {
               options.logger?.warn('IVR gather could not cut its prompt');
-              // A prompt that could not be cut is still heard: the gather goes on once it has played out.
-              return playedOut;
+              // A prompt that could not be cut is still heard: the gather goes on once it has played out. The playout is
+              // read now, so a key the prompt's own start delivered finds it too.
+              return playout;
             });
         };
         const finish = (outcome: TryOutcome): void => {
@@ -308,7 +309,7 @@ export async function runGather(io: GatherIo, options: GatherOptions = {}): Prom
               // Keys said as words follow the rules keys pressed do (keyRules).
               const said = spokenDigits(transcript, options.language);
               const digits = said === null ? null : keyRules(said);
-              if (digits === null || digits.length < minDigits || (options.numDigits !== undefined && digits.length > options.numDigits)) {
+              if (digits === null) {
                 finish({ kind: 'no-match' });
                 return;
               }
