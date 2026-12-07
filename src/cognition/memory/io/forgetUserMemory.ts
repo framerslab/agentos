@@ -106,8 +106,20 @@ export interface ForgetUserMemoryOptions {
   drain?: () => Promise<{ drained: number; pendingAtDeadline: number }>;
   /** Runs the deletes in the subject's turn, after its writes and compiles. Unset: they run at once. */
   onChain?: <T>(work: () => Promise<T>) => Promise<T>;
+  /**
+   * How many of the subject's writes are running that `drain` did not count: those started after its wait was read.
+   * It is read in the same step that places the deletes, with nothing awaited between, so no write starts between the
+   * count and the placing. One running counts as running at the deadline: the deletes then run at once rather than
+   * behind it on the subject's turn, and its guard takes it back when it lands. Unset: none.
+   */
+  runningSinceDrain?: () => number;
   /** False when a tombstone that is already written is being applied again, at open or on demand. Default true. */
   writeTombstone?: boolean;
+  /**
+   * The tombstone the caller wrote for this deletion before it started, as {@link writeTombstonesTogether} returns it
+   * for each subject of a set: the deletion writes none, and reports this one.
+   */
+  writtenTombstone?: ForgetMemoryReport['tombstone'];
   /**
    * Entries the caller adds to the report: stores it reached itself, and stores it knows are not reached. They do not
    * change `complete`. A function is called once the tombstone is written and the deletes are done, so what it
@@ -363,6 +375,32 @@ async function deleteWhatTheUserSaidElsewhere(input: {
 }
 
 /**
+ * Writes the tombstones of a deletion of several subjects (a person and the sessions linked to them) as one write to
+ * the ledger, before anything of theirs is deleted: the copy's one transaction holds all of them or none, and then the
+ * store's ({@link ForgottenLedger.markForgottenTogether}). The corrections the copy keeps under each subject's keys,
+ * this agent's and any other agent's, are found under the copy's lock and deleted in that same transaction. So a deletion cut short after the
+ * copy committed leaves every subject of the set forgotten, and the next re-application of the tombstones deletes what
+ * each still holds, found by the subject alone, with no link between them kept anywhere; one cut short before it
+ * leaves every subject as it was. Each subject's deletion then runs with `writtenTombstone` set to its entry.
+ *
+ * @returns Each subject's tombstone as its deletion reports it, in order.
+ * @throws TypeError when a subject has another kind or no id, or an id no conversation key can be built from.
+ * @throws What the ledger throws when the tombstones cannot be written to both of its copies: nothing is deleted.
+ * @internal
+ */
+export async function writeTombstonesTogether(
+  ledger: ForgottenLedger,
+  agentId: string,
+  subjects: readonly SuppressionSubject[],
+): Promise<Array<ForgetMemoryReport['tombstone']>> {
+  // Each subject's key under this agent; the copy's corrections under any agent's key of theirs are found under the
+  // copy's lock, in the tombstones' own transaction.
+  const keys = subjects.map((subject) => conversationScopeKey(agentId, subject));
+  const { form, written } = await ledger.markForgottenTogether(subjects, { dropCorrectionsOf: keys });
+  return written.map((one) => ({ form, written: one }));
+}
+
+/**
  * Deletes one subject's memory from a store for good and keeps it deleted.
  *
  * On a PostgreSQL store the tombstone and the deletes that follow it hold the store's write barrier exclusively, in
@@ -404,7 +442,10 @@ export async function forgetUserMemory(options: ForgetUserMemoryOptions): Promis
   if (!ledger) throw new Error('forgetUserMemory: the store has no forgotten-user ledger');
   const ownKey = conversationScopeKey(agentId, subject);
 
-  const { drained, pendingAtDeadline } = (await options.drain?.()) ?? { drained: 0, pendingAtDeadline: 0 };
+  const waited = (await options.drain?.()) ?? { drained: 0, pendingAtDeadline: 0 };
+  const { drained } = waited;
+  /** The writes the wait left running, with those the caller counts as started since, read as the deletes are placed. */
+  let pendingAtDeadline = waited.pendingAtDeadline;
 
   /**
    * The tombstone, with the corrections the ledger's copy keeps under each of the subject's keys deleted in its own
@@ -648,8 +689,16 @@ export async function forgetUserMemory(options: ForgetUserMemoryOptions): Promis
   // the subject's turn is waiting for the barrier, and reads the tombstone once this transaction has committed.
   const { tombstone, ran } = await ledger.exclusively(async () => {
     const written: ForgetMemoryReport['tombstone'] =
-      options.writeTombstone === false ? { form: ledger.keyed ? 'keyed' : 'unkeyed', written: false } : await writeTombstone();
+      options.writtenTombstone !== undefined
+        ? { form: options.writtenTombstone.form, written: options.writtenTombstone.written }
+        : options.writeTombstone === false
+          ? { form: ledger.keyed ? 'keyed' : 'unkeyed', written: false }
+          : await writeTombstone();
     const alone = ledger.heldBarrier() === 'exclusive';
+    // Counted in the step that places the deletes, nothing awaited between: a write of the subject that started while
+    // the deletion waited for the ledger is counted, and it cannot start between the count and the placing. Set, not
+    // added to, so a holder that runs this again counts once.
+    pendingAtDeadline = waited.pendingAtDeadline + (options.runningSinceDrain?.() ?? 0);
     const done = !alone && options.onChain && pendingAtDeadline === 0 ? await options.onChain(deletes) : await deletes();
     return { tombstone: written, ran: done };
   });

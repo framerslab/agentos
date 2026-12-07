@@ -871,6 +871,144 @@ describe.each(RUNTIMES)('with %s', (_name, runtime) => {
       expect(lines('memory.forget_done')).toHaveLength(3);
     });
 
+    /** Makes the ledger table of `file` refuse a row of `hash`, until the returned function lifts it. */
+    const refuseRow = (file: string, hash: string): (() => void) => {
+      const db = new Database(file);
+      try {
+        db.exec(
+          `CREATE TRIGGER refuse_row BEFORE INSERT ON agentos_learning_forgotten WHEN NEW.hash = '${hash}' BEGIN SELECT RAISE(ABORT, 'refused'); END`,
+        );
+      } finally {
+        db.close();
+      }
+      return () => {
+        const again = new Database(file);
+        try {
+          again.exec('DROP TRIGGER refuse_row');
+        } finally {
+          again.close();
+        }
+      };
+    };
+
+    it("writes a person's tombstone and her linked session's in one write to the copy: a copy that refuses one leaves neither, and deletes nothing", async () => {
+      const { a } = await open({ compile: false });
+      const visitor = { kind: 'session' as const, id: 'visitor-1' };
+      await turn(a, 'alice-session', alice.id, 'My canary is LARK-LINK-1.');
+      await turn(a, 'visitor-1', undefined, 'My canary is WREN-LINK-2.');
+      const herWords = saidOf(keyOf(alice));
+      const visitorWords = saidOf(keyOf(visitor));
+      // The copy refuses the session's tombstone.
+      const lift = refuseRow(copyFile(), await ForgottenLedger.hash('', visitor, SUITE_KEY));
+
+      await expect(a.forgetUser!(alice.id, { linkedSessions: ['visitor-1'] })).rejects.toThrow();
+      // The copy took neither tombstone, so the deletion deleted nothing of either of them.
+      expect(await a.memory!.isForgotten(alice)).toBe(false);
+      expect(await a.memory!.isForgotten(visitor)).toBe(false);
+      expect(saidOf(keyOf(alice))).toEqual(herWords);
+      expect(saidOf(keyOf(visitor))).toEqual(visitorWords);
+
+      // Made again once the copy takes it, the deletion deletes both.
+      lift();
+      const report = await a.forgetUser!(alice.id, { linkedSessions: ['visitor-1'] });
+      expect(report.tombstone).toEqual({ form: 'keyed', written: true });
+      expect(saidOf(keyOf(alice))).toEqual([]);
+      expect(saidOf(keyOf(visitor))).toEqual([]);
+    });
+
+    it('leaves a person and her linked session both forgotten when the store refuses their tombstones after the copy took them, and the next applyTombstones deletes both with no link kept', async () => {
+      const { a } = await open({ compile: false });
+      const visitor = { kind: 'session' as const, id: 'visitor-2' };
+      await turn(a, 'alice-session', alice.id, 'My canary is LARK-LINK-3.');
+      await turn(a, 'visitor-2', undefined, 'My canary is WREN-LINK-4.');
+      // The store refuses the session's tombstone once the copy has committed both.
+      const lift = refuseRow(storeFile(), await ForgottenLedger.hash('', visitor, SUITE_KEY));
+
+      await expect(a.forgetUser!(alice.id, { linkedSessions: ['visitor-2'] })).rejects.toThrow();
+      // The copy holds both: each is forgotten, and none of their writes is filed from now on.
+      expect(await a.memory!.isForgotten(alice)).toBe(true);
+      expect(await a.memory!.isForgotten(visitor)).toBe(true);
+
+      // The re-application brings the store up to date from the copy and deletes what each still holds, found by the
+      // subject alone: the call that named the link is gone.
+      lift();
+      const reports = await a.applyTombstones!();
+      expect(reports.length).toBeGreaterThanOrEqual(2);
+      expect(saidOf(keyOf(alice))).toEqual([]);
+      expect(saidOf(keyOf(visitor))).toEqual([]);
+    });
+
+    it("drops a person's correction the copy keeps under another agent's key in the tombstones' own write", async () => {
+      const { a } = await open({ compile: false });
+      await turn(a, 'alice-session', alice.id, 'My canary is LARK-KEPT-1.');
+      const ledger = a.memory!.forgotten!;
+      const otherKey = conversationScopeKey('other-agent', alice);
+      await ledger.keepCorrection({ traceId: 'trace-other-1', scopeId: otherKey, text: 'A correction kept elsewhere.', createdAt: Date.now() });
+      // A read of the kept corrections made before the tombstones' write does not see it, as when it is filed meanwhile.
+      const scan = vi.spyOn(ledger, 'keptCorrections').mockResolvedValue([]);
+      await a.forgetUser!(alice.id);
+      scan.mockRestore();
+      expect((await ledger.keptCorrections()).map((row) => row.scopeId)).not.toContain(otherKey);
+    });
+
+    it('refuses a blank user id before it forgets any linked session, when the agent runs a learning layer', async () => {
+      vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+      const { a } = await open({ runtime: 'gmi', learning: true });
+      const visitor = { kind: 'session' as const, id: 'visitor-blank' };
+      await expect(a.forgetUser!('   ', { linkedSessions: ['visitor-blank'] })).rejects.toThrow('non-blank');
+      expect(await a.memory!.isForgotten(visitor)).toBe(false);
+    });
+
+    it("opens a second person's session on the same handle after an unkeyed deletion the store refused once the copy took it", async () => {
+      const { a } = await open({ compile: false, tombstoneKey: undefined });
+      const visitor = { kind: 'session' as const, id: 'visitor-unkeyed' };
+      await turn(a, 'alice-session', alice.id, 'My canary is LARK-UNKEYED-1.');
+      const lift = refuseRow(storeFile(), await ForgottenLedger.hash('', visitor));
+      await expect(a.forgetUser!(alice.id, { linkedSessions: ['visitor-unkeyed'] })).rejects.toThrow();
+      lift();
+      // The copy holds unkeyed tombstones now: a second person needs no tombstone key on this handle.
+      expect(() => a.session('bob-session', { userId: bob.id })).not.toThrow();
+    });
+
+    if ('runtime' in runtime) {
+      it("does not wait past the deadline for a linked session's write that started after the set's wait", async () => {
+        const { a } = await open({ compile: false });
+        const ledger = a.memory!.forgotten!;
+        const visitorKey = keyOf({ kind: 'session', id: 'visitor-late' });
+        // The visitor's writes wait for the gate; every other write runs.
+        let release!: () => void;
+        const gate = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        let held = 0;
+        const remember = a.memory!.remember.bind(a.memory!);
+        vi.spyOn(a.memory!, 'remember').mockImplementation(async (...args: Parameters<typeof remember>) => {
+          if (args[1]?.scopeId === visitorKey) {
+            held += 1;
+            await gate;
+          }
+          return remember(...args);
+        });
+        // The visitor's turn starts once the set has waited, before its tombstones are written, and its write is held.
+        const together = ledger.markForgottenTogether.bind(ledger);
+        let visitorTurn: Promise<unknown> | undefined;
+        vi.spyOn(ledger, 'markForgottenTogether').mockImplementation(async (...args: Parameters<typeof together>) => {
+          visitorTurn = a.session('visitor-late').send('My canary is WREN-LATE-9.').catch(() => undefined);
+          await vi.waitFor(() => expect(held).toBeGreaterThan(0), { timeout: 4_000 });
+          return together(...args);
+        });
+
+        const report = await a.forgetUser!(alice.id, { linkedSessions: ['visitor-late'] });
+        // The deletion did not wait for the held write: it says a write was still running.
+        expect(report.pendingAtDeadline).toBeGreaterThanOrEqual(1);
+        expect(report.complete).toBe(false);
+        // The write lands after the tombstone, and is taken back.
+        release();
+        await visitorTurn;
+        await vi.waitFor(() => expect(saidOf(visitorKey)).toEqual([]), { timeout: 4_000 });
+      });
+    }
+
     it('a compile and a deletion started together leave no page', async () => {
       const { a } = await open();
       await turn(a, 's1', 'alice', 'My canary is LARK-7.');
@@ -913,7 +1051,7 @@ describe.each(RUNTIMES)('with %s', (_name, runtime) => {
       await turn(a, 's1', 'alice', 'My canary is LARK-7.');
       const held = session.messages().length;
       expect(held).toBeGreaterThan(0);
-      vi.spyOn(a.memory!.forgotten!, 'markForgotten').mockRejectedValueOnce(new Error('the copy cannot be written'));
+      vi.spyOn(a.memory!.forgotten!, 'markForgottenTogether').mockRejectedValueOnce(new Error('the copy cannot be written'));
 
       await expect(a.forgetUser!('alice')).rejects.toThrow('the copy cannot be written');
 
