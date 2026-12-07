@@ -50,6 +50,8 @@ import { registerUnregisteredConversationScopes, reopenCompiledScopes } from './
 import { CONVERSATION_SCOPE_TABLES, LEGACY_OWNER_TABLE, PORTABLE_TABLES, PORTABLE_TABLE_PRIMARY_KEYS } from './portable-tables.js';
 import { redactPostgresPassword } from './postgresPasswordRedaction.js';
 import { withAdapterTransactionLock } from './adapterTransactionLock.js';
+import { physicalAdapterOf } from './adapterAlias.js';
+import { heldBarrier, heldIsolation, routedAdapter } from './barrierSpan.js';
 import { keyTraceCopies } from './SqlKnowledgeGraph.js';
 import {
   brainHoldsScopeIdFormRecord,
@@ -203,8 +205,9 @@ async function entryExists(entry: string): Promise<boolean> {
  * be replaced there.
  *
  * @throws {Error} Naming `to` when a file is already there.
+ * @internal
  */
-async function publishWithoutReplacing(from: string, to: string): Promise<void> {
+export async function publishWithoutReplacing(from: string, to: string): Promise<void> {
   const taken = (): Error => new Error(`Brain.exportToSqlite: target already exists: ${to}`);
   try {
     await fs.link(from, to);
@@ -327,6 +330,11 @@ function createReference<T extends object>(target: T): ReferenceLike<T> {
 }
 
 const coordinationTokens = new Map<string, ReferenceLike<object>>();
+/**
+ * The token of each brain opened on an adapter object the caller built, by that object. A PostgreSQL adapter and its
+ * routing view (`brain.adapter`) are one store: both are looked up by the adapter object behind the view, so a Brain
+ * opened again on `brain.adapter` shares the first one's scope turns and compile fence.
+ */
 const adapterCoordinationTokens = new WeakMap<StorageAdapter, Map<string, object>>();
 const coordinationTokenFinalizer: FinalizerLike<CoordinationTokenRegistration> | null =
   FinalizationRegistryImplementation
@@ -354,19 +362,21 @@ function rememberAdapterCoordinationToken(
   brainId: string,
   token: object,
 ): void {
-  let tokens = adapterCoordinationTokens.get(adapter);
+  const physical = physicalAdapterOf(adapter);
+  let tokens = adapterCoordinationTokens.get(physical);
   if (!tokens) {
     tokens = new Map();
-    adapterCoordinationTokens.set(adapter, tokens);
+    adapterCoordinationTokens.set(physical, tokens);
   }
   tokens.set(brainId, token);
 }
 
 function coordinationTokenForAdapter(adapter: StorageAdapter, brainId: string): object {
-  let tokens = adapterCoordinationTokens.get(adapter);
+  const physical = physicalAdapterOf(adapter);
+  let tokens = adapterCoordinationTokens.get(physical);
   if (!tokens) {
     tokens = new Map();
-    adapterCoordinationTokens.set(adapter, tokens);
+    adapterCoordinationTokens.set(physical, tokens);
   }
   let token = tokens.get(brainId);
   if (!token) {
@@ -380,7 +390,7 @@ function rememberedAdapterCoordinationToken(
   adapter: StorageAdapter,
   brainId: string,
 ): object | undefined {
-  return adapterCoordinationTokens.get(adapter)?.get(brainId);
+  return adapterCoordinationTokens.get(physicalAdapterOf(adapter))?.get(brainId);
 }
 
 async function sqliteCoordinationIdentity(
@@ -705,6 +715,8 @@ export class Brain {
   /**
    * The cross-platform storage adapter backing this brain.
    * Not exposed publicly — consumers use the async proxy methods instead.
+   * A PostgreSQL adapter is held through its routing view: the same adapter, whose statements run on the transaction of
+   * a write-barrier holder while one runs in the caller's async context, and on the adapter as it is otherwise.
    */
   private readonly _adapter: StorageAdapter;
 
@@ -756,7 +768,7 @@ export class Brain {
     readonly tablePrefix: string,
   ) {
     this.tables = brainTableNames(tablePrefix);
-    this._adapter = adapter;
+    this._adapter = routedAdapter(adapter);
     this._features = features;
     this.#brainId = brainId;
     this.#coordinationToken = coordinationToken;
@@ -1483,6 +1495,11 @@ export class Brain {
    *
    * - Postgres: a `REPEATABLE READ, READ ONLY` transaction on a pooled
    *   connection of its own; other connections' writes stay outside it.
+   *   Called by work that holds the store's write barrier, `read` runs in
+   *   that holder's transaction when it reads at `REPEATABLE READ`, and is
+   *   refused before it runs when it reads at `READ COMMITTED`, where a row
+   *   another connection commits between two of its statements would be
+   *   seen by the second alone.
    * - A better-sqlite3 file in WAL mode (as `openSqlite` opens it): a read
    *   transaction on a second, read-only connection to the file. WAL gives
    *   it one snapshot, and the brain's own connection keeps writing.
@@ -1491,6 +1508,8 @@ export class Brain {
    *   runs on the brain's adapter as it is.
    *
    * @param read - Reads the view; its result is returned.
+   * @throws Error on Postgres, called by work that holds the store's write
+   *   barrier in a `READ COMMITTED` transaction: nothing is read.
    */
   async readConsistently<T>(read: (source: StorageAdapter) => Promise<T>): Promise<T> {
     return this._readSnapshot(read);
@@ -1499,6 +1518,17 @@ export class Brain {
   /** {@link readConsistently}, which an export of this brain reads through. */
   private async _readSnapshot<T>(read: (source: StorageAdapter) => Promise<T>): Promise<T> {
     if (this._features.dialect.name === 'postgres') {
+      // A holder of the store's write barrier reads in its own transaction, whose isolation the holder chose: a
+      // transaction's isolation cannot be set once it has run a query. Only a holder that reads at repeatable read
+      // gives the one view this promises; in a weaker one the read is refused rather than made in a weaker view.
+      if (heldBarrier(this._adapter) !== undefined) {
+        if (heldIsolation(this._adapter) !== 'repeatable read') {
+          throw new Error(
+            "Brain: a consistent read inside a holder of the store's write barrier needs that holder's transaction to read at REPEATABLE READ",
+          );
+        }
+        return read(this._adapter);
+      }
       return withAdapterTransactionLock(this._adapter, () =>
         this._adapter.transaction(async (trx) => {
           await trx.exec('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY');

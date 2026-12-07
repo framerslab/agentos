@@ -18,7 +18,8 @@ import type { GenerateTextOptions, GenerationHookContext } from '../generateText
 import type { AgentMemoryProvider, MemoryHookContext } from '../agent.js';
 import { listedErrorFields } from '../../core/logging/events.js';
 import { memoryLog } from '../../cognition/memory/log.js';
-import { memoryItemsOf, recallCatalogOf, renderMemoryRecallBlock } from './memoryDataBlock.js';
+import { fitMemoryRecallBlock, memoryItemsOf, recallCatalogOf, type FittedMemoryRecallBlock } from './memoryDataBlock.js';
+import { recallLog } from '../../cognition/memory/retrieval/recall/log.js';
 
 /** Timeout applied to memory.getContext calls to prevent hangs. */
 export const MEMORY_TIMEOUT_MS = 5000;
@@ -40,12 +41,24 @@ export interface MemoryProviderHookOptions {
    */
   timeoutMs?: number;
   /**
-   * Token budget forwarded to `getContext` as the ceiling of the recalled
-   * text. The `<memory_recall>` block it is sent in adds its tags, its note,
-   * each record's keys and the escapes of `<`, `>` and `&` beyond it.
+   * Token budget of the whole `<memory_recall>` block a turn sends, counted on
+   * the block as it is sent (its tags, its note, each record's keys and
+   * `when`, the escapes and the data marks included; `memoryRecallBlockTokens`).
+   * It is forwarded to `getContext`; the items of a recall whose block is over
+   * it are left out from the last, and the first is cut to fit when it alone
+   * is over. 0 or less sends no block.
    * Defaults to {@link DEFAULT_MEMORY_TOKEN_BUDGET}.
    */
   tokenBudget?: number;
+}
+
+/**
+ * The hook options a runtime passes: the agent's {@link MemoryProviderHookOptions} and `memory.recall.maxTraces`, which
+ * is forwarded to `getContext` and caps the items a block carries.
+ */
+export interface MemoryProviderRecallOptions extends MemoryProviderHookOptions {
+  /** The most items a block carries, forwarded to `getContext`; unset, no cap. */
+  maxTraces?: number;
 }
 
 /** One turn as the memory hooks see it: the user's text and who the turn serves. */
@@ -95,16 +108,17 @@ function isRecallShape(value: unknown): boolean {
 export async function recallForTurn(
   provider: AgentMemoryProvider,
   turn: MemoryTurn,
-  hookOptions?: MemoryProviderHookOptions,
+  hookOptions?: MemoryProviderRecallOptions,
 ): Promise<Recalled> {
   if (!provider.getContext) return null;
   const timeoutMs = hookOptions?.timeoutMs ?? MEMORY_TIMEOUT_MS;
   const tokenBudget = hookOptions?.tokenBudget ?? DEFAULT_MEMORY_TOKEN_BUDGET;
+  const maxTraces = hookOptions?.maxTraces;
   const TIMED_OUT = Symbol('timed out');
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     const result = await Promise.race([
-      provider.getContext(turn.userText, { tokenBudget, context: turn.context }),
+      provider.getContext(turn.userText, { tokenBudget, ...(maxTraces !== undefined ? { maxTraces } : {}), context: turn.context }),
       new Promise<typeof TIMED_OUT>((resolve) => {
         timer = setTimeout(() => resolve(TIMED_OUT), timeoutMs);
       }),
@@ -129,6 +143,35 @@ export async function recallForTurn(
 }
 
 /**
+ * A provider's recall as the block a turn sends: its items (at most `maxTraces` of them, when set) and the wiki's
+ * catalog, held to the hook's `tokenBudget` by {@link fitMemoryRecallBlock}. A recall the budget or the cap trims writes
+ * one `memory.recall.block_trimmed` line with the counts (never a text).
+ *
+ * @param result - What `getContext` resolved.
+ * @param hookOptions - The token budget and the cap; the module default budget when omitted.
+ */
+export function recallBlockOf(result: Recalled, hookOptions?: MemoryProviderRecallOptions): FittedMemoryRecallBlock {
+  const recalled = memoryItemsOf(result);
+  const maxTraces = hookOptions?.maxTraces;
+  const items = maxTraces !== undefined && recalled.length > maxTraces ? recalled.slice(0, maxTraces) : recalled;
+  const budget = hookOptions?.tokenBudget ?? DEFAULT_MEMORY_TOKEN_BUDGET;
+  const fitted = fitMemoryRecallBlock(items, recallCatalogOf(result), budget, DEFAULT_MEMORY_TOKEN_BUDGET);
+  const capped = recalled.length - items.length;
+  if (capped > 0 || fitted.itemsDropped > 0 || fitted.catalogDropped > 0 || fitted.textCut) {
+    recallLog.info('memory.recall.block_trimmed', {
+      budget: Number.isFinite(fitted.budget) ? Math.max(0, fitted.budget) : -1,
+      tokens: fitted.tokens,
+      items_kept: fitted.items.length,
+      items_capped: capped,
+      items_dropped: fitted.itemsDropped,
+      catalog_dropped: fitted.catalogDropped,
+      text_cut: fitted.textCut ? 'yes' : 'no',
+    });
+  }
+  return fitted;
+}
+
+/**
  * Apply a memory provider's recall to an options object.
  *
  * @param baseOpts - The GenerateTextOptions object to wrap.
@@ -148,7 +191,7 @@ export function applyMemoryProvider(
   baseOpts: Partial<GenerateTextOptions>,
   provider: AgentMemoryProvider | undefined,
   turn: MemoryTurn,
-  hookOptions?: MemoryProviderHookOptions,
+  hookOptions?: MemoryProviderRecallOptions,
 ): Partial<GenerateTextOptions> {
   if (!provider?.getContext) return baseOpts;
   const userOnBefore = baseOpts.onBeforeGeneration;
@@ -166,11 +209,10 @@ export function applyMemoryProvider(
   ): Promise<GenerationHookContext | void> => {
     recalled ??= recallForTurn(provider, guarded ? { ...turn, userText: sentTurnText(ctx) ?? turn.userText } : turn, hookOptions);
     const result = await recalled;
-    const items = memoryItemsOf(result);
-    const catalog = recallCatalogOf(result);
+    // Fitted once for the call: the same block goes into every model call of it.
+    block ??= recallBlockOf(result, hookOptions).block ?? '';
     let nextCtx: GenerationHookContext = ctx;
-    if (items.length > 0 || catalog.length > 0) {
-      block ??= renderMemoryRecallBlock(items, catalog);
+    if (block) {
       // Recalled text is data in a user-role message right before the turn's own user message, never a system
       // message: the system prefix and the earlier turns stay as they were, so a cached prefix is still read. The
       // turn's message is the last user message of the call's first request; its distance from the leading system

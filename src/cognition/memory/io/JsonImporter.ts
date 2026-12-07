@@ -407,6 +407,7 @@ export class JsonImporter {
           scopes: (Array.isArray(payload.scopes) ? payload.scopes : []) as ImportedScopeRow[],
           pages: split.pagesIn,
           written: context.writtenTraceIds,
+          resolved: context.traceIds,
           stored: context.storedTraces,
         },
         result.errors,
