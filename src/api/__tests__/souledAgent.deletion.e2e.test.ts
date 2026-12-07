@@ -701,6 +701,73 @@ describe.each(RUNTIMES)('with %s', (_name, runtime) => {
       expect(lines('memory.forget_done')).toHaveLength(3);
     });
 
+    /** Makes the ledger table of `file` refuse a row of `hash`, until the returned function lifts it. */
+    const refuseRow = (file: string, hash: string): (() => void) => {
+      const db = new Database(file);
+      try {
+        db.exec(
+          `CREATE TRIGGER refuse_row BEFORE INSERT ON agentos_learning_forgotten WHEN NEW.hash = '${hash}' BEGIN SELECT RAISE(ABORT, 'refused'); END`,
+        );
+      } finally {
+        db.close();
+      }
+      return () => {
+        const again = new Database(file);
+        try {
+          again.exec('DROP TRIGGER refuse_row');
+        } finally {
+          again.close();
+        }
+      };
+    };
+
+    it("writes a person's tombstone and her linked session's in one write to the copy: a copy that refuses one leaves neither, and deletes nothing", async () => {
+      const { a } = await open({ compile: false });
+      const visitor = { kind: 'session' as const, id: 'visitor-1' };
+      await turn(a, 'alice-session', alice.id, 'My canary is LARK-LINK-1.');
+      await turn(a, 'visitor-1', undefined, 'My canary is WREN-LINK-2.');
+      const herWords = saidOf(keyOf(alice));
+      const visitorWords = saidOf(keyOf(visitor));
+      // The copy refuses the session's tombstone.
+      const lift = refuseRow(copyFile(), await ForgottenLedger.hash('', visitor, SUITE_KEY));
+
+      await expect(a.forgetUser!(alice.id, { linkedSessions: ['visitor-1'] })).rejects.toThrow();
+      // The copy took neither tombstone, so the deletion deleted nothing of either of them.
+      expect(await a.memory!.isForgotten(alice)).toBe(false);
+      expect(await a.memory!.isForgotten(visitor)).toBe(false);
+      expect(saidOf(keyOf(alice))).toEqual(herWords);
+      expect(saidOf(keyOf(visitor))).toEqual(visitorWords);
+
+      // Made again once the copy takes it, the deletion deletes both.
+      lift();
+      const report = await a.forgetUser!(alice.id, { linkedSessions: ['visitor-1'] });
+      expect(report.tombstone).toEqual({ form: 'keyed', written: true });
+      expect(saidOf(keyOf(alice))).toEqual([]);
+      expect(saidOf(keyOf(visitor))).toEqual([]);
+    });
+
+    it('leaves a person and her linked session both forgotten when the store refuses their tombstones after the copy took them, and the next applyTombstones deletes both with no link kept', async () => {
+      const { a } = await open({ compile: false });
+      const visitor = { kind: 'session' as const, id: 'visitor-2' };
+      await turn(a, 'alice-session', alice.id, 'My canary is LARK-LINK-3.');
+      await turn(a, 'visitor-2', undefined, 'My canary is WREN-LINK-4.');
+      // The store refuses the session's tombstone once the copy has committed both.
+      const lift = refuseRow(storeFile(), await ForgottenLedger.hash('', visitor, SUITE_KEY));
+
+      await expect(a.forgetUser!(alice.id, { linkedSessions: ['visitor-2'] })).rejects.toThrow();
+      // The copy holds both: each is forgotten, and none of their writes is filed from now on.
+      expect(await a.memory!.isForgotten(alice)).toBe(true);
+      expect(await a.memory!.isForgotten(visitor)).toBe(true);
+
+      // The re-application brings the store up to date from the copy and deletes what each still holds, found by the
+      // subject alone: the call that named the link is gone.
+      lift();
+      const reports = await a.applyTombstones!();
+      expect(reports.length).toBeGreaterThanOrEqual(2);
+      expect(saidOf(keyOf(alice))).toEqual([]);
+      expect(saidOf(keyOf(visitor))).toEqual([]);
+    });
+
     it('a compile and a deletion started together leave no page', async () => {
       const { a } = await open();
       await turn(a, 's1', 'alice', 'My canary is LARK-7.');
@@ -743,7 +810,7 @@ describe.each(RUNTIMES)('with %s', (_name, runtime) => {
       await turn(a, 's1', 'alice', 'My canary is LARK-7.');
       const held = session.messages().length;
       expect(held).toBeGreaterThan(0);
-      vi.spyOn(a.memory!.forgotten!, 'markForgotten').mockRejectedValueOnce(new Error('the copy cannot be written'));
+      vi.spyOn(a.memory!.forgotten!, 'markForgottenTogether').mockRejectedValueOnce(new Error('the copy cannot be written'));
 
       await expect(a.forgetUser!('alice')).rejects.toThrow('the copy cannot be written');
 

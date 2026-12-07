@@ -18,7 +18,7 @@
 
 import type { StorageAdapter } from '@framers/sql-storage-adapter';
 import { listNamedMemoryUsers, readStoredTraceRefs, type Memory } from '../cognition/memory/io/facade/Memory.js';
-import { forgetUserMemory, reapplyTombstones, type ForgetMemoryReport, type TombstoneReplayResult } from '../cognition/memory/io/forgetUserMemory.js';
+import { forgetUserMemory, reapplyTombstones, writeTombstonesTogether, type ForgetMemoryReport, type TombstoneReplayResult } from '../cognition/memory/io/forgetUserMemory.js';
 import { assertLegacyMemory, type LegacyMemoryReason } from '../cognition/memory/io/legacyMemory.js';
 import { correctSubjectMemory, exportSubjectMemory, type UserMemoryExport } from '../cognition/memory/io/userMemoryExport.js';
 import { conversationScopeKey } from '../cognition/memory/retrieval/store/conversationScopeKey.js';
@@ -735,7 +735,7 @@ export async function souledAgent(opts: SouledAgentOptions): Promise<SouledAgent
       model: { generateText, resolveModelOption, resolveProviderRoute, credentialsGoWith, modelNamesAnotherProvider, embeddingRouteOf },
       operations: {
         openAgentMemoryBrain, listNamedMemoryUsers, readStoredTraceRefs,
-        forgetUserMemory, reapplyTombstones, correctSubjectMemory, exportSubjectMemory,
+        forgetUserMemory, reapplyTombstones, writeTombstonesTogether, correctSubjectMemory, exportSubjectMemory,
       },
     });
   } catch (error) {

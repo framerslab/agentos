@@ -6,7 +6,7 @@ import { agent } from '../../agent.js';
 import { generateText } from '../../generateText.js';
 import { resolveModelOption, resolveProviderRoute } from '../../model.js';
 import { listNamedMemoryUsers, readStoredTraceRefs } from '../../../cognition/memory/io/facade/Memory.js';
-import { forgetUserMemory, reapplyTombstones } from '../../../cognition/memory/io/forgetUserMemory.js';
+import { forgetUserMemory, reapplyTombstones, writeTombstonesTogether } from '../../../cognition/memory/io/forgetUserMemory.js';
 import { correctSubjectMemory, exportSubjectMemory } from '../../../cognition/memory/io/userMemoryExport.js';
 import { conversationScopeKey } from '../../../cognition/memory/retrieval/store/conversationScopeKey.js';
 import { embeddingRouteOf, openAgentMemoryBrain } from '../agentCognitiveMemory.js';
@@ -41,7 +41,7 @@ async function withFolderResolver(
         model: { generateText, resolveModelOption, resolveProviderRoute, credentialsGoWith, modelNamesAnotherProvider, embeddingRouteOf },
         operations: {
           openAgentMemoryBrain, listNamedMemoryUsers, readStoredTraceRefs,
-          forgetUserMemory, reapplyTombstones, correctSubjectMemory, exportSubjectMemory,
+          forgetUserMemory, reapplyTombstones, writeTombstonesTogether, correctSubjectMemory, exportSubjectMemory,
         },
       });
       await run(resolved, store);
