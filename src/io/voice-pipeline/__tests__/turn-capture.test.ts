@@ -230,6 +230,21 @@ describe('turn capture without a call profile', () => {
     await f.orchestrator.stopSession();
   });
 
+  it('gives typed text admitted during a capture to no one when the capture releases before the text is taken', async () => {
+    vi.useFakeTimers();
+    const f = await componentSession();
+    const captured: CapturedTurn[] = [];
+    const held = capture(f.session, (turn) => captured.push(turn));
+    // The text is admitted while the capture holds, and taken after it has released.
+    f.transport.emit('message', { type: 'text_input', text: 'yes' });
+    held.release();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(captured).toEqual([]);
+    expect(f.agent.sendText).not.toHaveBeenCalled();
+    expect(f.userItems).toEqual([]);
+    await f.orchestrator.stopSession();
+  });
+
   it('gives typed text that waits for a cut reply to unwind to no one when its capture is released meanwhile', async () => {
     vi.useFakeTimers();
     const f = await componentSession();
@@ -261,7 +276,7 @@ describe('turn capture without a call profile', () => {
 });
 
 /** A call over fake parts, as `session-events.call-profile.test.ts` builds it, with the call's identity readable. */
-async function callSession() {
+async function callSession(overrides: Partial<CallPipelineProfile> = {}) {
   const initial: AudioIdentity = {
     scopeId: 'scope-a',
     callId: 'call-a',
@@ -331,6 +346,7 @@ async function callSession() {
     onInterrupted: vi.fn(),
     onFailure: vi.fn(),
     fenceInference: vi.fn(async () => {}),
+    ...overrides,
   };
   const runtime = new VoicePipelineOrchestrator({ stt: 'fake', tts: 'fake' });
   const session = await runtime.startSession(transport, agent, {
@@ -488,6 +504,88 @@ describe('turn capture under a call profile', () => {
     await vi.waitFor(() => expect(f.agent.sendText).toHaveBeenCalledOnce());
     expect(f.agent.sendText).toHaveBeenCalledWith('what are your hours', expect.anything());
     expect(f.profile.onFailure).not.toHaveBeenCalled();
+    await f.runtime.stopSession();
+  });
+
+  it('gives typed text admitted during a capture to no one when the capture releases before the call takes it', async () => {
+    const f = await callSession();
+    const captured: CapturedTurn[] = [];
+    const held = capture(f.session, (turn) => captured.push(turn));
+    f.transport.emit('message', { type: 'text_input', text: 'yes' });
+    held.release();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(captured).toEqual([]);
+    expect(f.agent.sendText).not.toHaveBeenCalled();
+    expect(f.userItems).toEqual([]);
+    await f.runtime.stopSession();
+  });
+
+  it('refuses a capture while the call is still starting', async () => {
+    // The orchestrator that is starting, read as its startSession() begins.
+    const startSession = VoicePipelineOrchestrator.prototype.startSession as (...args: unknown[]) => Promise<VoicePipelineSession>;
+    let starting: VoicePipelineOrchestrator | undefined;
+    const spy = vi.spyOn(VoicePipelineOrchestrator.prototype, 'startSession').mockImplementation(function (this: VoicePipelineOrchestrator, ...args: unknown[]) {
+      starting = this;
+      return startSession.apply(this, args);
+    } as any);
+    let refusal: unknown;
+    try {
+      // The call's first generation is set up as it starts: a capture asked for then is refused.
+      const f = await callSession({
+        onGeneration: vi.fn(async () => {
+          if (refusal !== undefined) return;
+          try {
+            starting!.captureTurns(vi.fn());
+            refusal = null;
+          } catch (error) {
+            refusal = error;
+          }
+        }),
+      });
+      expect(refusal).toBeInstanceOf(Error);
+      expect((refusal as Error).message).toMatch(/not started/);
+      // Started, the call takes a capture.
+      capture(f.session, vi.fn()).release();
+      await f.runtime.stopSession();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('fails the call when the fence of a reply a capture cuts fails', async () => {
+    const f = await callSession({ fenceInference: vi.fn(async () => { throw new Error('fence refused'); }) });
+    f.runtime.on('error', vi.fn());
+    f.turn('hello');
+    await vi.waitFor(() => expect(f.transport.waitForPlayback).toHaveBeenCalledOnce());
+    capture(f.session, vi.fn());
+    await vi.waitFor(() => expect(f.profile.onFailure).toHaveBeenCalledWith('provider_failure'));
+    await f.runtime.stopSession();
+  });
+
+  it("drops the language of a captured turn that never completed when the release moves the recognition on", async () => {
+    const f = await callSession();
+    const languages: Array<string | undefined> = [];
+    f.session.on('conversation_item_added', ({ item }: VoiceSessionEventMap['conversation_item_added']) => {
+      if (item.role === 'user') languages.push(item.language);
+    });
+    const finals: string[] = [];
+    f.session.on('user_input_transcribed', (event: VoiceSessionEventMap['user_input_transcribed']) => {
+      if (event.isFinal) finals.push(event.transcript);
+    });
+    const held = capture(f.session, vi.fn());
+    const during = f.identity();
+    // A final in Spanish, of a turn the detector never completes.
+    f.stt.emit('transcript', { ...during, text: 'cuatro', isFinal: true, confidence: 0.9, language: 'es' });
+    await vi.waitFor(() => expect(finals).toEqual(['cuatro']));
+    held.release();
+    await vi.waitFor(() => expect(f.identity().turnId).not.toBe(during.turnId));
+    await vi.waitFor(() => expect(f.runtime.state).toBe('listening'));
+
+    // The next turn names no language of its own: it takes none of the dropped turn's.
+    f.turn('what are your hours');
+    await vi.waitFor(() => expect(f.agent.sendText).toHaveBeenCalledOnce());
+    expect(f.userItems).toEqual(['what are your hours']);
+    expect(languages).toEqual([undefined]);
     await f.runtime.stopSession();
   });
 
