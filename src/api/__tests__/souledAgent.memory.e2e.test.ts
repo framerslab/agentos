@@ -490,7 +490,8 @@ describe.each(RUNTIMES)('with %s', (_name, runtime) => {
         await a.close();
       }
       expect(recallLines(s.seen[0]).find((text) => text.includes('Tea is'))).toBeUndefined();
-      expect(JSON.stringify(s.seen[0].messages)).not.toContain('<memory_recall>');
+      // The system prompt's line explains the block; no user-role message carries one.
+      expect(s.seen[0].messages.filter((m) => m.role === 'user' && JSON.stringify(m.content).includes('<memory_recall>'))).toEqual([]);
     });
   });
 
