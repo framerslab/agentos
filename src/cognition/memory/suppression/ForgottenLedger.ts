@@ -1054,7 +1054,8 @@ export class ForgottenLedger {
   /**
    * Writes the tombstones of several subjects as one write: one transaction on the copy, which holds all of them or
    * none, and then one on the store, as {@link markForgotten} writes one. The state mark advances once. The copy's kept
-   * corrections filed under `dropCorrectionsOf` go in the copy's same transaction. A deletion of a person with the
+   * corrections filed under `dropCorrectionsOf`, and those filed under any conversation key of one of the subjects
+   * (whichever agent's), read under the copy's lock, go in the copy's same transaction. A deletion of a person with the
    * sessions linked to them writes their tombstones so before it deletes anything: once the copy has committed, every
    * subject of the set is forgotten (`reconcile()` brings a store that missed its write up to date), and a copy that
    * refuses the write leaves every subject as it was.
@@ -1073,13 +1074,14 @@ export class ForgottenLedger {
     if (!Array.isArray(keys) || keys.some((key) => typeof key !== 'string' || key === '')) {
       throw new TypeError('ForgottenLedger.markForgottenTogether: each key of dropCorrectionsOf must be a non-empty string');
     }
-    return this.markTogether(who, [...new Set(keys as string[])]);
+    return this.markTogether(who, [...new Set(keys as string[])], true);
   }
 
   /** The write of {@link markForgotten} and {@link markForgottenTogether}, for subjects already checked. */
   private async markTogether(
     who: readonly SuppressionSubject[],
     dropOf: readonly string[],
+    ofSubjects = false,
   ): Promise<{ form: 'keyed' | 'unkeyed'; written: boolean[]; correctionsDropped: number }> {
     const current = this.keys[0];
     const forgottenAt = new Date().toISOString();
@@ -1095,9 +1097,18 @@ export class ForgottenLedger {
       : [];
     let dropped = 0;
     const inCopy =
-      dropOf.length > 0
+      dropOf.length > 0 || ofSubjects
         ? async (trx: StorageAdapter) => {
-            dropped = await deleteKept(trx, 'scope_id', dropOf);
+            const keys = new Set(dropOf);
+            if (ofSubjects) {
+              // Read under the copy's lock, so a correction filed before the tombstones' write goes with them.
+              for (const row of await trx.all<{ scope_id: string }>('SELECT DISTINCT scope_id FROM memory_corrections')) {
+                const owner = parseConversationScopeKey(row.scope_id)?.subject;
+                if (owner === undefined || owner.kind === 'operator') continue;
+                if (who.some((subject) => subject.kind === owner.kind && subject.id === owner.id)) keys.add(row.scope_id);
+              }
+            }
+            if (keys.size > 0) dropped = await deleteKept(trx, 'scope_id', [...keys]);
           }
         : undefined;
     const { written } = await this.step(() => this.unite({ tombstones, markers, inCopy }), true);

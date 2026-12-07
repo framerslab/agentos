@@ -768,6 +768,38 @@ describe.each(RUNTIMES)('with %s', (_name, runtime) => {
       expect(saidOf(keyOf(visitor))).toEqual([]);
     });
 
+    it("drops a person's correction the copy keeps under another agent's key in the tombstones' own write", async () => {
+      const { a } = await open({ compile: false });
+      await turn(a, 'alice-session', alice.id, 'My canary is LARK-KEPT-1.');
+      const ledger = a.memory!.forgotten!;
+      const otherKey = conversationScopeKey('other-agent', alice);
+      await ledger.keepCorrection({ traceId: 'trace-other-1', scopeId: otherKey, text: 'A correction kept elsewhere.', createdAt: Date.now() });
+      // A read of the kept corrections made before the tombstones' write does not see it, as when it is filed meanwhile.
+      const scan = vi.spyOn(ledger, 'keptCorrections').mockResolvedValue([]);
+      await a.forgetUser!(alice.id);
+      scan.mockRestore();
+      expect((await ledger.keptCorrections()).map((row) => row.scopeId)).not.toContain(otherKey);
+    });
+
+    it('refuses a blank user id before it forgets any linked session, when the agent runs a learning layer', async () => {
+      vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+      const { a } = await open({ runtime: 'gmi', learning: true });
+      const visitor = { kind: 'session' as const, id: 'visitor-blank' };
+      await expect(a.forgetUser!('   ', { linkedSessions: ['visitor-blank'] })).rejects.toThrow('non-blank');
+      expect(await a.memory!.isForgotten(visitor)).toBe(false);
+    });
+
+    it("opens a second person's session on the same handle after an unkeyed deletion the store refused once the copy took it", async () => {
+      const { a } = await open({ compile: false, tombstoneKey: undefined });
+      const visitor = { kind: 'session' as const, id: 'visitor-unkeyed' };
+      await turn(a, 'alice-session', alice.id, 'My canary is LARK-UNKEYED-1.');
+      const lift = refuseRow(storeFile(), await ForgottenLedger.hash('', visitor));
+      await expect(a.forgetUser!(alice.id, { linkedSessions: ['visitor-unkeyed'] })).rejects.toThrow();
+      lift();
+      // The copy holds unkeyed tombstones now: a second person needs no tombstone key on this handle.
+      expect(() => a.session('bob-session', { userId: bob.id })).not.toThrow();
+    });
+
     it('a compile and a deletion started together leave no page', async () => {
       const { a } = await open();
       await turn(a, 's1', 'alice', 'My canary is LARK-7.');

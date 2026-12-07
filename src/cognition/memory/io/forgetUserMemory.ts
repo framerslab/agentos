@@ -371,7 +371,7 @@ async function deleteWhatTheUserSaidElsewhere(input: {
  * Writes the tombstones of a deletion of several subjects (a person and the sessions linked to them) as one write to
  * the ledger, before anything of theirs is deleted: the copy's one transaction holds all of them or none, and then the
  * store's ({@link ForgottenLedger.markForgottenTogether}). The corrections the copy keeps under each subject's keys,
- * this agent's and any other agent's, are deleted in the copy's same transaction. So a deletion cut short after the
+ * this agent's and any other agent's, are found under the copy's lock and deleted in that same transaction. So a deletion cut short after the
  * copy committed leaves every subject of the set forgotten, and the next re-application of the tombstones deletes what
  * each still holds, found by the subject alone, with no link between them kept anywhere; one cut short before it
  * leaves every subject as it was. Each subject's deletion then runs with `writtenTombstone` set to its entry.
@@ -386,19 +386,10 @@ export async function writeTombstonesTogether(
   agentId: string,
   subjects: readonly SuppressionSubject[],
 ): Promise<Array<ForgetMemoryReport['tombstone']>> {
-  const keys = new Set(subjects.map((subject) => conversationScopeKey(agentId, subject)));
-  let kept: Awaited<ReturnType<ForgottenLedger['keptCorrections']>> = [];
-  try {
-    kept = await ledger.keptCorrections();
-  } catch {
-    // A copy that cannot be read refuses the tombstones below with the ledger's own error; the agent's own keys are named.
-  }
-  for (const row of kept) {
-    const owner = parseConversationScopeKey(row.scopeId)?.subject;
-    if (owner === undefined || owner.kind === 'operator') continue;
-    if (subjects.some((subject) => owner.kind === subject.kind && owner.id === subject.id)) keys.add(row.scopeId);
-  }
-  const { form, written } = await ledger.markForgottenTogether(subjects, { dropCorrectionsOf: [...keys] });
+  // Each subject's key under this agent; the copy's corrections under any agent's key of theirs are found under the
+  // copy's lock, in the tombstones' own transaction.
+  const keys = subjects.map((subject) => conversationScopeKey(agentId, subject));
+  const { form, written } = await ledger.markForgottenTogether(subjects, { dropCorrectionsOf: keys });
   return written.map((one) => ({ form, written: one }));
 }
 
