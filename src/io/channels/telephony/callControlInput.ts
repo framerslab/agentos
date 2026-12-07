@@ -17,14 +17,20 @@ export interface CallDestination {
 }
 
 /**
+ * A `sip:` or `sips:` URI as RFC 3261 writes one: optional user information before `@`, a host (a DNS name, an IPv4
+ * address or a bracketed IPv6 address), an optional port, then optional `;` parameters and `?` headers.
+ */
+const SIP_URI = /^sips?:(?:[^\s@]+@)?(?:\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*)(?::\d{1,5})?(?:;[^\s?]*)?(?:\?\S*)?$/i;
+
+/**
  * Reads a dial or transfer destination: an E.164 number (spaces, dashes and brackets are removed), or a `sip:` or
- * `sips:` URI with no whitespace, control character or comma (a comma after a destination is read by some carriers as
- * keys to send once it answers).
+ * `sips:` URI with a host and no whitespace, control character or comma (a comma after a destination is read by some
+ * carriers as keys to send once it answers).
  *
  * @throws {TypeError} `invalid dial target` for anything else; the message never holds the value.
  */
 export function callDestination(to: string): CallDestination {
-  if (typeof to === 'string' && /^sips?:[^\s,]+$/i.test(to) && !hasControl(to) && URL.canParse(to)) return { sip: true, value: to };
+  if (typeof to === 'string' && SIP_URI.test(to) && !to.includes(',') && !hasControl(to)) return { sip: true, value: to };
   const number = typeof to === 'string' ? validateE164(to) : null;
   if (number) return { sip: false, value: number };
   throw new TypeError('invalid dial target');

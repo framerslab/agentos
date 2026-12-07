@@ -351,7 +351,7 @@ These functions return the XML document a Twilio or Plivo call runs: the host's 
 A gather's action URL is where the carrier posts the input, and the builders write it so the provider's parser reports every outcome as `call:gather`:
 
 - `gather=1` is set on the URL (replacing any other `gather` value), the marker the parsers read as a gather callback.
-- `event_key` is set to `eventKey`. Without one, the URL's own single `event_key` is kept, and a URL with none or several gets a random key, so each document is its own gather. The [carrier profile](#callback-identity-and-persistence) identifies a repeated gather callback by this key: a carrier's retry of the action request carries the same key and is delivered once, and the next gather gets a key of its own.
+- `event_key` is set to `eventKey`. Without one, the URL's own single `event_key` is kept, and a URL with none or several gets a random key, so each document is its own gather. The [carrier profile](#callback-identity-and-persistence) identifies a repeated gather callback by the carrier's signed sequence number or timestamp when the callback carries one, and by this key otherwise: a carrier's retry of the action request carries the same key and is delivered once, and the next gather gets a key of its own. A key with a lone UTF-16 surrogate is refused, since the URL would carry it as U+FFFD.
 - A gather that ends without input still reaches the action URL and arrives as `{ input: 'none' }`. Twilio's gather sets `actionOnEmptyResult="true"`; Plivo's document follows the `<GetInput>` with a `<Redirect>` to the same URL, which Plivo runs when no input arrives.
 
 ```typescript
@@ -380,7 +380,7 @@ Every URL (`action`, `prompt.play`, `url`) must be an absolute `http:` or `https
 | `loop` | 0 to 9; 0 repeats the audio until the call ends |
 | `language` | A language tag such as `en-US` |
 | `eventKey` | 1 to 256 characters |
-| `to` | An E.164 number (spaces, dashes and brackets are removed) or a `sip:` or `sips:` URI with no spaces, control characters or commas (a carrier can read what follows a comma as keys to send) |
+| `to` | An E.164 number (spaces, dashes and brackets are removed) or a `sip:` or `sips:` URI with a host (a DNS name, an IPv4 address or a bracketed IPv6 address), and no spaces, control characters or commas (a carrier can read what follows a comma as keys to send) |
 
 A refused URL, key, input, language or dial target throws a `TypeError` that names the option and never its value (a URL can carry a token, and a dial target is a phone number); a number out of range throws a `RangeError`.
 

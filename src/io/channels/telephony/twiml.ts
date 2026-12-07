@@ -456,13 +456,17 @@ function parseWebUrl(value: string, field: string): URL {
   return url;
 }
 
+/** A UTF-16 surrogate without its pair. */
+const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+
 /**
  * The action URL with `gather=1`, the marker the providers' webhook parsers read as a gather callback, and one
  * `event_key`, the gather's occurrence in the carrier profile ({@link TwilioGatherOptions.eventKey}).
  */
 function gatherAction(action: string, eventKey: string | undefined): string {
   const url = parseWebUrl(action, 'action');
-  if (eventKey !== undefined && (typeof eventKey !== 'string' || eventKey.length === 0 || eventKey.length > 256)) {
+  // A lone surrogate would be written as U+FFFD, so two keys that differ only there would name one gather.
+  if (eventKey !== undefined && (typeof eventKey !== 'string' || eventKey.length === 0 || eventKey.length > 256 || LONE_SURROGATE.test(eventKey))) {
     throw new TypeError('invalid eventKey');
   }
   const existing = url.searchParams.getAll('event_key');

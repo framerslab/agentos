@@ -348,6 +348,8 @@ describe('twilioGatherTwiml', () => {
     ['language with a quote', { language: 'en"US' }, TypeError],
     ['eventKey empty', { eventKey: '' }, TypeError],
     ['eventKey too long', { eventKey: 'k'.repeat(257) }, TypeError],
+    ['eventKey with a lone high surrogate', { eventKey: 'menu-\uD800' }, TypeError],
+    ['eventKey with a lone low surrogate', { eventKey: '\uDC00-menu' }, TypeError],
     ['relative play URL', { prompt: { play: '/menu.mp3' } }, TypeError],
   ];
   it.each(refusals)('refuses %s', (_name, options, type) => {
@@ -372,7 +374,21 @@ describe('twilioDialTwiml', () => {
     expect(xml).toContain('callerId="&lt;/Say&gt;&lt;Hangup/&gt; &amp; &quot;quoted&quot; &apos;single&apos;&#10;next line"');
   });
 
-  it.each(['555-0199', '', 'sip:agent@pbx.example.com\n<Hangup/>', 'sip:agent pbx', 'tel:+15550100199'])(
+  it('keeps an event key with U+FFFD or a surrogate pair as it is', () => {
+    const key = (eventKey: string) => new URL(/action="([^"]*)"/.exec(twilioGatherTwiml({ action: 'https://example.com/ivr', eventKey }))![1]!.replace(/&amp;/g, '&')).searchParams.get('event_key');
+    expect(key('menu-\uFFFD')).toBe('menu-\uFFFD');
+    expect(key('menu-\uD83D\uDE00')).toBe('menu-\uD83D\uDE00');
+  });
+
+  it.each(['sip:pbx.example.com', 'sip:desk@pbx.example.com;transport=tls', 'sips:desk@[2001:db8::1]:5061', 'sip:+15550100199@10.0.0.1:5060', 'sip:desk@pbx.example.com?x-team=a&b'])(
+    'dials the SIP address %j',
+    (to) => {
+      expect(twilioDialTwiml({ to })).toContain('<Sip>');
+      expect(plivoDialXml({ to })).toContain('<User>');
+    },
+  );
+
+  it.each(['555-0199', '', 'sip:agent@pbx.example.com\n<Hangup/>', 'sip:agent pbx', 'tel:+15550100199', 'sip:alice@', 'sip:', 'sip:@pbx.example.com', 'sip:desk@pbx.example.com,5550100'])(
     'refuses the target %j without naming it',
     (to) => {
       const error = thrown(() => twilioDialTwiml({ to }));
