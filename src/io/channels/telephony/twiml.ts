@@ -28,7 +28,7 @@
 
 import { randomUUID } from 'node:crypto';
 import { escapeXml } from './telephony-audio.js';
-import { callDestination } from './callControlInput.js';
+import { callDestination, callerIdNumber } from './callControlInput.js';
 import type { CarrierProtocolOptions } from './MediaStreamParser.js';
 
 const XML_DECLARATION = '<?xml version="1.0" encoding="UTF-8"?>\n';
@@ -238,7 +238,7 @@ export function twilioGatherTwiml(options: TwilioGatherOptions): string {
 export interface CarrierDialOptions {
   /** An E.164 number (`<Number>`), or a `sip:` or `sips:` URI (Twilio `<Sip>`, Plivo `<User>`). */
   to: string;
-  /** The caller id the dialled party sees. */
+  /** The caller id the dialled party sees: an E.164 number (spaces, dashes and brackets are removed). */
   callerId?: string;
   /**
    * Seconds the dialled party rings before the dial gives up. Twilio takes 5 to 600; Plivo a whole number, 1 or more.
@@ -253,15 +253,15 @@ export interface CarrierDialOptions {
  * Generate TwiML that connects the call to a number or a SIP address with Twilio's
  * [`<Dial>`](https://www.twilio.com/docs/voice/twiml/dial). Updating a live call with it is a cold transfer.
  *
- * @throws {TypeError} When `to` is neither an E.164 number nor a SIP URI, or `action` is not an absolute http(s) URL.
- *   The error names the field, never its value.
+ * @throws {TypeError} When `to` is neither an E.164 number nor a SIP URI, `callerId` is not an E.164 number, or
+ *   `action` is not an absolute http(s) URL. The error names the field, never its value.
  * @throws {RangeError} When `timeoutSeconds` is not a whole number from 5 to 600, the range Twilio documents.
  */
 export function twilioDialTwiml(options: CarrierDialOptions): string {
   const target = callDestination(options.to);
   const dial = attributes({
     action: options.action === undefined ? undefined : webUrl(options.action, 'action'),
-    callerId: options.callerId,
+    callerId: options.callerId === undefined ? undefined : callerIdNumber(options.callerId),
     timeout: wholeNumber(options.timeoutSeconds, 'timeoutSeconds', 5, 600),
   });
   const noun = target.sip ? `<Sip>${xmlText(target.value)}</Sip>` : `<Number>${xmlText(target.value)}</Number>`;
@@ -370,15 +370,15 @@ export function plivoGetInputXml(options: PlivoGetInputOptions): string {
  * ([call control XML](https://www.plivo.com/docs/voice-agents/audio-streaming/xml/call-control)): `<Number>` for an
  * E.164 number, `<User>` for a SIP URI.
  *
- * @throws {TypeError} When `to` is neither an E.164 number nor a SIP URI, or `action` is not an absolute http(s) URL.
- *   The error names the field, never its value.
+ * @throws {TypeError} When `to` is neither an E.164 number nor a SIP URI, `callerId` is not an E.164 number, or
+ *   `action` is not an absolute http(s) URL. The error names the field, never its value.
  * @throws {RangeError} When `timeoutSeconds` is not a whole number of 1 or more.
  */
 export function plivoDialXml(options: CarrierDialOptions): string {
   const target = callDestination(options.to);
   const dial = attributes({
     action: options.action === undefined ? undefined : webUrl(options.action, 'action'),
-    callerId: options.callerId,
+    callerId: options.callerId === undefined ? undefined : callerIdNumber(options.callerId),
     timeout: wholeNumber(options.timeoutSeconds, 'timeoutSeconds', 1),
   });
   const noun = target.sip ? `<User>${xmlText(target.value)}</User>` : `<Number>${xmlText(target.value)}</Number>`;

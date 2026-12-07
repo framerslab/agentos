@@ -368,10 +368,16 @@ describe('twilioDialTwiml', () => {
       .toBe(`${DECLARATION}<Response><Dial><Sip>sip:agent@pbx.example.com</Sip></Dial></Response>`);
   });
 
-  it('escapes a hostile caller id into well-formed XML', () => {
-    const xml = twilioDialTwiml({ to: '+15550100199', callerId: HOSTILE });
-    expectWellFormed(xml);
-    expect(xml).toContain('callerId="&lt;/Say&gt;&lt;Hangup/&gt; &amp; &quot;quoted&quot; &apos;single&apos;&#10;next line"');
+  it('writes a caller id as its E.164 number and refuses anything else without naming it', () => {
+    expect(twilioDialTwiml({ to: '+15550100199', callerId: '+1 (555) 010-0100' })).toContain(' callerId="+15550100100"');
+    expect(plivoDialXml({ to: '+15550100199', callerId: '+1 555 010 0100' })).toContain(' callerId="+15550100100"');
+    for (const callerId of [HOSTILE, '5550100100', 'sip:desk@pbx.example.com', '']) {
+      for (const build of [() => twilioDialTwiml({ to: '+15550100199', callerId }), () => plivoDialXml({ to: '+15550100199', callerId })]) {
+        const error = thrown(build);
+        expect(error).toBeInstanceOf(TypeError);
+        expect(error.message).toBe('invalid callerId');
+      }
+    }
   });
 
   it('keeps an event key with U+FFFD or a surrogate pair as it is', () => {
