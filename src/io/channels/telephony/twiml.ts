@@ -455,13 +455,17 @@ function parseWebUrl(value: string, field: string): URL {
   return url;
 }
 
+/** A UTF-16 surrogate without its pair. */
+const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+
 /**
  * The action URL with `gather=1`, the marker the providers' webhook parsers read as a gather callback, and one
  * `event_key`, the gather's occurrence in the carrier profile ({@link TwilioGatherOptions.eventKey}).
  */
 function gatherAction(action: string, eventKey: string | undefined): string {
   const url = parseWebUrl(action, 'action');
-  if (eventKey !== undefined && (typeof eventKey !== 'string' || eventKey.length === 0 || eventKey.length > 256)) {
+  // A lone surrogate would be written as U+FFFD, so two keys that differ only there would name one gather.
+  if (eventKey !== undefined && (typeof eventKey !== 'string' || eventKey.length === 0 || eventKey.length > 256 || LONE_SURROGATE.test(eventKey))) {
     throw new TypeError('invalid eventKey');
   }
   const existing = url.searchParams.getAll('event_key');
@@ -498,9 +502,18 @@ function languageTag(value: string | undefined): string | undefined {
   return value;
 }
 
-/** A dial target: an E.164 number, or a `sip:`/`sips:` URI with no whitespace or control characters. */
+/**
+ * A `sip:` or `sips:` URI as RFC 3261 writes one: optional user information before `@`, a host (a DNS name, an IPv4
+ * address or a bracketed IPv6 address), an optional port, then optional `;` parameters and `?` headers.
+ */
+const SIP_URI = /^sips?:(?:[^\s@]+@)?(?:\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*)(?::\d{1,5})?(?:;[^\s?]*)?(?:\?\S*)?$/i;
+
+/**
+ * A dial target: an E.164 number, or a SIP URI with a host and no whitespace, control character or comma (a carrier
+ * can read what follows a comma as keys to send once the destination answers).
+ */
 function dialTarget(to: string): { sip: boolean; value: string } {
-  if (typeof to === 'string' && /^sips?:\S+$/i.test(to) && !hasControl(to) && URL.canParse(to)) return { sip: true, value: to };
+  if (typeof to === 'string' && SIP_URI.test(to) && !to.includes(',') && !hasControl(to)) return { sip: true, value: to };
   const number = typeof to === 'string' ? validateE164(to) : null;
   if (number) return { sip: false, value: number };
   throw new TypeError('invalid dial target');
