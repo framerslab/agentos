@@ -330,6 +330,11 @@ function compileGuardsOf(
   }
   /** The pages a compile wrote for a subject forgotten while it ran, by scope: deleted once the scope's compile is done. */
   const takenBack = new Map<string, Set<string>>();
+  /**
+   * The traces left of the pages a compile did not write because one of their traces was deleted, by scope: named for
+   * the scope's next compile once this one is done, after the compile has cleared the rebuild requests it read.
+   */
+  const rebuildAfter = new Map<string, Set<string>>();
   const guardedStoreFor = (scopeId: string): WikiCompilerStorePort => {
     const inner = storeFor(scopeId);
     const subject = subjectOfScope(scopeId);
@@ -355,7 +360,13 @@ function compileGuardsOf(
           if (listed.length > 0 && opts.memory.storedTracesAmong && opts.memory.addRebuildSources) {
             const stored = new Set((await opts.memory.storedTracesAmong(listed)).map((row) => row.id));
             if (listed.some((id) => !stored.has(id))) {
-              await opts.memory.addRebuildSources(scopeId, listed.filter((id) => stored.has(id)));
+              const left = listed.filter((id) => stored.has(id));
+              await opts.memory.addRebuildSources(scopeId, left);
+              // Named again once the compile is done: a compile that read them as rebuild requests clears its requests
+              // when it ends, though this page was not written.
+              const again = rebuildAfter.get(scopeId) ?? new Set<string>();
+              for (const id of left) again.add(id);
+              rebuildAfter.set(scopeId, again);
               await takeBack();
               memoryLog.warn('memory.compile_skipped', { reason: 'sources_gone' });
               return;
@@ -395,6 +406,15 @@ function compileGuardsOf(
           } catch {
             // The page stays until the subject's deletion, or the next re-application of the tombstones, removes it;
             // its subject is forgotten, so no read serves it meanwhile.
+          }
+        }
+        const again = rebuildAfter.get(scopeId);
+        rebuildAfter.delete(scopeId);
+        if (again !== undefined && again.size > 0 && opts.memory.addRebuildSources) {
+          try {
+            await opts.memory.addRebuildSources(scopeId, [...again]);
+          } catch (error) {
+            memoryLog.warn('memory.rebuild_sources_unwritten', errorFields(error));
           }
         }
       }

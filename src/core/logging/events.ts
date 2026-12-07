@@ -154,6 +154,8 @@ export const AGENTOS_EVENTS = {
   'memory.erasure_unfinished': { type: 'word', code: 'word' },
   // A trace stored by a write that held a PostgreSQL store's write barrier could not be added to the store's vector index once the barrier holder's transaction had ended: the trace is stored and recalled by its words, and its vector joins the index at the next rebuild of the index (Memory.rebuildVectorIndex(), or the rebuild a deletion runs). Written once a failure, with the error's listed type and code, never its text or the trace's id.
   'memory.vector_index_unfinished': { type: 'word', code: 'word' },
+  // A compile did not write a page that listed a trace deleted since the compile read it, and could not name the traces it listed that are left for the scope's next compile once the compile was done: the page is built again when a later write or rebuild request reaches the scope.
+  'memory.rebuild_sources_unwritten': { type: 'word', code: 'word' },
   // A souled agent's close() waited its deadline (pendingWritesTimeoutMs) for its turns still running and the memory writes and memory calls they started, and these were still pending: the wiki compile on close takes what is stored, and a write that reaches the store once it is closed is not stored. Written once a close.
   'memory.close_pending': { pending: 'int' },
   // A souled agent's close() ran its retention sweep and the sweep failed: the close goes on, and the expired memory the sweep did not delete stays in the store until the next sweep (agent.sweepRetention() or the next close). Written once a close, with the error's listed type and code, never its text.

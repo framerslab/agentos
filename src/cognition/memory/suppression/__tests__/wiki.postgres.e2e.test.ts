@@ -1090,10 +1090,16 @@ describe.skipIf(!RUNS)('per-user wiki memory on PostgreSQL', () => {
     await within(wiki.runScope(key, () => wiki.storeFor(key).writePage(page('PAGE-BIRDS-1', [live.id]))), 'the first compile');
     expect((await memory.readPageRow(key, 'entities/birds'))?.content).toContain('PAGE-BIRDS-1');
     // A compile that read both traces writes its page after one of them was deleted: the page is not written, the page
-    // of that id goes once the compile is done, and the trace that is left is named for the next compile.
+    // of that id goes once the compile is done, and the trace that is left is named for the next compile, after the
+    // compile has cleared the requests it read.
     await memory.deleteTraces([gone.id]);
     await within(
-      wiki.runScope(key, () => wiki.storeFor(key).writePage(page('PAGE-BIRDS-2', [live.id, gone.id]))),
+      wiki.runScope(key, async () => {
+        await wiki.storeFor(key).writePage(page('PAGE-BIRDS-2', [live.id, gone.id]));
+        // The compile clears the rebuild requests it read when it ends, as a compile that read the trace that is left
+        // as one does.
+        await adapter.run('UPDATE memory_scopes SET rebuild_sources = NULL WHERE brain_id = ? AND scope_id = ?', [AGENT, key]);
+      }),
       'the compile that read a trace since deleted',
     );
     expect(await memory.readPageRow(key, 'entities/birds')).toBeNull();
