@@ -596,11 +596,30 @@ export async function forgetUserMemory(options: ForgetUserMemoryOptions): Promis
     }
 
     // A delete only marks a vector in the index: the index is written again from the traces that are left.
-    try {
-      await memory.rebuildVectorIndex();
-      stores.push({ store: 'vector index', reached: true, deleted: traces });
-    } catch (error) {
-      stores.push({ store: 'vector index', reached: false, reason: messageOf(error) });
+    if (ledger.heldBarrier() === undefined) {
+      try {
+        await memory.rebuildVectorIndex();
+        stores.push({ store: 'vector index', reached: true, deleted: traces });
+      } catch (error) {
+        stores.push({ store: 'vector index', reached: false, reason: messageOf(error) });
+      }
+    } else {
+      // In a holder of a PostgreSQL store's write barrier the rewrite runs once the holder's transaction has ended, as
+      // the deletes' marks in the index do: a rewrite queued before it reads on the store's pool, and waiting for it
+      // here would keep the connection that rewrite waits for. The part stays missed until the rewrite has run; one
+      // that runs after the report was returned says a failure in one line, and is owed to the next re-application.
+      const at = stores.length;
+      stores.push({ store: 'vector index', reached: false, reason: "the vector index is written again once the store's write barrier is released" });
+      const counted = traces;
+      afterRelease.push(async () => {
+        try {
+          await memory.rebuildVectorIndex();
+          if (reporting) stores[at] = { store: 'vector index', reached: true, deleted: counted };
+        } catch (error) {
+          if (reporting) stores[at] = { store: 'vector index', reached: false, reason: messageOf(error) };
+          else memoryLog.warn('memory.erasure_unfinished', errorFields(error));
+        }
+      });
     }
 
     // The log still holds the pages written before the deletes until it is moved into the store's file.

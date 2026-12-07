@@ -841,6 +841,63 @@ describe.skipIf(!RUNS)('per-user wiki memory on PostgreSQL', () => {
     await within(memory.rebuildVectorIndex(), 'a rebuild after both');
   });
 
+  it(gateTitle('B6', "a deletion on a pool's one connection and a vector index rebuild started outside it while it holds the connection both finish", 'postgres'), async () => {
+    const adapter = await postgres(newSchema(), 1);
+    const memory = await Memory.createWithAdapter(adapter, {
+      brainId: AGENT,
+      graph: false,
+      selfImprove: false,
+      forgotten: { copy: await sqliteCopy(), key: { current: 'k1' } },
+      leaveAdapterOpen: true,
+      persistHnswInAdapter: true,
+      embeddings: { provider: 'fixture', dimensions: 2 },
+      embed: async () => [1, 0],
+    });
+    memories.push(memory);
+    expect(await within(memory.rebuildVectorIndex(), 'the first rebuild')).toEqual({ vectors: 0 });
+    expect((memory as unknown as { _hnswSidecar: unknown })._hnswSidecar).toBeTruthy();
+    // What Bob said on Alice's session: the deletion reaches it after it has looked at that session's pages.
+    await memory.remember('VECTOR-2', {
+      type: 'episodic',
+      scope: 'conversation',
+      scopeId: conversationScopeKey(AGENT, ALICE),
+      metadata: { turnUserId: BOB.id },
+    });
+    let entered: () => void = () => undefined;
+    const inside = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    let go: () => void = () => undefined;
+    const proceed = new Promise<void>((resolve) => {
+      go = resolve;
+    });
+    let looked = false;
+    const wiki = {
+      storeFor: () => ({
+        listPages: async () => {
+          if (!looked) {
+            looked = true;
+            entered();
+            await proceed;
+          }
+          return [];
+        },
+        deletePage: async () => undefined,
+      }),
+    };
+    const deleting = forgetUserMemory({ memory, wiki, subject: BOB, agentId: AGENT });
+    await inside;
+    // Started outside the deletion while it holds the pool's one connection: the rebuild takes the index's turn first
+    // and waits for that connection. The deletion's marks in the index and its own rewrite run once it has released it.
+    const rebuilding = memory.rebuildVectorIndex();
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    go();
+    const [report] = await within(Promise.all([deleting, rebuilding]), 'the deletion and the rebuild');
+    expect(report.stores).toContainEqual({ store: 'vector index', reached: true, deleted: expect.any(Number) });
+    expect(await adapter.all('SELECT id FROM memory_traces WHERE brain_id = ? AND content = ?', [AGENT, 'VECTOR-2'])).toEqual([]);
+    await within(memory.rebuildVectorIndex(), 'a rebuild after both');
+  });
+
   it(gateTitle('B6', 'a compile on another connection moves no watermark past a trace whose guarded write has not committed', 'postgres'), async () => {
     const adapter = await postgres(newSchema(), 3);
     const memory = await storeOn(adapter, await sqliteCopy());
