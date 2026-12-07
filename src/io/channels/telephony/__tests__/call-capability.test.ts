@@ -187,6 +187,27 @@ describe('call capabilities', () => {
     }
   });
 
+  it('lets a capability hang up from its abort listener: its hangup joins the one under way, and the carrier is asked once', async () => {
+    const call = await createFakeCall({ carrier: 'twilio' });
+    const pack = holdPack();
+    call.manager.registerCapability(pack.payload);
+    try {
+      await call.manager.useCapability(call.callId, 'call-hold');
+      const context = pack.contexts[0]!;
+      const carrier = vi.spyOn(call.provider, 'hangupCall').mockResolvedValue(undefined);
+      let nested: Promise<void> | undefined;
+      context.signal.addEventListener('abort', () => {
+        nested = context.hangup('the capability stops');
+      });
+      await call.manager.hangupCall(call.callId);
+      expect(nested).toBeDefined();
+      await nested;
+      expect(carrier).toHaveBeenCalledOnce();
+    } finally {
+      call.manager.dispose();
+    }
+  });
+
   it('returns the API a call created whatever media is attached since, and shares a creation a factory starts again', async () => {
     const call = await createFakeCall({ carrier: 'twilio' });
     const pack = holdPack({ transports: ['livekit'] });
