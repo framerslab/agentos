@@ -96,7 +96,10 @@ describe('turn capture without a call profile', () => {
     const captured: CapturedTurn[] = [];
     const held = capture(f.session, (turn) => captured.push(turn));
 
+    // The transcriber reports speech edges.
+    f.stt.emit('speech_start');
     f.said('4 2 7 1');
+    f.stt.emit('speech_end');
     await vi.advanceTimersByTimeAsync(0);
     f.transport.emit('message', { type: 'text_input', text: 'yes' });
     await vi.advanceTimersByTimeAsync(0);
@@ -114,14 +117,17 @@ describe('turn capture without a call profile', () => {
 
     held.release();
     held.release();
-    // A final that comes late for the captured speech reaches neither the detector nor the agent.
+    // A final that comes late for the captured speech, after audio has come in again, reaches neither the detector nor
+    // the agent: it carries no item, and no speech has started since.
+    f.transport.emit('audio', { samples: new Float32Array(2), sampleRate: 16000, timestamp: 1 });
     const pushed = vi.mocked(f.endpoint.pushTranscript).mock.calls.length;
     f.stt.emit('transcript', { text: '8', confidence: 0.9, words: [], isFinal: true });
     await vi.advanceTimersByTimeAsync(0);
     expect(vi.mocked(f.endpoint.pushTranscript).mock.calls.length).toBe(pushed);
+    expect(f.finals).toEqual(['4 2 7 1']);
 
     // New speech after the release is the agent's again, once.
-    f.transport.emit('audio', { samples: new Float32Array(2), sampleRate: 16000, timestamp: 1 });
+    f.stt.emit('speech_start');
     f.said('what are your hours');
     await vi.advanceTimersByTimeAsync(0);
     expect(f.agent.sendText).toHaveBeenCalledOnce();
@@ -340,6 +346,20 @@ describe('turn capture under a call profile', () => {
     expect(f.userItems).toEqual(['what are your hours']);
     f.ack();
     await vi.waitFor(() => expect(f.runtime.state).toBe('listening'));
+    expect(f.profile.onFailure).not.toHaveBeenCalled();
+    await f.runtime.stopSession();
+  });
+
+  it("cuts a reply whose turn is still changing its generation before the agent is asked", async () => {
+    const f = await callSession();
+    f.turn('hello');
+    // The turn was taken a moment ago: its generation change is still under way.
+    const held = capture(f.session, vi.fn());
+    await vi.waitFor(() => expect(f.runtime.state).toBe('listening'));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(f.agent.sendText).not.toHaveBeenCalled();
+    expect(f.transport.waitForPlayback).not.toHaveBeenCalled();
+    held.release();
     expect(f.profile.onFailure).not.toHaveBeenCalled();
     await f.runtime.stopSession();
   });
