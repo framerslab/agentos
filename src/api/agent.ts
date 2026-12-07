@@ -1653,7 +1653,7 @@ export function agent(opts: AgentOptions): Agent {
           const turn = turnOf(textForMemory, at);
           // The memory provider's check of the session's person, before the history is read: it empties the session of
           // a person forgotten in another process, so no model call of the turn carries what they said before.
-          await checkSessionTurn(turn.context);
+          if (sessionTurnCheck) await checkSessionTurn(turn.context);
           const userMessage: Message = { role: 'user', content: input };
           // History epoch at entry: a reseed() during this send makes the
           // append below a stale no-op (the caller still gets its result).

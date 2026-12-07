@@ -403,8 +403,16 @@ describe.each(RUNTIMES)('with %s', (_name, runtime) => {
         // Her next turn on the handle that did not make the deletion sends nothing she said before it.
         const seen = s.seen.length;
         const session = kept.session('alice-session', { userId: alice.id });
-        if (how === 'send') await session.send('Anything else?');
-        else await session.stream('Anything else?').text;
+        if (how === 'send') {
+          await session.send('Anything else?');
+        } else {
+          const streamed = session.stream('Anything else?');
+          const reader = streamed.textStream[Symbol.asyncIterator]();
+          while (!(await reader.next()).done) {
+            // Read to its end.
+          }
+          await streamed.text;
+        }
         expect(s.seen.length).toBeGreaterThan(seen);
         for (const call of s.seen.slice(seen)) expect(JSON.stringify(call.messages)).not.toContain('HERON-TURN-5');
         // Nothing of hers is filed, and the session counts as emptied: a re-application deletes nobody again.

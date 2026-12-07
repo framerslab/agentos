@@ -1972,7 +1972,8 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
      *   clears it ({@link legacySessionTurn}), on the GMI runtime the session once its GMI has forgotten the person
      *   ({@link registerSessionTurnCheck}). The check itself marks nothing, so an answer that comes after its turn
      *   was stopped leaves the session to the next turn's check.
-     * - unknown (a tombstone key this process was not given, or a ledger read that failed): nothing is cleared, and no
+     * - unknown (a tombstone key this process was not given, or a ledger read that failed or did not answer within the
+     *   memory hooks' timeout): nothing is cleared, and no
      *   memory write of the session is made until a later turn's check finds the subject clear. The ledger is read
      *   again at the next turn. A process that lacks a key cannot tell whom its tombstones cover, so clearing on that
      *   answer would clear every person's sessions.
@@ -1982,12 +1983,12 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
       const owner = parseConversationScopeKey(key)?.subject;
       if (!owner || owner.kind === 'operator' || typeof owner.id !== 'string') return 'keep';
       const mark = sessionMark(key, sessionId);
-      let state: 'forgotten' | 'unknown' | 'clear';
-      try {
-        state = await forgotten.suppressionOf({ kind: owner.kind, id: owner.id });
-      } catch {
-        state = 'unknown';
-      }
+      // Read within the memory hooks' timeout: a ledger that does not answer holds no turn, and counts as unknown.
+      const read = await within(
+        forgotten.suppressionOf({ kind: owner.kind, id: owner.id }).catch(() => 'unknown' as const),
+        hookTimeoutMs,
+      );
+      const state: 'forgotten' | 'unknown' | 'clear' = read === TIMED_OUT ? 'unknown' : read;
       if (state === 'unknown') {
         heldSessionTurns.add(mark);
         return 'keep';
