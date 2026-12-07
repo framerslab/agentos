@@ -605,6 +605,11 @@ interface ClientLines {
   dropped: Map<string, ReturnType<typeof setTimeout>>;
   /** The finals of the endpoint detector's current turn, joined as the detector is told them. */
   finals: string[];
+  /**
+   * How many times the open lines were dropped (`_dropClientLines`): a message that waited for its speech start reads
+   * it again, and one whose line was dropped meanwhile is dropped too.
+   */
+  clears: number;
 }
 
 /** What a session without a call profile keeps of the reply being spoken. */
@@ -2126,7 +2131,7 @@ export class VoicePipelineOrchestrator extends EventEmitter {
    * @param parts - The session's parts, for a turn of typed text.
    */
   private _wireClientTranscripts(transport: IStreamTransport, endpoint: IEndpointDetector, speech: SpeechEdges, parts: ReplyParts): void {
-    const lines: ClientLines = { open: new Map(), dropped: new Map(), finals: [] };
+    const lines: ClientLines = { open: new Map(), dropped: new Map(), finals: [], clears: 0 };
     this.dropClientTurn = () => { this._dropClientLines(lines); lines.finals = []; };
     this.endClientLines = () => {
       for (const timer of lines.open.values()) clearTimeout(timer);
@@ -2249,10 +2254,14 @@ export class VoicePipelineOrchestrator extends EventEmitter {
       setTimeout(() => handle({ type: 'transcript', text: '', itemId, isFinal: true }), CLIENT_LINE_TIMEOUT_MS)
     );
     if (opening && lines.open.size === 1) {
+      const clears = lines.clears;
       await speech.start();
       // Cast needed because TypeScript keeps `this.current` narrowed by the
       // check above across the await; the session may have closed meanwhile.
       if ((this.current as PipelineState) === 'closed') return;
+      // The line was dropped while its speech start waited (typed text, a capture's release, `clearUserTurn()`): its
+      // words reach no detector, no transcript and no interruption.
+      if (lines.clears !== clears) return;
     }
     if (text) {
       // The line's own text, as the client transcribed it; the detector below is told the turn's.
@@ -2353,6 +2362,7 @@ export class VoicePipelineOrchestrator extends EventEmitter {
    */
   private _dropClientLines(lines: ClientLines): void {
     if (lines.open.size === 0) return;
+    lines.clears++;
     for (const [itemId, timer] of lines.open) {
       clearTimeout(timer);
       this._rememberDropped(lines, itemId);
@@ -2838,7 +2848,9 @@ export class VoicePipelineOrchestrator extends EventEmitter {
   private _handTurn(owner: TurnOwner, turn: UserTurn): void {
     if (this.turnOwner !== owner) return;
     try {
-      owner.onTurn(capturedTurn(turn));
+      const result: unknown = owner.onTurn(capturedTurn(turn));
+      // An async owner's rejection is reported as its throw is; Promise.resolve() also takes a promise of another realm.
+      Promise.resolve(result).catch((err: unknown) => this._listenerFailed(err, 'a turn capture', 'turn_capture'));
     } catch (err) {
       // Named by the error's type alone: it can quote the turn.
       this._listenerFailed(err, 'a turn capture', 'turn_capture');
@@ -3553,7 +3565,9 @@ class CallPipelineRuntime extends EventEmitter implements VoicePipelineSession {
     if (owner) {
       if (this.turnOwner === owner) {
         try {
-          owner.onTurn(capturedTurn(turn));
+          const result: unknown = owner.onTurn(capturedTurn(turn));
+          // An async owner's rejection is reported as its throw is.
+          Promise.resolve(result).catch((err: unknown) => this.listenerFailed(err, 'a turn capture', 'turn_capture'));
         } catch (err) {
           this.listenerFailed(err, 'a turn capture', 'turn_capture');
         }
