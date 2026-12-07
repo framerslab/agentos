@@ -239,7 +239,10 @@ export interface CarrierDialOptions {
   to: string;
   /** The caller id the dialled party sees. */
   callerId?: string;
-  /** Seconds the dialled party rings before the dial gives up; a whole number, 1 or more. Both carriers default to 30. */
+  /**
+   * Seconds the dialled party rings before the dial gives up. Twilio takes 5 to 600; Plivo a whole number, 1 or more.
+   * Both carriers default to 30.
+   */
   timeoutSeconds?: number;
   /** Absolute http(s) URL the carrier requests when the dial ends. */
   action?: string;
@@ -251,14 +254,14 @@ export interface CarrierDialOptions {
  *
  * @throws {TypeError} When `to` is neither an E.164 number nor a SIP URI, or `action` is not an absolute http(s) URL.
  *   The error names the field, never its value.
- * @throws {RangeError} When `timeoutSeconds` is not a whole number of 1 or more.
+ * @throws {RangeError} When `timeoutSeconds` is not a whole number from 5 to 600, the range Twilio documents.
  */
 export function twilioDialTwiml(options: CarrierDialOptions): string {
   const target = dialTarget(options.to);
   const dial = attributes({
     action: options.action === undefined ? undefined : webUrl(options.action, 'action'),
     callerId: options.callerId,
-    timeout: wholeNumber(options.timeoutSeconds, 'timeoutSeconds', 1),
+    timeout: wholeNumber(options.timeoutSeconds, 'timeoutSeconds', 5, 600),
   });
   const noun = target.sip ? `<Sip>${xmlText(target.value)}</Sip>` : `<Number>${xmlText(target.value)}</Number>`;
   return `${XML_DECLARATION}<Response><Dial${dial}>${noun}</Dial></Response>`;
