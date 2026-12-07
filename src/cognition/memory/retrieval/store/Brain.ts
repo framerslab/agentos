@@ -51,7 +51,7 @@ import { CONVERSATION_SCOPE_TABLES, LEGACY_OWNER_TABLE, PORTABLE_TABLES, PORTABL
 import { redactPostgresPassword } from './postgresPasswordRedaction.js';
 import { withAdapterTransactionLock } from './adapterTransactionLock.js';
 import { physicalAdapterOf } from './adapterAlias.js';
-import { heldBarrier, routedAdapter } from './barrierSpan.js';
+import { heldBarrier, heldIsolation, routedAdapter } from './barrierSpan.js';
 import { keyTraceCopies } from './SqlKnowledgeGraph.js';
 import {
   brainHoldsScopeIdFormRecord,
@@ -1495,6 +1495,11 @@ export class Brain {
    *
    * - Postgres: a `REPEATABLE READ, READ ONLY` transaction on a pooled
    *   connection of its own; other connections' writes stay outside it.
+   *   Called by work that holds the store's write barrier, `read` runs in
+   *   that holder's transaction when it reads at `REPEATABLE READ`, and is
+   *   refused before it runs when it reads at `READ COMMITTED`, where a row
+   *   another connection commits between two of its statements would be
+   *   seen by the second alone.
    * - A better-sqlite3 file in WAL mode (as `openSqlite` opens it): a read
    *   transaction on a second, read-only connection to the file. WAL gives
    *   it one snapshot, and the brain's own connection keeps writing.
@@ -1503,6 +1508,8 @@ export class Brain {
    *   runs on the brain's adapter as it is.
    *
    * @param read - Reads the view; its result is returned.
+   * @throws Error on Postgres, called by work that holds the store's write
+   *   barrier in a `READ COMMITTED` transaction: nothing is read.
    */
   async readConsistently<T>(read: (source: StorageAdapter) => Promise<T>): Promise<T> {
     return this._readSnapshot(read);
@@ -1512,8 +1519,16 @@ export class Brain {
   private async _readSnapshot<T>(read: (source: StorageAdapter) => Promise<T>): Promise<T> {
     if (this._features.dialect.name === 'postgres') {
       // A holder of the store's write barrier reads in its own transaction, whose isolation the holder chose: a
-      // transaction's isolation cannot be set once it has run a query.
-      if (heldBarrier(this._adapter) !== undefined) return read(this._adapter);
+      // transaction's isolation cannot be set once it has run a query. Only a holder that reads at repeatable read
+      // gives the one view this promises; in a weaker one the read is refused rather than made in a weaker view.
+      if (heldBarrier(this._adapter) !== undefined) {
+        if (heldIsolation(this._adapter) !== 'repeatable read') {
+          throw new Error(
+            "Brain: a consistent read inside a holder of the store's write barrier needs that holder's transaction to read at REPEATABLE READ",
+          );
+        }
+        return read(this._adapter);
+      }
       return withAdapterTransactionLock(this._adapter, () =>
         this._adapter.transaction(async (trx) => {
           await trx.exec('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY');

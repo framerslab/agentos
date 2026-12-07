@@ -49,6 +49,8 @@ interface Span {
   /** The transaction's own handle, as the adapter gave it. */
   readonly handle: StorageAdapter;
   readonly mode: BarrierMode;
+  /** The transaction's isolation level. */
+  readonly isolation: 'read committed' | 'repeatable read';
   /** False once the holder's work has settled: a view call made after it goes to the pool. */
   active: boolean;
   /**
@@ -317,6 +319,17 @@ export function heldBarrier(adapter: StorageAdapter): BarrierMode | undefined {
 }
 
 /**
+ * The isolation level of the transaction of the holder of `adapter`'s store the caller's async context runs inside:
+ * `read committed` or `repeatable read`, or undefined when it holds none (or the holder has ended).
+ *
+ * @param adapter - The store's adapter or its view.
+ * @internal
+ */
+export function heldIsolation(adapter: StorageAdapter): 'read committed' | 'repeatable read' | undefined {
+  return heldOn(physicalAdapterOf(adapter))?.span.isolation;
+}
+
+/**
  * Calls `end` once the transaction of the holder the caller's work runs inside has ended, committed or rolled back:
  * what the holder wrote is visible to other connections only from its commit on, so a caller that tells other work
  * "this row is stored" waits for that.
@@ -469,6 +482,7 @@ export async function withBarrier<T>(
           physical,
           handle,
           mode,
+          isolation: options.isolation ?? 'read committed',
           active: true,
           failed: false,
           savepoints: 0,

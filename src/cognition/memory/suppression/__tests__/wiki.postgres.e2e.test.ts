@@ -587,6 +587,25 @@ describe.skipIf(!RUNS)('per-user wiki memory on PostgreSQL', () => {
     expect(await within(memory.exportToString(), 'the export after the holder')).toContain('KEPT-1');
   });
 
+  it(gateTitle('B6', 'a consistent read inside a holder of the barrier is refused at read committed and runs in an export at repeatable read', 'postgres'), async () => {
+    const adapter = await postgres(newSchema(), 1);
+    const memory = await storeOn(adapter, await sqliteCopy());
+    await write(memory, BOB, 'KEPT-2');
+    const brain = (memory as unknown as { _brain: { readConsistently<T>(read: (source: StorageAdapter) => Promise<T>): Promise<T> } })._brain;
+    let read = false;
+    const traces = async (source: StorageAdapter) => {
+      read = true;
+      return source.all<{ content: string }>('SELECT content FROM memory_traces WHERE brain_id = ?', [AGENT]);
+    };
+    // A guarded write holds the barrier shared, at read committed: the read is refused before it runs.
+    await expect(
+      within(guardedWrite(memory.forgotten!, BOB, () => brain.readConsistently(traces), async () => undefined), 'the guarded write'),
+    ).rejects.toThrow(/REPEATABLE READ/);
+    expect(read).toBe(false);
+    // An export's holder reads at repeatable read: its read runs in that holder's transaction.
+    expect(await within(memory.exportToString(), 'the export')).toContain('KEPT-2');
+  });
+
   it(gateTitle('B6', "an export deletes what a forgotten person said under another person's key and every page that lists a deleted trace, and a reapply deletes such a page", 'postgres'), async () => {
     const adapter = await postgres(newSchema(), 1);
     const memory = await storeOn(adapter, await sqliteCopy());
