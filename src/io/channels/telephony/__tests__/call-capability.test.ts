@@ -6,7 +6,7 @@
  * an attached media path, takes webhook keys, records content-free steps, refuses audio on a webhook call, and its
  * signal aborts as the call ends. A `voice-provider` descriptor is registered on the manager as its provider.
  */
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, expectTypeOf, it, vi } from 'vitest';
 import { ExtensionManager } from '../../../../extensions/ExtensionManager.js';
 import { EXTENSION_KIND_CALL_CAPABILITY, EXTENSION_KIND_VOICE_CALL_PROVIDER } from '../../../../extensions/types.js';
 import { CallManager } from '../CallManager.js';
@@ -14,6 +14,8 @@ import { InMemoryTelephonyCallStore } from '../TelephonyCallStore.js';
 import { CallCapabilityUnavailableError, type CallCapabilityContext, type CallCapabilityPayload } from '../capabilities.js';
 import { createFakeCall, MockVoiceProvider } from '../testing/index.js';
 import type { TransportDtmfEvent } from '../../../voice-pipeline/dtmf.js';
+import type { ICallControl } from '../ICallControl.js';
+import type { AnswerCallInput, IVoiceCallProvider, RejectCallInput } from '../IVoiceCallProvider.js';
 
 /** A pack offering `call-hold`, whose factory counts its calls and keeps the context it was given. */
 function holdPack(options: Partial<CallCapabilityPayload> = {}) {
@@ -284,5 +286,15 @@ describe('call capabilities', () => {
       manager.dispose();
       await extensions.shutdown();
     }
+  });
+});
+
+describe('call control beside the provider contract', () => {
+  it('takes the provider contract\'s answer and reject inputs, so one provider object serves both', () => {
+    // The manager hands a provider that carries `capabilities` to a capability as its `control`: the same method
+    // answers for both contracts, so its input is the same type.
+    expectTypeOf<Parameters<NonNullable<ICallControl['answerCall']>>[0]>().toEqualTypeOf<AnswerCallInput>();
+    expectTypeOf<Parameters<NonNullable<IVoiceCallProvider['answerCall']>>[0]>().toEqualTypeOf<AnswerCallInput>();
+    expectTypeOf<Parameters<NonNullable<ICallControl['rejectCall']>>[0]>().toEqualTypeOf<RejectCallInput & { reason?: 'busy' | 'rejected' }>();
   });
 });

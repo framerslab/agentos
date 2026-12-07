@@ -6,6 +6,8 @@
  * @module @framers/agentos/io/channels/telephony/ICallControl
  */
 
+import type { AnswerCallInput, RejectCallInput } from './IVoiceCallProvider.js';
+
 /** One thing a provider or a transport can do to a live call. */
 export type CallControlCapability = 'answer' | 'reject' | 'transfer' | 'hold' | 'record' | 'dtmf' | 'machine-detection';
 
@@ -41,10 +43,13 @@ export interface CallRecordingHandle {
 export interface ICallControl {
   /** What this provider or transport implements. */
   readonly capabilities: ReadonlySet<CallControlCapability>;
-  /** Answers an inbound call, with the media stream to open when one is set. */
-  answerCall?(input: { providerCallId: string; streamUrl?: string }): Promise<void>;
-  /** Refuses an inbound call. */
-  rejectCall?(input: { providerCallId: string; reason?: 'busy' | 'rejected' }): Promise<void>;
+  /**
+   * Answers an inbound call, with the media stream to open when `mediaStreamUrl` is set. It takes the input
+   * `IVoiceCallProvider.answerCall` takes, so a provider that answers inbound calls implements both with one method.
+   */
+  answerCall?(input: AnswerCallInput): Promise<void>;
+  /** Refuses an inbound call. It takes the input `IVoiceCallProvider.rejectCall` takes, with an optional reason. */
+  rejectCall?(input: RejectCallInput & { reason?: 'busy' | 'rejected' }): Promise<void>;
   /** Hands the call to another number or SIP address, ending the agent's part in it (a cold transfer). */
   transferCall?(input: { providerCallId: string; to: string; mode: 'cold'; ringingTimeoutMs?: number; playDialtone?: boolean; callerId?: string }): Promise<void>;
   /** Puts the caller on hold, with music when `audioUrl` names it. */
