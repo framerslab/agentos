@@ -15,7 +15,7 @@ import { CallCapabilityUnavailableError, type CallCapabilityContext, type CallCa
 import { createFakeCall, MockVoiceProvider } from '../testing/index.js';
 import type { TransportDtmfEvent } from '../../../voice-pipeline/dtmf.js';
 import { isCallControl, type CallControlCapability, type ICallControl } from '../ICallControl.js';
-import type { ITelephonyCallStore } from '../TelephonyCallStore.js';
+import type { ITelephonyCallStore } from '../types.js';
 import type { AnswerCallInput, IVoiceCallProvider, RejectCallInput } from '../IVoiceCallProvider.js';
 
 /** A pack offering `call-hold`, whose factory counts its calls and keeps the context it was given. */
