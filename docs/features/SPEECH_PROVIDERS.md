@@ -134,6 +134,26 @@ The streaming loader uses core modules and catalogue-named packs. The Loader col
 | `bark` | Bark | — | Yes | No | local, tts _(unavailable)_ | — |
 | `styletts2` | StyleTTS2 | — | Yes | No | local, tts _(unavailable)_ | — |
 
+#### OpenAI TTS model
+
+`openai-tts` ([`OpenAITextToSpeechProvider`](https://github.com/framerslab/agentos/blob/master/src/io/speech/providers/OpenAITextToSpeechProvider.ts)) calls OpenAI's `/v1/audio/speech`. Every model that endpoint takes (`tts-1`, `tts-1-hd`, `gpt-4o-mini-tts`) shuts down on 6 January 2027, and OpenAI's named replacement, `gpt-realtime-2.1-mini`, runs only on the Realtime API, which `openai-realtime` (`OpenAIRealtimeTTS`) speaks through. AgentOS names no speech-endpoint model by itself; the host names one:
+
+```dotenv
+OPENAI_API_KEY=<key>
+# The model SpeechRuntime's openai-tts sends when a call names none.
+OPENAI_TTS_DEFAULT_MODEL=tts-1-hd
+```
+
+```typescript
+// A call's model wins over the provider's.
+await session.speak('Hello', { model: 'gpt-4o-mini-tts' });
+
+// Built directly, the provider takes the model SpeechRuntime fills from OPENAI_TTS_DEFAULT_MODEL.
+const tts = new OpenAITextToSpeechProvider({ apiKey: process.env.OPENAI_API_KEY!, model: 'tts-1' });
+```
+
+With no model in the call and none on the provider, `synthesize()` throws before sending any request, and its message names these three settings. `SpeechRuntime` still registers `openai-tts` whenever `OPENAI_API_KEY` is set, so listing its voices and resolving it by id work without a model. `OPENAI_TTS_DEFAULT_VOICE` sets its voice (default `nova`). The shutdown dates AgentOS checks speech choices against are in [`retirements.ts`](https://github.com/framerslab/agentos/blob/master/src/io/speech/retirements.ts).
+
 #### Deepgram key rotation
 
 Set `DEEPGRAM_API_KEY` to a comma-separated list for both transcription and synthesis. Set `AGENTOS_KEY_POOL_STRATEGY_DEEPGRAM=ordered` to prefer the first usable key.
