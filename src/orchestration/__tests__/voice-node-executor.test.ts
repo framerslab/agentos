@@ -452,6 +452,29 @@ describe('VoiceNodeExecutor exit keywords and silence', () => {
     expect((await run).routeTarget).toBe('declined');
   });
 
+  it("speaks a speak-only line and a gather's prompt through the session's own say()", async () => {
+    const executor = new VoiceNodeExecutor(vi.fn());
+    const { session, transport } = startedSession();
+    const say = vi.fn(async () => undefined);
+    const speakPrompt = vi.fn(async () => undefined);
+    const deliverNodeOutput = vi.fn(async () => undefined);
+    Object.assign(session, { say });
+    const state = { scratch: { voiceSession: session, voiceTransport: transport, voiceAdapter: { speakPrompt, deliverNodeOutput } } } as any;
+
+    const line = createVoiceNode({ mode: 'speak-only', speakText: 'Connecting you to support.' }, { completed: 'next' });
+    expect((await executor.execute(line, state)).routeTarget).toBe('next');
+    expect(say).toHaveBeenCalledWith('Connecting you to support.');
+
+    const gather = createVoiceNode({ mode: 'gather', prompt: 'Press 1.', numDigits: 1, choices: { one: { digits: '1' } } }, { 'choice:one': 'one' });
+    const pressed = executor.execute(gather, state);
+    await vi.waitFor(() => expect(say).toHaveBeenCalledTimes(2));
+    expect(say).toHaveBeenLastCalledWith('Press 1.', { allowInterruptions: true });
+    transport.emit('dtmf', { digit: '1', source: 'stream' });
+    expect((await pressed).routeTarget).toBe('one');
+    expect(speakPrompt).not.toHaveBeenCalled();
+    expect(deliverNodeOutput).not.toHaveBeenCalled();
+  });
+
   it("takes a webhook-driven call's keys and its end from the call manager", async () => {
     const executor = new VoiceNodeExecutor(vi.fn());
     const gather = createVoiceNode(

@@ -42,6 +42,10 @@ function fakeSession(promptMs = 1000) {
       events.on('speech', listener);
       return () => events.off('speech', listener);
     },
+    onSpeechEnd(listener) {
+      events.on('speechEnd', listener);
+      return () => events.off('speechEnd', listener);
+    },
     onHangup(listener) {
       events.on('hangup', listener);
       return () => events.off('hangup', listener);
@@ -55,6 +59,8 @@ function fakeSession(promptMs = 1000) {
       for (const key of keys) events.emit('key', key);
     },
     say: (transcript: string) => owner?.({ transcript }),
+    speechStart: () => events.emit('speech'),
+    speechEnd: () => events.emit('speechEnd'),
     hangup: () => events.emit('hangup'),
     listeners: () => events.eventNames().reduce((sum, name) => sum + events.listenerCount(name), 0),
   };
@@ -193,6 +199,27 @@ describe('runGather', () => {
     await expect(said).resolves.toMatchObject({ exit: 'choice:sales', input: 'speech' });
     expect(early.io.interruptOutput).toHaveBeenCalledOnce();
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('holds the first-input time while the caller speaks, and runs it again from the end of the speech', async () => {
+    const long = fakeSession();
+    let settled = false;
+    const said = runGather(long.io, MENU).then((result) => {
+      settled = true;
+      return result;
+    });
+    await vi.advanceTimersByTimeAsync(1000);
+    // The caller starts 2 s into the first-input time and speaks for 6 s, past its 5 s.
+    await vi.advanceTimersByTimeAsync(2000);
+    long.speechStart();
+    await vi.advanceTimersByTimeAsync(6000);
+    expect(settled).toBe(false);
+    long.speechEnd();
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(settled).toBe(false);
+    long.say('I would like support please');
+    await expect(said).resolves.toMatchObject({ exit: 'choice:support', input: 'speech', tries: 1 });
+    expect(long.prompts).toEqual([MENU.prompt]);
   });
 
   it('ends hangup on a hangup and interrupted on an abort, with no listener, timer or capture left', async () => {

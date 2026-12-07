@@ -110,13 +110,15 @@ function gatherIo(nodeId: string, scratch: GatherScratch, transport: EventEmitte
   };
   return {
     async playPrompt(text, { allowSpeech }) {
-      if (adapter?.speakPrompt) await adapter.speakPrompt(text, { allowInterruptions: allowSpeech });
-      else if (typeof session?.say === 'function') await session.say(text, { allowInterruptions: allowSpeech });
+      // The session's own say() (createVoiceSession's) first, then the adapter's orchestrator, which speaks through the
+      // call under a call profile.
+      if (typeof session?.say === 'function') await session.say(text, { allowInterruptions: allowSpeech });
+      else if (adapter?.speakPrompt) await adapter.speakPrompt(text, { allowInterruptions: allowSpeech });
       else await adapter?.deliverNodeOutput?.(nodeId, text);
     },
     async interruptOutput() {
-      if (adapter?.interruptOutput) await adapter.interruptOutput();
-      else if (typeof session?.interrupt === 'function') await session.interrupt();
+      if (typeof session?.interrupt === 'function') await session.interrupt();
+      else if (adapter?.interruptOutput) await adapter.interruptOutput();
     },
     onKey(listener) {
       const removals = [listen(transport, 'dtmf', (event: { digit?: unknown } | undefined) => {
@@ -140,6 +142,9 @@ function gatherIo(nodeId: string, scratch: GatherScratch, transport: EventEmitte
       ? {
           onSpeechStart: (listener: () => void) => listen(speaker, 'user_state_changed', (event: Partial<VoiceSessionEventMap['user_state_changed']> | undefined) => {
             if (event?.newState === 'speaking') listener();
+          }),
+          onSpeechEnd: (listener: () => void) => listen(speaker, 'user_state_changed', (event: Partial<VoiceSessionEventMap['user_state_changed']> | undefined) => {
+            if (event?.oldState === 'speaking' && event.newState !== 'speaking') listener();
           }),
         }
       : {}),
@@ -328,11 +333,16 @@ export class VoiceNodeExecutor {
     // scratch by `VoiceTransportAdapter.init()`.
     if (voiceConfig.mode === 'speak-only') {
       const adapter = (state as any)?.scratch?.voiceAdapter as
-        | { deliverNodeOutput?: (nodeId: string, out: string) => Promise<void> }
+        | { deliverNodeOutput?: (nodeId: string, out: string) => Promise<void>; speakPrompt?: (text: string) => Promise<void> }
         | undefined;
-      if (voiceConfig.speakText && adapter?.deliverNodeOutput) {
+      const speaker = startedSession as GatherSession | undefined;
+      if (voiceConfig.speakText) {
         try {
-          await adapter.deliverNodeOutput(node.id, voiceConfig.speakText);
+          // The line is spoken as a prompt, which plays while the session listens: the session's own say(), then the
+          // adapter's orchestrator; an adapter that only delivers node output gets it as before.
+          if (typeof speaker?.say === 'function') await speaker.say(voiceConfig.speakText);
+          else if (adapter?.speakPrompt) await adapter.speakPrompt(voiceConfig.speakText);
+          else if (adapter?.deliverNodeOutput) await adapter.deliverNodeOutput(node.id, voiceConfig.speakText);
         } catch {
           // Best-effort: a TTS delivery failure must not strand the graph.
         }
