@@ -2151,7 +2151,11 @@ export class VoicePipelineOrchestrator extends EventEmitter {
     };
     transport.on('message', (message: ClientTextMessage) => {
       if (this.current === 'closed' || this.protectedPrompt === this._currentReply) return;
-      if (isClientTextInputMessage(message)) chain(() => this._onClientText(message.text, parts, lines));
+      if (isClientTextInputMessage(message)) {
+        // Who takes the text is read as it is admitted, before it waits behind the messages ahead of it.
+        const owner = this.turnOwner ?? null;
+        chain(() => this._onClientText(message.text, parts, lines, owner));
+      }
       else if ((message as { type?: unknown } | null)?.type === 'text_input') this._textInputRefused(message as { text?: unknown });
       else if (isClientTranscriptMessage(message) && this._takesSpeechFrom('client')) handle(message);
     });
@@ -2305,11 +2309,12 @@ export class VoicePipelineOrchestrator extends EventEmitter {
    * @param text - The text, as `isClientTextInputMessage()` accepted it.
    * @param parts - The session's parts.
    * @param lines - The client's transcript lines, which go with the dropped speech, with the finals joined for it.
+   * @param owner - The owner of a turn capture that held the turns as the text was admitted, or `null`.
    */
-  private async _onClientText(text: string, parts: ReplyParts, lines: ClientLines): Promise<void> {
-    // Who takes the text is read as it arrives: a capture released while the text waits for a cut reply to unwind gets
-    // nothing (`_handTurn`), and the text does not fall back to the agent. A capture begun during the wait takes it.
-    const owner = this.turnOwner ?? null;
+  private async _onClientText(text: string, parts: ReplyParts, lines: ClientLines, owner: TurnOwner | null): Promise<void> {
+    // The owner that held the turns as the text was admitted takes it: one released while the text waits (behind other
+    // messages, or for a cut reply to unwind) gets nothing (`_handTurn`), and the text does not fall back to the agent.
+    // A capture begun during the wait takes a text no owner held.
     for (;;) {
       if (this.protectedPrompt === this._currentReply) return;
       if (this.current === 'speaking') this._cancelReply(parts, { type: 'cancel' }, undefined, 'text');
@@ -2786,9 +2791,9 @@ export class VoicePipelineOrchestrator extends EventEmitter {
    * agent or the conversation; `turn_complete` and transcripts are still emitted. A response the agent is preparing or
    * speaking is cut as the capture begins; a host prompt (`say()`) is not. `release()` gives the turns back and drops
    * what was heard toward a turn not yet complete, so a final that comes late never reaches the agent. A final is told
-   * from new speech by its item, or by the speech start that new speech brings: a transcriber that reports neither
-   * gives no boundary, and its final for speech said during the capture that comes after the next audio frame is taken
-   * as new speech.
+   * from new speech by an item named for that speech while the capture held it, or by the speech start that new speech
+   * brings: a transcriber that reports neither, or names an item first in the late final itself, gives no boundary, and
+   * its final for speech said during the capture that comes after the next audio frame is taken as new speech.
    *
    * @param onTurn - Gets each captured turn. A throw is reported as a listener's is: the `'error'` listeners and
    *   `session_error` get the thrown value as it is, a console warning when nothing listens names its type alone, and
@@ -3155,13 +3160,15 @@ class CallPipelineRuntime extends EventEmitter implements VoicePipelineSession {
    * @throws {Error} When the call is stopping or closed, or while another owner holds the turns.
    */
   captureTurns(onTurn: (turn: CapturedTurn) => void): TurnCapture {
-    if (this.stopping || this.current === 'closed') throw new Error('Voice session is not started');
+    // A call still starting (`idle`) has no turns to capture yet.
+    if (this.stopping || this.current === 'closed' || this.current === 'idle') throw new Error('Voice session is not started');
     if (this.turnOwner) throw new Error('The turns of this session are already captured');
     const owner: TurnOwner = { onTurn };
     this.turnOwner = owner;
     const cut = (): void => {
       if (this.turnOwner === owner && (this.current === 'processing' || this.current === 'speaking') && this.speaking === 'reply') {
-        void this.interrupt('other').catch(() => {});
+        // A cut whose fence fails leaves the call unable to listen: it fails, as the other cuts' failures do.
+        void this.interrupt('other').catch(() => this.fail('provider_failure'));
       }
     };
     // A turn the agent is taking may still be changing its generation, which interrupt() waits out: its reply is cut
@@ -3192,6 +3199,8 @@ class CallPipelineRuntime extends EventEmitter implements VoicePipelineSession {
   private fenceTurn(): void {
     if (this.stopping || this.current !== 'listening' || this.detached || this.changing) return;
     this.changing = true;
+    // The language a final of the turn it leaves gave goes with that turn.
+    this.turnLanguage = undefined;
     const generation = this.advance();
     this.response = (async () => {
       await this.profile.onGeneration(generation);
@@ -3410,8 +3419,10 @@ class CallPipelineRuntime extends EventEmitter implements VoicePipelineSession {
       return;
     }
     this.textsPending++;
+    // Who takes the text is read as it is admitted, before it waits behind the texts ahead of it or a generation change.
+    const owner = this.turnOwner ?? null;
     this.textWork = this.textWork
-      .then(() => this.takeText(text))
+      .then(() => this.takeText(text, owner))
       .catch(() => this.fail('provider_failure'))
       .finally(() => {
         this.textsPending--;
@@ -3443,9 +3454,13 @@ class CallPipelineRuntime extends EventEmitter implements VoicePipelineSession {
    * path is lost while the text interrupts the reply, is dropped and reported as a refused text is
    * (`textInputRefused`): the user typed it, and the call goes on once it is reattached. A muted call takes typed text.
    *
+   * The owner of a turn capture that held the turns as the text was admitted takes it, or no one once it has released;
+   * a capture begun while the text waited takes a text no owner held.
+   *
    * @param text - The text, as `isClientTextInputMessage()` accepted it.
+   * @param owner - The capture's owner as the text was admitted, or `null`.
    */
-  private async takeText(text: string): Promise<void> {
+  private async takeText(text: string, owner: TurnOwner | null): Promise<void> {
     for (;;) {
       if (this.stopping || this.current === 'closed') return;
       if (this.detached) {
@@ -3461,7 +3476,10 @@ class CallPipelineRuntime extends EventEmitter implements VoicePipelineSession {
         continue;
       }
       if (this.current !== 'listening') return;
-      this.takeTurn(this.identity, { text, source: 'text', reason: 'manual', durationMs: 0, confidence: 1 });
+      const taker = owner ?? this.turnOwner ?? null;
+      // A text whose capture has released reaches no one, and moves no turn.
+      if (taker && this.turnOwner !== taker) return;
+      this.takeTurn(this.identity, { text, source: 'text', reason: 'manual', durationMs: 0, confidence: 1 }, taker);
       return;
     }
   }
