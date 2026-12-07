@@ -130,9 +130,12 @@ function scanCode(code, start, inSubstitution) {
 }
 
 const PACKAGE_SPECIFIER = `['"]${PACKAGE_NAME.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')}(?:/[^'"]*)?['"]`;
-/** Whether code imports the package or a subpath: `import ... from`, a side-effect import, or `import()`. */
+/**
+ * Whether code imports the package or a subpath: `import ... from`, `import()`, or a side-effect
+ * import at the start of a statement (a line's start, or after `;` or `}` on the same line).
+ */
 const importsPackage = (code) =>
-  new RegExp(`\\bfrom\\s+${PACKAGE_SPECIFIER}|^\\s*import\\s+${PACKAGE_SPECIFIER}|\\bimport\\s*\\(\\s*${PACKAGE_SPECIFIER}\\s*\\)`, 'm').test(importSyntax(code));
+  new RegExp(`\\bfrom\\s+${PACKAGE_SPECIFIER}|(?:^|[;}])\\s*import\\s+${PACKAGE_SPECIFIER}|\\bimport\\s*\\(\\s*${PACKAGE_SPECIFIER}\\s*\\)`, 'm').test(importSyntax(code));
 
 const programs = readmeBlocks().filter((b) => ['js', 'mjs', 'javascript', 'ts', 'typescript'].includes(b.lang) && importsPackage(b.code));
 
@@ -196,16 +199,70 @@ function modelPrints(code) {
 
 /**
  * The top-level results a block assigns straight from a model call: `const <name> = await
- * <chain>.send(` or `.generate(`, where the chain is names, member accesses and calls whose
- * arguments hold no brackets or braces (`tutor.session('student-1')`). A declaration whose
- * awaited expression only contains such a call (`await Promise.all([...])`) is not one.
+ * <chain>`, where the chain is a name followed by member accesses and calls with any arguments
+ * (`tutor.session(String('student-1'))`) and its last segment is a `.send(...)` or
+ * `.generate(...)` call. `await Promise.all([tutor.generate('one')])` ends in `.all(...)`, so it
+ * is not one. Comments are removed and strings blanked first, so brackets inside them do not count.
  */
 function modelResults(code) {
+  const masked = importSyntax(code);
   const names = [];
-  for (const m of code.matchAll(/^const\s+([A-Za-z_$][\w$]*)\s*=\s*await\s+([^;\n]*?)\.(?:send|generate)\(/gm)) {
-    if (/^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*|\((?:'[^']*'|"[^"]*"|[^()'"[\]{}])*\))*$/.test(m[2].trim())) names.push(m[1]);
+  for (const m of masked.matchAll(/^const\s+([A-Za-z_$][\w$]*)\s*=\s*await\s+/gm)) {
+    if (['send', 'generate'].includes(finalCall(masked, m.index + m[0].length))) names.push(m[1]);
   }
   return names;
+}
+
+/**
+ * The member name of the call that ends the chain starting at `start` (`a.b(x).send(y)` gives
+ * `send`), or null when the text there is not a name followed by member accesses and calls, or
+ * the chain ends in a member access or in a call whose callee is itself a call.
+ */
+function finalCall(code, start) {
+  const NAME = /^[A-Za-z_$][\w$]*/;
+  const skipSpace = (i) => {
+    while (i < code.length && /\s/.test(code[i])) i += 1;
+    return i;
+  };
+  let match = NAME.exec(code.slice(start));
+  if (!match) return null;
+  let member = match[0];
+  let called = null;
+  let i = start + match[0].length;
+  for (;;) {
+    const at = skipSpace(i);
+    if (code[at] === '.') {
+      const nameAt = skipSpace(at + 1);
+      match = NAME.exec(code.slice(nameAt));
+      if (!match) return null;
+      member = match[0];
+      called = null;
+      i = nameAt + match[0].length;
+    } else if (code[at] === '(') {
+      const close = closingBracket(code, at);
+      if (close < 0) return null;
+      called = member;
+      member = null;
+      i = close + 1;
+    } else {
+      return called;
+    }
+  }
+}
+
+/** The index of the bracket closing the one at `open`, counting `()`, `[]` and `{}`; -1 when unclosed or mismatched. */
+function closingBracket(code, open) {
+  const pairs = { ')': '(', ']': '[', '}': '{' };
+  const stack = [];
+  for (let i = open; i < code.length; i += 1) {
+    const ch = code[i];
+    if (ch === '(' || ch === '[' || ch === '{') stack.push(ch);
+    else if (ch in pairs) {
+      if (stack.pop() !== pairs[ch]) return -1;
+      if (stack.length === 0) return i;
+    }
+  }
+  return -1;
 }
 
 /** Code appended to a block: writes each assigned result's text to stderr on one marked line. */
@@ -223,12 +280,15 @@ test('a block is selected by an import of the package, never by one in a comment
     "const { agent } = await import('@framers/agentos');",
     "export { agent } from \"@framers/agentos\";",
     "const loaded = `${typeof (await import('@framers/agentos')).agent}`;",
+    "import 'node:fs'; import '@framers/agentos';",
+    "function setup() {} import '@framers/agentos/orchestration';",
   ]) assert.equal(importsPackage(code), true, code);
   for (const code of [
     "// await import('@framers/agentos');",
     "/* import { agent } from '@framers/agentos'; */\nconst a = 1;",
     "const s = \"import { agent } from '@framers/agentos'\";",
     "const t = `await import('@framers/agentos')`;",
+    "const u = 'x'; const v = \"; import '@framers/agentos'\";",
     "import { agent } from '@framers/agentos-extensions';",
     "import { z } from 'zod';",
   ]) assert.equal(importsPackage(code), false, code);
@@ -239,9 +299,16 @@ test('only a declaration assigned straight from send() or generate() is probed a
     "const first = await tutor.session('student-1').send('Explain recursion.');",
     "const second = await session.send('More?'); // remembers context",
     "const result = await team.generate('Compare TCP and UDP.');",
+    "const reply = await tutor.session(String('student-1')).send('Explain recursion.');",
+    "const quoted = await tutor.send('A bracket ( in a prompt');",
+    "const chained = await tutor",
+    "  .session({ id: 'student-2' })",
+    "  .generate(`Explain ${topic}.`);",
     "const replies = await Promise.all([tutor.generate('one'), tutor.generate('two')]);",
+    "const text = await tutor.send('one').then((r) => r.text);",
+    "const field = await tutor.send('one').text;",
     "  const nested = await session.send('indented');",
-  ].join('\n')), ['first', 'second', 'result']);
+  ].join('\n')), ['first', 'second', 'result', 'reply', 'quoted', 'chained']);
 });
 
 test('fenced blocks open and close as CommonMark fences do', () => {
