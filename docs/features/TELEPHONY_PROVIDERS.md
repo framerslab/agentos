@@ -457,8 +457,9 @@ Twilio `playTts` escapes text and voice values by default. `speechXml: 'legacy-r
 
 | Export | What it is |
 |---|---|
-| `createFakeCall(options?)` | A `CallManager` on the mock carrier with one call, admitted from an inbound webhook (or dialled with `direction: 'outbound'`) and answered, plus the carrier's media-stream socket for it |
+| `createFakeCall(options?)` | A `CallManager` on the mock carrier with one call, admitted from an inbound webhook (or dialled with `direction: 'outbound'`) and answered, plus the call's media path: the carrier's media-stream socket, or with `carrier: 'livekit-sip'` a LiveKit room holding the caller |
 | `FakeCarrierSocket` | A media-stream WebSocket that speaks Twilio's, Telnyx's or Plivo's stream frames (`start` declaring PCMU at 8 kHz, `media`, `dtmf`, checkpoint echoes, `stop`) and records every frame written to it |
+| `FakeSipRoom` | A LiveKit room with one phone caller: a structural room and a structural `@livekit/rtc-node` module that a `LiveKitStreamTransport` runs on, a caller of kind SIP that speaks, presses keys and hangs up, and a record of what the agent played, cleared and sent |
 | `MockVoiceProvider` | The mock carrier: outbound calls that ring and answer on timers, `receiveCall()` for an inbound call and its webhook, `pressKey()`, `completeGather()`, `transcribe()`, `callerHangup()` |
 
 A fake inbound call with key presses, on a carrier-mode transport:
@@ -484,4 +485,41 @@ await call.hangup();                      // the stream stops and the manager en
 
 `call.events` lists the manager's events for the call in order, with transcript text and gathered speech left out. `call.socket.written` lists what the transport wrote (`media` with its PCMU byte count, `mark` with its name, `clear`). `echoMarks: false` keeps checkpoints unechoed, so a test can interrupt audio still waiting to play; a number echoes each one after that many milliseconds. `config` sets the manager's configuration over the harness's (`provider: mock`, `inboundPolicy: 'open'`), and `createFakeCall` rejects when the inbound policy refuses the fake caller.
 
-The fakes use only plainly fake identities (`+15550000001`, `+15550000002`, `CA00000000000000000000000000000000`). Tests pass fake numbers too, never a real one. The mock carrier's webhooks carry no signature and always verify, so it is never registered where real carriers post.
+A fake LiveKit SIP caller, on a LiveKit transport linked to it:
+
+```typescript
+import { LiveKitStreamTransport } from '@framers/agentos/io/voice-pipeline/livekit';
+import { createFakeCall } from '@framers/agentos/io/channels/telephony/testing';
+
+const call = await createFakeCall({ carrier: 'livekit-sip' });
+const transport = new LiveKitStreamTransport({
+  room: call.room.room,                   // the structural room
+  rtc: call.room.rtc,                     // the structural rtc module: no native module is loaded
+  participant: 'first',                   // links the SIP caller
+  sampleRate: 16000,
+});
+transport.on('dtmf', (event) => { /* event.digit, event.source === 'room' */ });
+
+call.speak(pcm16, 8000);                  // the caller's track, read at the transport's own rate
+await call.pressKeys('12');               // the room's dtmfReceived events: the transport emits `dtmf`
+await call.pressKeys('34', 'webhook');    // through the manager, as on a carrier call
+await call.hangup();                      // the caller leaves the room: the transport closes, the call ends `hangup-user`
+```
+
+`call.room` is a `FakeSipRoom`, which also stands alone (`new FakeSipRoom(options?)`) when a test needs the room without a call manager:
+
+| Member | What it does |
+|---|---|
+| `room`, `rtc` | The room and the rtc module a `LiveKitStreamTransport` takes as `room` and `rtc` |
+| `participant`, `callerIdentity` | The caller: kind SIP (3), identity `sip_caller` unless `callerIdentity` names another, with `sip.callID`, `sip.callStatus`, `sip.phoneNumber` and `sip.trunkPhoneNumber`; `attributes` in the options adds or replaces attributes (a `sip.h.*` header, for one) |
+| `sayPcm(pcm16, sampleRate)` | The caller speaks. Each open reader of the caller's track gets the audio at its own rate, in frames of its own length (10 ms when it names none); a reader resamples across calls, so audio said in small pieces keeps its length. Audio said while no reader has the track open (before the first, or after a transport closed) is copied and goes to the next reader that opens it |
+| `pressKey(digit)` | The caller presses one of the sixteen telephone keys: the room emits `dtmfReceived` with the key's RFC 4733 code |
+| `hangup(disconnectReason?)` | The caller leaves: `sip.callStatus` becomes `hangup`, the track's streams end, and the room emits `participantDisconnected` with the participant's `disconnectReason` set (1, `CLIENT_INITIATED`, unless given; `call.hangup('agent')` uses 4, `PARTICIPANT_REMOVED`) |
+| `disconnect()` | The room disconnects: its streams end, the agent's queued audio is dropped unheard, and it emits `disconnected` |
+| `heard`, `pending`, `clears` | The agent's audio the caller heard and the audio still queued on the agent's tracks, a frame at a time (`{ samples, sampleRate }`), and how many times the agent cleared a track. Each audio source the agent opens has its own queue: a clear or close of one leaves the others' audio and playout waits |
+| `playOut()` | With `playout: 'manual'`, plays out what the tracks hold, which resolves the transport's playout waits. Without it audio counts as heard as the track takes it |
+| `keysSent`, `textSent` | The keys the agent sent with `sendDtmf()` and the text streams its participant sent |
+
+`playout: 'manual'` (an option of `FakeSipRoom` and of `createFakeCall`) keeps the agent's audio queued until `playOut()`, so a test can press a key or interrupt while a prompt is still playing and assert that the track was cleared (`clears`) and the rest never heard. On an outbound `livekit-sip` call the participant in the room is the called party: its `sip.phoneNumber` is `to` and its `sip.trunkPhoneNumber` is `from`.
+
+The fakes use only plainly fake identities (`+15550000001`, `+15550000002`, `CA00000000000000000000000000000000`, `SCL_00000000000000000000`). Tests pass fake numbers too, never a real one. The mock carrier's webhooks carry no signature and always verify, so it is never registered where real carriers post.
