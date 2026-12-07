@@ -421,7 +421,8 @@ describe.each(RUNTIMES)('with %s', (_name, runtime) => {
       expect(JSON.stringify(s.seen.slice(next).map((call) => call.messages))).not.toContain('OSPREY-SECOND-3');
     });
 
-    if ('runtime' in runtime) {
+    // The GMI runtime (no runtime set) empties a session through its GMI.
+    if (!('runtime' in runtime)) {
       it("marks a session a deletion emptied when another session of the person could not be emptied, so the next applyTombstones empties only that one", async () => {
         const { a } = await open({ compile: false });
         await turn(a, 'alice-one', alice.id, 'My canary is ONE-1.');
