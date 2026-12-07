@@ -45,8 +45,11 @@ describe('fitMemoryRecallBlock', () => {
 
   it('sends no block for a budget of 0, or one smaller than the block\'s frame, and counts what it left out', () => {
     const items = [item(0)];
-    expect(fitMemoryRecallBlock(items, [], 0, 2000)).toMatchObject({ block: undefined, itemsDropped: 1, budget: 0 });
-    expect(fitMemoryRecallBlock(items, [], 5, 2000)).toMatchObject({ block: undefined, itemsDropped: 1, budget: 5 });
+    for (const budget of [0, 5]) {
+      const fitted = fitMemoryRecallBlock(items, [], budget, 2000);
+      expect(fitted.block).toBeUndefined();
+      expect(fitted).toMatchObject({ items: [], itemsDropped: 1, budget });
+    }
   });
 
   it('reads a budget that is not a number as the fallback', () => {
