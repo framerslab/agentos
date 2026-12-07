@@ -173,8 +173,8 @@ function largestFitting(lo: number, hi: number, fits: (n: number) => boolean): n
  * 4. the catalog's entries alone, kept in their order while the block fits.
  *
  * A budget of 0 or less sends no block; a budget that is not a number is `fallbackBudget`. Each search renders the block
- * a logarithmic number of times, over items and characters bounded by what the budget can hold at four characters a
- * token.
+ * a logarithmic number of times; the record and catalog searches stop at the prefix whose text, whitespace read as its
+ * marks, is longer than the budget holds at four characters a token.
  *
  * @param items - The recall's items, in their order.
  * @param catalog - The wiki's catalog that goes with them.
@@ -215,7 +215,8 @@ export function fitMemoryRecallBlock(
   };
   const fits = (keptItems: readonly MemoryRecallItem[], keptCatalog: readonly WikiCatalogEntry[]): boolean =>
     memoryRecallBlockTokens(renderMemoryRecallBlock(keptItems, keptCatalog)) <= budget;
-  // What the budget can hold at four characters a token bounds every search: a longer prefix of raw text never fits.
+  // What the budget can hold at four characters a token bounds the record and catalog searches: a prefix whose text,
+  // each run of whitespace read as the one mark it renders as, is longer never fits.
   const maxChars = Number.isFinite(budget) ? budget * 4 : Number.POSITIVE_INFINITY;
   const boundedCount = (lengths: readonly number[]): number => {
     let chars = 0;
@@ -225,8 +226,9 @@ export function fitMemoryRecallBlock(
     }
     return lengths.length;
   };
-  const itemBound = boundedCount(items.map((item) => item.text.length));
-  const catalogBound = boundedCount(catalog.map((entry) => entry.id.length + entry.summary.length));
+  const marked = (text: string): number => text.replace(/\s+/g, MEMORY_DATA_MARK).length;
+  const itemBound = boundedCount(items.map((item) => marked(item.text)));
+  const catalogBound = boundedCount(catalog.map((entry) => entry.id.length + marked(entry.summary)));
   const itemsBeside = (keptCatalog: WikiCatalogEntry[]): number =>
     largestFitting(1, itemBound, (n) => fits(items.slice(0, n), keptCatalog));
   // 1. The whole catalog, with the items that fit beside it.
@@ -247,7 +249,7 @@ export function fitMemoryRecallBlock(
     // 3. The first item alone, cut to fit.
     const first = items[0];
     const withText = (units: number): MemoryRecallItem => ({ ...first, text: cutText(first.text, units) });
-    const units = largestFitting(1, Math.min(first.text.length, maxChars), (u) => fits([withText(u)], []));
+    const units = largestFitting(1, first.text.length, (u) => fits([withText(u)], []));
     if (units >= 1) {
       const cut = withText(units);
       // A cut back to a word boundary that leaves nothing keeps the units that fit, mid-word.

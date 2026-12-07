@@ -52,6 +52,16 @@ describe('fitMemoryRecallBlock', () => {
     }
   });
 
+  it('bounds its searches by the text as rendered, so a record padded with whitespace still fits whole', () => {
+    const padded: MemoryRecallItem = { text: `alpha${' '.repeat(1000)}omega` };
+    const tail: MemoryRecallItem = { text: 'tail' };
+    const fitted = fitMemoryRecallBlock([padded, tail], [], 100, 2000);
+    expect(fitted.items).toEqual([padded, tail]);
+    expect(fitted.textCut).toBe(false);
+    const catalogOnly = fitMemoryRecallBlock([], [{ id: 'notes/a', summary: `alpha${' '.repeat(1000)}omega` }], 100, 2000);
+    expect(catalogOnly.catalog).toHaveLength(1);
+  });
+
   it('reads a budget that is not a number as the fallback', () => {
     const fitted = fitMemoryRecallBlock([item(0)], [], Number.NaN, 2000);
     expect(fitted.budget).toBe(2000);
