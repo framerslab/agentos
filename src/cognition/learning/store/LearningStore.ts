@@ -224,24 +224,30 @@ export interface LearningStore extends LearningStoreTx {
   /**
    * Runs `fn` in one transaction, as {@link transaction} does, for the library's own writes of learning rows. On a
    * PostgreSQL database a memory store's write barrier guards, it holds that barrier shared or joins the holder the
-   * caller runs inside, so a deletion in any process runs wholly before it or wholly after it. Unset:
+   * caller runs inside, so a deletion in any process runs wholly before it or wholly after it. `run` opens each
+   * transaction it runs: the store's `transaction` as the caller reaches it, a wrapper of the store included. Unset:
    * {@link transaction}.
    *
    * @internal
    */
-  contentTransaction?<T>(fn: (tx: LearningStoreTx) => Promise<T>): Promise<T>;
+  contentTransaction?<T>(fn: (tx: LearningStoreTx) => Promise<T>, run?: LearningTransactionRunner): Promise<T>;
   /** Releases what the store opened. A store over a host's adapter leaves the adapter open. */
   close(): Promise<void>;
 }
 
+/** Opens one transaction of a learning store and runs `fn` in it, as {@link LearningStore.transaction} does. @internal */
+export type LearningTransactionRunner = <R>(fn: (tx: LearningStoreTx) => Promise<R>) => Promise<R>;
+
 /**
  * Runs the library's own write of learning rows in `store`'s content transaction ({@link LearningStore.contentTransaction}),
- * or its transaction when it has none.
+ * or its transaction when it has none. Each transaction is opened through `store.transaction` as the caller reaches
+ * it, so a wrapper of the store that changes its transactions changes these too.
  *
  * @internal
  */
 export function inContentTransaction<T>(store: LearningStore, fn: (tx: LearningStoreTx) => Promise<T>): Promise<T> {
-  return store.contentTransaction ? store.contentTransaction(fn) : store.transaction(fn);
+  if (!store.contentTransaction) return store.transaction(fn);
+  return store.contentTransaction(fn, <R>(inner: (tx: LearningStoreTx) => Promise<R>) => store.transaction(inner));
 }
 
 /**
@@ -253,7 +259,7 @@ export abstract class TransactionalLearningStore implements LearningStore {
   abstract readonly kind: LearningStore['kind'];
   abstract transaction<T>(fn: (tx: LearningStoreTx) => Promise<T>): Promise<T>;
   abstract close(): Promise<void>;
-  contentTransaction?<T>(fn: (tx: LearningStoreTx) => Promise<T>): Promise<T>;
+  contentTransaction?<T>(fn: (tx: LearningStoreTx) => Promise<T>, run?: LearningTransactionRunner): Promise<T>;
 
   private writing<T>(fn: (tx: LearningStoreTx) => Promise<T>): Promise<T> {
     return inContentTransaction(this, fn);
