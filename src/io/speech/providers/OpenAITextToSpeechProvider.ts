@@ -7,6 +7,13 @@ import type {
 import { OpenAIKeyPool, type OpenAIKeyPoolOptions } from '../../../core/providers/OpenAIKeyPool.js';
 import { isQuotaError } from '../../../core/providers/quotaErrors.js';
 
+/** The refusal `synthesize()` throws when neither the call nor the provider names a model. */
+const NO_MODEL_MESSAGE =
+  'OpenAI TTS has no model to send: OpenAI shuts down tts-1, tts-1-hd and gpt-4o-mini-tts on 2027-01-06, ' +
+  'and AgentOS names none of them by itself. Pass `model` to synthesize() or to the provider, or set ' +
+  'OPENAI_TTS_DEFAULT_MODEL for SpeechRuntime, to use one until then. OpenAIRealtimeTTS speaks through ' +
+  'their replacement, gpt-realtime-2.1-mini.';
+
 /**
  * Configuration for the {@link OpenAITextToSpeechProvider}.
  *
@@ -30,13 +37,14 @@ export interface OpenAITextToSpeechProviderConfig {
   baseUrl?: string;
 
   /**
-   * Default TTS model. `tts-1` is optimized for real-time, `tts-1-hd` for quality.
+   * Model sent to `/v1/audio/speech` when a call names none: `tts-1` (lower
+   * latency), `tts-1-hd` (higher quality) or `gpt-4o-mini-tts`.
    *
-   * OpenAI removes `tts-1`, `tts-1-hd` and the `gpt-4o-mini-tts` snapshots on
-   * 2027-01-06. The replacement it names, `gpt-realtime-2.1-mini`, runs only on
-   * the Realtime API and is not accepted by `/v1/audio/speech`, which this
-   * provider calls.
-   * @default 'tts-1'
+   * OpenAI shuts down `tts-1`, `tts-1-hd` and `gpt-4o-mini-tts` on 2027-01-06.
+   * The replacement it names, `gpt-realtime-2.1-mini`, runs only on the Realtime
+   * API (`OpenAIRealtimeTTS`) and is not accepted by `/v1/audio/speech`, which
+   * this provider calls. The provider names no model by itself: with none here
+   * and none in a call's options, `synthesize()` refuses before any request.
    */
   model?: string;
 
@@ -119,6 +127,10 @@ function mimeTypeForOutput(format: string | undefined): string {
  *
  * - `tts-1` — Optimized for real-time, lower latency, slightly lower quality
  * - `tts-1-hd` — Higher quality at the cost of additional latency
+ * - `gpt-4o-mini-tts`
+ *
+ * OpenAI shuts down all three on 2027-01-06. The provider sends the model the
+ * call or its config names and names none by itself.
  *
  * ## Voice Listing
  *
@@ -166,6 +178,7 @@ export class OpenAITextToSpeechProvider implements TextToSpeechProvider {
    * ```ts
    * const provider = new OpenAITextToSpeechProvider({
    *   apiKey: 'sk-xxxx',
+   *   model: 'tts-1-hd',
    *   voice: 'shimmer',
    * });
    * ```
@@ -196,6 +209,8 @@ export class OpenAITextToSpeechProvider implements TextToSpeechProvider {
    * @param options - Optional synthesis settings including voice, model,
    *   output format, and speed (0.25–4.0 range).
    * @returns A promise resolving to the audio buffer and metadata.
+   * @throws {Error} When neither `options.model` nor the provider's `model` names
+   *   a model; no request is sent.
    * @throws {Error} When the OpenAI API returns a non-2xx status code.
    *   Common causes: invalid API key (401), rate limit (429), text too long (400).
    *
@@ -212,8 +227,10 @@ export class OpenAITextToSpeechProvider implements TextToSpeechProvider {
     text: string,
     options: SpeechSynthesisOptions = {}
   ): Promise<SpeechSynthesisResult> {
-    // Resolve options with fallback chain: per-call options > config > defaults
-    const model = options.model ?? this.config.model ?? 'tts-1';
+    // Resolve options with fallback chain: per-call options > config > defaults.
+    // The model has no library default (see OpenAITextToSpeechProviderConfig.model).
+    const model = options.model || this.config.model;
+    if (!model) throw new Error(NO_MODEL_MESSAGE);
     const voice = options.voice ?? this.config.voice ?? 'nova';
     const outputFormat = options.outputFormat ?? 'mp3';
 

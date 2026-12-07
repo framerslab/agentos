@@ -124,9 +124,9 @@ export const SPEECH_PROVIDER_CATALOG: readonly SpeechProviderCatalogEntry[] = [
     streaming: true,
     description: 'Hosted speech synthesis via OpenAI speech models.',
     // /v1/audio/speech accepts tts-1, tts-1-hd and gpt-4o-mini-tts, which OpenAI
-    // removes on 2027-01-06. Their named replacement, gpt-realtime-2.1-mini,
-    // runs only on the Realtime API, so the default stays on tts-1.
-    defaultModel: 'tts-1',
+    // shuts down on 2027-01-06. Their named replacement, gpt-realtime-2.1-mini,
+    // runs only on the Realtime API (the openai-realtime entry), so this entry
+    // names no default model: the host names one (OPENAI_TTS_DEFAULT_MODEL).
     defaultVoice: 'nova',
     features: ['cloud', 'tts'],
   },
