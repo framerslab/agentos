@@ -1,5 +1,6 @@
 /**
- * @fileoverview WAVE durations and planar PCM samples read through DataView, in a page or on a server.
+ * @fileoverview WAVE durations and planar PCM samples read, and PCM16 samples written, through DataView, in a page or
+ * on a server.
  * @module agentos/io/hearing/pieces/wav
  */
 
@@ -83,4 +84,52 @@ export function readWavPcm(bytes: Uint8Array): WavPcm {
     }
   }
   return { sampleRate, channels, samples };
+}
+
+/**
+ * Writes PCM16 samples as a WAVE file of 16-bit integer PCM, the format {@link readWavPcm} reads: one `Int16Array` for
+ * mono, or one per channel, all the same length, interleaved in channel order.
+ *
+ * @param samples - Mono samples, or one array per channel.
+ * @param sampleRate - Samples per second of each channel: a whole number from 1 to 384000.
+ * @returns The file's bytes: a 44-byte header (`RIFF`, a 16-byte `fmt ` chunk, `data`) and the samples, little-endian.
+ * @throws {RangeError} When the rate is not usable, there are no channels or more than 65535, a channel is not an
+ *   `Int16Array`, the channels' lengths differ, or the sizes do not fit a WAVE file's 32-bit fields.
+ */
+export function writeWavPcm(samples: Int16Array | readonly Int16Array[], sampleRate: number): Uint8Array {
+  const channels: readonly Int16Array[] = samples instanceof Int16Array ? [samples] : samples;
+  if (!Number.isInteger(sampleRate) || sampleRate < 1 || sampleRate > 384_000) throw new RangeError('sampleRate must be a whole number from 1 to 384000');
+  if (!Array.isArray(channels) || channels.length < 1 || channels.length > 65_535 || !channels.every((channel) => channel instanceof Int16Array)) {
+    throw new RangeError('samples must be an Int16Array, or 1 to 65535 of them');
+  }
+  const frames = channels[0]!.length;
+  if (channels.some((channel) => channel.length !== frames)) throw new RangeError('every channel must hold the same number of samples');
+  const blockAlign = channels.length * 2;
+  const byteRate = sampleRate * blockAlign;
+  const dataLength = frames * blockAlign;
+  if (byteRate > 0xffff_ffff || dataLength > 0xffff_ffff - 36) throw new RangeError('the samples do not fit a WAVE file');
+  const bytes = new Uint8Array(44 + dataLength);
+  const view = new DataView(bytes.buffer);
+  const fourCC = (offset: number, name: string): void => {
+    for (let index = 0; index < 4; index += 1) view.setUint8(offset + index, name.charCodeAt(index));
+  };
+  fourCC(0, 'RIFF');
+  view.setUint32(4, 36 + dataLength, true);
+  fourCC(8, 'WAVE');
+  fourCC(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, channels.length, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, byteRate, true);
+  view.setUint16(32, blockAlign, true);
+  view.setUint16(34, 16, true);
+  fourCC(36, 'data');
+  view.setUint32(40, dataLength, true);
+  for (let frame = 0; frame < frames; frame += 1) {
+    for (let channel = 0; channel < channels.length; channel += 1) {
+      view.setInt16(44 + frame * blockAlign + channel * 2, channels[channel]![frame]!, true);
+    }
+  }
+  return bytes;
 }
