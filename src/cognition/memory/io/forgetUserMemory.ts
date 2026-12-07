@@ -271,6 +271,11 @@ async function deleteWhatTheUserSaidElsewhere(input: {
    * Unset: both run in place.
    */
   later?: (task: () => Promise<void>) => void;
+  /**
+   * Records traces as deleted in the ledger ({@link ForgottenLedger.markTracesDeleted}). Called when a page a compile
+   * wrote from the deleted traces is left: the next re-application finds that page by the ids it lists.
+   */
+  recordDeleted: (ids: readonly string[]) => Promise<void>;
 }): Promise<void> {
   const { memory, wiki, pages, tally, mind, mindTally } = input;
   const named = (await memory.tracesNamingUser(input.userId)).filter(
@@ -288,10 +293,10 @@ async function deleteWhatTheUserSaidElsewhere(input: {
     }
   }
 
-  /** Deletes the scope's pages compiled from what the user said; true when one of them is left. */
-  const deletePagesBuiltFrom = async (scopeId: string): Promise<boolean> => {
+  /** Deletes the scope's pages compiled from what the user said; the first failure when one of them is left. */
+  const deletePagesBuiltFrom = async (scopeId: string): Promise<{ error: unknown } | undefined> => {
     const store = wiki.storeFor(scopeId);
-    let left = false;
+    let left: { error: unknown } | undefined;
     for (const page of await store.listPages()) {
       if (!page.sources.some((id) => namedIds.has(id))) continue;
       try {
@@ -302,7 +307,7 @@ async function deleteWhatTheUserSaidElsewhere(input: {
         await store.deletePage(page.id);
         pages.deleted += 1;
       } catch (error) {
-        left = true;
+        left ??= { error };
         pages.failed.push({ id: page.id, reason: messageOf(error) });
       }
     }
@@ -311,21 +316,31 @@ async function deleteWhatTheUserSaidElsewhere(input: {
 
   tally.deleted += await deleteTracesThroughMind(memory, mind, elsewhere, mindTally);
   for (const [scopeId, ids] of byScope) {
-    if (await deletePagesBuiltFrom(scopeId)) continue;
+    // A page left keeps the traces it was compiled from, so a later deletion or re-application still finds them.
+    if ((await deletePagesBuiltFrom(scopeId)) !== undefined) continue;
     tally.deleted += await deleteTracesThroughMind(memory, mind, ids, mindTally);
     // A compile of the scope that read them before they went writes its page when it ends: that page goes too. A
-    // compile that starts after the delete no longer finds them.
-    const afterItsCompile = async (): Promise<void> => {
+    // compile that starts after the delete no longer finds them. A page left then lists traces the store no longer
+    // holds: they are recorded as deleted, so the next re-application finds the page by the ids it lists.
+    const afterItsCompile = async (): Promise<{ error: unknown } | undefined> => {
       await memory.waitForScopeChanges(scopeId);
-      await deletePagesBuiltFrom(scopeId);
+      const left = await deletePagesBuiltFrom(scopeId);
+      if (left !== undefined) await input.recordDeleted(ids);
+      return left;
     };
     if (input.later) {
       input.later(async () => {
         try {
-          await afterItsCompile();
+          const left = await afterItsCompile();
+          // The deletion's report has been returned: a page left is said in one line.
+          if (left !== undefined) memoryLog.warn('memory.erasure_unfinished', errorFields(left.error));
         } catch (error) {
           pages.failed.push({ id: '(all pages)', reason: messageOf(error) });
           memoryLog.warn('memory.erasure_unfinished', errorFields(error));
+          // Whether a page was left is not known: the traces are recorded as deleted, so the next re-application looks.
+          await input.recordDeleted(ids).catch((recordError: unknown) => {
+            memoryLog.warn('memory.erasure_unfinished', errorFields(recordError));
+          });
         }
       });
     } else {
@@ -470,6 +485,7 @@ export async function forgetUserMemory(options: ForgetUserMemoryOptions): Promis
           tally,
           mind,
           mindTally,
+          recordDeleted: (ids) => ledger.markTracesDeleted(ids),
           ...(ledger.heldBarrier() === 'exclusive'
             ? {
                 later: (task: () => Promise<void>): void => {
