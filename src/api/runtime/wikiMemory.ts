@@ -2086,8 +2086,10 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
         return 'keep';
       }
       if (!answer.live() || emptiedSessions.has(sessionMark(key, sessionId))) return 'keep';
-      for (const session of sessionsBySubject.get(key) ?? []) {
-        if (session.id === sessionId && openingOfSession.get(session) === openingNow(sessionId)) session.clear();
+      // Every handle of the id's opening is cleared, whichever key it is kept under: the handles of one opening share
+      // its history.
+      for (const held of sessionsBySubject.values()) {
+        for (const session of held) if (session.id === sessionId && isCurrentOpening(session)) session.clear();
       }
       answer.settle();
       return 'drop';
@@ -2107,11 +2109,14 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
         return undefined;
       }
     };
-    /** The key an open session this handle gave out is kept under, by the session's id; undefined when none is open. */
+    /**
+     * The key an open session this handle gave out is kept under, by the session's id; undefined when none is open. A
+     * handle of an opening a close ended does not count: the id's next opening takes the key its own options give.
+     */
     const openSessionKeyOf = (sessionId: string | undefined): string | undefined => {
       if (sessionId === undefined) return undefined;
       for (const [key, held] of sessionsBySubject) {
-        for (const session of held) if (session.id === sessionId) return key;
+        for (const session of held) if (session.id === sessionId && isCurrentOpening(session)) return key;
       }
       return undefined;
     };

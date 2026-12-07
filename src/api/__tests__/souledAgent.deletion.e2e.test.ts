@@ -484,6 +484,27 @@ describe.each(RUNTIMES)('with %s', (_name, runtime) => {
       });
     }
 
+    it('checks a session opened again with no user after an older handle of its id outlived the close', async () => {
+      const { a: kept, s } = await open({ compile: false });
+      const first = kept.session('visitor-9', { userId: alice.id });
+      // A second handle of the same opening, which the host never closes.
+      const older = kept.session('visitor-9', { userId: alice.id });
+      await first.send('My canary is HERON-STALE-6.');
+      const saved = first.messages();
+      await first.close();
+      // The host opens the id again with no user, gives it what it saved, and another handle forgets the session.
+      const again = kept.session('visitor-9');
+      again.reseed(saved);
+      const { a: other } = await open({ compile: false });
+      await other.forgetUser!('bob', { linkedSessions: ['visitor-9'] });
+
+      const seen = s.seen.length;
+      await again.send('Still there?');
+      expect(s.seen.length).toBeGreaterThan(seen);
+      for (const call of s.seen.slice(seen)) expect(JSON.stringify(call.messages)).not.toContain('HERON-STALE-6');
+      expect(older.id).toBe('visitor-9');
+    });
+
     it("keeps a session's history, and files nothing of its turn, when the ledger holds a tombstone key the handle was not given", async () => {
       const { a: stale, s } = await open({ compile: false });
       await turn(stale, 'bob-session', bob.id, 'My canary is KITE-KEPT-3.');
