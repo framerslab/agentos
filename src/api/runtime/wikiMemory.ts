@@ -2089,10 +2089,24 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
       const store = 'session history in this process';
       const both = (part: PartOutcome) => ({ entry: { store, ...part }, part });
       if (runtime === 'gmi') {
-        try {
-          const { evicted, running } = await soulMind.evictSessions(open);
+        // Each session is asked on its own, all at once, so the wait for their running turns is still one deadline, and
+        // a session whose emptying failed stays unmarked for the next re-application while the others are marked.
+        const outcomes = await Promise.allSettled(open.map((session) => soulMind.evictSessions([session])));
+        let evicted = 0;
+        let running = 0;
+        let failed: { error: unknown } | undefined;
+        for (const [at, outcome] of outcomes.entries()) {
+          if (outcome.status === 'rejected') {
+            failed ??= { error: outcome.reason };
+            continue;
+          }
+          evicted += outcome.value.evicted;
+          running += outcome.value.running;
           // A session still running a turn is emptied once that turn ends.
-          for (const session of open) emptiedSessions.add(emptiedMark(key, session));
+          emptiedSessions.add(emptiedMark(key, open[at]!));
+        }
+        try {
+          if (failed) throw failed.error;
           if (running === 0) return both({ reached: true, deleted: evicted });
           return both({
             reached: false,

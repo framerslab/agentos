@@ -39,6 +39,7 @@ import { ForgottenLedger } from '../../cognition/memory/suppression/ForgottenLed
 import { canonicalJson } from '../../cognition/learning/ledger/canonical';
 import { tombstoneHash } from '../../cognition/learning/ledger/Ledger';
 import { UserWikiStore } from '../../cognition/substrate/memory/wiki/UserWikiStore';
+import { GMI } from '../../cognition/substrate/GMI';
 import type { AgentMemoryProvider, MemoryHookContext } from '../agent';
 import { reply, script, type ProviderScript } from './helpers/stubProviders';
 import { resetLoggerFactory, setLogger } from '../../core/logging/loggerFactory';
@@ -419,6 +420,26 @@ describe.each(RUNTIMES)('with %s', (_name, runtime) => {
       expect(s.seen.length).toBeGreaterThan(next);
       expect(JSON.stringify(s.seen.slice(next).map((call) => call.messages))).not.toContain('OSPREY-SECOND-3');
     });
+
+    if ('runtime' in runtime) {
+      it("marks a session a deletion emptied when another session of the person could not be emptied, so the next applyTombstones empties only that one", async () => {
+        const { a } = await open({ compile: false });
+        await turn(a, 'alice-one', alice.id, 'My canary is ONE-1.');
+        await turn(a, 'alice-two', alice.id, 'My canary is TWO-2.');
+        // One of her two sessions cannot be emptied by the deletion.
+        const failing = vi.spyOn(GMI.prototype, 'forgetPerson').mockRejectedValueOnce(new Error('the session could not be emptied'));
+        const report = await a.forgetUser!(alice.id);
+        failing.mockRestore();
+        expect(report.parts[3]).toMatchObject({ part: 'sessions', reached: false });
+        // She takes a turn in each after the deletion.
+        await a.session('alice-one', { userId: alice.id }).send('After the deletion, one.');
+        await a.session('alice-two', { userId: alice.id }).send('After the deletion, two.');
+        // The re-application empties the session the deletion could not, and leaves the one it emptied.
+        const again = await a.applyTombstones!();
+        expect(again).toHaveLength(1);
+        expect(again[0].parts[3]).toEqual({ part: 'sessions', reached: true, deleted: 1 });
+      });
+    }
 
     it('keeps the trace a key already held when a direct write of the same words cannot read the ledger after it', async () => {
       const { a } = await open({ compile: false });
