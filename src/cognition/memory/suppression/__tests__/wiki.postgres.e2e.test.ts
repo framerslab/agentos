@@ -1167,7 +1167,7 @@ describe.skipIf(!RUNS)('per-user wiki memory on PostgreSQL', () => {
     expect(await guardedWrite(beside, ALICE, async () => 'kept', async () => undefined)).toEqual({ status: 'refused' });
   });
 
-  it(gateTitle('B5', "the wiki field's placement check refuses a copy on the store's own cluster, and admits one on another cluster and a native SQLite file", 'postgres'), async () => {
+  it(gateTitle('B5', "the wiki field's placement check refuses a copy on the store's own cluster or held in memory, and admits one on another cluster and a native SQLite file", 'postgres'), async () => {
     const schema = newSchema();
     const database = `wiki_pg_place_${RUN}`;
     await admin.exec(`CREATE DATABASE "${database}"`);
@@ -1187,6 +1187,12 @@ describe.skipIf(!RUNS)('per-user wiki memory on PostgreSQL', () => {
     adapters.push(native);
     expect(native.kind).toBe('better-sqlite3');
     await expect(checkWikiCopyPlacement(store, native)).resolves.toBeUndefined();
+    // A native database held in memory is gone when its adapter closes: refused, passed in or opened by path.
+    await expect(openForgottenCopy({ path: ':memory:', native: true })).rejects.toMatchObject({ code: 'WIKI_BACKEND_UNPROVED' });
+    const inMemory = await resolveStorageAdapter({ filePath: ':memory:', priority: ['better-sqlite3'], quiet: true });
+    adapters.push(inMemory);
+    expect(inMemory.kind).toBe('better-sqlite3');
+    await expect(checkWikiCopyPlacement(store, inMemory)).rejects.toMatchObject({ code: 'WIKI_BACKEND_UNPROVED' });
     // A sql.js copy of a PostgreSQL store is refused.
     const sqljs = await resolveStorageAdapter({ filePath: path.join(folder(), 'forgotten-sqljs.sqlite'), priority: ['sqljs'], quiet: true });
     adapters.push(sqljs);
