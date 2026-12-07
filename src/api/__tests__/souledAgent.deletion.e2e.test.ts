@@ -388,6 +388,8 @@ describe.each(RUNTIMES)('with %s', (_name, runtime) => {
       expect(s.seen.length).toBeGreaterThan(seen);
       for (const call of s.seen.slice(seen)) expect(JSON.stringify(call.messages)).not.toContain('HERON-HISTORY-9');
       expect(saidOf(keyOf(alice))).toEqual([]);
+      // The emptied session is left as it is from then on: a further re-application deletes nobody again.
+      expect(await kept.applyTombstones!()).toEqual([]);
     });
 
     it('keeps the trace a key already held when a direct write of the same words cannot read the ledger after it', async () => {

@@ -1917,6 +1917,8 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
     };
     const openSession = built.session.bind(built);
     const trackedSessions = new WeakSet<AgentSession>();
+    /** The sessions a deletion of their subject has emptied: a later re-application leaves them as they are. */
+    const emptiedSessions = new WeakSet<AgentSession>();
     /** The sessions this handle gave out and has not closed, by the key of the subject each one's memory is kept under. */
     const sessionsBySubject = new Map<string, Set<AgentSession>>();
     /**
@@ -2076,6 +2078,8 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
       if (runtime === 'gmi') {
         try {
           const { evicted, running } = await soulMind.evictSessions([...open]);
+          // A session still running a turn is emptied once that turn ends.
+          for (const session of open) emptiedSessions.add(session);
           if (running === 0) return both({ reached: true, deleted: evicted });
           return both({
             reached: false,
@@ -2091,6 +2095,7 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
       let cleared = 0;
       for (const session of open) {
         session.clear();
+        emptiedSessions.add(session);
         cleared += 1;
       }
       return both({ reached: true, deleted: cleared });
@@ -2357,12 +2362,15 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
         }));
     }
     /**
-     * The users and sessions this handle holds open sessions of. A re-application deletes each forgotten one again, so
-     * what its open sessions keep goes even when another process's deletion has erased every row of theirs.
+     * The users and sessions this handle holds an open session of that no deletion of theirs has emptied. A
+     * re-application deletes each forgotten one again, so what those sessions keep goes even when another process's
+     * deletion has erased every row of theirs. A session a deletion emptied keeps only turns that came after it, and is
+     * not emptied again.
      */
     const liveSubjects = (): SuppressionSubject[] => {
       const live: SuppressionSubject[] = [];
-      for (const key of sessionsBySubject.keys()) {
+      for (const [key, held] of sessionsBySubject) {
+        if ([...held].every((session) => emptiedSessions.has(session))) continue;
         const subject = parseConversationScopeKey(key)?.subject;
         if (subject && subject.kind !== 'operator') live.push({ kind: subject.kind, id: subject.id });
       }

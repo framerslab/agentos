@@ -713,10 +713,10 @@ export interface ReapplyTombstonesOptions
   /** Reads named users in the active learning store. Returns undefined if it cannot enumerate users. @internal */
   listLearningUsers?: () => Promise<readonly string[] | undefined>;
   /**
-   * The users and sessions the caller holds live state for in this process: its open sessions' subjects. Each one the
-   * ledger holds forgotten is deleted again as a subject the stores hold rows of is, with its `forSubject` parts, even
-   * when another process's deletion has already erased every row of theirs: so what those open sessions keep of the
-   * subject goes at this re-application. Unset: none.
+   * The users and sessions the caller holds live state for in this process: the subjects of its open sessions that no
+   * deletion has emptied. Each one the ledger holds forgotten is deleted again as a subject the stores hold rows of is,
+   * with its `forSubject` parts, even when another process's deletion has already erased every row of theirs: so what
+   * those open sessions keep of the subject goes at this re-application. Unset: none.
    */
   live?: () => Iterable<SuppressionSubject>;
   /**
