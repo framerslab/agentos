@@ -11,6 +11,7 @@ import type { WikiPage, WikiPageStorePort } from '../../substrate/memory/wiki/ty
 import type { AttachedWiki } from './facade/Memory.js';
 import { conversationScopeKey, parseConversationScopeKey } from '../retrieval/store/conversationScopeKey.js';
 import { memoryLog } from '../log.js';
+import type { ForgottenLedger } from '../suppression/ForgottenLedger.js';
 import { guardedWrite } from '../suppression/guardedWrite.js';
 import type { WikiCompilerStorePort } from '../../substrate/memory/wiki/WikiCompiler.js';
 import { ReadMemoryPageTool, type ReadMemoryPagePort } from './tools/ReadMemoryPageTool.js';
@@ -46,6 +47,11 @@ export interface WikiAttachableMemory extends UserWikiPagesPort {
   /** Takes the wiki: a page store per conversation scope, the compiler, and the two optional compile hooks. */
   attachWiki(wiki: AttachedWiki): void;
   useFolderWikiPages?(agentId: string, source?: 'folder' | 'adapter'): void;
+  /**
+   * Runs work in the page-write turn of a conversation scope (`Memory.inPageTurn`): a page write made under a
+   * PostgreSQL store's write barrier takes it before the barrier. @internal
+   */
+  inPageTurn?<T>(scopeId: string, work: () => Promise<T>): Promise<T>;
 }
 
 export interface AttachMemoryWikiOptions {
@@ -100,6 +106,13 @@ export interface AttachMemoryWikiOptions {
    * refusal writes one line with the reason `forgotten`.
    */
   isForgotten?: (subject: { kind: 'user' | 'session'; id: string }) => Promise<boolean>;
+  /**
+   * The forgotten-user ledger `isForgotten` reads. With it, a compiled page's write holds the write barrier of a
+   * PostgreSQL store shared, and reads the subject's tombstone after the lock.
+   *
+   * @internal
+   */
+  ledger?: ForgottenLedger;
   /**
    * Runs one scope's compile: a host that orders each subject's writes, compiles and deletion one after another
    * passes it, and runs `work` in the subject's turn. Unset: the compile runs at once.
@@ -320,16 +333,40 @@ function compileGuardsOf(
     return {
       readPage: (id) => inner.readPage(id),
       writePage: async (page) => {
-        const outcome = await guardedWrite(
-          { isForgotten },
-          subject,
-          () => inner.writePage(page),
-          async () => {
-            const ids = takenBack.get(scopeId) ?? new Set<string>();
-            ids.add(page.id);
-            takenBack.set(scopeId, ids);
-          },
-        );
+        if (opts.ledger?.barrierStore !== undefined && (opts.memory as unknown as { guardsSubjectWrites?: boolean }).guardsSubjectWrites === true) {
+          // On a PostgreSQL store the page's write is checked by the store's own guard, which takes the page's turn
+          // first and the store's write barrier second, as a page delete does: a write that held the barrier while
+          // it waited for the page's turn would wait for a delete that needs the connection the write holds.
+          if (await isForgotten(subject)) {
+            memoryLog.warn('memory.compile_skipped', { reason: 'forgotten' });
+            return;
+          }
+          try {
+            await inner.writePage(page);
+          } catch (error) {
+            if ((error as { code?: unknown } | null | undefined)?.code !== 'MEMORY_SUBJECT_FORGOTTEN') throw error;
+            memoryLog.warn('memory.compile_skipped', { reason: 'forgotten' });
+          }
+          return;
+        }
+        const guarded = () =>
+          guardedWrite(
+            { isForgotten, ...(opts.ledger ? { ledger: opts.ledger } : {}) },
+            subject,
+            () => inner.writePage(page),
+            async () => {
+              const ids = takenBack.get(scopeId) ?? new Set<string>();
+              ids.add(page.id);
+              takenBack.set(scopeId, ids);
+            },
+          );
+        // On a PostgreSQL store the guarded write holds the store's write barrier on a connection: it takes the page's
+        // turn before that, as a page delete does, so it never holds the connection while it waits for a delete that
+        // needs it.
+        const outcome =
+          opts.ledger?.barrierStore !== undefined && opts.memory.inPageTurn
+            ? await opts.memory.inPageTurn(scopeId, guarded)
+            : await guarded();
         if (outcome.status === 'refused') memoryLog.warn('memory.compile_skipped', { reason: 'forgotten' });
       },
     };

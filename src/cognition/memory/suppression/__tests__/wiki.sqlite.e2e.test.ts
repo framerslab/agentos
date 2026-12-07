@@ -580,14 +580,11 @@ describe('the write barrier of a SQLite store', () => {
     await expect(barrier.shared(async () => 'free')).resolves.toBe('free');
   });
 
-  it('refuses a PostgreSQL store, whose barrier is a table lock', () => {
-    let thrown: unknown;
-    try {
-      writeBarrierFor({ key: 'postgres-store', adapter: shaped('postgres') });
-    } catch (error) {
-      thrown = error;
-    }
-    expect(thrown).toMatchObject({ code: 'WIKI_BACKEND_UNPROVED' });
-    expect(refusals()).toHaveLength(1);
+  it('gives a PostgreSQL store a barrier without touching the database before a holder runs', () => {
+    // The table lock itself is proved against a real database in the PostgreSQL pass (wiki.postgres.e2e.test.ts).
+    const barrier = writeBarrierFor({ key: 'postgres-store', adapter: shaped('postgres') });
+    expect(typeof barrier.shared).toBe('function');
+    expect(typeof barrier.exclusive).toBe('function');
+    expect(refusals()).toHaveLength(0);
   });
 });

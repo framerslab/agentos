@@ -45,6 +45,7 @@ import { resetLoggerFactory, setLogger } from '../../core/logging/loggerFactory'
 import { globalLLMProviderHealth } from '../../core/safety/LLMProviderHealthRegistry';
 import { conversationScopeKey } from '../../cognition/memory/retrieval/store/conversationScopeKey';
 import { guardMemoryProvider } from '../../cognition/memory/suppression/guardMemoryProvider';
+import { guardedWrite } from '../../cognition/memory/suppression/guardedWrite';
 import { LEARNING_SCHEMA_DDL } from '../../cognition/learning/store/schema';
 
 /**
@@ -318,6 +319,147 @@ describe.each(RUNTIMES)('with %s', (_name, runtime) => {
   });
 
   describe('forgetUser', () => {
+    it("refuses a direct write on agent.memory filed under a forgotten person or their linked session, and writes another person's", async () => {
+      const { a } = await open({ compile: false });
+      const memory = a.memory!;
+      const scopeId = keyOf(alice);
+      const trace = await memory.remember('Snapshot before erasure', { scope: 'conversation', scopeId });
+      const snapshot = (await memory.readTrace(trace.id))!;
+      const session = { kind: 'session' as const, id: 'linked' };
+      await a.forgetUser!('alice', { linkedSessions: [session.id] });
+
+      const page = { pageId: 'entities/canary', content: 'Refused canary page', contentHash: 'canary' };
+      const writes = [
+        () => memory.remember('Refused canary trace', { scope: 'conversation', scopeId, entities: ['Canary'] }),
+        () => memory.writePageRow(scopeId, page),
+        () => memory.reindexPageRow(keyOf(session), page.pageId, () => []),
+        () => memory.restoreTrace(trace.id, snapshot),
+      ];
+      const refusals = lines('memory.write_refused').length;
+      for (const write of writes) await expect(write()).rejects.toThrow(/forgotten/i);
+      // One line a refused write, and nothing of any of them is kept.
+      expect(lines('memory.write_refused').slice(refusals)).toMatchObject(writes.map(() => ({ reason: 'forgotten' })));
+      expect(tracesOf(scopeId)).toEqual([]);
+      expect(pagesOf(scopeId)).toEqual([]);
+      expect(registryOf(scopeId)).toEqual([]);
+      await expect(memory.remember('Other person', { scope: 'conversation', scopeId: keyOf(bob) })).resolves.toBeDefined();
+    });
+
+    it('refuses every direct write through a handle that lacks a tombstone key another handle wrote with, and its reapply needs the key', async () => {
+      const { a: stale } = await open({ compile: false });
+      await turn(stale, 'bob-session', bob.id, 'BOB-HISTORY-CANARY');
+      const { a: rotated } = await open({
+        compile: false,
+        tombstoneKey: { current: 'k-new', previous: [SUITE_KEY] },
+      });
+      await rotated.forgetUser!(alice.id);
+      const before = saidOf(keyOf(bob));
+      expect(before).toHaveLength(2);
+
+      // The stale handle cannot tell whom the new key's tombstones cover: it writes for nobody.
+      for (const who of [alice, bob, { kind: 'session' as const, id: 'unrelated-session' }]) {
+        await expect(
+          stale.memory!.remember('Refused after rotation', { scope: 'conversation', scopeId: keyOf(who) }),
+        ).rejects.toThrow(/forgotten/i);
+      }
+      // Its reapply names the missing key and deletes nothing of anyone.
+      await expect(stale.applyTombstones!()).rejects.toMatchObject({ code: 'KEY_REQUIRED' });
+      expect(saidOf(keyOf(bob))).toEqual(before);
+      // The handle that holds both keys still writes for another person.
+      await expect(
+        rotated.memory!.remember('Allowed after rotation', { scope: 'conversation', scopeId: keyOf(bob) }),
+      ).resolves.toBeDefined();
+    });
+
+    it('keeps the trace a key already held when a direct write of the same words cannot read the ledger after it', async () => {
+      const { a } = await open({ compile: false });
+      const memory = a.memory!;
+      const scopeId = keyOf(alice);
+      const first = await memory.remember('Kept words', { scope: 'conversation', scopeId });
+      const ledger = memory.forgotten!;
+      const read = ledger.isForgotten.bind(ledger);
+      let reads = 0;
+      // The read before the write answers; the read after it fails.
+      vi.spyOn(ledger, 'isForgotten').mockImplementation(async (who) => {
+        reads += 1;
+        if (reads === 2) throw new Error('the ledger went away');
+        return read(who);
+      });
+      await expect(memory.remember('Kept words', { scope: 'conversation', scopeId })).rejects.toThrow('the ledger went away');
+      // The write stored nothing new, so nothing is taken back: the trace the key held is still there.
+      expect(saidOf(scopeId).map((trace) => trace.id)).toEqual([first.id]);
+      expect(registryOf(scopeId)).toHaveLength(1);
+    });
+
+    it("takes back only the new trace when a direct write cannot read the ledger after it, and keeps the key's earlier traces", async () => {
+      const { a } = await open({ compile: false });
+      const memory = a.memory!;
+      const scopeId = keyOf(alice);
+      const earlier = await memory.remember('Earlier words', { scope: 'conversation', scopeId });
+      const ledger = memory.forgotten!;
+      const read = ledger.isForgotten.bind(ledger);
+      let reads = 0;
+      // The read before the write answers; the read after it fails.
+      vi.spyOn(ledger, 'isForgotten').mockImplementation(async (who) => {
+        reads += 1;
+        if (reads === 2) throw new Error('the ledger went away');
+        return read(who);
+      });
+      await expect(memory.remember('New words', { scope: 'conversation', scopeId })).rejects.toThrow('the ledger went away');
+      // The new trace is taken back; the trace the key held before it, and the key's registry row, stay.
+      expect(saidOf(scopeId).map((trace) => trace.id)).toEqual([earlier.id]);
+      expect(registryOf(scopeId)).toHaveLength(1);
+    });
+
+    it('checks a direct write that work started inside a guarded write makes after that write has settled', async () => {
+      const { a } = await open({ compile: false });
+      const memory = a.memory!;
+      const scopeId = keyOf(alice);
+      let resume: () => void = () => undefined;
+      const resumed = new Promise<void>((resolve) => {
+        resume = resolve;
+      });
+      let late: Promise<unknown> = Promise.resolve();
+      const first = await guardedWrite(
+        memory.forgotten!,
+        alice,
+        async () => {
+          // Work the write starts and does not wait for: it writes again once the person has been forgotten.
+          late = (async () => {
+            await resumed;
+            return memory.remember('Written after the deletion', { scope: 'conversation', scopeId });
+          })();
+          return memory.remember('Written before the deletion', { scope: 'conversation', scopeId });
+        },
+        async (trace) => {
+          await memory.deleteTraces([trace.id]);
+        },
+      );
+      expect(first.status).toBe('written');
+      await a.forgetUser!('alice');
+      resume();
+      await expect(late).rejects.toThrow(/forgotten/i);
+      expect(saidOf(scopeId)).toEqual([]);
+    });
+
+    it("checks a direct write made inside a guarded write of the same person against another ledger with its own ledger", async () => {
+      const { a } = await open({ compile: false });
+      const memory = a.memory!;
+      const scopeId = keyOf(alice);
+      await a.forgetUser!('alice');
+      // A guarded write of hers checked against a ledger that holds no tombstone of hers: another agent's, say.
+      const elsewhere = { isForgotten: async () => false };
+      const written = guardedWrite(
+        elsewhere,
+        alice,
+        () => memory.remember('Written through another ledger', { scope: 'conversation', scopeId }),
+        async () => undefined,
+      );
+      // This agent's ledger holds her tombstone: its guard checks the write and refuses it.
+      await expect(written).rejects.toThrow(/forgotten/i);
+      expect(tracesOf(scopeId)).toEqual([]);
+    });
+
     it('deletes one user for good and leaves the other', async () => {
       // Unkeyed tombstones: a ledger that already holds one lets a second user in with no key.
       const { a } = await open({ tombstoneKey: undefined });
