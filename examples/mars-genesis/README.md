@@ -23,18 +23,20 @@ The output is `examples/mars-genesis/output/v3-<archetype>-<timestamp>.json`: ea
 
 ## Run
 
-From the agentos repository root, after `pnpm run build` (the scripts import `@framers/agentos`, which resolves to `dist/`):
+From a clone of the agentos repository, after `pnpm install` (the scripts import `@framers/agentos`, which resolves to `dist/`; `pnpm install` builds it, and `pnpm example` builds it when it is missing):
 
 ```bash
 # All 12 turns
-OPENAI_API_KEY=... npx tsx examples/mars-genesis/mars-genesis-visionary.ts
+OPENAI_API_KEY=... pnpm example mars-genesis/mars-genesis-visionary
 
 # The first 3 turns
-OPENAI_API_KEY=... npx tsx examples/mars-genesis/mars-genesis-engineer.ts 3
+OPENAI_API_KEY=... pnpm example mars-genesis/mars-genesis-engineer 3
 
 # The first 3 turns, with web search for the departments
-OPENAI_API_KEY=... SERPER_API_KEY=... npx tsx examples/mars-genesis/mars-genesis-visionary.ts 3 --live
+OPENAI_API_KEY=... SERPER_API_KEY=... pnpm example mars-genesis/mars-genesis-visionary 3 --live
 ```
+
+`pnpm example` runs the TypeScript entry with tsx, a dev dependency of the repository. Without `OPENAI_API_KEY` a script stops before its first call and prints the variable to set.
 
 Every model call goes to OpenAI. Without `--live`, the departments work from the curated research packets in `shared/research.ts`, whose sources carry links and DOIs; with `--live` they also get a `web_search` tool backed by Serper.
 

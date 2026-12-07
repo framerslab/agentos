@@ -13,9 +13,12 @@
 //     cross-encoder/ms-marco-MiniLM-L6-v2, or RERANK_LOCAL_MODEL (one of LOCAL_RERANKER_MODELS)
 //   - rerank() with the diagnostics the provider returns
 //
-// Usage (no API key; the first run needs the network once, for the model):
-//   pnpm install && pnpm run build
-//   node examples/rerank-local-cross-encoder.mjs
+// Run it from a clone, after `pnpm install`:
+//   pnpm example rerank-local-cross-encoder
+// The script imports the package's build: `@framers/agentos/...` resolves to dist/ through the
+// package's exports map. `pnpm install` builds it, `pnpm example` builds it when it is missing,
+// and `pnpm run build` rebuilds it after a change under src/.
+// Needs: no API key; the network once, for its model.
 
 import { LOCAL_RERANKER_MODELS, LocalCrossEncoderReranker, RerankerService } from '@framers/agentos/cognition/rag/reranking';
 
