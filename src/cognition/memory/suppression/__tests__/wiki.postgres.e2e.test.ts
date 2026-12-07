@@ -752,6 +752,44 @@ describe.skipIf(!RUNS)('per-user wiki memory on PostgreSQL', () => {
     expect(await memory.listPageRows(bobKey)).toEqual([]);
   });
 
+  it(gateTitle('B6', "a deletion inside a holder records what a forgotten user said elsewhere as deleted before it goes, and a clean-up after the holder leaves its report as returned", 'postgres'), async () => {
+    const adapter = await postgres(newSchema(), 1);
+    const memory = await storeOn(adapter, await sqliteCopy());
+    const bobKey = conversationScopeKey(AGENT, BOB);
+    const said = await memory.remember('HERON-6', { type: 'episodic', scope: 'conversation', scopeId: bobKey, metadata: { turnUserId: ALICE.id } });
+    // The page store the deletion is given: the compile's page is there only at the second look, and cannot be deleted.
+    let looks = 0;
+    const busy = {
+      storeFor: (key: string) => ({
+        listPages: async () => (key === bobKey && ++looks > 1 ? [{ id: 'entities/heron', sources: [said.id] }] : []),
+        deletePage: async (): Promise<void> => {
+          throw new Error('the page store is busy');
+        },
+      }),
+    };
+    let returned = '';
+    let recorded: string[] = [];
+    let report: Awaited<ReturnType<typeof forgetUserMemory>> | undefined;
+    await within(
+      memory.forgotten!.exclusively(async () => {
+        report = await forgetUserMemory({ memory, wiki: busy, subject: ALICE, agentId: AGENT });
+        returned = JSON.stringify(report);
+        // Recorded in the deletion's transaction, before the clean-up that waits for the holder to end has run.
+        recorded = await memory.forgotten!.deletedTraceIds([said.id]);
+      }),
+      'the outer holder',
+    );
+    expect(recorded).toEqual([said.id]);
+    // The clean-up runs once the holder has ended, and fails: the report the caller holds is as it was returned.
+    const deadline = Date.now() + 5_000;
+    while (looks < 2 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(looks).toBe(2);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(JSON.stringify(report)).toBe(returned);
+    expect(report!.pages.failed).toEqual([]);
+    expect(await adapter.all('SELECT id FROM memory_traces WHERE id = ?', [said.id])).toEqual([]);
+  });
+
   it(gateTitle('B6', "a guarded write on a pool's one connection and a vector index rebuild queued before its trace's index step both finish", 'postgres'), async () => {
     const adapter = await postgres(newSchema(), 1);
     const memory = await Memory.createWithAdapter(adapter, {
