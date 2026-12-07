@@ -90,20 +90,30 @@ export function readWavPcm(bytes: Uint8Array): WavPcm {
  * Writes PCM16 samples as a WAVE file of 16-bit integer PCM, the format {@link readWavPcm} reads: one `Int16Array` for
  * mono, or one per channel, all the same length, interleaved in channel order.
  *
+ * An `Int16Array` is recognized by its type tag, so samples made in another realm (a same-origin iframe, a Node `vm`
+ * context) are taken too.
+ *
  * @param samples - Mono samples, or one array per channel.
  * @param sampleRate - Samples per second of each channel: a whole number from 1 to 384000.
  * @returns The file's bytes: a 44-byte header (`RIFF`, a 16-byte `fmt ` chunk, `data`) and the samples, little-endian.
- * @throws {RangeError} When the rate is not usable, there are no channels or more than 65535, a channel is not an
- *   `Int16Array`, the channels' lengths differ, or the sizes do not fit a WAVE file's 32-bit fields.
+ * @throws {RangeError} When the rate is not usable, there are no channels or more than 32767 (a frame's bytes fill a
+ *   16-bit field), a channel is missing or not an `Int16Array`, the channels' lengths differ, or the sizes do not fit
+ *   a WAVE file's 32-bit fields.
  */
 export function writeWavPcm(samples: Int16Array | readonly Int16Array[], sampleRate: number): Uint8Array {
-  const channels: readonly Int16Array[] = samples instanceof Int16Array ? [samples] : samples;
+  const channels: readonly Int16Array[] = isInt16Array(samples) ? [samples] : samples;
   if (!Number.isInteger(sampleRate) || sampleRate < 1 || sampleRate > 384_000) throw new RangeError('sampleRate must be a whole number from 1 to 384000');
-  if (!Array.isArray(channels) || channels.length < 1 || channels.length > 65_535 || !channels.every((channel) => channel instanceof Int16Array)) {
-    throw new RangeError('samples must be an Int16Array, or 1 to 65535 of them');
+  if (!Array.isArray(channels) || channels.length < 1 || channels.length > 32_767) {
+    throw new RangeError('samples must be an Int16Array, or 1 to 32767 of them');
+  }
+  // An indexed loop, since every() and some() skip the holes of a sparse array.
+  for (let index = 0; index < channels.length; index += 1) {
+    if (!isInt16Array(channels[index])) throw new RangeError('every channel must be an Int16Array');
   }
   const frames = channels[0]!.length;
-  if (channels.some((channel) => channel.length !== frames)) throw new RangeError('every channel must hold the same number of samples');
+  for (let index = 1; index < channels.length; index += 1) {
+    if (channels[index]!.length !== frames) throw new RangeError('every channel must hold the same number of samples');
+  }
   const blockAlign = channels.length * 2;
   const byteRate = sampleRate * blockAlign;
   const dataLength = frames * blockAlign;
@@ -132,4 +142,9 @@ export function writeWavPcm(samples: Int16Array | readonly Int16Array[], sampleR
     }
   }
   return bytes;
+}
+
+/** Whether a value is an `Int16Array` of any realm: its type tag, which `instanceof` misses across realms. */
+function isInt16Array(value: unknown): value is Int16Array {
+  return ArrayBuffer.isView(value) && Object.prototype.toString.call(value) === '[object Int16Array]';
 }

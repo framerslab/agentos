@@ -2,8 +2,16 @@
  * @fileoverview `writeWavPcm`: the exact bytes of its 44-byte header, its round trip through `readWavPcm` and
  * `wavHeaderSeconds`, channels interleaved in order, and its refusals.
  */
+import { runInNewContext } from 'node:vm';
 import { describe, expect, it } from 'vitest';
 import { readWavPcm, wavHeaderSeconds, writeWavPcm } from '../wav.js';
+
+/** A sparse array of `length` holding only the channels given, by index. */
+function withHoles(length: number, channels: Record<number, Int16Array>): Int16Array[] {
+  const array = new Array<Int16Array>(length);
+  for (const [index, channel] of Object.entries(channels)) array[Number(index)] = channel;
+  return array;
+}
 
 /** The four ASCII letters at `offset`. */
 function fourCC(bytes: Uint8Array, offset: number): string {
@@ -56,7 +64,25 @@ describe('writeWavPcm', () => {
     expect(readWavPcm(bytes).samples).toEqual([new Float32Array(0)]);
   });
 
+  it('takes samples made in another realm, mono and per channel', () => {
+    const foreign = runInNewContext('[new Int16Array([1, 2]), new Int16Array([3, 4])]') as Int16Array[];
+    expect(foreign[0]).not.toBeInstanceOf(Int16Array);
+    expect(readWavPcm(writeWavPcm(foreign[0]!, 8_000)).channels).toBe(1);
+    const read = readWavPcm(writeWavPcm(foreign, 8_000));
+    expect(read.samples.map((channel) => Array.from(channel, (sample) => Math.round(sample * 32_768)))).toEqual([[1, 2], [3, 4]]);
+  });
+
+  it('writes 32767 channels, the most whose frame fits the 16-bit block size', () => {
+    const channels = Array.from({ length: 32_767 }, () => new Int16Array(1));
+    const view = new DataView(writeWavPcm(channels, 8_000).buffer);
+    expect(view.getUint16(22, true)).toBe(32_767);
+    expect(view.getUint16(32, true)).toBe(65_534);
+  });
+
   it.each([
+    ['32768 channels, whose frame would not fit the 16-bit block size', () => writeWavPcm(Array.from({ length: 32_768 }, () => new Int16Array(0)), 8_000)],
+    ['a missing first channel', () => writeWavPcm(withHoles(2, { 1: new Int16Array(2) }), 8_000)],
+    ['a missing later channel', () => writeWavPcm(withHoles(3, { 0: new Int16Array(0), 2: new Int16Array(0) }), 8_000)],
     ['a rate of 0', () => writeWavPcm(new Int16Array(4), 0)],
     ['a rate of 8000.5', () => writeWavPcm(new Int16Array(4), 8_000.5)],
     ['a rate of 384001', () => writeWavPcm(new Int16Array(4), 384_001)],
