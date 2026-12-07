@@ -276,7 +276,7 @@ describe('runGather', () => {
     expect(call.release).toHaveBeenCalledOnce();
     expect(vi.getTimerCount()).toBe(0);
 
-    // An abort while the prompt plays cuts the prompt before the gather ends.
+    // An abort while the prompt plays starts the cut of the prompt as the gather ends.
     const stopped = fakeSession(5000);
     const controller = new AbortController();
     const aborted = runGather(stopped.io, { ...MENU, signal: controller.signal });
@@ -287,5 +287,95 @@ describe('runGather', () => {
     expect(stopped.listeners()).toBe(0);
     expect(vi.getTimerCount()).toBe(0);
     await expect(runGather(fakeSession().io, { maxTries: 0 })).rejects.toThrow(RangeError);
+  });
+
+  it('ends hangup before it takes the turns of a call that has already ended', async () => {
+    const gone = fakeSession();
+    const io: GatherIo = {
+      ...gone.io,
+      ended: () => true,
+      // A closed session refuses a capture.
+      captureTurns: vi.fn(() => {
+        throw new Error('Voice session is not started');
+      }),
+    };
+    await expect(runGather(io, MENU)).resolves.toEqual({ exit: 'hangup', input: 'none', tries: 0 });
+    expect(io.captureTurns).not.toHaveBeenCalled();
+    expect(gone.io.playPrompt).not.toHaveBeenCalled();
+    expect(gone.listeners()).toBe(0);
+  });
+
+  it('holds the first-input time of a retry that starts while the caller is still speaking', async () => {
+    const f = fakeSession();
+    const result = runGather(f.io, MENU);
+    await vi.advanceTimersByTimeAsync(1000);
+    // The caller starts to speak, and a key that is no option ends the first try while the speech goes on.
+    f.speechStart();
+    f.press('9#');
+    await vi.advanceTimersByTimeAsync(1000 + 8000);
+    expect(f.prompts).toEqual([MENU.prompt, MENU.invalidPrompt]);
+
+    // Once the speech ends, its turn answers the retry.
+    f.speechEnd();
+    f.say('support');
+    await expect(result).resolves.toMatchObject({ exit: 'choice:support', input: 'speech', tries: 2 });
+  });
+
+  it('lets a spoken answer that is being matched claim the try, so a key pressed meanwhile does not count', async () => {
+    const f = fakeSession();
+    let answer!: (choice: string | null) => void;
+    const classifier = { classify: vi.fn(() => new Promise<string | null>((resolve) => { answer = resolve; })) };
+    const result = runGather(f.io, { ...MENU, classifier, classifierTimeoutMs: 10_000 });
+    await vi.advanceTimersByTimeAsync(1000);
+    f.say('I would like to buy something');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(classifier.classify).toHaveBeenCalledOnce();
+    f.press('2#');
+    answer('sales');
+    await expect(result).resolves.toEqual({
+      exit: 'choice:sales', input: 'speech', transcript: 'I would like to buy something', choiceId: 'sales', matchedBy: 'classifier', tries: 1,
+    });
+  });
+
+  it('applies the key rules to a menu choice said as keys: the finish key ends them and a key outside validDigits is no choice', async () => {
+    const billing = fakeSession();
+    const twelve = runGather(billing.io, { prompt: 'For billing, press 1 2.', choices: { billing: { digits: '12' } } });
+    await vi.advanceTimersByTimeAsync(1000);
+    billing.say('one two pound');
+    await expect(twelve).resolves.toEqual({ exit: 'choice:billing', input: 'speech', transcript: 'one two pound', choiceId: 'billing', matchedBy: 'number-words', tries: 1 });
+
+    const narrow = fakeSession();
+    const refused = runGather(narrow.io, { ...MENU, validDigits: '2', maxTries: 1 });
+    await vi.advanceTimersByTimeAsync(1000);
+    narrow.say('one');
+    await expect(refused).resolves.toMatchObject({ exit: 'no-match', tries: 1 });
+  });
+
+  it('waits for a prompt it could not cut to play out before it ends', async () => {
+    const f = fakeSession();
+    const io: GatherIo = { ...f.io, interruptOutput: vi.fn(async () => { throw new Error('cut refused'); }) };
+    let settled = false;
+    const result = runGather(io, MENU).finally(() => { settled = true; });
+    await vi.advanceTimersByTimeAsync(200);
+    f.press('1#');
+    await vi.advanceTimersByTimeAsync(300);
+    expect(io.interruptOutput).toHaveBeenCalledOnce();
+    expect(settled).toBe(false);
+    // The prompt plays out at 1000 ms: the answer goes on then.
+    await vi.advanceTimersByTimeAsync(500);
+    await expect(result).resolves.toMatchObject({ exit: 'choice:sales', input: 'dtmf', tries: 1 });
+  });
+
+  it('ends hangup on a hangup while a cut that never settles is awaited, leaving no listener or capture', async () => {
+    const f = fakeSession(5000);
+    const io: GatherIo = { ...f.io, interruptOutput: vi.fn(() => new Promise<void>(() => {})) };
+    const result = runGather(io, MENU);
+    await vi.advanceTimersByTimeAsync(200);
+    f.press('1#');
+    await vi.advanceTimersByTimeAsync(100);
+    f.hangup();
+    await expect(result).resolves.toEqual({ exit: 'hangup', input: 'none', tries: 1 });
+    expect(f.listeners()).toBe(0);
+    expect(f.release).toHaveBeenCalledOnce();
   });
 });

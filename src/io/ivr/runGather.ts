@@ -127,8 +127,8 @@ const MAX_TIMER_MS = 2147483647;
  * The gather holds the session's turns from before its first prompt to its end, so no answer reaches the agent. The
  * first-input time starts once the prompt has played; a key allowed to cut the prompt cuts it, counts, and starts the
  * inter-digit time, and the gather goes on only once the cut is done, so the next prompt or node finds the session
- * listening. Every listener, timer and the turn capture are released as the gather ends, on a hangup or an
- * abort included.
+ * listening; a hangup or an abort ends it without waiting for the cut. Every listener, timer and the turn capture are
+ * released as the gather ends, on a hangup or an abort included.
  *
  * @param io - The session's prompts, keys, turns and end.
  * @param options - The gather's fields.
@@ -167,8 +167,16 @@ export async function runGather(io: GatherIo, options: GatherOptions = {}): Prom
   const bargeIn = options.bargeIn ?? 'both';
   const keysCut = bargeIn === 'both' || bargeIn === 'dtmf' || bargeIn === 'hard-cut' || bargeIn === 'soft-fade';
   const speechCuts = bargeIn === 'both' || bargeIn === 'speech' || bargeIn === 'hard-cut' || bargeIn === 'soft-fade';
+  // Keys said as words follow the rules keys pressed do: a finish key ends them and is not kept, and a key outside
+  // validDigits matches nothing.
+  const finishKey = options.finishOnKey ?? '#';
+  const validKeys = options.validDigits ?? '0123456789*#';
+  const keyRules = (said: string): string | null => {
+    const keys = finishKey && said.includes(finishKey) ? said.slice(0, said.indexOf(finishKey)) : said;
+    return keys.length > 0 && [...keys].every((key) => validKeys.includes(key)) ? keys : null;
+  };
   const matcher = options.choices
-    ? createIvrMatcher(options.choices, { language: options.language, classifier: options.classifier, classifierTimeoutMs: options.classifierTimeoutMs, logger: options.logger })
+    ? createIvrMatcher(options.choices, { language: options.language, classifier: options.classifier, classifierTimeoutMs: options.classifierTimeoutMs, logger: options.logger, readKeys: keyRules })
     : undefined;
   const signal = options.signal;
 
@@ -180,19 +188,32 @@ export async function runGather(io: GatherIo, options: GatherOptions = {}): Prom
   let onEnd: (() => void) | undefined;
   let ended = io.ended?.() ?? false;
   const releases: Array<() => void> = [];
-  const endNow = (): void => onEnd?.();
+  // Wakes the gather's wait for a cut prompt (below), so a hangup or an abort ends the gather however long the cut takes.
+  let wake: (() => void) | undefined;
+  const endNow = (): void => {
+    onEnd?.();
+    wake?.();
+  };
   // The cut of a prompt a key interrupted: the gather goes on, or ends, once the session listens again.
   let cutting: Promise<void> | undefined;
+  // Whether the caller is speaking, for the whole gather: a try that starts while the caller still speaks, as a retry
+  // after an invalid key may, waits for the speech to end before its first-input time runs.
+  let callerSpeaking = false;
   try {
     releases.push(io.onKey((digit) => onKey?.(digit)));
     releases.push(io.onHangup(() => { ended = true; endNow(); }));
     // The speech edges are read as a pair: a start with no end to follow would hold the first-input time for good.
     if (io.onSpeechStart && io.onSpeechEnd) {
-      releases.push(io.onSpeechStart(() => onSpeech?.()));
-      releases.push(io.onSpeechEnd(() => onSpeechEnd?.()));
+      releases.push(io.onSpeechStart(() => { callerSpeaking = true; onSpeech?.(); }));
+      releases.push(io.onSpeechEnd(() => { callerSpeaking = false; onSpeechEnd?.(); }));
     }
     signal?.addEventListener('abort', endNow);
     releases.push(() => signal?.removeEventListener('abort', endNow));
+    // A call that ended, or a signal aborted, before the gather took the turns ends it so: a closed session refuses a
+    // capture.
+    ended ||= io.ended?.() ?? false;
+    if (signal?.aborted) return { exit: 'interrupted', input: 'none', tries: 0 };
+    if (ended) return { exit: 'hangup', input: 'none', tries: 0 };
     // Held across the tries: no answer, a key-only gather's speech included, reaches the agent.
     const capture = io.captureTurns?.((turn) => onTurn?.(turn.transcript));
     if (capture) releases.push(() => capture.release());
@@ -201,18 +222,23 @@ export async function runGather(io: GatherIo, options: GatherOptions = {}): Prom
       new Promise<TryOutcome>((resolve) => {
         let done = false;
         let playing = false;
-        // A spoken answer is being matched: the first-input time no longer runs.
+        // A spoken answer is being matched: the first-input time no longer runs, and keys no longer count.
         let answering = false;
-        // The caller is speaking: the first-input time waits for the speech to end.
-        let speaking = false;
         let timer: ReturnType<typeof setTimeout> | undefined;
         const matching = new AbortController();
         const keys = takesKeys ? createDigitGather(digitOptions) : undefined;
+        // The prompt's own playout, settled either way: what the gather waits for when a cut fails.
+        let playout: Promise<void> | undefined;
         const cut = (): void => {
           playing = false;
+          const playedOut = playout;
           cutting = Promise.resolve()
             .then(() => io.interruptOutput())
-            .catch(() => options.logger?.warn('IVR gather could not cut its prompt'));
+            .catch(() => {
+              options.logger?.warn('IVR gather could not cut its prompt');
+              // A prompt that could not be cut is still heard: the gather goes on once it has played out.
+              return playedOut;
+            });
         };
         const finish = (outcome: TryOutcome): void => {
           if (done) return;
@@ -228,13 +254,15 @@ export async function runGather(io: GatherIo, options: GatherOptions = {}): Prom
         const armFirstInput = (): void => {
           clearTimeout(timer);
           timer = setTimeout(() => {
-            if (!keys?.started && !answering && !speaking) finish({ kind: 'no-input' });
+            if (!keys?.started && !answering && !(takesSpeech && callerSpeaking)) finish({ kind: 'no-input' });
           }, firstInputTimeoutMs);
         };
         onEnd = () => finish({ kind: signal?.aborted ? 'interrupted' : 'hangup' });
 
         if (keys) {
           onKey = (digit) => {
+            // The first input claims the try: a key pressed while a spoken answer is being matched does not count.
+            if (answering) return;
             if (playing) {
               if (!keysCut) return;
               cut();
@@ -264,11 +292,9 @@ export async function runGather(io: GatherIo, options: GatherOptions = {}): Prom
         if (takesSpeech) {
           onSpeech = () => {
             // An answer under way holds the first-input time until the caller stops speaking.
-            speaking = true;
             clearTimeout(timer);
           };
           onSpeechEnd = () => {
-            speaking = false;
             // The first-input time runs again from the end of the speech, for its turn to come.
             if (!done && !playing && !keys?.started && !answering) armFirstInput();
           };
@@ -279,18 +305,10 @@ export async function runGather(io: GatherIo, options: GatherOptions = {}): Prom
             answering = true;
             clearTimeout(timer);
             if (!matcher) {
-              // Keys said as words follow the rules keys pressed do: a finish key ends them and is not kept, and a key
-              // outside validDigits matches nothing.
-              let digits = spokenDigits(transcript, options.language);
-              const finishKey = options.finishOnKey ?? '#';
-              if (digits !== null && finishKey && digits.includes(finishKey)) digits = digits.slice(0, digits.indexOf(finishKey));
-              const valid = options.validDigits ?? '0123456789*#';
-              if (
-                digits === null ||
-                digits.length < minDigits ||
-                (options.numDigits !== undefined && digits.length > options.numDigits) ||
-                ![...digits].every((digit) => valid.includes(digit))
-              ) {
+              // Keys said as words follow the rules keys pressed do (keyRules).
+              const said = spokenDigits(transcript, options.language);
+              const digits = said === null ? null : keyRules(said);
+              if (digits === null || digits.length < minDigits || (options.numDigits !== undefined && digits.length > options.numDigits)) {
                 finish({ kind: 'no-match' });
                 return;
               }
@@ -309,8 +327,12 @@ export async function runGather(io: GatherIo, options: GatherOptions = {}): Prom
         void (async () => {
           if (prompt?.trim()) {
             playing = true;
+            // Called at once, as before; the async wrapper turns a synchronous throw into a rejection.
+            const text = prompt;
+            const played = (async () => io.playPrompt(text, { allowSpeech: speechCuts }))();
+            playout = played.then(() => undefined, () => undefined);
             try {
-              await io.playPrompt(prompt, { allowSpeech: speechCuts });
+              await played;
             } catch {
               // A prompt a key cut may reject as it is cut; only one still playing failed.
               if (playing && !done) options.logger?.warn('IVR gather prompt failed to play');
@@ -331,8 +353,16 @@ export async function runGather(io: GatherIo, options: GatherOptions = {}): Prom
       const prompt = tries === 1 ? options.prompt : last === 'no-input' ? options.noInputPrompt ?? options.prompt : options.invalidPrompt ?? options.prompt;
       const outcome = await attempt(prompt);
       if (outcome.kind === 'hangup') return { exit: 'hangup', input: 'none', tries };
-      // A prompt the try cut has stopped before the gather goes on or ends.
-      await cutting;
+      // A prompt the try cut has stopped before the gather goes on or ends; a hangup or an abort ends the wait at once.
+      const pending = cutting;
+      if (pending) {
+        await new Promise<void>((resolve) => {
+          wake = resolve;
+          void pending.then(resolve);
+          if (ended || signal?.aborted) resolve();
+        });
+        wake = undefined;
+      }
       cutting = undefined;
       // A call that ended, or a signal aborted, while the cut settled ends the gather so, whatever the try had taken.
       if (ended) return { exit: 'hangup', input: 'none', tries };

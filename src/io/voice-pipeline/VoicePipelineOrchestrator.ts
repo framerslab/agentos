@@ -2985,7 +2985,8 @@ class CallPipelineRuntime extends EventEmitter implements VoicePipelineSession {
   private speaking?: 'reply' | 'say';
   /**
    * The hold of the prompt spoken with `allowInterruptions: false` that is prepared and spoken now: the user's speech
-   * does not cut it. Each such prompt has a hold of its own, so a cut prompt that settles late clears no later one's.
+   * does not cut it. Each such prompt has a hold of its own, so a cut prompt that settles late clears no later one's,
+   * and `interrupt()` drops the hold of the prompt it cuts.
    */
   private floorHold?: object;
   /** The owner of the user turns while a gather captures them (`captureTurns()`); the agent takes them otherwise. */
@@ -3757,6 +3758,9 @@ class CallPipelineRuntime extends EventEmitter implements VoicePipelineSession {
     const speechDurationMs = cause === 'speech' ? this.speechMs : 0;
     this.changing = true;
     const generation = this.advance();
+    // The prompt being cut gives up its floor: a prompt that follows before the cut one settles is cut by speech as
+    // its own `allowInterruptions` says. The cut prompt's own release still clears only its hold.
+    this.floorHold = undefined;
     this.stateTo('interrupting');
     this.profile.onInterrupted(interrupted);
     this.emit('interrupted', interrupted);

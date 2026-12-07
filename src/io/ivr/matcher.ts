@@ -24,6 +24,12 @@ export interface IvrMatcherOptions {
   classifierTimeoutMs?: number;
   /** Receives one line when the classifier fails or times out; the line names no words. */
   logger?: Pick<ILogger, 'warn'>;
+  /**
+   * Applies a gather's key rules to keys said as words or written before they are looked up in `digits`: returns the
+   * keys to look up, or `null` when they match nothing. `runGather` cuts them at its finish key and refuses a key
+   * outside `validDigits`, as it does keys pressed; unset, the keys are looked up as said.
+   */
+  readKeys?: (keys: string) => string | null;
 }
 
 /** A matcher over one menu's choices. */
@@ -101,7 +107,8 @@ export function createIvrMatcher(choices: Readonly<Record<string, IvrChoice>>, o
       if (entry.phrases.some((phrase) => containsRun(tokens, phrase))) return { choiceId: entry.id, by: 'keywords' };
     }
     // Written keys keep their symbols here ("*9", "9#"), which the word rule drops.
-    const keys = spokenKeys(keyTokens(text), options.language);
+    const said = spokenKeys(keyTokens(text), options.language);
+    const keys = said === null ? null : options.readKeys ? options.readKeys(said) : said;
     const byKeys = keys === null ? null : matchDigits(keys);
     return byKeys === null ? null : { choiceId: byKeys, by: 'number-words' };
   };
