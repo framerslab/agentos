@@ -1118,8 +1118,11 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
     live: () => true,
     settle: () => undefined,
   });
-  /** The legacy runtime's check, which clears and marks the session on a drop; set with {@link checkSessionTurn}. */
-  let legacySessionTurn: (key: string, sessionId: string) => Promise<'drop' | 'keep'> = async () => 'keep';
+  /**
+   * The legacy runtime's check, which clears and marks the session on a drop, for the turn that runs on `handle`; set
+   * with {@link checkSessionTurn}.
+   */
+  let legacySessionTurn: (key: string, sessionId: string, handle: object) => Promise<'drop' | 'keep'> = async () => 'keep';
   /**
    * Files one side of a turn under its subject's key, when the account's policy keeps memory and the screen hook
    * lets the text through, and answers what became of it. A reply is not filed either when a correction or a single
@@ -1544,7 +1547,7 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
   // person another process forgot is emptied before any model call of the turn. The GMI runtime asks it through the
   // session's lock (registerSessionTurnCheck).
   if (runtime !== 'gmi') {
-    (provider as TurnCheckedMemoryProvider)[MEMORY_TURN_CHECK] = async (context) => {
+    (provider as TurnCheckedMemoryProvider)[MEMORY_TURN_CHECK] = async (context, handle) => {
       if (context.call !== 'session') return 'keep';
       const subject = turnSubjectOf(context);
       if (!subject) return 'keep';
@@ -1554,7 +1557,7 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
       } catch {
         return 'keep';
       }
-      return legacySessionTurn(key, context.sessionId);
+      return legacySessionTurn(key, context.sessionId, handle);
     };
   }
 
@@ -2074,12 +2077,37 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
         },
       };
     };
+    /** The ended openings whose surviving handles a turn check emptied, by the subject's key, the session's id and the opening. */
+    const emptiedEndedOpenings = new Set<string>();
+    /**
+     * The legacy runtime's check of a turn on a handle of an opening a close ended, which can still send over that
+     * opening's history: when the turn's person or session is forgotten, that history (which every surviving handle of
+     * the opening shares) is cleared before the turn reads it, once; it then counts as emptied. Nothing of the id's
+     * newer opening, its handles, its marks or its write hold, is read or changed. A guarded write or recall of the
+     * turn refuses on its own when the ledger cannot answer.
+     */
+    const endedOpeningTurn = async (key: string, handle: AgentSession, opening: number): Promise<'drop' | 'keep'> => {
+      const owner = parseConversationScopeKey(key)?.subject;
+      if (!owner || owner.kind === 'operator' || typeof owner.id !== 'string') return 'keep';
+      const mark = `${sessionMark(key, handle.id)}\u0000${opening}`;
+      if (emptiedEndedOpenings.has(mark)) return 'keep';
+      const read = await within(
+        forgotten.suppressionOf({ kind: owner.kind, id: owner.id }).catch(() => 'unknown' as const),
+        hookTimeoutMs,
+      );
+      if (read !== 'forgotten') return 'keep';
+      handle.clear();
+      emptiedEndedOpenings.add(mark);
+      return 'drop';
+    };
     /**
      * The legacy runtime's check before a session reads its history: on a drop, the session's opening is cleared and
      * marked in one synchronous step, so a turn of the same session that starts meanwhile reads the history after the
      * clear; nothing is cleared or marked for an opening that closed while the ledger was read.
      */
-    legacySessionTurn = async (key: string, sessionId: string): Promise<'drop' | 'keep'> => {
+    legacySessionTurn = async (key: string, sessionId: string, handle: object): Promise<'drop' | 'keep'> => {
+      const opening = openingOfSession.get(handle as AgentSession);
+      if (opening !== undefined && opening !== openingNow(sessionId)) return endedOpeningTurn(key, handle as AgentSession, opening);
       const answer = await checkSessionTurn(key, sessionId);
       if (!answer.drop) {
         answer.settle();

@@ -505,6 +505,49 @@ describe.each(RUNTIMES)('with %s', (_name, runtime) => {
       expect(older.id).toBe('visitor-9');
     });
 
+    // The legacy runtime hands out a handle of its own for each session(id) call over one opening's history.
+    if ('runtime' in runtime) {
+      it("empties a surviving handle's history of a closed opening at its turn, once its person is forgotten", async () => {
+        const { a: kept, s } = await open({ compile: false });
+        const first = kept.session('shared-1', { userId: alice.id });
+        const surviving = kept.session('shared-1', { userId: alice.id });
+        await first.send('Hello.');
+        await first.close();
+        // The surviving handle goes on over the closed opening's history after the close.
+        await surviving.send('My canary is HERON-AFTER-7.');
+        const { a: other } = await open({ compile: false });
+        await other.forgetUser!(alice.id);
+
+        const seen = s.seen.length;
+        await surviving.send('Anything else?');
+        expect(s.seen.length).toBeGreaterThan(seen);
+        for (const call of s.seen.slice(seen)) expect(JSON.stringify(call.messages)).not.toContain('HERON-AFTER-7');
+        // Emptied once: its next turn keeps the turn that found the deletion.
+        const next = s.seen.length;
+        await surviving.send('Still there?');
+        expect(s.seen.slice(next).some((call) => JSON.stringify(call.messages).includes('Anything else?'))).toBe(true);
+      });
+
+      it("leaves a newer opening of a session id as it is when a surviving handle of a closed opening finds its person forgotten", async () => {
+        const { a: kept, s } = await open({ compile: false });
+        const first = kept.session('shared-2', { userId: alice.id });
+        const surviving = kept.session('shared-2', { userId: alice.id });
+        await first.send('My canary is HERON-OLD-2.');
+        await first.close();
+        // The id is opened again for another person, with history of his own.
+        const his = kept.session('shared-2', { userId: bob.id });
+        await his.send('My canary is WREN-NEW-3.');
+        const { a: other } = await open({ compile: false });
+        await other.forgetUser!(alice.id);
+
+        // Her surviving handle's turn finds her forgotten: his opening keeps its history.
+        await surviving.send('Anything else?');
+        const seen = s.seen.length;
+        await his.send('Still there?');
+        expect(s.seen.slice(seen).some((call) => JSON.stringify(call.messages).includes('WREN-NEW-3'))).toBe(true);
+      });
+    }
+
     it("keeps a session's history, and files nothing of its turn, when the ledger holds a tombstone key the handle was not given", async () => {
       const { a: stale, s } = await open({ compile: false });
       await turn(stale, 'bob-session', bob.id, 'My canary is KITE-KEPT-3.');

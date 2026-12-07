@@ -1633,7 +1633,8 @@ export function agent(opts: AgentOptions): Agent {
       const checkSessionTurn = async (context: MemoryHookContext, signal?: AbortSignal): Promise<'drop' | 'keep'> => {
         if (!sessionTurnCheck) return 'keep';
         signal?.throwIfAborted();
-        const answer = sessionTurnCheck(context).catch(() => 'keep' as const);
+        // The handle the turn runs on: the check acts on that handle's opening of the session.
+        const answer = sessionTurnCheck(context, session).catch(() => 'keep' as const);
         if (!signal) return answer;
         let onAbort: () => void = () => undefined;
         const stopped = new Promise<never>((_, reject) => {
