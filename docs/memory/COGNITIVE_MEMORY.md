@@ -998,7 +998,7 @@ What callers see differently in the memory block and its formatters:
 
 ## Recall
 
-A memory's `recall` setting holds five fields. On `agent({ runtime: 'gmi' })` and `gmi()` it is `memory.recall`; on a persona, `cognitiveMemoryConfig.recall`; on a manager, the `recall` of its configuration, which a host of `AgentOS.create` sets on the manager its `gmiManagerConfig.cognitiveMemoryFactory` builds.
+A memory's `recall` setting holds six fields. On `agent({ runtime: 'gmi' })` and `gmi()` it is `memory.recall`; on a persona, `cognitiveMemoryConfig.recall`; on a manager, the `recall` of its configuration, which a host of `AgentOS.create` sets on the manager its `gmiManagerConfig.cognitiveMemoryFactory` builds.
 
 ```typescript
 const assistant = agent({
@@ -1024,12 +1024,13 @@ await manager.initialize({ ...config, recall: { budget: { totalTokens: 2400 }, r
 | Field | Values | Default | What it changes |
 |---|---|---|---|
 | `budget.totalTokens` | An integer of at least 0 | 6,400 | The size of the whole memory block a GMI turn sends, its preamble included; a model whose retrieved-context share holds less, or of whose context the prompt's fixed parts leave less, is sent a smaller block ([Recall Budget](#recall-budget)) |
+| `maxTraces` | An integer from 1 to 1,000 | 20 | The most memories one recall returns for the block: the dense leg's cut under `'dense'`, the pool's cut under `'hybrid'` in place of `constants.topK`, after which a memory question's exact-words reserve can add at most one in ten of it (at least one). A call's own `topK`, and a retrieval policy's, come first. The budget then decides how many the block shows ([Recall Budget](#recall-budget)) |
 | `retrieval` | `'dense'`, `'hybrid'` | `'dense'` | How a turn finds its memories, and whether the block shows them in two sections or in one (the legs, the pool and the rules below) |
 | `order` | `'cognitive'`, `'relevance'` | `'cognitive'` | The order the dense leg ranks and cuts its candidates in: the six-signal score, or similarity alone with a neutral mood. With a reranker the final order is the reranker's blend, and under `'hybrid'` an exact-word hit can still come first (Order, below) |
 | `rerank` | `'none'`, `{ kind: 'local', model, revision }`, `{ kind: 'llm', invoke, model }` | `'none'` | Whether a model reorders the recall's best candidates before the block is assembled (Rerank, below, and [Memory rerank](../text/RERANKING.md#memory-rerank)) |
 | `capture` | `'metadata'`, `'metadata+stream'`, `'off'` | `'metadata'` | What a turn records of its recall and where the record goes, never what the block holds ([Recall Capture](#recall-capture)) |
 
-A memory that sets none of the five recalls, renders and records as one that sets each to its default. A manager's `recall` also takes `constants` and `memoryQuestion` (both below), `traceIds` ([Recall Capture](#recall-capture)) and `embedder`, a label the capture copies. `agent()` and `gmi()` refuse a value of the wrong kind when the agent is built, and a manager when it initialises, naming the field ([Sessions served by GMIs](../getting-started/HIGH_LEVEL_API.md#sessions-served-by-gmis-runtime-gmi) lists the construction rules).
+A memory that sets none of the six recalls, renders and records as one that sets each to its default. A manager's `recall` also takes `constants` and `memoryQuestion` (both below), `traceIds` ([Recall Capture](#recall-capture)) and `embedder`, a label the capture copies. `agent()` and `gmi()` refuse a value of the wrong kind when the agent is built, and a manager when it initialises, naming the field ([Sessions served by GMIs](../getting-started/HIGH_LEVEL_API.md#sessions-served-by-gmis-runtime-gmi) lists the construction rules).
 
 **Order.** `recall.order` sets the order the dense leg ranks and cuts its candidates in, under `'dense'` and `'hybrid'` alike. `'cognitive'`, the default, is the six-signal score ([Retrieval Priority Scoring](#retrieval-priority-scoring)): strength, recency and the mood weigh beside similarity, and each recall adds strength to its five best memories, so what was said or recalled lately leads. An old fact nearest the question keeps little more than its similarity term (0.35 × its cosine) and its importance once its strength and recency have decayed, while a line said a moment ago adds 0.10 of recency and a quarter of its strength to its own similarity term: a store with twenty or more fresh lines of far lower similarity can fill the recall's 20 places with them and cut the fact before the block is built, at any budget. `'relevance'` ranks and cuts the dense leg on similarity alone with a neutral mood: `scoringWeights` of similarity 1 and the other five signals 0, and `neutralMood: true`, each only where the call passes none of its own, read by the store's query and by the memory graph's re-score. A recall still records its accesses on its five best memories, and under `'relevance'` they no longer order the next one. Under `'relevance'` a memory the dense leg found carries its similarity to the question as its score (its `retrievalScore`), and under `retrieval: 'dense'` a retrieval `policy`'s `minScore` (0.28 by default) is compared with it, so a policy set for the six-signal score can suppress a recall (`diagnostics.suppressed: 'weak_hits'`) that `'cognitive'` returns. The setting applies to every recall the manager runs, a direct `retrieve()` included; `AgentMemory.getTracesByType()` and `getRelationalMemories()`, which list one type's memories for an empty question, keep the six-signal order. Under `'hybrid'` the setting orders the dense leg's list, which the fusion reads; the other legs, the fused order, the memory-question reserve and a reranker work as under `'cognitive'`, so with a reranker the final order is the reranker's blend, an exact-word hit can still come first, and a memory only the exact-words or recency leg found keeps its cognitive score as its `retrievalScore`. `agent()` and `gmi()` refuse `order`, any value, where no cognitive recall runs (the default runtime, or a GMI agent with memory off), and refuse a value other than the two.
 
@@ -1145,6 +1146,18 @@ const assistant = agent({ runtime: 'gmi', provider: 'openai', memory: { embeddin
 ```
 
 `initialize()` checks the recall settings before it builds anything: a `budget.totalTokens` that is not an integer of at least 0, a `capture` outside the four levels below, a `retrieval` other than `'dense'` and `'hybrid'`, an `order` other than `'cognitive'` and `'relevance'`, or a `rerank` that is neither `'none'` nor a `local` or `llm` setting with its fields, is refused with a `RecallOptionError` naming the field (`option`, with `reason: 'invalid_value'`, or `'unsupported_provider'` for a `rerank` of another `kind`), after one `memory.recall.option_rejected` line. A host of `AgentOS.create` sets `recall` on the manager its `gmiManagerConfig.cognitiveMemoryFactory` builds; `agent()` and `gmi()` set it from `memory.recall` ([GMIs from agent()](../GMI.md#gmis-from-agent)). The bridge reads it at each turn, so a change to a built manager's configuration applies from its next turn. A direct `assembleForPrompt()` call passes a budget of its own, and `AgentMemory.getContext()` passes its caller's `tokenBudget`, 2,000 by default.
+
+**What the budget counts.** The GMI's block is counted whole, its preamble and section headers included, at about four characters a token (`estimateMemoryTokens`). A host's `memoryProvider.getContext()` block on `agent()` without cognitive memory is counted the same way on the `<memory_recall>` string the model receives, its tags, note, keys, dates and escapes included, plus one token for each `^` data mark, which a tokenizer reads as a token of its own beside the next word (`memoryRecallBlockTokens`); records past the budget are left out from the last, then catalog entries where the first record would not fit beside them, then the first record's text is cut to fit. So one `budget.totalTokens` gives both runtimes blocks of about the same size.
+
+**How many memories compete for it.** A recall's cut is `recall.maxTraces` memories, 20 when unset, plus under `'hybrid'` a memory question's exact-words reserve; a call's own `topK` or a retrieval policy's replaces it. A host's `memoryProvider.getContext()` is passed it as `maxTraces`, and its block carries at most that many records; unset, its records are not capped. When the budget is large and the memories short, the limit binds first: at 6,400 tokens a dense recall of 20 short memories can fill half the budget. Set `maxTraces` high enough that the budget binds, for example to compare two runtimes at one budget:
+
+```typescript
+const assistant = agent({
+  runtime: 'gmi',
+  provider: 'openai',
+  memory: { embedding: { provider: 'openai' }, recall: { budget: { totalTokens: 6400 }, maxTraces: 60 } },
+});
+```
 
 ### Budget and the prompt share
 
@@ -1398,6 +1411,7 @@ interface CognitiveMemoryConfig {
 
 interface ManagerRecallConfig {
   budget?: { totalTokens?: number };           // Default: 6400, the whole block (see Recall Budget)
+  maxTraces?: number;                          // Default: 20, the most memories one recall returns (1 to 1,000)
   capture?: 'metadata' | 'metadata+stream' | 'metadata+text' | 'off'; // Default: 'metadata' (see Recall Capture)
   retrieval?: 'dense' | 'hybrid';              // Default: 'dense' (see Recall)
   rerank?:                                     // Default: 'none' (see Recall, Rerank)
