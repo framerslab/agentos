@@ -334,6 +334,7 @@ export class SqliteImporter {
             scopes: sourceScopes,
             pages: pagesIn,
             written: merged.written,
+            resolved: merged.resolved,
             stored: (sourceTraces ?? []).filter((row) => merged.written.has(row.id)),
           },
           result.errors,
@@ -437,15 +438,23 @@ export class SqliteImporter {
     options: Pick<ImportOptions, 'dedup'> | undefined,
     encodePlainIds: boolean,
     pageChunks: ReadonlySet<string> = new Set(),
-  ): Promise<{ inserted: number; retagged: number; unfiled: Set<string>; written: Map<string, string> }> {
+  ): Promise<{
+    inserted: number;
+    retagged: number;
+    unfiled: Set<string>;
+    written: Map<string, string>;
+    resolved: Map<string, string>;
+  }> {
     let inserted = 0;
     let retagged = 0;
     const seen = new Set<string>();
     const filed = new Set<string>();
     /** For each source trace this import wrote: the id it was written under. */
     const written = new Map<string, string>();
+    /** For each source trace this import wrote or found the brain already holding: the id the brain holds it under. */
+    const resolved = new Map<string, string>();
     const unfiledOf = (): Set<string> => new Set([...seen].filter((id) => !filed.has(id)));
-    if (!sourceRows) return { inserted, retagged, unfiled: unfiledOf(), written };
+    if (!sourceRows) return { inserted, retagged, unfiled: unfiledOf(), written, resolved };
 
     const brainId = this.brain.brainId;
     // A chunk of a wiki page is its page's: a message of the same text is not one with it, or the page's next rewrite,
@@ -514,6 +523,7 @@ export class SqliteImporter {
             await trx.run(updateTimestampSql, [newerAt, merged, brainId, existing.id]);
             if (merged !== existing.tags) retagged++;
             if (row.id && existing.id === row.id) filed.add(row.id);
+            if (row.id) resolved.set(row.id, existing.id);
             result.skipped++;
             continue;
           }
@@ -543,13 +553,14 @@ export class SqliteImporter {
 
         if (row.id && id === row.id) filed.add(row.id);
         if (row.id) written.set(row.id, id);
+        if (row.id) resolved.set(row.id, id);
         inserted++;
         result.imported++;
       } catch (err) {
         result.errors.push(`Trace merge error: ${String(err)}`);
       }
     }
-    return { inserted, retagged, unfiled: unfiledOf(), written };
+    return { inserted, retagged, unfiled: unfiledOf(), written, resolved };
   }
 
   /**

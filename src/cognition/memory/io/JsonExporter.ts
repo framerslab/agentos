@@ -201,8 +201,9 @@ export class JsonExporter {
    * was, and the earlier file, whole, where one was.
    *
    * The staged file is made readable and writable by its owner alone, so nobody else can read the export while it is
-   * written. A file it replaces passes its permission bits on to it (never more than read and write, and no
-   * set-id or sticky bits); a new file keeps owner-only access.
+   * written. A file it replaces passes on its owner and group, then its permission bits (never more than read and
+   * write, and no set-id or sticky bits). Where the owner and group cannot be given to the staged file, it keeps
+   * owner-only access, so no other group is given the old file's group bits. A new file keeps owner-only access.
    *
    * @param outputPath - Absolute path to write the JSON output.
    * @param text - The export, as {@link exportToString} returned it.
@@ -211,14 +212,21 @@ export class JsonExporter {
   async writeExport(outputPath: string, text: string): Promise<void> {
     const fs = await import('node:fs/promises');
     const staged = `${outputPath}.staged-${uuidv4()}`;
-    /** The permission bits of the file this replaces: read and write bits only; undefined where there is none. */
+    /** The file this replaces: its owner, group and read and write bits; undefined where there is none. */
     const earlier = await fs
       .stat(outputPath)
-      .then((stats) => (stats.isFile() ? stats.mode & 0o666 : undefined))
+      .then((stats) => (stats.isFile() ? { uid: stats.uid, gid: stats.gid, mode: stats.mode & 0o666 } : undefined))
       .catch(() => undefined);
     try {
       await fs.writeFile(staged, text, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
-      if (earlier !== undefined && earlier !== 0o600) await fs.chmod(staged, earlier);
+      if (earlier !== undefined && earlier.mode !== 0o600) {
+        // The owner and group first: the bits are the old file's only for the old file's owner and group.
+        const owned = await fs
+          .chown(staged, earlier.uid, earlier.gid)
+          .then(() => true)
+          .catch(() => false);
+        if (owned) await fs.chmod(staged, earlier.mode);
+      }
       await fs.rename(staged, outputPath);
     } catch (error) {
       await fs.rm(staged, { force: true }).catch(() => undefined);
