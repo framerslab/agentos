@@ -174,6 +174,23 @@ describe('turn capture without a call profile', () => {
     expect(() => capture(f.session, vi.fn())).toThrow(/not started/);
   });
 
+  it("reports an async owner's rejection as its throw is: one error, no unhandled rejection, and the session goes on", async () => {
+    vi.useFakeTimers();
+    const f = await componentSession();
+    const errors: unknown[] = [];
+    f.orchestrator.on('error', (error) => errors.push(error));
+    const held = capture(f.session, async () => {
+      throw new Error('PIN 4271 refused');
+    });
+    f.said('4 2 7 1');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(errors).toHaveLength(1);
+    expect(f.agent.sendText).not.toHaveBeenCalled();
+    expect(f.orchestrator.state).toBe('listening');
+    held.release();
+    await f.orchestrator.stopSession();
+  });
+
   it('leaves a host prompt playing as the capture begins', async () => {
     vi.useFakeTimers();
     const f = await componentSession();
@@ -667,6 +684,20 @@ describe('turn capture under a call profile', () => {
     } finally {
       spy.mockRestore();
     }
+  });
+
+  it("reports an async owner's rejection as its throw is, and the call goes on", async () => {
+    const f = await callSession();
+    const errors: unknown[] = [];
+    f.runtime.on('error', (error) => errors.push(error));
+    const held = capture(f.session, async () => {
+      throw new Error('PIN 4271 refused');
+    });
+    f.turn('4 2 7 1');
+    await vi.waitFor(() => expect(errors).toHaveLength(1));
+    expect(f.agent.sendText).not.toHaveBeenCalled();
+    held.release();
+    await f.runtime.stopSession();
   });
 
   it('fails the call when the fence of a reply a capture cuts fails, and the close still releases the call', async () => {

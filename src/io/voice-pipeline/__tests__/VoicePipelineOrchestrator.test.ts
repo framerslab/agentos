@@ -1518,6 +1518,25 @@ describe('VoicePipelineOrchestrator', () => {
     expect(orchestrator.state).toBe('listening');
   });
 
+  it("drops a client line a capture's release cleared while the line's speech start waited for the reply's cut: its words reach no detector", async () => {
+    const session = await startSession();
+    const log = logDetector();
+    transport.emit('message', { type: 'text_input', text: 'Cancel my order.' });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(orchestrator.state).toBe('speaking');
+    // The user speaks over the reply: the line's speech start waits for the reply's cut, and a capture is taken and
+    // released meanwhile, which drops the open line.
+    transport.emit('message', clientTranscript('63', 'Wait', false));
+    session.captureTurns!(vi.fn()).release();
+    await vi.advanceTimersByTimeAsync(0);
+    // What the client still sends of the dropped line reaches nothing.
+    transport.emit('message', clientTranscript('63', 'Wait, stop.', true));
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(log.filter((entry) => entry.startsWith('interim') || entry.startsWith('final'))).toEqual([]);
+    expect(vi.mocked(agentSession.sendText).mock.calls.map(([text]) => text)).toEqual(['Cancel my order.']);
+  });
+
   it("closes no line typed text dropped while the text's reply speaks: its timer ends no speech five seconds later, and the user listens from the text on", async () => {
     await startSession();
     const log = logDetector();
