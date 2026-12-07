@@ -728,6 +728,7 @@ export async function correctSubjectMemory(
             await memory.deleteTraces([trace.id]);
           },
         ),
+        subject,
       );
       if (filed.status === 'refused') {
         memoryLog.warn('memory.write_refused', { reason: 'forgotten' });

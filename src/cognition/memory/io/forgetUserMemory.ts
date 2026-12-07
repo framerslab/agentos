@@ -986,16 +986,41 @@ function holdsTag(tags: string, tag: string): boolean {
 }
 
 /**
- * The text of each correction the ledger's copy keeps for `agentId` whose trace the store does not hold, read before a
- * re-application takes the store's write barrier: those are the ones {@link refileKeptCorrections} may file again. A
- * read that fails answers none, and a filing then embeds its own text.
+ * The text of each correction the ledger's copy keeps for the agent that {@link refileKeptCorrections} would file again,
+ * read before a re-application takes the store's write barrier, so their vectors are worked out outside it: a kept row
+ * whose trace the store does not hold, that the ledger does not record as deleted, that is within its key's retention
+ * period, and whose subject the ledger answers clear for. A forgotten subject's text, or one past its retention, goes to
+ * no model. The re-application checks each row again under the barrier. A read that fails answers none, and a filing
+ * then embeds its own text.
  */
-async function unfiledCorrectionTexts(memory: Memory, ledger: ForgottenLedger, agentId: string): Promise<string[]> {
+async function unfiledCorrectionTexts(
+  options: Pick<ReapplyTombstonesOptions, 'memory' | 'agentId' | 'retentionDaysOf' | 'now'>,
+  ledger: ForgottenLedger,
+): Promise<string[]> {
   try {
-    const kept = (await ledger.keptCorrections()).filter((row) => parseConversationScopeKey(row.scopeId)?.agentId === agentId);
+    const now = (options.now ?? Date.now)();
+    const kept = (await ledger.keptCorrections()).filter((row) => parseConversationScopeKey(row.scopeId)?.agentId === options.agentId);
     if (kept.length === 0) return [];
-    const held = new Set((await memory.storedTracesAmong(kept.map((row) => row.traceId))).map((row) => row.id));
-    return kept.filter((row) => !held.has(row.traceId)).map((row) => row.text);
+    const ids = kept.map((row) => row.traceId);
+    const held = new Set((await options.memory.storedTracesAmong(ids)).map((row) => row.id));
+    const marked = new Set(await ledger.deletedTraceIds(ids));
+    /** Whether the ledger answers clear for the subject of a key, read once a key. */
+    const clear = new Map<string, boolean>();
+    const texts: string[] = [];
+    for (const row of kept) {
+      if (held.has(row.traceId) || marked.has(row.traceId)) continue;
+      const owner = parseConversationScopeKey(row.scopeId)!.subject;
+      if (owner.kind === 'operator') continue;
+      const days = options.retentionDaysOf?.(row.scopeId, owner.kind);
+      if (days !== undefined && row.createdAt < now - days * RETENTION_DAY_MS) continue;
+      let ok = clear.get(row.scopeId);
+      if (ok === undefined) {
+        ok = (await ledger.suppressionOf(owner as SuppressionSubject)) === 'clear';
+        clear.set(row.scopeId, ok);
+      }
+      if (ok) texts.push(row.text);
+    }
+    return texts;
   } catch {
     return [];
   }
@@ -1237,7 +1262,7 @@ export async function reapplyTombstones(options: ReapplyTombstonesOptions): Prom
   // What a correction or a single deletion recorded: its deleted traces, and the correction's text. A kept correction
   // the store lacks is filed again below while the barrier is held exclusively: its vector is worked out first.
   const afterRelease: Array<() => Promise<void>> = [];
-  const unfiled = memory.embeds ? await unfiledCorrectionTexts(memory, ledger, agentId) : [];
+  const unfiled = memory.embeds ? await unfiledCorrectionTexts(options, ledger) : [];
   const { traces, corrections } = await memory.withPreparedEmbeddings(unfiled, () =>
     ledger.exclusively(async () => ({
       traces: await reapplyDeletedTraces(options, ledger, afterRelease),

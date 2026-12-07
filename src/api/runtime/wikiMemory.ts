@@ -79,6 +79,8 @@ import { shareRecallCatalog } from './memoryDataBlock.js';
  * as its vector, so the write calls no model while it holds a PostgreSQL store's write barrier.
  */
 type PrepareFiling = <T>(text: string, run: () => Promise<T>) => Promise<T>;
+/** A filing that needs nothing worked out before its guarded write. */
+const RUN_AS_IS: PrepareFiling = (_text, run) => run();
 
 /** One of a deletion's four parts, as its report lists it. */
 type DeletionPart = ForgetMemoryReport['parts'][number];
@@ -1032,7 +1034,7 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
               (err) => reportMindWriteFailure(mindFailures, err),
               // The mind stores through its own manager, which works the vector out (prepare): the store's embedder
               // has nothing to do with it.
-              prepare ?? ((_text, run) => run()),
+              prepare ?? RUN_AS_IS,
             ),
           ),
         ),
@@ -1090,8 +1092,6 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
       return SCREEN_FAILED;
     }
   };
-  /** Runs `run` with the store's vector of `text` worked out first ({@link Memory.withPreparedEmbeddings}). */
-  const prepareOnStore: PrepareFiling = (text, run) => memory.withPreparedEmbeddings([text], run);
   /**
    * Files one side of a turn under its subject's key, when the account's policy keeps memory and the screen hook
    * lets the text through, and answers what became of it. A reply is not filed either when a correction or a single
@@ -1108,7 +1108,8 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
    *   (the soul's mind reports its own).
    * @param prepare - Runs the guarded write with what storing the screen's text needs from outside the store worked out
    *   first (its vector), so on a PostgreSQL store no embedding model is called while the write holds the store's
-   *   write barrier. Without one, the store's own embedder is prepared ({@link Memory.withPreparedEmbeddings}).
+   *   write barrier. Without one, the store's own embedder is prepared ({@link Memory.withPreparedEmbeddings}). Either
+   *   way the text goes to no model unless the ledger answers that the subject is clear.
    */
   const fileTurn = async (
     role: Speaker,
@@ -1119,7 +1120,7 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
     write: (text: string, policy: MemoryPolicy) => Promise<MemoryTrace>,
     undo: (trace: MemoryTrace) => Promise<void>,
     reportFailure: (error: unknown) => void = (error) => reportObserveFailure(provider, error),
-    prepare: PrepareFiling = prepareOnStore,
+    prepare?: PrepareFiling,
   ): Promise<MemoryWriteEntry> => {
     try {
       // A forgotten subject's text goes nowhere: not to the host's hooks, not to the store.
@@ -1169,7 +1170,15 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
       // The tombstone is read again once the trace is stored: a trace that landed after the subject was forgotten is
       // deleted again.
       let landed = false;
-      const outcome = await prepare(filed, () =>
+      // The text's vector is worked out before the guarded write takes the store's write barrier, for a subject the
+      // ledger answers clear for: a forgotten subject's text goes to no model, and the write below refuses it.
+      const prepareFiling: PrepareFiling =
+        prepare === RUN_AS_IS
+          ? RUN_AS_IS
+          : prepare
+            ? async (text, run) => ((await suppressed(subject)) ? run() : prepare(text, run))
+            : (text, run) => memory.withPreparedEmbeddings([text], run, subject);
+      const outcome = await prepareFiling(filed, () =>
         guardedWrite(
           forgotten,
           subject,
@@ -2609,7 +2618,9 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
               }
               const speaker = legacyGmiSpeaker(row.tags);
               // The text's vector is worked out before the guarded write takes the store's write barrier.
-              const filed = await memory.withPreparedEmbeddings([text], () =>
+              const filed = await memory.withPreparedEmbeddings(
+                [text],
+                () =>
                 guardedWrite(
                   forgotten,
                   subject,
@@ -2629,6 +2640,7 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
                   },
                   async (trace) => { await memory.deleteTraces([trace.id]); },
                 ),
+                subject,
               );
               if (filed.status === 'refused') break;
             }

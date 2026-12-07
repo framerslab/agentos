@@ -1152,7 +1152,7 @@ describe.skipIf(!RUNS)('per-user wiki memory on PostgreSQL', () => {
       );
       const key = conversationScopeKey(AGENT, BOB);
       try {
-        const writing =
+        const writing: Promise<unknown> =
           what === 'a trace'
             ? memory.remember('SLOW', { type: 'episodic', scope: 'conversation', scopeId: key, metadata: { subject: BOB } })
             : memory.writePageRow(key, { pageId: 'p1', content: 'SLOW', contentHash: 'h1', chunks: [{ type: 'semantic', text: 'SLOW' }] });
@@ -1175,6 +1175,62 @@ describe.skipIf(!RUNS)('per-user wiki memory on PostgreSQL', () => {
       }
     });
   }
+
+  /**
+   * A store on a pool of one connection with a ledger and an embedder that records what it is sent; with `guard`, the
+   * check a souled agent's store runs on its direct writes.
+   */
+  async function embeddingStore(guard = true): Promise<{ adapter: StorageAdapter; memory: Memory; embedded: string[] }> {
+    const adapter = await postgres(newSchema(), 1);
+    const embedded: string[] = [];
+    const memory = await Memory.createWithAdapter(adapter, {
+      brainId: AGENT,
+      graph: false,
+      selfImprove: false,
+      forgotten: { copy: await sqliteCopy(), key: { current: 'k1' } },
+      leaveAdapterOpen: true,
+      embeddings: { provider: 'fixture', dimensions: 2 },
+      embed: async (text: string) => {
+        embedded.push(text);
+        return [1, 0];
+      },
+    });
+    memories.push(memory);
+    if (guard) {
+      memory.guardSubjectWrites(<T>(subject: SuppressionSubject, run: () => Promise<T>, takeBack: (result: T) => Promise<void>) =>
+        guardedWrite(memory.forgotten!, subject, run, takeBack),
+      );
+    }
+    return { adapter, memory, embedded };
+  }
+
+  it(gateTitle('B6', "a guarded write for a forgotten person sends their text to no embedding model, and is refused", 'postgres'), async () => {
+    const { memory, embedded } = await embeddingStore();
+    await within(forgetUserMemory({ memory, wiki: NO_PAGES, subject: BOB, agentId: AGENT }), 'the deletion');
+    const key = conversationScopeKey(AGENT, BOB);
+    await expect(
+      memory.remember('SECRET-AFTER', { type: 'episodic', scope: 'conversation', scopeId: key, metadata: { subject: BOB } }),
+    ).rejects.toMatchObject({ code: 'MEMORY_SUBJECT_FORGOTTEN' });
+    await expect(
+      memory.writePageRow(key, { pageId: 'p1', content: 'SECRET-PAGE', contentHash: 'h1', chunks: [{ type: 'semantic', text: 'SECRET-PAGE' }] }),
+    ).rejects.toMatchObject({ code: 'MEMORY_SUBJECT_FORGOTTEN' });
+    expect(embedded).toEqual([]);
+  });
+
+  it(gateTitle('B6', 'a reapply sends the embedding model no kept correction past its retention period', 'postgres'), async () => {
+    const { memory, embedded } = await embeddingStore(false);
+    const ledger = memory.forgotten!;
+    const DAY = 86_400_000;
+    // The copy keeps two corrections the store does not hold, as after a restore from before they were filed.
+    await ledger.keepCorrection({ traceId: 'mt_old', scopeId: conversationScopeKey(AGENT, ALICE), text: 'EXPIRED-FIX', createdAt: Date.now() - 40 * DAY });
+    await ledger.keepCorrection({ traceId: 'mt_new', scopeId: conversationScopeKey(AGENT, ALICE), text: 'FRESH-FIX', createdAt: Date.now() - DAY });
+    await within(
+      reapplyTombstones({ memory, wiki: NO_PAGES, agentId: AGENT, retentionDaysOf: () => 30 }),
+      'the re-application',
+    );
+    // The correction within its retention period is filed again with its vector; the expired one goes to no model.
+    expect(embedded).toEqual(['FRESH-FIX']);
+  });
 
   it(gateTitle('B6', 'a guarded write of words the key holds already asks the embedding model for nothing', 'postgres'), async () => {
     const adapter = await postgres(newSchema(), 1);

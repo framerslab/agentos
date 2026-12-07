@@ -996,10 +996,11 @@ export class Memory {
       });
     // A guarded write's vector is worked out before its guard takes the store's write barrier, unless the key holds the
     // words already: such a write stores nothing new, and calls no embedder.
-    if (!this._preparesVectorsFor(options?.scope, key) || this._preparedVectors.has(content)) return write();
+    const owner = this._preparingOwnerOf(options?.scope, key);
+    if (owner === undefined || this._preparedVectors.has(content)) return write();
     await this._initPromise;
     if (await this._holdsWordsAlready(content, options)) return write();
-    return this.withPreparedEmbeddings([content], write);
+    return this.withPreparedEmbeddings([content], write, owner);
   }
 
   /**
@@ -1019,10 +1020,23 @@ export class Memory {
    * the text no vector, as a write that embeds its own text does. The vectors are kept until `work` settles. A store
    * with no embedder runs `work` as it is.
    *
+   * With `subject`, the person or session the texts are filed for, the store's ledger is read first: unless it answers
+   * `clear`, or when it cannot be read, `work` runs as it is and no text goes to the embedder, so a forgotten subject's
+   * text, or one under a tombstone key this store was not given, reaches no model; the write's own check refuses it.
+   *
    * @internal
    */
-  async withPreparedEmbeddings<T>(texts: Iterable<string>, work: () => Promise<T>): Promise<T> {
+  async withPreparedEmbeddings<T>(texts: Iterable<string>, work: () => Promise<T>, subject?: SuppressionSubject): Promise<T> {
     if (!this._embed) return work();
+    if (subject !== undefined && this._forgotten !== undefined) {
+      let state: Awaited<ReturnType<ForgottenLedger['suppressionOf']>>;
+      try {
+        state = await this._forgotten.suppressionOf(subject);
+      } catch {
+        return work();
+      }
+      if (state !== 'clear') return work();
+    }
     const held: string[] = [];
     try {
       for (const text of new Set(texts)) {
@@ -1046,12 +1060,12 @@ export class Memory {
   }
 
   /**
-   * Whether a direct write filed under `scope` and `scopeId` works its vectors out before it is made: the store has an
-   * embedder, and the write goes through the store's subject guard ({@link guardSubjectWrites}), which on a PostgreSQL
-   * store holds the write barrier while the write runs.
+   * The subject of a direct write filed under `scope` and `scopeId` that works its vectors out before it is made: the
+   * store has an embedder, and the write goes through the store's subject guard ({@link guardSubjectWrites}), which on a
+   * PostgreSQL store holds the write barrier while the write runs. Undefined for any other write.
    */
-  private _preparesVectorsFor(scope: string | undefined, scopeId: string): boolean {
-    return this._embed !== null && this._guardedOwnerOf(scope, scopeId) !== undefined;
+  private _preparingOwnerOf(scope: string | undefined, scopeId: string): SuppressionSubject | undefined {
+    return this._embed === null ? undefined : this._guardedOwnerOf(scope, scopeId);
   }
 
   /**
@@ -2599,12 +2613,13 @@ export class Memory {
       );
     // The chunks' vectors are worked out before the page's turn and the guard, unless the stored row already holds this
     // text and keeps its chunks: such a write files no chunk.
-    if (!page.chunks || page.chunks.length === 0 || !this._preparesVectorsFor(CONVERSATION_SCOPE, scopeId)) return write();
+    const owner = this._preparingOwnerOf(CONVERSATION_SCOPE, scopeId);
+    if (!page.chunks || page.chunks.length === 0 || owner === undefined) return write();
     if (page.keepChunksIfUnchanged === true) {
       const stored = await this._readPageRecord(scopeId, page.pageId).catch(() => null);
       if (stored !== null && stored.content_hash === page.contentHash) return write();
     }
-    return this.withPreparedEmbeddings(page.chunks.map((chunk) => chunk.text), write);
+    return this.withPreparedEmbeddings(page.chunks.map((chunk) => chunk.text), write, owner);
   }
 
   /** Records that the attached wiki supplies this agent's operator pages. @internal */
@@ -2670,15 +2685,18 @@ export class Memory {
     chunksOf: (content: string) => ReadonlyArray<MemoryPageChunk> | null,
   ): Promise<{ chunkIds: string[]; removed: string[] } | null> {
     assertPageOwnerKey(scopeId);
-    if (!this._preparesVectorsFor(CONVERSATION_SCOPE, scopeId)) return this._reindexPageRow(scopeId, pageId, chunksOf, true);
+    const owner = this._preparingOwnerOf(CONVERSATION_SCOPE, scopeId);
+    if (owner === undefined) return this._reindexPageRow(scopeId, pageId, chunksOf, true);
     // The chunks of the text the row holds now get their vectors before the guard: a row another write changes
     // meanwhile is chunked again under the guard, and a chunk whose text was not worked out here is embedded there.
     assertWikiPageId(pageId);
     await this._initPromise;
     const stored = await this._readPageRecord(scopeId, pageId).catch(() => null);
     const chunks = stored ? chunksOf(stored.content) : null;
-    return this.withPreparedEmbeddings((chunks ?? []).map((chunk) => chunk.text), () =>
-      this._reindexPageRow(scopeId, pageId, chunksOf, true),
+    return this.withPreparedEmbeddings(
+      (chunks ?? []).map((chunk) => chunk.text),
+      () => this._reindexPageRow(scopeId, pageId, chunksOf, true),
+      owner,
     );
   }
 
