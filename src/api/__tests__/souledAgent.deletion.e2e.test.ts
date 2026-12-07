@@ -39,6 +39,7 @@ import { ForgottenLedger } from '../../cognition/memory/suppression/ForgottenLed
 import { canonicalJson } from '../../cognition/learning/ledger/canonical';
 import { tombstoneHash } from '../../cognition/learning/ledger/Ledger';
 import { UserWikiStore } from '../../cognition/substrate/memory/wiki/UserWikiStore';
+import { GMI } from '../../cognition/substrate/GMI';
 import type { AgentMemoryProvider, MemoryHookContext } from '../agent';
 import { reply, script, type ProviderScript } from './helpers/stubProviders';
 import { resetLoggerFactory, setLogger } from '../../core/logging/loggerFactory';
@@ -370,6 +371,76 @@ describe.each(RUNTIMES)('with %s', (_name, runtime) => {
         rotated.memory!.remember('Allowed after rotation', { scope: 'conversation', scopeId: keyOf(bob) }),
       ).resolves.toBeDefined();
     });
+
+    it("empties a handle's open session of a person another handle forgot at its next applyTombstones, though no row of theirs is left", async () => {
+      const { a: kept, s } = await open({ compile: false });
+      await turn(kept, 'alice-session', alice.id, 'My canary is HERON-HISTORY-9.');
+      const { a: other } = await open({ compile: false });
+      await other.forgetUser!(alice.id);
+      expect(saidOf(keyOf(alice))).toEqual([]);
+
+      // The store holds nothing of hers: the re-application deletes her again for the session the handle holds open.
+      const reports = await kept.applyTombstones!();
+      expect(reports).toHaveLength(1);
+      expect(reports[0].parts[3]).toEqual({ part: 'sessions', reached: true, deleted: 1 });
+      // Her next turn sends nothing of what she said before the deletion.
+      const seen = s.seen.length;
+      await kept.session('alice-session', { userId: alice.id }).send('Anything else?');
+      expect(s.seen.length).toBeGreaterThan(seen);
+      for (const call of s.seen.slice(seen)) expect(JSON.stringify(call.messages)).not.toContain('HERON-HISTORY-9');
+      expect(saidOf(keyOf(alice))).toEqual([]);
+      // The emptied session is left as it is from then on: a further re-application deletes nobody again.
+      expect(await kept.applyTombstones!()).toEqual([]);
+    });
+
+    it("leaves a session a deletion emptied as it is at the next applyTombstones, and empties the person's session opened after it", async () => {
+      const { a: kept, s } = await open({ compile: false });
+      await turn(kept, 'alice-first', alice.id, 'My canary is HERON-FIRST-9.');
+      const { a: other } = await open({ compile: false });
+      await other.forgetUser!(alice.id);
+      // The re-application empties her first session.
+      const first = await kept.applyTombstones!();
+      expect(first).toHaveLength(1);
+      expect(first[0].parts[3]).toEqual({ part: 'sessions', reached: true, deleted: 1 });
+      // She goes on in that session after the deletion, and opens a second one.
+      await kept.session('alice-first', { userId: alice.id }).send('Now it is KESTREL-AFTER-2.');
+      await kept.session('alice-second', { userId: alice.id }).send('Here it is OSPREY-SECOND-3.');
+
+      // The second session makes her live again: the re-application empties it, and it alone.
+      const again = await kept.applyTombstones!();
+      expect(again).toHaveLength(1);
+      expect(again[0].parts[3]).toEqual({ part: 'sessions', reached: true, deleted: 1 });
+      const seen = s.seen.length;
+      await kept.session('alice-first', { userId: alice.id }).send('Anything else?');
+      const firstSent = JSON.stringify(s.seen.slice(seen).map((call) => call.messages));
+      expect(firstSent).toContain('KESTREL-AFTER-2');
+      expect(firstSent).not.toContain('HERON-FIRST-9');
+      const next = s.seen.length;
+      await kept.session('alice-second', { userId: alice.id }).send('And here?');
+      expect(s.seen.length).toBeGreaterThan(next);
+      expect(JSON.stringify(s.seen.slice(next).map((call) => call.messages))).not.toContain('OSPREY-SECOND-3');
+    });
+
+    // The GMI runtime (no runtime set) empties a session through its GMI.
+    if (!('runtime' in runtime)) {
+      it("marks a session a deletion emptied when another session of the person could not be emptied, so the next applyTombstones empties only that one", async () => {
+        const { a } = await open({ compile: false });
+        await turn(a, 'alice-one', alice.id, 'My canary is ONE-1.');
+        await turn(a, 'alice-two', alice.id, 'My canary is TWO-2.');
+        // One of her two sessions cannot be emptied by the deletion.
+        const failing = vi.spyOn(GMI.prototype, 'forgetPerson').mockRejectedValueOnce(new Error('the session could not be emptied'));
+        const report = await a.forgetUser!(alice.id);
+        failing.mockRestore();
+        expect(report.parts[3]).toMatchObject({ part: 'sessions', reached: false });
+        // She takes a turn in each after the deletion.
+        await a.session('alice-one', { userId: alice.id }).send('After the deletion, one.');
+        await a.session('alice-two', { userId: alice.id }).send('After the deletion, two.');
+        // The re-application empties the session the deletion could not, and leaves the one it emptied.
+        const again = await a.applyTombstones!();
+        expect(again).toHaveLength(1);
+        expect(again[0].parts[3]).toEqual({ part: 'sessions', reached: true, deleted: 1 });
+      });
+    }
 
     it('keeps the trace a key already held when a direct write of the same words cannot read the ledger after it', async () => {
       const { a } = await open({ compile: false });
