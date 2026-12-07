@@ -883,6 +883,8 @@ export class VoicePipelineOrchestrator extends EventEmitter {
   private discardRecognition = false;
   private waitForSpeechStart = false;
   private recognitionSpeaking = false;
+  /** Whether the session's transcriber reports speech edges (`speech_start`), so new speech can be told from late finals. */
+  private speechEdges = false;
   private readonly heardRecognitionItems = new Set<string>();
   private readonly clearedRecognitionItems = new Set<string>();
   private replyParts?: ReplyParts;
@@ -1941,6 +1943,7 @@ export class VoicePipelineOrchestrator extends EventEmitter {
     // Each edge carries the item the transcriber named for it, so the detector pairs a speech end with that item's final.
     stt.on('speech_start', (edge?: unknown) => {
       const item = speechEdgeItem(edge);
+      this.speechEdges = true;
       if (!this.acceptRecognition(item, true)) return;
       this.recognitionSpeaking = true;
       this.supervise(() => speech.start(item));
@@ -2801,7 +2804,17 @@ export class VoicePipelineOrchestrator extends EventEmitter {
         released = true;
         if (this.turnOwner !== owner) return;
         this.turnOwner = undefined;
-        if (this.current !== 'closed') this._dropHeard();
+        if (this.current === 'closed') return;
+        this._dropHeard();
+        // A final that comes late for speech heard during the capture carries no item to tell it from new speech: with
+        // a transcriber that reports speech edges, recognition waits for the next speech start.
+        if (this.speechEdges) this.waitForSpeechStart = true;
+        // Speech over a prompt the capture held, kept back while its floor is decided, is never replayed to the detector.
+        const open = this.interruption;
+        if (open) {
+          open.told.length = 0;
+          open.lingering = false;
+        }
       },
     };
   }
@@ -3116,7 +3129,15 @@ class CallPipelineRuntime extends EventEmitter implements VoicePipelineSession {
     if (this.turnOwner) throw new Error('The turns of this session are already captured');
     const owner: TurnOwner = { onTurn };
     this.turnOwner = owner;
-    if ((this.current === 'processing' || this.current === 'speaking') && this.speaking === 'reply') void this.interrupt('other').catch(() => {});
+    const cut = (): void => {
+      if (this.turnOwner === owner && (this.current === 'processing' || this.current === 'speaking') && this.speaking === 'reply') {
+        void this.interrupt('other').catch(() => {});
+      }
+    };
+    // A turn the agent is taking may still be changing its generation, which interrupt() waits out: its reply is cut
+    // as soon as the change completes, before the agent is asked.
+    if (this.changing) void this.whenChanged().then(cut);
+    else cut();
     let released = false;
     return {
       release: () => {
