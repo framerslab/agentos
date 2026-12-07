@@ -415,11 +415,12 @@ function compileGuardsOf(
         // turn before that, as a page delete does, so it never holds the connection while it waits for a delete that
         // needs it. A store that guards its own subject writes finds this write checked already, and writes in it.
         let outcome: Awaited<ReturnType<typeof guarded>>;
+        const turned = () =>
+          opts.ledger?.barrierStore !== undefined && opts.memory.inPageTurn ? opts.memory.inPageTurn(scopeId, guarded) : guarded();
         try {
-          outcome =
-            opts.ledger?.barrierStore !== undefined && opts.memory.inPageTurn
-              ? await opts.memory.inPageTurn(scopeId, guarded)
-              : await guarded();
+          // The vectors of the page's chunks are worked out before the page's turn and the guarded write, so no embedding
+          // model is called while the write holds the store's write barrier.
+          outcome = await inner.withPreparedWrite(page, turned, { kind: subject.kind, id: subject.id });
         } catch (error) {
           if ((error as { code?: unknown } | null | undefined)?.code !== 'MEMORY_SUBJECT_FORGOTTEN') throw error;
           outcome = { status: 'refused' };

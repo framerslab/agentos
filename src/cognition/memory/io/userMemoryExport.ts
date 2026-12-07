@@ -704,27 +704,35 @@ export async function correctSubjectMemory(
     /** The correction's text, for the tombstones' second copy. */
     let kept: KeptCorrection | undefined;
     if (replacement !== undefined) {
-      const filed = await guardedWrite(
-        {
-          isForgotten: (who) => (memory.forgotten ? memory.isForgotten(who) : Promise.resolve(false)),
-          ...(memory.forgotten ? { ledger: memory.forgotten } : {}),
+      const correction = {
+        type: 'episodic' as const,
+        scope: CONVERSATION_SCOPE,
+        scopeId: key,
+        tags: ['correction'],
+        metadata: {
+          subject: { kind: subject.kind, id: subject.id },
+          corrects: ids,
+          ...(subject.kind === 'user' ? { turnUserId: subject.id } : {}),
         },
-        subject,
+      };
+      // The correction's vector is worked out before the guarded write takes the store's write barrier, unless the key
+      // holds its words already.
+      const filed = await memory.withPreparedRemember(
+        replacement,
+        correction,
         () =>
-          memory.remember(replacement, {
-            type: 'episodic',
-            scope: CONVERSATION_SCOPE,
-            scopeId: key,
-            tags: ['correction'],
-            metadata: {
-              subject: { kind: subject.kind, id: subject.id },
-              corrects: ids,
-              ...(subject.kind === 'user' ? { turnUserId: subject.id } : {}),
+          guardedWrite(
+            {
+              isForgotten: (who) => (memory.forgotten ? memory.isForgotten(who) : Promise.resolve(false)),
+              ...(memory.forgotten ? { ledger: memory.forgotten } : {}),
             },
-          }),
-        async (trace) => {
-          await memory.deleteTraces([trace.id]);
-        },
+            subject,
+            () => memory.remember(replacement, correction),
+            async (trace) => {
+              await memory.deleteTraces([trace.id]);
+            },
+          ),
+        subject,
       );
       if (filed.status === 'refused') {
         memoryLog.warn('memory.write_refused', { reason: 'forgotten' });

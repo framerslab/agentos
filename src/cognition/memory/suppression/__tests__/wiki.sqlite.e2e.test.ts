@@ -627,3 +627,26 @@ describe('a compiled page on a SQLite store', () => {
     expect(events).toContainEqual(expect.objectContaining({ event: 'memory.compile_skipped', reason: 'sources_gone' }));
   });
 });
+
+describe('a tombstone copy that asks for better-sqlite3', () => {
+  it(
+    PASS === 'sqljs-node-single'
+      ? gateTitle('B5', 'is refused before any statement where only sql.js can open its file')
+      : gateTitle('B5', 'opens its file with better-sqlite3, and refuses a database held in memory'),
+    async () => {
+      const file = path.join(folder(), 'forgotten.sqlite');
+      if (PASS === 'sqljs-node-single') {
+        await expect(openForgottenCopy({ path: file, native: true })).rejects.toMatchObject({ code: 'WIKI_BACKEND_UNPROVED' });
+        expect(refusals()).toHaveLength(1);
+        return;
+      }
+      const { adapter } = await openForgottenCopy({ path: file, native: true });
+      adapters.push(adapter);
+      assertBackend(adapter);
+      expect(adapter.kind).toBe('better-sqlite3');
+      expect(await secureDeleteOf(adapter)).toBe(1);
+      // A database held in memory is gone when its adapter closes: refused before it is opened.
+      await expect(openForgottenCopy({ path: ':memory:', native: true })).rejects.toMatchObject({ code: 'WIKI_BACKEND_UNPROVED' });
+    },
+  );
+});
