@@ -221,17 +221,51 @@ export interface LearningStore extends LearningStoreTx {
    * never ends.
    */
   transaction<T>(fn: (tx: LearningStoreTx) => Promise<T>): Promise<T>;
+  /**
+   * Runs `fn` in one transaction, as {@link transaction} does, for the library's own writes of learning rows. On a
+   * PostgreSQL database a memory store's write barrier guards, it holds that barrier shared or joins the holder the
+   * caller runs inside, so a deletion in any process runs wholly before it or wholly after it. `run` opens each
+   * transaction it runs: the store's `transaction` as the caller reaches it, a wrapper of the store included. Unset:
+   * {@link transaction}.
+   *
+   * @internal
+   */
+  contentTransaction?<T>(fn: (tx: LearningStoreTx) => Promise<T>, run?: LearningTransactionRunner): Promise<T>;
   /** Releases what the store opened. A store over a host's adapter leaves the adapter open. */
   close(): Promise<void>;
 }
 
-/** Runs each operation of a store outside a transaction as a transaction of its own. */
+/** Opens one transaction of a learning store and runs `fn` in it, as {@link LearningStore.transaction} does. @internal */
+export type LearningTransactionRunner = <R>(fn: (tx: LearningStoreTx) => Promise<R>) => Promise<R>;
+
+/**
+ * Runs the library's own write of learning rows in `store`'s content transaction ({@link LearningStore.contentTransaction}),
+ * or its transaction when it has none. Each transaction is opened through `store.transaction` as the caller reaches
+ * it, so a wrapper of the store that changes its transactions changes these too.
+ *
+ * @internal
+ */
+export function inContentTransaction<T>(store: LearningStore, fn: (tx: LearningStoreTx) => Promise<T>): Promise<T> {
+  if (!store.contentTransaction) return store.transaction(fn);
+  return store.contentTransaction(fn, <R>(inner: (tx: LearningStoreTx) => Promise<R>) => store.transaction(inner));
+}
+
+/**
+ * Runs each operation of a store outside a transaction as a transaction of its own: a write of learning rows in the
+ * store's content transaction ({@link LearningStore.contentTransaction}), and a read or a tombstone's write in its
+ * transaction ({@link LearningStore.transaction}).
+ */
 export abstract class TransactionalLearningStore implements LearningStore {
   abstract readonly kind: LearningStore['kind'];
   abstract transaction<T>(fn: (tx: LearningStoreTx) => Promise<T>): Promise<T>;
   abstract close(): Promise<void>;
+  contentTransaction?<T>(fn: (tx: LearningStoreTx) => Promise<T>, run?: LearningTransactionRunner): Promise<T>;
 
-  insertLedgerRow(row: StoredLedgerRow) { return this.transaction((tx) => tx.insertLedgerRow(row)); }
+  private writing<T>(fn: (tx: LearningStoreTx) => Promise<T>): Promise<T> {
+    return inContentTransaction(this, fn);
+  }
+
+  insertLedgerRow(row: StoredLedgerRow) { return this.writing((tx) => tx.insertLedgerRow(row)); }
   ledgerRow(id: string) { return this.transaction((tx) => tx.ledgerRow(id)); }
   chainRows(chainKey: string) { return this.transaction((tx) => tx.chainRows(chainKey)); }
   chainWithHead(chainKey: string) { return this.transaction((tx) => tx.chainWithHead(chainKey)); }
@@ -239,20 +273,20 @@ export abstract class TransactionalLearningStore implements LearningStore {
   learnerLedgerRows(namespace: string, agentKey: string, userId: string) { return this.transaction((tx) => tx.learnerLedgerRows(namespace, agentKey, userId)); }
   agentPendingRows(namespace: string, agentKey: string, createdBefore: string) { return this.transaction((tx) => tx.agentPendingRows(namespace, agentKey, createdBefore)); }
   head(chainKey: string) { return this.transaction((tx) => tx.head(chainKey)); }
-  insertHead(head: ChainHead) { return this.transaction((tx) => tx.insertHead(head)); }
-  advanceHead(chainKey: string, expectedSeq: number, next: { lastId: string; lastHash: string; seq: number }) { return this.transaction((tx) => tx.advanceHead(chainKey, expectedSeq, next)); }
+  insertHead(head: ChainHead) { return this.writing((tx) => tx.insertHead(head)); }
+  advanceHead(chainKey: string, expectedSeq: number, next: { lastId: string; lastHash: string; seq: number }) { return this.writing((tx) => tx.advanceHead(chainKey, expectedSeq, next)); }
   markHeadsForgotten(namespace: string, userId: string) { return this.transaction((tx) => tx.markHeadsForgotten(namespace, userId)); }
   traitRow(namespace: string, agentKey: string, userId: string) { return this.transaction((tx) => tx.traitRow(namespace, agentKey, userId)); }
-  insertTraitRow(row: StoredTraitRow) { return this.transaction((tx) => tx.insertTraitRow(row)); }
-  updateTraitRow(row: StoredTraitRow, expectedVersion: number) { return this.transaction((tx) => tx.updateTraitRow(row, expectedVersion)); }
+  insertTraitRow(row: StoredTraitRow) { return this.writing((tx) => tx.insertTraitRow(row)); }
+  updateTraitRow(row: StoredTraitRow, expectedVersion: number) { return this.writing((tx) => tx.updateTraitRow(row, expectedVersion)); }
   freezeRows() { return this.transaction((tx) => tx.freezeRows()); }
-  insertFreeze(row: FreezeRow) { return this.transaction((tx) => tx.insertFreeze(row)); }
-  deleteFreeze(scopeKey: string, mode: FreezeRow['mode']) { return this.transaction((tx) => tx.deleteFreeze(scopeKey, mode)); }
+  insertFreeze(row: FreezeRow) { return this.writing((tx) => tx.insertFreeze(row)); }
+  deleteFreeze(scopeKey: string, mode: FreezeRow['mode']) { return this.writing((tx) => tx.deleteFreeze(scopeKey, mode)); }
   sessionRow(namespace: string, agentKey: string, sessionId: string, userId: string, kind: SessionRow['kind']) { return this.transaction((tx) => tx.sessionRow(namespace, agentKey, sessionId, userId, kind)); }
-  putSessionRow(row: SessionRow, expectedVersion?: number) { return this.transaction((tx) => tx.putSessionRow(row, expectedVersion)); }
+  putSessionRow(row: SessionRow, expectedVersion?: number) { return this.writing((tx) => tx.putSessionRow(row, expectedVersion)); }
   sessionRowsOf(namespace: string, userId: string) { return this.transaction((tx) => tx.sessionRowsOf(namespace, userId)); }
   isForgotten(hash: string) { return this.transaction((tx) => tx.isForgotten(hash)); }
   insertForgotten(hash: string, forgottenAt: string) { return this.transaction((tx) => tx.insertForgotten(hash, forgottenAt)); }
   learnerDocs(table: LearnerDocTable, namespace: string, agentKey: string, userId: string) { return this.transaction((tx) => tx.learnerDocs(table, namespace, agentKey, userId)); }
-  deleteUserRows(namespace: string, userId: string) { return this.transaction((tx) => tx.deleteUserRows(namespace, userId)); }
+  deleteUserRows(namespace: string, userId: string) { return this.writing((tx) => tx.deleteUserRows(namespace, userId)); }
 }

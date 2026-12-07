@@ -13,6 +13,7 @@ import type { ForgottenLedger, SuppressionSubject } from '../../cognition/memory
 import type {
   forgetUserMemory,
   reapplyTombstones,
+  writeTombstonesTogether,
   ForgetMemoryReport,
   ForgetUserMemoryOptions,
   PartOutcome,
@@ -519,6 +520,7 @@ interface ResolveWikiMemoryInput {
     readStoredTraceRefs: typeof readStoredTraceRefs;
     forgetUserMemory: typeof forgetUserMemory;
     reapplyTombstones: typeof reapplyTombstones;
+    writeTombstonesTogether: typeof writeTombstonesTogether;
     correctSubjectMemory: typeof correctSubjectMemory;
     exportSubjectMemory: typeof exportSubjectMemory;
   };
@@ -537,7 +539,16 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
   const { runtime } = rest;
   const { sharedMemory, compile, memoryPolicy, screen, retention, legacyMemory, sendUserIdToProvider, emotionalStamp } = input.settings;
   const { generateText, resolveModelOption, resolveProviderRoute, credentialsGoWith, modelNamesAnotherProvider, embeddingRouteOf } = input.model;
-  const { openAgentMemoryBrain, listNamedMemoryUsers, readStoredTraceRefs, forgetUserMemory, reapplyTombstones, correctSubjectMemory, exportSubjectMemory } = input.operations;
+  const {
+    openAgentMemoryBrain,
+    listNamedMemoryUsers,
+    readStoredTraceRefs,
+    forgetUserMemory,
+    reapplyTombstones,
+    writeTombstonesTogether,
+    correctSubjectMemory,
+    exportSubjectMemory,
+  } = input.operations;
   const { memory } = store;
   const forgotten = memory.forgotten as ForgottenLedger;
   let storeClosed = false;
@@ -600,10 +611,35 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
   // The agent's deletions, its learning layer's and a call on agent.memory write through this handle: each unkeyed
   // tombstone they write is seen here.
   const markForgotten = forgotten.markForgotten.bind(forgotten);
+  /**
+   * After a tombstone write of an unkeyed ledger that failed: the copy may have committed it before the store refused
+   * it, and then the ledger holds tombstones. Read again; the write's own error stands.
+   */
+  const noteFailedUnkeyedWrite = async (): Promise<void> => {
+    if (forgotten.keyed || ledgerHoldsTombstones) return;
+    if ((await forgotten.size().catch(() => 0)) > 0) ledgerHoldsTombstones = true;
+  };
   forgotten.markForgotten = async (...args: Parameters<ForgottenLedger['markForgotten']>) => {
-    const written = await markForgotten(...args);
-    if (written.form === 'unkeyed') ledgerHoldsTombstones = true;
-    return written;
+    try {
+      const written = await markForgotten(...args);
+      if (written.form === 'unkeyed') ledgerHoldsTombstones = true;
+      return written;
+    } catch (error) {
+      await noteFailedUnkeyedWrite();
+      throw error;
+    }
+  };
+  // A person's deletion with the sessions linked to them writes their tombstones together.
+  const markForgottenTogether = forgotten.markForgottenTogether.bind(forgotten);
+  forgotten.markForgottenTogether = async (...args: Parameters<ForgottenLedger['markForgottenTogether']>) => {
+    try {
+      const written = await markForgottenTogether(...args);
+      if (written.form === 'unkeyed' && written.written.length > 0) ledgerHoldsTombstones = true;
+      return written;
+    } catch (error) {
+      await noteFailedUnkeyedWrite();
+      throw error;
+    }
   };
   /**
    * Whether the subject's memory is neither written nor read: the ledger holds a tombstone of theirs, or it holds the
@@ -2529,8 +2565,29 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
         legacy: await legacyDeletionOf(),
       };
     };
-    /** Deletes one subject's memory on its own chain, after its pending writes. */
-    const forgetSubject = async (subject: SuppressionSubject, capture?: (learned: ForgetReport | undefined) => void): Promise<ForgetMemoryReport> =>
+    /** What the wait of a deletion set found of one subject: its counts, and the writes still running when it ended. */
+    type SetWait = { drained: number; pendingAtDeadline: number; left: ReadonlySet<Promise<unknown>> };
+    /**
+     * Waits for a subject's pending writes as {@link drainSubject} does, and notes those still running after it. The
+     * writes still running and their count are read in one step, so each write is in the count or started after it.
+     */
+    const waitForSet = async (key: string): Promise<SetWait> => {
+      const { drained } = await drainSubject(key);
+      const left = new Set(pendingBySubject.get(key) ?? []);
+      return { drained, pendingAtDeadline: left.size, left };
+    };
+    /**
+     * Deletes one subject's memory on its own chain, after its pending writes. With `written`, the deletion of a set
+     * already waited for the subject's pending writes and wrote its tombstone before it started: the deletion reports
+     * that wait and that tombstone, and writes none. A write of the subject that started after that wait and is still
+     * running when the deletes are placed counts as one running at the deadline: it is counted in the step that places
+     * them, the deletes do not wait for it, and its guard takes it back when it lands.
+     */
+    const forgetSubject = async (
+      subject: SuppressionSubject,
+      capture?: (learned: ForgetReport | undefined) => void,
+      written?: { tombstone: ForgetMemoryReport['tombstone']; waited: SetWait },
+    ): Promise<ForgetMemoryReport> =>
       forgetUserMemory({
         memory,
         ledger: forgotten,
@@ -2538,6 +2595,16 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
         subject,
         agentId,
         ...(await subjectDeletionOf(subject, capture)),
+        ...(written
+          ? {
+              writtenTombstone: written.tombstone,
+              drain: async () => ({ drained: written.waited.drained, pendingAtDeadline: written.waited.pendingAtDeadline }),
+              runningSinceDrain: () =>
+                [...(pendingBySubject.get(conversationScopeKey(agentId, subject)) ?? [])].filter(
+                  (write) => !written.waited.left.has(write),
+                ).length,
+            }
+          : {}),
         legacyUnattributed,
       });
     /**
@@ -2560,6 +2627,11 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
         return Promise.reject(new TypeError('souledAgent: forgetUser needs each linked session as a non-empty id'));
       }
       const sessions = [...new Set(linked as string[])];
+      // The learning layer refuses a blank id. Where its deletion runs before the store's, that refusal comes before
+      // any tombstone is written, as the layer's own call would refuse it.
+      if (layerForget && !legacyGmi.store && userId.trim() === '') {
+        return Promise.reject(new TypeError('forgetUser: name the user by a non-blank id.'));
+      }
       // An id no memory key can be built from (a NUL, a lone surrogate) is refused before the learning layer or the
       // store is reached: a deletion that stopped at its key would have deleted the learner's rows alone.
       try {
@@ -2572,19 +2644,32 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
       }
       const run = async (): Promise<{ report: ForgetMemoryReport; learned?: ForgetReport }> => {
         let learned: ForgetReport | undefined;
-        const ofUser = await forgetSubject({ kind: 'user', id: userId }, (result) => {
-          learned = result;
-        });
-        // A subject the store holds nothing more of no longer counts toward the retention requirement.
         const forgottenSubjects: SuppressionSubject[] = [{ kind: 'user', id: userId }, ...sessions.map((id) => ({ kind: 'session' as const, id }))];
+        // Each subject's pending writes and compiles are waited for together, up to one deadline. Then the person and
+        // every session linked to them are forgotten in one write to the ledger, before anything of theirs is deleted,
+        // the learning layer's rows included: a deletion cut short leaves all of them forgotten or none, and a
+        // re-application finds each by itself, though the link was given to this call alone.
+        const waited = await Promise.all(forgottenSubjects.map((subject) => waitForSet(conversationScopeKey(agentId, subject))));
+        const tombstones = await writeTombstonesTogether(forgotten, agentId, forgottenSubjects);
+        const ofUser = await forgetSubject(
+          { kind: 'user', id: userId },
+          (result) => {
+            learned = result;
+          },
+          { tombstone: tombstones[0]!, waited: waited[0]! },
+        );
+        // A subject the store holds nothing more of no longer counts toward the retention requirement.
         const report: ForgetMemoryReport = {
           ...ofUser,
           stores: [...ofUser.stores],
           pages: { ...ofUser.pages, failed: [...ofUser.pages.failed] },
           parts: [...ofUser.parts],
         };
-        for (const sessionId of sessions) {
-          const ofSession = await forgetSubject({ kind: 'session', id: sessionId });
+        for (const [at, sessionId] of sessions.entries()) {
+          const ofSession = await forgetSubject({ kind: 'session', id: sessionId }, undefined, {
+            tombstone: tombstones[at + 1]!,
+            waited: waited[at + 1]!,
+          });
           report.stores.push(...ofSession.stores.map((entry) => ({ ...entry, store: `${entry.store} (linked session)` })));
           report.pages.deleted += ofSession.pages.deleted;
           report.pages.failed.push(...ofSession.pages.failed);
