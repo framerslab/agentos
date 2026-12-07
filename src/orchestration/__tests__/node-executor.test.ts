@@ -150,7 +150,7 @@ describe('NodeExecutor', () => {
 
     expect(result.success).toBe(true);
     expect((result.output as { passed: boolean }).passed).toBe(true);
-    expect(evaluate).toHaveBeenCalledWith(undefined, ['safe-content', 'no-pii']);
+    expect(evaluate).toHaveBeenCalledWith(undefined, ['safe-content', 'no-pii'], emptyState);
   });
 
   // -------------------------------------------------------------------------
