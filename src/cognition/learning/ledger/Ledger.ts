@@ -24,6 +24,7 @@
 import { encodeScopeIdPart } from '../../memory/retrieval/store/scopeIdForm.js';
 import { processIsFrozen } from '../config.js';
 import type { LearningStore, LearningStoreTx, StoredLedgerRow } from '../store/LearningStore.js';
+import { inContentTransaction } from '../store/LearningStore.js';
 import type {
   LearningKind,
   LedgerEntry,
@@ -423,7 +424,9 @@ export class Ledger {
     for (let attempt = 0; attempt < APPEND_ATTEMPTS; attempt += 1) {
       let outcome: Appended | { status: 'forgotten' } | R;
       try {
-        outcome = await this.store.transaction(async (tx): Promise<Appended | { status: 'forgotten' } | R> => {
+        // The library's own write of learning rows: on a database a memory store's write barrier guards, it holds the
+        // barrier shared, so a deletion in any process runs wholly before it or wholly after it.
+        outcome = await inContentTransaction(this.store, async (tx): Promise<Appended | { status: 'forgotten' } | R> => {
           const head = await tx.head(chainKey);
           if (head?.forgotten) return { status: 'forgotten' };
           if (!head && tomb !== undefined && (await tx.isForgotten(tomb))) return { status: 'forgotten' };
