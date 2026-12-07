@@ -29,7 +29,11 @@ export interface GatherIo {
    * the gather takes keys alone.
    */
   captureTurns?(onTurn: (turn: { transcript: string }) => void): { release(): void };
-  /** Listens for the caller starting to speak: an answer still being said is not ended by the first-input time. */
+  /**
+   * Listens for the caller starting to speak: an answer still being said is not ended by the first-input time. Read
+   * only with {@link onSpeechEnd}: a gather listens to the speech edges as a pair, since a start whose end never comes
+   * would hold the try until the call ends.
+   */
   onSpeechStart?(listener: () => void): () => void;
   /** Listens for the caller stopping speaking: the first-input time then runs again, for the answer's turn to come. */
   onSpeechEnd?(listener: () => void): () => void;
@@ -67,7 +71,8 @@ export interface GatherOptions {
   choices?: Readonly<Record<string, IvrChoice>>;
   /**
    * What may cut a prompt: `dtmf`, `speech`, `both` (default) or `none`; a conversation node's `hard-cut` and
-   * `soft-fade` read as `both`, and `disabled` as `none`. A key pressed while a prompt keys may not cut plays is dropped.
+   * `soft-fade` read as `both`, and `disabled` as `none`. A key pressed while a prompt keys may not cut plays is dropped,
+   * and so is a turn said while a prompt speech may not cut plays.
    */
   bargeIn?: 'dtmf' | 'speech' | 'both' | 'none' | 'hard-cut' | 'soft-fade' | 'disabled';
   /** The caller's language (BCP-47), for keys said as words; English when unset. */
@@ -181,8 +186,11 @@ export async function runGather(io: GatherIo, options: GatherOptions = {}): Prom
   try {
     releases.push(io.onKey((digit) => onKey?.(digit)));
     releases.push(io.onHangup(() => { ended = true; endNow(); }));
-    if (io.onSpeechStart) releases.push(io.onSpeechStart(() => onSpeech?.()));
-    if (io.onSpeechEnd) releases.push(io.onSpeechEnd(() => onSpeechEnd?.()));
+    // The speech edges are read as a pair: a start with no end to follow would hold the first-input time for good.
+    if (io.onSpeechStart && io.onSpeechEnd) {
+      releases.push(io.onSpeechStart(() => onSpeech?.()));
+      releases.push(io.onSpeechEnd(() => onSpeechEnd?.()));
+    }
     signal?.addEventListener('abort', endNow);
     releases.push(() => signal?.removeEventListener('abort', endNow));
     // Held across the tries: no answer, a key-only gather's speech included, reaches the agent.
@@ -265,6 +273,8 @@ export async function runGather(io: GatherIo, options: GatherOptions = {}): Prom
             if (!done && !playing && !keys?.started && !answering) armFirstInput();
           };
           onTurn = (transcript) => {
+            // A turn said over a prompt speech may not cut is dropped, as a key pressed over a prompt keys may not cut is.
+            if (playing && !speechCuts) return;
             if (!transcript.trim() || keys?.started || answering) return;
             answering = true;
             clearTimeout(timer);
@@ -324,7 +334,9 @@ export async function runGather(io: GatherIo, options: GatherOptions = {}): Prom
       // A prompt the try cut has stopped before the gather goes on or ends.
       await cutting;
       cutting = undefined;
-      if (outcome.kind === 'interrupted') return { exit: 'interrupted', input: 'none', tries };
+      // A call that ended, or a signal aborted, while the cut settled ends the gather so, whatever the try had taken.
+      if (ended) return { exit: 'hangup', input: 'none', tries };
+      if (outcome.kind === 'interrupted' || signal?.aborted) return { exit: 'interrupted', input: 'none', tries };
       if (outcome.kind === 'answer') return { ...outcome.result, tries };
       last = outcome.kind;
     }

@@ -191,7 +191,7 @@ describe('turn capture without a call profile', () => {
 });
 
 /** A call over fake parts, as `session-events.call-profile.test.ts` builds it, with the call's identity readable. */
-async function callSession() {
+async function callSession(overrides: Partial<CallPipelineProfile> = {}) {
   const initial: AudioIdentity = {
     scopeId: 'scope-a',
     callId: 'call-a',
@@ -261,6 +261,7 @@ async function callSession() {
     onInterrupted: vi.fn(),
     onFailure: vi.fn(),
     fenceInference: vi.fn(async () => {}),
+    ...overrides,
   };
   const runtime = new VoicePipelineOrchestrator({ stt: 'fake', tts: 'fake' });
   const session = await runtime.startSession(transport, agent, {
@@ -413,6 +414,55 @@ describe('turn capture under a call profile', () => {
     await f.runtime.stopSession();
   });
 
+  it('cuts a prompt the host interrupts while it is still being prepared, before it speaks', async () => {
+    const f = await callSession();
+    const prompt = f.runtime.say('Please hold.');
+    // The prompt is changing its generation as it is prepared: the cut waits the change out, then cuts the prompt.
+    expect(f.runtime.state).toBe('processing');
+    const cut = f.runtime.interrupt();
+    await vi.waitFor(() => expect(f.runtime.state).toBe('listening'));
+    await cut;
+    await expect(prompt).resolves.toBeUndefined();
+    expect(f.transport.waitForPlayback).not.toHaveBeenCalled();
+    expect(f.profile.onFailure).not.toHaveBeenCalled();
+    await f.runtime.stopSession();
+  });
+
+  it("keeps a floor-holding prompt's hold when an earlier cut prompt settles after it began", async () => {
+    const f = await callSession({ abortGraceMs: 10 });
+    f.runtime.on('error', vi.fn());
+    // The first prompt's agent_speaking send stalls, so that prompt settles only after the cut stopped waiting for it.
+    const send = f.transport.sendControl;
+    let stalled = false;
+    let releaseSend!: () => void;
+    (f.transport as any).sendControl = vi.fn((message: any) => {
+      if (!stalled && message?.type === 'agent_speaking') {
+        stalled = true;
+        return new Promise<void>((resolve) => { releaseSend = resolve; });
+      }
+      return send(message);
+    });
+    const first = f.runtime.say('Please hold.', { allowInterruptions: false });
+    await vi.waitFor(() => expect(stalled).toBe(true));
+    await f.runtime.interrupt();
+    expect(f.runtime.state).toBe('listening');
+
+    const second = f.runtime.say('Your call is important to us.', { allowInterruptions: false });
+    await vi.waitFor(() => expect(f.transport.waitForPlayback).toHaveBeenCalledOnce());
+    releaseSend();
+    await first;
+    // Speech that reaches the length that cuts a reply leaves the second prompt playing.
+    for (let i = 0; i < 6; i++) {
+      f.audio();
+      await vi.waitFor(() => expect(f.endpoint.pushAudio).toHaveBeenCalledTimes(i + 1));
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(f.runtime.state).toBe('speaking');
+    f.ack();
+    await expect(second).resolves.toBeUndefined();
+    await f.runtime.stopSession();
+  });
+
   it("cuts the agent's reply under way and refuses a second owner", async () => {
     const f = await callSession();
     f.turn('hello');
@@ -427,5 +477,32 @@ describe('turn capture under a call profile', () => {
     expect(f.profile.onFailure).not.toHaveBeenCalled();
     await f.runtime.stopSession();
     expect(() => capture(f.session, vi.fn())).toThrow(/not started/);
+  });
+
+  it('moves the recognition to a new turn once the call listens again, for a capture released while a prompt plays', async () => {
+    const f = await callSession();
+    const held = capture(f.session, vi.fn());
+    const prompt = f.runtime.pushToTTS('Please hold.');
+    await vi.waitFor(() => expect(f.transport.waitForPlayback).toHaveBeenCalledOnce());
+    expect(f.runtime.state).toBe('speaking');
+    // What the caller says over the prompt is in the prompt's recognition turn.
+    const during = f.identity();
+    held.release();
+    f.ack();
+    await prompt;
+    // Once the prompt has played, the recognition leaves the turn the capture held.
+    await vi.waitFor(() => expect(f.identity().turnId).not.toBe(during.turnId));
+    await vi.waitFor(() => expect(f.runtime.state).toBe('listening'));
+    f.turn('8', during);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(f.agent.sendText).not.toHaveBeenCalled();
+    expect(f.userItems).toEqual([]);
+
+    // The next turn is the agent's.
+    f.turn('what are your hours');
+    await vi.waitFor(() => expect(f.agent.sendText).toHaveBeenCalledOnce());
+    expect(f.agent.sendText).toHaveBeenCalledWith('what are your hours', expect.anything());
+    expect(f.profile.onFailure).not.toHaveBeenCalled();
+    await f.runtime.stopSession();
   });
 });

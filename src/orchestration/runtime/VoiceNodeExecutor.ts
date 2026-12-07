@@ -703,13 +703,14 @@ export class VoiceNodeExecutor {
       // Only armed when exitOn is 'keyword' and at least one keyword is provided.
       // A keyword matches on whole words, case-insensitively, through the IVR
       // matcher: "goodbye" matches "okay goodbye then", and "no" does not match
-      // "know". The first keyword of the list that the words hold wins.
+      // "know". The first keyword of the list that the words hold wins: each keyword has a matcher of its own, tried
+      // in the list's order, since an object keyed by keyword would put one that reads as a number ('2') first.
       if (config.exitOn === 'keyword' && config.exitKeywords?.length) {
-        const keywords = createIvrMatcher(Object.fromEntries(config.exitKeywords.map((kw) => [kw, { keywords: [kw] }])));
+        const keywords = config.exitKeywords.map((keyword) => ({ keyword, matcher: createIvrMatcher({ exit: { keywords: [keyword] } }) }));
         const onFinal = (said: string): void => {
           // Matched at once, so a close that follows the final in the same tick does not take its place.
-          const match = keywords.matchWords(said);
-          if (match) settleWith({ reason: `keyword:${match.choiceId}` });
+          const match = keywords.find(({ matcher }) => matcher.matchWords(said) !== null);
+          if (match) settleWith({ reason: `keyword:${match.keyword}` });
         };
         if (events === 'session') {
           subscribe(session, 'user_input_transcribed', (evt: Partial<VoiceSessionEventMap['user_input_transcribed']> | undefined) => {
@@ -749,9 +750,20 @@ export class VoiceNodeExecutor {
         // Reset as the user begins to speak and as a turn completes, to cover all
         // speech activity signals.
         if (events === 'session') {
+          // The session's state stands for the agent's until the agent reports one: a session paused as the node starts
+          // (`interrupting` after a mute, while the agent listens) emits no agent state as it listens again.
+          let agentReported = false;
           subscribe(session, 'agent_state_changed', (evt: Partial<VoiceSessionEventMap['agent_state_changed']> | undefined) => {
             if (!evt?.newState) return;
+            agentReported = true;
             agentListening = evt.newState === 'listening';
+            resetTimer();
+          });
+          subscribe(session, 'state_change', (state: unknown) => {
+            if (agentReported || typeof state !== 'string') return;
+            const listening = state === 'listening';
+            if (listening === agentListening) return;
+            agentListening = listening;
             resetTimer();
           });
           subscribe(session, 'user_state_changed', (evt: Partial<VoiceSessionEventMap['user_state_changed']> | undefined) => {

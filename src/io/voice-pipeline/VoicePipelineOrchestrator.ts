@@ -2782,10 +2782,14 @@ export class VoicePipelineOrchestrator extends EventEmitter {
    * Until `release()`, each turn the endpoint detector completes and each typed text goes to `onTurn` and never to the
    * agent or the conversation; `turn_complete` and transcripts are still emitted. A response the agent is preparing or
    * speaking is cut as the capture begins; a host prompt (`say()`) is not. `release()` gives the turns back and drops
-   * what was heard toward a turn not yet complete, so a final that comes late never reaches the agent.
+   * what was heard toward a turn not yet complete, so a final that comes late never reaches the agent. A final is told
+   * from new speech by its item, or by the speech start that new speech brings: a transcriber that reports neither
+   * gives no boundary, and its final for speech said during the capture that comes after the next audio frame is taken
+   * as new speech.
    *
-   * @param onTurn - Gets each captured turn. A throw is reported as a listener's is, by its type alone, and the session
-   *   goes on.
+   * @param onTurn - Gets each captured turn. A throw is reported as a listener's is: the `'error'` listeners and
+   *   `session_error` get the thrown value as it is, a console warning when nothing listens names its type alone, and
+   *   the session goes on.
    * @returns The capture.
    * @throws {Error} When the session is not started or has closed, or while another owner holds the turns.
    */
@@ -2974,10 +2978,19 @@ class CallPipelineRuntime extends EventEmitter implements VoicePipelineSession {
   private replying = false;
   /** What the call is preparing or speaking: the agent's reply to a turn, or a host prompt (`speak()`). */
   private speaking?: 'reply' | 'say';
-  /** Set while a prompt spoken with `allowInterruptions: false` is prepared and spoken: the user's speech does not cut it. */
-  private floorHeld = false;
+  /**
+   * The hold of the prompt spoken with `allowInterruptions: false` that is prepared and spoken now: the user's speech
+   * does not cut it. Each such prompt has a hold of its own, so a cut prompt that settles late clears no later one's.
+   */
+  private floorHold?: object;
   /** The owner of the user turns while a gather captures them (`captureTurns()`); the agent takes them otherwise. */
   private turnOwner?: TurnOwner;
+  /**
+   * Set by a capture released while the call prepared or spoke a reply or a prompt: the recognition of that turn holds
+   * speech heard during the capture, and moves to a new turn once the call listens again (`stateTo`). A move to a new
+   * turn (`advance`) clears it.
+   */
+  private fenceOwed = false;
   /** The first failure the call ended on, for its `close` event. */
   private failure?: Error;
   /**
@@ -3033,6 +3046,8 @@ class CallPipelineRuntime extends EventEmitter implements VoicePipelineSession {
     if (this.current !== state) return;
     if (state === 'listening') this.events.agentTo('listening');
     else if (state === 'processing') this.events.agentTo('thinking');
+    // A capture released while the call spoke: what was heard during it goes with the turn the call leaves.
+    if (this.current === 'listening' && this.fenceOwed) this.fenceTurn();
   }
 
   /**
@@ -3119,10 +3134,12 @@ class CallPipelineRuntime extends EventEmitter implements VoicePipelineSession {
    * endpoint detector completes and each typed text goes to `onTurn`, never to the agent or the conversation, and the
    * recognition then moves to a new turn; `turn_complete` and transcripts are still emitted. The agent's reply being
    * prepared or spoken is cut as the capture begins; a host prompt (`speak()`) is not. `release()` gives the turns back
-   * and moves the recognition to a new turn, so a final that comes late for speech heard during the capture is dropped.
+   * and moves the recognition to a new turn, at once while the call listens and once it listens again while it prepares
+   * or speaks a reply or a prompt, so a final that comes late for speech heard during the capture is dropped.
    *
-   * @param onTurn - Gets each captured turn. A throw is reported as a listener's is, by its type alone, and the call goes
-   *   on.
+   * @param onTurn - Gets each captured turn. A throw is reported as a listener's is: the `'error'` listeners and
+   *   `session_error` get the thrown value as it is, a console warning when nothing listens names its type alone, and
+   *   the call goes on.
    * @returns The capture.
    * @throws {Error} When the call is stopping or closed, or while another owner holds the turns.
    */
@@ -3147,7 +3164,11 @@ class CallPipelineRuntime extends EventEmitter implements VoicePipelineSession {
         released = true;
         if (this.turnOwner !== owner) return;
         this.turnOwner = undefined;
-        this.fenceTurn();
+        // While the call prepares or speaks, speech heard during the capture is in the turn of that reply or prompt,
+        // whose generation must not change under it: the move waits for the call to listen. While a generation change
+        // is under way, no input is taken, and the change has moved the recognition on already.
+        if (this.current === 'listening') this.fenceTurn();
+        else if (!this.changing && (this.current === 'processing' || this.current === 'speaking')) this.fenceOwed = true;
       },
     };
   }
@@ -3175,6 +3196,7 @@ class CallPipelineRuntime extends EventEmitter implements VoicePipelineSession {
   private advance(): VoiceGeneration {
     const generation = { ...this.identity.generation, inferenceGeneration: this.identity.generation.inferenceGeneration + 1 };
     this.identity = copyAudioIdentity({ ...this.identity, turnId: `turn-${++this.turnSequence}`, generation });
+    this.fenceOwed = false;
     this.speechMs = 0;
     this.vadSequence = 0;
     this.emit('generation', generation);
@@ -3283,7 +3305,7 @@ class CallPipelineRuntime extends EventEmitter implements VoicePipelineSession {
         if (event.speech ? this.speechMs >= this.profile.minSpeechMs : this.events.user === 'speaking') this.events.userTo(event.speech ? 'speaking' : 'listening');
         this.vadBusy = true;
         this.vadWork = this.profile.audioEndpointDetector.pushVadEvent(event).then(() => {
-          if (this.matches(event) && this.speechMs >= this.profile.minSpeechMs && ['processing', 'speaking'].includes(this.current) && !this.floorHeld) {
+          if (this.matches(event) && this.speechMs >= this.profile.minSpeechMs && ['processing', 'speaking'].includes(this.current) && !this.floorHold) {
             void this.interrupt('speech').catch(() => this.fail('provider_failure'));
           }
         }).catch(() => this.fail('provider_failure', 'endpoint')).finally(() => { this.vadBusy = false; });
@@ -3651,11 +3673,13 @@ class CallPipelineRuntime extends EventEmitter implements VoicePipelineSession {
 
   /**
    * Cuts the reply or the prompt the call is preparing or speaking, as the host's `interrupt()` does, and waits until
-   * the call listens again; nothing when it listens already.
+   * the call listens again; nothing when it listens already. A reply or a prompt still changing its generation as it
+   * is prepared is cut once the change completes, before it speaks.
    */
-  interruptOutput(): Promise<void> {
-    if (this.current !== 'processing' && this.current !== 'speaking') return Promise.resolve();
-    return this.interrupt('other');
+  async interruptOutput(): Promise<void> {
+    while (this.changing && !this.stopping && this.current !== 'closed') await this.whenChanged();
+    if (this.current !== 'processing' && this.current !== 'speaking') return;
+    await this.interrupt('other');
   }
 
   /**
@@ -3668,11 +3692,12 @@ class CallPipelineRuntime extends EventEmitter implements VoicePipelineSession {
     if (this.stopping || this.current !== 'listening' || this.detached || this.changing) throw new Error('session not ready');
     this.speaking = 'say';
     if (options?.allowInterruptions === false) {
-      this.floorHeld = true;
+      const hold = {};
+      this.floorHold = hold;
       try {
         await this.speakPrompt(text);
       } finally {
-        this.floorHeld = false;
+        if (this.floorHold === hold) this.floorHold = undefined;
       }
       return;
     }

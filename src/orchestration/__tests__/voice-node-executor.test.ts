@@ -452,6 +452,16 @@ describe('VoiceNodeExecutor exit keywords and silence', () => {
     expect((await run).routeTarget).toBe('declined');
   });
 
+  it('takes the first exit keyword of the list the words hold, a keyword that reads as a number included', async () => {
+    const executor = new VoiceNodeExecutor(vi.fn());
+    const node = createVoiceNode({ exitOn: 'keyword', exitKeywords: ['2', '1'] }, { 'keyword:2': 'two', 'keyword:1': 'one' });
+    const { session, transport } = startedSession();
+    const state = { scratch: { voiceSession: session, voiceTransport: transport } } as any;
+    const run = executor.execute(node, state);
+    session.emit('user_input_transcribed', { transcript: '1 then 2', isFinal: true, createdAt: 1 });
+    expect((await run).routeTarget).toBe('two');
+  });
+
   it("speaks a speak-only line and a gather's prompt through the session's own say()", async () => {
     const executor = new VoiceNodeExecutor(vi.fn());
     const { session, transport } = startedSession();
@@ -528,6 +538,33 @@ describe('VoiceNodeExecutor exit keywords and silence', () => {
       await vi.advanceTimersByTimeAsync(5_000);
       expect(settled).toBe(false);
       session.emit('agent_state_changed', { oldState: 'speaking', newState: 'listening', createdAt: 3 });
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect((await run).routeTarget).toBe('quiet');
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('counts the silence once a session paused as the node starts listens again, though the agent reports no state', async () => {
+    vi.useFakeTimers();
+    try {
+      const executor = new VoiceNodeExecutor(vi.fn());
+      const node = createVoiceNode({ exitOn: 'silence-timeout', silenceTimeoutMs: 1_000 }, { 'silence-timeout': 'quiet' });
+      const { session, transport } = startedSession();
+      // A mute paused the session while the agent listens: its state is interrupting, and the agent's stays listening.
+      session.state = 'interrupting';
+      const state = { scratch: { voiceSession: session, voiceTransport: transport } } as any;
+
+      let settled = false;
+      const run = executor.execute(node, state).then((result) => {
+        settled = true;
+        return result;
+      });
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(settled).toBe(false);
+      session.state = 'listening';
+      session.emit('state_change', 'listening');
       await vi.advanceTimersByTimeAsync(1_000);
       expect((await run).routeTarget).toBe('quiet');
       expect(vi.getTimerCount()).toBe(0);
