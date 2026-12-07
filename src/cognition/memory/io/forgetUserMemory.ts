@@ -596,10 +596,12 @@ export async function forgetUserMemory(options: ForgetUserMemoryOptions): Promis
     }
 
     // A delete only marks a vector in the index: the index is written again from the traces that are left.
-    // With no step of the index queued, the rewrite runs first, in this transaction, and is waited for.
-    if (ledger.heldBarrier() === undefined || memory.vectorIndexIdle()) {
+    // In a holder, with no step of the index queued, the rewrite is queued first in the same step as that check, runs
+    // in this transaction, and is waited for.
+    const rewrite = ledger.heldBarrier() === undefined ? memory.rebuildVectorIndex() : memory.rebuildVectorIndexIfIdle();
+    if (rewrite !== undefined) {
       try {
-        await memory.rebuildVectorIndex();
+        await rewrite;
         stores.push({ store: 'vector index', reached: true, deleted: traces });
       } catch (error) {
         stores.push({ store: 'vector index', reached: false, reason: messageOf(error) });

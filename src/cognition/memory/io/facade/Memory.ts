@@ -566,6 +566,9 @@ export class Memory {
   /** How many steps of the vector index's work are asked for and not yet settled. */
   private _vectorStepsQueued = 0;
 
+  /** True once the facade's opening work has settled: its vector index, if any, is in place. */
+  private _initialized = false;
+
   /**
    * What deletes for good left to do in the store's files ({@link finishErasure}): the vector index is owed a rewrite
    * from a delete until a rewrite succeeds, and from an open whose check of the index failed; the write-ahead log is
@@ -718,6 +721,12 @@ export class Memory {
         memoryLog.warn('memory.erasure_unfinished', errorFields(error));
       }
     });
+    void this._initPromise.then(
+      () => {
+        this._initialized = true;
+      },
+      () => undefined,
+    );
   }
 
   // -------------------------------------------------------------------
@@ -2086,6 +2095,31 @@ export class Memory {
    */
   vectorIndexIdle(): boolean {
     return this._vectorStepsQueued === 0;
+  }
+
+  /**
+   * {@link rebuildVectorIndex}, asked for only when the vector index has no step queued, and queued in the same
+   * synchronous step as that check: no step asked for after it, a rebuild still waiting for the facade's opening among
+   * them, runs before it. Work that holds a PostgreSQL store's write barrier on a connection waits for it, so it never
+   * waits behind a step that waits for a connection of the pool.
+   *
+   * @returns The rebuild, or undefined when a step is queued or the facade's opening work has not settled: nothing is
+   *   asked for then.
+   * @internal
+   */
+  rebuildVectorIndexIfIdle(): Promise<{ vectors: number }> | undefined {
+    if (!this._initialized || !this.vectorIndexIdle()) return undefined;
+    const sidecar = this._hnswSidecar;
+    if (!sidecar) {
+      return this._clearSnapshotsNotRewritten(false).then(() => ({ vectors: 0 }));
+    }
+    return this._onVectorIndex(async () => {
+      const written = await sidecar.rewrite(() => this._ownEmbeddedTraces());
+      this._vectorRepairOwed = false;
+      await this._clearSnapshotsNotRewritten(true);
+      this._erasureOwed.vectorIndex = false;
+      return written;
+    });
   }
 
   /**
