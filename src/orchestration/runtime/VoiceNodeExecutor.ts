@@ -409,6 +409,9 @@ export class VoiceNodeExecutor {
           const aborted = new Promise<void>((resolve) => {
             onAbort = resolve;
             parentSignal.addEventListener('abort', onAbort, { once: true });
+            // An abort the line's start fired (a listener of the session's state stopping the flow) came before the
+            // listener: it is read here, since the signal fires no second event.
+            if (parentSignal.aborted) resolve();
           });
           try {
             await Promise.race([speaking, aborted]);
