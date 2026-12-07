@@ -1177,7 +1177,14 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
           ? RUN_AS_IS
           : prepare
             ? async (text, run) => ((await suppressed(subject)) ? run() : prepare(text, run))
-            : (text, run) => memory.withPreparedEmbeddings([text], run, subject);
+            : (text, run) =>
+                memory.withPreparedRemember(
+                  text,
+                  // The words of the provider's write, as its remember reads its key for them.
+                  { type: 'episodic', scope: 'conversation', scopeId, metadata: subject.kind === 'user' ? { turnUserId: subject.id } : {} },
+                  run,
+                  subject,
+                );
       const outcome = await prepareFiling(filed, () =>
         guardedWrite(
           forgotten,
@@ -2617,6 +2624,17 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
                 continue;
               }
               const speaker = legacyGmiSpeaker(row.tags);
+              /** The refusals of the move, read before any text goes to a model and again inside the guarded write. */
+              const refusal = (): number => {
+                if (closing || storeClosed) throw new Error('souledAgent: the memory store is closing');
+                if (sharedUser !== undefined && userId !== sharedUser) throw new Error('souledAgent: sharedMemory has another user');
+                if (!Number.isSafeInteger(createdAt)) throw new TypeError('souledAgent: a legacy trace has an invalid date');
+                const count = subjects.has(scopeId) ? subjects.size : subjects.size + 1;
+                if (retention === undefined && count > 1) throw new Error(RETENTION_REQUIRED);
+                assertSubjectAllowed(count);
+                return count;
+              };
+              refusal();
               // The text's vector is worked out before the guarded write takes the store's write barrier.
               const filed = await memory.withPreparedEmbeddings(
                 [text],
@@ -2625,12 +2643,7 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
                   forgotten,
                   subject,
                   () => {
-                    if (closing || storeClosed) throw new Error('souledAgent: the memory store is closing');
-                    if (sharedUser !== undefined && userId !== sharedUser) throw new Error('souledAgent: sharedMemory has another user');
-                    if (!Number.isSafeInteger(createdAt)) throw new TypeError('souledAgent: a legacy trace has an invalid date');
-                    const count = subjects.has(scopeId) ? subjects.size : subjects.size + 1;
-                    if (retention === undefined && count > 1) throw new Error(RETENTION_REQUIRED);
-                    assertSubjectAllowed(count);
+                    const count = refusal();
                     subjects.add(scopeId);
                     noteUnkeyed(count);
                     return memory.remember(text, {

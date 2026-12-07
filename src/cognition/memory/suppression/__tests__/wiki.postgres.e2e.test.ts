@@ -39,6 +39,7 @@ import { attachMemoryWiki } from '../../io/attachMemoryWiki.js';
 import { routedAdapter } from '../../retrieval/store/barrierSpan.js';
 import type { WikiPage } from '../../../substrate/memory/wiki/types.js';
 import { forgetUserMemory, reapplyTombstones } from '../../io/forgetUserMemory.js';
+import { correctSubjectMemory } from '../../io/userMemoryExport.js';
 import { conversationScopeKey } from '../../retrieval/store/conversationScopeKey.js';
 import { ForgottenLedger, type SuppressionSubject } from '../ForgottenLedger.js';
 import { openForgottenCopy } from '../forgottenCopy.js';
@@ -1230,6 +1231,84 @@ describe.skipIf(!RUNS)('per-user wiki memory on PostgreSQL', () => {
     );
     // The correction within its retention period is filed again with its vector; the expired one goes to no model.
     expect(embedded).toEqual(['FRESH-FIX']);
+  });
+
+  it(gateTitle('B6', 'a page write still working out its vectors overwrites neither a later write of the page nor a delete of it', 'postgres'), async () => {
+    const adapter = await postgres(newSchema(), 1);
+    let asked: () => void = () => undefined;
+    let go: () => void = () => undefined;
+    const memory = await Memory.createWithAdapter(adapter, {
+      brainId: AGENT,
+      graph: false,
+      selfImprove: false,
+      forgotten: { copy: await sqliteCopy(), key: { current: 'k1' } },
+      leaveAdapterOpen: true,
+      embeddings: { provider: 'fixture', dimensions: 2 },
+      embed: async (text: string) => {
+        if (text.startsWith('SLOW')) {
+          asked();
+          await new Promise<void>((resolve) => {
+            go = resolve;
+          });
+        }
+        return [1, 0];
+      },
+    });
+    memories.push(memory);
+    memory.guardSubjectWrites(<T>(subject: SuppressionSubject, run: () => Promise<T>, takeBack: (result: T) => Promise<void>) =>
+      guardedWrite(memory.forgotten!, subject, run, takeBack),
+    );
+    const key = conversationScopeKey(AGENT, BOB);
+    const pageOf = (pageId: string, body: string, chunk: string, keep = false) => ({
+      pageId,
+      content: body,
+      contentHash: `h-${body}`,
+      chunks: [{ type: 'semantic' as const, text: chunk }],
+      ...(keep ? { keepChunksIfUnchanged: true } : {}),
+    });
+    /** Starts a write whose chunk the embedding model holds until `go()`, and waits for the model to be asked. */
+    const slowWrite = async (pageId: string): Promise<{ writing: Promise<unknown> }> => {
+      const inside = new Promise<void>((resolve) => {
+        asked = resolve;
+      });
+      const writing = memory.writePageRow(key, pageOf(pageId, `BODY-B-${pageId}`, `SLOW-${pageId}`));
+      await within(inside, 'the embedding model to be asked');
+      return { writing };
+    };
+
+    // A restore of the stored body, called while an earlier write of a new body works out its vectors, is kept.
+    await within(memory.writePageRow(key, pageOf('p1', 'BODY-A', 'A-CHUNK')), 'the first write');
+    const earlier = await slowWrite('p1');
+    await within(memory.writePageRow(key, pageOf('p1', 'BODY-A', 'A-CHUNK', true)), 'the restore');
+    go();
+    await within(earlier.writing, 'the earlier write');
+    expect((await memory.readPageRow(key, 'p1'))?.content).toBe('BODY-A');
+
+    // A delete called while an earlier write works out its vectors is not undone by it.
+    await within(memory.writePageRow(key, pageOf('p2', 'BODY-A2', 'A2-CHUNK')), 'the write of the second page');
+    const beforeDelete = await slowWrite('p2');
+    await within(memory.deletePageRows(key, 'p2'), 'the delete');
+    go();
+    await within(beforeDelete.writing, 'the write called before the delete');
+    expect(await memory.readPageRow(key, 'p2')).toBeNull();
+
+    // A write called after the delete is made.
+    await within(memory.writePageRow(key, pageOf('p2', 'BODY-C', 'C-CHUNK')), 'the write after the delete');
+    expect((await memory.readPageRow(key, 'p2'))?.content).toBe('BODY-C');
+  });
+
+  it(gateTitle('B6', 'a correction to words the key holds already asks the embedding model for nothing', 'postgres'), async () => {
+    const { memory, embedded } = await embeddingStore(false);
+    const key = conversationScopeKey(AGENT, BOB);
+    const kept = await memory.remember('SAME-WORDS', { type: 'episodic', scope: 'conversation', scopeId: key, metadata: { subject: BOB, turnUserId: BOB.id } });
+    const wrong = await memory.remember('WRONG-WORDS', { type: 'episodic', scope: 'conversation', scopeId: key, metadata: { subject: BOB, turnUserId: BOB.id } });
+    embedded.length = 0;
+    await within(
+      correctSubjectMemory({ memory, wiki: NO_PAGES, agentId: AGENT, subject: BOB, correction: { traceIds: [wrong.id], text: 'SAME-WORDS' } }),
+      'the correction',
+    );
+    expect(embedded).toEqual([]);
+    expect(await memory.storedTracesAmong([kept.id])).toHaveLength(1);
   });
 
   it(gateTitle('B6', 'a guarded write of words the key holds already asks the embedding model for nothing', 'postgres'), async () => {

@@ -596,6 +596,13 @@ export class Memory {
    */
   private readonly _preparedVectors = new Map<string, { blob: Uint8Array | null; holds: number }>();
 
+  /**
+   * The order of the page writes of one page on a store that works their vectors out before its guard, by scope and
+   * page id ({@link _pageWriteTicket}): each call takes the next ticket, and a write whose ticket is at or below
+   * `cutoff` writes nothing, since a write called after it, or a delete of the page, has taken effect.
+   */
+  private readonly _pageWriteOrder = new Map<string, { issued: number; cutoff: number; pending: number }>();
+
   /** The forgotten-user ledger the store was opened with, if any (config.forgotten). */
   private readonly _forgotten: ForgottenLedger | undefined;
 
@@ -997,10 +1004,26 @@ export class Memory {
     // A guarded write's vector is worked out before its guard takes the store's write barrier, unless the key holds the
     // words already: such a write stores nothing new, and calls no embedder.
     const owner = this._preparingOwnerOf(options?.scope, key);
-    if (owner === undefined || this._preparedVectors.has(content)) return write();
+    if (owner === undefined) return write();
+    return this.withPreparedRemember(content, options, write, owner);
+  }
+
+  /**
+   * {@link withPreparedEmbeddings} for one {@link remember} of `content` with `options` that `work` makes, unless the
+   * store holds those words under that key already: such a remember stores nothing new, and no model is called for it.
+   *
+   * @internal
+   */
+  async withPreparedRemember<T>(
+    content: string,
+    options: RememberOptions | undefined,
+    work: () => Promise<T>,
+    subject?: SuppressionSubject,
+  ): Promise<T> {
+    if (!this._embed || this._preparedVectors.has(content)) return work();
     await this._initPromise;
-    if (await this._holdsWordsAlready(content, options)) return write();
-    return this.withPreparedEmbeddings([content], write, owner);
+    if (await this._holdsWordsAlready(content, options)) return work();
+    return this.withPreparedEmbeddings([content], work, subject);
   }
 
   /**
@@ -2598,6 +2621,10 @@ export class Memory {
      * write then stored again, is taken back.
      */
     const made = { inserted: false };
+    const owner = this._preparingOwnerOf(CONVERSATION_SCOPE, scopeId);
+    // On a store that works vectors out first, a write can reach the page's turn after a write of the page called later:
+    // the writes keep the order they were called in, and one overtaken writes nothing.
+    const order = owner === undefined ? undefined : this._pageWriteTicket(scopeId, page.pageId);
     // The page's turn first and the store's subject guard second, as a page delete takes them: a write that holds a
     // PostgreSQL store's write barrier never waits for a page delete that needs the connection the write holds.
     const write = (): Promise<{ chunkIds: string[] }> =>
@@ -2605,21 +2632,71 @@ export class Memory {
         this._asSubjectWrite(
           CONVERSATION_SCOPE,
           scopeId,
-          () => this._writePageRow(scopeId, page, made),
+          async () => {
+            if (order?.overtaken()) {
+              const current = await this._readPageRecord(scopeId, page.pageId);
+              return { chunkIds: current ? pageRowOf(current).chunkIds : [] };
+            }
+            const written = await this._writePageRow(scopeId, page, made);
+            order?.written();
+            return written;
+          },
           async () => {
             if (made.inserted) await this._deletePageRows(scopeId, page.pageId);
           },
         ),
       );
-    // The chunks' vectors are worked out before the page's turn and the guard, unless the stored row already holds this
-    // text and keeps its chunks: such a write files no chunk.
-    const owner = this._preparingOwnerOf(CONVERSATION_SCOPE, scopeId);
-    if (!page.chunks || page.chunks.length === 0 || owner === undefined) return write();
-    if (page.keepChunksIfUnchanged === true) {
-      const stored = await this._readPageRecord(scopeId, page.pageId).catch(() => null);
-      if (stored !== null && stored.content_hash === page.contentHash) return write();
+    try {
+      // The chunks' vectors are worked out before the page's turn and the guard, unless the stored row already holds
+      // this text and keeps its chunks: such a write files no chunk.
+      if (!page.chunks || page.chunks.length === 0 || owner === undefined) return await write();
+      if (page.keepChunksIfUnchanged === true) {
+        const stored = await this._readPageRecord(scopeId, page.pageId).catch(() => null);
+        if (stored !== null && stored.content_hash === page.contentHash) return await write();
+      }
+      return await this.withPreparedEmbeddings(page.chunks.map((chunk) => chunk.text), write, owner);
+    } finally {
+      order?.done();
     }
-    return this.withPreparedEmbeddings(page.chunks.map((chunk) => chunk.text), write, owner);
+  }
+
+  /**
+   * Takes the next place in the order of the page writes of one page ({@link _pageWriteOrder}). `overtaken()`, read in
+   * the page's turn, tells whether a write called later, or a delete of the page, has taken effect since; `written()`
+   * records this write's effect, which overtakes every write called before it; `done()` gives the place up.
+   */
+  private _pageWriteTicket(scopeId: string, pageId: string): { overtaken(): boolean; written(): void; done(): void } {
+    const key = `${scopeId}\u0000${pageId}`;
+    const entry = this._pageWriteOrder.get(key) ?? { issued: 0, cutoff: 0, pending: 0 };
+    this._pageWriteOrder.set(key, entry);
+    const ticket = (entry.issued += 1);
+    entry.pending += 1;
+    let given = false;
+    return {
+      overtaken: () => ticket <= entry.cutoff,
+      written: () => {
+        entry.cutoff = Math.max(entry.cutoff, ticket - 1);
+      },
+      done: () => {
+        if (given) return;
+        given = true;
+        if ((entry.pending -= 1) <= 0 && this._pageWriteOrder.get(key) === entry) this._pageWriteOrder.delete(key);
+      },
+    };
+  }
+
+  /**
+   * The writes of a page, or of every page of a scope, called so far: each pending page's order with the last ticket it
+   * gave. A delete of those pages called now overtakes them once it runs ({@link deletePageRows}), and no write called
+   * after it.
+   */
+  private _pageWritesCalled(scopeId: string, pageId?: string): Array<{ entry: { cutoff: number }; issued: number }> {
+    const called: Array<{ entry: { cutoff: number }; issued: number }> = [];
+    for (const [key, entry] of this._pageWriteOrder) {
+      const of = pageId === undefined ? key.startsWith(`${scopeId}\u0000`) : key === `${scopeId}\u0000${pageId}`;
+      if (of) called.push({ entry, issued: entry.issued });
+    }
+    return called;
   }
 
   /** Records that the attached wiki supplies this agent's operator pages. @internal */
@@ -2964,9 +3041,15 @@ export class Memory {
     assertPageOwnerKey(scopeId);
     if (pageId !== undefined) assertWikiPageId(pageId);
     await this._initPromise;
+    // A write of these pages called before this delete, and still working its vectors out, writes nothing once the
+    // delete has run: it does not bring a deleted page back.
+    const called = this._pageWritesCalled(scopeId, pageId);
     // After a compile of the scope that is running: the page it writes is one of the pages deleted.
     return this._oneScopeChangeAtATime(scopeId, () =>
-      this._onePageWriteAtATime(scopeId, () => this._deletePageRows(scopeId, pageId)),
+      this._onePageWriteAtATime(scopeId, async () => {
+        for (const { entry, issued } of called) entry.cutoff = Math.max(entry.cutoff, issued);
+        return this._deletePageRows(scopeId, pageId);
+      }),
     );
   }
 

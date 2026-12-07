@@ -393,7 +393,8 @@ export interface ICognitiveMemoryManager {
    * {@link encode} of that text made while `run` runs takes them as they are and calls no model for them. A souled
    * agent's mind encodes inside a guarded write, which on a PostgreSQL store holds the store's write barrier and a
    * connection: it works these out here, before the write starts. A model call that fails here is made again by the
-   * encode, as it would be without this. Optional, so a host's own implementation keeps compiling.
+   * encode, inside the write: the store keeps no trace without a vector. Optional, so a host's own implementation keeps
+   * compiling.
    */
   withPreparedEncoding?<T>(text: string, run: () => Promise<T>): Promise<T>;
 
@@ -843,7 +844,7 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
   /**
    * Runs `run` with the content features and the vector of `text` worked out first: an {@link encode} of that text
    * made meanwhile takes them as they are. A detector or an embedding model that fails here leaves the encode to call
-   * it again. Before {@link initialize} has run, `run` runs as it is.
+   * it again, inside the caller's write when `run` makes one. Before {@link initialize} has run, `run` runs as it is.
    */
   async withPreparedEncoding<T>(text: string, run: () => Promise<T>): Promise<T> {
     if (!this.initialized || this.lifecycleState !== 'initialized') return run();

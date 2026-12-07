@@ -704,30 +704,34 @@ export async function correctSubjectMemory(
     /** The correction's text, for the tombstones' second copy. */
     let kept: KeptCorrection | undefined;
     if (replacement !== undefined) {
-      // The correction's vector is worked out before the guarded write takes the store's write barrier.
-      const filed = await memory.withPreparedEmbeddings([replacement], () =>
-        guardedWrite(
-          {
-            isForgotten: (who) => (memory.forgotten ? memory.isForgotten(who) : Promise.resolve(false)),
-            ...(memory.forgotten ? { ledger: memory.forgotten } : {}),
-          },
-          subject,
-          () =>
-            memory.remember(replacement, {
-              type: 'episodic',
-              scope: CONVERSATION_SCOPE,
-              scopeId: key,
-              tags: ['correction'],
-              metadata: {
-                subject: { kind: subject.kind, id: subject.id },
-                corrects: ids,
-                ...(subject.kind === 'user' ? { turnUserId: subject.id } : {}),
-              },
-            }),
-          async (trace) => {
-            await memory.deleteTraces([trace.id]);
-          },
-        ),
+      const correction = {
+        type: 'episodic' as const,
+        scope: CONVERSATION_SCOPE,
+        scopeId: key,
+        tags: ['correction'],
+        metadata: {
+          subject: { kind: subject.kind, id: subject.id },
+          corrects: ids,
+          ...(subject.kind === 'user' ? { turnUserId: subject.id } : {}),
+        },
+      };
+      // The correction's vector is worked out before the guarded write takes the store's write barrier, unless the key
+      // holds its words already.
+      const filed = await memory.withPreparedRemember(
+        replacement,
+        correction,
+        () =>
+          guardedWrite(
+            {
+              isForgotten: (who) => (memory.forgotten ? memory.isForgotten(who) : Promise.resolve(false)),
+              ...(memory.forgotten ? { ledger: memory.forgotten } : {}),
+            },
+            subject,
+            () => memory.remember(replacement, correction),
+            async (trace) => {
+              await memory.deleteTraces([trace.id]);
+            },
+          ),
         subject,
       );
       if (filed.status === 'refused') {
