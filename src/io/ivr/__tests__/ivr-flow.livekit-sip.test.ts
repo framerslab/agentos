@@ -6,11 +6,13 @@
  * pressed while the prompt is still queued on the track cuts it and routes `choice:support`; "I need help." after the
  * prompt routes the same way and never reaches the agent; three wrong keys exit `max-tries` after two invalid prompts;
  * silence exits `max-tries` after two no-input prompts; and a hangup mid-gather exits `hangup`, leaving no key listener.
+ * A gather node with a `timeout` is aborted at it, and the flow hands the graph the input it is given, `null` included.
  */
 import { EventEmitter } from 'node:events';
 import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { AgentGraph } from '../../../orchestration/builders/AgentGraph.js';
+import { routerNode } from '../../../orchestration/builders/nodes.js';
 import { voiceNode } from '../../../orchestration/builders/VoiceNodeBuilder.js';
 import { END, START } from '../../../orchestration/ir/types.js';
 import type { GraphEvent } from '../../../orchestration/events/GraphEvent.js';
@@ -225,4 +227,54 @@ describe('an IVR flow over a LiveKit SIP caller', () => {
       await call.orchestrator.stopSession();
     }
   }, 15_000);
+
+  it('aborts a gather node at its timeout: the flow exits error with node_timeout, and the gather gives the turns back', async () => {
+    const call = await sipCall();
+    const welcome = voiceNode('welcome', { mode: 'gather' })
+      .gather({ prompt: PROMPT, choices: { sales: { digits: '1', keywords: ['sales'] } }, numDigits: 1, firstInputTimeoutMs: 10_000, maxTries: 1 })
+      .build();
+    const graph = new AgentGraph({ input: z.object({}), scratch: z.object({}), artifacts: z.object({}) })
+      .addNode('welcome', { ...welcome, timeout: 300 })
+      .addEdge(START, 'welcome')
+      .addEdge('welcome', END)
+      .compile()
+      .toIR();
+    try {
+      const started = Date.now();
+      const result = await runIvrFlow(call.session, graph, { orchestrator: call.orchestrator, onEvent: (event) => call.events.push(event) });
+      expect(Date.now() - started).toBeLessThan(5_000);
+      expect(result).toEqual({ exit: 'error', path: ['welcome'] });
+      expect(call.events).toContainEqual({ type: 'node_timeout', nodeId: 'welcome', timeoutMs: 300 });
+      // The gather released the session's turns as it stopped: another owner can take them.
+      call.session.captureTurns!(vi.fn()).release();
+      expect(call.sendText).not.toHaveBeenCalled();
+    } finally {
+      await call.orchestrator.stopSession();
+    }
+  }, 15_000);
+
+  it('hands the graph a null input as it is given, and {} when none is given', async () => {
+    const call = await sipCall();
+    const seen: unknown[] = [];
+    const graph = () =>
+      new AgentGraph({ input: z.null(), scratch: z.object({}), artifacts: z.object({}) })
+        .addNode(
+          'check',
+          routerNode((state: { input: unknown }) => {
+            seen.push(state.input);
+            return END;
+          })
+        )
+        .addEdge(START, 'check')
+        .addEdge('check', END)
+        .compile()
+        .toIR();
+    try {
+      await runIvrFlow(call.session, graph(), { orchestrator: call.orchestrator, input: null });
+      await runIvrFlow(call.session, graph(), { orchestrator: call.orchestrator });
+      expect(seen).toEqual([null, {}]);
+    } finally {
+      await call.orchestrator.stopSession();
+    }
+  });
 });

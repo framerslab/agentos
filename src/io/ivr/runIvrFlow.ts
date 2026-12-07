@@ -8,16 +8,17 @@
 import type { ILogger } from '../../core/logging/ILogger.js';
 import type { GraphEvent } from '../../orchestration/events/GraphEvent.js';
 import type { CompiledExecutionGraph, GraphNode, GraphState } from '../../orchestration/ir/types.js';
-import type { NodeExecutorDeps } from '../../orchestration/runtime/NodeExecutor.js';
+import type { NodeExecutionResult, NodeExecutorDeps } from '../../orchestration/runtime/NodeExecutor.js';
 import type { VoicePipelineSession } from '../voice-pipeline/types.js';
 import type { IIntentClassifier } from './types.js';
 
 /** Options for {@link runIvrFlow}. */
 export interface RunIvrFlowOptions {
   /**
-   * The `VoicePipelineOrchestrator` that runs the session. Prompts are spoken and cut through it (`say()`,
-   * `interrupt()`), which under a call profile speaks through the call. Without it, prompts go through the session's
-   * own `say()` and `interrupt()`, as on the session `createVoiceSession()` returns.
+   * The `VoicePipelineOrchestrator` that runs the session. Prompts go through the session's own `say()` and
+   * `interrupt()` when it has them, as the session `createVoiceSession()` returns does; a session without them, as one
+   * `startSession()` returns, has its prompts spoken and cut through the orchestrator (`say()`, `interrupt()`), which
+   * under a call profile speaks through the call.
    */
   orchestrator?: unknown;
   /**
@@ -36,7 +37,7 @@ export interface RunIvrFlowOptions {
   logger?: Pick<ILogger, 'warn'>;
   /** Ends the voice node that runs as `interrupted`. */
   signal?: AbortSignal;
-  /** The graph's input (default `{}`). */
+  /** The graph's input (`{}` when left out; a `null` given is kept). */
   input?: unknown;
   /** Executors for the graph's other nodes, as `AgentGraph.compile({ deps })` takes them. */
   deps?: NodeExecutorDeps;
@@ -61,7 +62,9 @@ export interface IvrFlowResult {
  * `VoiceTransportAdapter` (`voiceAdapter`), and the options' call manager, classifier, logger and signal, so a gather
  * node plays its prompts, takes keys from the transport (or the call manager) and captures spoken answers. Those
  * references are given to each voice node and never written to the graph's own scratch or its checkpoints. A gather's
- * result reaches the next node as `scratch.gather`. Other nodes run on the default node executor with `deps`.
+ * result reaches the next node as `scratch.gather`. A voice node with a `timeout` is aborted at that time, as
+ * `options.signal` aborts it, and then fails with the node executor's timeout error, which the graph retries or
+ * reports as `node_timeout`. Other nodes run on the default node executor with `deps`.
  *
  * The session is the host's: the flow neither starts nor stops it.
  *
@@ -112,20 +115,45 @@ export async function runIvrFlow(session: VoicePipelineSession, graph: CompiledE
   if (options.signal) call.abortSignal = options.signal;
 
   const voice = new VoiceNodeExecutor(sink);
+  /**
+   * Runs a voice node on the call. A node with a `timeout` gets a signal of its own, aborted at that time or with
+   * `options.signal`: the node stops, its gather's listeners, timers and turn capture released and its prompt cut,
+   * before the timeout is reported, so the next node finds the session free.
+   */
+  const runVoice = async (node: GraphNode, state: Partial<GraphState>): Promise<NodeExecutionResult> => {
+    const scratch = { ...(state.scratch ?? {}), ...call };
+    if (!node.timeout) return voice.execute(node, { ...state, scratch } as Partial<GraphState>);
+    const limit = new AbortController();
+    const parent = options.signal;
+    const onParentAbort = (): void => limit.abort(parent?.reason);
+    if (parent?.aborted) limit.abort(parent.reason);
+    else parent?.addEventListener('abort', onParentAbort, { once: true });
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      limit.abort(new Error(`Node ${node.id} timeout`));
+    }, node.timeout);
+    try {
+      const result = await voice.execute(node, { ...state, scratch: { ...scratch, abortSignal: limit.signal } } as Partial<GraphState>);
+      // The same failure as the node executor's own timeout, which the graph runtime reads as a timeout.
+      return timedOut ? { success: false, error: `Node ${node.id} timeout after ${node.timeout}ms` } : result;
+    } finally {
+      clearTimeout(timer);
+      parent?.removeEventListener('abort', onParentAbort);
+    }
+  };
   const others = createDefaultNodeExecutor({}, options.deps ?? {});
   const runtime = new GraphRuntime({
     checkpointStore: new InMemoryCheckpointStore(),
     nodeExecutor: {
       execute: (node: GraphNode, state: Partial<GraphState>) =>
-        node.executorConfig.type === 'voice'
-          ? voice.execute(node, { ...state, scratch: { ...(state.scratch ?? {}), ...call } } as Partial<GraphState>)
-          : others.execute(node, state),
+        node.executorConfig.type === 'voice' ? runVoice(node, state) : others.execute(node, state),
     },
   });
 
   const path: string[] = [];
   let exit = 'completed';
-  for await (const event of runtime.stream(graph, options.input ?? {})) {
+  for await (const event of runtime.stream(graph, options.input === undefined ? {} : options.input)) {
     sink(event);
     if (event.type === 'node_start') path.push(event.nodeId);
     else if (event.type === 'node_end') {

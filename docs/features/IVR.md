@@ -123,8 +123,9 @@ const graph = new AgentGraph({ input: z.object({}), scratch: z.object({}), artif
 const { exit, path } = await runIvrFlow(session, graph.toIR(), { orchestrator });
 ```
 
-- Each voice node runs on the session. Its `state.scratch` holds the session, its transport and, with `orchestrator`, a `VoiceTransportAdapter`, so prompts are spoken and cut through the orchestrator. Without `orchestrator`, prompts go through the session's own `say()` and `interrupt()`, as on the session `createVoiceSession()` returns. These references are handed to each voice node and never written to the graph's scratch or its checkpoints.
-- `callManager` and `callId`, with `callInput`, make the call manager's input events keys of the flow's gathers, for a call whose keys come by webhook. `classifier`, `logger` and `signal` reach every gather.
+- Each voice node runs on the session. Its `state.scratch` holds the session, its transport and, with `orchestrator`, a `VoiceTransportAdapter`. Prompts go through the session's own `say()` and `interrupt()` when it has them, as the session `createVoiceSession()` returns does; a session without them, as one `startSession()` returns, needs `orchestrator`, whose adapter speaks and cuts them through the orchestrator. These references are handed to each voice node and never written to the graph's scratch or its checkpoints.
+- A voice node with a `timeout` is aborted at that time, as `signal` aborts it: a gather cuts its prompt and releases its listeners, timers and turn capture. The node then fails with the timeout the graph runtime reports as `node_timeout`, and the flow exits `error` unless the node's retry policy runs it again.
+- `callManager` and `callId`, with `callInput`, make the call manager's input events keys of the flow's gathers, for a call whose keys come by webhook. `classifier`, `logger` and `signal` reach every gather. `input` is the graph's input: `{}` when left out, and a `null` given is kept.
 - Other nodes run on the default node executor with `deps`, as `AgentGraph.compile({ deps })` takes them. `onEvent` gets every graph event.
 - The graph runtime loads when a flow first runs, so importing the entry for its matcher loads no graph runtime.
 - The session is the host's: the flow neither starts nor stops it.
