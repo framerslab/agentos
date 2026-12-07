@@ -651,6 +651,30 @@ describe.skipIf(!RUNS)('per-user wiki memory on PostgreSQL', () => {
     expect((await memory.listPageRows(bobKey)).map((row) => row.pageId)).toEqual(['entities/wren']);
   });
 
+  it(gateTitle('B6', 'a reapply deletes a page under another key that lists a recorded trace a restore brought back', 'postgres'), async () => {
+    const adapter = await postgres(newSchema(), 1);
+    const memory = await storeOn(adapter, await sqliteCopy());
+    const aliceKey = conversationScopeKey(AGENT, ALICE);
+    const bobKey = conversationScopeKey(AGENT, BOB);
+    const restored = await memory.remember('FINCH-9', { type: 'episodic', scope: 'conversation', scopeId: aliceKey });
+    const his = await memory.remember('WREN-9', { type: 'episodic', scope: 'conversation', scopeId: bobKey });
+    await memory.writePageRow(bobKey, { pageId: 'entities/finch', content: pageText('PAGE-FINCH-9', [restored.id, his.id]), contentHash: 'finch-9' });
+    await memory.writePageRow(bobKey, { pageId: 'entities/wren', content: pageText('PAGE-WREN-9', [his.id]), contentHash: 'wren-9' });
+    // Recorded as deleted while the store holds it, as after a restore from a backup taken before its deletion.
+    await memory.forgotten!.markTracesDeleted([restored.id]);
+    const wiki = {
+      storeFor: (key: string) => ({
+        listPages: async () => [],
+        deletePage: async (id: string) => {
+          await memory.deletePageRows(key, id);
+        },
+      }),
+    };
+    await within(reapplyTombstones({ memory, agentId: AGENT, wiki }), 'the reapply');
+    expect(await adapter.all('SELECT id FROM memory_traces WHERE id = ?', [restored.id])).toEqual([]);
+    expect((await memory.listPageRows(bobKey)).map((row) => row.pageId)).toEqual(['entities/wren']);
+  });
+
   it(gateTitle('B6', "a page a compile wrote from what a forgotten user said on another person's session, left by the deletion, goes at the next reapply", 'postgres'), async () => {
     const adapter = await postgres(newSchema(), 1);
     const memory = await storeOn(adapter, await sqliteCopy());

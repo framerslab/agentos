@@ -780,9 +780,10 @@ interface DeletedTracesReapplied {
  * through a souled agent's mind first when there is one (`mind`).
  * Under a conversation key, each page built from one goes first and is named for the next compile to build again from
  * the traces of it that are left, as in a correction; a key whose page cannot be deleted keeps its traces, so the next
- * re-application finds the page by them. A page that lists a recorded trace the store no longer holds, as one a compile
- * wrote from the trace after it was deleted, is found by the ids it lists ({@link Memory.pagesCitingTraces}) and goes
- * the same way, so a page whose delete failed once is found again by the next re-application.
+ * re-application finds the page by them. A page under any key that lists a recorded trace, as one under another
+ * person's key or one a compile wrote from the trace after it was deleted, is found by the ids it lists
+ * ({@link Memory.pagesCitingTraces}) and goes the same way, so a page whose delete failed once is found again by the
+ * next re-application.
  */
 async function reapplyDeletedTraces(
   options: Pick<ReapplyTombstonesOptions, 'memory' | 'wiki' | 'onKey' | 'changing' | 'mind' | 'sessionsOf'>,
@@ -827,6 +828,8 @@ async function reapplyDeletedTraces(
   // key's turn is waiting for the barrier. A compile of the key that read a trace before it went writes its page once
   // the barrier is released: that page is deleted then (`later`).
   const alone = ledger.heldBarrier() === 'exclusive';
+  /** The pages a key's own pass below reached, deleted or not, by key and id: the pass across keys leaves them. */
+  const reached = new Set<string>();
   for (const [key, ids] of byKey) {
     const gone = new Set(ids);
     /** Deletes each page of the key built from one of the traces, after naming its other sources for the next compile. */
@@ -834,6 +837,7 @@ async function reapplyDeletedTraces(
       const store = options.wiki.storeFor(key);
       for (const page of await store.listPages()) {
         if (!page.sources.some((id) => gone.has(id))) continue;
+        reached.add(`${key}\u0000${page.id}`);
         // Named before the page goes, so a page deleted is always rebuilt.
         await memory.addRebuildSources(
           key,
@@ -873,16 +877,17 @@ async function reapplyDeletedTraces(
   }
   if (elsewhere.length > 0) await remove(elsewhere);
 
-  // Pages that list a recorded trace the store no longer holds: a compile that read the trace before it went wrote the
-  // page afterwards, and the delete of that page failed or ran in no process that is still alive.
-  const held = new Set(stored.map((row) => row.id));
-  const absent = new Set(marked.filter((id) => !held.has(id)));
-  if (absent.size > 0) {
+  // Pages under any key that list a recorded trace: one under another key than the trace's, which the key's own pass
+  // does not read, and one a compile that read the trace before it went wrote afterwards, whose delete failed or ran
+  // in no process that is still alive. Found by the ids they list, whether or not the store held the trace when this
+  // began; a page whose delete fails is found by them again at the next re-application, since the ids stay recorded.
+  const listed = new Set(marked);
+  {
     let citing: Awaited<ReturnType<Memory['pagesCitingTraces']>> = [];
     try {
-      citing = await memory.pagesCitingTraces([...absent]);
+      citing = (await memory.pagesCitingTraces([...listed])).filter((page) => !reached.has(`${page.scopeId}\u0000${page.pageId}`));
     } catch (error) {
-      done.missed += absent.size;
+      done.missed += listed.size;
       memoryLog.warn('memory.erasure_unfinished', errorFields(error));
     }
     for (const page of citing) {
@@ -890,10 +895,10 @@ async function reapplyDeletedTraces(
         options.changing?.(page.scopeId);
         try {
           // Named before the page goes, so a page deleted is always rebuilt.
-          await memory.addRebuildSources(page.scopeId, page.sources.filter((id) => !absent.has(id)));
+          await memory.addRebuildSources(page.scopeId, page.sources.filter((id) => !listed.has(id)));
           await options.wiki.storeFor(page.scopeId).deletePage(page.pageId);
         } catch (error) {
-          done.missed += page.sources.filter((id) => absent.has(id)).length;
+          done.missed += page.sources.filter((id) => listed.has(id)).length;
           memoryLog.warn('memory.erasure_unfinished', errorFields(error));
         } finally {
           options.changing?.(page.scopeId);
