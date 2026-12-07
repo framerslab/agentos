@@ -373,7 +373,7 @@ Every URL (`action`, `prompt.play`, `url`) must be an absolute `http:` or `https
 | `input`, `inputType` | `'dtmf'` (when unset), `'speech'`, `'dtmf speech'` |
 | `numDigits` | Twilio: a whole number, 1 or more. Plivo: 1 to 32 |
 | `finishOnKey` | Twilio gather: one of `0`-`9`, `#`, `*`, or `''` for none. Twilio record: one or more of those keys. Plivo: one key or `'none'` |
-| `timeoutSeconds` | A whole number, 1 or more |
+| `timeoutSeconds` | Twilio dial: 5 to 600. Twilio gather and Plivo dial: a whole number, 1 or more |
 | `executionTimeoutSeconds` | 5 to 60 |
 | `maxLengthSeconds` | Twilio: 2 to 86400. Plivo: a whole number, 1 or more |
 | `loop` | 0 to 9; 0 repeats the audio until the call ends |

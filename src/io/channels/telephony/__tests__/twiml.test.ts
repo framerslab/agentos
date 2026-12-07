@@ -381,8 +381,11 @@ describe('twilioDialTwiml', () => {
     },
   );
 
-  it('refuses a timeout of 0 and a relative action', () => {
-    expect(thrown(() => twilioDialTwiml({ to: '+15550100199', timeoutSeconds: 0 }))).toBeInstanceOf(RangeError);
+  it('refuses a timeout outside Twilio\'s 5 to 600 seconds and a relative action', () => {
+    expect(thrown(() => twilioDialTwiml({ to: '+15550100199', timeoutSeconds: 4 }))).toBeInstanceOf(RangeError);
+    expect(thrown(() => twilioDialTwiml({ to: '+15550100199', timeoutSeconds: 601 }))).toBeInstanceOf(RangeError);
+    expect(twilioDialTwiml({ to: '+15550100199', timeoutSeconds: 5 })).toContain(' timeout="5"');
+    expect(twilioDialTwiml({ to: '+15550100199', timeoutSeconds: 600 })).toContain(' timeout="600"');
     expect(thrown(() => twilioDialTwiml({ to: '+15550100199', action: '/done' }))).toBeInstanceOf(TypeError);
   });
 });
