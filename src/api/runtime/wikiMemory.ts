@@ -2076,14 +2076,21 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
      * is still running at the deadline is emptied once that turn ends, and the part is missed meanwhile. A session
      * opened with history off holds nothing between its turns and is not counted. It never rejects: an emptying that
      * fails is the part missed, with the error's message.
+     *
+     * The sessions are the ones open when it starts: one opened while it waits is left for the next re-application.
+     * With `replay` (a re-application of the tombstones), a session a deletion of the subject already emptied is left as
+     * it is: it holds only turns that came after that deletion.
      */
-    const sessionHistoryOf = async (key: string): Promise<{ entry: ForgetMemoryReport['stores'][number]; part: PartOutcome }> => {
-      const open = sessionsBySubject.get(key) ?? new Set<AgentSession>();
+    const sessionHistoryOf = async (
+      key: string,
+      replay = false,
+    ): Promise<{ entry: ForgetMemoryReport['stores'][number]; part: PartOutcome }> => {
+      const open = [...(sessionsBySubject.get(key) ?? [])].filter((session) => !replay || !emptiedSessions.has(emptiedMark(key, session)));
       const store = 'session history in this process';
       const both = (part: PartOutcome) => ({ entry: { store, ...part }, part });
       if (runtime === 'gmi') {
         try {
-          const { evicted, running } = await soulMind.evictSessions([...open]);
+          const { evicted, running } = await soulMind.evictSessions(open);
           // A session still running a turn is emptied once that turn ends.
           for (const session of open) emptiedSessions.add(emptiedMark(key, session));
           if (running === 0) return both({ reached: true, deleted: evicted });
@@ -2113,13 +2120,14 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
     const deletionPartsOf = (
       subject: SuppressionSubject,
       extra: ReportExtras,
+      replay = false,
     ): Pick<ForgetUserMemoryOptions, 'drain' | 'onChain' | 'extraStores' | 'alsoIncomplete' | 'sessions' | 'mind'> => {
       const key = conversationScopeKey(agentId, subject);
       // The sessions are dealt with once, when the deletion first asks: after the tombstone is written and the deletes
       // are done, so a deletion that cannot write its tombstone leaves them as they are. The `sessions` part and the
       // entry among the stores tell of that one pass.
       let history: ReturnType<typeof sessionHistoryOf> | undefined;
-      const historyOf = () => (history ??= sessionHistoryOf(key));
+      const historyOf = () => (history ??= sessionHistoryOf(key, replay));
       return {
         drain: () => drainSubject(key),
         onChain: (work) => onSubject(key, work),
@@ -2262,8 +2270,16 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
       const incomplete = stores.some((entry) => (entry.store === 'learning store' || entry.store === LEGACY_GMI_STORE) && !entry.reached);
       return { stores, incomplete, learned };
     };
-    /** The subject's deletion options, including the learning route in the order the store requires. */
-    const subjectDeletionOf = async (subject: SuppressionSubject, capture?: (learned: ForgetReport | undefined) => void) => {
+    /**
+     * The subject's deletion options, including the learning route in the order the store requires. With `replay` (a
+     * re-application of the tombstones), the open sessions a deletion of the subject already emptied are left as they
+     * are.
+     */
+    const subjectDeletionOf = async (
+      subject: SuppressionSubject,
+      capture?: (learned: ForgetReport | undefined) => void,
+      replay = false,
+    ) => {
       const empty: ReportExtras = { stores: [], incomplete: false };
       const deleteLearner = async (): Promise<ReportExtras> => {
         if (subject.kind !== 'user') return empty;
@@ -2273,8 +2289,8 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
       };
       return {
         ...(subject.kind === 'user' && legacyGmi.store
-          ? { ...deletionPartsOf(subject, empty), afterParts: deleteLearner }
-          : deletionPartsOf(subject, await deleteLearner())),
+          ? { ...deletionPartsOf(subject, empty, replay), afterParts: deleteLearner }
+          : deletionPartsOf(subject, await deleteLearner(), replay)),
         legacy: await legacyDeletionOf(),
       };
     };
@@ -2399,7 +2415,7 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
         ...learningReplay,
         forSubject: async (subject) => {
           reapplied.push(subject);
-          return subjectDeletionOf(subject);
+          return subjectDeletionOf(subject, undefined, true);
         },
         // A trace a correction deleted, and a correction filed again, are handled in the person's turn, after the
         // writes and compiles of theirs that are running; once close() is waiting for those, at once.

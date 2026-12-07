@@ -392,6 +392,34 @@ describe.each(RUNTIMES)('with %s', (_name, runtime) => {
       expect(await kept.applyTombstones!()).toEqual([]);
     });
 
+    it("leaves a session a deletion emptied as it is at the next applyTombstones, and empties the person's session opened after it", async () => {
+      const { a: kept, s } = await open({ compile: false });
+      await turn(kept, 'alice-first', alice.id, 'My canary is HERON-FIRST-9.');
+      const { a: other } = await open({ compile: false });
+      await other.forgetUser!(alice.id);
+      // The re-application empties her first session.
+      const first = await kept.applyTombstones!();
+      expect(first).toHaveLength(1);
+      expect(first[0].parts[3]).toEqual({ part: 'sessions', reached: true, deleted: 1 });
+      // She goes on in that session after the deletion, and opens a second one.
+      await kept.session('alice-first', { userId: alice.id }).send('Now it is KESTREL-AFTER-2.');
+      await kept.session('alice-second', { userId: alice.id }).send('Here it is OSPREY-SECOND-3.');
+
+      // The second session makes her live again: the re-application empties it, and it alone.
+      const again = await kept.applyTombstones!();
+      expect(again).toHaveLength(1);
+      expect(again[0].parts[3]).toEqual({ part: 'sessions', reached: true, deleted: 1 });
+      const seen = s.seen.length;
+      await kept.session('alice-first', { userId: alice.id }).send('Anything else?');
+      const firstSent = JSON.stringify(s.seen.slice(seen).map((call) => call.messages));
+      expect(firstSent).toContain('KESTREL-AFTER-2');
+      expect(firstSent).not.toContain('HERON-FIRST-9');
+      const next = s.seen.length;
+      await kept.session('alice-second', { userId: alice.id }).send('And here?');
+      expect(s.seen.length).toBeGreaterThan(next);
+      expect(JSON.stringify(s.seen.slice(next).map((call) => call.messages))).not.toContain('OSPREY-SECOND-3');
+    });
+
     it('keeps the trace a key already held when a direct write of the same words cannot read the ledger after it', async () => {
       const { a } = await open({ compile: false });
       const memory = a.memory!;
