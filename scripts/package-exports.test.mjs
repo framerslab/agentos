@@ -204,6 +204,12 @@ test('the telephony testing entry resolves without the test runner', async () =>
   socket.start();
   assert.equal(frames[0].event, 'start');
   assert.equal(frames[0].start.mediaFormat.encoding, 'audio/x-mulaw');
+  // The fake LiveKit room ships too: its SIP caller presses a key as the room's event.
+  const fake = new testing.FakeSipRoom();
+  const pressed = [];
+  fake.room.on(fake.rtc.RoomEvent.DtmfReceived, (code, digit, participant) => pressed.push([code, digit, participant.kind]));
+  fake.pressKey('#');
+  assert.deepEqual(pressed, [[11, '#', 3]]);
 });
 
 test('the IVR entry resolves and matches a menu offline', async () => {
