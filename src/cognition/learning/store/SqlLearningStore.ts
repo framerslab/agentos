@@ -20,7 +20,15 @@
  * transaction (on Postgres, on the pool).
  */
 import type { StorageAdapter } from '@framers/sql-storage-adapter';
-import { barrierInstalled, heldBarrier, isRoutedAdapter, routedAdapter, withBarrier } from '../../memory/retrieval/store/barrierSpan.js';
+import {
+  barrierInstalled,
+  beforeBarrierMade,
+  heldBarrier,
+  isRoutedAdapter,
+  routedAdapter,
+  withBarrier,
+} from '../../memory/retrieval/store/barrierSpan.js';
+import { withAdapterTransactionLock } from '../../memory/retrieval/store/adapterTransactionLock.js';
 import { isMissingTableError } from '../../memory/retrieval/store/missingTable.js';
 import {
   TransactionalLearningStore,
@@ -215,17 +223,10 @@ export async function listSqlLearningUserIds(source: Pick<StorageAdapter, 'all'>
   return [...users];
 }
 
-/**
- * The ledger table's lock a learning write takes while no memory write barrier is made: it runs beside other such
- * writes, and the barrier's first making waits for it (see {@link SqlLearningStore.contentTransaction}).
- */
-const LOCK_LEDGER_ROWS = 'LOCK TABLE agentos_learning_forgotten IN ROW EXCLUSIVE MODE';
-/** Whether the ledger's table exists. */
-const LEDGER_HELD = "SELECT to_regclass('agentos_learning_forgotten') IS NOT NULL AS held";
 /** The key of {@link SqlTx}'s step that orders its transaction against the barrier's first making. */
 const BEFORE_BARRIER = Symbol('learning.beforeBarrier');
 /** That step: true when no barrier is made and the transaction goes on without one. */
-type BeforeBarrier = (adapter: StorageAdapter, lockLedger: boolean) => Promise<boolean>;
+type BeforeBarrier = (adapter: StorageAdapter) => Promise<boolean>;
 
 /**
  * One transaction's handle, over the adapter's handle for that transaction. Once the transaction has ended, every call
@@ -242,16 +243,13 @@ class SqlTx implements LearningStoreTx {
   }
 
   /**
-   * Orders this transaction against the memory write barrier's first making on `adapter`'s PostgreSQL database: takes
-   * the ledger table's `ROW EXCLUSIVE` lock first (where `lockLedger`, or where the table exists), then reads whether
-   * the barrier is made. True when it is not, and the transaction goes on without it.
+   * Orders this transaction against the memory write barrier's first making on `adapter`'s PostgreSQL database
+   * ({@link beforeBarrierMade}). True when no barrier is made, and the transaction goes on without it.
    *
    * @internal
    */
-  async [BEFORE_BARRIER](adapter: StorageAdapter, lockLedger: boolean): Promise<boolean> {
-    const db = this.db;
-    if (lockLedger || (await db.get<{ held: boolean }>(LEDGER_HELD))?.held === true) await db.exec(LOCK_LEDGER_ROWS);
-    return !(await barrierInstalled(adapter, db));
+  [BEFORE_BARRIER](adapter: StorageAdapter): Promise<boolean> {
+    return beforeBarrierMade(adapter, this.db);
   }
 
   /** Throws once the transaction has ended. */
@@ -603,10 +601,11 @@ export class SqlLearningStore extends TransactionalLearningStore {
   /**
    * Runs the library's own write of learning rows (see {@link LearningStore.contentTransaction}). On a PostgreSQL
    * database a memory store's write barrier guards, the write holds the barrier shared, or runs on the transaction of
-   * the holder the caller runs inside. Where no barrier is made yet, its transaction takes the ledger table's
-   * `ROW EXCLUSIVE` lock first and looks for the barrier again under it: the barrier is first made under a lock that
-   * waits for this one, so a write either commits before the barrier exists or finds it, and then holds it. A database
-   * only a learning store uses gets no barrier. On any other adapter the write runs in an ordinary transaction.
+   * the holder the caller runs inside. Where no barrier is made yet, its transaction first takes the advisory lock the
+   * barrier's first making takes alone, shared, and looks for the barrier again under it: a write either commits
+   * before the barrier exists or finds it, and then holds it. That transaction runs on the adapter's transaction lock,
+   * as the memory store's do. A database only a learning store uses gets no barrier. On any other adapter the write
+   * runs in an ordinary transaction.
    *
    * @internal
    */
@@ -615,13 +614,14 @@ export class SqlLearningStore extends TransactionalLearningStore {
     if (!isRoutedAdapter(this.adapter) || heldBarrier(this.adapter) !== undefined) return open(fn);
     await this.whenReady();
     if (!(await barrierInstalled(this.adapter))) {
-      const outcome = await open(async (tx): Promise<{ ran: true; value: T } | { ran: false }> => {
-        // The step is this store's own; a handle a wrapper of the store made itself has none, and runs as it is. A store
-        // whose tables the host makes may lack the ledger's table: then no barrier is ordered against it.
-        const order = (tx as unknown as Partial<Record<typeof BEFORE_BARRIER, BeforeBarrier>>)[BEFORE_BARRIER];
-        if (typeof order === 'function' && !(await order.call(tx, this.adapter, this.ensureSchema))) return { ran: false };
-        return { ran: true, value: await fn(tx) };
-      });
+      const outcome = await withAdapterTransactionLock(this.adapter, () =>
+        open(async (tx): Promise<{ ran: true; value: T } | { ran: false }> => {
+          // The step is this store's own; a handle a wrapper of the store made itself has none, and runs as it is.
+          const order = (tx as unknown as Partial<Record<typeof BEFORE_BARRIER, BeforeBarrier>>)[BEFORE_BARRIER];
+          if (typeof order === 'function' && !(await order.call(tx, this.adapter))) return { ran: false };
+          return { ran: true, value: await fn(tx) };
+        }),
+      );
       if (outcome.ran) return outcome.value;
     }
     return withBarrier(this.adapter, 'shared', () => open(fn));

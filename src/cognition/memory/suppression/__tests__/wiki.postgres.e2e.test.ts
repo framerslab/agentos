@@ -335,6 +335,22 @@ const sessionRow = (sessionId: string): SessionRow => ({
   version: 1,
 });
 
+/** Resolves once a backend waits for the advisory lock that orders the barrier's first making in `schema`. */
+async function untilInstallWaits(schema: string): Promise<void> {
+  const deadline = Date.now() + STEP_MS;
+  for (;;) {
+    const row = await admin.get<{ n: number | string }>(
+      `SELECT COUNT(*) AS n FROM pg_locks
+        WHERE locktype = 'advisory' AND NOT granted AND classid::bigint = 1634168691
+          AND objid::bigint = (hashtext(?)::bigint & 4294967295)`,
+      [schema],
+    );
+    if (Number(row?.n ?? 0) >= 1) return;
+    if (Date.now() > deadline) throw new Error(`no backend waited to make the barrier of ${schema}`);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+}
+
 /** Whether the barrier table is made in `schema`, read on the admin's connection. */
 async function barrierMade(schema: string): Promise<boolean> {
   const row = await admin.get<{ made: boolean }>('SELECT to_regclass(?) IS NOT NULL AS made', [`"${schema}".agentos_memory_barrier`]);
@@ -595,14 +611,21 @@ describe.skipIf(!RUNS)('per-user wiki memory on PostgreSQL', () => {
       held();
       await released;
     });
-    await within(holding, 'the holder to take the barrier');
-    // The learning store's write waits in PostgreSQL for the barrier; its read runs beside the holder.
-    const put = learning.putSessionRow(sessionRow('session-LARK-7'));
-    await within(untilWaiters(schema, 1), 'the learning write to wait for the barrier');
-    expect(await within(learning.sessionRowsOf('learning-1', 'alice'), 'a learning read beside the holder')).toEqual([]);
-    go();
-    await within(holder, 'the holder');
-    await within(put, 'the learning write');
+    let put: Promise<unknown> | undefined;
+    try {
+      await within(holding, 'the holder to take the barrier');
+      // The learning store's write waits in PostgreSQL for the barrier; its read runs beside the holder.
+      put = learning.putSessionRow(sessionRow('session-LARK-7'));
+      await within(untilWaiters(schema, 1), 'the learning write to wait for the barrier');
+      expect(await within(learning.sessionRowsOf('learning-1', 'alice'), 'a learning read beside the holder')).toEqual([]);
+      go();
+      await within(holder, 'the holder');
+      await within(put, 'the learning write');
+    } finally {
+      // A failed step still ends the holder's transaction and the write's, before the adapters close.
+      go();
+      await Promise.allSettled([holder, put]);
+    }
     expect((await learning.sessionRowsOf('learning-1', 'alice')).map((row) => row.sessionId)).toEqual(['session-LARK-7']);
   });
 
@@ -628,14 +651,21 @@ describe.skipIf(!RUNS)('per-user wiki memory on PostgreSQL', () => {
       entered();
       await released;
     });
-    await within(inside, 'the learning write to begin');
-    // A memory store's first holder makes the barrier: the making waits for the learning write's lock.
-    const first = withBarrier(routedAdapter(adapter), 'exclusive', async () => 'ran');
-    await within(untilWaiters(schema, 1, 'agentos_learning_forgotten'), 'the barrier to wait for the learning write');
-    expect(await barrierMade(schema)).toBe(false);
-    go();
-    await within(writing, 'the learning write');
-    expect(await within(first, 'the first holder')).toBe('ran');
+    let first: Promise<string> | undefined;
+    try {
+      await within(inside, 'the learning write to begin');
+      // A memory store's first holder makes the barrier: the making waits for the learning write's advisory lock.
+      first = withBarrier(routedAdapter(adapter), 'exclusive', async () => 'ran');
+      await within(untilInstallWaits(schema), 'the barrier to wait for the learning write');
+      expect(await barrierMade(schema)).toBe(false);
+      go();
+      await within(writing, 'the learning write');
+      expect(await within(first, 'the first holder')).toBe('ran');
+    } finally {
+      // A failed step still ends the learning write's transaction and the holder's, before the adapters close.
+      go();
+      await Promise.allSettled([writing, first]);
+    }
     expect(await barrierMade(schema)).toBe(true);
     const rows = (await learning.sessionRowsOf('learning-1', 'alice')).map((row) => row.sessionId);
     expect(rows).toHaveLength(2);

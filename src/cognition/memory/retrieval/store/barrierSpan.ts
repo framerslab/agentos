@@ -403,14 +403,28 @@ const BARRIER_MADE = `SELECT CASE WHEN s.schema IS NULL THEN false
 const installed = new WeakSet<StorageAdapter>();
 
 /**
+ * The first key of the transaction advisory lock that orders the barrier's first making against learning writes made
+ * while no barrier existed (`agos` in ASCII); the second is the hash of the barrier's schema. A learning write holds it
+ * shared through its commit, and the first making takes it alone. An advisory lock needs no privilege on any table.
+ */
+const INSTALL_LOCK_CLASS = 1634168691;
+
+/** Takes the advisory lock {@link INSTALL_LOCK_CLASS} names, shared, on the barrier's schema the connection resolves. */
+const INSTALL_LOCK_SHARED = `SELECT pg_advisory_xact_lock_shared(${INSTALL_LOCK_CLASS}, hashtext(s.schema)) AS locked
+  FROM (SELECT COALESCE(
+    (SELECT n.nspname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE c.oid = to_regclass('${LEDGER_TABLE}')),
+    current_schema()) AS schema) s`;
+
+/**
  * Makes the barrier table and its one row where they are missing, in the ledger's schema, and returns the table's
  * qualified name. Runs outside any holder. Two processes that make it at once both finish: the one that loses the race
  * for the table runs the step again and finds it.
  *
- * The table is first made in a transaction that takes the ledger table's `SHARE ROW EXCLUSIVE` lock before it, where
- * that table exists. A learning store's own write that began while no barrier existed holds the ledger table's
- * `ROW EXCLUSIVE` lock through its commit, which that lock waits for: the barrier is made once each such write has
- * committed, and a learning write that starts after it finds the barrier and holds it.
+ * The table is first made in a transaction that takes the advisory lock {@link INSTALL_LOCK_CLASS} names alone, before
+ * it, and on the adapter's transaction lock. A learning store's own write that began while no barrier existed holds
+ * that advisory lock shared through its commit ({@link beforeBarrierMade}): the barrier is made once each such write
+ * has committed, and a learning write that starts after it finds the barrier and holds it.
  *
  * @param adapter - The store's adapter or its view.
  * @returns The quoted, qualified table name.
@@ -430,13 +444,13 @@ export function prepareBarrier(adapter: StorageAdapter): Promise<string> {
     // A table and a row already there are left as they are: a role that may not create in the schema still opens.
     const made = await physical.get<{ made: boolean }>('SELECT to_regclass(?) IS NOT NULL AS made', [table]);
     if (made?.made !== true) {
-      const ledger = `${quoted(schema)}.${LEDGER_TABLE}`;
       const open = physical.transaction as (fn: (trx: StorageAdapter) => Promise<void>) => Promise<void>;
-      await open.call(physical, async (trx: StorageAdapter) => {
-        const held = await trx.get<{ held: boolean }>('SELECT to_regclass(?) IS NOT NULL AS held', [ledger]);
-        if (held?.held === true) await trx.exec(`LOCK TABLE ${ledger} IN SHARE ROW EXCLUSIVE MODE`);
-        await trx.exec(`CREATE TABLE IF NOT EXISTS ${table} (id INTEGER PRIMARY KEY, held_at TEXT NOT NULL)`);
-      });
+      await withAdapterTransactionLock(physical, () =>
+        open.call(physical, async (trx: StorageAdapter) => {
+          await trx.get('SELECT pg_advisory_xact_lock(?, hashtext(?)) AS locked', [INSTALL_LOCK_CLASS, schema]);
+          await trx.exec(`CREATE TABLE IF NOT EXISTS ${table} (id INTEGER PRIMARY KEY, held_at TEXT NOT NULL)`);
+        }),
+      );
     }
     if ((await physical.get(`SELECT id FROM ${table} WHERE id = 1`)) == null) {
       await physical.run(`INSERT INTO ${table} (id, held_at) VALUES (1, ?) ON CONFLICT (id) DO NOTHING`, [new Date().toISOString()]);
@@ -475,6 +489,23 @@ export async function barrierInstalled(adapter: StorageAdapter, via?: StorageAda
   return true;
 }
 
+
+/**
+ * Orders the caller's transaction against the barrier's first making on `adapter`'s PostgreSQL database: takes the
+ * advisory lock {@link INSTALL_LOCK_CLASS} names, shared, on `via` (the transaction's handle) for the rest of the
+ * transaction, then reads there whether the barrier is made. True when it is not, and the transaction goes on without
+ * it: the barrier is then first made only once this transaction has ended. True at once for an adapter that is not
+ * PostgreSQL.
+ *
+ * @param adapter - The store's adapter or its view.
+ * @param via - The handle of the caller's transaction on that database.
+ * @internal
+ */
+export async function beforeBarrierMade(adapter: StorageAdapter, via: StorageAdapter): Promise<boolean> {
+  if (!isPostgres(physicalAdapterOf(adapter))) return true;
+  await via.get(INSTALL_LOCK_SHARED);
+  return !(await barrierInstalled(adapter, via));
+}
 
 /** The error of a shared holder that asks for the barrier alone: it would wait on itself. */
 const UPGRADE_REFUSED =
