@@ -366,6 +366,43 @@ describe('runGather', () => {
     await expect(result).resolves.toMatchObject({ exit: 'choice:sales', input: 'dtmf', tries: 1 });
   });
 
+  it('waits for the playout of a prompt whose start delivered a key it then could not cut', async () => {
+    const f = fakeSession();
+    const io: GatherIo = {
+      ...f.io,
+      // The key arrives as the prompt starts, before playPrompt() returns.
+      playPrompt: vi.fn((text: string, options: { allowSpeech: boolean }) => {
+        const played = f.io.playPrompt(text, options);
+        f.press('1');
+        return played;
+      }),
+      interruptOutput: vi.fn(async () => { throw new Error('cut refused'); }),
+    };
+    let settled = false;
+    const result = runGather(io, MENU).finally(() => { settled = true; });
+    await vi.advanceTimersByTimeAsync(200);
+    f.press('#');
+    await vi.advanceTimersByTimeAsync(300);
+    expect(io.interruptOutput).toHaveBeenCalledOnce();
+    expect(settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(500);
+    await expect(result).resolves.toMatchObject({ exit: 'choice:sales', input: 'dtmf', tries: 1 });
+  });
+
+  it('applies minDigits and numDigits to a menu choice said as keys', async () => {
+    const short = fakeSession();
+    const tooFew = runGather(short.io, { prompt: 'Enter the code.', choices: { billing: { digits: '12' } }, minDigits: 3, maxTries: 1 });
+    await vi.advanceTimersByTimeAsync(1000);
+    short.say('one two');
+    await expect(tooFew).resolves.toMatchObject({ exit: 'no-match', tries: 1 });
+
+    const long = fakeSession();
+    const tooMany = runGather(long.io, { prompt: 'Enter the code.', choices: { billing: { digits: '12' } }, numDigits: 1, maxTries: 1 });
+    await vi.advanceTimersByTimeAsync(1000);
+    long.say('one two');
+    await expect(tooMany).resolves.toMatchObject({ exit: 'no-match', tries: 1 });
+  });
+
   it('ends hangup on a hangup while a cut that never settles is awaited, leaving no listener or capture', async () => {
     const f = fakeSession(5000);
     const io: GatherIo = { ...f.io, interruptOutput: vi.fn(() => new Promise<void>(() => {})) };
