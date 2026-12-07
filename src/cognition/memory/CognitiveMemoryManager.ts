@@ -1009,7 +1009,8 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
     // The dense leg's time for the recall capture: the query's embedding (and HyDE), the vector search and the scoring.
     const denseStartedAt = capturing ? performance.now() : 0;
     const resolvedPolicy = options.policy ? resolveMemoryRetrievalPolicy(options.policy) : null;
-    const effectiveTopK = options.topK ?? resolvedPolicy?.topK;
+    // The call's cut, else its policy's, else the manager's `recall.maxTraces`; unset, the store's 20 and the hybrid `topK`.
+    const effectiveTopK = options.topK ?? resolvedPolicy?.topK ?? this.config.recall?.maxTraces ?? undefined;
     const effectiveHyde = options.hyde ?? (resolvedPolicy?.hyde === 'always');
 
     // When HyDE is enabled and a retriever is available, generate a

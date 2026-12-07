@@ -7,6 +7,7 @@ import { conversationScopeKey } from '../../cognition/memory/retrieval/store/con
 import { resetLoggerFactory, setLogger } from '../../core/logging/loggerFactory.js';
 import { globalLLMProviderHealth } from '../../core/safety/LLMProviderHealthRegistry.js';
 import { souledAgent, type SouledAgent, type SouledAgentOptions } from '../souledAgent.js';
+import { memoryRecallBlockTokens } from '../runtime/memoryDataBlock.js';
 import { reply, script, systemTextOf, type ProviderScript } from './helpers/stubProviders.js';
 
 vi.mock('../../core/llm/providers/implementations/OpenAIProvider', async () => ({
@@ -136,9 +137,14 @@ describe('the wiki page catalog', () => {
     const shown = new Set(catalog.map(({ id }) => id));
     expect(shown.size).toBeGreaterThan(0);
     expect(shown.size).toBeLessThan(8);
-    expect(events.filter(({ event }) => event === 'memory.wiki_catalog_truncated')).toEqual([
-      expect.objectContaining({ count: 8 - shown.size }),
-    ]);
+    // The wiki cuts the catalog by its entries' own count; the runtime then holds the whole block, its tags, note and
+    // keys included, to the same budget, and reports what more it left out.
+    expect(memoryRecallBlockTokens(recall)).toBeLessThanOrEqual(85);
+    const wikiCut = events.filter(({ event }) => event === 'memory.wiki_catalog_truncated');
+    expect(wikiCut).toEqual([expect.objectContaining({ count: expect.any(Number) })]);
+    const blockCut = events.filter(({ event }) => event === 'memory.recall.block_trimmed');
+    const runtimeDropped = blockCut.reduce((sum, line) => sum + Number(line.catalog_dropped ?? 0), 0);
+    expect(Number(wikiCut[0].count) + runtimeDropped).toBe(8 - shown.size);
   });
 
   it('refreshes the fixed operator index for cognitive memory and keeps own pages in the tool listing', async () => {
