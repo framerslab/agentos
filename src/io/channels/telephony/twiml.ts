@@ -237,7 +237,7 @@ export function twilioGatherTwiml(options: TwilioGatherOptions): string {
 export interface CarrierDialOptions {
   /** An E.164 number (`<Number>`), or a `sip:` or `sips:` URI (Twilio `<Sip>`, Plivo `<User>`). */
   to: string;
-  /** The caller id the dialled party sees. */
+  /** The caller id the dialled party sees: an E.164 number (spaces, dashes and brackets are removed). */
   callerId?: string;
   /**
    * Seconds the dialled party rings before the dial gives up. Twilio takes 5 to 600; Plivo a whole number, 1 or more.
@@ -252,15 +252,15 @@ export interface CarrierDialOptions {
  * Generate TwiML that connects the call to a number or a SIP address with Twilio's
  * [`<Dial>`](https://www.twilio.com/docs/voice/twiml/dial). Updating a live call with it is a cold transfer.
  *
- * @throws {TypeError} When `to` is neither an E.164 number nor a SIP URI, or `action` is not an absolute http(s) URL.
- *   The error names the field, never its value.
+ * @throws {TypeError} When `to` is neither an E.164 number nor a SIP URI, `callerId` is not an E.164 number, or
+ *   `action` is not an absolute http(s) URL. The error names the field, never its value.
  * @throws {RangeError} When `timeoutSeconds` is not a whole number from 5 to 600, the range Twilio documents.
  */
 export function twilioDialTwiml(options: CarrierDialOptions): string {
   const target = dialTarget(options.to);
   const dial = attributes({
     action: options.action === undefined ? undefined : webUrl(options.action, 'action'),
-    callerId: options.callerId,
+    callerId: options.callerId === undefined ? undefined : callerIdNumber(options.callerId),
     timeout: wholeNumber(options.timeoutSeconds, 'timeoutSeconds', 5, 600),
   });
   const noun = target.sip ? `<Sip>${xmlText(target.value)}</Sip>` : `<Number>${xmlText(target.value)}</Number>`;
@@ -369,15 +369,15 @@ export function plivoGetInputXml(options: PlivoGetInputOptions): string {
  * ([call control XML](https://www.plivo.com/docs/voice-agents/audio-streaming/xml/call-control)): `<Number>` for an
  * E.164 number, `<User>` for a SIP URI.
  *
- * @throws {TypeError} When `to` is neither an E.164 number nor a SIP URI, or `action` is not an absolute http(s) URL.
- *   The error names the field, never its value.
+ * @throws {TypeError} When `to` is neither an E.164 number nor a SIP URI, `callerId` is not an E.164 number, or
+ *   `action` is not an absolute http(s) URL. The error names the field, never its value.
  * @throws {RangeError} When `timeoutSeconds` is not a whole number of 1 or more.
  */
 export function plivoDialXml(options: CarrierDialOptions): string {
   const target = dialTarget(options.to);
   const dial = attributes({
     action: options.action === undefined ? undefined : webUrl(options.action, 'action'),
-    callerId: options.callerId,
+    callerId: options.callerId === undefined ? undefined : callerIdNumber(options.callerId),
     timeout: wholeNumber(options.timeoutSeconds, 'timeoutSeconds', 1),
   });
   const noun = target.sip ? `<User>${xmlText(target.value)}</User>` : `<Number>${xmlText(target.value)}</Number>`;
@@ -517,6 +517,13 @@ function dialTarget(to: string): { sip: boolean; value: string } {
   const number = typeof to === 'string' ? validateE164(to) : null;
   if (number) return { sip: false, value: number };
   throw new TypeError('invalid dial target');
+}
+
+/** A caller id: an E.164 number, or a TypeError that never holds the value. */
+function callerIdNumber(callerId: string): string {
+  const number = typeof callerId === 'string' ? validateE164(callerId) : null;
+  if (!number) throw new TypeError('invalid callerId');
+  return number;
 }
 
 /** Whether a string holds a C0 control, DEL or a C1 control. */
