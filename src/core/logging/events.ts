@@ -221,8 +221,10 @@ export const AGENTOS_EVENTS = {
   'memory.recall.rerank_unavailable': { provider: { enum: ['local'] }, reason: { enum: ['missing_dependency', 'load_failed'] } },
   'memory.recall.budget_clamped': { requested: 'int', effective: 'int', hop: 'int', reason: { enum: ['prompt_share', 'fixed_prompt', 'zero_remaining', 'invalid'] } },
   'memory.recall.allocation_exhausted': { requested: 'int', candidates: 'int' },
-  // A recall-related option that was set and is applied nowhere (`token_budget`: memoryProviderOptions.tokenBudget on a GMI agent whose cognitive memory supplies the block; `recall_budget`: memory.recall.budget.totalTokens with neither cognitive memory nor a memoryProvider.getContext; `memory_recall`: the agent's memory.recall beside a cognition.memory of its own).
-  'memory.recall.option_ignored': { option: { enum: ['token_budget', 'recall_budget', 'memory_recall', 'remote_provider'] } },
+  // A memory provider's recall was trimmed to the block a turn sends: items past `memory.recall.maxTraces` (`items_capped`), then items and catalog entries past the block's token budget counted on the block as sent (`budget` -1 when it is not finite), and whether the one item kept was cut. Counts only.
+  'memory.recall.block_trimmed': { budget: 'int', tokens: 'int', items_kept: 'int', items_capped: 'int', items_dropped: 'int', catalog_dropped: 'int', text_cut: { enum: ['yes', 'no'] } },
+  // A recall-related option that was set and is applied nowhere (`token_budget`: memoryProviderOptions.tokenBudget on a GMI agent whose cognitive memory supplies the block; `recall_budget`: memory.recall.budget.totalTokens with neither cognitive memory nor a memoryProvider.getContext; `recall_max_traces`: memory.recall.maxTraces in the same case; `memory_recall`: the agent's memory.recall beside a cognition.memory of its own).
+  'memory.recall.option_ignored': { option: { enum: ['token_budget', 'recall_budget', 'recall_max_traces', 'memory_recall', 'remote_provider'] } },
   // A `memory.recall` setting refused at construction, before the throw; `option` is the field under `memory.recall`.
   'memory.recall.option_rejected': { option: 'word', reason: { enum: ['conflict', 'unsupported_provider', 'unsupported_runtime', 'invalid_value'] } },
   'memory.recall.reserve_fired': { added: 'int' },

@@ -357,6 +357,7 @@ export type {
   SessionSendStructuredResult,
 } from './api/agent.js';
 export type { MemoryRecallItem } from './api/runtime/memoryDataBlock.js';
+export { memoryRecallBlockTokens } from './api/runtime/memoryDataBlock.js';
 export { gmi, createGmi } from './api/gmi.js';
 export type { GmiOptions, GmiHandle } from './api/gmi.js';
 export { resolveCognition } from './api/runtime/gmiCognition.js';
