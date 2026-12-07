@@ -1,0 +1,362 @@
+/**
+ * Turn capture (`captureTurns()`) in both runtimes, as an IVR gather uses it: while an owner holds the turns, a turn the
+ * endpoint detector completes and the user's typed text go to the owner and never to the agent or the conversation,
+ * while `turn_complete` and transcripts still arrive; the agent's reply under way is cut as the capture begins, a host
+ * prompt is not; a second owner is refused; an owner that releases in its handler does not let that turn reach the
+ * agent; and after `release()` a final that comes late for the captured speech reaches no one, while the next turn
+ * reaches the agent once. The runtime without a call profile runs over the mock parts of
+ * `VoicePipelineOrchestrator.test.ts`; the call-profile runtime over the parts of `session-events.call-profile.test.ts`.
+ */
+import { EventEmitter } from 'node:events';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { VoicePipelineOrchestrator, type CallPipelineProfile } from '../VoicePipelineOrchestrator.js';
+import type {
+  AudioIdentity,
+  CapturedTurn,
+  EncodedAudioChunk,
+  IAudioEndpointDetector,
+  IBargeinHandler,
+  IEndpointDetector,
+  IPlaybackTransport,
+  IStreamTransport,
+  IVadSession,
+  IVoicePipelineAgentSession,
+  ScopedAudioFrame,
+  ScopedStreamingSTTSession,
+  StreamingSTTSession,
+  StreamingTTSConfig,
+  StreamingTTSSession,
+  TurnCompleteEvent,
+  VoicePipelineSession,
+  VoiceSessionEventMap,
+} from '../types.js';
+
+/** The parts of a session without a call profile: a transport, STT and TTS sessions, a detector and an agent. */
+function componentParts() {
+  const transport = Object.assign(new EventEmitter(), {
+    id: 'transport-1',
+    state: 'open' as const,
+    sendAudio: vi.fn(async () => {}),
+    sendControl: vi.fn(async () => {}),
+    close: vi.fn(),
+  }) as unknown as IStreamTransport & EventEmitter;
+  const stt = Object.assign(new EventEmitter(), { pushAudio: vi.fn(), flush: vi.fn(async () => {}), close: vi.fn() }) as unknown as StreamingSTTSession & EventEmitter;
+  const tts = Object.assign(new EventEmitter(), { pushTokens: vi.fn(), flush: vi.fn(async () => {}), cancel: vi.fn(), close: vi.fn() }) as unknown as StreamingTTSSession & EventEmitter;
+  const endpoint = Object.assign(new EventEmitter(), { mode: 'heuristic' as const, pushVadEvent: vi.fn(), pushTranscript: vi.fn(), reset: vi.fn() }) as unknown as IEndpointDetector & EventEmitter;
+  const bargein: IBargeinHandler = { mode: 'hard-cut', handleBargein: vi.fn(() => ({ type: 'cancel' as const })) };
+  const agent: IVoicePipelineAgentSession = {
+    sendText: vi.fn(() => ({
+      [Symbol.asyncIterator]: async function* () {
+        yield 'Sure.';
+      },
+    })),
+    abort: vi.fn(),
+  };
+  return { transport, stt, tts, endpoint, bargein, agent };
+}
+
+/** A session without a call profile over {@link componentParts}, with the user items and turns it emits. */
+async function componentSession() {
+  const parts = componentParts();
+  const orchestrator = new VoicePipelineOrchestrator({ stt: 'mock-stt', tts: 'mock-tts', maxTurnDurationMs: 30_000 });
+  const session = await orchestrator.startSession(parts.transport, parts.agent, {
+    streamingSTT: { providerId: 'mock-stt', isStreaming: false, startSession: vi.fn(async () => parts.stt) },
+    streamingTTS: { providerId: 'mock-tts', startSession: vi.fn(async () => parts.tts) },
+    endpointDetector: parts.endpoint,
+    bargeinHandler: parts.bargein,
+  });
+  const userItems: string[] = [];
+  const turns: string[] = [];
+  const finals: string[] = [];
+  session.on('conversation_item_added', ({ item }: VoiceSessionEventMap['conversation_item_added']) => {
+    if (item.role === 'user') userItems.push(item.text);
+  });
+  session.on('turn_complete', (event: TurnCompleteEvent) => turns.push(event.transcript));
+  session.on('user_input_transcribed', (event: VoiceSessionEventMap['user_input_transcribed']) => {
+    if (event.isFinal) finals.push(event.transcript);
+  });
+  const said = (text: string): void => {
+    parts.stt.emit('transcript', { text, confidence: 0.9, words: [], isFinal: true });
+    parts.endpoint.emit('turn_complete', { transcript: text, confidence: 0.9, durationMs: 800, reason: 'silence_timeout' });
+  };
+  return { ...parts, orchestrator, session, userItems, turns, finals, said };
+}
+
+/** The capture of a started session, which both runtimes' sessions have. */
+const capture = (session: VoicePipelineSession, onTurn: (turn: CapturedTurn) => void) => session.captureTurns!(onTurn);
+
+describe('turn capture without a call profile', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('hands a spoken PIN and typed consent to the owner, never to the agent, then gives the turns back with no late final', async () => {
+    vi.useFakeTimers();
+    const f = await componentSession();
+    const captured: CapturedTurn[] = [];
+    const held = capture(f.session, (turn) => captured.push(turn));
+
+    f.said('4 2 7 1');
+    await vi.advanceTimersByTimeAsync(0);
+    f.transport.emit('message', { type: 'text_input', text: 'yes' });
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(captured).toEqual([
+      { transcript: '4 2 7 1', confidence: 0.9, durationMs: 800, reason: 'silence_timeout', source: 'speech' },
+      { transcript: 'yes', confidence: 1, durationMs: 0, reason: 'manual', source: 'text' },
+    ]);
+    expect(f.agent.sendText).not.toHaveBeenCalled();
+    expect(f.userItems).toEqual([]);
+    expect(f.orchestrator.state).toBe('listening');
+    // Transcripts and the spoken turn are still emitted.
+    expect(f.finals).toEqual(['4 2 7 1']);
+    expect(f.turns).toEqual(['4 2 7 1']);
+
+    held.release();
+    held.release();
+    // A final that comes late for the captured speech reaches neither the detector nor the agent.
+    const pushed = vi.mocked(f.endpoint.pushTranscript).mock.calls.length;
+    f.stt.emit('transcript', { text: '8', confidence: 0.9, words: [], isFinal: true });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(vi.mocked(f.endpoint.pushTranscript).mock.calls.length).toBe(pushed);
+
+    // New speech after the release is the agent's again, once.
+    f.transport.emit('audio', { samples: new Float32Array(2), sampleRate: 16000, timestamp: 1 });
+    f.said('what are your hours');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.agent.sendText).toHaveBeenCalledOnce();
+    expect(f.agent.sendText).toHaveBeenCalledWith('what are your hours', expect.anything());
+    expect(f.userItems).toEqual(['what are your hours']);
+    await f.orchestrator.stopSession();
+  });
+
+  it("cuts the agent's reply under way, refuses a second owner, and keeps a turn its owner releases on from the agent", async () => {
+    vi.useFakeTimers();
+    const f = await componentSession();
+    f.said('hello');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.orchestrator.state).toBe('speaking');
+
+    const first = capture(f.session, vi.fn());
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.tts.cancel).toHaveBeenCalledOnce();
+    expect(f.orchestrator.state).toBe('listening');
+    expect(() => capture(f.session, vi.fn())).toThrow(/already captured/);
+    first.release();
+
+    // An owner that releases as it is handed the turn: the turn still never reaches the agent.
+    const onTurn = vi.fn(() => second.release());
+    const second = capture(f.session, onTurn);
+    f.said('two');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(onTurn).toHaveBeenCalledOnce();
+    expect(f.agent.sendText).toHaveBeenCalledOnce();
+    expect(f.userItems).toEqual(['hello']);
+
+    // An owner that throws is reported, and the session goes on.
+    const errors: unknown[] = [];
+    f.orchestrator.on('error', (error) => errors.push(error));
+    const third = capture(f.session, () => {
+      throw new Error('PIN 4271 refused');
+    });
+    f.said('4 2 7 1');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(errors).toHaveLength(1);
+    expect(f.orchestrator.state).toBe('listening');
+    third.release();
+    await f.orchestrator.stopSession();
+    expect(() => capture(f.session, vi.fn())).toThrow(/not started/);
+  });
+
+  it('leaves a host prompt playing as the capture begins', async () => {
+    vi.useFakeTimers();
+    const f = await componentSession();
+    const prompt = f.orchestrator.say('Press one for sales.').catch(() => {});
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.orchestrator.state).toBe('speaking');
+    const held = capture(f.session, vi.fn());
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.tts.cancel).not.toHaveBeenCalled();
+    expect(f.orchestrator.state).toBe('speaking');
+    held.release();
+    await f.orchestrator.stopSession();
+    await prompt;
+  });
+});
+
+/** A call over fake parts, as `session-events.call-profile.test.ts` builds it, with the call's identity readable. */
+async function callSession() {
+  const initial: AudioIdentity = {
+    scopeId: 'scope-a',
+    callId: 'call-a',
+    turnId: 'turn-a',
+    generation: { workerGeneration: 1, inferenceGeneration: 1, transportEpoch: 1 },
+  };
+  let identity = initial;
+  let ack!: () => void;
+  const transport: IPlaybackTransport = Object.assign(new EventEmitter(), {
+    id: 'transport-a',
+    state: 'open' as const,
+    sendAudio: vi.fn(async () => {}),
+    sendControl: vi.fn(async () => {}),
+    close: vi.fn(),
+    waitForPlayback: vi.fn(
+      async (generation: AudioIdentity['generation'], sequence: number, signal: AbortSignal) =>
+        new Promise<{ generation: AudioIdentity['generation']; sequence: number; playedSamples: number; sampleRate: number }>((resolve, reject) => {
+          ack = () => resolve({ generation, sequence, playedSamples: 320, sampleRate: 16000 });
+          if (signal.aborted) reject(new Error('aborted'));
+          else signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+        })
+    ),
+    clearPlayback: vi.fn(async () => {}),
+  });
+  const stt: ScopedStreamingSTTSession = Object.assign(new EventEmitter(), {
+    pushAudio() {},
+    pushAudioScoped: vi.fn(async () => {}),
+    reset: vi.fn(async (next: AudioIdentity) => {
+      identity = next;
+    }),
+    flush: async () => {},
+    close: vi.fn(),
+  });
+  const vad: IVadSession = Object.assign(new EventEmitter(), {
+    pushAudio: async (frame: ScopedAudioFrame) => {
+      vad.emit('vad', { ...frame, source: 'vad', type: 'speech_start', speech: true, durationMs: frame.samples.length / 16 });
+    },
+    reset: vi.fn(async () => {}),
+    flush: async () => {},
+    dispose: vi.fn(async () => {}),
+  });
+  const endpoint: IAudioEndpointDetector = Object.assign(new EventEmitter(), {
+    mode: 'semantic' as const,
+    pushAudio: vi.fn(async () => {}),
+    pushVadEvent: vi.fn(async () => {}),
+    pushTranscript: vi.fn(async () => {}),
+    reset: vi.fn(async () => {}),
+    dispose: vi.fn(async () => {}),
+  });
+  const agent = {
+    sendText: vi.fn(async function* () {
+      yield 'hello';
+    }),
+    abort: vi.fn(),
+  };
+  const profile: CallPipelineProfile = {
+    identity: initial,
+    vadSession: vad,
+    audioEndpointDetector: endpoint,
+    maxInputFrames: 32,
+    maxInputSamples: 10240,
+    playback: { maxBytes: 64000, maxDurationMs: 2000 },
+    minSpeechMs: 120,
+    maxTextCharacters: 4096,
+    maxSynthesisRequests: 64,
+    onGeneration: vi.fn(async () => {}),
+    onInterrupted: vi.fn(),
+    onFailure: vi.fn(),
+    fenceInference: vi.fn(async () => {}),
+  };
+  const runtime = new VoicePipelineOrchestrator({ stt: 'fake', tts: 'fake' });
+  const session = await runtime.startSession(transport, agent, {
+    streamingSTT: { providerId: 'fake', isStreaming: true, startSession: async () => stt },
+    streamingTTS: {
+      providerId: 'fake',
+      startSession: async (config?: StreamingTTSConfig) => {
+        let sink: ((chunk: EncodedAudioChunk) => Promise<void>) | undefined;
+        const t: StreamingTTSSession = Object.assign(new EventEmitter(), {
+          pushTokens() {},
+          setAudioSink(fn: (chunk: EncodedAudioChunk) => Promise<void>) {
+            sink = fn;
+          },
+          async writeTokens() {
+            const scoped = config!.call!;
+            await sink!({
+              scopeId: scoped.scopeId,
+              callId: scoped.callId,
+              audio: Buffer.alloc(640),
+              format: 'pcm',
+              container: 'raw',
+              sampleRate: 16000,
+              durationMs: 20,
+              text: 'hello',
+              generation: { ...scoped.generation },
+            });
+          },
+          async flush() {
+            t.emit('flush_complete');
+          },
+          cancel: vi.fn(),
+          close: vi.fn(),
+        });
+        return t;
+      },
+    },
+    callProfile: profile,
+  });
+  const userItems: string[] = [];
+  session.on('conversation_item_added', ({ item }: VoiceSessionEventMap['conversation_item_added']) => {
+    if (item.role === 'user') userItems.push(item.text);
+  });
+  /** The detector completes a turn of `id`'s recognition turn, the call's current one when not given. */
+  const turn = (transcript: string, id: AudioIdentity = identity) =>
+    endpoint.emit('turn_complete', { ...id, transcript, confidence: 1, durationMs: 20, reason: 'manual' });
+  return { runtime, session, transport, stt, agent, profile, userItems, turn, identity: () => identity, ack: () => ack() };
+}
+
+describe('turn capture under a call profile', () => {
+  it('hands a spoken PIN and typed consent to the owner, moves the recognition on, and drops a late turn of the captured speech', async () => {
+    const f = await callSession();
+    const captured: CapturedTurn[] = [];
+    const resets = (): number => vi.mocked(f.stt.reset).mock.calls.length;
+    const before = resets();
+    const held = capture(f.session, (turn) => captured.push(turn));
+
+    f.turn('4 2 7 1');
+    // The recognition moves to a new turn: what the recognizer held of the PIN is dropped.
+    await vi.waitFor(() => expect(resets()).toBe(before + 1));
+    f.transport.emit('message', { type: 'text_input', text: 'yes' });
+    await vi.waitFor(() => expect(captured).toHaveLength(2));
+    expect(captured).toEqual([
+      { transcript: '4 2 7 1', confidence: 1, durationMs: 20, reason: 'manual', source: 'speech' },
+      { transcript: 'yes', confidence: 1, durationMs: 0, reason: 'manual', source: 'text' },
+    ]);
+    expect(f.agent.sendText).not.toHaveBeenCalled();
+    expect(f.userItems).toEqual([]);
+
+    const during = f.identity();
+    held.release();
+    // The typed text moved the recognition on once more, and the release once more.
+    await vi.waitFor(() => expect(resets()).toBe(before + 3));
+    // A turn of the recognition turn the capture held reaches no one.
+    f.turn('8', during);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(f.agent.sendText).not.toHaveBeenCalled();
+
+    // The next turn is the agent's, once.
+    f.turn('what are your hours');
+    await vi.waitFor(() => expect(f.transport.waitForPlayback).toHaveBeenCalledOnce());
+    expect(f.agent.sendText).toHaveBeenCalledOnce();
+    expect(f.agent.sendText).toHaveBeenCalledWith('what are your hours', expect.anything());
+    expect(f.userItems).toEqual(['what are your hours']);
+    f.ack();
+    await vi.waitFor(() => expect(f.runtime.state).toBe('listening'));
+    expect(f.profile.onFailure).not.toHaveBeenCalled();
+    await f.runtime.stopSession();
+  });
+
+  it("cuts the agent's reply under way and refuses a second owner", async () => {
+    const f = await callSession();
+    f.turn('hello');
+    await vi.waitFor(() => expect(f.transport.waitForPlayback).toHaveBeenCalledOnce());
+    expect(f.runtime.state).toBe('speaking');
+
+    const held = capture(f.session, vi.fn());
+    await vi.waitFor(() => expect(f.runtime.state).toBe('listening'));
+    expect(f.agent.abort).toHaveBeenCalled();
+    expect(() => capture(f.session, vi.fn())).toThrow(/already captured/);
+    held.release();
+    expect(f.profile.onFailure).not.toHaveBeenCalled();
+    await f.runtime.stopSession();
+    expect(() => capture(f.session, vi.fn())).toThrow(/not started/);
+  });
+});

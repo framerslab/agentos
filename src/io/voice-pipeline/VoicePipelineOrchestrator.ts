@@ -157,6 +157,8 @@ import {
   type ScopedTranscriptEvent,
   type TurnCompleteEvent,
   type ScopedTurnCompleteEvent,
+  type CapturedTurn,
+  type TurnCapture,
   type VadEvent,
   type VadFrameEvent,
   type StreamingTTSUsageEvent,
@@ -633,6 +635,25 @@ interface ReplyRecord {
    * failed to open for the reply, or whose segment failed and was spoken again, does.
    */
   discarded?: boolean;
+  /** Whether this is a host prompt (`say()`) rather than the agent's reply to a turn: a turn capture does not cut it. */
+  prompt?: boolean;
+}
+
+/** The owner of a session's user turns while it captures them (`captureTurns()`). */
+interface TurnOwner {
+  onTurn(turn: CapturedTurn): void;
+}
+
+/** A captured turn as its owner gets it: the turn's text as `transcript`, with where it came from. */
+function capturedTurn(turn: UserTurn): CapturedTurn {
+  return {
+    transcript: turn.text,
+    confidence: turn.confidence,
+    durationMs: turn.durationMs,
+    reason: turn.reason,
+    source: turn.source,
+    ...(turn.language ? { language: turn.language } : {}),
+  };
 }
 
 /** The parts of a session without a call profile that its replies and their interruptions act on. */
@@ -866,6 +887,8 @@ export class VoicePipelineOrchestrator extends EventEmitter {
   private readonly clearedRecognitionItems = new Set<string>();
   private replyParts?: ReplyParts;
   private protectedPrompt?: ReplyRecord;
+  /** The owner of the user turns while a gather captures them (`captureTurns()`); the agent takes them otherwise. */
+  private turnOwner?: TurnOwner;
   private dropClientTurn?: () => void;
   /** The session events of a session without a call profile; a call profile's runtime has its own. */
   private readonly events: SessionEvents;
@@ -1854,6 +1877,9 @@ export class VoicePipelineOrchestrator extends EventEmitter {
       const language = this.turnLanguage;
       this.turnLanguage = undefined;
       if (this.current !== 'listening') return;
+      // Who takes the turn is read before any listener runs: an owner that releases its capture in a listener cannot let
+      // this turn reach the agent, and one that captures in a listener does not take it.
+      const owner = this.turnOwner ?? null;
       // Re-emitted for waitForUserTurn() and for hosts that listen on the orchestrator or on the session.
       this._emitEach(this, 'turn_complete', event);
       if (this.publicSession) this._emitEach(this.publicSession, 'turn_complete', event);
@@ -1866,7 +1892,7 @@ export class VoicePipelineOrchestrator extends EventEmitter {
         durationMs: event.durationMs,
         confidence: event.confidence,
         ...(language ? { language } : {}),
-      });
+      }, owner);
     });
     const playbackFormat = transport.playbackFormat;
     const ttsProvider = streamingTTS.providerId;
@@ -1926,7 +1952,12 @@ export class VoicePipelineOrchestrator extends EventEmitter {
       this.supervise(() => speech.end(item));
     });
     this._wireClientTranscripts(transport, endpoint, speech, parts);
-    const publicSession = Object.assign(new EventEmitter(), { sessionId: randomUUID(), transport, close: (reason?: string) => this.stopSession(reason) });
+    const publicSession = Object.assign(new EventEmitter(), {
+      sessionId: randomUUID(),
+      transport,
+      close: (reason?: string) => this.stopSession(reason),
+      captureTurns: (onTurn: (turn: CapturedTurn) => void) => this.captureTurns(onTurn),
+    });
     // A getter, so the session reads the state of the moment rather than a copy taken here.
     Object.defineProperty(publicSession, 'state', { get: () => this.current });
     this.publicSession = publicSession as VoicePipelineSession;
@@ -1949,8 +1980,14 @@ export class VoicePipelineOrchestrator extends EventEmitter {
    *
    * @param parts - The session's parts.
    * @param turn - The turn.
+   * @param owner - Who takes the turn: the owner of a turn capture (`captureTurns()`), which gets it in place of the
+   *   agent and the conversation, or `null` for the agent; the owner of the moment when not given.
    */
-  private _takeTurn(parts: ReplyParts, turn: UserTurn): void {
+  private _takeTurn(parts: ReplyParts, turn: UserTurn, owner: TurnOwner | null = this.turnOwner ?? null): void {
+    if (owner) {
+      this._handTurn(owner, turn);
+      return;
+    }
     const { transport, agent, tts, endpoint } = parts;
     // The turn joins the conversation as the agent takes it.
     this.events.emit('conversation_item_added', {
@@ -2676,7 +2713,7 @@ export class VoicePipelineOrchestrator extends EventEmitter {
     const parts = this.replyParts;
     if (this.current !== 'listening' || !parts) throw new Error('Voice session is not listening');
     if (!text.trim()) return;
-    const reply: ReplyRecord = { audioRefusalReported: false, playsUntil: 0, started: true, audioSent: false };
+    const reply: ReplyRecord = { audioRefusalReported: false, playsUntil: 0, started: true, audioSent: false, prompt: true };
     this._currentReply = reply;
     this.protectedPrompt = options?.allowInterruptions === false ? reply : undefined;
     this.text = text;
@@ -2728,8 +2765,72 @@ export class VoicePipelineOrchestrator extends EventEmitter {
     }
   }
 
+  /**
+   * Takes the session's completed user turns for one owner, as an IVR gather does; under a call profile, the call's.
+   * Until `release()`, each turn the endpoint detector completes and each typed text goes to `onTurn` and never to the
+   * agent or the conversation; `turn_complete` and transcripts are still emitted. A response the agent is preparing or
+   * speaking is cut as the capture begins; a host prompt (`say()`) is not. `release()` gives the turns back and drops
+   * what was heard toward a turn not yet complete, so a final that comes late never reaches the agent.
+   *
+   * @param onTurn - Gets each captured turn. A throw is reported as a listener's is, by its type alone, and the session
+   *   goes on.
+   * @returns The capture.
+   * @throws {Error} When the session is not started or has closed, or while another owner holds the turns.
+   */
+  captureTurns(onTurn: (turn: CapturedTurn) => void): TurnCapture {
+    if (this.call) return this.call.captureTurns(onTurn);
+    if (this.current === 'closed' || !this.replyParts) throw new Error('Voice session is not started');
+    if (this.turnOwner) throw new Error('The turns of this session are already captured');
+    const owner: TurnOwner = { onTurn };
+    this.turnOwner = owner;
+    // A response to an earlier turn would speak over the owner's prompt.
+    if (this.current === 'processing' || (this.current === 'speaking' && !this._currentReply.prompt)) void this.interrupt().catch(() => {});
+    let released = false;
+    return {
+      release: () => {
+        if (released) return;
+        released = true;
+        if (this.turnOwner !== owner) return;
+        this.turnOwner = undefined;
+        if (this.current !== 'closed') this._dropHeard();
+      },
+    };
+  }
+
+  /**
+   * Hands a captured turn to its owner while it still holds the turns: a turn of a capture released meanwhile goes to
+   * no one.
+   *
+   * @param owner - The owner the turn was routed to.
+   * @param turn - The turn.
+   */
+  private _handTurn(owner: TurnOwner, turn: UserTurn): void {
+    if (this.turnOwner !== owner) return;
+    try {
+      owner.onTurn(capturedTurn(turn));
+    } catch (err) {
+      // Named by the error's type alone: it can quote the turn.
+      this._listenerFailed(err, 'a turn capture', 'turn_capture');
+    }
+  }
+
   /** Drops the detector's pending turn and any pending client transcript lines. */
   clearUserTurn(): void {
+    this._dropHeard();
+    const open = this.interruption;
+    if (open && this.replyParts) {
+      open.told.length = 0;
+      open.finals = open.segments;
+      open.lingering = false;
+      this._resumeReply(open, this.replyParts);
+    }
+  }
+
+  /**
+   * Drops what the recognizer and the endpoint detector hold toward the user's turn, and the client's open transcript
+   * lines: a final that comes later for speech heard so far is dropped, and the next turn starts with new speech.
+   */
+  private _dropHeard(): void {
     this.discardRecognition = true;
     this.waitForSpeechStart ||= this.recognitionSpeaking;
     this.recognitionSpeaking = false;
@@ -2742,13 +2843,6 @@ export class VoicePipelineOrchestrator extends EventEmitter {
     this.turnLanguage = undefined;
     this.endpoint?.reset();
     if (this.events.user === 'speaking') this.events.userTo('listening');
-    const open = this.interruption;
-    if (open && this.replyParts) {
-      open.told.length = 0;
-      open.finals = open.segments;
-      open.lingering = false;
-      this._resumeReply(open, this.replyParts);
-    }
   }
 
   private acceptRecognition(item?: string, starts = false): boolean {
@@ -2856,6 +2950,10 @@ class CallPipelineRuntime extends EventEmitter implements VoicePipelineSession {
   private replyText = '';
   /** Whether a reply or a prompt is being spoken: an interruption cuts it. */
   private replying = false;
+  /** What the call is preparing or speaking: the agent's reply to a turn, or a host prompt (`speak()`). */
+  private speaking?: 'reply' | 'say';
+  /** The owner of the user turns while a gather captures them (`captureTurns()`); the agent takes them otherwise. */
+  private turnOwner?: TurnOwner;
   /** The first failure the call ended on, for its `close` event. */
   private failure?: Error;
   /**
@@ -2990,6 +3088,53 @@ class CallPipelineRuntime extends EventEmitter implements VoicePipelineSession {
 
   private watch(emitter: EventEmitter, source: VoiceSessionErrorSource): void {
     emitter.on('error', () => this.fail('provider_failure', source));
+  }
+
+  /**
+   * Takes the call's completed user turns for one owner, as an IVR gather does: until `release()`, each turn the
+   * endpoint detector completes and each typed text goes to `onTurn`, never to the agent or the conversation, and the
+   * recognition then moves to a new turn; `turn_complete` and transcripts are still emitted. The agent's reply being
+   * prepared or spoken is cut as the capture begins; a host prompt (`speak()`) is not. `release()` gives the turns back
+   * and moves the recognition to a new turn, so a final that comes late for speech heard during the capture is dropped.
+   *
+   * @param onTurn - Gets each captured turn. A throw is reported as a listener's is, by its type alone, and the call goes
+   *   on.
+   * @returns The capture.
+   * @throws {Error} When the call is stopping or closed, or while another owner holds the turns.
+   */
+  captureTurns(onTurn: (turn: CapturedTurn) => void): TurnCapture {
+    if (this.stopping || this.current === 'closed') throw new Error('Voice session is not started');
+    if (this.turnOwner) throw new Error('The turns of this session are already captured');
+    const owner: TurnOwner = { onTurn };
+    this.turnOwner = owner;
+    if ((this.current === 'processing' || this.current === 'speaking') && this.speaking === 'reply') void this.interrupt('other').catch(() => {});
+    let released = false;
+    return {
+      release: () => {
+        if (released) return;
+        released = true;
+        if (this.turnOwner !== owner) return;
+        this.turnOwner = undefined;
+        this.fenceTurn();
+      },
+    };
+  }
+
+  /**
+   * Moves the recognition to a new turn while the call listens, as a turn the agent takes does, without asking the
+   * agent: what the recognizer holds of the last turn is dropped, and its events no longer match the call.
+   */
+  private fenceTurn(): void {
+    if (this.stopping || this.current !== 'listening' || this.detached || this.changing) return;
+    this.changing = true;
+    const generation = this.advance();
+    this.response = (async () => {
+      await this.profile.onGeneration(generation);
+      await this.resetInput();
+      this.changed();
+    })().catch((err: unknown) => {
+      if (this.live(generation)) this.fail('provider_failure', err instanceof PartFailure ? err.source : 'session');
+    });
   }
 
   /** Advances the inference generation and the recognition turn; nothing of the previous generation can speak. */
@@ -3177,9 +3322,11 @@ class CallPipelineRuntime extends EventEmitter implements VoicePipelineSession {
     if (this.stopping || !this.matches(event) || this.detached || this.changing || this.current !== 'listening') return;
     const language = this.turnLanguage;
     this.turnLanguage = undefined;
+    // Who takes the turn is read before any listener runs, as without a call profile.
+    const owner = this.turnOwner ?? null;
     this.emitEach('turn_complete', event);
     if ((this.current as PipelineState) !== 'listening' || this.detached || this.changing) return;
-    this.takeTurn(event, { text: event.transcript, source: 'speech', reason: event.reason, durationMs: event.durationMs, confidence: event.confidence, ...(language ? { language } : {}) });
+    this.takeTurn(event, { text: event.transcript, source: 'speech', reason: event.reason, durationMs: event.durationMs, confidence: event.confidence, ...(language ? { language } : {}) }, owner);
   }
 
   /**
@@ -3311,8 +3458,23 @@ class CallPipelineRuntime extends EventEmitter implements VoicePipelineSession {
    * @param identity - The recognition turn the user's turn ends: the endpoint detector's event, or the call's identity
    *   as it takes typed text. The reply carries its scope, call and turn with the new generation.
    * @param turn - The turn.
+   * @param owner - Who takes the turn: the owner of a turn capture (`captureTurns()`), which gets it in place of the
+   *   agent and the conversation, after which the recognition moves to a new turn; or `null` for the agent; the owner of
+   *   the moment when not given.
    */
-  private takeTurn(identity: AudioIdentity, turn: UserTurn): void {
+  private takeTurn(identity: AudioIdentity, turn: UserTurn, owner: TurnOwner | null = this.turnOwner ?? null): void {
+    if (owner) {
+      if (this.turnOwner === owner) {
+        try {
+          owner.onTurn(capturedTurn(turn));
+        } catch (err) {
+          this.listenerFailed(err, 'a turn capture', 'turn_capture');
+        }
+      }
+      this.fenceTurn();
+      return;
+    }
+    this.speaking = 'reply';
     // The turn joins the conversation as the agent takes it.
     this.events.emit('conversation_item_added', {
       item: { role: 'user', text: turn.text, ...(turn.language ? { language: turn.language } : {}), source: turn.source, endpointReason: turn.reason },
@@ -3456,6 +3618,7 @@ class CallPipelineRuntime extends EventEmitter implements VoicePipelineSession {
   /** Speaks graph output as a reply of its own generation; the call must be listening. */
   async speak(text: string | AsyncIterable<string>): Promise<void> {
     if (this.stopping || this.current !== 'listening' || this.detached || this.changing) throw new Error('session not ready');
+    this.speaking = 'say';
     this.stateTo('processing');
     // A listener of the agent's move to thinking may have closed the call: a closed call speaks no prompt.
     if ((this.current as PipelineState) !== 'processing') return;
