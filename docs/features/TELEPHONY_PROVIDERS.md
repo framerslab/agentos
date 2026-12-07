@@ -26,8 +26,9 @@ Three providers ship in [`src/io/channels/telephony/providers/`](https://github.
 11. [Carrier protocol profile](#carrier-protocol-profile)
 12. [Callback identity and persistence](#callback-identity-and-persistence)
 13. [Host manager binding](#host-manager-binding)
-14. [Speech XML compatibility](#speech-xml-compatibility)
-15. [Testing calls](#testing-calls)
+14. [Call control and phone capability packs](#call-control-and-phone-capability-packs)
+15. [Speech XML compatibility](#speech-xml-compatibility)
+16. [Testing calls](#testing-calls)
 
 ---
 
@@ -442,6 +443,51 @@ Retain terminal records and processed ids for the configured callback and accoun
 `bindVoiceProvider(provider, manager)` registers the provider on the supplied manager and returns a `VoiceProviderBinding`. Its `manager` property is the actual host instance, and its stable `toolHandler` proxy uses that instance. `setManager` explicitly rebinds the proxy; it does not dispose the old manager. This contract lets carrier packs expose their manager rather than hide an unreachable private manager or immutable empty handler. Extension descriptor loading must select this typed binding; loading a package alone is not a complete phone server. `bindVoiceProvider` is imported from `@framers/agentos/io/channels/telephony/CallManager`.
 
 The handler's `speakText` retains its transcript/state semantics. Connect the real synthesis and media path to produce audible speech. The host supplies webhook routes, authentication, credentials, persistence and call admission policy.
+
+---
+
+## Call control and phone capability packs
+
+`ICallControl` is what a provider or a call's transport can do to a live call beyond starting and ending it. Its `capabilities` set names what it implements, out of `answer`, `reject`, `transfer`, `hold`, `record`, `dtmf` and `machine-detection`, and each has an optional method (`answerCall`, `rejectCall`, `transferCall`, `holdCall` and `resumeCall`, `startRecording` and `stopRecording`, `sendDtmf`, `requestMachineDetection`). A flow checks `capabilities` before it asks, and takes another path when the capability is missing. `isCallControl(value)` tells whether a provider offers any. A recording is a `CallRecordingHandle` whose `completed` and `stop()` settle with the same `CallRecordingArtifact` once the audio is final. Keys, recordings and their URIs are content: nothing logs them.
+
+A phone capability (call transfer, voicemail, recording, hold) comes from a pack. The pack registers a `CallCapabilityPayload` under the extension kind `call-capability` (`EXTENSION_KIND_CALL_CAPABILITY`), naming the capability, its package, and the `providers` and media paths (`transports`) it works with. Carrier providers register under `voice-provider` (`EXTENSION_KIND_VOICE_CALL_PROVIDER`).
+
+```typescript
+import { CallManager } from '@framers/agentos/io/channels/telephony';
+
+const manager = new CallManager(config);
+manager.hydrateFromExtensionManager(extensionManager); // providers and capabilities the extension manager holds active
+manager.attachCallMedia(callId, { kind: 'livekit', handle: transport, participantIdentity, say, playAudio, onDtmf });
+const hold = await manager.useCapability(callId, 'call-hold');
+```
+
+- `hydrateFromExtensionManager(extensions)` registers each active `voice-provider` descriptor as a provider and each `call-capability` descriptor as a capability. No capability is created: a pack imports its SDK inside `create()`, so it costs nothing until a call uses it. `registerCapability(payload)` registers one directly.
+- `useCapability(callId, name)` creates the capability with the call's context on its first use and returns the same API for that call until the call ends. It rejects with `CallCapabilityUnavailableError` (`code: 'capability_unavailable'`) when no pack offers the capability (`reason: 'not-installed'`), or when its pack does not work with the call's provider (`unsupported-provider`) or media path (`unsupported-transport`); the error names the pack's package. A capability whose `create()` rejects is created afresh on the next use. A call that is not live is refused.
+- `attachCallMedia(callId, media)` gives the call a `CallMediaPath`: its `kind` (`livekit`, `carrier-stream`), the transport as `handle`, the SIP participant's identity, and what the path can do (`say`, `playAudio`, `onDtmf`, `onInboundAudio`, `onOutboundAudio`). A call with none attached is a `webhook` call. The returned function detaches it, and the call's end lets it go.
+
+The `CallCapabilityContext` a capability is created with holds:
+
+| Member | What it does |
+|---|---|
+| `callId`, `provider`, `transport` | The call, its provider's name, and its media path (`kind`, `handle`, `participantIdentity`) |
+| `control` | The provider's `ICallControl`; an empty `capabilities` set when it offers none |
+| `say(text)` | Speaks through the media path's `say`. On a `webhook` call it uses the provider's `playTts` and records the line as the call's speech, and is refused when the provider has neither |
+| `playAudio(source, options?)` | Plays a URL or PCM16 chunks through the media path; refused with `capability_unavailable` on a path that cannot |
+| `onDtmf(listener)` | The caller's keys, from the media path, or from the call's `call:dtmf` webhooks (`source: 'webhook'`) when the path reports none |
+| `onInboundAudio`, `onOutboundAudio` | The caller's audio and the agent's audio as it is queued, played and cleared, on one 48 kHz timeline, when the media path reports them |
+| `record(entry)` | Emits a `call:capability` manager event with the entry's `kind`, `at` and `data` (ids and flags, never content) |
+| `hangup()` | Hangs the call up through the manager |
+| `signal` | Aborts when the call ends: the capability stops its work then |
+
+A pack adds its API to `CallCapabilityRegistry` by module augmentation, so `useCapability` is typed by name:
+
+```typescript
+declare module '@framers/agentos/io/channels/telephony' {
+  interface CallCapabilityRegistry {
+    'call-hold': { hold(options?: { audioUrl?: string }): Promise<void>; resume(): Promise<void> };
+  }
+}
+```
 
 ---
 
