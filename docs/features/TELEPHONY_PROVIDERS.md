@@ -380,7 +380,7 @@ Every URL (`action`, `prompt.play`, `url`) must be an absolute `http:` or `https
 | `loop` | 0 to 9; 0 repeats the audio until the call ends |
 | `language` | A language tag such as `en-US` |
 | `eventKey` | 1 to 256 characters |
-| `to` | An E.164 number (spaces, dashes and brackets are removed) or a `sip:` or `sips:` URI with no spaces or control characters |
+| `to` | An E.164 number (spaces, dashes and brackets are removed) or a `sip:` or `sips:` URI with no spaces, control characters or commas (a carrier can read what follows a comma as keys to send) |
 
 A refused URL, key, input, language or dial target throws a `TypeError` that names the option and never its value (a URL can carry a token, and a dial target is a phone number); a number out of range throws a `RangeError`.
 
@@ -571,6 +571,20 @@ declare module '@framers/agentos/io/channels/telephony' {
   }
 }
 ```
+
+### What each carrier provider controls
+
+The carrier providers implement `ICallControl` themselves, so the manager hands the provider to a capability as its `control`. Each method checks its input before any request and refuses with a `TypeError` that never holds a number or a key; a refused or failed request rejects with the carrier's HTTP status.
+
+| Capability | Telnyx | Twilio | Plivo |
+| --- | --- | --- | --- |
+| `answer` | Carrier profile: [`answer`](https://developers.telnyx.com/api-reference/call-commands/answer-call) with the media stream ([Inbound calls](#inbound-calls)) | Through the answer route's TwiML, not a command | Through the answer route's XML, not a command |
+| `reject` | Carrier profile: [`reject`](https://developers.telnyx.com/api-reference/call-commands/reject-a-call), `CALL_REJECTED` (603), or `USER_BUSY` (486) for `reason: 'busy'` | Through the answer route's `<Reject>` | Through the answer route's XML |
+| `transfer` | [`transfer`](https://developers.telnyx.com/api-reference/call-commands/transfer-call): `to`, `from` from `callerId`, `timeout_secs` from `ringingTimeoutMs` (5 to 600 s). When the destination does not answer, the call stays up with the agent | [Updates the call](https://www.twilio.com/docs/voice/tutorials/how-to-modify-calls-in-progress) with `twilioDialTwiml`'s `<Dial>`: `callerId`, `timeout` from `ringingTimeoutMs` (5 to 600 s). The agent's stream ends; when the destination does not answer, the call ends | Not offered: Plivo's transfer fetches new XML from a URL, so a host serves `plivoDialXml` and updates the call itself |
+| `dtmf` | [`send_dtmf`](https://developers.telnyx.com/api-reference/call-commands/send-dtmf): `0`-`9`, `*`, `#`, `A`-`D`, `w`, `W` | Not offered: `<Play digits>` replaces the call's running TwiML, its stream included | [Send DTMF](https://www.plivo.com/docs/voice/api/calls#send-dtmf) on the first leg: `0`-`9`, `*`, `#`, `w`, `W` |
+| `hold`, `record`, `machine-detection` | Not offered | Not offered | Not offered |
+
+`transferCall` takes `mode: 'cold'` only and an E.164 number or a `sip:` URI as `to` (the rule of the [IVR builders](#ivr-builders-gather-dial-record-and-play)); `callerId` is an E.164 number. Neither carrier has a dial-tone option, so `playDialtone` sends nothing: the caller hears the destination ring. `sendDtmf` takes at most 64 characters. The capabilities of a Telnyx provider follow its profile: `transfer` and `dtmf` in either, `answer` and `reject` in the carrier profile only, where its `answerCall` and `rejectCall` send their commands.
 
 ---
 
