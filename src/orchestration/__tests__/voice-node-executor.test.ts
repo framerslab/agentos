@@ -446,8 +446,37 @@ describe('VoiceNodeExecutor exit keywords and silence', () => {
     session.emit('user_input_transcribed', { transcript: 'Please cancel my order.', isFinal: true, createdAt: 2 });
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(settled).toBe(false);
+    // A close in the same tick as the final does not take the keyword's place.
     session.emit('user_input_transcribed', { transcript: 'No, thanks.', isFinal: true, createdAt: 3 });
+    session.emit('close', { reason: 'transport_closed', createdAt: 4 });
     expect((await run).routeTarget).toBe('declined');
+  });
+
+  it("takes a webhook-driven call's keys and its end from the call manager", async () => {
+    const executor = new VoiceNodeExecutor(vi.fn());
+    const gather = createVoiceNode(
+      { mode: 'gather', prompt: 'Press 1 or 2.', numDigits: 1, choices: { sales: { digits: '1' }, support: { digits: '2' } } },
+      { 'choice:support': 'support', hangup: 'end' },
+    );
+    const { session, transport } = startedSession();
+    const manager = new EventEmitter();
+    const callManager = { on: (handler: (event: unknown) => void) => { manager.on('event', handler); return () => manager.off('event', handler); } };
+    const speakPrompt = vi.fn(async () => undefined);
+    const state = { scratch: { voiceSession: session, voiceTransport: transport, voiceAdapter: { speakPrompt }, voiceCallManager: callManager, voiceCallId: 'call-1' } } as any;
+
+    const keyed = executor.execute(gather, state);
+    await vi.waitFor(() => expect(speakPrompt).toHaveBeenCalledOnce());
+    // Another call's result is not this call's.
+    manager.emit('event', { type: 'call:gather', callId: 'call-2', data: { input: 'dtmf', digits: '1' } });
+    manager.emit('event', { type: 'call:gather', callId: 'call-1', data: { input: 'dtmf', digits: '2' } });
+    expect((await keyed).routeTarget).toBe('support');
+
+    const ended = executor.execute(gather, state);
+    await vi.waitFor(() => expect(speakPrompt).toHaveBeenCalledTimes(2));
+    manager.emit('event', { type: 'call:ended', callId: 'call-1' });
+    const result = await ended;
+    expect(result.routeTarget).toBe('end');
+    expect(manager.listenerCount('event')).toBe(0);
   });
 
   it('counts the silence from the end of the agent speaking, for silenceTimeoutMs', async () => {

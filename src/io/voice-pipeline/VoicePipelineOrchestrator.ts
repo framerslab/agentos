@@ -3654,8 +3654,13 @@ class CallPipelineRuntime extends EventEmitter implements VoicePipelineSession {
     return this.interrupt('other');
   }
 
-  /** Speaks graph output as a reply of its own generation; the call must be listening. */
+  /**
+   * Speaks graph output as a reply of its own generation. It waits out a generation change under way, as the one a
+   * captured turn starts; the call must then be listening.
+   */
   async speak(text: string | AsyncIterable<string>): Promise<void> {
+    // A prompt waits out a generation change under way, as one that follows a turn a capture took.
+    while (this.changing && !this.stopping && this.current !== 'closed') await this.whenChanged();
     if (this.stopping || this.current !== 'listening' || this.detached || this.changing) throw new Error('session not ready');
     this.speaking = 'say';
     this.stateTo('processing');

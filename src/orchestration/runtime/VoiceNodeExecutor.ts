@@ -146,6 +146,14 @@ function gatherIo(nodeId: string, scratch: GatherScratch, transport: EventEmitte
     onHangup(listener) {
       const removals = [listen(transport, 'close', listener), listen(transport, 'disconnected', listener)];
       if (speaker) removals.push(listen(speaker, 'close', listener));
+      // A webhook-driven call's end comes from its call manager.
+      const manager = scratch.voiceCallManager;
+      const callId = scratch.voiceCallId;
+      if (manager && callId !== undefined) {
+        removals.push(manager.on((event) => {
+          if (event.callId === callId && event.type === 'call:ended') listener();
+        }));
+      }
       return () => { for (const remove of removals) remove(); };
     },
     ended: () => readsClosed(session) || readsClosed(transport),
@@ -689,9 +697,9 @@ export class VoiceNodeExecutor {
       if (config.exitOn === 'keyword' && config.exitKeywords?.length) {
         const keywords = createIvrMatcher(Object.fromEntries(config.exitKeywords.map((kw) => [kw, { keywords: [kw] }])));
         const onFinal = (said: string): void => {
-          void keywords.matchSpeech(said).then((match) => {
-            if (match) settleWith({ reason: `keyword:${match.choiceId}` });
-          });
+          // Matched at once, so a close that follows the final in the same tick does not take its place.
+          const match = keywords.matchWords(said);
+          if (match) settleWith({ reason: `keyword:${match.choiceId}` });
         };
         if (events === 'session') {
           subscribe(session, 'user_input_transcribed', (evt: Partial<VoiceSessionEventMap['user_input_transcribed']> | undefined) => {

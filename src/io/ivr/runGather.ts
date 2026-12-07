@@ -194,9 +194,17 @@ export async function runGather(io: GatherIo, options: GatherOptions = {}): Prom
         let timer: ReturnType<typeof setTimeout> | undefined;
         const matching = new AbortController();
         const keys = takesKeys ? createDigitGather(digitOptions) : undefined;
+        const cut = (): void => {
+          playing = false;
+          cutting = Promise.resolve()
+            .then(() => io.interruptOutput())
+            .catch(() => options.logger?.warn('IVR gather could not cut its prompt'));
+        };
         const finish = (outcome: TryOutcome): void => {
           if (done) return;
           done = true;
+          // A try that ends while its prompt still plays cuts it, a hangup's aside: the call is gone.
+          if (playing && outcome.kind !== 'hangup') cut();
           clearTimeout(timer);
           onKey = onTurn = onSpeech = onEnd = undefined;
           keys?.cancel();
@@ -215,10 +223,7 @@ export async function runGather(io: GatherIo, options: GatherOptions = {}): Prom
           onKey = (digit) => {
             if (playing) {
               if (!keysCut) return;
-              playing = false;
-              cutting = Promise.resolve()
-                .then(() => io.interruptOutput())
-                .catch(() => options.logger?.warn('IVR gather could not cut its prompt'));
+              cut();
             }
             clearTimeout(timer);
             keys.press(digit);
@@ -252,8 +257,17 @@ export async function runGather(io: GatherIo, options: GatherOptions = {}): Prom
             answering = true;
             clearTimeout(timer);
             if (!matcher) {
-              const digits = spokenDigits(transcript, options.language);
-              const fits = digits !== null && digits.length >= minDigits && (options.numDigits === undefined || digits.length <= options.numDigits);
+              // Keys said as words follow the rules keys pressed do: a finish key ends them and is not kept, and a key
+              // outside validDigits matches nothing.
+              let digits = spokenDigits(transcript, options.language);
+              const finishKey = options.finishOnKey ?? '#';
+              if (digits !== null && finishKey && digits.includes(finishKey)) digits = digits.slice(0, digits.indexOf(finishKey));
+              const valid = options.validDigits ?? '0123456789*#';
+              const fits =
+                digits !== null &&
+                digits.length >= minDigits &&
+                (options.numDigits === undefined || digits.length <= options.numDigits) &&
+                [...digits].every((digit) => valid.includes(digit));
               finish(fits ? { kind: 'answer', result: { exit: 'digits', input: 'speech', digits, transcript } } : { kind: 'no-match' });
               return;
             }
@@ -290,9 +304,11 @@ export async function runGather(io: GatherIo, options: GatherOptions = {}): Prom
       tries += 1;
       const prompt = tries === 1 ? options.prompt : last === 'no-input' ? options.noInputPrompt ?? options.prompt : options.invalidPrompt ?? options.prompt;
       const outcome = await attempt(prompt);
-      if (outcome.kind === 'hangup' || outcome.kind === 'interrupted') return { exit: outcome.kind, input: 'none', tries };
+      if (outcome.kind === 'hangup') return { exit: 'hangup', input: 'none', tries };
+      // A prompt the try cut has stopped before the gather goes on or ends.
       await cutting;
       cutting = undefined;
+      if (outcome.kind === 'interrupted') return { exit: 'interrupted', input: 'none', tries };
       if (outcome.kind === 'answer') return { ...outcome.result, tries };
       last = outcome.kind;
     }
