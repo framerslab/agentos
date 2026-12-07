@@ -985,6 +985,14 @@ export interface GenerateTextOptions {
    */
   __maskError?: (error: unknown) => unknown;
   /**
+   * Internal — set by a session of the default runtime whose memory provider checks each turn (a souled agent's):
+   * `streamText()` awaits it first, before planning, a prompt-mode tool round or any model call, and puts the messages
+   * it resolves before `messages`. The session reads its history there, once its check has run.
+   *
+   * @internal
+   */
+  __historyAtStart?: () => Promise<Message[]>;
+  /**
    * Internal — set by `streamObject()`. `streamText()` calls it each time it
    * counts usage a provider reported into the stream's `usage`: a provider
    * stream's final chunk, a prompt-shim round's response, the planning
