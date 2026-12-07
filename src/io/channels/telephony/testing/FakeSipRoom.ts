@@ -535,9 +535,9 @@ export class FakeSipRoom {
   }
 
   /**
-   * The caller leaves the room: its `sip.callStatus` becomes `hangup`, its track is unsubscribed and its streams end,
-   * the agent's queued audio is dropped unheard and its playout waits resolve, and the room emits
-   * `participantDisconnected`. Audio the agent sends after it is not heard. A second call changes nothing.
+   * The caller leaves the room: the agent's queued audio is dropped unheard and its playout waits resolve, before any
+   * event is emitted; then its `sip.callStatus` becomes `hangup`, its track is unsubscribed and its streams end, and
+   * the room emits `participantDisconnected`. Audio the agent sends after it is not heard. A second call changes nothing.
    *
    * @param disconnectReason - rtc-node's `DisconnectReason` for the departure (default 1, `CLIENT_INITIATED`, the
    *   caller hanging up; 4, `PARTICIPANT_REMOVED`, is the host removing the caller).
@@ -546,6 +546,11 @@ export class FakeSipRoom {
     const state = this.state;
     if (state.gone) return;
     state.gone = true;
+    // The queued audio goes first, so a listener of the events below that plays out finds nothing to hear.
+    for (const source of state.sources) {
+      source.queued.length = 0;
+      releasePlayout(source);
+    }
     this.caller.attributes = { ...this.caller.attributes, 'sip.callStatus': 'hangup' };
     this.emitter.emit('participantAttributesChanged', { 'sip.callStatus': 'hangup' }, this.caller);
     const publication = this.caller.trackPublications.get('PUB_CALLER');
@@ -554,10 +559,6 @@ export class FakeSipRoom {
       this.emitter.emit('trackUnsubscribed', state.track, publication, this.caller);
     }
     endStreams(state);
-    for (const source of state.sources) {
-      source.queued.length = 0;
-      releasePlayout(source);
-    }
     this.caller.disconnectReason = disconnectReason;
     this.participants.delete(this.callerIdentity);
     this.emitter.emit('participantDisconnected', this.caller);

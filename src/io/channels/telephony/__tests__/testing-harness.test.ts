@@ -337,6 +337,20 @@ describe('FakeSipRoom', () => {
     expect(fake.heard).toEqual([]);
   });
 
+  it('drops the queued audio before the departure events, so a listener that plays out during a hangup hears none', async () => {
+    const fake = new FakeSipRoom({ playout: 'manual' });
+    const source = new fake.rtc.AudioSource(48_000, 1, 1_000);
+    await source.captureFrame(new fake.rtc.AudioFrame(new Int16Array(960), 48_000, 1, 960));
+    const pendingAtEvent: number[] = [];
+    for (const event of ['participantAttributesChanged', 'trackUnsubscribed', 'participantDisconnected']) {
+      fake.room.on(event, () => { pendingAtEvent.push(samplesOf(fake.pending)); fake.playOut(); });
+    }
+
+    fake.hangup();
+    expect(pendingAtEvent).toEqual([0, 0, 0]);
+    expect(fake.heard).toEqual([]);
+  });
+
   it('plays the agent audio out as it is captured unless playout is manual, and ends its streams when the room disconnects', async () => {
     const fake = new FakeSipRoom({ callerIdentity: 'sip_other', attributes: { 'sip.h.x-tenant': 'demo' } });
     const transport = new LiveKitStreamTransport({ room: fake.room, rtc: fake.rtc, participantIdentity: 'sip_other', sampleRate: 16_000, publisher: speaking });
