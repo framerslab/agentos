@@ -516,6 +516,20 @@ async function sha256(content: string): Promise<string> {
   return crossSha256(content);
 }
 
+/** Whether the ledger holds a tombstone of a subject, read once a subject for the life of the returned function. */
+function forgottenOnce(ledger: ForgottenLedger): (subject: SuppressionSubject) => Promise<boolean> {
+  const answers = new Map<string, boolean>();
+  return async (subject) => {
+    const name = `${subject.kind}\u0000${subject.id}`;
+    let gone = answers.get(name);
+    if (gone === undefined) {
+      gone = await ledger.isForgotten(subject);
+      answers.set(name, gone);
+    }
+    return gone;
+  };
+}
+
 /**
  * Runs `attempt` again when PostgreSQL ended it for a write conflict: a serialization failure (`40001`) or a deadlock
  * it broke by aborting it (`40P01`). After the third attempt in a row that ends so, the database's error is thrown as
@@ -4196,12 +4210,16 @@ export class Memory {
         { ledger: true },
       ),
     );
-    // No tombstone publisher runs beside a shared holder: the ledger's tables do not change while the read runs.
+    // No tombstone publisher runs beside a shared holder: the ledger's tables do not change while the read runs. The
+    // snapshot is read only when the ledger is as the replay left it and the snapshot holds nothing the replay would
+    // delete, such as a row a writer outside the barrier made between the two transactions.
     const shared = await withBarrier(
       store,
       'shared',
       async (): Promise<{ read: true; value: T } | { read: false }> =>
-        (await ledger.replayInputs()) === replayed ? { read: true, value: await read() } : { read: false },
+        (await ledger.replayInputs()) === replayed && !(await this._holdsCovered(ledger))
+          ? { read: true, value: await read() }
+          : { read: false },
       { isolation: 'repeatable read' },
     );
     if (shared.read) return shared.value;
@@ -4237,29 +4255,8 @@ export class Memory {
   private async _replayForgotten(ledger: ForgottenLedger): Promise<void> {
     await ledger.reconcile();
     if ((await ledger.size()) > 0) {
-      const brainId = this._brain.brainId;
-      /** The conversation keys the Brain holds a row under, in its registry, its traces or its pages. */
-      const keys = new Set<string>();
-      for (const table of [this._brain.tables.memory_scopes, this._brain.tables.memory_traces, this._brain.tables.memory_pages]) {
-        const rows = await this._brain.all<{ scope_id: string | null }>(
-          `SELECT DISTINCT scope_id FROM ${table} WHERE brain_id = ? AND scope = ?`,
-          [brainId, CONVERSATION_SCOPE],
-        );
-        for (const row of rows) if (typeof row.scope_id === 'string' && row.scope_id !== '') keys.add(row.scope_id);
-      }
-      /** Whether each subject met so far is forgotten, by kind and id. */
-      const answers = new Map<string, boolean>();
-      /** Whether the ledger holds a tombstone of the subject: asked once a subject. */
-      const forgotten = async (subject: SuppressionSubject): Promise<boolean> => {
-        const name = `${subject.kind}\u0000${subject.id}`;
-        let gone = answers.get(name);
-        if (gone === undefined) {
-          gone = await ledger.isForgotten(subject);
-          answers.set(name, gone);
-        }
-        return gone;
-      };
-      for (const key of keys) {
+      const forgotten = forgottenOnce(ledger);
+      for (const key of await this._conversationKeysHeld()) {
         const owner = parseConversationScopeKey(key)?.subject;
         if (owner === undefined || owner.kind === 'operator' || typeof owner.id !== 'string' || owner.id === '') continue;
         if (!(await forgotten({ kind: owner.kind, id: owner.id }))) continue;
@@ -4272,17 +4269,7 @@ export class Memory {
       }
       // What a forgotten user said under scopes that are not theirs is found by the traces that name them, so a user
       // whose own keys are all gone is still reached. Their own keys were emptied above.
-      const namings = await this._brain.all<{ user_id: unknown }>(
-        `SELECT DISTINCT ${this._brain.features.dialect.jsonExtract('metadata', '$.turnUserId')} AS user_id
-           FROM ${this._brain.tables.memory_traces} WHERE brain_id = ?`,
-        [brainId],
-      );
-      const namedUsers = new Set<string>();
-      for (const { user_id: id } of namings) {
-        if (typeof id === 'number') namedUsers.add(String(id));
-        else if (typeof id === 'string' && id !== '') namedUsers.add(id);
-      }
-      for (const userId of namedUsers) {
+      for (const userId of await this._usersNamedByTraces()) {
         if (!(await forgotten({ kind: 'user', id: userId }))) continue;
         const named = (await this.tracesNamingUser(userId)).map((trace) => trace.id);
         if (named.length === 0) continue;
@@ -4303,6 +4290,58 @@ export class Memory {
    * ({@link pagesCitingTraces}), after naming the page's other sources for that key's next compile to build the page
    * again from. The traces need not be stored any more.
    */
+  /** The conversation keys the Brain holds a row under, in its registry, its traces or its pages. */
+  private async _conversationKeysHeld(): Promise<Set<string>> {
+    const keys = new Set<string>();
+    for (const table of [this._brain.tables.memory_scopes, this._brain.tables.memory_traces, this._brain.tables.memory_pages]) {
+      const rows = await this._brain.all<{ scope_id: string | null }>(
+        `SELECT DISTINCT scope_id FROM ${table} WHERE brain_id = ? AND scope = ?`,
+        [this._brain.brainId, CONVERSATION_SCOPE],
+      );
+      for (const row of rows) if (typeof row.scope_id === 'string' && row.scope_id !== '') keys.add(row.scope_id);
+    }
+    return keys;
+  }
+
+  /** The users the Brain's traces name as their speaker (`turnUserId`), under any scope. */
+  private async _usersNamedByTraces(): Promise<Set<string>> {
+    const namings = await this._brain.all<{ user_id: unknown }>(
+      `SELECT DISTINCT ${this._brain.features.dialect.jsonExtract('metadata', '$.turnUserId')} AS user_id
+         FROM ${this._brain.tables.memory_traces} WHERE brain_id = ?`,
+      [this._brain.brainId],
+    );
+    const named = new Set<string>();
+    for (const { user_id: id } of namings) {
+      if (typeof id === 'number') named.add(String(id));
+      else if (typeof id === 'string' && id !== '') named.add(id);
+    }
+    return named;
+  }
+
+  /**
+   * Whether the store holds a row {@link _replayForgotten} would delete, read without deleting anything: a row under a
+   * forgotten subject's conversation key, a trace that names a forgotten user, a trace the ledger records as deleted,
+   * or a page that lists one. An export's shared read asks this in its own snapshot, so a row a writer outside the
+   * barrier made between the export's replay and its read sends the export back to a replay.
+   *
+   * @throws {ForgottenLedgerError} `KEY_REQUIRED` for a key marker of a key the ledger was not given.
+   */
+  private async _holdsCovered(ledger: ForgottenLedger): Promise<boolean> {
+    if ((await ledger.size()) > 0) {
+      const forgotten = forgottenOnce(ledger);
+      for (const key of await this._conversationKeysHeld()) {
+        const owner = parseConversationScopeKey(key)?.subject;
+        if (owner === undefined || owner.kind === 'operator' || typeof owner.id !== 'string' || owner.id === '') continue;
+        if (await forgotten({ kind: owner.kind, id: owner.id })) return true;
+      }
+      for (const userId of await this._usersNamedByTraces()) if (await forgotten({ kind: 'user', id: userId })) return true;
+    }
+    const marked = await ledger.deletedTraceIds();
+    if (marked.length === 0) return false;
+    if ((await this.pagesCitingTraces(marked)).length > 0) return true;
+    return (await this.storedTracesAmong(marked)).length > 0;
+  }
+
   private async _deletePagesBuiltFrom(traceIds: readonly string[]): Promise<void> {
     const gone = new Set(traceIds);
     for (const page of await this.pagesCitingTraces(traceIds)) {
