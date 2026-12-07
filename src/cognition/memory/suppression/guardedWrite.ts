@@ -8,10 +8,12 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { heldBarrier, routedAdapter, withBarrier } from '../retrieval/store/barrierSpan.js';
 import { ForgottenLedger, type SuppressionSubject } from './ForgottenLedger.js';
 
-/** One guarded write: whose it is, and whether it still runs. */
+/** One guarded write: whose it is, the ledger it was checked against, and whether it still runs. */
 interface Guard {
   /** The write's subject, as a key. */
   readonly key: string;
+  /** The ledger the write was checked against: a check against another ledger is not made by this one. */
+  readonly ledger: object;
   /** False once the write has settled: work it started and did not wait for is inside no guarded write any more. */
   active: boolean;
 }
@@ -23,13 +25,14 @@ let guarding: AsyncLocalStorage<readonly Guard[]> | undefined;
 const keyOf = (subject: SuppressionSubject): string => `${subject.kind}\u0000${subject.id}`;
 
 /**
- * Runs `write` as the guarded write of `subject`: {@link insideGuardedWrite} answers true inside it, until `write`
- * settles. Work that `write` started and did not wait for keeps its async context and runs on after it; from the
- * moment `write` settles that work is checked against the ledger as any other caller is.
+ * Runs `write` as the guarded write of `subject` checked against `ledger`: {@link insideGuardedWrite} answers true
+ * inside it for that subject and that ledger, until `write` settles. Work that `write` started and did not wait for
+ * keeps its async context and runs on after it; from the moment `write` settles that work is checked against the
+ * ledger as any other caller is.
  */
-async function asGuardOf<T>(subject: SuppressionSubject, write: () => Promise<T>): Promise<T> {
+async function asGuardOf<T>(subject: SuppressionSubject, ledger: object, write: () => Promise<T>): Promise<T> {
   guarding ??= new AsyncLocalStorage<readonly Guard[]>();
-  const guard: Guard = { key: keyOf(subject), active: true };
+  const guard: Guard = { key: keyOf(subject), ledger, active: true };
   try {
     return await guarding.run([...(guarding.getStore() ?? []), guard], write);
   } finally {
@@ -38,14 +41,18 @@ async function asGuardOf<T>(subject: SuppressionSubject, write: () => Promise<T>
 }
 
 /**
- * Whether the caller's work runs inside a {@link guardedWrite} of `subject` that has not settled: the write was
- * checked against the ledger already, so a check made by code it calls would only repeat it.
+ * Whether the caller's work runs inside a {@link guardedWrite} of `subject` against `ledger` that has not settled: the
+ * write was checked against that ledger already, so a check made by code it calls would only repeat it. A guarded
+ * write of the same subject checked against another ledger (another agent's, or a reader with no ledger beside it)
+ * does not count: its check says nothing of this ledger's tombstones.
  *
+ * @param subject - Whose write the caller is about to check.
+ * @param ledger - The ledger the caller would check it against: a {@link ForgottenLedger}, matched by identity.
  * @internal
  */
-export function insideGuardedWrite(subject: SuppressionSubject): boolean {
+export function insideGuardedWrite(subject: SuppressionSubject, ledger: ForgottenLedger): boolean {
   const key = keyOf(subject);
-  return guarding?.getStore()?.some((guard) => guard.active && guard.key === key) ?? false;
+  return guarding?.getStore()?.some((guard) => guard.active && guard.key === key && guard.ledger === ledger) ?? false;
 }
 
 /**
@@ -82,6 +89,8 @@ export async function guardedWrite<T>(
   takeBack: (result: T) => Promise<void>,
 ): Promise<{ status: 'written'; result: T } | { status: 'refused' }> {
   const full = ledger instanceof ForgottenLedger ? ledger : ledger.ledger;
+  /** The ledger the write is checked against, as {@link insideGuardedWrite} matches it. */
+  const owner: object = full ?? ledger;
   /** Whether the subject's memory is not to be written: a tombstone of theirs, or a key this handle cannot read. */
   const suppressed = async (): Promise<boolean> =>
     (await ledger.isForgotten(subject)) || (full !== undefined && (await full.holdsUnknownKey()));
@@ -89,7 +98,7 @@ export async function guardedWrite<T>(
   if (store !== undefined) {
     const checked = async (): Promise<{ status: 'written'; result: T } | { status: 'refused' }> => {
       if (await suppressed()) return { status: 'refused' };
-      return { status: 'written', result: await asGuardOf(subject, write) };
+      return { status: 'written', result: await asGuardOf(subject, owner, write) };
     };
     // A write that opens the holder is that holder's whole transaction. One that joins a holder runs in a savepoint
     // of its own on that transaction: the statements it made before it threw are rolled back with it.
@@ -97,7 +106,7 @@ export async function guardedWrite<T>(
     return withBarrier(store, 'shared', () => (joins ? routedAdapter(store).transaction(checked) : checked()));
   }
   if (await suppressed()) return { status: 'refused' };
-  const result = await asGuardOf(subject, write);
+  const result = await asGuardOf(subject, owner, write);
   let forgotten: boolean;
   try {
     forgotten = await suppressed();

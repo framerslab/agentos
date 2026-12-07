@@ -602,7 +602,7 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
     write: () => Promise<T>,
     takeBack: (result: T) => Promise<void>,
   ) => {
-    if (insideGuardedWrite(subject)) return { status: 'written' as const, result: await write() };
+    if (insideGuardedWrite(subject, forgotten)) return { status: 'written' as const, result: await write() };
     return guardedWrite(forgotten, subject, write, takeBack);
   };
   memory.guardSubjectWrites(guardDirectWrite);
