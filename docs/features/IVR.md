@@ -102,4 +102,32 @@ The node imports the gather runtime when a gather node first runs. Its output ca
 
 On a session without a call profile, a prompt is spoken with `say()`, and `bargeIn: 'dtmf'` or `'none'` keeps the caller's speech from cutting it. Under a call profile the call speaks it (`pushToTTS()`), and speech can cut it whatever `bargeIn` says.
 
+## Running a flow
+
+`runIvrFlow(session, graph, options?)` runs a compiled graph on a call session the host started, until the graph ends, and resolves to `{ exit, path }`: the exit of the last node that reported one (`completed` when none did, `error` when a node failed) and the ids of the nodes that ran.
+
+```typescript
+import { AgentGraph, END, START, voiceNode } from '@framers/agentos/orchestration';
+import { runIvrFlow } from '@framers/agentos/io/ivr';
+
+const graph = new AgentGraph({ input: z.object({}), scratch: z.object({}), artifacts: z.object({}) })
+  .addNode('welcome', welcome)  // the gather node above
+  .addNode('support', voiceNode('support', { mode: 'speak-only', speakText: 'Connecting you to support.' }).build())
+  // ...a node for each exit
+  .addEdge(START, 'welcome')
+  .addEdge('welcome', 'support')
+  .addEdge('support', END)
+  .compile();
+
+const { exit, path } = await runIvrFlow(session, graph.toIR(), { orchestrator });
+```
+
+- Each voice node runs on the session. Its `state.scratch` holds the session, its transport and, with `orchestrator`, a `VoiceTransportAdapter`, so prompts are spoken and cut through the orchestrator. Without `orchestrator`, prompts go through the session's own `say()` and `interrupt()`, as on the session `createVoiceSession()` returns. These references are handed to each voice node and never written to the graph's scratch or its checkpoints.
+- `callManager` and `callId`, with `callInput`, make the call manager's input events keys of the flow's gathers, for a call whose keys come by webhook. `classifier`, `logger` and `signal` reach every gather.
+- Other nodes run on the default node executor with `deps`, as `AgentGraph.compile({ deps })` takes them. `onEvent` gets every graph event.
+- The graph runtime loads when a flow first runs, so importing the entry for its matcher loads no graph runtime.
+- The session is the host's: the flow neither starts nor stops it.
+
+The library's tests run one such flow over a LiveKit SIP caller (`FakeSipRoom` from `@framers/agentos/io/channels/telephony/testing`). In those runs a key pressed while the prompt waits on the agent's track cuts it, "I need help." routes `choice:support` without reaching the agent, three wrong keys and silence each exit `max-tries`, and a hangup exits `hangup`.
+
 Keys and the caller's words are caller content: the matcher, the gather and the gather node never log them, and a classifier sees the words only when the classical matcher found no choice.

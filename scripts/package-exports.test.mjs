@@ -218,6 +218,8 @@ test('the IVR entry resolves and matches a menu offline', async () => {
   assert.equal(matcher.matchDigits('2'), 'support');
   assert.deepEqual(await matcher.matchSpeech('two'), { choiceId: 'support', by: 'number-words' });
   assert.equal(typeof ivr.createDigitGather, 'function');
+  assert.equal(typeof ivr.runGather, 'function');
+  assert.equal(typeof ivr.runIvrFlow, 'function');
 });
 
 test('the Node device entry resolves without its optional audio peers', async () => {
