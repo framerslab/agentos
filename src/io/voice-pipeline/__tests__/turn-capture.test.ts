@@ -269,13 +269,26 @@ async function callSession() {
       providerId: 'fake',
       startSession: async (config?: StreamingTTSConfig) => {
         let sink: ((chunk: EncodedAudioChunk) => Promise<void>) | undefined;
+        // The characters written so far: each write reports its usage, and the flush the final usage, as a provider does.
+        let written = 0;
+        const usage = (status: 'running' | 'completed') => ({
+          ...config!.call!,
+          providerId: 'fake',
+          acceptedCharacters: written,
+          generatedSamples: 320,
+          sampleRate: 16000,
+          status,
+          final: status === 'completed',
+        });
         const t: StreamingTTSSession = Object.assign(new EventEmitter(), {
           pushTokens() {},
           setAudioSink(fn: (chunk: EncodedAudioChunk) => Promise<void>) {
             sink = fn;
           },
-          async writeTokens() {
+          async writeTokens(token: string) {
             const scoped = config!.call!;
+            written += token.length;
+            t.emit('usage', usage('running'));
             await sink!({
               scopeId: scoped.scopeId,
               callId: scoped.callId,
@@ -289,6 +302,7 @@ async function callSession() {
             });
           },
           async flush() {
+            t.emit('usage', usage('completed'));
             t.emit('flush_complete');
           },
           cancel: vi.fn(),
