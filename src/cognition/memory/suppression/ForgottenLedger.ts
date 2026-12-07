@@ -178,6 +178,15 @@ async function sha256OfKey(key: TombstoneKey): Promise<string> {
   return hexOf(await globalThis.crypto.subtle.digest('SHA-256', bytesOf(key)));
 }
 
+/** SHA-256 of a text's UTF-8 bytes, as lowercase hexadecimal. */
+async function sha256Hex(text: string): Promise<string> {
+  if (isNode) {
+    const { createHash } = await import('node:crypto');
+    return createHash('sha256').update(text, 'utf8').digest('hex');
+  }
+  return hexOf(await globalThis.crypto.subtle.digest('SHA-256', new TextEncoder().encode(text)));
+}
+
 /** The subject, checked: a rejected call names the rule and never the value. */
 function checked(subject: SuppressionSubject): SuppressionSubject {
   const given = subject as { kind?: unknown; id?: unknown } | null | undefined;
@@ -1290,6 +1299,26 @@ export class ForgottenLedger {
       for (const row of await ForgottenLedger.rowsOf(adapter)) if (!isMarker(row.hash)) hashes.add(row.hash);
     }
     return hashes.size;
+  }
+
+  /**
+   * A digest of everything a replay of this ledger reads: every row of each side (tombstones, key, namespace and
+   * deleted-trace markers, the identity and the state mark) and every correction the copy keeps. While the digest is
+   * the one a replay of the store left, the store holds nothing more for a replay to delete or file again, so an export
+   * that finds it reads the store as it is. Reads only: on a PostgreSQL store inside a holder of its write barrier,
+   * the store's side is read in the holder's transaction.
+   *
+   * @internal
+   */
+  async replayInputs(): Promise<string> {
+    const byHash = (a: LedgerRow, b: LedgerRow): number => (a.hash < b.hash ? -1 : a.hash > b.hash ? 1 : 0);
+    const sides: string[][][] = [];
+    for (const adapter of this.copy ? [this.primary, this.copy] : [this.primary]) {
+      const rows = await adapter.all<LedgerRow>('SELECT hash, namespace, forgotten_at FROM agentos_learning_forgotten');
+      sides.push(rows.sort(byHash).map((row) => [row.hash, row.namespace, String(row.forgotten_at)]));
+    }
+    const kept = (await this.keptCorrections()).map((row) => [row.traceId, row.scopeId, row.text, String(row.createdAt)]);
+    return sha256Hex(JSON.stringify({ sides, kept }));
   }
 
   /**

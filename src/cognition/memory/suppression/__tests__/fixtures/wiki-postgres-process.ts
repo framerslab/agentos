@@ -24,7 +24,7 @@ import { guardedWrite } from '../../guardedWrite.js';
 /** One command, as the suite writes it. */
 interface Command {
   id: number;
-  op: 'open' | 'remember' | 'forget' | 'tombstone' | 'reapply' | 'count' | 'suppression' | 'release' | 'close';
+  op: 'open' | 'remember' | 'forget' | 'tombstone' | 'mark' | 'reapply' | 'count' | 'suppression' | 'release' | 'close';
   subject?: SuppressionSubject;
   text?: string;
   /** The name of the pause the command stops at, and of the `release` that lets it go on. */
@@ -131,6 +131,11 @@ async function run(command: Command): Promise<unknown> {
         return forgetUserMemory({ memory: store, agentId: AGENT, subject, wiki: NO_PAGES, writeTombstone: false });
       });
       return { complete: report.complete };
+    }
+    case 'mark': {
+      // A tombstone alone, as the ledger's public marker writes it: nothing is erased.
+      await opened().ledger.markForgotten(subjectOf(command));
+      return {};
     }
     case 'reapply': {
       const { memory: store } = opened();
