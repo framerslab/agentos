@@ -730,6 +730,12 @@ describe('turn capture under a call profile', () => {
     await new Promise((resolve) => setTimeout(resolve, 10));
     expect(f.agent.sendText).not.toHaveBeenCalled();
     expect(f.userItems).toEqual([]);
+
+    // The next turn is the agent's.
+    f.turn('what are your hours');
+    await vi.waitFor(() => expect(f.agent.sendText).toHaveBeenCalledOnce());
+    expect(f.agent.sendText).toHaveBeenCalledWith('what are your hours', expect.anything());
+    expect(f.userItems).toEqual(['what are your hours']);
     expect(f.profile.onFailure).not.toHaveBeenCalled();
     await f.runtime.stopSession();
   });
