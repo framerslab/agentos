@@ -2781,7 +2781,7 @@ export class VoicePipelineOrchestrator extends EventEmitter {
    * Until `release()`, each turn the endpoint detector completes and each typed text goes to `onTurn` and never to the
    * agent or the conversation; `turn_complete` and transcripts are still emitted. A response the agent is preparing or
    * speaking is cut as the capture begins; a host prompt (`say()`) is not. `release()` gives the turns back and drops
-   * what was heard toward a turn not yet complete, so a final that comes late never reaches the agent. A final is told
+   * what was heard toward a turn not yet complete, so a final that comes late does not reach the agent. A final is told
    * from new speech by an item named for that speech while the capture held it, or by the speech start that new speech
    * brings: a transcriber that reports neither, or names an item first in the late final itself, gives no boundary, and
    * its final for speech said during the capture that comes after the next audio frame is taken as new speech.
