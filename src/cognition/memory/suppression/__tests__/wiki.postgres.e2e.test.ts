@@ -68,6 +68,8 @@ const dirs: string[] = [];
 const adapters: StorageAdapter[] = [];
 const memories: Memory[] = [];
 const children: Proc[] = [];
+/** The table locks a case holds on the admin's connections, released after it whether or not it passed. */
+const locks: Array<{ release(): Promise<void> }> = [];
 /** Pools the cases made themselves, ended after each case. */
 const pools: Array<{ end(): Promise<void> }> = [];
 let admin: StorageAdapter;
@@ -225,25 +227,54 @@ function start(schema: string, max: number, copyFile: string): Proc {
   return proc;
 }
 
-/** How many backends wait for a lock on the barrier table of `schema`. */
-async function waitersOn(schema: string): Promise<number> {
+/** How many backends wait for a lock on the barrier table of `schema`, or on its table `table`. */
+async function waitersOn(schema: string, table = 'agentos_memory_barrier'): Promise<number> {
   const row = await admin.get<{ n: number | string }>(
     `SELECT COUNT(*) AS n FROM pg_locks l
        JOIN pg_class c ON c.oid = l.relation JOIN pg_namespace s ON s.oid = c.relnamespace
-      WHERE c.relname = 'agentos_memory_barrier' AND s.nspname = ? AND NOT l.granted`,
-    [schema],
+      WHERE c.relname = ? AND s.nspname = ? AND NOT l.granted`,
+    [table, schema],
   );
   return Number(row?.n ?? 0);
 }
 
-/** Resolves once `count` backends wait for the barrier of `schema`. */
-async function untilWaiters(schema: string, count: number): Promise<void> {
+/** Resolves once `count` backends wait for the barrier of `schema`, or for its table `table`. */
+async function untilWaiters(schema: string, count: number, table = 'agentos_memory_barrier'): Promise<void> {
   const deadline = Date.now() + STEP_MS;
   for (;;) {
-    if ((await waitersOn(schema)) >= count) return;
-    if (Date.now() > deadline) throw new Error(`no backend waited for the barrier of ${schema}`);
+    if ((await waitersOn(schema, table)) >= count) return;
+    if (Date.now() > deadline) throw new Error(`no backend waited for ${table} of ${schema}`);
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
+}
+
+/**
+ * Holds `table` of `schema` locked against every read, on a connection of the admin's own, until the returned
+ * `release()`: a statement of a store that reaches the table waits for it there.
+ */
+async function lockTable(schema: string, table: string): Promise<{ release(): Promise<void> }> {
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let taken!: () => void;
+  const locked = new Promise<void>((resolve) => {
+    taken = resolve;
+  });
+  const holding = admin.transaction(async (trx) => {
+    await trx.exec(`LOCK TABLE "${schema}".${table} IN ACCESS EXCLUSIVE MODE`);
+    taken();
+    await held;
+  });
+  const lock = {
+    release: async () => {
+      release();
+      await holding;
+    },
+  };
+  locks.push(lock);
+  await within(Promise.race([locked, holding]), `the lock on ${table}`);
+  return lock;
 }
 
 /** A memory store with a ledger on `adapter`, whose copy is `copy`; closed after the case, its adapter left open. */
@@ -313,6 +344,7 @@ describe.skipIf(!RUNS)('per-user wiki memory on PostgreSQL', () => {
   });
 
   afterEach(async () => {
+    while (locks.length) await locks.pop()!.release().catch(() => undefined);
     while (children.length) await children.pop()!.stop().catch(() => undefined);
     while (memories.length) await memories.pop()!.close().catch(() => undefined);
     while (adapters.length) await adapters.pop()!.close().catch(() => undefined);
@@ -1147,6 +1179,119 @@ describe.skipIf(!RUNS)('per-user wiki memory on PostgreSQL', () => {
     // The page lists only stored traces: the clean-up keeps it.
     expect((await memory.readPageRow(key, 'entities/birds'))?.content).toContain('PAGE-BIRDS-LATER');
     expect(await rebuildSources()).toEqual([live.id]);
+  });
+
+  it(gateTitle('B6', "a guarded write in another process commits while an export reads, and the export holds nothing of a person forgotten before it", 'postgres'), async () => {
+    const schema = newSchema();
+    const copyFile = path.join(folder(), 'forgotten.sqlite');
+    const adapter = await postgres(schema, 1);
+    const copy = (await openForgottenCopy(copyFile)).adapter;
+    adapters.push(copy);
+    const memory = await storeOn(adapter, copy);
+    const writer = start(schema, 1, copyFile);
+    await within(writer.send('open', { key: { current: 'k1' } }), 'the writer to open');
+    expect((await write(memory, ALICE, 'LARK-7')).status).toBe('written');
+    expect((await write(memory, BOB, 'WREN-2')).status).toBe('written');
+    // Her tombstone is written and nothing has erased her rows: the export's replay does.
+    await memory.forgotten!.markForgotten(ALICE);
+
+    // The export's read waits for the table it reads last, after its replay, holding the barrier.
+    const lock = await lockTable(schema, 'memory_legacy_owner');
+    const exporting = memory.exportToString();
+    await within(untilWaiters(schema, 1, 'memory_legacy_owner'), 'the export to reach its last table');
+    // Another person's write in another process takes the barrier shared beside the export's read, and commits.
+    const carol: SuppressionSubject = { kind: 'user', id: 'carol' };
+    expect(await within(writer.send('remember', { subject: carol, text: 'KITE-4' }), "carol's write beside the export")).toEqual({
+      status: 'written',
+    });
+    await lock.release();
+
+    const text = await within(exporting, 'the export');
+    expect(text).toContain('WREN-2');
+    expect(text).not.toContain('LARK-7');
+    expect(await within(writer.send('count', { subject: carol }), "carol's count")).toEqual({ rows: 1 });
+  });
+
+  it(gateTitle('B6', 'an export whose ledger gains a tombstone between its replay and its read replays again before it reads', 'postgres'), async () => {
+    const schema = newSchema();
+    const copyFile = path.join(folder(), 'forgotten.sqlite');
+    const adapter = await postgres(schema, 1);
+    const copy = (await openForgottenCopy(copyFile)).adapter;
+    adapters.push(copy);
+    const memory = await storeOn(adapter, copy);
+    const marker = start(schema, 1, copyFile);
+    await within(marker.send('open', { key: { current: 'k1' } }), 'the other process to open');
+    const carol: SuppressionSubject = { kind: 'user', id: 'carol' };
+    expect((await write(memory, ALICE, 'LARK-7')).status).toBe('written');
+    expect((await write(memory, BOB, 'WREN-2')).status).toBe('written');
+    expect((await write(memory, carol, 'KITE-4')).status).toBe('written');
+    await memory.forgotten!.markForgotten(ALICE);
+
+    // The export's replay waits for the registry, the first table it reads, holding the barrier alone.
+    const lock = await lockTable(schema, 'memory_scopes');
+    const exporting = memory.exportToString();
+    await within(untilWaiters(schema, 1, 'memory_scopes'), 'the replay to reach the registry');
+    // Another process writes his tombstone alone, and erases nothing: it waits for the barrier behind the replay.
+    const marking = marker.send('mark', { subject: BOB });
+    await within(untilWaiters(schema, 1), 'the tombstone to wait for the barrier');
+    await lock.release();
+    await within(marking, 'his tombstone');
+
+    // His tombstone was written after the replay and before the read: the export replays again, and reads after it.
+    const text = await within(exporting, 'the export');
+    expect(text).toContain('KITE-4');
+    expect(text).not.toContain('LARK-7');
+    expect(text).not.toContain('WREN-2');
+  });
+
+  it(gateTitle('B6', 'an export replays again when a writer outside the barrier stores what the ledger covers between its replay and its read', 'postgres'), async () => {
+    const schema = newSchema();
+    const copyFile = path.join(folder(), 'forgotten.sqlite');
+    const adapter = await postgres(schema, 1);
+    const copy = (await openForgottenCopy(copyFile)).adapter;
+    adapters.push(copy);
+    const memory = await storeOn(adapter, copy);
+    const holder = start(schema, 1, copyFile);
+    await within(holder.send('open', { key: { current: 'k1' } }), 'the other process to open');
+    // A facade on the same tables with no ledger: its writes take no barrier and are checked against no tombstone.
+    const bare = await Memory.createWithAdapter(await postgres(schema, 1), {
+      brainId: AGENT,
+      graph: false,
+      selfImprove: false,
+      leaveAdapterOpen: true,
+    });
+    memories.push(bare);
+    expect((await write(memory, ALICE, 'LARK-7')).status).toBe('written');
+    expect((await write(memory, BOB, 'WREN-2')).status).toBe('written');
+    await memory.forgotten!.markForgotten(ALICE);
+
+    // The export's replay waits for the registry, and another process waits for the barrier behind it.
+    const lock = await lockTable(schema, 'memory_scopes');
+    const exporting = memory.exportToString();
+    await within(untilWaiters(schema, 1, 'memory_scopes'), 'the replay to reach the registry');
+    const holding = holder.send('hold', { pause: 'held' });
+    await within(untilWaiters(schema, 1), 'the other process to wait for the barrier');
+    await lock.release();
+    // The replay has committed. The other process holds the barrier, and the export's read waits behind it.
+    await within(holder.phase('held'), 'the other process to hold the barrier');
+    await within(untilWaiters(schema, 1), "the export's read to wait for the barrier");
+    // Meanwhile the writer outside the barrier stores what the ledger covers: under her key, and under his naming her.
+    await bare.remember('HERON-BARE-5', { type: 'episodic', scope: 'conversation', scopeId: conversationScopeKey(AGENT, ALICE) });
+    await bare.remember('KITE-BARE-6', {
+      type: 'episodic',
+      scope: 'conversation',
+      scopeId: conversationScopeKey(AGENT, BOB),
+      metadata: { turnUserId: 'alice' },
+    });
+    await holder.release('held');
+    await within(holding, 'the other process');
+
+    // The ledger is as the replay left it, but the read's snapshot holds rows the replay would delete: it replays again.
+    const text = await within(exporting, 'the export');
+    expect(text).toContain('WREN-2');
+    expect(text).not.toContain('LARK-7');
+    expect(text).not.toContain('HERON-BARE-5');
+    expect(text).not.toContain('KITE-BARE-6');
   });
 
   it(gateTitle('B6', "an export deletes a forgotten person's rows again before it reads, on one connection, and a store without the key exports nothing", 'postgres'), async () => {

@@ -21,7 +21,7 @@ import type {
 } from '../../cognition/memory/io/forgetUserMemory.js';
 import type { ForgetReport } from '../../cognition/learning/types.js';
 import { shareForgottenLedger } from '../../cognition/memory/suppression/learnerTombstones.js';
-import { createSoulMind, shareSoulStore, type LegacyGmiMemory } from './soulStore.js';
+import { createSoulMind, registerSessionTurnCheck, shareSoulStore, type LegacyGmiMemory } from './soulStore.js';
 import { SOUL_TURN_NOTHING, type SoulFiling, type SoulTurnAnswer, type SoulTurnMemory } from '../../cognition/substrate/soulTurnMemory.js';
 import { guardedWrite, insideGuardedWrite } from '../../cognition/memory/suppression/guardedWrite.js';
 import { retentionDaysOf, sweepRetention, type RetentionPeriod } from '../../cognition/memory/io/retentionSweep.js';
@@ -38,7 +38,7 @@ import { estimateTokens } from '../../core/utils/text-utils.js';
 import { errorFields } from '../../core/logging/events.js';
 import { formatMemoryAge } from '../../cognition/memory/core/prompt/MemoryFormatters.js';
 import { parseTraceMetadata } from '../../cognition/memory/retrieval/store/tracePersistence.js';
-import { DEFAULT_MEMORY_TOKEN_BUDGET, MEMORY_TIMEOUT_MS } from './memoryProviderHooks.js';
+import { DEFAULT_MEMORY_TOKEN_BUDGET, MEMORY_TIMEOUT_MS, MEMORY_TURN_CHECK, type TurnCheckedMemoryProvider } from './memoryProviderHooks.js';
 import { messageOf, reportMindWriteFailure, reportObserveFailure } from './memoryObserveFailures.js';
 import { ensureScopeRow } from '../../cognition/memory/retrieval/store/conversationScopes.js';
 import type { ICognitiveMemoryManager } from '../../cognition/memory/CognitiveMemoryManager.js';
@@ -73,6 +73,15 @@ import { soulLog } from '../../cognition/substrate/personas/soulLog.js';
 import type { AgentOSUsageLedgerOptions } from './usageLedger.js';
 import { shareWikiPrompt } from './wikiPrompt.js';
 import { shareRecallCatalog } from './memoryDataBlock.js';
+
+/**
+ * What the check of an open session before its turn found. `drop`: the session's person or session is forgotten and the
+ * session still holds what it held before. `live()`: whether the session's opening is still the one the check read
+ * for. `settle()` applies what was found, once its waiter acts on it: the write hold of an unknown answer, its release
+ * on a clear one, and for a drop the mark that the session was emptied, called once it has been. Nothing is applied for
+ * an opening that closed meanwhile.
+ */
+type SessionTurnAnswer = { drop: boolean; live(): boolean; settle(): void };
 
 /**
  * Runs a filing's guarded write (`run`) with what storing `text` needs from outside the store worked out first, such
@@ -1093,6 +1102,28 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
     }
   };
   /**
+   * The open sessions whose turn found the ledger unable to answer for their person or session (a tombstone key this
+   * process was not given, or a read that failed), by the subject's key and the session's id: no memory write of that
+   * session is made until a later turn's check finds the subject clear. Nothing the session holds is cleared for it.
+   */
+  const heldSessionTurns = new Set<string>();
+  /** The mark of one open session in {@link heldSessionTurns} and in the emptied sessions: the subject's key and the session's id. */
+  const sessionMark = (key: string, sessionId: string): string => `${key}\u0000${sessionId}`;
+  /**
+   * The check of an open session before its turn, set once the agent's sessions are tracked: `'drop'` when the session's
+   * history is to go before the turn. Until then, every turn keeps its session.
+   */
+  let checkSessionTurn: (key: string, sessionId: string) => Promise<SessionTurnAnswer> = async () => ({
+    drop: false,
+    live: () => true,
+    settle: () => undefined,
+  });
+  /**
+   * The legacy runtime's check, which clears and marks the session on a drop, for the turn that runs on `handle`; set
+   * with {@link checkSessionTurn}.
+   */
+  let legacySessionTurn: (key: string, sessionId: string, handle: object) => Promise<'drop' | 'keep'> = async () => 'keep';
+  /**
    * Files one side of a turn under its subject's key, when the account's policy keeps memory and the screen hook
    * lets the text through, and answers what became of it. A reply is not filed either when a correction or a single
    * deletion has changed its subject's memory since its turn's decision was opened (`corrected`). Each write that is
@@ -1123,8 +1154,12 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
     prepare?: PrepareFiling,
   ): Promise<MemoryWriteEntry> => {
     try {
-      // A forgotten subject's text goes nowhere: not to the host's hooks, not to the store.
-      if (await suppressed(subject)) {
+      // A forgotten subject's text goes nowhere: not to the host's hooks, not to the store. A session whose turn found
+      // the ledger unable to answer for its subject files nothing until a later turn finds the subject clear.
+      if (
+        (context.call === 'session' && heldSessionTurns.has(sessionMark(scopeId, context.sessionId))) ||
+        (await suppressed(subject))
+      ) {
         memoryLog.warn('memory.write_refused', { reason: 'forgotten' });
         return { role, outcome: 'skipped', reason: 'forgotten' };
       }
@@ -1508,6 +1543,23 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
       return result;
     },
   };
+  // On the legacy runtime a session asks the session's check before it reads its history (agent.ts): a session of a
+  // person another process forgot is emptied before any model call of the turn. The GMI runtime asks it through the
+  // session's lock (registerSessionTurnCheck).
+  if (runtime !== 'gmi') {
+    (provider as TurnCheckedMemoryProvider)[MEMORY_TURN_CHECK] = async (context, handle) => {
+      if (context.call !== 'session') return 'keep';
+      const subject = turnSubjectOf(context);
+      if (!subject) return 'keep';
+      let key: string;
+      try {
+        key = conversationScopeKey(agentId, subject);
+      } catch {
+        return 'keep';
+      }
+      return legacySessionTurn(key, context.sessionId, handle);
+    };
+  }
 
   // The compile's model calls: the agent's route and fallback settings, its completion cap (the budget's check
   // estimates a call without one at 4,096 output tokens), its budget (checked before each call and charged after it; a
@@ -1957,9 +2009,119 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
      * subject counts as not emptied.
      */
     const emptiedSessions = new Set<string>();
-    const emptiedMark = (key: string, session: AgentSession): string => `${key}\u0000${session.id}`;
+    const emptiedMark = (key: string, session: AgentSession): string => sessionMark(key, session.id);
     /** The sessions this handle gave out and has not closed, by the key of the subject each one's memory is kept under. */
     const sessionsBySubject = new Map<string, Set<AgentSession>>();
+    /**
+     * The check of one open session before its turn, which reads the ledger for the session's person or session:
+     *
+     * - forgotten, in another process or this one, and the session still holds what it held before the deletion:
+     *   `drop`. Whoever empties the session marks it once it has (the answer's `settle()`), and from then on it
+     *   counts as one a deletion emptied, so its later turns keep their history: on the legacy runtime the check that
+     *   clears it ({@link legacySessionTurn}), on the GMI runtime the session once its GMI has forgotten the person
+     *   ({@link registerSessionTurnCheck}). The check itself marks nothing, so an answer that comes after its turn
+     *   was stopped leaves the session to the next turn's check.
+     * - unknown (a tombstone key this process was not given, or a ledger read that failed or did not answer within the
+     *   memory hooks' timeout): nothing is cleared, and no
+     *   memory write of the session is made until a later turn's check finds the subject clear. The ledger is read
+     *   again at the next turn. A process that lacks a key cannot tell whom its tombstones cover, so clearing on that
+     *   answer would clear every person's sessions.
+     * - clear: the session's turn runs as it is, and a hold an earlier turn set is let go.
+     */
+    /** The opening of each session id this handle gave out: it moves on only when that opening's session closes. */
+    const openingOfId = new Map<string, number>();
+    /** The opening each session object this handle gave out belongs to. */
+    const openingOfSession = new WeakMap<AgentSession, number>();
+    const openingNow = (sessionId: string): number => openingOfId.get(sessionId) ?? 0;
+    /**
+     * Whether a session object belongs to its id's opening now: a session whose close ended its opening, or one handed
+     * out before that close, does not, and a mark set for it would count for a later opening of the id.
+     */
+    const isCurrentOpening = (session: AgentSession): boolean => openingOfSession.get(session) === openingNow(session.id);
+    checkSessionTurn = async (key: string, sessionId: string): Promise<SessionTurnAnswer> => {
+      const owner = parseConversationScopeKey(key)?.subject;
+      if (!owner || owner.kind === 'operator' || typeof owner.id !== 'string') {
+        return { drop: false, live: () => true, settle: () => undefined };
+      }
+      const mark = sessionMark(key, sessionId);
+      const opening = openingNow(sessionId);
+      // The answer acts only on the opening it was read for: a session closed meanwhile, and opened again, is checked
+      // again at its next turn.
+      const live = (): boolean => openingNow(sessionId) === opening;
+      // Read within the memory hooks' timeout: a ledger that does not answer holds no turn, and counts as unknown.
+      const read = await within(
+        forgotten.suppressionOf({ kind: owner.kind, id: owner.id }).catch(() => 'unknown' as const),
+        hookTimeoutMs,
+      );
+      const state: 'forgotten' | 'unknown' | 'clear' = read === TIMED_OUT ? 'unknown' : read;
+      if (state === 'unknown') {
+        return {
+          drop: false,
+          live,
+          settle: () => {
+            if (live()) heldSessionTurns.add(mark);
+          },
+        };
+      }
+      const release = (): void => {
+        if (live()) heldSessionTurns.delete(mark);
+      };
+      if (state === 'clear' || emptiedSessions.has(mark)) return { drop: false, live, settle: release };
+      return {
+        drop: true,
+        live,
+        settle: () => {
+          if (!live()) return;
+          release();
+          emptiedSessions.add(mark);
+        },
+      };
+    };
+    /** The ended openings whose surviving handles a turn check emptied, by the subject's key, the session's id and the opening. */
+    const emptiedEndedOpenings = new Set<string>();
+    /**
+     * The legacy runtime's check of a turn on a handle of an opening a close ended, which can still send over that
+     * opening's history: when the turn's person or session is forgotten, that history (which every surviving handle of
+     * the opening shares) is cleared before the turn reads it, once; it then counts as emptied. Nothing of the id's
+     * newer opening, its handles, its marks or its write hold, is read or changed. A guarded write or recall of the
+     * turn refuses on its own when the ledger cannot answer.
+     */
+    const endedOpeningTurn = async (key: string, handle: AgentSession, opening: number): Promise<'drop' | 'keep'> => {
+      const owner = parseConversationScopeKey(key)?.subject;
+      if (!owner || owner.kind === 'operator' || typeof owner.id !== 'string') return 'keep';
+      const mark = `${sessionMark(key, handle.id)}\u0000${opening}`;
+      if (emptiedEndedOpenings.has(mark)) return 'keep';
+      const read = await within(
+        forgotten.suppressionOf({ kind: owner.kind, id: owner.id }).catch(() => 'unknown' as const),
+        hookTimeoutMs,
+      );
+      if (read !== 'forgotten') return 'keep';
+      handle.clear();
+      emptiedEndedOpenings.add(mark);
+      return 'drop';
+    };
+    /**
+     * The legacy runtime's check before a session reads its history: on a drop, the session's opening is cleared and
+     * marked in one synchronous step, so a turn of the same session that starts meanwhile reads the history after the
+     * clear; nothing is cleared or marked for an opening that closed while the ledger was read.
+     */
+    legacySessionTurn = async (key: string, sessionId: string, handle: object): Promise<'drop' | 'keep'> => {
+      const opening = openingOfSession.get(handle as AgentSession);
+      if (opening !== undefined && opening !== openingNow(sessionId)) return endedOpeningTurn(key, handle as AgentSession, opening);
+      const answer = await checkSessionTurn(key, sessionId);
+      if (!answer.drop) {
+        answer.settle();
+        return 'keep';
+      }
+      if (!answer.live() || emptiedSessions.has(sessionMark(key, sessionId))) return 'keep';
+      // Every handle of the id's opening is cleared, whichever key it is kept under: the handles of one opening share
+      // its history.
+      for (const held of sessionsBySubject.values()) {
+        for (const session of held) if (session.id === sessionId && isCurrentOpening(session)) session.clear();
+      }
+      answer.settle();
+      return 'drop';
+    };
     /**
      * The key a session's memory is kept under: its user's when it named one, else the session's own; undefined for an
      * id no key can be built from, whose turns file nothing.
@@ -1975,11 +2137,14 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
         return undefined;
       }
     };
-    /** The key an open session this handle gave out is kept under, by the session's id; undefined when none is open. */
+    /**
+     * The key an open session this handle gave out is kept under, by the session's id; undefined when none is open. A
+     * handle of an opening a close ended does not count: the id's next opening takes the key its own options give.
+     */
     const openSessionKeyOf = (sessionId: string | undefined): string | undefined => {
       if (sessionId === undefined) return undefined;
       for (const [key, held] of sessionsBySubject) {
-        for (const session of held) if (session.id === sessionId) return key;
+        for (const session of held) if (session.id === sessionId && isCurrentOpening(session)) return key;
       }
       return undefined;
     };
@@ -2004,6 +2169,7 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
       assertSubjectAllowed(count);
       const session = openSession(id, sessionOptions);
       const subjectKey = reopened ?? sessionKeyOf(session.id, sessionOptions?.userId);
+      if (!openingOfSession.has(session)) openingOfSession.set(session, openingNow(session.id));
       if (subjectKey !== undefined) {
         subjects.add(subjectKey);
         const ofSubject = sessionsBySubject.get(subjectKey) ?? new Set<AgentSession>();
@@ -2013,6 +2179,14 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
       // A runtime that hands the same session object back is wrapped once.
       if (!trackedSessions.has(session)) {
         trackedSessions.add(session);
+        // On the GMI runtime the session asks its check once a turn holds it, before the turn reads what it holds.
+        if (runtime === 'gmi' && subjectKey !== undefined) {
+          const key = subjectKey;
+          registerSessionTurnCheck(session, async () => {
+            const answer = await checkSessionTurn(key, session.id);
+            return answer.drop ? { drop: true as const, emptied: answer.settle } : { drop: false as const, settle: answer.settle };
+          });
+        }
         const send = session.send.bind(session) as (...args: unknown[]) => Promise<unknown>;
         session.send = ((...args: unknown[]) => {
           noteCallRoute(args[1]);
@@ -2027,10 +2201,19 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
             mindLoads.delete(session.id);
             offSaid.delete(session.id);
             sessionCloses.set(session.id, (sessionCloses.get(session.id) ?? 0) + 1);
+            // The close of the id's current opening ends it: its marks go, and an opening of the id later starts
+            // unmarked and is checked at its first turn, whatever history the host gives it. A handle of an older
+            // opening that closes later leaves the newer opening's marks as they are.
+            const ending = openingOfSession.get(session) === openingNow(session.id);
             for (const [key, held] of sessionsBySubject) {
+              if (ending && held.has(session)) {
+                emptiedSessions.delete(emptiedMark(key, session));
+                heldSessionTurns.delete(sessionMark(key, session.id));
+              }
               held.delete(session);
               if (held.size === 0) sessionsBySubject.delete(key);
             }
+            if (ending) openingOfId.set(session.id, openingNow(session.id) + 1);
             return closeSession(...args);
           };
         }
@@ -2135,8 +2318,12 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
           }
           evicted += outcome.value.evicted;
           running += outcome.value.running;
-          // A session still running a turn is emptied once that turn ends.
-          emptiedSessions.add(emptiedMark(key, open[at]!));
+          // A session still running a turn is emptied once that turn ends; it is marked by the check of its next turn,
+          // once that one finds it emptied, and a re-application meanwhile asks it again. A session closed while its
+          // emptying waited is not marked: the mark would count for an opening of its id after the close, whose first
+          // turn is checked whatever history the host gives it.
+          const session = open[at]!;
+          if (outcome.value.running === 0 && isCurrentOpening(session)) emptiedSessions.add(emptiedMark(key, session));
         }
         try {
           if (failed) throw failed.error;
@@ -2155,7 +2342,8 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
       let cleared = 0;
       for (const session of open) {
         session.clear();
-        emptiedSessions.add(emptiedMark(key, session));
+        // A handle of an opening a close ended clears its own history and marks nothing, as on the GMI runtime.
+        if (isCurrentOpening(session)) emptiedSessions.add(emptiedMark(key, session));
         cleared += 1;
       }
       return both({ reached: true, deleted: cleared });
