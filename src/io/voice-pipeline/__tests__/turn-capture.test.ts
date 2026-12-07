@@ -364,6 +364,21 @@ describe('turn capture under a call profile', () => {
     await f.runtime.stopSession();
   });
 
+  it('plays a prompt spoken right after a captured turn once the recognition has moved on', async () => {
+    const f = await callSession();
+    const held = capture(f.session, vi.fn());
+    f.turn('nine');
+    // The captured turn moves the recognition on; a retry prompt spoken meanwhile waits for it, then plays.
+    const prompt = f.runtime.say('Sorry, that is not an option.');
+    await vi.waitFor(() => expect(f.transport.waitForPlayback).toHaveBeenCalledOnce());
+    f.ack();
+    await expect(prompt).resolves.toBeUndefined();
+    expect(f.agent.sendText).not.toHaveBeenCalled();
+    held.release();
+    expect(f.profile.onFailure).not.toHaveBeenCalled();
+    await f.runtime.stopSession();
+  });
+
   it("cuts the agent's reply under way and refuses a second owner", async () => {
     const f = await callSession();
     f.turn('hello');

@@ -37,6 +37,11 @@ export interface IvrMatcher {
    * classifier's choice.
    */
   matchSpeech(text: string, signal?: AbortSignal): Promise<IvrMatch | null>;
+  /**
+   * The classical part of {@link matchSpeech}, at once: keyword phrases, then keys said as words or written; `null`
+   * when neither matches. It never asks the classifier.
+   */
+  matchWords(text: string): IvrMatch | null;
 }
 
 /**
@@ -90,19 +95,23 @@ export function createIvrMatcher(choices: Readonly<Record<string, IvrChoice>>, o
     }
   }
 
+  const matchWords = (text: string): IvrMatch | null => {
+    const tokens = lexicalTokens(text);
+    for (const entry of entries) {
+      if (entry.phrases.some((phrase) => containsRun(tokens, phrase))) return { choiceId: entry.id, by: 'keywords' };
+    }
+    // Written keys keep their symbols here ("*9", "9#"), which the word rule drops.
+    const keys = spokenKeys(keyTokens(text), options.language);
+    const byKeys = keys === null ? null : matchDigits(keys);
+    return byKeys === null ? null : { choiceId: byKeys, by: 'number-words' };
+  };
+
   return {
     matchDigits,
+    matchWords,
     async matchSpeech(text, signal) {
       if (signal?.aborted) return null;
-      const tokens = lexicalTokens(text);
-      for (const entry of entries) {
-        if (entry.phrases.some((phrase) => containsRun(tokens, phrase))) return { choiceId: entry.id, by: 'keywords' };
-      }
-      // Written keys keep their symbols here ("*9", "9#"), which the word rule drops.
-      const keys = spokenKeys(keyTokens(text), options.language);
-      const byKeys = keys === null ? null : matchDigits(keys);
-      if (byKeys !== null) return { choiceId: byKeys, by: 'number-words' };
-      return classify(text, signal);
+      return matchWords(text) ?? classify(text, signal);
     },
   };
 }

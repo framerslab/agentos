@@ -175,6 +175,26 @@ describe('runGather', () => {
     await expect(uncut).resolves.toMatchObject({ exit: 'choice:support', digits: '2' });
   });
 
+  it('holds keys said as words to the key rules, and cuts a prompt still playing when the try ends', async () => {
+    const strict = fakeSession();
+    const words = runGather(strict.io, { prompt: 'Say your choice.', validDigits: '123', maxTries: 2 });
+    await vi.advanceTimersByTimeAsync(1000);
+    // "four" is no key this gather accepts: the try matches nothing.
+    strict.say('four');
+    await vi.advanceTimersByTimeAsync(1000);
+    strict.say('one two pound');
+    await expect(words).resolves.toEqual({ exit: 'digits', input: 'speech', digits: '12', transcript: 'one two pound', tries: 2 });
+
+    // An answer that comes while the prompt still plays ends the try, and the prompt is cut before the gather ends.
+    const early = fakeSession(5000);
+    const said = runGather(early.io, MENU);
+    await vi.advanceTimersByTimeAsync(500);
+    early.say('sales');
+    await expect(said).resolves.toMatchObject({ exit: 'choice:sales', input: 'speech' });
+    expect(early.io.interruptOutput).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it('ends hangup on a hangup and interrupted on an abort, with no listener, timer or capture left', async () => {
     const call = fakeSession();
     const hungUp = runGather(call.io, MENU);
@@ -186,12 +206,14 @@ describe('runGather', () => {
     expect(call.release).toHaveBeenCalledOnce();
     expect(vi.getTimerCount()).toBe(0);
 
-    const stopped = fakeSession();
+    // An abort while the prompt plays cuts the prompt before the gather ends.
+    const stopped = fakeSession(5000);
     const controller = new AbortController();
     const aborted = runGather(stopped.io, { ...MENU, signal: controller.signal });
-    await vi.advanceTimersByTimeAsync(1500);
+    await vi.advanceTimersByTimeAsync(500);
     controller.abort();
     await expect(aborted).resolves.toEqual({ exit: 'interrupted', input: 'none', tries: 1 });
+    expect(stopped.io.interruptOutput).toHaveBeenCalledOnce();
     expect(stopped.listeners()).toBe(0);
     expect(vi.getTimerCount()).toBe(0);
     await expect(runGather(fakeSession().io, { maxTries: 0 })).rejects.toThrow(RangeError);
