@@ -716,6 +716,34 @@ describe.skipIf(!RUNS)('per-user wiki memory on PostgreSQL', () => {
     expect((await memory.listPageRows(bobKey)).map((row) => row.pageId)).toEqual(['entities/wren']);
   });
 
+  it(gateTitle('B6', "a JSON export carries the traces a scope's next compile reads after its replay deleted a page, and an import into another store keeps them", 'postgres'), async () => {
+    const adapter = await postgres(newSchema(), 1);
+    const memory = await storeOn(adapter, await sqliteCopy());
+    const bobKey = conversationScopeKey(AGENT, BOB);
+    const said = await memory.remember('HERON-7', { type: 'episodic', scope: 'conversation', scopeId: bobKey, metadata: { turnUserId: ALICE.id } });
+    const own = await memory.remember('WREN-7', { type: 'episodic', scope: 'conversation', scopeId: bobKey });
+    await memory.writePageRow(bobKey, { pageId: 'entities/heron', content: pageText('PAGE-HERON-7', [said.id, own.id]), contentHash: 'heron-7' });
+    await memory.forgotten!.markForgotten(ALICE);
+
+    const text = await within(memory.exportToString(), 'the export');
+    expect(text).not.toContain('PAGE-HERON-7');
+    const scopes = (JSON.parse(text) as { scopes: Array<{ scope_id: string; rebuild_sources: string | null }> }).scopes;
+    expect(JSON.parse(scopes.find((row) => row.scope_id === bobKey)?.rebuild_sources ?? 'null')).toEqual([own.id]);
+
+    // Imported into a store that holds no row of the scope: the scope comes in with the file's watermark, and its next
+    // compile reads the trace whatever its time.
+    const into = await postgres(newSchema(), 1);
+    const target = await storeOn(into, await sqliteCopy());
+    await within(target.importFromString(text, 'json'), 'the import');
+    const [stored] = await into.all<{ id: string }>('SELECT id FROM memory_traces WHERE brain_id = ? AND content = ?', [AGENT, 'WREN-7']);
+    expect(stored).toBeDefined();
+    const [row] = await into.all<{ rebuild_sources: string | null }>(
+      'SELECT rebuild_sources FROM memory_scopes WHERE brain_id = ? AND scope_id = ?',
+      [AGENT, bobKey],
+    );
+    expect(JSON.parse(row?.rebuild_sources ?? 'null')).toEqual([stored!.id]);
+  });
+
   it(gateTitle('B6', "a page a compile wrote from what a forgotten user said on another person's session, left by the deletion, goes at the next reapply", 'postgres'), async () => {
     const adapter = await postgres(newSchema(), 1);
     const memory = await storeOn(adapter, await sqliteCopy());

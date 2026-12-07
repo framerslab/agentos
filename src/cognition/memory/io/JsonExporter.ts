@@ -25,7 +25,8 @@
  * }
  * ```
  *
- * `scopes` holds the brain's registry of conversation scopes (`memory_scopes`, each with its compile watermark),
+ * `scopes` holds the brain's registry of conversation scopes (`memory_scopes`, each with its compile watermark and
+ * the traces its next compile reads whatever their time, `rebuild_sources`),
  * `pages` each subject's wiki pages (`memory_pages`, each listing the ids of its chunks among `traces`), and
  * `legacyOwners` the user each agent's memory from before per-user scope is attributed to (`memory_legacy_owner`).
  *
@@ -311,7 +312,7 @@ export class JsonExporter {
     // The registry of conversation scopes and each subject's wiki pages: a page's row lists its chunks among the
     // traces, so a restore without the rows would leave chunks no row lists.
     const scopes = await source.all<Record<string, unknown>>(
-      `SELECT scope, scope_id, kind, agent_id, created_at, compiled_at FROM ${this.brain.tables.memory_scopes} WHERE brain_id = ?`,
+      `SELECT scope, scope_id, kind, agent_id, created_at, compiled_at, rebuild_sources FROM ${this.brain.tables.memory_scopes} WHERE brain_id = ?`,
       [brainId],
     );
     const pages = await source.all<Record<string, unknown>>(
