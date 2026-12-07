@@ -31,6 +31,13 @@ import { keyPoolStrategyFromEnv } from '../../../providers/ApiKeyPool.js';
  */
 export const OPPER_DEFAULT_BASE_URL = 'https://api.opper.ai/v3/compat';
 
+/**
+ * The response header Opper reports a call's cost in, in USD, on chat completions, responses and embeddings that
+ * are read whole (`X-Opper-Cost`; a streamed answer carries the same figure as `cost` on its last chunk):
+ * https://api.opper.ai/v3/openapi.yaml, read 2026-12-06.
+ */
+export const OPPER_COST_HEADER = 'X-Opper-Cost';
+
 /** The model an Opper call uses when it names none. */
 const OPPER_DEFAULT_MODEL = 'gpt-4o';
 
@@ -82,7 +89,8 @@ export interface OpperProviderConfig {
  * Opper's public catalog, `GET https://api.opper.ai/v3/models`, on
  * 2026-11-05). The full list is at https://opper.ai/models; any id there can
  * be passed as the model. No price is listed: Opper bills the rate of the
- * route that served the call.
+ * route that served the call, and a call's `costUSD` is the cost Opper
+ * reported for it ({@link OPPER_COST_HEADER}).
  */
 const OPPER_MODELS: ModelInfo[] = [
   {
@@ -128,6 +136,9 @@ const OPPER_MODELS: ModelInfo[] = [
  * Thin wrapper around {@link OpenAIProvider} that targets Opper's
  * OpenAI-compatible API. Chat, streaming, tool calls and embeddings go to
  * `/chat/completions`, `/responses` and `/embeddings` under the base URL.
+ * The transport is served as `opper`: its log events (retries, a key pool
+ * with every key out, malformed streams) name `opper`, a call's `costUSD` is
+ * the cost Opper reported and is absent when Opper reported none.
  *
  * @example
  * const opper = new OpperProvider();
@@ -181,6 +192,9 @@ export class OpperProvider implements IProvider {
         // The host's pool options reach the delegate's pool, with this provider's own strategy variable: the strategy
         // is always given, so the delegate never reads AGENTOS_KEY_POOL_STRATEGY_OPENAI, which names OpenAI's keys.
         keyPool: { ...config.keyPool, strategy: config.keyPool?.strategy ?? keyPoolStrategyFromEnv('opper').strategy ?? 'round-robin' },
+        // The transport runs under Opper's name: its events name `opper`, and a call is costed from what Opper
+        // reports, never from OpenAI's price table.
+        servedAs: { providerId: 'opper', reportedCostHeader: OPPER_COST_HEADER },
       });
     } finally {
       // The delegate clears its own flag when its model listing fails and keeps it when it refuses the config before

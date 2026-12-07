@@ -3933,8 +3933,13 @@ export class GMI implements IGMI {
       // registered here. Otherwise it is a router's model id (OpenRouter
       // lists `openai/gpt-4o-mini`), and the registry lookup below finds the
       // provider that serves it.
+      // A default gateway that pins a vendor's endpoint by such an id (Opper) takes it first, so
+      // `anthropic/claude-sonnet-4-6` goes through the gateway and not to Anthropic's provider.
+      const gateway = this.llmProviderManager.getVendorPinningGateway?.(modelId);
       const prefix = modelId.split('/')[0];
-      if (prefix && this.llmProviderManager.getProvider(prefix)) {
+      if (gateway) {
+        providerId = gateway.providerId;
+      } else if (prefix && this.llmProviderManager.getProvider(prefix)) {
         providerId = prefix;
       }
     }

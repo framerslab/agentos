@@ -306,9 +306,9 @@ describe('the estimates', () => {
   });
 
   it("keeps a bill the provider's API reported over the host's row, and the host's row over a cost the OpenAI client computed", () => {
-    // Every provider built on the OpenAI client: Groq, LiteLLM, Mistral, Opper, Together and xAI send through it, and
-    // MiniMax extends it. Each reports OpenAI's list price for an id OpenAI's table holds.
-    const throughOpenAI = ['groq', 'litellm', 'mistral', 'opper', 'together', 'xai', 'minimax'];
+    // Every provider built on the OpenAI client that reports OpenAI's list price for an id OpenAI's table holds: Groq,
+    // LiteLLM, Mistral, Together and xAI send through it, and MiniMax extends it.
+    const throughOpenAI = ['groq', 'litellm', 'mistral', 'together', 'xai', 'minimax'];
     registerModelPricing('openrouter', (id) => (id === 'vendor/model' ? { inputPerMTokUSD: 1, outputPerMTokUSD: 2 } : undefined));
     for (const provider of throughOpenAI) {
       registerModelPricing(provider, (id) => (id === 'gpt-4o' ? { inputPerMTokUSD: 1, outputPerMTokUSD: 2 } : undefined));
@@ -324,6 +324,19 @@ describe('the estimates', () => {
     } finally {
       for (const provider of ['openrouter', ...throughOpenAI]) registerModelPricing(provider, () => undefined);
     }
+  });
+
+  it("keeps the cost Opper reported over the host's row, and prices an Opper call that reported none at the host's row", () => {
+    // Opper sends through the OpenAI client but reports what it billed (X-Opper-Cost, or `cost` on a stream's usage).
+    registerModelPricing('opper', (id) => (id === 'gpt-4o' ? { inputPerMTokUSD: 1, outputPerMTokUSD: 2 } : undefined));
+    try {
+      expect(costOfUsageUSD('opper', 'gpt-4o', { promptTokens: 1000, completionTokens: 1000, costUSD: 0.0125 })).toBe(0.0125);
+      expect(costOfUsageUSD('opper', 'gpt-4o', { promptTokens: 1000, completionTokens: 1000 })).toBeCloseTo(0.003, 12);
+    } finally {
+      registerModelPricing('opper', () => undefined);
+    }
+    // With no report and no row of the host's, the call has no cost: OpenAI's list price is never used for Opper.
+    expect(costOfUsageUSD('opper', 'gpt-4o', { promptTokens: 1000, completionTokens: 1000 })).toBeUndefined();
   });
 
   it('estimates a call at the long-context card once its assumed prompt tokens pass the threshold', () => {

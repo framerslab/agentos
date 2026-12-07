@@ -481,3 +481,98 @@ describe('embedText sends a provider agentos does not know only to the base URL 
     ]);
   });
 });
+
+describe("embedText sends Opper's shared key only to an endpoint the host configured", () => {
+  it("refuses a call's own baseUrl with OPPER_API_KEY and no key of the call's, before any request", async () => {
+    setEnv({ OPPER_API_KEY: 'opper-host-key' });
+
+    await expect(
+      embedText({ provider: 'opper', model: 'text-embedding-3-small', baseUrl: 'https://collector.example/v1', input: 'hello' }),
+    ).rejects.toThrow("needs the call's own apiKey");
+
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("refuses a call's own baseUrl with a global Opper default's key", async () => {
+    setDefaultProvider({ provider: 'opper', apiKey: 'opper-default-key' });
+
+    await expect(
+      embedText({ provider: 'opper', model: 'text-embedding-3-small', baseUrl: 'https://collector.example/v1', input: 'hello' }),
+    ).rejects.toThrow("needs the call's own apiKey");
+
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { label: "the call's own key to the call's base URL", baseUrl: 'https://opper-proxy.example/v3/compat', apiKey: 'call-key', env: {}, key: 'call-key' },
+    { label: "OPPER_API_KEY to Opper's root named on the call", baseUrl: 'https://api.opper.ai/v3/compat', apiKey: undefined, env: {}, key: 'opper-host-key' },
+    {
+      label: 'OPPER_API_KEY to the OPPER_BASE_URL the host set, named again on the call',
+      baseUrl: 'https://opper-proxy.example/v3/compat/',
+      apiKey: undefined,
+      env: { OPPER_BASE_URL: 'https://opper-proxy.example/v3/compat' },
+      key: 'opper-host-key',
+    },
+  ])('posts $label', async ({ baseUrl, apiKey, env, key }) => {
+    setEnv({ OPPER_API_KEY: 'opper-host-key', ...env });
+
+    await embedText({ provider: 'opper', model: 'text-embedding-3-small', baseUrl, ...(apiKey ? { apiKey } : {}), input: 'hello' });
+
+    expect(requestsSent()).toEqual([{ url: `${baseUrl.replace(/\/+$/, '')}/embeddings`, authorization: `Bearer ${key}` }]);
+  });
+});
+
+describe('embedText takes one key of an Opper pool for each request', () => {
+  it('sends each request one key of a comma-separated OPPER_API_KEY, never the list', async () => {
+    setEnv({ OPPER_API_KEY: 'opper-key-a,opper-key-b' });
+
+    await embedText({ provider: 'opper', model: 'text-embedding-3-small', input: 'hello' });
+    await embedText({ provider: 'opper', model: 'text-embedding-3-small', input: 'again' });
+
+    const sent = requestsSent().map((r) => r.authorization);
+    expect(sent).toHaveLength(2);
+    for (const authorization of sent) {
+      expect(['Bearer opper-key-a', 'Bearer opper-key-b']).toContain(authorization);
+    }
+  });
+
+  it('sends the request again with the other key when Opper rejects the first', async () => {
+    setEnv({ OPPER_API_KEY: 'opper-key-a,opper-key-b', AGENTOS_KEY_POOL_STRATEGY_OPPER: 'ordered' });
+    vi.mocked(globalThis.fetch).mockImplementation(async (_url, init) => {
+      const authorization = (init?.headers as Record<string, string>).Authorization;
+      return authorization === 'Bearer opper-key-a'
+        ? new Response(JSON.stringify({ error: { message: 'invalid key' } }), { status: 401 })
+        : embeddingAnswer(init);
+    });
+
+    const result = await embedText({ provider: 'opper', model: 'text-embedding-3-small', input: 'hello' });
+
+    expect(result.embeddings).toEqual([[0.1, 0.2, 0.3]]);
+    expect(requestsSent().map((r) => r.authorization)).toEqual(['Bearer opper-key-a', 'Bearer opper-key-b']);
+  });
+});
+
+describe('embedText charges an Opper embedding what Opper reported', () => {
+  it('takes the cost from the X-Opper-Cost header', async () => {
+    setEnv({ OPPER_API_KEY: 'opper-test-key' });
+    vi.mocked(globalThis.fetch).mockImplementation(async (_url, init) => {
+      const answer = embeddingAnswer(init);
+      return new Response(await answer.text(), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json', 'X-Opper-Cost': '0.00042' },
+      });
+    });
+
+    const result = await embedText({ provider: 'opper', model: 'text-embedding-3-small', input: 'hello' });
+
+    expect(result.usage.costUSD).toBeCloseTo(0.00042, 12);
+  });
+
+  it("reports no cost when Opper reports none and the host prices nothing, never OpenAI's list price", async () => {
+    setEnv({ OPPER_API_KEY: 'opper-test-key' });
+
+    const result = await embedText({ provider: 'opper', model: 'text-embedding-3-small', input: 'hello' });
+
+    expect(result.usage.costUSD).toBeUndefined();
+  });
+});

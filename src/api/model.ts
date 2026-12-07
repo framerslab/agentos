@@ -357,6 +357,51 @@ function openRouterAnthropicSlug(modelId: string): string {
   return modelId.replace(/-\d{8}$/, '').replace(/-(\d+)-(\d)(?=-|$)/, '-$1.$2');
 }
 
+/**
+ * The providers whose shared key (the global default's, or the one in the
+ * provider's key variable) goes only to an endpoint the host configured: the
+ * provider's own root, the global default's base URL or the provider's
+ * base-URL variable. A call that gives its own `baseUrl` gives its own
+ * `apiKey` with it.
+ */
+const KEY_BOUND_TO_CONFIGURED_ENDPOINT: ReadonlySet<string> = new Set(['opper']);
+
+/**
+ * Refuses a call that names an endpoint of its own and no key of its own, for
+ * a provider in {@link KEY_BOUND_TO_CONFIGURED_ENDPOINT}: the key the call
+ * would be sent with is the host's (a `setDefaultProvider()` default's or the
+ * provider's key variable), and the URL is one the call chose, so a caller
+ * that sets `baseUrl` would receive the host's key at a host of its choosing.
+ * The provider's documented root is not such a URL (see
+ * {@link PROVIDER_API_ROOTS}), nor is the URL the host configured (the global
+ * default's `baseUrl` or the provider's base-URL variable), and an empty or
+ * whitespace-only `baseUrl` is unset ({@link baseUrlIfSet}). Nothing is sent.
+ *
+ * @param providerId - The provider the call is sent to.
+ * @param overrides - The call's own key and base URL.
+ * @param hostBaseUrl - The global default's base URL, when the default applies to the provider.
+ * @throws {Error} Naming the provider, when the call's base URL would take a key the call did not give.
+ */
+function refuseSharedKeyAtCallUrl(
+  providerId: string,
+  overrides: { apiKey?: string; baseUrl?: string } | undefined,
+  hostBaseUrl: string | undefined,
+): void {
+  if (!KEY_BOUND_TO_CONFIGURED_ENDPOINT.has(providerId)) return;
+  const callUrl = baseUrlIfSet(overrides?.baseUrl);
+  if (callUrl === undefined || overrides?.apiKey || !isCustomBaseUrl(providerId, callUrl)) return;
+  const sent = normalizedBaseUrl(callUrl);
+  const configured = [baseUrlIfSet(hostBaseUrl), baseUrlIfSet(process.env[ENV_URL_MAP[providerId]])];
+  if (sent !== undefined && configured.some((url) => url !== undefined && normalizedBaseUrl(url) === sent)) return;
+  const keyVar = ENV_KEY_MAP[providerId];
+  const urlVar = ENV_URL_MAP[providerId];
+  throw new Error(
+    `A baseUrl on a ${providerId} call needs the call's own apiKey: ${keyVar} and a setDefaultProvider() key go only ` +
+      `to ${providerId}'s own endpoint or to one the host configured (${urlVar}, or setDefaultProvider()'s baseUrl). ` +
+      'Pass apiKey with baseUrl.',
+  );
+}
+
 function resolveProviderCredentials(
   providerId: string,
   modelId: string,
@@ -378,6 +423,7 @@ function resolveProviderCredentials(
     defApiKey ??
     (ENV_KEY_MAP[providerId] ? process.env[ENV_KEY_MAP[providerId]] : undefined);
   const baseUrl = resolveBaseUrl(providerId, overrides?.baseUrl, defBaseUrl);
+  refuseSharedKeyAtCallUrl(providerId, overrides, defBaseUrl);
 
   if (providerId === 'ollama') {
     if (!baseUrl) {

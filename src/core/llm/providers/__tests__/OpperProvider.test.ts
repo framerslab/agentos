@@ -8,7 +8,8 @@
  * single-model route, so the health check must list the models. No request
  * leaves the process.
  */
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import pino from 'pino';
 
 const fetchMock = vi.fn();
 vi.stubGlobal('fetch', fetchMock);
@@ -17,6 +18,7 @@ import type { ModelCompletionResponse } from '../IProvider';
 import { OpperProvider, type OpperProviderConfig } from '../implementations/OpperProvider';
 import { AIModelProviderManager } from '../AIModelProviderManager';
 import { PROVIDER_DEFAULTS } from '../../../../api/runtime/provider-defaults.js';
+import { setLogger, resetLoggerFactory } from '../../../logging/loggerFactory.js';
 
 const BASE = 'https://api.opper.ai/v3/compat';
 const KEY = 'opper-test-key';
@@ -259,5 +261,174 @@ describe('OpperProvider health and catalog', () => {
     expect(ids).toContain(PROVIDER_DEFAULTS.opper.cheap);
     for (const model of models) expect(model.providerId).toBe('opper');
     expect(sent()).toEqual([]);
+  });
+});
+
+describe("OpperProvider names Opper in the transport's events", () => {
+  const logged: Array<Record<string, unknown>> = [];
+  beforeEach(() => {
+    logged.length = 0;
+    setLogger(pino({ level: 'debug', base: undefined }, { write(line: string) { logged.push(JSON.parse(line) as Record<string, unknown>); } }));
+  });
+  afterEach(() => resetLoggerFactory());
+
+  it('tags a retry after a rate limit with provider opper, not openai', async () => {
+    const provider = await started();
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify({ error: { message: 'Rate limit exceeded' } }), {
+        status: 429,
+        headers: { 'content-type': 'application/json', 'retry-after': '0' },
+      }),
+    );
+    fetchMock.mockResolvedValueOnce(json(completion('gpt-4o')));
+
+    await provider.generateCompletion('gpt-4o', [{ role: 'user', content: 'hello' }], {});
+
+    const retries = logged.filter((line) => line.event === 'llm.retry');
+    expect(retries.length).toBeGreaterThan(0);
+    for (const line of retries) expect(line.provider).toBe('opper');
+  });
+
+  it('tags its start and stop with provider opper', async () => {
+    const provider = await started();
+    await provider.shutdown();
+
+    const events = logged.filter((line) => line.event === 'llm.provider_ready' || line.event === 'llm.provider_stopped');
+    expect(events.map((line) => line.provider)).toEqual(['opper', 'opper']);
+  });
+});
+
+describe('OpperProvider reports the cost Opper billed', () => {
+  it('takes a completion\'s cost from the X-Opper-Cost header', async () => {
+    const provider = await started();
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify(completion('gpt-4o')), {
+        status: 200,
+        headers: { 'content-type': 'application/json', 'X-Opper-Cost': '0.0123' },
+      }),
+    );
+
+    const result = await provider.generateCompletion('gpt-4o', [{ role: 'user', content: 'hello' }], {});
+
+    expect(result.usage?.costUSD).toBeCloseTo(0.0123, 12);
+  });
+
+  it("reports no cost for an answer that carries none, never OpenAI's list price for the model id", async () => {
+    const provider = await started();
+
+    const result = await provider.generateCompletion('gpt-4o', [{ role: 'user', content: 'hello' }], {});
+
+    expect(result.usage?.totalTokens).toBe(4);
+    expect(result.usage?.costUSD).toBeUndefined();
+  });
+
+  it('takes a streamed answer\'s cost from the cost on its usage chunk', async () => {
+    const provider = await started();
+    const usage = `data: ${JSON.stringify({
+      id: 'chatcmpl-opper',
+      object: 'chat.completion.chunk',
+      created: 1,
+      model: 'gpt-4o',
+      choices: [],
+      usage: { prompt_tokens: 3, completion_tokens: 2, total_tokens: 5 },
+      cost: 0.0042,
+    })}\n\n`;
+    const text = `data: ${JSON.stringify({
+      id: 'chatcmpl-opper',
+      object: 'chat.completion.chunk',
+      created: 1,
+      model: 'gpt-4o',
+      choices: [{ index: 0, delta: { role: 'assistant', content: 'hi' }, finish_reason: 'stop' }],
+    })}\n\n`;
+    fetchMock.mockResolvedValueOnce(
+      new Response([text, usage, 'data: [DONE]\n\n'].join(''), { status: 200, headers: { 'content-type': 'text/event-stream' } }),
+    );
+
+    const chunks: ModelCompletionResponse[] = [];
+    for await (const c of provider.generateCompletionStream('gpt-4o', [{ role: 'user', content: 'hello' }], {})) chunks.push(c);
+
+    expect(chunks[chunks.length - 1]?.usage?.costUSD).toBeCloseTo(0.0042, 12);
+  });
+
+  it("takes an embedding's cost from the X-Opper-Cost header, and reports none without it", async () => {
+    const provider = await started();
+    const answer = {
+      object: 'list',
+      data: [{ object: 'embedding', index: 0, embedding: [0.1, 0.2] }],
+      model: 'text-embedding-3-small',
+      usage: { prompt_tokens: 1, total_tokens: 1 },
+    };
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify(answer), { status: 200, headers: { 'content-type': 'application/json', 'X-Opper-Cost': '0.00002' } }),
+    );
+    fetchMock.mockResolvedValueOnce(json(answer));
+
+    const reported = await provider.generateEmbeddings('text-embedding-3-small', ['hello']);
+    const unreported = await provider.generateEmbeddings('text-embedding-3-small', ['hello']);
+
+    expect(reported.usage.costUSD).toBeCloseTo(0.00002, 12);
+    expect(unreported.usage.costUSD).toBeUndefined();
+  });
+});
+
+describe('AIModelProviderManager resolves a model id alone to Opper when Opper is the default', () => {
+  /** OpenAI's model list names gpt-4o, so OpenAI's catalog and Opper's both list it. */
+  function listingGpt4o(): void {
+    fetchMock.mockImplementation(async (_url: unknown, init?: RequestInit) =>
+      (init?.method ?? 'GET') === 'GET'
+        ? json({ object: 'list', data: [{ id: 'gpt-4o', object: 'model', created: 1, owned_by: 'openai' }] })
+        : json(completion('gpt-4o')),
+    );
+  }
+
+  async function managerWith(defaultId: 'openai' | 'opper'): Promise<AIModelProviderManager> {
+    listingGpt4o();
+    const manager = new AIModelProviderManager();
+    await manager.initialize({
+      providers: [
+        { providerId: 'openai', enabled: true, isDefault: defaultId === 'openai', config: { apiKey: 'openai-test-key' } },
+        { providerId: 'opper', enabled: true, isDefault: defaultId === 'opper', config: { apiKey: KEY } },
+      ],
+    });
+    return manager;
+  }
+
+  it('sends a model id both catalogs list to the default, Opper, though OpenAI registered first', async () => {
+    const manager = await managerWith('opper');
+    try {
+      expect(manager.getProviderForModel('gpt-4o')?.providerId).toBe('opper');
+    } finally {
+      await manager.shutdown();
+    }
+  });
+
+  it('keeps that id on OpenAI when OpenAI is the default', async () => {
+    const manager = await managerWith('openai');
+    try {
+      expect(manager.getProviderForModel('gpt-4o')?.providerId).toBe('openai');
+    } finally {
+      await manager.shutdown();
+    }
+  });
+
+  it("sends a vendor/model id to Opper, not to the vendor's own provider, when Opper is the default", async () => {
+    const manager = await managerWith('opper');
+    try {
+      expect(manager.getProviderForModel('openai/gpt-4o')?.providerId).toBe('opper');
+      expect(manager.getVendorPinningGateway('openai/gpt-4o')?.providerId).toBe('opper');
+      expect(manager.getVendorPinningGateway('gpt-4o')).toBeUndefined();
+    } finally {
+      await manager.shutdown();
+    }
+  });
+
+  it("sends a vendor/model id to the vendor's provider when Opper is not the default", async () => {
+    const manager = await managerWith('openai');
+    try {
+      expect(manager.getProviderForModel('openai/gpt-4o')?.providerId).toBe('openai');
+      expect(manager.getVendorPinningGateway('openai/gpt-4o')).toBeUndefined();
+    } finally {
+      await manager.shutdown();
+    }
   });
 });

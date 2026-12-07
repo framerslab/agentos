@@ -23,7 +23,8 @@ import { MISTRAL_DEFAULT_BASE_URL } from '../core/llm/providers/implementations/
 import { OPENAI_DEFAULT_BASE_URL } from '../core/llm/providers/implementations/OpenAIProvider.js';
 import { OPENROUTER_DEFAULT_BASE_URL } from '../core/llm/providers/implementations/OpenRouterProvider.js';
 import { REQUESTY_DEFAULT_BASE_URL } from '../core/llm/providers/implementations/RequestyProvider.js';
-import { OPPER_DEFAULT_BASE_URL } from '../core/llm/providers/implementations/OpperProvider.js';
+import { OPPER_COST_HEADER, OPPER_DEFAULT_BASE_URL } from '../core/llm/providers/implementations/OpperProvider.js';
+import { keyPoolStrategyFromEnv } from '../core/providers/ApiKeyPool.js';
 import { GeminiProviderError } from '../core/llm/providers/errors/GeminiProviderError.js';
 import { getDefaultProvider } from './runtime/global-default.js';
 import { GEMINI_DEFAULT_EMBEDDING_MODEL, PROVIDER_DEFAULTS } from './runtime/provider-defaults.js';
@@ -299,7 +300,8 @@ async function callOpenAIEmbedding(
   dimensionsField = 'dimensions',
   operationHeaders: Record<string, string> = {},
   keyPool?: OpenAIKeyPool,
-): Promise<OpenAIEmbeddingResponse> {
+  costHeader?: string,
+): Promise<OpenAIEmbeddingResponse & { reportedCostUSD?: number }> {
   // Construct the request body, omitting the output size when not specified
   // to avoid confusing models that don't support it.
   const body: Record<string, unknown> = { model: modelId, input };
@@ -341,8 +343,19 @@ async function callOpenAIEmbedding(
     throw new Error(`Embedding request failed (${response.status}): ${redactUrlSecrets(text, baseUrl, [key])}`);
   }
 
-  return response.json() as Promise<OpenAIEmbeddingResponse>;
+  const answer = (await response.json()) as OpenAIEmbeddingResponse & { reportedCostUSD?: number };
+  // A provider that bills by the route it served (Opper) reports the request's cost in a response header, in USD.
+  const reported = costHeader ? response.headers?.get(costHeader) : undefined;
+  const cost = reported !== undefined && reported !== null && reported.trim() !== '' ? Number(reported) : undefined;
+  if (cost !== undefined && Number.isFinite(cost) && cost >= 0) answer.reportedCostUSD = cost;
+  return answer;
 }
+
+/**
+ * The response header each provider reports an embedding request's cost in, for providers whose bill no price table
+ * holds: Opper bills the rate of the route that served the call and reports it as `X-Opper-Cost`.
+ */
+const EMBEDDING_COST_HEADERS: ReadonlyMap<string, string> = new Map([['opper', OPPER_COST_HEADER]]);
 
 /**
  * Reports one embedding batch as attempt 1, using the result of its last send.
@@ -824,11 +837,21 @@ export async function embedText(opts: EmbedTextOptions): Promise<EmbedTextResult
             throw new Error(`No API key available for embedding provider "${resolved.providerId}".`);
           }
 
+          // OpenAI's and Opper's key variables hold a comma-separated pool: each request takes one key of it, and a
+          // key that fails is rotated out. Opper's pool reads its own strategy variable first.
           const keyPool = resolved.providerId === 'openai'
             ? openAIEndpointKeyPool(resolved.apiKey, 'openai-embeddings', baseUrl, {
                 strategy: getKeyPoolDefaults()?.strategy,
               })
-            : undefined;
+            : resolved.providerId === 'opper'
+              ? openAIEndpointKeyPool(resolved.apiKey, 'opper-embeddings', baseUrl, {
+                  strategy: keyPoolStrategyFromEnv('opper').strategy ?? getKeyPoolDefaults()?.strategy ?? 'round-robin',
+                  label: 'Opper',
+                })
+              : undefined;
+          const costHeader = EMBEDDING_COST_HEADERS.get(resolved.providerId);
+          // The sum of the costs the provider reported, while every batch so far reported one.
+          let reportedCostUSD: number | undefined = costHeader ? 0 : undefined;
           const maxInputs = opts.maxInputsPerRequest ?? 2048;
           if (!Number.isInteger(maxInputs) || maxInputs < 1 || maxInputs > 2048) {
             throw new RangeError('maxInputsPerRequest must be an integer from 1 to 2048.');
@@ -882,6 +905,7 @@ export async function embedText(opts: EmbedTextOptions): Promise<EmbedTextResult
                   DIMENSIONS_FIELDS.get(resolved.providerId),
                   operationHeaders,
                   keyPool,
+                  costHeader,
                 ),
               );
 
@@ -901,16 +925,22 @@ export async function embedText(opts: EmbedTextOptions): Promise<EmbedTextResult
                 unreportedTokens += bytes + MAX_COST_TOKENS_PER_MESSAGE * batch.length;
               }
               usage.totalTokens += result.usage?.total_tokens ?? 0;
-              // These endpoints report tokens and no cost, so the tokens are priced at the model's row: OpenAI's
-              // table, or the table the host registered for the provider (modelPricing), the row the call was
-              // checked against before it was sent.
-              const costUSD = costOfUsageUSD(
+              // These endpoints report tokens, so the tokens are priced at the model's row: OpenAI's table, or the
+              // table the host registered for the provider (modelPricing), the row the call was checked against before
+              // it was sent.
+              // A provider that reports its bill (Opper's cost header) is charged what it reported, while every batch
+              // reported one; else the tokens are priced at the host's row for it, or the call has no cost.
+              reportedCostUSD = reportedCostUSD !== undefined && result.reportedCostUSD !== undefined
+                ? reportedCostUSD + result.reportedCostUSD
+                : undefined;
+              const costUSD = reportedCostUSD ?? costOfUsageUSD(
                 resolved.providerId,
                 resolved.modelId,
                 { promptTokens: usage.promptTokens + unreportedTokens },
                 true,
               );
               if (costUSD !== undefined) usage.costUSD = costUSD;
+              else delete usage.costUSD;
               metricUsage = usage;
               // The batches so far answered and were billed this.
               held.billedSoFar(billedUsage());

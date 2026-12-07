@@ -63,6 +63,13 @@ export interface AIModelProviderManagerConfig {
 }
 
 /**
+ * Gateways whose API takes a `vendor/model` id and sends it to that vendor's endpoint through the gateway (Opper's
+ * `/v3/compat` reads `anthropic/claude-sonnet-4-6` as an endpoint pin). When one is the default provider, a
+ * model-only lookup of such an id resolves to it before the vendor's own provider.
+ */
+const VENDOR_PINNING_GATEWAYS: ReadonlySet<string> = new Set(['opper']);
+
+/**
  * @class AIModelProviderManager
  * @description Manages and provides access to various configured AI model provider instances (`IProvider`).
  */
@@ -70,6 +77,8 @@ export class AIModelProviderManager {
   private readonly providers: Map<string, IProvider> = new Map();
   private defaultProviderId?: string;
   private readonly modelToProviderMap: Map<string, string> = new Map();
+  /** Every provider whose catalog lists a model id, in registration order: a shared id resolves to the default among them. */
+  private readonly modelToProviderIds: Map<string, string[]> = new Map();
   private allModelsCache: ModelInfo[] | null = null;
   /** Errors thrown by providers that failed to initialize, keyed by configured provider id. */
   private readonly providerInitErrors: Map<string, unknown> = new Map();
@@ -121,6 +130,7 @@ export class AIModelProviderManager {
       this.providers.clear();
       this.providerEntries.clear();
       this.modelToProviderMap.clear();
+      this.modelToProviderIds.clear();
       this.providerInitErrors.clear();
       this.allModelsCache = null;
       this.defaultProviderId = undefined;
@@ -238,6 +248,9 @@ export class AIModelProviderManager {
           if (!this.modelToProviderMap.has(model.modelId)) {
             this.modelToProviderMap.set(model.modelId, provider.providerId);
           }
+          const servers = this.modelToProviderIds.get(model.modelId) ?? [];
+          if (!servers.includes(provider.providerId)) servers.push(provider.providerId);
+          this.modelToProviderIds.set(model.modelId, servers);
         });
         this.allModelsCache = null;
       } catch (error: unknown) {
@@ -290,8 +303,45 @@ export class AIModelProviderManager {
     return this.defaultProviderId ? this.getProvider(this.defaultProviderId) : undefined;
   }
 
+  /**
+   * The default provider, for a `vendor/model` id, when the default is a gateway that reads such an id as a pin to
+   * that vendor's endpoint ({@link VENDOR_PINNING_GATEWAYS}, Opper). A namespaced id then goes through the gateway,
+   * never to the vendor's own provider and its key.
+   *
+   * @param modelId - The model id.
+   * @returns The gateway, or undefined when the id is bare, the default is not such a gateway, or it is not served.
+   */
+  public getVendorPinningGateway(modelId: string): IProvider | undefined {
+    this.ensureInitialized();
+    if (!modelId.includes('/') || !this.defaultProviderId || !VENDOR_PINNING_GATEWAYS.has(this.defaultProviderId)) {
+      return undefined;
+    }
+    return this.getProvider(this.defaultProviderId);
+  }
+
+  /**
+   * The provider a model id alone resolves to.
+   *
+   * 1. An id several catalogs list goes to the default provider when the default lists it (OpenAI and Opper both
+   *    list `gpt-4o`; with Opper the default, `gpt-4o` goes to Opper), else to the first-registered provider that
+   *    lists it.
+   * 2. A provider whose default model is the id.
+   * 3. A `vendor/model` id goes to the default provider when the default is a gateway that pins a vendor's endpoint
+   *    by such an id ({@link VENDOR_PINNING_GATEWAYS}, Opper), before the vendor's own provider: with Opper the
+   *    default, `anthropic/claude-sonnet-4-6` goes to Opper and never to Anthropic's provider with its key.
+   * 4. A `vendor/model` id whose prefix is a served provider's id goes to that provider.
+   * 5. The default provider.
+   *
+   * @param modelId - The model id, bare or `vendor/model`.
+   * @returns The provider, or undefined when none is served.
+   */
   public getProviderForModel(modelId: string): IProvider | undefined {
     this.ensureInitialized(); // Corrected: using ensureInitialized
+    const servers = this.modelToProviderIds.get(modelId);
+    if (servers && this.defaultProviderId && servers.includes(this.defaultProviderId)) {
+      const byDefault = this.getProvider(this.defaultProviderId);
+      if (byDefault) return byDefault;
+    }
     const mappedProviderId = this.modelToProviderMap.get(modelId);
     if (mappedProviderId) {
       const provider = this.getProvider(mappedProviderId);
@@ -305,6 +355,8 @@ export class AIModelProviderManager {
     }
     
     if (modelId.includes('/')) {
+      const gateway = this.getVendorPinningGateway(modelId);
+      if (gateway) return gateway;
       const prefix = modelId.split('/')[0];
       const providerByPrefix = this.getProvider(prefix);
       if (providerByPrefix) return providerByPrefix;
@@ -441,6 +493,7 @@ export class AIModelProviderManager {
     this.providers.clear();
     this.providerEntries.clear();
     this.modelToProviderMap.clear();
+    this.modelToProviderIds.clear();
     this.allModelsCache = null;
     this.defaultProviderId = undefined;
     this.isInitialized = false;

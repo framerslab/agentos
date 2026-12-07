@@ -1485,20 +1485,23 @@ function tokenCount(value: unknown): number {
 }
 
 /**
- * Providers built on the OpenAI provider (Groq, LiteLLM, Mistral, Opper, Together and xAI send through it, MiniMax
+ * Providers built on the OpenAI provider (Groq, LiteLLM, Mistral, Together and xAI send through it, MiniMax
  * extends it), which reports OpenAI's list price for a model id OpenAI's table holds (`openaiPricing.ts`): a cost the client
- * computed, not one the gateway or the vendor billed.
+ * computed, not one the gateway or the vendor billed. Opper sends through the OpenAI provider too and is not among
+ * them: its calls carry the cost Opper's API reported, or none.
  */
-const OPENAI_CLIENT_PRICED = new Set(['groq', 'litellm', 'mistral', 'opper', 'together', 'xai', 'minimax']);
+const OPENAI_CLIENT_PRICED = new Set(['groq', 'litellm', 'mistral', 'together', 'xai', 'minimax']);
 
 /**
  * A finished call's cost: the provider's own `costUSD` when it reported one, else its tokens at the table's rates
  * ({@link modelPricing}: OpenAI's and Anthropic's tables and a table the host registered); undefined when neither is
  * known. A reported cost that is not a finite number, zero or more, is not used: a budget would record nothing for a
- * cost of NaN. For a provider built on the OpenAI provider (Groq, LiteLLM, Mistral, Opper, Together, xAI, MiniMax), a row
+ * cost of NaN. For a provider built on the OpenAI provider (Groq, LiteLLM, Mistral, Together, xAI, MiniMax), a row
  * the host registered prices the call before the cost it reports, which is OpenAI's list price for the
  * model id: the call is charged at the rate it was estimated at. A bill the provider's API returned (OpenRouter's and
- * Requesty's `usage.cost`) stands.
+ * Requesty's `usage.cost`, Opper's `X-Opper-Cost` header and `cost`) stands; an Opper call whose answer reports no
+ * cost is priced at a row the host registered for `opper`, an estimate at the host's rate, and has no cost without
+ * one, since Opper bills the rate of the route that served the call.
  *
  * The prompt is `inclusiveInputTokens` where the report gives it (never fewer than `promptTokens`; for Anthropic, whose
  * prompt tokens leave the cache out, the prompt tokens and the cache counts where it does not), so the cache reads and
