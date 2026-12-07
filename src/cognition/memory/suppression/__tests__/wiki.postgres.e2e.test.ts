@@ -16,6 +16,9 @@
  *   queued behind an exclusive holder on a pool of two is refused once the holder's ledger step has committed.
  * - B6, table families: a deletion names a Brain table family of the ledger's schema the store's role may not read as
  *   not reached, and is incomplete; once the role may read it, the deletion names it no more.
+ * - B6, the learning store: its own write on a database a memory store's barrier guards waits for an exclusive
+ *   holder, and its read runs beside it; the barrier is first made once a learning write that began without it has
+ *   committed, and a database only a learning store uses gets none.
  * - B6, embeddings: a guarded write works the vector of a trace or of a page's chunk out before it takes the barrier,
  *   so a deletion on the pool's one connection finishes while the embedding model runs; words the key already holds
  *   ask the model for nothing.
@@ -41,7 +44,9 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest
 import { createPostgresAdapter, resolveStorageAdapter, type StorageAdapter } from '@framers/sql-storage-adapter';
 import { Memory } from '../../io/facade/Memory.js';
 import { attachMemoryWiki } from '../../io/attachMemoryWiki.js';
-import { routedAdapter } from '../../retrieval/store/barrierSpan.js';
+import { routedAdapter, withBarrier } from '../../retrieval/store/barrierSpan.js';
+import { inContentTransaction, type SessionRow } from '../../../learning/store/LearningStore.js';
+import { SqlLearningStore } from '../../../learning/store/SqlLearningStore.js';
 import type { WikiPage } from '../../../substrate/memory/wiki/types.js';
 import { forgetUserMemory, reapplyTombstones } from '../../io/forgetUserMemory.js';
 import { correctSubjectMemory } from '../../io/userMemoryExport.js';
@@ -317,6 +322,42 @@ async function openCopyAgain(copy: StorageAdapter): Promise<StorageAdapter> {
 }
 
 const NO_PAGES = { storeFor: () => ({ listPages: async () => [], deletePage: async () => undefined }) };
+
+/** A learner's session row of alice's, in the namespace the learning cases use. */
+const sessionRow = (sessionId: string): SessionRow => ({
+  namespace: 'learning-1',
+  agentKey: AGENT,
+  sessionId,
+  userId: 'alice',
+  kind: 'learner',
+  personaId: 'persona-1',
+  conversationIds: [],
+  brainIds: [],
+  startedAt: '2026-01-01T00:00:00.000Z',
+  version: 1,
+});
+
+/** Resolves once a backend waits for the advisory lock that orders the barrier's first making in `schema`. */
+async function untilInstallWaits(schema: string): Promise<void> {
+  const deadline = Date.now() + STEP_MS;
+  for (;;) {
+    const row = await admin.get<{ n: number | string }>(
+      `SELECT COUNT(*) AS n FROM pg_locks
+        WHERE locktype = 'advisory' AND NOT granted AND classid::bigint = 1634168691
+          AND objid::bigint = (hashtext(?)::bigint & 4294967295)`,
+      [schema],
+    );
+    if (Number(row?.n ?? 0) >= 1) return;
+    if (Date.now() > deadline) throw new Error(`no backend waited to make the barrier of ${schema}`);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+}
+
+/** Whether the barrier table is made in `schema`, read on the admin's connection. */
+async function barrierMade(schema: string): Promise<boolean> {
+  const row = await admin.get<{ made: boolean }>('SELECT to_regclass(?) IS NOT NULL AS made', [`"${schema}".agentos_memory_barrier`]);
+  return row?.made === true;
+}
 
 /** One guarded write of a trace under the subject's conversation key. */
 function write(memory: Memory, subject: SuppressionSubject, text: string) {
@@ -600,6 +641,89 @@ describe.skipIf(!RUNS)('per-user wiki memory on PostgreSQL', () => {
       await admin.exec(`DROP OWNED BY "${role}"`).catch(() => undefined);
       await admin.exec(`DROP ROLE IF EXISTS "${role}"`);
     }
+  });
+
+  it(gateTitle('B6', "a learning store's own write on a database a memory store's barrier guards waits for an exclusive holder, and its read does not", 'postgres'), async () => {
+    const schema = newSchema();
+    const adapter = await postgres(schema, 3);
+    const memory = await storeOn(adapter, await sqliteCopy());
+    const ledger = memory.forgotten!;
+    const learning = new SqlLearningStore({ adapter });
+    // The store's first holder makes the barrier; the learning store's first read makes its tables.
+    await within(ledger.exclusively(async () => undefined), 'the first holder');
+    expect(await learning.sessionRowsOf('learning-1', 'alice')).toEqual([]);
+    let go: () => void = () => undefined;
+    const released = new Promise<void>((resolve) => {
+      go = resolve;
+    });
+    let held: () => void = () => undefined;
+    const holding = new Promise<void>((resolve) => {
+      held = resolve;
+    });
+    // A deletion's holder has the barrier alone.
+    const holder = ledger.exclusively(async () => {
+      held();
+      await released;
+    });
+    let put: Promise<unknown> | undefined;
+    try {
+      await within(holding, 'the holder to take the barrier');
+      // The learning store's write waits in PostgreSQL for the barrier; its read runs beside the holder.
+      put = learning.putSessionRow(sessionRow('session-LARK-7'));
+      await within(untilWaiters(schema, 1), 'the learning write to wait for the barrier');
+      expect(await within(learning.sessionRowsOf('learning-1', 'alice'), 'a learning read beside the holder')).toEqual([]);
+      go();
+      await within(holder, 'the holder');
+      await within(put, 'the learning write');
+    } finally {
+      // A failed step still ends the holder's transaction and the write's, before the adapters close.
+      go();
+      await Promise.allSettled([holder, put]);
+    }
+    expect((await learning.sessionRowsOf('learning-1', 'alice')).map((row) => row.sessionId)).toEqual(['session-LARK-7']);
+  });
+
+  it(gateTitle('B6', 'the barrier is first made once a learning write that began without it has committed, and a database only a learning store uses gets none', 'postgres'), async () => {
+    const schema = newSchema();
+    const adapter = await postgres(schema, 3);
+    const learning = new SqlLearningStore({ adapter });
+    // Only a learning store uses the database: its writes and reads run, and no barrier is made.
+    await within(learning.putSessionRow(sessionRow('session-WREN-1')), 'a learning write');
+    expect((await learning.sessionRowsOf('learning-1', 'alice')).map((row) => row.sessionId)).toEqual(['session-WREN-1']);
+    expect(await barrierMade(schema)).toBe(false);
+    let go: () => void = () => undefined;
+    const released = new Promise<void>((resolve) => {
+      go = resolve;
+    });
+    let entered: () => void = () => undefined;
+    const inside = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    // A learning write holds its transaction open, with no barrier made.
+    const writing = inContentTransaction(learning, async (tx) => {
+      await tx.putSessionRow(sessionRow('session-WREN-2'));
+      entered();
+      await released;
+    });
+    let first: Promise<string> | undefined;
+    try {
+      await within(inside, 'the learning write to begin');
+      // A memory store's first holder makes the barrier: the making waits for the learning write's advisory lock.
+      first = withBarrier(routedAdapter(adapter), 'exclusive', async () => 'ran');
+      await within(untilInstallWaits(schema), 'the barrier to wait for the learning write');
+      expect(await barrierMade(schema)).toBe(false);
+      go();
+      await within(writing, 'the learning write');
+      expect(await within(first, 'the first holder')).toBe('ran');
+    } finally {
+      // A failed step still ends the learning write's transaction and the holder's, before the adapters close.
+      go();
+      await Promise.allSettled([writing, first]);
+    }
+    expect(await barrierMade(schema)).toBe(true);
+    const rows = (await learning.sessionRowsOf('learning-1', 'alice')).map((row) => row.sessionId);
+    expect(rows).toHaveLength(2);
+    expect(rows).toEqual(expect.arrayContaining(['session-WREN-1', 'session-WREN-2']));
   });
 
   it(gateTitle('B6', 'a holder that fails leaves nothing of a statement that was queued behind the one that failed', 'postgres'), async () => {
