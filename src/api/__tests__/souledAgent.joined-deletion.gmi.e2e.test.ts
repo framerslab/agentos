@@ -17,6 +17,10 @@
  *   deletion made again finds the copy.
  * - With no cognitive memory built yet, the deletion builds none and sends nothing to the embedding provider, and an
  *   archived original of the person's still goes.
+ * - With a learning layer, a person's deletion forgets the session ids and conversation ids the layer's session rows
+ *   name for them in its one tombstone write, on the agent's own file, a SQLite adapter of the host and PostgreSQL:
+ *   their threads go, a thread a restore brings back goes again at the next open, and a later write under one of those
+ *   ids with no user is refused while another session's goes on.
  */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 vi.mock('../../core/llm/providers/implementations/OpenAIProvider', async () => ({ OpenAIProvider: (await import('./helpers/stubProviders')).stubProviderClass('openai') }));
@@ -41,6 +45,7 @@ import { copyKey } from '../../cognition/memory/retrieval/graph/knowledge/memory
 import { SqlKnowledgeGraph } from '../../cognition/memory/retrieval/store/SqlKnowledgeGraph';
 import { deleteTraceRows } from '../../cognition/memory/retrieval/store/tracePersistence';
 import { conversationScopeKey } from '../../cognition/memory/retrieval/store/conversationScopeKey';
+import { taggedScopeId } from '../../cognition/learning/scopes';
 import { GMI } from '../../cognition/substrate/GMI';
 import { reply, script, type ProviderScript } from './helpers/stubProviders';
 import { resetLoggerFactory, setLogger } from '../../core/logging/loggerFactory';
@@ -748,3 +753,62 @@ it.each(['gmi', 'legacy'] as const)(
     expect(result.held.archivedOriginals).toEqual([{ traceId: herWrite.traceId, text: herOriginal }]);
   },
 );
+
+describe.each(STORES)("a learner's deletion, the store on %s", (_store, storeOptions, runs) => {
+  it.runIf(runs)(
+    "forgets the person's own learner sessions in the deletion's one write, erases their threads again after a restore, and refuses a later write under one with no user",
+    async () => {
+      const options = await storeOptions();
+      const learner = { ...options, runtime: 'gmi', cognition: undefined, compile: false, learning: { agentKey: 'aria-1' } };
+      const a = await open(learner);
+      // The store's adapter as the case reads it: the host's, or a connection of the case's own to the agent's file.
+      const adapter =
+        (options.soulStore as { adapter?: StorageAdapter } | undefined)?.adapter ??
+        (await resolveStorageAdapter({ filePath: path.join(dir, 'memory', '.store', 'memory.sqlite'), priority: ['better-sqlite3'], quiet: true }));
+      if (!options.soulStore) adapters.push(adapter);
+      await writeOf(await a.session('alice-s1', { userId: 'alice' }).send('My canary is named LARK-7.'));
+      await writeOf(await a.session('bob-s1', { userId: 'bob' }).send('My finch is named WREN-2.'));
+      // What a learner's turn files in its threads: a row under each session's thread id, in the session form.
+      const plantThread = (id: string, sessionId: string, content: string) =>
+        adapter.run(
+          `INSERT INTO memory_traces
+             (brain_id, id, type, scope, content, embedding, strength, created_at,
+              last_accessed, retrieval_count, tags, emotions, metadata, deleted, scope_id)
+           VALUES (?, ?, 'episodic', 'thread', ?, NULL, 1.0, ?, NULL, 0, '[]', '{}', '{}', 0, ?)`,
+          ['aria-1', id, content, Date.now(), taggedScopeId(sessionId, '')],
+        );
+      const threads = async (): Promise<string[]> =>
+        (await adapter.all<{ id: string }>("SELECT id FROM memory_traces WHERE brain_id = ? AND scope = 'thread' ORDER BY id", ['aria-1'])).map(
+          (row) => row.id,
+        );
+      await plantThread('alice-thread', 'alice-s1', 'Sentinel-T1 said in her thread.');
+      await plantThread('bob-thread', 'bob-s1', 'Sentinel-T2 said in his thread.');
+      const ledger = a.memory!.forgotten!;
+
+      await a.forgetUser!('alice');
+      // Her session is forgotten with her, in the deletion's one write; his is not.
+      expect(await ledger.isForgotten({ kind: 'session', id: 'alice-s1' })).toBe(true);
+      expect(await ledger.isForgotten({ kind: 'session', id: 'bob-s1' })).toBe(false);
+      expect(await threads()).toEqual(['bob-thread']);
+      await closed(a);
+
+      // A restore brings her thread back, with no learning row left to name her: the next open finds it by her session.
+      await plantThread('alice-thread', 'alice-s1', 'Sentinel-T1 said in her thread.');
+      const again = await open(learner);
+      expect(await threads()).toEqual(['bob-thread']);
+
+      // A later write under her session's id with no user is refused; another session's write with no user goes on.
+      const sessionRows = (id: string) =>
+        adapter.all<{ content: string }>('SELECT content FROM memory_traces WHERE brain_id = ? AND scope_id = ?', [
+          'aria-1',
+          conversationScopeKey('aria-1', { kind: 'session', id }),
+        ]);
+      events.length = 0;
+      await (await again.session('alice-s1').send('My code is ZED-4.')).memoryWrite?.catch(() => undefined);
+      await writeOf(await again.session('anon-s2').send('My code is ZED-5.'));
+      expect(JSON.stringify(await sessionRows('anon-s2'))).toContain('ZED-5');
+      expect(await sessionRows('alice-s1')).toEqual([]);
+      expect(lines('memory.write_refused').some((line) => line.reason === 'forgotten')).toBe(true);
+    },
+  );
+});

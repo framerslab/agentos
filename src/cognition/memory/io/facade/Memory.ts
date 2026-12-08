@@ -2475,10 +2475,12 @@ export class Memory {
   }
 
   /**
-   * The `user` and `persona` scope ids this Brain holds a trace (live or soft-deleted) or a registry row under, each
-   * once, and whether the Brain holds the encoded scope-id form (a learning layer re-filed it), which decides how the
-   * ids read back (`parseScopeSubject`). A deletion and a re-application of the tombstones find a learner's and a
-   * session's own scopes by them: a learner's turn files there under no conversation key.
+   * The `user`, `persona` and `thread` scope ids this Brain holds a trace (live or soft-deleted) or a registry row
+   * under, each once, and whether the Brain holds the encoded scope-id form (a learning layer re-filed it), which
+   * decides how the `user` and `persona` ids read back (`parseScopeSubject`; a `thread` id reads back by its session
+   * form alone, `parseThreadSubject`). A deletion and a re-application of the tombstones find a learner's and a
+   * session's own scopes, and a forgotten session's threads, by them: a learner's turn files there under no
+   * conversation key.
    *
    * A trace an older writer filed with an empty `scope_id` and its scope id in its metadata is filed under that id
    * first, as {@link tracesStoredBefore} does. The form is read before and after the ids: a re-file another handle
@@ -2487,21 +2489,21 @@ export class Memory {
    *
    * @internal
    */
-  async listLearnerScopeIds(): Promise<{ encoded: boolean; scopes: Array<{ scope: 'user' | 'persona'; scopeId: string }> }> {
+  async listLearnerScopeIds(): Promise<{ encoded: boolean; scopes: Array<{ scope: 'user' | 'persona' | 'thread'; scopeId: string }> }> {
     await this._initPromise;
     const brainId = this._brain.brainId;
     await fillScopeIds(this._brain.adapter, brainId, this._brain.tables);
     for (;;) {
       const before = await readScopeIdFormRecord(this._brain, brainId, this._brain.tables);
-      const found = new Map<string, { scope: 'user' | 'persona'; scopeId: string }>();
+      const found = new Map<string, { scope: 'user' | 'persona' | 'thread'; scopeId: string }>();
       for (const table of [this._brain.tables.memory_scopes, this._brain.tables.memory_traces]) {
         const rows = await this._brain.all<{ scope: string; scope_id: string | null }>(
-          `SELECT DISTINCT scope, scope_id FROM ${table} WHERE brain_id = ? AND scope IN ('user', 'persona')`,
+          `SELECT DISTINCT scope, scope_id FROM ${table} WHERE brain_id = ? AND scope IN ('user', 'persona', 'thread')`,
           [brainId],
         );
         for (const row of rows) {
           if (typeof row.scope_id !== 'string' || row.scope_id === '') continue;
-          if (row.scope !== 'user' && row.scope !== 'persona') continue;
+          if (row.scope !== 'user' && row.scope !== 'persona' && row.scope !== 'thread') continue;
           found.set(`${row.scope}\u0000${row.scope_id}`, { scope: row.scope, scopeId: row.scope_id });
         }
       }
