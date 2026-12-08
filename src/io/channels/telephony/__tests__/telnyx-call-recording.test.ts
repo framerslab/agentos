@@ -45,19 +45,22 @@ function telnyxEvent(eventType: string, id: string, payload: Record<string, unkn
   return { method: 'POST', url: 'https://example.test/voice/webhook/telnyx', headers: { 'telnyx-timestamp': timestamp, 'telnyx-signature-ed25519': signature }, body };
 }
 
-/** Telnyx's `call.recording.saved`, as its reference shows it, for a 42.5 s recording. */
-const saved = (id = 'evt-saved', forged = false) => telnyxEvent('call.recording.saved', id, {
-  recording_started_at: '2026-12-08T06:00:00.000Z',
-  recording_ended_at: '2026-12-08T06:00:42.500Z',
+/**
+ * Telnyx's `call.recording.saved`, as its reference shows it, for a 42.5 s recording that began `startedMsAgo` before now
+ * (just now by default).
+ */
+const saved = (id = 'evt-saved', forged = false, url = RECORDING_URL, startedMsAgo = 0) => telnyxEvent('call.recording.saved', id, {
+  recording_started_at: new Date(Date.now() - startedMsAgo).toISOString(),
+  recording_ended_at: new Date(Date.now() - startedMsAgo + 42_500).toISOString(),
   channels: 'dual',
-  recording_urls: { mp3: null, wav: RECORDING_URL },
+  recording_urls: { mp3: null, wav: url },
   public_recording_urls: { mp3: null, wav: null },
 }, forged);
 
 /** A live inbound call of a carrier-profile Telnyx provider, and the control a capability is given for it. */
-async function liveCall() {
+async function liveCall(fetchImpl?: typeof fetch) {
   const http = recordingFetch();
-  const provider = new TelnyxVoiceProvider({ apiKey: 'key', connectionId: 'connection', publicKey: PUBLIC_KEY, protocol: 'carrier', fetchImpl: http.fetchImpl });
+  const provider = new TelnyxVoiceProvider({ apiKey: 'key', connectionId: 'connection', publicKey: PUBLIC_KEY, protocol: 'carrier', fetchImpl: fetchImpl ?? http.fetchImpl });
   const manager = new CallManager({ provider: { provider: 'mock' }, inboundPolicy: 'open', eventHandling: 'carrier' });
   manager.registerProvider(provider);
   const call = manager.handleInboundCall({ provider: 'telnyx', providerCallId: LEG, fromNumber: '+15550000001', toNumber: '+15550000002' });
@@ -204,6 +207,63 @@ describe('Telnyx call recording through a capability context', () => {
       const outcome = orphan.completed.catch((error: Error) => error);
       await vi.advanceTimersByTimeAsync(300_000);
       expect(await outcome).toMatchObject({ message: expect.stringMatching(/not saved/) });
+    } finally {
+      manager.dispose();
+    }
+  });
+
+  it('lets a stop whose record_stop request hangs settle as the recording is saved', async () => {
+    const answered = vi.fn<typeof fetch>(async (input) => (String(input).endsWith('/record_stop')
+      ? new Promise<Response>(() => {})
+      : new Response(JSON.stringify({ data: { result: 'ok' } }), { status: 200 })));
+    const { manager, control } = await liveCall(answered);
+    try {
+      const handle = await control.startRecording!({ providerCallId: LEG });
+      const stopping = handle.stop();
+      await vi.waitFor(() => expect(answered).toHaveBeenCalledTimes(2));
+      manager.processWebhook('telnyx', saved());
+      await expect(stopping).resolves.toMatchObject({ recordingId: handle.recordingId, source: { uri: RECORDING_URL } });
+    } finally {
+      manager.dispose();
+    }
+  });
+
+  it("lets no save of an earlier recording, delivered again or late, complete a later recording's handle", async () => {
+    const { manager, control, events } = await liveCall();
+    try {
+      const first = await control.startRecording!({ providerCallId: LEG });
+      manager.processWebhook('telnyx', saved('evt-saved-a', false, 'https://files.example/a.wav'));
+      await expect(first.completed).resolves.toMatchObject({ source: { uri: 'https://files.example/a.wav' } });
+
+      const second = await control.startRecording!({ providerCallId: LEG });
+      // The first recording's save, delivered again.
+      manager.processWebhook('telnyx', saved('evt-saved-a', false, 'https://files.example/a.wav'));
+      // A save of a recording that began ten minutes before the second was asked for.
+      manager.processWebhook('telnyx', saved('evt-saved-old', false, 'https://files.example/old.wav', 600_000));
+      expect(await settled(second.completed)).toBe(false);
+
+      // The second recording's own save completes it.
+      manager.processWebhook('telnyx', saved('evt-saved-b', false, 'https://files.example/b.wav'));
+      await expect(second.completed).resolves.toMatchObject({ recordingId: second.recordingId, source: { uri: 'https://files.example/b.wav' } });
+      expect(events.filter(({ type }) => type === 'call:recording').map(({ data }) => (data as { recordingId?: string }).recordingId))
+        .toEqual([first.recordingId, undefined, second.recordingId]);
+    } finally {
+      manager.dispose();
+    }
+  });
+
+  it('gives a save parsed again (a durable retry) the outcome it gave first, settling nothing twice', async () => {
+    const { provider, manager, control } = await liveCall();
+    try {
+      const handle = await control.startRecording!({ providerCallId: LEG });
+      const webhook = saved('evt-saved-retry');
+      const first = provider.parseWebhookEvent(webhook).events;
+      const again = provider.parseWebhookEvent(webhook).events;
+      expect(first).toHaveLength(1);
+      expect(first[0]).toMatchObject({ kind: 'call-recording-saved', recordingId: handle.recordingId, durationSeconds: 42.5 });
+      // The retry carries the same recording and the same event id, for the manager's own deduplication.
+      expect(again[0]).toMatchObject({ kind: 'call-recording-saved', recordingId: handle.recordingId, durationSeconds: 42.5, eventId: first[0]!.eventId });
+      await expect(handle.completed).resolves.toMatchObject({ recordingId: handle.recordingId });
     } finally {
       manager.dispose();
     }
