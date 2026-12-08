@@ -619,8 +619,12 @@ export class SqlLearningStore extends TransactionalLearningStore {
    *   shared (a guarded memory write) where the transaction would hold a barrier alone: before `fn` runs.
    */
   async transaction<T>(fn: (tx: LearningStoreTx) => Promise<T>): Promise<T> {
+    const ordinary = isOwnTransaction() || !isRoutedAdapter(this.adapter);
+    // Refused before the store's first-use step: work that holds the barrier shared holds a connection of the pool,
+    // which that step, begun by a call outside the work, can be waiting for.
+    if (!ordinary && heldBarrier(this.adapter) === 'shared') throw new LearningTransactionError();
     await this.whenReady();
-    if (isOwnTransaction() || !isRoutedAdapter(this.adapter)) return this.ordinary(fn);
+    if (ordinary) return this.ordinary(fn);
     const held = heldBarrier(this.adapter);
     if (held === 'exclusive') return this.ordinary(fn);
     if (held === 'shared') throw new LearningTransactionError();
@@ -633,7 +637,8 @@ export class SqlLearningStore extends TransactionalLearningStore {
       );
       if (outcome.ran) return outcome.value;
     }
-    // A holder of another database's barrier, held shared, would wait here for a barrier held alone.
+    // Work that holds a barrier shared through another adapter object may hold this database's, and a barrier held
+    // alone would wait on it. Which database that barrier guards is not read, so a shared holder of any refuses.
     if (holdsSharedBarrier()) throw new LearningTransactionError();
     const ledger = (await this.adapter.get<{ lockable: boolean | null }>(LEDGER_LOCKABLE))?.lockable === true;
     return withBarrier(this.adapter, 'exclusive', () => this.ordinary(fn), { ledger });

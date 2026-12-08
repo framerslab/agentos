@@ -22,8 +22,9 @@
  *   holder, and its read runs beside it; the barrier is first made once a learning write that began without it has
  *   committed, and a database only a learning store uses gets none. A host's own `transaction(fn)` holds the barrier
  *   alone: a deletion started while it runs waits for it and then erases the learning row it wrote, with no deadlock
- *   victim; called inside a guarded write it is refused with `TRANSACTION_IN_SHARED_WORK` before `fn` runs, and on
- *   one connection it runs outside shared work and inside a deletion's holder.
+ *   victim; called inside a guarded write it is refused with `TRANSACTION_IN_SHARED_WORK` before `fn` runs, at once
+ *   while the store's first use waits for the write's one connection, and on one connection it runs outside shared
+ *   work and inside a deletion's holder.
  * - B6, embeddings: a guarded write works the vector of a trace or of a page's chunk out before it takes the barrier,
  *   so a deletion on the pool's one connection finishes while the embedding model runs; words the key already holds
  *   ask the model for nothing.
@@ -888,6 +889,60 @@ describe.skipIf(!RUNS)('per-user wiki memory on PostgreSQL', () => {
       'the host transaction inside an exclusive holder',
     );
     expect((await learning.sessionRowsOf('learning-1', 'alice')).map((row) => row.sessionId).sort()).toEqual(['session-KITE-2', 'session-KITE-3']);
+  });
+
+  it(gateTitle('B6', "a host's learning-store transaction inside a guarded write on one connection is refused at once while the store's first use waits for that connection", 'postgres'), async () => {
+    const schema = newSchema();
+    const adapter = await postgres(schema, 1);
+    const memory = await storeOn(adapter, await sqliteCopy());
+    const ledger = memory.forgotten!;
+    await within(ledger.exclusively(async () => undefined), 'the first holder');
+    // A store whose tables this store has not made yet: its first use makes them on the pool.
+    const learning = new SqlLearningStore({ adapter });
+    let go: () => void = () => undefined;
+    const released = new Promise<void>((resolve) => {
+      go = resolve;
+    });
+    let entered: () => void = () => undefined;
+    const inside = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const ran = vi.fn();
+    const writing = guardedWrite(
+      ledger,
+      BOB,
+      async () => {
+        entered();
+        await released;
+        return learning
+          .transaction(async () => {
+            ran();
+          })
+          .then(
+            () => undefined,
+            (error: unknown) => error,
+          );
+      },
+      async () => undefined,
+    );
+    let firstUse: Promise<SessionRow[]> | undefined;
+    try {
+      await within(inside, 'the guarded write to begin');
+      // The store's first use, outside the write, waits for the pool's one connection, which the write holds.
+      firstUse = learning.sessionRowsOf('learning-1', 'alice');
+      go();
+      const written = await within(writing, 'the guarded write');
+      expect(written.status).toBe('written');
+      const refused = written.status === 'written' ? written.result : undefined;
+      expect(refused).toBeInstanceOf(LearningTransactionError);
+      expect(refused).toMatchObject({ code: 'TRANSACTION_IN_SHARED_WORK' });
+      expect(ran).not.toHaveBeenCalled();
+      expect(await within(firstUse, "the store's first use")).toEqual([]);
+    } finally {
+      // A failed step still ends the write's transaction, before the adapters close.
+      go();
+      await Promise.allSettled([writing, firstUse]);
+    }
   });
 
   it(gateTitle('B6', 'a holder that fails leaves nothing of a statement that was queued behind the one that failed', 'postgres'), async () => {
