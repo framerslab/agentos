@@ -33,7 +33,7 @@ import { processIsFrozen, resolveTurnMode } from './config.js';
 import type { FreezeTarget } from './hostCalls.js';
 import { tombstoneHash, type DecideResult, type Ledger, type ProposeResult } from './ledger/Ledger.js';
 import { learnerScopeIds, sessionScopeIds } from './scopes.js';
-import type { LearningStore } from './store/LearningStore.js';
+import { inContentTransaction, type LearningStore } from './store/LearningStore.js';
 import type { LearnerTombstones } from '../memory/suppression/learnerTombstones.js';
 import { loadLearnerTraits, type TraitLoad } from './traitLoad.js';
 import { renderedTraits } from './traitState.js';
@@ -541,7 +541,7 @@ export class LearnerSession implements ILearnerSession {
       (!brainId || row.brainIds.includes(brainId)) &&
       (!write.conversationId || row.conversationIds.includes(write.conversationId));
     for (let attempt = 0; attempt < 3; attempt += 1) {
-      const outcome = await store.transaction(async (tx): Promise<'held' | 'written' | 'forgotten'> => {
+      const outcome = await inContentTransaction(store, async (tx): Promise<'held' | 'written' | 'forgotten'> => {
         if (await tx.isForgotten(tomb)) return 'forgotten';
         const current = await tx.sessionRow(user.namespace, agentKey, sessionId, user.userId, user.kind);
         if (holds(current)) return 'held';

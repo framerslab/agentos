@@ -150,6 +150,8 @@ const notifyXml = twilioNotifyTwiml('Your order has shipped.');
 
 `plivoStreamXml(streamUrl)` and `plivoNotifyXml(text, voice?)` build the same two answers for Plivo.
 
+Twilio ends a call whose stream closes unless the `<Connect>` names an action URL. `twilioConversationTwiml(streamUrl, token, { action })` writes it (`<Connect action="…">`), and Twilio then requests that URL and continues the call with the TwiML it returns, such as a gather or a dial built with the [IVR builders](#ivr-builders-gather-dial-record-and-play).
+
 A Telnyx call goes through Telnyx's Call Control API, which posts the call's events (`call.initiated`, `call.answered`, `call.hangup` and the others) to the webhook URL and takes [commands](https://developers.telnyx.com/docs/voice/programmable-voice/voice-api-fundamentals) that control the call. With a provider constructed with `protocol: 'carrier'`, AgentOS sets up an outbound call when it is answered. The dial request carries the media stream URL, so a conversation call's stream starts without a command. When the `call.answered` webhook first moves a notify call to `answered` (through `processWebhook`, or `processWebhookDurable` once the event commits), `CallManager` calls the provider's `onCallAnswered`, which speaks the message passed to `initiateCall` with Telnyx's [`speak`](https://developers.telnyx.com/api-reference/call-commands/speak-text) command: voice `tts.voice` (`female` when unset), language `en-US`, and a `command_id` named after the call, so Telnyx ignores the command if it is sent again for that call. A retried webhook sends nothing more. The manager does not wait for the command: a refused one is written to the console. The `speak` also carries a `client_state` tag, which Telnyx sends back on the call's later webhooks. When the command's `call.speak.ended` webhook arrives with that tag and `status: completed`, the provider reports a `notify-message-spoken` event. The manager ends the call as `hangup-bot` and sends Telnyx's [`hangup`](https://developers.telnyx.com/api-reference/call-commands/hangup-call) command. A message cut short (`call_hangup`, `cancelled_amd`) or the end of a `speak` the host sent does not initiate a hangup. See [durable callbacks](#callback-identity-and-persistence) for how redelivery retries the command. Telnyx reports the end of a `speak` without its `command_id`, so the tag the end is matched by is the call's `client_state`: a host that sends its own `speak`, or sets the call's `client_state`, on a carrier-profile notify call before the message has ended can have the call hung up early or not at all. An inbound call admitted from its `call.initiated` webhook is answered by the manager, and one the host registered itself by `manager.answerInboundCall(callId)` ([Inbound calls](#inbound-calls)): the provider sends Telnyx's [`answer`](https://developers.telnyx.com/api-reference/call-commands/answer-call) command with a `command_id` named after the call and, when `streaming.enabled` is set, the media stream URL, the PCMU stream and the bidirectional PCMU settings the dial request carries, so the stream starts with the answer and no [`streaming_start`](https://developers.telnyx.com/api-reference/call-commands/streaming-start) is needed. The `call.answered` webhook that follows moves the call to `listening`.
 
 In the legacy profile AgentOS sends no command when a Telnyx call connects. For a conversation, the host starts the media stream after `call.answered` with `streaming_start`. For a notify call, it speaks the message with `TelnyxVoiceProvider.playTts({ providerCallId, text, voice })`, which sends the `speak` command (voice `female` unless one is given, language `en-US`) and does not hang up. `telnyxStreamXml(streamUrl)` returns `<Response><Stream url="…" /></Response>`, and there is no Telnyx notify helper.
@@ -318,19 +320,70 @@ manager.on((event) => {
 });
 ```
 
-- Twilio reads `Digits` or `SpeechResult` with optional `Confidence` from the [Gather action](https://www.twilio.com/docs/voice/twiml/gather). To receive an empty gather, set `actionOnEmptyResult="true"` and include `gather=1` on the action URL.
+- Twilio reads `Digits` or `SpeechResult` with optional `Confidence` from the [Gather action](https://www.twilio.com/docs/voice/twiml/gather). To receive an empty gather, set `actionOnEmptyResult="true"` and include `gather=1` on the action URL; `twilioGatherTwiml` writes both ([IVR builders](#ivr-builders-gather-dial-record-and-play)).
 - Plivo reads `InputType`, `Digits`, `Speech` and optional `SpeechConfidenceScore` from the [GetInput action](https://www.plivo.com/docs/voice/xml/input). GetDigits actions provide `Digits`. An input action with empty input fields, or with `gather=1` on its URL, can report an empty result.
 - Telnyx reads `digits` and `status` from [`call.gather.ended`](https://developers.telnyx.com/api-reference/callbacks/call-gather-ended). The result carries the carrier's status unchanged and reports `input: 'none'` when there are no valid keys. The carrier sends individual keys as `call.dtmf.received`.
 
 Twilio and Plivo also emit `call:dtmf` when the gather contains exactly one key. When a callback carries both input events, the manager applies both before calling the input handlers. A handler that ends the call can still receive the gather result for that callback. A complete multi-key entry is available on `call:gather`. These input events leave the call lifecycle in its current state. The call record's `inputs` counts gathers that collected keys or speech. Gather content is delivered to the handler and stays out of the call record and diagnostic logs.
 
-On a media stream, `TelephonyStreamTransport` emits `dtmf` for each key its parser reports. The event carries the key, its RFC 4733 `code`, `source: 'stream'` and the duration in milliseconds when the carrier supplies it. Twilio supports stream keys in both profiles. Telnyx and Plivo support them in the carrier profile. Choose one input path per IVR action.
+On a media stream, `TelephonyStreamTransport` emits `dtmf` for each key its parser reports. The event carries the key, its RFC 4733 `code`, `source: 'stream'` and the duration in milliseconds when the carrier supplies it. Twilio supports stream keys in both profiles. Telnyx and Plivo support them in the carrier profile. Choose one input path per IVR action. A [gather node](IVR.md#gather-nodes) reads the transport's keys, or one of the manager's input events for a call whose keys come by webhook.
 
 ```typescript
 transport.on('dtmf', ({ digit, code, source, durationMs }) => {
   // Use the media-stream key to route the call.
 });
 ```
+
+### IVR builders: gather, dial, record and play
+
+These functions return the XML document a Twilio or Plivo call runs: the host's answer route returns one, or a live call is updated with one. Each is exported from `@framers/agentos/io/channels/telephony` and from `@framers/agentos`.
+
+| Builder | Carrier | Document |
+| --- | --- | --- |
+| `twilioGatherTwiml({ action, eventKey?, input?, numDigits?, finishOnKey?, timeoutSeconds?, language?, prompt? })` | Twilio | [`<Gather>`](https://www.twilio.com/docs/voice/twiml/gather) with the prompt's `<Say>` and `<Play>` nested |
+| `plivoGetInputXml({ action, eventKey?, inputType?, numDigits?, finishOnKey?, executionTimeoutSeconds?, language?, speak? })` | Plivo | [`<GetInput>`](https://www.plivo.com/docs/voice/xml/input) with a nested `<Speak>`, then a [`<Redirect>`](https://www.plivo.com/docs/voice/xml/routing) to the action URL |
+| `twilioDialTwiml({ to, callerId?, timeoutSeconds?, action? })` | Twilio | [`<Dial>`](https://www.twilio.com/docs/voice/twiml/dial) with `<Number>` for an E.164 number or `<Sip>` for a `sip:` or `sips:` URI |
+| `plivoDialXml({ to, callerId?, timeoutSeconds?, action? })` | Plivo | [`<Dial>`](https://www.plivo.com/docs/voice-agents/audio-streaming/xml/call-control) with `<Number>` or, for a SIP URI, `<User>` |
+| `twilioRecordTwiml({ action, maxLengthSeconds?, playBeep?, finishOnKey? })` | Twilio | [`<Record>`](https://www.twilio.com/docs/voice/twiml/record), with Twilio's transcription left off |
+| `plivoRecordXml({ action, maxLengthSeconds?, playBeep?, finishOnKey? })` | Plivo | [`<Record>`](https://www.plivo.com/docs/voice/xml/record) |
+| `twilioPlayTwiml({ url, loop? })` | Twilio | [`<Play>`](https://www.twilio.com/docs/voice/twiml/play) |
+
+A gather's action URL is where the carrier posts the input, and the builders write it so the provider's parser reports every outcome as `call:gather`:
+
+- `gather=1` is set on the URL (replacing any other `gather` value), the marker the parsers read as a gather callback.
+- `event_key` is set to `eventKey`. Without one, the URL's own single `event_key` is kept, and a URL with none or several gets a random key, so each document is its own gather. The [carrier profile](#callback-identity-and-persistence) identifies a repeated gather callback by the carrier's signed sequence number or timestamp when the callback carries one, and by this key otherwise: a carrier's retry of the action request carries the same key and is delivered once, and the next gather gets a key of its own. A key with a lone UTF-16 surrogate is refused, since the URL would carry it as U+FFFD.
+- A gather that ends without input still reaches the action URL and arrives as `{ input: 'none' }`. Twilio's gather sets `actionOnEmptyResult="true"`; Plivo's document follows the `<GetInput>` with a `<Redirect>` to the same URL, which Plivo runs when no input arrives.
+
+```typescript
+import { twilioGatherTwiml } from '@framers/agentos/io/channels/telephony';
+
+// The answer route's response: one key, then the action URL with the key or with nothing.
+const xml = twilioGatherTwiml({
+  action: 'https://your-domain.com/voice/ivr?step=menu',
+  eventKey: `menu-${callId}-1`,
+  numDigits: 1,
+  timeoutSeconds: 5,
+  prompt: { say: 'Press 1 for sales or 2 for support.' },
+});
+```
+
+Every URL (`action`, `prompt.play`, `url`) must be an absolute `http:` or `https:` URL and is written as the URL parser serialises it. Text is escaped, and characters XML 1.0 does not allow are dropped, so prompt text cannot add or close an element. A value outside the carrier's documented range is refused before any document is built:
+
+| Option | Accepted |
+| --- | --- |
+| `input`, `inputType` | `'dtmf'` (when unset), `'speech'`, `'dtmf speech'` |
+| `numDigits` | Twilio: a whole number, 1 or more. Plivo: 1 to 32 |
+| `finishOnKey` | Twilio gather: one of `0`-`9`, `#`, `*`, or `''` for none. Twilio record: one or more of those keys. Plivo: one key or `'none'` |
+| `timeoutSeconds` | Twilio dial: 5 to 600. Twilio gather and Plivo dial: a whole number, 1 or more |
+| `executionTimeoutSeconds` | 5 to 60 |
+| `maxLengthSeconds` | Twilio: 2 to 86400. Plivo: a whole number, 1 or more |
+| `loop` | 0 to 9; 0 repeats the audio until the call ends or Twilio has played it 1000 times ([`<Play>`](https://www.twilio.com/docs/voice/twiml/play)), so a short clip can run out on a long call |
+| `language` | A language tag such as `en-US` |
+| `eventKey` | 1 to 256 characters |
+| `callerId` | An E.164 number (spaces, dashes and brackets are removed) |
+| `to` | An E.164 number (spaces, dashes and brackets are removed) or a `sip:` or `sips:` URI with a host (a DNS name, which may end with a dot, an IPv4 address or a bracketed IPv6 address), and no spaces, control characters or commas (a carrier can read what follows a comma as keys to send) |
+
+A refused URL, key, input, language or dial target throws a `TypeError` that names the option and never its value (a URL can carry a token, and a dial target is a phone number); a number out of range throws a `RangeError`.
 
 ---
 

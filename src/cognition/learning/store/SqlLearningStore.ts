@@ -24,6 +24,7 @@ import {
   barrierInstalled,
   beforeBarrierMade,
   heldBarrier,
+  holdsSharedBarrier,
   isRoutedAdapter,
   routedAdapter,
   withBarrier,
@@ -31,6 +32,8 @@ import {
 import { withAdapterTransactionLock } from '../../memory/retrieval/store/adapterTransactionLock.js';
 import { isMissingTableError } from '../../memory/retrieval/store/missingTable.js';
 import {
+  inOwnTransaction,
+  LearningTransactionError,
   TransactionalLearningStore,
   type ChainHead,
   type FreezeRow,
@@ -42,6 +45,7 @@ import {
   type StoredLedgerRow,
   type StoredTraitRow,
 } from './LearningStore.js';
+import { asOwnTransaction, isOwnTransaction, outsideOwnTransaction } from './ownTransaction.js';
 import { ensureLearningSchema } from './schema.js';
 import { assertStorableText, holdsLoneSurrogate } from './storableText.js';
 import type { LearningKind, LedgerVerdict } from '../types.js';
@@ -227,6 +231,15 @@ export async function listSqlLearningUserIds(source: Pick<StorageAdapter, 'all'>
 const BEFORE_BARRIER = Symbol('learning.beforeBarrier');
 /** That step: true when no barrier is made and the transaction goes on without one. */
 type BeforeBarrier = (adapter: StorageAdapter) => Promise<boolean>;
+
+/**
+ * Whether the role may take the forgotten-user ledger table's write lock: the table exists and the role holds one of
+ * the privileges PostgreSQL asks for a `SHARE ROW EXCLUSIVE` lock (`UPDATE`, `DELETE` or `TRUNCATE`). No row when the
+ * table does not exist.
+ */
+const LEDGER_LOCKABLE = `SELECT (has_table_privilege(c.oid, 'UPDATE') OR has_table_privilege(c.oid, 'DELETE')
+    OR has_table_privilege(c.oid, 'TRUNCATE')) AS lockable
+  FROM pg_class c WHERE c.oid = to_regclass('agentos_learning_forgotten')`;
 
 /**
  * One transaction's handle, over the adapter's handle for that transaction. Once the transaction has ended, every call
@@ -586,12 +599,61 @@ export class SqlLearningStore extends TransactionalLearningStore {
     return this.ready;
   }
 
+  /**
+   * Runs `fn` in one transaction (see {@link LearningStore.transaction}).
+   *
+   * On a PostgreSQL database a memory store's write barrier guards, the transaction holds that barrier alone, and the
+   * forgotten-user ledger table's write lock where the role may take it, before `fn` runs: `fn` may write any row, a
+   * tombstone included, so a deletion in any process, and every guarded memory write, runs wholly before it or wholly
+   * after it. Every memory write on the database waits while `fn` runs, and `fn` must not wait on a memory write made
+   * through another adapter of the database, which would wait on `fn`. Called from work that holds the barrier
+   * alone, the transaction runs on that holder's transaction. Where no barrier is made yet, the transaction takes the
+   * advisory lock the barrier's first making takes alone, shared, and looks for the barrier again under it: `fn` runs
+   * there while none is made, and the barrier is first made once the transaction has ended. A database only a
+   * learning store uses gets no barrier. On any other adapter the transaction is an ordinary one.
+   *
+   * The library's own reads and writes of learning rows open their transactions through this method too, marked as
+   * its own: those run as an ordinary transaction (a read) or in the content transaction (a write), never alone.
+   *
+   * @throws {LearningTransactionError} `TRANSACTION_IN_SHARED_WORK` when called from work that holds the barrier
+   *   shared (a guarded memory write) where the transaction would hold a barrier alone: before `fn` runs.
+   */
   async transaction<T>(fn: (tx: LearningStoreTx) => Promise<T>): Promise<T> {
+    const ordinary = isOwnTransaction() || !isRoutedAdapter(this.adapter);
+    // Refused before the store's first-use step: work that holds the barrier shared holds a connection of the pool,
+    // which that step, begun by a call outside the work, can be waiting for.
+    if (!ordinary && heldBarrier(this.adapter) === 'shared') throw new LearningTransactionError();
     await this.whenReady();
+    if (ordinary) return this.ordinary(fn);
+    const held = heldBarrier(this.adapter);
+    if (held === 'exclusive') return this.ordinary(fn);
+    if (held === 'shared') throw new LearningTransactionError();
+    if (!(await barrierInstalled(this.adapter))) {
+      const outcome = await withAdapterTransactionLock(this.adapter, () =>
+        this.ordinary(async (tx): Promise<{ ran: true; value: T } | { ran: false }> => {
+          if (!(await (tx as SqlTx)[BEFORE_BARRIER](this.adapter))) return { ran: false };
+          return { ran: true, value: await fn(tx) };
+        }),
+      );
+      if (outcome.ran) return outcome.value;
+    }
+    // Work that holds a barrier shared through another adapter object may hold this database's, and a barrier held
+    // alone would wait on it. Which database that barrier guards is not read, so a shared holder of any refuses.
+    if (holdsSharedBarrier()) throw new LearningTransactionError();
+    const ledger = (await this.adapter.get<{ lockable: boolean | null }>(LEDGER_LOCKABLE))?.lockable === true;
+    return withBarrier(this.adapter, 'exclusive', () => this.ordinary(fn), { ledger });
+  }
+
+  /**
+   * Runs `fn` in one transaction of the adapter as the caller reaches it: a savepoint of the transaction of the
+   * barrier holder the caller runs inside, an ordinary transaction otherwise. A call on a store that `fn` makes is not
+   * the library's own ({@link isOwnTransaction}).
+   */
+  private ordinary<T>(fn: (tx: LearningStoreTx) => Promise<T>): Promise<T> {
     return this.adapter.transaction(async (trx) => {
       const tx = new SqlTx(trx);
       try {
-        return await fn(tx);
+        return await outsideOwnTransaction(() => fn(tx));
       } finally {
         tx.end();
       }
@@ -610,7 +672,8 @@ export class SqlLearningStore extends TransactionalLearningStore {
    * @internal
    */
   async contentTransaction<T>(fn: (tx: LearningStoreTx) => Promise<T>, run?: LearningTransactionRunner): Promise<T> {
-    const open: LearningTransactionRunner = run ?? (<R>(inner: (tx: LearningStoreTx) => Promise<R>) => this.transaction(inner));
+    const open: LearningTransactionRunner =
+      run ?? (<R>(inner: (tx: LearningStoreTx) => Promise<R>) => asOwnTransaction(() => this.transaction(inner)));
     if (!isRoutedAdapter(this.adapter) || heldBarrier(this.adapter) !== undefined) return open(fn);
     await this.whenReady();
     if (!(await barrierInstalled(this.adapter))) {
@@ -628,11 +691,11 @@ export class SqlLearningStore extends TransactionalLearningStore {
   }
 
   sessionRowsIn(namespace: string, agentKey: string, sessionId: string): Promise<SessionRow[]> {
-    return this.transaction((tx) => tx.sessionRowsIn!(namespace, agentKey, sessionId));
+    return inOwnTransaction(this, (tx) => tx.sessionRowsIn!(namespace, agentKey, sessionId));
   }
 
   agentHasLearners(namespace: string, agentKey: string): Promise<boolean> {
-    return this.transaction((tx) => tx.agentHasLearners!(namespace, agentKey));
+    return inOwnTransaction(this, (tx) => tx.agentHasLearners!(namespace, agentKey));
   }
 
   /** Reads the namespace's named users from existing tables without creating or changing them. */
