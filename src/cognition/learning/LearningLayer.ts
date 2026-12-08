@@ -961,8 +961,9 @@ class LearningLayer implements LearningLayerHandle, LearnerSessionHost {
   }
 
   /**
-   * The session ids and conversation ids a user's learner session rows name in one namespace, each once: the ids a
-   * deletion of the user tombstones as sessions of theirs before the rows go. Reads only.
+   * The session ids and conversation ids the user's own learner session rows name in one namespace, each once: the ids a
+   * deletion of the user tombstones as sessions of theirs before the rows go. A row of a session the user only visited
+   * (`kind: 'visitor'`) is another learner's session and names none. Reads only.
    *
    * @internal
    */
@@ -974,6 +975,7 @@ class LearningLayer implements LearningLayerHandle, LearnerSessionHost {
     const { store } = await this.requireStorage(call);
     const ids = new Set<string>();
     for (const row of await store.sessionRowsOf(namespace, userId)) {
+      if (row.kind !== 'learner') continue;
       for (const id of [row.sessionId, ...row.conversationIds]) if (typeof id === 'string' && id !== '') ids.add(id);
     }
     return [...ids];

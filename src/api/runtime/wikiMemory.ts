@@ -121,6 +121,9 @@ function storeHoldsNoMore(report: ForgetMemoryReport): boolean {
   return report.pendingAtDeadline === 0 && report.parts.every((part) => part.part === 'sessions' || part.reached);
 }
 
+/** A memory scope id of a session opened again (`<session id>:<uuid>`), with the session's own id as its group. */
+const GENERATION_SUFFIX = /^(.+):[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 /** Characters a token is estimated at, as `estimateTokens` counts them. */
 const CHARS_PER_TOKEN = 4;
 
@@ -2676,7 +2679,12 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
         /** Adds the ids the learning rows name that the set lacks and a key can be built from; returns those added. */
         const addOwn = (ids: readonly string[]): string[] => {
           const added: string[] = [];
-          for (const id of ids) {
+          // A session opened again records its memory under `<id>:<random suffix>`; a write with no user is checked under
+          // the session's own id, so that id is forgotten with it.
+          for (const id of ids.flatMap((named) => {
+            const base = GENERATION_SUFFIX.exec(named)?.[1];
+            return base ? [named, base] : [named];
+          })) {
             if (allSessions.includes(id)) continue;
             try {
               conversationScopeKey(agentId, { kind: 'session', id });
