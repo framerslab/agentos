@@ -1016,7 +1016,7 @@ export async function reapplyDeletedTracesIn(input: {
   memory: Memory;
   ledger: ForgottenLedger;
   wiki: { storeFor(scopeId: string): SubjectPages };
-  mind?: Pick<SoulMind, 'deleteKey' | 'deleteTraces'>;
+  mind?: ReapplyTombstonesOptions['mind'];
 }): Promise<{ traces: number; missed: number }> {
   const later: Array<() => Promise<void>> = [];
   const done = await input.ledger.exclusively(() =>
