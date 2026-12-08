@@ -16,6 +16,7 @@ import { CONVERSATION_SCOPE, conversationScopeKey, parseConversationScopeKey } f
 import type { ForgottenLedger, SuppressionSubject } from '../suppression/ForgottenLedger.js';
 import { guardedWrite } from '../suppression/guardedWrite.js';
 import { onBarrierEnd } from '../retrieval/store/barrierSpan.js';
+import { findPostgresBrainFamilies } from '../retrieval/store/brain-tables.js';
 import { listNamedMemoryUsers, readStoredTraceRefs, type Memory } from './facade/Memory.js';
 import { LEGACY_GMI_STORE, type LegacyGmiStore } from './legacyGmiStore.js';
 import { LEGACY_SCOPE } from './legacyMemory.js';
@@ -681,6 +682,9 @@ export async function forgetUserMemory(options: ForgetUserMemoryOptions): Promis
     } catch (error) {
       stores.push({ store: 'write-ahead log', reached: false, reason: messageOf(error) });
     }
+    // On PostgreSQL, under the barrier held alone: each Brain table family of the ledger's schema the store's role may
+    // not read is named as not reached. The subject's memory there is neither read nor deleted.
+    stores.push(...(await unreadableFamilies(ledger, memory)));
     return { stores, rows: traces + withRegistryRows };
   };
 
@@ -1005,6 +1009,36 @@ async function reapplyDeletedTraces(
     }
   }
   return done;
+}
+
+/** The schema of the forgotten-user ledger's table, which the store's write barrier serves. */
+const LEDGER_SCHEMA = `SELECT COALESCE(
+  (SELECT n.nspname FROM pg_catalog.pg_class AS c JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+    WHERE c.oid = to_regclass('agentos_learning_forgotten')),
+  current_schema()) AS schema`;
+
+/**
+ * A `stores` entry, not reached, for each Brain table family of the ledger's schema the store's role may not read,
+ * other than the store's own: read on the holder of the store's write barrier, which the caller holds alone. None on a
+ * store with no barrier (any store but PostgreSQL), and none when the caller holds the barrier shared or not at all. A
+ * failed read of the catalog is one entry not reached.
+ */
+async function unreadableFamilies(ledger: ForgottenLedger, memory: Memory): Promise<ForgetMemoryReport['stores']> {
+  const store = ledger.barrierStore;
+  if (store === undefined || ledger.heldBarrier() !== 'exclusive') return [];
+  try {
+    const schema = (await store.get<{ schema: string | null }>(LEDGER_SCHEMA))?.schema;
+    if (typeof schema !== 'string' || schema === '') return [];
+    return (await findPostgresBrainFamilies(store, schema, memory.tablePrefix.toLowerCase()))
+      .filter(({ readable }) => !readable)
+      .map(({ prefix }) => ({
+        store: prefix === '' ? 'Brain tables with no prefix' : `Brain tables "${prefix}"`,
+        reached: false as const,
+        reason: "the store's role may not read every table of this family, so what it holds of the subject is neither read nor deleted",
+      }));
+  } catch (error) {
+    return [{ store: 'Brain table families', reached: false, reason: messageOf(error) }];
+  }
 }
 
 /**
