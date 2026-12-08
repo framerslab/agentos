@@ -377,6 +377,15 @@ export async function reapplyInOtherBrains(input: {
       opened = view;
       const again = await reapplyDeletedTracesIn({ memory: view, ledger, wiki: { storeFor: participant.storeFor }, mind: participant.mind });
       if (again.missed > 0) skipped += 1;
+      // The Brain's vector index files beside a SQLite store's file hold the deleted traces' vectors and ids: they go
+      // as a deletion's do, and the Brain builds its index again at its next open. One left is counted.
+      if (again.traces > 0) {
+        try {
+          await removeIndexFiles(memory, brain);
+        } catch {
+          skipped += 1;
+        }
+      }
       forgotten = await ledger.exclusively(async () => {
         const found: SuppressionSubject[] = [];
         for (const subject of await heldBy(view, ledger, agentId)) {

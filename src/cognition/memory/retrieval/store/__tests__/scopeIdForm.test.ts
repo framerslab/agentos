@@ -616,11 +616,16 @@ describe('an import takes its source form from its record', () => {
         release = resolve;
       }));
       const importing = run(target);
-      await new Promise((resolve) => setTimeout(resolve, 50));
-      expect(await target.getMeta(SCOPE_ID_FORM_KEY), name).toBeUndefined();
-      expect(await scopeIdsOf(target), name).toEqual([]);
-      release();
-      await held;
+      try {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        expect(await target.getMeta(SCOPE_ID_FORM_KEY), name).toBeUndefined();
+        expect(await scopeIdsOf(target), name).toEqual([]);
+      } finally {
+        // Released whatever the checks found, so no later case waits on the turn.
+        release();
+        await held;
+        await importing.catch(() => undefined);
+      }
       await importing;
       expect(await target.getMeta(SCOPE_ID_FORM_KEY), name).toBe('encoded');
       expect(await scopeIdsOf(target), name).toEqual(['user:A/42']);

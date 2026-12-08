@@ -178,8 +178,18 @@ describe(`one person's export, on runtime ${RUNTIME}`, () => {
       scopeId: keyOf(alice),
       tags: ['assistant', 'metaprompt'],
     });
+    // Words a host filed as the person's, with the same tags, are what the person provided.
+    const spoken = await a.memory!.remember('My attic is full of letters.', {
+      type: 'semantic',
+      scope: 'conversation',
+      scopeId: keyOf(alice),
+      tags: ['assistant', 'metaprompt'],
+      metadata: { speaker: 'user' },
+    });
     const again = await exportOf(a, 'alice');
     expect(again.traces.find((trace) => trace.id === imprint.id)?.origin).toBe('inferred');
+    expect(again.traces.find((trace) => trace.id === spoken.id)?.origin).toBe('provided');
+    expect(again.provided.messages.map((message) => message.id)).toContain(spoken.id);
     expect(again.traces.filter((trace) => trace.id !== imprint.id).map((trace) => trace.origin)).toEqual(['provided', 'provided', 'provided', 'provided']);
 
     // What the person provided: their own two messages, and nothing the agent said.
