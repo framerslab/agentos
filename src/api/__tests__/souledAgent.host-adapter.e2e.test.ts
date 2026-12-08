@@ -37,6 +37,7 @@ import pino from 'pino';
 import { createPostgresAdapter, resolveStorageAdapter, type StorageAdapter } from '@framers/sql-storage-adapter';
 import { souledAgent, type SouledAgent, type SouledAgentOptions } from '../souledAgent';
 import { conversationScopeKey } from '../../cognition/memory/retrieval/store/conversationScopeKey';
+import { Memory } from '../../cognition/memory/io/facade/Memory';
 import { reply, script, type ProviderScript } from './helpers/stubProviders';
 import { resetLoggerFactory, setLogger } from '../../core/logging/loggerFactory';
 import { globalLLMProviderHealth } from '../../core/safety/LLMProviderHealthRegistry';
@@ -678,6 +679,29 @@ describe.skipIf(!POSTGRES_URL)(`a souled agent's store on a PostgreSQL adapter, 
     expect(await tracesUnder(adapter, userKey('alice'))).toEqual([]);
     expect(JSON.stringify(await tracesUnder(adapter, userKey('bob')))).toContain('WREN-2');
     await closed(again);
+    await answers(adapter);
+  });
+
+  it("deletes again, on a pool of one connection, a trace the ledger records as deleted in another Brain on the adapter", async () => {
+    const adapter = await postgresAdapter(newSchema(), false, 1);
+    const { a } = await open('aria-1', { soulStore: { adapter }, tombstoneCopy: copyAt('aria') });
+    await turn(a, adapter, 's1', 'bob', 'My canary is WREN-2.');
+    // Another Brain on the adapter, holding a trace the ledger is about to record as deleted.
+    const other = await Memory.createWithAdapter(adapter, { brainId: 'other-brain', graph: false, selfImprove: false, leaveAdapterOpen: true });
+    let bees: string;
+    try {
+      bees = (await other.remember('BEES-2', { scope: 'conversation', scopeId: conversationScopeKey('other-agent', { kind: 'user', id: 'bob' }) })).id;
+    } finally {
+      await other.close();
+    }
+    await a.memory!.forgotten!.markTracesDeleted([bees]);
+    events.length = 0;
+    // The re-application reads that Brain through a view of its own while it holds the barrier on the pool's connection.
+    await a.applyTombstones!();
+    expect(await adapter.all('SELECT id FROM memory_traces WHERE brain_id = ?', ['other-brain'])).toEqual([]);
+    expect(events.filter((line) => line.event === 'memory.deletion_step_skipped')).toEqual([]);
+    expect(JSON.stringify(await tracesUnder(adapter, userKey('bob')))).toContain('WREN-2');
+    await closed(a);
     await answers(adapter);
   });
 

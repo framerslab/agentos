@@ -99,7 +99,7 @@ import { wikiUtcDay } from '../../../substrate/memory/wiki/WikiCompiler.js';
 import type { WikiPage } from '../../../substrate/memory/wiki/types.js';
 import { SemanticChunker } from '../../../rag/chunking/SemanticChunker.js';
 import { WikiMemoryError } from '../../../../api/runtime/wikiMemoryError.js';
-import { readScopeIdFormRecord, refileBrainScopeIds, snapshotInEncodedForm, takeScopeIdFormLock } from '../../retrieval/store/scopeIdForm.js';
+import { outsideSqliteRefiles, readScopeIdFormRecord, refileBrainScopeIds, snapshotInEncodedForm, takeScopeIdFormLock } from '../../retrieval/store/scopeIdForm.js';
 import { SqlKnowledgeGraph } from '../../retrieval/store/SqlKnowledgeGraph.js';
 import { SqlMemoryGraph } from '../../retrieval/store/SqlMemoryGraph.js';
 import { registerHandedBrain } from './handedBrain.js';
@@ -607,7 +607,17 @@ export class Memory {
    * `fileSnapshotErased` count the deletes up to the last clearing of the snapshot the other cache mode left: the SQL
    * snapshot in file mode, this Brain's index files in SQL mode.
    */
-  private readonly _erasureOwed = { vectorIndex: false, deletes: 0, checkpointed: 0, fullTextRebuilt: 0, snapshotErased: 0, fileSnapshotErased: 0 };
+  private readonly _erasureOwed = {
+    vectorIndex: false,
+    deletes: 0,
+    checkpointed: 0,
+    fullTextRebuilt: 0,
+    snapshotErased: 0,
+    fileSnapshotErased: 0,
+    /** Checkpoints handed to this facade ({@link oweLogCheckpoint}), and how many of them a checkpoint that emptied the log covered. */
+    handedLogs: 0,
+    handedLogsCheckpointed: 0,
+  };
 
   /**
    * Whether a repair of an index whose snapshot could not be read is still owed: set when the repair starts and cleared
@@ -923,12 +933,16 @@ export class Memory {
    * A facade over an erasure view of a Brain ({@link Brain.erasureView}), for a deletion's erase of one subject in a
    * Brain the caller did not open: no forgotten-user ledger, no vector index of its own (a rewrite clears the Brain's
    * index snapshot in the adapter instead), no consolidation, and nothing checked or written at open. Its adapter is
-   * left open by `close()`.
+   * left open by `close()`. The view's own opening work has settled when it is handed over: a holder of a PostgreSQL
+   * store's write barrier that calls it on a pool of one connection would otherwise wait for work that waits for that
+   * connection. A failure of that work is thrown by the first call that needs it.
    *
    * @internal
    */
-  static erasureView(brain: Brain): Memory {
-    return new Memory(brain, { store: 'sqlite', graph: true, selfImprove: false, decay: false }, undefined, true);
+  static async erasureView(brain: Brain): Promise<Memory> {
+    const view = new Memory(brain, { store: 'sqlite', graph: true, selfImprove: false, decay: false }, undefined, true);
+    await view._initPromise.catch(() => undefined);
+    return view;
   }
 
   /**
@@ -2220,17 +2234,43 @@ export class Memory {
    */
   async checkpointLog(): Promise<{ log: 'emptied' | 'busy' | 'none' }> {
     await this._initPromise;
-    // The deletes made before the checkpoint starts are the ones it can empty from the log.
+    // The deletes made, and the checkpoints handed over, before the checkpoint starts are the ones it can empty from
+    // the log: one handed over while it runs stays owed.
     const before = this._erasureOwed.deletes;
+    const handedBefore = this._erasureOwed.handedLogs;
     const checkpoint = this._brain.features.dialect.pragma('wal_checkpoint', 'TRUNCATE');
     if (!checkpoint) {
       this._erasureOwed.checkpointed = Math.max(this._erasureOwed.checkpointed, before);
+      this._erasureOwed.handedLogsCheckpointed = Math.max(this._erasureOwed.handedLogsCheckpointed, handedBefore);
       return { log: 'none' };
     }
     const row = await this._brain.get<{ busy?: number | string | null }>(checkpoint);
     const log = Number(row?.busy ?? 0) === 0 ? 'emptied' : 'busy';
-    if (log === 'emptied') this._erasureOwed.checkpointed = Math.max(this._erasureOwed.checkpointed, before);
+    if (log === 'emptied') {
+      this._erasureOwed.checkpointed = Math.max(this._erasureOwed.checkpointed, before);
+      this._erasureOwed.handedLogsCheckpointed = Math.max(this._erasureOwed.handedLogsCheckpointed, handedBefore);
+    }
     return { log };
+  }
+
+  /**
+   * Whether the write-ahead log is owed a checkpoint: deletes were made after the last checkpoint that emptied it.
+   *
+   * @internal
+   */
+  get logCheckpointOwed(): boolean {
+    return this._erasureOwed.deletes > this._erasureOwed.checkpointed || this._erasureOwed.handedLogs > this._erasureOwed.handedLogsCheckpointed;
+  }
+
+  /**
+   * Owes the write-ahead log a checkpoint, as a delete for good does, so {@link finishErasure} runs one until a
+   * checkpoint empties the log. A deletion in another Brain on this store's file, through an erasure view that is
+   * discarded once it is done, hands a checkpoint the view could not make to the agent's own facade this way.
+   *
+   * @internal
+   */
+  oweLogCheckpoint(): void {
+    this._erasureOwed.handedLogs += 1;
   }
 
   /**
@@ -2288,7 +2328,7 @@ export class Memory {
     }
     let log: 'emptied' | 'busy' | 'none' | 'not owed' = 'not owed';
     // A late rebuild of the full-text index leaves the pages of the old index in the store's file until a checkpoint.
-    if (this._erasureOwed.deletes > this._erasureOwed.checkpointed || fullText === 'rebuilt') {
+    if (this.logCheckpointOwed || fullText === 'rebuilt') {
       try {
         log = (await this.checkpointLog()).log;
       } catch (error) {
@@ -2485,6 +2525,18 @@ export class Memory {
       const encoded = await readScopeIdFormRecord(this._brain, brainId, this._brain.tables);
       if (encoded === before) return { encoded, scopes: [...found.values()] };
     }
+  }
+
+  /**
+   * Runs `work` where no re-file of this Brain's scope ids runs at the same time: on SQLite in the turn every re-file of
+   * this process runs in (one process a SQLite store); on PostgreSQL as it is, where the caller holds the Brain's
+   * scope-id form lock ({@link lockScopeIdForm}). `work` must not re-file the Brain itself.
+   *
+   * @internal
+   */
+  async withScopeIdsSettled<T>(work: () => Promise<T>): Promise<T> {
+    await this._initPromise;
+    return this._brain.features.dialect.name === 'postgres' ? work() : outsideSqliteRefiles(work);
   }
 
   /** Whether this Brain holds the encoded scope-id form. @internal */

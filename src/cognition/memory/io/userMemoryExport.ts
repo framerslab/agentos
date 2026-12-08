@@ -77,10 +77,11 @@ export interface UserMemoryExport {
   /** The kind of subject the export is of. The id is the caller's own and is not repeated. */
   subject: { kind: 'user' | 'session' };
   /**
-   * The subject's conversation traces, oldest first; a page's chunks are left out. Each is `origin: 'provided'`: what
-   * the subject or the agent said, as the store holds it.
+   * The subject's conversation traces, oldest first; a page's chunks are left out. Each is `origin: 'provided'`, what
+   * the subject or the agent said, as the store holds it; or `origin: 'inferred'`, a note a GMI's metaprompt filed of
+   * its own reading of the conversation (tagged `metaprompt`), which nobody said.
    */
-  traces: Array<{ id: string; createdAt: string; speaker?: 'user' | 'assistant'; text: string; tags: string[]; origin?: 'provided' }>;
+  traces: Array<{ id: string; createdAt: string; speaker?: 'user' | 'assistant'; text: string; tags: string[]; origin?: 'provided' | 'inferred' }>;
   /** The pages compiled from the subject's traces, each `origin: 'compiled'`. */
   pages: ExportedPage[];
   /** What the subject provided: their own messages, oldest first, and none of the agent's replies. */
@@ -348,7 +349,10 @@ export async function exportSubjectMemory(options: {
         const said = metadata[SPEAKER_KEY];
         const speaker = said === 'user' || said === 'assistant' ? said : undefined;
         const createdAt = isoOf(trace.createdAt);
-        section.traces.push({ id: trace.id, createdAt, ...(speaker ? { speaker } : {}), text: trace.content, tags: [...trace.tags], origin: 'provided' });
+        // A metaprompt's note is the agent's reading of the conversation; words the trace says the person spoke are
+        // theirs, whatever the trace is tagged.
+        const origin = trace.tags.includes('metaprompt') && speaker !== 'user' ? 'inferred' : 'provided';
+        section.traces.push({ id: trace.id, createdAt, ...(speaker ? { speaker } : {}), text: trace.content, tags: [...trace.tags], origin });
         // What the subject provided is what they said themselves: a message a host filed under their key for another
         // user (`turnUserId`) is held about the conversation, and is that user's own.
         const saidBy = metadata[TURN_USER_KEY];

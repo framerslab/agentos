@@ -22,6 +22,8 @@ import type { TraceSnapshot } from '../memory/retrieval/store/tracePersistence.j
 import type { ForgottenLedger } from '../memory/suppression/ForgottenLedger.js';
 import { learnerTombstones, type LearnerTombstones } from '../memory/suppression/learnerTombstones.js';
 import type { DeletionReceipt, ReceiptErase } from '../memory/suppression/deletionReceipt.js';
+import { memoryLog } from '../memory/log.js';
+import { listedErrorFields } from '../../core/logging/events.js';
 import { processIsFrozen, resolveLearningConfig, resolveTurnMode } from './config.js';
 import {
   admitImport,
@@ -399,8 +401,9 @@ class LearningLayer implements LearningLayerHandle, LearnerSessionHost {
     try {
       await ready.store.deleteUserRows(namespace, userId);
     } catch (error) {
-      // No hash of the user's id: an unkeyed hash in a log lets anyone with a list of ids find who was forgotten.
-      console.warn(`[agentos] learning: the rows of a forgotten user were not deleted again (${messageOf(error)}); a second forgetUser call deletes them.`);
+      // One listed line with the error's type and code: no id, no hash of it (an unkeyed hash in a log lets anyone with
+      // a list of ids find who was forgotten) and no thrown text. A second forgetUser call deletes the rows.
+      memoryLog.warn('memory.deletion_step_skipped', { step: 'store', ...listedErrorFields(error), count: 0 });
     }
   }
 
@@ -1073,11 +1076,9 @@ class LearningLayer implements LearningLayerHandle, LearnerSessionHost {
       const plain = await this.countPlainForm(userId, rows);
       plainFormLeft = plain.left;
       if (plain.left > 0) {
-        // A line about a forgotten user names neither the user nor a hash of the id: the caller holds the id it
-        // deleted, and an unkeyed hash in a log lets anyone with a list of ids find who was forgotten.
-        console.warn(
-          `[agentos] learning: forgetUser left ${plain.left} trace(s) filed before the namespace, under the user's plain id in its ${plain.scopes.join(' and ')}; re-file them in the namespaced form with MemoryStore.refileScope, then call forgetUser again.`,
-        );
+        // One listed line with the count alone: the caller holds the id it deleted, and an unkeyed hash in a log lets
+        // anyone with a list of ids find who was forgotten. The report's plainFormLeft carries the same count.
+        memoryLog.warn('memory.deletion_step_skipped', { step: 'store', code: 'PLAIN_FORM_LEFT', count: plain.left });
       }
     }
 

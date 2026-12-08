@@ -59,6 +59,7 @@ import {
   encodePlainScopeId,
   holdsScopeIdsTheFormChanges,
   importScopeIdFormDecision,
+  inScopeIdFormTurn,
   readScopeIdFormRecord,
   SCOPE_ID_FORM_KEY,
   writeScopeIdFormRecord,
@@ -1740,11 +1741,14 @@ export class Brain {
       // write. The source's record is read before the copy and again after it; when a re-file of the source committed
       // in between, the transaction rolls back and the copy is made again, so the rows are in the form the record
       // names.
+      // The form only moves from plain to encoded, so only an import into a Brain that does not hold the encoded form
+      // yet can write the record: on SQLite that one runs in the turn a deletion reads and deletes scope ids in.
+      const mayRecordForm = !(await readScopeIdFormRecord(this, this.#brainId, this.tables));
+      const copied = () =>
+        withAdapterTransactionLock(this._adapter, () => this._adapter.transaction((trx) => this._importSource(trx, source, strategy)));
       for (let pass = 1; ; pass += 1) {
         try {
-          tablesImported = await withAdapterTransactionLock(this._adapter, () =>
-            this._adapter.transaction((trx) => this._importSource(trx, source, strategy)),
-          );
+          tablesImported = mayRecordForm ? await inScopeIdFormTurn(this._adapter, copied) : await copied();
           break;
         } catch (error) {
           if (!(error instanceof ScopeIdFormChangedWhileCopied) || pass >= SCOPE_ID_FORM_PASSES) throw error;

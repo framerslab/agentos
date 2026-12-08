@@ -125,6 +125,7 @@ import {
   importScopeIdFormDecision,
   readInOneScopeIdForm,
   readScopeIdFormRecord,
+  inScopeIdFormTurn,
   SCOPE_ID_FORM_KEY,
   writeScopeIdFormRecord,
 } from '../retrieval/store/scopeIdForm.js';
@@ -303,7 +304,8 @@ export class SqliteImporter {
       const sourcePages = conversationPagesOf(ownPages);
 
       let traces = { inserted: 0, retagged: 0 };
-      await this.brain.transaction(async (trx) => {
+      // In the turn a deletion reads and deletes scope ids in, on SQLite: the import may write the form record.
+      await inScopeIdFormTurn(this.brain.adapter, () => this.brain.transaction(async (trx) => {
         // The Brain's form is read in the transaction the import writes in, so a re-file or another import that
         // commits first is followed (on Postgres the import waits for the brain's form lock).
         const decision = await importScopeIdFormDecision(trx, this.brain, { encoded: sourceEncoded });
@@ -346,7 +348,7 @@ export class SqliteImporter {
         await this._mergeEdges(rows.edges, result, trx, nodes.skipped);
         // A trace's copy is found by its trace's key: one the file holds under another node id gets the key here.
         if (nodes.memoryNodes > 0) await keyTraceCopies(trx, this.brain.brainId, undefined, this.brain.tables);
-      });
+      }));
       // The inserts are not synced into the full-text index, and a tag merge
       // rewrites a held trace's tags in place and counts as skipped. One
       // rebuild covers both, here rather than in each caller: a caller that

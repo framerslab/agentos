@@ -152,7 +152,7 @@
  * With the learning flag false, null or unset, each runtime files and reads under the plain ids, keeps `memory_reflect`,
  * tells a tool nothing of a turn's learning and makes no table of the layer.
  */
-import { afterAll, afterEach, describe, expect, expectTypeOf, it, vi } from 'vitest';
+import { afterAll, afterEach, describe, expect, expectTypeOf, it, onTestFinished, vi } from 'vitest';
 // The stub replaces the provider class alone: the package root also reads the module's other exports (its base URL).
 vi.mock('../../core/llm/providers/implementations/OpenAIProvider', async (importOriginal) => ({
   ...(await importOriginal<Record<string, unknown>>()),
@@ -290,6 +290,8 @@ import { traitOverlayPatch } from '@framers/agentos/cognition/substrate/personas
 import { HEXACO_TRAIT_ALIASES } from '@framers/agentos/cognition/substrate/personas/hexaco';
 import { createPostgresAdapter, resolveStorageAdapter, type StorageAdapter } from '@framers/sql-storage-adapter';
 import Database from 'better-sqlite3';
+import pino from 'pino';
+import { resetLoggerFactory, setLogger } from '../../core/logging/loggerFactory';
 import { createScriptedGmi, runTurn, scriptedProvider, textReply, textTurn, toolCallReply } from '../../cognition/substrate/__tests__/helpers/scriptedGmi';
 import { reply, script } from './helpers/stubProviders';
 
@@ -6671,6 +6673,10 @@ describe("an operator's calls on a learner: freezes and suspensions, operatorSet
   it("forgets a user in one namespace across every memory manager and facade the layer holds and every row of the user in its store, keeps the same id in another namespace, counts what was filed before the namespace, and refuses every later write and call for the user", async () => {
     vi.spyOn(console, 'log').mockImplementation(() => undefined);
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    /** Every line the library logged in the case, parsed. */
+    const logged: Array<Record<string, unknown>> = [];
+    setLogger(pino({ level: 'debug', base: undefined }, { write: (line: string) => void logged.push(JSON.parse(line)) }));
+    onTestFinished(() => resetLoggerFactory());
     const host = await processOver(learningFile());
     const brain = await openBrain(brainFile());
     const memory = await manager({ brain, knowledgeGraph: new SqlKnowledgeGraph(brain) });
@@ -6752,14 +6758,16 @@ describe("an operator's calls on a learner: freezes and suspensions, operatorSet
       "a session's forged tools",
       "an organization scope a host's policy shares",
     ]);
-    // The traces filed under the plain id stay, named in one WARNING by their scope. The line holds no hash of the
-    // user's id: an unkeyed hash in a log lets anyone with a list of ids find who was forgotten.
+    // The traces filed under the plain id stay, counted in one listed line and no console line. Neither holds the
+    // user's id or a hash of it: an unkeyed hash in a log lets anyone with a list of ids find who was forgotten.
     const tombstone = (await tombstoneHash('A', '42')).slice(0, 16);
     const lines = warn.mock.calls.map((call) => String(call[0]));
-    expect(lines.filter((line) => line.includes('refileScope'))).toEqual([
-      `[agentos] learning: forgetUser left 2 trace(s) filed before the namespace, under the user's plain id in its user scope; re-file them in the namespaced form with MemoryStore.refileScope, then call forgetUser again.`,
-    ]);
+    expect(lines.filter((line) => line.includes('refileScope') || line.includes('before the namespace'))).toEqual([]);
     expect(lines.filter((line) => line.includes(tombstone))).toEqual([]);
+    expect(logged.filter((line) => line.event === 'memory.deletion_step_skipped')).toEqual([
+      expect.objectContaining({ step: 'store', code: 'PLAIN_FORM_LEFT', count: 2 }),
+    ]);
+    expect(JSON.stringify(logged)).not.toContain(tombstone);
     expect(liveContents(toolsFile)).toEqual(['B42 likes coffee.', 'Filed with the tools before the namespace.']);
     expect(await memory.getStore().getByScope('user', ofA.userScopeId)).toEqual([]);
     expect((await memory.getStore().getByScope('user', ofB.userScopeId)).map((trace) => trace.content)).toEqual(['B42 keeps goats.']);
@@ -12125,7 +12133,7 @@ describe('the docs a host reads about it', () => {
     expect(gmiDoc).toContain(
       "A brain a session row names that neither reaches is reached through the host's storage adapter when it holds that brain's traces, unless a memory manager of that brain failed",
     );
-    expect(gmiDoc).toContain("names the first 16 hexadecimal digits of the user's tombstone, never the user id");
+    expect(gmiDoc).toContain("No line the layer logs about a forgotten user holds the user id, a hash of it or an error's text");
     expect(gmiDoc).toContain("A recorded memory write that a crash left `pending` (its verdict never written) is decided at the learner's next session");
     expect(gmiDoc).toContain('(reason `floor_raised`)');
     expect(gmiDoc).toContain('- `forgetUnreached`: the stores `forgetUser` does not reach, each with why.');

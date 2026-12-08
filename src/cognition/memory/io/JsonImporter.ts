@@ -90,6 +90,7 @@ import {
   encodePlainScopeId,
   holdsScopeIdsTheFormChanges,
   importScopeIdFormDecision,
+  inScopeIdFormTurn,
   SCOPE_ID_FORM_KEY,
   writeScopeIdFormRecord,
 } from '../retrieval/store/scopeIdForm.js';
@@ -372,7 +373,8 @@ export class JsonImporter {
       conversationIds: new Map<string, string>(),
     };
 
-    await this.brain.transaction(async (trx) => {
+    // In the turn a deletion reads and deletes scope ids in, on SQLite: the import may write the form record.
+    await inScopeIdFormTurn(this.brain.adapter, () => this.brain.transaction(async (trx) => {
       // The target's form is read in the transaction the import writes in, so a re-file or another import that commits
       // first is followed (on Postgres the import waits for the brain's form lock).
       const decision = await importScopeIdFormDecision(trx, this.brain, { encoded: sourceEncoded });
@@ -430,7 +432,7 @@ export class JsonImporter {
       await this._importImages(trx, payload.images ?? [], result, context);
       await this._importConversations(trx, payload.conversations ?? [], result, context);
       await this._importMessages(trx, payload.messages ?? [], result, context);
-    });
+    }));
 
     return result;
   }
