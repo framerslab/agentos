@@ -59,6 +59,7 @@ import {
   encodePlainScopeId,
   holdsScopeIdsTheFormChanges,
   importScopeIdFormDecision,
+  inScopeIdFormTurn,
   readScopeIdFormRecord,
   SCOPE_ID_FORM_KEY,
   writeScopeIdFormRecord,
@@ -1742,8 +1743,11 @@ export class Brain {
       // names.
       for (let pass = 1; ; pass += 1) {
         try {
-          tablesImported = await withAdapterTransactionLock(this._adapter, () =>
-            this._adapter.transaction((trx) => this._importSource(trx, source, strategy)),
+          // On SQLite in the turn a deletion reads and deletes scope ids in: the import may write the form record.
+          tablesImported = await inScopeIdFormTurn(this._adapter, () =>
+            withAdapterTransactionLock(this._adapter, () =>
+              this._adapter.transaction((trx) => this._importSource(trx, source, strategy)),
+            ),
           );
           break;
         } catch (error) {

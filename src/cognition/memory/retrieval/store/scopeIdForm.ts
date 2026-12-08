@@ -247,6 +247,18 @@ export function outsideSqliteRefiles<T>(work: () => Promise<T>): Promise<T> {
 }
 
 /**
+ * Runs an import's transaction, which may write the Brain's form record: on SQLite in the turn every re-file of this
+ * process runs in, so a deletion that reads scope ids and deletes by them in that turn ({@link outsideSqliteRefiles})
+ * never sees an id change its meaning between the read and the delete; on PostgreSQL as it is, where the transaction
+ * takes the Brain's form lock first. `work` must not re-file a Brain or wait for work that runs in the turn.
+ *
+ * @internal
+ */
+export function inScopeIdFormTurn<T>(adapter: Pick<StorageAdapter, 'kind'>, work: () => Promise<T>): Promise<T> {
+  return String(adapter.kind).includes('postgres') ? work() : inSqliteTurn(work);
+}
+
+/**
  * Re-files one brain's plain `user` and `persona` scope ids that hold a `/`, a `%` or a `:` in the encoded form,
  * the column and the metadata JSON's `scopeId` together, with the knowledge-graph memory nodes the brain holds under
  * them (`knowledge_nodes`: the stored context's `scopeId` and the node's participants; a trace's copy is one, and so

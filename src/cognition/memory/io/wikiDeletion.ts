@@ -148,7 +148,7 @@ async function participantOf(own: Memory, brain: AdapterBrain) {
   const ownBrain = brainOf(own);
   const token = await Brain.siblingCoordinationToken(ownBrain, brain.brainId, brain.prefix);
   const viewBrain = Brain.erasureView(ownBrain.adapter, { brainId: brain.brainId, tablePrefix: brain.prefix, coordinationToken: token });
-  const view = Memory.erasureView(viewBrain);
+  const view = await Memory.erasureView(viewBrain);
   const archive = brain.archive
     ? {
         originals: new SqlStorageMemoryArchive(viewBrain.adapter, viewBrain.features, brain.brainId, { tablePrefix: brain.prefix }),
@@ -205,6 +205,15 @@ async function removeIndexFiles(own: Memory, brain: AdapterBrain): Promise<void>
   if (!sqlitePath) return;
   const { removeHnswFiles } = await import('../retrieval/store/HnswSidecar.js');
   removeHnswFiles({ sqlitePath, brainId: brain.brainId, tablePrefix: brain.prefix });
+}
+
+/**
+ * Hands a log checkpoint an erasure view still owes to the agent's own facade on the same store: the view is discarded
+ * once its Brain is done, and the facade's next {@link Memory.finishErasure} (a re-application, a retention sweep, a
+ * correction) makes the checkpoint, so the log does not keep the erased pages.
+ */
+function keepOwedCheckpoint(own: Memory, view: Memory): void {
+  if (view.logCheckpointOwed) own.oweLogCheckpoint();
 }
 
 /** One Brain's deletion of a subject, as one entry of the agent's report: reached with the rows it deleted, or why not. */
@@ -304,6 +313,7 @@ export async function eraseFromOtherBrains(input: {
         stores.push({ store: label, reached: false, reason: messageOf(error) });
       }
     }
+    keepOwedCheckpoint(memory, participant.view);
   }
   return { stores, pages, incomplete: stores.some((entry) => !entry.reached) };
 }
@@ -344,9 +354,12 @@ export async function reapplyInOtherBrains(input: {
     const name = brainEntryName(brain, own.prefix);
     let participant: Awaited<ReturnType<typeof participantOf>>;
     let forgotten: SuppressionSubject[];
+    /** The Brain's view once it is made: a checkpoint it owes is kept though the rest of its step failed. */
+    let opened: Memory | undefined;
     try {
       participant = await participantOf(memory, brain);
       const { view } = participant;
+      opened = view;
       const again = await reapplyDeletedTracesIn({ memory: view, ledger, wiki: { storeFor: participant.storeFor }, mind: participant.mind });
       if (again.missed > 0) skipped += 1;
       forgotten = await ledger.exclusively(async () => {
@@ -363,6 +376,7 @@ export async function reapplyInOtherBrains(input: {
       });
     } catch {
       skipped += 1;
+      if (opened) keepOwedCheckpoint(memory, opened);
       continue;
     }
     for (const subject of forgotten) {
@@ -392,6 +406,7 @@ export async function reapplyInOtherBrains(input: {
         skipped += 1;
       }
     }
+    keepOwedCheckpoint(memory, participant.view);
   }
   if (skipped > 0) memoryLog.warn('memory.deletion_step_skipped', { step: 'store', code: 'BRAIN_UNREACHED', count: skipped });
   return reports;

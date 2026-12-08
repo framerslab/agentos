@@ -1488,6 +1488,47 @@ describe.each(RUNTIMES)('with %s', (_name, runtime) => {
       expect(originals()).toEqual([]);
     });
 
+    it("counts a log checkpoint a reader held in another Brain's re-application as not done, and the agent's next re-application makes it", async () => {
+      const { a } = await open();
+      await a.close();
+      // Another agent's Brain on the store's file, holding a trace the ledger is about to record as deleted.
+      const other = await Memory.createSqlite(storeFile(), { brainId: 'other-agent-brain' });
+      let wasps: string;
+      try {
+        wasps = (await other.remember('Sentinel-W1 bob keeps wasps.', { type: 'episodic', scope: 'conversation', scopeId: conversationScopeKey('other-agent', bob) })).id;
+      } finally {
+        await other.close();
+      }
+      const { a: second } = await open();
+      await second.memory!.forgotten!.markTracesDeleted([wasps]);
+      const adapter = brainOf(second).adapter;
+      expect((await adapter.get<{ journal_mode: string }>('PRAGMA journal_mode'))?.journal_mode).toBe('wal');
+      // The checkpoint answers busy at once rather than waiting for the reader.
+      await adapter.exec('PRAGMA busy_timeout = 0');
+      /** Whether the store's file, or its log, still holds the words. */
+      const inFile = () =>
+        [storeFile(), `${storeFile()}-wal`].some((file) => fs.existsSync(file) && fs.readFileSync(file).includes('Sentinel-W1'));
+      expect(inFile()).toBe(true);
+      // A reader of another connection holds the log from before the delete.
+      const reader = new Database(storeFile(), { fileMustExist: true });
+      try {
+        reader.exec('BEGIN');
+        reader.prepare('SELECT count(*) AS n FROM memory_traces').get();
+        events.length = 0;
+        await second.applyTombstones!();
+        expect(rows(storeFile(), 'SELECT id FROM memory_traces WHERE id = ?', [wasps])).toEqual([]);
+        // The row is gone and its pages are still in the file: the Brain's step is counted as not done.
+        expect(lines('memory.deletion_step_skipped')).toContainEqual(expect.objectContaining({ step: 'store', code: 'BRAIN_UNREACHED' }));
+        expect(inFile()).toBe(true);
+      } finally {
+        reader.exec('ROLLBACK');
+        reader.close();
+      }
+      // The view that deleted the row is gone; the agent's own memory keeps the checkpoint owed and makes it.
+      await second.applyTombstones!();
+      expect(inFile()).toBe(false);
+    });
+
     it('raises the mark on forgetUser and leaves it on a re-apply', async () => {
       const { a } = await open();
       const start = stateIn(storeFile());

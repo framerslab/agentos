@@ -1013,7 +1013,8 @@ interface DeletedTracesReapplied {
 /**
  * Deletes again, in `memory`, the traces the ledger records as deleted that it holds, with each page built from one,
  * under the ledger's barrier held alone: the step a re-application runs on the agent's own store, for another Brain on
- * its adapter. @internal
+ * its adapter. `missed` counts the traces left, a vector index or log step that failed, and a log checkpoint another
+ * connection held. @internal
  */
 export async function reapplyDeletedTracesIn(input: {
   memory: Memory;
@@ -1027,9 +1028,11 @@ export async function reapplyDeletedTracesIn(input: {
   );
   await runOnceReleased(input.ledger, later);
   let missed = done.missed;
-  // The vector index rewrite and the log checkpoint those deletes left owed, once the barrier is released.
+  // The vector index rewrite and the log checkpoint those deletes left owed, once the barrier is released. A log another
+  // connection held keeps the erased pages until a later checkpoint: that is not done either.
   try {
-    await input.memory.finishErasure();
+    const { log } = await input.memory.finishErasure();
+    if (log === 'busy') missed += 1;
   } catch (error) {
     memoryLog.warn('memory.erasure_unfinished', errorFields(error));
     missed += 1;

@@ -30,6 +30,7 @@ import {
   encodePlainScopeId,
   encodeScopeIdPart,
   holdsReservedCharacter,
+  outsideSqliteRefiles,
   refileBrainScopeIds,
   SCOPE_ID_FORM_KEY,
 } from '../scopeIdForm.js';
@@ -594,6 +595,36 @@ describe('an import takes its source form from its record', () => {
     expect(result.errors).toEqual([]);
     expect(await scopeIdsOf(target)).toEqual(['user:A/42']);
     expect(await target.getMeta(SCOPE_ID_FORM_KEY)).toBe('encoded');
+  });
+
+  it('JSON, a SQLite file and Brain.importFromSqlite: an import into a plain SQLite Brain waits for work that reads and deletes by scope ids', async () => {
+    const sourcePath = tempFile();
+    const source = await encodedBrain(sourcePath, 'src');
+    await plainRow(source, 't-a', 'user', 'A/42');
+    const exported = await new JsonExporter(source).exportToString();
+    await closers.pop()!();
+    const imports: Array<[string, (target: Brain) => Promise<unknown>]> = [
+      ['JSON', (target) => new JsonImporter(target).importFromString(exported)],
+      ['a SQLite file', (target) => new SqliteImporter(target).import(sourcePath)],
+      ['Brain.importFromSqlite', (target) => target.importFromSqlite(sourcePath)],
+    ];
+    for (const [name, run] of imports) {
+      const target = await brainAt(tempFile(), 'dst');
+      // Work in the turn a deletion reads and deletes scope ids in: the import may write the form record, so it waits.
+      let release: () => void = () => undefined;
+      const held = outsideSqliteRefiles(() => new Promise<void>((resolve) => {
+        release = resolve;
+      }));
+      const importing = run(target);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(await target.getMeta(SCOPE_ID_FORM_KEY), name).toBeUndefined();
+      expect(await scopeIdsOf(target), name).toEqual([]);
+      release();
+      await held;
+      await importing;
+      expect(await target.getMeta(SCOPE_ID_FORM_KEY), name).toBe('encoded');
+      expect(await scopeIdsOf(target), name).toEqual(['user:A/42']);
+    }
   });
 
   it('JSON: an export from before the layer is encoded as it is written into a re-filed Brain', async () => {

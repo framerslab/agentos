@@ -923,12 +923,16 @@ export class Memory {
    * A facade over an erasure view of a Brain ({@link Brain.erasureView}), for a deletion's erase of one subject in a
    * Brain the caller did not open: no forgotten-user ledger, no vector index of its own (a rewrite clears the Brain's
    * index snapshot in the adapter instead), no consolidation, and nothing checked or written at open. Its adapter is
-   * left open by `close()`.
+   * left open by `close()`. The view's own opening work has settled when it is handed over: a holder of a PostgreSQL
+   * store's write barrier that calls it on a pool of one connection would otherwise wait for work that waits for that
+   * connection. A failure of that work is thrown by the first call that needs it.
    *
    * @internal
    */
-  static erasureView(brain: Brain): Memory {
-    return new Memory(brain, { store: 'sqlite', graph: true, selfImprove: false, decay: false }, undefined, true);
+  static async erasureView(brain: Brain): Promise<Memory> {
+    const view = new Memory(brain, { store: 'sqlite', graph: true, selfImprove: false, decay: false }, undefined, true);
+    await view._initPromise.catch(() => undefined);
+    return view;
   }
 
   /**
@@ -2231,6 +2235,26 @@ export class Memory {
     const log = Number(row?.busy ?? 0) === 0 ? 'emptied' : 'busy';
     if (log === 'emptied') this._erasureOwed.checkpointed = Math.max(this._erasureOwed.checkpointed, before);
     return { log };
+  }
+
+  /**
+   * Whether the write-ahead log is owed a checkpoint: deletes were made after the last checkpoint that emptied it.
+   *
+   * @internal
+   */
+  get logCheckpointOwed(): boolean {
+    return this._erasureOwed.deletes > this._erasureOwed.checkpointed;
+  }
+
+  /**
+   * Owes the write-ahead log a checkpoint, as a delete for good does, so {@link finishErasure} runs one until a
+   * checkpoint empties the log. A deletion in another Brain on this store's file, through an erasure view that is
+   * discarded once it is done, hands a checkpoint the view could not make to the agent's own facade this way.
+   *
+   * @internal
+   */
+  oweLogCheckpoint(): void {
+    this._erasureOwed.checkpointed = Math.min(this._erasureOwed.checkpointed, this._erasureOwed.deletes - 1);
   }
 
   /**
