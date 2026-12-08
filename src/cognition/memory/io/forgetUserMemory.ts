@@ -17,6 +17,7 @@ import type { ForgottenLedger, SuppressionSubject } from '../suppression/Forgott
 import { guardedWrite } from '../suppression/guardedWrite.js';
 import { onBarrierEnd } from '../retrieval/store/barrierSpan.js';
 import { findPostgresBrainFamilies } from '../retrieval/store/brain-tables.js';
+import { parseScopeSubject } from '../../learning/scopes.js';
 import { listNamedMemoryUsers, readStoredTraceRefs, type Memory } from './facade/Memory.js';
 import { LEGACY_GMI_STORE, type LegacyGmiStore } from './legacyGmiStore.js';
 import { LEGACY_SCOPE } from './legacyMemory.js';
@@ -205,6 +206,46 @@ export async function deleteScopeWithDocuments(memory: Memory, scope: string, sc
   const ids = await memory.tracesStoredBefore(scope, scopeId, Number.MAX_SAFE_INTEGER);
   const { deleted } = await memory.deleteTraces(ids, { documentChunks: 'delete' });
   return deleted + (await memory.deleteScope(scope, scopeId)).deleted;
+}
+
+/** A `user`, `persona` or `thread` scope id, as a store holds it. */
+type LearnerScope = { scope: 'user' | 'persona' | 'thread'; scopeId: string };
+
+/**
+ * The exact `user`, `persona` and `thread` scope ids of the store filed for `subject` in one of `namespaces`, read back
+ * from their forms (`parseScopeSubject`): for a user, the learner's own `user` and `persona` scopes; for a session, its
+ * session's `user` and `persona` scopes (a turn with no learner files there) and its threads. Exact ids, never a prefix.
+ *
+ * @internal
+ */
+export async function scopesFiledFor(
+  memory: Memory,
+  subject: SuppressionSubject,
+  namespaces: readonly string[],
+): Promise<LearnerScope[]> {
+  const { encoded, scopes } = await memory.listLearnerScopeIds();
+  return scopes.filter(({ scope, scopeId }) => {
+    const owner = parseScopeSubject(scope, scopeId, encoded);
+    return typeof owner === 'object' && owner.kind === subject.kind && owner.id === subject.id && namespaces.includes(owner.namespace);
+  });
+}
+
+/**
+ * Every user and session the store's `user`, `persona` and `thread` scope ids are filed for, each once, and how many of
+ * those ids no scope id form writes (left out).
+ *
+ * @internal
+ */
+export async function subjectsOfLearnerScopes(memory: Memory): Promise<{ subjects: SuppressionSubject[]; unreadable: number }> {
+  const { encoded, scopes } = await memory.listLearnerScopeIds();
+  const subjects = new Map<string, SuppressionSubject>();
+  let unreadable = 0;
+  for (const { scope, scopeId } of scopes) {
+    const owner = parseScopeSubject(scope, scopeId, encoded);
+    if (owner === 'unreadable') unreadable += 1;
+    else if (owner !== undefined) subjects.set(`${owner.kind}\u0000${owner.id}`, { kind: owner.kind, id: owner.id });
+  }
+  return { subjects: [...subjects.values()], unreadable };
 }
 
 /**
@@ -559,6 +600,33 @@ export async function forgetUserMemory(options: ForgetUserMemoryOptions): Promis
       traces += tally.deleted;
     }
 
+    // A learner's own scopes (a user's `user` and `persona` scopes), or a session's scopes and threads, in each
+    // namespace the ledger reads, found by reading each such scope id back: a learner's turn files there under no
+    // conversation key, and a turn with no learner under its session's. Named in the report when the store holds any.
+    let scoped: ForgetMemoryReport['stores'][number] | undefined;
+    {
+      const store = 'learner and session scopes';
+      let deleted = 0;
+      try {
+        const found = await scopesFiledFor(memory, subject, ledger.namespaces);
+        for (const { scope, scopeId } of found) {
+          if (!mind) {
+            deleted += await deleteScopeWithDocuments(memory, scope, scopeId);
+            continue;
+          }
+          const failedBefore = mindTally.failure;
+          deleted += await deleteTracesThroughMind(memory, mind, await memory.tracesStoredBefore(scope, scopeId, Number.MAX_SAFE_INTEGER), mindTally);
+          // A scope whose traces the mind failed to delete keeps its rows for the deletion made again.
+          if (mindTally.failure !== undefined && mindTally.failure !== failedBefore) continue;
+          deleted += (await memory.deleteScope(scope, scopeId)).deleted;
+        }
+        if (found.length > 0) scoped = { store, reached: true, deleted };
+      } catch (error) {
+        scoped = { store, reached: false, reason: messageOf(error) };
+      }
+      traces += deleted;
+    }
+
     // Pages, one by one, so each page that fails is named. A page is deleted whole, with its chunks. A key the mind
     // failed to delete keeps its pages with its traces.
     for (const key of keys) {
@@ -598,6 +666,7 @@ export async function forgetUserMemory(options: ForgetUserMemoryOptions): Promis
         : { store: 'conversation memory', reached: false, reason: conversationFailure },
     );
     if (naming) stores.push(naming);
+    if (scoped) stores.push(scoped);
 
     // The older memory attributed to this user: its traces, then its compiled pages, then the attribution, which stays
     // while a page is left so a later deletion still finds it. A page whose front matter cannot be read is nobody's.
@@ -1297,6 +1366,15 @@ export async function reapplyTombstones(options: ReapplyTombstonesOptions): Prom
     // A store that has forgotten nobody holds nothing to delete again, and its rows are not listed.
     if ((await ledger.size()) > 0) {
       const held = await memory.listHeldSubjects();
+      // The users and sessions a learner's and a session's own scope ids are filed for: a learner's turn files under no
+      // conversation key, and its learning rows, the other index of them, may be gone or held in another store.
+      const filed = await subjectsOfLearnerScopes(memory);
+      for (const subject of filed.subjects) {
+        if (!held.some((other) => other.kind === subject.kind && other.id === subject.id)) held.push(subject);
+      }
+      if (filed.unreadable > 0) {
+        memoryLog.warn('memory.deletion_step_skipped', { step: 'store', code: 'SCOPE_ID_UNREADABLE', count: filed.unreadable });
+      }
       const users = new Set(held.filter(({ kind }) => kind === 'user').map(({ id }) => id));
       const addUsers = (ids: readonly string[]): void => {
         for (const id of ids) {

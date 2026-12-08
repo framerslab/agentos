@@ -90,6 +90,38 @@ export function encodePlainId(id: string): string {
   return holdsReservedCharacter(id) ? encodeScopeIdPart(id) : id;
 }
 
+/** `%u` and four uppercase hexadecimal digits: a lone surrogate {@link encodeScopeIdPart} wrote. */
+const LONE_SURROGATE = /%u([0-9A-F]{4})/g;
+
+/**
+ * The id {@link encodeScopeIdPart} wrote `part` from: each `%u` and four hexadecimal digits back to its lone
+ * surrogate, the rest through `decodeURIComponent`. Undefined for a part that encoding never writes (a malformed
+ * escape, a raw reserved character, an escape it would not have made), so each part reads back as one id or none.
+ */
+export function decodeScopeIdPart(part: string): string | undefined {
+  let id = '';
+  let from = 0;
+  try {
+    for (const match of part.matchAll(LONE_SURROGATE)) {
+      id += decodeURIComponent(part.slice(from, match.index)) + String.fromCharCode(Number.parseInt(match[1]!, 16));
+      from = match.index! + match[0].length;
+    }
+    id += decodeURIComponent(part.slice(from));
+  } catch {
+    return undefined;
+  }
+  return encodeScopeIdPart(id) === part ? id : undefined;
+}
+
+/**
+ * The plain id {@link encodePlainId} wrote `written` from: an id with a `%` was percent-encoded, any other is as it
+ * was. Undefined for one that rule never writes.
+ */
+export function decodePlainId(written: string): string | undefined {
+  const id = written.includes('%') ? decodeScopeIdPart(written) : written;
+  return id !== undefined && encodePlainId(id) === written ? id : undefined;
+}
+
 /**
  * The encoded form of a scope id a release before the layer filed. A `user` id is one plain id; a `persona` id is
  * `<userId>::<personaId>`, split at its last `::` (no shipped persona id holds `::`); every other scope keeps its id,

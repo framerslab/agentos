@@ -12,7 +12,7 @@
  * forms never collide. The bridge, the memory tools, the standalone retriever and sink, `hydrateScope`,
  * `deleteScope` and `forgetUser` take every scope id from here.
  */
-import { encodePlainId, encodeScopeIdPart } from '../memory/retrieval/store/scopeIdForm.js';
+import { decodePlainId, decodeScopeIdPart, encodePlainId, encodeScopeIdPart } from '../memory/retrieval/store/scopeIdForm.js';
 
 /** A user and persona scope id pair. */
 export interface ScopeIdPair {
@@ -50,4 +50,66 @@ export function sessionScopeIds(sessionId: string, namespace: string, personaId:
 /** Whether an owner id could equal a session form (it begins with `/` or holds `//`): the bridge leaves it out of `thread`. */
 export function couldBeSessionForm(id: string): boolean {
   return id.startsWith('/') || id.includes('//');
+}
+
+/** The person or the session a `user`, `persona` or `thread` scope id is filed for, with the namespace its form names. */
+export interface ScopeSubject {
+  kind: 'user' | 'session';
+  id: string;
+  namespace: string;
+}
+
+/** A session form (`/<s>`, `<namespace>//<s>`) read back; undefined for an id in no session form. */
+function sessionOfForm(owner: string): Omit<ScopeSubject, 'kind'> | 'unreadable' | undefined {
+  if (owner.startsWith('/')) {
+    const id = decodePlainId(owner.slice(1));
+    return id ? { id, namespace: '' } : 'unreadable';
+  }
+  const at = owner.indexOf('//');
+  if (at < 0) return undefined;
+  const namespace = decodeScopeIdPart(owner.slice(0, at));
+  const id = decodeScopeIdPart(owner.slice(at + 2));
+  return namespace && id ? { id, namespace } : 'unreadable';
+}
+
+/**
+ * The person or the session a `user`, `persona` or `thread` scope id is filed for, read back from the forms above, in
+ * a Brain that holds the encoded form (`encoded`, the form a learning layer re-files a Brain in): session forms first
+ * (an id that begins with `/` or holds `//` is a session's, never a user's), then a learner's `<u>`, `<namespace>/<userId>`
+ * with exactly one `/` between two parts or a plain user id. A `persona` id is read by its part before `::`, and a
+ * `thread` id is the session or conversation it names. In a Brain that holds the plain form, a `user` id is a plain
+ * user id and a `persona` id's part before its last `::` is one.
+ *
+ * @returns Undefined for an id that is no learner's or session's: another scope, a `persona` id with no `::` (an
+ *   agent's own persona memory), a `thread` id in no session form (a plain one, as a Brain in the plain form holds and
+ *   a re-file leaves); `'unreadable'` for an id in one of the forms above that does not read back.
+ */
+export function parseScopeSubject(scope: string, scopeId: string, encoded: boolean): ScopeSubject | 'unreadable' | undefined {
+  if (scope !== 'user' && scope !== 'persona' && scope !== 'thread') return undefined;
+  if (scope === 'persona' && !scopeId.includes('::')) return undefined;
+  if (!encoded) {
+    if (scope === 'thread') return undefined;
+    const at = scope === 'persona' ? scopeId.lastIndexOf('::') : scopeId.length;
+    const id = scopeId.slice(0, at);
+    return id === '' ? 'unreadable' : { kind: 'user', id, namespace: '' };
+  }
+  let owner = scopeId;
+  if (scope === 'persona') {
+    const at = scopeId.indexOf('::');
+    if (at === 0 || decodePlainId(scopeId.slice(at + 2)) === undefined) return 'unreadable';
+    owner = scopeId.slice(0, at);
+  }
+  const session = sessionOfForm(owner);
+  if (session === 'unreadable') return 'unreadable';
+  if (session !== undefined) return { kind: 'session', ...session };
+  if (scope === 'thread') return undefined;
+  const slash = owner.indexOf('/');
+  if (slash < 0) {
+    const id = decodePlainId(owner);
+    return id ? { kind: 'user', id, namespace: '' } : 'unreadable';
+  }
+  if (owner.indexOf('/', slash + 1) >= 0) return 'unreadable';
+  const namespace = decodeScopeIdPart(owner.slice(0, slash));
+  const id = decodeScopeIdPart(owner.slice(slash + 1));
+  return namespace && id ? { kind: 'user', id, namespace } : 'unreadable';
 }

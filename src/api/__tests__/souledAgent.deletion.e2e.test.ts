@@ -1332,6 +1332,58 @@ describe.each(RUNTIMES)('with %s', (_name, runtime) => {
       expect(stateIn(storeFile()) > stateIn(backup)).toBe(true);
     });
 
+    it("deletes a person's learner scopes and a linked session's scopes, read back from their ids, and again after a restore", async () => {
+      const { a } = await open();
+      await turn(a, 's1', 'bob', 'I like tea.');
+      // The encoded scope-id form, as a learning layer's open leaves a Brain.
+      await a.memory!.ensureEncodedScopeIds();
+      const brain = brainOf(a);
+      const plant = (id: string, scope: string, scopeId: string, content: string) =>
+        brain.run(
+          `INSERT INTO memory_traces
+           (brain_id, id, type, scope, content, embedding, strength, created_at,
+            last_accessed, retrieval_count, tags, emotions, metadata, deleted, scope_id)
+         VALUES (?, ?, 'episodic', ?, ?, NULL, 1.0, ?, NULL, 0, '[]', '{}', '{}', 0, ?)`,
+          [brain.brainId, id, scope, content, Date.now(), scopeId],
+        );
+      // alice's learner scopes, and session s9's scopes and thread as a turn with no learner files them: no
+      // conversation key names either. What stays: bob's, session s8's, and an alice of a learning namespace this
+      // store's ledger does not read.
+      await plant('alice-user', 'user', 'alice', 'Sentinel-L1 alice keeps bees.');
+      await plant('alice-persona', 'persona', 'alice::aria', 'Sentinel-L2 alice to aria.');
+      await plant('s9-user', 'user', '/s9', 'Sentinel-L3 said on s9.');
+      await plant('s9-persona', 'persona', '/s9::aria', 'Sentinel-L4 said to aria on s9.');
+      await plant('s9-thread', 'thread', '/s9', 'Sentinel-L5 thread of s9.');
+      await plant('bob-user', 'user', 'bob', 'Sentinel-K1 bob keeps goats.');
+      await plant('s8-user', 'user', '/s8', 'Sentinel-K2 said on s8.');
+      await plant('other-alice', 'user', 'other/alice', 'Sentinel-K3 an alice of another namespace.');
+      await a.close();
+      const backup = path.join(dir, 'backup.sqlite');
+      fs.copyFileSync(storeFile(), backup);
+      const left = () =>
+        rows<{ id: string }>(storeFile(), "SELECT id FROM memory_traces WHERE scope IN ('user', 'persona', 'thread') ORDER BY id").map((row) => row.id);
+      const kept = ['bob-user', 'other-alice', 's8-user'];
+
+      const { a: second } = await open();
+      const report = await second.forgetUser!('alice', { linkedSessions: ['s9'] });
+      expect(report.stores).toContainEqual(expect.objectContaining({ store: 'learner and session scopes', reached: true }));
+      expect(report.stores).toContainEqual(expect.objectContaining({ store: 'learner and session scopes (linked session)', reached: true }));
+      expect(left()).toEqual(kept);
+      await second.close();
+
+      // Put back from before the deletion: the open finds alice and s9 by those scope ids alone, and deletes them again.
+      swapStore(backup);
+      expect(left()).toHaveLength(8);
+      events.length = 0;
+      const { a: third } = await open();
+      expect(left()).toEqual(kept);
+      expect(lines('memory.tombstone_reapplied')).toHaveLength(1);
+      expect(lines('memory.tombstone_reapplied')[0]).toMatchObject({ subjects: 2 });
+      expect(lines('memory.deletion_step_skipped')).toEqual([]);
+      // A session form is never read as a user's id.
+      expect(await third.memory!.forgotten!.isForgotten({ kind: 'user', id: 's9' })).toBe(false);
+    });
+
     it('raises the mark on forgetUser and leaves it on a re-apply', async () => {
       const { a } = await open();
       const start = stateIn(storeFile());

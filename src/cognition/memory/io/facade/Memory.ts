@@ -99,7 +99,7 @@ import { wikiUtcDay } from '../../../substrate/memory/wiki/WikiCompiler.js';
 import type { WikiPage } from '../../../substrate/memory/wiki/types.js';
 import { SemanticChunker } from '../../../rag/chunking/SemanticChunker.js';
 import { WikiMemoryError } from '../../../../api/runtime/wikiMemoryError.js';
-import { refileBrainScopeIds, snapshotInEncodedForm, takeScopeIdFormLock } from '../../retrieval/store/scopeIdForm.js';
+import { readScopeIdFormRecord, refileBrainScopeIds, snapshotInEncodedForm, takeScopeIdFormLock } from '../../retrieval/store/scopeIdForm.js';
 import { SqlKnowledgeGraph } from '../../retrieval/store/SqlKnowledgeGraph.js';
 import { SqlMemoryGraph } from '../../retrieval/store/SqlMemoryGraph.js';
 import { registerHandedBrain } from './handedBrain.js';
@@ -2402,6 +2402,33 @@ export class Memory {
     }
     for (const id of await listNamedMemoryUsers(this._brain)) hold({ kind: 'user', id });
     return [...held.values()];
+  }
+
+  /**
+   * The `user`, `persona` and `thread` scope ids this Brain holds a trace (live or soft-deleted) or a registry row
+   * under, each once, and whether the Brain holds the encoded scope-id form (a learning layer re-filed it), which
+   * decides how the ids read back (`parseScopeSubject`). A deletion and a re-application of the tombstones find a
+   * learner's and a session's own scopes by them: a learner's turn files there under no conversation key.
+   *
+   * @internal
+   */
+  async listLearnerScopeIds(): Promise<{ encoded: boolean; scopes: Array<{ scope: 'user' | 'persona' | 'thread'; scopeId: string }> }> {
+    await this._initPromise;
+    const brainId = this._brain.brainId;
+    const found = new Map<string, { scope: 'user' | 'persona' | 'thread'; scopeId: string }>();
+    for (const table of [this._brain.tables.memory_scopes, this._brain.tables.memory_traces]) {
+      const rows = await this._brain.all<{ scope: string; scope_id: string | null }>(
+        `SELECT DISTINCT scope, scope_id FROM ${table} WHERE brain_id = ? AND scope IN ('user', 'persona', 'thread')`,
+        [brainId],
+      );
+      for (const row of rows) {
+        if (typeof row.scope_id !== 'string' || row.scope_id === '') continue;
+        if (row.scope !== 'user' && row.scope !== 'persona' && row.scope !== 'thread') continue;
+        found.set(`${row.scope}\u0000${row.scope_id}`, { scope: row.scope, scopeId: row.scope_id });
+      }
+    }
+    const encoded = await readScopeIdFormRecord(this._brain, brainId, this._brain.tables);
+    return { encoded, scopes: [...found.values()] };
   }
 
   /**
