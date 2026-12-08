@@ -520,6 +520,8 @@ declare module '@framers/agentos/io/channels/telephony' {
 }
 ```
 
+A voice session that carries a call gives the same capabilities without these steps: `createVoiceSession({ call: { manager, callId }, capabilities })` attaches the session to the call as its media path and loads the listed packs on its first `capability()` call ([Voice sessions](VOICE_SESSION.md#phone-capabilities)).
+
 ---
 
 ## Speech XML compatibility
