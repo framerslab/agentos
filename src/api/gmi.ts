@@ -105,6 +105,7 @@ import {
   createLearningLayer,
   learningAgentHasLearners,
   learningUserIds,
+  learnerSessionIdsOfLayer,
   receiptEraseOfLayer,
   releaseLearningMemory,
   releaseLearningStore,
@@ -124,7 +125,7 @@ import type {
 } from '../cognition/learning/types.js';
 import type { ICognitiveMemoryManager } from '../cognition/memory/CognitiveMemoryManager.js';
 import { sharedForgottenLedgerOf } from '../cognition/memory/suppression/learnerTombstones.js';
-import { setReceiptErase, type ReceiptErase } from '../cognition/memory/suppression/deletionReceipt.js';
+import { setLearnerSessionIds, setReceiptErase, type ReceiptErase } from '../cognition/memory/suppression/deletionReceipt.js';
 import {
   registerSessionEvictor,
   registerSessionTraceDropper,
@@ -616,7 +617,8 @@ function hostLoopsOf(cognition: ResolvedCognition, retrieves: boolean): Partial<
  *
  * Beside the calls, the layer's deletion under a receipt is recorded for the calls object (`setReceiptErase`), with
  * the same `beforeForget` and the same hold: a souled agent's deletion, which writes the person's tombstone itself,
- * runs it so that the layer does not write that tombstone again.
+ * runs it so that the layer does not write that tombstone again. So is the reader of a user's learner session and
+ * conversation ids (`setLearnerSessionIds`), which that deletion tombstones as the person's sessions.
  */
 function learningHostCalls(
   layer: LearningLayerHandle,
@@ -660,8 +662,10 @@ function learningHostCalls(
         return layerErase(userId, receipt);
       }
     : undefined;
+  const sessionIds = learnerSessionIdsOfLayer(layer, agent.namespace);
   if (!running) {
     if (erase) setReceiptErase(calls, erase);
+    if (sessionIds) setLearnerSessionIds(calls, sessionIds);
     return calls;
   }
   /** The call, held until it settles. */
@@ -679,6 +683,7 @@ function learningHostCalls(
     held[name] = hold(call);
   }
   if (erase) setReceiptErase(held, hold(erase));
+  if (sessionIds) setLearnerSessionIds(held, hold(sessionIds));
   return held as unknown as AgentLearning;
 }
 

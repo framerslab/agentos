@@ -22,7 +22,7 @@ import type {
 } from '../../cognition/memory/io/forgetUserMemory.js';
 import type { ForgetReport } from '../../cognition/learning/types.js';
 import { shareForgottenLedger } from '../../cognition/memory/suppression/learnerTombstones.js';
-import { issueDeletionReceipt, receiptEraseOf, type DeletionReceipt } from '../../cognition/memory/suppression/deletionReceipt.js';
+import { issueDeletionReceipt, learnerSessionIdsOf, receiptEraseOf, type DeletionReceipt } from '../../cognition/memory/suppression/deletionReceipt.js';
 import { createSoulMind, registerSessionTurnCheck, shareSoulStore, type LegacyGmiMemory } from './soulStore.js';
 import { SOUL_TURN_NOTHING, type SoulFiling, type SoulTurnAnswer, type SoulTurnMemory } from '../../cognition/substrate/soulTurnMemory.js';
 import { guardedWrite, insideGuardedWrite } from '../../cognition/memory/suppression/guardedWrite.js';
@@ -2450,6 +2450,23 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
      * not build, whose deletion is `layerForget`.
      */
     const layerErase = built.learning ? receiptEraseOf(built.learning) : undefined;
+    /** The reader of a user's learner session and conversation ids, for learning calls the library built. */
+    const layerSessionIds = built.learning ? learnerSessionIdsOf(built.learning) : undefined;
+    /** The users whose deletion running now could not read their learner session rows: the layer's part keeps them. */
+    const learnerRowsKept = new Set<string>();
+    /**
+     * The session ids and conversation ids the learning layer's session rows name for a user, as sessions of theirs: a
+     * deletion of the user tombstones each with the user, in its one write, read before the layer's part deletes the
+     * rows. None with no layer the library built, and none for a blank id. A read that fails is the reason returned.
+     */
+    const ownSessionIdsOf = async (userId: string): Promise<{ ids: string[]; failure?: string }> => {
+      if (!layerSessionIds || userId.trim() === '') return { ids: [] };
+      try {
+        return { ids: await layerSessionIds(userId) };
+      } catch (error) {
+        return { ids: [], failure: messageOf(error) };
+      }
+    };
     /** The learning layer's own entry behind each entry of a deletion report made from it, which sums its counts. */
     const layerEntryOf = new WeakMap<object, ForgetReport['stores'][number]>();
     /**
@@ -2564,6 +2581,20 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
       const empty: ReportExtras = { stores: [], incomplete: false };
       const deleteLearner = async (): Promise<ReportExtras> => {
         if (subject.kind !== 'user') return empty;
+        // The person's learning rows are the only index of their sessions: kept while a read of them failed, so the
+        // deletion made again reads them and forgets those sessions.
+        if (learnerRowsKept.has(subject.id)) {
+          return {
+            stores: [
+              {
+                store: 'learning store',
+                reached: false,
+                reason: "the person's session rows could not be read, so the learning rows are kept for the deletion made again",
+              },
+            ],
+            incomplete: true,
+          };
+        }
         const { learned, ...extra } = await forgetLearner(subject.id, receipt);
         capture?.(learned);
         return extra;
@@ -2655,13 +2686,46 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
       }
       const run = async (): Promise<{ report: ForgetMemoryReport; learned?: ForgetReport }> => {
         let learned: ForgetReport | undefined;
-        const forgottenSubjects: SuppressionSubject[] = [{ kind: 'user', id: userId }, ...sessions.map((id) => ({ kind: 'session' as const, id }))];
+        // The person's own sessions and conversations, as the learning layer's session rows name them, beside the
+        // sessions the host links: each is forgotten with the person in the one write below, so a later write filed under
+        // one of those ids with no user is refused, and a re-application after a restore finds each session's threads.
+        const allSessions = [...sessions];
+        /** Adds the ids the learning rows name that the set lacks and a key can be built from; returns those added. */
+        const addOwn = (ids: readonly string[]): string[] => {
+          const added: string[] = [];
+          for (const id of ids) {
+            if (allSessions.includes(id)) continue;
+            try {
+              conversationScopeKey(agentId, { kind: 'session', id });
+            } catch {
+              continue;
+            }
+            allSessions.push(id);
+            added.push(id);
+          }
+          return added;
+        };
+        const read = await ownSessionIdsOf(userId);
+        addOwn(read.ids);
+        const forgottenSubjects: SuppressionSubject[] = [{ kind: 'user', id: userId }, ...allSessions.map((id) => ({ kind: 'session' as const, id }))];
         // Each subject's pending writes and compiles are waited for together, up to one deadline. Then the person and
         // every session linked to them are forgotten in one write to the ledger, before anything of theirs is deleted,
         // the learning layer's rows included: a deletion cut short leaves all of them forgotten or none, and a
         // re-application finds each by itself, though the link was given to this call alone.
         const waited = await Promise.all(forgottenSubjects.map((subject) => waitForSet(conversationScopeKey(agentId, subject))));
+        // The learning rows are read again just before the write: a session of the person's that opened while the
+        // deletion waited is in it too. Its own writes are not waited for.
+        const reread = await ownSessionIdsOf(userId);
+        for (const id of addOwn(reread.ids)) {
+          const subject = { kind: 'session' as const, id };
+          forgottenSubjects.push(subject);
+          // Not waited for: each of its writes still running when the deletes are placed is counted as running at the
+          // deadline, and its guard takes it back when it lands.
+          waited.push({ drained: 0, pendingAtDeadline: 0, left: new Set() });
+        }
+        const own = { failure: read.failure ?? reread.failure };
         const tombstones = await writeTombstonesTogether(forgotten, agentId, forgottenSubjects);
+        if (own.failure !== undefined) learnerRowsKept.add(userId);
         // The ledger holds every subject of the set from here: the learning layer's part writes no tombstone again.
         const receipt = issueDeletionReceipt(forgotten, forgottenSubjects);
         const ofUser = await forgetSubject(
@@ -2670,7 +2734,7 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
             learned = result;
           },
           { tombstone: tombstones[0]!, waited: waited[0]!, receipt },
-        );
+        ).finally(() => learnerRowsKept.delete(userId));
         // A subject the store holds nothing more of no longer counts toward the retention requirement.
         const report: ForgetMemoryReport = {
           ...ofUser,
@@ -2678,13 +2742,14 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
           pages: { ...ofUser.pages, failed: [...ofUser.pages.failed] },
           parts: [...ofUser.parts],
         };
-        for (const [at, sessionId] of sessions.entries()) {
+        for (const [at, sessionId] of allSessions.entries()) {
           const ofSession = await forgetSubject({ kind: 'session', id: sessionId }, undefined, {
             tombstone: tombstones[at + 1]!,
             waited: waited[at + 1]!,
             receipt,
           });
-          report.stores.push(...ofSession.stores.map((entry) => ({ ...entry, store: `${entry.store} (linked session)` })));
+          const label = at < sessions.length ? 'linked session' : "session of the person's learning";
+          report.stores.push(...ofSession.stores.map((entry) => ({ ...entry, store: `${entry.store} (${label})` })));
           report.pages.deleted += ofSession.pages.deleted;
           report.pages.failed.push(...ofSession.pages.failed);
           report.drained += ofSession.drained;
@@ -2713,13 +2778,21 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
           report.pages.failed.push(...others.pages.failed);
           report.completedAt = new Date().toISOString();
         }
-        if (others.incomplete) {
+        // Session rows of the learning layer that could not be read leave the person's own sessions unforgotten by this
+        // call: the deletion made again reads them.
+        if (own.failure !== undefined) {
+          report.stores.push({ store: "sessions of the person's learning", reached: false, reason: own.failure });
+        }
+        const missedReason = others.incomplete
+          ? "a Brain on the store's adapter was not reached"
+          : own.failure !== undefined
+            ? "the learning layer's session rows could not be read"
+            : undefined;
+        if (missedReason !== undefined) {
           const wasComplete = report.complete;
           report.complete = false;
           report.parts = report.parts.map((part): ForgetMemoryReport['parts'][number] =>
-            part.part === 'store' && part.reached
-              ? { part: 'store', reached: false, reason: "a Brain on the store's adapter was not reached" }
-              : part,
+            part.part === 'store' && part.reached ? { part: 'store', reached: false, reason: missedReason } : part,
           );
           // The agent's own deletion logged its line as complete: the call is not, and its one warn line says so.
           if (wasComplete) {

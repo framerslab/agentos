@@ -17,7 +17,7 @@ import type { ForgottenLedger, SuppressionSubject } from '../suppression/Forgott
 import { guardedWrite } from '../suppression/guardedWrite.js';
 import { onBarrierEnd } from '../retrieval/store/barrierSpan.js';
 import { findPostgresBrainFamilies } from '../retrieval/store/brain-tables.js';
-import { parseScopeSubject } from '../../learning/scopes.js';
+import { parseScopeSubject, parseThreadSubject } from '../../learning/scopes.js';
 import { listNamedMemoryUsers, readStoredTraceRefs, type Memory } from './facade/Memory.js';
 import { LEGACY_GMI_STORE, type LegacyGmiStore } from './legacyGmiStore.js';
 import { LEGACY_SCOPE, legacyScopeIds } from './legacyMemory.js';
@@ -213,13 +213,13 @@ export async function deleteScopeWithDocuments(memory: Memory, scope: string, sc
   return deleted + (await memory.deleteScope(scope, scopeId)).deleted;
 }
 
-/** A `user` or `persona` scope id, as a store holds it. */
-type LearnerScope = { scope: 'user' | 'persona'; scopeId: string };
+/** A `user`, `persona` or `thread` scope id, as a store holds it. */
+type LearnerScope = { scope: 'user' | 'persona' | 'thread'; scopeId: string };
 
 /**
- * The person or the session each of the store's `user` and `persona` scope ids is filed for (`parseScopeSubject`), in
- * one of `namespaces`. An agent's own persona memory (the forms of its id under `persona`, an id that may hold `::`) is
- * no one's.
+ * The person or the session each of the store's `user` and `persona` scope ids is filed for (`parseScopeSubject`), and
+ * the session each `thread` scope id in a session form is filed for (`parseThreadSubject`), in one of `namespaces`. An
+ * agent's own persona memory (the forms of its id under `persona`, an id that may hold `::`) is no one's.
  */
 async function learnerScopesOf(
   memory: Memory,
@@ -232,7 +232,7 @@ async function learnerScopesOf(
   let unreadable = 0;
   for (const { scope, scopeId } of scopes) {
     if (scope === 'persona' && agentOwn.has(scopeId)) continue;
-    const parsed = parseScopeSubject(scope, scopeId, encoded);
+    const parsed = scope === 'thread' ? parseThreadSubject(scopeId) : parseScopeSubject(scope, scopeId, encoded);
     if (parsed === 'unreadable') unreadable += 1;
     else if (parsed !== undefined && namespaces.includes(parsed.namespace)) {
       owned.push({ scope, scopeId, owner: { kind: parsed.kind, id: parsed.id } });
@@ -242,9 +242,10 @@ async function learnerScopesOf(
 }
 
 /**
- * The exact `user` and `persona` scope ids of the store filed for `subject` in one of `namespaces`, read back from their
- * forms (`parseScopeSubject`): for a user, the learner's own `user` and `persona` scopes; for a session, its session's
- * `user` and `persona` scopes (a turn with no learner files there). Exact ids, never a prefix.
+ * The exact `user`, `persona` and `thread` scope ids of the store filed for `subject` in one of `namespaces`, read back
+ * from their forms (`parseScopeSubject`, `parseThreadSubject`): for a user, the learner's own `user` and `persona`
+ * scopes; for a session, its session's `user` and `persona` scopes (a turn with no learner files there) and its
+ * threads in the session form. Exact ids, never a prefix.
  *
  * @internal
  */
@@ -261,8 +262,9 @@ export async function scopesFiledFor(
 }
 
 /**
- * Every user and session the store's `user` and `persona` scope ids are filed for in one of `namespaces`, each once,
- * and how many of those ids in a learner's or a session's form do not read back (left out).
+ * Every user and session the store's `user`, `persona` and session-form `thread` scope ids are filed for in one of
+ * `namespaces`, each once, and how many of the `user` and `persona` ids in a learner's or a session's form do not read
+ * back (left out).
  *
  * @internal
  */
