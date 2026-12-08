@@ -2405,30 +2405,59 @@ export class Memory {
   }
 
   /**
-   * The `user`, `persona` and `thread` scope ids this Brain holds a trace (live or soft-deleted) or a registry row
-   * under, each once, and whether the Brain holds the encoded scope-id form (a learning layer re-filed it), which
-   * decides how the ids read back (`parseScopeSubject`). A deletion and a re-application of the tombstones find a
-   * learner's and a session's own scopes by them: a learner's turn files there under no conversation key.
+   * The `user` and `persona` scope ids this Brain holds a trace (live or soft-deleted) or a registry row under, each
+   * once, and whether the Brain holds the encoded scope-id form (a learning layer re-filed it), which decides how the
+   * ids read back (`parseScopeSubject`). A deletion and a re-application of the tombstones find a learner's and a
+   * session's own scopes by them: a learner's turn files there under no conversation key.
+   *
+   * A trace an older writer filed with an empty `scope_id` and its scope id in its metadata is filed under that id
+   * first, as {@link tracesStoredBefore} does. The form is read before and after the ids: a re-file another handle
+   * commits between the two moves the ids and writes the record together, so the ids are read again once the form
+   * the two reads give agrees.
    *
    * @internal
    */
-  async listLearnerScopeIds(): Promise<{ encoded: boolean; scopes: Array<{ scope: 'user' | 'persona' | 'thread'; scopeId: string }> }> {
+  async listLearnerScopeIds(): Promise<{ encoded: boolean; scopes: Array<{ scope: 'user' | 'persona'; scopeId: string }> }> {
     await this._initPromise;
     const brainId = this._brain.brainId;
-    const found = new Map<string, { scope: 'user' | 'persona' | 'thread'; scopeId: string }>();
-    for (const table of [this._brain.tables.memory_scopes, this._brain.tables.memory_traces]) {
-      const rows = await this._brain.all<{ scope: string; scope_id: string | null }>(
-        `SELECT DISTINCT scope, scope_id FROM ${table} WHERE brain_id = ? AND scope IN ('user', 'persona', 'thread')`,
-        [brainId],
-      );
-      for (const row of rows) {
-        if (typeof row.scope_id !== 'string' || row.scope_id === '') continue;
-        if (row.scope !== 'user' && row.scope !== 'persona' && row.scope !== 'thread') continue;
-        found.set(`${row.scope}\u0000${row.scope_id}`, { scope: row.scope, scopeId: row.scope_id });
+    await fillScopeIds(this._brain.adapter, brainId, this._brain.tables);
+    for (;;) {
+      const before = await readScopeIdFormRecord(this._brain, brainId, this._brain.tables);
+      const found = new Map<string, { scope: 'user' | 'persona'; scopeId: string }>();
+      for (const table of [this._brain.tables.memory_scopes, this._brain.tables.memory_traces]) {
+        const rows = await this._brain.all<{ scope: string; scope_id: string | null }>(
+          `SELECT DISTINCT scope, scope_id FROM ${table} WHERE brain_id = ? AND scope IN ('user', 'persona')`,
+          [brainId],
+        );
+        for (const row of rows) {
+          if (typeof row.scope_id !== 'string' || row.scope_id === '') continue;
+          if (row.scope !== 'user' && row.scope !== 'persona') continue;
+          found.set(`${row.scope}\u0000${row.scope_id}`, { scope: row.scope, scopeId: row.scope_id });
+        }
       }
+      // The form only ever moves from plain to encoded, so this reads the ids at most twice.
+      const encoded = await readScopeIdFormRecord(this._brain, brainId, this._brain.tables);
+      if (encoded === before) return { encoded, scopes: [...found.values()] };
     }
-    const encoded = await readScopeIdFormRecord(this._brain, brainId, this._brain.tables);
-    return { encoded, scopes: [...found.values()] };
+  }
+
+  /** Whether this Brain holds the encoded scope-id form. @internal */
+  async scopeIdFormEncoded(): Promise<boolean> {
+    await this._initPromise;
+    return readScopeIdFormRecord(this._brain, this._brain.brainId, this._brain.tables);
+  }
+
+  /**
+   * On PostgreSQL, takes this Brain's scope-id form lock (the advisory lock a re-file takes first) on the transaction
+   * the caller's statements run on: inside a holder of the store's write barrier, the holder's, so a re-file another
+   * process starts waits until that transaction has ended. Nothing on any other store.
+   *
+   * @internal
+   */
+  async lockScopeIdForm(): Promise<void> {
+    await this._initPromise;
+    if (this._brain.features.dialect.name !== 'postgres') return;
+    await takeScopeIdFormLock(this._brain, this._brain.brainId, this._brain.tables.brain_meta);
   }
 
   /**

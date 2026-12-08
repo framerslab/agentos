@@ -1338,22 +1338,23 @@ describe.each(RUNTIMES)('with %s', (_name, runtime) => {
       // The encoded scope-id form, as a learning layer's open leaves a Brain.
       await a.memory!.ensureEncodedScopeIds();
       const brain = brainOf(a);
-      const plant = (id: string, scope: string, scopeId: string, content: string) =>
-        brain.run(
+      const plantIn = (into: Brain, id: string, scope: string, scopeId: string, content: string, metadata = '{}') =>
+        into.run(
           `INSERT INTO memory_traces
            (brain_id, id, type, scope, content, embedding, strength, created_at,
             last_accessed, retrieval_count, tags, emotions, metadata, deleted, scope_id)
-         VALUES (?, ?, 'episodic', ?, ?, NULL, 1.0, ?, NULL, 0, '[]', '{}', '{}', 0, ?)`,
-          [brain.brainId, id, scope, content, Date.now(), scopeId],
+         VALUES (?, ?, 'episodic', ?, ?, NULL, 1.0, ?, NULL, 0, '[]', '{}', ?, 0, ?)`,
+          [into.brainId, id, scope, content, Date.now(), metadata, scopeId],
         );
-      // alice's learner scopes, and session s9's scopes and thread as a turn with no learner files them: no
-      // conversation key names either. What stays: bob's, session s8's, and an alice of a learning namespace this
-      // store's ledger does not read.
+      const plant = (id: string, scope: string, scopeId: string, content: string) => plantIn(brain, id, scope, scopeId, content);
+      // alice's learner scopes, and session s9's scopes as a turn with no learner files them: no conversation key names
+      // either. What stays: bob's, session s8's, an alice of a learning namespace this store's ledger does not read, and
+      // the agent's own persona memory.
       await plant('alice-user', 'user', 'alice', 'Sentinel-L1 alice keeps bees.');
       await plant('alice-persona', 'persona', 'alice::aria', 'Sentinel-L2 alice to aria.');
       await plant('s9-user', 'user', '/s9', 'Sentinel-L3 said on s9.');
       await plant('s9-persona', 'persona', '/s9::aria', 'Sentinel-L4 said to aria on s9.');
-      await plant('s9-thread', 'thread', '/s9', 'Sentinel-L5 thread of s9.');
+      await plant('agent-persona', 'persona', 'aria-1', 'Sentinel-K4 the agent of its own.');
       await plant('bob-user', 'user', 'bob', 'Sentinel-K1 bob keeps goats.');
       await plant('s8-user', 'user', '/s8', 'Sentinel-K2 said on s8.');
       await plant('other-alice', 'user', 'other/alice', 'Sentinel-K3 an alice of another namespace.');
@@ -1362,9 +1363,11 @@ describe.each(RUNTIMES)('with %s', (_name, runtime) => {
       fs.copyFileSync(storeFile(), backup);
       const left = () =>
         rows<{ id: string }>(storeFile(), "SELECT id FROM memory_traces WHERE scope IN ('user', 'persona', 'thread') ORDER BY id").map((row) => row.id);
-      const kept = ['bob-user', 'other-alice', 's8-user'];
+      const kept = ['agent-persona', 'bob-user', 'other-alice', 's8-user'];
 
       const { a: second } = await open();
+      // A row an older writer files while the store is open: its scope id is in its metadata alone.
+      await plantIn(brainOf(second), 'alice-older', 'user', '', 'Sentinel-L6 filed by an older writer.', JSON.stringify({ scopeId: 'alice' }));
       const report = await second.forgetUser!('alice', { linkedSessions: ['s9'] });
       expect(report.stores).toContainEqual(expect.objectContaining({ store: 'learner and session scopes', reached: true }));
       expect(report.stores).toContainEqual(expect.objectContaining({ store: 'learner and session scopes (linked session)', reached: true }));
@@ -1382,6 +1385,8 @@ describe.each(RUNTIMES)('with %s', (_name, runtime) => {
       expect(lines('memory.deletion_step_skipped')).toEqual([]);
       // A session form is never read as a user's id.
       expect(await third.memory!.forgotten!.isForgotten({ kind: 'user', id: 's9' })).toBe(false);
+      // Nothing is left to apply again: the alice of a namespace the ledger does not read names no subject of it.
+      expect(await third.applyTombstones!()).toEqual([]);
     });
 
     it('raises the mark on forgetUser and leaves it on a re-apply', async () => {
