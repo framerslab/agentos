@@ -3,7 +3,9 @@
  * is the provider, `startRecording` sends the carrier's documented start request, and the handle settles once a read
  * of the carrier's recording resource gives the file, after a stop or the call's verified end. No webhook settles a
  * recording: an end whose signature does not verify starts nothing, and a recording never saved rejects at the
- * deadline.
+ * deadline. A stop whose request never answers, or that the carrier refuses because the call ended unseen, still finds
+ * a saved file; a read that never answers is given up and read again; a call that ends while the start is sent is
+ * waited for from its end; and a recording that reaches Plivo's limit is read on a call that goes on.
  */
 
 import { createHmac } from 'node:crypto';
@@ -17,12 +19,12 @@ import type { WebhookContext } from '../types.js';
 
 const TWILIO_TOKEN = 'twilio-fixture-token';
 const TWILIO_CALL = `CA${'a'.repeat(32)}`;
-const TWILIO_RECORDINGS = [`RE${'b'.repeat(32)}`, `RE${'c'.repeat(32)}`, `RE${'d'.repeat(32)}`];
+const TWILIO_RECORDINGS = ['b', 'c', 'd', 'e', 'f'].map((digit) => `RE${digit.repeat(32)}`);
 const TWILIO_API = 'https://api.twilio.com/2010-04-01/Accounts/ACfixture';
 
 const PLIVO_TOKEN = 'plivo-fixture-token';
 const PLIVO_CALL = '3a2e4c90-dcee-4931-8a59-f123ab507e60';
-const PLIVO_RECORDINGS = ['48dfaf60-3b2a-11e3', '58dfaf60-3b2a-11e3', '68dfaf60-3b2a-11e3'];
+const PLIVO_RECORDINGS = ['4', '5', '6', '7', '8'].map((digit) => `${digit}8dfaf60-3b2a-11e3`);
 const PLIVO_API = 'https://api.plivo.com/v1/Account/MAfixture';
 const plivoFile = (recordingId: string) => `https://media.plivo.com/v1/Account/MAfixture/Recording/${recordingId}.wav`;
 
@@ -35,8 +37,10 @@ interface SentRequest {
 
 /**
  * A carrier's REST API as each provider's recording requests reach it. `startStatus` and `stopStatus` answer the start
- * and stop requests (`'hang'` never answers); `saved` lists the recordings whose file the carrier has, with their
- * length in seconds; `status` overrides what a Twilio read reports (`'absent'`).
+ * and stop requests (`'hang'` never answers), and a start waits for `startGate` when it is set; `saved` lists the
+ * recordings whose file the carrier has, with their length in seconds; `status` overrides what a Twilio read reports
+ * (`'absent'`), and `mediaUrl` the `media_url` of a completed one; the next `hangReads` reads never answer. `signals`
+ * holds each read's abort signal.
  */
 function carrierApi(carrier: 'twilio' | 'plivo') {
   const requests: SentRequest[] = [];
@@ -46,15 +50,25 @@ function carrierApi(carrier: 'twilio' | 'plivo') {
     noId: false,
     saved: new Map<string, number>(),
     status: undefined as string | undefined,
+    startGate: undefined as Promise<void> | undefined,
+    hangReads: 0,
+    mediaUrl: undefined as string | undefined,
   };
+  const signals: AbortSignal[] = [];
   let started = 0;
   const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
   const fetchImpl = vi.fn<typeof fetch>(async (input, init) => {
     const request = { method: init?.method ?? 'GET', url: String(input), body: typeof init?.body === 'string' ? init.body : '' };
     requests.push(request);
     const { method, url } = request;
+    if (method === 'GET' && init?.signal) signals.push(init.signal);
+    if (method === 'GET' && state.hangReads > 0) {
+      state.hangReads -= 1;
+      return new Promise<Response>(() => {});
+    }
     if (carrier === 'twilio') {
       if (method === 'POST' && url.endsWith('/Recordings.json')) {
+        if (state.startGate) await state.startGate;
         if (state.startStatus !== 200) return json({ code: 21220 }, state.startStatus);
         return json(state.noId ? { status: 'in-progress' } : { sid: TWILIO_RECORDINGS[started++], status: 'in-progress', duration: null }, 201);
       }
@@ -65,11 +79,15 @@ function carrierApi(carrier: 'twilio' | 'plivo') {
       const read = /\/Recordings\/(RE[0-9a-f]+)\.json$/.exec(url);
       if (method === 'GET' && read) {
         const seconds = state.saved.get(read[1]!);
-        return json({ sid: read[1], status: state.status ?? (seconds === undefined ? 'processing' : 'completed'), duration: seconds === undefined ? null : String(seconds) });
+        return json({
+          sid: read[1], status: state.status ?? (seconds === undefined ? 'processing' : 'completed'), duration: seconds === undefined ? null : String(seconds),
+          media_url: state.mediaUrl ?? `http://api.twilio.com/2010-04-01/Accounts/ACfixture/Recordings/${read[1]}`,
+        });
       }
       if (method === 'POST' && url.endsWith(`/Calls/${TWILIO_CALL}.json`)) return json({ status: 'completed' });
     } else {
       if (method === 'POST' && url.endsWith('/Record/')) {
+        if (state.startGate) await state.startGate;
         if (state.startStatus !== 200) return json({ error: 'refused' }, state.startStatus);
         const recordingId = PLIVO_RECORDINGS[started++]!;
         return json(state.noId ? { message: 'call recording started' } : { url: plivoFile(recordingId), message: 'call recording started', recording_id: recordingId, api_id: 'api-1' }, 202);
@@ -91,7 +109,7 @@ function carrierApi(carrier: 'twilio' | 'plivo') {
     }
     return json({ error: 'unexpected request' }, 500);
   });
-  return { requests, state, fetchImpl };
+  return { requests, state, fetchImpl, signals };
 }
 
 /** A Twilio status callback for the call, signed with HMAC-SHA1 over the URL and the sorted fields (by another token when `forged`). */
@@ -226,6 +244,22 @@ describe('Twilio call recording through a capability context', () => {
       manager.dispose();
     }
   });
+
+  it("settles a recording Twilio stored externally with its media_url and the type its extension names", async () => {
+    vi.useFakeTimers();
+    const { api, manager, control } = await liveCall('twilio');
+    try {
+      const handle = await control.startRecording!({ providerCallId: TWILIO_CALL });
+      const external = 'https://recordings.example.com/calls/external-recording.mp3?version=2';
+      api.state.mediaUrl = external;
+      api.state.saved.set(handle.recordingId, 30);
+      const stopping = handle.stop();
+      await vi.advanceTimersByTimeAsync(1_000);
+      await expect(stopping).resolves.toEqual({ recordingId: handle.recordingId, durationMs: 30_000, contentType: 'audio/mpeg', source: { uri: external } });
+    } finally {
+      manager.dispose();
+    }
+  });
 });
 
 describe('Plivo call recording through a capability context', () => {
@@ -277,6 +311,23 @@ describe('Plivo call recording through a capability context', () => {
       manager.dispose();
     }
   });
+
+  it("reads a recording that reached Plivo's 24-hour limit on a call that goes on, and frees the call", async () => {
+    vi.useFakeTimers();
+    const api = carrierApi('plivo');
+    const provider = CARRIERS.plivo.provider(api.fetchImpl);
+    const handle = await provider.startRecording({ providerCallId: PLIVO_CALL });
+    // Nothing is read while it records.
+    await vi.advanceTimersByTimeAsync(86_400_000 - 1);
+    expect(api.requests.filter(CARRIERS.plivo.isRead)).toEqual([]);
+    api.state.saved.set(handle.recordingId, 86_400);
+    await vi.advanceTimersByTimeAsync(1 + 1_000);
+    await expect(handle.completed).resolves.toMatchObject({ recordingId: handle.recordingId, durationMs: 86_400_000 });
+    // Plivo stopped it: a stop sends nothing, and the call records again.
+    await expect(handle.stop()).resolves.toMatchObject({ recordingId: handle.recordingId });
+    expect(api.requests.filter(CARRIERS.plivo.isStop)).toEqual([]);
+    await expect(provider.startRecording({ providerCallId: PLIVO_CALL })).resolves.toMatchObject({ recordingId: PLIVO_RECORDINGS[1] });
+  });
 });
 
 describe.each(['twilio', 'plivo'] as const)('%s call recording, whichever way it ends', (carrier) => {
@@ -321,7 +372,7 @@ describe.each(['twilio', 'plivo'] as const)('%s call recording, whichever way it
     }
   });
 
-  it('rejects a stopped recording never saved at the deadline, and frees the call at the deadline when the stop request never answers', async () => {
+  it('rejects a stopped recording never saved at the deadline, reads one whose stop request never answers, and frees the call', async () => {
     vi.useFakeTimers();
     const { api, manager, control } = await liveCall(carrier);
     try {
@@ -338,30 +389,38 @@ describe.each(['twilio', 'plivo'] as const)('%s call recording, whichever way it
       await vi.advanceTimersByTimeAsync(60_000);
       expect(api.requests.filter(isRead)).toHaveLength(reads);
 
+      // A stop request that never answers: the recording is read all the same, and settles once the carrier has its file.
       api.state.stopStatus = 'hang';
       const hung = await control.startRecording!({ providerCallId: callId });
       expect(hung.recordingId).toBe(recordings[1]);
-      const hanging = hung.stop().catch((error: Error) => error);
+      const hanging = hung.stop();
+      api.state.saved.set(hung.recordingId, 7);
+      await vi.advanceTimersByTimeAsync(1_000);
+      await expect(hanging).resolves.toMatchObject({ recordingId: hung.recordingId, durationMs: 7_000 });
+
+      // One whose file never comes rejects at the deadline, and the call records again.
+      const never = await control.startRecording!({ providerCallId: callId });
+      const waiting = never.stop().catch((error: Error) => error);
       await vi.advanceTimersByTimeAsync(300_000);
-      expect(await hanging).toMatchObject({ message: expect.stringMatching(/not saved in time/) });
-      // No read was made of a recording whose stop never answered, and the call records again.
-      expect(api.requests.filter(isRead)).toHaveLength(reads);
-      await expect(control.startRecording!({ providerCallId: callId })).resolves.toMatchObject({ recordingId: recordings[2] });
+      expect(await waiting).toMatchObject({ message: expect.stringMatching(/not saved in time/) });
+      await expect(control.startRecording!({ providerCallId: callId })).resolves.toMatchObject({ recordingId: recordings[3] });
     } finally {
       manager.dispose();
     }
   });
 
-  it('rejects a refused stop with its status and leaves no wait behind, so a later stop sends the request again', async () => {
+  it('rejects a refused stop with its status once a read finds the recording still running, leaving no wait behind, so a later stop sends the request again', async () => {
     vi.useFakeTimers();
     const { api, manager, control } = await liveCall(carrier);
     try {
       const handle = await control.startRecording!({ providerCallId: callId });
       api.state.stopStatus = 422;
       await expect(handle.stop()).rejects.toThrow(/422/);
+      // One read, at the refusal, found no file: the recording still runs, and nothing more is read.
+      expect(api.requests.filter(isRead)).toHaveLength(1);
       await vi.advanceTimersByTimeAsync(300_000);
       expect(await settled(handle.completed)).toBe(false);
-      expect(api.requests.filter(isRead)).toEqual([]);
+      expect(api.requests.filter(isRead)).toHaveLength(1);
 
       api.state.stopStatus = 200;
       const retried = handle.stop();
@@ -369,6 +428,80 @@ describe.each(['twilio', 'plivo'] as const)('%s call recording, whichever way it
       await vi.advanceTimersByTimeAsync(1_000);
       await expect(retried).resolves.toMatchObject({ recordingId: handle.recordingId, durationMs: 9_000 });
       expect(api.requests.filter(isStop)).toHaveLength(2);
+    } finally {
+      manager.dispose();
+    }
+  });
+
+  it('settles a refused stop from the file when the call ended unseen and the carrier has saved the recording', async () => {
+    vi.useFakeTimers();
+    const { api, manager, control } = await liveCall(carrier);
+    try {
+      const handle = await control.startRecording!({ providerCallId: callId });
+      // No end callback reached the provider: the carrier refuses the stop of a call that is gone, and has the file.
+      api.state.stopStatus = 404;
+      api.state.saved.set(handle.recordingId, 12);
+      await expect(handle.stop()).resolves.toEqual({ recordingId: handle.recordingId, durationMs: 12_000, contentType: 'audio/wav', source: { uri: file(handle.recordingId) } });
+      api.state.stopStatus = 200;
+      await expect(control.startRecording!({ providerCallId: callId })).resolves.toMatchObject({ recordingId: recordings[1] });
+    } finally {
+      manager.dispose();
+    }
+  });
+
+  it('aborts a read that never answers and reads again, so a stalled read costs one attempt', async () => {
+    vi.useFakeTimers();
+    const { api, manager, control } = await liveCall(carrier);
+    try {
+      const handle = await control.startRecording!({ providerCallId: callId });
+      api.state.hangReads = 1;
+      api.state.saved.set(handle.recordingId, 5);
+      const stopping = handle.stop();
+      // The first read, at 1 s, never answers: it is aborted at 11 s, and the next read, 2 s later, finds the file.
+      await vi.advanceTimersByTimeAsync(12_999);
+      expect(await settled(stopping)).toBe(false);
+      expect(api.signals[0]!.aborted).toBe(true);
+      await vi.advanceTimersByTimeAsync(1);
+      await expect(stopping).resolves.toMatchObject({ recordingId: handle.recordingId, durationMs: 5_000 });
+      expect(api.requests.filter(isRead)).toHaveLength(2);
+    } finally {
+      manager.dispose();
+    }
+  });
+
+  it("waits for the file from the call's end when the call ends while the start is sent, and gives up a start that never answers", async () => {
+    vi.useFakeTimers();
+    const { api, provider, manager, control } = await liveCall(carrier);
+    try {
+      let answer!: () => void;
+      api.state.startGate = new Promise<void>((resolve) => { answer = resolve; });
+      const starting = control.startRecording!({ providerCallId: callId });
+      await vi.advanceTimersByTimeAsync(0);
+      provider.parseWebhookEvent(end());
+      // The start answers 30 s after the call's end: its file is awaited for the 270 s left, and a stop sends nothing.
+      await vi.advanceTimersByTimeAsync(30_000);
+      answer();
+      const handle = await starting;
+      const stopping = handle.stop();
+      void stopping.catch(() => undefined);
+      await vi.advanceTimersByTimeAsync(269_000);
+      expect(await settled(handle.completed)).toBe(false);
+      await vi.advanceTimersByTimeAsync(1_000);
+      await expect(handle.completed).rejects.toThrow(/not saved in time/);
+      await expect(stopping).rejects.toThrow(/not saved in time/);
+      expect(api.requests.filter(isStop)).toEqual([]);
+
+      // A start that never answers is given up 300 s after the call's end, which frees the call.
+      api.state.startGate = new Promise<void>(() => {});
+      const unanswered = control.startRecording!({ providerCallId: callId }).catch((error: Error) => error);
+      await vi.advanceTimersByTimeAsync(0);
+      provider.parseWebhookEvent(end());
+      await vi.advanceTimersByTimeAsync(299_000);
+      expect(await settled(unanswered)).toBe(false);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(await unanswered).toMatchObject({ message: expect.stringMatching(/not saved in time/) });
+      api.state.startGate = undefined;
+      await expect(control.startRecording!({ providerCallId: callId })).resolves.toMatchObject({ recordingId: recordings[1] });
     } finally {
       manager.dispose();
     }

@@ -126,6 +126,27 @@ const TWILIO_ENDED_STATUSES = ['completed', 'failed', 'busy', 'no-answer', 'canc
 /** A recording's SID, as Twilio's Recording resource defines it. */
 const TWILIO_RECORDING_SID = /^RE[0-9a-fA-F]{32}$/;
 
+/**
+ * A Recording's `media_url` when it names a file in the account's external storage: an http(s) URL on another host than
+ * the API's. Twilio's own media URL is on the API's host.
+ */
+function externalMediaUrl(mediaUrl: unknown, apiBaseUrl: string): string | undefined {
+  if (typeof mediaUrl !== 'string' || !/^https?:\/\//i.test(mediaUrl)) return undefined;
+  try {
+    return new URL(mediaUrl).hostname.toLowerCase() === new URL(apiBaseUrl).hostname.toLowerCase() ? undefined : mediaUrl;
+  } catch {
+    return undefined;
+  }
+}
+
+/** The media type a stored recording's file extension names. */
+function mediaTypeOf(url: string): string {
+  const path = url.split(/[?#]/, 1)[0]!.toLowerCase();
+  if (path.endsWith('.mp3')) return 'audio/mpeg';
+  if (path.endsWith('.wav')) return 'audio/wav';
+  return 'application/octet-stream';
+}
+
 /** How many conversation calls' answer URLs a provider remembers for prompts that continue the call. */
 const MAX_REMEMBERED_ANSWER_URLS = 4096;
 
@@ -243,7 +264,7 @@ export class TwilioVoiceProvider implements IVoiceCallProvider, ICallControl {
   private readonly recordings = new PolledCallRecordings({
     start: (callSid, channels) => this.sendRecordingStart(callSid, channels),
     stop: (recording) => this.sendRecordingStop(recording),
-    read: (recording) => this.readRecording(recording),
+    read: (recording, signal) => this.readRecording(recording, signal),
   }, 'Twilio');
 
   /**
@@ -575,7 +596,9 @@ export class TwilioVoiceProvider implements IVoiceCallProvider, ICallControl {
    * [Recording](https://www.twilio.com/docs/voice/api/recording#retrieve-a-recording) with its own credentials
    * until Twilio reports it `completed`: the handle settles with the WAV's media URL (`.../Recordings/{Sid}.wav`, which
    * Twilio serves only with HTTP Basic authentication by the account or one of its API keys), `contentType:
-   * 'audio/wav'` and Twilio's `duration`. A recording Twilio reports `absent` or `deleted` rejects, and so does one not
+   * 'audio/wav'` and Twilio's `duration`. A recording Twilio stored externally settles with its `media_url`, the file's
+   * location there, and the type its extension names (`audio/mpeg` for `.mp3`, `audio/wav` for `.wav`,
+   * `application/octet-stream` otherwise). A recording Twilio reports `absent` or `deleted` rejects, and so does one not
    * saved within five minutes of its stop request being sent or of its call's end.
    *
    * @param input - The call, and `'mono'` (the default) or `'dual'`.
@@ -628,16 +651,20 @@ export class TwilioVoiceProvider implements IVoiceCallProvider, ICallControl {
 
   /**
    * Reads the Recording once: `completed` is saved, `absent` and `deleted` are failed, any other status (Twilio shows
-   * `processing` until the file is ready) or a refused read is pending.
+   * `processing` until the file is ready) or a refused read is pending. A `media_url` on another host than the API's is
+   * the file's location in the account's external storage, where Twilio's own media URL answers Not Found.
    */
-  private async readRecording(recording: PolledRecordingRef): Promise<PolledRecordingReading> {
+  private async readRecording(recording: PolledRecordingRef, signal: AbortSignal): Promise<PolledRecordingReading> {
     const resource = `${this.baseUrl}/Accounts/${this.config.accountSid}/Recordings/${encodeURIComponent(recording.recordingId)}`;
-    const response = await this.fetch(`${resource}.json`, { method: 'GET', headers: { Authorization: this.authHeader } });
+    const response = await this.fetch(`${resource}.json`, { method: 'GET', headers: { Authorization: this.authHeader }, signal });
     if (!response.ok) return { state: 'pending' };
-    const data = await response.json() as { status?: unknown; duration?: unknown };
+    const data = await response.json() as { status?: unknown; duration?: unknown; media_url?: unknown };
     if (data.status === 'completed') {
       const seconds = typeof data.duration === 'string' || typeof data.duration === 'number' ? Number(data.duration) : NaN;
-      return { state: 'saved', durationMs: Number.isFinite(seconds) && seconds >= 0 ? Math.round(seconds * 1000) : 0, contentType: 'audio/wav', uri: `${resource}.wav` };
+      const durationMs = Number.isFinite(seconds) && seconds >= 0 ? Math.round(seconds * 1000) : 0;
+      const external = externalMediaUrl(data.media_url, this.baseUrl);
+      if (external) return { state: 'saved', durationMs, contentType: mediaTypeOf(external), uri: external };
+      return { state: 'saved', durationMs, contentType: 'audio/wav', uri: `${resource}.wav` };
     }
     if (data.status === 'absent' || data.status === 'deleted') return { state: 'failed', reason: data.status };
     return { state: 'pending' };

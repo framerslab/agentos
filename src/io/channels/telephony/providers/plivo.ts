@@ -100,7 +100,7 @@ import { isGatherCallback, normalizeGatherInput } from '../gatherResult.js';
 import { plivoRejectXml, plivoStreamXml } from '../twiml.js';
 import type { CallControlCapability, CallRecordingArtifact, CallRecordingHandle, ICallControl } from '../ICallControl.js';
 import { callKeys } from '../callControlInput.js';
-import { PolledCallRecordings, type PolledRecordingReading, type PolledRecordingRef } from '../polledRecordings.js';
+import { PolledCallRecordings, type PolledRecordingReading, type PolledRecordingRef, type PolledRecordingStart } from '../polledRecordings.js';
 
 // ============================================================================
 // Config
@@ -815,7 +815,7 @@ export class PlivoVoiceProvider implements IVoiceCallProvider, ICallControl {
   private readonly recordings = new PolledCallRecordings({
     start: (callUuid, channels) => this.sendRecordingStart(callUuid, channels),
     stop: (recording) => this.sendRecordingStop(recording),
-    read: (recording) => this.readRecording(recording),
+    read: (recording, signal) => this.readRecording(recording, signal),
   }, 'Plivo');
 
   /**
@@ -1069,11 +1069,12 @@ export class PlivoVoiceProvider implements IVoiceCallProvider, ICallControl {
    * recording callback are asked for. A call records once at a time through this provider; a call the carrier profile
    * still knows only by its request (`request:<request_uuid>`) has no leg to record, and is refused before any request.
    *
-   * Once the recording is stopped, or its call has ended (a verified callback that ends it, or {@link hangupCall}), the
-   * provider reads the [Recording](https://www.plivo.com/docs/voice/api/recordings#retrieve-a-recording) with its own credentials until
+   * Once the recording is stopped, its call has ended (a verified callback that ends it, or {@link hangupCall}), or it has
+   * run 24 hours, the provider reads the [Recording](https://www.plivo.com/docs/voice/api/recordings#retrieve-a-recording) with its own credentials until
    * Plivo gives it with its `recording_url`: the handle settles with that URL, `recording_duration_ms` and the type of
-   * its `recording_format`. A recording not given within five minutes of its stop request being sent or of its call's
-   * end rejects.
+   * its `recording_format`. A recording not given within five minutes of its stop request being sent, of its call's end
+   * or of its 24 hours rejects. In the legacy profile an outbound call is known by its `request_uuid`, which names no
+   * call leg: Plivo refuses the start, which rejects with its status.
    *
    * @param input - The call, and `'mono'` (the default) or `'dual'`.
    * @returns The recording's handle, named by Plivo's `recording_id`: `stop()` stops that recording once (by the file
@@ -1099,8 +1100,8 @@ export class PlivoVoiceProvider implements IVoiceCallProvider, ICallControl {
     return this.recordings.stop(input);
   }
 
-  /** Sends the call's Record request, and gives Plivo's `recording_id` and file URL from its answer. */
-  private async sendRecordingStart(callUuid: string, channels: 'mono' | 'dual'): Promise<{ recordingId: string; reference?: string }> {
+  /** Sends the call's Record request, and gives Plivo's `recording_id` and file URL from its answer, and the recording's limit. */
+  private async sendRecordingStart(callUuid: string, channels: 'mono' | 'dual'): Promise<PolledRecordingStart> {
     const response = await this.fetch(`${this.baseUrl}/Account/${this.config.authId}/Call/${encodeURIComponent(callUuid)}/Record/`, {
       method: 'POST',
       headers: { Authorization: this.authHeader, 'Content-Type': 'application/json' },
@@ -1109,7 +1110,12 @@ export class PlivoVoiceProvider implements IVoiceCallProvider, ICallControl {
     if (!response.ok) throw new Error(`Plivo recording start failed: ${response.status}`);
     const data = await response.json().catch(() => undefined) as { recording_id?: unknown; url?: unknown } | undefined;
     if (typeof data?.recording_id !== 'string' || !PLIVO_RECORDING_ID.test(data.recording_id)) throw new Error('Plivo started a recording with no recording id');
-    return { recordingId: data.recording_id, ...(typeof data.url === 'string' && HTTP_URL.test(data.url) ? { reference: data.url } : {}) };
+    return {
+      recordingId: data.recording_id,
+      ...(typeof data.url === 'string' && HTTP_URL.test(data.url) ? { reference: data.url } : {}),
+      // Plivo stops the recording at its time limit, whether or not the call goes on.
+      maxDurationMs: PLIVO_RECORDING_TIME_LIMIT_SECONDS * 1000,
+    };
   }
 
   /** Stops the recording on the call: by the file URL Plivo gave it, which stops that recording alone. */
@@ -1126,10 +1132,11 @@ export class PlivoVoiceProvider implements IVoiceCallProvider, ICallControl {
    * Reads the Recording once: saved when Plivo gives it with an http(s) `recording_url`, pending otherwise (a refused
    * read included: Plivo lists a recording once its file is stored).
    */
-  private async readRecording(recording: PolledRecordingRef): Promise<PolledRecordingReading> {
+  private async readRecording(recording: PolledRecordingRef, signal: AbortSignal): Promise<PolledRecordingReading> {
     const response = await this.fetch(`${this.baseUrl}/Account/${this.config.authId}/Recording/${encodeURIComponent(recording.recordingId)}/`, {
       method: 'GET',
       headers: { Authorization: this.authHeader },
+      signal,
     });
     if (!response.ok) return { state: 'pending' };
     const data = await response.json() as { recording_url?: unknown; recording_duration_ms?: unknown; recording_format?: unknown };
