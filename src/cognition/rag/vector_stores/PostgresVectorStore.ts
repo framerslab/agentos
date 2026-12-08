@@ -110,8 +110,10 @@ export interface PostgresVectorStoreConfig extends VectorStoreProviderConfig {
   /**
    * pgvector's iterative index scan (0.8.0 and later) for `query()` and `hybridSearch()`: the HNSW scan goes on
    * until a filtered search has its rows. Without it pgvector filters after the scan and can return fewer than top-K.
+   * `'off'` turns it off for the search. Unset, the server's `hnsw.iterative_scan` applies: off before pgvector 1.0,
+   * on from 1.0.
    */
-  iterativeScan?: 'strict_order' | 'relaxed_order';
+  iterativeScan?: 'strict_order' | 'relaxed_order' | 'off';
   /** `hnsw.ef_search` for a search (1 to 1000). */
   efSearch?: number;
   /** `hnsw.max_scan_tuples` for an iterative scan. */
@@ -1780,7 +1782,7 @@ export class PostgresVectorStore implements IVectorStore {
   /** The pgvector settings a search runs under, or none. */
   private _searchSettings(): string[] {
     const settings: string[] = [];
-    if (this.config.iterativeScan === 'strict_order' || this.config.iterativeScan === 'relaxed_order') {
+    if (this.config.iterativeScan === 'strict_order' || this.config.iterativeScan === 'relaxed_order' || this.config.iterativeScan === 'off') {
       settings.push(`SET LOCAL hnsw.iterative_scan = '${this.config.iterativeScan}'`);
     }
     if (this.config.efSearch !== undefined) {
