@@ -1452,6 +1452,26 @@ const orchestrator = new VoicePipelineOrchestrator({
 
 They go in the first message of each sentence segment's context on the ElevenLabs WebSocket. `ttsExpressiveness`, when set, takes precedence over these keys. Settings computed from a character's state apply from the next pipeline session, since the TTS session opens once per pipeline session.
 
+### Audio taps
+
+`onInboundAudio(listener)` and `onOutboundAudio(listener)` hand a session's audio to its listeners, for a phone capability that keeps the call's audio, such as voicemail or a recording made on the host. A call's media path (`CallManager.attachCallMedia`) passes them on to its capabilities ([Call control and phone capability packs](TELEPHONY_PROVIDERS.md#call-control-and-phone-capability-packs)). Both directions are on one timeline per session ([`audioTimeline.ts`](https://github.com/framerslab/agentos/blob/master/src/io/voice-pipeline/audioTimeline.ts)), and `timelineId` names it on every frame and event:
+
+- **Positions.** A position (`startSample`) counts 48000 Hz samples from the session's start, whatever the audio's own rate, so audio at 8, 16 and 24 kHz lines up.
+- **Caller's audio.** Each listener gets each `'audio'` frame of the transport from the next one on, as a `CallAudioFrame`: mono PCM16 at the frame's rate (the channels of a stereo frame averaged), with a `sequence` counting the frames of the direction. The pipeline does not have to be listening (`setAudioEnabled(false)`).
+  - The first frame the timeline reads is placed at the moment it arrives. Each later frame is placed by its timestamp's distance from the first, so a transport's clock counts the same whether it reads wall-clock milliseconds or a media clock from 0, and time with no frame stays a gap.
+  - A frame stamped inside the one before it starts at that one's end.
+  - A frame with no samples, a rate that is not a positive number, or a timestamp that is not finite is skipped.
+- **Agent's audio.** Reported under a call profile only (`reportsOutboundAudio` says whether), as each reply's playback queue handles its chunks. Each event carries the chunk's `generation` and its `playbackSequence` in that generation:
+  - `queued`, as a chunk is handed to the transport: its samples, at a provisional position, no earlier than the end of what played before it.
+  - `played`, once the transport acknowledges that it played (`waitForPlayback`): the interval of its `playedSamples` that ends at the acknowledgement, starting no earlier than the end of the interval before it.
+  - `cleared`, for a queued chunk that will not be reported played: a barge-in, an interrupt or a close discards it, or its send, its acknowledgement or its receipt fails.
+
+  A chunk is `played` or `cleared`, never both. A receipt that comes after a cut plays nothing, so a cut reply keeps only its acknowledged prefix. Without a call profile, a reply's audio goes to the transport with no acknowledgement per chunk, so no chunk can be reported as heard, and `onOutboundAudio()` throws.
+- **Listeners.** A listener that throws costs the others nothing. Every listener stops when the session closes; each call returns a function that stops it sooner. Both methods throw before `startSession()` and after the close.
+- **Content.** The audio is content: nothing logs it.
+
+`PlaybackQueue` takes the observer that reports these as its fourth argument (`PlaybackObserver`: `queued`, `played`, `cleared`).
+
 ---
 
 ## Scoped call profile

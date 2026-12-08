@@ -6,10 +6,14 @@
  * acknowledged in the order they are sent; a segment whose last frame carries
  * no boundary (its terminal response never came) is never proven, and the
  * prefix stops before it whatever is acknowledged after.
+ *
+ * Its observer hears each chunk queued before it is sent, then played once its
+ * receipt is valid or cleared when a cancel discards it or its playback fails:
+ * never both, each once, and an observer that throws costs the queue nothing.
  */
 import { EventEmitter } from 'node:events';
 import { describe, expect, it, vi } from 'vitest';
-import { PlaybackQueue } from '../PlaybackQueue.js';
+import { PlaybackQueue, type PlaybackObserver } from '../PlaybackQueue.js';
 import type { EncodedAudioChunk, IPlaybackTransport, PlaybackReceipt, TtsTextBoundary, VoiceGeneration } from '../types.js';
 
 const generation: VoiceGeneration = { workerGeneration: 1, inferenceGeneration: 1, transportEpoch: 1 };
@@ -138,5 +142,83 @@ describe('PlaybackQueue played text', () => {
     expect(q.playedText).toBe('Your table for two is booked.');
     // Occupancy and the acknowledged duration only: the reply's words, which can repeat what a caller said, are not in it.
     expect(q.stats()).toEqual({ bytes: 0, durationMs: 0, playedMs: 20 });
+  });
+});
+
+/** An observer that writes down what it hears, in order: the sequence, and the samples of a queued chunk. */
+function observed() {
+  const heard: string[] = [];
+  const observer: PlaybackObserver = {
+    queued: (view, g, sequence) => {
+      heard.push(`queued ${sequence} ${view.samples}@${view.sampleRate} inference ${g.inferenceGeneration}`);
+    },
+    played: (receipt) => {
+      heard.push(`played ${receipt.sequence} ${receipt.playedSamples}@${receipt.sampleRate}`);
+    },
+    cleared: (_g, sequence) => {
+      heard.push(`cleared ${sequence}`);
+    },
+  };
+  return { heard, observer };
+}
+
+describe('PlaybackQueue observer', () => {
+  it('hears a chunk queued before it is sent, and played once its receipt is valid', async () => {
+    const f = transport();
+    const o = observed();
+    const q = new PlaybackQueue(f.t, generation, limits, o.observer);
+    const sent = q.enqueue(chunk());
+    expect(o.heard).toEqual(['queued 1 320@16000 inference 1']);
+    await vi.waitFor(() => expect(f.t.waitForPlayback).toHaveBeenCalledOnce());
+    expect(o.heard).toHaveLength(1);
+    f.ack(1);
+    await sent;
+    const next = q.enqueue(chunk());
+    await vi.waitFor(() => expect(f.t.waitForPlayback).toHaveBeenCalledTimes(2));
+    f.ack(2);
+    await next;
+    expect(o.heard).toEqual(['queued 1 320@16000 inference 1', 'played 1 320@16000', 'queued 2 320@16000 inference 1', 'played 2 320@16000']);
+  });
+
+  it('hears a chunk a cancel discards as cleared, at the cancel and once, and a receipt after it plays nothing', async () => {
+    const f = transport(true);
+    const o = observed();
+    const q = new PlaybackQueue(f.t, generation, limits, o.observer);
+    const sent = q.enqueue(chunk()).catch((error: unknown) => error);
+    await vi.waitFor(() => expect(f.t.waitForPlayback).toHaveBeenCalledOnce());
+    const cancelling = q.cancel();
+    expect(o.heard).toEqual(['queued 1 320@16000 inference 1', 'cleared 1']);
+    // The receipt comes after the cancel: the chunk stays cleared.
+    f.ack(1);
+    await cancelling;
+    expect(await sent).toMatchObject({ message: 'playback cancelled' });
+    expect(o.heard).toEqual(['queued 1 320@16000 inference 1', 'cleared 1']);
+  });
+
+  it('hears a chunk whose send fails as cleared', async () => {
+    const f = transport();
+    vi.mocked(f.t.sendAudio).mockRejectedValueOnce(new Error('socket closed'));
+    const o = observed();
+    const q = new PlaybackQueue(f.t, generation, limits, o.observer);
+    await expect(q.enqueue(chunk())).rejects.toThrow('playback failed');
+    expect(q.transportFailed).toBe(true);
+    expect(o.heard).toEqual(['queued 1 320@16000 inference 1', 'cleared 1']);
+  });
+
+  it('plays on when the observer throws', async () => {
+    const f = transport();
+    const calls: string[] = [];
+    const q = new PlaybackQueue(f.t, generation, limits, {
+      queued: () => { calls.push('queued'); throw new Error('observer failed'); },
+      played: () => { calls.push('played'); throw new Error('observer failed'); },
+      cleared: () => { calls.push('cleared'); throw new Error('observer failed'); },
+    });
+    const sent = q.enqueue(chunk(boundary('seg-1', 0, 'Hello.')));
+    await vi.waitFor(() => expect(f.t.waitForPlayback).toHaveBeenCalledOnce());
+    f.ack(1);
+    await expect(sent).resolves.toBeUndefined();
+    expect(calls).toEqual(['queued', 'played']);
+    expect(q.playedText).toBe('Hello.');
+    expect(q.stats().playedMs).toBe(20);
   });
 });

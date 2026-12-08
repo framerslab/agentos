@@ -1761,7 +1761,18 @@ export class CallManager {
       const path = media();
       const subscribe = path?.[name] as ((listener: L) => () => void) | undefined;
       if (!subscribe) throw new CallCapabilityUnavailableError(name === 'onInboundAudio' ? 'inbound-audio' : 'outbound-audio', 'unsupported-transport');
-      return subscribe.call(path, listener);
+      const remove = subscribe.call(path, listener);
+      // As a key listener does, a tap stops at the call's end, whether or not the capability removes it.
+      let removed = false;
+      const stop = (): void => {
+        if (removed) return;
+        removed = true;
+        signal.removeEventListener('abort', stop);
+        remove();
+      };
+      signal.addEventListener('abort', stop, { once: true });
+      if (signal.aborted) stop();
+      return stop;
     };
     return {
       callId,
