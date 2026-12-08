@@ -48,7 +48,10 @@ jobs:
     # (gated on AGENTOS_TEST_POSTGRES_URL — tests skip when env var is absent).
     services:
       postgres:
-        image: pgvector/pgvector:pg16
+        # One image by digest, in every workflow that runs PostgreSQL: the pgvector build under the pg16 tag decides how a
+        # filtered HNSW search fills its top-K without an iterative scan, which PostgresVectorStore.postgres.test.ts
+        # asserts. Move the pin to a newer build together with that case.
+        image: pgvector/pgvector:pg16@sha256:484e838076e04939d27d3e176e91c86eea96236126023be8d3059761122e579f
         env:
           POSTGRES_PASSWORD: ci_test_password
         ports: ['5432:5432']
@@ -528,7 +531,7 @@ jobs:
     # one runs against the same service Test & Lint starts.
     services:
       postgres:
-        image: pgvector/pgvector:pg16
+        image: pgvector/pgvector:pg16@sha256:484e838076e04939d27d3e176e91c86eea96236126023be8d3059761122e579f
         env:
           POSTGRES_PASSWORD: ci_test_password
         ports: ['5432:5432']
