@@ -49,13 +49,17 @@ function telnyxEvent(eventType: string, id: string, payload: Record<string, unkn
  * Telnyx's `call.recording.saved`, as its reference shows it, for a 42.5 s recording that began `startedMsAgo` before now
  * (just now by default).
  */
-const saved = (id = 'evt-saved', forged = false, url = RECORDING_URL, startedMsAgo = 0) => telnyxEvent('call.recording.saved', id, {
-  recording_started_at: new Date(Date.now() - startedMsAgo).toISOString(),
-  recording_ended_at: new Date(Date.now() - startedMsAgo + 42_500).toISOString(),
-  channels: 'dual',
-  recording_urls: { mp3: null, wav: url },
-  public_recording_urls: { mp3: null, wav: null },
-}, forged);
+const saved = (id = 'evt-saved', forged = false, url = RECORDING_URL, startedMsAgo = 0) => {
+  // One reading of the clock, so the recording is 42.5 s long to the millisecond.
+  const started = Date.now() - startedMsAgo;
+  return telnyxEvent('call.recording.saved', id, {
+    recording_started_at: new Date(started).toISOString(),
+    recording_ended_at: new Date(started + 42_500).toISOString(),
+    channels: 'dual',
+    recording_urls: { mp3: null, wav: url },
+    public_recording_urls: { mp3: null, wav: null },
+  }, forged);
+};
 
 /** A live inbound call of a carrier-profile Telnyx provider, and the control a capability is given for it. */
 async function liveCall(fetchImpl?: typeof fetch) {
