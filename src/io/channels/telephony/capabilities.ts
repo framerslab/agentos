@@ -55,7 +55,10 @@ export interface CallMediaPath {
   handle: unknown;
   /** The SIP participant's identity in a LiveKit room. */
   participantIdentity?: string;
-  /** Speaks text on the call and settles once it has played; the provider's `playTts` when absent. */
+  /**
+   * Speaks text on the call and settles once it has played. Without it, a capability's `say` is refused on this path
+   * (`capability_unavailable`): the provider's `playTts` would go around the path.
+   */
   say?(text: string): Promise<void>;
   /** Plays audio, a URL or PCM16 chunks, on the call and settles once it has played or the signal aborts. */
   playAudio?(source: string | AsyncIterable<Int16Array>, options?: { loop?: boolean; signal?: AbortSignal }): Promise<void>;
@@ -87,8 +90,9 @@ export interface CallCapabilityContext {
   /** The agent's audio; refused with `capability_unavailable` when the media path does not report it. */
   onOutboundAudio?(listener: (event: CallOutputAudioEvent) => void): () => void;
   /**
-   * Speaks text on the call, through the media path or the provider's `playTts`, and records it as the call's speech.
-   * Like every step here but `onDtmf` and `record`, it throws once the call is no longer live.
+   * Speaks text on the call, through the media path's `say`, or through the provider's `playTts` on a call with no media
+   * path, and records it as the call's speech. A media path without `say` refuses it with `capability_unavailable`. Like
+   * every step here but `onDtmf` and `record`, it throws once the call is no longer live.
    */
   say(text: string): Promise<void>;
   /** Plays audio on the call; refused with `capability_unavailable` on a path that cannot. */

@@ -394,7 +394,7 @@ describe('twilioDialTwiml', () => {
     },
   );
 
-  it.each(['555-0199', '', 'sip:agent@pbx.example.com\n<Hangup/>', 'sip:agent pbx', 'tel:+15550100199', 'sip:alice@', 'sip:', 'sip:@pbx.example.com', 'sip:desk@pbx.example.com,5550100', 'sip:alice@pbx..example.com', 'sip:alice@.', 'sip:alice@pbx.example.com..'])(
+  it.each(['555-0199', '', 'sip:agent@pbx.example.com\n<Hangup/>', 'sip:agent pbx', 'tel:+15550100199', 'sip:alice@', 'sip:', 'sip:@pbx.example.com', 'sip:desk@pbx.example.com,5550100', 'sip:alice@pbx..example.com', 'sip:alice@.', 'sip:alice@pbx.example.com..', 'sip:desk@[:::]', 'sip:desk@[1::2::3]', 'sip:desk@[2001:db8::g]'])(
     'refuses the target %j without naming it',
     (to) => {
       const error = thrown(() => twilioDialTwiml({ to }));

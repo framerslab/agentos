@@ -12,6 +12,8 @@
  * | Answer call    | POST   | `/v2/calls/{id}/actions/answer`          | JSON        |
  * | Reject call    | POST   | `/v2/calls/{id}/actions/reject`          | JSON        |
  * | Play TTS       | POST   | `/v2/calls/{id}/actions/speak`           | JSON        |
+ * | Transfer call  | POST   | `/v2/calls/{id}/actions/transfer`        | JSON        |
+ * | Send keys      | POST   | `/v2/calls/{id}/actions/send_dtmf`       | JSON        |
  *
  * All requests use Bearer token authentication: `Authorization: Bearer {apiKey}`.
  * Request bodies are JSON (unlike Twilio's form-encoded convention).
@@ -104,6 +106,8 @@ import { stableCarrierEvents, callbackOccurrence } from '../CarrierEventIdentity
 import { normalizeGatherInput } from '../gatherResult.js';
 import { isDtmfDigit } from '../../../voice-pipeline/dtmf.js';
 import type { ILogger } from '../../../../core/logging/ILogger.js';
+import type { CallControlCapability, ICallControl } from '../ICallControl.js';
+import { callDestination, callerIdNumber, callKeys, ringingSeconds } from '../callControlInput.js';
 
 // ============================================================================
 // Config
@@ -236,6 +240,13 @@ const NO_PUBLIC_KEY_ERROR = 'No publicKey configured to verify Telnyx webhooks';
  */
 const NOTIFY_SPEAK_CLIENT_STATE = Buffer.from('agentos:notify').toString('base64');
 
+/**
+ * The `target_leg_client_state` a transfer sets on the leg it dials. Telnyx sends it on every webhook of that leg, so the
+ * provider knows the leg is the transfer's destination, not a call the manager holds, and reports nothing of it: a
+ * durable manager would otherwise refuse each of the leg's webhooks as an unknown call, and Telnyx would retry them.
+ */
+const TRANSFER_LEG_CLIENT_STATE = Buffer.from('agentos:transfer-leg').toString('base64');
+
 /** The warning a provider logs once when it is constructed to accept webhooks unverified. */
 const UNVERIFIED_WEBHOOKS_WARNING =
   'Telnyx webhooks are accepted without verification: allowUnverifiedWebhooks is set and no publicKey is configured. Use it in local development only.';
@@ -322,9 +333,17 @@ function telnyxPathSegment(id: string): string {
  * });
  * ```
  */
-export class TelnyxVoiceProvider implements IVoiceCallProvider {
+export class TelnyxVoiceProvider implements IVoiceCallProvider, ICallControl {
   /** Provider identifier, always `'telnyx'`. */
   readonly name = 'telnyx' as const;
+
+  /**
+   * The call control this provider sends to Telnyx: `transfer` and `dtmf` in either profile, and `answer` and
+   * `reject` in the carrier profile, where {@link answerCall} and {@link rejectCall} send their commands.
+   */
+  get capabilities(): ReadonlySet<CallControlCapability> {
+    return new Set<CallControlCapability>(this.config.protocol === 'carrier' ? ['answer', 'reject', 'transfer', 'dtmf'] : ['transfer', 'dtmf']);
+  }
 
   /** Declares whether callback ids satisfy the durable manager contract. */
   get webhookIdentity(): 'legacy' | 'stable-v1' { return this.config.protocol === 'carrier' ? 'stable-v1' : 'legacy'; }
@@ -470,6 +489,8 @@ export class TelnyxVoiceProvider implements IVoiceCallProvider {
     if (!parsed) return { events: [] };
 
     const { event_type, payload } = parsed.data;
+    // A transfer's destination leg ({@link transferCall} tags it) is no call the manager holds: its webhooks report nothing.
+    if (payload.client_state === TRANSFER_LEG_CLIENT_STATE) return { events: [] };
     const providerCallId = payload.call_control_id ?? '';
     const timestamp = Date.now();
     const events: NormalizedCallEvent[] = [];
@@ -618,14 +639,15 @@ export class TelnyxVoiceProvider implements IVoiceCallProvider {
    * policy refuses.
    *
    * In the carrier profile it POSTs to `/v2/calls/{id}/actions/reject` with
-   * `cause: CALL_REJECTED` (the caller receives SIP 603 Decline) and a
-   * `command_id`, so Telnyx ignores the command if it is sent again for that
-   * call. The legacy profile sends nothing: its host refuses the call.
+   * `cause: CALL_REJECTED` (the caller receives SIP 603 Decline), or
+   * `USER_BUSY` (486 Busy Here) for `reason: 'busy'`, and a `command_id`, so
+   * Telnyx ignores the command if it is sent again for that call. The legacy
+   * profile sends nothing: its host refuses the call.
    *
-   * @param input - The inbound call.
+   * @param input - The inbound call, and why it is refused.
    * @throws When Telnyx answers the command with a status outside 2xx.
    */
-  async rejectCall(input: RejectCallInput): Promise<void> {
+  async rejectCall(input: RejectCallInput & { reason?: 'busy' | 'rejected' }): Promise<void> {
     if (this.config.protocol !== 'carrier') return;
     const response = await this.fetch(`${this.baseUrl}/calls/${telnyxPathSegment(input.providerCallId)}/actions/reject`, {
       method: 'POST',
@@ -633,9 +655,78 @@ export class TelnyxVoiceProvider implements IVoiceCallProvider {
         Authorization: this.authHeader,
         'Content-Type': 'application/json',
       },
-      body: JSON.stringify({ cause: 'CALL_REJECTED', command_id: 'agentos:reject' }),
+      body: JSON.stringify({ cause: input.reason === 'busy' ? 'USER_BUSY' : 'CALL_REJECTED', command_id: 'agentos:reject' }),
     });
     if (!response.ok) throw new Error(`Telnyx reject failed: ${response.status}`);
+  }
+
+  /**
+   * Hands a live call to another number or SIP address with Telnyx's
+   * [`transfer`](https://developers.telnyx.com/api-reference/call-commands/transfer-call)
+   * command (a cold transfer), in either profile: `to`, `from` set to
+   * `callerId` when given (Telnyx shows the call's own number otherwise), and
+   * `timeout_secs` from `ringingTimeoutMs` (rounded up to whole seconds, 5 to
+   * 600; Telnyx waits 30 when unset). Telnyx has no dial-tone option: the
+   * caller hears the destination's early media, so `playDialtone` sends
+   * nothing.
+   *
+   * The command's acceptance is not the transfer's success: when the
+   * destination does not answer, Telnyx reports the other leg's
+   * `call.hangup` and the call stays up with the agent. The new leg is
+   * tagged with a `target_leg_client_state`, which Telnyx sends on each of
+   * its webhooks, and the provider reports nothing of that leg, so a durable
+   * manager acknowledges its webhooks instead of refusing them as an unknown
+   * call.
+   *
+   * @param input - The call, the destination (an E.164 number or a `sip:` URI) and the ringing options.
+   * @throws {TypeError} Before any request, for a mode other than `'cold'`, a destination or caller id that is not
+   *   usable; the message never holds the number.
+   * @throws {RangeError} Before any request, when `ringingTimeoutMs` gives fewer than 5 or more than 600 seconds.
+   * @throws When Telnyx answers the command with a status outside 2xx.
+   */
+  async transferCall(input: { providerCallId: string; to: string; mode: 'cold'; ringingTimeoutMs?: number; playDialtone?: boolean; callerId?: string }): Promise<void> {
+    if (input.mode !== 'cold') throw new TypeError('only a cold transfer is supported');
+    const to = callDestination(input.to).value;
+    const from = input.callerId === undefined ? undefined : callerIdNumber(input.callerId);
+    const timeoutSecs = ringingSeconds(input.ringingTimeoutMs, 5, 600);
+    const response = await this.fetch(`${this.baseUrl}/calls/${telnyxPathSegment(input.providerCallId)}/actions/transfer`, {
+      method: 'POST',
+      headers: {
+        Authorization: this.authHeader,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        to,
+        ...(from ? { from } : {}),
+        ...(timeoutSecs === undefined ? {} : { timeout_secs: timeoutSecs }),
+        target_leg_client_state: TRANSFER_LEG_CLIENT_STATE,
+      }),
+    });
+    if (!response.ok) throw new Error(`Telnyx transfer failed: ${response.status}`);
+  }
+
+  /**
+   * Sends keys to the far end of a live call with Telnyx's
+   * [`send_dtmf`](https://developers.telnyx.com/api-reference/call-commands/send-dtmf)
+   * command, in either profile: `0`-`9`, `*`, `#`, `A`-`D`, and the pauses `w`
+   * (half a second) and `W` (a second).
+   *
+   * @param input - The call and the keys. Keys can be a PIN: nothing logs them.
+   * @throws {TypeError} Before any request, for an empty entry, more than 64 characters or another character; the
+   *   message never holds the keys.
+   * @throws When Telnyx answers the command with a status outside 2xx.
+   */
+  async sendDtmf(input: { providerCallId: string; digits: string }): Promise<void> {
+    const digits = callKeys(input.digits, /[A-DwW]/);
+    const response = await this.fetch(`${this.baseUrl}/calls/${telnyxPathSegment(input.providerCallId)}/actions/send_dtmf`, {
+      method: 'POST',
+      headers: {
+        Authorization: this.authHeader,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ digits }),
+    });
+    if (!response.ok) throw new Error(`Telnyx send_dtmf failed: ${response.status}`);
   }
 
   /**

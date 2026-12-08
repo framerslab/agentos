@@ -1256,6 +1256,48 @@ describe.each(RUNTIMES)('with %s', (_name, runtime) => {
         expect(tracesOf(keyOf(subject))).toEqual([]);
         expect(lines('memory.tombstone_reapplied')).toHaveLength(1);
       });
+
+      it("writes a learner's tombstone to the ledger once a deletion, and a re-application after a restore writes it no more", async () => {
+        const learning = { learning: { agentKey: 'aria-1' } };
+        const { a } = await open(learning);
+        await turn(a, 's1', 'alice', 'My canary is LARK-7.');
+        await a.close();
+        const backup = path.join(dir, 'backup.sqlite');
+        fs.copyFileSync(storeFile(), backup);
+
+        // The deletion writes the person and the linked session in one write, and the learning layer's part writes
+        // no second tombstone: each write advances the ledger's state mark.
+        const { a: second } = await open(learning);
+        const ledger = second.memory!.forgotten!;
+        const single = vi.spyOn(ledger, 'markForgotten');
+        const together = vi.spyOn(ledger, 'markForgottenTogether');
+        const before = stateIn(copyFile());
+        const report = await second.forgetUser!('alice', { linkedSessions: ['s1'] });
+        expect(report.tombstone.written).toBe(true);
+        expect(report.stores).toContainEqual(expect.objectContaining({ store: 'learning store', reached: true }));
+        expect(together).toHaveBeenCalledTimes(1);
+        expect(together.mock.calls[0]![0]).toEqual([alice, { kind: 'session', id: 's1' }]);
+        expect(single).not.toHaveBeenCalled();
+        const forgotten = stateIn(copyFile());
+        expect(forgotten > before).toBe(true);
+        expect(stateIn(storeFile())).toBe(forgotten);
+        expect(saidOf(keyOf(alice))).toEqual([]);
+        await second.close();
+
+        // Put back from before the deletion, the store holds alice's rows and the learning tables that name her
+        // again. The open applies her tombstone again and deletes them, through the learning layer too, and the
+        // ledger's state stays where the deletion left it.
+        swapStore(backup);
+        expect(saidOf(keyOf(alice))).toHaveLength(2);
+        events.length = 0;
+        const { a: third } = await open(learning);
+        expect(lines('memory.tombstone_reapplied')).toHaveLength(1);
+        expect(lines('memory.tombstone_reapplied')[0]).toMatchObject({ subjects: 1 });
+        expect(saidOf(keyOf(alice))).toEqual([]);
+        expect(await third.memory!.forgotten!.isForgotten(alice)).toBe(true);
+        expect(stateIn(copyFile())).toBe(forgotten);
+        expect(stateIn(storeFile())).toBe(forgotten);
+      });
     }
 
     it('cleans a store put back from before the deletion, at the next open', async () => {

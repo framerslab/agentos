@@ -21,6 +21,7 @@ import { findBrainOwnershipTables } from '../memory/retrieval/store/brain-tables
 import type { TraceSnapshot } from '../memory/retrieval/store/tracePersistence.js';
 import type { ForgottenLedger } from '../memory/suppression/ForgottenLedger.js';
 import { learnerTombstones, type LearnerTombstones } from '../memory/suppression/learnerTombstones.js';
+import type { DeletionReceipt, ReceiptErase } from '../memory/suppression/deletionReceipt.js';
 import { processIsFrozen, resolveLearningConfig, resolveTurnMode } from './config.js';
 import {
   admitImport,
@@ -938,10 +939,33 @@ class LearningLayer implements LearningLayerHandle, LearnerSessionHost {
     return this.chains.run(userChainKey(namespace, userId), () => this.forgetInChain(ready, namespace, userId));
   }
 
-  private async forgetInChain(ready: { store: LearningStore; ledger: Ledger }, namespace: string, userId: string): Promise<ForgetReport> {
+  /**
+   * {@link forgetUser}, for a deletion that already wrote the user's tombstone to the shared forgotten-user ledger:
+   * with a receipt the library made for that ledger and the user, the layer does not write the shared ledger again
+   * and writes its own row as `forgetUser` does (none beside a keyed shared ledger); then it deletes as `forgetUser`
+   * deletes. A receipt that does not cover the user, or covers another ledger, changes nothing: the call is
+   * `forgetUser`.
+   *
+   * @internal
+   */
+  async eraseForgottenUser(userId: string, receipt: DeletionReceipt, options: { namespace?: string } = {}): Promise<ForgetReport> {
+    const call = 'forgetUser';
+    if (typeof userId !== 'string' || userId.trim() === '') throw new TypeError(`${call}: name the user by a non-blank id.`);
+    const namespace = options?.namespace ?? '';
+    if (typeof namespace !== 'string') throw new TypeError(`${call}: options.namespace must be a string.`);
+    const ready = await this.requireStorage(call);
+    return this.chains.run(userChainKey(namespace, userId), () => this.forgetInChain(ready, namespace, userId, receipt));
+  }
+
+  private async forgetInChain(
+    ready: { store: LearningStore; ledger: Ledger },
+    namespace: string,
+    userId: string,
+    receipt?: DeletionReceipt,
+  ): Promise<ForgetReport> {
     const { store } = ready;
     // Committed before any delete starts, so a write in another process that commits during the deletion finds it.
-    await this.tombstones.mark(store, { namespace, userId }, new Date(this.clock()).toISOString());
+    await this.tombstones.mark(store, { namespace, userId }, new Date(this.clock()).toISOString(), receipt);
     await store.markHeadsForgotten(namespace, userId);
     const rows = await store.sessionRowsOf(namespace, userId);
     const named = await this.tracesNamedForVisitor(store, namespace, userId, rows);
@@ -1332,6 +1356,16 @@ export async function learningUserIds(layer: ILearningLayer, namespace: string):
  */
 export function releaseLearningMemory(layer: ILearningLayer, memory: ICognitiveMemoryManager): void {
   if (layer instanceof LearningLayer) layer.releaseMemory(memory);
+}
+
+/**
+ * The deletion under a receipt of a layer `createLearningLayer` built ({@link LearningLayer.eraseForgottenUser}), in
+ * one namespace; undefined for any other layer.
+ *
+ * @internal
+ */
+export function receiptEraseOfLayer(layer: LearningLayerHandle, namespace: string): ReceiptErase | undefined {
+  return layer instanceof LearningLayer ? (userId, receipt) => layer.eraseForgottenUser(userId, receipt, { namespace }) : undefined;
 }
 
 /**

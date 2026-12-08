@@ -22,6 +22,7 @@ import type {
 } from '../../cognition/memory/io/forgetUserMemory.js';
 import type { ForgetReport } from '../../cognition/learning/types.js';
 import { shareForgottenLedger } from '../../cognition/memory/suppression/learnerTombstones.js';
+import { issueDeletionReceipt, receiptEraseOf, type DeletionReceipt } from '../../cognition/memory/suppression/deletionReceipt.js';
 import { createSoulMind, registerSessionTurnCheck, shareSoulStore, type LegacyGmiMemory } from './soulStore.js';
 import { SOUL_TURN_NOTHING, type SoulFiling, type SoulTurnAnswer, type SoulTurnMemory } from '../../cognition/substrate/soulTurnMemory.js';
 import { guardedWrite, insideGuardedWrite } from '../../cognition/memory/suppression/guardedWrite.js';
@@ -2442,6 +2443,12 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
      * runs the agent's whole deletion: the deletion calls this one, never the replacement.
      */
     const layerForget = built.learning?.forgetUser?.bind(built.learning);
+    /**
+     * The same deletion for a user whose tombstone this agent's deletion already wrote to its ledger: the layer writes
+     * no second one, which would advance the ledger's state mark again. Undefined for learning calls the library did
+     * not build, whose deletion is `layerForget`.
+     */
+    const layerErase = built.learning ? receiptEraseOf(built.learning) : undefined;
     /** The learning layer's own entry behind each entry of a deletion report made from it, which sums its counts. */
     const layerEntryOf = new WeakMap<object, ForgetReport['stores'][number]>();
     /**
@@ -2450,6 +2457,7 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
      */
     const forgetLearner = async (
       userId: string,
+      receipt?: DeletionReceipt,
     ): Promise<{ stores: ForgetMemoryReport['stores']; incomplete: boolean; learned?: ForgetReport }> => {
       if (!layerForget) {
         return {
@@ -2485,7 +2493,7 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
       }
       let learned: ForgetReport;
       try {
-        learned = await layerForget(userId);
+        learned = receipt && layerErase ? await layerErase(userId, receipt) : await layerForget(userId);
       } catch (error) {
         if (!legacy) throw error;
         const { type } = errorFields(error);
@@ -2544,17 +2552,18 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
     /**
      * The subject's deletion options, including the learning route in the order the store requires. With `replay` (a
      * re-application of the tombstones), the open sessions a deletion of the subject already emptied are left as they
-     * are.
+     * are. With `receipt`, the ledger already holds the subject's tombstone, and the learning route writes none.
      */
     const subjectDeletionOf = async (
       subject: SuppressionSubject,
       capture?: (learned: ForgetReport | undefined) => void,
       replay = false,
+      receipt?: DeletionReceipt,
     ) => {
       const empty: ReportExtras = { stores: [], incomplete: false };
       const deleteLearner = async (): Promise<ReportExtras> => {
         if (subject.kind !== 'user') return empty;
-        const { learned, ...extra } = await forgetLearner(subject.id);
+        const { learned, ...extra } = await forgetLearner(subject.id, receipt);
         capture?.(learned);
         return extra;
       };
@@ -2581,12 +2590,13 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
      * already waited for the subject's pending writes and wrote its tombstone before it started: the deletion reports
      * that wait and that tombstone, and writes none. A write of the subject that started after that wait and is still
      * running when the deletes are placed counts as one running at the deadline: it is counted in the step that places
-     * them, the deletes do not wait for it, and its guard takes it back when it lands.
+     * them, the deletes do not wait for it, and its guard takes it back when it lands. The receipt of that tombstone
+     * goes to the learning route, which then writes none of its own.
      */
     const forgetSubject = async (
       subject: SuppressionSubject,
       capture?: (learned: ForgetReport | undefined) => void,
-      written?: { tombstone: ForgetMemoryReport['tombstone']; waited: SetWait },
+      written?: { tombstone: ForgetMemoryReport['tombstone']; waited: SetWait; receipt: DeletionReceipt },
     ): Promise<ForgetMemoryReport> =>
       forgetUserMemory({
         memory,
@@ -2594,7 +2604,7 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
         wiki: { storeFor: pagesOf },
         subject,
         agentId,
-        ...(await subjectDeletionOf(subject, capture)),
+        ...(await subjectDeletionOf(subject, capture, false, written?.receipt)),
         ...(written
           ? {
               writtenTombstone: written.tombstone,
@@ -2651,12 +2661,14 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
         // re-application finds each by itself, though the link was given to this call alone.
         const waited = await Promise.all(forgottenSubjects.map((subject) => waitForSet(conversationScopeKey(agentId, subject))));
         const tombstones = await writeTombstonesTogether(forgotten, agentId, forgottenSubjects);
+        // The ledger holds every subject of the set from here: the learning layer's part writes no tombstone again.
+        const receipt = issueDeletionReceipt(forgotten, forgottenSubjects);
         const ofUser = await forgetSubject(
           { kind: 'user', id: userId },
           (result) => {
             learned = result;
           },
-          { tombstone: tombstones[0]!, waited: waited[0]! },
+          { tombstone: tombstones[0]!, waited: waited[0]!, receipt },
         );
         // A subject the store holds nothing more of no longer counts toward the retention requirement.
         const report: ForgetMemoryReport = {
@@ -2669,6 +2681,7 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
           const ofSession = await forgetSubject({ kind: 'session', id: sessionId }, undefined, {
             tombstone: tombstones[at + 1]!,
             waited: waited[at + 1]!,
+            receipt,
           });
           report.stores.push(...ofSession.stores.map((entry) => ({ ...entry, store: `${entry.store} (linked session)` })));
           report.pages.deleted += ofSession.pages.deleted;
@@ -2733,9 +2746,11 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
         legacyUnattributed,
         ...(legacyGmi.store ? { legacyGmiStore: legacyGmi.store } : {}),
         ...learningReplay,
+        // Each subject the re-application deletes again was read as forgotten in the ledger under its barrier: the
+        // learning layer's part writes no tombstone of it again.
         forSubject: async (subject) => {
           reapplied.push(subject);
-          return subjectDeletionOf(subject, undefined, true);
+          return subjectDeletionOf(subject, undefined, true, issueDeletionReceipt(forgotten, [subject]));
         },
         // A trace a correction deleted, and a correction filed again, are handled in the person's turn, after the
         // writes and compiles of theirs that are running; once close() is waiting for those, at once.

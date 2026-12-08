@@ -105,6 +105,7 @@ import {
   createLearningLayer,
   learningAgentHasLearners,
   learningUserIds,
+  receiptEraseOfLayer,
   releaseLearningMemory,
   releaseLearningStore,
 } from '../cognition/learning/LearningLayer.js';
@@ -123,6 +124,7 @@ import type {
 } from '../cognition/learning/types.js';
 import type { ICognitiveMemoryManager } from '../cognition/memory/CognitiveMemoryManager.js';
 import { sharedForgottenLedgerOf } from '../cognition/memory/suppression/learnerTombstones.js';
+import { setReceiptErase, type ReceiptErase } from '../cognition/memory/suppression/deletionReceipt.js';
 import {
   registerSessionEvictor,
   registerSessionTraceDropper,
@@ -611,6 +613,10 @@ function hostLoopsOf(cognition: ResolvedCognition, retrieves: boolean): Partial<
  * @param beforeForget - Runs before `forgetUser`: with `memory.store`, it hands the layer the agent's memory.
  * @param running - Holds each call until it settles: `agent.close()` lets the calls already running finish before it
  *   closes the memory and the Brain they run on.
+ *
+ * Beside the calls, the layer's deletion under a receipt is recorded for the calls object (`setReceiptErase`), with
+ * the same `beforeForget` and the same hold: a souled agent's deletion, which writes the person's tombstone itself,
+ * runs it so that the layer does not write that tombstone again.
  */
 function learningHostCalls(
   layer: LearningLayerHandle,
@@ -647,19 +653,32 @@ function learningHostCalls(
       return layer.forgetUser(userId, { namespace: agent.namespace });
     },
   };
-  if (!running) return calls;
+  const layerErase = receiptEraseOfLayer(layer, agent.namespace);
+  const erase: ReceiptErase | undefined = layerErase
+    ? async (userId, receipt) => {
+        await beforeForget?.();
+        return layerErase(userId, receipt);
+      }
+    : undefined;
+  if (!running) {
+    if (erase) setReceiptErase(calls, erase);
+    return calls;
+  }
+  /** The call, held until it settles. */
+  const hold = <A extends unknown[], R>(call: (...args: A) => Promise<R>) => (...args: A): Promise<R> => {
+    const run = call(...args);
+    running.add(run);
+    void run.then(
+      () => running.delete(run),
+      () => running.delete(run),
+    );
+    return run;
+  };
   const held: Record<string, unknown> = {};
   for (const [name, call] of Object.entries(calls) as Array<[string, (...args: unknown[]) => Promise<unknown>]>) {
-    held[name] = (...args: unknown[]): Promise<unknown> => {
-      const run = call(...args);
-      running.add(run);
-      void run.then(
-        () => running.delete(run),
-        () => running.delete(run),
-      );
-      return run;
-    };
+    held[name] = hold(call);
   }
+  if (erase) setReceiptErase(held, hold(erase));
   return held as unknown as AgentLearning;
 }
 

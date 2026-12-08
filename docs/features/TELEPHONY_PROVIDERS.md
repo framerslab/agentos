@@ -381,7 +381,7 @@ Every URL (`action`, `prompt.play`, `url`) must be an absolute `http:` or `https
 | `language` | A language tag such as `en-US` |
 | `eventKey` | 1 to 256 characters |
 | `callerId` | An E.164 number (spaces, dashes and brackets are removed) |
-| `to` | An E.164 number (spaces, dashes and brackets are removed) or a `sip:` or `sips:` URI with a host (a DNS name, which may end with a dot, an IPv4 address or a bracketed IPv6 address), and no spaces, control characters or commas (a carrier can read what follows a comma as keys to send) |
+| `to` | An E.164 number (spaces, dashes and brackets are removed) or a `sip:` or `sips:` URI with a host (a DNS name, which may end with a dot, an IPv4 address or a bracketed IPv6 address that parses as one), and no spaces, control characters or commas (a carrier can read what follows a comma as keys to send) |
 
 A refused URL, key, input, language or dial target throws a `TypeError` that names the option and never its value (a URL can carry a token, and a dial target is a phone number); a number out of range throws a `RangeError`.
 
@@ -557,7 +557,7 @@ The `CallCapabilityContext` a capability is created with holds:
 | `callId`, `provider`, `transport` | The call, its provider's name, and its media path as it is when read (`kind`, `handle`, `participantIdentity`) |
 | `providerCallId` | The call's id at its carrier, which `ICallControl`'s methods take, read as each step runs |
 | `control` | The provider's `ICallControl`; an empty `capabilities` set when it offers none |
-| `say(text)` | Speaks through the media path's `say`, or, when the call has no path or its path has no `say` (a `carrier-stream` path included), the provider's `playTts`: give a stream's path a `say` to keep prompts on the stream (refused when the provider has neither; on Twilio `playTts` replaces the call's running TwiML, so a call it gives no continuation ends after the line, as [Prompts on a live call](#prompts-on-a-live-call) describes), and records the line as the call's speech either way, on a call that ended while the line played too (with no `speaking` state and no `call:speaking`), as long as the manager still holds the call's record (`getCall()` returns it; `finalizeCall` drops an ended call's record 30 seconds after its end); a line whose playback settles once the record is gone is not recorded |
+| `say(text)` | Speaks through the media path's `say`; a path attached without `say` refuses it with `capability_unavailable`, since the provider's speech would go around the path. A call with no path (`webhook`) speaks through the provider's `playTts` (refused when the provider has none; on Twilio `playTts` replaces the call's running TwiML, so a call it gives no continuation ends after the line, as [Prompts on a live call](#prompts-on-a-live-call) describes), and records the line as the call's speech either way, on a call that ended while the line played too (with no `speaking` state and no `call:speaking`), as long as the manager still holds the call's record (`getCall()` returns it; `finalizeCall` drops an ended call's record 30 seconds after its end); a line whose playback settles once the record is gone is not recorded |
 | `playAudio(source, options?)` | Plays a URL or PCM16 chunks through the media path; refused with `capability_unavailable` on a path that cannot |
 | `onDtmf(listener)` | The caller's keys, from the media path, or from the call's `call:dtmf` webhooks (`source: 'webhook'`, with `durationMs` when the webhook carries it) when the path reports none. A listener stops when the call ends, whether or not the capability removes it, a call that ends while the listener subscribes included; one added after the end hears nothing. A listener that ends the call costs no other observer of the manager the key |
 | `onInboundAudio`, `onOutboundAudio` | The caller's audio and the agent's audio as it is queued, played and cleared, on one 48 kHz timeline; refused with `capability_unavailable` when the media path does not report them |
@@ -579,6 +579,22 @@ declare module '@framers/agentos/io/channels/telephony' {
 ```
 
 A voice session that carries a call gives the same capabilities without these steps: `createVoiceSession({ call: { manager, callId }, capabilities })` attaches the session to the call as its media path and loads the listed packs on its first `capability()` call ([Voice sessions](VOICE_SESSION.md#phone-capabilities)).
+
+### What each carrier provider controls
+
+The carrier providers implement `ICallControl` themselves, so the manager hands the provider to a capability as its `control`. Each method checks its input before any request and refuses with a `TypeError` that never holds a number or a key; a refused or failed request rejects with the carrier's HTTP status.
+
+| Capability | Telnyx | Twilio | Plivo |
+| --- | --- | --- | --- |
+| `answer` | Carrier profile: [`answer`](https://developers.telnyx.com/api-reference/call-commands/answer-call) with the media stream ([Inbound calls](#inbound-calls)) | Through the answer route's TwiML, not a command | Through the answer route's XML, not a command |
+| `reject` | Carrier profile: [`reject`](https://developers.telnyx.com/api-reference/call-commands/reject-a-call), `CALL_REJECTED` (603), or `USER_BUSY` (486) for `reason: 'busy'` | Through the answer route's `<Reject>` | Through the answer route's XML |
+| `transfer` | [`transfer`](https://developers.telnyx.com/api-reference/call-commands/transfer-call): `to`, `from` from `callerId`, `timeout_secs` from `ringingTimeoutMs` (5 to 600 s), and a `target_leg_client_state` that tags the new leg: the provider reports nothing of that leg's webhooks, so a durable manager acknowledges them instead of refusing them as an unknown call. When the destination does not answer, the call stays up with the agent | [Updates the call](https://www.twilio.com/docs/voice/tutorials/how-to-modify-calls-in-progress) with `twilioDialTwiml`'s `<Dial>`: `callerId`, `timeout` from `ringingTimeoutMs` (5 to 600 s). The agent's stream ends; when the destination does not answer, the call ends | Not offered: Plivo's transfer fetches new XML from a URL, so a host serves `plivoDialXml` and updates the call itself |
+| `dtmf` | [`send_dtmf`](https://developers.telnyx.com/api-reference/call-commands/send-dtmf): `0`-`9`, `*`, `#`, `A`-`D`, `w`, `W` | Not offered: `<Play digits>` replaces the call's running TwiML, its stream included | [Send DTMF](https://www.plivo.com/docs/voice/api/calls#send-dtmf) on the first leg: `0`-`9`, `*`, `#`, `w`, `W`. A call the carrier profile still knows only by its request (`request:…`) is refused before any request |
+| `hold` | Not offered: Telnyx has no command that holds a live call | Not offered: holding music by [`<Play loop>`](https://www.twilio.com/docs/voice/twiml/play) would replace the call's running TwiML, its stream included | Not offered: Plivo has no call command that holds a live call outside a conference |
+| `record` | Not offered | Not offered | Not offered |
+| `machine-detection` | Not offered: Telnyx sets [`answering_machine_detection`](https://developers.telnyx.com/docs/voice/programmable-voice/answering-machine-detection) when a call is dialled or an inbound call is transferred, not on a live call | Not offered: [`MachineDetection`](https://www.twilio.com/docs/voice/answering-machine-detection) is a parameter of placing a call (the Calls API, `<Dial><Number>`, `<Dial><Sip>`) | Not offered: [`machine_detection`](https://www.plivo.com/docs/voice/concepts/machine-detection) is a parameter of making an outbound call |
+
+`transferCall` takes `mode: 'cold'` only and an E.164 number or a `sip:` URI as `to` (the rule of the [IVR builders](#ivr-builders-gather-dial-record-and-play)); `callerId` is an E.164 number. Neither carrier has a dial-tone option, so `playDialtone` sends nothing: the caller hears the destination ring. `sendDtmf` takes at most 64 characters. The capabilities of a Telnyx provider follow its profile: `transfer` and `dtmf` in either, `answer` and `reject` in the carrier profile only, where its `answerCall` and `rejectCall` send their commands.
 
 ---
 

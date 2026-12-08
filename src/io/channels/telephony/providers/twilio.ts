@@ -10,6 +10,7 @@
  * | Initiate call  | POST   | `/2010-04-01/Accounts/{sid}/Calls.json`           | form-encoded    |
  * | Hangup call    | POST   | `/2010-04-01/Accounts/{sid}/Calls/{callSid}.json` | form-encoded    |
  * | Play TTS       | POST   | `/2010-04-01/Accounts/{sid}/Calls/{callSid}.json` | form-encoded    |
+ * | Transfer call  | POST   | `/2010-04-01/Accounts/{sid}/Calls/{callSid}.json` | form-encoded    |
  *
  * All requests use HTTP Basic authentication: `Authorization: Basic base64(accountSid:authToken)`.
  * Request bodies are `application/x-www-form-urlencoded` (not JSON), which is
@@ -70,7 +71,9 @@ import type {
 import { stableCarrierEvents, callbackOccurrence } from '../CarrierEventIdentity.js';
 import { isGatherCallback, normalizeGatherInput } from '../gatherResult.js';
 import { escapeXml } from '../telephony-audio.js';
-import { twilioConversationTwiml, twilioRejectTwiml } from '../twiml.js';
+import { twilioConversationTwiml, twilioDialTwiml, twilioRejectTwiml } from '../twiml.js';
+import type { CallControlCapability, ICallControl } from '../ICallControl.js';
+import { callerIdNumber, ringingSeconds } from '../callControlInput.js';
 
 // ============================================================================
 // Config
@@ -194,9 +197,18 @@ function withLegacyQueryString(url: string): string {
  * });
  * ```
  */
-export class TwilioVoiceProvider implements IVoiceCallProvider {
+export class TwilioVoiceProvider implements IVoiceCallProvider, ICallControl {
   /** Provider identifier, always `'twilio'`. */
   readonly name = 'twilio' as const;
+
+  /**
+   * The call control this provider sends to Twilio: `transfer`, by updating the live call with `<Dial>` TwiML. Twilio
+   * answers and refuses an inbound call through the answer route's TwiML, not a command, and keys sent with
+   * `<Play digits>` would replace the call's running TwiML, its media stream included, so neither is offered here.
+   */
+  get capabilities(): ReadonlySet<CallControlCapability> {
+    return new Set<CallControlCapability>(['transfer']);
+  }
 
   /** Declares whether callback ids satisfy the durable manager contract. */
   get webhookIdentity(): 'legacy' | 'stable-v1' { return this.config.protocol === 'carrier' ? 'stable-v1' : 'legacy'; }
@@ -496,5 +508,35 @@ export class TwilioVoiceProvider implements IVoiceCallProvider {
     const twiml = `<Response><Say${voice}${language}>${encode(input.text)}</Say>${redirect}</Response>`;
     const response = await this.fetch(url, { method: 'POST', headers: { Authorization: this.authHeader, 'Content-Type': 'application/x-www-form-urlencoded' }, body: `Twiml=${encodeURIComponent(twiml)}` });
     if (!response.ok) throw new Error(`Twilio speech failed: ${response.status}`);
+  }
+
+  /**
+   * Hands a live call to another number or SIP address (a cold transfer), in either profile, by
+   * [updating the call](https://www.twilio.com/docs/voice/tutorials/how-to-modify-calls-in-progress) with the
+   * `<Dial>` TwiML {@link twilioDialTwiml} builds: `<Number>` or `<Sip>`, `callerId` when given, and `timeout` from
+   * `ringingTimeoutMs` (rounded up to whole seconds, 5 to 600; Twilio waits 30 when unset). The TwiML replaces the
+   * call's running TwiML, its media stream included, so the agent leaves the call. Twilio plays the destination's
+   * ringing to the caller, so `playDialtone` sends nothing.
+   *
+   * When the destination does not answer, the `<Dial>` ends and so does the call: nothing follows it in the TwiML.
+   *
+   * @param input - The call, the destination (an E.164 number or a `sip:` URI) and the ringing options.
+   * @throws {TypeError} Before any request, for a mode other than `'cold'`, or a destination or caller id that is not
+   *   usable; the message never holds the number.
+   * @throws {RangeError} Before any request, when `ringingTimeoutMs` gives fewer than 5 or more than 600 seconds.
+   * @throws When Twilio answers with a status outside 2xx.
+   */
+  async transferCall(input: { providerCallId: string; to: string; mode: 'cold'; ringingTimeoutMs?: number; playDialtone?: boolean; callerId?: string }): Promise<void> {
+    if (input.mode !== 'cold') throw new TypeError('only a cold transfer is supported');
+    const document = twilioDialTwiml({
+      to: input.to,
+      ...(input.callerId === undefined ? {} : { callerId: callerIdNumber(input.callerId) }),
+      ...(input.ringingTimeoutMs === undefined ? {} : { timeoutSeconds: ringingSeconds(input.ringingTimeoutMs, 5, 600) }),
+    });
+    // The call update takes the TwiML document's root element.
+    const twiml = document.slice(document.indexOf('<Response>'));
+    const url = `${this.baseUrl}/Accounts/${this.config.accountSid}/Calls/${encodeURIComponent(input.providerCallId)}.json`;
+    const response = await this.fetch(url, { method: 'POST', headers: { Authorization: this.authHeader, 'Content-Type': 'application/x-www-form-urlencoded' }, body: `Twiml=${encodeURIComponent(twiml)}` });
+    if (!response.ok) throw new Error(`Twilio transfer failed: ${response.status}`);
   }
 }
