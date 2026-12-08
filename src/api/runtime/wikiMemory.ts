@@ -121,9 +121,6 @@ function storeHoldsNoMore(report: ForgetMemoryReport): boolean {
   return report.pendingAtDeadline === 0 && report.parts.every((part) => part.part === 'sessions' || part.reached);
 }
 
-/** A memory scope id of a session opened again (`<session id>:<uuid>`), with the session's own id as its group. */
-const GENERATION_SUFFIX = /^(.+):[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
 /** Characters a token is estimated at, as `estimateTokens` counts them. */
 const CHARS_PER_TOKEN = 4;
 
@@ -2454,6 +2451,8 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
     const layerErase = built.learning ? receiptEraseOf(built.learning) : undefined;
     /** The reader of a user's learner session and conversation ids, for learning calls the library built. */
     const layerSessionIds = built.learning ? learnerSessionIdsOf(built.learning) : undefined;
+    /** The users whose deletion running now could not read their learner session rows: the layer's part keeps them. */
+    const learnerRowsKept = new Set<string>();
     /**
      * The session ids and conversation ids the learning layer's session rows name for a user, as sessions of theirs: a
      * deletion of the user tombstones each with the user, in its one write, read before the layer's part deletes the
@@ -2581,6 +2580,20 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
       const empty: ReportExtras = { stores: [], incomplete: false };
       const deleteLearner = async (): Promise<ReportExtras> => {
         if (subject.kind !== 'user') return empty;
+        // The person's learning rows are the only index of their sessions: kept while a read of them failed, so the
+        // deletion made again reads them and forgets those sessions.
+        if (learnerRowsKept.has(subject.id)) {
+          return {
+            stores: [
+              {
+                store: 'learning store',
+                reached: false,
+                reason: "the person's session rows could not be read, so the learning rows are kept for the deletion made again",
+              },
+            ],
+            incomplete: true,
+          };
+        }
         const { learned, ...extra } = await forgetLearner(subject.id, receipt);
         capture?.(learned);
         return extra;
@@ -2679,12 +2692,7 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
         /** Adds the ids the learning rows name that the set lacks and a key can be built from; returns those added. */
         const addOwn = (ids: readonly string[]): string[] => {
           const added: string[] = [];
-          // A session opened again records its memory under `<id>:<random suffix>`; a write with no user is checked under
-          // the session's own id, so that id is forgotten with it.
-          for (const id of ids.flatMap((named) => {
-            const base = GENERATION_SUFFIX.exec(named)?.[1];
-            return base ? [named, base] : [named];
-          })) {
+          for (const id of ids) {
             if (allSessions.includes(id)) continue;
             try {
               conversationScopeKey(agentId, { kind: 'session', id });
@@ -2710,10 +2718,13 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
         for (const id of addOwn(reread.ids)) {
           const subject = { kind: 'session' as const, id };
           forgottenSubjects.push(subject);
-          waited.push({ drained: 0, pendingAtDeadline: 0, left: new Set(pendingBySubject.get(conversationScopeKey(agentId, subject)) ?? []) });
+          // Not waited for: each of its writes still running when the deletes are placed is counted as running at the
+          // deadline, and its guard takes it back when it lands.
+          waited.push({ drained: 0, pendingAtDeadline: 0, left: new Set() });
         }
         const own = { failure: read.failure ?? reread.failure };
         const tombstones = await writeTombstonesTogether(forgotten, agentId, forgottenSubjects);
+        if (own.failure !== undefined) learnerRowsKept.add(userId);
         // The ledger holds every subject of the set from here: the learning layer's part writes no tombstone again.
         const receipt = issueDeletionReceipt(forgotten, forgottenSubjects);
         const ofUser = await forgetSubject(
@@ -2722,7 +2733,7 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
             learned = result;
           },
           { tombstone: tombstones[0]!, waited: waited[0]!, receipt },
-        );
+        ).finally(() => learnerRowsKept.delete(userId));
         // A subject the store holds nothing more of no longer counts toward the retention requirement.
         const report: ForgetMemoryReport = {
           ...ofUser,
