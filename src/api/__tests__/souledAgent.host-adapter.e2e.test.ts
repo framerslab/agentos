@@ -22,6 +22,9 @@
  *   once the agent is closed is not stored, though the adapter it would run on is still open; a write already
  *   running at the close finishes, and is taken back when its person was forgotten meanwhile.
  * - A PostgreSQL adapter that reads BIGINT as text is refused before anything opens.
+ * - A store whose re-application of the tombstones leaves a forgotten person's rows (the database refused their
+ *   deletes) is refused at the open with `MemoryLedgerError` `LEDGER_REAPPLY_FAILED`, the host's adapter left open; it
+ *   opens once the deletes go through.
  * - Two agents opened at once on one empty database: at least one open is refused, and the database is left holding
  *   one agent's rows at most. On PostgreSQL, a retention sweep of one person, a deletion of another and a third's turn
  *   run at once on one adapter: each leaves the rows it should, and the agent's transactions on the adapter run one
@@ -297,6 +300,80 @@ async function keepsEachPersonsMemory(adapter: StorageAdapter): Promise<void> {
   expect(recallBlockIn(next.seen.at(-1)!)).not.toContain('LARK-7');
 }
 
+/** Every conversation trace of agent aria-1 under one key, soft-deleted ones included, read through the host's adapter. */
+const rowsUnder = async (adapter: StorageAdapter, key: string): Promise<string[]> =>
+  (await adapter.all<{ content: string }>('SELECT content FROM memory_traces WHERE brain_id = ? AND scope_id = ?', ['aria-1', key])).map(
+    (row) => row.content,
+  );
+
+/** What a case needs to make the database refuse, and then allow again, the deletes of one conversation key's traces. */
+interface RefusedDeletes {
+  refuse(key: string): Promise<void>;
+  allow(): Promise<void>;
+}
+
+/**
+ * A store whose re-application of the tombstones leaves a forgotten person's rows is not opened. The database refuses
+ * the deletes of alice's traces, so her deletion leaves them behind her tombstone; the next open refuses with
+ * `MemoryLedgerError` `LEDGER_REAPPLY_FAILED`, writes one `memory.ledger_refused` line and leaves the host's adapter
+ * open. Once the database lets the deletes through, the open deletes her rows and serves bob, though its report names
+ * stores no deletion reaches (a conversation's own history, the organization's memory).
+ */
+async function refusesOpenOverForgottenRows(adapter: StorageAdapter, deletes: RefusedDeletes): Promise<void> {
+  const { a } = await open('aria-1', { soulStore: { adapter }, tombstoneCopy: copyAt('aria') });
+  await turn(a, adapter, 's1', 'alice', 'My canary is LARK-7.');
+  await turn(a, adapter, 's2', 'bob', 'My canary is WREN-2.');
+  await deletes.refuse(userKey('alice'));
+  expect((await a.forgetUser!('alice')).complete).toBe(false);
+  await closed(a);
+  expect(JSON.stringify(await rowsUnder(adapter, userKey('alice')))).toContain('LARK-7');
+
+  events.length = 0;
+  await expect(open('aria-1', { soulStore: { adapter }, tombstoneCopy: copyAt('aria') })).rejects.toMatchObject({
+    name: 'MemoryLedgerError',
+    code: 'LEDGER_REAPPLY_FAILED',
+  });
+  expect(events.filter((line) => line.event === 'memory.ledger_refused')).toEqual([
+    expect.objectContaining({ type: 'MemoryLedgerError', code: 'LEDGER_REAPPLY_FAILED' }),
+  ]);
+  await answers(adapter);
+  expect(JSON.stringify(await rowsUnder(adapter, userKey('alice')))).toContain('LARK-7');
+
+  await deletes.allow();
+  const { a: again, s } = await open('aria-1', { soulStore: { adapter }, tombstoneCopy: copyAt('aria') });
+  expect(await rowsUnder(adapter, userKey('alice'))).toEqual([]);
+  await again.session('s3', { userId: 'bob' }).send('What is my canary?');
+  expect(recallBlockIn(s.seen.at(-1)!)).toContain('WREN-2');
+  await closed(again);
+}
+
+/** The deletes of a key's traces refused by a SQLite trigger. */
+const sqliteRefusedDeletes = (adapter: StorageAdapter): RefusedDeletes => ({
+  refuse: (key) =>
+    adapter.exec(
+      `CREATE TRIGGER refuse_forgotten_delete BEFORE DELETE ON memory_traces WHEN OLD.scope_id = '${key.replace(/'/g, "''")}'
+       BEGIN SELECT RAISE(ABORT, 'refused'); END`,
+    ),
+  allow: () => adapter.exec('DROP TRIGGER refuse_forgotten_delete'),
+});
+
+/** The deletes of a key's traces refused by a PostgreSQL trigger in the adapter's schema. */
+const postgresRefusedDeletes = (adapter: StorageAdapter): RefusedDeletes => ({
+  refuse: async (key) => {
+    await adapter.exec(
+      "CREATE FUNCTION refuse_forgotten_delete() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'refused'; END $$",
+    );
+    await adapter.exec(
+      `CREATE TRIGGER refuse_forgotten_delete BEFORE DELETE ON memory_traces FOR EACH ROW
+       WHEN (OLD.scope_id = '${key.replace(/'/g, "''")}') EXECUTE FUNCTION refuse_forgotten_delete()`,
+    );
+  },
+  allow: async () => {
+    await adapter.exec('DROP TRIGGER refuse_forgotten_delete ON memory_traces');
+    await adapter.exec('DROP FUNCTION refuse_forgotten_delete()');
+  },
+});
+
 /**
  * Two agents with different ids opened at once on one empty database, through `first` and `second`: at least one open
  * is refused, both adapters still answer, and the database holds the brain of the agent that opened, or none.
@@ -362,6 +439,11 @@ describe(`a souled agent's store on the host's adapter, on runtime ${RUNTIME}`, 
 
   it("keeps each person's memory on the host's SQLite adapter, and a deletion of one leaves the other's", async () => {
     await keepsEachPersonsMemory(await sqliteAdapter());
+  });
+
+  it("refuses to open, with LEDGER_REAPPLY_FAILED, a store on the host's SQLite adapter whose re-application leaves a forgotten person's rows", async () => {
+    const adapter = await sqliteAdapter();
+    await refusesOpenOverForgottenRows(adapter, sqliteRefusedDeletes(adapter));
   });
 
   it("refuses each bad open and leaves the host's adapter open", async () => {
@@ -657,6 +739,11 @@ describe.skipIf(!POSTGRES_URL)(`a souled agent's store on a PostgreSQL adapter, 
 
   it("keeps each person's memory on the host's PostgreSQL adapter, and a deletion of one leaves the other's", async () => {
     await keepsEachPersonsMemory(await postgresAdapter(newSchema()));
+  });
+
+  it("refuses to open, with LEDGER_REAPPLY_FAILED, a store on the host's PostgreSQL adapter whose re-application leaves a forgotten person's rows", async () => {
+    const adapter = await postgresAdapter(newSchema());
+    await refusesOpenOverForgottenRows(adapter, postgresRefusedDeletes(adapter));
   });
 
   it('refuses an adapter opened without the int8 parser, and leaves it open', async () => {

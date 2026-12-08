@@ -35,6 +35,7 @@ import { couldBeSessionForm, learnerUserScopeId } from '../../cognition/learning
 import { conversationScopeKey, parseConversationScopeKey } from '../../cognition/memory/retrieval/store/conversationScopeKey.js';
 import { encodePlainScopeId } from '../../cognition/memory/retrieval/store/scopeIdForm.js';
 import { memoryLog } from '../../cognition/memory/log.js';
+import { MemoryLedgerError } from '../../cognition/memory/suppression/memoryLedgerError.js';
 import { SemanticChunker } from '../../cognition/rag/chunking/SemanticChunker.js';
 import { estimateTokens } from '../../core/utils/text-utils.js';
 import { errorFields } from '../../core/logging/events.js';
@@ -2771,9 +2772,11 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
     };
     /**
      * Brings the ledger up to date from its copy and retries deletion across the soul, passed GMI and learning stores,
-     * and for every subject this handle holds open sessions of that the ledger holds forgotten.
+     * and for every subject this handle holds open sessions of that the ledger holds forgotten. `leftRows` is true when
+     * a forgotten subject's rows are left in a Brain on the store's adapter (a report says so, or a Brain could not be
+     * read or erased there), which the open refuses.
      */
-    const applyTombstones = async (): Promise<TombstoneReplayResult> => {
+    const replay = async (): Promise<{ reports: TombstoneReplayResult; leftRows: boolean }> => {
       /** The subjects deleted again, in the order of their reports. */
       const reapplied: SuppressionSubject[] = [];
       const reports = await reapplyTombstones({
@@ -2809,15 +2812,18 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
         if (storeHoldsNoMore(report) && subject) subjects.delete(conversationScopeKey(agentId, subject));
       });
       // Every other Brain on the store's adapter: each forgotten subject its rows still name is erased there again.
-      const { reapplyInOtherBrains } = await import('../../cognition/memory/io/wikiDeletion.js');
-      reports.push(...(await reapplyInOtherBrains({ memory, ledger: forgotten, agentId })));
+      const { reapplyInOtherBrains, leavesSubjectRows } = await import('../../cognition/memory/io/wikiDeletion.js');
+      const others = await reapplyInOtherBrains({ memory, ledger: forgotten, agentId });
+      reports.push(...others);
+      const leftRows = (others.unsettled ?? 0) > 0 || reports.some((report) => leavesSubjectRows(report));
       // Read once for every subject deleted again, after all of them: most re-applications delete nobody.
       await withRecipients(reports);
       // Read once the ledger is up to date from its copy: at the open, and again while it held none. Only a tombstone
       // found turns the flag on: a read that began before a deletion wrote can answer after it, with none.
       if (!forgotten.keyed && !ledgerHoldsTombstones && (await forgotten.size()) > 0) ledgerHoldsTombstones = true;
-      return reports;
+      return { reports, leftRows };
     };
+    const applyTombstones = async (): Promise<TombstoneReplayResult> => (await replay()).reports;
     built.applyTombstones = () => awaitedOnClose(applyTombstones());
     /** Deletes what the agent's retention no longer keeps, each subject on its own chain. */
     const sweep = async (): Promise<{ traces: number; pages: number; scopes: number }> => {
@@ -3183,7 +3189,16 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
         memoryLog.info('memory.legacy_gmi_store', { traces: Number(count?.traces ?? 0), call: 'copyLegacyGmiMemory' });
       }
       assertBuilding();
-      await applyTombstones();
+      // A store the re-application left a forgotten person's or session's rows in is not served: a restore from before
+      // a deletion would otherwise hand them back. The next open applies the tombstones again.
+      if ((await replay()).leftRows) {
+        const refused = new MemoryLedgerError(
+          'LEDGER_REAPPLY_FAILED',
+          "souledAgent: the re-application of the tombstones left rows of a forgotten person or session in the store, so the store is not opened; the next open applies the tombstones again",
+        );
+        memoryLog.warn('memory.ledger_refused', errorFields(refused));
+        throw refused;
+      }
       // The checks of who the store holds read it once the tombstones are applied: a forgotten subject a restore put
       // back is deleted again first, and counts for neither.
       const scopes = (await memory.listScopes()).filter((row) => row.agentId === agentId);

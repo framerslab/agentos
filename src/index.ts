@@ -207,7 +207,8 @@ export type {
   ReadMemoryPagePort,
 } from './cognition/memory/io/tools/ReadMemoryPageTool.js';
 // The forgotten-user ledger: who a store was told to forget, kept as hashes, with a copy outside the store
-export { ForgottenLedger, ForgottenLedgerError, openForgottenCopy, guardMemoryProvider } from './cognition/memory/suppression/index.js';
+export { ForgottenLedger, ForgottenLedgerError, MemoryLedgerError, openForgottenCopy, guardMemoryProvider } from './cognition/memory/suppression/index.js';
+export type { MemoryLedgerErrorCode } from './cognition/memory/suppression/index.js';
 export type {
   BorrowedForgottenCopy,
   ForgottenCopyInput,

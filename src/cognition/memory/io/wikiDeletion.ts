@@ -28,6 +28,15 @@ import type { ForgottenLedger, SuppressionSubject } from '../suppression/Forgott
 import { brainOf } from './facade/handedBrain.js';
 import { Memory } from './facade/Memory.js';
 import { forgetUserMemory, reapplyDeletedTracesIn, subjectsOfLearnerScopes, type ForgetMemoryReport } from './forgetUserMemory.js';
+
+export { leavesSubjectRows } from './forgetUserMemory.js';
+
+/**
+ * The reports of a re-application in the other Brains on an adapter ({@link reapplyInOtherBrains}), and how many of
+ * its steps could not establish that a Brain holds no row of a forgotten subject: the listing of the Brains, a Brain
+ * whose view or rows could not be read, and a forgotten subject whose erase there threw.
+ */
+export type OtherBrainsReplay = ForgetMemoryReport[] & { unsettled?: number };
 import { liveMemoryManagersOn } from './liveMemoryManagers.js';
 
 /** One Brain on an adapter: its table family's prefix and its id, and whether its family keeps an archive table. */
@@ -327,27 +336,33 @@ export async function eraseFromOtherBrains(input: {
  * failed, are counted in one `memory.deletion_step_skipped` line and found again by the next re-application.
  *
  * @returns One report per Brain and subject erased again, each naming the Brain as one `stores` entry in front of its
- *   own entries.
+ *   own entries; `unsettled` counts the steps that could not establish that a Brain holds no row of a forgotten
+ *   subject (the listing, a Brain whose view or rows could not be read, a subject whose erase threw), unset for none.
+ *   A family the search path resolves to another schema is not one.
  * @internal
  */
 export async function reapplyInOtherBrains(input: {
   memory: Memory;
   ledger: ForgottenLedger;
   agentId: string;
-}): Promise<ForgetMemoryReport[]> {
+}): Promise<OtherBrainsReplay> {
   const { memory, ledger, agentId } = input;
   // Nothing to apply again: no tombstone, and no trace a correction or a single deletion recorded as deleted.
   if ((await ledger.size()) === 0 && (await ledger.deletedTraceIds()).length === 0) return [];
   const own = { prefix: memory.tablePrefix.toLowerCase(), brainId: brainOf(memory).brainId };
-  const reports: ForgetMemoryReport[] = [];
+  const reports: OtherBrainsReplay = [];
   let skipped = 0;
+  /** The steps that could not establish that a Brain holds no row of a forgotten subject. */
+  let unsettled = 0;
   let listing: Awaited<ReturnType<typeof listAdapterBrainIds>>;
   try {
     listing = await ledger.exclusively(() => listAdapterBrainIds(brainOf(memory).adapter, own));
   } catch {
     // The agent's own Brain was cleaned already; the other Brains are found again at the next re-application.
     memoryLog.warn('memory.deletion_step_skipped', { step: 'store', code: 'BRAINS_UNLISTED', count: 0 });
-    return [];
+    const unlisted: OtherBrainsReplay = [];
+    unlisted.unsettled = 1;
+    return unlisted;
   }
   skipped += listing.unresolved.length;
   for (const brain of listing.brains) {
@@ -376,6 +391,7 @@ export async function reapplyInOtherBrains(input: {
       });
     } catch {
       skipped += 1;
+      unsettled += 1;
       if (opened) keepOwedCheckpoint(memory, opened);
       continue;
     }
@@ -404,10 +420,12 @@ export async function reapplyInOtherBrains(input: {
         reports.push({ ...report, stores: [entry, ...report.stores] });
       } catch {
         skipped += 1;
+        unsettled += 1;
       }
     }
     keepOwedCheckpoint(memory, participant.view);
   }
   if (skipped > 0) memoryLog.warn('memory.deletion_step_skipped', { step: 'store', code: 'BRAIN_UNREACHED', count: skipped });
+  if (unsettled > 0) reports.unsettled = unsettled;
   return reports;
 }
