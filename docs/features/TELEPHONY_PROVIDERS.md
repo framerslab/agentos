@@ -326,7 +326,7 @@ manager.on((event) => {
 
 Twilio and Plivo also emit `call:dtmf` when the gather contains exactly one key. When a callback carries both input events, the manager applies both before calling the input handlers. A handler that ends the call can still receive the gather result for that callback. A complete multi-key entry is available on `call:gather`. These input events leave the call lifecycle in its current state. The call record's `inputs` counts gathers that collected keys or speech. Gather content is delivered to the handler and stays out of the call record and diagnostic logs.
 
-On a media stream, `TelephonyStreamTransport` emits `dtmf` for each key its parser reports. The event carries the key, its RFC 4733 `code`, `source: 'stream'` and the duration in milliseconds when the carrier supplies it. Twilio supports stream keys in both profiles. Telnyx and Plivo support them in the carrier profile. Choose one input path per IVR action.
+On a media stream, `TelephonyStreamTransport` emits `dtmf` for each key its parser reports. The event carries the key, its RFC 4733 `code`, `source: 'stream'` and the duration in milliseconds when the carrier supplies it. Twilio supports stream keys in both profiles. Telnyx and Plivo support them in the carrier profile. Choose one input path per IVR action. A [gather node](IVR.md#gather-nodes) reads the transport's keys, or one of the manager's input events for a call whose keys come by webhook.
 
 ```typescript
 transport.on('dtmf', ({ digit, code, source, durationMs }) => {

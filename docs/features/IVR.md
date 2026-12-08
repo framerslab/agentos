@@ -46,4 +46,60 @@ Both timeouts are whole milliseconds from 0 to 2147483647, the longest a timer c
 
 `start()` arms the first-input timer, so a host calls it once the prompt has played. A key pressed while the prompt plays is kept, sets `started` (so the host can cut the prompt), and starts the inter-digit timer; the first-input timer then never starts. `cancel()` ends the gather as `cancelled`, for a hangup or an abort. `outcome` settles once, with the reason and the keys.
 
-Keys and the caller's words are caller content: the matcher and the gather never log them, and a classifier sees the words only when the classical matcher found no choice.
+## A whole gather
+
+`runGather(io, options?)` runs one gather: the prompt, the caller's keys or spoken answer, matched against the choices, and the retries. `io` is what it reads and drives: `playPrompt(text, { allowSpeech })`, which settles once the prompt has played or was cut; `interruptOutput()`; `onKey(listener)`; `captureTurns(onTurn)`, a session's turn capture; `onSpeechStart(listener)` and `onSpeechEnd(listener)`, read only as a pair; `onHangup(listener)`; and `ended()`. A gather node builds it from the session and the transport (below).
+
+- The gather holds the session's turns ([`captureTurns`](VOICE_SESSION.md#turn-and-playback-controls)) from before its first prompt to its end, across the retries, so no answer reaches the agent or the conversation. With `input: 'dtmf'` the caller's speech is dropped and never reaches the classifier.
+- A try plays its prompt, then starts the first-input time (`firstInputTimeoutMs`). A key allowed to cut the prompt (`bargeIn` `dtmf` or `both`) cuts it through `interruptOutput()`, counts as the first key and starts the inter-digit time; the gather goes on once the cut is done, so the next prompt or node finds the session listening. A cut that fails leaves the prompt playing, and the gather goes on once it has played out. A key pressed while a prompt it may not cut plays is dropped, and so is a turn said while a prompt speech may not cut (`bargeIn` `dtmf` or `none`) plays. The caller starting to speak holds the first-input time, which runs again from the end of the speech; a retry that starts while the caller still speaks waits for that end too. The first input claims the try: a key pressed while a spoken answer is being matched does not count, and a turn said once a key has started does not either.
+- Keys end the try as `createDigitGather` does (the table above). With `choices`, they are matched by `matchDigits`; without, they are the answer. An inter-digit timeout with fewer than `minDigits` keys, and a finish key with no key before it, are no input. A finish key after fewer than `minDigits` keys, and a key outside `validDigits`, are an answer that matches nothing.
+- A spoken answer is the next completed turn. With `choices`, `matchSpeech` matches it (keywords, keys said as words, then the classifier); keys said as words follow the key rules first, so "one two pound" picks the choice on `12`, while a key outside `validDigits`, fewer than `minDigits` keys or more than `numDigits` pick none. Without, it must say keys only ("four two seven one"), at least `minDigits` and at most `numDigits` of them.
+- No input plays `noInputPrompt` and an answer that matches nothing plays `invalidPrompt` (each `prompt` when unset) before the next try, up to `maxTries` (default 3).
+- A hangup ends the gather at once, a call already ended before the gather takes its turns included, and so does an abort of `options.signal`; neither waits for a cut under way. Every listener and timer, and the turn capture, is released as the gather ends, however it ends.
+
+| `exit` | When |
+|---|---|
+| `choice:<id>` | a key sequence or a spoken answer matched choice `<id>` |
+| `digits` | a gather without `choices` took keys, or keys said as words |
+| `max-tries` | every try ended in no input or an answer that matched nothing |
+| `no-input`, `no-match` | the one try of a gather with `maxTries: 1` ended so |
+| `hangup` | the call ended |
+| `interrupted` | `options.signal` was aborted |
+
+The result (`GatherResult`) carries `exit`, `input` (`dtmf`, `speech` or `none`), `digits`, `transcript`, `choiceId`, `matchedBy` and `tries`.
+
+## Gather nodes
+
+A voice node of `mode: 'gather'` runs a gather on the graph's call. `.gather(options)` on `voiceNode()` makes the node a gather node with the fields above, under the same names, and `.on(exit, target)` routes each exit:
+
+```typescript
+import { voiceNode } from '@framers/agentos/orchestration';
+
+const welcome = voiceNode('welcome', { mode: 'gather' })
+  .gather({
+    prompt: 'For sales, press 1 or say sales. For support, press 2 or say support.',
+    noInputPrompt: 'Sorry, I did not hear you. For sales, press 1. For support, press 2.',
+    invalidPrompt: 'Sorry, that is not an option. For sales, press 1. For support, press 2.',
+    choices: { sales: { digits: '1', keywords: ['sales'] }, support: { digits: '2', keywords: ['support', 'help'] } },
+    numDigits: 1,
+  })
+  .on('choice:sales', 'sales')
+  .on('choice:support', 'support')
+  .on('max-tries', 'operator')
+  .on('hangup', 'end')
+  .build();
+```
+
+The `VoiceNodeExecutor` reads, from `state.scratch`:
+
+- the started session (`voiceSession`), whose `captureTurns` takes the spoken answers and whose `user_state_changed` and `close` it listens to;
+- the session's own `say()` and `interrupt()`, which play the prompts and cut them; for a session without them, the adapter (`voiceAdapter`), whose `speakPrompt()` plays the prompts and whose `interruptOutput()` cuts them;
+- the transport (`voiceTransport`, or the session's), whose `dtmf` events are the keys and whose `close` and `disconnected` end the call;
+- for a call whose keys come by webhook, `voiceCallManager` and `voiceCallId`: the `CallManager`'s events for that call are keys too, from one input path, `voiceCallInput`: `'gather'` (default) takes the keys of each `call:gather` result, the carrier's own gather, and `'dtmf'` takes each `call:dtmf` key, so a one-key gather a carrier reports as both events is taken once. Set them only for such a call, since keys the transport also reports would be taken twice. A `call:gather` result's speech is not read. The node's hangup comes from the manager too: `call:ended`, or a `call:error` whose call is in a terminal state, and, as the gather starts, a call the manager's `getCall(voiceCallId)` already holds in a terminal state;
+- `ivrClassifier`, an `IIntentClassifier` for speech no choice matched, and `ivrLogger`, which gets the gather's content-free warnings.
+
+The node imports the gather runtime when a gather node first runs. Its output carries `exitReason`, `tries`, `input` and `choiceId`, and never the keys or the words. The whole `GatherResult` goes to the next node as `scratch.gather`.
+
+A prompt is spoken with the session's `say()`, and `bargeIn: 'dtmf'` or `'none'` keeps the caller's speech from cutting it (`allowInterruptions: false`). Under a call profile the call speaks it as a prompt of its own generation and holds the floor the same way.
+
+Keys and the caller's words are caller content: the matcher, the gather and the gather node never log them, and a classifier sees the words only when the classical matcher found no choice.

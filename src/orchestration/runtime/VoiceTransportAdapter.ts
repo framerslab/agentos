@@ -363,6 +363,31 @@ export class VoiceTransportAdapter {
     });
   }
 
+  /**
+   * Speaks a host prompt, as a gather node's, and waits until it has played or was cut: the orchestrator's `say()`,
+   * which speaks through the call under a call profile. A pipeline without `say()` gets the text through `pushToTTS()`,
+   * and the prompt settles when that does, with `allowInterruptions` not applied: a gather times its first input from
+   * that settle.
+   *
+   * @param text - The prompt.
+   * @param options - `allowInterruptions: false` keeps the user's speech from cutting it (without a call profile).
+   */
+  async speakPrompt(text: string, options?: { allowInterruptions?: boolean }): Promise<void> {
+    if (!this.initialized) {
+      throw new Error('VoiceTransportAdapter not initialized');
+    }
+    if (this.pipeline?.say) await this.pipeline.say(text, options);
+    else if (this.pipeline?.pushToTTS) await this.pipeline.pushToTTS(text);
+  }
+
+  /** Cuts the agent's speech that is playing, a prompt included, as a key pressed over a gather's prompt does. */
+  async interruptOutput(): Promise<void> {
+    if (!this.initialized) {
+      throw new Error('VoiceTransportAdapter not initialized');
+    }
+    await this.pipeline?.interrupt?.();
+  }
+
   // -------------------------------------------------------------------------
   // Barge-in
   // -------------------------------------------------------------------------

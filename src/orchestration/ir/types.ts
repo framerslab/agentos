@@ -124,9 +124,22 @@ export type GraphCondition =
  * Configuration for a voice pipeline node.
  * All fields except `mode` are optional and default from agent.config.json voice section.
  */
+/** One choice of a `gather` voice node's menu: the keys that pick it and the phrases that pick it when said. */
+export interface VoiceNodeGatherChoice {
+  /** The keys that pick the choice (`'1'`, `'*9'`). */
+  digits?: string;
+  /** Phrases that pick the choice when the caller says them; each matches on whole words, in order. */
+  keywords?: readonly string[];
+}
+
+/**
+ * Configuration of a voice node. A `gather` node plays its prompt, takes the caller's keys or a spoken answer, retries
+ * on silence or an answer it cannot match, and exits `choice:<id>`, `digits`, `max-tries`, `no-input`, `no-match`,
+ * `hangup` or `interrupted` (see the IVR guide).
+ */
 export interface VoiceNodeConfig {
   /** Voice session mode */
-  mode: 'conversation' | 'listen-only' | 'speak-only';
+  mode: 'conversation' | 'listen-only' | 'speak-only' | 'gather';
   /** STT provider override */
   stt?: string;
   /** TTS provider override */
@@ -135,8 +148,11 @@ export interface VoiceNodeConfig {
   voice?: string;
   /** Endpointing mode */
   endpointing?: 'acoustic' | 'heuristic' | 'semantic';
-  /** Barge-in mode */
-  bargeIn?: 'hard-cut' | 'soft-fade' | 'disabled';
+  /**
+   * Barge-in mode. Conversation nodes: `hard-cut`, `soft-fade` or `disabled`. Gather nodes: what may cut the prompt,
+   * `dtmf`, `speech`, `both` (default) or `none`.
+   */
+  bargeIn?: 'hard-cut' | 'soft-fade' | 'disabled' | 'dtmf' | 'speech' | 'both' | 'none';
   /** Enable diarization */
   diarization?: boolean;
   /** Language (BCP-47) */
@@ -145,8 +161,39 @@ export interface VoiceNodeConfig {
   maxTurns?: number;
   /** Exit condition */
   exitOn?: 'hangup' | 'silence-timeout' | 'keyword' | 'turns-exhausted' | 'manual';
-  /** Keywords that trigger completion (when exitOn: 'keyword') */
+  /** Keywords that trigger completion (when exitOn: 'keyword'); each matches on whole words, in order. */
   exitKeywords?: string[];
+  /**
+   * Conversation nodes with `exitOn: 'silence-timeout'`: the silence, in milliseconds, before the node exits. It is
+   * counted while the agent listens, from the end of the agent's speech (default 30000).
+   */
+  silenceTimeoutMs?: number;
+  /** Gather nodes: what the caller hears before each try's input is taken. */
+  prompt?: string;
+  /** Gather nodes: the input taken, keys (`dtmf`), a spoken answer (`speech`) or either (`dtmf speech`, default). */
+  input?: 'dtmf' | 'speech' | 'dtmf speech';
+  /** Gather nodes: the try ends once this many keys are in (no default). */
+  numDigits?: number;
+  /** Gather nodes: the keys an inter-digit timeout needs to take the keys (default 1). */
+  minDigits?: number;
+  /** Gather nodes: the key that ends the keys and is not kept (default `#`; `''` turns it off). */
+  finishOnKey?: string;
+  /** Gather nodes: the keys accepted (default `0123456789*#`); another key is an answer that matches nothing. */
+  validDigits?: string;
+  /** Gather nodes: the time for the first input, counted from the end of the prompt (default 5000 ms). */
+  firstInputTimeoutMs?: number;
+  /** Gather nodes: the time between keys (default 5000 ms). */
+  interDigitTimeoutMs?: number;
+  /** Gather nodes: the tries before the node exits `max-tries` (default 3). */
+  maxTries?: number;
+  /** Gather nodes: what the caller hears before a try that follows no input; the prompt when unset. */
+  noInputPrompt?: string;
+  /** Gather nodes: what the caller hears before a try that follows an answer that matched nothing; the prompt when unset. */
+  invalidPrompt?: string;
+  /** Gather nodes: the menu. Without it the node takes keys (or digits said as words) and exits `digits`. */
+  choices?: Readonly<Record<string, VoiceNodeGatherChoice>>;
+  /** Gather nodes: how long the graph's intent classifier may take on speech no choice matched (default 2000 ms). */
+  classifierTimeoutMs?: number;
   /**
    * Line a `speak-only` node delivers to TTS before completing. When set, a
    * `speak-only` node pushes this text via the transport adapter's
