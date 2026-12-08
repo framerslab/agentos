@@ -251,7 +251,9 @@ export class CallManager {
     if (event.type === 'call:ended' || event.type === 'call:error') this.clearDurationGuard(event.callId);
     // A call that ended, by its end or by a terminal error, stops its capabilities and lets go of its media path.
     if (event.type === 'call:ended' || (event.type === 'call:error' && TERMINAL_CALL_STATES.has(event.call.state))) this.releaseCallCapabilities(event.callId);
-    for (const handler of this.handlers) {
+    // Over the handlers as the event began: one a handler removes (a capability's key listener that hangs up) does not
+    // move the next into the slot just visited, so every observer hears the event.
+    for (const handler of [...this.handlers]) {
       try {
         const result = handler(event);
         if (result instanceof Promise) {
@@ -958,8 +960,16 @@ export class CallManager {
         });
         // A call the manager let go of while the save ran (finalizeCall drops an ended call's record) stays let go:
         // refreshing would install its record and its carrier lookup again, with no end to drop them.
-        if (!this.activeCalls.has(callId)) {
+        const local = this.activeCalls.get(callId);
+        if (!local) {
           this.unsavedSpeech.delete(callId);
+          return;
+        }
+        // A call that ended here while the save ran (an end the store has not taken) keeps its end: the committed row
+        // is still live, and would make the call live again. Only the speech the save committed leaves the unsaved list.
+        if (TERMINAL_CALL_STATES.has(local.state) && !TERMINAL_CALL_STATES.has(committed.stored.state)) {
+          const unsaved = (this.unsavedSpeech.get(callId) ?? []).filter((entry) => !committed.speech.includes(entry));
+          if (unsaved.length) this.unsavedSpeech.set(callId, unsaved); else this.unsavedSpeech.delete(callId);
           return;
         }
         this.refreshDurable(committed.stored, store, committed.speech);
@@ -1681,12 +1691,20 @@ export class CallManager {
     let fail!: (error: unknown) => void;
     const created = new Promise<unknown>((resolve, reject) => { settle = resolve; fail = reject; });
     entry.created.set(name, created);
+    // Each creation has its own signal: the call's end aborts it, and so does the creation's failure, which stops what
+    // the failed factory subscribed to (its key listeners) before the capability is created again.
+    const attempt = new AbortController();
+    const ended = entry.ended.signal;
+    const stopAttempt = (): void => attempt.abort();
+    ended.addEventListener('abort', stopAttempt, { once: true });
     // A capability that failed to start is created afresh on the next use.
     created.catch(() => {
+      ended.removeEventListener('abort', stopAttempt);
+      attempt.abort();
       if (this.callCapabilities.get(callId)?.created.get(name) === created) this.callCapabilities.get(callId)?.created.delete(name);
     });
     try {
-      settle(pack.create(this.capabilityContext(call, entry.ended.signal)));
+      settle(pack.create(this.capabilityContext(call, attempt.signal)));
     } catch (error) {
       fail(error);
     }
@@ -1694,13 +1712,32 @@ export class CallManager {
   }
 
   /**
-   * A capability's API, refused when the call ended while it was created: the call's end stopped the capability (its
-   * signal aborted), so its API is handed to no one, as a later `useCapability` refuses it.
+   * A capability's API, refused when the call ends while it is created, at the end itself: the call's end stopped the
+   * capability (its signal aborted), so its API is handed to no one, as a later `useCapability` refuses it.
    */
-  private async whileLive(created: Promise<unknown>, ended: AbortSignal): Promise<unknown> {
-    const api = await created;
-    if (ended.aborted) throw new Error('The call is not live');
-    return api;
+  private whileLive(created: Promise<unknown>, ended: AbortSignal): Promise<unknown> {
+    // The call's end refuses the use at once, whether or not the factory ever settles; while the call is live, the
+    // factory's own error is the use's.
+    return new Promise<unknown>((resolve, reject) => {
+      const refuse = (): void => reject(new Error('The call is not live'));
+      if (ended.aborted) {
+        refuse();
+        return;
+      }
+      ended.addEventListener('abort', refuse, { once: true });
+      created.then(
+        (api) => {
+          ended.removeEventListener('abort', refuse);
+          if (ended.aborted) refuse();
+          else resolve(api);
+        },
+        (error: unknown) => {
+          ended.removeEventListener('abort', refuse);
+          if (ended.aborted) refuse();
+          else reject(error);
+        },
+      );
+    });
   }
 
   /**
@@ -1762,15 +1799,16 @@ export class CallManager {
         // the capability removes it.
         if (signal.aborted) return () => undefined;
         const path = media();
+        let removed = false;
         const remove = path?.onDtmf ? path.onDtmf(listener) : this.on((event) => {
-          if (event.callId !== callId || event.type !== 'call:dtmf') return;
+          // A listener stopped while this event is delivered hears no more of it.
+          if (removed || event.callId !== callId || event.type !== 'call:dtmf') return;
           const data = event.data as { digit?: unknown; durationMs?: unknown } | undefined;
           const digit = data?.digit;
           if (typeof digit !== 'string') return;
           const durationMs = data?.durationMs;
           listener({ digit, source: 'webhook', ...(typeof durationMs === 'number' ? { durationMs } : {}) } satisfies TransportDtmfEvent);
         });
-        let removed = false;
         const stop = (): void => {
           if (removed) return;
           removed = true;
@@ -1778,6 +1816,8 @@ export class CallManager {
           remove();
         };
         signal.addEventListener('abort', stop, { once: true });
+        // A key the path delivered as the listener subscribed can end the call before the subscription returns.
+        if (signal.aborted) stop();
         return stop;
       },
       record: (entry) => {

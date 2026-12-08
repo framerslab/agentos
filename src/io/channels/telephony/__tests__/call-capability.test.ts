@@ -405,6 +405,136 @@ describe('a capability across its call\'s end', () => {
       call.manager.dispose();
     }
   });
+
+  it('rejects every use waiting on a creation that never settles once the call ends', async () => {
+    const call = await createFakeCall({ carrier: 'twilio' });
+    call.manager.registerCapability({ capability: 'call-hold', create: () => new Promise<unknown>(() => undefined) });
+    try {
+      const first = call.manager.useCapability(call.callId, 'call-hold');
+      const shared = call.manager.useCapability(call.callId, 'call-hold');
+      await call.hangup();
+      await expect(first).rejects.toThrow(/not live/);
+      await expect(shared).rejects.toThrow(/not live/);
+    } finally {
+      call.manager.dispose();
+    }
+  });
+
+  it("removes a failed creation's key listeners, so the capability created again hears each key once", async () => {
+    const call = await createFakeCall({ carrier: 'twilio' });
+    const keys: string[] = [];
+    let attempts = 0;
+    call.manager.registerCapability({
+      capability: 'call-hold',
+      create: async (context) => {
+        attempts += 1;
+        const attempt = attempts;
+        context.onDtmf((event) => keys.push(`${attempt}:${event.digit}`));
+        if (attempt === 1) throw new Error('the pack failed to start');
+        return { hold: async () => undefined };
+      },
+    });
+    try {
+      await expect(call.manager.useCapability(call.callId, 'call-hold')).rejects.toThrow('the pack failed to start');
+      await call.pressKeys('4', 'webhook');
+      expect(keys).toEqual([]);
+      await call.manager.useCapability(call.callId, 'call-hold');
+      await call.pressKeys('7', 'webhook');
+      expect(keys).toEqual(['2:7']);
+    } finally {
+      call.manager.dispose();
+    }
+  });
+
+  it('lets a key listener hang up without costing a later observer the key, and stops a path listener the hangup ends as it subscribes', async () => {
+    const call = await createFakeCall({ carrier: 'twilio' });
+    const pack = holdPack();
+    call.manager.registerCapability(pack.payload);
+    try {
+      await call.manager.useCapability(call.callId, 'call-hold');
+      const context = pack.contexts[0]!;
+      context.onDtmf(() => {
+        void context.hangup();
+      });
+      const heard: string[] = [];
+      call.manager.on((event) => {
+        if (event.type === 'call:dtmf') heard.push((event.data as { digit: string }).digit);
+      });
+      await call.pressKeys('5', 'webhook');
+      expect(heard).toEqual(['5']);
+      expect(call.manager.getCall(call.callId)?.state).toBe('hangup-bot');
+    } finally {
+      call.manager.dispose();
+    }
+
+    // A media path that delivers a held key as the listener subscribes: the listener hangs up before the subscription
+    // returns, and the path's subscription still stops.
+    const second = await createFakeCall({ carrier: 'telnyx' });
+    try {
+      second.manager.registerCapability(pack.payload);
+      const removals: string[] = [];
+      second.manager.attachCallMedia(second.callId, {
+        kind: 'carrier-stream',
+        handle: second.socket,
+        onDtmf: (listener) => {
+          listener({ digit: '1', source: 'stream' });
+          return () => {
+            removals.push('stream');
+          };
+        },
+      });
+      await second.manager.useCapability(second.callId, 'call-hold');
+      const streamed = pack.contexts[1]!;
+      streamed.onDtmf(() => {
+        void streamed.hangup();
+      });
+      expect(streamed.signal.aborted).toBe(true);
+      expect(removals).toEqual(['stream']);
+    } finally {
+      second.manager.dispose();
+    }
+  });
+
+  it('keeps the end of a call that ended while its speech was being saved: the save does not make it live again', async () => {
+    const call = await createFakeCall({ carrier: 'twilio' });
+    const pack = holdPack();
+    call.manager.registerCapability(pack.payload);
+    const inner = new InMemoryTelephonyCallStore();
+    let holdSaves = false;
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => { release = resolve; });
+    const store: ITelephonyCallStore = {
+      withProvider: async (name, work) => {
+        const hold = holdSaves;
+        return inner.withProvider(name, async (tx) => {
+          if (hold) await released;
+          return work(tx);
+        });
+      },
+    };
+    try {
+      await call.manager.persistCall(call.callId, store);
+      await call.manager.useCapability(call.callId, 'call-hold');
+      const context = pack.contexts[0]!;
+      call.manager.attachCallMedia(call.callId, { kind: 'livekit', handle: 'room', say: async () => undefined });
+      holdSaves = true;
+      // The line is recorded at once; its save waits on the store.
+      await context.say('One moment.');
+      call.manager.processNormalizedEvent({ kind: 'call-completed', eventId: 'evt-ended-4', providerCallId: call.providerCallId, timestamp: Date.now() });
+      expect(call.manager.getCall(call.callId)?.state).toBe('completed');
+      // The save commits within the 30 s the manager keeps the ended call.
+      release();
+      await vi.waitFor(async () => {
+        const stored = await inner.withProvider('mock', (tx) => tx.get(call.callId));
+        expect(stored?.transcript.map((entry) => entry.text)).toContain('One moment.');
+      });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(call.manager.getCall(call.callId)?.state).toBe('completed');
+      await expect(call.manager.useCapability(call.callId, 'call-hold')).rejects.toThrow(/not live/);
+    } finally {
+      call.manager.dispose();
+    }
+  });
 });
 
 describe('call control beside the provider contract', () => {
@@ -421,6 +551,8 @@ describe('call control beside the provider contract', () => {
     } as ReadonlySet<CallControlCapability>;
     expect(isCallControl({ capabilities: wrapper })).toBe(true);
     expect(isCallControl({ capabilities: ['transfer'] })).toBe(false);
+    // A map has `has` and an iterator too, but yields pairs, not capability names.
+    expect(isCallControl({ capabilities: new Map([['transfer', 'transfer']]) })).toBe(false);
     expect(isCallControl({ capabilities: undefined })).toBe(false);
   });
 
