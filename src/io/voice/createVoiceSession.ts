@@ -272,8 +272,10 @@ function sessionCapabilities(config: VoiceSessionConfig, logger: ILogger) {
     }
     return { extensions, missing };
   };
+  // Read afresh after each wait: the session can close while a pack loads.
+  const closed = (): boolean => !session || session.state === 'closed';
   const capability = async (name: string): Promise<unknown> => {
-    if (!session || session.state === 'closed') throw new Error('The voice session is closed');
+    if (closed()) throw new Error('The voice session is closed');
     if (!call) throw new CallCapabilityUnavailableError(name, 'unsupported-transport');
     if (!loading) {
       const started = load();
@@ -282,7 +284,7 @@ function sessionCapabilities(config: VoiceSessionConfig, logger: ILogger) {
       started.catch(() => { if (loading === started) loading = undefined; });
     }
     const { extensions, missing } = await loading;
-    if (session.state === 'closed') throw new Error('The voice session is closed');
+    if (closed()) throw new Error('The voice session is closed');
     // Packs the host loads into the extension manager after the session opened count too.
     for (const descriptor of extensions?.getRegistry<CallCapabilityPayload>(EXTENSION_KIND_CALL_CAPABILITY).listActive() ?? []) {
       call.manager.registerCapability(descriptor.payload);
