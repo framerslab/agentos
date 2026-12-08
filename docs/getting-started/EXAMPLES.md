@@ -2,6 +2,8 @@
 
 > Complete, runnable code snippets for common AgentOS patterns.
 
+The snippets read each provider's key from the environment (`OPENAI_API_KEY` for `provider: 'openai'`). To pass a key in code, add `apiKey` beside `provider`; to set it once for the whole app, call `setDefaultProvider({ provider, apiKey })` at startup, and calls to that provider use it ([the three ways](./GETTING_STARTED.md#the-three-ways-in-one-file)).
+
 ---
 
 ## Table of Contents

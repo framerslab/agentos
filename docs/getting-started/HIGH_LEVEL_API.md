@@ -44,15 +44,50 @@ All functions accept `provider` as a top-level key.
 
 ### Calling Styles
 
-Two styles for specifying provider and model:
+Three styles for specifying provider and model:
 
 ```ts
-// 1. Provider-first — AgentOS picks the best default model for the task
+// 1. Provider only: AgentOS uses the provider's default model for the task
 await generateText({ provider: 'openai', prompt: '...' });
 
-// 2. Provider + explicit model — full control
+// 2. Provider and model
 await generateText({ provider: 'anthropic', model: 'claude-sonnet-5-5', prompt: '...' });
+
+// 3. One 'provider:model' string
+await generateText({ model: 'anthropic:claude-sonnet-5-5', prompt: '...' });
 ```
+
+### Where the key comes from
+
+The same three ways the README's quick start shows: a key in the environment, a key passed in code, or one default set at startup. Way 1 runs as written with `ANTHROPIC_API_KEY` set; ways 2 and 3 are comments to swap in. The options are the same on `generateText()`, `streamText()` and `agency()`.
+
+```js
+import { agent, setDefaultProvider } from '@framers/agentos';
+
+// 1. Key from the environment: ANTHROPIC_API_KEY exported, or in a .env file.
+//    Leave out `provider` to use the first provider whose key is set.
+const tutor = agent({
+  provider: 'anthropic',
+  instructions: 'You are a patient CS tutor.',
+});
+
+// 2. Provider, model and key in code, from any secret store:
+// const tutor = agent({
+//   provider: 'openai',
+//   model: 'gpt-6.2-sol', // or model: 'openai:gpt-6.2-sol' with no provider
+//   apiKey: process.env.MY_OPENAI_KEY,
+//   instructions: 'You are a patient CS tutor.',
+// });
+
+// 3. One default set at startup, for every agent(), generateText() and streamText() call that names no provider or model:
+// setDefaultProvider({ provider: 'anthropic', model: 'claude-opus-5-5', apiKey: process.env.MY_ANTHROPIC_KEY });
+// const tutor = agent({ instructions: 'You are a patient CS tutor.' });
+
+const first = await tutor.session('student-1').send('Explain recursion with an analogy.');
+console.log(first.text);
+```
+
+An inline key wins over the default, and the default over the environment. When to use each way and where its key lives: [Getting Started, Environment Setup](./GETTING_STARTED.md#environment-setup).
 
 ### Provider Defaults
 
