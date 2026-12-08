@@ -18,6 +18,20 @@ export type {
   StopListeningInput,
 } from './IVoiceCallProvider.js';
 export { CallManager } from './CallManager.js';
+
+// ── Call control and the capability seam for phone packs ─────────────────────
+export { isCallControl } from './ICallControl.js';
+export type { CallControlCapability, CallRecordingArtifact, CallRecordingHandle, ICallControl } from './ICallControl.js';
+export { CallCapabilityUnavailableError } from './capabilities.js';
+export type {
+  CallAudioFrame,
+  CallCapabilityContext,
+  CallCapabilityPayload,
+  CallCapabilityRegistry,
+  CallMediaPath,
+  CallOutputAudioEvent,
+  CallTransportKind,
+} from './capabilities.js';
 export type {
   CallManagerEventType,
   CallManagerEvent,
