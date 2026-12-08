@@ -99,6 +99,74 @@ export async function findBrainOwnershipTables(
   return found;
 }
 
+/** A Brain table family of a PostgreSQL schema: its prefix, and whether the role may read every table of it. */
+export interface PostgresBrainFamily {
+  prefix: string;
+  readable: boolean;
+}
+
+/**
+ * Every Brain table family in `schema` of a PostgreSQL database but the one `except` names, read from `pg_catalog`,
+ * which lists every relation whatever the role may read (`information_schema` lists only those it holds a privilege
+ * on). A family is a prefix with a marker table (`brain_meta`, `memory_traces` or `memory_scopes`) whose live columns
+ * hold the marker's ownership signature; a table that only shares a suffix, or whose name is not lower case, is no
+ * family. A family is `readable` when the role holds `SELECT` on every Brain table of it that exists, read with
+ * `has_table_privilege` for those tables alone, so a table the role may not read fails no statement. Sorted by prefix.
+ *
+ * @param adapter - A PostgreSQL adapter, or the routing view of one, whose statements run on a holder's transaction.
+ * @param schema - The schema to read.
+ * @param except - A prefix whose family is left out (the caller's own), lower case.
+ * @internal
+ */
+export async function findPostgresBrainFamilies(
+  adapter: StorageAdapter,
+  schema: string,
+  except?: string,
+): Promise<PostgresBrainFamily[]> {
+  const columns = await adapter.all<{ name: string; column_name: string }>(
+    `SELECT c.relname AS name, a.attname AS column_name
+       FROM pg_catalog.pg_class AS c
+       JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+       JOIN pg_catalog.pg_attribute AS a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+      WHERE n.nspname = ? AND c.relkind IN ('r', 'p')
+        AND (c.relname LIKE '%brain_meta' OR c.relname LIKE '%memory_traces' OR c.relname LIKE '%memory_scopes')`,
+    [schema],
+  );
+  const tables = new Map<string, Set<string>>();
+  for (const { name, column_name } of columns) {
+    let held = tables.get(name);
+    if (!held) {
+      held = new Set();
+      tables.set(name, held);
+    }
+    held.add(column_name);
+  }
+  const markers = Object.keys(OWNERSHIP_COLUMNS) as (keyof typeof OWNERSHIP_COLUMNS)[];
+  const prefixes = new Set<string>();
+  for (const [name, held] of tables) {
+    if (name !== name.toLowerCase()) continue;
+    const marker = markers.find((suffix) => name.endsWith(suffix));
+    if (!marker) continue;
+    const prefix = name.slice(0, -marker.length);
+    if (prefix !== '' && !BRAIN_PREFIX.test(prefix)) continue;
+    if (prefix === except) continue;
+    if (OWNERSHIP_COLUMNS[marker].every((column) => held.has(column))) prefixes.add(prefix);
+  }
+  if (prefixes.size === 0) return [];
+  const names = [...prefixes].flatMap((prefix) => BRAIN_TABLES.map((table) => `${prefix}${table}`));
+  const relations = await adapter.all<{ name: string; readable: boolean }>(
+    `SELECT c.relname AS name, has_table_privilege(c.oid, 'SELECT') AS readable
+       FROM pg_catalog.pg_class AS c
+       JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+      WHERE n.nspname = ? AND c.relkind IN ('r', 'p') AND c.relname IN (${names.map(() => '?').join(', ')})`,
+    [schema, ...names],
+  );
+  const readable = new Map(relations.map(({ name, readable: may }) => [name, may === true]));
+  return [...prefixes]
+    .sort()
+    .map((prefix) => ({ prefix, readable: BRAIN_TABLES.every((table) => readable.get(`${prefix}${table}`) !== false) }));
+}
+
 /** Checks a table in the database scope in which Brain creates its tables. */
 export async function hasBrainMarker(adapter: StorageAdapter, table: string): Promise<boolean> {
   if (adapter.kind.includes('postgres')) {
