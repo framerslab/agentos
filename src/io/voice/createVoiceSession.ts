@@ -15,7 +15,7 @@ import { StreamingSTTChain } from '../voice-pipeline/providers/StreamingSTTChain
 import { StreamingTTSChain } from '../voice-pipeline/providers/StreamingTTSChain.js';
 import { resolveStreamingProvider, VOICE_PROVIDER_TABLE, VoiceProviderUnavailableError, type ResolveStreamingProviderContext } from '../voice-pipeline/providerLoader.js';
 import { findSpeechProviderCatalogEntry } from '../speech/providerCatalog.js';
-import type { IBargeinHandler, IEndpointDetector, IStreamTransport } from '../voice-pipeline/types.js';
+import type { CapturedTurn, IBargeinHandler, IEndpointDetector, IStreamTransport } from '../voice-pipeline/types.js';
 import type { WebSocketLike } from '../voice-pipeline/WebSocketStreamTransport.js';
 import { ManualEndpointDetector } from './ManualEndpointDetector.js';
 import { snapshotVoiceProviders } from './registry.js';
@@ -390,6 +390,7 @@ async function startVoiceSession(config: VoiceSessionConfig, replayCarrier?: () 
       commitUserTurn: () => { if (session.state === 'listening') endpoint.commit(); },
       clearUserTurn: () => pipeline.clearUserTurn(),
       setAudioEnabled: (enabled: boolean) => pipeline.setAudioEnabled(enabled),
+      captureTurns: (onTurn: (turn: CapturedTurn) => void) => pipeline.captureTurns(onTurn),
       startUserTurn: () => {
         // A reply speaking or still being prepared gives way to the user's turn.
         if (session.state === 'speaking' || session.state === 'processing') void pipeline.interrupt().catch(() => {});

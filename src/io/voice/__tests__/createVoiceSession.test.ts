@@ -216,6 +216,31 @@ describe('createVoiceSession', () => {
     } finally { f.unregister(); }
   });
 
+  it('hands the turns to a capture and keeps them from the agent until the release', async () => {
+    const f = fixture();
+    const transport = loopbackTransport('capture');
+    try {
+      const session = await createVoiceSession({ ...f.config, transport: { kind: 'transport', transport }, turnHandling: { turnDetection: 'manual' } });
+      try {
+        const captured: string[] = [];
+        const held = session.captureTurns((turn) => captured.push(`${turn.source} ${turn.transcript}`));
+        transcript(f.stt, 'four two seven one');
+        session.commitUserTurn();
+        transport.emit('message', { type: 'text_input', text: 'yes' });
+        await vi.waitFor(() => expect(captured).toEqual(['speech four two seven one', 'text yes']));
+        expect(f.agent.sendText).not.toHaveBeenCalled();
+        expect(() => session.captureTurns(() => undefined)).toThrow(/already captured/);
+
+        held.release();
+        transport.emit('audio', { samples: new Float32Array(160), sampleRate: 16000, timestamp: 1 });
+        transcript(f.stt, 'what are your hours');
+        session.commitUserTurn();
+        await vi.waitFor(() => expect(f.agent.sendText).toHaveBeenCalledWith('what are your hours', expect.any(Object)));
+        expect(captured).toHaveLength(2);
+      } finally { await session.close(); }
+    } finally { f.unregister(); }
+  });
+
   it('opens an agent configured with speech IDs without starting a scoped call', async () => {
     const f = fixture();
     const a = agent({ voice: { enabled: true, stt: 'fixture-stt', tts: 'fixture-tts' } });

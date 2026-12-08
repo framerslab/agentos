@@ -410,11 +410,12 @@ describe('a capability across its call\'s end', () => {
     const call = await createFakeCall({ carrier: 'twilio' });
     call.manager.registerCapability({ capability: 'call-hold', create: () => new Promise<unknown>(() => undefined) });
     try {
-      const first = call.manager.useCapability(call.callId, 'call-hold');
-      const shared = call.manager.useCapability(call.callId, 'call-hold');
+      // Each use's outcome is held before the call ends: the end rejects them at once.
+      const first = call.manager.useCapability(call.callId, 'call-hold').catch((error: unknown) => error);
+      const shared = call.manager.useCapability(call.callId, 'call-hold').catch((error: unknown) => error);
       await call.hangup();
-      await expect(first).rejects.toThrow(/not live/);
-      await expect(shared).rejects.toThrow(/not live/);
+      expect(await first).toMatchObject({ message: expect.stringMatching(/not live/) });
+      expect(await shared).toMatchObject({ message: expect.stringMatching(/not live/) });
     } finally {
       call.manager.dispose();
     }
