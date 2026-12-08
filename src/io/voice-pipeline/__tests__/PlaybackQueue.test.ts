@@ -205,12 +205,31 @@ describe('PlaybackQueue observer', () => {
     expect(o.heard).toEqual(['queued 1 320@16000 inference 1', 'cleared 1']);
   });
 
-  it('plays on when the observer throws', async () => {
+  it('sends nothing when the observer cancels the queue as it hears the chunk queued', async () => {
+    const f = transport();
+    const heard: string[] = [];
+    let cancelling: Promise<void> | undefined;
+    const q: PlaybackQueue = new PlaybackQueue(f.t, generation, limits, {
+      queued: (_view, _g, sequence) => {
+        heard.push(`queued ${sequence}`);
+        cancelling = q.cancel();
+      },
+      played: () => { heard.push('played'); },
+      cleared: (_g, sequence) => { heard.push(`cleared ${sequence}`); },
+    });
+    await expect(q.enqueue(chunk())).rejects.toThrow('playback cancelled');
+    await cancelling;
+    expect(f.t.sendAudio).not.toHaveBeenCalled();
+    expect(f.t.clearPlayback).toHaveBeenCalledOnce();
+    expect(heard).toEqual(['queued 1', 'cleared 1']);
+  });
+
+  it('plays on when the observer throws or its promise rejects', async () => {
     const f = transport();
     const calls: string[] = [];
     const q = new PlaybackQueue(f.t, generation, limits, {
       queued: () => { calls.push('queued'); throw new Error('observer failed'); },
-      played: () => { calls.push('played'); throw new Error('observer failed'); },
+      played: async () => { calls.push('played'); throw new Error('observer failed'); },
       cleared: () => { calls.push('cleared'); throw new Error('observer failed'); },
     });
     const sent = q.enqueue(chunk(boundary('seg-1', 0, 'Hello.')));

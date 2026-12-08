@@ -5,14 +5,19 @@
  * 24 kHz chunks are reported queued as they are handed to the transport, played over the interval that ends at their
  * acknowledgement, and cleared when a cut discards them, each with its generation and playback sequence; a receipt that
  * comes after the cut plays nothing, so only the played prefix of the cut reply survives. A listener that throws costs
- * the others nothing, and the taps end with the session. The timeline itself mixes a stereo frame to mono, places
- * frames stamped on a media clock from 0 by their distance from the first, and skips a frame it cannot place.
+ * the others nothing, and the taps end with the session, which reports a chunk still unplayed as cleared. The timeline
+ * itself mixes a stereo frame to mono, places frames stamped on a media clock from 0 by their distance from the first,
+ * and skips a frame it cannot place exactly; it hands each listener its own copy, delivers one event at a time (a
+ * clear a listener causes reaches everyone after the queued event under way), stops a listener stopped or a session
+ * closed during a delivery, reports to a listener only the chunks queued after it subscribed, and discards a
+ * listener's rejected promise.
  */
 import { EventEmitter } from 'node:events';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { VoicePipelineOrchestrator, type CallPipelineProfile } from '../VoicePipelineOrchestrator.js';
 import { CallAudioTimeline } from '../audioTimeline.js';
 import type { CallAudioFrame, CallOutputAudioEvent } from '../../channels/telephony/capabilities.js';
+import type { Pcm16View } from '../audioFormat.js';
 import type {
   AudioIdentity,
   EncodedAudioChunk,
@@ -244,17 +249,23 @@ describe('audio taps under a call profile', () => {
     }
   });
 
-  it('ends the taps with the session, and has none before it starts', async () => {
+  it('ends the taps with the session, reporting a chunk it never played as cleared, and has none before it starts', async () => {
     expect(() => new VoicePipelineOrchestrator({ stt: 'fake', tts: 'fake' }).onInboundAudio(() => undefined)).toThrow(/not started/);
     const f = await call();
     const frames: CallAudioFrame[] = [];
     const events: CallOutputAudioEvent[] = [];
     f.runtime.onInboundAudio((frame) => frames.push(frame));
     f.runtime.onOutboundAudio((event) => events.push(event));
-    await f.runtime.stopSession();
+    // The session closes while the reply's first chunk waits for its acknowledgement.
+    f.turn();
+    await vi.waitFor(() => expect(f.transport.waitForPlayback).toHaveBeenCalledOnce());
+    const stopping = f.runtime.stopSession();
+    await vi.waitFor(() => expect(events.map(({ type, playbackSequence }) => `${type} ${playbackSequence}`)).toEqual(['queued 1', 'cleared 1']));
+    f.ack(1);
+    await stopping;
+    expect(events).toHaveLength(2);
     f.transport.emit('audio', callerFrame(0));
     expect(frames).toEqual([]);
-    expect(events).toEqual([]);
     expect(() => f.runtime.onInboundAudio(() => undefined)).toThrow(/ended/);
     expect(() => f.runtime.onOutboundAudio(() => undefined)).toThrow(/ended/);
   });
@@ -295,5 +306,98 @@ describe('CallAudioTimeline', () => {
     ]);
     timeline.close();
     expect(transport.listenerCount('audio')).toBe(0);
+  });
+
+  /** The fences of the agent's chunks in these cases. */
+  const GENERATION = { workerGeneration: 1, inferenceGeneration: 1, transportEpoch: 1 };
+
+  /** A queue's view of a 20 ms chunk at 24 kHz, every sample `value`. */
+  function view(value: number): Pcm16View {
+    const pcm = Buffer.alloc(960);
+    for (let i = 0; i < 480; i += 1) pcm.writeInt16LE(value, i * 2);
+    return { pcm, samples: 480, sampleRate: 24000, durationMs: 20 };
+  }
+
+  it("hands each listener its own copy, and stops a listener stopped during a delivery and each subscription of a listener added twice on its own", () => {
+    const transport = frames();
+    const timeline = new CallAudioTimeline(transport, () => START);
+    const heard: number[][] = [[], [], []];
+    let stopThird: () => void = () => undefined;
+    timeline.onInbound((frame) => {
+      heard[0]!.push(frame.pcm[0]!);
+      // This listener changes its copy and stops the third listener before it is reached.
+      frame.pcm[0] = 0;
+      frame.startSample = -1;
+      stopThird();
+    });
+    timeline.onInbound((frame) => heard[1]!.push(frame.pcm[0]!, frame.startSample));
+    stopThird = timeline.onInbound((frame) => heard[2]!.push(frame.pcm[0]!));
+    transport.emit('audio', { samples: new Float32Array(320).fill(0.25), sampleRate: 16000, timestamp: 0 });
+    expect(heard).toEqual([[8192], [8192, 0], []]);
+
+    const sequences: number[] = [];
+    const twice = (frame: CallAudioFrame) => sequences.push(frame.sequence);
+    const first = timeline.onInbound(twice);
+    timeline.onInbound(twice);
+    first();
+    first();
+    transport.emit('audio', { samples: new Float32Array(320), sampleRate: 16000, timestamp: 20 });
+    expect(sequences).toEqual([2]);
+  });
+
+  it('stops the delivery under way when a listener closes the session, and discards a listener\'s rejected promise', () => {
+    const transport = frames();
+    const timeline = new CallAudioTimeline(transport, () => START);
+    const after: CallAudioFrame[] = [];
+    timeline.onInbound(async () => {
+      throw new Error('storage write failed');
+    });
+    timeline.onInbound(() => timeline.close());
+    timeline.onInbound((frame) => after.push(frame));
+    transport.emit('audio', { samples: new Float32Array(320), sampleRate: 16000, timestamp: 0 });
+    expect(after).toEqual([]);
+    expect(transport.listenerCount('audio')).toBe(0);
+  });
+
+  it('delivers a clear a listener causes after the queued event under way, to every listener in that order', () => {
+    const timeline = new CallAudioTimeline(frames(), () => START);
+    const heard: string[] = [];
+    timeline.onOutbound((event) => {
+      heard.push(`a ${event.type} ${event.playbackSequence}`);
+      // An interrupt as the chunk is queued: the queue clears it at once.
+      if (event.type === 'queued') timeline.playback.cleared(GENERATION, event.playbackSequence);
+    });
+    timeline.onOutbound((event) => heard.push(`b ${event.type} ${event.playbackSequence}`));
+    timeline.playback.queued(view(1000), GENERATION, 1);
+    expect(heard).toEqual(['a queued 1', 'b queued 1', 'a cleared 1', 'b cleared 1']);
+  });
+
+  it('reports to a listener only the chunks queued after it subscribed, and at the close each one still unplayed as cleared', () => {
+    let clock = START;
+    const timeline = new CallAudioTimeline(frames(), () => clock);
+    const heard: string[] = [];
+    timeline.onOutbound((event) => heard.push(`early ${event.type} ${event.playbackSequence}`));
+    timeline.playback.queued(view(1000), GENERATION, 1);
+    timeline.onOutbound((event) => heard.push(`late ${event.type} ${event.playbackSequence}`));
+    clock = START + 20;
+    timeline.playback.played({ generation: { ...GENERATION }, sequence: 1, playedSamples: 480, sampleRate: 24000 });
+    timeline.playback.queued(view(2000), GENERATION, 2);
+    timeline.close();
+    // The queue's own clear, after the close, reaches no one.
+    timeline.playback.cleared(GENERATION, 2);
+    expect(heard).toEqual(['early queued 1', 'early played 1', 'early queued 2', 'late queued 2', 'early cleared 2', 'late cleared 2']);
+    expect(() => timeline.onOutbound(() => undefined)).toThrow(/ended/);
+  });
+
+  it('skips a frame whose place or length cannot be counted exactly, and the frames after it keep their places', () => {
+    const transport = frames();
+    const timeline = new CallAudioTimeline(transport, () => START);
+    const heard: CallAudioFrame[] = [];
+    timeline.onInbound((frame) => heard.push(frame));
+    transport.emit('audio', { samples: new Float32Array(320), sampleRate: 16000, timestamp: 0 });
+    transport.emit('audio', { samples: new Float32Array(320), sampleRate: 1e-300, timestamp: 20 });
+    transport.emit('audio', { samples: new Float32Array(320), sampleRate: 16000, timestamp: 1e300 });
+    transport.emit('audio', { samples: new Float32Array(320), sampleRate: 16000, timestamp: 20 });
+    expect(heard.map(({ sequence, startSample }) => [sequence, startSample])).toEqual([[1, 0], [2, 960]]);
   });
 });

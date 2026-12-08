@@ -180,9 +180,13 @@ describe('call capabilities', () => {
       call.manager.attachCallMedia(call.callId, {
         kind: 'carrier-stream',
         handle: 'stream',
+        // The path's own unsubscribe of the caller's audio throws: the call's end goes on, and stops every other tap.
         onInboundAudio: (listener) => {
           inbound.add(listener);
-          return () => { inbound.delete(listener); };
+          return () => {
+            inbound.delete(listener);
+            throw new Error('unsubscribe failed');
+          };
         },
         onOutboundAudio: (listener) => {
           outbound.add(listener);
@@ -194,14 +198,14 @@ describe('call capabilities', () => {
       const stopInbound = context.onInboundAudio!(() => undefined);
       context.onOutboundAudio!(() => undefined);
       expect([inbound.size, outbound.size]).toEqual([1, 1]);
-      // A tap the capability stops is removed, once.
-      stopInbound();
+      // A tap the capability stops is removed, once; the path's throw stays with the path.
+      expect(() => stopInbound()).not.toThrow();
       stopInbound();
       expect(inbound.size).toBe(0);
       context.onInboundAudio!(() => undefined);
 
       // The call ends: every tap still subscribed stops, and none can be added.
-      call.manager.processNormalizedEvent({ kind: 'call-failed', eventId: 'evt-failed-taps', providerCallId: call.providerCallId, timestamp: Date.now(), reason: 'carrier failure' });
+      expect(() => call.manager.processNormalizedEvent({ kind: 'call-failed', eventId: 'evt-failed-taps', providerCallId: call.providerCallId, timestamp: Date.now(), reason: 'carrier failure' })).not.toThrow();
       expect(context.signal.aborted).toBe(true);
       expect([inbound.size, outbound.size]).toEqual([0, 0]);
       expect(() => context.onInboundAudio!(() => undefined)).toThrow(/not live/);

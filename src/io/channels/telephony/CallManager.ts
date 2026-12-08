@@ -1762,13 +1762,18 @@ export class CallManager {
       const subscribe = path?.[name] as ((listener: L) => () => void) | undefined;
       if (!subscribe) throw new CallCapabilityUnavailableError(name === 'onInboundAudio' ? 'inbound-audio' : 'outbound-audio', 'unsupported-transport');
       const remove = subscribe.call(path, listener);
-      // As a key listener does, a tap stops at the call's end, whether or not the capability removes it.
+      // As a key listener does, a tap stops at the call's end, whether or not the capability removes it. The path's own
+      // unsubscribe runs inside the call's end: a throw of it costs the end, and the other taps, nothing.
       let removed = false;
       const stop = (): void => {
         if (removed) return;
         removed = true;
         signal.removeEventListener('abort', stop);
-        remove();
+        try {
+          remove();
+        } catch {
+          // The path's failure to unsubscribe is its own.
+        }
       };
       signal.addEventListener('abort', stop, { once: true });
       if (signal.aborted) stop();

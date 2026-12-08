@@ -87,8 +87,13 @@ export class PlaybackQueue {
     // A chunk that ends a segment is recorded under its sequence before it is sent; its receipt makes the segment heard.
     this.tracker.sent(sequence, chunk.textBoundary);
     this.outstanding = sequence;
-    this.observe((observer) => observer.queued(pcm, this.generation, sequence));
+    // The slot is held before the observer hears the chunk, so a cancel it makes waits for this work, and the chunk is
+    // sent only after it, unless that cancel came first.
+    let release!: () => void;
+    const observed = new Promise<void>((resolve) => { release = resolve; });
     const work = (async () => {
+      await observed;
+      if (this.cancelled) throw new Error('playback cancelled');
       // The producer owns the bytes until this promise settles and must not mutate them meanwhile.
       await this.transport.sendAudio({ ...chunk, sequence, generation: { ...this.generation } });
       if (this.cancelled) throw new Error('playback cancelled');
@@ -102,6 +107,8 @@ export class PlaybackQueue {
       }
     })();
     this.pending = work;
+    this.observe((observer) => observer.queued(pcm, this.generation, sequence));
+    release();
     try {
       await work;
     } catch {
@@ -155,11 +162,14 @@ export class PlaybackQueue {
     this.observe((observer) => observer.cleared(this.generation, sequence));
   }
 
-  /** Calls the observer, if any; its failure is its own. */
-  private observe(call: (observer: PlaybackObserver) => void): void {
+  /** Calls the observer, if any; its failure, a throw or a rejected promise, is its own. */
+  private observe(call: (observer: PlaybackObserver) => unknown): void {
     if (!this.observer) return;
     try {
-      call(this.observer);
+      const result = call(this.observer);
+      if (result !== null && typeof result === 'object' && typeof (result as PromiseLike<unknown>).then === 'function') {
+        (result as PromiseLike<unknown>).then(undefined, () => undefined);
+      }
     } catch {
       // The observer hears the audio; the queue goes on whatever it does.
     }
