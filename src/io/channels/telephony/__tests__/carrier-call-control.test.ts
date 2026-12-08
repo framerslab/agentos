@@ -95,7 +95,7 @@ describe('carrier call control through a capability context', () => {
     const { manager, control, context } = await controlOf(provider);
     try {
       expect(control).toBe(provider);
-      expect([...control.capabilities]).toEqual(['transfer']);
+      expect([...control.capabilities].sort()).toEqual(['record', 'transfer']);
 
       await control.transferCall!({ providerCallId: context.providerCallId!, to: '+15550100199', mode: 'cold', ringingTimeoutMs: 30_000, callerId: '+15550100100', playDialtone: true });
       await control.transferCall!({ providerCallId: context.providerCallId!, to: 'sip:desk@pbx.example.com?x-team=a&b', mode: 'cold' });
@@ -119,7 +119,7 @@ describe('carrier call control through a capability context', () => {
     const { manager, control, context } = await controlOf(provider);
     try {
       expect(control).toBe(provider);
-      expect([...control.capabilities]).toEqual(['dtmf']);
+      expect([...control.capabilities].sort()).toEqual(['dtmf', 'record']);
 
       await control.sendDtmf!({ providerCallId: context.providerCallId!, digits: '1234#W' });
 
