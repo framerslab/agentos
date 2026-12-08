@@ -766,6 +766,8 @@ describe.each(STORES)("a learner's deletion, the store on %s", (_store, storeOpt
         (options.soulStore as { adapter?: StorageAdapter } | undefined)?.adapter ??
         (await resolveStorageAdapter({ filePath: path.join(dir, 'memory', '.store', 'memory.sqlite'), priority: ['better-sqlite3'], quiet: true }));
       if (!options.soulStore) adapters.push(adapter);
+      // The agent's own Brain: the case plants in it and reads it.
+      const brainId = storeBrain(a).brainId;
       await writeOf(await a.session('alice-s1', { userId: 'alice' }).send('My canary is named LARK-7.'));
       await writeOf(await a.session('bob-s1', { userId: 'bob' }).send('My finch is named WREN-2.'));
       // What a learner's turn files in its threads: a row under each session's thread id, in the session form.
@@ -775,14 +777,14 @@ describe.each(STORES)("a learner's deletion, the store on %s", (_store, storeOpt
              (brain_id, id, type, scope, content, embedding, strength, created_at,
               last_accessed, retrieval_count, tags, emotions, metadata, deleted, scope_id)
            VALUES (?, ?, 'episodic', 'thread', ?, NULL, 1.0, ?, NULL, 0, '[]', '{}', '{}', 0, ?)`,
-          ['aria-1', id, content, Date.now(), taggedScopeId(sessionId, '')],
+          [brainId, id, content, Date.now(), taggedScopeId(sessionId, '')],
         );
       /** Which of the two planted thread rows the store holds. */
       const threads = async (): Promise<string[]> =>
         (
           await adapter.all<{ id: string }>(
             "SELECT id FROM memory_traces WHERE brain_id = ? AND scope = 'thread' AND id IN ('alice-thread', 'bob-thread') ORDER BY id",
-            ['aria-1'],
+            [brainId],
           )
         ).map((row) => row.id);
       await plantThread('alice-thread', 'alice-s1', 'Sentinel-T1 said in her thread.');
@@ -804,7 +806,7 @@ describe.each(STORES)("a learner's deletion, the store on %s", (_store, storeOpt
       // A later write under her session's id with no user is refused; another session's write with no user goes on.
       const sessionRows = (id: string) =>
         adapter.all<{ content: string }>('SELECT content FROM memory_traces WHERE brain_id = ? AND scope_id = ?', [
-          'aria-1',
+          brainId,
           conversationScopeKey('aria-1', { kind: 'session', id }),
         ]);
       events.length = 0;
