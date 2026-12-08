@@ -48,7 +48,7 @@ import { chainKeyOf, Ledger } from './ledger/Ledger.js';
 import { LearnerSession, type LearnerSessionHost, type SessionBinding } from './LearnerSession.js';
 import { buildManifest } from './manifest.js';
 import { InMemoryLearningStore } from './store/InMemoryLearningStore.js';
-import type { FreezeRow, LearningStore, SessionRow } from './store/LearningStore.js';
+import { inOwnTransaction, type FreezeRow, type LearningStore, type SessionRow } from './store/LearningStore.js';
 import { SqlLearningStore } from './store/SqlLearningStore.js';
 import { latestTraitStateRow, readLearnerRecord, writeTraitRow } from './traitLoad.js';
 import { withOperatorSet } from './traitState.js';
@@ -845,7 +845,7 @@ class LearningLayer implements LearningLayerHandle, LearnerSessionHost {
     if (await this.tombstones.has(ready.store, { namespace: learner.namespace, userId: learner.userId })) {
       return { version: 1, learner, personaId: null, traitState: null, lessons: [], skills: [], ledger: [], outcomes: [], exportedAt };
     }
-    const read = await ready.store.transaction(async (tx) => ({
+    const read = await inOwnTransaction(ready.store, async (tx) => ({
       row: await tx.traitRow(learner.namespace, learner.agentKey, learner.userId),
       ledger: await tx.learnerLedgerRows(learner.namespace, learner.agentKey, learner.userId),
       lessons: await tx.learnerDocs('lessons', learner.namespace, learner.agentKey, learner.userId),

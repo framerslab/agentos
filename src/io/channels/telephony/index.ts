@@ -18,6 +18,20 @@ export type {
   StopListeningInput,
 } from './IVoiceCallProvider.js';
 export { CallManager } from './CallManager.js';
+
+// ── Call control and the capability seam for phone packs ─────────────────────
+export { isCallControl } from './ICallControl.js';
+export type { CallControlCapability, CallRecordingArtifact, CallRecordingHandle, ICallControl } from './ICallControl.js';
+export { CallCapabilityUnavailableError } from './capabilities.js';
+export type {
+  CallAudioFrame,
+  CallCapabilityContext,
+  CallCapabilityPayload,
+  CallCapabilityRegistry,
+  CallMediaPath,
+  CallOutputAudioEvent,
+  CallTransportKind,
+} from './capabilities.js';
 export type {
   CallManagerEventType,
   CallManagerEvent,
@@ -57,10 +71,27 @@ export {
   twilioConversationTwiml,
   twilioNotifyTwiml,
   twilioRejectTwiml,
+  twilioGatherTwiml,
+  twilioDialTwiml,
+  twilioRecordTwiml,
+  twilioPlayTwiml,
   telnyxStreamXml,
   plivoStreamXml,
   plivoNotifyXml,
   plivoRejectXml,
+  plivoGetInputXml,
+  plivoDialXml,
+  plivoRecordXml,
+} from './twiml.js';
+export type {
+  TwilioConversationOptions,
+  CarrierGatherInput,
+  TwilioGatherOptions,
+  CarrierDialOptions,
+  TwilioRecordOptions,
+  TwilioPlayOptions,
+  PlivoGetInputOptions,
+  PlivoRecordOptions,
 } from './twiml.js';
 
 // ── WAVE files, for phone capability packs that keep or play a call's audio ──

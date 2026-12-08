@@ -104,6 +104,7 @@ describe('the learning surface at the package root', () => {
     expect(root.createLearningLayer).toBe(learning.createLearningLayer);
     expect(root.InMemoryLearningStore).toBe(learning.InMemoryLearningStore);
     expect(root.SqlLearningStore).toBe(learning.SqlLearningStore);
+    expect(root.LearningTransactionError).toBe(learning.LearningTransactionError);
     expect(root.toolLearningContextFor).toBe(learning.toolLearningContextFor);
     for (const name of ['Ledger', 'deferLearnerSession', 'ensureLearningSchema', 'resolveLearning']) {
       expect(name in learning).toBe(true);

@@ -420,6 +420,20 @@ export const EXTENSION_KIND_MEETING_PROVIDER = 'meeting-provider';
 export type MeetingProviderDescriptor = ExtensionDescriptor<import('../io/channels/meetings/IMeetingBotProvider.js').IMeetingBotProvider> & {
   kind: typeof EXTENSION_KIND_MEETING_PROVIDER;
 };
+/** Extension kind for voice call providers (Twilio, Telnyx, Plivo, ...): the provider a `CallManager` registers. */
+export const EXTENSION_KIND_VOICE_CALL_PROVIDER = 'voice-provider';
+/** The descriptor of a voice call provider, with the call control it offers when it offers any. */
+export type VoiceCallProviderDescriptor = ExtensionDescriptor<
+  import('../io/channels/telephony/IVoiceCallProvider.js').IVoiceCallProvider & Partial<import('../io/channels/telephony/ICallControl.js').ICallControl>
+> & {
+  kind: typeof EXTENSION_KIND_VOICE_CALL_PROVIDER;
+};
+/** Extension kind for call capabilities (call transfer, voicemail, recording, hold), created per call by `CallManager.useCapability`. */
+export const EXTENSION_KIND_CALL_CAPABILITY = 'call-capability';
+/** The descriptor of a call capability: its payload names the capability and creates it for a call. */
+export type CallCapabilityDescriptor = ExtensionDescriptor<import('../io/channels/telephony/capabilities.js').CallCapabilityPayload> & {
+  kind: typeof EXTENSION_KIND_CALL_CAPABILITY;
+};
 /** Scoped VAD factories own an awaited per-call IVadSession. */
 export const EXTENSION_KIND_VAD_SESSION = 'vad-session-provider';
 /** Audio endpoint factories receive the sequenced PCM fan-out. */
