@@ -2815,7 +2815,14 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
       const { reapplyInOtherBrains, leavesSubjectRows } = await import('../../cognition/memory/io/wikiDeletion.js');
       const others = await reapplyInOtherBrains({ memory, ledger: forgotten, agentId });
       reports.push(...others);
-      const leftRows = (others.unsettled ?? 0) > 0 || reports.some((report) => leavesSubjectRows(report));
+      let leftRows = (others.unsettled ?? 0) > 0 || reports.some((report) => leavesSubjectRows(report));
+      // A delete the database answered without deleting (a trigger that skips it) leaves a report that says reached:
+      // each subject deleted again is read back under its own key, and one that still holds a trace there is left.
+      for (const subject of reapplied) {
+        if (leftRows) break;
+        const key = conversationScopeKey(agentId, subject);
+        if ((await memory.tracesStoredBefore('conversation', key, Number.MAX_SAFE_INTEGER)).length > 0) leftRows = true;
+      }
       // Read once for every subject deleted again, after all of them: most re-applications delete nobody.
       await withRecipients(reports);
       // Read once the ledger is up to date from its copy: at the open, and again while it held none. Only a tombstone

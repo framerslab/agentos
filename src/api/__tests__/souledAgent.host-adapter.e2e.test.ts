@@ -319,12 +319,14 @@ interface RefusedDeletes {
  * open. Once the database lets the deletes through, the open deletes her rows and serves bob, though its report names
  * stores no deletion reaches (a conversation's own history, the organization's memory).
  */
-async function refusesOpenOverForgottenRows(adapter: StorageAdapter, deletes: RefusedDeletes): Promise<void> {
+async function refusesOpenOverForgottenRows(adapter: StorageAdapter, deletes: RefusedDeletes, silent = false): Promise<void> {
   const { a } = await open('aria-1', { soulStore: { adapter }, tombstoneCopy: copyAt('aria') });
   await turn(a, adapter, 's1', 'alice', 'My canary is LARK-7.');
   await turn(a, adapter, 's2', 'bob', 'My canary is WREN-2.');
   await deletes.refuse(userKey('alice'));
-  expect((await a.forgetUser!('alice')).complete).toBe(false);
+  const report = await a.forgetUser!('alice');
+  // A delete the database refuses with an error leaves the deletion incomplete; one it skips without an error does not.
+  if (!silent) expect(report.complete).toBe(false);
   await closed(a);
   expect(JSON.stringify(await rowsUnder(adapter, userKey('alice')))).toContain('LARK-7');
 
@@ -347,21 +349,26 @@ async function refusesOpenOverForgottenRows(adapter: StorageAdapter, deletes: Re
   await closed(again);
 }
 
-/** The deletes of a key's traces refused by a SQLite trigger. */
-const sqliteRefusedDeletes = (adapter: StorageAdapter): RefusedDeletes => ({
+/** The deletes of a key's traces refused by a SQLite trigger, with an error or, `silent`, skipped without one. */
+const sqliteRefusedDeletes = (adapter: StorageAdapter, silent = false): RefusedDeletes => ({
   refuse: (key) =>
     adapter.exec(
       `CREATE TRIGGER refuse_forgotten_delete BEFORE DELETE ON memory_traces WHEN OLD.scope_id = '${key.replace(/'/g, "''")}'
-       BEGIN SELECT RAISE(ABORT, 'refused'); END`,
+       BEGIN SELECT ${silent ? 'RAISE(IGNORE)' : "RAISE(ABORT, 'refused')"}; END`,
     ),
   allow: () => adapter.exec('DROP TRIGGER refuse_forgotten_delete'),
 });
 
-/** The deletes of a key's traces refused by a PostgreSQL trigger in the adapter's schema. */
-const postgresRefusedDeletes = (adapter: StorageAdapter): RefusedDeletes => ({
+/**
+ * The deletes of a key's traces refused by a PostgreSQL trigger in the adapter's schema, with an error or, `silent`,
+ * skipped without one (the row trigger returns no row).
+ */
+const postgresRefusedDeletes = (adapter: StorageAdapter, silent = false): RefusedDeletes => ({
   refuse: async (key) => {
     await adapter.exec(
-      "CREATE FUNCTION refuse_forgotten_delete() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'refused'; END $$",
+      silent
+        ? 'CREATE FUNCTION refuse_forgotten_delete() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$'
+        : "CREATE FUNCTION refuse_forgotten_delete() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'refused'; END $$",
     );
     await adapter.exec(
       `CREATE TRIGGER refuse_forgotten_delete BEFORE DELETE ON memory_traces FOR EACH ROW
@@ -444,6 +451,11 @@ describe(`a souled agent's store on the host's adapter, on runtime ${RUNTIME}`, 
   it("refuses to open, with LEDGER_REAPPLY_FAILED, a store on the host's SQLite adapter whose re-application leaves a forgotten person's rows", async () => {
     const adapter = await sqliteAdapter();
     await refusesOpenOverForgottenRows(adapter, sqliteRefusedDeletes(adapter));
+  });
+
+  it("refuses to open a store on the host's SQLite adapter whose database skips a forgotten person's deletes without an error", async () => {
+    const adapter = await sqliteAdapter();
+    await refusesOpenOverForgottenRows(adapter, sqliteRefusedDeletes(adapter, true), true);
   });
 
   it("refuses each bad open and leaves the host's adapter open", async () => {
@@ -744,6 +756,11 @@ describe.skipIf(!POSTGRES_URL)(`a souled agent's store on a PostgreSQL adapter, 
   it("refuses to open, with LEDGER_REAPPLY_FAILED, a store on the host's PostgreSQL adapter whose re-application leaves a forgotten person's rows", async () => {
     const adapter = await postgresAdapter(newSchema());
     await refusesOpenOverForgottenRows(adapter, postgresRefusedDeletes(adapter));
+  });
+
+  it("refuses to open a store on the host's PostgreSQL adapter whose database skips a forgotten person's deletes without an error", async () => {
+    const adapter = await postgresAdapter(newSchema());
+    await refusesOpenOverForgottenRows(adapter, postgresRefusedDeletes(adapter, true), true);
   });
 
   it('refuses an adapter opened without the int8 parser, and leaves it open', async () => {
