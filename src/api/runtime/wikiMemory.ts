@@ -23,7 +23,6 @@ import type {
 import type { ForgetReport } from '../../cognition/learning/types.js';
 import { shareForgottenLedger } from '../../cognition/memory/suppression/learnerTombstones.js';
 import { issueDeletionReceipt, receiptEraseOf, type DeletionReceipt } from '../../cognition/memory/suppression/deletionReceipt.js';
-import { eraseFromOtherBrains, reapplyInOtherBrains } from '../../cognition/memory/io/wikiDeletion.js';
 import { createSoulMind, registerSessionTurnCheck, shareSoulStore, type LegacyGmiMemory } from './soulStore.js';
 import { SOUL_TURN_NOTHING, type SoulFiling, type SoulTurnAnswer, type SoulTurnMemory } from '../../cognition/substrate/soulTurnMemory.js';
 import { guardedWrite, insideGuardedWrite } from '../../cognition/memory/suppression/guardedWrite.js';
@@ -2699,6 +2698,8 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
         if (storeHoldsNoMore(report)) for (const subject of forgottenSubjects) subjects.delete(conversationScopeKey(agentId, subject));
         // Every other Brain on the store's adapter: the ledger refuses the person and the linked sessions in all of
         // them, so the deletion erases them there too, each Brain named in the report.
+        // Loaded on use: the sweep reads Brain files, which stay out of this module's static import graph.
+        const { eraseFromOtherBrains } = await import('../../cognition/memory/io/wikiDeletion.js');
         const others = await eraseFromOtherBrains({
           memory,
           ledger: forgotten,
@@ -2808,6 +2809,7 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
         if (storeHoldsNoMore(report) && subject) subjects.delete(conversationScopeKey(agentId, subject));
       });
       // Every other Brain on the store's adapter: each forgotten subject its rows still name is erased there again.
+      const { reapplyInOtherBrains } = await import('../../cognition/memory/io/wikiDeletion.js');
       reports.push(...(await reapplyInOtherBrains({ memory, ledger: forgotten, agentId })));
       // Read once for every subject deleted again, after all of them: most re-applications delete nobody.
       await withRecipients(reports);
