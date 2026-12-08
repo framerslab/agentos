@@ -1537,6 +1537,32 @@ describe.each(RUNTIMES)('with %s', (_name, runtime) => {
       expect(inFile()).toBe(false);
     });
 
+    it("refuses to open while another Brain on the store's file keeps a forgotten person's trace its database skipped deleting", async () => {
+      const { a } = await open();
+      await a.close();
+      const other = await Memory.createSqlite(storeFile(), { brainId: 'other-agent-brain' });
+      try {
+        await other.remember('Sentinel-S1 alice keeps snails.', { type: 'episodic', scope: 'conversation', scopeId: conversationScopeKey('other-agent', alice) });
+      } finally {
+        await other.close();
+      }
+      const { a: second } = await open();
+      // The other Brain's deletes are skipped by the database without an error, so its erase reports them done.
+      const db = new Database(storeFile(), { fileMustExist: true });
+      try {
+        db.exec("CREATE TRIGGER skip_other BEFORE DELETE ON memory_traces WHEN OLD.brain_id = 'other-agent-brain' BEGIN SELECT RAISE(IGNORE); END");
+      } finally {
+        db.close();
+      }
+      await second.forgetUser!('alice');
+      await second.close();
+      expect(rows<{ id: string }>(storeFile(), "SELECT id FROM memory_traces WHERE brain_id = 'other-agent-brain'")).toHaveLength(1);
+
+      events.length = 0;
+      await expect(open()).rejects.toMatchObject({ name: 'MemoryLedgerError', code: 'LEDGER_REAPPLY_FAILED' });
+      expect(lines('memory.ledger_refused')).toEqual([expect.objectContaining({ type: 'MemoryLedgerError', code: 'LEDGER_REAPPLY_FAILED' })]);
+    });
+
     it('raises the mark on forgetUser and leaves it on a re-apply', async () => {
       const { a } = await open();
       const start = stateIn(storeFile());

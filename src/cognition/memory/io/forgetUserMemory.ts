@@ -984,6 +984,31 @@ export interface ReapplyTombstonesOptions
   changing?: (scopeId: string) => void;
 }
 
+/**
+ * The entries of a deletion report that name rows of its subject in the store's Brains: one not reached leaves rows of
+ * the subject there. The full-text index, the vector index and the write-ahead log, the archive, a store of the
+ * caller's own, the learning store, a passed GMI store, older memory nobody attributed and a table family the store's
+ * role may not read name no such row.
+ */
+const SUBJECT_ROW_STORES: ReadonlySet<string> = new Set([
+  'conversation memory',
+  'traces that name the user under other scopes',
+  'learner and session scopes',
+  'legacy memory attributed to the user',
+  'cognitive memory',
+]);
+
+/**
+ * Whether a deletion report leaves rows of its subject in the store's Brains: an entry naming such rows not reached
+ * ({@link SUBJECT_ROW_STORES}), or a page not deleted. A souled agent's open refuses a store whose re-application of
+ * the tombstones gives one.
+ *
+ * @internal
+ */
+export function leavesSubjectRows(report: Pick<ForgetMemoryReport, 'stores' | 'pages'>): boolean {
+  return report.pages.failed.length > 0 || report.stores.some((entry) => !entry.reached && SUBJECT_ROW_STORES.has(entry.store));
+}
+
 /** Per-subject replay reports, with optional diagnostics for a learning store scan that could not finish. */
 export type TombstoneReplayResult = ForgetMemoryReport[] & {
   /** A scan is unavailable when the store has no enumeration, and failed when the store could not be opened or read. */

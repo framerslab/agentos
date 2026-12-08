@@ -28,6 +28,15 @@ import type { ForgottenLedger, SuppressionSubject } from '../suppression/Forgott
 import { brainOf } from './facade/handedBrain.js';
 import { Memory } from './facade/Memory.js';
 import { forgetUserMemory, reapplyDeletedTracesIn, subjectsOfLearnerScopes, type ForgetMemoryReport } from './forgetUserMemory.js';
+
+export { leavesSubjectRows } from './forgetUserMemory.js';
+
+/**
+ * The reports of a re-application in the other Brains on an adapter ({@link reapplyInOtherBrains}), and how many of
+ * its steps could not establish that a Brain holds no row of a forgotten subject: the listing of the Brains, a Brain
+ * whose view or rows could not be read, and a forgotten subject whose erase there threw.
+ */
+export type OtherBrainsReplay = ForgetMemoryReport[] & { unsettled?: number };
 import { liveMemoryManagersOn } from './liveMemoryManagers.js';
 
 /** One Brain on an adapter: its table family's prefix and its id, and whether its family keeps an archive table. */
@@ -208,6 +217,39 @@ async function removeIndexFiles(own: Memory, brain: AdapterBrain): Promise<void>
 }
 
 /**
+ * Whether `memory`'s Brain still names one of `subjects` once their erase is done: by a conversation key its rows or
+ * pages are filed under, under any agent's id (a page's chunks and soft-deleted rows included), or by a learner or
+ * session scope id read back to it. A delete the database answered without deleting (a trigger that skips the row)
+ * leaves the erase's report saying reached; this reads the rows themselves.
+ *
+ * @internal
+ */
+export async function stillNames(
+  memory: Memory,
+  subjects: readonly SuppressionSubject[],
+  namespaces: readonly string[],
+  agentId: string,
+): Promise<boolean> {
+  if (subjects.length === 0) return false;
+  // The operator's key names no subject: it has no id.
+  const named = (subject: { kind: string; id?: string } | undefined): boolean => {
+    const kind = subject?.kind;
+    const id = subject?.id;
+    return id !== undefined && subjects.some((one) => one.kind === kind && one.id === id);
+  };
+  for (const key of await memory.listConversationKeys()) if (named(parseConversationScopeKey(key)?.subject)) return true;
+  for (const subject of (await subjectsOfLearnerScopes(memory, namespaces, agentId)).subjects) if (named(subject)) return true;
+  return false;
+}
+
+/**
+ * The Brains whose vector index files a removal failed to take after a re-application deleted traces there, by file,
+ * table family and id: the next re-application in this process tries again though no deleted trace is left to find
+ * them by. A Brain's own next open builds its index again from its rows.
+ */
+const indexFilesOwed = new Set<string>();
+
+/**
  * Hands a log checkpoint an erasure view still owes to the agent's own facade on the same store: the view is discarded
  * once its Brain is done, and the facade's next {@link Memory.finishErasure} (a re-application, a retention sweep, a
  * correction) makes the checkpoint, so the log does not keep the erased pages.
@@ -327,27 +369,36 @@ export async function eraseFromOtherBrains(input: {
  * failed, are counted in one `memory.deletion_step_skipped` line and found again by the next re-application.
  *
  * @returns One report per Brain and subject erased again, each naming the Brain as one `stores` entry in front of its
- *   own entries.
+ *   own entries; `unsettled` counts the steps that could not establish that a Brain holds no row of a forgotten
+ *   subject (the listing, a Brain whose view or rows could not be read, a subject whose erase threw), unset for none.
+ *   A family the search path resolves to another schema is not one, and with no forgotten subject in the ledger (its
+ *   deleted-trace markers alone) none is.
  * @internal
  */
 export async function reapplyInOtherBrains(input: {
   memory: Memory;
   ledger: ForgottenLedger;
   agentId: string;
-}): Promise<ForgetMemoryReport[]> {
+}): Promise<OtherBrainsReplay> {
   const { memory, ledger, agentId } = input;
   // Nothing to apply again: no tombstone, and no trace a correction or a single deletion recorded as deleted.
-  if ((await ledger.size()) === 0 && (await ledger.deletedTraceIds()).length === 0) return [];
+  /** Whether the ledger holds a forgotten subject: with deleted-trace markers alone, no step is unsettled. */
+  const holdsSubjects = (await ledger.size()) > 0;
+  if (!holdsSubjects && (await ledger.deletedTraceIds()).length === 0) return [];
   const own = { prefix: memory.tablePrefix.toLowerCase(), brainId: brainOf(memory).brainId };
-  const reports: ForgetMemoryReport[] = [];
+  const reports: OtherBrainsReplay = [];
   let skipped = 0;
+  /** The steps that could not establish that a Brain holds no row of a forgotten subject. */
+  let unsettled = 0;
   let listing: Awaited<ReturnType<typeof listAdapterBrainIds>>;
   try {
     listing = await ledger.exclusively(() => listAdapterBrainIds(brainOf(memory).adapter, own));
   } catch {
     // The agent's own Brain was cleaned already; the other Brains are found again at the next re-application.
     memoryLog.warn('memory.deletion_step_skipped', { step: 'store', code: 'BRAINS_UNLISTED', count: 0 });
-    return [];
+    const unlisted: OtherBrainsReplay = [];
+    if (holdsSubjects) unlisted.unsettled = 1;
+    return unlisted;
   }
   skipped += listing.unresolved.length;
   for (const brain of listing.brains) {
@@ -363,11 +414,15 @@ export async function reapplyInOtherBrains(input: {
       const again = await reapplyDeletedTracesIn({ memory: view, ledger, wiki: { storeFor: participant.storeFor }, mind: participant.mind });
       if (again.missed > 0) skipped += 1;
       // The Brain's vector index files beside a SQLite store's file hold the deleted traces' vectors and ids: they go
-      // as a deletion's do, and the Brain builds its index again at its next open. One left is counted.
-      if (again.traces > 0) {
+      // as a deletion's do, and the Brain builds its index again at its next open. One left is counted, and tried again
+      // at the next re-application in this process.
+      const owedKey = JSON.stringify([await databaseFile(memory), brain.prefix, brain.brainId]);
+      if (again.traces > 0 || indexFilesOwed.has(owedKey)) {
         try {
           await removeIndexFiles(memory, brain);
+          indexFilesOwed.delete(owedKey);
         } catch {
+          indexFilesOwed.add(owedKey);
           skipped += 1;
         }
       }
@@ -385,6 +440,7 @@ export async function reapplyInOtherBrains(input: {
       });
     } catch {
       skipped += 1;
+      if (holdsSubjects) unsettled += 1;
       if (opened) keepOwedCheckpoint(memory, opened);
       continue;
     }
@@ -413,10 +469,25 @@ export async function reapplyInOtherBrains(input: {
         reports.push({ ...report, stores: [entry, ...report.stores] });
       } catch {
         skipped += 1;
+        unsettled += 1;
+      }
+    }
+    // A delete the database answered without deleting leaves a report that says reached: each subject erased here is
+    // read back by what the Brain's rows still name of it ({@link stillNames}).
+    if (forgotten.length > 0) {
+      try {
+        if (await stillNames(participant.view, forgotten, ledger.namespaces, agentId)) {
+          skipped += 1;
+          unsettled += 1;
+        }
+      } catch {
+        skipped += 1;
+        unsettled += 1;
       }
     }
     keepOwedCheckpoint(memory, participant.view);
   }
   if (skipped > 0) memoryLog.warn('memory.deletion_step_skipped', { step: 'store', code: 'BRAIN_UNREACHED', count: skipped });
+  if (unsettled > 0) reports.unsettled = unsettled;
   return reports;
 }
