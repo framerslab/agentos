@@ -777,10 +777,14 @@ describe.each(STORES)("a learner's deletion, the store on %s", (_store, storeOpt
            VALUES (?, ?, 'episodic', 'thread', ?, NULL, 1.0, ?, NULL, 0, '[]', '{}', '{}', 0, ?)`,
           ['aria-1', id, content, Date.now(), taggedScopeId(sessionId, '')],
         );
+      /** Which of the two planted thread rows the store holds. */
       const threads = async (): Promise<string[]> =>
-        (await adapter.all<{ id: string }>("SELECT id FROM memory_traces WHERE brain_id = ? AND scope = 'thread' ORDER BY id", ['aria-1'])).map(
-          (row) => row.id,
-        );
+        (
+          await adapter.all<{ id: string }>(
+            "SELECT id FROM memory_traces WHERE brain_id = ? AND scope = 'thread' AND id IN ('alice-thread', 'bob-thread') ORDER BY id",
+            ['aria-1'],
+          )
+        ).map((row) => row.id);
       await plantThread('alice-thread', 'alice-s1', 'Sentinel-T1 said in her thread.');
       await plantThread('bob-thread', 'bob-s1', 'Sentinel-T2 said in his thread.');
       const ledger = a.memory!.forgotten!;
