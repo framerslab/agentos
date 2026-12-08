@@ -52,7 +52,7 @@ export function couldBeSessionForm(id: string): boolean {
   return id.startsWith('/') || id.includes('//');
 }
 
-/** The person or the session a `user`, `persona` or `thread` scope id is filed for, with the namespace its form names. */
+/** The person or the session a `user` or `persona` scope id is filed for, with the namespace its form names. */
 export interface ScopeSubject {
   kind: 'user' | 'session';
   id: string;
@@ -73,36 +73,31 @@ function sessionOfForm(owner: string): Omit<ScopeSubject, 'kind'> | 'unreadable'
 }
 
 /**
- * The person or the session a `user`, `persona` or `thread` scope id is filed for, read back from the forms above, in
- * a Brain that holds the encoded form (`encoded`, the form a learning layer re-files a Brain in): session forms first
- * (an id that begins with `/` or holds `//` is a session's, never a user's), then a learner's `<u>`, `<namespace>/<userId>`
- * with exactly one `/` between two parts or a plain user id. A `persona` id is read by its part before `::`, and a
- * `thread` id is the session or conversation it names. In a Brain that holds the plain form, a `user` id is a plain
- * user id and a `persona` id's part before its last `::` is one.
+ * The person or the session a `user` or `persona` scope id is filed for, read back from the forms above. Session forms
+ * are read first, in a Brain in either form: an id that begins with `/` or holds `//` is a session's, never a user's (a
+ * learning layer writes them whether or not its re-file of the Brain committed). Then, in a Brain that holds the
+ * encoded form (`encoded`, the form a learning layer re-files a Brain in), a learner's `<u>`: `<namespace>/<userId>`
+ * with exactly one `/` between two parts, or a plain user id; in a Brain that holds the plain form, a plain user id. A
+ * `persona` id is read by its part before `::`.
  *
- * @returns Undefined for an id that is no learner's or session's: another scope, a `persona` id with no `::` (an
- *   agent's own persona memory), a `thread` id in no session form (a plain one, as a Brain in the plain form holds and
- *   a re-file leaves); `'unreadable'` for an id in one of the forms above that does not read back.
+ * @returns Undefined for an id that is no learner's or session's: another scope (a `thread` id included, whose plain
+ *   form a re-file leaves and a session form can spell), and a `persona` id with no `::` (an agent's own persona
+ *   memory); `'unreadable'` for an id in one of the forms above that does not read back.
  */
 export function parseScopeSubject(scope: string, scopeId: string, encoded: boolean): ScopeSubject | 'unreadable' | undefined {
-  if (scope !== 'user' && scope !== 'persona' && scope !== 'thread') return undefined;
-  if (scope === 'persona' && !scopeId.includes('::')) return undefined;
-  if (!encoded) {
-    if (scope === 'thread') return undefined;
-    const at = scope === 'persona' ? scopeId.lastIndexOf('::') : scopeId.length;
-    const id = scopeId.slice(0, at);
-    return id === '' ? 'unreadable' : { kind: 'user', id, namespace: '' };
-  }
+  if (scope !== 'user' && scope !== 'persona') return undefined;
   let owner = scopeId;
   if (scope === 'persona') {
-    const at = scopeId.indexOf('::');
-    if (at === 0 || decodePlainId(scopeId.slice(at + 2)) === undefined) return 'unreadable';
+    if (!scopeId.includes('::')) return undefined;
+    const at = encoded ? scopeId.indexOf('::') : scopeId.lastIndexOf('::');
+    if (at === 0) return 'unreadable';
+    if (encoded && decodePlainId(scopeId.slice(at + 2)) === undefined) return 'unreadable';
     owner = scopeId.slice(0, at);
   }
   const session = sessionOfForm(owner);
   if (session === 'unreadable') return 'unreadable';
   if (session !== undefined) return { kind: 'session', ...session };
-  if (scope === 'thread') return undefined;
+  if (!encoded) return owner === '' ? 'unreadable' : { kind: 'user', id: owner, namespace: '' };
   const slash = owner.indexOf('/');
   if (slash < 0) {
     const id = decodePlainId(owner);
