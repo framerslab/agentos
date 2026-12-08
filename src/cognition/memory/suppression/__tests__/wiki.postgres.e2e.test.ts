@@ -712,7 +712,11 @@ describe.skipIf(!RUNS)('per-user wiki memory on PostgreSQL', () => {
       eraseFromOtherBrains({ memory, ledger, agentId: AGENT, subjects: [{ subject: ALICE, tombstone: { form, written } }] }),
       'the sweep',
     );
-    expect(swept).toEqual({ stores: [{ store: 'Brain other-brain', reached: true, deleted: expect.any(Number) }], incomplete: false });
+    expect(swept).toEqual({
+      stores: [{ store: 'Brain other-brain', reached: true, deleted: expect.any(Number) }],
+      pages: { deleted: 0, failed: [] },
+      incomplete: false,
+    });
     expect(await contents('other-brain')).toEqual(['GOATS-3']);
 
     // A restore brings alice's row back into the other Brain: a re-application erases it there again, and leaves bob's.

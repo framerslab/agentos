@@ -1007,6 +1007,25 @@ interface DeletedTracesReapplied {
  * ({@link Memory.pagesCitingTraces}) and goes the same way, so a page whose delete failed once is found again by the
  * next re-application.
  */
+/**
+ * Deletes again, in `memory`, the traces the ledger records as deleted that it holds, with each page built from one,
+ * under the ledger's barrier held alone: the step a re-application runs on the agent's own store, for another Brain on
+ * its adapter. @internal
+ */
+export async function reapplyDeletedTracesIn(input: {
+  memory: Memory;
+  ledger: ForgottenLedger;
+  wiki: { storeFor(scopeId: string): SubjectPages };
+  mind?: Pick<SoulMind, 'deleteKey' | 'deleteTraces'>;
+}): Promise<{ traces: number; missed: number }> {
+  const later: Array<() => Promise<void>> = [];
+  const done = await input.ledger.exclusively(() =>
+    reapplyDeletedTraces({ memory: input.memory, wiki: input.wiki, ...(input.mind ? { mind: input.mind } : {}) }, input.ledger, later),
+  );
+  await runOnceReleased(input.ledger, later);
+  return { traces: done.traces, missed: done.missed };
+}
+
 async function reapplyDeletedTraces(
   options: Pick<ReapplyTombstonesOptions, 'memory' | 'wiki' | 'onKey' | 'changing' | 'mind' | 'sessionsOf'>,
   ledger: ForgottenLedger,
