@@ -7,7 +7,7 @@ import type { NodeAudioBackend } from './node/backends.js';
 import type { WakeWordProvider } from '../speech/types.js';
 import type { WebRTCStreamTransportConfig, RTCPeerConnectionLike } from '../voice-pipeline/WebRTCStreamTransport.js';
 import type { WebSocketLike, WebSocketStreamTransportConfig } from '../voice-pipeline/WebSocketStreamTransport.js';
-import type { IStreamTransport, IVoicePipelineAgentSession, VoicePipelineSession } from '../voice-pipeline/types.js';
+import type { CapturedTurn, IStreamTransport, IVoicePipelineAgentSession, TurnCapture, VoicePipelineSession } from '../voice-pipeline/types.js';
 
 /** A connected media path. The session owns its transport until it closes. */
 export type VoiceTransportConfig =
@@ -84,4 +84,11 @@ export interface VoiceSession extends VoicePipelineSession {
    * without the word. `commitUserTurn()` submits the turn and `clearUserTurn()` discards it.
    */
   startUserTurn(): void;
+  /**
+   * Takes the session's completed user turns for one owner, as an IVR gather does: until `release()`, each turn and each
+   * typed text goes to `onTurn` and never to the agent or the conversation. A reply the agent is preparing or speaking
+   * is cut as the capture begins; a prompt from `say()` is not. `release()` gives the turns back and drops what was heard
+   * toward a turn not yet complete. Throws on a closed session and while another owner holds the turns.
+   */
+  captureTurns(onTurn: (turn: CapturedTurn) => void): TurnCapture;
 }

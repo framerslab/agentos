@@ -1518,6 +1518,31 @@ describe('VoicePipelineOrchestrator', () => {
     expect(orchestrator.state).toBe('listening');
   });
 
+  it("drops a client line a capture's release cleared while the line's speech start waited for the barge-in answer: its words reach no detector", async () => {
+    const session = await startSession();
+    const log = logDetector();
+    transport.emit('message', { type: 'text_input', text: 'Cancel my order.' });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(orchestrator.state).toBe('speaking');
+    // The user speaks over the reply: the line's speech start waits for the barge-in handler's answer, held here.
+    let decide!: (action: BargeinAction) => void;
+    vi.mocked(bargein.handleBargein).mockImplementationOnce(() => new Promise<BargeinAction>((resolve) => { decide = resolve; }));
+    transport.emit('message', clientTranscript('63', 'Wait', false));
+    // Microtasks only: the message's turn on the chain comes, and no timer asks the handler again.
+    for (let tick = 0; tick < 25; tick += 1) await Promise.resolve();
+    expect(bargein.handleBargein).toHaveBeenCalledOnce();
+    // A capture is taken and released while the speech start waits: the release drops the open line.
+    session.captureTurns!(vi.fn()).release();
+    decide({ type: 'cancel' });
+    await vi.advanceTimersByTimeAsync(0);
+    // What the client still sends of the dropped line reaches nothing.
+    transport.emit('message', clientTranscript('63', 'Wait, stop.', true));
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(log.filter((entry) => entry.startsWith('interim') || entry.startsWith('final'))).toEqual([]);
+    expect(vi.mocked(agentSession.sendText).mock.calls.map(([text]) => text)).toEqual(['Cancel my order.']);
+  });
+
   it("closes no line typed text dropped while the text's reply speaks: its timer ends no speech five seconds later, and the user listens from the text on", async () => {
     await startSession();
     const log = logDetector();
