@@ -95,6 +95,40 @@ interface GatherSession extends EventEmitter {
 }
 
 /**
+ * Waits until a started session listens: `true` once it does (or at once for a session that reports no state), `false`
+ * when it closes or the signal aborts first. The session's state is read on each of its agent and pipeline state
+ * events; every listener is removed once it settles.
+ *
+ * @param session - The started session.
+ * @param signal - The node's abort signal.
+ * @returns Whether the session listens.
+ */
+function untilListening(session: EventEmitter, signal: AbortSignal | undefined): Promise<boolean> {
+  const state = (): unknown => (session as { state?: unknown }).state;
+  if (state() === 'listening' || state() === undefined) return Promise.resolve(true);
+  if (state() === 'closed' || signal?.aborted) return Promise.resolve(false);
+  return new Promise<boolean>((resolve) => {
+    const finish = (listening: boolean): void => {
+      session.off('agent_state_changed', check);
+      session.off('state_change', check);
+      session.off('close', closed);
+      signal?.removeEventListener('abort', closed);
+      resolve(listening);
+    };
+    const check = (): void => {
+      const now = state();
+      if (now === 'listening') finish(true);
+      else if (now === 'closed') finish(false);
+    };
+    const closed = (): void => finish(false);
+    session.on('agent_state_changed', check);
+    session.on('state_change', check);
+    session.on('close', closed);
+    signal?.addEventListener('abort', closed, { once: true });
+  });
+}
+
+/**
  * What a gather node runs over: the prompts through the transport adapter (or the session's own `say()`), keys from
  * the transport's `dtmf` events and, for a call whose keys come by webhook, from the call manager, the session's turn
  * capture, and the end of the call from the transport and the session.
@@ -381,9 +415,11 @@ export class VoiceNodeExecutor {
       if (voiceConfig.speakText && !interrupted) {
         const text = voiceConfig.speakText;
         // A prompt starts only on a session that listens; one busy with a reply gets the line as node output through
-        // the adapter, which adds it to the speech under way, when the adapter delivers node output.
+        // the adapter, which adds it to the speech under way, when the adapter delivers node output. With no started
+        // session to tell (an adapter given relayed events and an orchestrator), the line is node output too, as it
+        // always was: a prompt would be refused while the orchestrator speaks.
         const sessionState = (speaker as { state?: unknown } | undefined)?.state;
-        const ready = sessionState === undefined || sessionState === 'listening';
+        const ready = speaker !== undefined && (sessionState === undefined || sessionState === 'listening');
         const asOutput = !ready && typeof adapter?.deliverNodeOutput === 'function';
         const speaking = (async () => {
           try {
@@ -393,6 +429,9 @@ export class VoiceNodeExecutor {
             let spoken = false;
             if (asOutput) await adapter!.deliverNodeOutput!(node.id, text);
             else if (typeof speaker?.say === 'function') {
+              // A session busy with a reply, with nothing to add the line to it, speaks the line once it listens again;
+              // one that closes first, or a node aborted first, speaks nothing.
+              if (!(await untilListening(speaker, parentSignal))) return;
               await speaker.say(text);
               spoken = true;
             } else if (adapter?.speakPrompt) {
@@ -819,8 +858,9 @@ export class VoiceNodeExecutor {
         const sessionState = (session as { state?: unknown }).state;
         let agentListening = events !== 'session' || sessionState === undefined || sessionState === 'listening';
         // The user speaking holds the silence too, on a started session, whose user state reports the speech's end;
-        // relayed events report only its start, which resets the timer.
-        let userSpeaking = false;
+        // relayed events report only its start, which resets the timer. A caller already speaking as the node starts
+        // holds it from the start.
+        let userSpeaking = events === 'session' && (session as { userState?: unknown }).userState === 'speaking';
 
         /**
          * Reset the silence watchdog -- called on any speech activity. Once the race has settled it sets no timer: an

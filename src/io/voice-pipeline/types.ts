@@ -2017,6 +2017,13 @@ export interface VoicePipelineSession extends EventEmitterLike {
   readonly state: PipelineState;
 
   /**
+   * What the user is doing now, as the session's last `user_state_changed` reported it (`'listening'` before any): a
+   * host or a voice node that starts while the user speaks reads it here. Both of `VoicePipelineOrchestrator`'s
+   * runtimes set it; a session of another kind may leave it unset.
+   */
+  readonly userState?: VoiceUserState;
+
+  /**
    * The transport this session is bound to. Useful for sending out-of-band
    * control messages without going through the pipeline.
    */

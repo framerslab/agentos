@@ -1966,8 +1966,9 @@ export class VoicePipelineOrchestrator extends EventEmitter {
       close: (reason?: string) => this.stopSession(reason),
       captureTurns: (onTurn: (turn: CapturedTurn) => void) => this.captureTurns(onTurn),
     });
-    // A getter, so the session reads the state of the moment rather than a copy taken here.
+    // Getters, so the session reads the state of the moment rather than a copy taken here.
     Object.defineProperty(publicSession, 'state', { get: () => this.current });
+    Object.defineProperty(publicSession, 'userState', { get: () => this.events.user });
     this.publicSession = publicSession as VoicePipelineSession;
     this.stateTo('listening');
     // A listener of the session's first state may have stopped it.
@@ -3057,6 +3058,11 @@ class CallPipelineRuntime extends EventEmitter implements VoicePipelineSession {
 
   get state(): PipelineState {
     return this.current;
+  }
+
+  /** What the user is doing now, as the call's last `user_state_changed` reported it. */
+  get userState(): VoiceUserState {
+    return this.events.user;
   }
 
   /**
