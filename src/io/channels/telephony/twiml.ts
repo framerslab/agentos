@@ -300,7 +300,10 @@ export function twilioRecordTwiml(options: TwilioRecordOptions): string {
 export interface TwilioPlayOptions {
   /** Absolute http(s) URL of the audio file. */
   url: string;
-  /** How many times the audio plays: a whole number from 0 to 9, where 0 repeats it until the call ends. Twilio's default is 1. */
+  /**
+   * How many times the audio plays: a whole number from 0 to 9, where 0 repeats it until the call ends or Twilio has
+   * played it 1000 times, whichever comes first. Twilio's default is 1.
+   */
   loop?: number;
 }
 
@@ -503,10 +506,11 @@ function languageTag(value: string | undefined): string | undefined {
 }
 
 /**
- * A `sip:` or `sips:` URI as RFC 3261 writes one: optional user information before `@`, a host (a DNS name, an IPv4
- * address or a bracketed IPv6 address), an optional port, then optional `;` parameters and `?` headers.
+ * A `sip:` or `sips:` URI as RFC 3261 writes one: optional user information before `@`, a host (a DNS name, which may
+ * end with a dot, an IPv4 address or a bracketed IPv6 address), an optional port, then optional `;` parameters and `?`
+ * headers.
  */
-const SIP_URI = /^sips?:(?:[^\s@]+@)?(?:\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*)(?::\d{1,5})?(?:;[^\s?]*)?(?:\?\S*)?$/i;
+const SIP_URI = /^sips?:(?:[^\s@]+@)?(?:\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*\.?)(?::\d{1,5})?(?:;[^\s?]*)?(?:\?\S*)?$/i;
 
 /**
  * A dial target: an E.164 number, or a SIP URI with a host and no whitespace, control character or comma (a carrier

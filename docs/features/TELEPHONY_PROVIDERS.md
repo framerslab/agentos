@@ -376,11 +376,11 @@ Every URL (`action`, `prompt.play`, `url`) must be an absolute `http:` or `https
 | `timeoutSeconds` | Twilio dial: 5 to 600. Twilio gather and Plivo dial: a whole number, 1 or more |
 | `executionTimeoutSeconds` | 5 to 60 |
 | `maxLengthSeconds` | Twilio: 2 to 86400. Plivo: a whole number, 1 or more |
-| `loop` | 0 to 9; 0 repeats the audio until the call ends |
+| `loop` | 0 to 9; 0 repeats the audio until the call ends or Twilio has played it 1000 times ([`<Play>`](https://www.twilio.com/docs/voice/twiml/play)), so a short clip can run out on a long call |
 | `language` | A language tag such as `en-US` |
 | `eventKey` | 1 to 256 characters |
 | `callerId` | An E.164 number (spaces, dashes and brackets are removed) |
-| `to` | An E.164 number (spaces, dashes and brackets are removed) or a `sip:` or `sips:` URI with a host (a DNS name, an IPv4 address or a bracketed IPv6 address), and no spaces, control characters or commas (a carrier can read what follows a comma as keys to send) |
+| `to` | An E.164 number (spaces, dashes and brackets are removed) or a `sip:` or `sips:` URI with a host (a DNS name, which may end with a dot, an IPv4 address or a bracketed IPv6 address), and no spaces, control characters or commas (a carrier can read what follows a comma as keys to send) |
 
 A refused URL, key, input, language or dial target throws a `TypeError` that names the option and never its value (a URL can carry a token, and a dial target is a phone number); a number out of range throws a `RangeError`.
 
