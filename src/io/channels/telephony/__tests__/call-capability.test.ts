@@ -284,14 +284,18 @@ describe('call capabilities', () => {
     const call = await createFakeCall({ carrier: 'twilio' });
     const telnyxOnly = holdPack({ providers: ['telnyx'], package: '@example/hold-telnyx' });
     const anyProvider = holdPack({ package: '@example/hold-any' });
+    // A second pack that works with the call, registered later: the first registered that works wins.
+    const later = holdPack({ providers: ['mock'], package: '@example/hold-later' });
     call.manager.registerCapability(telnyxOnly.payload);
     call.manager.registerCapability(anyProvider.payload);
+    call.manager.registerCapability(later.payload);
     // Registering one again changes nothing.
     call.manager.registerCapability(telnyxOnly.payload);
     try {
       await call.manager.useCapability(call.callId, 'call-hold');
       expect(telnyxOnly.create).not.toHaveBeenCalled();
       expect(anyProvider.create).toHaveBeenCalledOnce();
+      expect(later.create).not.toHaveBeenCalled();
     } finally {
       call.manager.dispose();
     }

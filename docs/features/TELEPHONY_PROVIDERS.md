@@ -578,6 +578,8 @@ declare module '@framers/agentos/io/channels/telephony' {
 }
 ```
 
+A voice session that carries a call gives the same capabilities without these steps: `createVoiceSession({ call: { manager, callId }, capabilities })` attaches the session to the call as its media path and loads the listed packs on its first `capability()` call ([Voice sessions](VOICE_SESSION.md#phone-capabilities)).
+
 ### What each carrier provider controls
 
 The carrier providers implement `ICallControl` themselves, so the manager hands the provider to a capability as its `control`. Each method checks its input before any request and refuses with a `TypeError` that never holds a number or a key; a refused or failed request rejects with the carrier's HTTP status.

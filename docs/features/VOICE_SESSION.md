@@ -166,6 +166,7 @@ hangUpButton.onclick = () => { void client.stop(); };
 | `turnHandling.endpointing` | Silence bounds for classical endpointing. |
 | `turnHandling.interruption` | `soft-fade` by default, or `hard-cut` or `off`. |
 | `extensionManager`, `importer`, `logger` | Optional extension registry, module importer and library logger. |
+| `call`, `capabilities` | The phone call the session carries and the capability packs it loads ([Phone capabilities](#phone-capabilities)). |
 
 Register a streaming provider with `registerVoiceProvider` to supply a host-specific ID or a local default. The returned function removes the registration for future sessions. On a host without a bundled local streaming provider for a direction, install or register a local provider, or specify an available provider explicitly.
 
@@ -183,3 +184,25 @@ When the configured providers cannot be resolved, selection tries the local defa
 - `state` is the pipeline's state of the moment, and `userState` what the user is doing (`listening`, `speaking` or `away`), as the last `user_state_changed` reported it.
 
 An agent created with `voice: { enabled: true }` can also open this session through `agent.voiceSession({ transport })`. The agent's configured speech IDs, voice, language and turn settings supply defaults. For calls that need scope, budgets and reconnection, configure `voice.session` with a scoped factory and pass a scoped call request to `agent.voiceSession`. See [Voice platform runtime](VOICE_PLATFORM.md).
+
+## Phone capabilities
+
+A session that carries a phone call gives the call's capabilities (call transfer, hold, voicemail, recording) through `capability(name)`. Name the call as the host's `CallManager` holds it, and the packs to use:
+
+```ts
+import { createVoiceSession } from '@framers/agentos/io/voice';
+
+const session = await createVoiceSession({
+  agent, transport: { kind: 'livekit', room: ctx.room },
+  call: { manager, callId },
+  capabilities: ['call-hold', '@example/call-recording'],
+  extensionManager,
+});
+const hold = await session.capability('call-hold');
+```
+
+- While it is open, the session is the call's media path (`CallManager.attachCallMedia`): its `kind` is `livekit` for a `livekit` transport and `carrier-stream` for a `telephony` one, its `handle` is the session's transport, and its participant identity is the SIP participant the LiveKit transport linked. A capability speaks through the session's `say()`, so a line is refused while the session is not listening and joins the call's transcript once played, and it hears the caller's keys from the session's transport. A session on another transport, a host `transport` among them, is attached when `call.media` names its kind. Closing the session detaches it, and the call is a `webhook` call again.
+- `capabilities` lists packs by package name, or by capability name for its curated package (`call-hold` is `@framers/agentos-ext-call-hold`). They load through `extensionManager` on the first `capability()` call, one at a time and once each, never while the session opens. A pack that does not load is logged with its package name and skipped. With no `extensionManager` given, the session makes one for the packs and shuts it down once the session has closed and the call has ended (a capability made from its packs is the call's until then), after a load still under way; a host's own manager is left to the host.
+- Each `capability(name)` registers the call capabilities the extension manager holds active, the host's own packs included, then returns `CallManager.useCapability(callId, name)`: the capability is created on its first use and kept for the call. It rejects with `CallCapabilityUnavailableError` (`code: 'capability_unavailable'`): `reason: 'not-installed'` when no installed pack offers it, naming the listed package for it (the one whose name ends with the capability's) when that package did not load; `unsupported-provider` or `unsupported-transport` when its pack does not work with the call; `unsupported-transport` on a session with no `call`. It rejects once the session is closed, a session that closes while the capability is created included (the call keeps the capability), or when the call is not live.
+
+See [Call control and phone capability packs](TELEPHONY_PROVIDERS.md#call-control-and-phone-capability-packs) for the context a capability is given and how a pack is written.
