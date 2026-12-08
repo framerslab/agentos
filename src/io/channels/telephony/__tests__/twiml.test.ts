@@ -386,7 +386,7 @@ describe('twilioDialTwiml', () => {
     expect(key('menu-\uD83D\uDE00')).toBe('menu-\uD83D\uDE00');
   });
 
-  it.each(['sip:pbx.example.com', 'sip:desk@pbx.example.com;transport=tls', 'sips:desk@[2001:db8::1]:5061', 'sip:+15550100199@10.0.0.1:5060', 'sip:desk@pbx.example.com?x-team=a&b'])(
+  it.each(['sip:pbx.example.com', 'sip:desk@pbx.example.com;transport=tls', 'sips:desk@[2001:db8::1]:5061', 'sip:+15550100199@10.0.0.1:5060', 'sip:desk@pbx.example.com?x-team=a&b', 'sip:alice@pbx.example.com.', 'sip:alice@pbx.example.com.:5060'])(
     'dials the SIP address %j',
     (to) => {
       expect(twilioDialTwiml({ to })).toContain('<Sip>');
@@ -394,7 +394,7 @@ describe('twilioDialTwiml', () => {
     },
   );
 
-  it.each(['555-0199', '', 'sip:agent@pbx.example.com\n<Hangup/>', 'sip:agent pbx', 'tel:+15550100199', 'sip:alice@', 'sip:', 'sip:@pbx.example.com', 'sip:desk@pbx.example.com,5550100'])(
+  it.each(['555-0199', '', 'sip:agent@pbx.example.com\n<Hangup/>', 'sip:agent pbx', 'tel:+15550100199', 'sip:alice@', 'sip:', 'sip:@pbx.example.com', 'sip:desk@pbx.example.com,5550100', 'sip:alice@pbx..example.com', 'sip:alice@.', 'sip:alice@pbx.example.com..'])(
     'refuses the target %j without naming it',
     (to) => {
       const error = thrown(() => twilioDialTwiml({ to }));

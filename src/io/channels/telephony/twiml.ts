@@ -301,7 +301,10 @@ export function twilioRecordTwiml(options: TwilioRecordOptions): string {
 export interface TwilioPlayOptions {
   /** Absolute http(s) URL of the audio file. */
   url: string;
-  /** How many times the audio plays: a whole number from 0 to 9, where 0 repeats it until the call ends. Twilio's default is 1. */
+  /**
+   * How many times the audio plays: a whole number from 0 to 9, where 0 repeats it until the call ends or Twilio has
+   * played it 1000 times, whichever comes first. Twilio's default is 1.
+   */
   loop?: number;
 }
 
