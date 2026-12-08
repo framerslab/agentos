@@ -2694,7 +2694,45 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
           // The deletion ends when its last subject's does.
           report.completedAt = ofSession.completedAt;
         }
+        // Read from the agent's own Brain alone, before the other Brains' entries join the report.
         if (storeHoldsNoMore(report)) for (const subject of forgottenSubjects) subjects.delete(conversationScopeKey(agentId, subject));
+        // Every other Brain on the store's adapter: the ledger refuses the person and the linked sessions in all of
+        // them, so the deletion erases them there too, each Brain named in the report.
+        // Loaded on use: the sweep reads Brain files, which stay out of this module's static import graph.
+        const { eraseFromOtherBrains } = await import('../../cognition/memory/io/wikiDeletion.js');
+        const others = await eraseFromOtherBrains({
+          memory,
+          ledger: forgotten,
+          agentId,
+          subjects: forgottenSubjects.map((subject, at) => ({ subject, tombstone: tombstones[at]! })),
+        });
+        if (others.stores.length > 0) {
+          report.stores.push(...others.stores);
+          report.pages.deleted += others.pages.deleted;
+          report.pages.failed.push(...others.pages.failed);
+          report.completedAt = new Date().toISOString();
+        }
+        if (others.incomplete) {
+          const wasComplete = report.complete;
+          report.complete = false;
+          report.parts = report.parts.map((part): ForgetMemoryReport['parts'][number] =>
+            part.part === 'store' && part.reached
+              ? { part: 'store', reached: false, reason: "a Brain on the store's adapter was not reached" }
+              : part,
+          );
+          // The agent's own deletion logged its line as complete: the call is not, and its one warn line says so.
+          if (wasComplete) {
+            const state = (name: DeletionPart['part']) => (report.parts.find((part) => part.part === name)?.reached ? 'reached' : 'missed');
+            memoryLog.warn('memory.forget_incomplete', {
+              tombstone: state('tombstone'),
+              mind: state('mind'),
+              store: state('store'),
+              sessions: state('sessions'),
+              pendingAtDeadline: report.pendingAtDeadline,
+              pagesFailed: report.pages.failed.length,
+            });
+          }
+        }
         // Read once for the person and the linked sessions, the list being the agent's: after the waits above.
         await withRecipients([report]);
         return learned ? { report, learned } : { report };
@@ -2770,6 +2808,9 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
         const subject = reapplied[at];
         if (storeHoldsNoMore(report) && subject) subjects.delete(conversationScopeKey(agentId, subject));
       });
+      // Every other Brain on the store's adapter: each forgotten subject its rows still name is erased there again.
+      const { reapplyInOtherBrains } = await import('../../cognition/memory/io/wikiDeletion.js');
+      reports.push(...(await reapplyInOtherBrains({ memory, ledger: forgotten, agentId })));
       // Read once for every subject deleted again, after all of them: most re-applications delete nobody.
       await withRecipients(reports);
       // Read once the ledger is up to date from its copy: at the open, and again while it held none. Only a tombstone

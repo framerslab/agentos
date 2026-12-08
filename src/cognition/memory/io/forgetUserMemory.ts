@@ -170,6 +170,11 @@ export interface ForgetUserMemoryOptions {
    * touches it.
    */
   legacy?: LegacyDeletion;
+  /**
+   * Whether the report names each Brain table family of the ledger's schema the store's role may not read. Default
+   * true; false for the erase of one Brain of several, whose caller names them once. @internal
+   */
+  otherFamilies?: boolean;
 }
 
 /** What a deletion of the owner of attributed legacy memory reaches: see {@link ForgetUserMemoryOptions.legacy}. */
@@ -559,10 +564,16 @@ export async function forgetUserMemory(options: ForgetUserMemoryOptions): Promis
     let conversation = 0;
     let conversationFailure: string | undefined;
     try {
-      for (const row of await memory.listScopes({ scope: CONVERSATION_SCOPE, kind: subject.kind })) {
-        const other = parseConversationScopeKey(row.scopeId)?.subject;
+      // The registry's keys, and the keys the traces and pages hold, so a key whose registry row is missing (a Brain
+      // another writer filed in, which no open of this library registered) is found too.
+      const named = [
+        ...(await memory.listScopes({ scope: CONVERSATION_SCOPE, kind: subject.kind })).map((row) => row.scopeId),
+        ...(await memory.listConversationKeys()),
+      ];
+      for (const scopeId of named) {
+        const other = parseConversationScopeKey(scopeId)?.subject;
         if (!other || other.kind === 'operator') continue;
-        if (other.kind === subject.kind && other.id === subject.id && !keys.includes(row.scopeId)) keys.push(row.scopeId);
+        if (other.kind === subject.kind && other.id === subject.id && !keys.includes(scopeId)) keys.push(scopeId);
       }
       for (const key of keys) {
         if (!mind) {
@@ -794,7 +805,7 @@ export async function forgetUserMemory(options: ForgetUserMemoryOptions): Promis
     }
     // On PostgreSQL, under the barrier held alone: each Brain table family of the ledger's schema the store's role may
     // not read is named as not reached. The subject's memory there is neither read nor deleted.
-    stores.push(...(await unreadableFamilies(ledger, memory)));
+    if (options.otherFamilies !== false) stores.push(...(await unreadableFamilies(ledger, memory)));
     return { stores, rows: traces + withRegistryRows };
   };
 
@@ -996,6 +1007,25 @@ interface DeletedTracesReapplied {
  * ({@link Memory.pagesCitingTraces}) and goes the same way, so a page whose delete failed once is found again by the
  * next re-application.
  */
+/**
+ * Deletes again, in `memory`, the traces the ledger records as deleted that it holds, with each page built from one,
+ * under the ledger's barrier held alone: the step a re-application runs on the agent's own store, for another Brain on
+ * its adapter. @internal
+ */
+export async function reapplyDeletedTracesIn(input: {
+  memory: Memory;
+  ledger: ForgottenLedger;
+  wiki: { storeFor(scopeId: string): SubjectPages };
+  mind?: ReapplyTombstonesOptions['mind'];
+}): Promise<{ traces: number; missed: number }> {
+  const later: Array<() => Promise<void>> = [];
+  const done = await input.ledger.exclusively(() =>
+    reapplyDeletedTraces({ memory: input.memory, wiki: input.wiki, ...(input.mind ? { mind: input.mind } : {}) }, input.ledger, later),
+  );
+  await runOnceReleased(input.ledger, later);
+  return { traces: done.traces, missed: done.missed };
+}
+
 async function reapplyDeletedTraces(
   options: Pick<ReapplyTombstonesOptions, 'memory' | 'wiki' | 'onKey' | 'changing' | 'mind' | 'sessionsOf'>,
   ledger: ForgottenLedger,

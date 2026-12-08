@@ -34,7 +34,10 @@ import * as path from 'node:path';
 import Database from 'better-sqlite3';
 import pino from 'pino';
 import { souledAgent, type SouledAgent, type SouledAgentOptions } from '../souledAgent';
-import type { Brain } from '../../cognition/memory/retrieval/store/Brain';
+import { Brain } from '../../cognition/memory/retrieval/store/Brain';
+import { Memory } from '../../cognition/memory/io/facade/Memory';
+import { registerLiveMemoryManager } from '../../cognition/memory/io/liveMemoryManagers';
+import { SqlStorageMemoryArchive } from '../../cognition/memory/archive/SqlStorageMemoryArchive';
 import { ForgottenLedger } from '../../cognition/memory/suppression/ForgottenLedger';
 import { canonicalJson } from '../../cognition/learning/ledger/canonical';
 import { tombstoneHash } from '../../cognition/learning/ledger/Ledger';
@@ -1387,6 +1390,102 @@ describe.each(RUNTIMES)('with %s', (_name, runtime) => {
       expect(await third.memory!.forgotten!.isForgotten({ kind: 'user', id: 's9' })).toBe(false);
       // Nothing is left to apply again: the alice of a namespace the ledger does not read names no subject of it.
       expect(await third.applyTombstones!()).toEqual([]);
+    });
+
+    it('erases the person from every other Brain on the store, through a memory open over one in this process, names a Brain it could not erase, and erases them again after a restore', async () => {
+      const { a } = await open();
+      await turn(a, 's1', 'alice', 'My canary is LARK-7.');
+      await a.close();
+      // Other Brains on the store's file: another agent's, this agent's old one, one whose deletes fail, and one a
+      // memory of this process holds open. Each holds alice; the other agent's holds bob too.
+      const plant = async (brainId: string, agent: string, userId: string, text: string): Promise<string> => {
+        const other = await Memory.createSqlite(storeFile(), { brainId });
+        try {
+          return (await other.remember(text, { type: 'episodic', scope: 'conversation', scopeId: conversationScopeKey(agent, { kind: 'user', id: userId }) })).id;
+        } finally {
+          await other.close();
+        }
+      };
+      const bees = await plant('other-agent-brain', 'other-agent', 'alice', 'Sentinel-D2 alice keeps bees.');
+      await plant('other-agent-brain', 'other-agent', 'bob', 'Sentinel-K1 bob keeps goats.');
+      await plant('aria-old-brain', 'aria-1', 'alice', 'Sentinel-D3 alice drinks tea.');
+      await plant('broken-brain', 'aria-9', 'alice', 'Sentinel-D4 alice makes jam.');
+      await plant('live-brain', 'other-agent', 'alice', 'Sentinel-D5 alice in a live memory.');
+      // The archived original of alice's trace in the other agent's Brain, as that agent's cognitive memory keeps one.
+      const archived = await Brain.openSqlite(storeFile(), { brainId: 'other-agent-brain' });
+      try {
+        await new SqlStorageMemoryArchive(archived.adapter, archived.features, 'other-agent-brain', { tablePrefix: archived.tablePrefix }).initialize();
+        await archived.run(
+          `INSERT INTO archived_traces (brain_id, trace_id, agent_id, verbatim_content, content_hash, trace_type, created_at, archived_at, archive_reason)
+           VALUES (?, ?, 'other-agent', ?, 'h', 'episodic', ?, ?, 'decay')`,
+          ['other-agent-brain', bees, 'Sentinel-D6 the archived words.', Date.now(), Date.now()],
+        );
+      } finally {
+        await archived.close();
+      }
+      const originals = () => rows<{ trace_id: string }>(storeFile(), 'SELECT trace_id FROM archived_traces').map((row) => row.trace_id);
+      expect(originals()).toEqual([bees]);
+      const backup = path.join(dir, 'backup.sqlite');
+      fs.copyFileSync(storeFile(), backup);
+      const holding = (text: string) =>
+        rows<{ brain_id: string }>(storeFile(), 'SELECT brain_id FROM memory_traces WHERE content = ?', [text]).map((row) => row.brain_id);
+      const alices = ['Sentinel-D2 alice keeps bees.', 'Sentinel-D3 alice drinks tea.', 'Sentinel-D4 alice makes jam.', 'Sentinel-D5 alice in a live memory.'];
+
+      const { a: second } = await open();
+      // A cognitive memory open over live-brain in this process: the deletion deletes alice's key through it first.
+      const live = await Brain.openSqlite(storeFile(), { brainId: 'live-brain' });
+      const asked: string[] = [];
+      const unlist = registerLiveMemoryManager(
+        {
+          deleteScope: async (scope: string, scopeId: string) => {
+            asked.push(`${scope} ${scopeId}`);
+            return { deleted: 0 };
+          },
+          deleteTraces: async () => ({ deleted: 0 }),
+        } as never,
+        live.coordinationToken,
+      );
+      // broken-brain refuses its deletes in storage.
+      const db = new Database(storeFile(), { fileMustExist: true });
+      try {
+        db.exec("CREATE TRIGGER refuse_broken BEFORE DELETE ON memory_traces WHEN OLD.brain_id = 'broken-brain' BEGIN SELECT RAISE(ABORT, 'refused'); END");
+      } finally {
+        db.close();
+      }
+      try {
+        const report = await second.forgetUser!('alice');
+        expect(holding('Sentinel-D2 alice keeps bees.')).toEqual([]);
+        expect(holding('Sentinel-D3 alice drinks tea.')).toEqual([]);
+        expect(holding('Sentinel-D5 alice in a live memory.')).toEqual([]);
+        expect(holding('Sentinel-D4 alice makes jam.')).toEqual(['broken-brain']);
+        expect(holding('Sentinel-K1 bob keeps goats.')).toEqual(['other-agent-brain']);
+        // No memory holds the other agent's Brain open: its archived original goes by the trace's id.
+        expect(originals()).toEqual([]);
+        expect(asked).toContain(`conversation ${conversationScopeKey('other-agent', alice)}`);
+        expect(report.stores).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({ store: 'Brain aria-old-brain', reached: true }),
+            expect.objectContaining({ store: 'Brain broken-brain', reached: false }),
+            expect.objectContaining({ store: 'Brain live-brain', reached: true }),
+            expect.objectContaining({ store: 'Brain other-agent-brain', reached: true }),
+          ]),
+        );
+        expect(report.parts.find(({ part }) => part === 'store')?.reached).toBe(false);
+        expect(report.complete).toBe(false);
+      } finally {
+        unlist();
+        await live.close();
+      }
+      await second.close();
+
+      // Put back from before the deletion, without the failing deletes: the open erases alice from every Brain again.
+      swapStore(backup);
+      for (const text of alices) expect(holding(text)).toHaveLength(1);
+      expect(originals()).toEqual([bees]);
+      await open();
+      for (const text of alices) expect(holding(text)).toEqual([]);
+      expect(holding('Sentinel-K1 bob keeps goats.')).toEqual(['other-agent-brain']);
+      expect(originals()).toEqual([]);
     });
 
     it('raises the mark on forgetUser and leaves it on a re-apply', async () => {
