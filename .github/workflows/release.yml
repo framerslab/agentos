@@ -152,13 +152,18 @@ jobs:
       # while the suite runs (no release was published from 7 to 8 Dec 2026 for that reason). CI points
       # `release` at the commit the suite tested and semantic-release releases that branch. Nothing else
       # writes `release`; this workflow's concurrency group runs one release at a time. The tags sit on
-      # master's history, and a push by GITHUB_TOKEN starts no workflow.
+      # master's history, and a push by GITHUB_TOKEN starts no workflow. The push only moves `release`
+      # forward: a re-run of an older run, whose commit is behind a later release, is refused and
+      # publishes nothing, so `release` never falls behind a tag it already carries.
       - name: Point the release ref at the tested commit
         if: ${{ !inputs.dry_run }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          git push --force "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "HEAD:refs/heads/release"
+          if ! git push "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "HEAD:refs/heads/release"; then
+            echo "::error::release is ahead of this run's commit ($GITHUB_SHA); a later run released past it, so this run publishes nothing"
+            exit 1
+          fi
           git checkout -B release
 
       - name: Semantic Release
