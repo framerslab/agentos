@@ -35,17 +35,16 @@ describe.skipIf(!URL)('PostgresVectorStore on Postgres', () => {
   let iterative: PostgresVectorStore;
 
   beforeAll(async () => {
-    // The planner is told not to read the table in order, and not to answer a filter from the GIN metadata index (a GIN
-    // index is read only by a bitmap scan), so a filtered search goes through the HNSW index, as it does on a large
-    // table. With bitmap scans on, the planner can pick the metadata index and sort the tenant's 40 rows exactly once
-    // the table has statistics, and a top-K without the iterative scan then fills too.
-    pool = new pg.Pool({ connectionString: URL, max: 4, options: '-c enable_seqscan=off -c enable_bitmapscan=off' });
+    // The planner is told not to read the table in order, so a filtered search goes through the HNSW index, as it does on a large table.
+    pool = new pg.Pool({ connectionString: URL, max: 4, options: '-c enable_seqscan=off' });
     await pool.query('CREATE EXTENSION IF NOT EXISTS vector');
     for (const statement of PostgresVectorStore.schemaSql('chunks', DIM, { tablePrefix: PREFIX, textSearchConfig: 'simple' })) {
       await pool.query(statement);
     }
     const config = { id: 'pg', type: 'postgres' as const, pool, manageSchema: false, tablePrefix: PREFIX, textSearchConfig: 'simple', similarityMetric: 'cosine' as const };
-    store = new PostgresVectorStore(config);
+    // pgvector 1.0 runs HNSW iterative scans by default, so the plain store turns them off to show what a filtered
+    // search returns without one.
+    store = new PostgresVectorStore({ ...config, iterativeScan: 'off' });
     iterative = new PostgresVectorStore({ ...config, iterativeScan: 'strict_order', maxScanTuples: 20000 });
     // Tenant a's documents are every fiftieth along the arc: 40 of 2,000, one among the 40 nearest to arc(0).
     const documents: VectorDocument[] = [];
