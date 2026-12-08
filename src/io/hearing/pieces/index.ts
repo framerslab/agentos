@@ -6,7 +6,7 @@
 
 export { planPieces, type PiecePlan } from './plan.js';
 export { readAudioInfo, pieceSeconds, type AudioInfo, UnreadableAudioError, COPY_TARGETS, MAX_COPIED_PCM_BYTES_PER_SECOND } from './read.js';
-export { wavHeaderSeconds, readWavPcm, type WavPcm } from './wav.js';
+export { wavHeaderSeconds, readWavPcm, writeWavPcm, type WavPcm } from './wav.js';
 export { cutPieces, type AudioPiece, type CutOptions } from './cut.js';
 export {
   transcribePieces,
