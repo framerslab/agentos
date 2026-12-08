@@ -610,6 +610,22 @@ describe('StreamingSTTChain: the mid-utterance failover facade', () => {
     expect(chain.currentProviderId).toBe('b');
   });
 
+  it('replays only the audio pushed after dropReplay(): the dropped turn\'s audio reaches no backup', async () => {
+    const a = recordingProvider('a', 10);
+    const b = recordingProvider('b', 20);
+    const failover = vi.fn();
+    const chain = new StreamingSTTChain([a.provider, b.provider], { enableMidUtteranceFailover: true, onProviderFailover: failover });
+    const facade = await chain.startSession();
+    const dropped = halfSecond();
+    await facade.pushAudio(dropped);
+    facade.dropReplay!();
+    const kept = halfSecond();
+    await facade.pushAudio(kept);
+    a.sessions[0].emit('error', new Error('socket hang up'));
+    await vi.waitFor(() => expect(failover).toHaveBeenCalledOnce());
+    expect(b.sessions[0].pushed).toEqual([kept]);
+  });
+
   it("moves a backup's word times onto the facade's timeline with its bounds, and leaves those of a transcript that carries no bounds as its provider gave them", async () => {
     const a = recordingProvider('a', 10);
     const b = recordingProvider('b', 20);

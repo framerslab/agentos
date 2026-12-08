@@ -13,6 +13,7 @@
  */
 import { canonicalJson, sha256Hex } from '../../learning/ledger/canonical.js';
 import type { ForgottenLedger } from './ForgottenLedger.js';
+import { receiptCovers, type DeletionReceipt } from './deletionReceipt.js';
 
 /** A user in one namespace of a learning store. */
 export interface NamespacedUser {
@@ -40,8 +41,16 @@ export interface LearnerTombstones {
    * The shared ledger first (its copy, then its primary), then the layer's own row; with a keyed shared ledger the
    * layer's own unkeyed row is not written. Rejects when the shared ledger's write fails, with nothing written to the
    * layer's own store.
+   *
+   * With a deletion receipt the library made for the shared ledger and the user (`deletionReceipt.ts`), the shared
+   * ledger already holds the tombstone and is not written again; the layer's own row is written as without one.
    */
-  mark(rows: { insertForgotten(hash: string, forgottenAt: string): Promise<void> }, user: NamespacedUser, forgottenAt: string): Promise<void>;
+  mark(
+    rows: { insertForgotten(hash: string, forgottenAt: string): Promise<void> },
+    user: NamespacedUser,
+    forgottenAt: string,
+    receipt?: DeletionReceipt,
+  ): Promise<void>;
 }
 
 /**
@@ -70,10 +79,12 @@ export function learnerTombstones(shared?: ForgottenLedger): LearnerTombstones {
       return sharedHas(user);
     },
     sharedHas,
-    async mark(rows, user, forgottenAt) {
+    async mark(rows, user, forgottenAt, receipt) {
       const ledger = sharedFor(user);
-      // A throw here stops the caller before it deletes anything.
-      if (ledger !== undefined) await ledger.markForgotten({ kind: 'user', id: user.userId });
+      const subject = { kind: 'user', id: user.userId } as const;
+      // A throw here stops the caller before it deletes anything. A deletion that wrote the tombstone to this ledger
+      // already, with its other subjects in one write, is not written again: a second write advances the state mark.
+      if (ledger !== undefined && !receiptCovers(receipt, ledger, subject)) await ledger.markForgotten(subject);
       // A keyed store holds keyed tombstones alone: the layer's own row is an unkeyed hash of the id.
       if (ledger?.keyed) return;
       await rows.insertForgotten(await hashOf(user), forgottenAt);

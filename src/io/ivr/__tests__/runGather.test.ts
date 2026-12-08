@@ -249,6 +249,25 @@ describe('runGather', () => {
     expect(f.io.interruptOutput).not.toHaveBeenCalled();
   });
 
+  it('drops a turn whose speech began over a prompt speech may not cut, though it completes after the prompt, and takes speech begun after it', async () => {
+    const f = fakeSession();
+    const result = runGather(f.io, { ...MENU, bargeIn: 'dtmf' });
+    await vi.advanceTimersByTimeAsync(300);
+    f.speechStart();
+    await vi.advanceTimersByTimeAsync(400);
+    f.speechEnd();
+    // The prompt ends; recognition completes the turn said over it only afterwards.
+    await vi.advanceTimersByTimeAsync(400);
+    f.say('support');
+    await vi.advanceTimersByTimeAsync(0);
+    // Speech begun once the prompt has played is the answer.
+    f.speechStart();
+    f.speechEnd();
+    f.say('sales');
+    await expect(result).resolves.toMatchObject({ exit: 'choice:sales', input: 'speech', choiceId: 'sales', tries: 1 });
+    expect(f.io.interruptOutput).not.toHaveBeenCalled();
+  });
+
   it('ends hangup when the call ends while a key cuts the prompt, though the key matched a choice', async () => {
     const f = fakeSession();
     let finishCut!: () => void;
