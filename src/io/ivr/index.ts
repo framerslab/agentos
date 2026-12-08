@@ -8,7 +8,7 @@
  */
 
 export { createIvrMatcher, spokenDigits } from './matcher.js';
-export type { IvrMatcher, IvrMatcherOptions } from './matcher.js';
+export type { IvrMatcher, IvrMatcherOptions, IvrMenuMatcher } from './matcher.js';
 export { createDigitGather } from './gather.js';
 export { runGather } from './runGather.js';
 export type { GatherIo, GatherOptions, GatherResult } from './runGather.js';

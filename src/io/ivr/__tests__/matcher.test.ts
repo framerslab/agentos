@@ -3,9 +3,9 @@
  * fallback consulted only on a no-match, with a bounded time and no words in its log line.
  */
 
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, expectTypeOf, it, vi } from 'vitest';
 
-import { createIvrMatcher } from '../matcher.js';
+import { createIvrMatcher, type IvrMatcher } from '../matcher.js';
 import { registerKeyWords, spokenKeys } from '../numberWords.js';
 import type { IIntentClassifier } from '../types.js';
 
@@ -129,6 +129,30 @@ describe('createIvrMatcher', () => {
     const matcher = createIvrMatcher(MENU, { classifier: { classify: async () => { throw new Error('model down'); } }, logger: { warn } });
     expect(await matcher.matchSpeech('something else')).toBeNull();
     expect(warn).toHaveBeenCalledWith('IVR classifier failed');
+  });
+});
+
+describe('createIvrMatcher with key rules', () => {
+  it('sends no rejected spoken keys to the classifier, and keeps the classifier for other words', async () => {
+    const classify = vi.fn<IIntentClassifier['classify']>(async () => 'sales');
+    // The gather's key rules admit only 2 (as `validDigits: '2'` does).
+    const matcher = createIvrMatcher(MENU, { classifier: { classify }, readKeys: (keys) => (keys === '2' ? keys : null) });
+    expect(await matcher.matchSpeech('one')).toBeNull();
+    expect(await matcher.matchSpeech('1')).toBeNull();
+    expect(classify).not.toHaveBeenCalled();
+    expect(matcher.matchWords('one')).toBeNull();
+    expect(await matcher.matchSpeech('two')).toEqual({ choiceId: 'support', by: 'number-words' });
+    expect(await matcher.matchSpeech('I want to buy something')).toEqual({ choiceId: 'sales', by: 'classifier' });
+    expect(classify).toHaveBeenCalledOnce();
+  });
+
+  it('keeps IvrMatcher to the keys and speech methods, so a matcher of a host\'s own still implements it', () => {
+    const own = { matchDigits: (digits: string) => (digits === '1' ? 'sales' : null), matchSpeech: async () => null };
+    expectTypeOf(own).toMatchTypeOf<IvrMatcher>();
+    const matcher: IvrMatcher = own;
+    expect(matcher.matchDigits('1')).toBe('sales');
+    // The library's matcher also matches words at once.
+    expect(createIvrMatcher(MENU).matchWords('help')).toEqual({ choiceId: 'support', by: 'keywords' });
   });
 });
 
