@@ -14,6 +14,17 @@
 
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import type { AnswerCallInput, IVoiceCallProvider, InitiateCallInput } from './IVoiceCallProvider.js';
+import { isCallControl, type ICallControl } from './ICallControl.js';
+import {
+  CallCapabilityUnavailableError,
+  type CallCapabilityContext,
+  type CallCapabilityPayload,
+  type CallCapabilityRegistry,
+  type CallMediaPath,
+} from './capabilities.js';
+import type { ExtensionManager } from '../../../extensions/ExtensionManager.js';
+import { EXTENSION_KIND_CALL_CAPABILITY, EXTENSION_KIND_VOICE_CALL_PROVIDER } from '../../../extensions/types.js';
+import type { TransportDtmfEvent } from '../../voice-pipeline/dtmf.js';
 import type {
   CallDirection,
   CallGatherResult,
@@ -29,6 +40,7 @@ import type {
   ITelephonyCallStore,
   NormalizedCallEvent,
   NormalizedCallIncoming,
+  NormalizedCallRecording,
   TranscriptEntry,
   VoiceCallConfig,
   VoiceProviderName,
@@ -71,6 +83,8 @@ export type CallManagerEventType =
   | 'call:speech-start'
   | 'call:dtmf'
   | 'call:gather'
+  | 'call:capability'
+  | 'call:recording'
   | 'media:connected';
 
 export interface CallManagerEvent {
@@ -117,6 +131,18 @@ function logCallDiagnostic(level: 'warn' | 'error', message: string): void {
   void import('../../../core/logging/loggerFactory.js')
     .then(({ createLogger }) => createLogger('CallManager')[level](message))
     .catch(() => { /* A host logger failure must leave callback processing and sibling handlers running. */ });
+}
+
+/**
+ * The data of a `call:recording` event: the recording's state, its id and its length, never its file or URL (content).
+ */
+function recordingNotice(event: NormalizedCallRecording): { state: 'started' | 'saved' | 'failed'; recordingId?: string; durationSeconds?: number } {
+  const state = event.kind === 'call-recording-started' ? 'started' : event.kind === 'call-recording-saved' ? 'saved' : 'failed';
+  return {
+    state,
+    ...(event.recordingId !== undefined ? { recordingId: event.recordingId } : {}),
+    ...(event.durationSeconds !== undefined ? { durationSeconds: event.durationSeconds } : {}),
+  };
 }
 
 function recordGatherResult(call: CallRecord, result: CallGatherResult): CallGatherResult {
@@ -174,6 +200,12 @@ export class CallManager {
   private readonly durationTimers = new Map<CallId, ReturnType<typeof setTimeout>>();
   /** Inbound calls being decided, by provider and carrier call id. */
   private readonly admissionsInFlight = new Map<string, Promise<{ decision: InboundDecision; created: boolean }>>();
+  /** The call capabilities packs offer, by name: several packs can offer one, each for its providers and media paths. */
+  private readonly capabilityPacks = new Map<string, CallCapabilityPayload[]>();
+  /** The media path a host attached to each call. */
+  private readonly callMedia = new Map<CallId, CallMediaPath>();
+  /** Each call's capabilities, created on first use, and the signal that aborts as the call ends. */
+  private readonly callCapabilities = new Map<CallId, { created: Map<string, Promise<unknown>>; ended: AbortController }>();
 
   constructor(config: VoiceCallConfig) {
     // The pairing code is kept only as its digest: the retained configuration leaves it out.
@@ -217,7 +249,11 @@ export class CallManager {
   private emit(event: CallManagerEvent): void {
     // An ended call needs no duration limit.
     if (event.type === 'call:ended' || event.type === 'call:error') this.clearDurationGuard(event.callId);
-    for (const handler of this.handlers) {
+    // A call that ended, by its end or by a terminal error, stops its capabilities and lets go of its media path.
+    if (event.type === 'call:ended' || (event.type === 'call:error' && TERMINAL_CALL_STATES.has(event.call.state))) this.releaseCallCapabilities(event.callId);
+    // Over the handlers as the event began: one a handler removes (a capability's key listener that hangs up) does not
+    // move the next into the slot just visited, so every observer hears the event.
+    for (const handler of [...this.handlers]) {
       try {
         const result = handler(event);
         if (result instanceof Promise) {
@@ -351,8 +387,14 @@ export class CallManager {
     if (inFlight) return inFlight.completion;
 
     const target: HangupTarget = { providerCallId: call.providerCallId, store: this.durableStores.get(callId), endState };
-    const completion = this.finishHangup(call, target);
+    // The attempt is registered before it starts: ending the call aborts its capabilities' signals synchronously, and
+    // a capability that hangs up from its abort listener joins this attempt instead of asking the carrier again.
+    let settle!: { resolve: () => void; reject: (error: unknown) => void };
+    const completion = new Promise<void>((resolve, reject) => {
+      settle = { resolve, reject };
+    });
     this.hangupsInFlight.set(callId, { target, completion });
+    this.finishHangup(call, target).then(settle.resolve, settle.reject);
     return completion;
   }
 
@@ -394,7 +436,11 @@ export class CallManager {
   private async hangupLocal(call: CallRecord, target: HangupTarget): Promise<void> {
     const ended = !TERMINAL_CALL_STATES.has(call.state);
     if (!ended && !call.pendingCarrierHangup) return;
-    if (ended) this.markHangupPending(call, target.endState);
+    if (ended) {
+      this.markHangupPending(call, target.endState);
+      // The call is ended from here: its capabilities stop now, while the carrier is still asked to hang up.
+      this.releaseCallCapabilities(call.callId);
+    }
     try {
       const providerCallId = target.providerCallId;
       if (call.pendingCarrierHangup && providerCallId) {
@@ -716,6 +762,12 @@ export class CallManager {
         // The carrier has spoken a notify call's message to the end: the call has done its work.
         if (call.mode === 'notify') this.hangUpFromWebhook(call.callId);
         break;
+
+      case 'call-recording-started':
+      case 'call-recording-saved':
+      case 'call-recording-failed':
+        this.emit({ type: 'call:recording', callId: call.callId, call, data: recordingNotice(event) });
+        break;
     }
   }
 
@@ -773,6 +825,9 @@ export class CallManager {
       case 'media-stream-connected': call.streamSid = event.streamSid; emit('media:connected', { streamSid: event.streamSid }); break;
       case 'call-dtmf': emit('call:dtmf', { digit: event.digit, durationMs: event.durationMs }); break;
       case 'call-gather-result': emit('call:gather', recordGatherResult(call, event)); break;
+      case 'call-recording-started':
+      case 'call-recording-saved':
+      case 'call-recording-failed': emit('call:recording', recordingNotice(event)); break;
     }
     return out;
   }
@@ -888,6 +943,8 @@ export class CallManager {
     for (const entry of unsaved) { local.transcript.push(structuredClone(entry)); this.transitionState(local, 'speaking'); }
     this.activeCalls.set(call.callId, local); this.durableStores.set(call.callId, store);
     if (local.providerCallId) this.providerCallIdMap.set(local.providerCallId, local.callId);
+    // A record that ends the call, this manager's hangup or another's, stops the call's capabilities.
+    if (TERMINAL_CALL_STATES.has(local.state)) this.releaseCallCapabilities(local.callId);
     // A stored call answered before this manager read it keeps its limit, for the time it has left.
     if (local.answeredAt !== undefined) this.armDurationGuard(local);
   }
@@ -901,6 +958,20 @@ export class CallManager {
           if (!stored) throw new Error('unknown durable call');
           const speech = this.applyUnsavedSpeech(stored); await tx.put(stored); return { stored, speech };
         });
+        // A call the manager let go of while the save ran (finalizeCall drops an ended call's record) stays let go:
+        // refreshing would install its record and its carrier lookup again, with no end to drop them.
+        const local = this.activeCalls.get(callId);
+        if (!local) {
+          this.unsavedSpeech.delete(callId);
+          return;
+        }
+        // A call that ended here while the save ran (an end the store has not taken) keeps its end: the committed row
+        // is still live, and would make the call live again. Only the speech the save committed leaves the unsaved list.
+        if (TERMINAL_CALL_STATES.has(local.state) && !TERMINAL_CALL_STATES.has(committed.stored.state)) {
+          const unsaved = (this.unsavedSpeech.get(callId) ?? []).filter((entry) => !committed.speech.includes(entry));
+          if (unsaved.length) this.unsavedSpeech.set(callId, unsaved); else this.unsavedSpeech.delete(callId);
+          return;
+        }
         this.refreshDurable(committed.stored, store, committed.speech);
       });
     } catch (err) {
@@ -1530,6 +1601,267 @@ export class CallManager {
     this.inboundHistory.clear();
     for (const timer of this.durationTimers.values()) clearTimeout(timer);
     this.durationTimers.clear();
+    for (const callId of [...this.callCapabilities.keys()]) this.releaseCallCapabilities(callId);
+    this.callMedia.clear();
+  }
+
+  // ── Call capabilities ──
+
+  /**
+   * Registers a call capability a pack offers, under its name. Several packs can offer one name, each for its own
+   * providers and media paths: a call gets the first registered that works with it. The same payload registered again
+   * changes nothing.
+   *
+   * @param payload - The capability.
+   */
+  registerCapability(payload: CallCapabilityPayload): void {
+    const packs = this.capabilityPacks.get(payload.capability) ?? [];
+    if (!packs.includes(payload)) packs.push(payload);
+    this.capabilityPacks.set(payload.capability, packs);
+  }
+
+  /**
+   * Registers the voice call providers (kind `voice-provider`) and the call capabilities (kind `call-capability`) an
+   * extension manager holds active. A capability's factory is not called: its pack's SDK loads on a call's first use.
+   *
+   * @param extensions - The extension manager.
+   */
+  hydrateFromExtensionManager(extensions: ExtensionManager): void {
+    for (const descriptor of extensions.getRegistry<IVoiceCallProvider>(EXTENSION_KIND_VOICE_CALL_PROVIDER).listActive()) {
+      this.registerProvider(descriptor.payload);
+    }
+    for (const descriptor of extensions.getRegistry<CallCapabilityPayload>(EXTENSION_KIND_CALL_CAPABILITY).listActive()) {
+      this.registerCapability(descriptor.payload);
+    }
+  }
+
+  /**
+   * Attaches a call's media path (a LiveKit room, a carrier media stream) so its capabilities speak, play audio, take
+   * keys and read audio through it. Without one a call's path is `webhook`.
+   *
+   * @param callId - The call.
+   * @param media - The media path.
+   * @returns Detaches it.
+   */
+  attachCallMedia(callId: CallId, media: CallMediaPath): () => void {
+    const call = this.activeCalls.get(callId);
+    // A path that arrives once the call has ended is not kept: nothing would let it go.
+    if (!call || TERMINAL_CALL_STATES.has(call.state)) return () => undefined;
+    this.callMedia.set(callId, media);
+    return () => {
+      if (this.callMedia.get(callId) === media) this.callMedia.delete(callId);
+    };
+  }
+
+  /**
+   * The call capability named `name` for a call, created with the call's context on its first use and kept for the call
+   * until it ends.
+   *
+   * @param callId - The call.
+   * @param name - The capability's name.
+   * @returns The capability's API.
+   * @throws {CallCapabilityUnavailableError} When no registered pack offers it (`not-installed`), or its pack does not
+   *   work with the call's provider (`unsupported-provider`) or media path (`unsupported-transport`).
+   * @throws {Error} When the call is not known or has ended.
+   */
+  async useCapability<K extends keyof CallCapabilityRegistry & string>(callId: CallId, name: K): Promise<CallCapabilityRegistry[K]>;
+  async useCapability(callId: CallId, name: string): Promise<unknown>;
+  async useCapability(callId: CallId, name: string): Promise<unknown> {
+    const call = this.activeCalls.get(callId);
+    if (!call || TERMINAL_CALL_STATES.has(call.state)) throw new Error('The call is not live');
+    // The API created for this call is the call's until it ends, whatever media path is attached or detached since.
+    const existing = this.callCapabilities.get(callId);
+    const cached = existing?.created.get(name);
+    if (cached) return this.whileLive(cached, existing!.ended.signal);
+    const packs = this.capabilityPacks.get(name) ?? [];
+    if (packs.length === 0) throw new CallCapabilityUnavailableError(name, 'not-installed');
+    const kind = this.callMedia.get(callId)?.kind ?? 'webhook';
+    const forProvider = packs.filter((candidate) => !candidate.providers || candidate.providers.includes(call.provider));
+    if (forProvider.length === 0) throw new CallCapabilityUnavailableError(name, 'unsupported-provider', packs[0]!.package);
+    const pack = forProvider.find((candidate) => !candidate.transports || candidate.transports.includes(kind));
+    if (!pack) throw new CallCapabilityUnavailableError(name, 'unsupported-transport', forProvider[0]!.package);
+    let entry = this.callCapabilities.get(callId);
+    if (!entry) {
+      entry = { created: new Map(), ended: new AbortController() };
+      this.callCapabilities.set(callId, entry);
+    }
+    // The creation is the call's before the factory runs, so a use from inside it (an event handler the factory
+    // triggers) shares it rather than creating a second.
+    let settle!: (value: Promise<unknown>) => void;
+    let fail!: (error: unknown) => void;
+    const created = new Promise<unknown>((resolve, reject) => { settle = resolve; fail = reject; });
+    entry.created.set(name, created);
+    // Each creation has its own signal: the call's end aborts it, and so does the creation's failure, which stops what
+    // the failed factory subscribed to (its key listeners) before the capability is created again.
+    const attempt = new AbortController();
+    const ended = entry.ended.signal;
+    const stopAttempt = (): void => attempt.abort();
+    ended.addEventListener('abort', stopAttempt, { once: true });
+    // A capability that failed to start is created afresh on the next use.
+    created.catch(() => {
+      ended.removeEventListener('abort', stopAttempt);
+      attempt.abort();
+      if (this.callCapabilities.get(callId)?.created.get(name) === created) this.callCapabilities.get(callId)?.created.delete(name);
+    });
+    try {
+      settle(pack.create(this.capabilityContext(call, attempt.signal)));
+    } catch (error) {
+      fail(error);
+    }
+    return this.whileLive(created, entry.ended.signal);
+  }
+
+  /**
+   * A capability's API, refused when the call ends while it is created, at the end itself: the call's end stopped the
+   * capability (its signal aborted), so its API is handed to no one, as a later `useCapability` refuses it.
+   */
+  private whileLive(created: Promise<unknown>, ended: AbortSignal): Promise<unknown> {
+    // The call's end refuses the use at once, whether or not the factory ever settles; while the call is live, the
+    // factory's own error is the use's.
+    return new Promise<unknown>((resolve, reject) => {
+      const refuse = (): void => reject(new Error('The call is not live'));
+      if (ended.aborted) {
+        refuse();
+        return;
+      }
+      ended.addEventListener('abort', refuse, { once: true });
+      created.then(
+        (api) => {
+          ended.removeEventListener('abort', refuse);
+          if (ended.aborted) refuse();
+          else resolve(api);
+        },
+        (error: unknown) => {
+          ended.removeEventListener('abort', refuse);
+          if (ended.aborted) refuse();
+          else reject(error);
+        },
+      );
+    });
+  }
+
+  /**
+   * What a capability is given about a call: its provider's call control, its media path, and how to speak, play audio,
+   * take keys, record a step and hang up.
+   */
+  private capabilityContext(call: CallRecord, signal: AbortSignal): CallCapabilityContext {
+    const callId = call.callId;
+    const carrierCallId = (): string | undefined => this.activeCalls.get(callId)?.providerCallId;
+    const provider = this.getProvider(call.provider);
+    const control: ICallControl = isCallControl(provider) ? provider : { capabilities: new Set() };
+    // The media path is read as each step runs, so one attached or detached after the capability was created counts.
+    const media = (): CallMediaPath | undefined => this.callMedia.get(callId);
+    const live = (): CallRecord => {
+      const current = this.activeCalls.get(callId);
+      if (signal.aborted || !current || TERMINAL_CALL_STATES.has(current.state)) throw new Error('The call is not live');
+      return current;
+    };
+    const tap = <L>(name: 'onInboundAudio' | 'onOutboundAudio') => (listener: L): (() => void) => {
+      live();
+      const path = media();
+      const subscribe = path?.[name] as ((listener: L) => () => void) | undefined;
+      if (!subscribe) throw new CallCapabilityUnavailableError(name === 'onInboundAudio' ? 'inbound-audio' : 'outbound-audio', 'unsupported-transport');
+      return subscribe.call(path, listener);
+    };
+    return {
+      callId,
+      get providerCallId() {
+        return carrierCallId();
+      },
+      provider: call.provider,
+      get transport() {
+        const path = media();
+        return { kind: path?.kind ?? 'webhook', handle: path?.handle, ...(path?.participantIdentity ? { participantIdentity: path.participantIdentity } : {}) };
+      },
+      control,
+      onInboundAudio: tap('onInboundAudio'),
+      onOutboundAudio: tap('onOutboundAudio'),
+      say: async (text) => {
+        const current = live();
+        const path = media();
+        if (path?.say) await path.say(text);
+        else {
+          // A media path that cannot speak is refused: the provider's speech would go around it (on Twilio, replacing
+          // the call's running TwiML, its stream included). A call with no path speaks through the provider.
+          if (path || !provider?.playTts || !current.providerCallId) throw new CallCapabilityUnavailableError('say', 'unsupported-transport');
+          await provider.playTts({ providerCallId: current.providerCallId, text });
+        }
+        // The line joins the call's transcript as its speech, whichever path played it, on a call that ended while it
+        // played too.
+        this.recordPlayedSpeech(callId, text);
+      },
+      playAudio: async (source, options) => {
+        live();
+        const path = media();
+        if (!path?.playAudio) throw new CallCapabilityUnavailableError('play-audio', 'unsupported-transport');
+        await path.playAudio(source, options);
+      },
+      onDtmf: (listener) => {
+        // A listener added after the call ended hears nothing; one added before stops at the call's end, whether or not
+        // the capability removes it.
+        if (signal.aborted) return () => undefined;
+        const path = media();
+        let removed = false;
+        const remove = path?.onDtmf ? path.onDtmf(listener) : this.on((event) => {
+          // A listener stopped while this event is delivered hears no more of it.
+          if (removed || event.callId !== callId || event.type !== 'call:dtmf') return;
+          const data = event.data as { digit?: unknown; durationMs?: unknown } | undefined;
+          const digit = data?.digit;
+          if (typeof digit !== 'string') return;
+          const durationMs = data?.durationMs;
+          listener({ digit, source: 'webhook', ...(typeof durationMs === 'number' ? { durationMs } : {}) } satisfies TransportDtmfEvent);
+        });
+        const stop = (): void => {
+          if (removed) return;
+          removed = true;
+          signal.removeEventListener('abort', stop);
+          remove();
+        };
+        signal.addEventListener('abort', stop, { once: true });
+        // A key the path delivered as the listener subscribed can end the call before the subscription returns.
+        if (signal.aborted) stop();
+        return stop;
+      },
+      record: (entry) => {
+        const current = this.activeCalls.get(callId);
+        if (!current) return;
+        this.emit({ type: 'call:capability', callId, call: current, data: { kind: entry.kind, at: entry.at ?? Date.now(), ...(entry.data ? { data: { ...entry.data } } : {}) } });
+      },
+      hangup: async () => {
+        await this.hangupCall(callId);
+      },
+      signal,
+    };
+  }
+
+  /**
+   * Records a line a capability played as the call's speech: on a live call as {@link speakText} does; on a call that
+   * ended while it played, the entry joins the transcript and its store as speech on a call another manager ended does,
+   * and the call keeps its outcome, with no `speaking` state and no `call:speaking`. A call whose record the manager no
+   * longer holds (`finalizeCall` drops an ended call's record 30 seconds after its end) gets nothing: recording would
+   * bring the record back, through a store refresh, for a call the manager has finalized.
+   */
+  private recordPlayedSpeech(callId: CallId, text: string): void {
+    const call = this.activeCalls.get(callId);
+    if (!call) return;
+    if (!TERMINAL_CALL_STATES.has(call.state)) {
+      this.speakText(callId, text);
+      return;
+    }
+    const entry = this.addTranscriptEntry(call, 'bot', text);
+    const store = this.durableStores.get(callId);
+    if (store) {
+      this.unsavedSpeech.set(callId, [...(this.unsavedSpeech.get(callId) ?? []), entry]);
+      void this.saveSpeech(call.provider, callId, store);
+    }
+  }
+
+  /** Stops a call's capabilities (their signal aborts) and lets go of its media path. */
+  private releaseCallCapabilities(callId: CallId): void {
+    const entry = this.callCapabilities.get(callId);
+    this.callCapabilities.delete(callId);
+    this.callMedia.delete(callId);
+    entry?.ended.abort();
   }
 
   /**

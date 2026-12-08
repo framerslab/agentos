@@ -610,6 +610,11 @@ interface ClientLines {
    * it again, and one whose line was dropped meanwhile is dropped too.
    */
   clears: number;
+  /**
+   * How many times the host dropped the user's turn (`_dropHeard`: a capture's release, `clearUserTurn()`), read as each
+   * message is admitted: a message admitted before a drop and taken after it is the dropped turn's, and is dropped too.
+   */
+  drops: number;
 }
 
 /** What a session without a call profile keeps of the reply being spoken. */
@@ -1966,8 +1971,9 @@ export class VoicePipelineOrchestrator extends EventEmitter {
       close: (reason?: string) => this.stopSession(reason),
       captureTurns: (onTurn: (turn: CapturedTurn) => void) => this.captureTurns(onTurn),
     });
-    // A getter, so the session reads the state of the moment rather than a copy taken here.
+    // Getters, so the session reads the state of the moment rather than a copy taken here.
     Object.defineProperty(publicSession, 'state', { get: () => this.current });
+    Object.defineProperty(publicSession, 'userState', { get: () => this.events.user });
     this.publicSession = publicSession as VoicePipelineSession;
     this.stateTo('listening');
     // A listener of the session's first state may have stopped it.
@@ -2131,8 +2137,8 @@ export class VoicePipelineOrchestrator extends EventEmitter {
    * @param parts - The session's parts, for a turn of typed text.
    */
   private _wireClientTranscripts(transport: IStreamTransport, endpoint: IEndpointDetector, speech: SpeechEdges, parts: ReplyParts): void {
-    const lines: ClientLines = { open: new Map(), dropped: new Map(), finals: [], clears: 0 };
-    this.dropClientTurn = () => { this._dropClientLines(lines); lines.finals = []; };
+    const lines: ClientLines = { open: new Map(), dropped: new Map(), finals: [], clears: 0, drops: 0 };
+    this.dropClientTurn = () => { lines.drops++; this._dropClientLines(lines); lines.finals = []; };
     this.endClientLines = () => {
       for (const timer of lines.open.values()) clearTimeout(timer);
       lines.open.clear();
@@ -2152,7 +2158,9 @@ export class VoicePipelineOrchestrator extends EventEmitter {
       handled = handled.then(work).catch((err: unknown) => this.reportFailure(err instanceof PartFailure ? err.source : 'session'));
     };
     const handle = (message: ClientTranscriptMessage): void => {
-      chain(() => this._onClientTranscript(message, lines, handle, endpoint, speech));
+      // The drop count is read as the message is admitted, before it waits behind the messages ahead of it.
+      const admitted = lines.drops;
+      chain(() => this._onClientTranscript(message, lines, handle, endpoint, speech, admitted));
     };
     transport.on('message', (message: ClientTextMessage) => {
       if (this.current === 'closed' || this.protectedPrompt === this._currentReply) return;
@@ -2217,15 +2225,23 @@ export class VoicePipelineOrchestrator extends EventEmitter {
    * @param handle - Hands a message to the chain, as one from the transport.
    * @param endpoint - The session's endpoint detector.
    * @param speech - What speech starting and ending does.
+   * @param admitted - The host's drop count as the message was admitted (`ClientLines.drops`).
    */
   private async _onClientTranscript(
     message: ClientTranscriptMessage,
     lines: ClientLines,
     handle: (message: ClientTranscriptMessage) => void,
     endpoint: IEndpointDetector,
-    speech: SpeechEdges
+    speech: SpeechEdges,
+    admitted = lines.drops
   ): Promise<void> {
     if (this.current === 'closed') return;
+    // Admitted before the host dropped the turn (a capture's release, `clearUserTurn()`) and taken after it: the
+    // message is the dropped turn's speech, and so is what the client still sends of its line.
+    if (admitted !== lines.drops) {
+      if (!message.isFinal && !lines.open.has(message.itemId)) this._rememberDropped(lines, message.itemId);
+      return;
+    }
     const { itemId } = message;
     // A line typed text dropped: what the client still sends of it is the dropped speech's, and is dropped too, until
     // its final, or until it has had no message for CLIENT_LINE_TIMEOUT_MS.
@@ -2325,6 +2341,9 @@ export class VoicePipelineOrchestrator extends EventEmitter {
     // messages, or for a cut reply to unwind) gets nothing (`_handTurn`), and the text does not fall back to the agent.
     // A capture begun during the wait takes a text no owner held.
     for (;;) {
+      // A text whose capture has released, before it was taken or while it waited, cuts nothing and reaches no one: a
+      // prompt or a reply that started meanwhile plays on.
+      if (owner && this.turnOwner !== owner) return;
       if (this.protectedPrompt === this._currentReply) return;
       if (this.current === 'speaking') this._cancelReply(parts, { type: 'cancel' }, undefined, 'text');
       else if (this.current === 'processing') {
@@ -2729,8 +2748,16 @@ export class VoicePipelineOrchestrator extends EventEmitter {
     await this.tts.flush();
   }
 
-  /** Speaks a standalone host prompt and waits for the pipeline to give up its floor. */
+  /**
+   * Speaks a standalone host prompt and waits for the pipeline to give up its floor. Under a call profile the call
+   * speaks it as a prompt of its own generation, and `allowInterruptions: false` keeps the user's speech from cutting
+   * it there too.
+   */
   async say(text: string, options?: { allowInterruptions?: boolean }): Promise<void> {
+    if (this.call) {
+      if (text.trim()) await this.call.speak(text, options);
+      return;
+    }
     const parts = this.replyParts;
     if (this.current !== 'listening' || !parts) throw new Error('Voice session is not listening');
     if (!text.trim()) return;
@@ -2775,6 +2802,7 @@ export class VoicePipelineOrchestrator extends EventEmitter {
    * while it is prepared.
    */
   async interrupt(): Promise<void> {
+    if (this.call) return this.call.interruptOutput();
     const parts = this.replyParts;
     if (!parts) return;
     if (this.current === 'speaking') { await this._cancelReply(parts, { type: 'cancel' }); return; }
@@ -2873,6 +2901,13 @@ export class VoicePipelineOrchestrator extends EventEmitter {
       if (this.clearedRecognitionItems.size > 256) this.clearedRecognitionItems.delete(this.clearedRecognitionItems.values().next().value!);
     }
     this.heardRecognitionItems.clear();
+    // A backup the recognizer fails over to later replays none of the dropped speech, which it would report as new. A
+    // recognizer that throws here keeps its replay; the drop goes on.
+    try {
+      this.stt?.dropReplay?.();
+    } catch {
+      // The failover's replay stays as it was.
+    }
     this.dropClientTurn?.();
     this.turnLanguage = undefined;
     this.endpoint?.reset();
@@ -2896,7 +2931,11 @@ export class VoicePipelineOrchestrator extends EventEmitter {
     // would drop every final it gives.
     this.speechEdges = false;
     this.waitForSpeechStart = false;
+    const speaking = this.recognitionSpeaking;
     this.recognitionSpeaking = false;
+    // Speech the old provider started and never ended is over for the user's state, as its end would have made it
+    // (a gather's first-input timer runs again); a backup that hears the speech reports its own start.
+    if (speaking && this.current !== 'closed' && this.events.user === 'speaking') this.events.userTo('listening');
     if (this.current !== 'closed') this._sessionError(new Error('Streaming recognition changed provider'), true, 'stt');
   }
 
@@ -2991,6 +3030,12 @@ class CallPipelineRuntime extends EventEmitter implements VoicePipelineSession {
   private replying = false;
   /** What the call is preparing or speaking: the agent's reply to a turn, or a host prompt (`speak()`). */
   private speaking?: 'reply' | 'say';
+  /**
+   * The hold of the prompt spoken with `allowInterruptions: false` that is prepared and spoken now: the user's speech
+   * does not cut it. Each such prompt has a hold of its own, so a cut prompt that settles late clears no later one's,
+   * and `interrupt()` drops the hold of the prompt it cuts.
+   */
+  private floorHold?: object;
   /** The owner of the user turns while a gather captures them (`captureTurns()`); the agent takes them otherwise. */
   private turnOwner?: TurnOwner;
   /**
@@ -3042,6 +3087,11 @@ class CallPipelineRuntime extends EventEmitter implements VoicePipelineSession {
 
   get state(): PipelineState {
     return this.current;
+  }
+
+  /** What the user is doing now, as the call's last `user_state_changed` reported it. */
+  get userState(): VoiceUserState {
+    return this.events.user;
   }
 
   /**
@@ -3323,7 +3373,7 @@ class CallPipelineRuntime extends EventEmitter implements VoicePipelineSession {
         if (event.speech ? this.speechMs >= this.profile.minSpeechMs : this.events.user === 'speaking') this.events.userTo(event.speech ? 'speaking' : 'listening');
         this.vadBusy = true;
         this.vadWork = this.profile.audioEndpointDetector.pushVadEvent(event).then(() => {
-          if (this.matches(event) && this.speechMs >= this.profile.minSpeechMs && ['processing', 'speaking'].includes(this.current)) {
+          if (this.matches(event) && this.speechMs >= this.profile.minSpeechMs && ['processing', 'speaking'].includes(this.current) && !this.floorHold) {
             void this.interrupt('speech').catch(() => this.fail('provider_failure'));
           }
         }).catch(() => this.fail('provider_failure', 'endpoint')).finally(() => { this.vadBusy = false; });
@@ -3460,6 +3510,9 @@ class CallPipelineRuntime extends EventEmitter implements VoicePipelineSession {
   private async takeText(text: string, owner: TurnOwner | null): Promise<void> {
     for (;;) {
       if (this.stopping || this.current === 'closed') return;
+      // A text whose capture has released, before it was taken or while it waited, interrupts nothing: a prompt or a
+      // reply that started meanwhile plays on.
+      if (owner && this.turnOwner !== owner) return;
       if (this.detached) {
         this.textInputRefused('the call is detached');
         return;
@@ -3702,10 +3755,50 @@ class CallPipelineRuntime extends EventEmitter implements VoicePipelineSession {
     if (this.live(generation)) this.stateTo('listening');
   }
 
-  /** Speaks graph output as a reply of its own generation; the call must be listening. */
-  async speak(text: string | AsyncIterable<string>): Promise<void> {
+  /**
+   * Cuts the reply or the prompt the call is preparing or speaking, as the host's `interrupt()` does, and waits until
+   * the call listens again; nothing when it listens already. A reply or a prompt still changing its generation as it
+   * is prepared is cut once the change completes, before it speaks. A cut that cannot complete fails the call
+   * (`provider_failure`) and rejects.
+   */
+  async interruptOutput(): Promise<void> {
+    while (this.changing && !this.stopping && this.current !== 'closed') await this.whenChanged();
+    if (this.current !== 'processing' && this.current !== 'speaking') return;
+    try {
+      await this.interrupt('other');
+    } catch (error) {
+      // A cut that cannot complete its transition (a refused fence, a clear the transport rejects) leaves the call
+      // changing its generation: it fails the call, as every other cut's failure does, so the call's cleanup runs and
+      // nothing waits on the change. The host's cut rejects with the failure.
+      this.fail('provider_failure');
+      throw error;
+    }
+  }
+
+  /**
+   * Speaks graph output as a reply of its own generation. It waits out a generation change under way, as the one a
+   * captured turn starts; the call must then be listening.
+   */
+  async speak(text: string | AsyncIterable<string>, options?: { allowInterruptions?: boolean }): Promise<void> {
+    // A prompt waits out a generation change under way, as one that follows a turn a capture took.
+    while (this.changing && !this.stopping && this.current !== 'closed') await this.whenChanged();
     if (this.stopping || this.current !== 'listening' || this.detached || this.changing) throw new Error('session not ready');
     this.speaking = 'say';
+    if (options?.allowInterruptions === false) {
+      const hold = {};
+      this.floorHold = hold;
+      try {
+        await this.speakPrompt(text);
+      } finally {
+        if (this.floorHold === hold) this.floorHold = undefined;
+      }
+      return;
+    }
+    await this.speakPrompt(text);
+  }
+
+  /** Speaks a prompt as a reply of its own generation (`speak()`), once the call listens. */
+  private async speakPrompt(text: string | AsyncIterable<string>): Promise<void> {
     this.stateTo('processing');
     // A listener of the agent's move to thinking may have closed the call: a closed call speaks no prompt.
     if ((this.current as PipelineState) !== 'processing') return;
@@ -3744,6 +3837,9 @@ class CallPipelineRuntime extends EventEmitter implements VoicePipelineSession {
     const speechDurationMs = cause === 'speech' ? this.speechMs : 0;
     this.changing = true;
     const generation = this.advance();
+    // The prompt being cut gives up its floor: a prompt that follows before the cut one settles is cut by speech as
+    // its own `allowInterruptions` says. The cut prompt's own release still clears only its hold.
+    this.floorHold = undefined;
     this.stateTo('interrupting');
     this.profile.onInterrupted(interrupted);
     this.emit('interrupted', interrupted);

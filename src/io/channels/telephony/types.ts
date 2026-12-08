@@ -350,7 +350,8 @@ export type NormalizedCallEvent =
   | NormalizedDtmfReceived
   | NormalizedCallGatherResult
   | NormalizedNotifyMessageSpoken
-  | NormalizedCallIncoming;
+  | NormalizedCallIncoming
+  | NormalizedCallRecording;
 
 /**
  * Common fields shared by every normalized event variant.
@@ -502,6 +503,19 @@ export interface NormalizedCallGatherResult extends NormalizedEventBase, CallGat
  */
 export interface NormalizedNotifyMessageSpoken extends NormalizedEventBase {
   kind: 'notify-message-spoken';
+}
+
+/**
+ * A call recording the carrier started, saved or could not save. It names the recording by the id the provider gave
+ * its `CallRecordingHandle`, when the recording is one the provider started; its file reaches that handle alone, since
+ * a recording and its URL are content.
+ */
+export interface NormalizedCallRecording extends NormalizedEventBase {
+  kind: 'call-recording-started' | 'call-recording-saved' | 'call-recording-failed';
+  /** The recording's id, as its handle names it. */
+  recordingId?: string;
+  /** How long the saved recording is, in seconds. */
+  durationSeconds?: number;
 }
 
 /**

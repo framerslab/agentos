@@ -24,6 +24,12 @@ export interface IvrMatcherOptions {
   classifierTimeoutMs?: number;
   /** Receives one line when the classifier fails or times out; the line names no words. */
   logger?: Pick<ILogger, 'warn'>;
+  /**
+   * Applies a gather's key rules to keys said as words or written before they are looked up in `digits`: returns the
+   * keys to look up, or `null` when they match nothing. `runGather` cuts them at its finish key and refuses a key
+   * outside `validDigits`, as it does keys pressed; unset, the keys are looked up as said.
+   */
+  readKeys?: (keys: string) => string | null;
 }
 
 /** A matcher over one menu's choices. */
@@ -39,6 +45,15 @@ export interface IvrMatcher {
   matchSpeech(text: string, signal?: AbortSignal): Promise<IvrMatch | null>;
 }
 
+/** The matcher {@link createIvrMatcher} builds: an {@link IvrMatcher} that also matches words at once. */
+export interface IvrMenuMatcher extends IvrMatcher {
+  /**
+   * The classical part of {@link IvrMatcher.matchSpeech}, at once: keyword phrases, then keys said as words or written;
+   * `null` when neither matches. It never asks the classifier.
+   */
+  matchWords(text: string): IvrMatch | null;
+}
+
 /**
  * Builds the matcher for a menu.
  *
@@ -50,7 +65,7 @@ export interface IvrMatcher {
  * await matcher.matchSpeech('two');         // { choiceId: 'support', by: 'number-words' }
  * ```
  */
-export function createIvrMatcher(choices: Readonly<Record<string, IvrChoice>>, options: IvrMatcherOptions = {}): IvrMatcher {
+export function createIvrMatcher(choices: Readonly<Record<string, IvrChoice>>, options: IvrMatcherOptions = {}): IvrMenuMatcher {
   const entries = Object.entries(choices).map(([id, choice]) => ({
     id,
     digits: choice.digits,
@@ -90,21 +105,47 @@ export function createIvrMatcher(choices: Readonly<Record<string, IvrChoice>>, o
     }
   }
 
+  // The classical match, or `rejected` when the words are keys the key rules refuse: those reach no classifier, which
+  // could otherwise pick the choice the rules refused.
+  const classical = (text: string): IvrMatch | 'rejected' | null => {
+    const tokens = lexicalTokens(text);
+    for (const entry of entries) {
+      if (entry.phrases.some((phrase) => containsRun(tokens, phrase))) return { choiceId: entry.id, by: 'keywords' };
+    }
+    // Written keys keep their symbols here ("*9", "9#"), which the word rule drops.
+    const said = spokenKeys(keyTokens(text), options.language);
+    if (said === null) return null;
+    const keys = options.readKeys ? options.readKeys(said) : said;
+    if (keys === null) return 'rejected';
+    const byKeys = matchDigits(keys);
+    return byKeys === null ? null : { choiceId: byKeys, by: 'number-words' };
+  };
+
   return {
     matchDigits,
+    matchWords(text) {
+      const match = classical(text);
+      return match === 'rejected' ? null : match;
+    },
     async matchSpeech(text, signal) {
       if (signal?.aborted) return null;
-      const tokens = lexicalTokens(text);
-      for (const entry of entries) {
-        if (entry.phrases.some((phrase) => containsRun(tokens, phrase))) return { choiceId: entry.id, by: 'keywords' };
-      }
-      // Written keys keep their symbols here ("*9", "9#"), which the word rule drops.
-      const keys = spokenKeys(keyTokens(text), options.language);
-      const byKeys = keys === null ? null : matchDigits(keys);
-      if (byKeys !== null) return { choiceId: byKeys, by: 'number-words' };
-      return classify(text, signal);
+      const match = classical(text);
+      if (match === 'rejected') return null;
+      return match ?? classify(text, signal);
     },
   };
+}
+
+/**
+ * The keys an utterance says, as words ("four two seven one", "oh one") or written ("4271", "*9"), in the language's
+ * key words (English when unset); `null` when any word is not a key.
+ *
+ * @param text - The caller's words.
+ * @param language - The caller's language (BCP-47).
+ * @returns The keys, or `null`.
+ */
+export function spokenDigits(text: string, language?: string): string | null {
+  return spokenKeys(keyTokens(text), language);
 }
 
 /** The classifier's time ran out; a symbol, so no choice id can be mistaken for it. */

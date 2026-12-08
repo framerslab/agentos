@@ -26,8 +26,9 @@ Three providers ship in [`src/io/channels/telephony/providers/`](https://github.
 11. [Carrier protocol profile](#carrier-protocol-profile)
 12. [Callback identity and persistence](#callback-identity-and-persistence)
 13. [Host manager binding](#host-manager-binding)
-14. [Speech XML compatibility](#speech-xml-compatibility)
-15. [Testing calls](#testing-calls)
+14. [Call control and phone capability packs](#call-control-and-phone-capability-packs)
+15. [Speech XML compatibility](#speech-xml-compatibility)
+16. [Testing calls](#testing-calls)
 
 ---
 
@@ -325,7 +326,7 @@ manager.on((event) => {
 
 Twilio and Plivo also emit `call:dtmf` when the gather contains exactly one key. When a callback carries both input events, the manager applies both before calling the input handlers. A handler that ends the call can still receive the gather result for that callback. A complete multi-key entry is available on `call:gather`. These input events leave the call lifecycle in its current state. The call record's `inputs` counts gathers that collected keys or speech. Gather content is delivered to the handler and stays out of the call record and diagnostic logs.
 
-On a media stream, `TelephonyStreamTransport` emits `dtmf` for each key its parser reports. The event carries the key, its RFC 4733 `code`, `source: 'stream'` and the duration in milliseconds when the carrier supplies it. Twilio supports stream keys in both profiles. Telnyx and Plivo support them in the carrier profile. Choose one input path per IVR action.
+On a media stream, `TelephonyStreamTransport` emits `dtmf` for each key its parser reports. The event carries the key, its RFC 4733 `code`, `source: 'stream'` and the duration in milliseconds when the carrier supplies it. Twilio supports stream keys in both profiles. Telnyx and Plivo support them in the carrier profile. Choose one input path per IVR action. A [gather node](IVR.md#gather-nodes) reads the transport's keys, or one of the manager's input events for a call whose keys come by webhook.
 
 ```typescript
 transport.on('dtmf', ({ digit, code, source, durationMs }) => {
@@ -380,7 +381,7 @@ Every URL (`action`, `prompt.play`, `url`) must be an absolute `http:` or `https
 | `language` | A language tag such as `en-US` |
 | `eventKey` | 1 to 256 characters |
 | `callerId` | An E.164 number (spaces, dashes and brackets are removed) |
-| `to` | An E.164 number (spaces, dashes and brackets are removed) or a `sip:` or `sips:` URI with a host (a DNS name, which may end with a dot, an IPv4 address or a bracketed IPv6 address), and no spaces, control characters or commas (a carrier can read what follows a comma as keys to send) |
+| `to` | An E.164 number (spaces, dashes and brackets are removed) or a `sip:` or `sips:` URI with a host (a DNS name, which may end with a dot, an IPv4 address or a bracketed IPv6 address that parses as one), and no spaces, control characters or commas (a carrier can read what follows a comma as keys to send) |
 
 A refused URL, key, input, language or dial target throws a `TypeError` that names the option and never its value (a URL can carry a token, and a dial target is a phone number); a number out of range throws a `RangeError`.
 
@@ -529,6 +530,81 @@ Retain terminal records and processed ids for the configured callback and accoun
 `bindVoiceProvider(provider, manager)` registers the provider on the supplied manager and returns a `VoiceProviderBinding`. Its `manager` property is the actual host instance, and its stable `toolHandler` proxy uses that instance. `setManager` explicitly rebinds the proxy; it does not dispose the old manager. This contract lets carrier packs expose their manager rather than hide an unreachable private manager or immutable empty handler. Extension descriptor loading must select this typed binding; loading a package alone is not a complete phone server. `bindVoiceProvider` is imported from `@framers/agentos/io/channels/telephony/CallManager`.
 
 The handler's `speakText` retains its transcript/state semantics. Connect the real synthesis and media path to produce audible speech. The host supplies webhook routes, authentication, credentials, persistence and call admission policy.
+
+---
+
+## Call control and phone capability packs
+
+`ICallControl` is what a provider or a call's transport can do to a live call beyond starting and ending it. Its `capabilities` set names what it implements, out of `answer`, `reject`, `transfer`, `hold`, `record`, `dtmf` and `machine-detection`, and each has an optional method (`answerCall`, `rejectCall`, `transferCall`, `holdCall` and `resumeCall`, `startRecording` and `stopRecording`, `sendDtmf`, `requestMachineDetection`). A flow checks `capabilities` before it asks, and takes another path when the capability is missing. `answerCall` and `rejectCall` take the inputs `IVoiceCallProvider` declares for its own `answerCall` and `rejectCall` (`AnswerCallInput`; `RejectCallInput` with an optional `reason`), so a provider that answers inbound calls implements both contracts with one method. `isCallControl(value)` tells whether a provider offers any: it reads `capabilities` as any set with a `has` method and an iterator that yields names, so a read-only wrapper counts and a map does not. A recording is a `CallRecordingHandle` whose `completed` and `stop()` settle with the same `CallRecordingArtifact` once the audio is final. Keys, recordings and their URIs are content: nothing logs them.
+
+A phone capability (call transfer, voicemail, recording, hold) comes from a pack. The pack registers a `CallCapabilityPayload` under the extension kind `call-capability` (`EXTENSION_KIND_CALL_CAPABILITY`), naming the capability, its package, and the `providers` and media paths (`transports`) it works with. Carrier providers register under `voice-provider` (`EXTENSION_KIND_VOICE_CALL_PROVIDER`).
+
+```typescript
+// `manager` is the host's CallManager, and `callId` a live call it placed or admitted.
+manager.hydrateFromExtensionManager(extensionManager); // providers and capabilities the extension manager holds active
+manager.attachCallMedia(callId, { kind: 'livekit', handle: transport, participantIdentity, say, playAudio, onDtmf });
+const hold = await manager.useCapability(callId, 'call-hold');
+```
+
+- `hydrateFromExtensionManager(extensions)` registers each active `voice-provider` descriptor as a provider and each `call-capability` descriptor as a capability. No capability is created: a pack imports its SDK inside `create()`, so it costs nothing until a call uses it. `registerCapability(payload)` registers one directly. Several packs can offer one capability, each for its own providers and media paths: a call gets the first registered that works with it, and the same payload registered again changes nothing.
+- `useCapability(callId, name)` creates the capability with the call's context on its first use and returns the same API for that call until the call ends, whatever media path is attached or detached since. The call ends for its capabilities by its end (`call:ended`), a terminal error (`call:error` with a failed or errored call), a hangup at its start (while the carrier is still asked to hang up), or a stored record that ends it. A use while the capability is being created, from an event its `create()` triggers included, gets that creation. It rejects with `CallCapabilityUnavailableError` (`code: 'capability_unavailable'`) when no pack offers the capability (`reason: 'not-installed'`), or when its pack does not work with the call's provider (`unsupported-provider`) or media path (`unsupported-transport`); the error names the pack's package. A capability whose `create()` rejects is created afresh on the next use. A call that is not live is refused, and so is a use whose call ends while the capability is being created, at the call's end, whether or not its `create()` settles: its API is handed to no one.
+- `attachCallMedia(callId, media)` gives the call a `CallMediaPath`: its `kind` (`livekit`, `carrier-stream`), the transport as `handle`, the SIP participant's identity, and what the path can do (`say`, `playAudio`, `onDtmf`, `onInboundAudio`, `onOutboundAudio`). A call with none attached is a `webhook` call. The returned function detaches it, and the call's end lets it go; a path attached to a call that has ended is not kept. A capability reads the path as each step runs, so one attached or detached after it was created counts.
+
+The `CallCapabilityContext` a capability is created with holds:
+
+| Member | What it does |
+|---|---|
+| `callId`, `provider`, `transport` | The call, its provider's name, and its media path as it is when read (`kind`, `handle`, `participantIdentity`) |
+| `providerCallId` | The call's id at its carrier, which `ICallControl`'s methods take, read as each step runs |
+| `control` | The provider's `ICallControl`; an empty `capabilities` set when it offers none |
+| `say(text)` | Speaks through the media path's `say`; a path attached without `say` refuses it with `capability_unavailable`, since the provider's speech would go around the path. A call with no path (`webhook`) speaks through the provider's `playTts` (refused when the provider has none; on Twilio `playTts` replaces the call's running TwiML, so a call it gives no continuation ends after the line, as [Prompts on a live call](#prompts-on-a-live-call) describes), and records the line as the call's speech either way, on a call that ended while the line played too (with no `speaking` state and no `call:speaking`), as long as the manager still holds the call's record (`getCall()` returns it; `finalizeCall` drops an ended call's record 30 seconds after its end); a line whose playback settles once the record is gone is not recorded |
+| `playAudio(source, options?)` | Plays a URL or PCM16 chunks through the media path; refused with `capability_unavailable` on a path that cannot |
+| `onDtmf(listener)` | The caller's keys, from the media path, or from the call's `call:dtmf` webhooks (`source: 'webhook'`, with `durationMs` when the webhook carries it) when the path reports none. A listener stops when the call ends, whether or not the capability removes it, a call that ends while the listener subscribes included; one added after the end hears nothing. A listener that ends the call costs no other observer of the manager the key |
+| `onInboundAudio`, `onOutboundAudio` | The caller's audio and the agent's audio as it is queued, played and cleared, on one 48 kHz timeline; refused with `capability_unavailable` when the media path does not report them |
+| `record(entry)` | Emits a `call:capability` manager event with the entry's `kind`, `at` and `data` (ids and flags, never content) |
+| `hangup()` | Hangs the call up through the manager |
+| `signal` | Aborts when the call ends, or when the capability's `create()` rejects: the capability stops its work then, and the key listeners a failed creation added stop before it is created again. `say`, `playAudio` and the audio taps throw once the call is no longer live |
+
+A pack adds its API to `CallCapabilityRegistry` by module augmentation, so `useCapability` is typed by name:
+
+```typescript
+// In a file of its own, the export keeps it a module, so the declaration augments the library's registry.
+export {};
+
+declare module '@framers/agentos/io/channels/telephony' {
+  interface CallCapabilityRegistry {
+    'call-hold': { hold(options?: { audioUrl?: string }): Promise<void>; resume(): Promise<void> };
+  }
+}
+```
+
+A voice session that carries a call gives the same capabilities without these steps: `createVoiceSession({ call: { manager, callId }, capabilities })` attaches the session to the call as its media path and loads the listed packs on its first `capability()` call ([Voice sessions](VOICE_SESSION.md#phone-capabilities)).
+
+### What each carrier provider controls
+
+The carrier providers implement `ICallControl` themselves, so the manager hands the provider to a capability as its `control`. Each method checks its input before any request and refuses with a `TypeError` that never holds a number or a key; a refused or failed request rejects with the carrier's HTTP status.
+
+| Capability | Telnyx | Twilio | Plivo |
+| --- | --- | --- | --- |
+| `answer` | Carrier profile: [`answer`](https://developers.telnyx.com/api-reference/call-commands/answer-call) with the media stream ([Inbound calls](#inbound-calls)) | Through the answer route's TwiML, not a command | Through the answer route's XML, not a command |
+| `reject` | Carrier profile: [`reject`](https://developers.telnyx.com/api-reference/call-commands/reject-a-call), `CALL_REJECTED` (603), or `USER_BUSY` (486) for `reason: 'busy'` | Through the answer route's `<Reject>` | Through the answer route's XML |
+| `transfer` | [`transfer`](https://developers.telnyx.com/api-reference/call-commands/transfer-call): `to`, `from` from `callerId`, `timeout_secs` from `ringingTimeoutMs` (5 to 600 s), and a `target_leg_client_state` that tags the new leg: the provider reports nothing of that leg's webhooks, so a durable manager acknowledges them instead of refusing them as an unknown call. When the destination does not answer, the call stays up with the agent | [Updates the call](https://www.twilio.com/docs/voice/tutorials/how-to-modify-calls-in-progress) with `twilioDialTwiml`'s `<Dial>`: `callerId`, `timeout` from `ringingTimeoutMs` (5 to 600 s). The agent's stream ends; when the destination does not answer, the call ends | Not offered: Plivo's transfer fetches new XML from a URL, so a host serves `plivoDialXml` and updates the call itself |
+| `dtmf` | [`send_dtmf`](https://developers.telnyx.com/api-reference/call-commands/send-dtmf): `0`-`9`, `*`, `#`, `A`-`D`, `w`, `W` | Not offered: `<Play digits>` replaces the call's running TwiML, its stream included | [Send DTMF](https://www.plivo.com/docs/voice/api/calls#send-dtmf) on the first leg: `0`-`9`, `*`, `#`, `w`, `W`. A call the carrier profile still knows only by its request (`request:…`) is refused before any request |
+| `record` | [`record_start`](https://developers.telnyx.com/api-reference/call-commands/recording-start): a WAV file, `channels: 'single'`, or `'dual'` for `channels: 'dual'`; `stop()` sends [`record_stop`](https://developers.telnyx.com/api-reference/call-commands/recording-stop) once. The handle settles from the signed [`call.recording.saved`](https://developers.telnyx.com/api-reference/callbacks/call-recording-saved) webhook ([Recording a call](#recording-a-call)) | Not offered | Not offered |
+| `hold` | Not offered: Telnyx has no command that holds a live call | Not offered: holding music by [`<Play loop>`](https://www.twilio.com/docs/voice/twiml/play) would replace the call's running TwiML, its stream included | Not offered: Plivo has no call command that holds a live call outside a conference |
+| `machine-detection` | Not offered: Telnyx sets [`answering_machine_detection`](https://developers.telnyx.com/docs/voice/programmable-voice/answering-machine-detection) when a call is dialled or an inbound call is transferred, not on a live call | Not offered: [`MachineDetection`](https://www.twilio.com/docs/voice/answering-machine-detection) is a parameter of placing a call (the Calls API, `<Dial><Number>`, `<Dial><Sip>`) | Not offered: [`machine_detection`](https://www.plivo.com/docs/voice/concepts/machine-detection) is a parameter of making an outbound call |
+
+`transferCall` takes `mode: 'cold'` only and an E.164 number or a `sip:` URI as `to` (the rule of the [IVR builders](#ivr-builders-gather-dial-record-and-play)); `callerId` is an E.164 number. Neither carrier has a dial-tone option, so `playDialtone` sends nothing: the caller hears the destination ring. `sendDtmf` takes at most 64 characters. The capabilities of a Telnyx provider follow its profile: `transfer`, `dtmf` and `record` in either, `answer` and `reject` in the carrier profile only, where its `answerCall` and `rejectCall` send their commands.
+
+#### Recording a call
+
+`startRecording({ providerCallId, channels })` returns a `CallRecordingHandle` once the carrier accepts the command. A call records once at a time through a provider: a second start while one runs is refused before any request.
+
+- The handle's `completed` settles from Telnyx's `call.recording.saved` webhook for the call, as its `CallManager` processes it: a `CallRecordingArtifact` with `contentType: 'audio/wav'`, `durationMs` from the webhook's signed start and end times, and `source: { uri }`, the WAV's `recording_urls` link (Telnyx keeps it valid for 10 minutes; `public_recording_urls` when it gives none). `call.recording.error`, or a save with no WAV URL, rejects it.
+- Only a webhook whose signature verifies settles a recording, whoever parses it: the provider checks the signature again before it touches the handle, so with a `publicKey` configured a forged webhook can neither hand a recording another file nor fail it. A provider built with `allowUnverifiedWebhooks` and no `publicKey` (local development only, as [Signature verification](#signature-verification) says) accepts unsigned webhooks, recording saves and errors included. A webhook delivered again (a redelivery, a durable manager's retry) gives the outcome it gave first, by its signed `data.id`, and settles nothing; a save whose `recording_started_at` falls more than a minute before the current recording was asked for is an earlier recording's and settles nothing either.
+- `stop()` (and `stopRecording({ providerCallId, recordingId })`) sends `record_stop` once for any number of calls, then waits for the save. A stop settles with the recording, whether or not the `record_stop` response ever comes; a `record_stop` that fails before the recording completes rejects that stop and drops the wait it started, and the next one sends it again. Telnyx stops a recording when its call ends, so after the call's `call.hangup` a stop sends nothing and waits for the save. A recording not saved within five minutes of its stop request being sent, or of its call's hangup, rejects, which frees the call for another recording. A finished recording's `stop()` gives its outcome again, and so does `stopRecording` for the latest 256 finished recordings; an older id is refused as one the call does not have.
+- The manager emits `call:recording` with `state` (`saved` or `failed`), and, when known, `recordingId` (absent for a save the provider started no running recording for, an earlier recording's among them) and `durationSeconds` (absent when the webhook's start and end times are not a valid span): never the URL, which is content and reaches the handle alone. A save for a call the manager no longer holds, or with `eventHandling: 'carrier'` for a call that has ended, settles the handle only.
+- Telnyx's transcription of a recording is left off: a transcript is content the library does not route.
 
 ---
 

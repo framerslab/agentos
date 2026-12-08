@@ -39,7 +39,7 @@ export const LISTED_ERROR_TYPES: ReadonlySet<string> = closedList([
   'AgencyConfigError', 'AgencyPanelError', 'AgencyQuorumError', 'AgencySeatingError', 'AgentCoreError',
   'AgentFactoryError', 'AgentOSServiceError', 'AgentOptionUnsupportedError', 'AggregateVoiceError', 'AnthropicProviderError', 'AppError',
   'AttemptBudgetExhaustedError', 'AuthenticationError', 'AvatarProviderError', 'CLISubprocessError',
-  'CapabilityManifestRefusedError', 'CeilingError', 'CircuitOpenError', 'ClaudeCodeProviderError', 'CompileStopped',
+  'CallCapabilityUnavailableError', 'CapabilityManifestRefusedError', 'CeilingError', 'CircuitOpenError', 'ClaudeCodeProviderError', 'CompileStopped',
   'ContentKeyError',
   'ContextWindowExceededError', 'ConversationTableConflictError', 'CostCapExceededError', 'CreditConflictError',
   'DeepgramRequestError', 'DeepgramUsageReadError', 'DestinationRefusedError',
