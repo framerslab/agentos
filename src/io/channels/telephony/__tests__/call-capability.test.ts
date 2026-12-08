@@ -123,6 +123,12 @@ describe('call capabilities', () => {
         await streamed.playAudio('https://example.com/hold.mp3', { loop: true });
         expect(media.say).toHaveBeenCalledWith('Please hold.');
         expect(media.playAudio).toHaveBeenCalledWith('https://example.com/hold.mp3', { loop: true });
+
+        // A path attached without say refuses the line: the provider's speech would go around the stream.
+        const playTts = vi.spyOn(second.provider, 'playTts');
+        second.manager.attachCallMedia(second.callId, { kind: 'carrier-stream', handle: second.socket });
+        await expect(streamed.say('Please hold.')).rejects.toMatchObject({ code: 'capability_unavailable', capability: 'say', reason: 'unsupported-transport' });
+        expect(playTts).not.toHaveBeenCalled();
       } finally {
         second.manager.dispose();
       }
