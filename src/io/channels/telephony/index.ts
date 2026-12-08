@@ -93,3 +93,7 @@ export type {
   PlivoGetInputOptions,
   PlivoRecordOptions,
 } from './twiml.js';
+
+// ── WAVE files, for phone capability packs that keep or play a call's audio ──
+// The reader and the writer read and write through DataView alone, so this entry stays free of any audio decoder.
+export { readWavPcm, writeWavPcm, type WavPcm } from '../../hearing/pieces/wav.js';
