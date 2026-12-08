@@ -1625,6 +1625,11 @@ export class Memory {
     return this._brain.brainId;
   }
 
+  /** The prefix of this facade's Brain tables ('' for none). @internal */
+  get tablePrefix(): string {
+    return this._brain.tablePrefix;
+  }
+
   /**
    * Deletes every trace of one scope for good: the rows, their memory-graph nodes and knowledge-graph copies, and
    * the full-text index entries. With `turnUserId`, only the scope's traces whose metadata names that user, as the
