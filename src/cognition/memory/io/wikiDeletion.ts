@@ -217,6 +217,13 @@ async function removeIndexFiles(own: Memory, brain: AdapterBrain): Promise<void>
 }
 
 /**
+ * The Brains whose vector index files a removal failed to take after a re-application deleted traces there, by file,
+ * table family and id: the next re-application in this process tries again though no deleted trace is left to find
+ * them by. A Brain's own next open builds its index again from its rows.
+ */
+const indexFilesOwed = new Set<string>();
+
+/**
  * Hands a log checkpoint an erasure view still owes to the agent's own facade on the same store: the view is discarded
  * once its Brain is done, and the facade's next {@link Memory.finishErasure} (a re-application, a retention sweep, a
  * correction) makes the checkpoint, so the log does not keep the erased pages.
@@ -381,11 +388,15 @@ export async function reapplyInOtherBrains(input: {
       const again = await reapplyDeletedTracesIn({ memory: view, ledger, wiki: { storeFor: participant.storeFor }, mind: participant.mind });
       if (again.missed > 0) skipped += 1;
       // The Brain's vector index files beside a SQLite store's file hold the deleted traces' vectors and ids: they go
-      // as a deletion's do, and the Brain builds its index again at its next open. One left is counted.
-      if (again.traces > 0) {
+      // as a deletion's do, and the Brain builds its index again at its next open. One left is counted, and tried again
+      // at the next re-application in this process.
+      const owedKey = JSON.stringify([await databaseFile(memory), brain.prefix, brain.brainId]);
+      if (again.traces > 0 || indexFilesOwed.has(owedKey)) {
         try {
           await removeIndexFiles(memory, brain);
+          indexFilesOwed.delete(owedKey);
         } catch {
+          indexFilesOwed.add(owedKey);
           skipped += 1;
         }
       }
@@ -430,6 +441,23 @@ export async function reapplyInOtherBrains(input: {
           );
         }
         reports.push({ ...report, stores: [entry, ...report.stores] });
+      } catch {
+        skipped += 1;
+        unsettled += 1;
+      }
+    }
+    // A delete the database answered without deleting leaves a report that says reached: each subject erased here is
+    // read back by the conversation keys the Brain's rows and pages still name, under any agent's id.
+    if (forgotten.length > 0) {
+      try {
+        const stillNamed = (await participant.view.listConversationKeys()).some((key) => {
+          const named = parseConversationScopeKey(key)?.subject;
+          return named !== undefined && forgotten.some((subject) => subject.kind === named.kind && subject.id === named.id);
+        });
+        if (stillNamed) {
+          skipped += 1;
+          unsettled += 1;
+        }
       } catch {
         skipped += 1;
         unsettled += 1;
