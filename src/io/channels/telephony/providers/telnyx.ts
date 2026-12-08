@@ -349,12 +349,14 @@ interface TelnyxRecording {
   readonly handle: CallRecordingHandle;
   /** The `record_stop` request under way, once one was sent. */
   stopping?: Promise<void>;
-  /** Whether the save is awaited: the recording was stopped or its call hung up. */
-  readonly awaitingSave: boolean;
+  /** Whether the call hung up: Telnyx stopped the recording, and a stop sends nothing. */
+  readonly hungUp: boolean;
   /** Settles the handle, once; `kept: false` for a recording whose start failed, which no stop finds afterwards. */
   settle(outcome: { artifact: CallRecordingArtifact } | { error: Error }, kept?: boolean): void;
-  /** Starts the wait for the save, once. */
-  awaitSave(): void;
+  /** Starts the wait for the save, once: as a stop request is sent, or as the call hangs up. */
+  awaitSave(cause: 'stop' | 'hangup'): void;
+  /** Drops the wait a stop request started, when that request failed and the call has not hung up. */
+  cancelStopWait(): void;
 }
 
 /** The WAV file of a saved recording, as `call.recording.saved` gives it: an http(s) URL, or none. */
@@ -583,7 +585,7 @@ export class TelnyxVoiceProvider implements IVoiceCallProvider, ICallControl {
       case 'call.hangup': {
         // Telnyx stops a call's recording when the call ends; its save follows.
         const recording = this.recordings.get(providerCallId);
-        if (recording && this.verifyWebhook(ctx).valid) recording.awaitSave();
+        if (recording && this.verifyWebhook(ctx).valid) recording.awaitSave('hangup');
         // Distinguish user-initiated hangup from normal call completion
         // by inspecting the hangup_cause field.
         const cause = (payload.hangup_cause as string | undefined) ?? '';
@@ -883,6 +885,7 @@ export class TelnyxVoiceProvider implements IVoiceCallProvider, ICallControl {
     // A handle nobody awaits reports no unhandled rejection.
     completed.catch(() => undefined);
     let settled = false;
+    let hungUp = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const recording: TelnyxRecording = {
       callControlId,
@@ -892,8 +895,8 @@ export class TelnyxVoiceProvider implements IVoiceCallProvider, ICallControl {
         completed,
         stop: () => this.stopTelnyxRecording(recording),
       },
-      get awaitingSave() {
-        return timer !== undefined;
+      get hungUp() {
+        return hungUp;
       },
       settle: (outcome, kept = true) => {
         if (settled) return;
@@ -907,10 +910,16 @@ export class TelnyxVoiceProvider implements IVoiceCallProvider, ICallControl {
         if ('artifact' in outcome) resolve(outcome.artifact);
         else reject(outcome.error);
       },
-      awaitSave: () => {
+      awaitSave: (cause) => {
+        if (cause === 'hangup') hungUp = true;
         if (settled || timer !== undefined) return;
         timer = setTimeout(() => recording.settle({ error: new Error('The recording was not saved in time') }), RECORDING_SAVE_TIMEOUT_MS);
         (timer as { unref?: () => void }).unref?.();
+      },
+      cancelStopWait: () => {
+        if (hungUp || timer === undefined) return;
+        clearTimeout(timer);
+        timer = undefined;
       },
     };
     return recording;
@@ -919,8 +928,11 @@ export class TelnyxVoiceProvider implements IVoiceCallProvider, ICallControl {
   /** Sends a running recording's `record_stop` once, then waits for its save; a failed request lets a later stop retry. */
   private stopTelnyxRecording(recording: TelnyxRecording): Promise<CallRecordingArtifact> {
     // A recording that finished, or whose call hung up (Telnyx stopped it), only waits for its save.
-    if (this.recordings.get(recording.callControlId) !== recording || recording.awaitingSave) return recording.handle.completed;
+    if (this.recordings.get(recording.callControlId) !== recording || recording.hungUp) return recording.handle.completed;
     if (!recording.stopping) {
+      // The wait for the save starts as the request is sent: a request that never answers holds the call's recording no
+      // longer than the wait.
+      recording.awaitSave('stop');
       const stopping = (async () => {
         const response = await this.fetch(`${this.baseUrl}/calls/${telnyxPathSegment(recording.callControlId)}/actions/record_stop`, {
           method: 'POST',
@@ -931,11 +943,13 @@ export class TelnyxVoiceProvider implements IVoiceCallProvider, ICallControl {
           body: JSON.stringify({ command_id: randomUUID() }),
         });
         if (!response.ok) throw new Error(`Telnyx record_stop failed: ${response.status}`);
-        recording.awaitSave();
       })();
       recording.stopping = stopping;
       stopping.catch(() => {
-        if (recording.stopping === stopping) recording.stopping = undefined;
+        // A refused or failed request leaves the recording running: its wait goes, and a later stop sends it again.
+        if (recording.stopping !== stopping) return;
+        recording.stopping = undefined;
+        recording.cancelStopWait();
       });
     }
     // The stop settles with the recording, whether or not the `record_stop` response ever comes; a request that fails

@@ -232,6 +232,42 @@ describe('Telnyx call recording through a capability context', () => {
     }
   });
 
+  it('starts the save wait as the stop request is sent, so a request that never answers frees the call at the deadline, and a refused one lets a later stop retry', async () => {
+    vi.useFakeTimers();
+    let stopStatus: number | 'hang' = 'hang';
+    const answered = vi.fn<typeof fetch>(async (input) => {
+      if (String(input).endsWith('/record_stop')) {
+        if (stopStatus === 'hang') return new Promise<Response>(() => {});
+        return new Response('{}', { status: stopStatus });
+      }
+      return new Response(JSON.stringify({ data: { result: 'ok' } }), { status: 200 });
+    });
+    const { manager, control } = await liveCall(answered);
+    try {
+      const hung = await control.startRecording!({ providerCallId: LEG });
+      const stopping = hung.stop().catch((error: Error) => error);
+      await vi.advanceTimersByTimeAsync(300_000);
+      await expect(hung.completed).rejects.toThrow(/not saved/);
+      expect(await stopping).toMatchObject({ message: expect.stringMatching(/not saved/) });
+
+      // The call records again; a refused stop request leaves no wait behind, and the next stop sends the request again.
+      const refused = await control.startRecording!({ providerCallId: LEG });
+      stopStatus = 422;
+      await expect(refused.stop()).rejects.toThrow(/422/);
+      await vi.advanceTimersByTimeAsync(300_000);
+      expect(await settled(refused.completed)).toBe(false);
+      stopStatus = 200;
+      const retried = refused.stop();
+      void retried.catch(() => undefined);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(answered.mock.calls.filter(([input]) => String(input).endsWith('/record_stop'))).toHaveLength(3);
+      manager.processWebhook('telnyx', saved('evt-saved-retried'));
+      await expect(retried).resolves.toMatchObject({ recordingId: refused.recordingId });
+    } finally {
+      manager.dispose();
+    }
+  });
+
   it("lets no save of an earlier recording, delivered again or late, complete a later recording's handle", async () => {
     const { manager, control, events } = await liveCall();
     try {
