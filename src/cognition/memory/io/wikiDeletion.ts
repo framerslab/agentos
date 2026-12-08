@@ -338,7 +338,8 @@ export async function eraseFromOtherBrains(input: {
  * @returns One report per Brain and subject erased again, each naming the Brain as one `stores` entry in front of its
  *   own entries; `unsettled` counts the steps that could not establish that a Brain holds no row of a forgotten
  *   subject (the listing, a Brain whose view or rows could not be read, a subject whose erase threw), unset for none.
- *   A family the search path resolves to another schema is not one.
+ *   A family the search path resolves to another schema is not one, and with no forgotten subject in the ledger (its
+ *   deleted-trace markers alone) none is.
  * @internal
  */
 export async function reapplyInOtherBrains(input: {
@@ -348,7 +349,9 @@ export async function reapplyInOtherBrains(input: {
 }): Promise<OtherBrainsReplay> {
   const { memory, ledger, agentId } = input;
   // Nothing to apply again: no tombstone, and no trace a correction or a single deletion recorded as deleted.
-  if ((await ledger.size()) === 0 && (await ledger.deletedTraceIds()).length === 0) return [];
+  /** Whether the ledger holds a forgotten subject: with deleted-trace markers alone, no step is unsettled. */
+  const holdsSubjects = (await ledger.size()) > 0;
+  if (!holdsSubjects && (await ledger.deletedTraceIds()).length === 0) return [];
   const own = { prefix: memory.tablePrefix.toLowerCase(), brainId: brainOf(memory).brainId };
   const reports: OtherBrainsReplay = [];
   let skipped = 0;
@@ -361,7 +364,7 @@ export async function reapplyInOtherBrains(input: {
     // The agent's own Brain was cleaned already; the other Brains are found again at the next re-application.
     memoryLog.warn('memory.deletion_step_skipped', { step: 'store', code: 'BRAINS_UNLISTED', count: 0 });
     const unlisted: OtherBrainsReplay = [];
-    unlisted.unsettled = 1;
+    if (holdsSubjects) unlisted.unsettled = 1;
     return unlisted;
   }
   skipped += listing.unresolved.length;
@@ -400,7 +403,7 @@ export async function reapplyInOtherBrains(input: {
       });
     } catch {
       skipped += 1;
-      unsettled += 1;
+      if (holdsSubjects) unsettled += 1;
       if (opened) keepOwedCheckpoint(memory, opened);
       continue;
     }
