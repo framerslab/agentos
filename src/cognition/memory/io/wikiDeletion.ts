@@ -239,7 +239,7 @@ export async function reapplyInOtherBrains(input: {
       const { view } = participant;
       forgotten = await ledger.exclusively(async () => {
         const held = await view.listHeldSubjects();
-        for (const subject of (await subjectsOfLearnerScopes(view)).subjects) {
+        for (const subject of (await subjectsOfLearnerScopes(view, ledger.namespaces, agentId)).subjects) {
           if (!held.some((other) => other.kind === subject.kind && other.id === subject.id)) held.push(subject);
         }
         const found: SuppressionSubject[] = [];
