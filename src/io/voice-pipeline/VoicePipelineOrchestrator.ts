@@ -126,7 +126,9 @@ import { randomUUID } from 'node:crypto';
 import type { ILogger } from '../../core/logging/ILogger.js';
 
 import { AudioFanout } from './AudioFanout.js';
-import { PlaybackQueue, type PlaybackQueueLimits } from './PlaybackQueue.js';
+import { PlaybackQueue, type PlaybackObserver, type PlaybackQueueLimits } from './PlaybackQueue.js';
+import { CallAudioTimeline } from './audioTimeline.js';
+import type { CallAudioFrame, CallOutputAudioEvent } from '../channels/telephony/capabilities.js';
 import { TtsUsageMeter } from './TtsUsageMeter.js';
 import {
   copyAudioIdentity,
@@ -865,6 +867,8 @@ export class VoicePipelineOrchestrator extends EventEmitter {
   private current: PipelineState = 'idle';
   private call?: CallPipelineRuntime;
   private transport?: IStreamTransport;
+  /** The session's audio timeline, from its start to its close. */
+  private timeline?: CallAudioTimeline;
   private agent?: IVoicePipelineAgentSession;
   private stt?: StreamingSTTSession;
   private tts?: StreamingTTSSession;
@@ -1005,6 +1009,48 @@ export class VoicePipelineOrchestrator extends EventEmitter {
   }
 
   /**
+   * Listens for the caller's audio on the session's timeline, from the next frame on: each of the transport's `'audio'`
+   * frames, as mono PCM16 at its own rate, placed by its capture time on a timeline that counts 48000 Hz samples from
+   * the session's start, gaps kept. Every frame the transport delivers is reported, whether or not the pipeline listens
+   * to it (`setAudioEnabled(false)`). A call's media path offers it to phone capabilities as `onInboundAudio`. The
+   * listener stops when the session closes. The audio is content: never log it.
+   *
+   * @returns Stops the listener.
+   * @throws {Error} Before `startSession()`, or once the session has closed.
+   */
+  onInboundAudio(listener: (frame: CallAudioFrame) => void): () => void {
+    if (!this.timeline) throw new Error('The voice session has not started');
+    return this.timeline.onInbound(listener);
+  }
+
+  /**
+   * Whether {@link onOutboundAudio} reports the agent's audio: a session started with a call profile, whose transport
+   * acknowledges the playback of each chunk. Without one, audio goes to the transport with no per-chunk
+   * acknowledgement, so no chunk can be reported as heard.
+   */
+  get reportsOutboundAudio(): boolean {
+    return this.call !== undefined && this.timeline !== undefined;
+  }
+
+  /**
+   * Listens for the agent's audio on the session's timeline, under a call profile, from the next chunk on: `queued` as
+   * a chunk is handed to the transport (its samples, at a provisional position), `played` once the transport
+   * acknowledges it played (the interval that ends at the acknowledgement; played intervals never overlap), and
+   * `cleared` for a queued chunk that will not be reported played, as a barge-in or a clear discards it or its playback
+   * fails. Each event carries the chunk's generation and playback sequence. A call's media path offers it to phone
+   * capabilities as `onOutboundAudio`. The listener stops when the session closes. The audio is content: never log it.
+   *
+   * @returns Stops the listener.
+   * @throws {Error} Before `startSession()`, once the session has closed, or without a call profile
+   *   ({@link reportsOutboundAudio}).
+   */
+  onOutboundAudio(listener: (event: CallOutputAudioEvent) => void): () => void {
+    if (!this.timeline) throw new Error('The voice session has not started');
+    if (!this.call) throw new Error("The agent's audio is reported under a call profile only");
+    return this.timeline.onOutbound(listener);
+  }
+
+  /**
    * Moves the pipeline to `to`. Without a call profile the agent's state follows (`agent_state_changed`): listening
    * as the pipeline listens and thinking as it processes a turn; a reply speaks from its first word (the reply's token
    * loop), an interruption keeps the state it came from, and a close is reported as `close`. A listener that moves the
@@ -1017,6 +1063,8 @@ export class VoicePipelineOrchestrator extends EventEmitter {
     const from = this.current;
     if (from === to) return;
     this.current = to;
+    // The session's audio taps end with it.
+    if (to === 'closed') this.timeline?.close();
     this.emit('state_changed', { from, to });
     if (this.current !== to) return;
     const session = this.publicSession;
@@ -1728,6 +1776,8 @@ export class VoicePipelineOrchestrator extends EventEmitter {
       const call = new CallPipelineRuntime(this.config, transport, agent, streamingSTT, streamingTTS, overrides.callProfile, (err, what, target, warnUnheard, withText) => this._reportError(err, what, target, warnUnheard, withText));
       this.call = call;
       this.transport = transport;
+      this.timeline = new CallAudioTimeline(transport);
+      call.playbackObserver = this.timeline.playback;
       call.on('state_change', (state: PipelineState) => this.stateTo(state));
       // As without a profile, a listener that throws is reported and the listeners after it still run.
       call.on('turn_complete', (event: TurnCompleteEvent) => this._emitEach(this, 'turn_complete', event));
@@ -1758,6 +1808,7 @@ export class VoicePipelineOrchestrator extends EventEmitter {
     // reports none.
     overrides.endpointDetector.setAgentContext?.({ speaking: false });
     this.transport = transport;
+    this.timeline = new CallAudioTimeline(transport);
     this.agent = agent;
     this.endpoint = overrides.endpointDetector;
     this.watch(transport, 'transport');
@@ -2993,6 +3044,8 @@ class CallPipelineRuntime extends EventEmitter implements VoicePipelineSession {
   private tts?: StreamingTTSSession;
   private fan?: AudioFanout;
   private queue?: PlaybackQueue;
+  /** Hears each reply's chunks as its playback queue queues, plays and clears them: the session's audio timeline. */
+  playbackObserver?: PlaybackObserver;
   private meter: TtsUsageMeter;
   private detached = false;
   /** Set while a generation changes; input, turns, transcripts and synthesis arriving meanwhile are dropped or refused. */
@@ -3668,7 +3721,7 @@ class CallPipelineRuntime extends EventEmitter implements VoicePipelineSession {
     }
     this.tts = tts;
     if (!tts.setAudioSink || !tts.writeTokens) throw new Error('awaited TTS producer required');
-    const queue = new PlaybackQueue(this.transport as IPlaybackTransport, generation, this.profile.playback);
+    const queue = new PlaybackQueue(this.transport as IPlaybackTransport, generation, this.profile.playback, this.playbackObserver);
     this.queue = queue;
     let finalUsage = false;
     let flushed = false;

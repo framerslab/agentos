@@ -10,7 +10,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { createVoiceSession, registerVoiceProvider } from '../index.js';
 import { ExtensionManager } from '../../../extensions/ExtensionManager.js';
 import { EXTENSION_KIND_CALL_CAPABILITY } from '../../../extensions/types.js';
-import { CallCapabilityUnavailableError, type CallCapabilityContext, type CallCapabilityPayload } from '../../channels/telephony/capabilities.js';
+import { CallCapabilityUnavailableError, type CallAudioFrame, type CallCapabilityContext, type CallCapabilityPayload } from '../../channels/telephony/capabilities.js';
 import { TelephonyStreamTransport } from '../../channels/telephony/TelephonyStreamTransport.js';
 import { TwilioMediaStreamParser } from '../../channels/telephony/parsers/TwilioMediaStreamParser.js';
 import { createFakeCall } from '../../channels/telephony/testing/index.js';
@@ -178,6 +178,53 @@ describe('createVoiceSession capabilities', () => {
         stop();
         expect(keys.map(({ digit, source }) => [digit, source])).toEqual([['5', 'stream']]);
         expect(loads).toHaveLength(2);
+      } finally { await session.close(); }
+    } finally {
+      call.manager.dispose();
+      await extensions.shutdown();
+      f.unregister();
+    }
+  });
+
+  it("hands a capability the caller's audio on the session's timeline, and refuses the agent's audio on a session with no call profile", async () => {
+    const f = fixture();
+    const call = await createFakeCall({ carrier: 'twilio' });
+    const transport = new TelephonyStreamTransport(call.socket, new TwilioMediaStreamParser({ protocol: 'carrier' }), {
+      protocol: 'carrier', authorizeStart: () => true,
+    });
+    const pack = holdPack();
+    const { extensions } = extensionsServing({ '@example/agentos-call-hold': pack.payload });
+    try {
+      const session = await createVoiceSession({
+        ...f.config, transport: { kind: 'transport', transport },
+        call: { manager: call.manager, callId: call.callId, media: 'carrier-stream' },
+        capabilities: ['@example/agentos-call-hold'], extensionManager: extensions,
+      });
+      try {
+        call.socket.start();
+        await session.capability('call-hold');
+        const context = pack.contexts[0]!;
+        const frames: CallAudioFrame[] = [];
+        const stop = context.onInboundAudio!((frame) => frames.push(frame));
+
+        // 60 ms of the caller, sent as three 20 ms media frames, reach the capability as the session's frames.
+        call.speak(new Int16Array(480).fill(4000), 8000);
+        await vi.waitFor(() => expect(frames).toHaveLength(3));
+        expect(frames.map(({ sequence, sampleRate, pcm }) => [sequence, sampleRate, pcm.length])).toEqual([[1, 16000, 320], [2, 16000, 320], [3, 16000, 320]]);
+        expect(frames.every(({ pcm }) => pcm instanceof Int16Array && pcm.some((sample) => sample !== 0))).toBe(true);
+        // One timeline, each frame 20 ms (960 samples at 48 kHz) after the one before it.
+        expect(frames.map(({ startSample }) => startSample - frames[0]!.startSample)).toEqual([0, 960, 1920]);
+        expect(new Set(frames.map(({ timelineId }) => timelineId)).size).toBe(1);
+
+        // The session plays its replies with no acknowledgement per chunk, so the agent's audio is not offered.
+        expect(() => context.onOutboundAudio!(() => undefined)).toThrow(CallCapabilityUnavailableError);
+
+        // A stopped tap hears nothing more: the transport's next frame passes it by.
+        stop();
+        const next = new Promise((resolve) => transport.once('audio', resolve));
+        call.speak(new Int16Array(160).fill(4000), 8000);
+        await next;
+        expect(frames).toHaveLength(3);
       } finally { await session.close(); }
     } finally {
       call.manager.dispose();

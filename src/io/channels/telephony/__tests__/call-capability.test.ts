@@ -11,7 +11,7 @@ import { ExtensionManager } from '../../../../extensions/ExtensionManager.js';
 import { EXTENSION_KIND_CALL_CAPABILITY, EXTENSION_KIND_VOICE_CALL_PROVIDER } from '../../../../extensions/types.js';
 import { CallManager } from '../CallManager.js';
 import { InMemoryTelephonyCallStore } from '../TelephonyCallStore.js';
-import { CallCapabilityUnavailableError, type CallCapabilityContext, type CallCapabilityPayload } from '../capabilities.js';
+import { CallCapabilityUnavailableError, type CallAudioFrame, type CallCapabilityContext, type CallCapabilityPayload, type CallOutputAudioEvent } from '../capabilities.js';
 import { createFakeCall, MockVoiceProvider } from '../testing/index.js';
 import type { TransportDtmfEvent } from '../../../voice-pipeline/dtmf.js';
 import { isCallControl, type CallControlCapability, type ICallControl } from '../ICallControl.js';
@@ -165,6 +165,50 @@ describe('call capabilities', () => {
       // A path that arrives after the call ended is not kept.
       call.manager.attachCallMedia(call.callId, media);
       expect(context.transport.kind).toBe('webhook');
+    } finally {
+      call.manager.dispose();
+    }
+  });
+
+  it("stops a capability's audio taps at the call's end, whether or not the capability removes them", async () => {
+    const call = await createFakeCall({ carrier: 'twilio' });
+    const pack = holdPack();
+    call.manager.registerCapability(pack.payload);
+    try {
+      const inbound = new Set<(frame: CallAudioFrame) => void>();
+      const outbound = new Set<(event: CallOutputAudioEvent) => void>();
+      call.manager.attachCallMedia(call.callId, {
+        kind: 'carrier-stream',
+        handle: 'stream',
+        // The path's own unsubscribe of the caller's audio throws: the call's end goes on, and stops every other tap.
+        onInboundAudio: (listener) => {
+          inbound.add(listener);
+          return () => {
+            inbound.delete(listener);
+            throw new Error('unsubscribe failed');
+          };
+        },
+        onOutboundAudio: (listener) => {
+          outbound.add(listener);
+          return () => { outbound.delete(listener); };
+        },
+      });
+      await call.manager.useCapability(call.callId, 'call-hold');
+      const context = pack.contexts[0]!;
+      const stopInbound = context.onInboundAudio!(() => undefined);
+      context.onOutboundAudio!(() => undefined);
+      expect([inbound.size, outbound.size]).toEqual([1, 1]);
+      // A tap the capability stops is removed, once; the path's throw stays with the path.
+      expect(() => stopInbound()).not.toThrow();
+      stopInbound();
+      expect(inbound.size).toBe(0);
+      context.onInboundAudio!(() => undefined);
+
+      // The call ends: every tap still subscribed stops, and none can be added.
+      expect(() => call.manager.processNormalizedEvent({ kind: 'call-failed', eventId: 'evt-failed-taps', providerCallId: call.providerCallId, timestamp: Date.now(), reason: 'carrier failure' })).not.toThrow();
+      expect(context.signal.aborted).toBe(true);
+      expect([inbound.size, outbound.size]).toEqual([0, 0]);
+      expect(() => context.onInboundAudio!(() => undefined)).toThrow(/not live/);
     } finally {
       call.manager.dispose();
     }

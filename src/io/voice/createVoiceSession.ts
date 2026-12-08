@@ -3,7 +3,7 @@ import { createLogger } from '../../core/logging/loggerFactory.js';
 import type { ILogger } from '../../core/logging/ILogger.js';
 import type { ExtensionManager } from '../../extensions/ExtensionManager.js';
 import { EXTENSION_KIND_CALL_CAPABILITY, EXTENSION_KIND_ENDPOINT_DETECTOR } from '../../extensions/types.js';
-import { CallCapabilityUnavailableError, type CallCapabilityPayload, type CallMediaPath } from '../channels/telephony/capabilities.js';
+import { CallCapabilityUnavailableError, type CallCapabilityPayload, type CallMediaPath, type CallOutputAudioEvent } from '../channels/telephony/capabilities.js';
 import { TERMINAL_CALL_STATES } from '../channels/telephony/types.js';
 import type { TransportDtmfEvent } from '../voice-pipeline/dtmf.js';
 import { AcousticEndpointDetector } from '../voice-pipeline/AcousticEndpointDetector.js';
@@ -324,7 +324,11 @@ function sessionCapabilities(config: VoiceSessionConfig, logger: ILogger) {
   };
   return {
     capability: capability as VoiceSession['capability'],
-    attach(opened: VoiceSession): void {
+    /**
+     * Attaches the open session to its call as the call's media path: its transport, its speech, the caller's keys,
+     * and the session's audio taps, the caller's audio always and the agent's audio when the pipeline reports it.
+     */
+    attach(opened: VoiceSession, taps: Pick<VoicePipelineOrchestrator, 'onInboundAudio' | 'onOutboundAudio' | 'reportsOutboundAudio'>): void {
       session = opened;
       if (call && listed.length && !config.extensionManager) {
         stopWatching = call.manager.on((event) => {
@@ -349,6 +353,9 @@ function sessionCapabilities(config: VoiceSessionConfig, logger: ILogger) {
           transport.on('dtmf', listener);
           return () => { transport.off('dtmf', listener); };
         },
+        onInboundAudio: (listener) => taps.onInboundAudio(listener),
+        // The agent's audio is reported only where its playback is acknowledged chunk by chunk.
+        ...(taps.reportsOutboundAudio ? { onOutboundAudio: (listener: (event: CallOutputAudioEvent) => void) => taps.onOutboundAudio(listener) } : {}),
       };
       const detach = call.manager.attachCallMedia(call.callId, path);
       opened.once('close', detach);
@@ -428,7 +435,7 @@ async function startVoiceSession(config: VoiceSessionConfig, replayCarrier?: () 
       },
       capability: capabilities.capability,
     });
-    capabilities.attach(voiceSession);
+    capabilities.attach(voiceSession, pipeline);
     if (wake) {
       // The wake word opens a turn; one heard while the session was starting opens it now.
       wake.ready(voiceSession);
