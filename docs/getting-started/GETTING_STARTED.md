@@ -72,7 +72,7 @@ const tutor = agent({
 //   instructions: 'You are a patient CS tutor.',
 // });
 
-// 3. One default set at startup, for every agent(), generateText() and streamText() call that names no provider:
+// 3. One default set at startup, for every agent(), generateText() and streamText() call that names no provider or model:
 // setDefaultProvider({ provider: 'anthropic', model: 'claude-opus-5-5', apiKey: process.env.MY_ANTHROPIC_KEY });
 // const tutor = agent({ instructions: 'You are a patient CS tutor.' });
 
@@ -92,7 +92,7 @@ node --env-file=.env tutor.mjs  # key in .env as ANTHROPIC_API_KEY=sk-ant-...
 | 3. Default: `setDefaultProvider({ provider, model, apiKey, baseUrl })` once at startup | One provider and key for the whole app, without environment variables | In the process, for calls that name no provider or model, and its key for calls that name the same provider ([Module-level default](#module-level-default-no-env-required)) |
 | Agent config file: `importAgentFromYAML()` or `importAgentFromJSON()` | Provider, model and instructions kept in a versioned file | Not in the file: export redacts the key, and on import it comes from way 3, then way 1 ([Provider Keys](./AGENT_CONFIG_EXPORT.md#provider-keys)) |
 
-A call whose provider has no key fails with `No API key for openai. Set OPENAI_API_KEY or pass apiKey.` (for Anthropic, `No API key for anthropic. Set ANTHROPIC_API_KEY or OPENROUTER_API_KEY.`); a call with no provider, no default and no key set fails with `Either "provider" or "model" is required.`
+A call whose provider has no key fails with `No API key for openai. Set OPENAI_API_KEY or pass apiKey.` (for Anthropic, `No API key for anthropic. Set ANTHROPIC_API_KEY or OPENROUTER_API_KEY.`); a call with no provider when nothing is configured (no default, no key, no `OLLAMA_BASE_URL`, no Claude Code or Gemini CLI on the path) fails with `Either "provider" or "model" is required.`
 
 ### Module-level default (no `.env` required)
 

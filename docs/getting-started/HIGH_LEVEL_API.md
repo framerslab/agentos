@@ -79,7 +79,7 @@ const tutor = agent({
 //   instructions: 'You are a patient CS tutor.',
 // });
 
-// 3. One default set at startup, for every agent(), generateText() and streamText() call that names no provider:
+// 3. One default set at startup, for every agent(), generateText() and streamText() call that names no provider or model:
 // setDefaultProvider({ provider: 'anthropic', model: 'claude-opus-5-5', apiKey: process.env.MY_ANTHROPIC_KEY });
 // const tutor = agent({ instructions: 'You are a patient CS tutor.' });
 

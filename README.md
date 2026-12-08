@@ -60,7 +60,7 @@ const tutor = agent({
 //   instructions: 'You are a patient CS tutor.',
 // });
 
-// 3. One default set at startup, for every agent(), generateText() and streamText() call that names no provider:
+// 3. One default set at startup, for every agent(), generateText() and streamText() call that names no provider or model:
 // setDefaultProvider({ provider: 'anthropic', model: 'claude-opus-5-5', apiKey: process.env.MY_ANTHROPIC_KEY });
 // const tutor = agent({ instructions: 'You are a patient CS tutor.' });
 
@@ -84,7 +84,7 @@ It prints the tutor's analogy. AgentOS reads keys from `process.env` and does no
 | 3. Default: `setDefaultProvider({ provider, model, apiKey, baseUrl })` once at startup | One provider and key for the whole app, without environment variables | In the process, for calls that name no provider or model, and its key for calls that name the same provider; the full `AgentOS` runtime does not read it |
 | Agent config file: `importAgentFromYAML()` or `importAgentFromJSON()` | Provider, model and instructions kept in a versioned file | Not in the file: export redacts the key, and on import it comes from way 3, then way 1 ([Provider keys](https://github.com/framerslab/agentos/blob/master/docs/getting-started/AGENT_CONFIG_EXPORT.md#provider-keys)) |
 
-An inline key wins over the default, and the default over the environment. With no `provider` and no default, the first key set is used in the order `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, then the others ([full order](https://github.com/framerslab/agentos/blob/master/docs/getting-started/GETTING_STARTED.md#environment-setup)); `setProviderPriority(['anthropic', 'openai'])` changes it. A call whose provider has no key fails with `No API key for openai. Set OPENAI_API_KEY or pass apiKey.` (Anthropic's message also names `OPENROUTER_API_KEY`, which it falls back to); a call with no provider, no default and no key set fails with `Either "provider" or "model" is required.`
+An inline key wins over the default, and the default over the environment. With no `provider` and no default, the first key set is used in the order `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, then the others ([full order](https://github.com/framerslab/agentos/blob/master/docs/getting-started/GETTING_STARTED.md#environment-setup)); `setProviderPriority(['anthropic', 'openai'])` changes it. A call whose provider has no key fails with `No API key for openai. Set OPENAI_API_KEY or pass apiKey.` (Anthropic's message also names `OPENROUTER_API_KEY`, which it falls back to); a call with no provider when nothing is configured (no default, no key, no `OLLAMA_BASE_URL`, no Claude Code or Gemini CLI on the path) fails with `Either "provider" or "model" is required.`
 
 [Full quickstart](https://docs.agentos.sh/getting-started) · [Examples cookbook](https://docs.agentos.sh/getting-started/examples) · [API reference](https://docs.agentos.sh/api)
 
@@ -299,7 +299,7 @@ The self-reflection metaprompt, the self-modification tools, persona overlays an
 
 A GMI of the full runtime runs a turn loop around the same model, tools, guardrails and cognitive memory, with sentiment-triggered metaprompts, mood-weighted memory, self-modification tools (with `selfImprovement.enabled`) and a reasoning trace of the last 500 decisions by default:
 
-The quick start's key runs this example too: the full runtime's default configuration builds a provider from each provider key in the environment and makes the first of `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `REQUESTY_API_KEY`, `MINIMAX_API_KEY`, a set `OLLAMA_BASE_URL`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY` and the rest its default ([provider order](https://github.com/framerslab/agentos/blob/master/docs/getting-started/GETTING_STARTED.md#environment-setup)). It does not read `setDefaultProvider()`.
+The quick start's key runs this example too: the full runtime's default configuration builds a provider from each provider key in the environment and makes the first of `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `REQUESTY_API_KEY`, `MINIMAX_API_KEY`, a set `OLLAMA_BASE_URL`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY` and the rest its default ([full runtime's provider order](https://github.com/framerslab/agentos/blob/master/docs/getting-started/GETTING_STARTED.md#module-level-default-no-env-required)). It does not read `setDefaultProvider()`.
 
 ```ts
 import { AgentOS, AgentOSResponseChunkType, BUILT_IN_PERSONAS } from '@framers/agentos';
