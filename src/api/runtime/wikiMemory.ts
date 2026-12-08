@@ -23,6 +23,7 @@ import type {
 import type { ForgetReport } from '../../cognition/learning/types.js';
 import { shareForgottenLedger } from '../../cognition/memory/suppression/learnerTombstones.js';
 import { issueDeletionReceipt, receiptEraseOf, type DeletionReceipt } from '../../cognition/memory/suppression/deletionReceipt.js';
+import { eraseFromOtherBrains, reapplyInOtherBrains } from '../../cognition/memory/io/wikiDeletion.js';
 import { createSoulMind, registerSessionTurnCheck, shareSoulStore, type LegacyGmiMemory } from './soulStore.js';
 import { SOUL_TURN_NOTHING, type SoulFiling, type SoulTurnAnswer, type SoulTurnMemory } from '../../cognition/substrate/soulTurnMemory.js';
 import { guardedWrite, insideGuardedWrite } from '../../cognition/memory/suppression/guardedWrite.js';
@@ -2694,6 +2695,26 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
           // The deletion ends when its last subject's does.
           report.completedAt = ofSession.completedAt;
         }
+        // Every other Brain on the store's adapter: the ledger refuses the person and the linked sessions in all of
+        // them, so the deletion erases them there too, each Brain named in the report.
+        const others = await eraseFromOtherBrains({
+          memory,
+          ledger: forgotten,
+          agentId,
+          subjects: forgottenSubjects.map((subject, at) => ({ subject, tombstone: tombstones[at]! })),
+        });
+        if (others.stores.length > 0) {
+          report.stores.push(...others.stores);
+          report.completedAt = new Date().toISOString();
+        }
+        if (others.incomplete) {
+          report.complete = false;
+          report.parts = report.parts.map((part): ForgetMemoryReport['parts'][number] =>
+            part.part === 'store' && part.reached
+              ? { part: 'store', reached: false, reason: "a Brain on the store's adapter was not reached" }
+              : part,
+          );
+        }
         if (storeHoldsNoMore(report)) for (const subject of forgottenSubjects) subjects.delete(conversationScopeKey(agentId, subject));
         // Read once for the person and the linked sessions, the list being the agent's: after the waits above.
         await withRecipients([report]);
@@ -2770,6 +2791,8 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
         const subject = reapplied[at];
         if (storeHoldsNoMore(report) && subject) subjects.delete(conversationScopeKey(agentId, subject));
       });
+      // Every other Brain on the store's adapter: each forgotten subject its rows still name is erased there again.
+      reports.push(...(await reapplyInOtherBrains({ memory, ledger: forgotten, agentId })));
       // Read once for every subject deleted again, after all of them: most re-applications delete nobody.
       await withRecipients(reports);
       // Read once the ledger is up to date from its copy: at the open, and again while it held none. Only a tombstone

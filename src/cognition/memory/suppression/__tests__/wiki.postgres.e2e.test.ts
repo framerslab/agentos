@@ -55,6 +55,7 @@ import { inContentTransaction, LearningTransactionError, type SessionRow } from 
 import { SqlLearningStore } from '../../../learning/store/SqlLearningStore.js';
 import type { WikiPage } from '../../../substrate/memory/wiki/types.js';
 import { forgetUserMemory, reapplyTombstones } from '../../io/forgetUserMemory.js';
+import { eraseFromOtherBrains, reapplyInOtherBrains } from '../../io/wikiDeletion.js';
 import { correctSubjectMemory } from '../../io/userMemoryExport.js';
 import { conversationScopeKey } from '../../retrieval/store/conversationScopeKey.js';
 import { ForgottenLedger, type SuppressionSubject } from '../ForgottenLedger.js';
@@ -691,6 +692,42 @@ describe.skipIf(!RUNS)('per-user wiki memory on PostgreSQL', () => {
       expect((await within(write(again, ALICE, 'LARK-8'), "alice's write after the open")).status).toBe('refused');
       expect((await within(write(again, BOB, 'WREN-3'), "bob's write after the open")).status).toBe('written');
     });
+  });
+
+  it(gateTitle('B6', "a deletion erases the person from every other Brain in the store's schema and names each, and a re-application erases what a restore brought back there", 'postgres'), async () => {
+    const schema = newSchema();
+    const adapter = await postgres(schema, 3);
+    const copy = await sqliteCopy();
+    const memory = await storeOn(adapter, copy);
+    const other = await storeOn(adapter, copy, 'other-brain');
+    expect((await within(write(memory, ALICE, 'LARK-7'), "alice's write")).status).toBe('written');
+    expect((await within(write(other, ALICE, 'BEES-2'), "alice's write in the other Brain")).status).toBe('written');
+    expect((await within(write(other, BOB, 'GOATS-3'), "bob's write in the other Brain")).status).toBe('written');
+    const contents = async (brainId: string): Promise<string[]> =>
+      (await adapter.all<{ content: string }>('SELECT content FROM memory_traces WHERE brain_id = ? ORDER BY content', [brainId])).map((row) => row.content);
+    const ledger = memory.forgotten!;
+    const { form, written } = await within(ledger.markForgotten(ALICE), 'the tombstone');
+
+    const swept = await within(
+      eraseFromOtherBrains({ memory, ledger, agentId: AGENT, subjects: [{ subject: ALICE, tombstone: { form, written } }] }),
+      'the sweep',
+    );
+    expect(swept).toEqual({ stores: [{ store: 'Brain other-brain', reached: true, deleted: expect.any(Number) }], incomplete: false });
+    expect(await contents('other-brain')).toEqual(['GOATS-3']);
+
+    // A restore brings alice's row back into the other Brain: a re-application erases it there again, and leaves bob's.
+    await adapter.run(
+      `INSERT INTO memory_traces
+         (brain_id, id, type, scope, content, embedding, strength, created_at,
+          last_accessed, retrieval_count, tags, emotions, metadata, deleted, scope_id)
+       VALUES (?, ?, 'episodic', 'conversation', ?, NULL, 1.0, ?, NULL, 0, '[]', '{}', '{}', 0, ?)`,
+      ['other-brain', 'restored-1', 'BEES-2', Date.now(), conversationScopeKey(AGENT, ALICE)],
+    );
+    expect(await contents('other-brain')).toEqual(['BEES-2', 'GOATS-3']);
+    const reports = await within(reapplyInOtherBrains({ memory, ledger, agentId: AGENT }), 'the re-application in the other Brain');
+    expect(reports).toHaveLength(1);
+    expect(reports[0]!.stores[0]).toEqual({ store: 'Brain other-brain', reached: true, deleted: expect.any(Number) });
+    expect(await contents('other-brain')).toEqual(['GOATS-3']);
   });
 
   it(gateTitle('B6', "a learning store's own write on a database a memory store's barrier guards waits for an exclusive holder, and its read does not", 'postgres'), async () => {

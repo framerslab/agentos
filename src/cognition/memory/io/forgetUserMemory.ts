@@ -170,6 +170,11 @@ export interface ForgetUserMemoryOptions {
    * touches it.
    */
   legacy?: LegacyDeletion;
+  /**
+   * Whether the report names each Brain table family of the ledger's schema the store's role may not read. Default
+   * true; false for the erase of one Brain of several, whose caller names them once. @internal
+   */
+  otherFamilies?: boolean;
 }
 
 /** What a deletion of the owner of attributed legacy memory reaches: see {@link ForgetUserMemoryOptions.legacy}. */
@@ -530,10 +535,16 @@ export async function forgetUserMemory(options: ForgetUserMemoryOptions): Promis
     let conversation = 0;
     let conversationFailure: string | undefined;
     try {
-      for (const row of await memory.listScopes({ scope: CONVERSATION_SCOPE, kind: subject.kind })) {
-        const other = parseConversationScopeKey(row.scopeId)?.subject;
+      // The registry's keys, and the keys the traces and pages hold, so a key whose registry row is missing (a Brain
+      // another writer filed in, which no open of this library registered) is found too.
+      const named = [
+        ...(await memory.listScopes({ scope: CONVERSATION_SCOPE, kind: subject.kind })).map((row) => row.scopeId),
+        ...(await memory.listConversationKeys()),
+      ];
+      for (const scopeId of named) {
+        const other = parseConversationScopeKey(scopeId)?.subject;
         if (!other || other.kind === 'operator') continue;
-        if (other.kind === subject.kind && other.id === subject.id && !keys.includes(row.scopeId)) keys.push(row.scopeId);
+        if (other.kind === subject.kind && other.id === subject.id && !keys.includes(scopeId)) keys.push(scopeId);
       }
       for (const key of keys) {
         if (!mind) {
@@ -753,7 +764,7 @@ export async function forgetUserMemory(options: ForgetUserMemoryOptions): Promis
     }
     // On PostgreSQL, under the barrier held alone: each Brain table family of the ledger's schema the store's role may
     // not read is named as not reached. The subject's memory there is neither read nor deleted.
-    stores.push(...(await unreadableFamilies(ledger, memory)));
+    if (options.otherFamilies !== false) stores.push(...(await unreadableFamilies(ledger, memory)));
     return { stores, rows: traces + withRegistryRows };
   };
 

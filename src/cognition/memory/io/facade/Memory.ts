@@ -920,6 +920,18 @@ export class Memory {
   }
 
   /**
+   * A facade over an erasure view of a Brain ({@link Brain.erasureView}), for a deletion's erase of one subject in a
+   * Brain the caller did not open: no forgotten-user ledger, no vector index of its own (a rewrite clears the Brain's
+   * index snapshot in the adapter instead), no consolidation, and nothing checked or written at open. Its adapter is
+   * left open by `close()`.
+   *
+   * @internal
+   */
+  static erasureView(brain: Brain): Memory {
+    return new Memory(brain, { store: 'sqlite', graph: true, selfImprove: false, decay: false }, undefined, true);
+  }
+
+  /**
    * Builds a facade over a Brain whose adapter is owned by the caller.
    * Closing the facade and a refused ledger open both leave the adapter open.
    * @internal
@@ -2402,6 +2414,25 @@ export class Memory {
     }
     for (const id of await listNamedMemoryUsers(this._brain)) hold({ kind: 'user', id });
     return [...held.values()];
+  }
+
+  /**
+   * Every conversation key this Brain's traces (live or soft-deleted) and pages are filed under, each once: the keys a
+   * registry row may not name, as in a Brain another writer filed rows in that no open of this library registered.
+   *
+   * @internal
+   */
+  async listConversationKeys(): Promise<string[]> {
+    await this._initPromise;
+    const keys = new Set<string>();
+    for (const table of [this._brain.tables.memory_traces, this._brain.tables.memory_pages]) {
+      const rows = await this._brain.all<{ scope_id: string | null }>(
+        `SELECT DISTINCT scope_id FROM ${table} WHERE brain_id = ? AND scope = ?`,
+        [this._brain.brainId, CONVERSATION_SCOPE],
+      );
+      for (const row of rows) if (typeof row.scope_id === 'string' && row.scope_id !== '') keys.add(row.scope_id);
+    }
+    return [...keys];
   }
 
   /**
