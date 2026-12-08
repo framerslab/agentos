@@ -17,10 +17,11 @@ export interface CallDestination {
 }
 
 /**
- * A `sip:` or `sips:` URI as RFC 3261 writes one: optional user information before `@`, a host (a DNS name, an IPv4
- * address or a bracketed IPv6 address), an optional port, then optional `;` parameters and `?` headers.
+ * A `sip:` or `sips:` URI as RFC 3261 writes one: optional user information before `@`, a host (a DNS name, which may
+ * end with a dot, an IPv4 address or a bracketed IPv6 address), an optional port, then optional `;` parameters and `?`
+ * headers.
  */
-const SIP_URI = /^sips?:(?:[^\s@]+@)?(?:\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*)(?::\d{1,5})?(?:;[^\s?]*)?(?:\?\S*)?$/i;
+const SIP_URI = /^sips?:(?:[^\s@]+@)?(?:\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*\.?)(?::\d{1,5})?(?:;[^\s?]*)?(?:\?\S*)?$/i;
 
 /**
  * Reads a dial or transfer destination: an E.164 number (spaces, dashes and brackets are removed), or a `sip:` or
