@@ -15,7 +15,9 @@
  * the agent's chains with no learner, a second user's included, are read off the open's path, at most once per fifteen
  * minutes; and a write whose writer decides it while the recovery reads its traces stays as its writer decided it.
  */
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
+import pino from 'pino';
+import { resetLoggerFactory, setLogger } from '../../../core/logging/loggerFactory';
 import { randomUUID } from 'node:crypto';
 import { createPostgresAdapter, type StorageAdapter } from '@framers/sql-storage-adapter';
 import { Memory } from '../../memory/io/facade/Memory';
@@ -293,8 +295,11 @@ describe('forgetUser', () => {
     expect(await store.chainRows(chainKeyOf(KEY))).toEqual([]);
   });
 
-  it("with a namespace, counts the user's plain-form traces it leaves and names them in one WARNING", async () => {
+  it("with a namespace, counts the user's plain-form traces it leaves in one listed line and no console line", async () => {
     const warn = quiet();
+    const logged: Array<Record<string, unknown>> = [];
+    setLogger(pino({ level: 'debug', base: undefined }, { write: (line: string) => void logged.push(JSON.parse(line)) }));
+    onTestFinished(() => resetLoggerFactory());
     const { memory: tools } = await facadeAt(tempFile(), 'tools-brain');
     await tools.remember('Filed before the namespace.', { scope: 'user', scopeId: '42' });
     const layer = createLearningLayer({ store: new InMemoryLearningStore(), memoryTools: tools });
@@ -303,12 +308,13 @@ describe('forgetUser', () => {
     const report = await layer.forgetUser('42', { namespace: 'A' });
 
     expect(report.plainFormLeft).toBe(1);
-    const lines = warn.mock.calls.map((call) => String(call[0])).filter((line) => line.includes('refileScope'));
-    expect(lines).toHaveLength(1);
+    expect(warn.mock.calls.map((call) => String(call[0])).filter((line) => line.includes('refileScope'))).toEqual([]);
+    expect(logged.filter((line) => line.event === 'memory.deletion_step_skipped')).toEqual([
+      expect.objectContaining({ step: 'store', code: 'PLAIN_FORM_LEFT', count: 1 }),
+    ]);
     // A line about a forgotten user names neither the user nor a hash of the id: the caller holds the id it deleted.
-    expect(lines[0]).not.toContain((await tombstoneHash('A', '42')).slice(0, 16));
-    expect(lines[0]).toContain("the user's plain id in its user scope");
-    expect(lines[0]).not.toContain('user:42');
+    expect(JSON.stringify(logged)).not.toContain((await tombstoneHash('A', '42')).slice(0, 16));
+    expect(JSON.stringify(logged)).not.toContain('user:42');
   });
 
   it("stops rendering a forgotten learner's kept traits at the next turn of a session another process holds", async () => {

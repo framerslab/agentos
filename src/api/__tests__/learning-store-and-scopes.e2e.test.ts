@@ -12133,7 +12133,7 @@ describe('the docs a host reads about it', () => {
     expect(gmiDoc).toContain(
       "A brain a session row names that neither reaches is reached through the host's storage adapter when it holds that brain's traces, unless a memory manager of that brain failed",
     );
-    expect(gmiDoc).toContain("names the first 16 hexadecimal digits of the user's tombstone, never the user id");
+    expect(gmiDoc).toContain("No line the layer logs about a forgotten user holds the user id, a hash of it or an error's text");
     expect(gmiDoc).toContain("A recorded memory write that a crash left `pending` (its verdict never written) is decided at the learner's next session");
     expect(gmiDoc).toContain('(reason `floor_raised`)');
     expect(gmiDoc).toContain('- `forgetUnreached`: the stores `forgetUser` does not reach, each with why.');
