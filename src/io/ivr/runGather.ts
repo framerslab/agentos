@@ -225,6 +225,9 @@ export async function runGather(io: GatherIo, options: GatherOptions = {}): Prom
         let playing = false;
         // A spoken answer is being matched: the first-input time no longer runs, and keys no longer count.
         let answering = false;
+        // The caller's speech began over a prompt speech may not cut: the turn it completes is dropped, though it comes
+        // once the prompt has played. Speech begun after the prompt clears it.
+        let heardOverPrompt = false;
         let timer: ReturnType<typeof setTimeout> | undefined;
         const matching = new AbortController();
         const keys = takesKeys ? createDigitGather(digitOptions) : undefined;
@@ -292,6 +295,7 @@ export async function runGather(io: GatherIo, options: GatherOptions = {}): Prom
 
         if (takesSpeech) {
           onSpeech = () => {
+            heardOverPrompt = playing && !speechCuts;
             // An answer under way holds the first-input time until the caller stops speaking.
             clearTimeout(timer);
           };
@@ -300,8 +304,12 @@ export async function runGather(io: GatherIo, options: GatherOptions = {}): Prom
             if (!done && !playing && !keys?.started && !answering) armFirstInput();
           };
           onTurn = (transcript) => {
-            // A turn said over a prompt speech may not cut is dropped, as a key pressed over a prompt keys may not cut is.
-            if (playing && !speechCuts) return;
+            // A turn said over a prompt speech may not cut is dropped, as a key pressed over a prompt keys may not cut is,
+            // and so is one whose speech began over it and that completes after it.
+            if ((playing && !speechCuts) || heardOverPrompt) {
+              heardOverPrompt = false;
+              return;
+            }
             if (!transcript.trim() || keys?.started || answering) return;
             answering = true;
             clearTimeout(timer);

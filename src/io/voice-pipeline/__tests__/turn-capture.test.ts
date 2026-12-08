@@ -247,6 +247,46 @@ describe('turn capture without a call profile', () => {
     await f.orchestrator.stopSession();
   });
 
+  it("drops the recognizer's replay of the captured speech at the release, so a later failover replays none of it", async () => {
+    vi.useFakeTimers();
+    const f = await componentSession();
+    const dropReplay = vi.fn();
+    Object.assign(f.stt, { dropReplay });
+    const held = capture(f.session, vi.fn());
+    f.transport.emit('audio', { samples: new Float32Array(2), sampleRate: 16000, timestamp: 1 });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(dropReplay).not.toHaveBeenCalled();
+    held.release();
+    expect(dropReplay).toHaveBeenCalledOnce();
+    // The host's own clear drops it too.
+    f.orchestrator.clearUserTurn();
+    expect(dropReplay).toHaveBeenCalledTimes(2);
+    await f.orchestrator.stopSession();
+  });
+
+  it("ends the user's speech a provider started and never ended when recognition changes provider, so a gather's timer runs again", async () => {
+    vi.useFakeTimers();
+    const f = await componentSession();
+    const users: string[] = [];
+    f.session.on('user_state_changed', ({ oldState, newState }: VoiceSessionEventMap['user_state_changed']) => users.push(`${oldState}>${newState}`));
+    f.stt.emit('speech_start');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.session.userState).toBe('speaking');
+    // The provider fails before its speech_end: the backup replays, and reports its own start if it hears speech.
+    f.orchestrator.reportRecognitionFailover();
+    expect(users).toEqual(['listening>speaking', 'speaking>listening']);
+    expect(f.session.userState).toBe('listening');
+    f.stt.emit('speech_start');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(users).toEqual(['listening>speaking', 'speaking>listening', 'listening>speaking']);
+    // A failover with no speech under way leaves the user's state as it is.
+    f.stt.emit('speech_end');
+    await vi.advanceTimersByTimeAsync(0);
+    f.orchestrator.reportRecognitionFailover();
+    expect(users).toHaveLength(4);
+    await f.orchestrator.stopSession();
+  });
+
   it('gives typed text admitted during a capture to no one when the capture releases before the text is taken', async () => {
     vi.useFakeTimers();
     const f = await componentSession();
@@ -285,6 +325,39 @@ describe('turn capture without a call profile', () => {
 
     expect(captured).toEqual([]);
     expect(f.agent.sendText).toHaveBeenCalledOnce();
+    expect(f.userItems).not.toContain('yes');
+    const stopped = f.orchestrator.stopSession();
+    await vi.advanceTimersByTimeAsync(5_000);
+    await stopped;
+  });
+
+  it('lets typed text of a released capture cut nothing: a prompt that starts while the text waits plays on', async () => {
+    vi.useFakeTimers();
+    const f = await componentSession();
+    vi.mocked(f.agent.sendText).mockImplementation(() => ({
+      [Symbol.asyncIterator]: async function* () {
+        yield 'Sure.';
+        await new Promise<never>(() => {});
+      },
+    }));
+    f.said('hello');
+    await vi.advanceTimersByTimeAsync(0);
+    const held = capture(f.session, vi.fn());
+    await vi.advanceTimersByTimeAsync(0);
+    // The text is the capture's, and waits for the cut reply's request to unwind.
+    f.transport.emit('message', { type: 'text_input', text: 'yes' });
+    await vi.advanceTimersByTimeAsync(0);
+    held.release();
+    const cuts: string[] = [];
+    f.session.on('barge_in', ({ cause }: VoiceSessionEventMap['barge_in']) => cuts.push(cause));
+    const aborts = vi.mocked(f.agent.abort!).mock.calls.length;
+    // The host plays the next menu while the text still waits.
+    const prompt = f.orchestrator.say('Press 1 for sales.');
+    void prompt.catch(() => undefined);
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(cuts).toEqual([]);
+    expect(vi.mocked(f.agent.abort!).mock.calls.length).toBe(aborts);
+    expect(vi.mocked(f.tts.pushTokens).mock.calls.map(([text]) => text)).toContain('Press 1 for sales.');
     expect(f.userItems).not.toContain('yes');
     const stopped = f.orchestrator.stopSession();
     await vi.advanceTimersByTimeAsync(5_000);
@@ -715,6 +788,21 @@ describe('turn capture under a call profile', () => {
     // The close completes: the failed cut, reported as the call's failure, does not fail it again.
     await f.runtime.stopSession();
     expect(fenceInference.mock.calls.length).toBeGreaterThanOrEqual(2);
+    expect(f.transport.close).toHaveBeenCalledWith(1000, 'session closed');
+  });
+
+  it("fails the call when the host's cut of a reply cannot complete, so the call's cleanup runs", async () => {
+    const fenceInference = vi.fn<CallPipelineProfile['fenceInference']>()
+      .mockRejectedValueOnce(new Error('fence refused'))
+      .mockResolvedValue(undefined);
+    const f = await callSession({ fenceInference });
+    f.runtime.on('error', vi.fn());
+    f.turn('hello');
+    await vi.waitFor(() => expect(f.transport.waitForPlayback).toHaveBeenCalledOnce());
+    // A key over the reply: the host cuts it, and the cut's fence is refused.
+    await expect(f.runtime.interrupt()).rejects.toThrow('fence refused');
+    await vi.waitFor(() => expect(f.profile.onFailure).toHaveBeenCalledWith('provider_failure'));
+    await f.runtime.stopSession();
     expect(f.transport.close).toHaveBeenCalledWith(1000, 'session closed');
   });
 

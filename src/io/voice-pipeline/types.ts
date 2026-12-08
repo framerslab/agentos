@@ -746,6 +746,13 @@ export interface StreamingSTTSession extends EventEmitterLike {
    * Useful during barge-in where the in-flight hypothesis is discarded.
    */
   close(): void;
+
+  /**
+   * Drops the audio the session holds to replay on a backup provider (`StreamingSTTChain`'s failover facade): a
+   * failover from here on replays only audio pushed after the call. A session calls it as it drops the user's turn (a
+   * turn capture's release, `clearUserTurn()`), so a backup never transcribes the dropped speech as new speech.
+   */
+  dropReplay?(): void;
 }
 
 /**
@@ -2015,6 +2022,13 @@ export interface VoicePipelineSession extends EventEmitterLike {
    * @see {@link PipelineState} for the full set of states and transitions.
    */
   readonly state: PipelineState;
+
+  /**
+   * What the user is doing now, as the session's last `user_state_changed` reported it (`'listening'` before any): a
+   * host or a voice node that starts while the user speaks reads it here. Both of `VoicePipelineOrchestrator`'s
+   * runtimes set it; a session of another kind may leave it unset.
+   */
+  readonly userState?: VoiceUserState;
 
   /**
    * The transport this session is bound to. Useful for sending out-of-band
