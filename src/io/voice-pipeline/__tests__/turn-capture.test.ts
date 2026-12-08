@@ -247,6 +247,23 @@ describe('turn capture without a call profile', () => {
     await f.orchestrator.stopSession();
   });
 
+  it("drops the recognizer's replay of the captured speech at the release, so a later failover replays none of it", async () => {
+    vi.useFakeTimers();
+    const f = await componentSession();
+    const dropReplay = vi.fn();
+    Object.assign(f.stt, { dropReplay });
+    const held = capture(f.session, vi.fn());
+    f.transport.emit('audio', { samples: new Float32Array(2), sampleRate: 16000, timestamp: 1 });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(dropReplay).not.toHaveBeenCalled();
+    held.release();
+    expect(dropReplay).toHaveBeenCalledOnce();
+    // The host's own clear drops it too.
+    f.orchestrator.clearUserTurn();
+    expect(dropReplay).toHaveBeenCalledTimes(2);
+    await f.orchestrator.stopSession();
+  });
+
   it("ends the user's speech a provider started and never ended when recognition changes provider, so a gather's timer runs again", async () => {
     vi.useFakeTimers();
     const f = await componentSession();

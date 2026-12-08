@@ -2901,6 +2901,13 @@ export class VoicePipelineOrchestrator extends EventEmitter {
       if (this.clearedRecognitionItems.size > 256) this.clearedRecognitionItems.delete(this.clearedRecognitionItems.values().next().value!);
     }
     this.heardRecognitionItems.clear();
+    // A backup the recognizer fails over to later replays none of the dropped speech, which it would report as new. A
+    // recognizer that throws here keeps its replay; the drop goes on.
+    try {
+      this.stt?.dropReplay?.();
+    } catch {
+      // The failover's replay stays as it was.
+    }
     this.dropClientTurn?.();
     this.turnLanguage = undefined;
     this.endpoint?.reset();

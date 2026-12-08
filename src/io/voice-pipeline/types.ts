@@ -746,6 +746,13 @@ export interface StreamingSTTSession extends EventEmitterLike {
    * Useful during barge-in where the in-flight hypothesis is discarded.
    */
   close(): void;
+
+  /**
+   * Drops the audio the session holds to replay on a backup provider (`StreamingSTTChain`'s failover facade): a
+   * failover from here on replays only audio pushed after the call. A session calls it as it drops the user's turn (a
+   * turn capture's release, `clearUserTurn()`), so a backup never transcribes the dropped speech as new speech.
+   */
+  dropReplay?(): void;
 }
 
 /**
