@@ -72,7 +72,7 @@ describe('carrier call control through a capability context', () => {
     try {
       expect(control).toBe(provider);
       expect(isCallControl(control)).toBe(true);
-      expect([...control.capabilities].sort()).toEqual(['answer', 'dtmf', 'reject', 'transfer']);
+      expect([...control.capabilities].sort()).toEqual(['answer', 'dtmf', 'record', 'reject', 'transfer']);
       expect(context.providerCallId).toBe('v3:leg-1');
 
       await control.transferCall!({ providerCallId: context.providerCallId!, to: '+1 (555) 010-0199', mode: 'cold', ringingTimeoutMs: 20_500, callerId: '+15550100100' });
@@ -228,7 +228,7 @@ describe('carrier call control through a capability context', () => {
 
     const legacyHttp = recordingFetch();
     const legacy = new TelnyxVoiceProvider({ apiKey: 'key', connectionId: 'connection', fetchImpl: legacyHttp.fetchImpl });
-    expect([...legacy.capabilities].sort()).toEqual(['dtmf', 'transfer']);
+    expect([...legacy.capabilities].sort()).toEqual(['dtmf', 'record', 'transfer']);
     await legacy.rejectCall({ providerCallId: 'leg-1', reason: 'busy' });
     expect(legacyHttp.fetchImpl).not.toHaveBeenCalled();
     await legacy.sendDtmf({ providerCallId: 'leg-1', digits: '1' });
