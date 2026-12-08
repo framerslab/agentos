@@ -40,24 +40,51 @@ npm install @framers/agentos
 export ANTHROPIC_API_KEY=sk-ant-...
 ```
 
-Save this as `tutor.mjs`:
+Save this as `tutor.mjs`. Way 1 runs as written; ways 2 and 3 are comments to swap in for it.
 
 ```js
-import { agent } from '@framers/agentos';
+import { agent, setDefaultProvider } from '@framers/agentos';
 
+// 1. Key from the environment: ANTHROPIC_API_KEY exported, or in a .env file.
+//    Leave out `provider` to use the first provider whose key is set.
 const tutor = agent({
   provider: 'anthropic',
   instructions: 'You are a patient CS tutor.',
 });
+
+// 2. Provider, model and key in code, from any secret store:
+// const tutor = agent({
+//   provider: 'openai',
+//   model: 'gpt-6.2-sol', // or model: 'openai:gpt-6.2-sol' with no provider
+//   apiKey: process.env.MY_OPENAI_KEY,
+//   instructions: 'You are a patient CS tutor.',
+// });
+
+// 3. One default set at startup, for every agent(), generateText() and streamText() call that names no provider:
+// setDefaultProvider({ provider: 'anthropic', model: 'claude-opus-5-5', apiKey: process.env.MY_ANTHROPIC_KEY });
+// const tutor = agent({ instructions: 'You are a patient CS tutor.' });
+
 const first = await tutor.session('student-1').send('Explain recursion with an analogy.');
 console.log(first.text);
 ```
 
 ```bash
-node tutor.mjs
+node tutor.mjs                  # key exported in the shell
+node --env-file=.env tutor.mjs  # key in .env as ANTHROPIC_API_KEY=sk-ant-...
 ```
 
-It prints the tutor's analogy. To try another provider, change `provider` and set its credential or URL, such as `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY` or `OLLAMA_BASE_URL`; omit `provider` to use environment auto-detection.
+It prints the tutor's analogy. AgentOS reads keys from `process.env` and does not open a `.env` file itself; Node's `--env-file` flag loads one.
+
+### Ways to configure a provider
+
+| Way | When to use it | Where the key lives |
+|---|---|---|
+| 1. Environment: `agent({ provider })`, or no `provider` to take the first key set | Local runs, servers, CI | One variable per provider: `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY` and the rest, or `OLLAMA_BASE_URL` for a local Ollama; exported, or loaded from `.env` |
+| 2. Inline: `provider`, `model`, `apiKey` and `baseUrl` on `agent()`, `agency()`, `generateText()` or `streamText()`; or `model: 'provider:model'` | Keys from a secret store, a key per customer, tests | In your code, for that agent or call only |
+| 3. Default: `setDefaultProvider({ provider, model, apiKey, baseUrl })` once at startup | One provider and key for the whole app, without environment variables | In the process, for calls that name no provider or model, and its key for calls that name the same provider; the full `AgentOS` runtime does not read it |
+| Agent config file: `importAgentFromYAML()` or `importAgentFromJSON()` | Provider, model and instructions kept in a versioned file | Not in the file: export redacts the key, and on import it comes from way 3, then way 1 ([Provider keys](https://github.com/framerslab/agentos/blob/master/docs/getting-started/AGENT_CONFIG_EXPORT.md#provider-keys)) |
+
+An inline key wins over the default, and the default over the environment. With no `provider` and no default, the first key set is used in the order `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, then the others ([full order](https://github.com/framerslab/agentos/blob/master/docs/getting-started/GETTING_STARTED.md#environment-setup)); `setProviderPriority(['anthropic', 'openai'])` changes it. A call whose provider has no key fails with `No API key for openai. Set OPENAI_API_KEY or pass apiKey.` (Anthropic's message also names `OPENROUTER_API_KEY`, which it falls back to); a call with no provider, no default and no key set fails with `Either "provider" or "model" is required.`
 
 [Full quickstart](https://docs.agentos.sh/getting-started) · [Examples cookbook](https://docs.agentos.sh/getting-started/examples) · [API reference](https://docs.agentos.sh/api)
 
@@ -272,7 +299,7 @@ The self-reflection metaprompt, the self-modification tools, persona overlays an
 
 A GMI of the full runtime runs a turn loop around the same model, tools, guardrails and cognitive memory, with sentiment-triggered metaprompts, mood-weighted memory, self-modification tools (with `selfImprovement.enabled`) and a reasoning trace of the last 500 decisions by default:
 
-Set `OPENAI_API_KEY` before running this example (or `OPENROUTER_API_KEY`, `REQUESTY_API_KEY`, `MINIMAX_API_KEY` or a local Ollama): the full runtime's default configuration builds its providers from those, and the quick start's `ANTHROPIC_API_KEY` is not among them.
+The quick start's key runs this example too: the full runtime's default configuration builds a provider from each provider key in the environment and makes the first of `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `REQUESTY_API_KEY`, `MINIMAX_API_KEY`, a set `OLLAMA_BASE_URL`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY` and the rest its default ([provider order](https://github.com/framerslab/agentos/blob/master/docs/getting-started/GETTING_STARTED.md#environment-setup)). It does not read `setDefaultProvider()`.
 
 ```ts
 import { AgentOS, AgentOSResponseChunkType, BUILT_IN_PERSONAS } from '@framers/agentos';
@@ -320,7 +347,7 @@ Every roster agent can set its own `provider`, `model`, `apiKey` and `effort`; a
 
 ## Configure API keys
 
-Three layers, highest priority first: inline `apiKey` on the call, a module-level `setDefaultProvider()` at boot, or environment-variable auto-detection (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, and the rest, resolved in priority order and reorderable with `setProviderPriority([...])`).
+The [quick start](#quick-start) shows the three ways in one file, and [Ways to configure a provider](#ways-to-configure-a-provider) says when to use each, where the key lives and which wins: an inline `apiKey` on the call, then a `setDefaultProvider()` default set at startup, then environment-variable detection, whose order `setProviderPriority([...])` changes.
 
 A comma-separated list of keys gives a [supported provider](https://github.com/framerslab/agentos/blob/master/docs/KEY_ROTATION.md#supported-providers) a key pool: round-robin by default, or `AGENTOS_KEY_POOL_STRATEGY_<PROVIDER>=ordered` (`AGENTOS_KEY_POOL_STRATEGY_ANTHROPIC=ordered` for Anthropic's keys alone; `AGENTOS_KEY_POOL_STRATEGY=ordered` for every provider's) to use the keys in order and fail over to the next when one is revoked, unpaid or throttled ([Key rotation](https://github.com/framerslab/agentos/blob/master/docs/KEY_ROTATION.md)). `probeProviderKey({ provider, apiKey })` takes one key of Anthropic, OpenAI, Gemini, OpenRouter or Requesty and says whether it is live, out of credit, rejected, throttled or unknown, by the same billing probe the pool sends.
 
