@@ -73,6 +73,17 @@ function sessionOfForm(owner: string): Omit<ScopeSubject, 'kind'> | 'unreadable'
 }
 
 /**
+ * The session a `thread` scope id in a session form (`/<s>`, `<namespace>//<s>`) is filed for: a turn's own conversation
+ * and session ids are written there in that form. Undefined for any other id, one that does not read back included: a
+ * `thread` id in a plain form is no session's here. A deletion erases a session's threads, and a re-application finds
+ * them, only for a session the ledger holds forgotten, by that session's exact id.
+ */
+export function parseThreadSubject(scopeId: string): ScopeSubject | undefined {
+  const session = sessionOfForm(scopeId);
+  return session === undefined || session === 'unreadable' ? undefined : { kind: 'session', ...session };
+}
+
+/**
  * The person or the session a `user` or `persona` scope id is filed for, read back from the forms above. Session forms
  * are read first, in a Brain in either form: an id that begins with `/` or holds `//` is a session's, never a user's (a
  * learning layer writes them whether or not its re-file of the Brain committed). Then, in a Brain that holds the

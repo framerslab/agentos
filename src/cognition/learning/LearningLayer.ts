@@ -21,7 +21,7 @@ import { findBrainOwnershipTables } from '../memory/retrieval/store/brain-tables
 import type { TraceSnapshot } from '../memory/retrieval/store/tracePersistence.js';
 import type { ForgottenLedger } from '../memory/suppression/ForgottenLedger.js';
 import { learnerTombstones, type LearnerTombstones } from '../memory/suppression/learnerTombstones.js';
-import type { DeletionReceipt, ReceiptErase } from '../memory/suppression/deletionReceipt.js';
+import type { DeletionReceipt, LearnerSessionIds, ReceiptErase } from '../memory/suppression/deletionReceipt.js';
 import { memoryLog } from '../memory/log.js';
 import { listedErrorFields } from '../../core/logging/events.js';
 import { processIsFrozen, resolveLearningConfig, resolveTurnMode } from './config.js';
@@ -960,6 +960,27 @@ class LearningLayer implements LearningLayerHandle, LearnerSessionHost {
     return this.chains.run(userChainKey(namespace, userId), () => this.forgetInChain(ready, namespace, userId, receipt));
   }
 
+  /**
+   * The session ids and conversation ids the user's own learner session rows name in one namespace, each once: the ids a
+   * deletion of the user tombstones as sessions of theirs before the rows go. A row of a session the user only visited
+   * (`kind: 'visitor'`) is another learner's session and names none. Reads only.
+   *
+   * @internal
+   */
+  async learnerSessionIdsOf(userId: string, options: { namespace?: string } = {}): Promise<string[]> {
+    const call = 'forgetUser';
+    if (typeof userId !== 'string' || userId.trim() === '') throw new TypeError(`${call}: name the user by a non-blank id.`);
+    const namespace = options?.namespace ?? '';
+    if (typeof namespace !== 'string') throw new TypeError(`${call}: options.namespace must be a string.`);
+    const { store } = await this.requireStorage(call);
+    const ids = new Set<string>();
+    for (const row of await store.sessionRowsOf(namespace, userId)) {
+      if (row.kind !== 'learner') continue;
+      for (const id of [row.sessionId, ...row.conversationIds]) if (typeof id === 'string' && id !== '') ids.add(id);
+    }
+    return [...ids];
+  }
+
   private async forgetInChain(
     ready: { store: LearningStore; ledger: Ledger },
     namespace: string,
@@ -1367,6 +1388,16 @@ export function releaseLearningMemory(layer: ILearningLayer, memory: ICognitiveM
  */
 export function receiptEraseOfLayer(layer: LearningLayerHandle, namespace: string): ReceiptErase | undefined {
   return layer instanceof LearningLayer ? (userId, receipt) => layer.eraseForgottenUser(userId, receipt, { namespace }) : undefined;
+}
+
+/**
+ * The reader of a user's learner session and conversation ids ({@link LearningLayer.learnerSessionIdsOf}) of a layer
+ * `createLearningLayer` built, in one namespace; undefined for any other layer.
+ *
+ * @internal
+ */
+export function learnerSessionIdsOfLayer(layer: LearningLayerHandle, namespace: string): LearnerSessionIds | undefined {
+  return layer instanceof LearningLayer ? (userId) => layer.learnerSessionIdsOf(userId, { namespace }) : undefined;
 }
 
 /**

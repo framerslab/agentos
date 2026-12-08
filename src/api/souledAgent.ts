@@ -406,7 +406,10 @@ export type SouledAgent = Agent & {
    * `pendingWritesTimeoutMs`. A session still running a turn then leaves the report's `sessions` part missed, and is
    * emptied when that turn ends. With a learning layer, the layer's own deletion runs once the tombstones are
    * written and before the store's deletes, and `agent.learning.forgetUser(userId)` runs this same deletion. `linkedSessions` names the anonymous sessions the
-   * host has tied to the person: each is deleted the same way, and its counts add into the report's parts.
+   * host has tied to the person: each is deleted the same way, and its counts add into the report's parts. With a
+   * learning layer, each session id and conversation id the layer's session rows name for the person is forgotten
+   * in the same tombstone write and deleted the same way: a later write filed under one of those ids with no user is
+   * refused.
    *
    * @returns One report for the user and the linked sessions, the receipt a host keeps beside its own record of the
    *   request: each store with `reached` and a count or a reason, the pages deleted and those that failed, `drained`,

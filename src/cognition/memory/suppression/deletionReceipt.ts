@@ -55,6 +55,31 @@ export function receiptCovers(receipt: unknown, ledger: ForgottenLedger, subject
  */
 export type ReceiptErase = (userId: string, receipt: DeletionReceipt) => Promise<ForgetReport>;
 
+/** The session ids and conversation ids a user's learner session rows name, in the calls' namespace. */
+export type LearnerSessionIds = (userId: string) => Promise<string[]>;
+
+/** The learner session ids reader of each agent's learning calls, by the calls object `agent.learning` is. */
+const sessionIdReaders = new WeakMap<object, LearnerSessionIds>();
+
+/**
+ * Records the reader of a user's learner session and conversation ids that goes with an agent's learning calls: a
+ * deletion of the user tombstones those ids as sessions of theirs, in its one write.
+ *
+ * @internal
+ */
+export function setLearnerSessionIds(learning: object, read: LearnerSessionIds): void {
+  sessionIdReaders.set(learning, read);
+}
+
+/**
+ * The reader recorded for an agent's learning calls; undefined for calls the library did not build.
+ *
+ * @internal
+ */
+export function learnerSessionIdsOf(learning: object): LearnerSessionIds | undefined {
+  return sessionIdReaders.get(learning);
+}
+
 /** The erase of each agent's learning calls, by the calls object `agent.learning` is. */
 const erases = new WeakMap<object, ReceiptErase>();
 
