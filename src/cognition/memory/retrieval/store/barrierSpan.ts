@@ -348,6 +348,16 @@ export function heldBarrier(adapter: StorageAdapter): BarrierMode | undefined {
 }
 
 /**
+ * Whether the caller's async context runs inside a holder that holds a barrier shared, of any store: work that would
+ * then wait for a barrier held alone could wait on a holder of its own.
+ *
+ * @internal
+ */
+export function holdsSharedBarrier(): boolean {
+  return holders().some((held) => held.span.active && held.span.mode === 'shared');
+}
+
+/**
  * The isolation level of the transaction of the holder of `adapter`'s store the caller's async context runs inside:
  * `read committed` or `repeatable read`, or undefined when it holds none (or the holder has ended).
  *

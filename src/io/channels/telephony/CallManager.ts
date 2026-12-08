@@ -1781,7 +1781,9 @@ export class CallManager {
         const path = media();
         if (path?.say) await path.say(text);
         else {
-          if (!provider?.playTts || !current.providerCallId) throw new CallCapabilityUnavailableError('say', 'unsupported-transport');
+          // A media path that cannot speak is refused: the provider's speech would go around it (on Twilio, replacing
+          // the call's running TwiML, its stream included). A call with no path speaks through the provider.
+          if (path || !provider?.playTts || !current.providerCallId) throw new CallCapabilityUnavailableError('say', 'unsupported-transport');
           await provider.playTts({ providerCallId: current.providerCallId, text });
         }
         // The line joins the call's transcript as its speech, whichever path played it, on a call that ended while it

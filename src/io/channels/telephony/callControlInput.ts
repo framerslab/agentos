@@ -6,6 +6,7 @@
  * @module @framers/agentos/io/channels/telephony/callControlInput
  */
 
+import { isIPv6 } from 'node:net';
 import { validateE164 } from './telephony-audio.js';
 
 /** A destination to dial or transfer to: an E.164 number, or a SIP address. */
@@ -18,10 +19,10 @@ export interface CallDestination {
 
 /**
  * A `sip:` or `sips:` URI as RFC 3261 writes one: optional user information before `@`, a host (a DNS name, which may
- * end with a dot, an IPv4 address or a bracketed IPv6 address), an optional port, then optional `;` parameters and `?`
- * headers.
+ * end with a dot, an IPv4 address or a bracketed IPv6 address, whose text is captured for its own check), an optional
+ * port, then optional `;` parameters and `?` headers.
  */
-const SIP_URI = /^sips?:(?:[^\s@]+@)?(?:\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*\.?)(?::\d{1,5})?(?:;[^\s?]*)?(?:\?\S*)?$/i;
+const SIP_URI = /^sips?:(?:[^\s@]+@)?(?:\[([0-9A-Fa-f:.]+)\]|[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*\.?)(?::\d{1,5})?(?:;[^\s?]*)?(?:\?\S*)?$/i;
 
 /**
  * Reads a dial or transfer destination: an E.164 number (spaces, dashes and brackets are removed), or a `sip:` or
@@ -31,7 +32,9 @@ const SIP_URI = /^sips?:(?:[^\s@]+@)?(?:\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9](?:[A-Za-z
  * @throws {TypeError} `invalid dial target` for anything else; the message never holds the value.
  */
 export function callDestination(to: string): CallDestination {
-  if (typeof to === 'string' && SIP_URI.test(to) && !to.includes(',') && !hasControl(to)) return { sip: true, value: to };
+  const sip = typeof to === 'string' ? SIP_URI.exec(to) : null;
+  // A bracketed host is an IPv6 address, checked as one: `[:::]` has the characters and is none.
+  if (sip && (sip[1] === undefined || isIPv6(sip[1])) && !to.includes(',') && !hasControl(to)) return { sip: true, value: to };
   const number = typeof to === 'string' ? validateE164(to) : null;
   if (number) return { sip: false, value: number };
   throw new TypeError('invalid dial target');
