@@ -652,26 +652,29 @@ export async function forgetUserMemory(options: ForgetUserMemoryOptions): Promis
       let deleted = 0;
       let found = 0;
       try {
-        for (let pass = 0; pass < 2; pass += 1) {
-          const encodedBefore = await memory.scopeIdFormEncoded();
-          const scopes = await scopesFiledFor(memory, subject, ledger.namespaces, agentId);
-          found += scopes.length;
-          for (const { scope, scopeId } of scopes) {
-            const ids = await memory.tracesStoredBefore(scope, scopeId, Number.MAX_SAFE_INTEGER);
-            if (mind) {
-              const failuresBefore = mindTally.failures ?? 0;
-              deleted += await deleteTracesThroughMind(memory, mind, ids, mindTally);
-              // A scope whose traces the mind failed to delete keeps its rows for the deletion made again.
-              if ((mindTally.failures ?? 0) > failuresBefore) continue;
-            } else {
-              // What the rows name (document chunks, graph copies) first, while they still name it.
-              await deleteWhatRowsName(memory, ids);
-              deleted += (await memory.deleteTraces(ids, { documentChunks: 'delete' })).deleted;
+        // On SQLite in the turn re-files run in, so ids read here name the same rows when they are deleted.
+        await memory.withScopeIdsSettled(async () => {
+          for (let pass = 0; pass < 2; pass += 1) {
+            const encodedBefore = await memory.scopeIdFormEncoded();
+            const scopes = await scopesFiledFor(memory, subject, ledger.namespaces, agentId);
+            found += scopes.length;
+            for (const { scope, scopeId } of scopes) {
+              const ids = await memory.tracesStoredBefore(scope, scopeId, Number.MAX_SAFE_INTEGER);
+              if (mind) {
+                const failuresBefore = mindTally.failures ?? 0;
+                deleted += await deleteTracesThroughMind(memory, mind, ids, mindTally);
+                // A scope whose traces the mind failed to delete keeps its rows for the deletion made again.
+                if ((mindTally.failures ?? 0) > failuresBefore) continue;
+              } else {
+                // What the rows name (document chunks, graph copies) first, while they still name it.
+                await deleteWhatRowsName(memory, ids);
+                deleted += (await memory.deleteTraces(ids, { documentChunks: 'delete' })).deleted;
+              }
+              deleted += (await memory.deleteScope(scope, scopeId)).deleted;
             }
-            deleted += (await memory.deleteScope(scope, scopeId)).deleted;
+            if (encodedBefore || !(await memory.scopeIdFormEncoded())) break;
           }
-          if (encodedBefore || !(await memory.scopeIdFormEncoded())) break;
-        }
+        });
         if (found > 0) scoped = { store, reached: true, deleted };
       } catch (error) {
         scoped = { store, reached: false, reason: messageOf(error) };
@@ -1023,7 +1026,15 @@ export async function reapplyDeletedTracesIn(input: {
     reapplyDeletedTraces({ memory: input.memory, wiki: input.wiki, ...(input.mind ? { mind: input.mind } : {}) }, input.ledger, later),
   );
   await runOnceReleased(input.ledger, later);
-  return { traces: done.traces, missed: done.missed };
+  let missed = done.missed;
+  // The vector index rewrite and the log checkpoint those deletes left owed, once the barrier is released.
+  try {
+    await input.memory.finishErasure();
+  } catch (error) {
+    memoryLog.warn('memory.erasure_unfinished', errorFields(error));
+    missed += 1;
+  }
+  return { traces: done.traces, missed };
 }
 
 async function reapplyDeletedTraces(

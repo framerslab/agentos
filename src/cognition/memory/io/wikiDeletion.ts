@@ -326,7 +326,8 @@ export async function reapplyInOtherBrains(input: {
   agentId: string;
 }): Promise<ForgetMemoryReport[]> {
   const { memory, ledger, agentId } = input;
-  if ((await ledger.size()) === 0) return [];
+  // Nothing to apply again: no tombstone, and no trace a correction or a single deletion recorded as deleted.
+  if ((await ledger.size()) === 0 && (await ledger.deletedTraceIds()).length === 0) return [];
   const own = { prefix: memory.tablePrefix.toLowerCase(), brainId: brainOf(memory).brainId };
   const reports: ForgetMemoryReport[] = [];
   let skipped = 0;
@@ -376,7 +377,16 @@ export async function reapplyInOtherBrains(input: {
           mind: participant.mind,
           otherFamilies: false,
         });
-        const entry = await finish(memory, brain, participant.view, subject, entryOf(name, report));
+        const reached = entryOf(name, report);
+        const entry = await finish(memory, brain, participant.view, subject, reached);
+        if (reached.reached && !entry.reached) {
+          // The Brain's own deletion ran; what is left of it (its index files, another agent's older memory) is not.
+          skipped += 1;
+          report.complete = false;
+          report.parts = report.parts.map((part): ForgetMemoryReport['parts'][number] =>
+            part.part === 'store' && part.reached ? { part: 'store', reached: false, reason: entry.reason } : part,
+          );
+        }
         reports.push({ ...report, stores: [entry, ...report.stores] });
       } catch {
         skipped += 1;

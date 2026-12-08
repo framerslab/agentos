@@ -99,7 +99,7 @@ import { wikiUtcDay } from '../../../substrate/memory/wiki/WikiCompiler.js';
 import type { WikiPage } from '../../../substrate/memory/wiki/types.js';
 import { SemanticChunker } from '../../../rag/chunking/SemanticChunker.js';
 import { WikiMemoryError } from '../../../../api/runtime/wikiMemoryError.js';
-import { readScopeIdFormRecord, refileBrainScopeIds, snapshotInEncodedForm, takeScopeIdFormLock } from '../../retrieval/store/scopeIdForm.js';
+import { outsideSqliteRefiles, readScopeIdFormRecord, refileBrainScopeIds, snapshotInEncodedForm, takeScopeIdFormLock } from '../../retrieval/store/scopeIdForm.js';
 import { SqlKnowledgeGraph } from '../../retrieval/store/SqlKnowledgeGraph.js';
 import { SqlMemoryGraph } from '../../retrieval/store/SqlMemoryGraph.js';
 import { registerHandedBrain } from './handedBrain.js';
@@ -2485,6 +2485,18 @@ export class Memory {
       const encoded = await readScopeIdFormRecord(this._brain, brainId, this._brain.tables);
       if (encoded === before) return { encoded, scopes: [...found.values()] };
     }
+  }
+
+  /**
+   * Runs `work` where no re-file of this Brain's scope ids runs at the same time: on SQLite in the turn every re-file of
+   * this process runs in (one process a SQLite store); on PostgreSQL as it is, where the caller holds the Brain's
+   * scope-id form lock ({@link lockScopeIdForm}). `work` must not re-file the Brain itself.
+   *
+   * @internal
+   */
+  async withScopeIdsSettled<T>(work: () => Promise<T>): Promise<T> {
+    await this._initPromise;
+    return this._brain.features.dialect.name === 'postgres' ? work() : outsideSqliteRefiles(work);
   }
 
   /** Whether this Brain holds the encoded scope-id form. @internal */

@@ -237,6 +237,16 @@ function inSqliteTurn<T>(run: () => Promise<T>): Promise<T> {
 }
 
 /**
+ * Runs `work` in the turn every SQLite re-file of this process runs in, so no re-file moves scope ids while it reads
+ * and deletes by them. `work` must not re-file a Brain itself.
+ *
+ * @internal
+ */
+export function outsideSqliteRefiles<T>(work: () => Promise<T>): Promise<T> {
+  return inSqliteTurn(work);
+}
+
+/**
  * Re-files one brain's plain `user` and `persona` scope ids that hold a `/`, a `%` or a `:` in the encoded form,
  * the column and the metadata JSON's `scopeId` together, with the knowledge-graph memory nodes the brain holds under
  * them (`knowledge_nodes`: the stored context's `scopeId` and the node's participants; a trace's copy is one, and so
