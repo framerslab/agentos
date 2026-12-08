@@ -2672,24 +2672,39 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
         // The person's own sessions and conversations, as the learning layer's session rows name them, beside the
         // sessions the host links: each is forgotten with the person in the one write below, so a later write filed under
         // one of those ids with no user is refused, and a re-application after a restore finds each session's threads.
-        const own = await ownSessionIdsOf(userId);
-        const linkedIds = new Set(sessions);
-        const learnerSessions = own.ids.filter((id) => {
-          if (linkedIds.has(id)) return false;
-          try {
-            conversationScopeKey(agentId, { kind: 'session', id });
-            return true;
-          } catch {
-            return false;
+        const allSessions = [...sessions];
+        /** Adds the ids the learning rows name that the set lacks and a key can be built from; returns those added. */
+        const addOwn = (ids: readonly string[]): string[] => {
+          const added: string[] = [];
+          for (const id of ids) {
+            if (allSessions.includes(id)) continue;
+            try {
+              conversationScopeKey(agentId, { kind: 'session', id });
+            } catch {
+              continue;
+            }
+            allSessions.push(id);
+            added.push(id);
           }
-        });
-        const allSessions = [...sessions, ...learnerSessions];
+          return added;
+        };
+        const read = await ownSessionIdsOf(userId);
+        addOwn(read.ids);
         const forgottenSubjects: SuppressionSubject[] = [{ kind: 'user', id: userId }, ...allSessions.map((id) => ({ kind: 'session' as const, id }))];
         // Each subject's pending writes and compiles are waited for together, up to one deadline. Then the person and
         // every session linked to them are forgotten in one write to the ledger, before anything of theirs is deleted,
         // the learning layer's rows included: a deletion cut short leaves all of them forgotten or none, and a
         // re-application finds each by itself, though the link was given to this call alone.
         const waited = await Promise.all(forgottenSubjects.map((subject) => waitForSet(conversationScopeKey(agentId, subject))));
+        // The learning rows are read again just before the write: a session of the person's that opened while the
+        // deletion waited is in it too. Its own writes are not waited for.
+        const reread = await ownSessionIdsOf(userId);
+        for (const id of addOwn(reread.ids)) {
+          const subject = { kind: 'session' as const, id };
+          forgottenSubjects.push(subject);
+          waited.push({ drained: 0, pendingAtDeadline: 0, left: new Set(pendingBySubject.get(conversationScopeKey(agentId, subject)) ?? []) });
+        }
+        const own = { failure: read.failure ?? reread.failure };
         const tombstones = await writeTombstonesTogether(forgotten, agentId, forgottenSubjects);
         // The ledger holds every subject of the set from here: the learning layer's part writes no tombstone again.
         const receipt = issueDeletionReceipt(forgotten, forgottenSubjects);
