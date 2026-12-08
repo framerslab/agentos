@@ -2695,6 +2695,8 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
           // The deletion ends when its last subject's does.
           report.completedAt = ofSession.completedAt;
         }
+        // Read from the agent's own Brain alone, before the other Brains' entries join the report.
+        if (storeHoldsNoMore(report)) for (const subject of forgottenSubjects) subjects.delete(conversationScopeKey(agentId, subject));
         // Every other Brain on the store's adapter: the ledger refuses the person and the linked sessions in all of
         // them, so the deletion erases them there too, each Brain named in the report.
         const others = await eraseFromOtherBrains({
@@ -2715,7 +2717,6 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
               : part,
           );
         }
-        if (storeHoldsNoMore(report)) for (const subject of forgottenSubjects) subjects.delete(conversationScopeKey(agentId, subject));
         // Read once for the person and the linked sessions, the list being the agent's: after the waits above.
         await withRecipients([report]);
         return learned ? { report, learned } : { report };
