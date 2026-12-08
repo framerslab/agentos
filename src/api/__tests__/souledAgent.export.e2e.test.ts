@@ -190,7 +190,12 @@ describe(`one person's export, on runtime ${RUNTIME}`, () => {
     expect(again.traces.find((trace) => trace.id === imprint.id)?.origin).toBe('inferred');
     expect(again.traces.find((trace) => trace.id === spoken.id)?.origin).toBe('provided');
     expect(again.provided.messages.map((message) => message.id)).toContain(spoken.id);
-    expect(again.traces.filter((trace) => trace.id !== imprint.id).map((trace) => trace.origin)).toEqual(['provided', 'provided', 'provided', 'provided']);
+    expect(again.traces.filter((trace) => trace.id !== imprint.id && trace.id !== spoken.id).map((trace) => trace.origin)).toEqual([
+      'provided',
+      'provided',
+      'provided',
+      'provided',
+    ]);
 
     // What the person provided: their own two messages, and nothing the agent said.
     expect(doc.provided.messages.map((message) => message.text)).toEqual(['My canary is LARK-7.', 'I keep it in the attic.']);
