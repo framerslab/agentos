@@ -3758,12 +3758,21 @@ class CallPipelineRuntime extends EventEmitter implements VoicePipelineSession {
   /**
    * Cuts the reply or the prompt the call is preparing or speaking, as the host's `interrupt()` does, and waits until
    * the call listens again; nothing when it listens already. A reply or a prompt still changing its generation as it
-   * is prepared is cut once the change completes, before it speaks.
+   * is prepared is cut once the change completes, before it speaks. A cut that cannot complete fails the call
+   * (`provider_failure`) and rejects.
    */
   async interruptOutput(): Promise<void> {
     while (this.changing && !this.stopping && this.current !== 'closed') await this.whenChanged();
     if (this.current !== 'processing' && this.current !== 'speaking') return;
-    await this.interrupt('other');
+    try {
+      await this.interrupt('other');
+    } catch (error) {
+      // A cut that cannot complete its transition (a refused fence, a clear the transport rejects) leaves the call
+      // changing its generation: it fails the call, as every other cut's failure does, so the call's cleanup runs and
+      // nothing waits on the change. The host's cut rejects with the failure.
+      this.fail('provider_failure');
+      throw error;
+    }
   }
 
   /**

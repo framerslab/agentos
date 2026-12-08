@@ -791,6 +791,21 @@ describe('turn capture under a call profile', () => {
     expect(f.transport.close).toHaveBeenCalledWith(1000, 'session closed');
   });
 
+  it("fails the call when the host's cut of a reply cannot complete, so the call's cleanup runs", async () => {
+    const fenceInference = vi.fn<CallPipelineProfile['fenceInference']>()
+      .mockRejectedValueOnce(new Error('fence refused'))
+      .mockResolvedValue(undefined);
+    const f = await callSession({ fenceInference });
+    f.runtime.on('error', vi.fn());
+    f.turn('hello');
+    await vi.waitFor(() => expect(f.transport.waitForPlayback).toHaveBeenCalledOnce());
+    // A key over the reply: the host cuts it, and the cut's fence is refused.
+    await expect(f.runtime.interrupt()).rejects.toThrow('fence refused');
+    await vi.waitFor(() => expect(f.profile.onFailure).toHaveBeenCalledWith('provider_failure'));
+    await f.runtime.stopSession();
+    expect(f.transport.close).toHaveBeenCalledWith(1000, 'session closed');
+  });
+
   it("drops the language of a captured turn that never completed when the release moves the recognition on", async () => {
     const f = await callSession();
     const languages: Array<string | undefined> = [];

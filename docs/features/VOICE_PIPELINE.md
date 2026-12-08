@@ -1242,7 +1242,7 @@ await adapter.init(state); // state.scratch.voiceSession is the started session
 - `getNodeInput(nodeId)` waits for the pipeline's next `turn_complete` and returns its transcript.
 - `deliverNodeOutput(nodeId, text)` sends text or a token stream to the pipeline's TTS session and emits a `voice_audio` graph event.
 - `speakPrompt(text, options?)` speaks a host prompt through the orchestrator's `say()` and waits until it has played or was cut; under a call profile, the call speaks it. A gather node plays its prompts this way. A pipeline given to the adapter without `say()` gets the prompt through `pushToTTS()`, and `speakPrompt()` settles when `pushToTTS()` does, with `allowInterruptions` not applied; `interruptOutput()` cuts through the pipeline's `interrupt()` and does nothing without one. A gather over such a pipeline times its first input from that settle, so its `pushToTTS()` settles once the audio has played for a gather's timing to hold.
-- `interruptOutput()` cuts the speech that is playing, a prompt included, through the orchestrator's `interrupt()`, which cuts the call's reply or prompt under a call profile. A gather node calls it when a key cuts its prompt.
+- `interruptOutput()` cuts the speech that is playing, a prompt included, through the orchestrator's `interrupt()`, which cuts the call's reply or prompt under a call profile; there a cut that cannot complete (a refused fence, a clear the transport rejects) fails the call with `provider_failure`, as every other cut's failure does, and rejects. A gather node calls it when a key cuts its prompt.
 - `dispose()` emits `voice_session` with `action: 'ended'`.
 
 `workflow().transport('voice', config)` stores the config on the builder; `compile()` does not read it and creates no adapter.
