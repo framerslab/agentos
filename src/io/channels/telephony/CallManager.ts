@@ -40,6 +40,7 @@ import type {
   ITelephonyCallStore,
   NormalizedCallEvent,
   NormalizedCallIncoming,
+  NormalizedCallRecording,
   TranscriptEntry,
   VoiceCallConfig,
   VoiceProviderName,
@@ -83,6 +84,7 @@ export type CallManagerEventType =
   | 'call:dtmf'
   | 'call:gather'
   | 'call:capability'
+  | 'call:recording'
   | 'media:connected';
 
 export interface CallManagerEvent {
@@ -129,6 +131,18 @@ function logCallDiagnostic(level: 'warn' | 'error', message: string): void {
   void import('../../../core/logging/loggerFactory.js')
     .then(({ createLogger }) => createLogger('CallManager')[level](message))
     .catch(() => { /* A host logger failure must leave callback processing and sibling handlers running. */ });
+}
+
+/**
+ * The data of a `call:recording` event: the recording's state, its id and its length, never its file or URL (content).
+ */
+function recordingNotice(event: NormalizedCallRecording): { state: 'started' | 'saved' | 'failed'; recordingId?: string; durationSeconds?: number } {
+  const state = event.kind === 'call-recording-started' ? 'started' : event.kind === 'call-recording-saved' ? 'saved' : 'failed';
+  return {
+    state,
+    ...(event.recordingId !== undefined ? { recordingId: event.recordingId } : {}),
+    ...(event.durationSeconds !== undefined ? { durationSeconds: event.durationSeconds } : {}),
+  };
 }
 
 function recordGatherResult(call: CallRecord, result: CallGatherResult): CallGatherResult {
@@ -748,6 +762,12 @@ export class CallManager {
         // The carrier has spoken a notify call's message to the end: the call has done its work.
         if (call.mode === 'notify') this.hangUpFromWebhook(call.callId);
         break;
+
+      case 'call-recording-started':
+      case 'call-recording-saved':
+      case 'call-recording-failed':
+        this.emit({ type: 'call:recording', callId: call.callId, call, data: recordingNotice(event) });
+        break;
     }
   }
 
@@ -805,6 +825,9 @@ export class CallManager {
       case 'media-stream-connected': call.streamSid = event.streamSid; emit('media:connected', { streamSid: event.streamSid }); break;
       case 'call-dtmf': emit('call:dtmf', { digit: event.digit, durationMs: event.durationMs }); break;
       case 'call-gather-result': emit('call:gather', recordGatherResult(call, event)); break;
+      case 'call-recording-started':
+      case 'call-recording-saved':
+      case 'call-recording-failed': emit('call:recording', recordingNotice(event)); break;
     }
     return out;
   }
