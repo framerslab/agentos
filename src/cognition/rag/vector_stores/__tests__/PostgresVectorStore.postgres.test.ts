@@ -35,8 +35,11 @@ describe.skipIf(!URL)('PostgresVectorStore on Postgres', () => {
   let iterative: PostgresVectorStore;
 
   beforeAll(async () => {
-    // The planner is told not to read the table in order, so a filtered search goes through the HNSW index, as it does on a large table.
-    pool = new pg.Pool({ connectionString: URL, max: 4, options: '-c enable_seqscan=off' });
+    // The planner is told not to read the table in order, and not to answer a filter from the GIN metadata index (a GIN
+    // index is read only by a bitmap scan), so a filtered search goes through the HNSW index, as it does on a large
+    // table. With bitmap scans on, the planner can pick the metadata index and sort the tenant's 40 rows exactly once
+    // the table has statistics, and a top-K without the iterative scan then fills too.
+    pool = new pg.Pool({ connectionString: URL, max: 4, options: '-c enable_seqscan=off -c enable_bitmapscan=off' });
     await pool.query('CREATE EXTENSION IF NOT EXISTS vector');
     for (const statement of PostgresVectorStore.schemaSql('chunks', DIM, { tablePrefix: PREFIX, textSearchConfig: 'simple' })) {
       await pool.query(statement);
