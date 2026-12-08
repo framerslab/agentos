@@ -397,8 +397,15 @@ export type {
   ToolCallHook,
 } from './api/runtime/agencyLaunch/index.js';
 // The learning layer (docs/GMI.md, "Learning"): off unless a host sets its `learning` option. Everything else of the
-// module is on the `@framers/agentos/cognition/learning` subpath.
-export { createLearningLayer, InMemoryLearningStore, SqlLearningStore, toolLearningContextFor } from './cognition/learning/index.js';
+// module is on the `@framers/agentos/cognition/learning` subpath. `LearningTransactionError` is what
+// `SqlLearningStore.transaction()` throws when it is called from a guarded memory write (docs/safety/MEMORY_HOST_DUTIES.md).
+export {
+  createLearningLayer,
+  InMemoryLearningStore,
+  LearningTransactionError,
+  SqlLearningStore,
+  toolLearningContextFor,
+} from './cognition/learning/index.js';
 export type {
   ForgetReport,
   FreezeScope,

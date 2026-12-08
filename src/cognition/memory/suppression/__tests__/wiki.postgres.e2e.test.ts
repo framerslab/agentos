@@ -20,7 +20,10 @@
  *   rows the store holds; the store opens again beside the family with the ledger that holds the tombstone.
  * - B6, the learning store: its own write on a database a memory store's barrier guards waits for an exclusive
  *   holder, and its read runs beside it; the barrier is first made once a learning write that began without it has
- *   committed, and a database only a learning store uses gets none.
+ *   committed, and a database only a learning store uses gets none. A host's own `transaction(fn)` holds the barrier
+ *   alone: a deletion started while it runs waits for it and then erases the learning row it wrote, with no deadlock
+ *   victim; called inside a guarded write it is refused with `TRANSACTION_IN_SHARED_WORK` before `fn` runs, and on
+ *   one connection it runs outside shared work and inside a deletion's holder.
  * - B6, embeddings: a guarded write works the vector of a trace or of a page's chunk out before it takes the barrier,
  *   so a deletion on the pool's one connection finishes while the embedding model runs; words the key already holds
  *   ask the model for nothing.
@@ -47,7 +50,7 @@ import { createPostgresAdapter, resolveStorageAdapter, type StorageAdapter } fro
 import { Memory } from '../../io/facade/Memory.js';
 import { attachMemoryWiki } from '../../io/attachMemoryWiki.js';
 import { routedAdapter, withBarrier } from '../../retrieval/store/barrierSpan.js';
-import { inContentTransaction, type SessionRow } from '../../../learning/store/LearningStore.js';
+import { inContentTransaction, LearningTransactionError, type SessionRow } from '../../../learning/store/LearningStore.js';
 import { SqlLearningStore } from '../../../learning/store/SqlLearningStore.js';
 import type { WikiPage } from '../../../substrate/memory/wiki/types.js';
 import { forgetUserMemory, reapplyTombstones } from '../../io/forgetUserMemory.js';
@@ -770,6 +773,121 @@ describe.skipIf(!RUNS)('per-user wiki memory on PostgreSQL', () => {
     const rows = (await learning.sessionRowsOf('learning-1', 'alice')).map((row) => row.sessionId);
     expect(rows).toHaveLength(2);
     expect(rows).toEqual(expect.arrayContaining(['session-WREN-1', 'session-WREN-2']));
+  });
+
+  it(gateTitle('B6', "a host's learning-store transaction holds the barrier alone: a deletion started while it runs waits, then erases what it wrote, and neither is a deadlock victim", 'postgres'), async () => {
+    const schema = newSchema();
+    const adapter = await postgres(schema, 3);
+    const memory = await storeOn(adapter, await sqliteCopy());
+    const ledger = memory.forgotten!;
+    const learning = new SqlLearningStore({ adapter });
+    // The store's first holder makes the barrier; the learning store's first read makes its tables.
+    await within(ledger.exclusively(async () => undefined), 'the first holder');
+    expect(await learning.sessionRowsOf('learning-1', 'alice')).toEqual([]);
+    let go: () => void = () => undefined;
+    const released = new Promise<void>((resolve) => {
+      go = resolve;
+    });
+    let entered: () => void = () => undefined;
+    const inside = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    // The host's own transaction writes a learning row of alice's and deletes another person's rows, pauses, then
+    // writes a tombstone row: what it writes is the host's, so it runs alone.
+    const host = learning.transaction(async (tx) => {
+      await tx.putSessionRow(sessionRow('session-HERON-4'));
+      await tx.deleteUserRows('learning-1', 'carol');
+      entered();
+      await released;
+      await tx.insertForgotten('host-tombstone-HERON-4', '2026-01-01T00:00:00.000Z');
+      return 'committed';
+    });
+    let deleting: Promise<Awaited<ReturnType<typeof forgetUserMemory>>> | undefined;
+    let deleted = false;
+    try {
+      await within(inside, 'the host transaction to write');
+      // alice's deletion starts while the host's transaction runs: its tombstone waits in PostgreSQL for the barrier.
+      deleting = forgetUserMemory({
+        memory,
+        wiki: NO_PAGES,
+        subject: ALICE,
+        agentId: AGENT,
+        extraStores: async () => {
+          const rows = await learning.deleteUserRows('learning-1', 'alice');
+          return [{ store: 'learning store', reached: true, deleted: Object.values(rows).reduce((sum, n) => sum + n, 0) }];
+        },
+      });
+      void deleting.then(
+        () => {
+          deleted = true;
+        },
+        () => undefined,
+      );
+      await within(untilWaiters(schema, 1), 'the deletion to wait for the barrier');
+      expect(deleted).toBe(false);
+      go();
+      expect(await within(host, 'the host transaction')).toBe('committed');
+      const report = await within(deleting, 'the deletion');
+      expect(report.tombstone.written).toBe(true);
+      expect(report.stores).toContainEqual({ store: 'learning store', reached: true, deleted: 1 });
+    } finally {
+      // A failed step still ends the host's transaction and the deletion's, before the adapters close.
+      go();
+      await Promise.allSettled([host, deleting]);
+    }
+    // The learning row the host wrote for alice does not survive her deletion; the host's tombstone row stays.
+    expect(await learning.sessionRowsOf('learning-1', 'alice')).toEqual([]);
+    expect(await learning.isForgotten('host-tombstone-HERON-4')).toBe(true);
+  });
+
+  it(gateTitle('B6', "a host's learning-store transaction called inside a guarded write is refused before its function runs, and on one connection it runs outside one and inside a deletion", 'postgres'), async () => {
+    const schema = newSchema();
+    const adapter = await postgres(schema, 1);
+    const memory = await storeOn(adapter, await sqliteCopy());
+    const ledger = memory.forgotten!;
+    const learning = new SqlLearningStore({ adapter });
+    await within(ledger.exclusively(async () => undefined), 'the first holder');
+    expect(await learning.sessionRowsOf('learning-1', 'alice')).toEqual([]);
+    const ran = vi.fn();
+    let refused: unknown;
+    const written = await within(
+      guardedWrite(
+        ledger,
+        BOB,
+        async () => {
+          // A transaction that holds the barrier alone, asked for by work that holds it shared, would wait on itself.
+          refused = await learning
+            .transaction(async (tx) => {
+              ran();
+              await tx.putSessionRow(sessionRow('session-KITE-1'));
+            })
+            .then(
+              () => undefined,
+              (error: unknown) => error,
+            );
+          return memory.remember('KITE-1', { type: 'episodic', scope: 'conversation', scopeId: conversationScopeKey(AGENT, BOB), metadata: { subject: BOB } });
+        },
+        async (trace) => {
+          await memory.deleteTraces([trace.id]);
+        },
+      ),
+      'the guarded write',
+    );
+    expect(written.status).toBe('written');
+    expect(refused).toBeInstanceOf(LearningTransactionError);
+    expect(refused).toMatchObject({ name: 'LearningTransactionError', code: 'TRANSACTION_IN_SHARED_WORK' });
+    expect(ran).not.toHaveBeenCalled();
+    // Outside shared work the same call runs, holding the barrier alone on the pool's one connection.
+    await within(
+      learning.transaction(async (tx) => tx.putSessionRow(sessionRow('session-KITE-2'))),
+      'the host transaction outside shared work',
+    );
+    // Inside a deletion's holder it runs on that holder's transaction.
+    await within(
+      ledger.exclusively(() => learning.transaction(async (tx) => tx.putSessionRow(sessionRow('session-KITE-3')))),
+      'the host transaction inside an exclusive holder',
+    );
+    expect((await learning.sessionRowsOf('learning-1', 'alice')).map((row) => row.sessionId).sort()).toEqual(['session-KITE-2', 'session-KITE-3']);
   });
 
   it(gateTitle('B6', 'a holder that fails leaves nothing of a statement that was queued behind the one that failed', 'postgres'), async () => {
