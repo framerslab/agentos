@@ -610,6 +610,11 @@ interface ClientLines {
    * it again, and one whose line was dropped meanwhile is dropped too.
    */
   clears: number;
+  /**
+   * How many times the host dropped the user's turn (`_dropHeard`: a capture's release, `clearUserTurn()`), read as each
+   * message is admitted: a message admitted before a drop and taken after it is the dropped turn's, and is dropped too.
+   */
+  drops: number;
 }
 
 /** What a session without a call profile keeps of the reply being spoken. */
@@ -2132,8 +2137,8 @@ export class VoicePipelineOrchestrator extends EventEmitter {
    * @param parts - The session's parts, for a turn of typed text.
    */
   private _wireClientTranscripts(transport: IStreamTransport, endpoint: IEndpointDetector, speech: SpeechEdges, parts: ReplyParts): void {
-    const lines: ClientLines = { open: new Map(), dropped: new Map(), finals: [], clears: 0 };
-    this.dropClientTurn = () => { this._dropClientLines(lines); lines.finals = []; };
+    const lines: ClientLines = { open: new Map(), dropped: new Map(), finals: [], clears: 0, drops: 0 };
+    this.dropClientTurn = () => { lines.drops++; this._dropClientLines(lines); lines.finals = []; };
     this.endClientLines = () => {
       for (const timer of lines.open.values()) clearTimeout(timer);
       lines.open.clear();
@@ -2153,7 +2158,9 @@ export class VoicePipelineOrchestrator extends EventEmitter {
       handled = handled.then(work).catch((err: unknown) => this.reportFailure(err instanceof PartFailure ? err.source : 'session'));
     };
     const handle = (message: ClientTranscriptMessage): void => {
-      chain(() => this._onClientTranscript(message, lines, handle, endpoint, speech));
+      // The drop count is read as the message is admitted, before it waits behind the messages ahead of it.
+      const admitted = lines.drops;
+      chain(() => this._onClientTranscript(message, lines, handle, endpoint, speech, admitted));
     };
     transport.on('message', (message: ClientTextMessage) => {
       if (this.current === 'closed' || this.protectedPrompt === this._currentReply) return;
@@ -2218,15 +2225,23 @@ export class VoicePipelineOrchestrator extends EventEmitter {
    * @param handle - Hands a message to the chain, as one from the transport.
    * @param endpoint - The session's endpoint detector.
    * @param speech - What speech starting and ending does.
+   * @param admitted - The host's drop count as the message was admitted (`ClientLines.drops`).
    */
   private async _onClientTranscript(
     message: ClientTranscriptMessage,
     lines: ClientLines,
     handle: (message: ClientTranscriptMessage) => void,
     endpoint: IEndpointDetector,
-    speech: SpeechEdges
+    speech: SpeechEdges,
+    admitted = lines.drops
   ): Promise<void> {
     if (this.current === 'closed') return;
+    // Admitted before the host dropped the turn (a capture's release, `clearUserTurn()`) and taken after it: the
+    // message is the dropped turn's speech, and so is what the client still sends of its line.
+    if (admitted !== lines.drops) {
+      if (!message.isFinal && !lines.open.has(message.itemId)) this._rememberDropped(lines, message.itemId);
+      return;
+    }
     const { itemId } = message;
     // A line typed text dropped: what the client still sends of it is the dropped speech's, and is dropped too, until
     // its final, or until it has had no message for CLIENT_LINE_TIMEOUT_MS.
@@ -2906,7 +2921,11 @@ export class VoicePipelineOrchestrator extends EventEmitter {
     // would drop every final it gives.
     this.speechEdges = false;
     this.waitForSpeechStart = false;
+    const speaking = this.recognitionSpeaking;
     this.recognitionSpeaking = false;
+    // Speech the old provider started and never ended is over for the user's state, as its end would have made it
+    // (a gather's first-input timer runs again); a backup that hears the speech reports its own start.
+    if (speaking && this.current !== 'closed' && this.events.user === 'speaking') this.events.userTo('listening');
     if (this.current !== 'closed') this._sessionError(new Error('Streaming recognition changed provider'), true, 'stt');
   }
 

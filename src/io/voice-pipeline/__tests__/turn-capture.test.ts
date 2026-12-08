@@ -247,6 +247,29 @@ describe('turn capture without a call profile', () => {
     await f.orchestrator.stopSession();
   });
 
+  it("ends the user's speech a provider started and never ended when recognition changes provider, so a gather's timer runs again", async () => {
+    vi.useFakeTimers();
+    const f = await componentSession();
+    const users: string[] = [];
+    f.session.on('user_state_changed', ({ oldState, newState }: VoiceSessionEventMap['user_state_changed']) => users.push(`${oldState}>${newState}`));
+    f.stt.emit('speech_start');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.session.userState).toBe('speaking');
+    // The provider fails before its speech_end: the backup replays, and reports its own start if it hears speech.
+    f.orchestrator.reportRecognitionFailover();
+    expect(users).toEqual(['listening>speaking', 'speaking>listening']);
+    expect(f.session.userState).toBe('listening');
+    f.stt.emit('speech_start');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(users).toEqual(['listening>speaking', 'speaking>listening', 'listening>speaking']);
+    // A failover with no speech under way leaves the user's state as it is.
+    f.stt.emit('speech_end');
+    await vi.advanceTimersByTimeAsync(0);
+    f.orchestrator.reportRecognitionFailover();
+    expect(users).toHaveLength(4);
+    await f.orchestrator.stopSession();
+  });
+
   it('gives typed text admitted during a capture to no one when the capture releases before the text is taken', async () => {
     vi.useFakeTimers();
     const f = await componentSession();

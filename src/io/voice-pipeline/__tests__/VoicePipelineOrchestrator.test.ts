@@ -1543,6 +1543,32 @@ describe('VoicePipelineOrchestrator', () => {
     expect(vi.mocked(agentSession.sendText).mock.calls.map(([text]) => text)).toEqual(['Cancel my order.']);
   });
 
+  it("drops a client line queued behind a held speech start when a capture's release comes first: it reaches no detector and no agent", async () => {
+    const session = await startSession();
+    const log = logDetector();
+    transport.emit('message', { type: 'text_input', text: 'Cancel my order.' });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(orchestrator.state).toBe('speaking');
+    let decide!: (action: BargeinAction) => void;
+    vi.mocked(bargein.handleBargein).mockImplementationOnce(() => new Promise<BargeinAction>((resolve) => { decide = resolve; }));
+    // Line 70's speech start waits for the barge-in answer; line 71's final, spoken during the capture, queues behind it.
+    transport.emit('message', clientTranscript('70', 'Wait', false));
+    for (let tick = 0; tick < 25; tick += 1) await Promise.resolve();
+    expect(bargein.handleBargein).toHaveBeenCalledOnce();
+    const capture = session.captureTurns!(vi.fn());
+    transport.emit('message', clientTranscript('71', 'Book a table.', true));
+    // The capture releases before the answer: both lines were the capture's speech.
+    capture.release();
+    decide({ type: 'cancel' });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(log.filter((entry) => entry.startsWith('interim') || entry.startsWith('final'))).toEqual([]);
+    expect(vi.mocked(agentSession.sendText).mock.calls.map(([text]) => text)).toEqual(['Cancel my order.']);
+    // A line the client opens after the release is new speech.
+    transport.emit('message', clientTranscript('72', 'Hello', false));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(log).toContain('interim Hello');
+  });
+
   it("closes no line typed text dropped while the text's reply speaks: its timer ends no speech five seconds later, and the user listens from the text on", async () => {
     const session = await startSession();
     const log = logDetector();
