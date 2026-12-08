@@ -2417,6 +2417,21 @@ export class Memory {
   }
 
   /**
+   * The conversation key each agent's memory from before per-user scope is attributed to in this Brain, by agent: the
+   * rows `setLegacyOwner` wrote.
+   *
+   * @internal
+   */
+  async legacyOwnerKeys(): Promise<Array<{ agentId: string; ownerKey: string }>> {
+    await this._initPromise;
+    const rows = await this._brain.all<{ agent_id: string; owner_key: string }>(
+      `SELECT agent_id, owner_key FROM ${this._brain.tables.memory_legacy_owner} WHERE brain_id = ?`,
+      [this._brain.brainId],
+    );
+    return rows.map((row) => ({ agentId: row.agent_id, ownerKey: row.owner_key }));
+  }
+
+  /**
    * Every conversation key this Brain's traces (live or soft-deleted) and pages are filed under, each once: the keys a
    * registry row may not name, as in a Brain another writer filed rows in that no open of this library registered.
    *

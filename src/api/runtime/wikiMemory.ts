@@ -2707,15 +2707,30 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
         });
         if (others.stores.length > 0) {
           report.stores.push(...others.stores);
+          report.pages.deleted += others.pages.deleted;
+          report.pages.failed.push(...others.pages.failed);
           report.completedAt = new Date().toISOString();
         }
         if (others.incomplete) {
+          const wasComplete = report.complete;
           report.complete = false;
           report.parts = report.parts.map((part): ForgetMemoryReport['parts'][number] =>
             part.part === 'store' && part.reached
               ? { part: 'store', reached: false, reason: "a Brain on the store's adapter was not reached" }
               : part,
           );
+          // The agent's own deletion logged its line as complete: the call is not, and its one warn line says so.
+          if (wasComplete) {
+            const state = (name: DeletionPart['part']) => (report.parts.find((part) => part.part === name)?.reached ? 'reached' : 'missed');
+            memoryLog.warn('memory.forget_incomplete', {
+              tombstone: state('tombstone'),
+              mind: state('mind'),
+              store: state('store'),
+              sessions: state('sessions'),
+              pendingAtDeadline: report.pendingAtDeadline,
+              pagesFailed: report.pages.failed.length,
+            });
+          }
         }
         // Read once for the person and the linked sessions, the list being the agent's: after the waits above.
         await withRecipients([report]);

@@ -907,6 +907,16 @@ export class Brain {
   }
 
   /**
+   * The SQLite file `brain` was opened on by its path, as its coordination identity read it; undefined for a Brain opened
+   * on an adapter the caller built. sql.js names no file in `PRAGMA database_list`, so a deletion reads it here.
+   *
+   * @internal
+   */
+  static filePathOf(brain: Brain): string | undefined {
+    return brain.#fileIdentity?.dbPath;
+  }
+
+  /**
    * A Brain over `adapter` for `brainId` in an existing table family, for a deletion's erase of one subject in a Brain
    * the caller did not open. It runs no DDL, no migration, no seeding and no repair, holds no lease, and its adapter is
    * the caller's: nothing closes it through the view. Its statements go through `adapter`, so on a PostgreSQL store
