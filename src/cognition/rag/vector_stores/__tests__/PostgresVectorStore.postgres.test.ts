@@ -33,6 +33,8 @@ describe.skipIf(!URL)('PostgresVectorStore on Postgres', () => {
   let pool: pg.Pool;
   let store: PostgresVectorStore;
   let iterative: PostgresVectorStore;
+  /** The store with pgvector's iterative scan turned off; built in the test that pgvector 0.8 or later gates. */
+  let scanOff: () => PostgresVectorStore;
 
   beforeAll(async () => {
     // The planner is told not to read the table in order, so a filtered search goes through the HNSW index, as it does on a large table.
@@ -42,9 +44,10 @@ describe.skipIf(!URL)('PostgresVectorStore on Postgres', () => {
       await pool.query(statement);
     }
     const config = { id: 'pg', type: 'postgres' as const, pool, manageSchema: false, tablePrefix: PREFIX, textSearchConfig: 'simple', similarityMetric: 'cosine' as const };
-    // pgvector 1.0 runs HNSW iterative scans by default, so the plain store turns them off to show what a filtered
-    // search returns without one.
-    store = new PostgresVectorStore({ ...config, iterativeScan: 'off' });
+    store = new PostgresVectorStore(config);
+    // pgvector 1.0 runs HNSW iterative scans by default, so the test of a filtered top-K turns them off to show what a
+    // filtered search returns without one. hnsw.iterative_scan exists from pgvector 0.8.0, so only that gated test uses it.
+    scanOff = () => new PostgresVectorStore({ ...config, iterativeScan: 'off' });
     iterative = new PostgresVectorStore({ ...config, iterativeScan: 'strict_order', maxScanTuples: 20000 });
     // Tenant a's documents are every fiftieth along the arc: 40 of 2,000, one among the 40 nearest to arc(0).
     const documents: VectorDocument[] = [];
@@ -97,7 +100,8 @@ describe.skipIf(!URL)('PostgresVectorStore on Postgres', () => {
     const [major, minor] = version.rows[0].extversion.split('.').map(Number);
     if (major === 0 && minor < 8) return; // iterative scans arrived in pgvector 0.8.0
     const filter = { tenantId: 'a' };
-    const plain = await store.query('chunks', arc(0), { topK: 10, filter });
+    const plainStore = scanOff();
+    const plain = await plainStore.query('chunks', arc(0), { topK: 10, filter });
     const filled = await iterative.query('chunks', arc(0), { topK: 10, filter });
     expect(filled.documents).toHaveLength(10);
     expect(plain.documents.length).toBeLessThan(10);
@@ -108,7 +112,7 @@ describe.skipIf(!URL)('PostgresVectorStore on Postgres', () => {
     const denseLeg = await iterative.hybridSearch('chunks', arc(0), 'zebra', { topK: 10, filter });
     expect(denseLeg.documents).toHaveLength(10);
     expect(denseLeg.documents.every((doc) => doc.metadata?.tenantId === 'a')).toBe(true);
-    const plainDenseLeg = await store.hybridSearch('chunks', arc(0), 'zebra', { topK: 10, filter });
+    const plainDenseLeg = await plainStore.hybridSearch('chunks', arc(0), 'zebra', { topK: 10, filter });
     expect(plainDenseLeg.documents.length).toBeLessThan(10);
   });
 
