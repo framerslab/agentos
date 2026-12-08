@@ -57,10 +57,27 @@ export {
   twilioConversationTwiml,
   twilioNotifyTwiml,
   twilioRejectTwiml,
+  twilioGatherTwiml,
+  twilioDialTwiml,
+  twilioRecordTwiml,
+  twilioPlayTwiml,
   telnyxStreamXml,
   plivoStreamXml,
   plivoNotifyXml,
   plivoRejectXml,
+  plivoGetInputXml,
+  plivoDialXml,
+  plivoRecordXml,
+} from './twiml.js';
+export type {
+  TwilioConversationOptions,
+  CarrierGatherInput,
+  TwilioGatherOptions,
+  CarrierDialOptions,
+  TwilioRecordOptions,
+  TwilioPlayOptions,
+  PlivoGetInputOptions,
+  PlivoRecordOptions,
 } from './twiml.js';
 
 // ── WAVE files, for phone capability packs that keep or play a call's audio ──
