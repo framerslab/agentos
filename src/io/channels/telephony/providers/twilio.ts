@@ -11,6 +11,9 @@
  * | Hangup call    | POST   | `/2010-04-01/Accounts/{sid}/Calls/{callSid}.json` | form-encoded    |
  * | Play TTS       | POST   | `/2010-04-01/Accounts/{sid}/Calls/{callSid}.json` | form-encoded    |
  * | Transfer call  | POST   | `/2010-04-01/Accounts/{sid}/Calls/{callSid}.json` | form-encoded    |
+ * | Start recording| POST   | `/2010-04-01/Accounts/{sid}/Calls/{callSid}/Recordings.json` | form-encoded |
+ * | Stop recording | POST   | `/2010-04-01/Accounts/{sid}/Calls/{callSid}/Recordings/{sid}.json` | form-encoded |
+ * | Read recording | GET    | `/2010-04-01/Accounts/{sid}/Recordings/{sid}.json` | (none)   |
  *
  * All requests use HTTP Basic authentication: `Authorization: Basic base64(accountSid:authToken)`.
  * Request bodies are `application/x-www-form-urlencoded` (not JSON), which is
@@ -72,8 +75,9 @@ import { stableCarrierEvents, callbackOccurrence } from '../CarrierEventIdentity
 import { isGatherCallback, normalizeGatherInput } from '../gatherResult.js';
 import { escapeXml } from '../telephony-audio.js';
 import { twilioConversationTwiml, twilioDialTwiml, twilioRejectTwiml } from '../twiml.js';
-import type { CallControlCapability, ICallControl } from '../ICallControl.js';
+import type { CallControlCapability, CallRecordingArtifact, CallRecordingHandle, ICallControl } from '../ICallControl.js';
 import { callerIdNumber, ringingSeconds } from '../callControlInput.js';
+import { PolledCallRecordings, type PolledRecordingReading, type PolledRecordingRef } from '../polledRecordings.js';
 
 // ============================================================================
 // Config
@@ -115,6 +119,12 @@ function signaturesMatch(expected: string, received: string): boolean {
   const b = Buffer.from(received);
   return a.length === b.length && timingSafeEqual(a, b);
 }
+
+/** The call statuses after which Twilio has stopped the call's recordings. */
+const TWILIO_ENDED_STATUSES = ['completed', 'failed', 'busy', 'no-answer', 'canceled'];
+
+/** A recording's SID, as Twilio's Recording resource defines it. */
+const TWILIO_RECORDING_SID = /^RE[0-9a-fA-F]{32}$/;
 
 /** How many conversation calls' answer URLs a provider remembers for prompts that continue the call. */
 const MAX_REMEMBERED_ANSWER_URLS = 4096;
@@ -202,12 +212,13 @@ export class TwilioVoiceProvider implements IVoiceCallProvider, ICallControl {
   readonly name = 'twilio' as const;
 
   /**
-   * The call control this provider sends to Twilio: `transfer`, by updating the live call with `<Dial>` TwiML. Twilio
-   * answers and refuses an inbound call through the answer route's TwiML, not a command, and keys sent with
-   * `<Play digits>` would replace the call's running TwiML, its media stream included, so neither is offered here.
+   * The call control this provider sends to Twilio, in either profile: `transfer`, by updating the live call with
+   * `<Dial>` TwiML, and `record`, through the call's Recordings resource. Twilio answers and refuses an inbound call
+   * through the answer route's TwiML, not a command, and keys sent with `<Play digits>` would replace the call's
+   * running TwiML, its media stream included, so neither is offered here.
    */
   get capabilities(): ReadonlySet<CallControlCapability> {
-    return new Set<CallControlCapability>(['transfer']);
+    return new Set<CallControlCapability>(['transfer', 'record']);
   }
 
   /** Declares whether callback ids satisfy the durable manager contract. */
@@ -227,6 +238,13 @@ export class TwilioVoiceProvider implements IVoiceCallProvider, ICallControl {
 
   /** The answer URL of each conversation call this provider dialled, where a prompt continues the call. */
   private readonly answerUrls = new Map<string, string>();
+
+  /** The recordings {@link startRecording} began, settled by reading Twilio's Recording resource. */
+  private readonly recordings = new PolledCallRecordings({
+    start: (callSid, channels) => this.sendRecordingStart(callSid, channels),
+    stop: (recording) => this.sendRecordingStop(recording),
+    read: (recording) => this.readRecording(recording),
+  }, 'Twilio');
 
   /**
    * @param config - Twilio credentials and optional overrides.
@@ -348,7 +366,12 @@ export class TwilioVoiceProvider implements IVoiceCallProvider, ICallControl {
     // Map Twilio CallStatus values to normalized event kinds.
     const gathered = Boolean(callSid) && (digits !== undefined || speech !== undefined || isGatherCallback(ctx.url));
     // A call that ended needs no continuation.
-    if (['completed', 'failed', 'busy', 'no-answer', 'canceled'].includes(callStatus)) this.answerUrls.delete(callSid);
+    if (TWILIO_ENDED_STATUSES.includes(callStatus)) {
+      this.answerUrls.delete(callSid);
+      // Twilio stopped the call's recording: its file is awaited, once the end's signature verifies, so a forged end
+      // cannot start a recording's save wait.
+      if (callSid && this.verifyWebhook(ctx).valid) this.recordings.callEnded(callSid);
+    }
     const inbound = singleTwilioField(params, 'Direction') === 'inbound' && !gathered;
     const incoming = (): NormalizedCallEvent => ({ ...base(), kind: 'call-incoming', direction: 'inbound', from: singleTwilioField(params, 'From') ?? '', to: singleTwilioField(params, 'To') ?? '' });
     switch (callStatus) {
@@ -469,6 +492,7 @@ export class TwilioVoiceProvider implements IVoiceCallProvider, ICallControl {
     });
     if (!response.ok) throw new Error(`Twilio hangup failed: ${response.status}`);
     this.answerUrls.delete(input.providerCallId);
+    this.recordings.callEnded(input.providerCallId);
   }
 
   /**
@@ -538,5 +562,84 @@ export class TwilioVoiceProvider implements IVoiceCallProvider, ICallControl {
     const url = `${this.baseUrl}/Accounts/${this.config.accountSid}/Calls/${encodeURIComponent(input.providerCallId)}.json`;
     const response = await this.fetch(url, { method: 'POST', headers: { Authorization: this.authHeader, 'Content-Type': 'application/x-www-form-urlencoded' }, body: `Twiml=${encodeURIComponent(twiml)}` });
     if (!response.ok) throw new Error(`Twilio transfer failed: ${response.status}`);
+  }
+
+  /**
+   * Records a live call with Twilio's
+   * [Recordings resource](https://www.twilio.com/docs/voice/api/recording#create-a-recording) of the call, in either
+   * profile: `RecordingChannels=mono`, or `dual` (each call leg on its own channel) for `channels: 'dual'`. A call
+   * records once at a time through this provider.
+   *
+   * No recording webhook is asked for. Once the recording is stopped, or its call has ended (a verified status callback
+   * that ends it, or {@link hangupCall}), the provider reads the
+   * [Recording](https://www.twilio.com/docs/voice/api/recording#retrieve-a-recording) with its own credentials
+   * until Twilio reports it `completed`: the handle settles with the WAV's media URL (`.../Recordings/{Sid}.wav`, which
+   * Twilio serves only with HTTP Basic authentication by the account or one of its API keys), `contentType:
+   * 'audio/wav'` and Twilio's `duration`. A recording Twilio reports `absent` or `deleted` rejects, and so does one not
+   * saved within five minutes of its stop request being sent or of its call's end.
+   *
+   * @param input - The call, and `'mono'` (the default) or `'dual'`.
+   * @returns The recording's handle, named by Twilio's recording SID: `stop()` sets the recording's `Status` to
+   *   `stopped` once and settles with `completed`.
+   * @throws {TypeError} Before any request, for another `channels` value or an empty call id.
+   * @throws When a recording is already running on the call, Twilio answers with a status outside 2xx, or its answer
+   *   names no recording SID.
+   */
+  startRecording(input: { providerCallId: string; channels?: 'mono' | 'dual' }): Promise<CallRecordingHandle> {
+    return this.recordings.start(input);
+  }
+
+  /**
+   * Stops a recording {@link startRecording} began on the call, as its handle's `stop()` does, and gives its file once
+   * Twilio has saved it. A recording that has finished gives its outcome again.
+   *
+   * @param input - The call and the recording's SID.
+   * @returns The saved recording.
+   * @throws When the call has no recording with that SID, or as the handle's `stop()` does.
+   */
+  stopRecording(input: { providerCallId: string; recordingId: string }): Promise<CallRecordingArtifact> {
+    return this.recordings.stop(input);
+  }
+
+  /** Sends the call's recording start, and gives the recording's SID from Twilio's answer. */
+  private async sendRecordingStart(callSid: string, channels: 'mono' | 'dual'): Promise<{ recordingId: string }> {
+    const url = `${this.baseUrl}/Accounts/${this.config.accountSid}/Calls/${encodeURIComponent(callSid)}/Recordings.json`;
+    const response = await this.fetch(url, {
+      method: 'POST',
+      headers: { Authorization: this.authHeader, 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: `RecordingChannels=${channels}`,
+    });
+    if (!response.ok) throw new Error(`Twilio recording start failed: ${response.status}`);
+    const data = await response.json().catch(() => undefined) as { sid?: unknown } | undefined;
+    if (typeof data?.sid !== 'string' || !TWILIO_RECORDING_SID.test(data.sid)) throw new Error('Twilio started a recording with no recording SID');
+    return { recordingId: data.sid };
+  }
+
+  /** Sets the recording's `Status` to `stopped`. */
+  private async sendRecordingStop(recording: PolledRecordingRef): Promise<void> {
+    const url = `${this.baseUrl}/Accounts/${this.config.accountSid}/Calls/${encodeURIComponent(recording.providerCallId)}/Recordings/${encodeURIComponent(recording.recordingId)}.json`;
+    const response = await this.fetch(url, {
+      method: 'POST',
+      headers: { Authorization: this.authHeader, 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: 'Status=stopped',
+    });
+    if (!response.ok) throw new Error(`Twilio recording stop failed: ${response.status}`);
+  }
+
+  /**
+   * Reads the Recording once: `completed` is saved, `absent` and `deleted` are failed, any other status (Twilio shows
+   * `processing` until the file is ready) or a refused read is pending.
+   */
+  private async readRecording(recording: PolledRecordingRef): Promise<PolledRecordingReading> {
+    const resource = `${this.baseUrl}/Accounts/${this.config.accountSid}/Recordings/${encodeURIComponent(recording.recordingId)}`;
+    const response = await this.fetch(`${resource}.json`, { method: 'GET', headers: { Authorization: this.authHeader } });
+    if (!response.ok) return { state: 'pending' };
+    const data = await response.json() as { status?: unknown; duration?: unknown };
+    if (data.status === 'completed') {
+      const seconds = typeof data.duration === 'string' || typeof data.duration === 'number' ? Number(data.duration) : NaN;
+      return { state: 'saved', durationMs: Number.isFinite(seconds) && seconds >= 0 ? Math.round(seconds * 1000) : 0, contentType: 'audio/wav', uri: `${resource}.wav` };
+    }
+    if (data.status === 'absent' || data.status === 'deleted') return { state: 'failed', reason: data.status };
+    return { state: 'pending' };
   }
 }
