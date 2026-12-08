@@ -2341,6 +2341,9 @@ export class VoicePipelineOrchestrator extends EventEmitter {
     // messages, or for a cut reply to unwind) gets nothing (`_handTurn`), and the text does not fall back to the agent.
     // A capture begun during the wait takes a text no owner held.
     for (;;) {
+      // A text whose capture has released, before it was taken or while it waited, cuts nothing and reaches no one: a
+      // prompt or a reply that started meanwhile plays on.
+      if (owner && this.turnOwner !== owner) return;
       if (this.protectedPrompt === this._currentReply) return;
       if (this.current === 'speaking') this._cancelReply(parts, { type: 'cancel' }, undefined, 'text');
       else if (this.current === 'processing') {
@@ -3500,6 +3503,9 @@ class CallPipelineRuntime extends EventEmitter implements VoicePipelineSession {
   private async takeText(text: string, owner: TurnOwner | null): Promise<void> {
     for (;;) {
       if (this.stopping || this.current === 'closed') return;
+      // A text whose capture has released, before it was taken or while it waited, interrupts nothing: a prompt or a
+      // reply that started meanwhile plays on.
+      if (owner && this.turnOwner !== owner) return;
       if (this.detached) {
         this.textInputRefused('the call is detached');
         return;

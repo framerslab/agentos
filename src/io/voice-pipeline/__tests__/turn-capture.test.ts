@@ -313,6 +313,39 @@ describe('turn capture without a call profile', () => {
     await vi.advanceTimersByTimeAsync(5_000);
     await stopped;
   });
+
+  it('lets typed text of a released capture cut nothing: a prompt that starts while the text waits plays on', async () => {
+    vi.useFakeTimers();
+    const f = await componentSession();
+    vi.mocked(f.agent.sendText).mockImplementation(() => ({
+      [Symbol.asyncIterator]: async function* () {
+        yield 'Sure.';
+        await new Promise<never>(() => {});
+      },
+    }));
+    f.said('hello');
+    await vi.advanceTimersByTimeAsync(0);
+    const held = capture(f.session, vi.fn());
+    await vi.advanceTimersByTimeAsync(0);
+    // The text is the capture's, and waits for the cut reply's request to unwind.
+    f.transport.emit('message', { type: 'text_input', text: 'yes' });
+    await vi.advanceTimersByTimeAsync(0);
+    held.release();
+    const cuts: string[] = [];
+    f.session.on('barge_in', ({ cause }: VoiceSessionEventMap['barge_in']) => cuts.push(cause));
+    const aborts = vi.mocked(f.agent.abort!).mock.calls.length;
+    // The host plays the next menu while the text still waits.
+    const prompt = f.orchestrator.say('Press 1 for sales.');
+    void prompt.catch(() => undefined);
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(cuts).toEqual([]);
+    expect(vi.mocked(f.agent.abort!).mock.calls.length).toBe(aborts);
+    expect(vi.mocked(f.tts.pushTokens).mock.calls.map(([text]) => text)).toContain('Press 1 for sales.');
+    expect(f.userItems).not.toContain('yes');
+    const stopped = f.orchestrator.stopSession();
+    await vi.advanceTimersByTimeAsync(5_000);
+    await stopped;
+  });
 });
 
 /** A call over fake parts, as `session-events.call-profile.test.ts` builds it, with the call's identity readable. */
