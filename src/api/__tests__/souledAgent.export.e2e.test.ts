@@ -168,6 +168,9 @@ describe(`one person's export, on runtime ${RUNTIME}`, () => {
     expect(doc.traces.map((trace) => trace.id).sort()).toEqual(said.map((trace) => trace.id).sort());
     expect(doc.traces.map((trace) => trace.speaker)).toEqual(['user', 'assistant', 'user', 'assistant']);
     expect(doc.pages).toHaveLength(1);
+    // Each trace is what was said, as stored; each page is inferred from the traces it lists.
+    expect(doc.traces.map((trace) => trace.origin)).toEqual(['provided', 'provided', 'provided', 'provided']);
+    expect(doc.pages.map((page) => page.origin)).toEqual(['compiled']);
 
     // What the person provided: their own two messages, and nothing the agent said.
     expect(doc.provided.messages.map((message) => message.text)).toEqual(['My canary is LARK-7.', 'I keep it in the attic.']);
