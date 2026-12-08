@@ -434,6 +434,10 @@ flowchart TD
 
 Carrier streams can supply playback to a voice call profile. Each sequenced chunk is followed by a carrier checkpoint. The call advances when the carrier echoes that checkpoint. See [Carrier protocol profile](#carrier-protocol-profile).
 
+### WAV files for phone capabilities
+
+`@framers/agentos/io/channels/telephony` exports `readWavPcm(bytes)` and `writeWavPcm(samples, sampleRate)` (also in `@framers/agentos/io/hearing/pieces`), so a phone capability that keeps or plays a call's audio, such as a voicemail or a recording, reads and writes WAV files from the telephony entry alone. Both work through `DataView`, and the telephony entry imports no audio decoder. `writeWavPcm` takes a call's PCM16 audio as it arrives (one `Int16Array`, or one per channel) and returns the file's bytes; [Speech providers](./SPEECH_PROVIDERS.md) describes both.
+
 ---
 
 ## CallManager configuration
