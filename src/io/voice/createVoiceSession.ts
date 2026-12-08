@@ -4,6 +4,7 @@ import type { ILogger } from '../../core/logging/ILogger.js';
 import type { ExtensionManager } from '../../extensions/ExtensionManager.js';
 import { EXTENSION_KIND_CALL_CAPABILITY, EXTENSION_KIND_ENDPOINT_DETECTOR } from '../../extensions/types.js';
 import { CallCapabilityUnavailableError, type CallCapabilityPayload, type CallMediaPath } from '../channels/telephony/capabilities.js';
+import { TERMINAL_CALL_STATES } from '../channels/telephony/types.js';
 import type { TransportDtmfEvent } from '../voice-pipeline/dtmf.js';
 import { AcousticEndpointDetector } from '../voice-pipeline/AcousticEndpointDetector.js';
 import { HardCutBargeinHandler } from '../voice-pipeline/HardCutBargeinHandler.js';
@@ -255,11 +256,16 @@ function sessionCapabilities(config: VoiceSessionConfig, logger: ILogger) {
   const listed = [...new Set((config.capabilities ?? []).map(capabilityPackage))];
   let session: VoiceSession | undefined;
   let loading: Promise<{ extensions?: ExtensionManager; missing: readonly string[] }> | undefined;
+  // The extension manager the session made for its packs, when the host gave none: the session shuts it down.
+  let owned: ExtensionManager | undefined;
+  let tornDown = false;
+  let stopWatching: (() => void) | undefined;
   const load = async () => {
     let extensions = config.extensionManager;
     if (!extensions && listed.length) {
       const { ExtensionManager } = await import('../../extensions/ExtensionManager.js');
       extensions = new ExtensionManager();
+      owned = extensions;
     }
     const missing: string[] = [];
     if (extensions) {
@@ -274,6 +280,19 @@ function sessionCapabilities(config: VoiceSessionConfig, logger: ILogger) {
   };
   // Read afresh after each wait: the session can close while a pack loads.
   const closed = (): boolean => !session || session.state === 'closed';
+  const callLive = (): boolean => {
+    const record = call?.manager.getCall(call.callId);
+    return record !== undefined && !TERMINAL_CALL_STATES.has(record.state);
+  };
+  // The manager the session made is shut down once the session has closed and its call has ended (a capability made
+  // from its packs is the call's until then), after a load still under way. A host's own manager is the host's.
+  const teardown = (): void => {
+    if (tornDown || config.extensionManager || !closed() || callLive()) return;
+    tornDown = true;
+    stopWatching?.();
+    const pending = loading ?? Promise.resolve(undefined);
+    void pending.catch(() => undefined).then(() => owned?.shutdown()).catch(() => undefined);
+  };
   const capability = async (name: string): Promise<unknown> => {
     if (closed()) throw new Error('The voice session is closed');
     if (!call) throw new CallCapabilityUnavailableError(name, 'unsupported-transport');
@@ -290,7 +309,10 @@ function sessionCapabilities(config: VoiceSessionConfig, logger: ILogger) {
       call.manager.registerCapability(descriptor.payload);
     }
     try {
-      return await call.manager.useCapability(call.callId, name);
+      const api = await call.manager.useCapability(call.callId, name);
+      // A session closed while the capability was created gives it to no one; the call keeps it.
+      if (closed()) throw new Error('The voice session is closed');
+      return api;
     } catch (error) {
       if (error instanceof CallCapabilityUnavailableError && error.reason === 'not-installed' && error.package === undefined) {
         // The listed package for the capability, by its name, is the one to install.
@@ -304,12 +326,19 @@ function sessionCapabilities(config: VoiceSessionConfig, logger: ILogger) {
     capability: capability as VoiceSession['capability'],
     attach(opened: VoiceSession): void {
       session = opened;
+      if (call && listed.length && !config.extensionManager) {
+        stopWatching = call.manager.on((event) => {
+          if (event.callId === call.callId && (event.type === 'call:ended' || event.type === 'call:error')) teardown();
+        });
+        opened.once('close', teardown);
+      }
       const kind = call?.media ?? (config.transport.kind === 'livekit' ? 'livekit' : config.transport.kind === 'telephony' ? 'carrier-stream' : undefined);
       if (!call || !kind || opened.state === 'closed') return;
       const transport = opened.transport;
       const path: CallMediaPath = {
         kind,
-        handle: opened,
+        // The transport, as the path's contract has it; the session speaks through say().
+        handle: transport,
         // Read as a capability reads the path: a LiveKit transport links its participant once it joins.
         get participantIdentity(): string | undefined {
           const identity = (transport as { participantIdentity?: unknown }).participantIdentity;

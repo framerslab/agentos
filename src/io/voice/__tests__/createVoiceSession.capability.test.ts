@@ -109,7 +109,8 @@ describe('createVoiceSession capabilities', () => {
         const context = pack.contexts[0]!;
         expect(context).toMatchObject({ callId: call.callId, provider: 'mock' });
         expect(context.transport).toMatchObject({ kind: 'livekit', participantIdentity: 'sip_caller' });
-        expect(context.transport.handle).toBe(session);
+        // The path's handle is the transport, as the path's contract has it.
+        expect(context.transport.handle).toBe(session.transport);
 
         // It speaks through the session, and the line joins the call's transcript as the agent's speech.
         await context.say('Please hold.');
@@ -170,7 +171,7 @@ describe('createVoiceSession capabilities', () => {
         await session.capability('call-hold');
         const context = pack.contexts[0]!;
         expect(context.transport.kind).toBe('carrier-stream');
-        expect(context.transport.handle).toBe(session);
+        expect(context.transport.handle).toBe(transport);
         const keys: TransportDtmfEvent[] = [];
         const stop = context.onDtmf((event) => keys.push(event));
         await call.pressKeys('5');
@@ -181,6 +182,59 @@ describe('createVoiceSession capabilities', () => {
     } finally {
       call.manager.dispose();
       await extensions.shutdown();
+      f.unregister();
+    }
+  });
+
+  it('refuses a capability whose creation finishes after the session closed', async () => {
+    const f = fixture();
+    const call = await createFakeCall({ carrier: 'livekit-sip' });
+    let finish!: (api: unknown) => void;
+    const create = vi.fn(() => new Promise<unknown>((resolve) => { finish = resolve; }));
+    const { extensions } = extensionsServing({ '@example/agentos-call-hold': { capability: 'call-hold', create } });
+    try {
+      const session = await createVoiceSession({
+        ...f.config, transport: { kind: 'livekit', room: call.room.room }, importer: async () => call.room.rtc,
+        call: { manager: call.manager, callId: call.callId }, capabilities: ['@example/agentos-call-hold'], extensionManager: extensions,
+      });
+      const pending = session.capability('call-hold').catch((error: unknown) => error);
+      await vi.waitFor(() => expect(create).toHaveBeenCalledOnce());
+      await session.close();
+      finish({ hold: async () => undefined });
+      expect(await pending).toMatchObject({ message: expect.stringMatching(/closed/) });
+    } finally {
+      call.manager.dispose();
+      await extensions.shutdown();
+      f.unregister();
+    }
+  });
+
+  it('shuts down the extension manager it made for its packs once the session has closed and the call has ended', async () => {
+    const f = fixture();
+    const call = await createFakeCall({ carrier: 'livekit-sip' });
+    const pack = holdPack();
+    const load = vi.spyOn(ExtensionManager.prototype, 'loadPackFromPackage').mockImplementation(async function (this: ExtensionManager, name: string) {
+      await this.loadPackFromFactory({ name, descriptors: [{ id: 'call-hold', kind: EXTENSION_KIND_CALL_CAPABILITY, payload: pack.payload }] });
+      return { loaded: true as const, key: name, pack: { name } };
+    });
+    const shutdown = vi.spyOn(ExtensionManager.prototype, 'shutdown');
+    try {
+      // No extension manager given: the session makes its own for the packs it lists.
+      const session = await createVoiceSession({
+        ...f.config, transport: { kind: 'livekit', room: call.room.room }, importer: async () => call.room.rtc,
+        call: { manager: call.manager, callId: call.callId }, capabilities: ['@example/agentos-call-hold'],
+      });
+      await session.capability('call-hold');
+      expect(load).toHaveBeenCalledOnce();
+      await session.close();
+      // The call goes on: the capability made from the pack is the call's until it ends.
+      expect(shutdown).not.toHaveBeenCalled();
+      await call.hangup();
+      await vi.waitFor(() => expect(shutdown).toHaveBeenCalledOnce());
+    } finally {
+      load.mockRestore();
+      shutdown.mockRestore();
+      call.manager.dispose();
       f.unregister();
     }
   });
