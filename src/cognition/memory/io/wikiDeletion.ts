@@ -231,8 +231,12 @@ export async function stillNames(
   agentId: string,
 ): Promise<boolean> {
   if (subjects.length === 0) return false;
-  const named = (subject: { kind: string; id: string } | undefined): boolean =>
-    subject !== undefined && subjects.some((one) => one.kind === subject.kind && one.id === subject.id);
+  // The operator's key names no subject: it has no id.
+  const named = (subject: { kind: string; id?: string } | undefined): boolean => {
+    const kind = subject?.kind;
+    const id = subject?.id;
+    return id !== undefined && subjects.some((one) => one.kind === kind && one.id === id);
+  };
   for (const key of await memory.listConversationKeys()) if (named(parseConversationScopeKey(key)?.subject)) return true;
   for (const subject of (await subjectsOfLearnerScopes(memory, namespaces, agentId)).subjects) if (named(subject)) return true;
   return false;
