@@ -1488,7 +1488,7 @@ describe.each(RUNTIMES)('with %s', (_name, runtime) => {
       expect(originals()).toEqual([]);
     });
 
-    it("counts a log checkpoint a reader held in another Brain's re-application as not done, and the agent's next re-application makes it", async () => {
+    it("removes another Brain's index files and counts a log checkpoint a reader held in its re-application as not done, and the agent's next re-application makes it", async () => {
       const { a } = await open();
       await a.close();
       // Another agent's Brain on the store's file, holding a trace the ledger is about to record as deleted.
@@ -1509,6 +1509,12 @@ describe.each(RUNTIMES)('with %s', (_name, runtime) => {
       const inFile = () =>
         [storeFile(), `${storeFile()}-wal`].some((file) => fs.existsSync(file) && fs.readFileSync(file).includes('Sentinel-W1'));
       expect(inFile()).toBe(true);
+      // The other Brain's vector index files beside the store's file, as its own open leaves them: they hold the trace's
+      // vector and id, so they go with the trace.
+      const { hnswIndexPath } = await import('../../cognition/memory/retrieval/store/HnswSidecar');
+      const indexFile = hnswIndexPath({ sqlitePath: storeFile(), brainId: 'other-agent-brain', tablePrefix: '' });
+      fs.writeFileSync(indexFile, 'a stale index');
+      fs.writeFileSync(`${indexFile}.map.json`, '{}');
       // A reader of another connection holds the log from before the delete.
       const reader = new Database(storeFile(), { fileMustExist: true });
       try {
@@ -1517,6 +1523,8 @@ describe.each(RUNTIMES)('with %s', (_name, runtime) => {
         events.length = 0;
         await second.applyTombstones!();
         expect(rows(storeFile(), 'SELECT id FROM memory_traces WHERE id = ?', [wasps])).toEqual([]);
+        expect(fs.existsSync(indexFile)).toBe(false);
+        expect(fs.existsSync(`${indexFile}.map.json`)).toBe(false);
         // The row is gone and its pages are still in the file: the Brain's step is counted as not done.
         expect(lines('memory.deletion_step_skipped')).toContainEqual(expect.objectContaining({ step: 'store', code: 'BRAIN_UNREACHED' }));
         expect(inFile()).toBe(true);

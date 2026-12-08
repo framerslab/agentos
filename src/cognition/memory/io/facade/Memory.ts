@@ -607,7 +607,17 @@ export class Memory {
    * `fileSnapshotErased` count the deletes up to the last clearing of the snapshot the other cache mode left: the SQL
    * snapshot in file mode, this Brain's index files in SQL mode.
    */
-  private readonly _erasureOwed = { vectorIndex: false, deletes: 0, checkpointed: 0, fullTextRebuilt: 0, snapshotErased: 0, fileSnapshotErased: 0 };
+  private readonly _erasureOwed = {
+    vectorIndex: false,
+    deletes: 0,
+    checkpointed: 0,
+    fullTextRebuilt: 0,
+    snapshotErased: 0,
+    fileSnapshotErased: 0,
+    /** Checkpoints handed to this facade ({@link oweLogCheckpoint}), and how many of them a checkpoint that emptied the log covered. */
+    handedLogs: 0,
+    handedLogsCheckpointed: 0,
+  };
 
   /**
    * Whether a repair of an index whose snapshot could not be read is still owed: set when the repair starts and cleared
@@ -2224,16 +2234,22 @@ export class Memory {
    */
   async checkpointLog(): Promise<{ log: 'emptied' | 'busy' | 'none' }> {
     await this._initPromise;
-    // The deletes made before the checkpoint starts are the ones it can empty from the log.
+    // The deletes made, and the checkpoints handed over, before the checkpoint starts are the ones it can empty from
+    // the log: one handed over while it runs stays owed.
     const before = this._erasureOwed.deletes;
+    const handedBefore = this._erasureOwed.handedLogs;
     const checkpoint = this._brain.features.dialect.pragma('wal_checkpoint', 'TRUNCATE');
     if (!checkpoint) {
       this._erasureOwed.checkpointed = Math.max(this._erasureOwed.checkpointed, before);
+      this._erasureOwed.handedLogsCheckpointed = Math.max(this._erasureOwed.handedLogsCheckpointed, handedBefore);
       return { log: 'none' };
     }
     const row = await this._brain.get<{ busy?: number | string | null }>(checkpoint);
     const log = Number(row?.busy ?? 0) === 0 ? 'emptied' : 'busy';
-    if (log === 'emptied') this._erasureOwed.checkpointed = Math.max(this._erasureOwed.checkpointed, before);
+    if (log === 'emptied') {
+      this._erasureOwed.checkpointed = Math.max(this._erasureOwed.checkpointed, before);
+      this._erasureOwed.handedLogsCheckpointed = Math.max(this._erasureOwed.handedLogsCheckpointed, handedBefore);
+    }
     return { log };
   }
 
@@ -2243,7 +2259,7 @@ export class Memory {
    * @internal
    */
   get logCheckpointOwed(): boolean {
-    return this._erasureOwed.deletes > this._erasureOwed.checkpointed;
+    return this._erasureOwed.deletes > this._erasureOwed.checkpointed || this._erasureOwed.handedLogs > this._erasureOwed.handedLogsCheckpointed;
   }
 
   /**
@@ -2254,7 +2270,7 @@ export class Memory {
    * @internal
    */
   oweLogCheckpoint(): void {
-    this._erasureOwed.checkpointed = Math.min(this._erasureOwed.checkpointed, this._erasureOwed.deletes - 1);
+    this._erasureOwed.handedLogs += 1;
   }
 
   /**
@@ -2312,7 +2328,7 @@ export class Memory {
     }
     let log: 'emptied' | 'busy' | 'none' | 'not owed' = 'not owed';
     // A late rebuild of the full-text index leaves the pages of the old index in the store's file until a checkpoint.
-    if (this._erasureOwed.deletes > this._erasureOwed.checkpointed || fullText === 'rebuilt') {
+    if (this.logCheckpointOwed || fullText === 'rebuilt') {
       try {
         log = (await this.checkpointLog()).log;
       } catch (error) {

@@ -349,7 +349,9 @@ export async function exportSubjectMemory(options: {
         const said = metadata[SPEAKER_KEY];
         const speaker = said === 'user' || said === 'assistant' ? said : undefined;
         const createdAt = isoOf(trace.createdAt);
-        const origin = trace.tags.includes('metaprompt') ? 'inferred' : 'provided';
+        // A metaprompt's note is the agent's reading of the conversation; words the trace says the person spoke are
+        // theirs, whatever the trace is tagged.
+        const origin = trace.tags.includes('metaprompt') && speaker !== 'user' ? 'inferred' : 'provided';
         section.traces.push({ id: trace.id, createdAt, ...(speaker ? { speaker } : {}), text: trace.content, tags: [...trace.tags], origin });
         // What the subject provided is what they said themselves: a message a host filed under their key for another
         // user (`turnUserId`) is held about the conversation, and is that user's own.
