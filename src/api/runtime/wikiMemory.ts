@@ -2812,20 +2812,20 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
         if (storeHoldsNoMore(report) && subject) subjects.delete(conversationScopeKey(agentId, subject));
       });
       // Every other Brain on the store's adapter: each forgotten subject its rows still name is erased there again.
-      const { reapplyInOtherBrains, leavesSubjectRows } = await import('../../cognition/memory/io/wikiDeletion.js');
+      const { reapplyInOtherBrains, leavesSubjectRows, stillNames } = await import('../../cognition/memory/io/wikiDeletion.js');
       const others = await reapplyInOtherBrains({ memory, ledger: forgotten, agentId });
       reports.push(...others);
       let leftRows = (others.unsettled ?? 0) > 0 || reports.some((report) => leavesSubjectRows(report));
       // A delete the database answered without deleting (a trigger that skips it) leaves a report that says reached:
       // each subject deleted again is read back under its own key (a row filed with its key in its metadata alone is
-      // filed under it first), with every key the Brain's rows and pages name, a page's chunks and soft-deleted rows
-      // included; one still there is left.
+      // filed under it first), then by every conversation key the Brain's rows and pages name under any agent's id (a
+      // page's chunks and soft-deleted rows included) and every learner and session scope id read back to it.
       if (!leftRows && reapplied.length > 0) {
-        const keys = new Set(reapplied.map((subject) => conversationScopeKey(agentId, subject)));
-        for (const key of keys) {
+        for (const subject of reapplied) {
+          const key = conversationScopeKey(agentId, subject);
           if ((await memory.tracesStoredBefore('conversation', key, Number.MAX_SAFE_INTEGER)).length > 0) leftRows = true;
         }
-        if (!leftRows && (await memory.listConversationKeys()).some((key) => keys.has(key))) leftRows = true;
+        if (!leftRows && (await stillNames(memory, reapplied, forgotten.namespaces, agentId))) leftRows = true;
       }
       // Read once for every subject deleted again, after all of them: most re-applications delete nobody.
       await withRecipients(reports);

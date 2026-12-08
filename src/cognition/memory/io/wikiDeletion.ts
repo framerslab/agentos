@@ -217,6 +217,28 @@ async function removeIndexFiles(own: Memory, brain: AdapterBrain): Promise<void>
 }
 
 /**
+ * Whether `memory`'s Brain still names one of `subjects` once their erase is done: by a conversation key its rows or
+ * pages are filed under, under any agent's id (a page's chunks and soft-deleted rows included), or by a learner or
+ * session scope id read back to it. A delete the database answered without deleting (a trigger that skips the row)
+ * leaves the erase's report saying reached; this reads the rows themselves.
+ *
+ * @internal
+ */
+export async function stillNames(
+  memory: Memory,
+  subjects: readonly SuppressionSubject[],
+  namespaces: readonly string[],
+  agentId: string,
+): Promise<boolean> {
+  if (subjects.length === 0) return false;
+  const named = (subject: { kind: string; id: string } | undefined): boolean =>
+    subject !== undefined && subjects.some((one) => one.kind === subject.kind && one.id === subject.id);
+  for (const key of await memory.listConversationKeys()) if (named(parseConversationScopeKey(key)?.subject)) return true;
+  for (const subject of (await subjectsOfLearnerScopes(memory, namespaces, agentId)).subjects) if (named(subject)) return true;
+  return false;
+}
+
+/**
  * The Brains whose vector index files a removal failed to take after a re-application deleted traces there, by file,
  * table family and id: the next re-application in this process tries again though no deleted trace is left to find
  * them by. A Brain's own next open builds its index again from its rows.
@@ -447,14 +469,10 @@ export async function reapplyInOtherBrains(input: {
       }
     }
     // A delete the database answered without deleting leaves a report that says reached: each subject erased here is
-    // read back by the conversation keys the Brain's rows and pages still name, under any agent's id.
+    // read back by what the Brain's rows still name of it ({@link stillNames}).
     if (forgotten.length > 0) {
       try {
-        const stillNamed = (await participant.view.listConversationKeys()).some((key) => {
-          const named = parseConversationScopeKey(key)?.subject;
-          return named !== undefined && forgotten.some((subject) => subject.kind === named.kind && subject.id === named.id);
-        });
-        if (stillNamed) {
+        if (await stillNames(participant.view, forgotten, ledger.namespaces, agentId)) {
           skipped += 1;
           unsettled += 1;
         }
