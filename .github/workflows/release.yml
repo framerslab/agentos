@@ -90,8 +90,8 @@ jobs:
       id-token: write
     steps:
       # The commit the suite tested: a scheduled or dispatched run's commit is master's when the run
-      # started. When master has moved on since, semantic-release finds the local branch behind the
-      # remote and publishes nothing; the next day's run releases the newer commit.
+      # started. Master usually moves on while the suite runs, so the release is published from the
+      # `release` ref (the step before semantic-release points it at this commit), not from master.
       - name: Checkout
         uses: actions/checkout@v5
         with:
@@ -148,6 +148,24 @@ jobs:
         if: inputs.dry_run
         run: echo "dry_run is set; the release stops before semantic-release, so nothing is tagged, published or released"
 
+      # semantic-release publishes only when the local branch equals its remote head, and master moves
+      # while the suite runs (no release was published from 7 to 8 Dec 2026 for that reason). CI points
+      # `release` at the commit the suite tested and semantic-release releases that branch. Nothing else
+      # writes `release`; this workflow's concurrency group runs one release at a time. The tags sit on
+      # master's history, and a push by GITHUB_TOKEN starts no workflow. The push only moves `release`
+      # forward: a re-run of an older run, whose commit is behind a later release, is refused and
+      # publishes nothing, so `release` never falls behind a tag it already carries.
+      - name: Point the release ref at the tested commit
+        if: ${{ !inputs.dry_run }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if ! git push "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "HEAD:refs/heads/release"; then
+            echo "::error::release is ahead of this run's commit ($GITHUB_SHA); a later run released past it, so this run publishes nothing"
+            exit 1
+          fi
+          git checkout -B release
+
       - name: Semantic Release
         if: ${{ !inputs.dry_run }}
         shell: bash
@@ -158,7 +176,8 @@ jobs:
         run: |
           for attempt in 1 2; do
             output="$RUNNER_TEMP/semantic-release-$attempt.log"
-            if pnpm exec semantic-release 2>&1 | tee "$output"; then
+            # env-ci reads the branch from GITHUB_REF, so it names `release` for this process alone.
+            if GITHUB_REF=refs/heads/release RELEASE_BRANCH=release pnpm exec semantic-release 2>&1 | tee "$output"; then
               exit 0
             fi
             node .github/scripts/drop-unpublished-release-tag.mjs "$output" || exit 1
