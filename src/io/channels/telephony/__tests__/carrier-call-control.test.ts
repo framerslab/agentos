@@ -209,6 +209,16 @@ describe('carrier call control through a capability context', () => {
     }
   });
 
+  it('refuses a transfer to a SIP address whose bracketed host is no IPv6 address, before any request and without the address', async () => {
+    const http = recordingFetch();
+    const telnyx = new TelnyxVoiceProvider({ apiKey: 'key', connectionId: 'connection', protocol: 'carrier', fetchImpl: http.fetchImpl });
+    const error = await rejection(() => telnyx.transferCall({ providerCallId: 'leg-1', to: 'sip:desk@[:::]', mode: 'cold' }));
+    expect(error).toBeInstanceOf(TypeError);
+    expect(error.message).not.toContain(':::');
+    await telnyx.transferCall({ providerCallId: 'leg-1', to: 'sip:desk@[2001:db8::1]:5061', mode: 'cold' });
+    expect(http.requests.map(({ body }) => (JSON.parse(body) as { to: string }).to)).toEqual(['sip:desk@[2001:db8::1]:5061']);
+  });
+
   it('refuses keys on a Plivo call that has no leg yet, before any request', async () => {
     const http = recordingFetch();
     const plivo = new PlivoVoiceProvider({ authId: 'account', authToken: 'token', protocol: 'carrier', fetchImpl: http.fetchImpl });
