@@ -1350,11 +1350,23 @@ describe('canonical fallback chains leave each hop the call\'s cache setting', (
     });
   });
 
-  it('builds the same private-adult chain with or without the erotic intent', () => {
+  it('keeps the erotic filter on private-adult whatever intent the call sets', () => {
+    type Intent = NonNullable<Parameters<typeof buildPolicyAwareFallbackChain>[2]>['contentIntent'];
     withAllKeys(() => {
-      expect(buildPolicyAwareFallbackChain('private-adult', 'openai', { contentIntent: 'erotic' })).toEqual(
-        buildPolicyAwareFallbackChain('private-adult', 'openai'),
-      );
+      // A second intent narrows the private-adult ladder and never widens it
+      // past the models that permit `erotic`. The empty string stands for an
+      // untyped caller's blank intent.
+      for (const contentIntent of ['erotic', 'romantic', 'violent', 'horror', 'general', '']) {
+        const ladder = buildPolicyAwareFallbackChain('private-adult', undefined, {
+          contentIntent: contentIntent as Intent,
+        })
+          .filter((e) => e.group === 'uncensored')
+          .map((e) => e.model);
+        expect(ladder, `intent ${JSON.stringify(contentIntent)}`).toEqual([
+          'anthracite-org/magnum-v4-72b',
+          'nousresearch/hermes-3-llama-3.1-70b',
+        ]);
+      }
     });
   });
 

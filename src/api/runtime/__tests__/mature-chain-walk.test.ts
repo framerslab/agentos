@@ -192,6 +192,24 @@ describe('fallback walk on generateText', () => {
     expect(sent()).toEqual(['gpt-5.5', MAGNUM]);
   });
 
+  it('a non-erotic intent on private-adult keeps the erotic ladder', async () => {
+    // Private-adult filters by `erotic` and by the call's intent together, so
+    // a romantic call walks from magnum to Hermes and never to llama-3.3-70b.
+    keys('OPENROUTER_API_KEY');
+    hoisted.generateCompletion.mockRejectedValueOnce(status(503)).mockResolvedValueOnce(ok('from hermes'));
+    const result = await generateText({
+      provider: 'openai',
+      model: 'gpt-5.5',
+      prompt: 'please continue',
+      policyTier: 'private-adult',
+      routerParams: { contentIntent: 'romantic' },
+      router: new PolicyAwareRouter(createUncensoredModelCatalog()),
+    });
+    expect(result.text).toBe('from hermes');
+    expect(sent()).toEqual([MAGNUM, HERMES]);
+    expect(attempted()).not.toContain(LLAMA);
+  });
+
   type Tier = NonNullable<GenerateTextOptions['policyTier']>;
   type TierCase = [
     name: string,
