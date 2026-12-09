@@ -2698,6 +2698,7 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
       const ownModelId = modelId;
 
       // --- Model routing (optional) ---
+      let routeOmitTools = false;
       if (opts.router) {
         try {
           const toolNames = opts.tools
@@ -2740,6 +2741,9 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
             providerId =
               routeResult.modelInfo?.providerId ?? providerId;
             modelId = routeResult.modelId;
+            if (routeResult.metadata?.omitTools === true) {
+              routeOmitTools = true;
+            }
           }
         } catch (routerErr) {
           console.warn(
@@ -2825,9 +2829,9 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
       span?.setAttribute('llm.provider', resolved.providerId);
       span?.setAttribute('llm.model', resolved.modelId);
 
-      let tools = adaptTools(opts.tools);
+      let tools = routeOmitTools ? [] : adaptTools(opts.tools);
       // The names the table held when it was last adapted.
-      let adaptedNames = toolInputNames(opts.tools);
+      let adaptedNames = routeOmitTools ? [] : toolInputNames(opts.tools);
       let toolMap = new Map<string, ITool>();
       for (const t of tools) toolMap.set(t.name, t);
 
@@ -2927,7 +2931,7 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
       // unchanged keeps the tools of the first read and is not adapted again,
       // and a table given as a single-use iterable (a generator), which the
       // first read exhausted, is not read again.
-      const reusableTools = !isSingleUseToolInput(opts.tools);
+      const reusableTools = !routeOmitTools && !isSingleUseToolInput(opts.tools);
       const refreshTools = (): void => {
         if (!reusableTools) return;
         const names = toolInputNames(opts.tools);

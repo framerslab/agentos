@@ -18,7 +18,10 @@ import type {
   PolicyTier,
   CatalogEntry,
 } from './UncensoredModelCatalog';
-import { catalogEntryHasCapability } from './UncensoredModelCatalog';
+import {
+  canonicalCapability,
+  catalogEntryHasCapability,
+} from './UncensoredModelCatalog';
 
 /**
  * Manual override map: policyTier -> fixed modelId.
@@ -134,6 +137,24 @@ export class PolicyAwareRouter implements IModelRouter {
         );
       }
 
+      // When only tool_use / function_calling prevented a match (and structured
+      // json_mode was not requested), keep the turn on the tier's preferred
+      // uncensored model instead of returning null and silently leaking a
+      // private-adult / erotic turn to a censored provider. `omitTools` tells
+      // generateText to strip tool definitions for this non-tool_use model.
+      const onlyToolUseRequired = required.every((cap) => canonicalCapability(cap) === 'tool_use');
+      if (onlyToolUseRequired) {
+        const preferred = this.catalog.getPreferredTextModel(tier, params.contentIntent);
+        if (preferred) {
+          return this.buildResult(
+            preferred.modelId,
+            preferred.providerId,
+            `Catalog selection for ${tier} tier without tool_use-capable explicit model (${preferred.displayName})`,
+            { omitTools: true },
+          );
+        }
+      }
+
       // No uncensored model supports the required capabilities. Fall through
       // to the base router so a JSON-capable censored model can handle this
       // call. Structured output is more important than uncensored routing
@@ -185,6 +206,7 @@ export class PolicyAwareRouter implements IModelRouter {
     modelId: string,
     providerId: string,
     reasoning: string,
+    extraMetadata?: Record<string, unknown>,
   ): ModelRouteResult {
     return {
       provider: {
@@ -220,7 +242,7 @@ export class PolicyAwareRouter implements IModelRouter {
       },
       reasoning,
       confidence: 0.85,
-      metadata: { source: this.routerId, policyRouted: true },
+      metadata: { source: this.routerId, policyRouted: true, ...extraMetadata },
     };
   }
 }
