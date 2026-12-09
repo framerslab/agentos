@@ -802,8 +802,8 @@
   "devDependencies": {
     "@eslint/js": "^10.0.1",
     "@framers/agentos": "link:.",
-    "@framers/agentos-ext-account-sources": "^0.11.5",
-    "@framers/agentos-extensions-registry": "^0.18.22",
+    "@framers/agentos-ext-account-sources": "^0.11.6",
+    "@framers/agentos-extensions-registry": "^0.18.23",
     "@jitl/quickjs-wasmfile-release-sync": "0.32.0",
     "@opentelemetry/context-async-hooks": "^2.0.1",
     "@opentelemetry/sdk-metrics": "^2.0.1",

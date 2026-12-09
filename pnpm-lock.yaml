@@ -86,7 +86,7 @@ importers:
         version: 11.0.10
       natural:
         specifier: ^6.12.0
-        version: 6.12.0(socks@2.8.10)
+        version: 6.12.0(socks@2.8.11)
       neo4j-driver:
         specifier: '>=5.0.0'
         version: 6.2.0
@@ -131,11 +131,11 @@ importers:
         specifier: link:.
         version: 'link:'
       '@framers/agentos-ext-account-sources':
-        specifier: ^0.11.5
-        version: 0.11.5(@framers/agentos@)(better-sqlite3@13.0.3)
+        specifier: ^0.11.6
+        version: 0.11.6(@framers/agentos@)(better-sqlite3@13.0.3)
       '@framers/agentos-extensions-registry':
-        specifier: ^0.18.22
-        version: 0.18.22(@aws-sdk/client-polly@3.1045.0)(@framers/agentos-ext-account-sources@0.11.5(@framers/agentos@)(better-sqlite3@13.0.3))(@framers/agentos@)(@google-cloud/speech@6.7.1)(@google-cloud/text-to-speech@5.8.1)(@picovoice/porcupine-node@3.0.6)(@types/express@4.17.25)(@types/node@22.20.5)(@whiskeysockets/baileys@6.7.24(sharp@0.35.5(@types/node@22.20.5)))(express@5.3.0)(mammoth@1.13.0)(nostr-wasm@0.1.0)(onnxruntime-node@1.30.0)(pdf-parse@1.1.4)(react@19.3.0)(request@2.88.2)(tesseract.js@7.0.0)(typescript@5.9.3)(undici@7.30.1)(vosk@0.3.39)
+        specifier: ^0.18.23
+        version: 0.18.23(@aws-sdk/client-polly@3.1045.0)(@framers/agentos-ext-account-sources@0.11.6(@framers/agentos@)(better-sqlite3@13.0.3))(@framers/agentos@)(@google-cloud/speech@6.7.1)(@google-cloud/text-to-speech@5.8.1)(@picovoice/porcupine-node@3.0.6)(@types/express@4.17.25)(@types/node@22.20.5)(@whiskeysockets/baileys@6.7.24(sharp@0.35.5(@types/node@22.20.5)))(express@5.3.0)(mammoth@1.13.0)(nostr-wasm@0.1.0)(onnxruntime-node@1.30.0)(pdf-parse@1.1.4)(react@19.3.0)(request@2.88.2)(tesseract.js@7.0.0)(typescript@5.9.3)(undici@7.30.1)(vosk@0.3.39)
       '@jitl/quickjs-wasmfile-release-sync':
         specifier: 0.32.0
         version: 0.32.0
@@ -269,8 +269,8 @@ importers:
 
 packages:
 
-  2captcha-ts@1.3.1:
-    resolution: {integrity: sha512-gATVCk3EFuUT9bI/UHmgtB3BvdzcITQbLKEHufQVUahys7Ee2qGRVy5pX7rV1SBDFMaJfUtK1PKbv+ifoOfoUA==}
+  2captcha-ts@2.4.1:
+    resolution: {integrity: sha512-xYQhm0ft3YlnRVghdPrGRQaXPodcQ5lIs3Yaob7SH0RUAolPx1fAm5cS/Bzel8YEHVqQnV+Xjrua/1ql51xGpg==}
 
   '@actions/core@3.0.1':
     resolution: {integrity: sha512-a6d/Nwahm9fliVGRhdhofo40HjHQasUPusmc7vBfyky+7Z+P2A1J68zyFVaNcEclc/Se+eO595oAr5nwEIoIUA==}
@@ -791,11 +791,11 @@ packages:
   '@fast-csv/parse@4.3.6':
     resolution: {integrity: sha512-uRsLYksqpbDmWaSmzvJcuApSEe38+6NQZBUsuAyMZKqHxH0g1wcJgsKUvN3WC8tewaqFjBMMGrkHmC+T7k8LvA==}
 
-  '@framers/agentos-ext-account-sources@0.11.5':
-    resolution: {integrity: sha512-eVIDcByxykmKWYMtk1srhtLvVvH6Es5/OO39KJj3dC3wPTgKXszOrfuJrpQ3w2cM8aoN6He8LdlgcCDFCWvOWQ==}
+  '@framers/agentos-ext-account-sources@0.11.6':
+    resolution: {integrity: sha512-9jH1VSIw/2laBx/0cqt6q3SwmlXUUtJmWiqJDcjuNo/M0Un+kcgedDX1ak2Zu37uZ7wHdNkJjtKSOJuI7EnPYw==}
     engines: {node: '>=22'}
     peerDependencies:
-      '@framers/agentos': '>=0.19.8'
+      '@framers/agentos': '>=0.21.7'
 
   '@framers/agentos-ext-agent-delegation@0.1.5':
     resolution: {integrity: sha512-E/sg3H4ZfY6HUBHzvmUSGDYqTfJtGEwNZ40bOy1VA//tCgjms12LCo005xvYTZDstLhHkU8/z2hz1AcIwwxr8g==}
@@ -816,8 +816,8 @@ packages:
     peerDependencies:
       '@framers/agentos': '>=0.10.40'
 
-  '@framers/agentos-ext-browser-automation@0.3.3':
-    resolution: {integrity: sha512-eN4XTS96rZ4OvoGwuBssTESI1WSAeA1NvBDau2qCAQXflTRRaRaZ8lLxCbF7fcKh2M3EdrMyRgqxWcRk1+sXKg==}
+  '@framers/agentos-ext-browser-automation@0.3.4':
+    resolution: {integrity: sha512-Qn0aUZGX4ueJyuOFn2WV1ecU8eMBQMkvjgkLPOfnFLxf5YKCnXvYKqBPoR00+lSicwy5m0/AL4SpJAxN5AQO0A==}
     engines: {node: '>=22'}
     peerDependencies:
       '@framers/agentos': '>=0.10.40'
@@ -847,8 +847,8 @@ packages:
     peerDependencies:
       '@framers/agentos': '>=0.10.40'
 
-  '@framers/agentos-ext-channel-email@0.6.5':
-    resolution: {integrity: sha512-WqKxttMaieMSoTOF0+yJ+esGXIdcd8bGHBS/BXWjUgadE1o3VKSHUWA+aA991HqTrtJZFx9gHbSDOVOy61a7Lg==}
+  '@framers/agentos-ext-channel-email@0.6.7':
+    resolution: {integrity: sha512-fldP7NbCeW4Td0EKwTJUTyYTD2na6k23WunaM1Sj0bwKvIuLWADJ26FbUOe1kMRa8+0dOIgvrR2vQGaizEY8Bg==}
     peerDependencies:
       '@framers/agentos': '>=0.10.40'
     peerDependenciesMeta:
@@ -1214,12 +1214,12 @@ packages:
       '@framers/agentos': '>=0.16.0'
       '@framers/agentos-ext-account-sources': '>=0.9.0'
 
-  '@framers/agentos-ext-google-cloud-stt@0.3.7':
-    resolution: {integrity: sha512-t8FzutY1mYA+NDwobfQFijbjti424lcOP9ddPvHQ3xGzw6zGs8aTRlUtnqomxRJoNmMJbe6BPzZj+WyN50ToUA==}
+  '@framers/agentos-ext-google-cloud-stt@0.3.8':
+    resolution: {integrity: sha512-cpj4u9sAKayVxhYQcxpzMthXeEhvzOY4GIjgL9mQqS68gLj0AJ0R92DTZS8GDW7LrLgPxw0SZ7LeVTP4/TVOMw==}
     engines: {node: '>=22'}
     peerDependencies:
       '@framers/agentos': '>=0.10.40'
-      '@google-cloud/speech': ^6.0.0
+      '@google-cloud/speech': ^6.0.0 || ^8.2.1
 
   '@framers/agentos-ext-google-cloud-tts@0.3.7':
     resolution: {integrity: sha512-e2wcC4lhrSBhXPO+3qKHD2qR0frDCIkE0nNE5sf9dPpcqB+uaveTyQo2ZRWspyF7vy8yX5Fo8zqDb8rpBZsg6Q==}
@@ -1311,12 +1311,6 @@ packages:
     peerDependencies:
       '@framers/agentos': '>=0.10.40'
       '@picovoice/porcupine-node': ^3.0.0
-
-  '@framers/agentos-ext-public-sources@0.2.3':
-    resolution: {integrity: sha512-ObVL0WtdSObfLBQU8t88Nla20sqc/da7+dqlfm2v5hzlHjxEQLK0XpiwzvtVFrM5jceuiwFGB4eMD4FX48Ig/Q==}
-    engines: {node: '>=22'}
-    peerDependencies:
-      '@framers/agentos': '>=0.10.40'
 
   '@framers/agentos-ext-public-sources@0.3.0':
     resolution: {integrity: sha512-usO+O1TDnqHLZG4nkDMXxjCyVLxnxsLyuj0akMMqhSO8ffu/TE64iUiQdRUFgVUHlBRmWhtSX8bB3RLa+HMiiw==}
@@ -1432,8 +1426,8 @@ packages:
     peerDependencies:
       '@framers/agentos': '>=0.10.40'
 
-  '@framers/agentos-ext-web-search@1.4.0':
-    resolution: {integrity: sha512-+V1oJhv3rSxhLKZwKz6PdaAbObkW9ScQ6CXE7uecnitvYYDlHuY/GsXUTx92+0aRVD4OBhDwDi3q4y4/3scs1w==}
+  '@framers/agentos-ext-web-search@1.5.1':
+    resolution: {integrity: sha512-xMwNSgh2Jg8O9lX7x934NsPiTgs/ul9/EtJMu6G7oFgd+D7xphYhahIbdSUvSWtD9L403t7PaAgJx+ClFV42sw==}
     engines: {node: '>=22'}
     peerDependencies:
       '@framers/agentos': '>=0.10.40'
@@ -1444,8 +1438,8 @@ packages:
     peerDependencies:
       '@framers/agentos': '>=0.10.40'
 
-  '@framers/agentos-extensions-registry@0.18.22':
-    resolution: {integrity: sha512-ILccD3L0yM/O0A8X58xO5BPiNaoy4R5yZoP1MPQE5+FJJ/XuS48LWb6SPzzCPHUZF6Gbw7d2nqMNJH+E3I6rsQ==}
+  '@framers/agentos-extensions-registry@0.18.23':
+    resolution: {integrity: sha512-0pDyppTe/9D3L/Jt7MwhBqvJQv3swKgbHpphPuH6iWEn/ibR/N2dCxtjcI/0czkIoZ3HqjHdNPl7PD0OVBYgZg==}
     peerDependencies:
       '@framers/agentos': '>=0.10.34'
     peerDependenciesMeta:
@@ -2892,8 +2886,9 @@ packages:
     resolution: {integrity: sha512-5AXjrcMClTryPe9LgZrygpB1lj7s0S9E0+W+AHaVKAVyHanafK86iPSvG5xHVSp/jC+VH1UXu0TAEmY279xH7A==}
     engines: {node: '>=14.6'}
 
-  '@zone-eu/mailsplit@5.4.16':
-    resolution: {integrity: sha512-zQ9iXvlT3Wi/hazeC1MdI4rQc1UJwJ6IQ6QzSZ5KDxLZZWQSazWLOzImLFluXadKShJ9WJvI1xH+AyVS8b9azg==}
+  '@zone-eu/mailsplit@5.4.31':
+    resolution: {integrity: sha512-P031SeyobwXE/aZf1f/hN9RZm/t8ZSibCUYA7Us6Fory4b1p5HxNEA08YcfTynkPnvJ3nFjMFguwSp30TXc4Tw==}
+    engines: {node: '>=20.0.0'}
 
   abort-controller@3.0.0:
     resolution: {integrity: sha512-h8lQ8tacZYnR3vNQTgibj+tODHI5/+l06Au2Pcriv/Gmet0eaj4TwWH41sO9wnHDiQsEj19q0drzdWdeAHtweg==}
@@ -3846,8 +3841,8 @@ packages:
     resolution: {integrity: sha512-Q0n9HRi4m6JuGIV1eFlmvJB7ZEVxu93IrMyiMsGC0lrMJMWzRgx6WGquyfQgZVb31vhGgXnfmPNNXmxnOkRBrg==}
     engines: {node: '>= 0.8'}
 
-  encoding-japanese@2.3.0:
-    resolution: {integrity: sha512-eQyh1vzHz13DUkZcJO+0IOAoKXRQwKV5IBffeuYsWZyRLGiSzfzXObCqWvqFXdX0UU8qOk+lBXbkUhMCpdJe4Q==}
+  encoding-japanese@2.5.0:
+    resolution: {integrity: sha512-5TKhaMWTUF777NQ16OrAkJFuEd1uOnEBw8ODeXFTc/Y9csZZQ6/jiIS5r4aFuzfowu9gLGrE51zqI2H0dLwlmg==}
     engines: {node: '>=18.0.0'}
 
   encoding-sniffer@0.2.1:
@@ -4716,8 +4711,9 @@ packages:
     engines: {node: '>=16.x'}
     hasBin: true
 
-  imapflow@1.7.8:
-    resolution: {integrity: sha512-dJoCIdZOJh26Rn2PdwEzwj0bRDgGBxxX38pio534FagIHVuR2l0SAfLr6sJo32YfuJHiSs/U2ntNDHnMg3/Hlg==}
+  imapflow@2.12.2:
+    resolution: {integrity: sha512-GnccN3rytpmsbEriYi3R1gLqWnXH2Dp4iAWYcY3sAUNRZ2zpBz8qSB0YSDTa58NSeTA6VGlAPMfbauQo0gnUGA==}
+    engines: {node: '>=20.0.0'}
 
   immediate@3.0.6:
     resolution: {integrity: sha512-XXOFtyqDjNDAQxVfYxuF7g9Il/IbWmmlQg2MYKOH8ExIT1qg6xc4zyS3HaEEATgs1btfzxq15ciUiY7gjSXRGQ==}
@@ -5112,14 +5108,17 @@ packages:
     resolution: {integrity: sha512-+bT2uH4E5LGE7h/n3evcS/sQlJXCpIp6ym8OWJ5eV6+67Dsql/LaaT7qJBAt2rzfoa/5QBGBhxDix1dMt2kQKQ==}
     engines: {node: '>= 0.8.0'}
 
-  libbase64@1.3.0:
-    resolution: {integrity: sha512-GgOXd0Eo6phYgh0DJtjQ2tO8dc0IVINtZJeARPeiIJqge+HdsWSuaDTe8ztQ7j/cONByDZ3zeB325AHiv5O0dg==}
+  libbase64@1.4.1:
+    resolution: {integrity: sha512-Nyh3H90B3gRtrcxIe56Ayy7635J0jmh6AbxbQgQae8wrSPQMH5wFqJChiMTB13yKG512L3YspbA5DzumhFTITA==}
+    engines: {node: '>=20.0.0'}
 
-  libmime@5.4.3:
-    resolution: {integrity: sha512-di9BoDabBUMqjeD/wGj+hHpSgdqAph5ui7w6OdY6NpzU6O6VFLQsMOg9tqCjm/zf9OHzAM9EZxSOF7uIb8O8Hw==}
+  libmime@5.6.5:
+    resolution: {integrity: sha512-2mbKYlwUP2mWys7kUE0MBHNdOndOe++8TIdmGXtt/hMYWSgbjHkSIXyC4jCpVSc/sAox3GSxWn1dSmyiQimLNA==}
+    engines: {node: '>=20.0.0'}
 
-  libqp@2.1.1:
-    resolution: {integrity: sha512-0Wd+GPz1O134cP62YU2GTOPNA7Qgl09XwCqM5zpBv87ERCXdfDtyKXvV7c9U22yWJh44QZqBocFnXN11K96qow==}
+  libqp@3.0.2:
+    resolution: {integrity: sha512-24oL5vCMpFd6lGLbD3vPrmcAEGFScDPX9eARY8TXsRVBSde93xP2iG7+8pg5M56Yiu9Uy14hCVN1E+yj5LMtyQ==}
+    engines: {node: '>=20.0.0'}
 
   libsignal@https://codeload.github.com/whiskeysockets/libsignal-node/tar.gz/64345d0e30ca6adba46d76a90f9546270002fe7d:
     resolution: {gitHosted: true, integrity: sha512-5JauDsCLX3/ez/2OrwD1PBpGN3Xoj9b5kB7sHiQXEQhzZKdH8Om5hW/uD8L53f3kqH+Go/nG2U+iX1HXW43zTw==, tarball: https://codeload.github.com/whiskeysockets/libsignal-node/tar.gz/64345d0e30ca6adba46d76a90f9546270002fe7d}
@@ -6831,8 +6830,8 @@ packages:
     resolution: {integrity: sha512-e0VyvkVTwVYViNovRkZ9aodhxVlyoMn7eJhVUPxZ+eK9P/7CBkxvvsBOHqFPEH416726W8tLXXXjKwqgTErrCQ==}
     engines: {node: '>= 10.0.0', npm: '>= 3.0.0'}
 
-  socks@2.8.9:
-    resolution: {integrity: sha512-LJhUYUvItdQ0LkJTmPeaEObWXAqFyfmP85x0tch/ez9cahmhlBBLbIqDFnvBnUJGagb0JbIQrkBs1wJ+yRYpEw==}
+  socks@2.8.11:
+    resolution: {integrity: sha512-2H/uQ7+SNP0hK16RorTak0mWrFoqo4AnAVGSUl2dT07obgWdWt9grml+VDl1LklgUOPWM4Abo0u86Cvp8vFjYw==}
     engines: {node: '>= 10.0.0', npm: '>= 3.0.0'}
 
   sonic-boom@4.2.1:
@@ -7815,7 +7814,7 @@ packages:
 
 snapshots:
 
-  2captcha-ts@1.3.1:
+  2captcha-ts@2.4.1:
     dependencies:
       node-fetch: 2.7.0
     transitivePeerDependencies:
@@ -8593,7 +8592,7 @@ snapshots:
       lodash.uniq: 4.5.0
     optional: true
 
-  '@framers/agentos-ext-account-sources@0.11.5(@framers/agentos@)(better-sqlite3@13.0.3)':
+  '@framers/agentos-ext-account-sources@0.11.6(@framers/agentos@)(better-sqlite3@13.0.3)':
     dependencies:
       '@framers/agentos': 'link:'
       '@framers/agentos-ext-public-sources': 0.3.0(@framers/agentos@)
@@ -8623,21 +8622,21 @@ snapshots:
       jsonwebtoken: 9.0.3
     optional: true
 
-  '@framers/agentos-ext-browser-automation@0.3.3(@framers/agentos@)':
+  '@framers/agentos-ext-browser-automation@0.3.4(@framers/agentos@)':
     dependencies:
       '@framers/agentos': 'link:'
       playwright: 1.63.0
     optionalDependencies:
-      2captcha-ts: 1.3.1
+      2captcha-ts: 2.4.1
     transitivePeerDependencies:
       - encoding
     optional: true
 
-  '@framers/agentos-ext-calendar-google@1.0.6(@framers/agentos-ext-account-sources@0.11.5(@framers/agentos@)(better-sqlite3@13.0.3))(@framers/agentos@)':
+  '@framers/agentos-ext-calendar-google@1.0.6(@framers/agentos-ext-account-sources@0.11.6(@framers/agentos@)(better-sqlite3@13.0.3))(@framers/agentos@)':
     dependencies:
       '@framers/agentos': 'link:'
-      '@framers/agentos-ext-account-sources': 0.11.5(@framers/agentos@)(better-sqlite3@13.0.3)
-      '@framers/agentos-ext-google-drive': 1.4.0(@framers/agentos-ext-account-sources@0.11.5(@framers/agentos@)(better-sqlite3@13.0.3))(@framers/agentos@)
+      '@framers/agentos-ext-account-sources': 0.11.6(@framers/agentos@)(better-sqlite3@13.0.3)
+      '@framers/agentos-ext-google-drive': 1.4.0(@framers/agentos-ext-account-sources@0.11.6(@framers/agentos@)(better-sqlite3@13.0.3))(@framers/agentos@)
       googleapis: 183.0.0
     transitivePeerDependencies:
       - supports-color
@@ -8667,9 +8666,9 @@ snapshots:
       - utf-8-validate
     optional: true
 
-  '@framers/agentos-ext-channel-email@0.6.5(@framers/agentos@)':
+  '@framers/agentos-ext-channel-email@0.6.7(@framers/agentos@)':
     dependencies:
-      imapflow: 1.7.8
+      imapflow: 2.12.2
       nodemailer: 10.1.4
     optionalDependencies:
       '@framers/agentos': 'link:'
@@ -9085,14 +9084,14 @@ snapshots:
       '@framers/agentos': 'link:'
     optional: true
 
-  '@framers/agentos-ext-github@0.11.0(@framers/agentos-ext-account-sources@0.11.5(@framers/agentos@)(better-sqlite3@13.0.3))(@framers/agentos@)':
+  '@framers/agentos-ext-github@0.11.0(@framers/agentos-ext-account-sources@0.11.6(@framers/agentos@)(better-sqlite3@13.0.3))(@framers/agentos@)':
     dependencies:
       '@framers/agentos': 'link:'
-      '@framers/agentos-ext-account-sources': 0.11.5(@framers/agentos@)(better-sqlite3@13.0.3)
+      '@framers/agentos-ext-account-sources': 0.11.6(@framers/agentos@)(better-sqlite3@13.0.3)
       '@octokit/rest': 22.0.1
     optional: true
 
-  '@framers/agentos-ext-google-cloud-stt@0.3.7(@framers/agentos@)(@google-cloud/speech@6.7.1)':
+  '@framers/agentos-ext-google-cloud-stt@0.3.8(@framers/agentos@)(@google-cloud/speech@6.7.1)':
     dependencies:
       '@framers/agentos': 'link:'
       '@google-cloud/speech': 6.7.1
@@ -9104,10 +9103,10 @@ snapshots:
       '@google-cloud/text-to-speech': 5.8.1
     optional: true
 
-  '@framers/agentos-ext-google-drive@1.4.0(@framers/agentos-ext-account-sources@0.11.5(@framers/agentos@)(better-sqlite3@13.0.3))(@framers/agentos@)':
+  '@framers/agentos-ext-google-drive@1.4.0(@framers/agentos-ext-account-sources@0.11.6(@framers/agentos@)(better-sqlite3@13.0.3))(@framers/agentos@)':
     dependencies:
       '@framers/agentos': 'link:'
-      '@framers/agentos-ext-account-sources': 0.11.5(@framers/agentos@)(better-sqlite3@13.0.3)
+      '@framers/agentos-ext-account-sources': 0.11.6(@framers/agentos@)(better-sqlite3@13.0.3)
       micromark: 4.0.3
     transitivePeerDependencies:
       - supports-color
@@ -9198,12 +9197,6 @@ snapshots:
     dependencies:
       '@framers/agentos': 'link:'
       '@picovoice/porcupine-node': 3.0.6
-    optional: true
-
-  '@framers/agentos-ext-public-sources@0.2.3(@framers/agentos@)':
-    dependencies:
-      '@framers/agentos': 'link:'
-      htmlparser2: 12.0.0
     optional: true
 
   '@framers/agentos-ext-public-sources@0.3.0(@framers/agentos@)':
@@ -9354,10 +9347,10 @@ snapshots:
       yaml: 2.9.1
     optional: true
 
-  '@framers/agentos-ext-web-search@1.4.0(@framers/agentos@)':
+  '@framers/agentos-ext-web-search@1.5.1(@framers/agentos@)':
     dependencies:
       '@framers/agentos': 'link:'
-      '@framers/agentos-ext-public-sources': 0.2.3(@framers/agentos@)
+      '@framers/agentos-ext-public-sources': 0.3.0(@framers/agentos@)
       axios: 1.20.0
     transitivePeerDependencies:
       - debug
@@ -9369,18 +9362,18 @@ snapshots:
       '@framers/agentos': 'link:'
     optional: true
 
-  '@framers/agentos-extensions-registry@0.18.22(@aws-sdk/client-polly@3.1045.0)(@framers/agentos-ext-account-sources@0.11.5(@framers/agentos@)(better-sqlite3@13.0.3))(@framers/agentos@)(@google-cloud/speech@6.7.1)(@google-cloud/text-to-speech@5.8.1)(@picovoice/porcupine-node@3.0.6)(@types/express@4.17.25)(@types/node@22.20.5)(@whiskeysockets/baileys@6.7.24(sharp@0.35.5(@types/node@22.20.5)))(express@5.3.0)(mammoth@1.13.0)(nostr-wasm@0.1.0)(onnxruntime-node@1.30.0)(pdf-parse@1.1.4)(react@19.3.0)(request@2.88.2)(tesseract.js@7.0.0)(typescript@5.9.3)(undici@7.30.1)(vosk@0.3.39)':
+  '@framers/agentos-extensions-registry@0.18.23(@aws-sdk/client-polly@3.1045.0)(@framers/agentos-ext-account-sources@0.11.6(@framers/agentos@)(better-sqlite3@13.0.3))(@framers/agentos@)(@google-cloud/speech@6.7.1)(@google-cloud/text-to-speech@5.8.1)(@picovoice/porcupine-node@3.0.6)(@types/express@4.17.25)(@types/node@22.20.5)(@whiskeysockets/baileys@6.7.24(sharp@0.35.5(@types/node@22.20.5)))(express@5.3.0)(mammoth@1.13.0)(nostr-wasm@0.1.0)(onnxruntime-node@1.30.0)(pdf-parse@1.1.4)(react@19.3.0)(request@2.88.2)(tesseract.js@7.0.0)(typescript@5.9.3)(undici@7.30.1)(vosk@0.3.39)':
     optionalDependencies:
       '@framers/agentos': 'link:'
       '@framers/agentos-ext-agent-delegation': 0.1.5(@framers/agentos@)
       '@framers/agentos-ext-amazon-polly': 0.2.4(@aws-sdk/client-polly@3.1045.0)(@framers/agentos@)
       '@framers/agentos-ext-auth': 1.2.2(@framers/agentos@)
-      '@framers/agentos-ext-browser-automation': 0.3.3(@framers/agentos@)
-      '@framers/agentos-ext-calendar-google': 1.0.6(@framers/agentos-ext-account-sources@0.11.5(@framers/agentos@)(better-sqlite3@13.0.3))(@framers/agentos@)
+      '@framers/agentos-ext-browser-automation': 0.3.4(@framers/agentos@)
+      '@framers/agentos-ext-calendar-google': 1.0.6(@framers/agentos-ext-account-sources@0.11.6(@framers/agentos@)(better-sqlite3@13.0.3))(@framers/agentos@)
       '@framers/agentos-ext-channel-blog-publisher': 0.1.7(@framers/agentos@)
       '@framers/agentos-ext-channel-bluesky': 0.1.6(@framers/agentos@)
       '@framers/agentos-ext-channel-discord': 0.2.1(@framers/agentos@)
-      '@framers/agentos-ext-channel-email': 0.6.5(@framers/agentos@)
+      '@framers/agentos-ext-channel-email': 0.6.7(@framers/agentos@)
       '@framers/agentos-ext-channel-facebook': 0.1.6(@framers/agentos@)
       '@framers/agentos-ext-channel-farcaster': 0.1.6(@framers/agentos@)
       '@framers/agentos-ext-channel-feishu': 0.1.8(@framers/agentos@)
@@ -9439,8 +9432,8 @@ snapshots:
       '@framers/agentos-ext-email-gmail': 0.1.9(@framers/agentos@)
       '@framers/agentos-ext-endpoint-semantic': 0.2.4(@framers/agentos@)
       '@framers/agentos-ext-giphy': 1.1.3(@framers/agentos@)
-      '@framers/agentos-ext-github': 0.11.0(@framers/agentos-ext-account-sources@0.11.5(@framers/agentos@)(better-sqlite3@13.0.3))(@framers/agentos@)
-      '@framers/agentos-ext-google-cloud-stt': 0.3.7(@framers/agentos@)(@google-cloud/speech@6.7.1)
+      '@framers/agentos-ext-github': 0.11.0(@framers/agentos-ext-account-sources@0.11.6(@framers/agentos@)(better-sqlite3@13.0.3))(@framers/agentos@)
+      '@framers/agentos-ext-google-cloud-stt': 0.3.8(@framers/agentos@)(@google-cloud/speech@6.7.1)
       '@framers/agentos-ext-google-cloud-tts': 0.3.7(@framers/agentos@)(@google-cloud/text-to-speech@5.8.1)
       '@framers/agentos-ext-grounding-guard': 0.12.0(@framers/agentos@)(@types/node@22.20.5)
       '@framers/agentos-ext-hacker-news': 1.1.4(@framers/agentos@)
@@ -9473,7 +9466,7 @@ snapshots:
       '@framers/agentos-ext-weather': 1.1.5(@framers/agentos@)
       '@framers/agentos-ext-web-browser': 1.3.5(@framers/agentos@)
       '@framers/agentos-ext-web-scraper': 0.1.5(@framers/agentos@)
-      '@framers/agentos-ext-web-search': 1.4.0(@framers/agentos@)
+      '@framers/agentos-ext-web-search': 1.5.1(@framers/agentos@)
       '@framers/agentos-ext-widget-generator': 1.1.4(@framers/agentos@)
       '@framers/agentos-skills': 0.10.4
     transitivePeerDependencies:
@@ -11129,11 +11122,11 @@ snapshots:
 
   '@xmldom/xmldom@0.9.12': {}
 
-  '@zone-eu/mailsplit@5.4.16':
+  '@zone-eu/mailsplit@5.4.31':
     dependencies:
-      libbase64: 1.3.0
-      libmime: 5.4.3
-      libqp: 2.1.1
+      libbase64: 1.4.1
+      libmime: 5.6.5
+      libqp: 3.0.2
     optional: true
 
   abort-controller@3.0.0:
@@ -12316,7 +12309,7 @@ snapshots:
 
   encodeurl@2.0.0: {}
 
-  encoding-japanese@2.3.0:
+  encoding-japanese@2.5.0:
     optional: true
 
   encoding-sniffer@0.2.1:
@@ -13609,16 +13602,16 @@ snapshots:
       queue: 6.0.2
     optional: true
 
-  imapflow@1.7.8:
+  imapflow@2.12.2:
     dependencies:
-      '@zone-eu/mailsplit': 5.4.16
-      encoding-japanese: 2.3.0
+      '@zone-eu/mailsplit': 5.4.31
+      encoding-japanese: 2.5.0
       iconv-lite: 0.7.3
-      libbase64: 1.3.0
-      libmime: 5.4.3
-      libqp: 2.1.1
+      libbase64: 1.4.1
+      libmime: 5.6.5
+      libqp: 3.0.2
       pino: 10.3.1
-      socks: 2.8.9
+      socks: 2.8.11
     optional: true
 
   immediate@3.0.6: {}
@@ -14023,18 +14016,18 @@ snapshots:
       prelude-ls: 1.2.1
       type-check: 0.4.0
 
-  libbase64@1.3.0:
+  libbase64@1.4.1:
     optional: true
 
-  libmime@5.4.3:
+  libmime@5.6.5:
     dependencies:
-      encoding-japanese: 2.3.0
+      encoding-japanese: 2.5.0
       iconv-lite: 0.7.3
-      libbase64: 1.3.0
-      libqp: 2.1.1
+      libbase64: 1.4.1
+      libqp: 3.0.2
     optional: true
 
-  libqp@2.1.1:
+  libqp@3.0.2:
     optional: true
 
   libsignal@https://codeload.github.com/whiskeysockets/libsignal-node/tar.gz/64345d0e30ca6adba46d76a90f9546270002fe7d:
@@ -14504,19 +14497,19 @@ snapshots:
       '@types/whatwg-url': 11.0.5
       whatwg-url: 14.2.0
 
-  mongodb@6.20.0(socks@2.8.10):
+  mongodb@6.20.0(socks@2.8.11):
     dependencies:
       '@mongodb-js/saslprep': 1.5.5
       bson: 6.10.4
       mongodb-connection-string-url: 3.0.2
     optionalDependencies:
-      socks: 2.8.10
+      socks: 2.8.11
 
-  mongoose@8.24.10(socks@2.8.10):
+  mongoose@8.24.10(socks@2.8.11):
     dependencies:
       bson: 6.10.4
       kareem: 2.6.3
-      mongodb: 6.20.0(socks@2.8.10)
+      mongodb: 6.20.0(socks@2.8.11)
       mpath: 0.9.0
       mquery: 5.0.1
       ms: 2.1.3
@@ -14593,14 +14586,14 @@ snapshots:
 
   natural-compare@1.4.0: {}
 
-  natural@6.12.0(socks@2.8.10):
+  natural@6.12.0(socks@2.8.11):
     dependencies:
       afinn-165: 1.0.4
       afinn-165-financialmarketnews: 3.0.0
       apparatus: 0.0.10
       dotenv: 16.6.1
       memjs: 1.3.2
-      mongoose: 8.24.10(socks@2.8.10)
+      mongoose: 8.24.10(socks@2.8.11)
       pg: 8.23.1
       redis: 4.7.1
       safe-stable-stringify: 2.5.0
@@ -16138,7 +16131,7 @@ snapshots:
       smart-buffer: 4.2.0
     optional: true
 
-  socks@2.8.9:
+  socks@2.8.11:
     dependencies:
       ip-address: 10.7.4
       smart-buffer: 4.2.0
