@@ -361,7 +361,7 @@ function circuitOpenError(providerId: string, healthId: string = providerId): Er
 }
 
 /** Primary selection, the same as streamText's: explicit model and provider, then the router when one is set. */
-async function selectPrimary(route: CompletionRoute): Promise<{ provider: string; model: string; ownCredentials: boolean }> {
+async function selectPrimary(route: CompletionRoute): Promise<{ provider: string; model: string; ownCredentials: boolean; omitTools?: boolean }> {
   // With the route's own key or base URL, so a model prefix that names
   // another provider than the route's is refused rather than handed the key.
   let { providerId, modelId } = resolveModelOption(
