@@ -25,6 +25,7 @@
  * opens the Brain ({@link openAgentMemoryBrain}) and closes it once the manager has closed.
  */
 import type { StorageAdapter } from '@framers/sql-storage-adapter';
+import { registerLiveMemoryManager } from '../../cognition/memory/io/liveMemoryManagers.js';
 import { CognitiveMemoryManager } from '../../cognition/memory/CognitiveMemoryManager.js';
 import { assertRecallConfig } from '../../cognition/memory/retrieval/recall/budget.js';
 import type { CognitiveMemoryConfig, CognitiveMemoryPersonaConfig, HexacoTraits, ManagerRecallConfig, PADState } from '../../cognition/memory/core/config.js';
@@ -592,12 +593,15 @@ export async function createAgentCognitiveMemory(opts: AgentCognitiveMemoryOptio
   };
   const manager = new CognitiveMemoryManager();
   await manager.initialize(config);
+  // Listed by its Brain, so a deletion run by another agent on the same store reaches what it keeps of a person.
+  const unlist = opts.brain ? registerLiveMemoryManager(manager, opts.brain.coordinationToken) : undefined;
 
   let closing: Promise<void> | undefined;
   const built: AgentCognitiveMemory = {
     manager,
     close: () =>
       (closing ??= (async () => {
+        unlist?.();
         try {
           await manager.shutdown();
         } finally {

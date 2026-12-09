@@ -22,6 +22,9 @@
  *   once the agent is closed is not stored, though the adapter it would run on is still open; a write already
  *   running at the close finishes, and is taken back when its person was forgotten meanwhile.
  * - A PostgreSQL adapter that reads BIGINT as text is refused before anything opens.
+ * - A store whose re-application of the tombstones leaves a forgotten person's rows (the database refused their
+ *   deletes) is refused at the open with `MemoryLedgerError` `LEDGER_REAPPLY_FAILED`, the host's adapter left open; it
+ *   opens once the deletes go through.
  * - Two agents opened at once on one empty database: at least one open is refused, and the database is left holding
  *   one agent's rows at most. On PostgreSQL, a retention sweep of one person, a deletion of another and a third's turn
  *   run at once on one adapter: each leaves the rows it should, and the agent's transactions on the adapter run one
@@ -37,6 +40,7 @@ import pino from 'pino';
 import { createPostgresAdapter, resolveStorageAdapter, type StorageAdapter } from '@framers/sql-storage-adapter';
 import { souledAgent, type SouledAgent, type SouledAgentOptions } from '../souledAgent';
 import { conversationScopeKey } from '../../cognition/memory/retrieval/store/conversationScopeKey';
+import { Memory } from '../../cognition/memory/io/facade/Memory';
 import { reply, script, type ProviderScript } from './helpers/stubProviders';
 import { resetLoggerFactory, setLogger } from '../../core/logging/loggerFactory';
 import { globalLLMProviderHealth } from '../../core/safety/LLMProviderHealthRegistry';
@@ -118,12 +122,17 @@ function newSchema(): string {
   schemas.push(schema);
   return schema;
 }
-/** A PostgreSQL adapter whose tables go in `schema`; it reads BIGINT as numbers unless `bigintAsText`. */
-async function postgresAdapter(schema: string, bigintAsText = false): Promise<StorageAdapter> {
+/**
+ * A PostgreSQL adapter whose tables go in `schema`, on a pool of `max` connections; it reads BIGINT as numbers unless
+ * `bigintAsText`. A pool of one connection fails a statement that waits 5 seconds for it, so a statement that waits
+ * for the connection its own caller holds fails the case instead of hanging it.
+ */
+async function postgresAdapter(schema: string, bigintAsText = false, max = 5): Promise<StorageAdapter> {
   const adapter = createPostgresAdapter({
     connectionString: POSTGRES_URL!,
     segment: schema,
-    max: 5,
+    max,
+    ...(max === 1 ? { connectionTimeoutMillis: 5_000 } : {}),
     ...(bigintAsText ? {} : { typeParsers: { int8: 'number' as const } }),
   });
   await adapter.open();
@@ -291,6 +300,87 @@ async function keepsEachPersonsMemory(adapter: StorageAdapter): Promise<void> {
   expect(recallBlockIn(next.seen.at(-1)!)).not.toContain('LARK-7');
 }
 
+/** Every conversation trace of agent aria-1 under one key, soft-deleted ones included, read through the host's adapter. */
+const rowsUnder = async (adapter: StorageAdapter, key: string): Promise<string[]> =>
+  (await adapter.all<{ content: string }>('SELECT content FROM memory_traces WHERE brain_id = ? AND scope_id = ?', ['aria-1', key])).map(
+    (row) => row.content,
+  );
+
+/** What a case needs to make the database refuse, and then allow again, the deletes of one conversation key's traces. */
+interface RefusedDeletes {
+  refuse(key: string): Promise<void>;
+  allow(): Promise<void>;
+}
+
+/**
+ * A store whose re-application of the tombstones leaves a forgotten person's rows is not opened. The database refuses
+ * the deletes of alice's traces, so her deletion leaves them behind her tombstone; the next open refuses with
+ * `MemoryLedgerError` `LEDGER_REAPPLY_FAILED`, writes one `memory.ledger_refused` line and leaves the host's adapter
+ * open. Once the database lets the deletes through, the open deletes her rows and serves bob, though its report names
+ * stores no deletion reaches (a conversation's own history, the organization's memory).
+ */
+async function refusesOpenOverForgottenRows(adapter: StorageAdapter, deletes: RefusedDeletes, silent = false): Promise<void> {
+  const { a } = await open('aria-1', { soulStore: { adapter }, tombstoneCopy: copyAt('aria') });
+  await turn(a, adapter, 's1', 'alice', 'My canary is LARK-7.');
+  await turn(a, adapter, 's2', 'bob', 'My canary is WREN-2.');
+  await deletes.refuse(userKey('alice'));
+  const report = await a.forgetUser!('alice');
+  // A delete the database refuses with an error leaves the deletion incomplete; one it skips without an error does not.
+  if (!silent) expect(report.complete).toBe(false);
+  await closed(a);
+  expect(JSON.stringify(await rowsUnder(adapter, userKey('alice')))).toContain('LARK-7');
+
+  events.length = 0;
+  await expect(open('aria-1', { soulStore: { adapter }, tombstoneCopy: copyAt('aria') })).rejects.toMatchObject({
+    name: 'MemoryLedgerError',
+    code: 'LEDGER_REAPPLY_FAILED',
+  });
+  expect(events.filter((line) => line.event === 'memory.ledger_refused')).toEqual([
+    expect.objectContaining({ type: 'MemoryLedgerError', code: 'LEDGER_REAPPLY_FAILED' }),
+  ]);
+  await answers(adapter);
+  expect(JSON.stringify(await rowsUnder(adapter, userKey('alice')))).toContain('LARK-7');
+
+  await deletes.allow();
+  const { a: again, s } = await open('aria-1', { soulStore: { adapter }, tombstoneCopy: copyAt('aria') });
+  expect(await rowsUnder(adapter, userKey('alice'))).toEqual([]);
+  await again.session('s3', { userId: 'bob' }).send('What is my canary?');
+  expect(recallBlockIn(s.seen.at(-1)!)).toContain('WREN-2');
+  await closed(again);
+}
+
+/** The deletes of a key's traces refused by a SQLite trigger, with an error or, `silent`, skipped without one. */
+const sqliteRefusedDeletes = (adapter: StorageAdapter, silent = false): RefusedDeletes => ({
+  refuse: (key) =>
+    adapter.exec(
+      `CREATE TRIGGER refuse_forgotten_delete BEFORE DELETE ON memory_traces WHEN OLD.scope_id = '${key.replace(/'/g, "''")}'
+       BEGIN SELECT ${silent ? 'RAISE(IGNORE)' : "RAISE(ABORT, 'refused')"}; END`,
+    ),
+  allow: () => adapter.exec('DROP TRIGGER refuse_forgotten_delete'),
+});
+
+/**
+ * The deletes of a key's traces refused by a PostgreSQL trigger in the adapter's schema, with an error or, `silent`,
+ * skipped without one (the row trigger returns no row).
+ */
+const postgresRefusedDeletes = (adapter: StorageAdapter, silent = false): RefusedDeletes => ({
+  refuse: async (key) => {
+    await adapter.exec(
+      silent
+        ? 'CREATE FUNCTION refuse_forgotten_delete() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$'
+        : "CREATE FUNCTION refuse_forgotten_delete() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'refused'; END $$",
+    );
+    await adapter.exec(
+      `CREATE TRIGGER refuse_forgotten_delete BEFORE DELETE ON memory_traces FOR EACH ROW
+       WHEN (OLD.scope_id = '${key.replace(/'/g, "''")}') EXECUTE FUNCTION refuse_forgotten_delete()`,
+    );
+  },
+  allow: async () => {
+    await adapter.exec('DROP TRIGGER refuse_forgotten_delete ON memory_traces');
+    await adapter.exec('DROP FUNCTION refuse_forgotten_delete()');
+  },
+});
+
 /**
  * Two agents with different ids opened at once on one empty database, through `first` and `second`: at least one open
  * is refused, both adapters still answer, and the database holds the brain of the agent that opened, or none.
@@ -356,6 +446,16 @@ describe(`a souled agent's store on the host's adapter, on runtime ${RUNTIME}`, 
 
   it("keeps each person's memory on the host's SQLite adapter, and a deletion of one leaves the other's", async () => {
     await keepsEachPersonsMemory(await sqliteAdapter());
+  });
+
+  it("refuses to open, with LEDGER_REAPPLY_FAILED, a store on the host's SQLite adapter whose re-application leaves a forgotten person's rows", async () => {
+    const adapter = await sqliteAdapter();
+    await refusesOpenOverForgottenRows(adapter, sqliteRefusedDeletes(adapter));
+  });
+
+  it("refuses to open a store on the host's SQLite adapter whose database skips a forgotten person's deletes without an error", async () => {
+    const adapter = await sqliteAdapter();
+    await refusesOpenOverForgottenRows(adapter, sqliteRefusedDeletes(adapter, true), true);
   });
 
   it("refuses each bad open and leaves the host's adapter open", async () => {
@@ -653,10 +753,79 @@ describe.skipIf(!POSTGRES_URL)(`a souled agent's store on a PostgreSQL adapter, 
     await keepsEachPersonsMemory(await postgresAdapter(newSchema()));
   });
 
+  it("refuses to open, with LEDGER_REAPPLY_FAILED, a store on the host's PostgreSQL adapter whose re-application leaves a forgotten person's rows", async () => {
+    const adapter = await postgresAdapter(newSchema());
+    await refusesOpenOverForgottenRows(adapter, postgresRefusedDeletes(adapter));
+  });
+
+  it("refuses to open a store on the host's PostgreSQL adapter whose database skips a forgotten person's deletes without an error", async () => {
+    const adapter = await postgresAdapter(newSchema());
+    await refusesOpenOverForgottenRows(adapter, postgresRefusedDeletes(adapter, true), true);
+  });
+
   it('refuses an adapter opened without the int8 parser, and leaves it open', async () => {
     const adapter = await postgresAdapter(newSchema(), true);
     await expect(open('aria-1', { soulStore: { adapter }, tombstoneCopy: copyAt('aria') })).rejects.toThrow(/typeParsers/);
     await answers(adapter);
+  });
+
+  it('serves the agent on a pool of one connection: open, turns, an empty reapply, close, a second open and a deletion', async () => {
+    const adapter = await postgresAdapter(newSchema(), false, 1);
+    const { a } = await open('aria-1', { soulStore: { adapter }, tombstoneCopy: copyAt('aria') });
+    await turn(a, adapter, 's1', 'alice', 'My canary is LARK-7.');
+    await turn(a, adapter, 's2', 'bob', 'My canary is WREN-2.');
+    // A host that never forgot anyone: the reapply holds the store's write barrier on the pool's one connection.
+    expect(await a.applyTombstones!()).toHaveLength(0);
+    await closed(a);
+
+    const { a: again } = await open('aria-1', { soulStore: { adapter }, tombstoneCopy: copyAt('aria') });
+    expect((await again.forgetUser!('alice')).complete).toBe(true);
+    expect(await tracesUnder(adapter, userKey('alice'))).toEqual([]);
+    expect(JSON.stringify(await tracesUnder(adapter, userKey('bob')))).toContain('WREN-2');
+    await closed(again);
+    await answers(adapter);
+  });
+
+  it("deletes again, on a pool of one connection, a trace the ledger records as deleted in another Brain on the adapter", async () => {
+    const adapter = await postgresAdapter(newSchema(), false, 1);
+    const { a } = await open('aria-1', { soulStore: { adapter }, tombstoneCopy: copyAt('aria') });
+    await turn(a, adapter, 's1', 'bob', 'My canary is WREN-2.');
+    // Another Brain on the adapter, holding a trace the ledger is about to record as deleted.
+    const other = await Memory.createWithAdapter(adapter, { brainId: 'other-brain', graph: false, selfImprove: false, leaveAdapterOpen: true });
+    let bees: string;
+    try {
+      bees = (await other.remember('BEES-2', { scope: 'conversation', scopeId: conversationScopeKey('other-agent', { kind: 'user', id: 'bob' }) })).id;
+    } finally {
+      await other.close();
+    }
+    await a.memory!.forgotten!.markTracesDeleted([bees]);
+    events.length = 0;
+    // The re-application reads that Brain through a view of its own while it holds the barrier on the pool's connection.
+    await a.applyTombstones!();
+    expect(await adapter.all('SELECT id FROM memory_traces WHERE brain_id = ?', ['other-brain'])).toEqual([]);
+    expect(events.filter((line) => line.event === 'memory.deletion_step_skipped')).toEqual([]);
+    expect(JSON.stringify(await tracesUnder(adapter, userKey('bob')))).toContain('WREN-2');
+    await closed(a);
+    await answers(adapter);
+  });
+
+  it("refuses, through a second handle on a pool of its own, a turn's write and a direct write for a person the first handle forgot", async () => {
+    const schema = newSchema();
+    const one = await postgresAdapter(schema);
+    const two = await postgresAdapter(schema);
+    const { a } = await open('aria-1', { soulStore: { adapter: one }, tombstoneCopy: copyAt('aria') });
+    const { a: b } = await open('aria-1', { soulStore: { adapter: two }, tombstoneCopy: copyAt('aria') });
+    await turn(a, one, 's1', 'alice', 'My canary is LARK-7.');
+    await turn(b, two, 's2', 'bob', 'My canary is WREN-2.');
+    expect((await a.forgetUser!('alice')).complete).toBe(true);
+
+    // The second handle reads her tombstone after its lock: her turn files nothing, and a direct write throws.
+    await b.session('s3', { userId: 'alice' }).send('My canary is LARK-8.');
+    await expect(b.memory!.remember('LARK-9', { scope: 'conversation', scopeId: userKey('alice') })).rejects.toThrow(/forgotten/i);
+    await turn(b, two, 's4', 'bob', 'My other canary is WREN-3.');
+    expect(await tracesUnder(two, userKey('alice'))).toEqual([]);
+    expect(events.filter((line) => line.event === 'memory.write_refused' && line.reason === 'forgotten').length).toBeGreaterThanOrEqual(2);
+    expect(JSON.stringify(await tracesUnder(one, userKey('bob')))).toContain('WREN-3');
   });
 
   it('refuses at least one of two agents opened at once on one empty database', async () => {

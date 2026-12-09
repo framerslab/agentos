@@ -34,17 +34,22 @@ import * as path from 'node:path';
 import Database from 'better-sqlite3';
 import pino from 'pino';
 import { souledAgent, type SouledAgent, type SouledAgentOptions } from '../souledAgent';
-import type { Brain } from '../../cognition/memory/retrieval/store/Brain';
+import { Brain } from '../../cognition/memory/retrieval/store/Brain';
+import { Memory } from '../../cognition/memory/io/facade/Memory';
+import { registerLiveMemoryManager } from '../../cognition/memory/io/liveMemoryManagers';
+import { SqlStorageMemoryArchive } from '../../cognition/memory/archive/SqlStorageMemoryArchive';
 import { ForgottenLedger } from '../../cognition/memory/suppression/ForgottenLedger';
 import { canonicalJson } from '../../cognition/learning/ledger/canonical';
 import { tombstoneHash } from '../../cognition/learning/ledger/Ledger';
 import { UserWikiStore } from '../../cognition/substrate/memory/wiki/UserWikiStore';
+import { GMI } from '../../cognition/substrate/GMI';
 import type { AgentMemoryProvider, MemoryHookContext } from '../agent';
 import { reply, script, type ProviderScript } from './helpers/stubProviders';
 import { resetLoggerFactory, setLogger } from '../../core/logging/loggerFactory';
 import { globalLLMProviderHealth } from '../../core/safety/LLMProviderHealthRegistry';
 import { conversationScopeKey } from '../../cognition/memory/retrieval/store/conversationScopeKey';
 import { guardMemoryProvider } from '../../cognition/memory/suppression/guardMemoryProvider';
+import { guardedWrite } from '../../cognition/memory/suppression/guardedWrite';
 import { LEARNING_SCHEMA_DDL } from '../../cognition/learning/store/schema';
 
 /**
@@ -318,6 +323,387 @@ describe.each(RUNTIMES)('with %s', (_name, runtime) => {
   });
 
   describe('forgetUser', () => {
+    it("refuses a direct write on agent.memory filed under a forgotten person or their linked session, and writes another person's", async () => {
+      const { a } = await open({ compile: false });
+      const memory = a.memory!;
+      const scopeId = keyOf(alice);
+      const trace = await memory.remember('Snapshot before erasure', { scope: 'conversation', scopeId });
+      const snapshot = (await memory.readTrace(trace.id))!;
+      const session = { kind: 'session' as const, id: 'linked' };
+      await a.forgetUser!('alice', { linkedSessions: [session.id] });
+
+      const page = { pageId: 'entities/canary', content: 'Refused canary page', contentHash: 'canary' };
+      const writes = [
+        () => memory.remember('Refused canary trace', { scope: 'conversation', scopeId, entities: ['Canary'] }),
+        () => memory.writePageRow(scopeId, page),
+        () => memory.reindexPageRow(keyOf(session), page.pageId, () => []),
+        () => memory.restoreTrace(trace.id, snapshot),
+      ];
+      const refusals = lines('memory.write_refused').length;
+      for (const write of writes) await expect(write()).rejects.toThrow(/forgotten/i);
+      // One line a refused write, and nothing of any of them is kept.
+      expect(lines('memory.write_refused').slice(refusals)).toMatchObject(writes.map(() => ({ reason: 'forgotten' })));
+      expect(tracesOf(scopeId)).toEqual([]);
+      expect(pagesOf(scopeId)).toEqual([]);
+      expect(registryOf(scopeId)).toEqual([]);
+      await expect(memory.remember('Other person', { scope: 'conversation', scopeId: keyOf(bob) })).resolves.toBeDefined();
+    });
+
+    it('refuses every direct write through a handle that lacks a tombstone key another handle wrote with, and its reapply needs the key', async () => {
+      const { a: stale } = await open({ compile: false });
+      await turn(stale, 'bob-session', bob.id, 'BOB-HISTORY-CANARY');
+      const { a: rotated } = await open({
+        compile: false,
+        tombstoneKey: { current: 'k-new', previous: [SUITE_KEY] },
+      });
+      await rotated.forgetUser!(alice.id);
+      const before = saidOf(keyOf(bob));
+      expect(before).toHaveLength(2);
+
+      // The stale handle cannot tell whom the new key's tombstones cover: it writes for nobody.
+      for (const who of [alice, bob, { kind: 'session' as const, id: 'unrelated-session' }]) {
+        await expect(
+          stale.memory!.remember('Refused after rotation', { scope: 'conversation', scopeId: keyOf(who) }),
+        ).rejects.toThrow(/forgotten/i);
+      }
+      // Its reapply names the missing key and deletes nothing of anyone.
+      await expect(stale.applyTombstones!()).rejects.toMatchObject({ code: 'KEY_REQUIRED' });
+      expect(saidOf(keyOf(bob))).toEqual(before);
+      // The handle that holds both keys still writes for another person.
+      await expect(
+        rotated.memory!.remember('Allowed after rotation', { scope: 'conversation', scopeId: keyOf(bob) }),
+      ).resolves.toBeDefined();
+    });
+
+    it("empties a handle's open session of a person another handle forgot at its next applyTombstones, though no row of theirs is left", async () => {
+      const { a: kept, s } = await open({ compile: false });
+      await turn(kept, 'alice-session', alice.id, 'My canary is HERON-HISTORY-9.');
+      const { a: other } = await open({ compile: false });
+      await other.forgetUser!(alice.id);
+      expect(saidOf(keyOf(alice))).toEqual([]);
+
+      // The store holds nothing of hers: the re-application deletes her again for the session the handle holds open.
+      const reports = await kept.applyTombstones!();
+      expect(reports).toHaveLength(1);
+      expect(reports[0].parts[3]).toEqual({ part: 'sessions', reached: true, deleted: 1 });
+      // Her next turn sends nothing of what she said before the deletion.
+      const seen = s.seen.length;
+      await kept.session('alice-session', { userId: alice.id }).send('Anything else?');
+      expect(s.seen.length).toBeGreaterThan(seen);
+      for (const call of s.seen.slice(seen)) expect(JSON.stringify(call.messages)).not.toContain('HERON-HISTORY-9');
+      expect(saidOf(keyOf(alice))).toEqual([]);
+      // The emptied session is left as it is from then on: a further re-application deletes nobody again.
+      expect(await kept.applyTombstones!()).toEqual([]);
+    });
+
+    for (const how of ['send', 'stream'] as const) {
+      it(`empties a handle's open session of a person another handle forgot before that session's next model call (${how}), with no applyTombstones`, async () => {
+        const { a: kept, s } = await open({ compile: false });
+        await turn(kept, 'alice-session', alice.id, 'My canary is HERON-TURN-5.');
+        const { a: other } = await open({ compile: false });
+        await other.forgetUser!(alice.id);
+
+        // Her next turn on the handle that did not make the deletion sends nothing she said before it.
+        const seen = s.seen.length;
+        const session = kept.session('alice-session', { userId: alice.id });
+        if (how === 'send') {
+          await session.send('Anything else?');
+        } else {
+          const streamed = session.stream('Anything else?');
+          const reader = streamed.textStream[Symbol.asyncIterator]();
+          while (!(await reader.next()).done) {
+            // Read to its end.
+          }
+          await streamed.text;
+        }
+        expect(s.seen.length).toBeGreaterThan(seen);
+        for (const call of s.seen.slice(seen)) expect(JSON.stringify(call.messages)).not.toContain('HERON-TURN-5');
+        // Nothing of hers is filed, and the session counts as emptied: a re-application deletes nobody again.
+        expect(saidOf(keyOf(alice))).toEqual([]);
+        expect(await kept.applyTombstones!()).toEqual([]);
+        // Her turns after that keep the session's history from then on, the turn the check emptied it for included.
+        const next = s.seen.length;
+        await session.send('Still there?');
+        expect(s.seen.length).toBeGreaterThan(next);
+        for (const call of s.seen.slice(next)) expect(JSON.stringify(call.messages)).not.toContain('HERON-TURN-5');
+        expect(s.seen.slice(next).some((call) => JSON.stringify(call.messages).includes('Anything else?'))).toBe(true);
+      });
+    }
+
+    it('checks a session opened again under its id after close, whatever history the host gives it', async () => {
+      const { a: kept, s } = await open({ compile: false });
+      const first = kept.session('alice-session', { userId: alice.id });
+      await turn(kept, 'alice-session', alice.id, 'My canary is HERON-REOPEN-7.');
+      const saved = first.messages();
+      const { a: other } = await open({ compile: false });
+      await other.forgetUser!(alice.id);
+      // Her next turn empties the session, which then counts as emptied.
+      await first.send('Anything else?');
+      await first.close();
+
+      // The host opens the id again and restores what it saved before the deletion: the new opening is checked at its
+      // first turn, and sends none of it.
+      const again = kept.session('alice-session', { userId: alice.id });
+      again.reseed(saved);
+      const seen = s.seen.length;
+      await again.send('Still there?');
+      expect(s.seen.length).toBeGreaterThan(seen);
+      for (const call of s.seen.slice(seen)) expect(JSON.stringify(call.messages)).not.toContain('HERON-REOPEN-7');
+    });
+
+    // The GMI runtime waits for a session's running turn before it empties the session.
+    if (!('runtime' in runtime)) {
+      it('checks a session opened again under its id after a close that came while a deletion waited for its turn', async () => {
+        let release!: () => void;
+        const gate = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        const { a, s } = await open({ compile: false }, [reply.text('A heron, lovely.'), reply.hold([], gate, reply.text('Noted, still.'))]);
+        await turn(a, 'alice-session', alice.id, 'My canary is HERON-CLOSED-8.');
+        const first = a.session('alice-session', { userId: alice.id });
+        const saved = first.messages();
+        // A turn of hers waits for the model while the same handle deletes her: the deletion empties the session's
+        // messages at once, and waits for the turn before its GMI forgets her.
+        const calls = s.seen.length;
+        const running = first.send('And another thing.').catch(() => undefined);
+        await vi.waitFor(() => expect(s.seen).toHaveLength(calls + 1));
+        const forgetting = a.forgetUser!(alice.id);
+        await vi.waitFor(() => expect(first.messages()).toEqual([]), { timeout: 4_000 });
+        // The host closes the session meanwhile: the close stops the turn, and the deletion's emptying ends after it.
+        const closing = first.close();
+        release();
+        await running;
+        await closing;
+        await forgetting;
+
+        // The host opens the id again and restores what it saved before the deletion: the new opening is checked at
+        // its first turn, and sends none of it.
+        const again = a.session('alice-session', { userId: alice.id });
+        again.reseed(saved);
+        const seen = s.seen.length;
+        await again.send('Still there?');
+        expect(s.seen.length).toBeGreaterThan(seen);
+        for (const call of s.seen.slice(seen)) expect(JSON.stringify(call.messages)).not.toContain('HERON-CLOSED-8');
+      });
+    }
+
+    it('checks a session opened again with no user after an older handle of its id outlived the close', async () => {
+      const { a: kept, s } = await open({ compile: false });
+      const first = kept.session('visitor-9', { userId: alice.id });
+      // A second handle of the same opening, which the host never closes.
+      const older = kept.session('visitor-9', { userId: alice.id });
+      await first.send('My canary is HERON-STALE-6.');
+      const saved = first.messages();
+      await first.close();
+      // The host opens the id again with no user, gives it what it saved, and another handle forgets the session.
+      const again = kept.session('visitor-9');
+      again.reseed(saved);
+      const { a: other } = await open({ compile: false });
+      await other.forgetUser!('bob', { linkedSessions: ['visitor-9'] });
+
+      const seen = s.seen.length;
+      await again.send('Still there?');
+      expect(s.seen.length).toBeGreaterThan(seen);
+      for (const call of s.seen.slice(seen)) expect(JSON.stringify(call.messages)).not.toContain('HERON-STALE-6');
+      expect(older.id).toBe('visitor-9');
+    });
+
+    // The legacy runtime hands out a handle of its own for each session(id) call over one opening's history.
+    if ('runtime' in runtime) {
+      it("empties a surviving handle's history of a closed opening at its turn, once its person is forgotten", async () => {
+        const { a: kept, s } = await open({ compile: false });
+        const first = kept.session('shared-1', { userId: alice.id });
+        const surviving = kept.session('shared-1', { userId: alice.id });
+        await first.send('Hello.');
+        await first.close();
+        // The surviving handle goes on over the closed opening's history after the close.
+        await surviving.send('My canary is HERON-AFTER-7.');
+        const { a: other } = await open({ compile: false });
+        await other.forgetUser!(alice.id);
+
+        const seen = s.seen.length;
+        await surviving.send('Anything else?');
+        expect(s.seen.length).toBeGreaterThan(seen);
+        for (const call of s.seen.slice(seen)) expect(JSON.stringify(call.messages)).not.toContain('HERON-AFTER-7');
+        // Emptied once: its next turn keeps the turn that found the deletion.
+        const next = s.seen.length;
+        await surviving.send('Still there?');
+        expect(s.seen.slice(next).some((call) => JSON.stringify(call.messages).includes('Anything else?'))).toBe(true);
+      });
+
+      it("leaves a newer opening of a session id as it is when a surviving handle of a closed opening finds its person forgotten", async () => {
+        const { a: kept, s } = await open({ compile: false });
+        const first = kept.session('shared-2', { userId: alice.id });
+        const surviving = kept.session('shared-2', { userId: alice.id });
+        await first.send('My canary is HERON-OLD-2.');
+        await first.close();
+        // The id is opened again for another person, with history of his own.
+        const his = kept.session('shared-2', { userId: bob.id });
+        await his.send('My canary is WREN-NEW-3.');
+        const { a: other } = await open({ compile: false });
+        await other.forgetUser!(alice.id);
+
+        // Her surviving handle's turn finds her forgotten: his opening keeps its history.
+        await surviving.send('Anything else?');
+        const seen = s.seen.length;
+        await his.send('Still there?');
+        expect(s.seen.slice(seen).some((call) => JSON.stringify(call.messages).includes('WREN-NEW-3'))).toBe(true);
+      });
+    }
+
+    it("keeps a session's history, and files nothing of its turn, when the ledger holds a tombstone key the handle was not given", async () => {
+      const { a: stale, s } = await open({ compile: false });
+      await turn(stale, 'bob-session', bob.id, 'My canary is KITE-KEPT-3.');
+      const filed = saidOf(keyOf(bob));
+      const { a: rotated } = await open({
+        compile: false,
+        tombstoneKey: { current: 'k-new', previous: [SUITE_KEY] },
+      });
+      await rotated.forgetUser!(alice.id);
+
+      // The stale handle cannot tell whom the new key's tombstones cover: Bob's session is not cleared, and nothing of
+      // the turn is filed.
+      const seen = s.seen.length;
+      await stale.session('bob-session', { userId: bob.id }).send('What was my canary?');
+      expect(s.seen.length).toBeGreaterThan(seen);
+      expect(s.seen.slice(seen).some((call) => JSON.stringify(call.messages).includes('KITE-KEPT-3'))).toBe(true);
+      expect(saidOf(keyOf(bob))).toEqual(filed);
+      expect(lines('memory.write_refused')).toContainEqual(expect.objectContaining({ reason: 'forgotten' }));
+    });
+
+    it("leaves a session a deletion emptied as it is at the next applyTombstones, and empties the person's session opened after it", async () => {
+      const { a: kept, s } = await open({ compile: false });
+      await turn(kept, 'alice-first', alice.id, 'My canary is HERON-FIRST-9.');
+      const { a: other } = await open({ compile: false });
+      await other.forgetUser!(alice.id);
+      // The re-application empties her first session.
+      const first = await kept.applyTombstones!();
+      expect(first).toHaveLength(1);
+      expect(first[0].parts[3]).toEqual({ part: 'sessions', reached: true, deleted: 1 });
+      // She goes on in that session after the deletion, and a second session of hers is opened and has no turn yet
+      // (a turn would find her forgotten and empty it at once).
+      await kept.session('alice-first', { userId: alice.id }).send('Now it is KESTREL-AFTER-2.');
+      kept.session('alice-second', { userId: alice.id });
+
+      // The second session makes her live again: the re-application empties it, and it alone.
+      const again = await kept.applyTombstones!();
+      expect(again).toHaveLength(1);
+      expect(again[0].parts[3]).toEqual({ part: 'sessions', reached: true, deleted: 1 });
+      const seen = s.seen.length;
+      await kept.session('alice-first', { userId: alice.id }).send('Anything else?');
+      const firstSent = JSON.stringify(s.seen.slice(seen).map((call) => call.messages));
+      expect(firstSent).toContain('KESTREL-AFTER-2');
+      expect(firstSent).not.toContain('HERON-FIRST-9');
+    });
+
+    // The GMI runtime (no runtime set) empties a session through its GMI.
+    if (!('runtime' in runtime)) {
+      it("marks a session a deletion emptied when another session of the person could not be emptied, so the next applyTombstones empties only that one", async () => {
+        const { a } = await open({ compile: false });
+        await turn(a, 'alice-one', alice.id, 'My canary is ONE-1.');
+        await turn(a, 'alice-two', alice.id, 'My canary is TWO-2.');
+        // One of her two sessions cannot be emptied by the deletion.
+        const failing = vi.spyOn(GMI.prototype, 'forgetPerson').mockRejectedValueOnce(new Error('the session could not be emptied'));
+        const report = await a.forgetUser!(alice.id);
+        failing.mockRestore();
+        expect(report.parts[3]).toMatchObject({ part: 'sessions', reached: false });
+        // With no turn meanwhile (a turn would empty its own session first), the re-application empties the session
+        // the deletion could not, and leaves the one it emptied.
+        const again = await a.applyTombstones!();
+        expect(again).toHaveLength(1);
+        expect(again[0].parts[3]).toEqual({ part: 'sessions', reached: true, deleted: 1 });
+      });
+    }
+
+    it('keeps the trace a key already held when a direct write of the same words cannot read the ledger after it', async () => {
+      const { a } = await open({ compile: false });
+      const memory = a.memory!;
+      const scopeId = keyOf(alice);
+      const first = await memory.remember('Kept words', { scope: 'conversation', scopeId });
+      const ledger = memory.forgotten!;
+      const read = ledger.isForgotten.bind(ledger);
+      let reads = 0;
+      // The read before the write answers; the read after it fails.
+      vi.spyOn(ledger, 'isForgotten').mockImplementation(async (who) => {
+        reads += 1;
+        if (reads === 2) throw new Error('the ledger went away');
+        return read(who);
+      });
+      await expect(memory.remember('Kept words', { scope: 'conversation', scopeId })).rejects.toThrow('the ledger went away');
+      // The write stored nothing new, so nothing is taken back: the trace the key held is still there.
+      expect(saidOf(scopeId).map((trace) => trace.id)).toEqual([first.id]);
+      expect(registryOf(scopeId)).toHaveLength(1);
+    });
+
+    it("takes back only the new trace when a direct write cannot read the ledger after it, and keeps the key's earlier traces", async () => {
+      const { a } = await open({ compile: false });
+      const memory = a.memory!;
+      const scopeId = keyOf(alice);
+      const earlier = await memory.remember('Earlier words', { scope: 'conversation', scopeId });
+      const ledger = memory.forgotten!;
+      const read = ledger.isForgotten.bind(ledger);
+      let reads = 0;
+      // The read before the write answers; the read after it fails.
+      vi.spyOn(ledger, 'isForgotten').mockImplementation(async (who) => {
+        reads += 1;
+        if (reads === 2) throw new Error('the ledger went away');
+        return read(who);
+      });
+      await expect(memory.remember('New words', { scope: 'conversation', scopeId })).rejects.toThrow('the ledger went away');
+      // The new trace is taken back; the trace the key held before it, and the key's registry row, stay.
+      expect(saidOf(scopeId).map((trace) => trace.id)).toEqual([earlier.id]);
+      expect(registryOf(scopeId)).toHaveLength(1);
+    });
+
+    it('checks a direct write that work started inside a guarded write makes after that write has settled', async () => {
+      const { a } = await open({ compile: false });
+      const memory = a.memory!;
+      const scopeId = keyOf(alice);
+      let resume: () => void = () => undefined;
+      const resumed = new Promise<void>((resolve) => {
+        resume = resolve;
+      });
+      let late: Promise<unknown> = Promise.resolve();
+      const first = await guardedWrite(
+        memory.forgotten!,
+        alice,
+        async () => {
+          // Work the write starts and does not wait for: it writes again once the person has been forgotten.
+          late = (async () => {
+            await resumed;
+            return memory.remember('Written after the deletion', { scope: 'conversation', scopeId });
+          })();
+          return memory.remember('Written before the deletion', { scope: 'conversation', scopeId });
+        },
+        async (trace) => {
+          await memory.deleteTraces([trace.id]);
+        },
+      );
+      expect(first.status).toBe('written');
+      await a.forgetUser!('alice');
+      resume();
+      await expect(late).rejects.toThrow(/forgotten/i);
+      expect(saidOf(scopeId)).toEqual([]);
+    });
+
+    it("checks a direct write made inside a guarded write of the same person against another ledger with its own ledger", async () => {
+      const { a } = await open({ compile: false });
+      const memory = a.memory!;
+      const scopeId = keyOf(alice);
+      await a.forgetUser!('alice');
+      // A guarded write of hers checked against a ledger that holds no tombstone of hers: another agent's, say.
+      const elsewhere = { isForgotten: async () => false };
+      const written = guardedWrite(
+        elsewhere,
+        alice,
+        () => memory.remember('Written through another ledger', { scope: 'conversation', scopeId }),
+        async () => undefined,
+      );
+      // This agent's ledger holds her tombstone: its guard checks the write and refuses it.
+      await expect(written).rejects.toThrow(/forgotten/i);
+      expect(tracesOf(scopeId)).toEqual([]);
+    });
+
     it('deletes one user for good and leaves the other', async () => {
       // Unkeyed tombstones: a ledger that already holds one lets a second user in with no key.
       const { a } = await open({ tombstoneKey: undefined });
@@ -488,6 +874,144 @@ describe.each(RUNTIMES)('with %s', (_name, runtime) => {
       expect(lines('memory.forget_done')).toHaveLength(3);
     });
 
+    /** Makes the ledger table of `file` refuse a row of `hash`, until the returned function lifts it. */
+    const refuseRow = (file: string, hash: string): (() => void) => {
+      const db = new Database(file);
+      try {
+        db.exec(
+          `CREATE TRIGGER refuse_row BEFORE INSERT ON agentos_learning_forgotten WHEN NEW.hash = '${hash}' BEGIN SELECT RAISE(ABORT, 'refused'); END`,
+        );
+      } finally {
+        db.close();
+      }
+      return () => {
+        const again = new Database(file);
+        try {
+          again.exec('DROP TRIGGER refuse_row');
+        } finally {
+          again.close();
+        }
+      };
+    };
+
+    it("writes a person's tombstone and her linked session's in one write to the copy: a copy that refuses one leaves neither, and deletes nothing", async () => {
+      const { a } = await open({ compile: false });
+      const visitor = { kind: 'session' as const, id: 'visitor-1' };
+      await turn(a, 'alice-session', alice.id, 'My canary is LARK-LINK-1.');
+      await turn(a, 'visitor-1', undefined, 'My canary is WREN-LINK-2.');
+      const herWords = saidOf(keyOf(alice));
+      const visitorWords = saidOf(keyOf(visitor));
+      // The copy refuses the session's tombstone.
+      const lift = refuseRow(copyFile(), await ForgottenLedger.hash('', visitor, SUITE_KEY));
+
+      await expect(a.forgetUser!(alice.id, { linkedSessions: ['visitor-1'] })).rejects.toThrow();
+      // The copy took neither tombstone, so the deletion deleted nothing of either of them.
+      expect(await a.memory!.isForgotten(alice)).toBe(false);
+      expect(await a.memory!.isForgotten(visitor)).toBe(false);
+      expect(saidOf(keyOf(alice))).toEqual(herWords);
+      expect(saidOf(keyOf(visitor))).toEqual(visitorWords);
+
+      // Made again once the copy takes it, the deletion deletes both.
+      lift();
+      const report = await a.forgetUser!(alice.id, { linkedSessions: ['visitor-1'] });
+      expect(report.tombstone).toEqual({ form: 'keyed', written: true });
+      expect(saidOf(keyOf(alice))).toEqual([]);
+      expect(saidOf(keyOf(visitor))).toEqual([]);
+    });
+
+    it('leaves a person and her linked session both forgotten when the store refuses their tombstones after the copy took them, and the next applyTombstones deletes both with no link kept', async () => {
+      const { a } = await open({ compile: false });
+      const visitor = { kind: 'session' as const, id: 'visitor-2' };
+      await turn(a, 'alice-session', alice.id, 'My canary is LARK-LINK-3.');
+      await turn(a, 'visitor-2', undefined, 'My canary is WREN-LINK-4.');
+      // The store refuses the session's tombstone once the copy has committed both.
+      const lift = refuseRow(storeFile(), await ForgottenLedger.hash('', visitor, SUITE_KEY));
+
+      await expect(a.forgetUser!(alice.id, { linkedSessions: ['visitor-2'] })).rejects.toThrow();
+      // The copy holds both: each is forgotten, and none of their writes is filed from now on.
+      expect(await a.memory!.isForgotten(alice)).toBe(true);
+      expect(await a.memory!.isForgotten(visitor)).toBe(true);
+
+      // The re-application brings the store up to date from the copy and deletes what each still holds, found by the
+      // subject alone: the call that named the link is gone.
+      lift();
+      const reports = await a.applyTombstones!();
+      expect(reports.length).toBeGreaterThanOrEqual(2);
+      expect(saidOf(keyOf(alice))).toEqual([]);
+      expect(saidOf(keyOf(visitor))).toEqual([]);
+    });
+
+    it("drops a person's correction the copy keeps under another agent's key in the tombstones' own write", async () => {
+      const { a } = await open({ compile: false });
+      await turn(a, 'alice-session', alice.id, 'My canary is LARK-KEPT-1.');
+      const ledger = a.memory!.forgotten!;
+      const otherKey = conversationScopeKey('other-agent', alice);
+      await ledger.keepCorrection({ traceId: 'trace-other-1', scopeId: otherKey, text: 'A correction kept elsewhere.', createdAt: Date.now() });
+      // A read of the kept corrections made before the tombstones' write does not see it, as when it is filed meanwhile.
+      const scan = vi.spyOn(ledger, 'keptCorrections').mockResolvedValue([]);
+      await a.forgetUser!(alice.id);
+      scan.mockRestore();
+      expect((await ledger.keptCorrections()).map((row) => row.scopeId)).not.toContain(otherKey);
+    });
+
+    it('refuses a blank user id before it forgets any linked session, when the agent runs a learning layer', async () => {
+      vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+      const { a } = await open({ runtime: 'gmi', learning: true });
+      const visitor = { kind: 'session' as const, id: 'visitor-blank' };
+      await expect(a.forgetUser!('   ', { linkedSessions: ['visitor-blank'] })).rejects.toThrow('non-blank');
+      expect(await a.memory!.isForgotten(visitor)).toBe(false);
+    });
+
+    it("opens a second person's session on the same handle after an unkeyed deletion the store refused once the copy took it", async () => {
+      const { a } = await open({ compile: false, tombstoneKey: undefined });
+      const visitor = { kind: 'session' as const, id: 'visitor-unkeyed' };
+      await turn(a, 'alice-session', alice.id, 'My canary is LARK-UNKEYED-1.');
+      const lift = refuseRow(storeFile(), await ForgottenLedger.hash('', visitor));
+      await expect(a.forgetUser!(alice.id, { linkedSessions: ['visitor-unkeyed'] })).rejects.toThrow();
+      lift();
+      // The copy holds unkeyed tombstones now: a second person needs no tombstone key on this handle.
+      expect(() => a.session('bob-session', { userId: bob.id })).not.toThrow();
+    });
+
+    if ('runtime' in runtime) {
+      it("does not wait past the deadline for a linked session's write that started after the set's wait", async () => {
+        const { a } = await open({ compile: false });
+        const ledger = a.memory!.forgotten!;
+        const visitorKey = keyOf({ kind: 'session', id: 'visitor-late' });
+        // The visitor's writes wait for the gate; every other write runs.
+        let release!: () => void;
+        const gate = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        let held = 0;
+        const remember = a.memory!.remember.bind(a.memory!);
+        vi.spyOn(a.memory!, 'remember').mockImplementation(async (...args: Parameters<typeof remember>) => {
+          if (args[1]?.scopeId === visitorKey) {
+            held += 1;
+            await gate;
+          }
+          return remember(...args);
+        });
+        // The visitor's turn starts once the set has waited, before its tombstones are written, and its write is held.
+        const together = ledger.markForgottenTogether.bind(ledger);
+        let visitorTurn: Promise<unknown> | undefined;
+        vi.spyOn(ledger, 'markForgottenTogether').mockImplementation(async (...args: Parameters<typeof together>) => {
+          visitorTurn = a.session('visitor-late').send('My canary is WREN-LATE-9.').catch(() => undefined);
+          await vi.waitFor(() => expect(held).toBeGreaterThan(0), { timeout: 4_000 });
+          return together(...args);
+        });
+
+        const report = await a.forgetUser!(alice.id, { linkedSessions: ['visitor-late'] });
+        // The deletion did not wait for the held write: it says a write was still running.
+        expect(report.pendingAtDeadline).toBeGreaterThanOrEqual(1);
+        expect(report.complete).toBe(false);
+        // The write lands after the tombstone, and is taken back.
+        release();
+        await visitorTurn;
+        await vi.waitFor(() => expect(saidOf(visitorKey)).toEqual([]), { timeout: 4_000 });
+      });
+    }
+
     it('a compile and a deletion started together leave no page', async () => {
       const { a } = await open();
       await turn(a, 's1', 'alice', 'My canary is LARK-7.');
@@ -530,7 +1054,7 @@ describe.each(RUNTIMES)('with %s', (_name, runtime) => {
       await turn(a, 's1', 'alice', 'My canary is LARK-7.');
       const held = session.messages().length;
       expect(held).toBeGreaterThan(0);
-      vi.spyOn(a.memory!.forgotten!, 'markForgotten').mockRejectedValueOnce(new Error('the copy cannot be written'));
+      vi.spyOn(a.memory!.forgotten!, 'markForgottenTogether').mockRejectedValueOnce(new Error('the copy cannot be written'));
 
       await expect(a.forgetUser!('alice')).rejects.toThrow('the copy cannot be written');
 
@@ -664,7 +1188,7 @@ describe.each(RUNTIMES)('with %s', (_name, runtime) => {
       expect(pagesOf(keyOf(alice))).toEqual([]);
     });
 
-    it("deletes the page another user's compile writes from what the user said while the deletion runs", async () => {
+    it("leaves no page another user's compile makes from what the user said while the deletion runs", async () => {
       let release!: () => void;
       const gate = new Promise<void>((resolve) => {
         release = resolve;
@@ -681,15 +1205,21 @@ describe.each(RUNTIMES)('with %s', (_name, runtime) => {
       await vi.waitFor(() => expect(s.seen).toHaveLength(calls + 1));
 
       const forgetting = a.forgetUser!('bob');
-      // The deletion lists her pages and deletes what he said before her compile writes its page.
-      await new Promise((resolve) => setTimeout(resolve, 200));
+      // The deletion lists her pages and deletes what he said before her compile writes its page: the model answers
+      // once his trace is gone from the store.
+      await vi.waitFor(() => expect(rows(storeFile(), "SELECT id FROM memory_traces WHERE content LIKE '%WREN-2%'")).toEqual([]), {
+        timeout: 10_000,
+      });
       release();
       await compiling;
       const report = await forgetting;
 
       expect(rows(storeFile(), "SELECT page_id FROM memory_pages WHERE content LIKE '%WREN-2%'")).toEqual([]);
       expect(rows(storeFile(), "SELECT id FROM memory_traces WHERE content LIKE '%WREN-2%'")).toEqual([]);
-      expect(report.pages).toEqual({ deleted: 1, failed: [] });
+      // Her compile's page lists what he said, which the deletion removed while the model ran: the page is not written,
+      // so the deletion has no page of hers to delete.
+      expect(lines('memory.compile_skipped')).toContainEqual(expect.objectContaining({ reason: 'sources_gone' }));
+      expect(report.pages).toEqual({ deleted: 0, failed: [] });
       expect(report.complete).toBe(true);
     });
   });
@@ -729,6 +1259,48 @@ describe.each(RUNTIMES)('with %s', (_name, runtime) => {
         expect(tracesOf(keyOf(subject))).toEqual([]);
         expect(lines('memory.tombstone_reapplied')).toHaveLength(1);
       });
+
+      it("writes a learner's tombstone to the ledger once a deletion, and a re-application after a restore writes it no more", async () => {
+        const learning = { learning: { agentKey: 'aria-1' } };
+        const { a } = await open(learning);
+        await turn(a, 's1', 'alice', 'My canary is LARK-7.');
+        await a.close();
+        const backup = path.join(dir, 'backup.sqlite');
+        fs.copyFileSync(storeFile(), backup);
+
+        // The deletion writes the person and the linked session in one write, and the learning layer's part writes
+        // no second tombstone: each write advances the ledger's state mark.
+        const { a: second } = await open(learning);
+        const ledger = second.memory!.forgotten!;
+        const single = vi.spyOn(ledger, 'markForgotten');
+        const together = vi.spyOn(ledger, 'markForgottenTogether');
+        const before = stateIn(copyFile());
+        const report = await second.forgetUser!('alice', { linkedSessions: ['s1'] });
+        expect(report.tombstone.written).toBe(true);
+        expect(report.stores).toContainEqual(expect.objectContaining({ store: 'learning store', reached: true }));
+        expect(together).toHaveBeenCalledTimes(1);
+        expect(together.mock.calls[0]![0]).toEqual([alice, { kind: 'session', id: 's1' }]);
+        expect(single).not.toHaveBeenCalled();
+        const forgotten = stateIn(copyFile());
+        expect(forgotten > before).toBe(true);
+        expect(stateIn(storeFile())).toBe(forgotten);
+        expect(saidOf(keyOf(alice))).toEqual([]);
+        await second.close();
+
+        // Put back from before the deletion, the store holds alice's rows and the learning tables that name her
+        // again. The open applies her tombstone again and deletes them, through the learning layer too, and the
+        // ledger's state stays where the deletion left it.
+        swapStore(backup);
+        expect(saidOf(keyOf(alice))).toHaveLength(2);
+        events.length = 0;
+        const { a: third } = await open(learning);
+        expect(lines('memory.tombstone_reapplied')).toHaveLength(1);
+        expect(lines('memory.tombstone_reapplied')[0]).toMatchObject({ subjects: 1 });
+        expect(saidOf(keyOf(alice))).toEqual([]);
+        expect(await third.memory!.forgotten!.isForgotten(alice)).toBe(true);
+        expect(stateIn(copyFile())).toBe(forgotten);
+        expect(stateIn(storeFile())).toBe(forgotten);
+      });
     }
 
     it('cleans a store put back from before the deletion, at the next open', async () => {
@@ -761,6 +1333,234 @@ describe.each(RUNTIMES)('with %s', (_name, runtime) => {
       expect(lines('memory.tombstone_reapplied')[0]).toMatchObject({ subjects: 1, reconciled: 1 });
       expect(stateIn(storeFile())).toBe(stateIn(copyFile()));
       expect(stateIn(storeFile()) > stateIn(backup)).toBe(true);
+    });
+
+    it("deletes a person's learner scopes and a linked session's scopes, read back from their ids, and again after a restore", async () => {
+      const { a } = await open();
+      await turn(a, 's1', 'bob', 'I like tea.');
+      // The encoded scope-id form, as a learning layer's open leaves a Brain.
+      await a.memory!.ensureEncodedScopeIds();
+      const brain = brainOf(a);
+      const plantIn = (into: Brain, id: string, scope: string, scopeId: string, content: string, metadata = '{}') =>
+        into.run(
+          `INSERT INTO memory_traces
+           (brain_id, id, type, scope, content, embedding, strength, created_at,
+            last_accessed, retrieval_count, tags, emotions, metadata, deleted, scope_id)
+         VALUES (?, ?, 'episodic', ?, ?, NULL, 1.0, ?, NULL, 0, '[]', '{}', ?, 0, ?)`,
+          [into.brainId, id, scope, content, Date.now(), metadata, scopeId],
+        );
+      const plant = (id: string, scope: string, scopeId: string, content: string) => plantIn(brain, id, scope, scopeId, content);
+      // alice's learner scopes, and session s9's scopes as a turn with no learner files them: no conversation key names
+      // either. What stays: bob's, session s8's, an alice of a learning namespace this store's ledger does not read, and
+      // the agent's own persona memory.
+      await plant('alice-user', 'user', 'alice', 'Sentinel-L1 alice keeps bees.');
+      await plant('alice-persona', 'persona', 'alice::aria', 'Sentinel-L2 alice to aria.');
+      await plant('s9-user', 'user', '/s9', 'Sentinel-L3 said on s9.');
+      await plant('s9-persona', 'persona', '/s9::aria', 'Sentinel-L4 said to aria on s9.');
+      await plant('agent-persona', 'persona', 'aria-1', 'Sentinel-K4 the agent of its own.');
+      await plant('bob-user', 'user', 'bob', 'Sentinel-K1 bob keeps goats.');
+      await plant('s8-user', 'user', '/s8', 'Sentinel-K2 said on s8.');
+      await plant('other-alice', 'user', 'other/alice', 'Sentinel-K3 an alice of another namespace.');
+      await a.close();
+      const backup = path.join(dir, 'backup.sqlite');
+      fs.copyFileSync(storeFile(), backup);
+      const left = () =>
+        rows<{ id: string }>(storeFile(), "SELECT id FROM memory_traces WHERE scope IN ('user', 'persona', 'thread') ORDER BY id").map((row) => row.id);
+      const kept = ['agent-persona', 'bob-user', 'other-alice', 's8-user'];
+
+      const { a: second } = await open();
+      // A row an older writer files while the store is open: its scope id is in its metadata alone.
+      await plantIn(brainOf(second), 'alice-older', 'user', '', 'Sentinel-L6 filed by an older writer.', JSON.stringify({ scopeId: 'alice' }));
+      const report = await second.forgetUser!('alice', { linkedSessions: ['s9'] });
+      expect(report.stores).toContainEqual(expect.objectContaining({ store: 'learner and session scopes', reached: true }));
+      expect(report.stores).toContainEqual(expect.objectContaining({ store: 'learner and session scopes (linked session)', reached: true }));
+      expect(left()).toEqual(kept);
+      await second.close();
+
+      // Put back from before the deletion: the open finds alice and s9 by those scope ids alone, and deletes them again.
+      swapStore(backup);
+      expect(left()).toHaveLength(8);
+      events.length = 0;
+      const { a: third } = await open();
+      expect(left()).toEqual(kept);
+      expect(lines('memory.tombstone_reapplied')).toHaveLength(1);
+      expect(lines('memory.tombstone_reapplied')[0]).toMatchObject({ subjects: 2 });
+      expect(lines('memory.deletion_step_skipped')).toEqual([]);
+      // A session form is never read as a user's id.
+      expect(await third.memory!.forgotten!.isForgotten({ kind: 'user', id: 's9' })).toBe(false);
+      // Nothing is left to apply again: the alice of a namespace the ledger does not read names no subject of it.
+      expect(await third.applyTombstones!()).toEqual([]);
+    });
+
+    it('erases the person from every other Brain on the store, through a memory open over one in this process, names a Brain it could not erase, and erases them again after a restore', async () => {
+      const { a } = await open();
+      await turn(a, 's1', 'alice', 'My canary is LARK-7.');
+      await a.close();
+      // Other Brains on the store's file: another agent's, this agent's old one, one whose deletes fail, and one a
+      // memory of this process holds open. Each holds alice; the other agent's holds bob too.
+      const plant = async (brainId: string, agent: string, userId: string, text: string): Promise<string> => {
+        const other = await Memory.createSqlite(storeFile(), { brainId });
+        try {
+          return (await other.remember(text, { type: 'episodic', scope: 'conversation', scopeId: conversationScopeKey(agent, { kind: 'user', id: userId }) })).id;
+        } finally {
+          await other.close();
+        }
+      };
+      const bees = await plant('other-agent-brain', 'other-agent', 'alice', 'Sentinel-D2 alice keeps bees.');
+      await plant('other-agent-brain', 'other-agent', 'bob', 'Sentinel-K1 bob keeps goats.');
+      await plant('aria-old-brain', 'aria-1', 'alice', 'Sentinel-D3 alice drinks tea.');
+      await plant('broken-brain', 'aria-9', 'alice', 'Sentinel-D4 alice makes jam.');
+      await plant('live-brain', 'other-agent', 'alice', 'Sentinel-D5 alice in a live memory.');
+      // The archived original of alice's trace in the other agent's Brain, as that agent's cognitive memory keeps one.
+      const archived = await Brain.openSqlite(storeFile(), { brainId: 'other-agent-brain' });
+      try {
+        await new SqlStorageMemoryArchive(archived.adapter, archived.features, 'other-agent-brain', { tablePrefix: archived.tablePrefix }).initialize();
+        await archived.run(
+          `INSERT INTO archived_traces (brain_id, trace_id, agent_id, verbatim_content, content_hash, trace_type, created_at, archived_at, archive_reason)
+           VALUES (?, ?, 'other-agent', ?, 'h', 'episodic', ?, ?, 'decay')`,
+          ['other-agent-brain', bees, 'Sentinel-D6 the archived words.', Date.now(), Date.now()],
+        );
+      } finally {
+        await archived.close();
+      }
+      const originals = () => rows<{ trace_id: string }>(storeFile(), 'SELECT trace_id FROM archived_traces').map((row) => row.trace_id);
+      expect(originals()).toEqual([bees]);
+      const backup = path.join(dir, 'backup.sqlite');
+      fs.copyFileSync(storeFile(), backup);
+      const holding = (text: string) =>
+        rows<{ brain_id: string }>(storeFile(), 'SELECT brain_id FROM memory_traces WHERE content = ?', [text]).map((row) => row.brain_id);
+      const alices = ['Sentinel-D2 alice keeps bees.', 'Sentinel-D3 alice drinks tea.', 'Sentinel-D4 alice makes jam.', 'Sentinel-D5 alice in a live memory.'];
+
+      const { a: second } = await open();
+      // A cognitive memory open over live-brain in this process: the deletion deletes alice's key through it first.
+      const live = await Brain.openSqlite(storeFile(), { brainId: 'live-brain' });
+      const asked: string[] = [];
+      const unlist = registerLiveMemoryManager(
+        {
+          deleteScope: async (scope: string, scopeId: string) => {
+            asked.push(`${scope} ${scopeId}`);
+            return { deleted: 0 };
+          },
+          deleteTraces: async () => ({ deleted: 0 }),
+        } as never,
+        live.coordinationToken,
+      );
+      // broken-brain refuses its deletes in storage.
+      const db = new Database(storeFile(), { fileMustExist: true });
+      try {
+        db.exec("CREATE TRIGGER refuse_broken BEFORE DELETE ON memory_traces WHEN OLD.brain_id = 'broken-brain' BEGIN SELECT RAISE(ABORT, 'refused'); END");
+      } finally {
+        db.close();
+      }
+      try {
+        const report = await second.forgetUser!('alice');
+        expect(holding('Sentinel-D2 alice keeps bees.')).toEqual([]);
+        expect(holding('Sentinel-D3 alice drinks tea.')).toEqual([]);
+        expect(holding('Sentinel-D5 alice in a live memory.')).toEqual([]);
+        expect(holding('Sentinel-D4 alice makes jam.')).toEqual(['broken-brain']);
+        expect(holding('Sentinel-K1 bob keeps goats.')).toEqual(['other-agent-brain']);
+        // No memory holds the other agent's Brain open: its archived original goes by the trace's id.
+        expect(originals()).toEqual([]);
+        expect(asked).toContain(`conversation ${conversationScopeKey('other-agent', alice)}`);
+        expect(report.stores).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({ store: 'Brain aria-old-brain', reached: true }),
+            expect.objectContaining({ store: 'Brain broken-brain', reached: false }),
+            expect.objectContaining({ store: 'Brain live-brain', reached: true }),
+            expect.objectContaining({ store: 'Brain other-agent-brain', reached: true }),
+          ]),
+        );
+        expect(report.parts.find(({ part }) => part === 'store')?.reached).toBe(false);
+        expect(report.complete).toBe(false);
+      } finally {
+        unlist();
+        await live.close();
+      }
+      await second.close();
+
+      // Put back from before the deletion, without the failing deletes: the open erases alice from every Brain again.
+      swapStore(backup);
+      for (const text of alices) expect(holding(text)).toHaveLength(1);
+      expect(originals()).toEqual([bees]);
+      await open();
+      for (const text of alices) expect(holding(text)).toEqual([]);
+      expect(holding('Sentinel-K1 bob keeps goats.')).toEqual(['other-agent-brain']);
+      expect(originals()).toEqual([]);
+    });
+
+    it("removes another Brain's index files and counts a log checkpoint a reader held in its re-application as not done, and the agent's next re-application makes it", async () => {
+      const { a } = await open();
+      await a.close();
+      // Another agent's Brain on the store's file, holding a trace the ledger is about to record as deleted.
+      const other = await Memory.createSqlite(storeFile(), { brainId: 'other-agent-brain' });
+      let wasps: string;
+      try {
+        wasps = (await other.remember('Sentinel-W1 bob keeps wasps.', { type: 'episodic', scope: 'conversation', scopeId: conversationScopeKey('other-agent', bob) })).id;
+      } finally {
+        await other.close();
+      }
+      const { a: second } = await open();
+      await second.memory!.forgotten!.markTracesDeleted([wasps]);
+      const adapter = brainOf(second).adapter;
+      expect((await adapter.get<{ journal_mode: string }>('PRAGMA journal_mode'))?.journal_mode).toBe('wal');
+      // The checkpoint answers busy at once rather than waiting for the reader.
+      await adapter.exec('PRAGMA busy_timeout = 0');
+      /** Whether the store's file, or its log, still holds the words. */
+      const inFile = () =>
+        [storeFile(), `${storeFile()}-wal`].some((file) => fs.existsSync(file) && fs.readFileSync(file).includes('Sentinel-W1'));
+      expect(inFile()).toBe(true);
+      // The other Brain's vector index files beside the store's file, as its own open leaves them: they hold the trace's
+      // vector and id, so they go with the trace.
+      const { hnswIndexPath } = await import('../../cognition/memory/retrieval/store/HnswSidecar');
+      const indexFile = hnswIndexPath({ sqlitePath: storeFile(), brainId: 'other-agent-brain', tablePrefix: '' });
+      fs.writeFileSync(indexFile, 'a stale index');
+      fs.writeFileSync(`${indexFile}.map.json`, '{}');
+      // A reader of another connection holds the log from before the delete.
+      const reader = new Database(storeFile(), { fileMustExist: true });
+      try {
+        reader.exec('BEGIN');
+        reader.prepare('SELECT count(*) AS n FROM memory_traces').get();
+        events.length = 0;
+        await second.applyTombstones!();
+        expect(rows(storeFile(), 'SELECT id FROM memory_traces WHERE id = ?', [wasps])).toEqual([]);
+        expect(fs.existsSync(indexFile)).toBe(false);
+        expect(fs.existsSync(`${indexFile}.map.json`)).toBe(false);
+        // The row is gone and its pages are still in the file: the Brain's step is counted as not done.
+        expect(lines('memory.deletion_step_skipped')).toContainEqual(expect.objectContaining({ step: 'store', code: 'BRAIN_UNREACHED' }));
+        expect(inFile()).toBe(true);
+      } finally {
+        reader.exec('ROLLBACK');
+        reader.close();
+      }
+      // The view that deleted the row is gone; the agent's own memory keeps the checkpoint owed and makes it.
+      await second.applyTombstones!();
+      expect(inFile()).toBe(false);
+    });
+
+    it("refuses to open while another Brain on the store's file keeps a forgotten person's trace its database skipped deleting", async () => {
+      const { a } = await open();
+      await a.close();
+      const other = await Memory.createSqlite(storeFile(), { brainId: 'other-agent-brain' });
+      try {
+        await other.remember('Sentinel-S1 alice keeps snails.', { type: 'episodic', scope: 'conversation', scopeId: conversationScopeKey('other-agent', alice) });
+      } finally {
+        await other.close();
+      }
+      const { a: second } = await open();
+      // The other Brain's deletes are skipped by the database without an error, so its erase reports them done.
+      const db = new Database(storeFile(), { fileMustExist: true });
+      try {
+        db.exec("CREATE TRIGGER skip_other BEFORE DELETE ON memory_traces WHEN OLD.brain_id = 'other-agent-brain' BEGIN SELECT RAISE(IGNORE); END");
+      } finally {
+        db.close();
+      }
+      await second.forgetUser!('alice');
+      await second.close();
+      expect(rows<{ id: string }>(storeFile(), "SELECT id FROM memory_traces WHERE brain_id = 'other-agent-brain'")).toHaveLength(1);
+
+      events.length = 0;
+      await expect(open()).rejects.toMatchObject({ name: 'MemoryLedgerError', code: 'LEDGER_REAPPLY_FAILED' });
+      expect(lines('memory.ledger_refused')).toEqual([expect.objectContaining({ type: 'MemoryLedgerError', code: 'LEDGER_REAPPLY_FAILED' })]);
     });
 
     it('raises the mark on forgetUser and leaves it on a re-apply', async () => {

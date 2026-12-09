@@ -168,6 +168,34 @@ describe(`one person's export, on runtime ${RUNTIME}`, () => {
     expect(doc.traces.map((trace) => trace.id).sort()).toEqual(said.map((trace) => trace.id).sort());
     expect(doc.traces.map((trace) => trace.speaker)).toEqual(['user', 'assistant', 'user', 'assistant']);
     expect(doc.pages).toHaveLength(1);
+    // Each trace is what was said, as stored; each page is inferred from the traces it lists.
+    expect(doc.traces.map((trace) => trace.origin)).toEqual(['provided', 'provided', 'provided', 'provided']);
+    expect(doc.pages.map((page) => page.origin)).toEqual(['compiled']);
+    // A note a metaprompt filed of its own reading of the conversation is nobody's words: it is inferred.
+    const imprint = await a.memory!.remember('Seems anxious about the attic.', {
+      type: 'semantic',
+      scope: 'conversation',
+      scopeId: keyOf(alice),
+      tags: ['assistant', 'metaprompt'],
+    });
+    // Words a host filed as the person's, with the same tags, are what the person provided.
+    const spoken = await a.memory!.remember('My attic is full of letters.', {
+      type: 'semantic',
+      scope: 'conversation',
+      scopeId: keyOf(alice),
+      tags: ['assistant', 'metaprompt'],
+      metadata: { speaker: 'user' },
+    });
+    const again = await exportOf(a, 'alice');
+    expect(again.traces.find((trace) => trace.id === imprint.id)?.origin).toBe('inferred');
+    expect(again.traces.find((trace) => trace.id === spoken.id)?.origin).toBe('provided');
+    expect(again.provided.messages.map((message) => message.id)).toContain(spoken.id);
+    expect(again.traces.filter((trace) => trace.id !== imprint.id && trace.id !== spoken.id).map((trace) => trace.origin)).toEqual([
+      'provided',
+      'provided',
+      'provided',
+      'provided',
+    ]);
 
     // What the person provided: their own two messages, and nothing the agent said.
     expect(doc.provided.messages.map((message) => message.text)).toEqual(['My canary is LARK-7.', 'I keep it in the attic.']);

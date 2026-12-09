@@ -130,6 +130,7 @@ const publicationManifest = [
   siteDoc('benchmarks/index.md', 'benchmarks/index.md', 'Memory Benchmarks', 'Benchmarks', 1, {
     categoryIndex: true,
   }),
+  agentosDoc('evaluation/EVALUATION_STATE.md', 'benchmarks/evaluation-state.md', 'Evaluation State', 'Benchmarks', 1.5),
   agentosDoc('evaluation/GMI_VS_AGENT.md', 'benchmarks/gmi-vs-agent.md', 'GMI versus agent() Study', 'Benchmarks', 2),
 
   agentosDoc('ARCHITECTURE.md', 'architecture/system-architecture.md', 'System Architecture', 'Concepts', 1),
@@ -215,6 +216,7 @@ const publicationManifest = [
   agentosDoc('MEMORY_DOCUMENT_INGESTION.md', 'features/memory-document-ingestion.md', 'Document Ingestion', 'RAG & Retrieval', 6),
   agentosDoc('INCREMENTAL_VECTOR_INGESTION.md', 'features/incremental-vector-ingestion.md', 'Incremental Vector Ingestion', 'RAG & Retrieval', 7),
   agentosDoc('features/LIBRARY_INDEX.md', 'features/library-index.md', 'Library Index', 'RAG & Retrieval', 7.5),
+  agentosDoc('features/TAG_SUGGESTIONS.md', 'features/tag-suggestions.md', 'Tag Suggestions', 'RAG & Retrieval', 7.6),
 
   // Text processing, statistics and search
   agentosDoc('text/TEXT_OVERVIEW.md', 'text/index.md', 'Text Processing & Search', 'Text Processing & Search', 1, {

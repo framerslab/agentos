@@ -746,6 +746,13 @@ export interface StreamingSTTSession extends EventEmitterLike {
    * Useful during barge-in where the in-flight hypothesis is discarded.
    */
   close(): void;
+
+  /**
+   * Drops the audio the session holds to replay on a backup provider (`StreamingSTTChain`'s failover facade): a
+   * failover from here on replays only audio pushed after the call. A session calls it as it drops the user's turn (a
+   * turn capture's release, `clearUserTurn()`), so a backup never transcribes the dropped speech as new speech.
+   */
+  dropReplay?(): void;
 }
 
 /**
@@ -920,6 +927,30 @@ export interface TurnCompleteEvent {
    * @see {@link EndpointReason} for the full set of possible values.
    */
   reason: EndpointReason;
+}
+
+/**
+ * A user turn a session handed to the owner of its turns ({@link VoicePipelineSession.captureTurns}) in place of the
+ * agent: a turn the endpoint detector completed, or the user's typed text (`reason: 'manual'`, no speech, full
+ * confidence). It joins neither the conversation nor the agent's history.
+ */
+export interface CapturedTurn extends TurnCompleteEvent {
+  /** Where the turn came from: the session's STT (`'speech'`), a client's transcript messages (`'client'`), or typed text (`'text'`). */
+  source: 'speech' | 'client' | 'text';
+  /** The language of the turn's final transcript, when the transcriber named one. */
+  language?: string;
+}
+
+/** A session's capture of its user turns ({@link VoicePipelineSession.captureTurns}). */
+export interface TurnCapture {
+  /**
+   * Gives the turns back to the agent. What the session heard toward a turn that has not completed is dropped, so a
+   * final that comes late for it does not reach the agent when the session can tell it from new speech: by an item
+   * named for that speech while the capture held it, by a new speech start, or, under a call profile, by the move to a
+   * new recognition turn. Without a call profile, a transcriber that reports neither an item nor speech edges gives no
+   * such boundary, and its late final after the next audio frame is taken as new speech. A second call does nothing.
+   */
+  release(): void;
 }
 
 /**
@@ -1993,6 +2024,13 @@ export interface VoicePipelineSession extends EventEmitterLike {
   readonly state: PipelineState;
 
   /**
+   * What the user is doing now, as the session's last `user_state_changed` reported it (`'listening'` before any): a
+   * host or a voice node that starts while the user speaks reads it here. Both of `VoicePipelineOrchestrator`'s
+   * runtimes set it; a session of another kind may leave it unset.
+   */
+  readonly userState?: VoiceUserState;
+
+  /**
    * The transport this session is bound to. Useful for sending out-of-band
    * control messages without going through the pipeline.
    */
@@ -2005,6 +2043,17 @@ export interface VoicePipelineSession extends EventEmitterLike {
    * @param reason - Optional human-readable reason for diagnostics.
    */
   close(reason?: string): Promise<void>;
+
+  /**
+   * Takes the session's completed user turns for one owner, as an IVR gather does. Until `release()`, each turn the
+   * endpoint detector completes and each typed text goes to `onTurn` and never to the agent or the conversation;
+   * `turn_complete` and transcripts are still emitted. A response the agent is preparing or speaking is cut as the
+   * capture begins; a host prompt is not. The sessions `VoicePipelineOrchestrator` and `createVoiceSession()` start
+   * have it.
+   *
+   * @throws {Error} When the session is not started or has closed, or while another owner holds the turns.
+   */
+  captureTurns?(onTurn: (turn: CapturedTurn) => void): TurnCapture;
 }
 
 // ============================================================================

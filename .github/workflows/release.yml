@@ -90,8 +90,11 @@ jobs:
       id-token: write
     steps:
       # The commit the suite tested: a scheduled or dispatched run's commit is master's when the run
-      # started. When master has moved on since, semantic-release finds the local branch behind the
-      # remote and publishes nothing; the next day's run releases the newer commit.
+      # started. npm trusted publishing verifies SLSA v1 provenance against the workflow's OIDC ref
+      # (`refs/heads/master`), so semantic-release must run on master without overriding GITHUB_REF
+      # (runs 48249129211 and 48251360808 failed with E422 when GITHUB_REF was overridden to
+      # refs/heads/release). When master has moved on since, semantic-release finds the local branch
+      # behind the remote and publishes nothing; the next run releases the newer commit.
       - name: Checkout
         uses: actions/checkout@v5
         with:

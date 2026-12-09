@@ -1,13 +1,16 @@
 import type { ILogger } from '../../core/logging/ILogger.js';
 import type { ExtensionManager } from '../../extensions/ExtensionManager.js';
 import type { TelephonyStreamTransportConfig } from '../channels/telephony/TelephonyStreamTransport.js';
+import type { CallManager } from '../channels/telephony/CallManager.js';
+import type { CallCapabilityRegistry } from '../channels/telephony/capabilities.js';
+import type { CallId } from '../channels/telephony/types.js';
 import type { LiveKitRoomLike } from '../hearing/LiveKitRoomAudioSource.js';
 import type { ModuleImporter } from '../voice-pipeline/providerLoader.js';
 import type { NodeAudioBackend } from './node/backends.js';
 import type { WakeWordProvider } from '../speech/types.js';
 import type { WebRTCStreamTransportConfig, RTCPeerConnectionLike } from '../voice-pipeline/WebRTCStreamTransport.js';
 import type { WebSocketLike, WebSocketStreamTransportConfig } from '../voice-pipeline/WebSocketStreamTransport.js';
-import type { IStreamTransport, IVoicePipelineAgentSession, VoicePipelineSession } from '../voice-pipeline/types.js';
+import type { CapturedTurn, IStreamTransport, IVoicePipelineAgentSession, TurnCapture, VoicePipelineSession } from '../voice-pipeline/types.js';
 
 /** A connected media path. The session owns its transport until it closes. */
 export type VoiceTransportConfig =
@@ -64,6 +67,19 @@ export interface VoiceSessionConfig {
   logger?: ILogger;
   /** Optional module resolver for selected speech providers and native media peers. */
   importer?: ModuleImporter;
+  /**
+   * The phone call this session carries, in the host's `CallManager`. While the session is open it is the call's media
+   * path (`attachCallMedia`): a call capability speaks through it and hears the caller's keys from its transport.
+   * `media` names the kind of path: `livekit` for a `livekit` transport and `carrier-stream` for a `telephony` one by
+   * default; a session on another transport is attached only when it is named.
+   */
+  call?: { manager: CallManager; callId: CallId; media?: 'livekit' | 'carrier-stream' };
+  /**
+   * Phone capability packs for `capability()`, loaded through `extensionManager` on the first `capability()` call and
+   * never while the session opens: package names, or capability names (`call-hold`), each read as its curated package
+   * (`@framers/agentos-ext-call-hold`).
+   */
+  capabilities?: readonly string[];
 }
 
 /** A running typed pipeline session with host controls. */
@@ -84,4 +100,23 @@ export interface VoiceSession extends VoicePipelineSession {
    * without the word. `commitUserTurn()` submits the turn and `clearUserTurn()` discards it.
    */
   startUserTurn(): void;
+  /**
+   * Takes the session's completed user turns for one owner, as an IVR gather does: until `release()`, each turn and each
+   * typed text goes to `onTurn` and never to the agent or the conversation. A reply the agent is preparing or speaking
+   * is cut as the capture begins; a prompt from `say()` is not. `release()` gives the turns back and drops what was heard
+   * toward a turn not yet complete. Throws on a closed session and while another owner holds the turns.
+   */
+  captureTurns(onTurn: (turn: CapturedTurn) => void): TurnCapture;
+  /**
+   * The phone capability `name` (`call-transfer`, `call-hold`, ...) for the session's call (`call`), created on its first
+   * use and kept for the call (`CallManager.useCapability`). The first call loads the packs `capabilities` names; every
+   * call registers the call capabilities the extension manager holds active.
+   *
+   * @throws {CallCapabilityUnavailableError} With `reason: 'not-installed'` when no installed pack offers it (naming the
+   *   listed package for it that did not load), `unsupported-provider` or `unsupported-transport` when its pack does not
+   *   work with the call, and `unsupported-transport` on a session that carries no call.
+   * @throws {Error} When the session is closed or the call is not live.
+   */
+  capability<K extends keyof CallCapabilityRegistry & string>(name: K): Promise<CallCapabilityRegistry[K]>;
+  capability(name: string): Promise<unknown>;
 }

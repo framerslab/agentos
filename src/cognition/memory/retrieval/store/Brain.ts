@@ -50,6 +50,8 @@ import { registerUnregisteredConversationScopes, reopenCompiledScopes } from './
 import { CONVERSATION_SCOPE_TABLES, LEGACY_OWNER_TABLE, PORTABLE_TABLES, PORTABLE_TABLE_PRIMARY_KEYS } from './portable-tables.js';
 import { redactPostgresPassword } from './postgresPasswordRedaction.js';
 import { withAdapterTransactionLock } from './adapterTransactionLock.js';
+import { physicalAdapterOf } from './adapterAlias.js';
+import { heldBarrier, heldIsolation, routedAdapter } from './barrierSpan.js';
 import { keyTraceCopies } from './SqlKnowledgeGraph.js';
 import {
   brainHoldsScopeIdFormRecord,
@@ -57,6 +59,7 @@ import {
   encodePlainScopeId,
   holdsScopeIdsTheFormChanges,
   importScopeIdFormDecision,
+  inScopeIdFormTurn,
   readScopeIdFormRecord,
   SCOPE_ID_FORM_KEY,
   writeScopeIdFormRecord,
@@ -203,8 +206,9 @@ async function entryExists(entry: string): Promise<boolean> {
  * be replaced there.
  *
  * @throws {Error} Naming `to` when a file is already there.
+ * @internal
  */
-async function publishWithoutReplacing(from: string, to: string): Promise<void> {
+export async function publishWithoutReplacing(from: string, to: string): Promise<void> {
   const taken = (): Error => new Error(`Brain.exportToSqlite: target already exists: ${to}`);
   try {
     await fs.link(from, to);
@@ -327,6 +331,11 @@ function createReference<T extends object>(target: T): ReferenceLike<T> {
 }
 
 const coordinationTokens = new Map<string, ReferenceLike<object>>();
+/**
+ * The token of each brain opened on an adapter object the caller built, by that object. A PostgreSQL adapter and its
+ * routing view (`brain.adapter`) are one store: both are looked up by the adapter object behind the view, so a Brain
+ * opened again on `brain.adapter` shares the first one's scope turns and compile fence.
+ */
 const adapterCoordinationTokens = new WeakMap<StorageAdapter, Map<string, object>>();
 const coordinationTokenFinalizer: FinalizerLike<CoordinationTokenRegistration> | null =
   FinalizationRegistryImplementation
@@ -354,19 +363,21 @@ function rememberAdapterCoordinationToken(
   brainId: string,
   token: object,
 ): void {
-  let tokens = adapterCoordinationTokens.get(adapter);
+  const physical = physicalAdapterOf(adapter);
+  let tokens = adapterCoordinationTokens.get(physical);
   if (!tokens) {
     tokens = new Map();
-    adapterCoordinationTokens.set(adapter, tokens);
+    adapterCoordinationTokens.set(physical, tokens);
   }
   tokens.set(brainId, token);
 }
 
 function coordinationTokenForAdapter(adapter: StorageAdapter, brainId: string): object {
-  let tokens = adapterCoordinationTokens.get(adapter);
+  const physical = physicalAdapterOf(adapter);
+  let tokens = adapterCoordinationTokens.get(physical);
   if (!tokens) {
     tokens = new Map();
-    adapterCoordinationTokens.set(adapter, tokens);
+    adapterCoordinationTokens.set(physical, tokens);
   }
   let token = tokens.get(brainId);
   if (!token) {
@@ -380,7 +391,7 @@ function rememberedAdapterCoordinationToken(
   adapter: StorageAdapter,
   brainId: string,
 ): object | undefined {
-  return adapterCoordinationTokens.get(adapter)?.get(brainId);
+  return adapterCoordinationTokens.get(physicalAdapterOf(adapter))?.get(brainId);
 }
 
 async function sqliteCoordinationIdentity(
@@ -705,6 +716,8 @@ export class Brain {
   /**
    * The cross-platform storage adapter backing this brain.
    * Not exposed publicly — consumers use the async proxy methods instead.
+   * A PostgreSQL adapter is held through its routing view: the same adapter, whose statements run on the transaction of
+   * a write-barrier holder while one runs in the caller's async context, and on the adapter as it is otherwise.
    */
   private readonly _adapter: StorageAdapter;
 
@@ -736,6 +749,13 @@ export class Brain {
    */
   readonly #coordinationToken: object;
 
+  /**
+   * The SQLite file this Brain was opened on by its path, as the coordination identity reads it; undefined for a Brain
+   * opened on an adapter the caller built, or on a file whose identity is not known. A deletion reads it to find the
+   * token a Brain of another id holds on the same file ({@link Brain.siblingCoordinationToken}).
+   */
+  #fileIdentity: { dbPath: string; adapterKind: string; resource: SqliteOpenedResource } | undefined;
+
   // ---------------------------------------------------------------------------
   // Constructor (private — use Brain.open())
   // ---------------------------------------------------------------------------
@@ -756,7 +776,7 @@ export class Brain {
     readonly tablePrefix: string,
   ) {
     this.tables = brainTableNames(tablePrefix);
-    this._adapter = adapter;
+    this._adapter = routedAdapter(adapter);
     this._features = features;
     this.#brainId = brainId;
     this.#coordinationToken = coordinationToken;
@@ -862,8 +882,53 @@ export class Brain {
           ? internCoordinationToken(identity)
           : coordinationTokenForAdapter(adapter, coordinationKey));
       rememberAdapterCoordinationToken(adapter, coordinationKey, coordinationToken);
-      return Brain._initialize(adapter, brainId, coordinationToken, tablePrefix, 'by-path');
+      const brain = await Brain._initialize(adapter, brainId, coordinationToken, tablePrefix, 'by-path');
+      if (identity) brain.#fileIdentity = { dbPath, adapterKind: adapter.kind, resource: openedResource };
+      return brain;
     });
+  }
+
+  /**
+   * The coordination token a Brain of `brainId` in the table family `tablePrefix`, on the store `brain` was opened on,
+   * holds in this process: one opened on the same adapter object, or by the path of the same SQLite file. Undefined
+   * when no such Brain was opened here, and for a Brain opened on another adapter object of the same database. A
+   * deletion that erases a person from that Brain reaches, by the token, the cognitive memory open over it in this
+   * process.
+   *
+   * @internal
+   */
+  static async siblingCoordinationToken(brain: Brain, brainId: string, tablePrefix: string): Promise<object | undefined> {
+    const coordinationKey = brainCoordinationKey(brainId, tablePrefix.toLowerCase());
+    const remembered = rememberedAdapterCoordinationToken(brain._adapter, coordinationKey);
+    if (remembered) return remembered;
+    const file = brain.#fileIdentity;
+    if (!file) return undefined;
+    const identity = await sqliteCoordinationIdentity(file.dbPath, coordinationKey, file.adapterKind, file.resource);
+    return identity ? coordinationTokens.get(identity)?.deref() : undefined;
+  }
+
+  /**
+   * The SQLite file `brain` was opened on by its path, as its coordination identity read it; undefined for a Brain opened
+   * on an adapter the caller built. sql.js names no file in `PRAGMA database_list`, so a deletion reads it here.
+   *
+   * @internal
+   */
+  static filePathOf(brain: Brain): string | undefined {
+    return brain.#fileIdentity?.dbPath;
+  }
+
+  /**
+   * A Brain over `adapter` for `brainId` in an existing table family, for a deletion's erase of one subject in a Brain
+   * the caller did not open. It runs no DDL, no migration, no seeding and no repair, holds no lease, and its adapter is
+   * the caller's: nothing closes it through the view. Its statements go through `adapter`, so on a PostgreSQL store
+   * they run on the holder of the write barrier the caller holds.
+   *
+   * @param coordinationToken - The token a Brain of that id holds in this process, when one does: the view then shares
+   *   its page and scope queues. A new token otherwise.
+   * @internal
+   */
+  static erasureView(adapter: StorageAdapter, opts: { brainId: string; tablePrefix: string; coordinationToken?: object }): Brain {
+    return new Brain(adapter, createStorageFeatures(adapter), opts.brainId, opts.coordinationToken ?? {}, opts.tablePrefix.toLowerCase());
   }
 
   /**
@@ -1483,6 +1548,11 @@ export class Brain {
    *
    * - Postgres: a `REPEATABLE READ, READ ONLY` transaction on a pooled
    *   connection of its own; other connections' writes stay outside it.
+   *   Called by work that holds the store's write barrier, `read` runs in
+   *   that holder's transaction when it reads at `REPEATABLE READ`, and is
+   *   refused before it runs when it reads at `READ COMMITTED`, where a row
+   *   another connection commits between two of its statements would be
+   *   seen by the second alone.
    * - A better-sqlite3 file in WAL mode (as `openSqlite` opens it): a read
    *   transaction on a second, read-only connection to the file. WAL gives
    *   it one snapshot, and the brain's own connection keeps writing.
@@ -1491,6 +1561,8 @@ export class Brain {
    *   runs on the brain's adapter as it is.
    *
    * @param read - Reads the view; its result is returned.
+   * @throws Error on Postgres, called by work that holds the store's write
+   *   barrier in a `READ COMMITTED` transaction: nothing is read.
    */
   async readConsistently<T>(read: (source: StorageAdapter) => Promise<T>): Promise<T> {
     return this._readSnapshot(read);
@@ -1499,6 +1571,17 @@ export class Brain {
   /** {@link readConsistently}, which an export of this brain reads through. */
   private async _readSnapshot<T>(read: (source: StorageAdapter) => Promise<T>): Promise<T> {
     if (this._features.dialect.name === 'postgres') {
+      // A holder of the store's write barrier reads in its own transaction, whose isolation the holder chose: a
+      // transaction's isolation cannot be set once it has run a query. Only a holder that reads at repeatable read
+      // gives the one view this promises; in a weaker one the read is refused rather than made in a weaker view.
+      if (heldBarrier(this._adapter) !== undefined) {
+        if (heldIsolation(this._adapter) !== 'repeatable read') {
+          throw new Error(
+            "Brain: a consistent read inside a holder of the store's write barrier needs that holder's transaction to read at REPEATABLE READ",
+          );
+        }
+        return read(this._adapter);
+      }
       return withAdapterTransactionLock(this._adapter, () =>
         this._adapter.transaction(async (trx) => {
           await trx.exec('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY');
@@ -1658,11 +1741,14 @@ export class Brain {
       // write. The source's record is read before the copy and again after it; when a re-file of the source committed
       // in between, the transaction rolls back and the copy is made again, so the rows are in the form the record
       // names.
+      // The form only moves from plain to encoded, so only an import into a Brain that does not hold the encoded form
+      // yet can write the record: on SQLite that one runs in the turn a deletion reads and deletes scope ids in.
+      const mayRecordForm = !(await readScopeIdFormRecord(this, this.#brainId, this.tables));
+      const copied = () =>
+        withAdapterTransactionLock(this._adapter, () => this._adapter.transaction((trx) => this._importSource(trx, source, strategy)));
       for (let pass = 1; ; pass += 1) {
         try {
-          tablesImported = await withAdapterTransactionLock(this._adapter, () =>
-            this._adapter.transaction((trx) => this._importSource(trx, source, strategy)),
-          );
+          tablesImported = mayRecordForm ? await inScopeIdFormTurn(this._adapter, copied) : await copied();
           break;
         } catch (error) {
           if (!(error instanceof ScopeIdFormChangedWhileCopied) || pass >= SCOPE_ID_FORM_PASSES) throw error;

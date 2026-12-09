@@ -774,7 +774,7 @@ On a folder-backed `souledAgent()`, `sweepRetention()` and the sweep at close ex
 
 ### One person's memory
 
-`await agent.exportUserMemory(userId)` on a `souledAgent()` returns that person's conversation traces (id, time, speaker, text, tags) and compiled pages (id, summary, updated, sources, body) as one JSON object. It reads the person's own scope alone: operator pages, other people's memory and a `gmi()` session's history are not in it. A person the store has forgotten gets an export that holds nothing of them: no `policyDays`, and `profiling.sentiment` `'off'`. The export reads after the memory writes of the person's turns already sent, so a turn whose `send()` resolved before the call is in it.
+`await agent.exportUserMemory(userId)` on a `souledAgent()` returns that person's conversation traces (id, time, speaker, text, tags, and `origin: 'provided'`: what the person or the agent said, as stored) and compiled pages (id, summary, updated, sources, body, and `origin: 'compiled'`: inferred by the compile from the traces in `sources`) as one JSON object. It reads the person's own scope alone: operator pages, other people's memory and a `gmi()` session's history are not in it. A person the store has forgotten gets an export that holds nothing of them: no `policyDays`, and `profiling.sentiment` `'off'`. The export reads after the memory writes of the person's turns already sent, so a turn whose `send()` resolved before the call is in it.
 
 The same object holds:
 

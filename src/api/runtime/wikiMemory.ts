@@ -4,7 +4,7 @@ import type { resolveModelOption, resolveProviderRoute } from '../model.js';
 import type { SouledAgent, SouledAgentOptions } from '../souledAgent.js';
 import type { StreamTextResult } from '../streamText.js';
 import type { IModelRouter } from '../../core/llm/routing/IModelRouter.js';
-import type { Memory, AttachedWiki, ScoredTrace, listNamedMemoryUsers, readStoredTraceRefs } from '../../cognition/memory/io/facade/Memory.js';
+import type { Memory, AttachedWiki, ScoredTrace, SubjectWriteGuard, listNamedMemoryUsers, readStoredTraceRefs } from '../../cognition/memory/io/facade/Memory.js';
 import type { AttachMemoryWikiOptions, AttachMemoryWikiResult } from '../../cognition/memory/io/attachMemoryWiki.js';
 import type { MemoryTrace } from '../../cognition/memory/core/types.js';
 import { brainOf } from '../../cognition/memory/io/facade/handedBrain.js';
@@ -13,6 +13,7 @@ import type { ForgottenLedger, SuppressionSubject } from '../../cognition/memory
 import type {
   forgetUserMemory,
   reapplyTombstones,
+  writeTombstonesTogether,
   ForgetMemoryReport,
   ForgetUserMemoryOptions,
   PartOutcome,
@@ -21,9 +22,10 @@ import type {
 } from '../../cognition/memory/io/forgetUserMemory.js';
 import type { ForgetReport } from '../../cognition/learning/types.js';
 import { shareForgottenLedger } from '../../cognition/memory/suppression/learnerTombstones.js';
-import { createSoulMind, shareSoulStore, type LegacyGmiMemory } from './soulStore.js';
+import { issueDeletionReceipt, learnerSessionIdsOf, receiptEraseOf, type DeletionReceipt } from '../../cognition/memory/suppression/deletionReceipt.js';
+import { createSoulMind, registerSessionTurnCheck, shareSoulStore, type LegacyGmiMemory } from './soulStore.js';
 import { SOUL_TURN_NOTHING, type SoulFiling, type SoulTurnAnswer, type SoulTurnMemory } from '../../cognition/substrate/soulTurnMemory.js';
-import { guardedWrite } from '../../cognition/memory/suppression/guardedWrite.js';
+import { guardedWrite, insideGuardedWrite } from '../../cognition/memory/suppression/guardedWrite.js';
 import { retentionDaysOf, sweepRetention, type RetentionPeriod } from '../../cognition/memory/io/retentionSweep.js';
 import type { correctSubjectMemory, exportSubjectMemory, UserMemoryExport } from '../../cognition/memory/io/userMemoryExport.js';
 import { attributeLegacyMemory, LEGACY_SCOPE, legacyScopeIds } from '../../cognition/memory/io/legacyMemory.js';
@@ -33,12 +35,13 @@ import { couldBeSessionForm, learnerUserScopeId } from '../../cognition/learning
 import { conversationScopeKey, parseConversationScopeKey } from '../../cognition/memory/retrieval/store/conversationScopeKey.js';
 import { encodePlainScopeId } from '../../cognition/memory/retrieval/store/scopeIdForm.js';
 import { memoryLog } from '../../cognition/memory/log.js';
+import { MemoryLedgerError } from '../../cognition/memory/suppression/memoryLedgerError.js';
 import { SemanticChunker } from '../../cognition/rag/chunking/SemanticChunker.js';
 import { estimateTokens } from '../../core/utils/text-utils.js';
 import { errorFields } from '../../core/logging/events.js';
 import { formatMemoryAge } from '../../cognition/memory/core/prompt/MemoryFormatters.js';
 import { parseTraceMetadata } from '../../cognition/memory/retrieval/store/tracePersistence.js';
-import { DEFAULT_MEMORY_TOKEN_BUDGET, MEMORY_TIMEOUT_MS } from './memoryProviderHooks.js';
+import { DEFAULT_MEMORY_TOKEN_BUDGET, MEMORY_TIMEOUT_MS, MEMORY_TURN_CHECK, type TurnCheckedMemoryProvider } from './memoryProviderHooks.js';
 import { messageOf, reportMindWriteFailure, reportObserveFailure } from './memoryObserveFailures.js';
 import { ensureScopeRow } from '../../cognition/memory/retrieval/store/conversationScopes.js';
 import type { ICognitiveMemoryManager } from '../../cognition/memory/CognitiveMemoryManager.js';
@@ -73,6 +76,23 @@ import { soulLog } from '../../cognition/substrate/personas/soulLog.js';
 import type { AgentOSUsageLedgerOptions } from './usageLedger.js';
 import { shareWikiPrompt } from './wikiPrompt.js';
 import { shareRecallCatalog } from './memoryDataBlock.js';
+
+/**
+ * What the check of an open session before its turn found. `drop`: the session's person or session is forgotten and the
+ * session still holds what it held before. `live()`: whether the session's opening is still the one the check read
+ * for. `settle()` applies what was found, once its waiter acts on it: the write hold of an unknown answer, its release
+ * on a clear one, and for a drop the mark that the session was emptied, called once it has been. Nothing is applied for
+ * an opening that closed meanwhile.
+ */
+type SessionTurnAnswer = { drop: boolean; live(): boolean; settle(): void };
+
+/**
+ * Runs a filing's guarded write (`run`) with what storing `text` needs from outside the store worked out first, such
+ * as its vector, so the write calls no model while it holds a PostgreSQL store's write barrier.
+ */
+type PrepareFiling = <T>(text: string, run: () => Promise<T>) => Promise<T>;
+/** A filing that needs nothing worked out before its guarded write. */
+const RUN_AS_IS: PrepareFiling = (_text, run) => run();
 
 /** One of a deletion's four parts, as its report lists it. */
 type DeletionPart = ForgetMemoryReport['parts'][number];
@@ -502,6 +522,7 @@ interface ResolveWikiMemoryInput {
     readStoredTraceRefs: typeof readStoredTraceRefs;
     forgetUserMemory: typeof forgetUserMemory;
     reapplyTombstones: typeof reapplyTombstones;
+    writeTombstonesTogether: typeof writeTombstonesTogether;
     correctSubjectMemory: typeof correctSubjectMemory;
     exportSubjectMemory: typeof exportSubjectMemory;
   };
@@ -520,7 +541,16 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
   const { runtime } = rest;
   const { sharedMemory, compile, memoryPolicy, screen, retention, legacyMemory, sendUserIdToProvider, emotionalStamp } = input.settings;
   const { generateText, resolveModelOption, resolveProviderRoute, credentialsGoWith, modelNamesAnotherProvider, embeddingRouteOf } = input.model;
-  const { openAgentMemoryBrain, listNamedMemoryUsers, readStoredTraceRefs, forgetUserMemory, reapplyTombstones, correctSubjectMemory, exportSubjectMemory } = input.operations;
+  const {
+    openAgentMemoryBrain,
+    listNamedMemoryUsers,
+    readStoredTraceRefs,
+    forgetUserMemory,
+    reapplyTombstones,
+    writeTombstonesTogether,
+    correctSubjectMemory,
+    exportSubjectMemory,
+  } = input.operations;
   const { memory } = store;
   const forgotten = memory.forgotten as ForgottenLedger;
   let storeClosed = false;
@@ -583,11 +613,54 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
   // The agent's deletions, its learning layer's and a call on agent.memory write through this handle: each unkeyed
   // tombstone they write is seen here.
   const markForgotten = forgotten.markForgotten.bind(forgotten);
-  forgotten.markForgotten = async (...args: Parameters<ForgottenLedger['markForgotten']>) => {
-    const written = await markForgotten(...args);
-    if (written.form === 'unkeyed') ledgerHoldsTombstones = true;
-    return written;
+  /**
+   * After a tombstone write of an unkeyed ledger that failed: the copy may have committed it before the store refused
+   * it, and then the ledger holds tombstones. Read again; the write's own error stands.
+   */
+  const noteFailedUnkeyedWrite = async (): Promise<void> => {
+    if (forgotten.keyed || ledgerHoldsTombstones) return;
+    if ((await forgotten.size().catch(() => 0)) > 0) ledgerHoldsTombstones = true;
   };
+  forgotten.markForgotten = async (...args: Parameters<ForgottenLedger['markForgotten']>) => {
+    try {
+      const written = await markForgotten(...args);
+      if (written.form === 'unkeyed') ledgerHoldsTombstones = true;
+      return written;
+    } catch (error) {
+      await noteFailedUnkeyedWrite();
+      throw error;
+    }
+  };
+  // A person's deletion with the sessions linked to them writes their tombstones together.
+  const markForgottenTogether = forgotten.markForgottenTogether.bind(forgotten);
+  forgotten.markForgottenTogether = async (...args: Parameters<ForgottenLedger['markForgottenTogether']>) => {
+    try {
+      const written = await markForgottenTogether(...args);
+      if (written.form === 'unkeyed' && written.written.length > 0) ledgerHoldsTombstones = true;
+      return written;
+    } catch (error) {
+      await noteFailedUnkeyedWrite();
+      throw error;
+    }
+  };
+  /**
+   * Whether the subject's memory is neither written nor read: the ledger holds a tombstone of theirs, or it holds the
+   * marker of a tombstone key this process was not given, as after another process wrote a tombstone with a new key.
+   * That tombstone cannot be matched here, so until the agent is opened again with the key, nobody's memory is served.
+   */
+  const suppressed = async (subject: SuppressionSubject): Promise<boolean> => (await forgotten.suppressionOf(subject)) !== 'clear';
+  // A direct write on agent.memory filed under a person's or a session's key is checked against the ledger as a turn's
+  // write is: refused for a forgotten subject, and on PostgreSQL made under the store's write barrier. A write the
+  // agent makes itself is inside its own check already, and runs as it is.
+  const guardDirectWrite: SubjectWriteGuard = async <T>(
+    subject: SuppressionSubject,
+    write: () => Promise<T>,
+    takeBack: (result: T) => Promise<void>,
+  ) => {
+    if (insideGuardedWrite(subject, forgotten)) return { status: 'written' as const, result: await write() };
+    return guardedWrite(forgotten, subject, write, takeBack);
+  };
+  memory.guardSubjectWrites(guardDirectWrite);
   /** Whether this open has written its `memory.tombstones_unkeyed` line. */
   let unkeyedNoted = false;
   /**
@@ -863,7 +936,7 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
    * stalled store never holds a turn before its model call.
    */
   const notForgottenWithin = async (subject: MemorySubject): Promise<boolean> => {
-    const read = await within(forgotten.isForgotten(subject), hookTimeoutMs);
+    const read = await within(suppressed(subject), hookTimeoutMs);
     if (read !== TIMED_OUT) return !read;
     memoryLog.warn('memory.hook_failed', { hook: 'soulMemory', type: 'TimeoutError', code: 'MEMORY_HOOK_TIMEOUT' });
     return false;
@@ -975,7 +1048,7 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
     const filedFor = { kind: subject.kind, id: subject.id };
     return {
       scope: { scope: 'conversation', scopeId },
-      file: (role, content, write, undo) =>
+      file: (role, content, write, undo, prepare) =>
         mindFiling(
           onSubject(scopeId, () =>
             fileTurn(
@@ -1006,6 +1079,9 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
               },
               undo,
               (err) => reportMindWriteFailure(mindFailures, err),
+              // The mind stores through its own manager, which works the vector out (prepare): the store's embedder
+              // has nothing to do with it.
+              prepare ?? RUN_AS_IS,
             ),
           ),
         ),
@@ -1064,6 +1140,28 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
     }
   };
   /**
+   * The open sessions whose turn found the ledger unable to answer for their person or session (a tombstone key this
+   * process was not given, or a read that failed), by the subject's key and the session's id: no memory write of that
+   * session is made until a later turn's check finds the subject clear. Nothing the session holds is cleared for it.
+   */
+  const heldSessionTurns = new Set<string>();
+  /** The mark of one open session in {@link heldSessionTurns} and in the emptied sessions: the subject's key and the session's id. */
+  const sessionMark = (key: string, sessionId: string): string => `${key}\u0000${sessionId}`;
+  /**
+   * The check of an open session before its turn, set once the agent's sessions are tracked: `'drop'` when the session's
+   * history is to go before the turn. Until then, every turn keeps its session.
+   */
+  let checkSessionTurn: (key: string, sessionId: string) => Promise<SessionTurnAnswer> = async () => ({
+    drop: false,
+    live: () => true,
+    settle: () => undefined,
+  });
+  /**
+   * The legacy runtime's check, which clears and marks the session on a drop, for the turn that runs on `handle`; set
+   * with {@link checkSessionTurn}.
+   */
+  let legacySessionTurn: (key: string, sessionId: string, handle: object) => Promise<'drop' | 'keep'> = async () => 'keep';
+  /**
    * Files one side of a turn under its subject's key, when the account's policy keeps memory and the screen hook
    * lets the text through, and answers what became of it. A reply is not filed either when a correction or a single
    * deletion has changed its subject's memory since its turn's decision was opened (`corrected`). Each write that is
@@ -1077,6 +1175,10 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
    * @param undo - Deletes a trace `write` stored, for good: a write that landed after the subject was forgotten.
    * @param reportFailure - Counts and logs a throw: the provider's `observe` failure, unless the writer says whose it is
    *   (the soul's mind reports its own).
+   * @param prepare - Runs the guarded write with what storing the screen's text needs from outside the store worked out
+   *   first (its vector), so on a PostgreSQL store no embedding model is called while the write holds the store's
+   *   write barrier. Without one, the store's own embedder is prepared ({@link Memory.withPreparedEmbeddings}). Either
+   *   way the text goes to no model unless the ledger answers that the subject is clear.
    */
   const fileTurn = async (
     role: Speaker,
@@ -1087,10 +1189,15 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
     write: (text: string, policy: MemoryPolicy) => Promise<MemoryTrace>,
     undo: (trace: MemoryTrace) => Promise<void>,
     reportFailure: (error: unknown) => void = (error) => reportObserveFailure(provider, error),
+    prepare?: PrepareFiling,
   ): Promise<MemoryWriteEntry> => {
     try {
-      // A forgotten subject's text goes nowhere: not to the host's hooks, not to the store.
-      if (await forgotten.isForgotten(subject)) {
+      // A forgotten subject's text goes nowhere: not to the host's hooks, not to the store. A session whose turn found
+      // the ledger unable to answer for its subject files nothing until a later turn finds the subject clear.
+      if (
+        (context.call === 'session' && heldSessionTurns.has(sessionMark(scopeId, context.sessionId))) ||
+        (await suppressed(subject))
+      ) {
         memoryLog.warn('memory.write_refused', { reason: 'forgotten' });
         return { role, outcome: 'skipped', reason: 'forgotten' };
       }
@@ -1136,15 +1243,32 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
       // The tombstone is read again once the trace is stored: a trace that landed after the subject was forgotten is
       // deleted again.
       let landed = false;
-      const outcome = await guardedWrite(
-        forgotten,
-        subject,
-        async () => {
-          const trace = await write(filed, policy);
-          landed = true;
-          return trace;
-        },
-        undo,
+      // The text's vector is worked out before the guarded write takes the store's write barrier, for a subject the
+      // ledger answers clear for: a forgotten subject's text goes to no model, and the write below refuses it.
+      const prepareFiling: PrepareFiling =
+        prepare === RUN_AS_IS
+          ? RUN_AS_IS
+          : prepare
+            ? async (text, run) => ((await suppressed(subject)) ? run() : prepare(text, run))
+            : (text, run) =>
+                memory.withPreparedRemember(
+                  text,
+                  // The words of the provider's write, as its remember reads its key for them.
+                  { type: 'episodic', scope: 'conversation', scopeId, metadata: subject.kind === 'user' ? { turnUserId: subject.id } : {} },
+                  run,
+                  subject,
+                );
+      const outcome = await prepareFiling(filed, () =>
+        guardedWrite(
+          forgotten,
+          subject,
+          async () => {
+            const trace = await write(filed, policy);
+            landed = true;
+            return trace;
+          },
+          undo,
+        ),
       );
       if (outcome.status !== 'refused') return { role, outcome: 'written', traceId: outcome.result.id };
       memoryLog.warn('memory.write_refused', { reason: 'forgotten' });
@@ -1367,7 +1491,7 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
       const subject = context ? turnSubjectOf(context) : undefined;
       let catalog: Awaited<ReturnType<AttachMemoryWikiResult['catalogFor']>> | undefined;
       // A forgotten subject is recalled nothing: neither their memory nor the operator's pages.
-      if (subject && (await forgotten.isForgotten(subject))) return null;
+      if (subject && (await suppressed(subject))) return null;
       // A turn that names its time recalls at it: each row's access is recorded then, and its age measured from it.
       const at = context?.at;
       const recallAt = at !== undefined ? { at } : {};
@@ -1457,6 +1581,23 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
       return result;
     },
   };
+  // On the legacy runtime a session asks the session's check before it reads its history (agent.ts): a session of a
+  // person another process forgot is emptied before any model call of the turn. The GMI runtime asks it through the
+  // session's lock (registerSessionTurnCheck).
+  if (runtime !== 'gmi') {
+    (provider as TurnCheckedMemoryProvider)[MEMORY_TURN_CHECK] = async (context, handle) => {
+      if (context.call !== 'session') return 'keep';
+      const subject = turnSubjectOf(context);
+      if (!subject) return 'keep';
+      let key: string;
+      try {
+        key = conversationScopeKey(agentId, subject);
+      } catch {
+        return 'keep';
+      }
+      return legacySessionTurn(key, context.sessionId, handle);
+    };
+  }
 
   // The compile's model calls: the agent's route and fallback settings, its completion cap (the budget's check
   // estimates a call without one at 4,096 output tokens), its budget (checked before each call and charged after it; a
@@ -1720,8 +1861,9 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
     ...(memoryPolicy || screen ? { beforeScopeCompile } : {}),
     // No compile at all: raw traces only, and no page is ever written.
     ...(compile === false ? { compile: false as const } : {}),
-    // A forgotten subject reads no page and is compiled no page.
-    isForgotten: (subject) => forgotten.isForgotten(subject),
+    // A forgotten subject reads no page and is compiled no page; a page's write holds the store's write barrier.
+    isForgotten: (subject) => suppressed(subject),
+    ledger: forgotten,
     // The user older memory is attributed to reads the pages an earlier version compiled as their own.
     legacyOwnerKey: async () => legacyOwnerKey,
     // Each subject's compile runs on its chain, after its writes; close() compiles what is stored at its deadline.
@@ -1898,8 +2040,126 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
     };
     const openSession = built.session.bind(built);
     const trackedSessions = new WeakSet<AgentSession>();
+    /**
+     * The sessions a deletion of their subject has emptied, by the subject's key and the session's id: a later
+     * re-application leaves them as they are. By id, since a runtime can hand out a new object for an open session each
+     * time it is asked for by its id, over the same history; by key, so an id closed and opened again for another
+     * subject counts as not emptied.
+     */
+    const emptiedSessions = new Set<string>();
+    const emptiedMark = (key: string, session: AgentSession): string => sessionMark(key, session.id);
     /** The sessions this handle gave out and has not closed, by the key of the subject each one's memory is kept under. */
     const sessionsBySubject = new Map<string, Set<AgentSession>>();
+    /**
+     * The check of one open session before its turn, which reads the ledger for the session's person or session:
+     *
+     * - forgotten, in another process or this one, and the session still holds what it held before the deletion:
+     *   `drop`. Whoever empties the session marks it once it has (the answer's `settle()`), and from then on it
+     *   counts as one a deletion emptied, so its later turns keep their history: on the legacy runtime the check that
+     *   clears it ({@link legacySessionTurn}), on the GMI runtime the session once its GMI has forgotten the person
+     *   ({@link registerSessionTurnCheck}). The check itself marks nothing, so an answer that comes after its turn
+     *   was stopped leaves the session to the next turn's check.
+     * - unknown (a tombstone key this process was not given, or a ledger read that failed or did not answer within the
+     *   memory hooks' timeout): nothing is cleared, and no
+     *   memory write of the session is made until a later turn's check finds the subject clear. The ledger is read
+     *   again at the next turn. A process that lacks a key cannot tell whom its tombstones cover, so clearing on that
+     *   answer would clear every person's sessions.
+     * - clear: the session's turn runs as it is, and a hold an earlier turn set is let go.
+     */
+    /** The opening of each session id this handle gave out: it moves on only when that opening's session closes. */
+    const openingOfId = new Map<string, number>();
+    /** The opening each session object this handle gave out belongs to. */
+    const openingOfSession = new WeakMap<AgentSession, number>();
+    const openingNow = (sessionId: string): number => openingOfId.get(sessionId) ?? 0;
+    /**
+     * Whether a session object belongs to its id's opening now: a session whose close ended its opening, or one handed
+     * out before that close, does not, and a mark set for it would count for a later opening of the id.
+     */
+    const isCurrentOpening = (session: AgentSession): boolean => openingOfSession.get(session) === openingNow(session.id);
+    checkSessionTurn = async (key: string, sessionId: string): Promise<SessionTurnAnswer> => {
+      const owner = parseConversationScopeKey(key)?.subject;
+      if (!owner || owner.kind === 'operator' || typeof owner.id !== 'string') {
+        return { drop: false, live: () => true, settle: () => undefined };
+      }
+      const mark = sessionMark(key, sessionId);
+      const opening = openingNow(sessionId);
+      // The answer acts only on the opening it was read for: a session closed meanwhile, and opened again, is checked
+      // again at its next turn.
+      const live = (): boolean => openingNow(sessionId) === opening;
+      // Read within the memory hooks' timeout: a ledger that does not answer holds no turn, and counts as unknown.
+      const read = await within(
+        forgotten.suppressionOf({ kind: owner.kind, id: owner.id }).catch(() => 'unknown' as const),
+        hookTimeoutMs,
+      );
+      const state: 'forgotten' | 'unknown' | 'clear' = read === TIMED_OUT ? 'unknown' : read;
+      if (state === 'unknown') {
+        return {
+          drop: false,
+          live,
+          settle: () => {
+            if (live()) heldSessionTurns.add(mark);
+          },
+        };
+      }
+      const release = (): void => {
+        if (live()) heldSessionTurns.delete(mark);
+      };
+      if (state === 'clear' || emptiedSessions.has(mark)) return { drop: false, live, settle: release };
+      return {
+        drop: true,
+        live,
+        settle: () => {
+          if (!live()) return;
+          release();
+          emptiedSessions.add(mark);
+        },
+      };
+    };
+    /** The ended openings whose surviving handles a turn check emptied, by the subject's key, the session's id and the opening. */
+    const emptiedEndedOpenings = new Set<string>();
+    /**
+     * The legacy runtime's check of a turn on a handle of an opening a close ended, which can still send over that
+     * opening's history: when the turn's person or session is forgotten, that history (which every surviving handle of
+     * the opening shares) is cleared before the turn reads it, once; it then counts as emptied. Nothing of the id's
+     * newer opening, its handles, its marks or its write hold, is read or changed. A guarded write or recall of the
+     * turn refuses on its own when the ledger cannot answer.
+     */
+    const endedOpeningTurn = async (key: string, handle: AgentSession, opening: number): Promise<'drop' | 'keep'> => {
+      const owner = parseConversationScopeKey(key)?.subject;
+      if (!owner || owner.kind === 'operator' || typeof owner.id !== 'string') return 'keep';
+      const mark = `${sessionMark(key, handle.id)}\u0000${opening}`;
+      if (emptiedEndedOpenings.has(mark)) return 'keep';
+      const read = await within(
+        forgotten.suppressionOf({ kind: owner.kind, id: owner.id }).catch(() => 'unknown' as const),
+        hookTimeoutMs,
+      );
+      if (read !== 'forgotten') return 'keep';
+      handle.clear();
+      emptiedEndedOpenings.add(mark);
+      return 'drop';
+    };
+    /**
+     * The legacy runtime's check before a session reads its history: on a drop, the session's opening is cleared and
+     * marked in one synchronous step, so a turn of the same session that starts meanwhile reads the history after the
+     * clear; nothing is cleared or marked for an opening that closed while the ledger was read.
+     */
+    legacySessionTurn = async (key: string, sessionId: string, handle: object): Promise<'drop' | 'keep'> => {
+      const opening = openingOfSession.get(handle as AgentSession);
+      if (opening !== undefined && opening !== openingNow(sessionId)) return endedOpeningTurn(key, handle as AgentSession, opening);
+      const answer = await checkSessionTurn(key, sessionId);
+      if (!answer.drop) {
+        answer.settle();
+        return 'keep';
+      }
+      if (!answer.live() || emptiedSessions.has(sessionMark(key, sessionId))) return 'keep';
+      // Every handle of the id's opening is cleared, whichever key it is kept under: the handles of one opening share
+      // its history.
+      for (const held of sessionsBySubject.values()) {
+        for (const session of held) if (session.id === sessionId && isCurrentOpening(session)) session.clear();
+      }
+      answer.settle();
+      return 'drop';
+    };
     /**
      * The key a session's memory is kept under: its user's when it named one, else the session's own; undefined for an
      * id no key can be built from, whose turns file nothing.
@@ -1915,11 +2175,14 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
         return undefined;
       }
     };
-    /** The key an open session this handle gave out is kept under, by the session's id; undefined when none is open. */
+    /**
+     * The key an open session this handle gave out is kept under, by the session's id; undefined when none is open. A
+     * handle of an opening a close ended does not count: the id's next opening takes the key its own options give.
+     */
     const openSessionKeyOf = (sessionId: string | undefined): string | undefined => {
       if (sessionId === undefined) return undefined;
       for (const [key, held] of sessionsBySubject) {
-        for (const session of held) if (session.id === sessionId) return key;
+        for (const session of held) if (session.id === sessionId && isCurrentOpening(session)) return key;
       }
       return undefined;
     };
@@ -1944,6 +2207,7 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
       assertSubjectAllowed(count);
       const session = openSession(id, sessionOptions);
       const subjectKey = reopened ?? sessionKeyOf(session.id, sessionOptions?.userId);
+      if (!openingOfSession.has(session)) openingOfSession.set(session, openingNow(session.id));
       if (subjectKey !== undefined) {
         subjects.add(subjectKey);
         const ofSubject = sessionsBySubject.get(subjectKey) ?? new Set<AgentSession>();
@@ -1953,6 +2217,14 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
       // A runtime that hands the same session object back is wrapped once.
       if (!trackedSessions.has(session)) {
         trackedSessions.add(session);
+        // On the GMI runtime the session asks its check once a turn holds it, before the turn reads what it holds.
+        if (runtime === 'gmi' && subjectKey !== undefined) {
+          const key = subjectKey;
+          registerSessionTurnCheck(session, async () => {
+            const answer = await checkSessionTurn(key, session.id);
+            return answer.drop ? { drop: true as const, emptied: answer.settle } : { drop: false as const, settle: answer.settle };
+          });
+        }
         const send = session.send.bind(session) as (...args: unknown[]) => Promise<unknown>;
         session.send = ((...args: unknown[]) => {
           noteCallRoute(args[1]);
@@ -1967,10 +2239,19 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
             mindLoads.delete(session.id);
             offSaid.delete(session.id);
             sessionCloses.set(session.id, (sessionCloses.get(session.id) ?? 0) + 1);
+            // The close of the id's current opening ends it: its marks go, and an opening of the id later starts
+            // unmarked and is checked at its first turn, whatever history the host gives it. A handle of an older
+            // opening that closes later leaves the newer opening's marks as they are.
+            const ending = openingOfSession.get(session) === openingNow(session.id);
             for (const [key, held] of sessionsBySubject) {
+              if (ending && held.has(session)) {
+                emptiedSessions.delete(emptiedMark(key, session));
+                heldSessionTurns.delete(sessionMark(key, session.id));
+              }
               held.delete(session);
               if (held.size === 0) sessionsBySubject.delete(key);
             }
+            if (ending) openingOfId.set(session.id, openingNow(session.id) + 1);
             return closeSession(...args);
           };
         }
@@ -2049,14 +2330,41 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
      * is still running at the deadline is emptied once that turn ends, and the part is missed meanwhile. A session
      * opened with history off holds nothing between its turns and is not counted. It never rejects: an emptying that
      * fails is the part missed, with the error's message.
+     *
+     * The sessions are the ones open when it starts: one opened while it waits is left for the next re-application.
+     * With `replay` (a re-application of the tombstones), a session a deletion of the subject already emptied is left as
+     * it is: it holds only turns that came after that deletion.
      */
-    const sessionHistoryOf = async (key: string): Promise<{ entry: ForgetMemoryReport['stores'][number]; part: PartOutcome }> => {
-      const open = sessionsBySubject.get(key) ?? new Set<AgentSession>();
+    const sessionHistoryOf = async (
+      key: string,
+      replay = false,
+    ): Promise<{ entry: ForgetMemoryReport['stores'][number]; part: PartOutcome }> => {
+      const open = [...(sessionsBySubject.get(key) ?? [])].filter((session) => !replay || !emptiedSessions.has(emptiedMark(key, session)));
       const store = 'session history in this process';
       const both = (part: PartOutcome) => ({ entry: { store, ...part }, part });
       if (runtime === 'gmi') {
+        // Each session is asked on its own, all at once, so the wait for their running turns is still one deadline, and
+        // a session whose emptying failed stays unmarked for the next re-application while the others are marked.
+        const outcomes = await Promise.allSettled(open.map((session) => soulMind.evictSessions([session])));
+        let evicted = 0;
+        let running = 0;
+        let failed: { error: unknown } | undefined;
+        for (const [at, outcome] of outcomes.entries()) {
+          if (outcome.status === 'rejected') {
+            failed ??= { error: outcome.reason };
+            continue;
+          }
+          evicted += outcome.value.evicted;
+          running += outcome.value.running;
+          // A session still running a turn is emptied once that turn ends; it is marked by the check of its next turn,
+          // once that one finds it emptied, and a re-application meanwhile asks it again. A session closed while its
+          // emptying waited is not marked: the mark would count for an opening of its id after the close, whose first
+          // turn is checked whatever history the host gives it.
+          const session = open[at]!;
+          if (outcome.value.running === 0 && isCurrentOpening(session)) emptiedSessions.add(emptiedMark(key, session));
+        }
         try {
-          const { evicted, running } = await soulMind.evictSessions([...open]);
+          if (failed) throw failed.error;
           if (running === 0) return both({ reached: true, deleted: evicted });
           return both({
             reached: false,
@@ -2072,6 +2380,8 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
       let cleared = 0;
       for (const session of open) {
         session.clear();
+        // A handle of an opening a close ended clears its own history and marks nothing, as on the GMI runtime.
+        if (isCurrentOpening(session)) emptiedSessions.add(emptiedMark(key, session));
         cleared += 1;
       }
       return both({ reached: true, deleted: cleared });
@@ -2083,13 +2393,14 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
     const deletionPartsOf = (
       subject: SuppressionSubject,
       extra: ReportExtras,
+      replay = false,
     ): Pick<ForgetUserMemoryOptions, 'drain' | 'onChain' | 'extraStores' | 'alsoIncomplete' | 'sessions' | 'mind'> => {
       const key = conversationScopeKey(agentId, subject);
       // The sessions are dealt with once, when the deletion first asks: after the tombstone is written and the deletes
       // are done, so a deletion that cannot write its tombstone leaves them as they are. The `sessions` part and the
       // entry among the stores tell of that one pass.
       let history: ReturnType<typeof sessionHistoryOf> | undefined;
-      const historyOf = () => (history ??= sessionHistoryOf(key));
+      const historyOf = () => (history ??= sessionHistoryOf(key, replay));
       return {
         drain: () => drainSubject(key),
         onChain: (work) => onSubject(key, work),
@@ -2133,6 +2444,29 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
      * runs the agent's whole deletion: the deletion calls this one, never the replacement.
      */
     const layerForget = built.learning?.forgetUser?.bind(built.learning);
+    /**
+     * The same deletion for a user whose tombstone this agent's deletion already wrote to its ledger: the layer writes
+     * no second one, which would advance the ledger's state mark again. Undefined for learning calls the library did
+     * not build, whose deletion is `layerForget`.
+     */
+    const layerErase = built.learning ? receiptEraseOf(built.learning) : undefined;
+    /** The reader of a user's learner session and conversation ids, for learning calls the library built. */
+    const layerSessionIds = built.learning ? learnerSessionIdsOf(built.learning) : undefined;
+    /** The users whose deletion running now could not read their learner session rows: the layer's part keeps them. */
+    const learnerRowsKept = new Set<string>();
+    /**
+     * The session ids and conversation ids the learning layer's session rows name for a user, as sessions of theirs: a
+     * deletion of the user tombstones each with the user, in its one write, read before the layer's part deletes the
+     * rows. None with no layer the library built, and none for a blank id. A read that fails is the reason returned.
+     */
+    const ownSessionIdsOf = async (userId: string): Promise<{ ids: string[]; failure?: string }> => {
+      if (!layerSessionIds || userId.trim() === '') return { ids: [] };
+      try {
+        return { ids: await layerSessionIds(userId) };
+      } catch (error) {
+        return { ids: [], failure: messageOf(error) };
+      }
+    };
     /** The learning layer's own entry behind each entry of a deletion report made from it, which sums its counts. */
     const layerEntryOf = new WeakMap<object, ForgetReport['stores'][number]>();
     /**
@@ -2141,6 +2475,7 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
      */
     const forgetLearner = async (
       userId: string,
+      receipt?: DeletionReceipt,
     ): Promise<{ stores: ForgetMemoryReport['stores']; incomplete: boolean; learned?: ForgetReport }> => {
       if (!layerForget) {
         return {
@@ -2176,7 +2511,7 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
       }
       let learned: ForgetReport;
       try {
-        learned = await layerForget(userId);
+        learned = receipt && layerErase ? await layerErase(userId, receipt) : await layerForget(userId);
       } catch (error) {
         if (!legacy) throw error;
         const { type } = errorFields(error);
@@ -2232,31 +2567,86 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
       const incomplete = stores.some((entry) => (entry.store === 'learning store' || entry.store === LEGACY_GMI_STORE) && !entry.reached);
       return { stores, incomplete, learned };
     };
-    /** The subject's deletion options, including the learning route in the order the store requires. */
-    const subjectDeletionOf = async (subject: SuppressionSubject, capture?: (learned: ForgetReport | undefined) => void) => {
+    /**
+     * The subject's deletion options, including the learning route in the order the store requires. With `replay` (a
+     * re-application of the tombstones), the open sessions a deletion of the subject already emptied are left as they
+     * are. With `receipt`, the ledger already holds the subject's tombstone, and the learning route writes none.
+     */
+    const subjectDeletionOf = async (
+      subject: SuppressionSubject,
+      capture?: (learned: ForgetReport | undefined) => void,
+      replay = false,
+      receipt?: DeletionReceipt,
+    ) => {
       const empty: ReportExtras = { stores: [], incomplete: false };
       const deleteLearner = async (): Promise<ReportExtras> => {
         if (subject.kind !== 'user') return empty;
-        const { learned, ...extra } = await forgetLearner(subject.id);
+        // The person's learning rows are the only index of their sessions: kept while a read of them failed, so the
+        // deletion made again reads them and forgets those sessions.
+        if (learnerRowsKept.has(subject.id)) {
+          return {
+            stores: [
+              {
+                store: 'learning store',
+                reached: false,
+                reason: "the person's session rows could not be read, so the learning rows are kept for the deletion made again",
+              },
+            ],
+            incomplete: true,
+          };
+        }
+        const { learned, ...extra } = await forgetLearner(subject.id, receipt);
         capture?.(learned);
         return extra;
       };
       return {
         ...(subject.kind === 'user' && legacyGmi.store
-          ? { ...deletionPartsOf(subject, empty), afterParts: deleteLearner }
-          : deletionPartsOf(subject, await deleteLearner())),
+          ? { ...deletionPartsOf(subject, empty, replay), afterParts: deleteLearner }
+          : deletionPartsOf(subject, await deleteLearner(), replay)),
         legacy: await legacyDeletionOf(),
       };
     };
-    /** Deletes one subject's memory on its own chain, after its pending writes. */
-    const forgetSubject = async (subject: SuppressionSubject, capture?: (learned: ForgetReport | undefined) => void): Promise<ForgetMemoryReport> =>
+    /** What the wait of a deletion set found of one subject: its counts, and the writes still running when it ended. */
+    type SetWait = { drained: number; pendingAtDeadline: number; left: ReadonlySet<Promise<unknown>> };
+    /**
+     * Waits for a subject's pending writes as {@link drainSubject} does, and notes those still running after it. The
+     * writes still running and their count are read in one step, so each write is in the count or started after it.
+     */
+    const waitForSet = async (key: string): Promise<SetWait> => {
+      const { drained } = await drainSubject(key);
+      const left = new Set(pendingBySubject.get(key) ?? []);
+      return { drained, pendingAtDeadline: left.size, left };
+    };
+    /**
+     * Deletes one subject's memory on its own chain, after its pending writes. With `written`, the deletion of a set
+     * already waited for the subject's pending writes and wrote its tombstone before it started: the deletion reports
+     * that wait and that tombstone, and writes none. A write of the subject that started after that wait and is still
+     * running when the deletes are placed counts as one running at the deadline: it is counted in the step that places
+     * them, the deletes do not wait for it, and its guard takes it back when it lands. The receipt of that tombstone
+     * goes to the learning route, which then writes none of its own.
+     */
+    const forgetSubject = async (
+      subject: SuppressionSubject,
+      capture?: (learned: ForgetReport | undefined) => void,
+      written?: { tombstone: ForgetMemoryReport['tombstone']; waited: SetWait; receipt: DeletionReceipt },
+    ): Promise<ForgetMemoryReport> =>
       forgetUserMemory({
         memory,
         ledger: forgotten,
         wiki: { storeFor: pagesOf },
         subject,
         agentId,
-        ...(await subjectDeletionOf(subject, capture)),
+        ...(await subjectDeletionOf(subject, capture, false, written?.receipt)),
+        ...(written
+          ? {
+              writtenTombstone: written.tombstone,
+              drain: async () => ({ drained: written.waited.drained, pendingAtDeadline: written.waited.pendingAtDeadline }),
+              runningSinceDrain: () =>
+                [...(pendingBySubject.get(conversationScopeKey(agentId, subject)) ?? [])].filter(
+                  (write) => !written.waited.left.has(write),
+                ).length,
+            }
+          : {}),
         legacyUnattributed,
       });
     /**
@@ -2279,6 +2669,11 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
         return Promise.reject(new TypeError('souledAgent: forgetUser needs each linked session as a non-empty id'));
       }
       const sessions = [...new Set(linked as string[])];
+      // The learning layer refuses a blank id. Where its deletion runs before the store's, that refusal comes before
+      // any tombstone is written, as the layer's own call would refuse it.
+      if (layerForget && !legacyGmi.store && userId.trim() === '') {
+        return Promise.reject(new TypeError('forgetUser: name the user by a non-blank id.'));
+      }
       // An id no memory key can be built from (a NUL, a lone surrogate) is refused before the learning layer or the
       // store is reached: a deletion that stopped at its key would have deleted the learner's rows alone.
       try {
@@ -2291,20 +2686,70 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
       }
       const run = async (): Promise<{ report: ForgetMemoryReport; learned?: ForgetReport }> => {
         let learned: ForgetReport | undefined;
-        const ofUser = await forgetSubject({ kind: 'user', id: userId }, (result) => {
-          learned = result;
-        });
+        // The person's own sessions and conversations, as the learning layer's session rows name them, beside the
+        // sessions the host links: each is forgotten with the person in the one write below, so a later write filed under
+        // one of those ids with no user is refused, and a re-application after a restore finds each session's threads.
+        const allSessions = [...sessions];
+        /** Adds the ids the learning rows name that the set lacks and a key can be built from; returns those added. */
+        const addOwn = (ids: readonly string[]): string[] => {
+          const added: string[] = [];
+          for (const id of ids) {
+            if (allSessions.includes(id)) continue;
+            try {
+              conversationScopeKey(agentId, { kind: 'session', id });
+            } catch {
+              continue;
+            }
+            allSessions.push(id);
+            added.push(id);
+          }
+          return added;
+        };
+        const read = await ownSessionIdsOf(userId);
+        addOwn(read.ids);
+        const forgottenSubjects: SuppressionSubject[] = [{ kind: 'user', id: userId }, ...allSessions.map((id) => ({ kind: 'session' as const, id }))];
+        // Each subject's pending writes and compiles are waited for together, up to one deadline. Then the person and
+        // every session linked to them are forgotten in one write to the ledger, before anything of theirs is deleted,
+        // the learning layer's rows included: a deletion cut short leaves all of them forgotten or none, and a
+        // re-application finds each by itself, though the link was given to this call alone.
+        const waited = await Promise.all(forgottenSubjects.map((subject) => waitForSet(conversationScopeKey(agentId, subject))));
+        // The learning rows are read again just before the write: a session of the person's that opened while the
+        // deletion waited is in it too. Its own writes are not waited for.
+        const reread = await ownSessionIdsOf(userId);
+        for (const id of addOwn(reread.ids)) {
+          const subject = { kind: 'session' as const, id };
+          forgottenSubjects.push(subject);
+          // Not waited for: each of its writes still running when the deletes are placed is counted as running at the
+          // deadline, and its guard takes it back when it lands.
+          waited.push({ drained: 0, pendingAtDeadline: 0, left: new Set() });
+        }
+        const own = { failure: read.failure ?? reread.failure };
+        const tombstones = await writeTombstonesTogether(forgotten, agentId, forgottenSubjects);
+        if (own.failure !== undefined) learnerRowsKept.add(userId);
+        // The ledger holds every subject of the set from here: the learning layer's part writes no tombstone again.
+        const receipt = issueDeletionReceipt(forgotten, forgottenSubjects);
+        const ofUser = await forgetSubject(
+          { kind: 'user', id: userId },
+          (result) => {
+            learned = result;
+          },
+          { tombstone: tombstones[0]!, waited: waited[0]!, receipt },
+        ).finally(() => learnerRowsKept.delete(userId));
         // A subject the store holds nothing more of no longer counts toward the retention requirement.
-        const forgottenSubjects: SuppressionSubject[] = [{ kind: 'user', id: userId }, ...sessions.map((id) => ({ kind: 'session' as const, id }))];
         const report: ForgetMemoryReport = {
           ...ofUser,
           stores: [...ofUser.stores],
           pages: { ...ofUser.pages, failed: [...ofUser.pages.failed] },
           parts: [...ofUser.parts],
         };
-        for (const sessionId of sessions) {
-          const ofSession = await forgetSubject({ kind: 'session', id: sessionId });
-          report.stores.push(...ofSession.stores.map((entry) => ({ ...entry, store: `${entry.store} (linked session)` })));
+        for (const [at, sessionId] of allSessions.entries()) {
+          const ofSession = await forgetSubject({ kind: 'session', id: sessionId }, undefined, {
+            tombstone: tombstones[at + 1]!,
+            waited: waited[at + 1]!,
+            receipt,
+          });
+          const label = at < sessions.length ? 'linked session' : "session of the person's learning";
+          report.stores.push(...ofSession.stores.map((entry) => ({ ...entry, store: `${entry.store} (${label})` })));
           report.pages.deleted += ofSession.pages.deleted;
           report.pages.failed.push(...ofSession.pages.failed);
           report.drained += ofSession.drained;
@@ -2315,7 +2760,53 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
           // The deletion ends when its last subject's does.
           report.completedAt = ofSession.completedAt;
         }
+        // Read from the agent's own Brain alone, before the other Brains' entries join the report.
         if (storeHoldsNoMore(report)) for (const subject of forgottenSubjects) subjects.delete(conversationScopeKey(agentId, subject));
+        // Every other Brain on the store's adapter: the ledger refuses the person and the linked sessions in all of
+        // them, so the deletion erases them there too, each Brain named in the report.
+        // Loaded on use: the sweep reads Brain files, which stay out of this module's static import graph.
+        const { eraseFromOtherBrains } = await import('../../cognition/memory/io/wikiDeletion.js');
+        const others = await eraseFromOtherBrains({
+          memory,
+          ledger: forgotten,
+          agentId,
+          subjects: forgottenSubjects.map((subject, at) => ({ subject, tombstone: tombstones[at]! })),
+        });
+        if (others.stores.length > 0) {
+          report.stores.push(...others.stores);
+          report.pages.deleted += others.pages.deleted;
+          report.pages.failed.push(...others.pages.failed);
+          report.completedAt = new Date().toISOString();
+        }
+        // Session rows of the learning layer that could not be read leave the person's own sessions unforgotten by this
+        // call: the deletion made again reads them.
+        if (own.failure !== undefined) {
+          report.stores.push({ store: "sessions of the person's learning", reached: false, reason: own.failure });
+        }
+        const missedReason = others.incomplete
+          ? "a Brain on the store's adapter was not reached"
+          : own.failure !== undefined
+            ? "the learning layer's session rows could not be read"
+            : undefined;
+        if (missedReason !== undefined) {
+          const wasComplete = report.complete;
+          report.complete = false;
+          report.parts = report.parts.map((part): ForgetMemoryReport['parts'][number] =>
+            part.part === 'store' && part.reached ? { part: 'store', reached: false, reason: missedReason } : part,
+          );
+          // The agent's own deletion logged its line as complete: the call is not, and its one warn line says so.
+          if (wasComplete) {
+            const state = (name: DeletionPart['part']) => (report.parts.find((part) => part.part === name)?.reached ? 'reached' : 'missed');
+            memoryLog.warn('memory.forget_incomplete', {
+              tombstone: state('tombstone'),
+              mind: state('mind'),
+              store: state('store'),
+              sessions: state('sessions'),
+              pendingAtDeadline: report.pendingAtDeadline,
+              pagesFailed: report.pages.failed.length,
+            });
+          }
+        }
         // Read once for the person and the linked sessions, the list being the agent's: after the waits above.
         await withRecipients([report]);
         return learned ? { report, learned } : { report };
@@ -2338,9 +2829,27 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
         }));
     }
     /**
-     * Brings the ledger up to date from its copy and retries deletion across the soul, passed GMI and learning stores.
+     * The users and sessions this handle holds an open session of that no deletion of theirs has emptied. A
+     * re-application deletes each forgotten one again, so what those sessions keep goes even when another process's
+     * deletion has erased every row of theirs. A session a deletion emptied keeps only turns that came after it, and is
+     * not emptied again.
      */
-    const applyTombstones = async (): Promise<TombstoneReplayResult> => {
+    const liveSubjects = (): SuppressionSubject[] => {
+      const live: SuppressionSubject[] = [];
+      for (const [key, held] of sessionsBySubject) {
+        if ([...held].every((session) => emptiedSessions.has(emptiedMark(key, session)))) continue;
+        const subject = parseConversationScopeKey(key)?.subject;
+        if (subject && subject.kind !== 'operator') live.push({ kind: subject.kind, id: subject.id });
+      }
+      return live;
+    };
+    /**
+     * Brings the ledger up to date from its copy and retries deletion across the soul, passed GMI and learning stores,
+     * and for every subject this handle holds open sessions of that the ledger holds forgotten. `leftRows` is true when
+     * a forgotten subject's rows are left in a Brain on the store's adapter (a report says so, or a Brain could not be
+     * read or erased there), which the open refuses.
+     */
+    const replay = async (): Promise<{ reports: TombstoneReplayResult; leftRows: boolean }> => {
       /** The subjects deleted again, in the order of their reports. */
       const reapplied: SuppressionSubject[] = [];
       const reports = await reapplyTombstones({
@@ -2351,9 +2860,11 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
         legacyUnattributed,
         ...(legacyGmi.store ? { legacyGmiStore: legacyGmi.store } : {}),
         ...learningReplay,
+        // Each subject the re-application deletes again was read as forgotten in the ledger under its barrier: the
+        // learning layer's part writes no tombstone of it again.
         forSubject: async (subject) => {
           reapplied.push(subject);
-          return subjectDeletionOf(subject);
+          return subjectDeletionOf(subject, undefined, true, issueDeletionReceipt(forgotten, [subject]));
         },
         // A trace a correction deleted, and a correction filed again, are handled in the person's turn, after the
         // writes and compiles of theirs that are running; once close() is waiting for those, at once.
@@ -2366,19 +2877,37 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
         },
         mind: soulMind,
         sessionsOf: (scopeId) => sessionsBySubject.get(scopeId) ?? [],
+        live: liveSubjects,
       });
       // A subject the store holds nothing more of no longer counts toward the retention requirement.
       reports.forEach((report, at) => {
         const subject = reapplied[at];
         if (storeHoldsNoMore(report) && subject) subjects.delete(conversationScopeKey(agentId, subject));
       });
+      // Every other Brain on the store's adapter: each forgotten subject its rows still name is erased there again.
+      const { reapplyInOtherBrains, leavesSubjectRows, stillNames } = await import('../../cognition/memory/io/wikiDeletion.js');
+      const others = await reapplyInOtherBrains({ memory, ledger: forgotten, agentId });
+      reports.push(...others);
+      let leftRows = (others.unsettled ?? 0) > 0 || reports.some((report) => leavesSubjectRows(report));
+      // A delete the database answered without deleting (a trigger that skips it) leaves a report that says reached:
+      // each subject deleted again is read back under its own key (a row filed with its key in its metadata alone is
+      // filed under it first), then by every conversation key the Brain's rows and pages name under any agent's id (a
+      // page's chunks and soft-deleted rows included) and every learner and session scope id read back to it.
+      if (!leftRows && reapplied.length > 0) {
+        for (const subject of reapplied) {
+          const key = conversationScopeKey(agentId, subject);
+          if ((await memory.tracesStoredBefore('conversation', key, Number.MAX_SAFE_INTEGER)).length > 0) leftRows = true;
+        }
+        if (!leftRows && (await stillNames(memory, reapplied, forgotten.namespaces, agentId))) leftRows = true;
+      }
       // Read once for every subject deleted again, after all of them: most re-applications delete nobody.
       await withRecipients(reports);
       // Read once the ledger is up to date from its copy: at the open, and again while it held none. Only a tombstone
       // found turns the flag on: a read that began before a deletion wrote can answer after it, with none.
       if (!forgotten.keyed && !ledgerHoldsTombstones && (await forgotten.size()) > 0) ledgerHoldsTombstones = true;
-      return reports;
+      return { reports, leftRows };
     };
+    const applyTombstones = async (): Promise<TombstoneReplayResult> => (await replay()).reports;
     built.applyTombstones = () => awaitedOnClose(applyTombstones());
     /** Deletes what the agent's retention no longer keeps, each subject on its own chain. */
     const sweep = async (): Promise<{ traces: number; pages: number; scopes: number }> => {
@@ -2520,7 +3049,7 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
         let refusal: 'policy_failed' | 'policy_off' | 'minor_no_retention' | undefined;
         let asked = false;
         try {
-          if (await forgotten.isForgotten(subject)) return { forgotten: traces };
+          if (await suppressed(subject)) return { forgotten: traces };
           const rows = await readLegacyGmiRows(legacy, userId, true);
           const marked = new Set(await forgotten.deletedTraceIds(rows.map(({ id }) => id).filter((id) => id !== '')));
           const context: MemoryHookContext = { sessionId: 'copyLegacyGmiMemory', userId, subject, agentId, call: 'one-shot' };
@@ -2547,7 +3076,7 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
             }
             if (prior && !copied) throw new Error('souledAgent: a legacy trace id is already in use');
             if (!copied) {
-              if (await forgotten.isForgotten(subject)) break;
+              if (await suppressed(subject)) break;
               if (!asked) {
                 asked = true;
                 // The account's policy holds for what a move files, as for a turn: an account kept from memory, a child's
@@ -2572,24 +3101,36 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
                 continue;
               }
               const speaker = legacyGmiSpeaker(row.tags);
-              const filed = await guardedWrite(
-                forgotten,
+              /** The move's refusals, read before any text goes to a model and again inside the guarded write. */
+              const refuseMove = (): number => {
+                if (closing || storeClosed) throw new Error('souledAgent: the memory store is closing');
+                if (sharedUser !== undefined && userId !== sharedUser) throw new Error('souledAgent: sharedMemory has another user');
+                if (!Number.isSafeInteger(createdAt)) throw new TypeError('souledAgent: a legacy trace has an invalid date');
+                const count = subjects.has(scopeId) ? subjects.size : subjects.size + 1;
+                if (retention === undefined && count > 1) throw new Error(RETENTION_REQUIRED);
+                assertSubjectAllowed(count);
+                return count;
+              };
+              refuseMove();
+              // The text's vector is worked out before the guarded write takes the store's write barrier.
+              const filed = await memory.withPreparedEmbeddings(
+                [text],
+                () =>
+                guardedWrite(
+                  forgotten,
+                  subject,
+                  () => {
+                    const count = refuseMove();
+                    subjects.add(scopeId);
+                    noteUnkeyed(count);
+                    return memory.remember(text, {
+                      id: row.id, type: row.type, scope: 'conversation', scopeId, createdAt, keepDuplicates: true,
+                      metadata: { ...(speaker ? { [SPEAKER_METADATA_KEY]: speaker } : {}), subject, turnUserId: userId, copiedFrom: 'gmi-store' },
+                    });
+                  },
+                  async (trace) => { await memory.deleteTraces([trace.id]); },
+                ),
                 subject,
-                () => {
-                  if (closing || storeClosed) throw new Error('souledAgent: the memory store is closing');
-                  if (sharedUser !== undefined && userId !== sharedUser) throw new Error('souledAgent: sharedMemory has another user');
-                  if (!Number.isSafeInteger(createdAt)) throw new TypeError('souledAgent: a legacy trace has an invalid date');
-                  const count = subjects.has(scopeId) ? subjects.size : subjects.size + 1;
-                  if (retention === undefined && count > 1) throw new Error(RETENTION_REQUIRED);
-                  assertSubjectAllowed(count);
-                  subjects.add(scopeId);
-                  noteUnkeyed(count);
-                  return memory.remember(text, {
-                    id: row.id, type: row.type, scope: 'conversation', scopeId, createdAt, keepDuplicates: true,
-                    metadata: { ...(speaker ? { [SPEAKER_METADATA_KEY]: speaker } : {}), subject, turnUserId: userId, copiedFrom: 'gmi-store' },
-                  });
-                },
-                async (trace) => { await memory.deleteTraces([trace.id]); },
               );
               if (filed.status === 'refused') break;
             }
@@ -2732,7 +3273,16 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
         memoryLog.info('memory.legacy_gmi_store', { traces: Number(count?.traces ?? 0), call: 'copyLegacyGmiMemory' });
       }
       assertBuilding();
-      await applyTombstones();
+      // A store the re-application left a forgotten person's or session's rows in is not served: a restore from before
+      // a deletion would otherwise hand them back. The next open applies the tombstones again.
+      if ((await replay()).leftRows) {
+        const refused = new MemoryLedgerError(
+          'LEDGER_REAPPLY_FAILED',
+          "souledAgent: the re-application of the tombstones left rows of a forgotten person or session in the store, so the store is not opened; the next open applies the tombstones again",
+        );
+        memoryLog.warn('memory.ledger_refused', errorFields(refused));
+        throw refused;
+      }
       // The checks of who the store holds read it once the tombstones are applied: a forgotten subject a restore put
       // back is deleted again first, and counts for neither.
       const scopes = (await memory.listScopes()).filter((row) => row.agentId === agentId);

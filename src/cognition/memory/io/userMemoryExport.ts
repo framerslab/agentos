@@ -33,6 +33,11 @@ export interface ExportedPage {
   updated: string;
   sources: string[];
   body: string;
+  /**
+   * `'compiled'`: inferred by the agent's compile from the traces it lists (`sources`), not said by anyone. Set on every
+   * page an export holds.
+   */
+  origin?: 'compiled';
 }
 
 /** One trace as the export holds what the store keeps of it. */
@@ -71,9 +76,13 @@ export interface UserMemoryExport {
   agentId: string;
   /** The kind of subject the export is of. The id is the caller's own and is not repeated. */
   subject: { kind: 'user' | 'session' };
-  /** The subject's conversation traces, oldest first; a page's chunks are left out. */
-  traces: Array<{ id: string; createdAt: string; speaker?: 'user' | 'assistant'; text: string; tags: string[] }>;
-  /** The pages compiled from the subject's traces. */
+  /**
+   * The subject's conversation traces, oldest first; a page's chunks are left out. Each is `origin: 'provided'`, what
+   * the subject or the agent said, as the store holds it; or `origin: 'inferred'`, a note a GMI's metaprompt filed of
+   * its own reading of the conversation (tagged `metaprompt`), which nobody said.
+   */
+  traces: Array<{ id: string; createdAt: string; speaker?: 'user' | 'assistant'; text: string; tags: string[]; origin?: 'provided' | 'inferred' }>;
+  /** The pages compiled from the subject's traces, each `origin: 'compiled'`. */
   pages: ExportedPage[];
   /** What the subject provided: their own messages, oldest first, and none of the agent's replies. */
   provided: { messages: Array<{ id: string; createdAt: string; text: string }> };
@@ -340,7 +349,10 @@ export async function exportSubjectMemory(options: {
         const said = metadata[SPEAKER_KEY];
         const speaker = said === 'user' || said === 'assistant' ? said : undefined;
         const createdAt = isoOf(trace.createdAt);
-        section.traces.push({ id: trace.id, createdAt, ...(speaker ? { speaker } : {}), text: trace.content, tags: [...trace.tags] });
+        // A metaprompt's note is the agent's reading of the conversation; words the trace says the person spoke are
+        // theirs, whatever the trace is tagged.
+        const origin = trace.tags.includes('metaprompt') && speaker !== 'user' ? 'inferred' : 'provided';
+        section.traces.push({ id: trace.id, createdAt, ...(speaker ? { speaker } : {}), text: trace.content, tags: [...trace.tags], origin });
         // What the subject provided is what they said themselves: a message a host filed under their key for another
         // user (`turnUserId`) is held about the conversation, and is that user's own.
         const saidBy = metadata[TURN_USER_KEY];
@@ -488,7 +500,7 @@ export async function exportSubjectMemory(options: {
     pages.push(...read);
   });
   for (const page of pages) {
-    document.pages.push({ id: page.id, summary: page.summary, updated: page.updated, sources: [...page.sources], body: page.body });
+    document.pages.push({ id: page.id, summary: page.summary, updated: page.updated, sources: [...page.sources], body: page.body, origin: 'compiled' });
   }
   document.held.pages = document.pages.map((page) => ({ ...page, sources: [...page.sources] }));
 
@@ -704,24 +716,35 @@ export async function correctSubjectMemory(
     /** The correction's text, for the tombstones' second copy. */
     let kept: KeptCorrection | undefined;
     if (replacement !== undefined) {
-      const filed = await guardedWrite(
-        { isForgotten: (who) => (memory.forgotten ? memory.isForgotten(who) : Promise.resolve(false)) },
-        subject,
-        () =>
-          memory.remember(replacement, {
-            type: 'episodic',
-            scope: CONVERSATION_SCOPE,
-            scopeId: key,
-            tags: ['correction'],
-            metadata: {
-              subject: { kind: subject.kind, id: subject.id },
-              corrects: ids,
-              ...(subject.kind === 'user' ? { turnUserId: subject.id } : {}),
-            },
-          }),
-        async (trace) => {
-          await memory.deleteTraces([trace.id]);
+      const correction = {
+        type: 'episodic' as const,
+        scope: CONVERSATION_SCOPE,
+        scopeId: key,
+        tags: ['correction'],
+        metadata: {
+          subject: { kind: subject.kind, id: subject.id },
+          corrects: ids,
+          ...(subject.kind === 'user' ? { turnUserId: subject.id } : {}),
         },
+      };
+      // The correction's vector is worked out before the guarded write takes the store's write barrier, unless the key
+      // holds its words already.
+      const filed = await memory.withPreparedRemember(
+        replacement,
+        correction,
+        () =>
+          guardedWrite(
+            {
+              isForgotten: (who) => (memory.forgotten ? memory.isForgotten(who) : Promise.resolve(false)),
+              ...(memory.forgotten ? { ledger: memory.forgotten } : {}),
+            },
+            subject,
+            () => memory.remember(replacement, correction),
+            async (trace) => {
+              await memory.deleteTraces([trace.id]);
+            },
+          ),
+        subject,
       );
       if (filed.status === 'refused') {
         memoryLog.warn('memory.write_refused', { reason: 'forgotten' });

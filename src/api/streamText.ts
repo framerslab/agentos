@@ -549,6 +549,11 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
   let shimRanTool = false;
 
   async function* runStream(): AsyncGenerator<StreamPart> {
+    // A session's history, read once its turn check has run: before planning, a prompt-mode tool round or any model call.
+    if (opts.__historyAtStart) {
+      const history = await opts.__historyAtStart();
+      opts = { ...opts, messages: [...history, ...(opts.messages ?? [])], __historyAtStart: undefined };
+    }
     // A tool's error text as the call's mask leaves it (an agency seat's), one
     // redacted string for the call record, the tool-result part and the tool
     // turn. Declared first so the prompt shim and the native loop both see it.
@@ -672,16 +677,10 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
       const credentialProviderId = providerId;
 
       // --- Model routing (optional) ---
+      let routeOmitTools = false;
       if (opts.router) {
         try {
-          const toolNames = opts.tools
-            ? (Array.isArray(opts.tools)
-                ? opts.tools
-               : [...((opts.tools as any).values?.() ?? [])]
-              )
-                .map((t: any) => t.name ?? t.function?.name)
-                .filter(Boolean) as string[]
-           : [];
+          const toolNames = toolInputNames(opts.tools);
           const hostPolicyRouteParams = hostPolicyToRouteParams(opts.hostPolicy);
           const requiredCapabilities = mergeRequiredCapabilities(
             hostPolicyRouteParams.requiredCapabilities,
@@ -714,6 +713,9 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
             providerId =
               routeResult.modelInfo?.providerId ?? providerId;
             modelId = routeResult.modelId;
+            if (routeResult.metadata?.omitTools === true) {
+              routeOmitTools = true;
+            }
           }
         } catch (routerErr) {
           console.warn(
@@ -778,9 +780,9 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
       rootSpan?.setAttribute('llm.provider', resolved.providerId);
       rootSpan?.setAttribute('llm.model', resolved.modelId);
 
-      let tools = adaptTools(opts.tools);
+      let tools = routeOmitTools ? [] : adaptTools(opts.tools);
       // The names the table held when it was last adapted.
-      let adaptedNames = toolInputNames(opts.tools);
+      let adaptedNames = routeOmitTools ? [] : toolInputNames(opts.tools);
       let toolMap = new Map<string, ITool>();
       for (const tool of tools) toolMap.set(tool.name, tool);
       const helperToolRunId = randomUUID();
@@ -845,7 +847,7 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
       // unchanged keeps the tools of the first read and is not adapted again,
       // and a table given as a single-use iterable (a generator), which the
       // first read exhausted, is not read again.
-      const reusableTools = !isSingleUseToolInput(opts.tools);
+      const reusableTools = !routeOmitTools && !isSingleUseToolInput(opts.tools);
       const refreshTools = (): void => {
         if (!reusableTools) return;
         const names = toolInputNames(opts.tools);

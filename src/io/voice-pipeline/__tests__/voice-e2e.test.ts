@@ -53,6 +53,7 @@ describe.skipIf(!hasVoiceE2E || !hasOpenAI)('Voice Pipeline E2E -- OpenAI', () =
 
     const tts = new OpenAITextToSpeechProvider({
       apiKey: process.env.OPENAI_API_KEY!,
+      model: 'gpt-4o-mini-tts',
     });
 
     const result = await tts.synthesize('Hello, this is a test.', { voice: 'nova' });
@@ -84,7 +85,7 @@ describe.skipIf(!hasVoiceE2E || !hasOpenAI)('Voice Pipeline E2E -- OpenAI', () =
         '../../hearing/providers/OpenAIWhisperSpeechToTextProvider.js'
       );
 
-      const tts = new OpenAITextToSpeechProvider({ apiKey: process.env.OPENAI_API_KEY! });
+      const tts = new OpenAITextToSpeechProvider({ apiKey: process.env.OPENAI_API_KEY!, model: 'gpt-4o-mini-tts' });
       const stt = new OpenAIWhisperSpeechToTextProvider({ apiKey: process.env.OPENAI_API_KEY! });
 
       // Synthesize as WAV so Whisper can decode without a specific codec
@@ -220,6 +221,7 @@ describe.skipIf(!hasVoiceE2E || !hasDeepgram || !hasOpenAI)(
         // Generate test audio via OpenAI TTS with a known phrase
         const tts = new OpenAITextToSpeechProvider({
           apiKey: process.env.OPENAI_API_KEY!,
+          model: 'gpt-4o-mini-tts',
         });
         const audio = await tts.synthesize(
           'Hello world, testing Deepgram integration.',

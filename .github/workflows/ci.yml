@@ -48,7 +48,10 @@ jobs:
     # (gated on AGENTOS_TEST_POSTGRES_URL — tests skip when env var is absent).
     services:
       postgres:
-        image: pgvector/pgvector:pg16
+        # One image by digest, in every workflow that runs PostgreSQL: the pgvector build under the pg16 tag decides how a
+        # filtered HNSW search fills its top-K without an iterative scan, which PostgresVectorStore.postgres.test.ts
+        # asserts. Move the pin to a newer build together with that case.
+        image: pgvector/pgvector:pg16@sha256:484e838076e04939d27d3e176e91c86eea96236126023be8d3059761122e579f
         env:
           POSTGRES_PASSWORD: ci_test_password
         ports: ['5432:5432']
@@ -104,6 +107,8 @@ jobs:
         uses: pnpm/action-setup@v6
         with:
           version: 10
+          # Restores the pnpm store keyed on pnpm-lock.yaml, so the install links instead of downloading.
+          cache: true
 
       - name: Install dependencies
         run: pnpm install
@@ -286,6 +291,14 @@ jobs:
       - name: The transcript files example runs from the built package
         timeout-minutes: 5
         run: node examples/transcript-files.mjs
+
+      # Every README.md code block that imports the package runs as its own program against the build,
+      # with scripted OpenAI, Anthropic and Gemini answers at their own origins, loopback requests failing as
+      # a refused connection and every other fetch or http(s) request refused
+      # (scripts/fixtures/readme-claims-provider.mjs): no network and no real key.
+      - name: The README's code runs against the built package
+        timeout-minutes: 15
+        run: node --test scripts/readme-claims.test.mjs
 
       - name: Lint
         run: pnpm run lint
@@ -518,7 +531,7 @@ jobs:
     # one runs against the same service Test & Lint starts.
     services:
       postgres:
-        image: pgvector/pgvector:pg16
+        image: pgvector/pgvector:pg16@sha256:484e838076e04939d27d3e176e91c86eea96236126023be8d3059761122e579f
         env:
           POSTGRES_PASSWORD: ci_test_password
         ports: ['5432:5432']
@@ -547,6 +560,8 @@ jobs:
         uses: pnpm/action-setup@v6
         with:
           version: 10
+          # Restores the pnpm store keyed on pnpm-lock.yaml, so the install links instead of downloading.
+          cache: true
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
@@ -590,6 +605,8 @@ jobs:
         uses: pnpm/action-setup@v6
         with:
           version: 10
+          # Restores the pnpm store keyed on pnpm-lock.yaml, so the install links instead of downloading.
+          cache: true
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
@@ -621,6 +638,8 @@ jobs:
         uses: pnpm/action-setup@v6
         with:
           version: 10
+          # Restores the pnpm store keyed on pnpm-lock.yaml, so the install links instead of downloading.
+          cache: true
 
       - name: Install dependencies
         run: pnpm install
@@ -672,6 +691,8 @@ jobs:
         uses: pnpm/action-setup@v6
         with:
           version: 10
+          # Restores the pnpm store keyed on pnpm-lock.yaml, so the install links instead of downloading.
+          cache: true
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
@@ -724,6 +745,8 @@ jobs:
         uses: pnpm/action-setup@v6
         with:
           version: 10
+          # Restores the pnpm store keyed on pnpm-lock.yaml, so the install links instead of downloading.
+          cache: true
 
       - name: Install dependencies
         run: pnpm install

@@ -985,6 +985,14 @@ export interface GenerateTextOptions {
    */
   __maskError?: (error: unknown) => unknown;
   /**
+   * Internal — set by a session of the default runtime whose memory provider checks each turn (a souled agent's):
+   * `streamText()` awaits it first, before planning, a prompt-mode tool round or any model call, and puts the messages
+   * it resolves before `messages`. The session reads its history there, once its check has run.
+   *
+   * @internal
+   */
+  __historyAtStart?: () => Promise<Message[]>;
+  /**
    * Internal — set by `streamObject()`. `streamText()` calls it each time it
    * counts usage a provider reported into the stream's `usage`: a provider
    * stream's final chunk, a prompt-shim round's response, the planning
@@ -2690,16 +2698,10 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
       const ownModelId = modelId;
 
       // --- Model routing (optional) ---
+      let routeOmitTools = false;
       if (opts.router) {
         try {
-          const toolNames = opts.tools
-            ? (Array.isArray(opts.tools)
-                ? opts.tools
-               : [...((opts.tools as any).values?.() ?? [])]
-              )
-                .map((t: any) => t.name ?? t.function?.name)
-                .filter(Boolean) as string[]
-           : [];
+          const toolNames = toolInputNames(opts.tools);
           const hostPolicyRouteParams = hostPolicyToRouteParams(opts.hostPolicy);
           const requiredCapabilities = mergeRequiredCapabilities(
             hostPolicyRouteParams.requiredCapabilities,
@@ -2732,6 +2734,9 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
             providerId =
               routeResult.modelInfo?.providerId ?? providerId;
             modelId = routeResult.modelId;
+            if (routeResult.metadata?.omitTools === true) {
+              routeOmitTools = true;
+            }
           }
         } catch (routerErr) {
           console.warn(
@@ -2817,9 +2822,9 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
       span?.setAttribute('llm.provider', resolved.providerId);
       span?.setAttribute('llm.model', resolved.modelId);
 
-      let tools = adaptTools(opts.tools);
+      let tools = routeOmitTools ? [] : adaptTools(opts.tools);
       // The names the table held when it was last adapted.
-      let adaptedNames = toolInputNames(opts.tools);
+      let adaptedNames = routeOmitTools ? [] : toolInputNames(opts.tools);
       let toolMap = new Map<string, ITool>();
       for (const t of tools) toolMap.set(t.name, t);
 
@@ -2919,7 +2924,7 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
       // unchanged keeps the tools of the first read and is not adapted again,
       // and a table given as a single-use iterable (a generator), which the
       // first read exhausted, is not read again.
-      const reusableTools = !isSingleUseToolInput(opts.tools);
+      const reusableTools = !routeOmitTools && !isSingleUseToolInput(opts.tools);
       const refreshTools = (): void => {
         if (!reusableTools) return;
         const names = toolInputNames(opts.tools);
@@ -3340,7 +3345,7 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
                   : {}),
                 // Forward caller toolChoice so orchestrators can force tool_use
                 // (e.g. ai-codegen); models narrate under tool_choice: 'auto'.
-                ...(opts.toolChoice !== undefined ? { toolChoice: opts.toolChoice } : {}),
+                ...(!routeOmitTools && opts.toolChoice !== undefined ? { toolChoice: opts.toolChoice } : {}),
                 // Forward per-call requestTimeout so large-output callers
                 // (e.g. codegen structured output) get a longer abort window
                 // than the provider default; omitted callers keep the default.

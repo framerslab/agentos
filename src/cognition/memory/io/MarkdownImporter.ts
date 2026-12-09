@@ -57,6 +57,7 @@ import {
   encodePlainScopeId,
   holdsScopeIdsTheFormChanges,
   importScopeIdFormDecision,
+  inScopeIdFormTurn,
   SCOPE_ID_FORM_KEY,
   writeScopeIdFormRecord,
 } from '../retrieval/store/scopeIdForm.js';
@@ -316,7 +317,8 @@ export class MarkdownImporter {
     // The note is written in a transaction of its own, which reads the Brain's scope-id form first.
     let written: { traceId: string } | { held: HeldTrace } | 'skipped' | 'refused';
     try {
-      written = await this.brain.transaction(async (trx) => {
+      // In the turn a deletion reads and deletes scope ids in, on SQLite: the note may write the form record.
+      written = await inScopeIdFormTurn(this.brain.adapter, () => this.brain.transaction(async (trx) => {
         // A marked note whose scope id reads the same in both forms is taken as a plain one.
         const encoded =
           fm.scopeIdForm === ENCODED_SCOPE_ID_FORM && holdsScopeIdsTheFormChanges([{ scope, scope_id: namedScopeId }]);
@@ -366,7 +368,7 @@ export class MarkdownImporter {
           ],
         );
         return { traceId };
-      });
+      }));
     } catch (err) {
       result.errors.push(`Insert error for ${filePath}: ${String(err)}`);
       return;

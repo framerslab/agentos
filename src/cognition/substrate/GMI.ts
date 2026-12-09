@@ -1229,6 +1229,7 @@ export class GMI implements IGMI {
    * @returns Whether the tool schemas travel with the hop's request. A gateway whose answer throws counts as sending them.
    */
   private toolsSentOn(resolution: CompletionResolution | null, responseSchema: ZodType | undefined): boolean {
+    if (resolution?.omitTools) return false;
     const gateway = this.config.completionGateway;
     if (!gateway || !resolution || !responseSchema) return true;
     try {

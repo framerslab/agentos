@@ -12,6 +12,10 @@
  * | Answer call    | POST   | `/v2/calls/{id}/actions/answer`          | JSON        |
  * | Reject call    | POST   | `/v2/calls/{id}/actions/reject`          | JSON        |
  * | Play TTS       | POST   | `/v2/calls/{id}/actions/speak`           | JSON        |
+ * | Transfer call  | POST   | `/v2/calls/{id}/actions/transfer`        | JSON        |
+ * | Send keys      | POST   | `/v2/calls/{id}/actions/send_dtmf`       | JSON        |
+ * | Start recording| POST   | `/v2/calls/{id}/actions/record_start`    | JSON        |
+ * | Stop recording | POST   | `/v2/calls/{id}/actions/record_stop`     | JSON        |
  *
  * All requests use Bearer token authentication: `Authorization: Bearer {apiKey}`.
  * Request bodies are JSON (unlike Twilio's form-encoded convention).
@@ -104,6 +108,8 @@ import { stableCarrierEvents, callbackOccurrence } from '../CarrierEventIdentity
 import { normalizeGatherInput } from '../gatherResult.js';
 import { isDtmfDigit } from '../../../voice-pipeline/dtmf.js';
 import type { ILogger } from '../../../../core/logging/ILogger.js';
+import type { CallControlCapability, CallRecordingArtifact, CallRecordingHandle, ICallControl } from '../ICallControl.js';
+import { callDestination, callerIdNumber, callKeys, ringingSeconds } from '../callControlInput.js';
 
 // ============================================================================
 // Config
@@ -236,6 +242,13 @@ const NO_PUBLIC_KEY_ERROR = 'No publicKey configured to verify Telnyx webhooks';
  */
 const NOTIFY_SPEAK_CLIENT_STATE = Buffer.from('agentos:notify').toString('base64');
 
+/**
+ * The `target_leg_client_state` a transfer sets on the leg it dials. Telnyx sends it on every webhook of that leg, so the
+ * provider knows the leg is the transfer's destination, not a call the manager holds, and reports nothing of it: a
+ * durable manager would otherwise refuse each of the leg's webhooks as an unknown call, and Telnyx would retry them.
+ */
+const TRANSFER_LEG_CLIENT_STATE = Buffer.from('agentos:transfer-leg').toString('base64');
+
 /** The warning a provider logs once when it is constructed to accept webhooks unverified. */
 const UNVERIFIED_WEBHOOKS_WARNING =
   'Telnyx webhooks are accepted without verification: allowUnverifiedWebhooks is set and no publicKey is configured. Use it in local development only.';
@@ -304,6 +317,65 @@ function telnyxPathSegment(id: string): string {
   return id.replace(/[^A-Za-z0-9._~!$&'()*+,;=:@-]+/g, encodeURIComponent);
 }
 
+/** How long a recording waits for Telnyx's `call.recording.saved` once it was stopped or its call hung up. */
+const RECORDING_SAVE_TIMEOUT_MS = 300_000;
+
+/** How many finished recordings {@link TelnyxVoiceProvider.stopRecording} still finds by id. */
+const FINISHED_RECORDINGS_KEPT = 256;
+
+/** How many recording webhooks the provider remembers by their signed occurrence, so a redelivery settles nothing. */
+const RECORDING_OUTCOMES_KEPT = 512;
+
+/**
+ * How far a save's signed `recording_started_at` may fall before the time the recording was asked for, as the clocks of
+ * Telnyx and the host differ: a save of a recording that began earlier is an earlier recording's.
+ */
+const RECORDING_CLOCK_SKEW_MS = 60_000;
+
+/** What a recording webhook reports, as its normalized event carries it. */
+interface TelnyxRecordingOutcome {
+  kind: 'call-recording-saved' | 'call-recording-failed';
+  recordingId?: string;
+  durationSeconds?: number;
+}
+
+/** A recording {@link TelnyxVoiceProvider.startRecording} started, until Telnyx saves it or it fails. */
+interface TelnyxRecording {
+  /** The call's `call_control_id`. */
+  readonly callControlId: string;
+  /** When `record_start` was sent (`Date.now()`). */
+  readonly requestedAt: number;
+  /** What the caller holds. */
+  readonly handle: CallRecordingHandle;
+  /** The `record_stop` request under way, once one was sent. */
+  stopping?: Promise<void>;
+  /** Whether the call hung up: Telnyx stopped the recording, and a stop sends nothing. */
+  readonly hungUp: boolean;
+  /** Settles the handle, once; `kept: false` for a recording whose start failed, which no stop finds afterwards. */
+  settle(outcome: { artifact: CallRecordingArtifact } | { error: Error }, kept?: boolean): void;
+  /** Starts the wait for the save, once: as a stop request is sent, or as the call hangs up. */
+  awaitSave(cause: 'stop' | 'hangup'): void;
+  /** Drops the wait a stop request started, when that request failed and the call has not hung up. */
+  cancelStopWait(): void;
+}
+
+/** The WAV file of a saved recording, as `call.recording.saved` gives it: an http(s) URL, or none. */
+function savedRecordingUri(payload: Record<string, unknown>): string | undefined {
+  for (const field of ['recording_urls', 'public_recording_urls']) {
+    const urls = payload[field];
+    const wav = urls && typeof urls === 'object' ? (urls as { wav?: unknown }).wav : undefined;
+    if (typeof wav === 'string' && /^https?:\/\//i.test(wav)) return wav;
+  }
+  return undefined;
+}
+
+/** A saved recording's length from its signed start and end times, when both are dates in order. */
+function savedRecordingDurationMs(payload: Record<string, unknown>): number | undefined {
+  const started = typeof payload.recording_started_at === 'string' ? Date.parse(payload.recording_started_at) : NaN;
+  const ended = typeof payload.recording_ended_at === 'string' ? Date.parse(payload.recording_ended_at) : NaN;
+  return Number.isFinite(started) && Number.isFinite(ended) && ended >= started ? ended - started : undefined;
+}
+
 /**
  * Telnyx voice call provider.
  *
@@ -322,9 +394,26 @@ function telnyxPathSegment(id: string): string {
  * });
  * ```
  */
-export class TelnyxVoiceProvider implements IVoiceCallProvider {
+export class TelnyxVoiceProvider implements IVoiceCallProvider, ICallControl {
   /** Provider identifier, always `'telnyx'`. */
   readonly name = 'telnyx' as const;
+
+  /**
+   * The call control this provider sends to Telnyx: `transfer`, `dtmf` and `record` in either profile, and `answer`
+   * and `reject` in the carrier profile, where {@link answerCall} and {@link rejectCall} send their commands.
+   */
+  get capabilities(): ReadonlySet<CallControlCapability> {
+    return new Set<CallControlCapability>(this.config.protocol === 'carrier' ? ['answer', 'reject', 'transfer', 'dtmf', 'record'] : ['transfer', 'dtmf', 'record']);
+  }
+
+  /** The recording running on each call, by its `call_control_id`: a call records once at a time through this provider. */
+  private readonly recordings = new Map<string, TelnyxRecording>();
+
+  /** Finished recordings by id, the most recent {@link FINISHED_RECORDINGS_KEPT}, so a late stop gives their outcome. */
+  private readonly finishedRecordings = new Map<string, { callControlId: string; handle: CallRecordingHandle }>();
+
+  /** The outcome each verified recording webhook gave, by its signed occurrence, the latest {@link RECORDING_OUTCOMES_KEPT}. */
+  private readonly recordingOutcomes = new Map<string, TelnyxRecordingOutcome>();
 
   /** Declares whether callback ids satisfy the durable manager contract. */
   get webhookIdentity(): 'legacy' | 'stable-v1' { return this.config.protocol === 'carrier' ? 'stable-v1' : 'legacy'; }
@@ -470,6 +559,8 @@ export class TelnyxVoiceProvider implements IVoiceCallProvider {
     if (!parsed) return { events: [] };
 
     const { event_type, payload } = parsed.data;
+    // A transfer's destination leg ({@link transferCall} tags it) is no call the manager holds: its webhooks report nothing.
+    if (payload.client_state === TRANSFER_LEG_CLIENT_STATE) return { events: [] };
     const providerCallId = payload.call_control_id ?? '';
     const timestamp = Date.now();
     const events: NormalizedCallEvent[] = [];
@@ -492,6 +583,9 @@ export class TelnyxVoiceProvider implements IVoiceCallProvider {
         break;
 
       case 'call.hangup': {
+        // Telnyx stops a call's recording when the call ends; its save follows.
+        const recording = this.recordings.get(providerCallId);
+        if (recording && this.verifyWebhook(ctx).valid) recording.awaitSave('hangup');
         // Distinguish user-initiated hangup from normal call completion
         // by inspecting the hangup_cause field.
         const cause = (payload.hangup_cause as string | undefined) ?? '';
@@ -530,6 +624,14 @@ export class TelnyxVoiceProvider implements IVoiceCallProvider {
         // Only the end of the speak that carried a notify call's message, spoken to the end.
         if (this.config.protocol === 'carrier' && payload.client_state === NOTIFY_SPEAK_CLIENT_STATE && payload.status === 'completed') {
           events.push({ ...base(), kind: 'notify-message-spoken' });
+        }
+        break;
+
+      case 'call.recording.saved':
+      case 'call.recording.error':
+        if (providerCallId) {
+          const signedId = typeof parsed.data.id === 'string' && parsed.data.id ? parsed.data.id : undefined;
+          events.push({ ...base(), ...this.recordingOutcome(ctx, providerCallId, event_type, payload, signedId) });
         }
         break;
 
@@ -618,14 +720,15 @@ export class TelnyxVoiceProvider implements IVoiceCallProvider {
    * policy refuses.
    *
    * In the carrier profile it POSTs to `/v2/calls/{id}/actions/reject` with
-   * `cause: CALL_REJECTED` (the caller receives SIP 603 Decline) and a
-   * `command_id`, so Telnyx ignores the command if it is sent again for that
-   * call. The legacy profile sends nothing: its host refuses the call.
+   * `cause: CALL_REJECTED` (the caller receives SIP 603 Decline), or
+   * `USER_BUSY` (486 Busy Here) for `reason: 'busy'`, and a `command_id`, so
+   * Telnyx ignores the command if it is sent again for that call. The legacy
+   * profile sends nothing: its host refuses the call.
    *
-   * @param input - The inbound call.
+   * @param input - The inbound call, and why it is refused.
    * @throws When Telnyx answers the command with a status outside 2xx.
    */
-  async rejectCall(input: RejectCallInput): Promise<void> {
+  async rejectCall(input: RejectCallInput & { reason?: 'busy' | 'rejected' }): Promise<void> {
     if (this.config.protocol !== 'carrier') return;
     const response = await this.fetch(`${this.baseUrl}/calls/${telnyxPathSegment(input.providerCallId)}/actions/reject`, {
       method: 'POST',
@@ -633,10 +736,261 @@ export class TelnyxVoiceProvider implements IVoiceCallProvider {
         Authorization: this.authHeader,
         'Content-Type': 'application/json',
       },
-      body: JSON.stringify({ cause: 'CALL_REJECTED', command_id: 'agentos:reject' }),
+      body: JSON.stringify({ cause: input.reason === 'busy' ? 'USER_BUSY' : 'CALL_REJECTED', command_id: 'agentos:reject' }),
     });
     if (!response.ok) throw new Error(`Telnyx reject failed: ${response.status}`);
   }
+
+  /**
+   * Hands a live call to another number or SIP address with Telnyx's
+   * [`transfer`](https://developers.telnyx.com/api-reference/call-commands/transfer-call)
+   * command (a cold transfer), in either profile: `to`, `from` set to
+   * `callerId` when given (Telnyx shows the call's own number otherwise), and
+   * `timeout_secs` from `ringingTimeoutMs` (rounded up to whole seconds, 5 to
+   * 600; Telnyx waits 30 when unset). Telnyx has no dial-tone option: the
+   * caller hears the destination's early media, so `playDialtone` sends
+   * nothing.
+   *
+   * The command's acceptance is not the transfer's success: when the
+   * destination does not answer, Telnyx reports the other leg's
+   * `call.hangup` and the call stays up with the agent. The new leg is
+   * tagged with a `target_leg_client_state`, which Telnyx sends on each of
+   * its webhooks, and the provider reports nothing of that leg, so a durable
+   * manager acknowledges its webhooks instead of refusing them as an unknown
+   * call.
+   *
+   * @param input - The call, the destination (an E.164 number or a `sip:` URI) and the ringing options.
+   * @throws {TypeError} Before any request, for a mode other than `'cold'`, a destination or caller id that is not
+   *   usable; the message never holds the number.
+   * @throws {RangeError} Before any request, when `ringingTimeoutMs` gives fewer than 5 or more than 600 seconds.
+   * @throws When Telnyx answers the command with a status outside 2xx.
+   */
+  async transferCall(input: { providerCallId: string; to: string; mode: 'cold'; ringingTimeoutMs?: number; playDialtone?: boolean; callerId?: string }): Promise<void> {
+    if (input.mode !== 'cold') throw new TypeError('only a cold transfer is supported');
+    const to = callDestination(input.to).value;
+    const from = input.callerId === undefined ? undefined : callerIdNumber(input.callerId);
+    const timeoutSecs = ringingSeconds(input.ringingTimeoutMs, 5, 600);
+    const response = await this.fetch(`${this.baseUrl}/calls/${telnyxPathSegment(input.providerCallId)}/actions/transfer`, {
+      method: 'POST',
+      headers: {
+        Authorization: this.authHeader,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        to,
+        ...(from ? { from } : {}),
+        ...(timeoutSecs === undefined ? {} : { timeout_secs: timeoutSecs }),
+        target_leg_client_state: TRANSFER_LEG_CLIENT_STATE,
+      }),
+    });
+    if (!response.ok) throw new Error(`Telnyx transfer failed: ${response.status}`);
+  }
+
+  /**
+   * Sends keys to the far end of a live call with Telnyx's
+   * [`send_dtmf`](https://developers.telnyx.com/api-reference/call-commands/send-dtmf)
+   * command, in either profile: `0`-`9`, `*`, `#`, `A`-`D`, and the pauses `w`
+   * (half a second) and `W` (a second).
+   *
+   * @param input - The call and the keys. Keys can be a PIN: nothing logs them.
+   * @throws {TypeError} Before any request, for an empty entry, more than 64 characters or another character; the
+   *   message never holds the keys.
+   * @throws When Telnyx answers the command with a status outside 2xx.
+   */
+  async sendDtmf(input: { providerCallId: string; digits: string }): Promise<void> {
+    const digits = callKeys(input.digits, /[A-DwW]/);
+    const response = await this.fetch(`${this.baseUrl}/calls/${telnyxPathSegment(input.providerCallId)}/actions/send_dtmf`, {
+      method: 'POST',
+      headers: {
+        Authorization: this.authHeader,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ digits }),
+    });
+    if (!response.ok) throw new Error(`Telnyx send_dtmf failed: ${response.status}`);
+  }
+
+  /**
+   * Records a live call with Telnyx's
+   * [`record_start`](https://developers.telnyx.com/api-reference/call-commands/recording-start) command, in either
+   * profile: a WAV file, `channels: 'single'`, or `'dual'` (the caller on one channel, the other legs on the second)
+   * for `channels: 'dual'`. A call records once at a time through this provider.
+   *
+   * The handle settles from Telnyx's
+   * [`call.recording.saved`](https://developers.telnyx.com/api-reference/callbacks/call-recording-saved) webhook for
+   * the call, with the WAV's URL (Telnyx keeps a `recording_urls` link valid for 10 minutes) and the length between its
+   * signed start and end times; `call.recording.error`, or a save with no WAV URL, rejects it. Only a webhook whose
+   * signature verifies settles it, whoever parses it. Telnyx stops the recording when the call ends; once the
+   * recording is stopped or the call has hung up, a recording not saved within five minutes rejects. Telnyx's
+   * transcription of a recording is left off: a transcript is content.
+   *
+   * @param input - The call, and `'mono'` (the default) or `'dual'`.
+   * @returns The recording's handle: `stop()` sends `record_stop` once and settles with `completed`.
+   * @throws {TypeError} Before any request, for another `channels` value or an empty call id.
+   * @throws When a recording is already running on the call, or Telnyx answers the command with a status outside 2xx.
+   */
+  async startRecording(input: { providerCallId: string; channels?: 'mono' | 'dual' }): Promise<CallRecordingHandle> {
+    if (input.channels !== undefined && input.channels !== 'mono' && input.channels !== 'dual') throw new TypeError('channels must be mono or dual');
+    if (typeof input.providerCallId !== 'string' || !input.providerCallId) throw new TypeError('a call id is required');
+    if (this.recordings.has(input.providerCallId)) throw new Error('A recording is already running on this call');
+    // The recording holds the call's place before the request, so a second start while the first is sent is refused.
+    const recording = this.newRecording(input.providerCallId);
+    this.recordings.set(input.providerCallId, recording);
+    let response: Response;
+    try {
+      response = await this.fetch(`${this.baseUrl}/calls/${telnyxPathSegment(input.providerCallId)}/actions/record_start`, {
+        method: 'POST',
+        headers: {
+          Authorization: this.authHeader,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ format: 'wav', channels: input.channels === 'dual' ? 'dual' : 'single', command_id: randomUUID() }),
+      });
+    } catch (error) {
+      recording.settle({ error: new Error('Telnyx record_start failed') }, false);
+      throw error;
+    }
+    if (!response.ok) {
+      recording.settle({ error: new Error(`Telnyx record_start failed: ${response.status}`) }, false);
+      throw new Error(`Telnyx record_start failed: ${response.status}`);
+    }
+    return recording.handle;
+  }
+
+  /**
+   * Stops a recording {@link startRecording} started on the call, as its handle's `stop()` does, and gives its file
+   * once Telnyx has saved it. A recording that has finished gives its outcome again.
+   *
+   * @param input - The call and the recording's id.
+   * @returns The saved recording.
+   * @throws When the call has no recording with that id, or as the handle's `stop()` does.
+   */
+  async stopRecording(input: { providerCallId: string; recordingId: string }): Promise<CallRecordingArtifact> {
+    const running = this.recordings.get(input.providerCallId);
+    if (running && running.handle.recordingId === input.recordingId) return running.handle.stop();
+    const finished = this.finishedRecordings.get(input.recordingId);
+    if (finished && finished.callControlId === input.providerCallId) return finished.handle.completed;
+    throw new Error('There is no recording with this id on the call');
+  }
+
+  /** A recording on a call, before its `record_start` is sent. */
+  private newRecording(callControlId: string): TelnyxRecording {
+    const recordingId = randomUUID();
+    let resolve!: (artifact: CallRecordingArtifact) => void;
+    let reject!: (error: Error) => void;
+    const completed = new Promise<CallRecordingArtifact>((onSaved, onFailed) => {
+      resolve = onSaved;
+      reject = onFailed;
+    });
+    // A handle nobody awaits reports no unhandled rejection.
+    completed.catch(() => undefined);
+    let settled = false;
+    let hungUp = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const recording: TelnyxRecording = {
+      callControlId,
+      requestedAt: Date.now(),
+      handle: {
+        recordingId,
+        completed,
+        stop: () => this.stopTelnyxRecording(recording),
+      },
+      get hungUp() {
+        return hungUp;
+      },
+      settle: (outcome, kept = true) => {
+        if (settled) return;
+        settled = true;
+        if (timer !== undefined) clearTimeout(timer);
+        if (this.recordings.get(callControlId) === recording) this.recordings.delete(callControlId);
+        if (kept) {
+          this.finishedRecordings.set(recordingId, { callControlId, handle: recording.handle });
+          if (this.finishedRecordings.size > FINISHED_RECORDINGS_KEPT) this.finishedRecordings.delete(this.finishedRecordings.keys().next().value!);
+        }
+        if ('artifact' in outcome) resolve(outcome.artifact);
+        else reject(outcome.error);
+      },
+      awaitSave: (cause) => {
+        if (cause === 'hangup') hungUp = true;
+        if (settled || timer !== undefined) return;
+        timer = setTimeout(() => recording.settle({ error: new Error('The recording was not saved in time') }), RECORDING_SAVE_TIMEOUT_MS);
+        (timer as { unref?: () => void }).unref?.();
+      },
+      cancelStopWait: () => {
+        if (hungUp || timer === undefined) return;
+        clearTimeout(timer);
+        timer = undefined;
+      },
+    };
+    return recording;
+  }
+
+  /** Sends a running recording's `record_stop` once, then waits for its save; a failed request lets a later stop retry. */
+  private stopTelnyxRecording(recording: TelnyxRecording): Promise<CallRecordingArtifact> {
+    // A recording that finished, or whose call hung up (Telnyx stopped it), only waits for its save.
+    if (this.recordings.get(recording.callControlId) !== recording || recording.hungUp) return recording.handle.completed;
+    if (!recording.stopping) {
+      // The wait for the save starts as the request is sent: a request that never answers holds the call's recording no
+      // longer than the wait.
+      recording.awaitSave('stop');
+      const stopping = (async () => {
+        const response = await this.fetch(`${this.baseUrl}/calls/${telnyxPathSegment(recording.callControlId)}/actions/record_stop`, {
+          method: 'POST',
+          headers: {
+            Authorization: this.authHeader,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ command_id: randomUUID() }),
+        });
+        if (!response.ok) throw new Error(`Telnyx record_stop failed: ${response.status}`);
+      })();
+      recording.stopping = stopping;
+      stopping.catch(() => {
+        // A refused or failed request leaves the recording running: its wait goes, and a later stop sends it again.
+        if (recording.stopping !== stopping) return;
+        recording.stopping = undefined;
+        recording.cancelStopWait();
+      });
+    }
+    // The stop settles with the recording, whether or not the `record_stop` response ever comes; a request that fails
+    // before the recording completes rejects it, and a later stop sends the request again.
+    return Promise.race([recording.stopping.then(() => recording.handle.completed), recording.handle.completed]);
+  }
+
+  /**
+   * The normalized event of a `call.recording.saved` or `call.recording.error` webhook, settling the call's running
+   * recording when the webhook's signature verifies: a forged webhook can neither hand a recording another file nor
+   * fail it. The event names the recording and its length, never its URL.
+   */
+  private recordingOutcome(ctx: WebhookContext, providerCallId: string, eventType: string, payload: Record<string, unknown>, signedId: string | undefined): TelnyxRecordingOutcome {
+    const verified = this.verifyWebhook(ctx).valid;
+    // A webhook delivered again (a redelivery, a durable manager's retry) gives the outcome it gave first and settles
+    // nothing: the recording it settled may since have given way to another on the call.
+    const key = verified && signedId ? `${providerCallId}\u0000${signedId}` : undefined;
+    const seen = key ? this.recordingOutcomes.get(key) : undefined;
+    if (seen) return { ...seen };
+    const uri = eventType === 'call.recording.saved' ? savedRecordingUri(payload) : undefined;
+    const durationMs = savedRecordingDurationMs(payload);
+    const kind = uri ? 'call-recording-saved' : 'call-recording-failed';
+    const length = uri && durationMs !== undefined ? { durationSeconds: durationMs / 1000 } : {};
+    const recording = this.recordings.get(providerCallId);
+    // A save of a recording that began before this one was asked for is an earlier recording's.
+    const startedAt = typeof payload.recording_started_at === 'string' ? Date.parse(payload.recording_started_at) : NaN;
+    const earlier = recording !== undefined && Number.isFinite(startedAt) && startedAt < recording.requestedAt - RECORDING_CLOCK_SKEW_MS;
+    let outcome: TelnyxRecordingOutcome = { kind, ...length };
+    if (recording && verified && !earlier) {
+      const { recordingId } = recording.handle;
+      if (uri) recording.settle({ artifact: { recordingId, durationMs: durationMs ?? 0, contentType: 'audio/wav', source: { uri } } });
+      else recording.settle({ error: new Error(eventType === 'call.recording.saved' ? 'Telnyx saved the recording with no file' : 'Telnyx reported the recording failed') });
+      outcome = { kind, recordingId, ...length };
+    }
+    if (key) {
+      this.recordingOutcomes.set(key, outcome);
+      if (this.recordingOutcomes.size > RECORDING_OUTCOMES_KEPT) this.recordingOutcomes.delete(this.recordingOutcomes.keys().next().value!);
+    }
+    return { ...outcome };
+  }
+
 
   /**
    * Hang up an active call via the Telnyx Call Control hangup action.

@@ -50,6 +50,50 @@ AgentOS resolves credentials in three layers, highest priority first:
 
 You only need one of these — pick whichever fits your deployment.
 
+### The three ways in one file
+
+The README's quick start, with each way as a block to swap in. Way 1 runs as written with `ANTHROPIC_API_KEY` set; ways 2 and 3 are comments.
+
+```js
+import { agent, setDefaultProvider } from '@framers/agentos';
+
+// 1. Key from the environment: ANTHROPIC_API_KEY exported, or in a .env file.
+//    Leave out `provider` to use the first provider whose key is set.
+const tutor = agent({
+  provider: 'anthropic',
+  instructions: 'You are a patient CS tutor.',
+});
+
+// 2. Provider, model and key in code, from any secret store:
+// const tutor = agent({
+//   provider: 'openai',
+//   model: 'gpt-6.2-sol', // or model: 'openai:gpt-6.2-sol' with no provider
+//   apiKey: process.env.MY_OPENAI_KEY,
+//   instructions: 'You are a patient CS tutor.',
+// });
+
+// 3. One default set at startup, for every agent(), generateText() and streamText() call that names no provider or model:
+// setDefaultProvider({ provider: 'anthropic', model: 'claude-opus-5-5', apiKey: process.env.MY_ANTHROPIC_KEY });
+// const tutor = agent({ instructions: 'You are a patient CS tutor.' });
+
+const first = await tutor.session('student-1').send('Explain recursion with an analogy.');
+console.log(first.text);
+```
+
+```bash
+node tutor.mjs                  # key exported in the shell
+node --env-file=.env tutor.mjs  # key in .env as ANTHROPIC_API_KEY=sk-ant-...
+```
+
+| Way | When to use it | Where the key lives |
+|---|---|---|
+| 1. Environment: `agent({ provider })`, or no `provider` to take the first key set | Local runs, servers, CI | One variable per provider ([Environment variables](#environment-variables)); exported, or loaded from `.env` |
+| 2. Inline: `provider`, `model`, `apiKey` and `baseUrl` on the call, or `model: 'provider:model'` | Keys from a secret store, a key per customer, tests | In your code, for that agent or call only ([Inline API Keys](#inline-api-keys)) |
+| 3. Default: `setDefaultProvider({ provider, model, apiKey, baseUrl })` once at startup | One provider and key for the whole app, without environment variables | In the process, for calls that name no provider or model, and its key for calls that name the same provider ([Module-level default](#module-level-default-no-env-required)) |
+| Agent config file: `importAgentFromYAML()` or `importAgentFromJSON()` | Provider, model and instructions kept in a versioned file | Not in the file: export redacts the key, and on import it comes from way 3, then way 1 ([Provider Keys](./AGENT_CONFIG_EXPORT.md#provider-keys)) |
+
+A call whose provider has no key fails with `No API key for openai. Set OPENAI_API_KEY or pass apiKey.` (for Anthropic, `No API key for anthropic. Set ANTHROPIC_API_KEY or OPENROUTER_API_KEY.`); a call that names no provider or model, when nothing is configured (no default, no key, no `OLLAMA_BASE_URL`, no Claude Code or Gemini CLI on the path) fails with `Either "provider" or "model" is required.`
+
 ### Module-level default (no `.env` required)
 
 Configure once at app boot, every subsequent call inherits:
@@ -102,7 +146,7 @@ Throws if you list an unknown provider id (typo guard). Pass an empty array to d
 
 ### Environment variables
 
-For zero-code setup, set any one of the supported env vars:
+For zero-code setup, set any one of the supported env vars. AgentOS reads them from `process.env` and does not open a `.env` file itself: keep them in one and start Node with `--env-file=.env` ([Node.js command-line options](https://nodejs.org/api/cli.html#--env-filefile)), or load it with a package of your choice before the first call.
 
 ```bash
 # Cloud providers (pick one or more)

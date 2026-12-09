@@ -14,7 +14,7 @@
  */
 import { HEXACO_TRAIT_KEYS, type HexacoTraitValues } from '../substrate/personas/hexaco.js';
 import { chainKeyOf, type Ledger, type ProposeOptions } from './ledger/Ledger.js';
-import type { LearningStore, StoredTraitRow } from './store/LearningStore.js';
+import { inOwnTransaction, type LearningStore, type StoredTraitRow } from './store/LearningStore.js';
 import {
   newTraitState,
   operatorTraitsOf,
@@ -100,7 +100,7 @@ export interface LearnerRecord {
 async function readRecordOnce(store: LearningStore, ledger: Ledger, key: LearnerKey): Promise<LearnerRecord> {
   const chainKey = chainKeyOf(key);
   const check = await ledger.verifyChain(chainKey);
-  const { row, rows } = await store.transaction(async (tx) => ({
+  const { row, rows } = await inOwnTransaction(store, async (tx) => ({
     row: await tx.traitRow(key.namespace, key.agentKey, key.userId),
     rows: await tx.chainRows(chainKey),
   }));

@@ -91,6 +91,43 @@ describe('PolicyAwareRouter', () => {
     }
   });
 
+  it('keeps private-adult and mature erotic turns on an explicit uncensored model when only function_calling is required', async () => {
+    const baseRouter = createMockBaseRouter(mockResult('claude-sonnet-5-5'));
+    const router = new PolicyAwareRouter(catalog, baseRouter);
+
+    const privateResult = await router.selectModel({
+      taskHint: 'companion_chat',
+      policyTier: 'private-adult',
+      requiredCapabilities: ['function_calling'],
+    });
+    expect(privateResult?.modelId).toBe('anthracite-org/magnum-v4-72b');
+    expect(privateResult?.modelInfo.providerId).toBe('openrouter');
+    expect(privateResult?.metadata?.omitTools).toBe(true);
+    expect(baseRouter.selectModel).not.toHaveBeenCalled();
+
+    const matureEroticResult = await router.selectModel({
+      taskHint: 'companion_chat',
+      policyTier: 'mature',
+      contentIntent: 'erotic',
+      requiredCapabilities: ['tool_use'],
+    });
+    expect(matureEroticResult?.modelId).toBe('anthracite-org/magnum-v4-72b');
+    expect(matureEroticResult?.metadata?.omitTools).toBe(true);
+  });
+
+  it('still falls through to baseRouter when json_mode plus an unsupported capability is required', async () => {
+    const baseResult = mockResult('gpt-6.1-sol');
+    const baseRouter = createMockBaseRouter(baseResult);
+    const router = new PolicyAwareRouter(catalog, baseRouter);
+
+    const result = await router.selectModel({
+      taskHint: 'structured_world',
+      policyTier: 'private-adult',
+      requiredCapabilities: ['json_mode', 'vision_input'],
+    });
+    expect(result).toBe(baseResult);
+  });
+
   it('respects contentIntent filter', async () => {
     const router = new PolicyAwareRouter(catalog);
     const result = await router.selectModel({

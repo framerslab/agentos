@@ -11,6 +11,10 @@
  * | Hangup call    | DELETE | `/v1/Account/{authId}/Call/{callUuid}/`       | (none)      |
  * | Cancel request | DELETE | `/v1/Account/{authId}/Request/{requestUuid}/` | (none)      |
  * | Play TTS       | POST   | `/v1/Account/{authId}/Call/{callUuid}/Speak/` | JSON       |
+ * | Send keys      | POST   | `/v1/Account/{authId}/Call/{callUuid}/DTMF/`  | JSON       |
+ * | Start recording| POST   | `/v1/Account/{authId}/Call/{callUuid}/Record/` | JSON      |
+ * | Stop recording | DELETE | `/v1/Account/{authId}/Call/{callUuid}/Record/` | JSON      |
+ * | Read recording | GET    | `/v1/Account/{authId}/Recording/{recordingId}/` | (none)   |
  *
  * All requests use HTTP Basic authentication: `Authorization: Basic base64(authId:authToken)`.
  *
@@ -94,6 +98,9 @@ import type {
 import { stableCarrierEvents, callbackOccurrence } from '../CarrierEventIdentity.js';
 import { isGatherCallback, normalizeGatherInput } from '../gatherResult.js';
 import { plivoRejectXml, plivoStreamXml } from '../twiml.js';
+import type { CallControlCapability, CallRecordingArtifact, CallRecordingHandle, ICallControl } from '../ICallControl.js';
+import { callKeys } from '../callControlInput.js';
+import { PolledCallRecordings, type PolledRecordingReading, type PolledRecordingRef, type PolledRecordingStart } from '../polledRecordings.js';
 
 // ============================================================================
 // Config
@@ -737,6 +744,21 @@ function toPlivoParams(object: PlivoJsonObject, style: PlivoCanonicalStyle): Pli
   );
 }
 
+/** The call statuses after which Plivo has stopped the call's recordings. */
+const PLIVO_ENDED_STATUSES = ['completed', 'busy', 'no-answer', 'failed'];
+
+/**
+ * The longest recording Plivo's Record API makes, in seconds (24 hours): the API's own default, 60 seconds, would cut a
+ * recording off ([Account limits](https://www.plivo.com/docs/voice/concepts/account-limits)).
+ */
+const PLIVO_RECORDING_TIME_LIMIT_SECONDS = 86_400;
+
+/** A recording id as Plivo gives it: letters, digits and hyphens. */
+const PLIVO_RECORDING_ID = /^[0-9A-Za-z-]{1,128}$/;
+
+/** An http(s) URL, as a recording's file is given. */
+const HTTP_URL = /^https?:\/\//i;
+
 /**
  * Compares a computed signature with a received one in constant time. A
  * length mismatch is a plain mismatch.
@@ -761,9 +783,18 @@ function signaturesMatch(expected: string, received: string): boolean {
  * });
  * ```
  */
-export class PlivoVoiceProvider implements IVoiceCallProvider {
+export class PlivoVoiceProvider implements IVoiceCallProvider, ICallControl {
   /** Provider identifier, always `'plivo'`. */
   readonly name = 'plivo' as const;
+
+  /**
+   * The call control this provider sends to Plivo, in either profile: `dtmf`, and `record` through the call's Record
+   * API. Plivo answers and refuses an inbound call through the answer route's XML, and its transfer fetches new XML
+   * from a URL the host serves, so neither is offered here.
+   */
+  get capabilities(): ReadonlySet<CallControlCapability> {
+    return new Set<CallControlCapability>(['dtmf', 'record']);
+  }
 
   /** Declares whether callback ids satisfy the durable manager contract. */
   get webhookIdentity(): 'legacy' | 'stable-v1' { return this.config.protocol === 'carrier' ? 'stable-v1' : 'legacy'; }
@@ -779,6 +810,13 @@ export class PlivoVoiceProvider implements IVoiceCallProvider {
 
   /** HTTP fetch implementation (injectable for testing). */
   private readonly fetch: typeof fetch;
+
+  /** The recordings {@link startRecording} began, settled by reading Plivo's Recording resource. */
+  private readonly recordings = new PolledCallRecordings({
+    start: (callUuid, channels) => this.sendRecordingStart(callUuid, channels),
+    stop: (recording) => this.sendRecordingStop(recording),
+    read: (recording, signal) => this.readRecording(recording, signal),
+  }, 'Plivo');
 
   /**
    * @param config - Plivo credentials and optional overrides.
@@ -927,6 +965,9 @@ export class PlivoVoiceProvider implements IVoiceCallProvider {
         // initiated / queued / etc. -- no normalized event emitted.
         break;
     }
+    // Plivo stopped the call's recording: its file is awaited, once the end's signature verifies, so a forged end cannot
+    // start a recording's save wait.
+    if (callUuid && PLIVO_ENDED_STATUSES.includes(callStatus) && this.verifyWebhook(ctx).valid) this.recordings.callEnded(callUuid);
 
     if (gathered) {
       const result = normalizeGatherInput(
@@ -958,6 +999,30 @@ export class PlivoVoiceProvider implements IVoiceCallProvider {
     if (typeof data.request_uuid !== 'string' || !data.request_uuid) return { providerCallId: '', success: false, error: 'Plivo response missing request identity' };
     return carrier ? { providerCallId: `request:${data.request_uuid}`, providerRequestId: data.request_uuid, success: true } : { providerCallId: data.request_uuid, success: true };
   }
+  /**
+   * Sends keys to the far end of a live call with Plivo's
+   * [Send DTMF](https://www.plivo.com/docs/voice/api/calls#send-dtmf) request, in either profile: `0`-`9`, `*`, `#`,
+   * and the pauses `w` (half a second) and `W` (a second), on the call's first leg (`leg: 'aleg'`).
+   *
+   * A call the carrier profile still knows only by its request (`request:<request_uuid>`, before Plivo reports the call's
+   * own id) has no leg to send keys on, and is refused before any request.
+   *
+   * @param input - The call and the keys. Keys can be a PIN: nothing logs them.
+   * @throws {TypeError} Before any request, for an empty entry, more than 64 characters or another character; the
+   *   message never holds the keys.
+   * @throws Before any request, for a call with no leg yet; and when Plivo answers with a status outside 2xx.
+   */
+  async sendDtmf(input: { providerCallId: string; digits: string }): Promise<void> {
+    const digits = callKeys(input.digits, /[wW]/);
+    if (input.providerCallId.startsWith('request:')) throw new Error('Plivo send DTMF refused: the call has no live leg yet');
+    const response = await this.fetch(`${this.baseUrl}/Account/${this.config.authId}/Call/${encodeURIComponent(input.providerCallId)}/DTMF/`, {
+      method: 'POST',
+      headers: { Authorization: this.authHeader, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ digits, leg: 'aleg' }),
+    });
+    if (!response.ok) throw new Error(`Plivo send DTMF failed: ${response.status}`);
+  }
+
   /** Cancels pending requests through Request; real call ids use the existing Call endpoint. */
   async hangupCall(input: HangupCallInput): Promise<void> {
     const pending = this.config.protocol === 'carrier' && input.providerCallId.startsWith('request:');
@@ -965,6 +1030,7 @@ export class PlivoVoiceProvider implements IVoiceCallProvider {
     if (!id) throw new Error('Plivo identity missing');
     const response = await this.fetch(`${this.baseUrl}/Account/${this.config.authId}/${pending ? 'Request' : 'Call'}/${encodeURIComponent(id)}/`, { method: 'DELETE', headers: { Authorization: this.authHeader } });
     if (this.config.protocol === 'carrier' && !response.ok) throw new Error(`Plivo hangup failed: ${response.status}`);
+    if (response.ok && !pending) this.recordings.callEnded(id);
   }
   /**
    * The XML an answer route returns to admit an inbound call: a bidirectional `<Stream>` to the media stream URL
@@ -994,5 +1060,93 @@ export class PlivoVoiceProvider implements IVoiceCallProvider {
     if (this.config.protocol === 'carrier' && input.providerCallId.startsWith('request:')) throw new Error('Plivo call identity pending');
     const response = await this.fetch(`${this.baseUrl}/Account/${this.config.authId}/Call/${encodeURIComponent(input.providerCallId)}/Speak/`, { method: 'POST', headers: { Authorization: this.authHeader, 'Content-Type': 'application/json' }, body: JSON.stringify({ text: input.text, voice: input.voice ?? 'WOMAN', language: input.language ?? 'en-US' }) });
     if (!response.ok) throw new Error(`Plivo speech failed: ${response.status}`);
+  }
+
+  /**
+   * Records a live call with Plivo's [Record API](https://www.plivo.com/docs/voice/api/calls#record-a-call), in either
+   * profile: a WAV file (`file_format: 'wav'`), `record_channel_type: 'mono'`, or `'stereo'` for `channels: 'dual'`,
+   * and a `time_limit` of 24 hours, the longest Plivo records (its default is 60 seconds). No transcription and no
+   * recording callback are asked for. A call records once at a time through this provider; a call the carrier profile
+   * still knows only by its request (`request:<request_uuid>`) has no leg to record, and is refused before any request.
+   *
+   * Once the recording is stopped, its call has ended (a verified callback that ends it, or {@link hangupCall}), or it has
+   * run 24 hours, the provider reads the [Recording](https://www.plivo.com/docs/voice/api/recordings#retrieve-a-recording) with its own credentials until
+   * Plivo gives it with its `recording_url`: the handle settles with that URL, `recording_duration_ms` and the type of
+   * its `recording_format`. A recording not given within five minutes of its stop request being sent, of its call's end
+   * or of its 24 hours rejects. In the legacy profile an outbound call is known by its `request_uuid`, which names no
+   * call leg: Plivo refuses the start, which rejects with its status.
+   *
+   * @param input - The call, and `'mono'` (the default) or `'dual'`.
+   * @returns The recording's handle, named by Plivo's `recording_id`: `stop()` stops that recording once (by the file
+   *   URL Plivo gave it) and settles with `completed`.
+   * @throws {TypeError} Before any request, for another `channels` value or an empty call id.
+   * @throws Before any request, for a call with no leg yet or one already recording; when Plivo answers with a status
+   *   outside 2xx, or its answer names no `recording_id`.
+   */
+  startRecording(input: { providerCallId: string; channels?: 'mono' | 'dual' }): Promise<CallRecordingHandle> {
+    if (typeof input.providerCallId === 'string' && input.providerCallId.startsWith('request:')) return Promise.reject(new Error('Plivo recording refused: the call has no live leg yet'));
+    return this.recordings.start(input);
+  }
+
+  /**
+   * Stops a recording {@link startRecording} began on the call, as its handle's `stop()` does, and gives its file once
+   * Plivo has it. A recording that has finished gives its outcome again.
+   *
+   * @param input - The call and the recording's id.
+   * @returns The saved recording.
+   * @throws When the call has no recording with that id, or as the handle's `stop()` does.
+   */
+  stopRecording(input: { providerCallId: string; recordingId: string }): Promise<CallRecordingArtifact> {
+    return this.recordings.stop(input);
+  }
+
+  /** Sends the call's Record request, and gives Plivo's `recording_id` and file URL from its answer, and the recording's limit. */
+  private async sendRecordingStart(callUuid: string, channels: 'mono' | 'dual'): Promise<PolledRecordingStart> {
+    const response = await this.fetch(`${this.baseUrl}/Account/${this.config.authId}/Call/${encodeURIComponent(callUuid)}/Record/`, {
+      method: 'POST',
+      headers: { Authorization: this.authHeader, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ time_limit: PLIVO_RECORDING_TIME_LIMIT_SECONDS, file_format: 'wav', record_channel_type: channels === 'dual' ? 'stereo' : 'mono' }),
+    });
+    if (!response.ok) throw new Error(`Plivo recording start failed: ${response.status}`);
+    const data = await response.json().catch(() => undefined) as { recording_id?: unknown; url?: unknown } | undefined;
+    if (typeof data?.recording_id !== 'string' || !PLIVO_RECORDING_ID.test(data.recording_id)) throw new Error('Plivo started a recording with no recording id');
+    return {
+      recordingId: data.recording_id,
+      ...(typeof data.url === 'string' && HTTP_URL.test(data.url) ? { reference: data.url } : {}),
+      // Plivo stops the recording at its time limit, whether or not the call goes on.
+      maxDurationMs: PLIVO_RECORDING_TIME_LIMIT_SECONDS * 1000,
+    };
+  }
+
+  /** Stops the recording on the call: by the file URL Plivo gave it, which stops that recording alone. */
+  private async sendRecordingStop(recording: PolledRecordingRef): Promise<void> {
+    const response = await this.fetch(`${this.baseUrl}/Account/${this.config.authId}/Call/${encodeURIComponent(recording.providerCallId)}/Record/`, {
+      method: 'DELETE',
+      headers: { Authorization: this.authHeader, 'Content-Type': 'application/json' },
+      body: JSON.stringify(recording.reference ? { URL: recording.reference } : {}),
+    });
+    if (!response.ok) throw new Error(`Plivo recording stop failed: ${response.status}`);
+  }
+
+  /**
+   * Reads the Recording once: saved when Plivo gives it with an http(s) `recording_url`, pending otherwise (a refused
+   * read included: Plivo lists a recording once its file is stored).
+   */
+  private async readRecording(recording: PolledRecordingRef, signal: AbortSignal): Promise<PolledRecordingReading> {
+    const response = await this.fetch(`${this.baseUrl}/Account/${this.config.authId}/Recording/${encodeURIComponent(recording.recordingId)}/`, {
+      method: 'GET',
+      headers: { Authorization: this.authHeader },
+      signal,
+    });
+    if (!response.ok) return { state: 'pending' };
+    const data = await response.json() as { recording_url?: unknown; recording_duration_ms?: unknown; recording_format?: unknown };
+    if (typeof data.recording_url !== 'string' || !HTTP_URL.test(data.recording_url)) return { state: 'pending' };
+    const durationMs = typeof data.recording_duration_ms === 'string' || typeof data.recording_duration_ms === 'number' ? Number(data.recording_duration_ms) : NaN;
+    return {
+      state: 'saved',
+      durationMs: Number.isFinite(durationMs) && durationMs >= 0 ? Math.round(durationMs) : 0,
+      contentType: data.recording_format === 'mp3' ? 'audio/mpeg' : 'audio/wav',
+      uri: data.recording_url,
+    };
   }
 }

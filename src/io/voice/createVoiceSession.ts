@@ -1,6 +1,11 @@
 import { EventEmitter } from 'node:events';
 import { createLogger } from '../../core/logging/loggerFactory.js';
-import { EXTENSION_KIND_ENDPOINT_DETECTOR } from '../../extensions/types.js';
+import type { ILogger } from '../../core/logging/ILogger.js';
+import type { ExtensionManager } from '../../extensions/ExtensionManager.js';
+import { EXTENSION_KIND_CALL_CAPABILITY, EXTENSION_KIND_ENDPOINT_DETECTOR } from '../../extensions/types.js';
+import { CallCapabilityUnavailableError, type CallCapabilityPayload, type CallMediaPath, type CallOutputAudioEvent } from '../channels/telephony/capabilities.js';
+import { TERMINAL_CALL_STATES } from '../channels/telephony/types.js';
+import type { TransportDtmfEvent } from '../voice-pipeline/dtmf.js';
 import { AcousticEndpointDetector } from '../voice-pipeline/AcousticEndpointDetector.js';
 import { HardCutBargeinHandler } from '../voice-pipeline/HardCutBargeinHandler.js';
 import { HeuristicEndpointDetector } from '../voice-pipeline/HeuristicEndpointDetector.js';
@@ -11,7 +16,7 @@ import { StreamingSTTChain } from '../voice-pipeline/providers/StreamingSTTChain
 import { StreamingTTSChain } from '../voice-pipeline/providers/StreamingTTSChain.js';
 import { resolveStreamingProvider, VOICE_PROVIDER_TABLE, VoiceProviderUnavailableError, type ResolveStreamingProviderContext } from '../voice-pipeline/providerLoader.js';
 import { findSpeechProviderCatalogEntry } from '../speech/providerCatalog.js';
-import type { IBargeinHandler, IEndpointDetector, IStreamTransport } from '../voice-pipeline/types.js';
+import type { CapturedTurn, IBargeinHandler, IEndpointDetector, IStreamTransport } from '../voice-pipeline/types.js';
 import type { WebSocketLike } from '../voice-pipeline/WebSocketStreamTransport.js';
 import { ManualEndpointDetector } from './ManualEndpointDetector.js';
 import { snapshotVoiceProviders } from './registry.js';
@@ -236,6 +241,128 @@ function makeBargein(config?: VoiceTurnHandling['interruption']): IBargeinHandle
   return new SoftFadeBargeinHandler({ ignoreMs: config?.minSpeechMs });
 }
 
+/** The package of a capability pack listed in `capabilities`: a capability's name (`call-hold`) is its curated package. */
+function capabilityPackage(entry: string): string {
+  return entry.startsWith('@') || entry.includes('/') ? entry : `@framers/agentos-ext-${entry}`;
+}
+
+/**
+ * A session's phone capabilities: once the session is open (`attach`) it is its call's media path until it closes, and
+ * `capability()` loads the listed packs once, registers the extension manager's call capabilities on the call's manager,
+ * and asks it for the capability.
+ */
+function sessionCapabilities(config: VoiceSessionConfig, logger: ILogger) {
+  const call = config.call;
+  const listed = [...new Set((config.capabilities ?? []).map(capabilityPackage))];
+  let session: VoiceSession | undefined;
+  let loading: Promise<{ extensions?: ExtensionManager; missing: readonly string[] }> | undefined;
+  // The extension manager the session made for its packs, when the host gave none: the session shuts it down.
+  let owned: ExtensionManager | undefined;
+  let tornDown = false;
+  let stopWatching: (() => void) | undefined;
+  const load = async () => {
+    let extensions = config.extensionManager;
+    if (!extensions && listed.length) {
+      const { ExtensionManager } = await import('../../extensions/ExtensionManager.js');
+      extensions = new ExtensionManager();
+      owned = extensions;
+    }
+    const missing: string[] = [];
+    if (extensions) {
+      for (const name of listed) {
+        const outcome = await extensions.loadPackFromPackage(name);
+        if (outcome.loaded || (outcome.skipped && outcome.reason === 'already_loaded')) continue;
+        missing.push(name);
+        try { logger.warn('Call capability pack unavailable', { package: name }); } catch { /* Diagnostics are advisory. */ }
+      }
+    }
+    return { extensions, missing };
+  };
+  // Read afresh after each wait: the session can close while a pack loads.
+  const closed = (): boolean => !session || session.state === 'closed';
+  const callLive = (): boolean => {
+    const record = call?.manager.getCall(call.callId);
+    return record !== undefined && !TERMINAL_CALL_STATES.has(record.state);
+  };
+  // The manager the session made is shut down once the session has closed and its call has ended (a capability made
+  // from its packs is the call's until then), after a load still under way. A host's own manager is the host's.
+  const teardown = (): void => {
+    if (tornDown || config.extensionManager || !closed() || callLive()) return;
+    tornDown = true;
+    stopWatching?.();
+    const pending = loading ?? Promise.resolve(undefined);
+    void pending.catch(() => undefined).then(() => owned?.shutdown()).catch(() => undefined);
+  };
+  const capability = async (name: string): Promise<unknown> => {
+    if (closed()) throw new Error('The voice session is closed');
+    if (!call) throw new CallCapabilityUnavailableError(name, 'unsupported-transport');
+    if (!loading) {
+      const started = load();
+      loading = started;
+      // A load that failed outright is tried again on the next use.
+      started.catch(() => { if (loading === started) loading = undefined; });
+    }
+    const { extensions, missing } = await loading;
+    if (closed()) throw new Error('The voice session is closed');
+    // Packs the host loads into the extension manager after the session opened count too.
+    for (const descriptor of extensions?.getRegistry<CallCapabilityPayload>(EXTENSION_KIND_CALL_CAPABILITY).listActive() ?? []) {
+      call.manager.registerCapability(descriptor.payload);
+    }
+    try {
+      const api = await call.manager.useCapability(call.callId, name);
+      // A session closed while the capability was created gives it to no one; the call keeps it.
+      if (closed()) throw new Error('The voice session is closed');
+      return api;
+    } catch (error) {
+      if (error instanceof CallCapabilityUnavailableError && error.reason === 'not-installed' && error.package === undefined) {
+        // The listed package for the capability, by its name, is the one to install.
+        const pack = missing.find((entry) => entry.endsWith(`/${name}`) || entry.endsWith(`-${name}`));
+        if (pack) throw new CallCapabilityUnavailableError(name, 'not-installed', pack);
+      }
+      throw error;
+    }
+  };
+  return {
+    capability: capability as VoiceSession['capability'],
+    /**
+     * Attaches the open session to its call as the call's media path: its transport, its speech, the caller's keys,
+     * and the session's audio taps, the caller's audio always and the agent's audio when the pipeline reports it.
+     */
+    attach(opened: VoiceSession, taps: Pick<VoicePipelineOrchestrator, 'onInboundAudio' | 'onOutboundAudio' | 'reportsOutboundAudio'>): void {
+      session = opened;
+      if (call && listed.length && !config.extensionManager) {
+        stopWatching = call.manager.on((event) => {
+          if (event.callId === call.callId && (event.type === 'call:ended' || event.type === 'call:error')) teardown();
+        });
+        opened.once('close', teardown);
+      }
+      const kind = call?.media ?? (config.transport.kind === 'livekit' ? 'livekit' : config.transport.kind === 'telephony' ? 'carrier-stream' : undefined);
+      if (!call || !kind || opened.state === 'closed') return;
+      const transport = opened.transport;
+      const path: CallMediaPath = {
+        kind,
+        // The transport, as the path's contract has it; the session speaks through say().
+        handle: transport,
+        // Read as a capability reads the path: a LiveKit transport links its participant once it joins.
+        get participantIdentity(): string | undefined {
+          const identity = (transport as { participantIdentity?: unknown }).participantIdentity;
+          return typeof identity === 'string' ? identity : undefined;
+        },
+        say: (text) => opened.say(text),
+        onDtmf: (listener: (event: TransportDtmfEvent) => void) => {
+          transport.on('dtmf', listener);
+          return () => { transport.off('dtmf', listener); };
+        },
+        onInboundAudio: (listener) => taps.onInboundAudio(listener),
+        // The agent's audio is reported only where its playback is acknowledged chunk by chunk.
+        ...(taps.reportsOutboundAudio ? { onOutboundAudio: (listener: (event: CallOutputAudioEvent) => void) => taps.onOutboundAudio(listener) } : {}),
+      };
+      const detach = call.manager.attachCallMedia(call.callId, path);
+      opened.once('close', detach);
+    },
+  };
+}
+
 function priority(index: number) {
   return { priority: index, capabilities: defaultCapabilities(), healthCheck: async () => ({ ok: true }) };
 }
@@ -292,19 +419,23 @@ async function startVoiceSession(config: VoiceSessionConfig, replayCarrier?: () 
     replayCarrier?.();
     const session = await opening;
     if (session.state === 'closed') throw new Error('Voice transport closed during startup');
+    const capabilities = sessionCapabilities(config, logger);
     const voiceSession: VoiceSession = Object.assign(session, {
       say: (text: string, options?: { allowInterruptions?: boolean }) => pipeline.say(text, options),
       interrupt: () => pipeline.interrupt(),
       commitUserTurn: () => { if (session.state === 'listening') endpoint.commit(); },
       clearUserTurn: () => pipeline.clearUserTurn(),
       setAudioEnabled: (enabled: boolean) => pipeline.setAudioEnabled(enabled),
+      captureTurns: (onTurn: (turn: CapturedTurn) => void) => pipeline.captureTurns(onTurn),
       startUserTurn: () => {
         // A reply speaking or still being prepared gives way to the user's turn.
         if (session.state === 'speaking' || session.state === 'processing') void pipeline.interrupt().catch(() => {});
         pipeline.clearUserTurn();
         pipeline.setAudioEnabled(true);
       },
+      capability: capabilities.capability,
     });
+    capabilities.attach(voiceSession, pipeline);
     if (wake) {
       // The wake word opens a turn; one heard while the session was starting opens it now.
       wake.ready(voiceSession);

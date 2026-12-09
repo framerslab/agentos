@@ -627,6 +627,12 @@ export class StreamingSTTChain implements IStreamingSTT {
         current = undefined;
         finish(old);
       },
+      dropReplay: (): void => {
+        // The audio held for a replay, and the frames held for a backup being opened, belong to speech the caller
+        // dropped: a failover from here on replays only audio pushed after this.
+        ring.clear();
+        pending.length = 0;
+      },
     });
     Object.defineProperty(wrapped, 'inputEnded', { get: () => streamEnded || current?.inputEnded === true, enumerable: true });
     const scoped = initial as Partial<ScopedStreamingSTTSession>;

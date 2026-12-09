@@ -134,6 +134,26 @@ The streaming loader uses core modules and catalogue-named packs. The Loader col
 | `bark` | Bark | — | Yes | No | local, tts _(unavailable)_ | — |
 | `styletts2` | StyleTTS2 | — | Yes | No | local, tts _(unavailable)_ | — |
 
+#### OpenAI TTS model
+
+`openai-tts` ([`OpenAITextToSpeechProvider`](https://github.com/framerslab/agentos/blob/master/src/io/speech/providers/OpenAITextToSpeechProvider.ts)) calls OpenAI's `/v1/audio/speech`. Every model that endpoint takes (`tts-1`, `tts-1-hd`, `gpt-4o-mini-tts`) shuts down on 6 January 2027, and OpenAI's named replacement, `gpt-realtime-2.1-mini`, runs only on the Realtime API, which `openai-realtime` (`OpenAIRealtimeTTS`) speaks through. AgentOS names no speech-endpoint model by itself; the host names one:
+
+```dotenv
+OPENAI_API_KEY=<key>
+# The model SpeechRuntime's openai-tts sends when a call names none.
+OPENAI_TTS_DEFAULT_MODEL=tts-1-hd
+```
+
+```typescript
+// A call's model wins over the provider's.
+await session.speak('Hello', { model: 'gpt-4o-mini-tts' });
+
+// Built directly, the provider takes the model SpeechRuntime fills from OPENAI_TTS_DEFAULT_MODEL.
+const tts = new OpenAITextToSpeechProvider({ apiKey: process.env.OPENAI_API_KEY!, model: 'tts-1' });
+```
+
+With no model in the call and none on the provider, `synthesize()` throws before sending any request, and its message names these three settings. `SpeechRuntime` still registers `openai-tts` whenever `OPENAI_API_KEY` is set, so listing its voices and resolving it by id work without a model. `OPENAI_TTS_DEFAULT_VOICE` sets its voice (default `nova`). The shutdown dates AgentOS checks speech choices against are in [`retirements.ts`](https://github.com/framerslab/agentos/blob/master/src/io/speech/retirements.ts).
+
 #### Deepgram key rotation
 
 Set `DEEPGRAM_API_KEY` to a comma-separated list for both transcription and synthesis. Set `AGENTOS_KEY_POOL_STRATEGY_DEEPGRAM=ordered` to prefer the first usable key.
@@ -466,7 +486,7 @@ for await (const piece of cutPieces(file, {
 
 On the decode path, `cutPieces` searches the ten seconds before each interior mark for the quietest 100 ms of the first channel. `quietSeconds` changes that window. If the search fails to decode or contains no complete frame, the planned mark is kept. The copy path never decodes for this search. The next piece starts `overlapSeconds` before the chosen end, while later end marks retain their nominal positions. `fromIndex` skips yielding earlier pieces while still computing their boundaries. The caller's `signal` is checked before each piece, and a piece larger than `maxBytes` is refused with `RangeError`. Copied boundaries follow encoded packets, so their container durations may differ from the reported boundaries by a packet.
 
-On a server, `pieceSeconds(bytes)` reads the container duration without a decoder. `wavHeaderSeconds(bytes)` reads the WAV byte rate and declared data length and accepts a header without its sample payload. `readWavPcm(bytes)` reads a complete WAV as `{ sampleRate, channels, samples }`, with one `Float32Array` per channel. It supports 16-bit integer PCM and 32-bit float PCM and refuses other WAVE encodings with `UnreadableAudioError` (`unsupported_codec`). It reverses `encodeFloat32ToWav` from `@framers/agentos/io/speech`; multi-channel samples must be interleaved again before that encoder is called.
+On a server, `pieceSeconds(bytes)` reads the container duration without a decoder. `wavHeaderSeconds(bytes)` reads the WAV byte rate and declared data length and accepts a header without its sample payload. `readWavPcm(bytes)` reads a complete WAV as `{ sampleRate, channels, samples }`, with one `Float32Array` per channel. It supports 16-bit integer PCM and 32-bit float PCM and refuses other WAVE encodings with `UnreadableAudioError` (`unsupported_codec`). It reverses `encodeFloat32ToWav` from `@framers/agentos/io/speech`; multi-channel samples must be interleaved again before that encoder is called. `writeWavPcm(samples, sampleRate)` writes 16-bit integer PCM samples as a WAV file: one `Int16Array` for mono, or one per channel of equal length, which it interleaves. It returns a `Uint8Array` (a 44-byte header and the samples) written through `DataView`, so it works in a page as well as on a server, and `readWavPcm` reads its output back. It takes an `Int16Array` made in another realm (a same-origin iframe, a Node `vm` context). It refuses a rate outside 1 to 384000, no channels or more than 32767 (a frame's bytes fill a 16-bit field), a missing channel or one that is not an `Int16Array`, channels of different lengths, and sizes beyond a WAV file's 32-bit fields with a `RangeError`.
 
 ## Transcribing a Long Recording in Pieces
 

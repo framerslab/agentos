@@ -13,12 +13,27 @@
  * transport acknowledged. Cancellation invalidates the queue synchronously,
  * clears the publisher, forgets the chunks sent and not yet acknowledged, and
  * waits for the outstanding send and acknowledgement to settle; each
- * inference generation gets a new queue.
+ * inference generation gets a new queue. An optional {@link PlaybackObserver}
+ * hears each chunk as it is queued, played and cleared.
  */
 
-import { inspectPcm16 } from './audioFormat.js';
+import { inspectPcm16, type Pcm16View } from './audioFormat.js';
 import { PlayedTextTracker } from './ttsTextBoundaries.js';
-import { sameVoiceGeneration, type EncodedAudioChunk, type IPlaybackTransport, type VoiceGeneration } from './types.js';
+import { sameVoiceGeneration, type EncodedAudioChunk, type IPlaybackTransport, type PlaybackReceipt, type VoiceGeneration } from './types.js';
+
+/**
+ * Hears a queue's chunks: each chunk the queue hands to its transport is `queued`, then either `played`, once its
+ * receipt is validated, or `cleared`, when a cancellation discards it or its send, its acknowledgement or its receipt
+ * fails. Never both, and each once. A method that throws costs the queue nothing.
+ */
+export interface PlaybackObserver {
+  /** A chunk the queue admitted, before it is sent: its PCM16 samples, its generation and its sequence. */
+  queued(view: Pcm16View, generation: Readonly<VoiceGeneration>, sequence: number): void;
+  /** A chunk whose playback the transport acknowledged with a valid receipt. */
+  played(receipt: PlaybackReceipt): void;
+  /** A queued chunk that will not be acknowledged as played. */
+  cleared(generation: Readonly<VoiceGeneration>, sequence: number): void;
+}
 
 /** Capacity includes the one chunk awaiting send or playback completion. */
 export interface PlaybackQueueLimits {
@@ -41,6 +56,8 @@ export class PlaybackQueue {
   private failure?: Error;
   private cancelled = false;
   private cancelling?: Promise<void>;
+  /** The sequence of the chunk queued and not yet played or cleared. */
+  private outstanding?: number;
 
   /**
    * Binds the queue to one inference generation of one speaking transport.
@@ -48,9 +65,10 @@ export class PlaybackQueue {
    * @param transport - Sends the audio, acknowledges its playback and clears it.
    * @param generation - The fences this queue plays; a chunk carrying any other generation is stale. It is copied.
    * @param limits - The slot's byte and duration ceilings.
+   * @param observer - Hears each chunk as it is queued, played and cleared.
    * @throws {Error} When `maxBytes` is not a positive safe integer, or `maxDurationMs` is not finite, above 0 and at most 2,000.
    */
-  constructor(private readonly transport: IPlaybackTransport, generation: Readonly<VoiceGeneration>, private readonly limits: PlaybackQueueLimits) {
+  constructor(private readonly transport: IPlaybackTransport, generation: Readonly<VoiceGeneration>, private readonly limits: PlaybackQueueLimits, private readonly observer?: PlaybackObserver) {
     this.generation = { ...generation };
     if (!Number.isSafeInteger(limits.maxBytes) || limits.maxBytes <= 0 || !Number.isFinite(limits.maxDurationMs) || limits.maxDurationMs <= 0 || limits.maxDurationMs > 2000) throw new Error('invalid playback bound');
   }
@@ -68,7 +86,14 @@ export class PlaybackQueue {
     const sequence = ++this.sequence;
     // A chunk that ends a segment is recorded under its sequence before it is sent; its receipt makes the segment heard.
     this.tracker.sent(sequence, chunk.textBoundary);
+    this.outstanding = sequence;
+    // The slot is held before the observer hears the chunk, so a cancel it makes waits for this work, and the chunk is
+    // sent only after it, unless that cancel came first.
+    let release!: () => void;
+    const observed = new Promise<void>((resolve) => { release = resolve; });
     const work = (async () => {
+      await observed;
+      if (this.cancelled) throw new Error('playback cancelled');
       // The producer owns the bytes until this promise settles and must not mutate them meanwhile.
       await this.transport.sendAudio({ ...chunk, sequence, generation: { ...this.generation } });
       if (this.cancelled) throw new Error('playback cancelled');
@@ -76,11 +101,19 @@ export class PlaybackQueue {
       if (this.cancelled || !sameVoiceGeneration(receipt.generation, this.generation) || receipt.sequence !== sequence || receipt.sampleRate !== pcm.sampleRate || receipt.playedSamples !== pcm.samples) throw new Error('invalid playback receipt');
       this.playedMs += receipt.playedSamples / receipt.sampleRate * 1000;
       this.tracker.acknowledged(sequence);
+      if (this.outstanding === sequence) {
+        this.outstanding = undefined;
+        this.observe((observer) => observer.played({ ...receipt, generation: { ...receipt.generation } }));
+      }
     })();
     this.pending = work;
+    this.observe((observer) => observer.queued(pcm, this.generation, sequence));
+    release();
     try {
       await work;
     } catch {
+      // A chunk whose send, acknowledgement or receipt failed was not heard, as far as anyone can prove.
+      this.clearOutstanding();
       this.failure = new Error(this.cancelled ? 'playback cancelled' : 'playback failed');
       throw this.failure;
     } finally {
@@ -104,6 +137,7 @@ export class PlaybackQueue {
     this.abort.abort();
     // A receipt that comes for a discarded chunk proves nothing.
     this.tracker.cleared();
+    this.clearOutstanding();
     this.cancelling = (async () => {
       const results = await Promise.allSettled([this.transport.clearPlayback(this.generation), this.pending ?? Promise.resolve()]);
       if (results[0]!.status === 'rejected') throw new Error('playback clear incomplete');
@@ -118,6 +152,27 @@ export class PlaybackQueue {
    */
   get transportFailed(): boolean {
     return this.failure !== undefined && !this.cancelled;
+  }
+
+  /** Reports the chunk queued and not played as cleared, once. */
+  private clearOutstanding(): void {
+    const sequence = this.outstanding;
+    if (sequence === undefined) return;
+    this.outstanding = undefined;
+    this.observe((observer) => observer.cleared(this.generation, sequence));
+  }
+
+  /** Calls the observer, if any; its failure, a throw or a rejected promise, is its own. */
+  private observe(call: (observer: PlaybackObserver) => unknown): void {
+    if (!this.observer) return;
+    try {
+      const result = call(this.observer);
+      if (result !== null && typeof result === 'object' && typeof (result as PromiseLike<unknown>).then === 'function') {
+        (result as PromiseLike<unknown>).then(undefined, () => undefined);
+      }
+    } catch {
+      // The observer hears the audio; the queue goes on whatever it does.
+    }
   }
 
   /** Content-free occupancy and acknowledged duration only. */

@@ -4,11 +4,18 @@ name: Transcription package
 # (scripts/fixtures/transcription-consumer.ts) against its declarations and code with network access
 # refused. A pull request or a push checks the candidate built here; a run dispatched on a release tag
 # checks that version as the registry serves it. No step references a repository secret.
+# A change to docs/ or to the top-level notes (*.md) alone does not run it: neither is in the package.
 on:
   pull_request:
     branches: [master, main]
+    paths-ignore:
+      - 'docs/**'
+      - '*.md'
   push:
     branches: [master, main]
+    paths-ignore:
+      - 'docs/**'
+      - '*.md'
   workflow_dispatch: {}
 
 # A newer push to a pull request cancels the run of the commit it replaces. Every
@@ -30,9 +37,9 @@ jobs:
     env:
       TRANSCRIPTION_PACKAGE_SOURCE: ${{ github.event_name == 'workflow_dispatch' && 'published' || 'candidate' }}
     steps:
+      # The latest commit is enough: neither the build nor the consumer reads git history.
       - uses: actions/checkout@v5
         with:
-          fetch-depth: 0
           persist-credentials: false
 
       - uses: actions/setup-node@v5
@@ -42,6 +49,8 @@ jobs:
       - uses: pnpm/action-setup@v6
         with:
           version: 10
+          # Restores the pnpm store keyed on pnpm-lock.yaml, so the install links instead of downloading.
+          cache: true
 
       - name: Install repository dependencies
         run: pnpm install

@@ -350,7 +350,8 @@ export type NormalizedCallEvent =
   | NormalizedDtmfReceived
   | NormalizedCallGatherResult
   | NormalizedNotifyMessageSpoken
-  | NormalizedCallIncoming;
+  | NormalizedCallIncoming
+  | NormalizedCallRecording;
 
 /**
  * Common fields shared by every normalized event variant.
@@ -505,6 +506,19 @@ export interface NormalizedNotifyMessageSpoken extends NormalizedEventBase {
 }
 
 /**
+ * A call recording the carrier started, saved or could not save. It names the recording by the id the provider gave
+ * its `CallRecordingHandle`, when the recording is one the provider started; its file reaches that handle alone, since
+ * a recording and its URL are content.
+ */
+export interface NormalizedCallRecording extends NormalizedEventBase {
+  kind: 'call-recording-started' | 'call-recording-saved' | 'call-recording-failed';
+  /** The recording's id, as its handle names it. */
+  recordingId?: string;
+  /** How long the saved recording is, in seconds. */
+  durationSeconds?: number;
+}
+
+/**
  * A call coming in to one of the host's numbers, before anything has answered it: Twilio's voice request with
  * `Direction=inbound` and `CallStatus=ringing`, Telnyx's `call.initiated` with `direction: incoming`, and Plivo's
  * answer request with `Direction=inbound`. `CallManager` decides it under the inbound policy.
@@ -620,7 +634,12 @@ export type ProviderConfig =
   | { provider: 'twilio'; config: TwilioProviderConfig }
   | { provider: 'telnyx'; config: TelnyxProviderConfig }
   | { provider: 'plivo'; config: PlivoProviderConfig }
-  | { provider: 'mock'; config?: Record<string, unknown> };
+  | { provider: 'mock'; config?: Record<string, unknown> }
+  /**
+   * A provider registered under a name of its own, as a telephony pack's (`voice-livekit-sip`): the manager uses the
+   * provider registered under `name`. `config` is the pack's own.
+   */
+  | { provider: 'custom'; name: string; config?: unknown };
 
 /** Full voice call system configuration. */
 export interface VoiceCallConfig {

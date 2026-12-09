@@ -105,6 +105,8 @@ import {
   createLearningLayer,
   learningAgentHasLearners,
   learningUserIds,
+  learnerSessionIdsOfLayer,
+  receiptEraseOfLayer,
   releaseLearningMemory,
   releaseLearningStore,
 } from '../cognition/learning/LearningLayer.js';
@@ -123,7 +125,14 @@ import type {
 } from '../cognition/learning/types.js';
 import type { ICognitiveMemoryManager } from '../cognition/memory/CognitiveMemoryManager.js';
 import { sharedForgottenLedgerOf } from '../cognition/memory/suppression/learnerTombstones.js';
-import { registerSessionEvictor, registerSessionTraceDropper, sharedSoulStoreOf, type SessionEviction } from './runtime/soulStore.js';
+import { setLearnerSessionIds, setReceiptErase, type ReceiptErase } from '../cognition/memory/suppression/deletionReceipt.js';
+import {
+  registerSessionEvictor,
+  registerSessionTraceDropper,
+  sessionTurnCheckOf,
+  sharedSoulStoreOf,
+  type SessionEviction,
+} from './runtime/soulStore.js';
 import { memoryLog } from '../cognition/memory/log.js';
 import { errorFields } from '../core/logging/events.js';
 import { settlesWithin } from '../cognition/substrate/shutdownBound.js';
@@ -605,6 +614,11 @@ function hostLoopsOf(cognition: ResolvedCognition, retrieves: boolean): Partial<
  * @param beforeForget - Runs before `forgetUser`: with `memory.store`, it hands the layer the agent's memory.
  * @param running - Holds each call until it settles: `agent.close()` lets the calls already running finish before it
  *   closes the memory and the Brain they run on.
+ *
+ * Beside the calls, the layer's deletion under a receipt is recorded for the calls object (`setReceiptErase`), with
+ * the same `beforeForget` and the same hold: a souled agent's deletion, which writes the person's tombstone itself,
+ * runs it so that the layer does not write that tombstone again. So is the reader of a user's learner session and
+ * conversation ids (`setLearnerSessionIds`), which that deletion tombstones as the person's sessions.
  */
 function learningHostCalls(
   layer: LearningLayerHandle,
@@ -641,19 +655,35 @@ function learningHostCalls(
       return layer.forgetUser(userId, { namespace: agent.namespace });
     },
   };
-  if (!running) return calls;
+  const layerErase = receiptEraseOfLayer(layer, agent.namespace);
+  const erase: ReceiptErase | undefined = layerErase
+    ? async (userId, receipt) => {
+        await beforeForget?.();
+        return layerErase(userId, receipt);
+      }
+    : undefined;
+  const sessionIds = learnerSessionIdsOfLayer(layer, agent.namespace);
+  if (!running) {
+    if (erase) setReceiptErase(calls, erase);
+    if (sessionIds) setLearnerSessionIds(calls, sessionIds);
+    return calls;
+  }
+  /** The call, held until it settles. */
+  const hold = <A extends unknown[], R>(call: (...args: A) => Promise<R>) => (...args: A): Promise<R> => {
+    const run = call(...args);
+    running.add(run);
+    void run.then(
+      () => running.delete(run),
+      () => running.delete(run),
+    );
+    return run;
+  };
   const held: Record<string, unknown> = {};
   for (const [name, call] of Object.entries(calls) as Array<[string, (...args: unknown[]) => Promise<unknown>]>) {
-    held[name] = (...args: unknown[]): Promise<unknown> => {
-      const run = call(...args);
-      running.add(run);
-      void run.then(
-        () => running.delete(run),
-        () => running.delete(run),
-      );
-      return run;
-    };
+    held[name] = hold(call);
   }
+  if (erase) setReceiptErase(held, hold(erase));
+  if (sessionIds) setLearnerSessionIds(held, hold(sessionIds));
   return held as unknown as AgentLearning;
 }
 
@@ -1422,6 +1452,7 @@ export function gmi(opts: GmiOptions): GmiHandle {
       userId: callId,
       useMemoryProviderContext: true,
       providerTokenBudget: resolvedRecall.providerTokenBudget,
+      providerMaxTraces: resolvedRecall.providerMaxTraces,
       // A one-shot call is its own session and its own memory subject.
       memoryHook: memoryHookContextOf({ sessionId: callId, agentId: agentStableId, call: 'one-shot' }),
       history: null,
@@ -1641,6 +1672,36 @@ export function gmi(opts: GmiOptions): GmiHandle {
         return { ...ownBuilt, memoryScope };
       };
 
+      /**
+       * A souled agent's check of the session's person, run by the turn once it holds the session's lock and before it
+       * reads the session's messages (`registerSessionTurnCheck`). On a drop (the person was forgotten in another
+       * process, and this session still holds what it held before), the session's messages go and the session's GMI
+       * forgets the person before the turn starts; the session counts as emptied once it has. A check that answers after
+       * the turn was stopped changes nothing. A forgetting that fails ends the turn, leaves the session unmarked, and has
+       * the GMI the next turn takes forget first (`forgetOwed`).
+       */
+      const beforeTurn = async (signal?: AbortSignal): Promise<void> => {
+        const check = sessionTurnCheckOf(session);
+        if (!check) return;
+        const answer = await untilStopped(check(), signal);
+        if (!answer.drop) {
+          answer.settle();
+          return;
+        }
+        if (history && history.messages().length > 0) history.reseed([]);
+        const built = await own.peek()?.catch(() => undefined);
+        if (built) {
+          built.prepare({ prompt: undefined, memoryContext: undefined });
+          try {
+            await built.gmi.forgetPerson?.();
+          } catch (error) {
+            forgetOwed = true;
+            throw error;
+          }
+        }
+        answer.emptied();
+      };
+
       /** Brings the session GMI's own history in line with the store once the running turn ends, so a cleared fact never reaches its sentiment tracker or metaprompts. */
       const syncGmiHistory = (): void => {
         void lock
@@ -1686,12 +1747,14 @@ export function gmi(opts: GmiOptions): GmiHandle {
           // provider recalls beside the soul's mind, and the mind files the turn, once: the provider does not.
           useMemoryProviderContext: (!cognition.memory || soulBrain !== undefined) && !seat,
           providerTokenBudget: resolvedRecall.providerTokenBudget,
+          providerMaxTraces: resolvedRecall.providerMaxTraces,
           captureMemoryText: resolvedRecall.managerRecall?.capture === 'metadata+text',
           observeMemoryProvider: !seat,
           ...(soulBrain && !seat ? { mindFilesTurn: true } : {}),
           // Who the turn's memory hooks are told it serves.
           memoryHook,
           gmiFor: gmiFor(closing !== undefined),
+          beforeTurn,
           onUsage: (u) => {
             accumulateUsage(tally, u);
             accumulateUsage(agentTally, u);

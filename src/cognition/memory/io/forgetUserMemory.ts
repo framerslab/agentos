@@ -15,9 +15,12 @@ import { memoryLog } from '../log.js';
 import { CONVERSATION_SCOPE, conversationScopeKey, parseConversationScopeKey } from '../retrieval/store/conversationScopeKey.js';
 import type { ForgottenLedger, SuppressionSubject } from '../suppression/ForgottenLedger.js';
 import { guardedWrite } from '../suppression/guardedWrite.js';
+import { onBarrierEnd } from '../retrieval/store/barrierSpan.js';
+import { findPostgresBrainFamilies } from '../retrieval/store/brain-tables.js';
+import { parseScopeSubject, parseThreadSubject } from '../../learning/scopes.js';
 import { listNamedMemoryUsers, readStoredTraceRefs, type Memory } from './facade/Memory.js';
 import { LEGACY_GMI_STORE, type LegacyGmiStore } from './legacyGmiStore.js';
-import { LEGACY_SCOPE } from './legacyMemory.js';
+import { LEGACY_SCOPE, legacyScopeIds } from './legacyMemory.js';
 import { RETENTION_DAY_MS } from './retentionSweep.js';
 
 /** What one part of a deletion did: reached, with what it deleted, or missed, with why. */
@@ -105,8 +108,20 @@ export interface ForgetUserMemoryOptions {
   drain?: () => Promise<{ drained: number; pendingAtDeadline: number }>;
   /** Runs the deletes in the subject's turn, after its writes and compiles. Unset: they run at once. */
   onChain?: <T>(work: () => Promise<T>) => Promise<T>;
+  /**
+   * How many of the subject's writes are running that `drain` did not count: those started after its wait was read.
+   * It is read in the same step that places the deletes, with nothing awaited between, so no write starts between the
+   * count and the placing. One running counts as running at the deadline: the deletes then run at once rather than
+   * behind it on the subject's turn, and its guard takes it back when it lands. Unset: none.
+   */
+  runningSinceDrain?: () => number;
   /** False when a tombstone that is already written is being applied again, at open or on demand. Default true. */
   writeTombstone?: boolean;
+  /**
+   * The tombstone the caller wrote for this deletion before it started, as {@link writeTombstonesTogether} returns it
+   * for each subject of a set: the deletion writes none, and reports this one.
+   */
+  writtenTombstone?: ForgetMemoryReport['tombstone'];
   /**
    * Entries the caller adds to the report: stores it reached itself, and stores it knows are not reached. They do not
    * change `complete`. A function is called once the tombstone is written and the deletes are done, so what it
@@ -155,6 +170,11 @@ export interface ForgetUserMemoryOptions {
    * touches it.
    */
   legacy?: LegacyDeletion;
+  /**
+   * Whether the report names each Brain table family of the ledger's schema the store's role may not read. Default
+   * true; false for the erase of one Brain of several, whose caller names them once. @internal
+   */
+  otherFamilies?: boolean;
 }
 
 /** What a deletion of the owner of attributed legacy memory reaches: see {@link ForgetUserMemoryOptions.legacy}. */
@@ -193,6 +213,72 @@ export async function deleteScopeWithDocuments(memory: Memory, scope: string, sc
   return deleted + (await memory.deleteScope(scope, scopeId)).deleted;
 }
 
+/** A `user`, `persona` or `thread` scope id, as a store holds it. */
+type LearnerScope = { scope: 'user' | 'persona' | 'thread'; scopeId: string };
+
+/**
+ * The person or the session each of the store's `user` and `persona` scope ids is filed for (`parseScopeSubject`), and
+ * the session each `thread` scope id in a session form is filed for (`parseThreadSubject`), in one of `namespaces`. An
+ * agent's own persona memory (the forms of its id under `persona`, an id that may hold `::`) is no one's.
+ */
+async function learnerScopesOf(
+  memory: Memory,
+  namespaces: readonly string[],
+  agentId: string,
+): Promise<{ owned: Array<LearnerScope & { owner: SuppressionSubject }>; unreadable: number }> {
+  const { encoded, scopes } = await memory.listLearnerScopeIds();
+  const agentOwn = new Set(legacyScopeIds(agentId));
+  const owned: Array<LearnerScope & { owner: SuppressionSubject }> = [];
+  let unreadable = 0;
+  for (const { scope, scopeId } of scopes) {
+    if (scope === 'persona' && agentOwn.has(scopeId)) continue;
+    const parsed = scope === 'thread' ? parseThreadSubject(scopeId) : parseScopeSubject(scope, scopeId, encoded);
+    if (parsed === 'unreadable') unreadable += 1;
+    else if (parsed !== undefined && namespaces.includes(parsed.namespace)) {
+      owned.push({ scope, scopeId, owner: { kind: parsed.kind, id: parsed.id } });
+    }
+  }
+  return { owned, unreadable };
+}
+
+/**
+ * The exact `user`, `persona` and `thread` scope ids of the store filed for `subject` in one of `namespaces`, read back
+ * from their forms (`parseScopeSubject`, `parseThreadSubject`): for a user, the learner's own `user` and `persona`
+ * scopes; for a session, its session's `user` and `persona` scopes (a turn with no learner files there) and its
+ * threads in the session form. Exact ids, never a prefix.
+ *
+ * @internal
+ */
+export async function scopesFiledFor(
+  memory: Memory,
+  subject: SuppressionSubject,
+  namespaces: readonly string[],
+  agentId: string,
+): Promise<LearnerScope[]> {
+  const { owned } = await learnerScopesOf(memory, namespaces, agentId);
+  return owned
+    .filter(({ owner }) => owner.kind === subject.kind && owner.id === subject.id)
+    .map(({ scope, scopeId }) => ({ scope, scopeId }));
+}
+
+/**
+ * Every user and session the store's `user`, `persona` and session-form `thread` scope ids are filed for in one of
+ * `namespaces`, each once, and how many of the `user` and `persona` ids in a learner's or a session's form do not read
+ * back (left out).
+ *
+ * @internal
+ */
+export async function subjectsOfLearnerScopes(
+  memory: Memory,
+  namespaces: readonly string[],
+  agentId: string,
+): Promise<{ subjects: SuppressionSubject[]; unreadable: number }> {
+  const { owned, unreadable } = await learnerScopesOf(memory, namespaces, agentId);
+  const subjects = new Map<string, SuppressionSubject>();
+  for (const { owner } of owned) subjects.set(`${owner.kind}\u0000${owner.id}`, owner);
+  return { subjects: [...subjects.values()], unreadable };
+}
+
 /**
  * What the store finds of each trace through its row alone, deleted before a mind deletes the rows: the document chunks
  * the traces were filed from, with their text, and each trace's knowledge-graph copy, with its text, and memory-graph
@@ -203,10 +289,11 @@ async function deleteWhatRowsName(memory: Memory, ids: readonly string[]): Promi
   await memory.deleteGraphRecordsOf(ids);
 }
 
-/** What a deletion's mind part did: the rows the mind deleted, and the first failure of its deletes. */
+/** What a deletion's mind part did: the rows the mind deleted, the first failure of its deletes, and how many failed. */
 interface MindTally {
   deleted: number;
   failure?: string;
+  failures?: number;
 }
 
 /**
@@ -234,6 +321,7 @@ async function deleteTracesThroughMind(
       if (deleted > 0) memory.markErasureOwed();
     } catch (error) {
       tally.failure ??= messageOf(error);
+      tally.failures = (tally.failures ?? 0) + 1;
       // A delete that failed part way may have deleted rows: their words leave the indexes with this deletion's rebuild.
       memory.markErasureOwed();
       return 0;
@@ -264,8 +352,25 @@ async function deleteWhatTheUserSaidElsewhere(input: {
   tally: { deleted: number };
   mind: ForgetUserMemoryOptions['mind'];
   mindTally: MindTally;
+  /**
+   * Takes the wait for a running compile of another subject's scope, and the delete of the page it wrote, to run once
+   * the caller has released the store's write barrier: that compile waits for the barrier before it writes its page.
+   * Unset: both run in place.
+   */
+  later?: (task: () => Promise<void>) => void;
+  /**
+   * Whether the deletion's report is still being built. A task `later` took that runs once it has been returned counts
+   * its pages apart, so the report the caller holds does not change after it was returned. Unset: always.
+   */
+  reporting?: () => boolean;
+  /**
+   * Records traces as deleted in the ledger ({@link ForgottenLedger.markTracesDeleted}). Called before a scope's
+   * traces are deleted, in the deletion's transaction: a page a compile writes from them afterwards is found by the ids
+   * it lists at the next re-application, even when the process ends before the page is deleted.
+   */
+  recordDeleted: (ids: readonly string[]) => Promise<void>;
 }): Promise<void> {
-  const { memory, wiki, pages, tally, mind, mindTally } = input;
+  const { memory, wiki, tally, mind, mindTally } = input;
   const named = (await memory.tracesNamingUser(input.userId)).filter(
     (trace) => !(trace.scope === CONVERSATION_SCOPE && input.kept.has(trace.scopeId)),
   );
@@ -281,10 +386,16 @@ async function deleteWhatTheUserSaidElsewhere(input: {
     }
   }
 
-  /** Deletes the scope's pages compiled from what the user said; true when one of them is left. */
-  const deletePagesBuiltFrom = async (scopeId: string): Promise<boolean> => {
+  /**
+   * Deletes the scope's pages compiled from what the user said, counted in `pages` (the report's, unless given); the
+   * first failure when one of them is left.
+   */
+  const deletePagesBuiltFrom = async (
+    scopeId: string,
+    pages: ForgetMemoryReport['pages'] = input.pages,
+  ): Promise<{ error: unknown } | undefined> => {
     const store = wiki.storeFor(scopeId);
-    let left = false;
+    let left: { error: unknown } | undefined;
     for (const page of await store.listPages()) {
       if (!page.sources.some((id) => namedIds.has(id))) continue;
       try {
@@ -295,7 +406,7 @@ async function deleteWhatTheUserSaidElsewhere(input: {
         await store.deletePage(page.id);
         pages.deleted += 1;
       } catch (error) {
-        left = true;
+        left ??= { error };
         pages.failed.push({ id: page.id, reason: messageOf(error) });
       }
     }
@@ -304,17 +415,73 @@ async function deleteWhatTheUserSaidElsewhere(input: {
 
   tally.deleted += await deleteTracesThroughMind(memory, mind, elsewhere, mindTally);
   for (const [scopeId, ids] of byScope) {
-    if (await deletePagesBuiltFrom(scopeId)) continue;
+    // A page left keeps the traces it was compiled from, so a later deletion or re-application still finds them.
+    if ((await deletePagesBuiltFrom(scopeId)) !== undefined) continue;
+    // Recorded as deleted before they go, in the deletion's transaction: a compile of the scope that read them before
+    // they went writes its page when it ends, and a page left then, or one whose delete a process that ended never
+    // made, is found by the ids it lists at the next re-application. A record that fails leaves the traces in place,
+    // and the deletion says so in its report.
+    await input.recordDeleted(ids);
     tally.deleted += await deleteTracesThroughMind(memory, mind, ids, mindTally);
-    // A compile of the scope that read them before they went writes its page when it ends: that page goes too. A
-    // compile that starts after the delete no longer finds them.
-    await memory.waitForScopeChanges(scopeId);
-    await deletePagesBuiltFrom(scopeId);
+    // That compile's page goes too. A compile that starts after the delete no longer finds the traces.
+    const afterItsCompile = async (into?: ForgetMemoryReport['pages']): Promise<{ error: unknown } | undefined> => {
+      await memory.waitForScopeChanges(scopeId);
+      return deletePagesBuiltFrom(scopeId, into);
+    };
+    if (input.later) {
+      input.later(async () => {
+        // Run once the report has been returned, its pages are counted apart: the report the caller holds stays as
+        // it was returned, and what is left is said in one line.
+        const reporting = input.reporting?.() ?? true;
+        const into = reporting ? input.pages : { deleted: 0, failed: [] };
+        try {
+          const left = await afterItsCompile(into);
+          if (left !== undefined && !reporting) memoryLog.warn('memory.erasure_unfinished', errorFields(left.error));
+        } catch (error) {
+          if (reporting) input.pages.failed.push({ id: '(all pages)', reason: messageOf(error) });
+          // The traces are recorded as deleted: the next re-application looks for a page left.
+          memoryLog.warn('memory.erasure_unfinished', errorFields(error));
+        }
+      });
+    } else {
+      await afterItsCompile();
+    }
   }
 }
 
 /**
+ * Writes the tombstones of a deletion of several subjects (a person and the sessions linked to them) as one write to
+ * the ledger, before anything of theirs is deleted: the copy's one transaction holds all of them or none, and then the
+ * store's ({@link ForgottenLedger.markForgottenTogether}). The corrections the copy keeps under each subject's keys,
+ * this agent's and any other agent's, are found under the copy's lock and deleted in that same transaction. So a deletion cut short after the
+ * copy committed leaves every subject of the set forgotten, and the next re-application of the tombstones deletes what
+ * each still holds, found by the subject alone, with no link between them kept anywhere; one cut short before it
+ * leaves every subject as it was. Each subject's deletion then runs with `writtenTombstone` set to its entry.
+ *
+ * @returns Each subject's tombstone as its deletion reports it, in order.
+ * @throws TypeError when a subject has another kind or no id, or an id no conversation key can be built from.
+ * @throws What the ledger throws when the tombstones cannot be written to both of its copies: nothing is deleted.
+ * @internal
+ */
+export async function writeTombstonesTogether(
+  ledger: ForgottenLedger,
+  agentId: string,
+  subjects: readonly SuppressionSubject[],
+): Promise<Array<ForgetMemoryReport['tombstone']>> {
+  // Each subject's key under this agent; the copy's corrections under any agent's key of theirs are found under the
+  // copy's lock, in the tombstones' own transaction.
+  const keys = subjects.map((subject) => conversationScopeKey(agentId, subject));
+  const { form, written } = await ledger.markForgottenTogether(subjects, { dropCorrectionsOf: keys });
+  return written.map((one) => ({ form, written: one }));
+}
+
+/**
  * Deletes one subject's memory from a store for good and keeps it deleted.
+ *
+ * On a PostgreSQL store the tombstone and the deletes that follow it hold the store's write barrier exclusively, in
+ * one transaction on one connection: no write of any subject, in any process, runs between them, and a write that
+ * was waiting reads the tombstone once they have committed. The deletes then run at once, without the subject's own
+ * turn (`onChain`): a write that holds that turn is waiting for the barrier.
  *
  * In order: the subject's pending writes and compiles are waited for (`drain`); the tombstone is written to the
  * ledger's copy and then to the store, and from then on every new write of the subject is refused; the subject's
@@ -350,7 +517,10 @@ export async function forgetUserMemory(options: ForgetUserMemoryOptions): Promis
   if (!ledger) throw new Error('forgetUserMemory: the store has no forgotten-user ledger');
   const ownKey = conversationScopeKey(agentId, subject);
 
-  const { drained, pendingAtDeadline } = (await options.drain?.()) ?? { drained: 0, pendingAtDeadline: 0 };
+  const waited = (await options.drain?.()) ?? { drained: 0, pendingAtDeadline: 0 };
+  const { drained } = waited;
+  /** The writes the wait left running, with those the caller counts as started since, read as the deletes are placed. */
+  let pendingAtDeadline = waited.pendingAtDeadline;
 
   /**
    * The tombstone, with the corrections the ledger's copy keeps under each of the subject's keys deleted in its own
@@ -371,14 +541,19 @@ export async function forgetUserMemory(options: ForgetUserMemoryOptions): Promis
     const { form, written } = await ledger.markForgotten(subject, { dropCorrectionsOf: [...keys] });
     return { form, written };
   };
-  const tombstone: ForgetMemoryReport['tombstone'] =
-    options.writeTombstone === false ? { form: ledger.keyed ? 'keyed' : 'unkeyed', written: false } : await writeTombstone();
+  /** What waits for work of this process that can itself be waiting for the store's write barrier: run once it is released. */
+  const afterRelease: Array<() => Promise<void>> = [];
+  /** Whether the report is still being built: false once the tasks that run before it is returned have run. */
+  let reporting = true;
 
   const pages: ForgetMemoryReport['pages'] = { deleted: 0, failed: [] };
   const mind = options.mind;
   /** What the mind deleted, and why its delete failed, when it did. */
   const mindTally: MindTally = { deleted: 0 };
   const deletes = async (): Promise<{ stores: ForgetMemoryReport['stores']; rows: number }> => {
+    // On PostgreSQL, before any row is touched: a re-file of the Brain's scope ids, which takes this lock and then moves
+    // rows, runs wholly before the deletes or wholly after them, and never waits for a row this transaction holds.
+    await memory.lockScopeIdForm();
     const stores: ForgetMemoryReport['stores'] = [];
     let traces = 0;
     /** The traces deleted with a scope's registry row, after the vector index's count was taken. */
@@ -391,10 +566,16 @@ export async function forgetUserMemory(options: ForgetUserMemoryOptions): Promis
     let conversation = 0;
     let conversationFailure: string | undefined;
     try {
-      for (const row of await memory.listScopes({ scope: CONVERSATION_SCOPE, kind: subject.kind })) {
-        const other = parseConversationScopeKey(row.scopeId)?.subject;
+      // The registry's keys, and the keys the traces and pages hold, so a key whose registry row is missing (a Brain
+      // another writer filed in, which no open of this library registered) is found too.
+      const named = [
+        ...(await memory.listScopes({ scope: CONVERSATION_SCOPE, kind: subject.kind })).map((row) => row.scopeId),
+        ...(await memory.listConversationKeys()),
+      ];
+      for (const scopeId of named) {
+        const other = parseConversationScopeKey(scopeId)?.subject;
         if (!other || other.kind === 'operator') continue;
-        if (other.kind === subject.kind && other.id === subject.id && !keys.includes(row.scopeId)) keys.push(row.scopeId);
+        if (other.kind === subject.kind && other.id === subject.id && !keys.includes(scopeId)) keys.push(scopeId);
       }
       for (const key of keys) {
         if (!mind) {
@@ -444,12 +625,63 @@ export async function forgetUserMemory(options: ForgetUserMemoryOptions): Promis
           tally,
           mind,
           mindTally,
+          recordDeleted: (ids) => ledger.markTracesDeleted(ids),
+          reporting: () => reporting,
+          ...(ledger.heldBarrier() === 'exclusive'
+            ? {
+                later: (task: () => Promise<void>): void => {
+                  afterRelease.push(task);
+                },
+              }
+            : {}),
         });
         naming = { store, reached: true, deleted: tally.deleted };
       } catch (error) {
         naming = { store, reached: false, reason: messageOf(error) };
       }
       traces += tally.deleted;
+    }
+
+    // A learner's own scopes (a user's `user` and `persona` scopes), or a session's own `user` and `persona` scopes, in
+    // each namespace the ledger reads, found by reading each such scope id back: a learner's turn files there under no
+    // conversation key, and a turn with no learner under its session's. Named in the report when the store holds any.
+    // On PostgreSQL the Brain's scope-id form lock is taken first on the deletion's transaction, so a re-file waits for
+    // it (or the deletion for one running); a re-file another handle commits during the step elsewhere moves the ids to
+    // the encoded form, and the step runs again on the ids it moved.
+    let scoped: ForgetMemoryReport['stores'][number] | undefined;
+    {
+      const store = 'learner and session scopes';
+      let deleted = 0;
+      let found = 0;
+      try {
+        // On SQLite in the turn re-files run in, so ids read here name the same rows when they are deleted.
+        await memory.withScopeIdsSettled(async () => {
+          for (let pass = 0; pass < 2; pass += 1) {
+            const encodedBefore = await memory.scopeIdFormEncoded();
+            const scopes = await scopesFiledFor(memory, subject, ledger.namespaces, agentId);
+            found += scopes.length;
+            for (const { scope, scopeId } of scopes) {
+              const ids = await memory.tracesStoredBefore(scope, scopeId, Number.MAX_SAFE_INTEGER);
+              if (mind) {
+                const failuresBefore = mindTally.failures ?? 0;
+                deleted += await deleteTracesThroughMind(memory, mind, ids, mindTally);
+                // A scope whose traces the mind failed to delete keeps its rows for the deletion made again.
+                if ((mindTally.failures ?? 0) > failuresBefore) continue;
+              } else {
+                // What the rows name (document chunks, graph copies) first, while they still name it.
+                await deleteWhatRowsName(memory, ids);
+                deleted += (await memory.deleteTraces(ids, { documentChunks: 'delete' })).deleted;
+              }
+              deleted += (await memory.deleteScope(scope, scopeId)).deleted;
+            }
+            if (encodedBefore || !(await memory.scopeIdFormEncoded())) break;
+          }
+        });
+        if (found > 0) scoped = { store, reached: true, deleted };
+      } catch (error) {
+        scoped = { store, reached: false, reason: messageOf(error) };
+      }
+      traces += deleted;
     }
 
     // Pages, one by one, so each page that fails is named. A page is deleted whole, with its chunks. A key the mind
@@ -491,6 +723,7 @@ export async function forgetUserMemory(options: ForgetUserMemoryOptions): Promis
         : { store: 'conversation memory', reached: false, reason: conversationFailure },
     );
     if (naming) stores.push(naming);
+    if (scoped) stores.push(scoped);
 
     // The older memory attributed to this user: its traces, then its compiled pages, then the attribution, which stays
     // while a page is left so a later deletion still finds it. A page whose front matter cannot be read is nobody's.
@@ -531,11 +764,34 @@ export async function forgetUserMemory(options: ForgetUserMemoryOptions): Promis
     }
 
     // A delete only marks a vector in the index: the index is written again from the traces that are left.
-    try {
-      await memory.rebuildVectorIndex();
-      stores.push({ store: 'vector index', reached: true, deleted: traces });
-    } catch (error) {
-      stores.push({ store: 'vector index', reached: false, reason: messageOf(error) });
+    // In a holder, with no step of the index queued, the rewrite is queued first in the same step as that check, runs
+    // in this transaction, and is waited for.
+    const rewrite = ledger.heldBarrier() === undefined ? memory.rebuildVectorIndex() : memory.rebuildVectorIndexIfIdle();
+    if (rewrite !== undefined) {
+      try {
+        await rewrite;
+        stores.push({ store: 'vector index', reached: true, deleted: traces });
+      } catch (error) {
+        stores.push({ store: 'vector index', reached: false, reason: messageOf(error) });
+      }
+    } else {
+      // In a holder of a PostgreSQL store's write barrier, with a step of the index queued before it, the rewrite runs
+      // once the holder's transaction has ended, as the deletes' marks in the index do: that step reads on the store's
+      // pool, and waiting for it here would keep the connection it waits for. A deletion that opened the holder itself
+      // runs the rewrite before its report is built. Under a holder of the caller's, the part stays missed: one that
+      // fails after the report was returned says so in one line, and is owed to the next re-application.
+      const at = stores.length;
+      stores.push({ store: 'vector index', reached: false, reason: "the vector index is written again once the store's write barrier is released" });
+      const counted = traces;
+      afterRelease.push(async () => {
+        try {
+          await memory.rebuildVectorIndex();
+          if (reporting) stores[at] = { store: 'vector index', reached: true, deleted: counted };
+        } catch (error) {
+          if (reporting) stores[at] = { store: 'vector index', reached: false, reason: messageOf(error) };
+          else memoryLog.warn('memory.erasure_unfinished', errorFields(error));
+        }
+      });
     }
 
     // The log still holds the pages written before the deletes until it is moved into the store's file.
@@ -552,12 +808,33 @@ export async function forgetUserMemory(options: ForgetUserMemoryOptions): Promis
     } catch (error) {
       stores.push({ store: 'write-ahead log', reached: false, reason: messageOf(error) });
     }
+    // On PostgreSQL, under the barrier held alone: each Brain table family of the ledger's schema the store's role may
+    // not read is named as not reached. The subject's memory there is neither read nor deleted.
+    if (options.otherFamilies !== false) stores.push(...(await unreadableFamilies(ledger, memory)));
     return { stores, rows: traces + withRegistryRows };
   };
 
   // A write stuck past the deadline holds the subject's turn: the deletes then run at once, and the guard takes that
-  // write back when it lands.
-  const ran = options.onChain && pendingAtDeadline === 0 ? await options.onChain(deletes) : await deletes();
+  // write back when it lands. A holder of a PostgreSQL store's write barrier runs them at once too: a write that holds
+  // the subject's turn is waiting for the barrier, and reads the tombstone once this transaction has committed.
+  const { tombstone, ran } = await ledger.exclusively(async () => {
+    const written: ForgetMemoryReport['tombstone'] =
+      options.writtenTombstone !== undefined
+        ? { form: options.writtenTombstone.form, written: options.writtenTombstone.written }
+        : options.writeTombstone === false
+          ? { form: ledger.keyed ? 'keyed' : 'unkeyed', written: false }
+          : await writeTombstone();
+    const alone = ledger.heldBarrier() === 'exclusive';
+    // Counted in the step that places the deletes, nothing awaited between: a write of the subject that started while
+    // the deletion waited for the ledger is counted, and it cannot start between the count and the placing. Set, not
+    // added to, so a holder that runs this again counts once.
+    pendingAtDeadline = waited.pendingAtDeadline + (options.runningSinceDrain?.() ?? 0);
+    const done = !alone && options.onChain && pendingAtDeadline === 0 ? await options.onChain(deletes) : await deletes();
+    return { tombstone: written, ran: done };
+  });
+  await runOnceReleased(ledger, afterRelease);
+  // From here on the report is the caller's: a task deferred past the end of an outer holder counts its pages apart.
+  reporting = false;
 
   // What open sessions hold of the subject goes once the tombstone is written and the deletes are done.
   let sessions: PartOutcome = { reached: true, deleted: 0 };
@@ -672,6 +949,13 @@ export interface ReapplyTombstonesOptions
   /** Reads named users in the active learning store. Returns undefined if it cannot enumerate users. @internal */
   listLearningUsers?: () => Promise<readonly string[] | undefined>;
   /**
+   * The users and sessions the caller holds live state for in this process: the subjects of its open sessions that no
+   * deletion has emptied. Each one the ledger holds forgotten is deleted again as a subject the stores hold rows of is,
+   * with its `forSubject` parts, even when another process's deletion has already erased every row of theirs: so what
+   * those open sessions keep of the subject goes at this re-application. Unset: none.
+   */
+  live?: () => Iterable<SuppressionSubject>;
+  /**
    * Runs the work on one conversation key in that subject's turn, after its writes and compiles: the deleted traces a
    * restore brought back under the key, and the corrections filed again under it. Unset: at once.
    */
@@ -700,6 +984,31 @@ export interface ReapplyTombstonesOptions
   changing?: (scopeId: string) => void;
 }
 
+/**
+ * The entries of a deletion report that name rows of its subject in the store's Brains: one not reached leaves rows of
+ * the subject there. The full-text index, the vector index and the write-ahead log, the archive, a store of the
+ * caller's own, the learning store, a passed GMI store, older memory nobody attributed and a table family the store's
+ * role may not read name no such row.
+ */
+const SUBJECT_ROW_STORES: ReadonlySet<string> = new Set([
+  'conversation memory',
+  'traces that name the user under other scopes',
+  'learner and session scopes',
+  'legacy memory attributed to the user',
+  'cognitive memory',
+]);
+
+/**
+ * Whether a deletion report leaves rows of its subject in the store's Brains: an entry naming such rows not reached
+ * ({@link SUBJECT_ROW_STORES}), or a page not deleted. A souled agent's open refuses a store whose re-application of
+ * the tombstones gives one.
+ *
+ * @internal
+ */
+export function leavesSubjectRows(report: Pick<ForgetMemoryReport, 'stores' | 'pages'>): boolean {
+  return report.pages.failed.length > 0 || report.stores.some((entry) => !entry.reached && SUBJECT_ROW_STORES.has(entry.store));
+}
+
 /** Per-subject replay reports, with optional diagnostics for a learning store scan that could not finish. */
 export type TombstoneReplayResult = ForgetMemoryReport[] & {
   /** A scan is unavailable when the store has no enumeration, and failed when the store could not be opened or read. */
@@ -710,7 +1019,10 @@ export type TombstoneReplayResult = ForgetMemoryReport[] & {
 interface DeletedTracesReapplied {
   /** The rows deleted again. */
   traces: number;
-  /** The rows still stored because a page built from one, or the delete, failed: the next re-application tries again. */
+  /**
+   * The rows still stored because a page built from one, or the delete, failed, and the ids a page left in the store
+   * lists of traces already gone: the next re-application tries again.
+   */
   missed: number;
 }
 
@@ -720,11 +1032,45 @@ interface DeletedTracesReapplied {
  * through a souled agent's mind first when there is one (`mind`).
  * Under a conversation key, each page built from one goes first and is named for the next compile to build again from
  * the traces of it that are left, as in a correction; a key whose page cannot be deleted keeps its traces, so the next
- * re-application finds the page by them.
+ * re-application finds the page by them. A page under any key that lists a recorded trace, as one under another
+ * person's key or one a compile wrote from the trace after it was deleted, is found by the ids it lists
+ * ({@link Memory.pagesCitingTraces}) and goes the same way, so a page whose delete failed once is found again by the
+ * next re-application.
  */
+/**
+ * Deletes again, in `memory`, the traces the ledger records as deleted that it holds, with each page built from one,
+ * under the ledger's barrier held alone: the step a re-application runs on the agent's own store, for another Brain on
+ * its adapter. `missed` counts the traces left, a vector index or log step that failed, and a log checkpoint another
+ * connection held. @internal
+ */
+export async function reapplyDeletedTracesIn(input: {
+  memory: Memory;
+  ledger: ForgottenLedger;
+  wiki: { storeFor(scopeId: string): SubjectPages };
+  mind?: ReapplyTombstonesOptions['mind'];
+}): Promise<{ traces: number; missed: number }> {
+  const later: Array<() => Promise<void>> = [];
+  const done = await input.ledger.exclusively(() =>
+    reapplyDeletedTraces({ memory: input.memory, wiki: input.wiki, ...(input.mind ? { mind: input.mind } : {}) }, input.ledger, later),
+  );
+  await runOnceReleased(input.ledger, later);
+  let missed = done.missed;
+  // The vector index rewrite and the log checkpoint those deletes left owed, once the barrier is released. A log another
+  // connection held keeps the erased pages until a later checkpoint: that is not done either.
+  try {
+    const { log } = await input.memory.finishErasure();
+    if (log === 'busy') missed += 1;
+  } catch (error) {
+    memoryLog.warn('memory.erasure_unfinished', errorFields(error));
+    missed += 1;
+  }
+  return { traces: done.traces, missed };
+}
+
 async function reapplyDeletedTraces(
   options: Pick<ReapplyTombstonesOptions, 'memory' | 'wiki' | 'onKey' | 'changing' | 'mind' | 'sessionsOf'>,
   ledger: ForgottenLedger,
+  later: Array<() => Promise<void>>,
 ): Promise<DeletedTracesReapplied> {
   const { memory, mind } = options;
   const done: DeletedTracesReapplied = { traces: 0, missed: 0 };
@@ -732,7 +1078,8 @@ async function reapplyDeletedTraces(
   if (marked.length === 0) return done;
   const byKey = new Map<string, string[]>();
   const elsewhere: string[] = [];
-  for (const row of await memory.storedTracesAmong(marked)) {
+  const stored = await memory.storedTracesAmong(marked);
+  for (const row of stored) {
     if (row.scope === CONVERSATION_SCOPE && row.scopeId !== '') byKey.set(row.scopeId, [...(byKey.get(row.scopeId) ?? []), row.id]);
     else elsewhere.push(row.id);
   }
@@ -759,22 +1106,33 @@ async function reapplyDeletedTraces(
       return false;
     }
   };
+  // A holder of a PostgreSQL store's write barrier runs each key's work at once: a write or a compile that holds the
+  // key's turn is waiting for the barrier. A compile of the key that read a trace before it went writes its page once
+  // the barrier is released: that page is deleted then (`later`).
+  const alone = ledger.heldBarrier() === 'exclusive';
+  /** The pages a key's own pass below reached, deleted or not, by key and id: the pass across keys leaves them. */
+  const reached = new Set<string>();
   for (const [key, ids] of byKey) {
+    const gone = new Set(ids);
+    /** Deletes each page of the key built from one of the traces, after naming its other sources for the next compile. */
+    const deletePagesBuiltFrom = async (): Promise<void> => {
+      const store = options.wiki.storeFor(key);
+      for (const page of await store.listPages()) {
+        if (!page.sources.some((id) => gone.has(id))) continue;
+        reached.add(`${key}\u0000${page.id}`);
+        // Named before the page goes, so a page deleted is always rebuilt.
+        await memory.addRebuildSources(
+          key,
+          page.sources.filter((id) => !gone.has(id)),
+        );
+        await store.deletePage(page.id);
+      }
+    };
     const work = async (): Promise<void> => {
-      const gone = new Set(ids);
       options.changing?.(key);
       try {
         try {
-          const store = options.wiki.storeFor(key);
-          for (const page of await store.listPages()) {
-            if (!page.sources.some((id) => gone.has(id))) continue;
-            // Named before the page goes, so a page deleted is always rebuilt.
-            await memory.addRebuildSources(
-              key,
-              page.sources.filter((id) => !gone.has(id)),
-            );
-            await store.deletePage(page.id);
-          }
+          await deletePagesBuiltFrom();
         } catch {
           done.missed += ids.length;
           return;
@@ -785,10 +1143,107 @@ async function reapplyDeletedTraces(
         options.changing?.(key);
       }
     };
-    await (options.onKey ? options.onKey(key, work) : work());
+    await (options.onKey && !alone ? options.onKey(key, work) : work());
+    if (alone) {
+      later.push(async () => {
+        try {
+          await memory.waitForScopeChanges(key);
+          await deletePagesBuiltFrom();
+        } catch (error) {
+          // A page a compile wrote from the traces may be left: counted with the traces missed, and said in one line.
+          done.missed += ids.length;
+          memoryLog.warn('memory.erasure_unfinished', errorFields(error));
+        }
+      });
+    }
   }
   if (elsewhere.length > 0) await remove(elsewhere);
+
+  // Pages under any key that list a recorded trace: one under another key than the trace's, which the key's own pass
+  // does not read, and one a compile that read the trace before it went wrote afterwards, whose delete failed or ran
+  // in no process that is still alive. Found by the ids they list, whether or not the store held the trace when this
+  // began; a page whose delete fails is found by them again at the next re-application, since the ids stay recorded.
+  const listed = new Set(marked);
+  {
+    let citing: Awaited<ReturnType<Memory['pagesCitingTraces']>> = [];
+    try {
+      citing = (await memory.pagesCitingTraces([...listed])).filter((page) => !reached.has(`${page.scopeId}\u0000${page.pageId}`));
+    } catch (error) {
+      done.missed += listed.size;
+      memoryLog.warn('memory.erasure_unfinished', errorFields(error));
+    }
+    for (const page of citing) {
+      const work = async (): Promise<void> => {
+        options.changing?.(page.scopeId);
+        try {
+          // Named before the page goes, so a page deleted is always rebuilt.
+          await memory.addRebuildSources(page.scopeId, page.sources.filter((id) => !listed.has(id)));
+          await options.wiki.storeFor(page.scopeId).deletePage(page.pageId);
+        } catch (error) {
+          done.missed += page.sources.filter((id) => listed.has(id)).length;
+          memoryLog.warn('memory.erasure_unfinished', errorFields(error));
+        } finally {
+          options.changing?.(page.scopeId);
+        }
+      };
+      await (options.onKey && !alone ? options.onKey(page.scopeId, work) : work());
+    }
+  }
   return done;
+}
+
+/** The schema of the forgotten-user ledger's table, which the store's write barrier serves. */
+const LEDGER_SCHEMA = `SELECT COALESCE(
+  (SELECT n.nspname FROM pg_catalog.pg_class AS c JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+    WHERE c.oid = to_regclass('agentos_learning_forgotten')),
+  current_schema()) AS schema`;
+
+/**
+ * A `stores` entry, not reached, for each Brain table family of the ledger's schema the store's role may not read,
+ * other than the store's own: read on the holder of the store's write barrier, which the caller holds alone. None on a
+ * store with no barrier (any store but PostgreSQL), and none when the caller holds the barrier shared or not at all. A
+ * failed read of the catalog is one entry not reached.
+ */
+async function unreadableFamilies(ledger: ForgottenLedger, memory: Memory): Promise<ForgetMemoryReport['stores']> {
+  const store = ledger.barrierStore;
+  if (store === undefined || ledger.heldBarrier() !== 'exclusive') return [];
+  try {
+    const schema = (await store.get<{ schema: string | null }>(LEDGER_SCHEMA))?.schema;
+    if (typeof schema !== 'string' || schema === '') return [];
+    return (await findPostgresBrainFamilies(store, schema, memory.tablePrefix.toLowerCase()))
+      .filter(({ readable }) => !readable)
+      .map(({ prefix }) => ({
+        store: prefix === '' ? 'Brain tables with no prefix' : `Brain tables "${prefix}"`,
+        reached: false as const,
+        reason: "the store's role may not read every table of this family, so what it holds of the subject is neither read nor deleted",
+      }));
+  } catch (error) {
+    return [{ store: 'Brain table families', reached: false, reason: messageOf(error) }];
+  }
+}
+
+/**
+ * Runs what waits for work of this process that can itself be waiting for the store's write barrier: a compile that
+ * read a deleted trace before it went, and the page it writes. When the caller's work holds no barrier, the tasks run
+ * here, one after another. When it still holds one (it called this inside a holder of its own, which the deletion's
+ * holder joined), they run once that holder's transaction has ended, and this returns at once: run here, a task would
+ * wait for a compile that waits for the barrier the caller keeps. Each task catches and logs its own failure.
+ */
+async function runOnceReleased(ledger: ForgottenLedger, tasks: ReadonlyArray<() => Promise<void>>): Promise<void> {
+  if (tasks.length === 0) return;
+  const run = async (): Promise<void> => {
+    for (const task of tasks) await task();
+  };
+  const store = ledger.barrierStore;
+  if (store !== undefined && ledger.heldBarrier() !== undefined) {
+    const deferred = onBarrierEnd(store, () => {
+      run().catch((error: unknown) => {
+        memoryLog.warn('memory.erasure_unfinished', errorFields(error));
+      });
+    });
+    if (deferred) return;
+  }
+  await run();
 }
 
 /** Whether a stored tags column holds a tag. */
@@ -798,6 +1253,47 @@ function holdsTag(tags: string, tag: string): boolean {
     return Array.isArray(parsed) && parsed.includes(tag);
   } catch {
     return false;
+  }
+}
+
+/**
+ * The text of each correction the ledger's copy keeps for the agent that {@link refileKeptCorrections} would file again,
+ * read before a re-application takes the store's write barrier, so their vectors are worked out outside it: a kept row
+ * whose trace the store does not hold, that the ledger does not record as deleted, that is within its key's retention
+ * period, and whose subject the ledger answers clear for. A forgotten subject's text, or one past its retention, goes to
+ * no model. The re-application checks each row again under the barrier. A read that fails answers none, and a filing
+ * then embeds its own text.
+ */
+async function unfiledCorrectionTexts(
+  options: Pick<ReapplyTombstonesOptions, 'memory' | 'agentId' | 'retentionDaysOf' | 'now'>,
+  ledger: ForgottenLedger,
+): Promise<string[]> {
+  try {
+    const now = (options.now ?? Date.now)();
+    const kept = (await ledger.keptCorrections()).filter((row) => parseConversationScopeKey(row.scopeId)?.agentId === options.agentId);
+    if (kept.length === 0) return [];
+    const ids = kept.map((row) => row.traceId);
+    const held = new Set((await options.memory.storedTracesAmong(ids)).map((row) => row.id));
+    const marked = new Set(await ledger.deletedTraceIds(ids));
+    /** Whether the ledger answers clear for the subject of a key, read once a key. */
+    const clear = new Map<string, boolean>();
+    const texts: string[] = [];
+    for (const row of kept) {
+      if (held.has(row.traceId) || marked.has(row.traceId)) continue;
+      const owner = parseConversationScopeKey(row.scopeId)!.subject;
+      if (owner.kind === 'operator') continue;
+      const days = options.retentionDaysOf?.(row.scopeId, owner.kind);
+      if (days !== undefined && row.createdAt < now - days * RETENTION_DAY_MS) continue;
+      let ok = clear.get(row.scopeId);
+      if (ok === undefined) {
+        ok = (await ledger.suppressionOf(owner as SuppressionSubject)) === 'clear';
+        clear.set(row.scopeId, ok);
+      }
+      if (ok) texts.push(row.text);
+    }
+    return texts;
+  } catch {
+    return [];
   }
 }
 
@@ -937,7 +1433,8 @@ async function refileKeptCorrections(
         }
       }
     };
-    await (options.onKey ? options.onKey(key, work) : work());
+    // A holder of a PostgreSQL store's write barrier runs the key's work at once: see reapplyDeletedTraces.
+    await (options.onKey && ledger.heldBarrier() !== 'exclusive' ? options.onKey(key, work) : work());
   }
   if (drop.length > 0) await ledger.dropCorrections(drop);
   return { refiled, missed };
@@ -969,63 +1466,101 @@ export async function reapplyTombstones(options: ReapplyTombstonesOptions): Prom
   const { memory, agentId, forSubject, legacyGmiStore, listLearningUsers } = options;
   const ledger = options.ledger ?? memory.forgotten;
   if (!ledger) throw new Error('reapplyTombstones: the store has no forgotten-user ledger');
-  const { added } = await ledger.reconcile();
   const reports: TombstoneReplayResult = [];
   let legacyFailures = 0;
-  // A store that has forgotten nobody holds nothing to delete again, and its rows are not listed.
-  if ((await ledger.size()) > 0) {
-    const held = await memory.listHeldSubjects();
-    const users = new Set(held.filter(({ kind }) => kind === 'user').map(({ id }) => id));
-    const addUsers = (ids: readonly string[]): void => {
-      for (const id of ids) {
-        if (users.has(id)) continue;
-        users.add(id);
-        held.push({ kind: 'user', id });
+  // On a PostgreSQL store each part below that reads or changes rows holds the store's write barrier exclusively, in one
+  // transaction on one connection: the ledger is brought up to date and the forgotten subjects are listed in one, each
+  // subject's deletion runs in its own, and the traces and corrections a restore brought back are handled in a third.
+  const { added, again } = await ledger.exclusively(async () => {
+    const reconciled = await ledger.reconcile();
+    /** The forgotten subjects the stores still hold rows of. */
+    const forgotten: SuppressionSubject[] = [];
+    // A store that has forgotten nobody holds nothing to delete again, and its rows are not listed.
+    if ((await ledger.size()) > 0) {
+      const held = await memory.listHeldSubjects();
+      // The users and sessions a learner's and a session's own scope ids are filed for, in the namespaces the ledger
+      // reads: a learner's turn files under no conversation key, and its learning rows, the other index of them, may
+      // be gone or held in another store.
+      const filed = await subjectsOfLearnerScopes(memory, ledger.namespaces, agentId);
+      const listed = new Set(held.map((subject) => `${subject.kind}\u0000${subject.id}`));
+      for (const subject of filed.subjects) {
+        const key = `${subject.kind}\u0000${subject.id}`;
+        if (listed.has(key)) continue;
+        listed.add(key);
+        held.push(subject);
       }
-    };
-    if (legacyGmiStore) {
-      try {
-        addUsers(await listNamedMemoryUsers(legacyGmiStore.brain, legacyGmiStore.namespace));
-      } catch (error) {
-        memoryLog.warn('memory.erasure_unfinished', errorFields(error));
-        legacyFailures += 1;
+      if (filed.unreadable > 0) {
+        memoryLog.warn('memory.deletion_step_skipped', { step: 'store', code: 'SCOPE_ID_UNREADABLE', count: filed.unreadable });
+      }
+      const users = new Set(held.filter(({ kind }) => kind === 'user').map(({ id }) => id));
+      const addUsers = (ids: readonly string[]): void => {
+        for (const id of ids) {
+          if (users.has(id)) continue;
+          users.add(id);
+          held.push({ kind: 'user', id });
+        }
+      };
+      if (legacyGmiStore) {
+        try {
+          addUsers(await listNamedMemoryUsers(legacyGmiStore.brain, legacyGmiStore.namespace));
+        } catch (error) {
+          memoryLog.warn('memory.erasure_unfinished', errorFields(error));
+          legacyFailures += 1;
+        }
+      }
+      if (listLearningUsers) {
+        try {
+          const ids = await listLearningUsers();
+          if (ids === undefined) reports.diagnostics = { learningStoreScan: 'unavailable' };
+          else addUsers(ids);
+        } catch (error) {
+          reports.diagnostics = { learningStoreScan: 'failed' };
+          memoryLog.warn('memory.erasure_unfinished', errorFields(error));
+        }
+      }
+      // The subjects this process holds open sessions of, whether or not the stores still hold rows of theirs.
+      for (const subject of options.live?.() ?? []) {
+        if (subject.kind !== 'user' && subject.kind !== 'session') continue;
+        if (held.some((other) => other.kind === subject.kind && other.id === subject.id)) continue;
+        held.push({ kind: subject.kind, id: subject.id });
+      }
+      for (const subject of held) {
+        try {
+          conversationScopeKey(agentId, subject);
+        } catch {
+          // An id no conversation key can be built from was never filed under one.
+          continue;
+        }
+        if (await ledger.isForgotten(subject)) forgotten.push(subject);
       }
     }
-    if (listLearningUsers) {
-      try {
-        const ids = await listLearningUsers();
-        if (ids === undefined) reports.diagnostics = { learningStoreScan: 'unavailable' };
-        else addUsers(ids);
-      } catch (error) {
-        reports.diagnostics = { learningStoreScan: 'failed' };
-        memoryLog.warn('memory.erasure_unfinished', errorFields(error));
-      }
-    }
-    for (const subject of held) {
-      try {
-        conversationScopeKey(agentId, subject);
-      } catch {
-        // An id no conversation key can be built from was never filed under one.
-        continue;
-      }
-      if (!(await ledger.isForgotten(subject))) continue;
-      reports.push(
-        await forgetUserMemory({
-          memory,
-          ledger,
-          wiki: options.wiki,
-          agentId,
-          ...(options.legacyUnattributed ? { legacyUnattributed: options.legacyUnattributed } : {}),
-          ...((await forSubject?.(subject)) ?? {}),
-          subject,
-          writeTombstone: false,
-        }),
-      );
-    }
+    return { added: reconciled.added, again: forgotten };
+  });
+  for (const subject of again) {
+    reports.push(
+      await forgetUserMemory({
+        memory,
+        ledger,
+        wiki: options.wiki,
+        agentId,
+        ...(options.legacyUnattributed ? { legacyUnattributed: options.legacyUnattributed } : {}),
+        ...((await forSubject?.(subject)) ?? {}),
+        subject,
+        writeTombstone: false,
+      }),
+    );
   }
-  // What a correction or a single deletion recorded: its deleted traces, and the correction's text.
-  const traces = await reapplyDeletedTraces(options, ledger);
-  const corrections = await refileKeptCorrections(options, ledger);
+  // What a correction or a single deletion recorded: its deleted traces, and the correction's text. A kept correction
+  // the store lacks is filed again below while the barrier is held exclusively: its vector is worked out first.
+  const afterRelease: Array<() => Promise<void>> = [];
+  const unfiled = memory.embeds ? await unfiledCorrectionTexts(options, ledger) : [];
+  const { traces, corrections } = await memory.withPreparedEmbeddings(unfiled, () =>
+    ledger.exclusively(async () => ({
+      traces: await reapplyDeletedTraces(options, ledger, afterRelease),
+      corrections: await refileKeptCorrections(options, ledger),
+    })),
+  );
+  await runOnceReleased(ledger, afterRelease);
   try {
     // A rewrite of the vector index or a checkpoint of the log that a deletion could not finish runs again, though
     // the store may hold nothing more of the subject to find it by.

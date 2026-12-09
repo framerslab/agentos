@@ -125,6 +125,7 @@ import {
   importScopeIdFormDecision,
   readInOneScopeIdForm,
   readScopeIdFormRecord,
+  inScopeIdFormTurn,
   SCOPE_ID_FORM_KEY,
   writeScopeIdFormRecord,
 } from '../retrieval/store/scopeIdForm.js';
@@ -303,7 +304,8 @@ export class SqliteImporter {
       const sourcePages = conversationPagesOf(ownPages);
 
       let traces = { inserted: 0, retagged: 0 };
-      await this.brain.transaction(async (trx) => {
+      // In the turn a deletion reads and deletes scope ids in, on SQLite: the import may write the form record.
+      await inScopeIdFormTurn(this.brain.adapter, () => this.brain.transaction(async (trx) => {
         // The Brain's form is read in the transaction the import writes in, so a re-file or another import that
         // commits first is followed (on Postgres the import waits for the brain's form lock).
         const decision = await importScopeIdFormDecision(trx, this.brain, { encoded: sourceEncoded });
@@ -334,6 +336,7 @@ export class SqliteImporter {
             scopes: sourceScopes,
             pages: pagesIn,
             written: merged.written,
+            resolved: merged.resolved,
             stored: (sourceTraces ?? []).filter((row) => merged.written.has(row.id)),
           },
           result.errors,
@@ -345,7 +348,7 @@ export class SqliteImporter {
         await this._mergeEdges(rows.edges, result, trx, nodes.skipped);
         // A trace's copy is found by its trace's key: one the file holds under another node id gets the key here.
         if (nodes.memoryNodes > 0) await keyTraceCopies(trx, this.brain.brainId, undefined, this.brain.tables);
-      });
+      }));
       // The inserts are not synced into the full-text index, and a tag merge
       // rewrites a held trace's tags in place and counts as skipped. One
       // rebuild covers both, here rather than in each caller: a caller that
@@ -437,15 +440,23 @@ export class SqliteImporter {
     options: Pick<ImportOptions, 'dedup'> | undefined,
     encodePlainIds: boolean,
     pageChunks: ReadonlySet<string> = new Set(),
-  ): Promise<{ inserted: number; retagged: number; unfiled: Set<string>; written: Map<string, string> }> {
+  ): Promise<{
+    inserted: number;
+    retagged: number;
+    unfiled: Set<string>;
+    written: Map<string, string>;
+    resolved: Map<string, string>;
+  }> {
     let inserted = 0;
     let retagged = 0;
     const seen = new Set<string>();
     const filed = new Set<string>();
     /** For each source trace this import wrote: the id it was written under. */
     const written = new Map<string, string>();
+    /** For each source trace this import wrote or found the brain already holding: the id the brain holds it under. */
+    const resolved = new Map<string, string>();
     const unfiledOf = (): Set<string> => new Set([...seen].filter((id) => !filed.has(id)));
-    if (!sourceRows) return { inserted, retagged, unfiled: unfiledOf(), written };
+    if (!sourceRows) return { inserted, retagged, unfiled: unfiledOf(), written, resolved };
 
     const brainId = this.brain.brainId;
     // A chunk of a wiki page is its page's: a message of the same text is not one with it, or the page's next rewrite,
@@ -514,6 +525,7 @@ export class SqliteImporter {
             await trx.run(updateTimestampSql, [newerAt, merged, brainId, existing.id]);
             if (merged !== existing.tags) retagged++;
             if (row.id && existing.id === row.id) filed.add(row.id);
+            if (row.id) resolved.set(row.id, existing.id);
             result.skipped++;
             continue;
           }
@@ -543,13 +555,14 @@ export class SqliteImporter {
 
         if (row.id && id === row.id) filed.add(row.id);
         if (row.id) written.set(row.id, id);
+        if (row.id) resolved.set(row.id, id);
         inserted++;
         result.imported++;
       } catch (err) {
         result.errors.push(`Trace merge error: ${String(err)}`);
       }
     }
-    return { inserted, retagged, unfiled: unfiledOf(), written };
+    return { inserted, retagged, unfiled: unfiledOf(), written, resolved };
   }
 
   /**

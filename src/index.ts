@@ -207,7 +207,8 @@ export type {
   ReadMemoryPagePort,
 } from './cognition/memory/io/tools/ReadMemoryPageTool.js';
 // The forgotten-user ledger: who a store was told to forget, kept as hashes, with a copy outside the store
-export { ForgottenLedger, ForgottenLedgerError, openForgottenCopy, guardMemoryProvider } from './cognition/memory/suppression/index.js';
+export { ForgottenLedger, ForgottenLedgerError, MemoryLedgerError, openForgottenCopy, guardMemoryProvider } from './cognition/memory/suppression/index.js';
+export type { MemoryLedgerErrorCode } from './cognition/memory/suppression/index.js';
 export type {
   BorrowedForgottenCopy,
   ForgottenCopyInput,
@@ -357,6 +358,7 @@ export type {
   SessionSendStructuredResult,
 } from './api/agent.js';
 export type { MemoryRecallItem } from './api/runtime/memoryDataBlock.js';
+export { memoryRecallBlockTokens } from './api/runtime/memoryDataBlock.js';
 export { gmi, createGmi } from './api/gmi.js';
 export type { GmiOptions, GmiHandle } from './api/gmi.js';
 export { resolveCognition } from './api/runtime/gmiCognition.js';
@@ -396,8 +398,15 @@ export type {
   ToolCallHook,
 } from './api/runtime/agencyLaunch/index.js';
 // The learning layer (docs/GMI.md, "Learning"): off unless a host sets its `learning` option. Everything else of the
-// module is on the `@framers/agentos/cognition/learning` subpath.
-export { createLearningLayer, InMemoryLearningStore, SqlLearningStore, toolLearningContextFor } from './cognition/learning/index.js';
+// module is on the `@framers/agentos/cognition/learning` subpath. `LearningTransactionError` is what
+// `SqlLearningStore.transaction()` throws when it is called from a guarded memory write (docs/safety/MEMORY_HOST_DUTIES.md).
+export {
+  createLearningLayer,
+  InMemoryLearningStore,
+  LearningTransactionError,
+  SqlLearningStore,
+  toolLearningContextFor,
+} from './cognition/learning/index.js';
 export type {
   ForgetReport,
   FreezeScope,
