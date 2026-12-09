@@ -244,6 +244,14 @@ export class AIModelProviderManager {
     if (provider.isInitialized && typeof provider.listAvailableModels === 'function') {
       try {
         const models = await provider.listAvailableModels();
+        // A provider that replaced an earlier instance under the same id serves its own catalog: the memberships the
+        // earlier instance's catalog gave it are dropped first, so a model only that one listed no longer prefers it.
+        for (const [modelId, servers] of this.modelToProviderIds) {
+          const kept = servers.filter(id => id !== provider.providerId);
+          if (kept.length === servers.length) continue;
+          if (kept.length > 0) this.modelToProviderIds.set(modelId, kept);
+          else this.modelToProviderIds.delete(modelId);
+        }
         models.forEach(model => {
           if (!this.modelToProviderMap.has(model.modelId)) {
             this.modelToProviderMap.set(model.modelId, provider.providerId);

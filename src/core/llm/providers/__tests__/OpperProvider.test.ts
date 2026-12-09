@@ -711,3 +711,50 @@ describe('AIModelProviderManager sends a catalog-listed vendor/model id to the d
     }
   });
 });
+
+describe('OpperProvider keeps the state it serves when a later config is refused, and sends nothing once stopped', () => {
+  it('keeps the default model of the config it serves when the delegate refuses a later one', async () => {
+    const provider = await started({ defaultModelId: 'claude-sonnet-4-6' });
+
+    await expect(provider.initialize({ apiKey: KEY, defaultModelId: 'gpt-4o-mini', keyPool: { cooldownMs: 0 } })).rejects.toThrow();
+
+    expect(provider.isInitialized).toBe(true);
+    expect(provider.defaultModelId).toBe('claude-sonnet-4-6');
+  });
+
+  it('reports unhealthy after shutdown without sending a request', async () => {
+    const provider = await started();
+    await provider.shutdown();
+    fetchMock.mockClear();
+
+    expect((await provider.checkHealth()).isHealthy).toBe(false);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
+describe('AIModelProviderManager serves a replaced provider by its own catalog', () => {
+  it('drops the catalog memberships of the instance a later entry with the same id replaced', async () => {
+    fetchMock.mockImplementation(async (_url: unknown, init?: RequestInit) => {
+      if ((init?.method ?? 'GET') !== 'GET') return json(completion('gpt-4o'));
+      // The first OpenAI entry's key lists gpt-4o, the second's only gpt-4o-mini; Opper serves its own catalog.
+      const id = new Headers(init?.headers).get('authorization') === 'Bearer openai-first-key' ? 'gpt-4o' : 'gpt-4o-mini';
+      return json({ object: 'list', data: [{ id, object: 'model', created: 1, owned_by: 'openai' }] });
+    });
+    const manager = new AIModelProviderManager();
+    await manager.initialize({
+      providers: [
+        { providerId: 'opper', enabled: true, config: { apiKey: KEY } },
+        { providerId: 'openai', enabled: true, isDefault: true, config: { apiKey: 'openai-first-key' } },
+        { providerId: 'openai', enabled: true, isDefault: true, config: { apiKey: 'openai-second-key' } },
+      ],
+    });
+    try {
+      // The OpenAI instance served now does not list gpt-4o, so the default's preference no longer takes it there:
+      // it goes to Opper, the first catalog that listed it.
+      expect(manager.getProviderForModel('gpt-4o')?.providerId).toBe('opper');
+      expect(manager.getProviderForModel('gpt-4o-mini')?.providerId).toBe('openai');
+    } finally {
+      await manager.shutdown();
+    }
+  });
+});

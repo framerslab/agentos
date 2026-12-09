@@ -654,3 +654,21 @@ describe('embedText sends an Opper key only over https, or plain http to this ma
     expect(requestsSent()).toEqual([{ url: `${url}/embeddings`, authorization: 'Bearer opper-test-key' }]);
   });
 });
+
+describe("embedText takes an Opper batch's cost from the cost header only", () => {
+  it("prices a batch at the host's row when the body carries a reportedCostUSD field and no header is sent", async () => {
+    setEnv({ OPPER_API_KEY: 'opper-test-key' });
+    registerModelPricing('opper', (id) => (id === 'text-embedding-3-small' ? { inputPerMTokUSD: 1, outputPerMTokUSD: 0 } : undefined));
+    vi.mocked(globalThis.fetch).mockImplementation(async (_url, init) => {
+      const body = (await embeddingAnswer(init).json()) as Record<string, unknown>;
+      return new Response(JSON.stringify({ ...body, reportedCostUSD: 0 }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    });
+    try {
+      const result = await embedText({ provider: 'opper', model: 'text-embedding-3-small', input: 'hello' });
+      // 1 prompt token at $1 per MTok.
+      expect(result.usage.costUSD).toBeCloseTo(0.000001, 12);
+    } finally {
+      registerModelPricing('opper', () => undefined);
+    }
+  });
+});

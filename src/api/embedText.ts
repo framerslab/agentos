@@ -347,12 +347,13 @@ async function callOpenAIEmbedding(
     throw new Error(`Embedding request failed (${response.status}): ${redactUrlSecrets(text, baseUrl, [key])}`);
   }
 
-  const answer = (await response.json()) as OpenAIEmbeddingResponse & { reportedCostUSD?: number };
+  // The body's own fields never stand for the reported cost: a `reportedCostUSD` the endpoint put in its JSON is
+  // dropped, and the field is set only from the cost header.
+  const { reportedCostUSD: _bodyCost, ...answer } = (await response.json()) as OpenAIEmbeddingResponse & { reportedCostUSD?: unknown };
   // A provider that bills by the route it served (Opper) reports the request's cost in a response header, in USD.
   const reported = costHeader ? response.headers?.get(costHeader) : undefined;
   const cost = reported !== undefined && reported !== null && reported.trim() !== '' ? Number(reported) : undefined;
-  if (cost !== undefined && Number.isFinite(cost) && cost >= 0) answer.reportedCostUSD = cost;
-  return answer;
+  return cost !== undefined && Number.isFinite(cost) && cost >= 0 ? { ...answer, reportedCostUSD: cost } : answer;
 }
 
 /**

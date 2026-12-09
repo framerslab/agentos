@@ -221,8 +221,6 @@ export class OpperProvider implements IProvider {
     const baseURL = config.baseURL?.trim() ? config.baseURL : OPPER_DEFAULT_BASE_URL;
     refuseInsecureOpperBaseUrl(baseURL);
 
-    this.defaultModelId = config.defaultModelId ?? OPPER_DEFAULT_MODEL;
-
     try {
       await this.delegate.initialize({
         apiKey: config.apiKey,
@@ -247,6 +245,8 @@ export class OpperProvider implements IProvider {
           toolCallSignatures: true,
         },
       });
+      // Set once the delegate took the config: a config it refuses leaves the model of the one it still serves.
+      this.defaultModelId = config.defaultModelId ?? OPPER_DEFAULT_MODEL;
     } finally {
       // The delegate clears its own flag when its model listing fails and keeps it when it refuses the config before
       // touching its state, so following it reports what the delegate will serve.
@@ -314,8 +314,14 @@ export class OpperProvider implements IProvider {
     return known && known.modelId !== modelId ? { ...known, modelId } : known;
   }
 
-  /** @inheritdoc */
+  /**
+   * Checks the key by listing the models. A provider that is not ready (never initialized, shut down, or after a
+   * failed initialize) is unhealthy, and no request is sent.
+   *
+   * @returns {Promise<{ isHealthy: boolean; details?: unknown }>} The delegate's verdict, or unhealthy when not ready.
+   */
   public async checkHealth(): Promise<{ isHealthy: boolean; details?: unknown }> {
+    if (!this.isInitialized) return { isHealthy: false, details: { message: 'OpperProvider is not initialized.' } };
     return this.delegate.checkHealth();
   }
 
