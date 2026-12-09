@@ -133,6 +133,8 @@ export interface CompletionHop {
    * own credentials.
    */
   ownCredentials?: boolean;
+  /** True when the router picked a non-tool_use uncensored model and tools must be stripped. */
+  omitTools?: boolean;
 }
 
 /** A hop that is ready to serve: its provider is initialised and its window is known. */
@@ -154,6 +156,8 @@ export interface CompletionResolution {
   healthId?: string;
   /** Per-hop effort, cache and output budget from `fallbackHopOverrides`; merged over the caller's options. */
   optionOverrides: Partial<ModelCompletionOptions>;
+  /** True when the router picked a non-tool_use uncensored model and tools/toolChoice must be stripped. */
+  omitTools?: boolean;
   /** The hop list fixed by the route's first `resolve()`; later calls walk it. */
   readonly chain: ReadonlyArray<CompletionHop>;
   /**
@@ -367,6 +371,7 @@ async function selectPrimary(route: CompletionRoute): Promise<{ provider: string
   // The provider the route's own credentials are for: a router that picks
   // another serves the primary on that provider's own credentials.
   const credentialProviderId = providerId;
+  let omitTools = false;
   if (route.router) {
     try {
       const toolNames = toolNamesOf(route.tools);
@@ -388,12 +393,18 @@ async function selectPrimary(route: CompletionRoute): Promise<{ provider: string
       if (routed) {
         providerId = routed.modelInfo?.providerId ?? providerId;
         modelId = routed.modelId;
+        if (routed.metadata?.omitTools === true) omitTools = true;
       }
     } catch (routerErr) {
       console.warn('[agentos] Model router error, falling back to standard resolution:', routerErr);
     }
   }
-  return { provider: providerId, model: modelId, ownCredentials: providerId === credentialProviderId };
+  return {
+    provider: providerId,
+    model: modelId,
+    ownCredentials: providerId === credentialProviderId,
+    ...(omitTools ? { omitTools: true } : {}),
+  };
 }
 
 type InBandError = NonNullable<ModelCompletionResponse['error']>;
@@ -829,7 +840,12 @@ export function createCompletionGateway(defaults: Partial<CompletionRoute> = {})
         onSkip: (entry, reason) => pendingSkips.push(hopSkip(entry, reason)),
       });
       chain = [
-        { provider: primary.provider, model: primary.model, ownCredentials: primary.ownCredentials },
+        {
+          provider: primary.provider,
+          model: primary.model,
+          ownCredentials: primary.ownCredentials,
+          ...(primary.omitTools ? { omitTools: true } : {}),
+        },
         ...resolved.map((entry) => ({ provider: entry.provider, model: entry.model, entry })),
       ];
       walk = INITIAL_FALLBACK_WALK;
@@ -898,6 +914,7 @@ export function createCompletionGateway(defaults: Partial<CompletionRoute> = {})
           optionOverrides: overrides
             ? (definedOnly({ maxTokens: overrides.maxTokens, effort: overrides.effort, cache: overrides.cache }) as Partial<ModelCompletionOptions>)
             : {},
+          ...(h.omitTools ? { omitTools: true } : {}),
           chain,
           walk,
           ...(hop === 0 && pendingSkips.length > 0 ? { pendingSkips } : {}),
@@ -968,6 +985,7 @@ export function createCompletionGateway(defaults: Partial<CompletionRoute> = {})
     const callOptions: ModelCompletionOptions = {
       ...options,
       ...resolution.optionOverrides,
+      ...(resolution.omitTools ? { tools: undefined, toolChoice: undefined } : {}),
       ...(structured
         ? { responseFormat: structured.responseFormat as ModelCompletionOptions['responseFormat'], tools: undefined, toolChoice: undefined }
         : {}),
