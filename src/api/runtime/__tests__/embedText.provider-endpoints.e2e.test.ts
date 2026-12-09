@@ -504,13 +504,13 @@ describe("embedText sends Opper's shared key only to an endpoint the host config
   });
 
   it.each([
-    { label: "the call's own key to the call's base URL", baseUrl: 'https://opper-proxy.example/v3/compat', apiKey: 'call-key', env: {}, key: 'call-key' },
-    { label: "OPPER_API_KEY to Opper's root named on the call", baseUrl: 'https://api.opper.ai/v3/compat', apiKey: undefined, env: {}, key: 'opper-host-key' },
+    { label: "the call's own key to the call's base URL", baseUrl: 'https://opper-proxy.example/v3/compat', apiKey: 'call-key', env: {} as Record<string, string>, key: 'call-key' },
+    { label: "OPPER_API_KEY to Opper's root named on the call", baseUrl: 'https://api.opper.ai/v3/compat', apiKey: undefined, env: {} as Record<string, string>, key: 'opper-host-key' },
     {
       label: 'OPPER_API_KEY to the OPPER_BASE_URL the host set, named again on the call',
       baseUrl: 'https://opper-proxy.example/v3/compat/',
       apiKey: undefined,
-      env: { OPPER_BASE_URL: 'https://opper-proxy.example/v3/compat' },
+      env: { OPPER_BASE_URL: 'https://opper-proxy.example/v3/compat' } as Record<string, string>,
       key: 'opper-host-key',
     },
   ])('posts $label', async ({ baseUrl, apiKey, env, key }) => {
