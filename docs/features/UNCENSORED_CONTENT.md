@@ -92,7 +92,14 @@ Pass `{ contentIntent: 'erotic' }` to keep only the models that permit it
 A failed `mature` or `private-adult` call walks
 `buildPolicyAwareFallbackChain(tier)`: the tier's ladder (private-adult keeps
 the models that permit `erotic`; `llama-3.1-8b-instruct` is never a leg), then
-the availability chain. The walk:
+the availability chain. A call that sets `routerParams.contentIntent` gets a
+ladder of the models that permit that intent, on either tier, the same filter
+the router applies to its first pick. On `mature` with
+`routerParams: { contentIntent: 'erotic' }`, the ladder is Magnum, then Hermes
+3 70B, a `PolicyAwareRouter` on the call picks Magnum first, and
+`llama-3.3-70b-instruct` is neither the first model nor a leg. A call with
+no intent keeps the whole ladder. `generateText`, `streamText`, `agent()` and
+the completion gateway all read it. The walk:
 
 - drops the leg that names the model that just failed;
 - runs two uncensored legs, and the next ranked model only in place of one that

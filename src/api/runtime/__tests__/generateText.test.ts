@@ -30,6 +30,7 @@ import type { LlmUsageEvent } from '../../observers.js';
 import { clearRecordedAgentOSUsage, getRecordedAgentOSUsage } from '../usageLedger.js';
 import { resolveModelOption, resolveProvider } from '../../model.js';
 import { globalLLMProviderHealth } from '../../../core/safety/LLMProviderHealthRegistry.js';
+import { MATURE_TEXT_RANKING, findCatalogTextModel } from '../../../core/llm/routing/UncensoredModelCatalog.js';
 import type { Mock } from 'vitest';
 
 describe('generateText', () => {
@@ -1328,6 +1329,32 @@ describe('canonical fallback chains leave each hop the call\'s cache setting', (
         'anthracite-org/magnum-v4-72b',
         'nousresearch/hermes-3-llama-3.1-70b',
       ]);
+    });
+  });
+
+  it("keeps only the mature models that permit the call's content intent, in ranking order", () => {
+    withAllKeys(() => {
+      const ladder = buildPolicyAwareFallbackChain('mature', undefined, { contentIntent: 'erotic' })
+        .filter((e) => e.group === 'uncensored')
+        .map((e) => e.model);
+      // Derived from the catalog, so a new mature entry without `erotic` is
+      // checked as well as llama-3.3-70b.
+      const permitted = MATURE_TEXT_RANKING.filter(
+        (model) =>
+          model !== 'meta-llama/llama-3.1-8b-instruct' &&
+          findCatalogTextModel(model)?.contentPermissions.includes('erotic'),
+      );
+      expect(ladder).toEqual(permitted);
+      expect(ladder).toEqual(['anthracite-org/magnum-v4-72b', 'nousresearch/hermes-3-llama-3.1-70b']);
+      expect(ladder).not.toContain('meta-llama/llama-3.3-70b-instruct');
+    });
+  });
+
+  it('builds the same private-adult chain with or without the erotic intent', () => {
+    withAllKeys(() => {
+      expect(buildPolicyAwareFallbackChain('private-adult', 'openai', { contentIntent: 'erotic' })).toEqual(
+        buildPolicyAwareFallbackChain('private-adult', 'openai'),
+      );
     });
   });
 
