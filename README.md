@@ -141,7 +141,7 @@ The main features, grouped by the job they do, with links to the guides:
 
 | Job | What AgentOS gives you |
 |---|---|
-| **Choose a model provider** | LLM providers: **14** (12 by API key or base URL + 2 local CLI): OpenAI, Anthropic, Gemini, Groq, Ollama, OpenRouter, Requesty, LiteLLM, Together, Mistral, xAI, MiniMax, Claude CLI, Gemini CLI. Plus image, video and audio generation providers. [Providers](https://docs.agentos.sh/architecture/llm-providers) |
+| **Choose a model provider** | LLM providers: **15** (13 by API key or base URL + 2 local CLI): OpenAI, Anthropic, Gemini, Groq, Ollama, OpenRouter, Requesty, Opper, LiteLLM, Together, Mistral, xAI, MiniMax, Claude CLI, Gemini CLI. Plus image, video and audio generation providers. [Providers](https://docs.agentos.sh/architecture/llm-providers) |
 | **Cache prompts** | Prompt caching: on by default, with no configuration, for the providers and models that support it (the automatic fallback chain's legs send without it): automatic Anthropic breakpoints incl. multi-turn history (direct + OpenRouter) · OpenAI cache-key routing · normalized cache usage + leak detection · per-call TTL, prefix-only and opt-out. [Guide](https://docs.agentos.sh/features/prompt-caching) |
 | **Remember** | Cognitive memory: 8 mechanisms: reconsolidation, retrieval-induced forgetting, involuntary recall, FOK, gist extraction, schema encoding, source decay, emotion regulation. [Cognitive memory](https://docs.agentos.sh/features/cognitive-memory) |
 | **Retrieve** | RAG pipeline: 7 vector backends · 3 retrieval strategies and a skip mode · GraphRAG · HyDE · [reranking](https://docs.agentos.sh/text/reranking): a local cross-encoder, Cohere or an LLM judge on any model |

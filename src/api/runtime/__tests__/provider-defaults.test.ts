@@ -63,6 +63,7 @@ describe('autoDetectProvider', () => {
       'STABILITY_API_KEY',
       'REPLICATE_API_TOKEN',
       'MINIMAX_API_KEY',
+      'OPPER_API_KEY',
     ]) {
       if (origEnv[key] !== undefined) {
         process.env[key] = origEnv[key];
@@ -173,6 +174,28 @@ describe('autoDetectProvider', () => {
     // The API keys listed before it still come first.
     process.env.REQUESTY_API_KEY = 'requesty-test';
     expect(autoDetectProvider('text')).toBe('requesty');
+  });
+
+  it('detects opper from OPPER_API_KEY after every other API key, ahead of the CLIs and Ollama', () => {
+    const otherKeys = [...API_KEYS_BEFORE_MINIMAX, 'MINIMAX_API_KEY'];
+    for (const key of otherKeys) delete process.env[key];
+    process.env.OPPER_API_KEY = 'opper-test';
+    process.env.OLLAMA_BASE_URL = 'http://localhost:11434';
+    // Both CLI binaries are on PATH.
+    hoisted.spawnSync.mockReturnValue({ status: 0 });
+
+    expect(autoDetectProvider('text')).toBe('opper');
+    expect(autoDetectProvider()).toBe('opper');
+    expect(resolveModelOption({}, 'text')).toEqual({ providerId: 'opper', modelId: 'gpt-4o' });
+    // Opper has no embedding default, so embeddings stay where they were.
+    expect(autoDetectProvider('embedding')).toBe('ollama');
+
+    // Any other API key still comes first.
+    for (const key of otherKeys) {
+      process.env[key] = 'other-test';
+      expect(autoDetectProvider('text'), key).not.toBe('opper');
+      delete process.env[key];
+    }
   });
 
   it('keeps MiniMax after the other image providers', () => {

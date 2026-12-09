@@ -22,6 +22,9 @@ describe('validatePoolOptions', () => {
   it('a Requesty entry is accepted: requesty is a text provider the provider manager builds', () => {
     expect(() => validatePoolOptions(opts({ modelPool: { router: { provider: 'requesty', model: 'openai/gpt-4o', apiKey: 'rq-pool-00000003' } }, agents: { a: { instructions: 'x' } } }), 'sequential')).not.toThrow();
   });
+  it('an Opper entry is accepted: opper is a text provider the provider manager builds', () => {
+    expect(() => validatePoolOptions(opts({ modelPool: { gateway: { provider: 'opper', model: 'anthropic/claude-sonnet-4-6', apiKey: 'op-pool-00000004' } }, agents: { a: { instructions: 'x' } } }), 'sequential')).not.toThrow();
+  });
   it('an inherited customModelParams.model or .models, which no provider sends, passes on a pooled seat and on the chair; an own one is rejected', () => {
     // The providers spread customModelParams onto the request, which copies own keys only.
     const inherited = Object.create({ model: 'x', models: ['y'] }) as Record<string, unknown>;

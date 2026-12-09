@@ -1,7 +1,11 @@
 import { ApiKeyPool, keyPoolStrategyFromEnv, type ApiKeyPoolConfig } from './ApiKeyPool.js';
 import { classifyKeyFailure, retryAfterMs, statusOfKinds } from './quotaErrors.js';
 
-export type OpenAIKeyPoolOptions = Pick<ApiKeyPoolConfig, 'strategy'>;
+/**
+ * A pool's strategy, and for a pool of another provider's keys that are sent in OpenAI's shape, the name its
+ * exhaustion error carries (`OpenAI` when left out).
+ */
+export type OpenAIKeyPoolOptions = Pick<ApiKeyPoolConfig, 'strategy'> & { label?: string };
 
 interface KeyRefusal {
   status: number;
@@ -18,8 +22,12 @@ export class OpenAIConnectionRefusal extends Error {
 
 /** Key selection for OpenAI transports that do not go through OpenAIProvider. */
 export class OpenAIKeyPool extends ApiKeyPool {
+  /** The provider named in the error raised when every key is out. */
+  private readonly label: string;
+
   constructor(apiKey: string, providerId: string, options?: OpenAIKeyPoolOptions) {
     super(apiKey, { strategy: options?.strategy ?? keyPoolStrategyFromEnv('openai').strategy, id: providerId });
+    this.label = options?.label ?? 'OpenAI';
   }
 
   /**
@@ -35,7 +43,7 @@ export class OpenAIKeyPool extends ApiKeyPool {
     if (this.size < 2) return send(key);
     if (!key) {
       const status = statusOfKinds(this.kindsSeen());
-      throw new Error(`OpenAI key pool exhausted (HTTP ${status})`);
+      throw new Error(`${this.label} key pool exhausted (HTTP ${status})`);
     }
 
     const tried = new Set<string>();
@@ -118,7 +126,7 @@ export function openAIEndpointKeyPool(
     endpointPools.set(cacheKey, cached);
     return cached;
   }
-  const pool = new OpenAIKeyPool(apiKey, providerId, { strategy });
+  const pool = new OpenAIKeyPool(apiKey, providerId, { strategy, ...(options?.label ? { label: options.label } : {}) });
   endpointPools.set(cacheKey, pool);
   if (endpointPools.size > MAX_ENDPOINT_POOLS) {
     const oldest = endpointPools.keys().next().value;

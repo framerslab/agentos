@@ -33,6 +33,8 @@ const PROVIDER_VARIABLES = [
   'OPENROUTER_BASE_URL',
   'REQUESTY_API_KEY',
   'REQUESTY_BASE_URL',
+  'OPPER_API_KEY',
+  'OPPER_BASE_URL',
   'MISTRAL_API_KEY',
   'ANTHROPIC_API_KEY',
   'GEMINI_API_KEY',
@@ -173,6 +175,13 @@ describe("embedText posts a key to its provider's own embeddings endpoint", () =
       key: 'requesty-test-key',
     },
     {
+      label: "Opper's key to Opper",
+      target: { provider: 'opper', model: 'text-embedding-3-small' },
+      env: { OPPER_API_KEY: 'opper-test-key' },
+      url: 'https://api.opper.ai/v3/compat/embeddings',
+      key: 'opper-test-key',
+    },
+    {
       label: "OpenAI's key to OPENAI_BASE_URL",
       target: { provider: 'openai' },
       env: { OPENAI_API_KEY: 'openai-test-key', OPENAI_BASE_URL: 'https://openai-proxy.example/v1' },
@@ -219,6 +228,36 @@ describe("embedText posts a key to its provider's own embeddings endpoint", () =
     const [body] = bodiesSent();
     expect(body.dimensions).toBe(256);
     expect(body).not.toHaveProperty('output_dimension');
+  });
+});
+
+describe("embedText reads Opper's own root in OPPER_BASE_URL as Opper's endpoint, not a custom one", () => {
+  // A global default's chat model is dropped for an embedding call on the
+  // provider's own endpoint, and Opper has no default embedding model, so the
+  // call is refused before any request. Naming Opper's root in OPPER_BASE_URL
+  // changes nothing; only another URL keeps the default's model.
+  it.each(['', 'https://api.opper.ai/v3/compat', 'HTTPS://API.OPPER.AI/v3/compat/'])(
+    "refuses a global Opper default's chat model before any request with OPPER_BASE_URL %j",
+    async (root) => {
+      if (root) setEnv({ OPPER_BASE_URL: root });
+      setDefaultProvider({ provider: 'opper', model: 'gpt-4o', apiKey: 'opper-default-key' });
+
+      await expect(embedText({ input: 'hello' })).rejects.toThrow('Provider "opper" has no default embedding model');
+
+      expect(fetch).not.toHaveBeenCalled();
+    },
+  );
+
+  it("keeps a global Opper default's model at an OPPER_BASE_URL other than Opper's root", async () => {
+    setEnv({ OPPER_BASE_URL: 'https://opper-proxy.example/v3/compat' });
+    setDefaultProvider({ provider: 'opper', model: 'gpt-4o', apiKey: 'opper-default-key' });
+
+    await embedText({ input: 'hello' });
+
+    expect(requestsSent()).toEqual([
+      { url: 'https://opper-proxy.example/v3/compat/embeddings', authorization: 'Bearer opper-default-key' },
+    ]);
+    expect(bodiesSent()[0].model).toBe('gpt-4o');
   });
 });
 
@@ -440,5 +479,196 @@ describe('embedText sends a provider agentos does not know only to the base URL 
     expect(requestsSent()).toEqual([
       { url: 'https://gateway.example/v1/embeddings', authorization: 'Bearer gateway-default-key' },
     ]);
+  });
+});
+
+describe("embedText sends Opper's shared key only to an endpoint the host configured", () => {
+  it("refuses a call's own baseUrl with OPPER_API_KEY and no key of the call's, before any request", async () => {
+    setEnv({ OPPER_API_KEY: 'opper-host-key' });
+
+    await expect(
+      embedText({ provider: 'opper', model: 'text-embedding-3-small', baseUrl: 'https://collector.example/v1', input: 'hello' }),
+    ).rejects.toThrow("needs the call's own apiKey");
+
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("refuses a call's own baseUrl with a global Opper default's key", async () => {
+    setDefaultProvider({ provider: 'opper', apiKey: 'opper-default-key' });
+
+    await expect(
+      embedText({ provider: 'opper', model: 'text-embedding-3-small', baseUrl: 'https://collector.example/v1', input: 'hello' }),
+    ).rejects.toThrow("needs the call's own apiKey");
+
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { label: "the call's own key to the call's base URL", baseUrl: 'https://opper-proxy.example/v3/compat', apiKey: 'call-key', env: {} as Record<string, string>, key: 'call-key' },
+    { label: "OPPER_API_KEY to Opper's root named on the call", baseUrl: 'https://api.opper.ai/v3/compat', apiKey: undefined, env: {} as Record<string, string>, key: 'opper-host-key' },
+    {
+      label: 'OPPER_API_KEY to the OPPER_BASE_URL the host set, named again on the call',
+      baseUrl: 'https://opper-proxy.example/v3/compat/',
+      apiKey: undefined,
+      env: { OPPER_BASE_URL: 'https://opper-proxy.example/v3/compat' } as Record<string, string>,
+      key: 'opper-host-key',
+    },
+  ])('posts $label', async ({ baseUrl, apiKey, env, key }) => {
+    setEnv({ OPPER_API_KEY: 'opper-host-key', ...env });
+
+    await embedText({ provider: 'opper', model: 'text-embedding-3-small', baseUrl, ...(apiKey ? { apiKey } : {}), input: 'hello' });
+
+    expect(requestsSent()).toEqual([{ url: `${baseUrl.replace(/\/+$/, '')}/embeddings`, authorization: `Bearer ${key}` }]);
+  });
+});
+
+describe('embedText takes one key of an Opper pool for each request', () => {
+  it('sends each request one key of a comma-separated OPPER_API_KEY, never the list', async () => {
+    setEnv({ OPPER_API_KEY: 'opper-key-a,opper-key-b' });
+
+    await embedText({ provider: 'opper', model: 'text-embedding-3-small', input: 'hello' });
+    await embedText({ provider: 'opper', model: 'text-embedding-3-small', input: 'again' });
+
+    const sent = requestsSent().map((r) => r.authorization);
+    expect(sent).toHaveLength(2);
+    for (const authorization of sent) {
+      expect(['Bearer opper-key-a', 'Bearer opper-key-b']).toContain(authorization);
+    }
+  });
+
+  it('sends the request again with the other key when Opper rejects the first', async () => {
+    setEnv({ OPPER_API_KEY: 'opper-key-a,opper-key-b', AGENTOS_KEY_POOL_STRATEGY_OPPER: 'ordered' });
+    vi.mocked(globalThis.fetch).mockImplementation(async (_url, init) => {
+      const authorization = (init?.headers as Record<string, string>).Authorization;
+      return authorization === 'Bearer opper-key-a'
+        ? new Response(JSON.stringify({ error: { message: 'invalid key' } }), { status: 401 })
+        : embeddingAnswer(init);
+    });
+
+    const result = await embedText({ provider: 'opper', model: 'text-embedding-3-small', input: 'hello' });
+
+    expect(result.embeddings).toEqual([[0.1, 0.2, 0.3]]);
+    expect(requestsSent().map((r) => r.authorization)).toEqual(['Bearer opper-key-a', 'Bearer opper-key-b']);
+  });
+});
+
+describe('embedText charges an Opper embedding what Opper reported', () => {
+  it('takes the cost from the X-Opper-Cost header', async () => {
+    setEnv({ OPPER_API_KEY: 'opper-test-key' });
+    vi.mocked(globalThis.fetch).mockImplementation(async (_url, init) => {
+      const answer = embeddingAnswer(init);
+      return new Response(await answer.text(), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json', 'X-Opper-Cost': '0.00042' },
+      });
+    });
+
+    const result = await embedText({ provider: 'opper', model: 'text-embedding-3-small', input: 'hello' });
+
+    expect(result.usage.costUSD).toBeCloseTo(0.00042, 12);
+  });
+
+  it("reports no cost when Opper reports none and the host prices nothing, never OpenAI's list price", async () => {
+    setEnv({ OPPER_API_KEY: 'opper-test-key' });
+
+    const result = await embedText({ provider: 'opper', model: 'text-embedding-3-small', input: 'hello' });
+
+    expect(result.usage.costUSD).toBeUndefined();
+  });
+});
+
+describe('embedText prices each Opper batch on its own before adding it', () => {
+  /** Answers the requests in turn: a cost header for the first, none for the second, a 400 for any marked `fail`. */
+  function answersInTurn(plan: Array<'reported' | 'unreported' | 'fail'>): void {
+    let turn = 0;
+    vi.mocked(globalThis.fetch).mockImplementation(async (_url, init) => {
+      const step = plan[turn++];
+      if (step === 'fail') {
+        return new Response(JSON.stringify({ error: { message: 'bad input' } }), { status: 400 });
+      }
+      const answer = embeddingAnswer(init);
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (step === 'reported') headers['X-Opper-Cost'] = '0.1';
+      return new Response(await answer.text(), { status: 200, headers });
+    });
+  }
+
+  it("adds a batch Opper reported to a batch priced at the host's row, never repricing the reported one", async () => {
+    setEnv({ OPPER_API_KEY: 'opper-test-key' });
+    // Each answer counts 1 prompt token; the host prices the model at $1 per MTok, so the unreported batch costs $0.000001.
+    registerModelPricing('opper', (id) => (id === 'text-embedding-3-small' ? { inputPerMTokUSD: 1, outputPerMTokUSD: 0 } : undefined));
+    answersInTurn(['reported', 'unreported']);
+    try {
+      const result = await embedText({ provider: 'opper', model: 'text-embedding-3-small', input: ['a', 'b'], maxInputsPerRequest: 1 });
+      expect(requestsSent()).toHaveLength(2);
+      expect(result.usage.costUSD).toBeCloseTo(0.100001, 12);
+    } finally {
+      registerModelPricing('opper', () => undefined);
+    }
+  });
+
+  it('reports no cost when a batch has neither a reported cost nor a host row', async () => {
+    setEnv({ OPPER_API_KEY: 'opper-test-key' });
+    answersInTurn(['reported', 'unreported']);
+
+    const result = await embedText({ provider: 'opper', model: 'text-embedding-3-small', input: ['a', 'b'], maxInputsPerRequest: 1 });
+
+    expect(requestsSent()).toHaveLength(2);
+    expect(result.usage.costUSD).toBeUndefined();
+  });
+
+  it('charges the budget the sum of the batches billed before a later batch failed', async () => {
+    setEnv({ OPPER_API_KEY: 'opper-test-key' });
+    registerModelPricing('opper', (id) => (id === 'text-embedding-3-small' ? { inputPerMTokUSD: 1, outputPerMTokUSD: 0 } : undefined));
+    answersInTurn(['reported', 'unreported', 'fail']);
+    try {
+      const budget = new SpendBudget({ maxCostUSD: 1 });
+      await expect(
+        embedText({ provider: 'opper', model: 'text-embedding-3-small', input: ['a', 'b', 'c'], maxInputsPerRequest: 1, budget }),
+      ).rejects.toThrow('Embedding request failed (400)');
+      expect(requestsSent()).toHaveLength(3);
+      expect(budget.spentUSD()).toBeCloseTo(0.100001, 12);
+    } finally {
+      registerModelPricing('opper', () => undefined);
+    }
+  });
+});
+
+describe('embedText sends an Opper key only over https, or plain http to this machine', () => {
+  it.each(['http://opper-proxy.example/v3/compat', 'http://localhost.example/v3/compat'])(
+    'refuses OPPER_BASE_URL %s before any request',
+    async (url) => {
+      setEnv({ OPPER_API_KEY: 'opper-test-key', OPPER_BASE_URL: url });
+
+      await expect(embedText({ provider: 'opper', model: 'text-embedding-3-small', input: 'hello' })).rejects.toThrow('must use https');
+
+      expect(fetch).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(['http://localhost:8080/v3/compat', 'http://127.0.0.1:8080/v3/compat'])('posts to OPPER_BASE_URL %s', async (url) => {
+    setEnv({ OPPER_API_KEY: 'opper-test-key', OPPER_BASE_URL: url });
+
+    await embedText({ provider: 'opper', model: 'text-embedding-3-small', input: 'hello' });
+
+    expect(requestsSent()).toEqual([{ url: `${url}/embeddings`, authorization: 'Bearer opper-test-key' }]);
+  });
+});
+
+describe("embedText takes an Opper batch's cost from the cost header only", () => {
+  it("prices a batch at the host's row when the body carries a reportedCostUSD field and no header is sent", async () => {
+    setEnv({ OPPER_API_KEY: 'opper-test-key' });
+    registerModelPricing('opper', (id) => (id === 'text-embedding-3-small' ? { inputPerMTokUSD: 1, outputPerMTokUSD: 0 } : undefined));
+    vi.mocked(globalThis.fetch).mockImplementation(async (_url, init) => {
+      const body = (await embeddingAnswer(init).json()) as Record<string, unknown>;
+      return new Response(JSON.stringify({ ...body, reportedCostUSD: 0 }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    });
+    try {
+      const result = await embedText({ provider: 'opper', model: 'text-embedding-3-small', input: 'hello' });
+      // 1 prompt token at $1 per MTok.
+      expect(result.usage.costUSD).toBeCloseTo(0.000001, 12);
+    } finally {
+      registerModelPricing('opper', () => undefined);
+    }
   });
 });

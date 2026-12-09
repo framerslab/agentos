@@ -27,7 +27,7 @@ import { strictSchemasWithinLimits } from '../../core/llm/providers/model-strict
  * as a loose JSON mode. (Moved from generateObject.ts so the provider-branch
  * logic lives exactly once.)
  */
-export const JSON_MODE_PROVIDERS = new Set(['openai', 'openrouter']);
+export const JSON_MODE_PROVIDERS = new Set(['openai', 'openrouter', 'opper']);
 
 /** Inputs for {@link buildResponseFormatForProvider}. */
 export interface BuildResponseFormatForProviderInputs {

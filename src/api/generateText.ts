@@ -610,7 +610,7 @@ export interface GenerateTextOptions {
    * `/v1/responses` alike. Left out, a chat completion sends no `store` key
    * and a Responses request sends `store: false`, as before. Other providers
    * ignore it, those built on the OpenAI provider (Groq, xAI, Together,
-   * Mistral, LiteLLM, MiniMax) included, which leave it out of the request to
+   * Mistral, LiteLLM, MiniMax, Opper) included, which leave it out of the request to
    * their own endpoint; `customModelParams: { store }` reaches such an
    * endpoint when it takes the field.
    *

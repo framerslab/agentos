@@ -1,6 +1,6 @@
 # LLM Providers — multi-provider configuration & routing
 
-AgentOS abstracts every LLM behind a single [`IProvider`](https://github.com/framerslab/agentos/blob/master/src/core/llm/providers/IProvider.ts) interface. Fourteen providers are wired in directly: twelve reached with an API key or a base URL, and two local CLI bridges: Claude Code in bare mode, which authenticates with `ANTHROPIC_API_KEY`, an `apiKeyHelper` or cloud provider credentials, and the Gemini CLI on a Google account login. Three of the fourteen are gateways: OpenRouter and Requesty route to models from many vendors, and LiteLLM is a proxy you host. Every provider speaks the same streaming protocol, supports the same tool-call shape (with the documented exceptions below), and reports each call's token usage in the same shape; [Prices and Cost Reporting](#prices-and-cost-reporting) says which providers also report the call's cost. The fallback chain is auto-built from whichever keys are set in the environment and is overridable per agent.
+AgentOS abstracts every LLM behind a single [`IProvider`](https://github.com/framerslab/agentos/blob/master/src/core/llm/providers/IProvider.ts) interface. Fifteen providers are wired in directly: thirteen reached with an API key or a base URL, and two local CLI bridges: Claude Code in bare mode, which authenticates with `ANTHROPIC_API_KEY`, an `apiKeyHelper` or cloud provider credentials, and the Gemini CLI on a Google account login. Four of the fifteen are gateways: OpenRouter, Requesty and Opper route to models from many vendors, and LiteLLM is a proxy you host. Every provider speaks the same streaming protocol, supports the same tool-call shape (with the documented exceptions below), and reports each call's token usage in the same shape; [Prices and Cost Reporting](#prices-and-cost-reporting) says which providers also report the call's cost. The fallback chain is auto-built from whichever keys are set in the environment and is overridable per agent.
 
 ---
 
@@ -23,6 +23,7 @@ AgentOS abstracts every LLM behind a single [`IProvider`](https://github.com/fra
    - [xAI (Grok)](#xai-grok)
    - [OpenRouter](#openrouter)
    - [Requesty](#requesty)
+   - [Opper](#opper)
    - [LiteLLM](#litellm)
    - [Ollama](#ollama)
 9. [Programmatic Configuration](#programmatic-configuration)
@@ -38,7 +39,7 @@ AgentOS abstracts LLM access behind a unified [`IProvider`](https://github.com/f
 
 **Key features:**
 
-- **14 providers** supported out of the box (12 by API key or base URL, 2 CLI-based)
+- **15 providers** supported out of the box (13 by API key or base URL, 2 CLI-based)
 - **CLI providers**: Run a local CLI. Claude Code runs in bare mode and needs `ANTHROPIC_API_KEY`, an `apiKeyHelper` or cloud provider credentials, not the subscription login; the Gemini CLI uses your Google account login
 - **Auto-detection**: Set an API key or install a CLI and the provider is available
 - **Fallback**: Automatic retry with alternate providers on failure (`fallbackProviders`)
@@ -62,6 +63,7 @@ AgentOS abstracts LLM access behind a unified [`IProvider`](https://github.com/f
 | **MiniMax** | `MINIMAX_API_KEY` | `MiniMax-M3.1-Flash` | Yes | Yes | Yes | No | Not read here |
 | **OpenRouter** | `OPENROUTER_API_KEY` | `openai/gpt-4o-mini` | Yes | Yes | Yes* | Yes* | $0.15 / $0.60 |
 | **Requesty** | `REQUESTY_API_KEY` | `openai/gpt-4o` | Yes | Yes | Yes* | Yes* | $2.50 / $10.00 |
+| **Opper** | `OPPER_API_KEY` | `gpt-4o` | Yes | Yes | Yes* | Yes* | $2.50 / $10.00 |
 | **LiteLLM** | _(none read; pass `apiKey`)_ | _(none; pass `model`)_ | Yes | Yes* | Yes* | Yes* | Your proxy's upstream prices |
 | **Ollama** | `OLLAMA_BASE_URL` | `llama3.2` | Yes | Partial | Model-dep. | Yes | Free |
 | **Claude Code CLI** | _(PATH detection)_ | `claude-sonnet-5-5` | Yes | Yes | Yes | No | Billed to the key bare mode uses* |
@@ -74,7 +76,7 @@ Prices are the vendors' list prices, read on 2026-10-12 (OpenRouter's on 2026-11
 
 > **Gemini CLI ToS Warning**: Google's Gemini CLI ToS may prohibit third-party subprocess invocation with OAuth auth. Use `gemini` with API key for production. See [CLI Providers](../getting-started/CLI_PROVIDERS.md) for details.
 
-*OpenRouter, Requesty and LiteLLM capabilities depend on the underlying model selected.
+*OpenRouter, Requesty, Opper and LiteLLM capabilities depend on the underlying model selected.
 
 ---
 
@@ -125,9 +127,11 @@ order and uses the first one found:
 7. `MISTRAL_API_KEY` → Mistral
 8. `XAI_API_KEY` → xAI
 9. `REQUESTY_API_KEY` → Requesty
-10. `which claude` → Claude Code CLI (PATH detection — bare mode: `ANTHROPIC_API_KEY`, an `apiKeyHelper` or cloud provider credentials, not the subscription login)
-11. `which gemini` → Gemini CLI (PATH detection — no API key, uses Google account)
-12. `OLLAMA_BASE_URL` → Ollama
+10. `MINIMAX_API_KEY` → MiniMax (text)
+11. `OPPER_API_KEY` → Opper
+12. `which claude` → Claude Code CLI (PATH detection — bare mode: `ANTHROPIC_API_KEY`, an `apiKeyHelper` or cloud provider credentials, not the subscription login)
+13. `which gemini` → Gemini CLI (PATH detection — no API key, uses Google account)
+14. `OLLAMA_BASE_URL` → Ollama
 
 An `OLLAMA_BASE_URL` that is empty or whitespace alone is unset, as the call reads it, so detection passes over Ollama.
 
@@ -339,6 +343,7 @@ Every provider reports each call's token usage. Whether the result also carries 
 |----------|-----------------|
 | OpenAI, Anthropic, Gemini | Priced from the provider's own table of the vendor's list prices ([`openaiPricing.ts`](https://github.com/framerslab/agentos/blob/master/src/core/llm/providers/implementations/openaiPricing.ts), [`anthropicCatalog.ts`](https://github.com/framerslab/agentos/blob/master/src/core/llm/providers/implementations/anthropicCatalog.ts), [`GeminiProvider.ts`](https://github.com/framerslab/agentos/blob/master/src/core/llm/providers/implementations/GeminiProvider.ts)). A model the table has no row for reports no cost. |
 | OpenRouter, Requesty | The cost the gateway returns with the response |
+| Opper | The cost Opper reports with the response (the `X-Opper-Cost` header, or `cost` on a streamed answer's usage chunk); none when the response reports none. A spend budget prices a call with no reported cost at the row a host registered for `opper` with `registerModelPricing()`, where it registered one |
 | Ollama, Claude Code CLI, Gemini CLI | `0` |
 | Groq, Together, Mistral, xAI, LiteLLM, MiniMax | These providers send their calls through the OpenAI provider (MiniMax extends it), which prices a call from OpenAI's table ([`openaiPricing.ts`](https://github.com/framerslab/agentos/blob/master/src/core/llm/providers/implementations/openaiPricing.ts)) by the model id the response names, exact or with a trailing `-YYYY-MM-DD` removed; an id the table has no row for reports no cost. The table lists only OpenAI's models, so a call to the default model of Groq, Together, Mistral, xAI or MiniMax reports no cost, and a LiteLLM call whose response names an OpenAI model, such as `gpt-4o-mini`, is priced at OpenAI's list price. A spend budget charges such a call at the row a host registered for the provider with `registerModelPricing()`, where it registered one, instead of the cost reported. |
 
@@ -358,6 +363,7 @@ The list prices of the default text models, in USD per 1M tokens, as each vendor
 | Anthropic | `claude-sonnet-5-5` | $2.00 | $10.00 | [Anthropic pricing](https://platform.claude.com/docs/en/about-claude/pricing) |
 | OpenAI | `gpt-4o` | $2.50 | $10.00 | [OpenAI pricing](https://developers.openai.com/api/docs/pricing) |
 | Requesty | `openai/gpt-4o` | $2.50 | $10.00 | [Requesty model list](https://router.requesty.ai/v1/models) |
+| Opper | `gpt-4o` | $2.50 | $10.00 | [Opper: GPT-4o](https://opper.ai/openai/gpt-4o) (read 2026-11-05) |
 | Groq | `llama-3.3-70b-versatile` | On request | On request | [Groq models](https://console.groq.com/docs/models): enterprise contracts only ([Groq](#groq)) |
 | xAI | `grok-2` | Not listed | Not listed | [xAI models](https://docs.x.ai/developers/models) ([xAI](#xai-grok)) |
 | LiteLLM | none; pass `model` | Your proxy's upstream | Your proxy's upstream | |
@@ -634,6 +640,68 @@ const myAgent = agent({
 
 `provider: 'requesty'` without a model uses `openai/gpt-4o`.
 
+### Opper
+
+```bash
+export OPPER_API_KEY=...
+```
+
+Opper is a European AI gateway with an OpenAI-compatible API at
+`https://api.opper.ai/v3/compat` (`OPPER_BASE_URL` overrides it). Name a
+model by its bare name, which Opper routes to any provider that serves it, or
+as `vendor/model` to pin one route:
+
+```typescript
+import { agent } from '@framers/agentos';
+
+const myAgent = agent({
+  provider: 'opper',
+  model: 'claude-sonnet-4-6',
+});
+```
+
+`provider: 'opper'` without a model uses `gpt-4o`. Keys are created at
+[platform.opper.ai](https://platform.opper.ai), and the models are listed at
+[opper.ai/models](https://opper.ai/models).
+
+A `vendor/model` id goes to Opper when the call names Opper, with
+`provider: 'opper'` or as `opper:anthropic/claude-sonnet-4-6`. Without a
+provider, a prefix that is a provider id agentos knows names that provider,
+as it does for an OpenRouter or Requesty id, so `anthropic/claude-sonnet-4-6`
+alone goes to Anthropic. In an AgentOS runtime whose provider manager has
+Opper as its default provider (`isDefault: true`), a `vendor/model` id with
+no provider goes to Opper instead, never to the vendor's own provider and its
+key, and a bare id that Opper's catalog and another provider's both list,
+such as `gpt-4o`, goes to Opper as the default.
+
+`OPPER_API_KEY` and a `setDefaultProvider()` key for Opper go only to Opper's
+own root, to `OPPER_BASE_URL` or to the global default's `baseUrl`: a call
+that names a `baseUrl` of its own passes its own `apiKey` with it, or is
+refused before any request. `OPPER_BASE_URL` and a configured `baseURL` must
+use https; plain http is accepted only for `localhost` or `127.0.0.1`, and any
+other is refused before the key is sent. `OPPER_API_KEY` can hold several keys
+separated by commas; chat calls and `embedText()` each send one key of the pool
+per request, ordered by `AGENTOS_KEY_POOL_STRATEGY_OPPER`.
+
+A `vendor/model` id is judged by its model name for the request's parameters:
+`openai/gpt-5-mini` gets the `reasoning_effort` and `max_completion_tokens`
+that `gpt-5-mini` gets, and its catalog entry (`anthropic/claude-sonnet-4-6`
+has `claude-sonnet-4-6`'s context window), while the request names the id
+whole. A Gemini model's thought signature on a tool call, which Opper returns
+as `extra_content.google.thought_signature`, is kept on the call
+(`thoughtSignature`) whole or streamed, and sent back in that shape on the
+next turn, so a Gemini thinking model accepts the request that carries the
+tool's result.
+
+A call's `usage.costUSD` is the cost Opper reported for it: the
+`X-Opper-Cost` response header on an answer read whole, or the `cost` on a
+streamed answer's usage chunk
+([Opper's OpenAPI document](https://api.opper.ai/v3/openapi.yaml)). An answer
+that reports none has no cost: Opper bills the rate of the route that served
+the call, which OpenAI's price table does not hold. Retries, malformed
+streams and the other transport events are logged under the provider
+`opper`.
+
 ### LiteLLM
 
 [LiteLLM](https://docs.litellm.ai/) is a proxy you host; it exposes the models
@@ -782,9 +850,9 @@ does not cover:
    neither the request goes to `https://api.openai.com/v1`; no request is
    built on a blank base.
 
-2. **A gateway.** [OpenRouter](#openrouter), [Requesty](#requesty) and a
-   self-hosted [LiteLLM](#litellm) proxy each put many vendors behind one
-   provider id.
+2. **A gateway.** [OpenRouter](#openrouter), [Requesty](#requesty),
+   [Opper](#opper) and a self-hosted [LiteLLM](#litellm) proxy each put many
+   vendors behind one provider id.
 
 3. **A new provider in AgentOS.** Implement `IProvider` (`providerId`,
    `isInitialized`, `initialize()`, `generateCompletion()`,
@@ -978,6 +1046,7 @@ The Tool Choice column is what the provider does with the `toolChoice` option
 | Gemini | `responseSchema` with JSON output | Not sent; the API default applies |
 | OpenRouter | Strict `json_schema` when the schema fits, otherwise JSON-object mode. On a Claude model (`anthropic/...`), whose strict schema OpenRouter sends on to Anthropic's JSON output format, a strict schema over Anthropic's limits (16 union-typed parameters, each nullable property among them, and 24 optional ones) is sent in JSON-object mode, since Anthropic refuses it with an HTTP 400. When OpenRouter finds no endpoint that serves the strict schema (HTTP 404, "No endpoints found"), the request is sent once more in JSON-object mode with the schema written into its system prompt, unless the system prompt states a schema already. The same holds when a Claude model's endpoint refuses the strict schema as too large for Anthropic's grammar (HTTP 400, streamed or not, "Provider returned error" with Anthropic's "The compiled grammar is too large" in `metadata.raw`); that refusal is remembered for the process by model and schema, so later requests go in JSON-object mode at once, and it writes one `llm.schema_format_refused` line | Sent as `tool_choice`; the routed model decides |
 | Requesty | None | Sent as `tool_choice`; the routed model decides |
+| Opper | JSON-object mode | Sent as `tool_choice`; the routed model decides |
 | Groq, Together, Mistral, xAI, LiteLLM | None | Sent as `tool_choice`; the vendor decides which values it accepts |
 | Ollama | None | Not sent |
 | Claude Code CLI, Gemini CLI | None | Written into the prompt as an instruction; `'none'` leaves the tool schemas out |
@@ -991,7 +1060,7 @@ The Tool Choice column is what the provider does with the `toolChoice` option
 | Mistral | `mistral-embed` | 1024 | 512 |
 | Ollama | `nomic-embed-text`, `mxbai-embed-large` | 768–1024 | 512 |
 
-`embedText()` posts an OpenAI, OpenRouter, Mistral or Requesty call to that provider's own `/embeddings` endpoint, or to the base URL the caller set, so a key never goes to another provider's host. It refuses Anthropic, Groq, Together, xAI, MiniMax, the image providers and the CLIs before their key is read, and a provider id agentos does not know needs `baseUrl`. [embedText()](../orchestration/STRUCTURED_OUTPUT_API.md#embedtext) lists each provider's endpoint and the documentation it comes from.
+`embedText()` posts an OpenAI, OpenRouter, Mistral, Requesty or Opper call to that provider's own `/embeddings` endpoint, or to the base URL the caller set, so a key never goes to another provider's host. It refuses Anthropic, Groq, Together, xAI, MiniMax, the image providers and the CLIs before their key is read, and a provider id agentos does not know needs `baseUrl`. [embedText()](../orchestration/STRUCTURED_OUTPUT_API.md#embedtext) lists each provider's endpoint and the documentation it comes from.
 
 ---
 

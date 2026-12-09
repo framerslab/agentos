@@ -676,7 +676,7 @@ by index; a `/` inside a key is written `~1`, and a `~` is written `~0`.
 
 An `apiKey` that is exactly `<<REDACTED>>` is a provider key when its
 object names a model provider agentos knows: a `provider` that is one of
-`openai`, `anthropic`, `openrouter`, `requesty`, `gemini`, `groq`,
+`openai`, `anthropic`, `openrouter`, `requesty`, `opper`, `gemini`, `groq`,
 `together`, `mistral`, `xai`, `minimax`, `ollama`, `claude-code-cli`,
 `gemini-cli`, `stability`, `replicate`, `stable-diffusion-local`, `bfl` and
 `fal`, or, with no `provider`, a string `model`. With no usable `secrets` entry, import deletes
@@ -712,13 +712,14 @@ provider:
 - a `setDefaultProvider()` default that names the provider and carries a
   `baseUrl` that is set (not empty or whitespace alone), or
 - the provider's URL variable, set to a value that is not empty or
-  whitespace alone. Eight providers have one:
+  whitespace alone. Nine providers have one:
 
 | Provider | URL variable |
 | --- | --- |
 | `openai` | `OPENAI_BASE_URL` |
 | `openrouter` | `OPENROUTER_BASE_URL` |
 | `requesty` | `REQUESTY_BASE_URL` |
+| `opper` | `OPPER_BASE_URL` |
 | `minimax` | `MINIMAX_BASE_URL` |
 | `stability` | `STABILITY_BASE_URL` |
 | `replicate` | `REPLICATE_BASE_URL` |

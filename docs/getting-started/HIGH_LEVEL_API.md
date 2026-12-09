@@ -109,6 +109,7 @@ for the requested task automatically:
 | `mistral`                | Cloud | `mistral-large-latest`     | —                                | —                        | `MISTRAL_API_KEY`                 |
 | `xai`                    | Cloud | `grok-2`                   | —                                | —                        | `XAI_API_KEY`                     |
 | `requesty`               | Cloud | `openai/gpt-4o`            | —                                | —                        | `REQUESTY_API_KEY`                |
+| `opper`                  | Cloud | `gpt-4o`                   | —                                | —                        | `OPPER_API_KEY`                   |
 | `bfl`                    | Cloud | —                          | `flux-pro-1.1`                   | —                        | `BFL_API_KEY`                     |
 | `fal`                    | Cloud | —                          | `fal-ai/flux/dev`                | —                        | `FAL_API_KEY`                     |
 | `minimax`                | Cloud | `MiniMax-M3.1-Flash`        | `image-01`                       | —                        | `MINIMAX_API_KEY`                 |
@@ -116,7 +117,7 @@ for the requested task automatically:
 | `stable-diffusion-local` | Local | —                          | `v1-5-pruned-emaonly`            | —                        | `STABLE_DIFFUSION_LOCAL_BASE_URL` |
 
 When neither `provider` nor `model` is given, AgentOS checks configured runtimes in order
-(`OPENROUTER_API_KEY` → `OPENAI_API_KEY` → `ANTHROPIC_API_KEY` → `GEMINI_API_KEY` → `GROQ_API_KEY` → `TOGETHER_API_KEY` → `MISTRAL_API_KEY` → `XAI_API_KEY` → `REQUESTY_API_KEY` → `MINIMAX_API_KEY` → `which claude` → `which gemini` → `OLLAMA_BASE_URL`). An empty or whitespace-only `OLLAMA_BASE_URL` or `STABLE_DIFFUSION_LOCAL_BASE_URL` is unset, as the call reads it, so detection goes on to the next runtime. Or call `setDefaultProvider({ provider, apiKey })` once at boot to skip env vars entirely; every subsequent function inherits that default while still letting inline `apiKey` win when supplied.
+(`OPENROUTER_API_KEY` → `OPENAI_API_KEY` → `ANTHROPIC_API_KEY` → `GEMINI_API_KEY` → `GROQ_API_KEY` → `TOGETHER_API_KEY` → `MISTRAL_API_KEY` → `XAI_API_KEY` → `REQUESTY_API_KEY` → `MINIMAX_API_KEY` → `OPPER_API_KEY` → `which claude` → `which gemini` → `OLLAMA_BASE_URL`). An empty or whitespace-only `OLLAMA_BASE_URL` or `STABLE_DIFFUSION_LOCAL_BASE_URL` is unset, as the call reads it, so detection goes on to the next runtime. Or call `setDefaultProvider({ provider, apiKey })` once at boot to skip env vars entirely; every subsequent function inherits that default while still letting inline `apiKey` win when supplied.
 
 MiniMax text requests default to `MiniMax-M3.1-Flash`; the current catalog also includes
 `MiniMax-M3`. Both accept image input and tools. Explicit model IDs, including saved
@@ -146,7 +147,7 @@ and with no variable the call goes to the global root and takes `image-01` there
 embedding model, so the `minimax` provider and `embedText()` refuse an embedding request before
 sending it; embed with another provider.
 
-`embedText()` embeds on `openai`, `openrouter`, `mistral`, `requesty`, `gemini` and `ollama`, each at its own endpoint or at the `baseUrl` you set, and sends a key to no other host. It refuses a provider with no embeddings (`anthropic`, `groq`, `together`, `xai`, `minimax`, the image providers and the CLIs) before reading its key, and needs `baseUrl` for a provider id agentos does not know ([embedText()](../orchestration/STRUCTURED_OUTPUT_API.md#embedtext)).
+`embedText()` embeds on `openai`, `openrouter`, `mistral`, `requesty`, `opper`, `gemini` and `ollama`, each at its own endpoint or at the `baseUrl` you set, and sends a key to no other host. It refuses a provider with no embeddings (`anthropic`, `groq`, `together`, `xai`, `minimax`, the image providers and the CLIs) before reading its key, and needs `baseUrl` for a provider id agentos does not know ([embedText()](../orchestration/STRUCTURED_OUTPUT_API.md#embedtext)).
 
 ### Inline API Keys
 

@@ -168,7 +168,9 @@ const USER_TEXT_PART_PROVIDERS: ReadonlySet<string> = new Set(['anthropic', 'gem
  * The providers whose request sends an assistant message's tool calls as each call's id, type and function alone:
  * OpenAI and the providers that send through its request builder (MiniMax, Groq, Mistral, Together, xAI, LiteLLM),
  * OpenRouter, and Ollama, which writes the id, type and function of each. They leave out what else a call carries,
- * Gemini's `thoughtSignature` among it. Gemini sends the signature back; Requesty sends the calls as given.
+ * Gemini's `thoughtSignature` among it. Gemini sends the signature back; Requesty sends the calls as given; Opper sends
+ * through OpenAI's request builder but gets the signature back, as `extra_content.google.thought_signature`
+ * (`OpenAITransportIdentity.toolCallSignatures`), so it is not listed.
  */
 const STANDARD_TOOL_CALL_FIELDS_PROVIDERS: ReadonlySet<string> = new Set([
   'openai', 'minimax', 'groq', 'mistral', 'together', 'xai', 'litellm', 'openrouter', 'ollama',
