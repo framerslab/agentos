@@ -2485,11 +2485,12 @@ const NEVER_A_LEG_MODEL = 'meta-llama/llama-3.1-8b-instruct';
  * Mature and private-adult: the tier's catalog ladder
  * (the catalog's `getFallbackLadder`) as OpenRouter legs in the `uncensored`
  * group, llama-3.1-8b left out, then the {@link buildFallbackChain} suffix.
- * With `call.contentIntent` set, the ladder keeps only the models whose
- * catalog entry permits that intent, on both tiers, so the chain agrees with
- * the first model a `PolicyAwareRouter` picks for the same intent. Without
- * it, private-adult keeps the models that permit `erotic` and mature takes
- * its whole ranking.
+ * Private-adult always keeps only the models that permit `erotic`. With
+ * `call.contentIntent` set, either tier also keeps only the models that
+ * permit that intent, so a mature chain agrees with the first model a
+ * `PolicyAwareRouter` picks for the same intent, and another intent never
+ * widens the private-adult ladder past the erotic filter. Without an intent,
+ * mature takes its whole ranking.
  * Every entry is tagged `origin: 'policy-default'`, which lets the walk drop
  * the leg naming the failed first model, keep two standing uncensored legs,
  * and pass over Claude legs after a refusal. Safe, standard and an absent
@@ -2519,8 +2520,12 @@ export function buildPolicyAwareFallbackChain(
 
   const chain: FallbackProviderEntry[] = [];
   if (process.env.OPENROUTER_API_KEY) {
-    const contentIntent = call?.contentIntent ?? (tier === 'private-adult' ? 'erotic' : undefined);
-    const ladder = POLICY_CATALOG.getFallbackLadder(tier, contentIntent ? { contentIntent } : undefined);
+    // A blank intent from an untyped caller counts as none.
+    const intent = call?.contentIntent || undefined;
+    const ladder = POLICY_CATALOG.getFallbackLadder(
+      tier,
+      tier === 'private-adult' ? { contentIntent: 'erotic' } : undefined,
+    ).filter((entry) => !intent || entry.contentPermissions.includes(intent));
     for (const entry of ladder) {
       if (entry.modelId === NEVER_A_LEG_MODEL) continue;
       chain.push({
