@@ -147,6 +147,9 @@ describe('PolicyAwareRouter omitTools provider boundary', () => {
       router,
       tools: LOOKUP_TOOLS,
     });
+    for await (const _chunk of result.textStream) {
+      // drain stream so request executes
+    }
     const text = await result.text;
 
     expect(text).toBe('in-character stream');

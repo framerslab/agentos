@@ -2701,14 +2701,7 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
       let routeOmitTools = false;
       if (opts.router) {
         try {
-          const toolNames = opts.tools
-            ? (Array.isArray(opts.tools)
-                ? opts.tools
-               : [...((opts.tools as any).values?.() ?? [])]
-              )
-                .map((t: any) => t.name ?? t.function?.name)
-                .filter(Boolean) as string[]
-           : [];
+          const toolNames = toolInputNames(opts.tools);
           const hostPolicyRouteParams = hostPolicyToRouteParams(opts.hostPolicy);
           const requiredCapabilities = mergeRequiredCapabilities(
             hostPolicyRouteParams.requiredCapabilities,
