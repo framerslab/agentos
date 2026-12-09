@@ -23,7 +23,11 @@ import { MISTRAL_DEFAULT_BASE_URL } from '../core/llm/providers/implementations/
 import { OPENAI_DEFAULT_BASE_URL } from '../core/llm/providers/implementations/OpenAIProvider.js';
 import { OPENROUTER_DEFAULT_BASE_URL } from '../core/llm/providers/implementations/OpenRouterProvider.js';
 import { REQUESTY_DEFAULT_BASE_URL } from '../core/llm/providers/implementations/RequestyProvider.js';
-import { OPPER_COST_HEADER, OPPER_DEFAULT_BASE_URL } from '../core/llm/providers/implementations/OpperProvider.js';
+import {
+  OPPER_COST_HEADER,
+  OPPER_DEFAULT_BASE_URL,
+  refuseInsecureOpperBaseUrl,
+} from '../core/llm/providers/implementations/OpperProvider.js';
 import { keyPoolStrategyFromEnv } from '../core/providers/ApiKeyPool.js';
 import { GeminiProviderError } from '../core/llm/providers/errors/GeminiProviderError.js';
 import { getDefaultProvider } from './runtime/global-default.js';
@@ -837,6 +841,16 @@ export async function embedText(opts: EmbedTextOptions): Promise<EmbedTextResult
             throw new Error(`No API key available for embedding provider "${resolved.providerId}".`);
           }
 
+          // An Opper key goes only over https, or plain http to this machine: refused before anything is sent.
+          if (resolved.providerId === 'opper') {
+            try {
+              refuseInsecureOpperBaseUrl(baseUrl);
+            } catch (error) {
+              await held.settle({ kind: 'unsent' });
+              throw error;
+            }
+          }
+
           // OpenAI's and Opper's key variables hold a comma-separated pool: each request takes one key of it, and a
           // key that fails is rotated out. Opper's pool reads its own strategy variable first.
           const keyPool = resolved.providerId === 'openai'
@@ -850,8 +864,10 @@ export async function embedText(opts: EmbedTextOptions): Promise<EmbedTextResult
                 })
               : undefined;
           const costHeader = EMBEDDING_COST_HEADERS.get(resolved.providerId);
-          // The sum of the costs the provider reported, while every batch so far reported one.
-          let reportedCostUSD: number | undefined = costHeader ? 0 : undefined;
+          // For a provider that reports its bill (Opper's cost header), the cost of the batches so far: each batch is
+          // priced on its own, at what the provider reported for it, else at the host's row for its tokens. Undefined
+          // once a batch has neither, since the call's cost is then unknown.
+          let pricedCostUSD: number | undefined = 0;
           const maxInputs = opts.maxInputsPerRequest ?? 2048;
           if (!Number.isInteger(maxInputs) || maxInputs < 1 || maxInputs > 2048) {
             throw new RangeError('maxInputsPerRequest must be an integer from 1 to 2048.');
@@ -915,30 +931,46 @@ export async function embedText(opts: EmbedTextOptions): Promise<EmbedTextResult
               reportedModel = result.model;
               // Compatible endpoints may omit usage after returning vectors.
               const reportedPrompt = result.usage?.prompt_tokens;
+              // The tokens this batch is priced at: what its answer counted, else the bound of its inputs.
+              let batchPromptTokens: number;
               if (typeof reportedPrompt === 'number' && Number.isFinite(reportedPrompt) && reportedPrompt >= 0) {
                 usage.promptTokens += reportedPrompt;
+                batchPromptTokens = reportedPrompt;
               } else {
                 // The batch was billed for tokens its answer does not count. It is charged at the bound of its
                 // inputs (one token per UTF-8 byte, a tokenizer's token covering at least one, and
                 // MAX_COST_TOKENS_PER_MESSAGE for each input's markers), never at nothing; the usage reported
                 // stays what the answers counted.
                 unreportedTokens += bytes + MAX_COST_TOKENS_PER_MESSAGE * batch.length;
+                batchPromptTokens = bytes + MAX_COST_TOKENS_PER_MESSAGE * batch.length;
               }
               usage.totalTokens += result.usage?.total_tokens ?? 0;
               // These endpoints report tokens, so the tokens are priced at the model's row: OpenAI's table, or the
               // table the host registered for the provider (modelPricing), the row the call was checked against before
               // it was sent.
-              // A provider that reports its bill (Opper's cost header) is charged what it reported, while every batch
-              // reported one; else the tokens are priced at the host's row for it, or the call has no cost.
-              reportedCostUSD = reportedCostUSD !== undefined && result.reportedCostUSD !== undefined
-                ? reportedCostUSD + result.reportedCostUSD
-                : undefined;
-              const costUSD = reportedCostUSD ?? costOfUsageUSD(
-                resolved.providerId,
-                resolved.modelId,
-                { promptTokens: usage.promptTokens + unreportedTokens },
-                true,
-              );
+              // A provider that reports its bill (Opper's cost header) is charged batch by batch: what it reported for
+              // a batch, else that batch's tokens at the host's row for it. A batch with neither leaves the call's cost
+              // unknown, and the batches before it keep their sum in the usage a later failure records.
+              let costUSD: number | undefined;
+              if (costHeader) {
+                const batchCostUSD = result.reportedCostUSD ?? costOfUsageUSD(
+                  resolved.providerId,
+                  resolved.modelId,
+                  { promptTokens: batchPromptTokens },
+                  true,
+                );
+                pricedCostUSD = pricedCostUSD !== undefined && batchCostUSD !== undefined
+                  ? pricedCostUSD + batchCostUSD
+                  : undefined;
+                costUSD = pricedCostUSD;
+              } else {
+                costUSD = costOfUsageUSD(
+                  resolved.providerId,
+                  resolved.modelId,
+                  { promptTokens: usage.promptTokens + unreportedTokens },
+                  true,
+                );
+              }
               if (costUSD !== undefined) usage.costUSD = costUSD;
               else delete usage.costUSD;
               metricUsage = usage;

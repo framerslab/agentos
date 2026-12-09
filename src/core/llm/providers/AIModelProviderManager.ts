@@ -322,13 +322,14 @@ export class AIModelProviderManager {
   /**
    * The provider a model id alone resolves to.
    *
-   * 1. An id several catalogs list goes to the default provider when the default lists it (OpenAI and Opper both
+   * 1. A `vendor/model` id goes to the default provider when the default is a gateway that pins a vendor's endpoint
+   *    by such an id ({@link VENDOR_PINNING_GATEWAYS}, Opper), before any catalog: with Opper the default,
+   *    `anthropic/claude-sonnet-4-6` goes to Opper and never to Anthropic's provider with its key, and
+   *    `openai/gpt-4o-mini` goes to Opper though OpenRouter's catalog lists it. GMI routes such an id the same way.
+   * 2. An id several catalogs list goes to the default provider when the default lists it (OpenAI and Opper both
    *    list `gpt-4o`; with Opper the default, `gpt-4o` goes to Opper), else to the first-registered provider that
    *    lists it.
-   * 2. A provider whose default model is the id.
-   * 3. A `vendor/model` id goes to the default provider when the default is a gateway that pins a vendor's endpoint
-   *    by such an id ({@link VENDOR_PINNING_GATEWAYS}, Opper), before the vendor's own provider: with Opper the
-   *    default, `anthropic/claude-sonnet-4-6` goes to Opper and never to Anthropic's provider with its key.
+   * 3. A provider whose default model is the id.
    * 4. A `vendor/model` id whose prefix is a served provider's id goes to that provider.
    * 5. The default provider.
    *
@@ -337,6 +338,8 @@ export class AIModelProviderManager {
    */
   public getProviderForModel(modelId: string): IProvider | undefined {
     this.ensureInitialized(); // Corrected: using ensureInitialized
+    const gateway = this.getVendorPinningGateway(modelId);
+    if (gateway) return gateway;
     const servers = this.modelToProviderIds.get(modelId);
     if (servers && this.defaultProviderId && servers.includes(this.defaultProviderId)) {
       const byDefault = this.getProvider(this.defaultProviderId);
@@ -355,8 +358,6 @@ export class AIModelProviderManager {
     }
     
     if (modelId.includes('/')) {
-      const gateway = this.getVendorPinningGateway(modelId);
-      if (gateway) return gateway;
       const prefix = modelId.split('/')[0];
       const providerByPrefix = this.getProvider(prefix);
       if (providerByPrefix) return providerByPrefix;

@@ -677,9 +677,21 @@ such as `gpt-4o`, goes to Opper as the default.
 `OPPER_API_KEY` and a `setDefaultProvider()` key for Opper go only to Opper's
 own root, to `OPPER_BASE_URL` or to the global default's `baseUrl`: a call
 that names a `baseUrl` of its own passes its own `apiKey` with it, or is
-refused before any request. `OPPER_API_KEY` can hold several keys separated
-by commas; chat calls and `embedText()` each send one key of the pool per
-request, ordered by `AGENTOS_KEY_POOL_STRATEGY_OPPER`.
+refused before any request. `OPPER_BASE_URL` and a configured `baseURL` must
+use https; plain http is accepted only for `localhost` or `127.0.0.1`, and any
+other is refused before the key is sent. `OPPER_API_KEY` can hold several keys
+separated by commas; chat calls and `embedText()` each send one key of the pool
+per request, ordered by `AGENTOS_KEY_POOL_STRATEGY_OPPER`.
+
+A `vendor/model` id is judged by its model name for the request's parameters:
+`openai/gpt-5-mini` gets the `reasoning_effort` and `max_completion_tokens`
+that `gpt-5-mini` gets, and its catalog entry (`anthropic/claude-sonnet-4-6`
+has `claude-sonnet-4-6`'s context window), while the request names the id
+whole. A Gemini model's thought signature on a tool call, which Opper returns
+as `extra_content.google.thought_signature`, is kept on the call
+(`thoughtSignature`) whole or streamed, and sent back in that shape on the
+next turn, so a Gemini thinking model accepts the request that carries the
+tool's result.
 
 A call's `usage.costUSD` is the cost Opper reported for it: the
 `X-Opper-Cost` response header on an answer read whole, or the `cost` on a

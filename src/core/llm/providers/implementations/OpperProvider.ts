@@ -41,6 +41,45 @@ export const OPPER_COST_HEADER = 'X-Opper-Cost';
 /** The model an Opper call uses when it names none. */
 const OPPER_DEFAULT_MODEL = 'gpt-4o';
 
+/** The hosts an Opper base URL may name over plain http: the machine itself, as a local proxy or test server is. */
+const OPPER_PLAIN_HTTP_HOSTS: ReadonlySet<string> = new Set(['localhost', '127.0.0.1']);
+
+/**
+ * Refuses an Opper base URL the key would cross the network in the clear to: one that is not https, unless its host
+ * is this machine (`localhost` or `127.0.0.1`), and one that is not a URL. Every Opper request carries the
+ * key as a bearer token, so this runs before anything is sent: in {@link OpperProvider.initialize}, for the config's
+ * `baseURL` (which `OPPER_BASE_URL` fills), and in `embedText` for the endpoint an Opper embedding goes to.
+ *
+ * @param baseUrl The base URL an Opper request would go to.
+ * @throws {Error} Naming the URL's scheme, when it is not https and the host is not local, or when it does not parse.
+ */
+export function refuseInsecureOpperBaseUrl(baseUrl: string): void {
+  let url: URL;
+  try {
+    url = new URL(baseUrl);
+  } catch {
+    throw new Error("The Opper base URL (OPPER_BASE_URL, or the config's baseURL) is not a valid URL.");
+  }
+  if (url.protocol === 'https:') return;
+  if (url.protocol === 'http:' && OPPER_PLAIN_HTTP_HOSTS.has(url.hostname.toLowerCase())) return;
+  throw new Error(
+    `The Opper base URL (OPPER_BASE_URL, or the config's baseURL) must use https; ${url.protocol}// is allowed only ` +
+      'for localhost or 127.0.0.1, since every request carries the Opper key.',
+  );
+}
+
+/**
+ * The model name of an Opper model id: the id itself, or the name after a `vendor/` pin (`anthropic/claude-sonnet-4-6`
+ * names `claude-sonnet-4-6` on Anthropic's route).
+ *
+ * @param modelId A bare model name or a `vendor/model` pin.
+ * @returns The bare model name.
+ */
+function opperModelName(modelId: string): string {
+  const slash = modelId.indexOf('/');
+  return slash > 0 && slash < modelId.length - 1 ? modelId.slice(slash + 1) : modelId;
+}
+
 // ---------------------------------------------------------------------------
 // Configuration
 // ---------------------------------------------------------------------------
@@ -171,19 +210,23 @@ export class OpperProvider implements IProvider {
    *
    * @param {OpperProviderConfig} config - Opper-specific configuration.
    * @returns {Promise<void>}
-   * @throws {Error} If the API key is missing.
+   * @throws {Error} If the API key is missing, or the base URL is not https and names a host other than this machine
+   *   ({@link refuseInsecureOpperBaseUrl}); nothing is sent then, and the provider's state is unchanged.
    */
   public async initialize(config: OpperProviderConfig): Promise<void> {
     if (!config.apiKey) {
       throw new Error('API key is required for OpperProvider. Set OPPER_API_KEY.');
     }
+    // An empty or whitespace-only base URL is unset: the request goes to Opper's own root.
+    const baseURL = config.baseURL?.trim() ? config.baseURL : OPPER_DEFAULT_BASE_URL;
+    refuseInsecureOpperBaseUrl(baseURL);
 
     this.defaultModelId = config.defaultModelId ?? OPPER_DEFAULT_MODEL;
 
     try {
       await this.delegate.initialize({
         apiKey: config.apiKey,
-        baseURL: config.baseURL ?? OPPER_DEFAULT_BASE_URL,
+        baseURL,
         // The default model stays on this wrapper and is not passed on. With a
         // default, OpenAIProvider's health check asks for `GET /models/{id}`,
         // a route Opper's API does not have (it answers 404); without one, the
@@ -193,8 +236,16 @@ export class OpperProvider implements IProvider {
         // is always given, so the delegate never reads AGENTOS_KEY_POOL_STRATEGY_OPENAI, which names OpenAI's keys.
         keyPool: { ...config.keyPool, strategy: config.keyPool?.strategy ?? keyPoolStrategyFromEnv('opper').strategy ?? 'round-robin' },
         // The transport runs under Opper's name: its events name `opper`, and a call is costed from what Opper
-        // reports, never from OpenAI's price table.
-        servedAs: { providerId: 'opper', reportedCostHeader: OPPER_COST_HEADER },
+        // reports, never from OpenAI's price table. Opper takes `vendor/model` pins, whose model name the transport's
+        // family rules judge, and carries Gemini's thought signature on tool calls as
+        // `extra_content.google.thought_signature` (ChatRequestMessage and ChatToolCall in
+        // https://api.opper.ai/v3/openapi.yaml, read 2026-12-09).
+        servedAs: {
+          providerId: 'opper',
+          reportedCostHeader: OPPER_COST_HEADER,
+          vendorPinnedModelIds: true,
+          toolCallSignatures: true,
+        },
       });
     } finally {
       // The delegate clears its own flag when its model listing fails and keeps it when it refuses the config before
@@ -250,9 +301,17 @@ export class OpperProvider implements IProvider {
     return [...OPPER_MODELS];
   }
 
-  /** @inheritdoc */
+  /**
+   * The catalog entry for a model, by its bare name or a `vendor/model` pin: a pin is looked up by the name after its
+   * prefix (`anthropic/claude-sonnet-4-6` finds `claude-sonnet-4-6`'s context window) and the entry returned names the
+   * id as it was asked for.
+   *
+   * @param {string} modelId - A bare model name or a `vendor/model` pin.
+   * @returns {Promise<ModelInfo | undefined>} The entry, or undefined for a model the catalog does not list.
+   */
   public async getModelInfo(modelId: string): Promise<ModelInfo | undefined> {
-    return OPPER_MODELS.find(m => m.modelId === modelId);
+    const known = OPPER_MODELS.find(m => m.modelId === modelId) ?? OPPER_MODELS.find(m => m.modelId === opperModelName(modelId));
+    return known && known.modelId !== modelId ? { ...known, modelId } : known;
   }
 
   /** @inheritdoc */

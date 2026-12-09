@@ -14,8 +14,9 @@ import pino from 'pino';
 const fetchMock = vi.fn();
 vi.stubGlobal('fetch', fetchMock);
 
-import type { ModelCompletionResponse } from '../IProvider';
+import type { ChatMessage, ModelCompletionResponse } from '../IProvider';
 import { OpperProvider, type OpperProviderConfig } from '../implementations/OpperProvider';
+import { OpenAIProvider } from '../implementations/OpenAIProvider';
 import { AIModelProviderManager } from '../AIModelProviderManager';
 import { PROVIDER_DEFAULTS } from '../../../../api/runtime/provider-defaults.js';
 import { setLogger, resetLoggerFactory } from '../../../logging/loggerFactory.js';
@@ -429,6 +430,284 @@ describe('AIModelProviderManager resolves a model id alone to Opper when Opper i
       expect(manager.getVendorPinningGateway('openai/gpt-4o')).toBeUndefined();
     } finally {
       await manager.shutdown();
+    }
+  });
+});
+
+describe("OpperProvider sends its key only over https, or plain http to this machine", () => {
+  it.each(['http://opper-proxy.example/v3/compat', 'http://localhost.example/v3/compat', 'not a url'])(
+    'refuses the base URL %j before any request, and stays not ready',
+    async (baseURL) => {
+      const provider = new OpperProvider();
+
+      await expect(provider.initialize({ apiKey: KEY, baseURL })).rejects.toThrow(/https|not a valid URL/);
+
+      expect(provider.isInitialized).toBe(false);
+      expect(fetchMock).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(['http://localhost:8080/v3/compat', 'http://127.0.0.1:8080/v3/compat', 'https://opper-proxy.example/v3/compat'])(
+    'accepts the base URL %s',
+    async (baseURL) => {
+      const provider = new OpperProvider();
+
+      await provider.initialize({ apiKey: KEY, baseURL });
+
+      expect(provider.isInitialized).toBe(true);
+      expect(sent()).toEqual([{ url: `${baseURL}/models`, method: 'GET', authorization: `Bearer ${KEY}`, body: undefined }]);
+    },
+  );
+});
+
+describe('OpperProvider judges a vendor/model id by its model name', () => {
+  it('sends the effort and the output-token field for openai/gpt-5-mini as it does for gpt-5-mini, naming the id whole', async () => {
+    const provider = await started();
+    const options = { effort: 'high' as const, maxTokens: 100, temperature: 0.5 };
+
+    await provider.generateCompletion('gpt-5-mini', [{ role: 'user', content: 'hello' }], options);
+    await provider.generateCompletion('openai/gpt-5-mini', [{ role: 'user', content: 'hello' }], options);
+
+    const [bare, pinned] = sent().map((request) => request.body!);
+    expect(bare.reasoning_effort).toBeDefined();
+    expect(pinned).toMatchObject({ model: 'openai/gpt-5-mini', reasoning_effort: bare.reasoning_effort, max_completion_tokens: 100 });
+    expect(pinned).not.toHaveProperty('temperature');
+    expect(pinned).not.toHaveProperty('max_tokens');
+  });
+
+  it('sends the effort on a streamed openai/gpt-5-mini call too', async () => {
+    const provider = await started();
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        `data: ${JSON.stringify({
+          id: 'chatcmpl-opper',
+          object: 'chat.completion.chunk',
+          created: 1,
+          model: 'openai/gpt-5-mini',
+          choices: [{ index: 0, delta: { role: 'assistant', content: 'hi' }, finish_reason: 'stop' }],
+        })}\n\ndata: [DONE]\n\n`,
+        { status: 200, headers: { 'content-type': 'text/event-stream' } },
+      ),
+    );
+
+    for await (const _chunk of provider.generateCompletionStream('openai/gpt-5-mini', [{ role: 'user', content: 'hello' }], { effort: 'high' })) {
+      // drained
+    }
+
+    expect(sent()[0]?.body).toMatchObject({ model: 'openai/gpt-5-mini', stream: true });
+    expect(sent()[0]?.body?.reasoning_effort).toBeDefined();
+  });
+
+  it("finds a pinned model's catalog entry by its model name and names the pinned id", async () => {
+    const provider = await started();
+
+    const info = await provider.getModelInfo('anthropic/claude-sonnet-4-6');
+
+    expect(info).toMatchObject({ modelId: 'anthropic/claude-sonnet-4-6', providerId: 'opper', contextWindowSize: 1000000 });
+    expect(await provider.getModelInfo('claude-sonnet-4-6')).toMatchObject({ modelId: 'claude-sonnet-4-6', contextWindowSize: 1000000 });
+    expect(await provider.getModelInfo('anthropic/not-a-listed-model')).toBeUndefined();
+  });
+});
+
+describe("OpperProvider carries Gemini's thought signature from a tool call to the request with its result", () => {
+  const tools = [{ type: 'function' as const, function: { name: 'lookup', description: 'Looks a word up.', parameters: { type: 'object', properties: { q: { type: 'string' } } } } }];
+
+  /** The second turn's messages: the question, the assistant's tool call as the first turn returned it, and its result. */
+  function secondTurn(toolCalls: ChatMessage['tool_calls']): ChatMessage[] {
+    return [
+      { role: 'user', content: 'look up x' },
+      { role: 'assistant', content: null, tool_calls: toolCalls },
+      { role: 'tool', tool_call_id: 'call_1', content: '{"found":true}' },
+    ];
+  }
+
+  it.each([
+    { label: 'extra_content.google.thought_signature', call: { extra_content: { google: { thought_signature: 'sig-gemini-1' } } } },
+    { label: 'the older top-level thought_signature', call: { thought_signature: 'sig-gemini-1' } },
+  ])('reads the signature a whole answer carries as $label and sends it back', async ({ call }) => {
+    const provider = await started();
+    fetchMock.mockResolvedValueOnce(
+      json({
+        id: 'chatcmpl-opper',
+        object: 'chat.completion',
+        created: 1,
+        model: 'gemini-3-pro',
+        choices: [
+          {
+            index: 0,
+            message: {
+              role: 'assistant',
+              content: null,
+              tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'lookup', arguments: '{"q":"x"}' }, ...call }],
+            },
+            finish_reason: 'tool_calls',
+          },
+        ],
+        usage: { prompt_tokens: 3, completion_tokens: 1, total_tokens: 4 },
+      }),
+    );
+
+    const first = await provider.generateCompletion('gemini-3-pro', [{ role: 'user', content: 'look up x' }], { tools });
+    const toolCalls = first.choices[0]?.message?.tool_calls;
+    expect(toolCalls?.[0]).toMatchObject({ id: 'call_1', thoughtSignature: 'sig-gemini-1' });
+
+    await provider.generateCompletion('gemini-3-pro', secondTurn(toolCalls), { tools });
+
+    const messages = sent()[1]?.body?.messages as Array<Record<string, unknown>>;
+    expect(messages[1]?.tool_calls).toEqual([
+      {
+        id: 'call_1',
+        type: 'function',
+        function: { name: 'lookup', arguments: '{"q":"x"}' },
+        extra_content: { google: { thought_signature: 'sig-gemini-1' } },
+      },
+    ]);
+    expect(messages[2]).toMatchObject({ role: 'tool', tool_call_id: 'call_1' });
+  });
+
+  it('reads the signature a streamed answer carries and sends it back on the streamed second turn', async () => {
+    const provider = await started();
+    const chunk = (delta: Record<string, unknown>, finishReason: string | null) =>
+      `data: ${JSON.stringify({
+        id: 'chatcmpl-opper',
+        object: 'chat.completion.chunk',
+        created: 1,
+        model: 'gemini-3-pro',
+        choices: [{ index: 0, delta, finish_reason: finishReason }],
+      })}\n\n`;
+    const stream = (parts: string[]) =>
+      new Response([...parts, 'data: [DONE]\n\n'].join(''), { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    fetchMock.mockResolvedValueOnce(
+      stream([
+        chunk(
+          {
+            role: 'assistant',
+            tool_calls: [
+              {
+                index: 0,
+                id: 'call_1',
+                type: 'function',
+                function: { name: 'lookup', arguments: '' },
+                extra_content: { google: { thought_signature: 'sig-gemini-2' } },
+              },
+            ],
+          },
+          null,
+        ),
+        chunk({ tool_calls: [{ index: 0, function: { arguments: '{"q":"x"}' } }] }, null),
+        chunk({}, 'tool_calls'),
+      ]),
+    );
+
+    const chunks: ModelCompletionResponse[] = [];
+    for await (const c of provider.generateCompletionStream('gemini-3-pro', [{ role: 'user', content: 'look up x' }], { tools })) {
+      chunks.push(c);
+    }
+    const final = chunks.find((c) => c.isFinal && c.choices[0]?.message?.tool_calls?.length);
+    const toolCalls = final?.choices[0]?.message?.tool_calls;
+    expect(toolCalls).toEqual([
+      { id: 'call_1', type: 'function', function: { name: 'lookup', arguments: '{"q":"x"}' }, thoughtSignature: 'sig-gemini-2' },
+    ]);
+    expect(chunks.flatMap((c) => c.toolCallsDeltas ?? []).find((d) => d.thoughtSignature)?.thoughtSignature).toBe('sig-gemini-2');
+
+    fetchMock.mockResolvedValueOnce(stream([chunk({ role: 'assistant', content: 'found it' }, 'stop')]));
+    for await (const _c of provider.generateCompletionStream('gemini-3-pro', secondTurn(toolCalls), { tools })) {
+      // drained
+    }
+
+    const messages = sent()[1]?.body?.messages as Array<Record<string, unknown>>;
+    expect(messages[1]?.tool_calls).toEqual([
+      {
+        id: 'call_1',
+        type: 'function',
+        function: { name: 'lookup', arguments: '{"q":"x"}' },
+        extra_content: { google: { thought_signature: 'sig-gemini-2' } },
+      },
+    ]);
+  });
+
+  it("never sends the signature to OpenAI's own API, whose schema has no such field", async () => {
+    const openai = new OpenAIProvider();
+    await openai.initialize({ apiKey: 'openai-test-key' });
+    fetchMock.mockClear();
+
+    await openai.generateCompletion(
+      'gpt-4o',
+      secondTurn([{ id: 'call_1', type: 'function', function: { name: 'lookup', arguments: '{"q":"x"}' }, thoughtSignature: 'sig-gemini-1' }]),
+      { tools },
+    );
+
+    const messages = sent()[0]?.body?.messages as Array<Record<string, unknown>>;
+    expect(messages[1]?.tool_calls).toEqual([{ id: 'call_1', type: 'function', function: { name: 'lookup', arguments: '{"q":"x"}' } }]);
+    await openai.shutdown();
+  });
+});
+
+describe('OpperProvider keeps the cost Opper reported for a Responses result marked failed and sent again', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('adds the failed attempt\'s reported cost to the answer\'s', async () => {
+    const provider = await started();
+    const usage = { input_tokens: 10, output_tokens: 2, total_tokens: 12 };
+    const costed = (body: unknown, cost: string): Response =>
+      new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json', 'X-Opper-Cost': cost } });
+    fetchMock
+      .mockResolvedValueOnce(
+        costed({ id: 'resp_1', object: 'response', model: 'gpt-5.4', status: 'failed', error: { code: 'server_error', message: 'The model failed.' }, output: [], usage }, '0.01'),
+      )
+      .mockResolvedValueOnce(
+        costed(
+          { id: 'resp_2', object: 'response', model: 'gpt-5.4', status: 'completed', output: [{ type: 'message', content: [{ type: 'output_text', text: 'hi' }] }], usage },
+          '0.02',
+        ),
+      );
+    vi.useFakeTimers();
+
+    // A GPT-5 tool call goes to /responses.
+    const call = provider.generateCompletion('gpt-5.4', [{ role: 'user', content: 'hello' }], {
+      tools: [{ type: 'function', function: { name: 'lookup', description: 'Looks a word up.', parameters: { type: 'object', properties: {} } } }],
+      maxAttempts: 2,
+    });
+    await vi.runAllTimersAsync();
+    const result = await call;
+
+    expect(sent().map((request) => request.url)).toEqual([`${BASE}/responses`, `${BASE}/responses`]);
+    expect(result.usage?.costUSD).toBeCloseTo(0.03, 12);
+  });
+});
+
+describe('AIModelProviderManager sends a catalog-listed vendor/model id to the default gateway, as GMI does', () => {
+  it('resolves openai/text-embedding-3-small, which OpenAI\'s catalog lists, to Opper when Opper is the default', async () => {
+    fetchMock.mockImplementation(async (_url: unknown, init?: RequestInit) =>
+      (init?.method ?? 'GET') === 'GET'
+        ? json({ object: 'list', data: [{ id: 'openai/text-embedding-3-small', object: 'model', created: 1, owned_by: 'openai' }] })
+        : json(completion('gpt-4o')),
+    );
+    const managerWith = async (defaultId: 'openai' | 'opper'): Promise<AIModelProviderManager> => {
+      const manager = new AIModelProviderManager();
+      await manager.initialize({
+        providers: [
+          { providerId: 'openai', enabled: true, isDefault: defaultId === 'openai', config: { apiKey: 'openai-test-key' } },
+          { providerId: 'opper', enabled: true, isDefault: defaultId === 'opper', config: { apiKey: KEY } },
+        ],
+      });
+      return manager;
+    };
+
+    const viaOpper = await managerWith('opper');
+    try {
+      expect(await viaOpper.getProvider('openai')?.getModelInfo('openai/text-embedding-3-small')).toBeDefined();
+      expect(viaOpper.getProviderForModel('openai/text-embedding-3-small')?.providerId).toBe('opper');
+    } finally {
+      await viaOpper.shutdown();
+    }
+    const viaOpenAI = await managerWith('openai');
+    try {
+      expect(viaOpenAI.getProviderForModel('openai/text-embedding-3-small')?.providerId).toBe('openai');
+    } finally {
+      await viaOpenAI.shutdown();
     }
   });
 });

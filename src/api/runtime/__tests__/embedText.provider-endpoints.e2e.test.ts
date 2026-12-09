@@ -576,3 +576,81 @@ describe('embedText charges an Opper embedding what Opper reported', () => {
     expect(result.usage.costUSD).toBeUndefined();
   });
 });
+
+describe('embedText prices each Opper batch on its own before adding it', () => {
+  /** Answers the requests in turn: a cost header for the first, none for the second, a 400 for any marked `fail`. */
+  function answersInTurn(plan: Array<'reported' | 'unreported' | 'fail'>): void {
+    let turn = 0;
+    vi.mocked(globalThis.fetch).mockImplementation(async (_url, init) => {
+      const step = plan[turn++];
+      if (step === 'fail') {
+        return new Response(JSON.stringify({ error: { message: 'bad input' } }), { status: 400 });
+      }
+      const answer = embeddingAnswer(init);
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (step === 'reported') headers['X-Opper-Cost'] = '0.1';
+      return new Response(await answer.text(), { status: 200, headers });
+    });
+  }
+
+  it("adds a batch Opper reported to a batch priced at the host's row, never repricing the reported one", async () => {
+    setEnv({ OPPER_API_KEY: 'opper-test-key' });
+    // Each answer counts 1 prompt token; the host prices the model at $1 per MTok, so the unreported batch costs $0.000001.
+    registerModelPricing('opper', (id) => (id === 'text-embedding-3-small' ? { inputPerMTokUSD: 1, outputPerMTokUSD: 0 } : undefined));
+    answersInTurn(['reported', 'unreported']);
+    try {
+      const result = await embedText({ provider: 'opper', model: 'text-embedding-3-small', input: ['a', 'b'], maxInputsPerRequest: 1 });
+      expect(requestsSent()).toHaveLength(2);
+      expect(result.usage.costUSD).toBeCloseTo(0.100001, 12);
+    } finally {
+      registerModelPricing('opper', () => undefined);
+    }
+  });
+
+  it('reports no cost when a batch has neither a reported cost nor a host row', async () => {
+    setEnv({ OPPER_API_KEY: 'opper-test-key' });
+    answersInTurn(['reported', 'unreported']);
+
+    const result = await embedText({ provider: 'opper', model: 'text-embedding-3-small', input: ['a', 'b'], maxInputsPerRequest: 1 });
+
+    expect(requestsSent()).toHaveLength(2);
+    expect(result.usage.costUSD).toBeUndefined();
+  });
+
+  it('charges the budget the sum of the batches billed before a later batch failed', async () => {
+    setEnv({ OPPER_API_KEY: 'opper-test-key' });
+    registerModelPricing('opper', (id) => (id === 'text-embedding-3-small' ? { inputPerMTokUSD: 1, outputPerMTokUSD: 0 } : undefined));
+    answersInTurn(['reported', 'unreported', 'fail']);
+    try {
+      const budget = new SpendBudget({ maxCostUSD: 1 });
+      await expect(
+        embedText({ provider: 'opper', model: 'text-embedding-3-small', input: ['a', 'b', 'c'], maxInputsPerRequest: 1, budget }),
+      ).rejects.toThrow('Embedding request failed (400)');
+      expect(requestsSent()).toHaveLength(3);
+      expect(budget.spentUSD()).toBeCloseTo(0.100001, 12);
+    } finally {
+      registerModelPricing('opper', () => undefined);
+    }
+  });
+});
+
+describe('embedText sends an Opper key only over https, or plain http to this machine', () => {
+  it.each(['http://opper-proxy.example/v3/compat', 'http://localhost.example/v3/compat'])(
+    'refuses OPPER_BASE_URL %s before any request',
+    async (url) => {
+      setEnv({ OPPER_API_KEY: 'opper-test-key', OPPER_BASE_URL: url });
+
+      await expect(embedText({ provider: 'opper', model: 'text-embedding-3-small', input: 'hello' })).rejects.toThrow('must use https');
+
+      expect(fetch).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(['http://localhost:8080/v3/compat', 'http://127.0.0.1:8080/v3/compat'])('posts to OPPER_BASE_URL %s', async (url) => {
+    setEnv({ OPPER_API_KEY: 'opper-test-key', OPPER_BASE_URL: url });
+
+    await embedText({ provider: 'opper', model: 'text-embedding-3-small', input: 'hello' });
+
+    expect(requestsSent()).toEqual([{ url: `${url}/embeddings`, authorization: 'Bearer opper-test-key' }]);
+  });
+});

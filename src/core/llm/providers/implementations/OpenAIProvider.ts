@@ -392,6 +392,37 @@ export interface OpenAITransportIdentity {
    * never used: the provider bills the rate of the route that served the call.
    */
   reportedCostHeader?: string;
+  /**
+   * The provider's API takes a model id as `vendor/model`, a pin to one vendor's route (Opper's does). The transport's
+   * model-family rules (the reasoning parameters, the output-token field, the Responses route, the output clamp) judge
+   * the model name after the `vendor/` prefix, so `openai/gpt-5-mini` is sent as `gpt-5-mini` would be; the request
+   * still names the id whole.
+   */
+  vendorPinnedModelIds?: boolean;
+  /**
+   * The provider's Chat Completions API carries Gemini's thought signature on a tool call in the shape of Google's
+   * OpenAI-compatible API, `extra_content.google.thought_signature` (an older top-level `thought_signature` is read
+   * too). When set, the signature an answer's tool call carries, whole or streamed, becomes the call's
+   * `thoughtSignature`, and an assistant message's tool call that has one sends it back in that shape, so a Gemini
+   * thinking model accepts the conversation's next turn. OpenAI's own API defines no such field and is never sent it.
+   */
+  toolCallSignatures?: boolean;
+}
+
+/**
+ * The Gemini thought signature a Chat Completions tool call (or a streamed piece of one) carries, in the shape of
+ * Google's OpenAI-compatible API (`extra_content.google.thought_signature`), else the older top-level
+ * `thought_signature`.
+ *
+ * @param call A tool call, or a streamed tool-call delta, as the API sent it.
+ * @returns The signature, or undefined when the call carries none.
+ */
+function toolCallThoughtSignature(call: unknown): string | undefined {
+  if (!call || typeof call !== 'object') return undefined;
+  const wire = call as { extra_content?: { google?: { thought_signature?: unknown } }; thought_signature?: unknown };
+  const nested = wire.extra_content?.google?.thought_signature;
+  if (typeof nested === 'string' && nested !== '') return nested;
+  return typeof wire.thought_signature === 'string' && wire.thought_signature !== '' ? wire.thought_signature : undefined;
 }
 
 // Simplified OpenAI API response structures (non-namespaced)
@@ -1493,6 +1524,20 @@ export class OpenAIProvider implements IProvider {
     return reported === undefined ? usage : { ...usage, costUSD: reported };
   }
 
+  /**
+   * The model name the transport's model-family rules judge: `modelId` itself, or, for a transport served as a
+   * provider whose API pins a route with `vendor/model` ({@link OpenAITransportIdentity.vendorPinnedModelIds}), the
+   * name after the `vendor/` prefix. The request body names `modelId` whole either way.
+   *
+   * @param modelId The model id the request names.
+   * @returns The model name to classify.
+   */
+  private modelFamilyId(modelId: string): string {
+    if (!this.servedAs?.vendorPinnedModelIds) return modelId;
+    const slash = modelId.indexOf('/');
+    return slash > 0 && slash < modelId.length - 1 ? modelId.slice(slash + 1) : modelId;
+  }
+
   /** Probes a key the pool took out of rotation, off the request path: the verdict of `probeApiKey()`. */
   private async probeKey(apiKey: string, kind: KeyFailureKind | undefined): Promise<ProbeResult> {
     return (await this.probeApiKey(apiKey, { kind })).verdict;
@@ -1529,7 +1574,7 @@ export class OpenAIProvider implements IProvider {
     // Responses-only models and GPT-5/6 tool calls go to /v1/responses;
     // every other call takes the chat path. generateCompletionStream applies the same rule. On both paths the
     // caller's signal aborts the request in flight and stops its retries.
-    if (shouldRouteToOpenAiResponsesApi(modelId, messages, options)) {
+    if (shouldRouteToOpenAiResponsesApi(this.modelFamilyId(modelId), messages, options)) {
       const responsesBody = this.buildResponsesPayload(modelId, messages, options);
       const responsesApiResponse = await this.makeApiRequest<OpenAIAPITypes.ResponsesResponse>(
         '/responses',
@@ -1593,7 +1638,7 @@ export class OpenAIProvider implements IProvider {
 
     // The routing rule generateCompletion uses, so a streamed call reaches the
     // same endpoint with the same effort as its non-streamed twin.
-    const viaResponses = shouldRouteToOpenAiResponsesApi(modelId, messages, options);
+    const viaResponses = shouldRouteToOpenAiResponsesApi(this.modelFamilyId(modelId), messages, options);
     const endpoint = viaResponses ? '/responses' : '/chat/completions';
     const requestBody = viaResponses
       ? this.buildResponsesPayload(modelId, messages, options, true)
@@ -1680,7 +1725,7 @@ export class OpenAIProvider implements IProvider {
     modelId: string,
     abortSignal: AbortSignal | undefined,
   ): AsyncGenerator<ModelCompletionResponse, void, undefined> {
-    const accumulatedToolCalls: Map<number, { id?: string; type?: 'function'; function?: { name?: string; arguments?: string; } }> = new Map();
+    const accumulatedToolCalls: Map<number, { id?: string; type?: 'function'; function?: { name?: string; arguments?: string; }; thoughtSignature?: string }> = new Map();
     const accumulatedRefusal: ChatStreamRefusal = { text: '', seen: false, answered: false };
     // Whether a chunk reported the answer's finish reason.
     let finished = false;
@@ -2002,7 +2047,10 @@ export class OpenAIProvider implements IProvider {
           const response = event.response;
           noteResponse(response);
           const message = response?.error?.message ?? 'OpenAI /responses reported the response as failed';
-          const usage = response?.usage ? this.mapResponsesUsage(response.usage, response.model ?? modelId) : undefined;
+          // A provider that reports its bill (servedAs.reportedCostHeader) charged the failed result what it reported.
+          const usage = response?.usage
+            ? this.withReportedCost(this.mapResponsesUsage(response.usage, response.model ?? modelId), response)
+            : undefined;
           if (!deliveredOutput()) throw responsesFailedError(response, usage);
           yield chunk({
             choices: [],
@@ -2211,8 +2259,17 @@ export class OpenAIProvider implements IProvider {
           name: m.name,
           // Only the standard tool-call fields go on the wire. A tool call can
           // carry provider-specific extras, such as Gemini's thoughtSignature,
-          // that the Chat Completions schema does not define.
-          tool_calls: m.tool_calls?.map(({ id, type, function: fn }) => ({ id, type, function: fn })),
+          // that the Chat Completions schema does not define. A provider whose
+          // API takes the signature (servedAs.toolCallSignatures) gets it back
+          // in Google's OpenAI-compatible shape.
+          tool_calls: m.tool_calls?.map(({ id, type, function: fn, thoughtSignature }) => ({
+            id,
+            type,
+            function: fn,
+            ...(this.servedAs?.toolCallSignatures && thoughtSignature
+              ? { extra_content: { google: { thought_signature: thoughtSignature } } }
+              : {}),
+          })),
           tool_call_id: m.tool_call_id,
       })),
       stream: stream,
@@ -2228,10 +2285,14 @@ export class OpenAIProvider implements IProvider {
       payload.stream_options = { include_usage: true };
     }
 
+    // The model the family rules below judge: the id itself, or the name after
+    // a gateway's `vendor/` pin (servedAs.vendorPinnedModelIds).
+    const familyId = this.modelFamilyId(modelId);
+
     // Reasoning models (o-series, GPT-5) reject custom sampling params with an
     // HTTP 400 — they run only at their fixed defaults. Omit temperature/top_p
     // for them, mirroring the max_tokens → max_completion_tokens switch below.
-    if (!isOpenAIReasoningModel(modelId)) {
+    if (!isOpenAIReasoningModel(familyId)) {
       if (options.temperature !== undefined) payload.temperature = options.temperature;
       if (options.topP !== undefined) payload.top_p = options.topP;
     } else {
@@ -2246,10 +2307,10 @@ export class OpenAIProvider implements IProvider {
       // one itself gets no effort here. Leaving the effort out does not make
       // OpenAI accept the call (the model applies its default effort); only
       // Responses or an explicit `none` does.
-      const reasoningEffort = mapEffortToOpenAiReasoningEffortForModel(options.effort, modelId);
+      const reasoningEffort = mapEffortToOpenAiReasoningEffortForModel(options.effort, familyId);
       const dropEffortForTools =
         requestHasFunctionTools(options.tools) &&
-        openAiRejectsReasoningEffortWithTools(modelId);
+        openAiRejectsReasoningEffortWithTools(familyId);
       if (reasoningEffort !== undefined && !dropEffortForTools) {
         payload.reasoning_effort = reasoningEffort;
       }
@@ -2259,24 +2320,24 @@ export class OpenAIProvider implements IProvider {
       // a flagship model (e.g. 32000 for Claude Opus) is rejected by gpt-4o
       // (max 16384) when the fallback chain routes here. The clamp is a
       // no-op for models whose ceiling is at or above the request.
-      const effMaxTokens = clampMaxOutputTokens(modelId, options.maxTokens) ?? options.maxTokens;
+      const effMaxTokens = clampMaxOutputTokens(familyId, options.maxTokens) ?? options.maxTokens;
       // OpenAI's reasoning + GPT-5 model families reject `max_tokens`
       // and require `max_completion_tokens` instead. Legacy chat
       // completions (gpt-4o, gpt-4-turbo, gpt-3.5, etc.) keep
       // `max_tokens`. The two fields are otherwise equivalent: same
       // semantic meaning, just renamed in the newer API surface.
-      if (modelRequiresMaxCompletionTokens(modelId)) {
+      if (modelRequiresMaxCompletionTokens(familyId)) {
         payload.max_completion_tokens = effMaxTokens;
       } else {
         payload.max_tokens = effMaxTokens;
       }
     }
-    if (!openAiRejectsPenalties(modelId)) {
+    if (!openAiRejectsPenalties(familyId)) {
       if (options.presencePenalty !== undefined) payload.presence_penalty = options.presencePenalty;
       if (options.frequencyPenalty !== undefined) payload.frequency_penalty = options.frequencyPenalty;
     }
     if (options.stopSequences !== undefined) {
-      if (!openAiRejectsStop(modelId)) {
+      if (!openAiRejectsStop(familyId)) {
         payload.stop = options.stopSequences;
       } else {
         // The GPT-6 family refuses `stop` with HTTP 400; the call is answered in full instead.
@@ -2304,7 +2365,7 @@ export class OpenAIProvider implements IProvider {
     // Typed OpenAI prompt-cache / service-tier policy (spec batch-1 C2).
     // customModelParams (below) keeps last-write precedence — it is the
     // raw escape hatch and intentionally overrides these typed fields.
-    this.applyCacheAndTierParams(payload, modelId, options);
+    this.applyCacheAndTierParams(payload, familyId, options);
 
     {
       // Strip OpenRouter routing controls, Gemini request fields and Anthropic's output_config; see openrouter-only-params.
@@ -2497,7 +2558,8 @@ export class OpenAIProvider implements IProvider {
     // A Responses-only model can be called without tools, and a
     // `reasoning: {}` or `tools: undefined` key has no meaning on the wire.
     if (requestHasFunctionTools(options.tools)) payload.tools = this.toResponsesTools(options.tools);
-    const effort = mapEffortToOpenAiResponsesEffort(modelId, options.effort);
+    const familyId = this.modelFamilyId(modelId);
+    const effort = mapEffortToOpenAiResponsesEffort(familyId, options.effort);
     if (effort !== undefined) payload.reasoning = { effort };
     const textFormat = toOpenAiResponsesTextFormat(options.responseFormat);
     if (textFormat) payload.text = { format: textFormat };
@@ -2508,7 +2570,7 @@ export class OpenAIProvider implements IProvider {
     if (options.maxTokens !== undefined) {
       // Responses refuses a `max_output_tokens` under 16 with HTTP 400 ("Expected a value >= 16"; the reference lists
       // `minimum: 16`), so a smaller cap is sent as 16.
-      const cap = clampMaxOutputTokens(modelId, options.maxTokens) ?? options.maxTokens;
+      const cap = clampMaxOutputTokens(familyId, options.maxTokens) ?? options.maxTokens;
       payload.max_output_tokens = Math.max(cap, OPENAI_RESPONSES_MIN_OUTPUT_TOKENS);
     }
     if (options.userId !== undefined) payload.safety_identifier = options.userId;
@@ -2532,7 +2594,7 @@ export class OpenAIProvider implements IProvider {
 
     // Typed prompt-cache / service-tier policy — same helper as the Chat
     // builder; customModelParams below keeps last-write precedence.
-    this.applyCacheAndTierParams(payload, modelId, options);
+    this.applyCacheAndTierParams(payload, familyId, options);
 
     if (passthrough) {
       Object.assign(payload, passthrough);
@@ -2816,7 +2878,13 @@ export class OpenAIProvider implements IProvider {
           content: c.message.content,
           ...(this.providerId === 'minimax' && c.message.reasoning_content !== undefined
             ? { reasoningText: c.message.reasoning_content } : {}),
-          tool_calls: c.message.tool_calls,
+          tool_calls: this.servedAs?.toolCallSignatures
+            ? c.message.tool_calls?.map((call) => {
+                const { id, type, function: fn } = call;
+                const thoughtSignature = toolCallThoughtSignature(call);
+                return { id, type, function: fn, ...(thoughtSignature ? { thoughtSignature } : {}) };
+              })
+            : c.message.tool_calls,
         },
         // An explicit refusal comes with an ordinary stop and no content; its message, an empty one included, is kept
         // in `refusal`.
@@ -2850,7 +2918,7 @@ export class OpenAIProvider implements IProvider {
      */
     private mapApiToStreamChunkResponse(
         apiChunk: OpenAIAPITypes.ChatCompletionStreamResponse,
-        accumulatedToolCalls: Map<number, { id?: string; type?: 'function'; function?: { name?: string; arguments?: string; } }>,
+        accumulatedToolCalls: Map<number, { id?: string; type?: 'function'; function?: { name?: string; arguments?: string; }; thoughtSignature?: string }>,
         accumulatedRefusal: ChatStreamRefusal = { text: '', seen: false, answered: false },
     ): ModelCompletionResponse {
         const choice = apiChunk.choices?.[0];
@@ -2920,6 +2988,9 @@ export class OpenAIProvider implements IProvider {
                 }
 
                 if (tcDelta.id && !currentToolCall.id) currentToolCall.id = tcDelta.id; // Ensure ID is set if provided in delta
+                // Gemini's thought signature, where the provider's API carries it (servedAs.toolCallSignatures).
+                const deltaSignature = this.servedAs?.toolCallSignatures ? toolCallThoughtSignature(tcDelta) : undefined;
+                if (deltaSignature) currentToolCall.thoughtSignature = deltaSignature;
                 if (tcDelta.function?.name) currentToolCall.function!.name = (currentToolCall.function!.name || '') + tcDelta.function.name;
                 if (tcDelta.function?.arguments) currentToolCall.function!.arguments = (currentToolCall.function!.arguments || '') + tcDelta.function.arguments;
                 
@@ -2933,6 +3004,7 @@ export class OpenAIProvider implements IProvider {
                         name: tcDelta.function.name,
                         arguments_delta: tcDelta.function.arguments
                     } : undefined,
+                    ...(deltaSignature ? { thoughtSignature: deltaSignature } : {}),
                 });
             });
         }
@@ -2959,7 +3031,8 @@ export class OpenAIProvider implements IProvider {
                     function: {
                         name: accTc.function!.name!,
                         arguments: accTc.function!.arguments!
-                    }
+                    },
+                    ...(accTc.thoughtSignature ? { thoughtSignature: accTc.thoughtSignature } : {}),
                 })).filter(tc => tc.id && tc.function.name) : undefined, // Only include if valid
             },
             // The chunk that ends a refused answer holds the whole refusal message beside its finish reason.
@@ -3386,7 +3459,14 @@ export class OpenAIProvider implements IProvider {
         }
         if (failedStatus !== undefined && !last) {
           const failed = answer as OpenAIAPITypes.ResponsesResponse;
-          if (failed.usage) retriedUsage = sumModelUsage(retriedUsage, this.mapResponsesUsage(failed.usage, failed.model ?? requestModel));
+          // Priced as its request, with the cost a provider that reports its bill reported for it, so the sum with the
+          // later answer's reported cost keeps both.
+          if (failed.usage) {
+            retriedUsage = sumModelUsage(
+              retriedUsage,
+              this.withReportedCost(this.mapResponsesUsage(failed.usage, failed.model ?? requestModel), failed),
+            );
+          }
           lastError = responsesFailedError(failed, undefined);
           // The retry of a throttled result goes out with the key the pool draws next: a usable one, or, when every
           // key is resting, the one whose rest ends soonest, the key just rested among them.
