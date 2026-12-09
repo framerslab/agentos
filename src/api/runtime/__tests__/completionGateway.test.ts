@@ -363,6 +363,19 @@ describe('CompletionGateway.resolve: the walk', () => {
     expect(r?.chain.slice(1, 1 + LADDER.length).map((h) => h.model)).toEqual(LADDER);
   });
 
+  it("builds the ladder from the route's content intent, leaving out models that do not permit it", async () => {
+    vi.stubEnv('OPENROUTER_API_KEY', 'or-key');
+    const gateway = createCompletionGateway({ policyTier: 'mature' });
+    const r = await gateway.resolve({
+      providerId: 'openai',
+      modelId: 'gpt-4o',
+      messages: [],
+      routerParams: { contentIntent: 'erotic' },
+    });
+    const ladder = r?.chain.filter((h) => h.entry?.group === 'uncensored').map((h) => h.model);
+    expect(ladder).toEqual(['anthracite-org/magnum-v4-72b', 'nousresearch/hermes-3-llama-3.1-70b']);
+  });
+
   it('onFallback receives the error the previous hop failed with', async () => {
     const seen: Array<[string, string]> = [];
     const gateway = createCompletionGateway({ fallbackProviders: chain(['anthropic', 'claude-x']) });

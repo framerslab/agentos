@@ -160,6 +160,38 @@ describe('fallback walk on generateText', () => {
     expect(sent()).toEqual([LLAMA, MAGNUM]);
   });
 
+  it('routerParams.contentIntent picks the first model and filters the fallback ladder alike', async () => {
+    // The catalog marks llama-3.3-70b as not permitting `erotic`: with that
+    // intent it is neither the first model nor a fallback leg.
+    keys('OPENROUTER_API_KEY');
+    hoisted.generateCompletion.mockRejectedValueOnce(status(503)).mockResolvedValueOnce(ok('from hermes'));
+    const result = await generateText({
+      provider: 'openai',
+      model: 'gpt-5.5',
+      prompt: 'please continue',
+      policyTier: 'mature',
+      routerParams: { contentIntent: 'erotic' },
+      router: new PolicyAwareRouter(createUncensoredModelCatalog()),
+    });
+    expect(result.text).toBe('from hermes');
+    expect(sent()).toEqual([MAGNUM, HERMES]);
+    expect(attempted()).not.toContain(LLAMA);
+  });
+
+  it('routerParams.contentIntent filters the ladder when a fixed first model fails', async () => {
+    keys('OPENAI_API_KEY', 'OPENROUTER_API_KEY');
+    hoisted.generateCompletion.mockRejectedValueOnce(status(429)).mockResolvedValueOnce(ok('from magnum'));
+    const result = await generateText({
+      provider: 'openai',
+      model: 'gpt-5.5',
+      prompt: 'please continue',
+      policyTier: 'mature',
+      routerParams: { contentIntent: 'erotic' },
+    });
+    expect(result.text).toBe('from magnum');
+    expect(sent()).toEqual(['gpt-5.5', MAGNUM]);
+  });
+
   type Tier = NonNullable<GenerateTextOptions['policyTier']>;
   type TierCase = [
     name: string,

@@ -140,6 +140,26 @@ describe('fallback walk on streamText', () => {
     expect(streamed()).toEqual([LLAMA, MAGNUM]);
   });
 
+  it('agent.stream: routerParams.contentIntent picks the first model and filters the fallback ladder alike', async () => {
+    // The catalog marks llama-3.3-70b as not permitting `erotic`: with that
+    // intent it is neither the first model nor a fallback leg.
+    keys('OPENROUTER_API_KEY');
+    hoisted.generateCompletionStream
+      .mockImplementationOnce(failing(status(503)))
+      .mockImplementationOnce(serving('from hermes', HERMES));
+    const a = agent({
+      provider: 'openrouter',
+      model: 'openai/gpt-6.2-sol',
+      memory: false,
+      policyTier: 'mature',
+      routerParams: { contentIntent: 'erotic' },
+      router: new PolicyAwareRouter(createUncensoredModelCatalog()),
+    });
+    expect(await drain(a.stream('please continue').textStream)).toBe('from hermes');
+    expect(streamed()).toEqual([MAGNUM, HERMES]);
+    expect(attempted()).not.toContain(LLAMA);
+  });
+
   it('the refusal record travels into nested walks: the chain Claude leg is passed over', async () => {
     keys('OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'OPENROUTER_API_KEY');
     hoisted.generateCompletionStream
