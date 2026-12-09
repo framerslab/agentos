@@ -13,9 +13,7 @@
  * package.json's version on master is not the released version.
  */
 export default {
-  // The release workflow publishes from `release`, a ref it points at the commit its suite tested
-  // (RELEASE_BRANCH=release); a run anywhere else releases master as before.
-  branches: [process.env.RELEASE_BRANCH || 'master'],
+  branches: ['master'],
   repositoryUrl: 'https://github.com/framerslab/agentos',
   tagFormat: 'v${version}',
   plugins: [

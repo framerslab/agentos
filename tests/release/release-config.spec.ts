@@ -1,52 +1,32 @@
 /**
- * The branch semantic-release publishes from. The Release workflow points the
- * `release` ref at the commit its suite tested and runs semantic-release with
- * RELEASE_BRANCH=release and GITHUB_REF=refs/heads/release; any other run
- * releases master. A mismatch between the two shows on a live run only as a
- * release that publishes nothing, as on 7 and 8 Dec 2026.
+ * The branch semantic-release publishes from. npm trusted publishing verifies
+ * the SLSA v1 provenance predicate's `GITHUB_REF` URI against the workflow's
+ * GitHub OIDC token `ref` claim (`refs/heads/master`). Overriding `GITHUB_REF`
+ * to another branch causes npm to reject the publish with E422 (runs
+ * 48249129211 and 48251360808 on 9 Dec 2026).
  */
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { describe, expect, it } from 'vitest';
+
+import releaseConfig from '../../release.config.js';
 
 const WORKFLOW = readFileSync(
   fileURLToPath(new URL('../../.github/workflows/release.yml', import.meta.url)),
   'utf8',
 );
 
-async function loadConfig(): Promise<{ branches: unknown[] }> {
-  vi.resetModules();
-  return (await import('../../release.config.js')).default as { branches: unknown[] };
-}
-
 describe('release.config.js branches', () => {
-  afterEach(() => {
-    vi.unstubAllEnvs();
-  });
-
-  it('releases master when RELEASE_BRANCH is not set', async () => {
-    vi.stubEnv('RELEASE_BRANCH', '');
-    expect((await loadConfig()).branches).toEqual(['master']);
-  });
-
-  it('releases the branch RELEASE_BRANCH names', async () => {
-    vi.stubEnv('RELEASE_BRANCH', 'release');
-    expect((await loadConfig()).branches).toEqual(['release']);
+  it('releases from master', () => {
+    expect(releaseConfig.branches).toEqual(['master']);
   });
 });
 
 describe('release workflow', () => {
-  it('runs semantic-release on the ref it points at the tested commit', () => {
-    expect(WORKFLOW).toContain('"HEAD:refs/heads/release"');
-    expect(WORKFLOW).toContain('GITHUB_REF=refs/heads/release RELEASE_BRANCH=release pnpm exec semantic-release');
-  });
-
-  it('moves the release ref forward only', () => {
-    const pushes = WORKFLOW.split('\n').filter((line) => line.includes('refs/heads/release"'));
-    expect(pushes.length).toBeGreaterThan(0);
-    for (const line of pushes) {
-      expect(line).not.toMatch(/--force|\s-f\s|\+HEAD:/);
-    }
+  it('runs semantic-release without overriding GITHUB_REF so SLSA provenance matches the OIDC token', () => {
+    expect(WORKFLOW).toContain('if pnpm exec semantic-release 2>&1 | tee "$output"; then');
+    expect(WORKFLOW).not.toContain('GITHUB_REF=refs/heads/release');
+    expect(WORKFLOW).not.toContain('RELEASE_BRANCH=release');
   });
 });
