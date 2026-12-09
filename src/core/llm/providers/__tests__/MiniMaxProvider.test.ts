@@ -86,6 +86,22 @@ describe('MiniMax Chat Completions transport', () => {
     return instance;
   }
 
+  it('rejects inline reasoning for M4 before any HTTP request', async () => {
+    const instance = await provider();
+    await expect(instance.generateCompletion('MiniMax-M4', [], {
+      customModelParams: { reasoning_split: false },
+    })).rejects.toThrow(/reasoning_split/);
+    expect(requests).toHaveLength(0);
+  });
+
+  it('caps an oversized M4 output budget and preserves smaller budgets', async () => {
+    const instance = await provider();
+    for (const [requested, expected] of [[262_145, 262_144], [128, 128]]) {
+      await instance.generateCompletion('MiniMax-M4', [], { maxTokens: requested });
+      expect(requests.at(-1)?.body.max_tokens).toBe(expected);
+    }
+  });
+
   it('defaults to Flash and lists current models without requesting a /models endpoint', async () => {
     const instance = await provider();
     expect(instance.defaultModelId).toBe(FLASH);
