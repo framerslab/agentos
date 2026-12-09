@@ -89,15 +89,24 @@ describe('MiniMax Chat Completions transport', () => {
   it('defaults to Flash and lists current models without requesting a /models endpoint', async () => {
     const instance = await provider();
     expect(instance.defaultModelId).toBe(FLASH);
-    expect((await instance.listAvailableModels()).map(model => model.modelId)).toEqual([FLASH, 'MiniMax-M3']);
-    expect((await instance.listAvailableModels({ capability: 'vision_input' })).length).toBe(2);
+    expect((await instance.listAvailableModels()).map(model => model.modelId)).toEqual([FLASH, 'MiniMax-M4', 'MiniMax-M3']);
+    expect((await instance.listAvailableModels({ capability: 'vision_input' })).length).toBe(3);
     expect(await instance.listAvailableModels({ capability: 'embeddings' })).toEqual([]);
+    expect(await instance.getModelInfo('MiniMax-M4')).toMatchObject({ contextWindowSize: 1_000_000, outputTokenLimit: 262_144, isDefaultModel: false });
     expect(await instance.getModelInfo(FLASH)).toMatchObject({ contextWindowSize: 1_000_000, isDefaultModel: true });
     expect(requests).toEqual([]);
     expect(PROVIDER_DEFAULTS.minimax).toMatchObject({ text: FLASH, cheap: FLASH, image: 'image-01' });
     expect(PROVIDER_DEFAULTS.openai.text).toBe('gpt-4o');
     const assignments = new ProviderAssignmentEngine(['minimax']).assign([{ id: 'work', type: 'agent' } as any], { strategy: 'best' });
     expect(assignments[0]).toMatchObject({ provider: 'minimax', model: FLASH });
+  });
+
+  it.each(['low', 'medium', 'high', 'xhigh', 'max'] as const)('sends M4 effort %s over Chat Completions', async effort => {
+    const instance = await provider();
+    await instance.generateCompletion('MiniMax-M4', [{ role: 'user', content: 'Hello' }], { effort });
+    expect(requests[0].body).toMatchObject({ model: 'MiniMax-M4', reasoning_effort: effort });
+    await expect(instance.generateCompletion('MiniMax-M4', [], { thinking: false })).rejects.toThrow(/requires adaptive thinking/);
+    expect(requests).toHaveLength(1);
   });
 
   it('guards catalog access before initialization', async () => {
