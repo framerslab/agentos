@@ -3345,7 +3345,7 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
                   : {}),
                 // Forward caller toolChoice so orchestrators can force tool_use
                 // (e.g. ai-codegen); models narrate under tool_choice: 'auto'.
-                ...(opts.toolChoice !== undefined ? { toolChoice: opts.toolChoice } : {}),
+                ...(!routeOmitTools && opts.toolChoice !== undefined ? { toolChoice: opts.toolChoice } : {}),
                 // Forward per-call requestTimeout so large-output callers
                 // (e.g. codegen structured output) get a longer abort window
                 // than the provider default; omitted callers keep the default.

@@ -111,12 +111,14 @@ describe('PolicyAwareRouter omitTools provider boundary', () => {
       policyTier: 'private-adult',
       router,
       tools: LOOKUP_TOOLS,
+      toolChoice: 'auto',
     });
 
     expect(hoisted.generateCompletion).toHaveBeenCalledTimes(1);
     const [privateModel, , privateOpts] = hoisted.generateCompletion.mock.calls[0];
     expect(privateModel).toBe(MAGNUM);
     expect(privateOpts?.tools).toBeUndefined();
+    expect(privateOpts?.toolChoice).toBeUndefined();
 
     hoisted.generateCompletion.mockResolvedValueOnce(okResponse(LLAMA));
     await generateText({
