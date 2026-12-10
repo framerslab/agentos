@@ -445,6 +445,8 @@ export interface SystemContentBlock {
   cacheTtl?: '5m' | '1h';
   /** @internal Set by agent() on the hard-limits block it appends, so a schema instruction is sent before it. */
   _hardLimits?: boolean;
+  /** @internal Set by generateObject() on its auto-cached schema block so AnthropicProvider evaluates the per-model prefix floor per leg. */
+  _autoCacheFloor?: boolean;
 }
 
 export interface GenerateTextOptions {
@@ -648,12 +650,15 @@ export interface GenerateTextOptions {
    *   (no moving tail, no request-level marker), and the markers the caller
    *   set ({@link SystemContentBlock.cacheBreakpoint}) go out exactly as set.
    *   With no caller marker anywhere, the end of the first system message is
-   *   marked instead (carrying `ttl` when given). Set this on calls that
-   *   re-send a long stable prefix and never the same tail twice (judges,
-   *   classifiers): the prefix is still read back from the cache, and the
-   *   unique tail is not written at the 1.25x/2x premium. `cache: false`
-   *   would drop the prefix marker as well.
-   * - omitted / `{ ttl: '5m' }` — default 5-minute auto markers.
+   *   marked instead (carrying `ttl` when given) when its prefix clears the
+   *   model's cacheable floor. Direct Anthropic single-turn requests
+   *   (`messages.length <= 1`) default to `tail: false` when `tail` is
+   *   omitted so one-shot calls do not write unique user tails at the
+   *   1.25x/2x premium; pass `{ tail: true }` to opt a single-turn call into
+   *   tail caching. `cache: false` drops the prefix marker as well.
+   * - omitted / `{ ttl: '5m' }` — default 5-minute auto markers (prefixes
+   *   that clear the model's cacheable floor; tail caching on multi-turn
+   *   requests and off by default on single-turn Anthropic requests).
    */
   cache?: { ttl?: '5m' | '1h'; tail?: boolean } | false;
   /**
@@ -2858,6 +2863,7 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
         ? splitHardLimits(opts.system, opts._hardLimitsText)
         : { head: opts.system, limits: undefined };
 
+      const autoCacheFloorSystemBlockIndices: number[] = [];
       if (typeof systemHead === 'string' || !systemHead) {
         // Plain string system prompt (existing behavior)
         if (cotInstruction && hasTools) {
@@ -2880,8 +2886,15 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
         }));
 
         // Prepend CoT instruction as the first non-cached block if needed
+        let partOffset = 0;
         if (cotInstruction && hasTools) {
           parts.unshift({ type: 'text' as const, text: cotInstruction });
+          partOffset = 1;
+        }
+        for (let i = 0; i < blocks.length; i += 1) {
+          if (blocks[i].cacheBreakpoint && blocks[i]._autoCacheFloor) {
+            autoCacheFloorSystemBlockIndices.push(i + partOffset);
+          }
         }
 
         messages.push({ role: 'system', content: parts });
@@ -3108,6 +3121,9 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
               // Forward per-call cache control (opt-out / 1h TTL) so the
               // shim path honors it like the native step loop below.
               ...(opts.cache !== undefined ? { cache: opts.cache } : {}),
+              ...(autoCacheFloorSystemBlockIndices.length > 0
+                ? { autoCacheFloorSystemBlockIndices }
+                : {}),
               // Per-conversation affinity key (OpenRouter session_id sticky
               // routing; other providers ignore it).
               ...(opts.sessionId !== undefined ? { sessionId: opts.sessionId } : {}),
@@ -3330,6 +3346,9 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
                 // on the wire (true one-shots); `{ ttl: '1h' }` = 1h TTL on
                 // the auto markers incl. the moving message-tail (slow loops).
                 ...(opts.cache !== undefined ? { cache: opts.cache } : {}),
+                ...(autoCacheFloorSystemBlockIndices.length > 0
+                  ? { autoCacheFloorSystemBlockIndices }
+                  : {}),
                 // Per-conversation affinity key (OpenRouter session_id sticky
                 // routing; other providers ignore it).
                 ...(opts.sessionId !== undefined ? { sessionId: opts.sessionId } : {}),

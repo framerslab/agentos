@@ -429,9 +429,10 @@ export interface GenerateObjectResult<T> {
  *   returns a single string (legacy behavior).
  * - `SystemContentBlock[]` input: preserves caller blocks and their
  *   `cacheBreakpoint` flags, then appends the schema instructions as a
- *   cached block. Placing `cacheBreakpoint` on the schema block maximizes
- *   the cached prefix length for repeat calls with the same schema, while
- *   the per-call prompt/messages still vary freely.
+ *   cached block. When `schemaCacheTtl` is omitted, the schema block is
+ *   tagged with `_autoCacheFloor: true` so AnthropicProvider evaluates the
+ *   conservative per-model prefix floor per leg (accounting for wire tools
+ *   and fallback models) without stripping the marker prematurely.
  */
 function buildSchemaSystemPrompt(
   userSystem: string | SystemContentBlock[] | undefined,
@@ -448,6 +449,7 @@ function buildSchemaSystemPrompt(
       {
         text: schemaText,
         cacheBreakpoint: true,
+        ...(schemaCacheTtl === undefined ? { _autoCacheFloor: true } : {}),
         // Per-call-site TTL: schema bytes are stable per site, so sites whose
         // calls gap past the 5m default (human-paced pipelines) pass '1h' to
         // keep the entry alive between calls instead of re-writing it.

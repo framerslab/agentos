@@ -31,8 +31,10 @@
  *     may strip on non-retaining models (pure wire savings; cache-neutral
  *     because the server discards them pre-cache either way).
  *
- * The floor's one consumer is the cache-leak detector's `unmarked` threshold
- * (cacheLeakDetector.ts); retention also drives the prior-thinking strip in
+ * The floor drives both the cache-leak detector's `unmarked` threshold
+ * (cacheLeakDetector.ts) and the sub-minimum prefix guard before stamping
+ * auto-placed `cache_control` breakpoints in AnthropicProvider and
+ * generateObject; retention also drives the prior-thinking strip in
  * AnthropicProvider.
  *
  * Kept pure (no provider/SDK imports) like `model-thinking.ts` /

@@ -230,11 +230,14 @@ describe('prompt caching on a fallback hop', () => {
     resetLoggerFactory();
   });
 
+  // Above Claude Sonnet 5.5's 512-token cacheable floor (~2,400 chars / ~600 tokens).
+  const cacheableSystem = `You answer in one short sentence. ${'Follow the house style guide carefully. '.repeat(60)}`;
+
   it('stays on for the Anthropic hop of a call that leaves caching at its default', async () => {
     route();
 
     const result = await generateText({
-      provider: 'openai', model: 'gpt-4.1', system: 'You answer in one short sentence.', prompt: 'Say hello.', maxAttempts: 1,
+      provider: 'openai', model: 'gpt-4.1', system: cacheableSystem, prompt: 'Say hello.', maxAttempts: 1,
     });
 
     expect(result.text).toBe('Rescued by anthropic.');
@@ -248,7 +251,7 @@ describe('prompt caching on a fallback hop', () => {
     route();
 
     await generateText({
-      provider: 'openai', model: 'gpt-4.1', system: 'You answer in one short sentence.', prompt: 'Say hello.', maxAttempts: 1,
+      provider: 'openai', model: 'gpt-4.1', system: cacheableSystem, prompt: 'Say hello.', maxAttempts: 1,
       cache: false,
     });
 

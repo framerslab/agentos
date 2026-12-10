@@ -2398,8 +2398,9 @@ describe('AnthropicProvider', () => {
             },
           },
         } as never;
+        const gradingSystem = `You grade things. ${'Apply the grading rubric consistently across every criterion. '.repeat(40)}`;
         const messages: ChatMessage[] = [
-          { role: 'system', content: 'You grade things.' },
+          { role: 'system', content: gradingSystem },
           { role: 'user', content: 'Grade.' },
         ];
         const reply = () =>
@@ -2412,7 +2413,7 @@ describe('AnthropicProvider', () => {
         for (const call of fetchMock.mock.calls) {
           const body = JSON.parse(call[1].body);
           expect(Array.isArray(body.system)).toBe(true);
-          expect(body.system[0]).toMatchObject({ type: 'text', text: 'You grade things.', cache_control: { type: 'ephemeral' } });
+          expect(body.system[0]).toMatchObject({ type: 'text', text: gradingSystem, cache_control: { type: 'ephemeral' } });
           expect(body.system.at(-1).text.startsWith('Answer with JSON only, matching this schema:')).toBe(true);
           expect(body.system.at(-1).text).toContain('"scores"');
         }

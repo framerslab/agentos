@@ -1234,3 +1234,70 @@ describe('enum casing repair', () => {
     expect(feedback).not.toContain('verdict');
   });
 });
+
+describe('Anthropic schema block per-leg auto floor handoff', () => {
+  const smallSchema = z.object({
+    name: z.string(),
+    age: z.number(),
+  });
+
+  beforeEach(() => {
+    hoisted.generateCompletion.mockReset();
+    hoisted.generateCompletion.mockResolvedValue(mockResponse('{"name": "Ada", "age": 36}'));
+  });
+
+  it('tags the auto-cached schema block index in options so AnthropicProvider evaluates the floor per leg', async () => {
+    const { resolveModelOption } = await import('../../model.js');
+    vi.mocked(resolveModelOption).mockReturnValueOnce({
+      providerId: 'anthropic',
+      modelId: 'claude-sonnet-5-5',
+    });
+
+    await generateObject({
+      provider: 'anthropic',
+      model: 'claude-sonnet-5-5',
+      schema: smallSchema,
+      system: [
+        { text: 'Short caller block.', cacheBreakpoint: true },
+        { text: 'Dynamic note.' },
+      ],
+      prompt: 'Extract Ada.',
+    });
+
+    const messages = hoisted.generateCompletion.mock.calls[0][1] as Array<{ role: string; content: unknown }>;
+    const completionOpts = hoisted.generateCompletion.mock.calls[0][2] as Record<string, unknown>;
+    const systemMsg = messages.find((m) => m.role === 'system');
+    const parts = systemMsg?.content as Array<Record<string, unknown>>;
+    // Explicit caller breakpoint (index 0) is never tagged for auto-floor stripping…
+    expect(parts[0]).toEqual({ type: 'text', text: 'Short caller block.', cache_control: { type: 'ephemeral' } });
+    // …while the auto-appended schema block (index 2) keeps its wire shape clean and is tagged via options.
+    expect(parts[2]).toMatchObject({ type: 'text', cache_control: { type: 'ephemeral' } });
+    expect(parts[2]).not.toHaveProperty('_autoCacheFloor');
+    expect(completionOpts.autoCacheFloorSystemBlockIndices).toEqual([2]);
+  });
+
+  it('does not tag the schema block for auto-floor stripping when schemaCacheTtl is explicitly specified', async () => {
+    const { resolveModelOption } = await import('../../model.js');
+    vi.mocked(resolveModelOption).mockReturnValueOnce({
+      providerId: 'anthropic',
+      modelId: 'claude-sonnet-5-5',
+    });
+
+    await generateObject({
+      provider: 'anthropic',
+      model: 'claude-sonnet-5-5',
+      schema: smallSchema,
+      system: [{ text: 'Short caller block.' }],
+      schemaCacheTtl: '1h',
+      prompt: 'Extract Ada.',
+    });
+
+    const messages = hoisted.generateCompletion.mock.calls[0][1] as Array<{ role: string; content: unknown }>;
+    const completionOpts = hoisted.generateCompletion.mock.calls[0][2] as Record<string, unknown>;
+    const systemMsg = messages.find((m) => m.role === 'system');
+    const parts = systemMsg?.content as Array<Record<string, unknown>>;
+    const schemaPart = parts[parts.length - 1];
+    expect(schemaPart).toMatchObject({ cache_control: { type: 'ephemeral', ttl: '1h' } });
+    expect(completionOpts.autoCacheFloorSystemBlockIndices).toBeUndefined();
+  });
+});

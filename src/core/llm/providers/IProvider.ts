@@ -245,16 +245,27 @@ export interface ModelCompletionOptions {
    *   marker (the API places that one on the last cacheable block): the
    *   markers the caller set go out exactly as set, TTLs included, and with
    *   no caller marker anywhere the end of the first system message is
-   *   marked (carrying `ttl` when given), or the last text block of a
-   *   `customModelParams.system` override (on a copy); with no system
-   *   nothing is. For
-   *   calls that re-send a long stable prefix and never the same tail twice
-   *   (judges, classifiers): the prefix is still read back from the cache,
-   *   while the unique tail is not written at the write premium. Combines
-   *   with `ttl`.
-   * - `{ ttl: '5m' }` or omitted — default behavior (5-minute auto markers).
+   *   marked (carrying `ttl` when given) when its prefix clears the model's
+   *   `minCacheablePrefixTokens`, or the last text block of a
+   *   `customModelParams.system` override (on a copy); with no cacheable
+   *   system nothing is. Single-turn requests (`messages.length <= 1`)
+   *   default to `tail: false` when `tail` is omitted so one-shot user
+   *   prompts do not pay the write premium on a unique tail; pass
+   *   `{ tail: true }` to opt a single-turn request into tail caching.
+   *   Combines with `ttl`.
+   * - `{ ttl: '5m' }` or omitted — default behavior (5-minute auto markers
+   *   on prefixes that clear the model's cacheable floor; tail caching on
+   *   for multi-turn requests and off for single-turn requests).
    */
   cache?: { ttl?: '5m' | '1h'; tail?: boolean } | false;
+  /**
+   * @internal Indices into the first system message's text content blocks whose
+   * `cache_control` breakpoint was auto-placed (for example, by `generateObject`)
+   * and should be evaluated per leg against the target Anthropic model's
+   * `minCacheablePrefixTokens` including wire `tools` + `system`. Other
+   * providers ignore this field.
+   */
+  autoCacheFloorSystemBlockIndices?: number[];
   /**
    * Per-conversation affinity key. OpenRouter forwards it as `session_id`
    * to pin provider sticky routing: upstream prompt caches are host-scoped,
