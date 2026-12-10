@@ -12,19 +12,24 @@
  * The signatures are mechanical, so this detector watches for them per
  * callsite and emits ONE structured warning per bucket:
  *
- *   `zero_read`  — repeated cache WRITES with no reads ever. The prefix
- *                  is being re-written every call (churn ahead of the
- *                  breakpoint), paying the 1.25x write premium for
- *                  nothing back.
- *   `unmarked`   — repeated LARGE uncached prompts with no cache
- *                  activity at all. Breakpoints are missing, dropped in
- *                  conversion, or stood down; the caller re-pays full
- *                  input price on every call. Only fires when the
- *                  average uncached size clears the model's own
- *                  cacheable minimum (512 to 4096 tokens, see
- *                  model-cache-capabilities.ts), so legitimately
- *                  sub-minimum prompts never flag, and never for a
- *                  request that turned caching off (`cacheOptOut`).
+ *   `zero_read`        — repeated cache WRITES with no reads ever. The prefix
+ *                        is being re-written every call (churn ahead of the
+ *                        breakpoint), paying the 1.25x write premium for
+ *                        nothing back.
+ *   `low_amortization` — repeated cache WRITES with tiny read-back (ratio
+ *                        `reads / creates < 0.5` once total writes reach the
+ *                        threshold). A static system prefix gets small reads
+ *                        while a unique tail churns every call, silently
+ *                        burning the write premium without tripping `zero_read`.
+ *   `unmarked`         — repeated LARGE uncached prompts with no cache
+ *                        activity at all. Breakpoints are missing, dropped in
+ *                        conversion, or stood down; the caller re-pays full
+ *                        input price on every call. Only fires when the
+ *                        average uncached size clears the model's own
+ *                        cacheable minimum (512 to 4096 tokens, see
+ *                        model-cache-capabilities.ts), so legitimately
+ *                        sub-minimum prompts never flag, and never for a
+ *                        request that turned caching off (`cacheOptOut`).
  *
  * A callsite is identified as `model | hash(first 256 chars of the
  * system prompt)` — stable across calls from the same prompt-assembly
@@ -66,6 +71,7 @@ interface Bucket {
   reads: number;
   creates: number;
   warnedZeroRead: boolean;
+  warnedLowAmortization: boolean;
   warnedUnmarked: boolean;
 }
 
@@ -75,6 +81,10 @@ export const __cacheLeakThresholds = {
   minCalls: 8,
   /** Total cache-write tokens before zero-read churn is worth a warning. */
   zeroReadCreateFloor: 50_000,
+  /** Total cache-write tokens before low read-to-create amortization is worth a warning. */
+  lowAmortizationCreateFloor: 50_000,
+  /** Minimum healthy `reads / creates` ratio once writes reach `lowAmortizationCreateFloor`. */
+  lowAmortizationRatioFloor: 0.5,
   /**
    * FALLBACK average uncached tokens/call before "nothing cached" is
    * suspicious, used when the model id resolves no capabilities. The live
@@ -125,7 +135,15 @@ export function recordCacheUsage(
     const key = `${sample.model}|${fnv1a(sample.systemPrefix.slice(0, 256))}`;
     let bucket = buckets.get(key);
     if (!bucket) {
-      bucket = { calls: 0, uncached: 0, reads: 0, creates: 0, warnedZeroRead: false, warnedUnmarked: false };
+      bucket = {
+        calls: 0,
+        uncached: 0,
+        reads: 0,
+        creates: 0,
+        warnedZeroRead: false,
+        warnedLowAmortization: false,
+        warnedUnmarked: false,
+      };
       buckets.set(key, bucket);
     }
     bucket.calls += 1;
@@ -148,6 +166,23 @@ export function recordCacheUsage(
         + `cacheCreates=${bucket.creates} cacheReads=0 — the cached prefix is being `
         + `re-written every call (churn ahead of the breakpoint?); paying the write `
         + `premium with nothing read back. model=${sample.model}`,
+      );
+    }
+
+    if (
+      !bucket.warnedLowAmortization
+      && bucket.reads > 0
+      && bucket.creates >= T.lowAmortizationCreateFloor
+      && bucket.reads / bucket.creates < T.lowAmortizationRatioFloor
+    ) {
+      bucket.warnedLowAmortization = true;
+      const ratio = (bucket.reads / bucket.creates).toFixed(2);
+      warn(
+        `[agentos cache-leak] low_amortization: callsite=${key} calls=${bucket.calls} `
+        + `cacheCreates=${bucket.creates} cacheReads=${bucket.reads} ratio=${ratio}x — `
+        + `cache reads are amortizing under ${T.lowAmortizationRatioFloor}x of cache writes `
+        + `(churning tail breakpoint or short-lived prefix?); paying the write premium for `
+        + `little read-back. model=${sample.model}`,
       );
     }
 

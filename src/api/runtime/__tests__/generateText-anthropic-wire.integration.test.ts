@@ -424,7 +424,7 @@ describe('Anthropic catalog and pricing through the public API', () => {
         model: 'anthropic:claude-opus-4-8',
         schema: z.object({ scores: z.record(z.string(), z.number()) }),
         schemaName: 'scores',
-        system: 'You grade things.',
+        system: `You grade things. ${'Apply the grading rubric consistently across every criterion. '.repeat(80)}`,
         prompt: 'Grade a.',
         thinking: { budgetTokens: 1024 },
         fallbackProviders: [],
@@ -525,9 +525,9 @@ describe('Anthropic catalog and pricing through the public API', () => {
 });
 
 describe('the prompt-cache modes on the wire', () => {
-  // A judge's call: a long rubric sent on every call and marked for caching,
-  // and a candidate that is new each time.
-  const rubric = [{ text: 'Grade the candidate against this rubric. '.repeat(40), cacheBreakpoint: true }];
+  // A judge's call: a long rubric (>= 512 tokens on Claude Haiku 5.5) sent on
+  // every call and marked for caching, and a candidate that is new each time.
+  const rubric = [{ text: 'Grade the candidate against this rubric. '.repeat(60), cacheBreakpoint: true }];
 
   /** The cache_control markers a request body carries, by where they sit. */
   function cacheMarkers(body: Json): { request: unknown; system: unknown[]; messages: unknown[][] } {
@@ -540,12 +540,12 @@ describe('the prompt-cache modes on the wire', () => {
     };
   }
 
-  /** One judge call on Claude Haiku 4.5 with `cache`, and the request body it sent. */
+  /** One single-turn judge call on Claude Haiku 5.5 with `cache`, and the request body it sent. */
   async function judge(cache: GenerateTextOptions['cache']): Promise<Json> {
-    route({ 'claude-haiku-4-5-20251001': [textTurn('claude-haiku-4-5-20251001', 'pass')] });
+    route({ 'claude-haiku-5-5': [textTurn('claude-haiku-5-5', 'pass')] });
     const result = await generateText({
       provider: 'anthropic',
-      model: 'claude-haiku-4-5-20251001',
+      model: 'claude-haiku-5-5',
       system: rubric,
       prompt: 'Candidate 41: the answer is 12.',
       ...(cache !== undefined ? { cache } : {}),
@@ -562,12 +562,43 @@ describe('the prompt-cache modes on the wire', () => {
     expect(cacheMarkers(body)).toEqual({ request: undefined, system: [{ type: 'ephemeral' }], messages: [[]] });
   });
 
-  it('the default sends the marker on the caller\'s system prefix and one on the last message', async () => {
+  it('the single-turn default sends the marker on the caller\'s system prefix and skips the tail on the sole user message', async () => {
     const body = await judge(undefined);
     expect(cacheMarkers(body)).toEqual({
       request: undefined,
       system: [{ type: 'ephemeral' }],
+      messages: [[]],
+    });
+  });
+
+  it('cache { tail: true } opts a single-turn call back into pinning the tail marker', async () => {
+    const body = await judge({ tail: true });
+    expect(cacheMarkers(body)).toEqual({
+      request: undefined,
+      system: [{ type: 'ephemeral' }],
       messages: [[{ type: 'ephemeral' }]],
+    });
+  });
+
+  it('a multi-turn call defaults to pinning the tail marker on the final message', async () => {
+    route({ 'claude-haiku-5-5': [textTurn('claude-haiku-5-5', 'pass')] });
+    const result = await generateText({
+      provider: 'anthropic',
+      model: 'claude-haiku-5-5',
+      system: rubric,
+      messages: [
+        { role: 'user', content: 'Candidate 40: the answer is 11.' },
+        { role: 'assistant', content: 'fail' },
+        { role: 'user', content: 'Candidate 41: the answer is 12.' },
+      ],
+      fallbackProviders: [],
+    });
+    expect(result.text).toBe('pass');
+    const [body] = postedBodies();
+    expect(cacheMarkers(body)).toEqual({
+      request: undefined,
+      system: [{ type: 'ephemeral' }],
+      messages: [[], [], [{ type: 'ephemeral' }]],
     });
   });
 

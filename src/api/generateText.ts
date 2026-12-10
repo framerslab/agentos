@@ -648,12 +648,15 @@ export interface GenerateTextOptions {
    *   (no moving tail, no request-level marker), and the markers the caller
    *   set ({@link SystemContentBlock.cacheBreakpoint}) go out exactly as set.
    *   With no caller marker anywhere, the end of the first system message is
-   *   marked instead (carrying `ttl` when given). Set this on calls that
-   *   re-send a long stable prefix and never the same tail twice (judges,
-   *   classifiers): the prefix is still read back from the cache, and the
-   *   unique tail is not written at the 1.25x/2x premium. `cache: false`
-   *   would drop the prefix marker as well.
-   * - omitted / `{ ttl: '5m' }` — default 5-minute auto markers.
+   *   marked instead (carrying `ttl` when given) when its prefix clears the
+   *   model's cacheable floor. Direct Anthropic single-turn requests
+   *   (`messages.length <= 1`) default to `tail: false` when `tail` is
+   *   omitted so one-shot calls do not write unique user tails at the
+   *   1.25x/2x premium; pass `{ tail: true }` to opt a single-turn call into
+   *   tail caching. `cache: false` drops the prefix marker as well.
+   * - omitted / `{ ttl: '5m' }` — default 5-minute auto markers (prefixes
+   *   that clear the model's cacheable floor; tail caching on multi-turn
+   *   requests and off by default on single-turn Anthropic requests).
    */
   cache?: { ttl?: '5m' | '1h'; tail?: boolean } | false;
   /**

@@ -29,9 +29,16 @@ describe('PROVIDER_DEFAULTS', () => {
     // ($1 / $5) cost more than the models that follow them ($2 / $10 and
     // $0.10 / $0.50; platform.claude.com/docs/en/about-claude/pricing, read
     // 2026-11-18).
+    const retired4x = new Set(['claude-sonnet-4-6', 'claude-opus-4-8', 'claude-haiku-4-5-20251001']);
     for (const id of ['anthropic', 'claude-code-cli']) {
       expect(PROVIDER_DEFAULTS[id]).toEqual({ text: 'claude-sonnet-5-5', cheap: 'claude-haiku-5-5' });
+      expect(retired4x.has(PROVIDER_DEFAULTS[id].text ?? '')).toBe(false);
+      expect(retired4x.has(PROVIDER_DEFAULTS[id].cheap ?? '')).toBe(false);
     }
+    expect(resolveModelOption({ provider: 'anthropic' }, 'text')).toEqual({
+      providerId: 'anthropic',
+      modelId: 'claude-sonnet-5-5',
+    });
   });
 
   it('has image model for image providers', () => {

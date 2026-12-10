@@ -49,6 +49,71 @@ describe('cacheLeakDetector', () => {
     const zeroReadWarns = warns.filter((w) => w.includes('zero_read'));
     expect(zeroReadWarns).toHaveLength(1);
     expect(zeroReadWarns[0]).toContain('claude-opus-4-8');
+    // Pure zero-read callsites emit zero_read only, never duplicate low_amortization.
+    expect(warns.filter((w) => w.includes('low_amortization'))).toHaveLength(0);
+  });
+
+  it('warns once on low read-to-create amortization below 0.5x once creates clear threshold', () => {
+    const perCallCreate = 6_400; // 8 calls = 51_200 >= 50_000
+    const perCallRead = 1_600; // 0.25x ratio < 0.5x
+    for (let i = 0; i < T.minCalls + 4; i++) {
+      recordCacheUsage(
+        sample({
+          model: 'claude-sonnet-5-5',
+          systemPrefix: 'Static rubric prefix with churning tail…',
+          cacheCreationTokens: perCallCreate,
+          cacheReadTokens: perCallRead,
+        }),
+        warn,
+      );
+    }
+    const lowAmort = warns.filter((w) => w.includes('low_amortization'));
+    expect(lowAmort).toHaveLength(1);
+    expect(lowAmort[0]).toContain('claude-sonnet-5-5');
+    expect(lowAmort[0]).toContain('ratio=0.25x');
+    expect(warns.filter((w) => w.includes('zero_read'))).toHaveLength(0);
+  });
+
+  it('stays silent when read-to-create amortization is at or above 0.5x', () => {
+    const perCallCreate = 6_400; // 8 calls = 51_200 >= 50_000
+    // Exact 0.50x boundary
+    for (let i = 0; i < T.minCalls + 4; i++) {
+      recordCacheUsage(
+        sample({
+          systemPrefix: 'Boundary amortization prefix',
+          cacheCreationTokens: perCallCreate,
+          cacheReadTokens: 3_200,
+        }),
+        warn,
+      );
+    }
+    // Comfortably above 0.50x
+    for (let i = 0; i < T.minCalls + 4; i++) {
+      recordCacheUsage(
+        sample({
+          systemPrefix: 'Healthy amortization prefix',
+          cacheCreationTokens: perCallCreate,
+          cacheReadTokens: 6_400,
+        }),
+        warn,
+      );
+    }
+    expect(warns).toHaveLength(0);
+  });
+
+  it('stays silent on low amortization while total creates stay below minimum floor', () => {
+    const perCallCreate = Math.floor((T.lowAmortizationCreateFloor - 1) / (T.minCalls + 2));
+    for (let i = 0; i < T.minCalls + 2; i++) {
+      recordCacheUsage(
+        sample({
+          systemPrefix: 'Below create floor prefix',
+          cacheCreationTokens: perCallCreate,
+          cacheReadTokens: Math.max(1, Math.floor(perCallCreate * 0.1)),
+        }),
+        warn,
+      );
+    }
+    expect(warns).toHaveLength(0);
   });
 
   it('warns once on repeated large uncached prompts with no cache activity (unmarked signature)', () => {

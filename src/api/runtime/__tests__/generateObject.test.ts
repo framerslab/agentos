@@ -1234,3 +1234,92 @@ describe('enum casing repair', () => {
     expect(feedback).not.toContain('verdict');
   });
 });
+
+describe('Anthropic schema block sub-minimum prefix guard', () => {
+  const smallSchema = z.object({
+    name: z.string(),
+    age: z.number(),
+  });
+
+  beforeEach(() => {
+    hoisted.generateCompletion.mockReset();
+    hoisted.generateCompletion.mockResolvedValue(mockResponse('{"name": "Ada", "age": 36}'));
+  });
+
+  it('skips auto-stamping cache_control on the appended schema block when system + schema sits below the Claude 5.5 512-token floor', async () => {
+    const { resolveModelOption } = await import('../../model.js');
+    vi.mocked(resolveModelOption).mockReturnValueOnce({
+      providerId: 'anthropic',
+      modelId: 'claude-sonnet-5-5',
+    });
+
+    await generateObject({
+      provider: 'anthropic',
+      model: 'claude-sonnet-5-5',
+      schema: smallSchema,
+      system: [
+        { text: 'Short caller block.', cacheBreakpoint: true },
+        { text: 'Dynamic note.' },
+      ],
+      prompt: 'Extract Ada.',
+    });
+
+    const messages = hoisted.generateCompletion.mock.calls[0][1] as Array<{ role: string; content: unknown }>;
+    const systemMsg = messages.find((m) => m.role === 'system');
+    const parts = systemMsg?.content as Array<Record<string, unknown>>;
+    // Explicit caller breakpoint is never stripped…
+    expect(parts[0]).toMatchObject({ text: 'Short caller block.', cache_control: { type: 'ephemeral' } });
+    // …while the auto-appended schema block skips cache_control below the 512-token floor.
+    const schemaPart = parts[parts.length - 1];
+    expect(schemaPart.text).toContain('JSON Schema');
+    expect(schemaPart).not.toHaveProperty('cache_control');
+  });
+
+  it('stamps cache_control on the appended schema block when system + schema clears the Claude 5.5 512-token floor', async () => {
+    const { resolveModelOption } = await import('../../model.js');
+    vi.mocked(resolveModelOption).mockReturnValueOnce({
+      providerId: 'anthropic',
+      modelId: 'claude-sonnet-5-5',
+    });
+
+    await generateObject({
+      provider: 'anthropic',
+      model: 'claude-sonnet-5-5',
+      schema: smallSchema,
+      system: [
+        { text: 'Detailed extraction guidelines. '.repeat(75), cacheBreakpoint: true },
+      ],
+      prompt: 'Extract Ada.',
+    });
+
+    const messages = hoisted.generateCompletion.mock.calls[0][1] as Array<{ role: string; content: unknown }>;
+    const systemMsg = messages.find((m) => m.role === 'system');
+    const parts = systemMsg?.content as Array<Record<string, unknown>>;
+    const schemaPart = parts[parts.length - 1];
+    expect(schemaPart.text).toContain('JSON Schema');
+    expect(schemaPart).toMatchObject({ cache_control: { type: 'ephemeral' } });
+  });
+
+  it('honors an explicit schemaCacheTtl even when system + schema sits below the floor', async () => {
+    const { resolveModelOption } = await import('../../model.js');
+    vi.mocked(resolveModelOption).mockReturnValueOnce({
+      providerId: 'anthropic',
+      modelId: 'claude-sonnet-5-5',
+    });
+
+    await generateObject({
+      provider: 'anthropic',
+      model: 'claude-sonnet-5-5',
+      schema: smallSchema,
+      system: [{ text: 'Short caller block.' }],
+      schemaCacheTtl: '1h',
+      prompt: 'Extract Ada.',
+    });
+
+    const messages = hoisted.generateCompletion.mock.calls[0][1] as Array<{ role: string; content: unknown }>;
+    const systemMsg = messages.find((m) => m.role === 'system');
+    const parts = systemMsg?.content as Array<Record<string, unknown>>;
+    const schemaPart = parts[parts.length - 1];
+    expect(schemaPart).toMatchObject({ cache_control: { type: 'ephemeral', ttl: '1h' } });
+  });
+});

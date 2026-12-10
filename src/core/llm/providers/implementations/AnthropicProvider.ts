@@ -2680,18 +2680,33 @@ export class AnthropicProvider implements IProvider {
     //    cacheable block, which is the tail). Caller markers pass through
     //    as set, TTLs included: with no tail after them there is no TTL
     //    order to keep. With no caller marker anywhere, the end of the
-    //    first system message is marked (with the call's ttl); with no
-    //    system, nothing is. For calls that re-send a long stable prefix
-    //    and never the same tail twice (judges, classifiers): the tail
-    //    write is the unique suffix at 1.25x/2x, never read back, while
-    //    `cache: false` would also drop the prefix that IS read back.
+    //    first system message is marked (with the call's ttl) when its
+    //    prefix clears the model's cacheable floor; with no cacheable
+    //    system, nothing is. Single-turn requests (`messages.length <= 1`)
+    //    default to `tail: false` when `options.cache?.tail` is omitted so
+    //    one-shot user prompts never pay the 1.25x/2x write premium on a
+    //    unique tail; pass `cache: { tail: true }` to opt a single-turn
+    //    request back into tail caching.
+    //  - Sub-minimum prefix guard — Anthropic silently ignores breakpoints
+    //    whose cumulative prefix (`tools -> system -> messages`) sits below
+    //    the model's `minCacheablePrefixTokens` (512 on Claude 5.5, 1024 on
+    //    Sonnet 4.6 / Opus 4.8, 2048 on Opus 4.7, 4096 on Haiku 4.5 /
+    //    Opus 4.5-4.6). Auto-placed markers are skipped when the estimated
+    //    prefix falls below that floor; explicit caller-supplied markers
+    //    are never stripped.
     //
     // Process-global kill switch (single-shot batch processes):
     // AGENTOS_ANTHROPIC_AUTO_CACHE=0 — disables the auto path only; caller
     // markers still pass through there (use `cache: false` for a per-call
     // hard-off including caller markers).
     const autoCacheEnv = process.env.AGENTOS_ANTHROPIC_AUTO_CACHE;
-    const writeTail = !(options.cache && options.cache.tail === false);
+    const wireMessageCount = Array.isArray(payload.messages)
+      ? payload.messages.length
+      : anthropicMessages.length;
+    const explicitTail =
+      options.cache && typeof options.cache === 'object' ? options.cache.tail : undefined;
+    const writeTail = explicitTail !== undefined ? explicitTail : wireMessageCount > 1;
+    const cacheCaps = resolveCacheCapabilities(capabilityModelId);
     if (options.cache === false) {
       // customModelParams passthrough ran above and may have injected ANY
       // marked region — raw tools, a request-level cache_control, or even a
@@ -2728,8 +2743,13 @@ export class AnthropicProvider implements IProvider {
       // Model-dynamic: stand the AUTO path down for ids without Anthropic
       // prompt caching (a non-claude id routed here by a proxy config).
       // Explicit caller markers above still pass through untouched.
-      && resolveCacheCapabilities(capabilityModelId).supportsPromptCaching
+      && cacheCaps.supportsPromptCaching
     ) {
+      const minCacheableTokens = cacheCaps.minCacheablePrefixTokens;
+      const toolsChars = this.estimateWireToolsChars(payload.tools);
+      const meetsPrefixFloor = (prefixChars: number): boolean =>
+        Math.ceil(prefixChars / ESTIMATED_CHARS_PER_TOKEN) >= minCacheableTokens;
+
       if (customSystemOverride || customMessagesOverride) {
         // customModelParams replaced payload.system/messages wholesale, so
         // the locals below (systemBlocks / anthropicMessages and their
@@ -2752,17 +2772,33 @@ export class AnthropicProvider implements IProvider {
           ) +
           this.countWireBlockMarkers(payload.tools);
         if (overrideMarkers === 0) {
+          const systemPrefixChars = customSystemOverride
+            ? this.estimateWireSystemChars(payload.system)
+            : firstSystemMsgBlockEnd > 0
+              ? this.estimateWireSystemChars(systemBlocks.slice(0, firstSystemMsgBlockEnd))
+              : 0;
+          const allSystemChars = customSystemOverride
+            ? systemPrefixChars
+            : this.estimateWireSystemChars(systemBlocks);
+          const messagesChars = this.estimateWireMessagesChars(payload.messages);
           if (writeTail) {
-            payload.cache_control = { type: 'ephemeral' };
+            if (meetsPrefixFloor(toolsChars + allSystemChars + messagesChars)) {
+              payload.cache_control = { type: 'ephemeral' };
+            }
           } else {
             const prefixMarker: { type: 'ephemeral'; ttl?: '1h' } = {
               type: 'ephemeral',
               ...(options.cache && options.cache.ttl === '1h' ? { ttl: '1h' as const } : {}),
             };
             if (customSystemOverride) {
-              const marked = this.markWireSystemEnd(payload.system, prefixMarker);
-              if (marked !== undefined) payload.system = marked;
-            } else if (firstSystemMsgBlockEnd > 0) {
+              if (meetsPrefixFloor(toolsChars + systemPrefixChars)) {
+                const marked = this.markWireSystemEnd(payload.system, prefixMarker);
+                if (marked !== undefined) payload.system = marked;
+              }
+            } else if (
+              firstSystemMsgBlockEnd > 0 &&
+              meetsPrefixFloor(toolsChars + systemPrefixChars)
+            ) {
               systemBlocks[firstSystemMsgBlockEnd - 1].cache_control = prefixMarker;
               payload.system = systemBlocks;
             }
@@ -2787,6 +2823,15 @@ export class AnthropicProvider implements IProvider {
             (t) => t && typeof t === 'object' && (t as { cache_control?: unknown }).cache_control,
           ).length
         : 0;
+      const primarySystemChars =
+        firstSystemMsgBlockEnd > 0
+          ? this.estimateWireSystemChars(systemBlocks.slice(0, firstSystemMsgBlockEnd))
+          : 0;
+      const allSystemChars = this.estimateWireSystemChars(systemBlocks);
+      const messagesChars = this.estimateWireMessagesChars(anthropicMessages);
+      const canCachePrimarySystem =
+        firstSystemMsgBlockEnd > 0 && meetsPrefixFloor(toolsChars + primarySystemChars);
+      const canCacheFullRequest = meetsPrefixFloor(toolsChars + allSystemChars + messagesChars);
       // Per-call TTL for the AUTO-placed markers only (caller markers keep
       // their own TTLs). '1h' writes at 2x instead of 1.25x, so it is opt-in
       // per call site — worth it exactly when step gaps exceed the 5m TTL.
@@ -2805,30 +2850,34 @@ export class AnthropicProvider implements IProvider {
           //    block-level attribute, so honoring it requires explicit
           //    placement. Opt-in only — callers without a TTL keep the
           //    request-level marker exactly as before.
-          //  - `cache: { tail: false }`: the request-level marker lands on
-          //    the last cacheable block, the tail this mode leaves out, so
-          //    only the system-end breakpoint (1. below) is placed.
+          //  - `tail: false` (explicit or single-turn default): the
+          //    request-level marker lands on the last cacheable block, the
+          //    tail this mode leaves out, so only the system-end breakpoint
+          //    (1. below) is placed.
           //
           // Placement:
           //
-          //  1. On the last block of the FIRST system message — the
-          //     primary system prompt precedes the thinking-bearing
+          //  1. On the last block of the FIRST system message (when
+          //     tools + primary system clears the model's cacheable floor)
+          //     — the primary system prompt precedes the thinking-bearing
           //     messages so it caches normally, and hook-appended
           //     per-turn system context (memory recall) stays outside
           //     the cached prefix. System is re-emitted as a block
           //     array so the marker reaches the wire.
-          //  2. On the last cacheable block of the FINAL message — the
-          //     moving multi-turn breakpoint. Agent loops re-send the
-          //     whole growing history every step; without this each
-          //     step re-pays it at full input price. Prior-turn thinking
-          //     blocks are passed back verbatim (see the preservation
-          //     note above the message conversion), so older history is
-          //     byte-stable between calls and each step reads the prefix
-          //     cached by the previous one, writing only the fresh tail.
+          //  2. On the last cacheable block of the FINAL message (when
+          //     `writeTail` is on and the full prefix clears the model's
+          //     cacheable floor) — the moving multi-turn breakpoint. Agent
+          //     loops re-send the whole growing history every step; without
+          //     this each step re-pays it at full input price. Prior-turn
+          //     thinking blocks are passed back verbatim (see the
+          //     preservation note above the message conversion), so older
+          //     history is byte-stable between calls and each step reads
+          //     the prefix cached by the previous one, writing only the
+          //     fresh tail.
           //
           // Two breakpoints total, under the API cap of 4.
           let placed = false;
-          if (firstSystemMsgBlockEnd > 0) {
+          if (canCachePrimarySystem) {
             systemBlocks[firstSystemMsgBlockEnd - 1].cache_control = {
               type: 'ephemeral',
               ...(autoTtl ? { ttl: autoTtl } : {}),
@@ -2836,21 +2885,27 @@ export class AnthropicProvider implements IProvider {
             payload.system = systemBlocks;
             placed = true;
           }
-          if (writeTail && this.markLastCacheableMessageBlock(anthropicMessages, autoTtl)) {
+          if (
+            writeTail &&
+            canCacheFullRequest &&
+            this.markLastCacheableMessageBlock(anthropicMessages, autoTtl)
+          ) {
             placed = true;
           }
-          if (!placed && writeTail) {
-            // Degenerate request (no system, no markable message block):
-            // fall back to the top-level marker rather than sending
-            // nothing at all. Under `tail: false` that marker would be the
-            // tail, so such a request goes out unmarked.
+          if (!placed && writeTail && canCacheFullRequest) {
+            // Degenerate request (no system, no markable message block, but
+            // cumulative prefix still clears the model's floor): fall back
+            // to the top-level marker rather than sending nothing at all.
+            // Under `tail: false` that marker would be the tail, so such a
+            // request goes out unmarked.
             payload.cache_control = { type: 'ephemeral' };
           }
-        } else {
+        } else if (canCacheFullRequest) {
           payload.cache_control = { type: 'ephemeral' };
         }
       } else if (
         writeTail &&
+        canCacheFullRequest &&
         messageBreakpoints === 0 &&
         explicitBreakpoints > 0 &&
         explicitBreakpoints + toolBreakpoints < 4
@@ -2858,11 +2913,13 @@ export class AnthropicProvider implements IProvider {
         // Caller marked the system prefix only: keep their placement
         // verbatim and pin just the moving message tail (the API cap is 4
         // breakpoints per request — the tail adds one, so require headroom
-        // across ALL wire markers, tools included). Under `tail: false` the
-        // caller's markers go out exactly as set and nothing is added.
-        // Applies on thinking AND non-thinking requests alike — the streamed
-        // conversation surfaces (caller-marked system, no thinking) were the
-        // last shape whose per-turn history went permanently uncached.
+        // across ALL wire markers, tools included). Under `tail: false`
+        // (explicit or single-turn default) or below the model's cacheable
+        // floor, the caller's markers go out exactly as set and nothing is
+        // added. Applies on thinking AND non-thinking requests alike — the
+        // streamed conversation surfaces (caller-marked system, no thinking)
+        // were the last shape whose per-turn history went permanently
+        // uncached.
         //
         // TTL ordering (Anthropic hard rule): every 1h marker must precede
         // every 5m marker in cache order (tools → system → messages), or
@@ -2890,6 +2947,81 @@ export class AnthropicProvider implements IProvider {
     }
 
     return payload;
+  }
+
+  /**
+   * Estimate the character footprint of wire-shaped tool definitions for the
+   * prompt-cache minimum prefix check (tools precede system and messages in
+   * Anthropic's cache order).
+   *
+   * @param tools - The `tools` region as it will hit the wire.
+   * @returns Estimated character count.
+   * @private
+   */
+  private estimateWireToolsChars(tools: unknown): number {
+    if (!Array.isArray(tools) || tools.length === 0) return 0;
+    return JSON.stringify(tools).length;
+  }
+
+  /**
+   * Estimate the character footprint of wire-shaped system content for the
+   * prompt-cache minimum prefix check.
+   *
+   * @param system - A system string or block array.
+   * @returns Estimated character count.
+   * @private
+   */
+  private estimateWireSystemChars(system: unknown): number {
+    if (typeof system === 'string') return system.length;
+    if (!Array.isArray(system)) return 0;
+    let chars = 0;
+    for (const block of system) {
+      if (!block || typeof block !== 'object') continue;
+      const text = (block as { text?: unknown }).text;
+      chars += typeof text === 'string' ? text.length : JSON.stringify(block).length;
+    }
+    return chars;
+  }
+
+  /**
+   * Estimate the character footprint of wire-shaped conversation messages for
+   * the prompt-cache minimum prefix check. Image and document blocks count as
+   * a conservative ~1,600-token equivalent so media-bearing prompts with short
+   * URLs are not mistaken for tiny prompts.
+   *
+   * @param messages - The `messages` region as it will hit the wire.
+   * @returns Estimated character count.
+   * @private
+   */
+  private estimateWireMessagesChars(messages: unknown): number {
+    if (!Array.isArray(messages)) return 0;
+    const MEDIA_BLOCK_CHARS = 1600 * ESTIMATED_CHARS_PER_TOKEN;
+    let chars = 0;
+    for (const msg of messages) {
+      if (!msg || typeof msg !== 'object') continue;
+      const content = (msg as { content?: unknown }).content;
+      if (typeof content === 'string') {
+        chars += content.length;
+        continue;
+      }
+      if (!Array.isArray(content)) continue;
+      for (const block of content) {
+        if (!block || typeof block !== 'object') continue;
+        const b = block as Record<string, unknown>;
+        if (b.type === 'image' || b.type === 'document') {
+          chars += MEDIA_BLOCK_CHARS;
+        } else if (b.type === 'text' && typeof b.text === 'string') {
+          chars += b.text.length;
+        } else if (b.type === 'thinking' && typeof b.thinking === 'string') {
+          chars += b.thinking.length;
+        } else if (b.type === 'tool_result' && typeof b.content === 'string') {
+          chars += b.content.length;
+        } else {
+          chars += JSON.stringify(b).length;
+        }
+      }
+    }
+    return chars;
   }
 
   /**

@@ -283,6 +283,20 @@ describe('AnthropicProvider automatic prompt caching', () => {
     else process.env[ENV_KEY] = savedEnv;
   });
 
+  /** Deterministic text whose estimated token count (`ceil(chars / 4)`) meets `tokens`. */
+  function paddingText(tokens: number, label = 'Stable prompt content.'): string {
+    const unit = `${label} `;
+    const neededChars = tokens * 4;
+    return unit.repeat(Math.ceil(neededChars / unit.length));
+  }
+
+  /** Multi-turn conversation (`messages.length > 1`) where moving-tail caching applies by default. */
+  const MULTI_TURN = [
+    { role: 'user', content: 'first turn' },
+    { role: 'assistant', content: 'first reply' },
+    { role: 'user', content: 'follow-up' },
+  ];
+
   async function buildPayload(
     messages: Array<Record<string, unknown>>,
     options: Record<string, unknown> = {},
@@ -300,26 +314,210 @@ describe('AnthropicProvider automatic prompt caching', () => {
     }).buildRequestPayload(modelId, messages, options, false);
   }
 
-  it('sets a top-level cache_control by default and leaves system untouched', async () => {
+  it('sets a top-level cache_control by default on multi-turn requests and leaves system untouched', async () => {
     const payload = await buildPayload([
-      { role: 'system', content: 'You are a stable, reusable system prompt.' },
-      { role: 'user', content: 'hi' },
+      { role: 'system', content: paddingText(1100, 'You are a stable, reusable system prompt.') },
+      ...MULTI_TURN,
     ]);
     expect(payload.cache_control).toEqual({ type: 'ephemeral' });
     // Auto-cache does NOT restructure the system — it stays the joined string.
     expect(typeof payload.system).toBe('string');
   });
 
-  it('sets a top-level cache_control even with no system block', async () => {
-    const payload = await buildPayload([{ role: 'user', content: 'hi' }]);
+  it('sets a top-level cache_control on multi-turn requests even with no system block when history clears the floor', async () => {
+    const payload = await buildPayload([
+      { role: 'user', content: paddingText(1100, 'Long conversation opening.') },
+      { role: 'assistant', content: 'Understood.' },
+      { role: 'user', content: 'follow-up' },
+    ]);
     expect(payload.cache_control).toEqual({ type: 'ephemeral' });
+  });
+
+  it('defaults writeTail to false on single-turn requests: marks cacheable system prefix only, never the sole user message', async () => {
+    const systemText = paddingText(600, 'Reusable judge rubric.');
+    const payload = await buildPayload(
+      [
+        { role: 'system', content: systemText },
+        { role: 'user', content: 'unique one-shot input' },
+      ],
+      {},
+      'claude-sonnet-5-5',
+    );
+    expect(payload.cache_control).toBeUndefined();
+    expect(payload.system).toEqual([
+      { type: 'text', text: systemText, cache_control: { type: 'ephemeral' } },
+    ]);
+    const messages = payload.messages as Array<{ content: unknown }>;
+    expect(messages[0].content).toBe('unique one-shot input');
+  });
+
+  it('defaults writeTail to false on single-turn requests with no system block (no marker even above the token floor)', async () => {
+    const payload = await buildPayload(
+      [{ role: 'user', content: paddingText(600, 'Unique one-shot user prompt.') }],
+      {},
+      'claude-sonnet-5-5',
+    );
+    expect(payload.cache_control).toBeUndefined();
+    const messages = payload.messages as Array<{ content: unknown }>;
+    expect(typeof messages[0].content).toBe('string');
+  });
+
+  it('honors explicit cache: { tail: true } on single-turn requests when prefix clears the floor', async () => {
+    const systemText = paddingText(600, 'Reusable system prompt.');
+    const nonThinking = await buildPayload(
+      [
+        { role: 'system', content: systemText },
+        { role: 'user', content: 'single turn opted into tail caching' },
+      ],
+      { cache: { tail: true } },
+      'claude-sonnet-5-5',
+    );
+    expect(nonThinking.cache_control).toEqual({ type: 'ephemeral' });
+    expect(typeof nonThinking.system).toBe('string');
+
+    const withThinking = await buildPayload(
+      [
+        { role: 'system', content: systemText },
+        { role: 'user', content: 'single turn opted into tail caching' },
+      ],
+      { thinking: { budgetTokens: 1 }, cache: { tail: true } },
+      'claude-opus-5-5',
+    );
+    expect(withThinking.cache_control).toBeUndefined();
+    const messages = withThinking.messages as Array<{ content: Array<{ cache_control?: unknown }> }>;
+    expect(messages[0].content[0].cache_control).toEqual({ type: 'ephemeral' });
+  });
+
+  it('skips auto-stamping cache_control when prefix sits below the model minCacheablePrefixTokens floor', async () => {
+    const mediumSystem = paddingText(700, 'Medium reusable system prompt.');
+    const smallSystem = paddingText(300, 'Short utility prompt.');
+
+    // Claude Sonnet 5.5 has a 512-token floor: 300 tokens skipped, 700 tokens marked.
+    const sonnet55Small = await buildPayload(
+      [{ role: 'system', content: smallSystem }, { role: 'user', content: 'hi' }],
+      {},
+      'claude-sonnet-5-5',
+    );
+    expect(sonnet55Small.cache_control).toBeUndefined();
+    expect(typeof sonnet55Small.system).toBe('string');
+
+    const sonnet55Medium = await buildPayload(
+      [{ role: 'system', content: mediumSystem }, { role: 'user', content: 'hi' }],
+      {},
+      'claude-sonnet-5-5',
+    );
+    expect(Array.isArray(sonnet55Medium.system)).toBe(true);
+    expect((sonnet55Medium.system as Array<{ cache_control?: unknown }>)[0].cache_control).toEqual({
+      type: 'ephemeral',
+    });
+
+    // Claude Sonnet 4.6 has a 1024-token floor: 700 tokens skipped, 1100 tokens marked.
+    const sonnet46Medium = await buildPayload(
+      [{ role: 'system', content: mediumSystem }, { role: 'user', content: 'hi' }],
+      {},
+      'claude-sonnet-4-6',
+    );
+    expect(sonnet46Medium.cache_control).toBeUndefined();
+    expect(typeof sonnet46Medium.system).toBe('string');
+
+    // Claude Haiku 4.5 has a 4096-token floor: 1100 tokens skipped, 4200 tokens marked.
+    const haiku45Below = await buildPayload(
+      [{ role: 'system', content: paddingText(1100, 'System prompt.') }, { role: 'user', content: 'hi' }],
+      {},
+      'claude-haiku-4-5-20251001',
+    );
+    expect(haiku45Below.cache_control).toBeUndefined();
+    expect(typeof haiku45Below.system).toBe('string');
+
+    const haiku45Above = await buildPayload(
+      [{ role: 'system', content: paddingText(4200, 'Large Haiku 4.5 system prompt.') }, { role: 'user', content: 'hi' }],
+      {},
+      'claude-haiku-4-5-20251001',
+    );
+    expect(Array.isArray(haiku45Above.system)).toBe(true);
+    expect((haiku45Above.system as Array<{ cache_control?: unknown }>)[0].cache_control).toEqual({
+      type: 'ephemeral',
+    });
+  });
+
+  it('skips auto-stamping top-level cache_control on tiny multi-turn utility prompts below the model floor', async () => {
+    const payload = await buildPayload(
+      [{ role: 'system', content: 'Be brief.' }, ...MULTI_TURN],
+      {},
+      'claude-sonnet-5-5',
+    );
+    expect(payload.cache_control).toBeUndefined();
+    expect(typeof payload.system).toBe('string');
+  });
+
+  it('under thinking on multi-turn with short system and long history, skips the sub-minimum system marker and still pins the tail', async () => {
+    const payload = await buildPayload(
+      [
+        { role: 'system', content: 'Short system.' },
+        { role: 'user', content: paddingText(600, 'Detailed multi-turn task context.') },
+        { role: 'assistant', content: 'Working on it.' },
+        { role: 'user', content: 'continue' },
+      ],
+      { thinking: { budgetTokens: 1 } },
+      'claude-opus-5-5',
+    );
+    expect(payload.cache_control).toBeUndefined();
+    // Primary system alone is below 512 tokens, so it stays a plain string.
+    expect(typeof payload.system).toBe('string');
+    // Full prefix (system + messages) clears 512 tokens, so the moving tail lands.
+    const messages = payload.messages as Array<{ content: unknown }>;
+    const lastContent = messages[messages.length - 1].content as Array<{ cache_control?: unknown }>;
+    expect(Array.isArray(lastContent)).toBe(true);
+    expect(lastContent[lastContent.length - 1].cache_control).toEqual({ type: 'ephemeral' });
+  });
+
+  it('counts wire tools toward the system prefix floor when deciding whether to auto-mark the system block', async () => {
+    const payload = await buildPayload(
+      [
+        { role: 'system', content: 'Use the available tools.' },
+        { role: 'user', content: 'run' },
+      ],
+      {
+        tools: [
+          {
+            name: 'analyze_bundle',
+            description: paddingText(600, 'Detailed tool specification and usage notes.'),
+            inputSchema: { type: 'object', properties: { target: { type: 'string' } } },
+          },
+        ],
+      },
+      'claude-sonnet-5-5',
+    );
+    expect(Array.isArray(payload.system)).toBe(true);
+    expect((payload.system as Array<{ cache_control?: unknown }>)[0].cache_control).toEqual({
+      type: 'ephemeral',
+    });
+  });
+
+  it('never strips explicit caller-supplied cache_control on a sub-minimum system block', async () => {
+    const payload = await buildPayload(
+      [
+        {
+          role: 'system',
+          content: [{ type: 'text', text: 'Tiny explicit prefix', cache_control: { type: 'ephemeral' } }],
+        },
+        { role: 'user', content: 'hi' },
+      ],
+      {},
+      'claude-sonnet-5-5',
+    );
+    expect(payload.system).toEqual([
+      { type: 'text', text: 'Tiny explicit prefix', cache_control: { type: 'ephemeral' } },
+    ]);
+    const messages = payload.messages as Array<{ content: unknown }>;
+    expect(messages[0].content).toBe('hi');
   });
 
   it('honors the kill-switch env', async () => {
     process.env[ENV_KEY] = '0';
     const payload = await buildPayload([
-      { role: 'system', content: 'A system prompt.' },
-      { role: 'user', content: 'hi' },
+      { role: 'system', content: paddingText(1100, 'A system prompt.') },
+      ...MULTI_TURN,
     ]);
     expect(payload.cache_control).toBeUndefined();
   });
@@ -340,8 +538,8 @@ describe('AnthropicProvider automatic prompt caching', () => {
         {
           role: 'system',
           content: [
-            { type: 'text', text: 'Primary system part A' },
-            { type: 'text', text: 'Primary system part B' },
+            { type: 'text', text: paddingText(600, 'Primary system part A') },
+            { type: 'text', text: paddingText(600, 'Primary system part B') },
           ],
         },
         { role: 'system', content: 'Per-turn recall appended by memory hooks' },
@@ -366,7 +564,7 @@ describe('AnthropicProvider automatic prompt caching', () => {
   it('under thinking with a string system, marks its single block', async () => {
     const payload = await buildPayload(
       [
-        { role: 'system', content: 'A stable string system prompt.' },
+        { role: 'system', content: paddingText(1100, 'A stable string system prompt.') },
         { role: 'user', content: 'hi' },
       ],
       { thinking: { budgetTokens: 1 } },
@@ -386,7 +584,7 @@ describe('AnthropicProvider automatic prompt caching', () => {
     // the older history stays byte-stable between calls).
     const payload = await buildPayload(
       [
-        { role: 'system', content: 'Loop system prompt.' },
+        { role: 'system', content: paddingText(1100, 'Loop system prompt.') },
         { role: 'user', content: 'build the bundle' },
         {
           role: 'assistant',
@@ -418,9 +616,13 @@ describe('AnthropicProvider automatic prompt caching', () => {
     expect(system.filter((b) => b.cache_control).length).toBe(1);
   });
 
-  it('under thinking with no system at all, pins the breakpoint on the last message block instead', async () => {
+  it('under thinking with no system at all on multi-turn, pins the breakpoint on the last message block instead', async () => {
     const payload = await buildPayload(
-      [{ role: 'user', content: 'hi' }],
+      [
+        { role: 'user', content: paddingText(1100, 'Opening multi-turn prompt.') },
+        { role: 'assistant', content: 'Understood.' },
+        { role: 'user', content: 'hi' },
+      ],
       { thinking: { budgetTokens: 1 } },
       'claude-opus-4-8',
     );
@@ -429,34 +631,42 @@ describe('AnthropicProvider automatic prompt caching', () => {
     expect(payload.cache_control).toBeUndefined();
     expect(payload.system).toBeUndefined();
     const messages = payload.messages as Array<{ role: string; content: unknown }>;
-    const blocks = messages[0].content as Array<{ type: string; text: string; cache_control?: unknown }>;
+    const blocks = messages[messages.length - 1].content as Array<{
+      type: string;
+      text: string;
+      cache_control?: unknown;
+    }>;
     expect(Array.isArray(blocks)).toBe(true);
     expect(blocks[blocks.length - 1].cache_control).toEqual({ type: 'ephemeral' });
     expect(blocks[blocks.length - 1].text).toBe('hi');
   });
 
   /**
-   * Caller system breakpoints must NOT cancel the moving message tail. In
-   * agent loops the growing history lives in the provider-facing message
-   * array the caller never sees, so the provider is the only layer that can
-   * pin the tail. Full stand-down on a caller SYSTEM marker left that
-   * history permanently uncached — measured 2026-07-05 at 15M+ full-price
-   * prompt tokens/day (avg 16-19K uncached tokens/step) while marker-free
-   * calls on the same image collapsed to ~2 uncached tokens/step. A caller
-   * 1h system TTL composed with a 5-min moving tail is valid API usage
-   * (stable prefix long TTL, moving tail short TTL).
+   * Caller system breakpoints must NOT cancel the moving message tail on
+   * multi-turn requests. In agent loops the growing history lives in the
+   * provider-facing message array the caller never sees, so the provider is
+   * the only layer that can pin the tail. Full stand-down on a caller SYSTEM
+   * marker left that history permanently uncached — measured 2026-07-05 at
+   * 15M+ full-price prompt tokens/day (avg 16-19K uncached tokens/step) while
+   * marker-free calls on the same image collapsed to ~2 uncached tokens/step.
+   * A caller 1h system TTL composed with a 5-min moving tail is valid API
+   * usage (stable prefix long TTL, moving tail short TTL).
    */
-  it('under thinking, composes: caller system breakpoint preserved AND auto message-tail pinned', async () => {
+  it('under thinking on multi-turn, composes: caller system breakpoint preserved AND auto message-tail pinned', async () => {
     const payload = await buildPayload(
       [
         {
           role: 'system',
           content: [
-            { type: 'text', text: 'Stable prefix', cache_control: { type: 'ephemeral', ttl: '1h' } },
+            {
+              type: 'text',
+              text: paddingText(1100, 'Stable prefix'),
+              cache_control: { type: 'ephemeral', ttl: '1h' },
+            },
             { type: 'text', text: 'Volatile tail' },
           ],
         },
-        { role: 'user', content: 'hi' },
+        ...MULTI_TURN,
       ],
       { thinking: { budgetTokens: 1 } },
       'claude-opus-4-8',
@@ -477,13 +687,43 @@ describe('AnthropicProvider automatic prompt caching', () => {
     expect(lastContent[lastContent.length - 1].cache_control).toEqual({ type: 'ephemeral' });
   });
 
+  it('under thinking on single-turn, preserves caller system breakpoint and skips the moving tail by default', async () => {
+    const payload = await buildPayload(
+      [
+        {
+          role: 'system',
+          content: [
+            {
+              type: 'text',
+              text: paddingText(1100, 'Stable prefix'),
+              cache_control: { type: 'ephemeral', ttl: '1h' },
+            },
+            { type: 'text', text: 'Volatile tail' },
+          ],
+        },
+        { role: 'user', content: 'one-shot query' },
+      ],
+      { thinking: { budgetTokens: 1 } },
+      'claude-opus-4-8',
+    );
+    expect(payload.cache_control).toBeUndefined();
+    const system = payload.system as Array<{ cache_control?: unknown }>;
+    expect(system[0].cache_control).toEqual({ type: 'ephemeral', ttl: '1h' });
+    const messages = payload.messages as Array<{ content: unknown }>;
+    expect(messages[0].content).toBe('one-shot query');
+  });
+
   it('under thinking, stands down entirely when the caller marked a MESSAGE block', async () => {
     const payload = await buildPayload(
       [
         {
           role: 'system',
           content: [
-            { type: 'text', text: 'Stable prefix', cache_control: { type: 'ephemeral', ttl: '1h' } },
+            {
+              type: 'text',
+              text: paddingText(1100, 'Stable prefix'),
+              cache_control: { type: 'ephemeral', ttl: '1h' },
+            },
           ],
         },
         {
@@ -655,13 +895,13 @@ describe('AnthropicProvider automatic prompt caching', () => {
         {
           role: 'system',
           content: [
-            { type: 'text', text: 'p1', cache_control: { type: 'ephemeral' } },
+            { type: 'text', text: paddingText(1100, 'p1'), cache_control: { type: 'ephemeral' } },
             { type: 'text', text: 'p2', cache_control: { type: 'ephemeral' } },
             { type: 'text', text: 'p3', cache_control: { type: 'ephemeral' } },
             { type: 'text', text: 'p4', cache_control: { type: 'ephemeral' } },
           ],
         },
-        { role: 'user', content: 'hi' },
+        ...MULTI_TURN,
       ],
       { thinking: { budgetTokens: 1 } },
       'claude-opus-4-8',
@@ -682,18 +922,23 @@ describe('AnthropicProvider automatic prompt caching', () => {
    * surfaces (a caller-marked 1h system prefix, no thinking) used to hit a
    * full stand-down here: the system prefix cached while every turn's
    * growing history was re-billed at full input price — the same shape the
-   * 2026-07-05 thinking-path fix closed. The tail must land without thinking.
+   * 2026-07-05 thinking-path fix closed. On multi-turn conversations, the
+   * tail lands without thinking.
    */
-  it('without thinking, composes: caller system breakpoint preserved AND auto message-tail pinned', async () => {
+  it('without thinking on multi-turn, composes: caller system breakpoint preserved AND auto message-tail pinned', async () => {
     const payload = await buildPayload([
       {
         role: 'system',
         content: [
-          { type: 'text', text: 'Stable persona prefix', cache_control: { type: 'ephemeral', ttl: '1h' } },
+          {
+            type: 'text',
+            text: paddingText(1100, 'Stable persona prefix'),
+            cache_control: { type: 'ephemeral', ttl: '1h' },
+          },
           { type: 'text', text: 'Dynamic per-turn state' },
         ],
       },
-      { role: 'user', content: 'hi' },
+      ...MULTI_TURN,
     ]);
     // No top-level breakpoint added alongside the caller's explicit one (would
     // mix a 5-min auto TTL with the caller's 1h TTL in one request).
@@ -718,7 +963,11 @@ describe('AnthropicProvider automatic prompt caching', () => {
       {
         role: 'system',
         content: [
-          { type: 'text', text: 'Stable prefix', cache_control: { type: 'ephemeral', ttl: '1h' } },
+          {
+            type: 'text',
+            text: paddingText(1100, 'Stable prefix'),
+            cache_control: { type: 'ephemeral', ttl: '1h' },
+          },
         ],
       },
       {
@@ -748,13 +997,13 @@ describe('AnthropicProvider automatic prompt caching', () => {
       {
         role: 'system',
         content: [
-          { type: 'text', text: 'p1', cache_control: { type: 'ephemeral' } },
+          { type: 'text', text: paddingText(1100, 'p1'), cache_control: { type: 'ephemeral' } },
           { type: 'text', text: 'p2', cache_control: { type: 'ephemeral' } },
           { type: 'text', text: 'p3', cache_control: { type: 'ephemeral' } },
           { type: 'text', text: 'p4', cache_control: { type: 'ephemeral' } },
         ],
       },
-      { role: 'user', content: 'hi' },
+      ...MULTI_TURN,
     ]);
     const messages = payload.messages as Array<{ content: unknown }>;
     const lastContent = messages[messages.length - 1].content;
@@ -780,12 +1029,12 @@ describe('AnthropicProvider automatic prompt caching', () => {
         {
           role: 'system',
           content: [
-            { type: 'text', text: 'p1', cache_control: { type: 'ephemeral' } },
+            { type: 'text', text: paddingText(1100, 'p1'), cache_control: { type: 'ephemeral' } },
             { type: 'text', text: 'p2', cache_control: { type: 'ephemeral' } },
             { type: 'text', text: 'p3', cache_control: { type: 'ephemeral' } },
           ],
         },
-        { role: 'user', content: 'hi' },
+        ...MULTI_TURN,
       ],
       {
         customModelParams: {
@@ -811,17 +1060,17 @@ describe('AnthropicProvider automatic prompt caching', () => {
     }
   });
 
-  it('still pins the tail with tool markers present when there is headroom (< 4)', async () => {
+  it('still pins the tail on multi-turn with tool markers present when there is headroom (< 4)', async () => {
     const payload = await buildPayload(
       [
         {
           role: 'system',
           content: [
-            { type: 'text', text: 'p1', cache_control: { type: 'ephemeral' } },
+            { type: 'text', text: paddingText(1100, 'p1'), cache_control: { type: 'ephemeral' } },
             { type: 'text', text: 'p2', cache_control: { type: 'ephemeral' } },
           ],
         },
-        { role: 'user', content: 'hi' },
+        ...MULTI_TURN,
       ],
       {
         customModelParams: {
@@ -877,6 +1126,19 @@ describe('AnthropicProvider per-call cache option (options.cache)', () => {
     if (savedEnv === undefined) delete process.env[ENV_KEY];
     else process.env[ENV_KEY] = savedEnv;
   });
+
+  /** Deterministic text whose estimated token count (`ceil(chars / 4)`) meets `tokens`. */
+  function paddingText(tokens: number, label = 'Stable prompt content.'): string {
+    const unit = `${label} `;
+    const neededChars = tokens * 4;
+    return unit.repeat(Math.ceil(neededChars / unit.length));
+  }
+
+  const MULTI_TURN = [
+    { role: 'user', content: 'first turn' },
+    { role: 'assistant', content: 'first reply' },
+    { role: 'user', content: 'follow-up' },
+  ];
 
   async function buildPayload(
     messages: Array<Record<string, unknown>>,
@@ -969,8 +1231,11 @@ describe('AnthropicProvider per-call cache option (options.cache)', () => {
     expect(collectMarkers(payload)).toEqual([]);
   });
 
-  it('cache:false beats the default auto marker on a bare request', async () => {
-    const payload = await buildPayload([{ role: 'user', content: 'hi' }], { cache: false });
+  it('cache:false beats the default auto marker on a bare multi-turn request', async () => {
+    const payload = await buildPayload(
+      [{ role: 'system', content: paddingText(1100, 'System prompt.') }, ...MULTI_TURN],
+      { cache: false },
+    );
     expect(payload.cache_control).toBeUndefined();
     expect(collectMarkers(payload)).toEqual([]);
   });
@@ -979,14 +1244,18 @@ describe('AnthropicProvider per-call cache option (options.cache)', () => {
    * `cache: { ttl: '1h' }` on a marker-free non-thinking request: the TTL is
    * a block-level attribute, so the auto path switches from the request-level
    * marker to explicit placement — system-end breakpoint + moving message
-   * tail — both carrying the 1h TTL. Slow loops (codegen tool calls gap
-   * 2-14 min; human turns routinely exceed 5m) stop expiring between steps.
+   * tail (on multi-turn) — carrying the 1h TTL. Slow loops (codegen tool
+   * calls gap 2-14 min; human turns routinely exceed 5m) stop expiring
+   * between steps.
    */
-  it('cache ttl 1h without thinking places block-level markers carrying the TTL', async () => {
-    const payload = await buildPayload([
-      { role: 'system', content: 'You are a stable, reusable system prompt.' },
-      { role: 'user', content: 'hi' },
-    ], { cache: { ttl: '1h' } });
+  it('cache ttl 1h without thinking places block-level markers carrying the TTL on multi-turn requests', async () => {
+    const payload = await buildPayload(
+      [
+        { role: 'system', content: paddingText(1100, 'You are a stable, reusable system prompt.') },
+        ...MULTI_TURN,
+      ],
+      { cache: { ttl: '1h' } },
+    );
     expect(payload.cache_control).toBeUndefined();
     const system = payload.system as Array<{ cache_control?: unknown }>;
     expect(Array.isArray(system)).toBe(true);
@@ -997,11 +1266,27 @@ describe('AnthropicProvider per-call cache option (options.cache)', () => {
     expect(lastContent[lastContent.length - 1].cache_control).toEqual({ type: 'ephemeral', ttl: '1h' });
   });
 
-  it('cache ttl 1h under thinking carries the TTL on both auto breakpoints', async () => {
+  it('cache ttl 1h on single-turn marks the cacheable system block with 1h and skips the sole user tail', async () => {
     const payload = await buildPayload(
       [
-        { role: 'system', content: 'Primary system prompt.' },
+        { role: 'system', content: paddingText(1100, 'You are a stable, reusable system prompt.') },
         { role: 'user', content: 'hi' },
+      ],
+      { cache: { ttl: '1h' } },
+    );
+    expect(payload.cache_control).toBeUndefined();
+    const system = payload.system as Array<{ cache_control?: unknown }>;
+    expect(system[system.length - 1].cache_control).toEqual({ type: 'ephemeral', ttl: '1h' });
+    const messages = payload.messages as Array<{ content: unknown }>;
+    expect(messages[0].content).toBe('hi');
+    expect(collectMarkers(payload)).toEqual([{ type: 'ephemeral', ttl: '1h' }]);
+  });
+
+  it('cache ttl 1h under thinking carries the TTL on both auto breakpoints on multi-turn requests', async () => {
+    const payload = await buildPayload(
+      [
+        { role: 'system', content: paddingText(1100, 'Primary system prompt.') },
+        ...MULTI_TURN,
       ],
       { thinking: { budgetTokens: 1 }, cache: { ttl: '1h' } },
       'claude-opus-4-8',
@@ -1014,17 +1299,24 @@ describe('AnthropicProvider per-call cache option (options.cache)', () => {
     expect(lastContent[lastContent.length - 1].cache_control).toEqual({ type: 'ephemeral', ttl: '1h' });
   });
 
-  it('cache ttl 1h composes with a caller-marked system: caller marker raised to 1h, tail gets 1h', async () => {
-    const payload = await buildPayload([
-      {
-        role: 'system',
-        content: [
-          { type: 'text', text: 'Stable persona prefix', cache_control: { type: 'ephemeral' } },
-          { type: 'text', text: 'Dynamic per-turn state' },
-        ],
-      },
-      { role: 'user', content: 'hi' },
-    ], { cache: { ttl: '1h' } });
+  it('cache ttl 1h composes with a caller-marked system on multi-turn: caller marker raised to 1h, tail gets 1h', async () => {
+    const payload = await buildPayload(
+      [
+        {
+          role: 'system',
+          content: [
+            {
+              type: 'text',
+              text: paddingText(1100, 'Stable persona prefix'),
+              cache_control: { type: 'ephemeral' },
+            },
+            { type: 'text', text: 'Dynamic per-turn state' },
+          ],
+        },
+        ...MULTI_TURN,
+      ],
+      { cache: { ttl: '1h' } },
+    );
     const system = payload.system as Array<{ cache_control?: unknown }>;
     // Anthropic requires every 1h marker to PRECEDE every 5m marker in cache
     // order — a 5m system marker ahead of the 1h tail 400s the request. The
@@ -1037,30 +1329,41 @@ describe('AnthropicProvider per-call cache option (options.cache)', () => {
     expect(lastContent[lastContent.length - 1].cache_control).toEqual({ type: 'ephemeral', ttl: '1h' });
   });
 
-  it('cache ttl 1h raises an explicit 5m caller system marker too (mixed order would 400)', async () => {
-    const payload = await buildPayload([
-      {
-        role: 'system',
-        content: [
-          { type: 'text', text: 'Prefix', cache_control: { type: 'ephemeral', ttl: '5m' } },
-        ],
-      },
-      { role: 'user', content: 'hi' },
-    ], { cache: { ttl: '1h' } });
-    const system = payload.system as Array<{ cache_control?: unknown }>;
-    expect(system[0].cache_control).toEqual({ type: 'ephemeral', ttl: '1h' });
-  });
-
-  it('cache ttl 1h with a marked tool present: tail falls back to the default TTL (order stays valid)', async () => {
+  it('cache ttl 1h raises an explicit 5m caller system marker too on multi-turn (mixed order would 400)', async () => {
     const payload = await buildPayload(
       [
         {
           role: 'system',
           content: [
-            { type: 'text', text: 'Prefix', cache_control: { type: 'ephemeral' } },
+            {
+              type: 'text',
+              text: paddingText(1100, 'Prefix'),
+              cache_control: { type: 'ephemeral', ttl: '5m' },
+            },
           ],
         },
-        { role: 'user', content: 'hi' },
+        ...MULTI_TURN,
+      ],
+      { cache: { ttl: '1h' } },
+    );
+    const system = payload.system as Array<{ cache_control?: unknown }>;
+    expect(system[0].cache_control).toEqual({ type: 'ephemeral', ttl: '1h' });
+  });
+
+  it('cache ttl 1h with a marked tool present on multi-turn: tail falls back to the default TTL (order stays valid)', async () => {
+    const payload = await buildPayload(
+      [
+        {
+          role: 'system',
+          content: [
+            {
+              type: 'text',
+              text: paddingText(1100, 'Prefix'),
+              cache_control: { type: 'ephemeral' },
+            },
+          ],
+        },
+        ...MULTI_TURN,
       ],
       {
         cache: { ttl: '1h' },
@@ -1086,20 +1389,21 @@ describe('AnthropicProvider per-call cache option (options.cache)', () => {
     expect(lastContent[lastContent.length - 1].cache_control).toEqual({ type: 'ephemeral' });
   });
 
-  it('customModelParams system override + cache 1h: override preserved verbatim, request-level marker only', async () => {
+  it('customModelParams system override + cache 1h on multi-turn: override preserved verbatim, request-level marker only', async () => {
+    const customOverride = paddingText(1100, 'CUSTOM OVERRIDE SYSTEM');
     const payload = await buildPayload(
       [
         { role: 'system', content: 'Original system that the override replaces.' },
-        { role: 'user', content: 'hi' },
+        ...MULTI_TURN,
       ],
       {
         cache: { ttl: '1h' },
-        customModelParams: { system: 'CUSTOM OVERRIDE SYSTEM' },
+        customModelParams: { system: customOverride },
       },
     );
     // The explicit-placement path must not restructure regions it no longer
     // owns: the pre-override locals would clobber the custom system.
-    expect(payload.system).toBe('CUSTOM OVERRIDE SYSTEM');
+    expect(payload.system).toBe(customOverride);
     expect(payload.cache_control).toEqual({ type: 'ephemeral' });
     const messages = payload.messages as Array<{ content: unknown }>;
     for (const m of messages) {
@@ -1137,7 +1441,11 @@ describe('AnthropicProvider per-call cache option (options.cache)', () => {
       {
         role: 'user',
         content: [
-          { type: 'text', text: 'shared context', cache_control: { type: 'ephemeral' } },
+          {
+            type: 'text',
+            text: paddingText(1100, 'shared context'),
+            cache_control: { type: 'ephemeral' },
+          },
           { type: 'text', text: 'varying question' },
         ],
       },
@@ -1149,11 +1457,14 @@ describe('AnthropicProvider per-call cache option (options.cache)', () => {
     expect(typeof lastContent).toBe('string');
   });
 
-  it('cache ttl 5m keeps the default request-level marker (no behavior change)', async () => {
-    const payload = await buildPayload([
-      { role: 'system', content: 'A system prompt.' },
-      { role: 'user', content: 'hi' },
-    ], { cache: { ttl: '5m' } });
+  it('cache ttl 5m keeps the default request-level marker on multi-turn requests (no behavior change)', async () => {
+    const payload = await buildPayload(
+      [
+        { role: 'system', content: paddingText(1100, 'A system prompt.') },
+        ...MULTI_TURN,
+      ],
+      { cache: { ttl: '5m' } },
+    );
     expect(payload.cache_control).toEqual({ type: 'ephemeral' });
     expect(typeof payload.system).toBe('string');
   });
@@ -1207,15 +1518,16 @@ describe('AnthropicProvider per-call cache option (options.cache)', () => {
   });
 
   it('cache tail:false with no caller markers marks the end of the first system message only, with the call TTL', async () => {
+    const stableSystem = paddingText(1100, 'Stable system prompt.');
     const messages = [
-      { role: 'system', content: 'Stable system prompt.' },
+      { role: 'system', content: stableSystem },
       { role: 'system', content: 'Per-turn recall appended by a memory hook' },
-      { role: 'user', content: 'hi' },
+      ...MULTI_TURN,
     ];
     const payload = await buildPayload(messages, { cache: { tail: false } });
     expect(payload.cache_control).toBeUndefined();
     expect(payload.system).toEqual([
-      { type: 'text', text: 'Stable system prompt.', cache_control: { type: 'ephemeral' } },
+      { type: 'text', text: stableSystem, cache_control: { type: 'ephemeral' } },
       { type: 'text', text: 'Per-turn recall appended by a memory hook' },
     ]);
     expect(collectMarkers(payload)).toEqual([{ type: 'ephemeral' }]);
@@ -1231,22 +1543,24 @@ describe('AnthropicProvider per-call cache option (options.cache)', () => {
   });
 
   it('cache tail:false with an unmarked customModelParams system override marks the end of the override, not the tail', async () => {
+    const overrideText = paddingText(1100, 'CUSTOM OVERRIDE SYSTEM');
     const messages = [
       { role: 'system', content: 'Original system that the override replaces.' },
-      { role: 'user', content: 'hi' },
+      ...MULTI_TURN,
     ];
     const payload = await buildPayload(
       messages,
-      { cache: { tail: false }, customModelParams: { system: 'CUSTOM OVERRIDE SYSTEM' } },
+      { cache: { tail: false }, customModelParams: { system: overrideText } },
     );
     expect(payload.cache_control).toBeUndefined();
     expect(payload.system).toEqual([
-      { type: 'text', text: 'CUSTOM OVERRIDE SYSTEM', cache_control: { type: 'ephemeral' } },
+      { type: 'text', text: overrideText, cache_control: { type: 'ephemeral' } },
     ]);
     expect(collectMarkers(payload)).toEqual([{ type: 'ephemeral' }]);
 
+    const overrideRubric = paddingText(1100, 'Stable override rubric');
     const overrideBlocks = [
-      { type: 'text', text: 'Stable override rubric' },
+      { type: 'text', text: overrideRubric },
       { type: 'text', text: 'Override tail block' },
     ];
     const hour = await buildPayload(
@@ -1255,7 +1569,7 @@ describe('AnthropicProvider per-call cache option (options.cache)', () => {
     );
     expect(hour.cache_control).toBeUndefined();
     expect(hour.system).toEqual([
-      { type: 'text', text: 'Stable override rubric' },
+      { type: 'text', text: overrideRubric },
       { type: 'text', text: 'Override tail block', cache_control: { type: 'ephemeral', ttl: '1h' } },
     ]);
     expect(collectMarkers(hour)).toEqual([{ type: 'ephemeral', ttl: '1h' }]);
@@ -1264,9 +1578,10 @@ describe('AnthropicProvider per-call cache option (options.cache)', () => {
   });
 
   it('cache tail:false with an unmarked customModelParams messages override marks the end of the first system message only', async () => {
+    const stableSystem = paddingText(1100, 'Stable system prompt.');
     const payload = await buildPayload(
       [
-        { role: 'system', content: 'Stable system prompt.' },
+        { role: 'system', content: stableSystem },
         { role: 'system', content: 'Per-turn recall appended by a memory hook' },
         { role: 'user', content: 'replaced' },
       ],
@@ -1277,7 +1592,7 @@ describe('AnthropicProvider per-call cache option (options.cache)', () => {
     );
     expect(payload.cache_control).toBeUndefined();
     expect(payload.system).toEqual([
-      { type: 'text', text: 'Stable system prompt.', cache_control: { type: 'ephemeral' } },
+      { type: 'text', text: stableSystem, cache_control: { type: 'ephemeral' } },
       { type: 'text', text: 'Per-turn recall appended by a memory hook' },
     ]);
     expect(collectMarkers(payload)).toEqual([{ type: 'ephemeral' }]);
