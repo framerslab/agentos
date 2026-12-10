@@ -63,11 +63,22 @@ export interface CacheUsageSample {
    * input is deliberate, so the sample is not recorded.
    */
   cacheOptOut?: boolean;
+  /**
+   * True when the provider intentionally emitted zero `cache_control` markers
+   * on this request (for example, a single-turn request under the default
+   * `writeTail = false` with no qualifying `tools + system` prefix, or a
+   * sub-minimum prefix skip). Excluded from the `unmarked` missing-breakpoint
+   * alert while still counting any unexpected cache writes toward
+   * `zero_read` / `low_amortization`.
+   */
+  intentionallyUnmarked?: boolean;
 }
 
 interface Bucket {
   calls: number;
   uncached: number;
+  markedCalls: number;
+  markedUncached: number;
   reads: number;
   creates: number;
   warnedZeroRead: boolean;
@@ -138,6 +149,8 @@ export function recordCacheUsage(
       bucket = {
         calls: 0,
         uncached: 0,
+        markedCalls: 0,
+        markedUncached: 0,
         reads: 0,
         creates: 0,
         warnedZeroRead: false,
@@ -148,6 +161,10 @@ export function recordCacheUsage(
     }
     bucket.calls += 1;
     bucket.uncached += sample.uncachedInputTokens || 0;
+    if (!sample.intentionallyUnmarked) {
+      bucket.markedCalls += 1;
+      bucket.markedUncached += sample.uncachedInputTokens || 0;
+    }
     bucket.reads += sample.cacheReadTokens || 0;
     bucket.creates += sample.cacheCreationTokens || 0;
 
@@ -170,7 +187,8 @@ export function recordCacheUsage(
     }
 
     if (
-      !bucket.warnedLowAmortization
+      !bucket.warnedZeroRead
+      && !bucket.warnedLowAmortization
       && bucket.reads > 0
       && bucket.creates >= T.lowAmortizationCreateFloor
       && bucket.reads / bucket.creates < T.lowAmortizationRatioFloor
@@ -190,12 +208,13 @@ export function recordCacheUsage(
       !bucket.warnedUnmarked
       && bucket.creates === 0
       && bucket.reads === 0
-      && bucket.uncached / bucket.calls >= unmarkedFloor
+      && bucket.markedCalls >= T.minCalls
+      && bucket.markedUncached / bucket.markedCalls >= unmarkedFloor
     ) {
       bucket.warnedUnmarked = true;
       warn(
-        `[agentos cache-leak] unmarked: callsite=${key} calls=${bucket.calls} `
-        + `avgUncachedTokens=${Math.round(bucket.uncached / bucket.calls)} with zero cache `
+        `[agentos cache-leak] unmarked: callsite=${key} calls=${bucket.markedCalls} `
+        + `avgUncachedTokens=${Math.round(bucket.markedUncached / bucket.markedCalls)} with zero cache `
         + `activity — breakpoints missing/dropped/stood-down; full input price every call. `
         + `model=${sample.model}`,
       );

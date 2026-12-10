@@ -791,6 +791,7 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
 
       const cotInstruction = resolveChainOfThought(opts.chainOfThought);
       const hasTools = tools.length > 0;
+      const autoCacheFloorSystemBlockIndices: number[] = [];
       if (typeof opts.system === 'string' || !opts.system) {
         // Plain string system prompt (existing behavior)
         if (cotInstruction && hasTools) {
@@ -812,8 +813,15 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
             : {}),
         }));
 
+        let partOffset = 0;
         if (cotInstruction && hasTools) {
           parts.unshift({ type: 'text' as const, text: cotInstruction });
+          partOffset = 1;
+        }
+        for (let i = 0; i < blocks.length; i += 1) {
+          if (blocks[i].cacheBreakpoint && blocks[i]._autoCacheFloor) {
+            autoCacheFloorSystemBlockIndices.push(i + partOffset);
+          }
         }
 
         messages.push({ role: 'system', content: parts });
@@ -1015,6 +1023,9 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
               // Per-call cache control rides the shim path too (opt-out /
               // 1h TTL on the auto markers), matching the native stream path.
               ...(opts.cache !== undefined ? { cache: opts.cache } : {}),
+              ...(autoCacheFloorSystemBlockIndices.length > 0
+                ? { autoCacheFloorSystemBlockIndices }
+                : {}),
               // Per-conversation affinity key (OpenRouter session_id sticky
               // routing; other providers ignore it).
               ...(opts.sessionId !== undefined ? { sessionId: opts.sessionId } : {}),
@@ -1214,6 +1225,9 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
             // moving message-tail (human-paced streamed turns routinely gap
             // past the 5m default TTL).
             ...(opts.cache !== undefined ? { cache: opts.cache } : {}),
+            ...(autoCacheFloorSystemBlockIndices.length > 0
+              ? { autoCacheFloorSystemBlockIndices }
+              : {}),
             // Per-conversation affinity key (OpenRouter session_id sticky
             // routing; other providers ignore it).
             ...(opts.sessionId !== undefined ? { sessionId: opts.sessionId } : {}),

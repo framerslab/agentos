@@ -21,7 +21,6 @@ import { lowerZodToJsonSchema } from '../orchestration/compiler/SchemaLowering.j
 import { estimateMaxTokensForZodSchema } from './runtime/schemaTokenEstimate.js';
 import { buildResponseFormatForProvider } from './runtime/responseFormatForProvider.js';
 import { buildResponseFormat } from '../core/llm/providers/structuredOutputFormat.js';
-import { resolveCacheCapabilities } from '../core/llm/providers/model-cache-capabilities.js';
 import {
   buildSchemaInstructionText,
   dropNullsForOptionalFields,
@@ -31,7 +30,7 @@ import {
   summarizeBadResponse,
   summarizeZodErrors,
 } from './runtime/structuredReply.js';
-import { asSpendBudget, tokensOfChars, type SpendBudget, type SpendBudgetOptions } from './runtime/spendBudget.js';
+import { asSpendBudget, type SpendBudget, type SpendBudgetOptions } from './runtime/spendBudget.js';
 
 /**
  * Detect whether a Zod schema's outer type is `ZodArray`. We support
@@ -429,11 +428,11 @@ export interface GenerateObjectResult<T> {
  * - String input: concatenates caller prompt with schema instructions and
  *   returns a single string (legacy behavior).
  * - `SystemContentBlock[]` input: preserves caller blocks and their
- *   `cacheBreakpoint` flags, then appends the schema instructions. For
- *   Anthropic prompt-caching models, the auto-placed `cacheBreakpoint` on
- *   the appended schema block is added only when the cumulative system +
- *   schema prefix meets the model's `minCacheablePrefixTokens` (or when
- *   `schemaCacheTtl` is explicitly specified).
+ *   `cacheBreakpoint` flags, then appends the schema instructions as a
+ *   cached block. When `schemaCacheTtl` is omitted, the schema block is
+ *   tagged with `_autoCacheFloor: true` so AnthropicProvider evaluates the
+ *   conservative per-model prefix floor per leg (accounting for wire tools
+ *   and fallback models) without stripping the marker prematurely.
  */
 function buildSchemaSystemPrompt(
   userSystem: string | SystemContentBlock[] | undefined,
@@ -441,23 +440,16 @@ function buildSchemaSystemPrompt(
   schemaName?: string,
   schemaDescription?: string,
   schemaCacheTtl?: '5m' | '1h',
-  modelId?: string,
 ): string | SystemContentBlock[] {
   const schemaText = buildSchemaInstructionText(jsonSchema, schemaName, schemaDescription);
 
   if (Array.isArray(userSystem)) {
-    const cacheCaps = modelId ? resolveCacheCapabilities(modelId) : undefined;
-    const prefixChars =
-      userSystem.reduce((sum, block) => sum + block.text.length, 0) + schemaText.length;
-    const meetsAnthropicFloor =
-      !cacheCaps?.supportsPromptCaching ||
-      tokensOfChars(prefixChars) >= cacheCaps.minCacheablePrefixTokens;
-    const markSchemaBlock = schemaCacheTtl !== undefined || meetsAnthropicFloor;
     return [
       ...userSystem,
       {
         text: schemaText,
-        ...(markSchemaBlock ? { cacheBreakpoint: true } : {}),
+        cacheBreakpoint: true,
+        ...(schemaCacheTtl === undefined ? { _autoCacheFloor: true } : {}),
         // Per-call-site TTL: schema bytes are stable per site, so sites whose
         // calls gap past the 5m default (human-paced pipelines) pass '1h' to
         // keep the entry alive between calls instead of re-writing it.
@@ -606,6 +598,14 @@ export async function generateObject<T extends ZodType>(
   const jsonSchema = lowerZodToJsonSchema(effectiveSchema);
   const promptJsonSchema = lowerZodToJsonSchema(effectiveSchema, { sizeConstraints: true });
 
+  const systemPrompt = buildSchemaSystemPrompt(
+    opts.system,
+    promptJsonSchema,
+    effectiveSchemaName,
+    opts.schemaDescription,
+    opts.schemaCacheTtl,
+  );
+
   // Provider-native structured-output payload for the PRIMARY provider —
   // built by the same shared function the fallback legs use, so the
   // (provider, model, schema) -> payload logic lives exactly once. See
@@ -614,14 +614,6 @@ export async function generateObject<T extends ZodType>(
   // tool or prompt-only route; Gemini responseSchema, OpenRouter strict gate,
   // json_object fallbacks).
   const { providerId, modelId } = resolveModelOption(opts, 'text');
-  const systemPrompt = buildSchemaSystemPrompt(
-    opts.system,
-    promptJsonSchema,
-    effectiveSchemaName,
-    opts.schemaDescription,
-    opts.schemaCacheTtl,
-    modelId,
-  );
   let responseFormat = buildResponseFormatForProvider({
     providerId,
     modelId,

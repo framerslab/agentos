@@ -445,6 +445,8 @@ export interface SystemContentBlock {
   cacheTtl?: '5m' | '1h';
   /** @internal Set by agent() on the hard-limits block it appends, so a schema instruction is sent before it. */
   _hardLimits?: boolean;
+  /** @internal Set by generateObject() on its auto-cached schema block so AnthropicProvider evaluates the per-model prefix floor per leg. */
+  _autoCacheFloor?: boolean;
 }
 
 export interface GenerateTextOptions {
@@ -2861,6 +2863,7 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
         ? splitHardLimits(opts.system, opts._hardLimitsText)
         : { head: opts.system, limits: undefined };
 
+      const autoCacheFloorSystemBlockIndices: number[] = [];
       if (typeof systemHead === 'string' || !systemHead) {
         // Plain string system prompt (existing behavior)
         if (cotInstruction && hasTools) {
@@ -2883,8 +2886,15 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
         }));
 
         // Prepend CoT instruction as the first non-cached block if needed
+        let partOffset = 0;
         if (cotInstruction && hasTools) {
           parts.unshift({ type: 'text' as const, text: cotInstruction });
+          partOffset = 1;
+        }
+        for (let i = 0; i < blocks.length; i += 1) {
+          if (blocks[i].cacheBreakpoint && blocks[i]._autoCacheFloor) {
+            autoCacheFloorSystemBlockIndices.push(i + partOffset);
+          }
         }
 
         messages.push({ role: 'system', content: parts });
@@ -3111,6 +3121,9 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
               // Forward per-call cache control (opt-out / 1h TTL) so the
               // shim path honors it like the native step loop below.
               ...(opts.cache !== undefined ? { cache: opts.cache } : {}),
+              ...(autoCacheFloorSystemBlockIndices.length > 0
+                ? { autoCacheFloorSystemBlockIndices }
+                : {}),
               // Per-conversation affinity key (OpenRouter session_id sticky
               // routing; other providers ignore it).
               ...(opts.sessionId !== undefined ? { sessionId: opts.sessionId } : {}),
@@ -3333,6 +3346,9 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
                 // on the wire (true one-shots); `{ ttl: '1h' }` = 1h TTL on
                 // the auto markers incl. the moving message-tail (slow loops).
                 ...(opts.cache !== undefined ? { cache: opts.cache } : {}),
+                ...(autoCacheFloorSystemBlockIndices.length > 0
+                  ? { autoCacheFloorSystemBlockIndices }
+                  : {}),
                 // Per-conversation affinity key (OpenRouter session_id sticky
                 // routing; other providers ignore it).
                 ...(opts.sessionId !== undefined ? { sessionId: opts.sessionId } : {}),

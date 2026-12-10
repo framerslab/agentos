@@ -91,6 +91,16 @@ const log = moduleLogger('llm', 'anthropic_provider');
  */
 const ESTIMATED_CHARS_PER_TOKEN = 4;
 
+/**
+ * Conservative lower bound on characters per token for the prompt-cache
+ * sub-minimum prefix guard. Dense CJK, code, base64, and tool-schema JSON can
+ * tokenize near ~2 chars/token; because Anthropic silently ignores markers
+ * below its true floor (whereas dropping a cacheable marker loses real cache
+ * reads), auto-placed markers are skipped only when even `ceil(chars / 2)` sits
+ * below the model's `minCacheablePrefixTokens`.
+ */
+const ESTIMATED_MIN_CHARS_PER_TOKEN = 2;
+
 // Re-export so callers that already reach for Anthropic model-capability
 // predicates (modelSupportsTemperature lives here too) find this one next to
 // it, even though its source of truth is the pure model-forced-tool-choice
@@ -582,6 +592,15 @@ function appendSchemaSystemBlock(payload: Record<string, unknown>, text: string)
 const schemaRouteOfPayload = new WeakMap<object, AnthropicSchemaRoute>();
 
 /**
+ * Payloads that `buildRequestPayload` intentionally left with zero
+ * `cache_control` markers (for example, a single-turn request under the default
+ * `writeTail = false` with no qualifying `tools + system` prefix, or a
+ * sub-minimum prefix skip). Read by `recordCacheLeakSample` so deliberate
+ * omissions never trip the leak detector's `unmarked` alert.
+ */
+const intentionallyUnmarkedPayloads = new WeakSet<object>();
+
+/**
  * The forced schema tool's name when the built payload sent the schema as that
  * tool, so the mapper surfaces the tool call's input as the answer. The other
  * routes name none: on the JSON output format the answer is the text block, so
@@ -1015,6 +1034,7 @@ export class AnthropicProvider implements IProvider {
         : Array.isArray(system)
           ? system.map((b) => b.text ?? '').join('\n').slice(0, 256)
           : '';
+      const intentionallyUnmarked = intentionallyUnmarkedPayloads.has(payload);
       recordCacheUsage({
         model: modelId,
         systemPrefix,
@@ -1022,6 +1042,7 @@ export class AnthropicProvider implements IProvider {
         cacheReadTokens: apiResponse.usage?.cache_read_input_tokens ?? 0,
         cacheCreationTokens: apiResponse.usage?.cache_creation_input_tokens ?? 0,
         ...(cacheOptOut ? { cacheOptOut: true } : {}),
+        ...(intentionallyUnmarked ? { intentionallyUnmarked: true } : {}),
       });
     } catch {
       // Telemetry must never break a request.
@@ -2748,7 +2769,37 @@ export class AnthropicProvider implements IProvider {
       const minCacheableTokens = cacheCaps.minCacheablePrefixTokens;
       const toolsChars = this.estimateWireToolsChars(payload.tools);
       const meetsPrefixFloor = (prefixChars: number): boolean =>
-        Math.ceil(prefixChars / ESTIMATED_CHARS_PER_TOKEN) >= minCacheableTokens;
+        !Number.isFinite(prefixChars) ||
+        Math.ceil(prefixChars / ESTIMATED_MIN_CHARS_PER_TOKEN) >= minCacheableTokens;
+
+      // Per-leg floor check for auto-tagged system breakpoints (e.g.
+      // generateObject's appended schema block when schemaCacheTtl was omitted):
+      // evaluated here once the leg's actual modelId and wire tools are known,
+      // so tools preceding system count toward the prefix and fallback hops to
+      // lower-floor models retain the marker. Explicit caller markers are never
+      // in autoCacheFloorSystemBlockIndices and are never stripped.
+      if (
+        !customSystemOverride &&
+        Array.isArray(options.autoCacheFloorSystemBlockIndices) &&
+        options.autoCacheFloorSystemBlockIndices.length > 0
+      ) {
+        let strippedAny = false;
+        for (const idx of options.autoCacheFloorSystemBlockIndices) {
+          if (idx < 0 || idx >= systemBlocks.length) continue;
+          if (!systemBlocks[idx].cache_control) continue;
+          const prefixChars =
+            toolsChars + this.estimateWireSystemChars(systemBlocks.slice(0, idx + 1));
+          if (!meetsPrefixFloor(prefixChars)) {
+            delete systemBlocks[idx].cache_control;
+            strippedAny = true;
+          }
+        }
+        if (strippedAny) {
+          payload.system = systemBlocks.some((b) => b.cache_control)
+            ? systemBlocks
+            : systemBlocks.map((b) => b.text).join('\n\n');
+        }
+      }
 
       if (customSystemOverride || customMessagesOverride) {
         // customModelParams replaced payload.system/messages wholesale, so
@@ -2784,16 +2835,22 @@ export class AnthropicProvider implements IProvider {
           if (writeTail) {
             if (meetsPrefixFloor(toolsChars + allSystemChars + messagesChars)) {
               payload.cache_control = { type: 'ephemeral' };
+            } else {
+              intentionallyUnmarkedPayloads.add(payload);
             }
           } else {
             const prefixMarker: { type: 'ephemeral'; ttl?: '1h' } = {
               type: 'ephemeral',
               ...(options.cache && options.cache.ttl === '1h' ? { ttl: '1h' as const } : {}),
             };
+            let markedSystem = false;
             if (customSystemOverride) {
               if (meetsPrefixFloor(toolsChars + systemPrefixChars)) {
                 const marked = this.markWireSystemEnd(payload.system, prefixMarker);
-                if (marked !== undefined) payload.system = marked;
+                if (marked !== undefined) {
+                  payload.system = marked;
+                  markedSystem = true;
+                }
               }
             } else if (
               firstSystemMsgBlockEnd > 0 &&
@@ -2801,6 +2858,10 @@ export class AnthropicProvider implements IProvider {
             ) {
               systemBlocks[firstSystemMsgBlockEnd - 1].cache_control = prefixMarker;
               payload.system = systemBlocks;
+              markedSystem = true;
+            }
+            if (!markedSystem) {
+              intentionallyUnmarkedPayloads.add(payload);
             }
           }
         }
@@ -2899,9 +2960,15 @@ export class AnthropicProvider implements IProvider {
             // Under `tail: false` that marker would be the tail, so such a
             // request goes out unmarked.
             payload.cache_control = { type: 'ephemeral' };
+            placed = true;
+          }
+          if (!placed) {
+            intentionallyUnmarkedPayloads.add(payload);
           }
         } else if (canCacheFullRequest) {
           payload.cache_control = { type: 'ephemeral' };
+        } else {
+          intentionallyUnmarkedPayloads.add(payload);
         }
       } else if (
         writeTail &&
@@ -2984,18 +3051,72 @@ export class AnthropicProvider implements IProvider {
   }
 
   /**
+   * Estimate the character footprint of a single wire content block for the
+   * prompt-cache minimum prefix check.
+   *
+   * - Plain-text `document` blocks (`source.type === 'text'`) count `source.data`
+   *   plus any `title`/`context` strings.
+   * - Content-block `document` blocks (`source.type === 'content'`) and
+   *   array-content `tool_result` blocks recurse over their child blocks.
+   * - Opaque binary/base64/URL `image` or `document` blocks return `Infinity`
+   *   because their Anthropic token footprint cannot be bounded from JSON
+   *   length, ensuring auto-caching is never falsely dropped on higher-floor
+   *   models.
+   *
+   * @param block - One wire content block.
+   * @returns Estimated character count, or `Infinity` for opaque media.
+   * @private
+   */
+  private estimateWireContentBlockChars(block: unknown): number {
+    if (!block || typeof block !== 'object') return 0;
+    const b = block as Record<string, unknown>;
+    if (b.type === 'image') return Number.POSITIVE_INFINITY;
+    if (b.type === 'document') {
+      const source = b.source;
+      const metaChars =
+        (typeof b.title === 'string' ? b.title.length : 0) +
+        (typeof b.context === 'string' ? b.context.length : 0);
+      if (source && typeof source === 'object') {
+        const src = source as Record<string, unknown>;
+        if (src.type === 'text' && typeof src.data === 'string') {
+          return src.data.length + metaChars;
+        }
+        if (src.type === 'content' && Array.isArray(src.content)) {
+          let chars = metaChars;
+          for (const nested of src.content) {
+            chars += this.estimateWireContentBlockChars(nested);
+          }
+          return chars;
+        }
+      }
+      return Number.POSITIVE_INFINITY;
+    }
+    if (b.type === 'text' && typeof b.text === 'string') return b.text.length;
+    if (b.type === 'thinking' && typeof b.thinking === 'string') return b.thinking.length;
+    if (b.type === 'tool_result') {
+      if (typeof b.content === 'string') return b.content.length;
+      if (Array.isArray(b.content)) {
+        let chars = 0;
+        for (const nested of b.content) {
+          chars += this.estimateWireContentBlockChars(nested);
+        }
+        return chars;
+      }
+    }
+    return JSON.stringify(b).length;
+  }
+
+  /**
    * Estimate the character footprint of wire-shaped conversation messages for
-   * the prompt-cache minimum prefix check. Image and document blocks count as
-   * a conservative ~1,600-token equivalent so media-bearing prompts with short
-   * URLs are not mistaken for tiny prompts.
+   * the prompt-cache minimum prefix check. Returns `Infinity` when any message
+   * contains an opaque image/PDF/URL media block.
    *
    * @param messages - The `messages` region as it will hit the wire.
-   * @returns Estimated character count.
+   * @returns Estimated character count, or `Infinity` for opaque media.
    * @private
    */
   private estimateWireMessagesChars(messages: unknown): number {
     if (!Array.isArray(messages)) return 0;
-    const MEDIA_BLOCK_CHARS = 1600 * ESTIMATED_CHARS_PER_TOKEN;
     let chars = 0;
     for (const msg of messages) {
       if (!msg || typeof msg !== 'object') continue;
@@ -3006,19 +3127,7 @@ export class AnthropicProvider implements IProvider {
       }
       if (!Array.isArray(content)) continue;
       for (const block of content) {
-        if (!block || typeof block !== 'object') continue;
-        const b = block as Record<string, unknown>;
-        if (b.type === 'image' || b.type === 'document') {
-          chars += MEDIA_BLOCK_CHARS;
-        } else if (b.type === 'text' && typeof b.text === 'string') {
-          chars += b.text.length;
-        } else if (b.type === 'thinking' && typeof b.thinking === 'string') {
-          chars += b.thinking.length;
-        } else if (b.type === 'tool_result' && typeof b.content === 'string') {
-          chars += b.content.length;
-        } else {
-          chars += JSON.stringify(b).length;
-        }
+        chars += this.estimateWireContentBlockChars(block);
       }
     }
     return chars;

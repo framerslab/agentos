@@ -388,41 +388,43 @@ describe('AnthropicProvider automatic prompt caching', () => {
     expect(messages[0].content[0].cache_control).toEqual({ type: 'ephemeral' });
   });
 
-  it('skips auto-stamping cache_control when prefix sits below the model minCacheablePrefixTokens floor', async () => {
-    const mediumSystem = paddingText(700, 'Medium reusable system prompt.');
-    const smallSystem = paddingText(300, 'Short utility prompt.');
+  it('skips auto-stamping cache_control only when the conservative upper bound (ceil(chars/2)) sits below the model floor', async () => {
+    const charsText = (chars: number, label: string): string => {
+      const unit = `${label} `;
+      return unit.repeat(Math.ceil(chars / unit.length)).slice(0, chars);
+    };
 
-    // Claude Sonnet 5.5 has a 512-token floor: 300 tokens skipped, 700 tokens marked.
-    const sonnet55Small = await buildPayload(
-      [{ role: 'system', content: smallSystem }, { role: 'user', content: 'hi' }],
+    // Claude Sonnet 5.5 has a 512-token floor -> cutoff 1,024 chars at 2 chars/token.
+    const sonnet55Below = await buildPayload(
+      [{ role: 'system', content: charsText(600, 'Short utility prompt.') }, { role: 'user', content: 'hi' }],
       {},
       'claude-sonnet-5-5',
     );
-    expect(sonnet55Small.cache_control).toBeUndefined();
-    expect(typeof sonnet55Small.system).toBe('string');
+    expect(sonnet55Below.cache_control).toBeUndefined();
+    expect(typeof sonnet55Below.system).toBe('string');
 
-    const sonnet55Medium = await buildPayload(
-      [{ role: 'system', content: mediumSystem }, { role: 'user', content: 'hi' }],
+    const sonnet55Above = await buildPayload(
+      [{ role: 'system', content: charsText(1200, 'Cacheable prompt.') }, { role: 'user', content: 'hi' }],
       {},
       'claude-sonnet-5-5',
     );
-    expect(Array.isArray(sonnet55Medium.system)).toBe(true);
-    expect((sonnet55Medium.system as Array<{ cache_control?: unknown }>)[0].cache_control).toEqual({
+    expect(Array.isArray(sonnet55Above.system)).toBe(true);
+    expect((sonnet55Above.system as Array<{ cache_control?: unknown }>)[0].cache_control).toEqual({
       type: 'ephemeral',
     });
 
-    // Claude Sonnet 4.6 has a 1024-token floor: 700 tokens skipped, 1100 tokens marked.
-    const sonnet46Medium = await buildPayload(
-      [{ role: 'system', content: mediumSystem }, { role: 'user', content: 'hi' }],
+    // Claude Sonnet 4.6 has a 1,024-token floor -> cutoff 2,048 chars at 2 chars/token.
+    const sonnet46Below = await buildPayload(
+      [{ role: 'system', content: charsText(1200, 'Below Sonnet 4.6 floor.') }, { role: 'user', content: 'hi' }],
       {},
       'claude-sonnet-4-6',
     );
-    expect(sonnet46Medium.cache_control).toBeUndefined();
-    expect(typeof sonnet46Medium.system).toBe('string');
+    expect(sonnet46Below.cache_control).toBeUndefined();
+    expect(typeof sonnet46Below.system).toBe('string');
 
-    // Claude Haiku 4.5 has a 4096-token floor: 1100 tokens skipped, 4200 tokens marked.
+    // Claude Haiku 4.5 has a 4,096-token floor -> cutoff 8,192 chars at 2 chars/token.
     const haiku45Below = await buildPayload(
-      [{ role: 'system', content: paddingText(1100, 'System prompt.') }, { role: 'user', content: 'hi' }],
+      [{ role: 'system', content: charsText(4000, 'Below Haiku 4.5 floor.') }, { role: 'user', content: 'hi' }],
       {},
       'claude-haiku-4-5-20251001',
     );
@@ -430,7 +432,7 @@ describe('AnthropicProvider automatic prompt caching', () => {
     expect(typeof haiku45Below.system).toBe('string');
 
     const haiku45Above = await buildPayload(
-      [{ role: 'system', content: paddingText(4200, 'Large Haiku 4.5 system prompt.') }, { role: 'user', content: 'hi' }],
+      [{ role: 'system', content: charsText(8400, 'Large Haiku 4.5 system prompt.') }, { role: 'user', content: 'hi' }],
       {},
       'claude-haiku-4-5-20251001',
     );
@@ -438,6 +440,122 @@ describe('AnthropicProvider automatic prompt caching', () => {
     expect((haiku45Above.system as Array<{ cache_control?: unknown }>)[0].cache_control).toEqual({
       type: 'ephemeral',
     });
+  });
+
+  it('retains auto-stamping for a dense 4,000-char prompt on Sonnet 4.6 while keeping a 200-char prompt unmarked', async () => {
+    const densePrompt = 'const fn=(a,b)=>{return{k:a+b,v:[1,2,3]}};'.repeat(96).slice(0, 4000);
+    const tinyPrompt = 'Answer yes or no. '.repeat(12).slice(0, 200);
+
+    const dense = await buildPayload(
+      [{ role: 'system', content: densePrompt }, { role: 'user', content: 'review' }],
+      {},
+      'claude-sonnet-4-6',
+    );
+    expect(Array.isArray(dense.system)).toBe(true);
+    expect((dense.system as Array<{ cache_control?: unknown }>)[0].cache_control).toEqual({
+      type: 'ephemeral',
+    });
+
+    const tiny = await buildPayload(
+      [{ role: 'system', content: tinyPrompt }, { role: 'user', content: 'review' }],
+      {},
+      'claude-sonnet-4-6',
+    );
+    expect(tiny.cache_control).toBeUndefined();
+    expect(typeof tiny.system).toBe('string');
+  });
+
+  it('counts plain-text document blocks by text length and treats opaque media blocks as unbounded on higher-floor models', async () => {
+    // Plain-text document with 25,000 chars clears Haiku 4.5's 4,096-token floor.
+    const largeTextDoc = await buildPayload(
+      [{ role: 'user', content: 'replaced' }],
+      {
+        customModelParams: {
+          messages: [
+            {
+              role: 'user',
+              content: [
+                {
+                  type: 'document',
+                  source: { type: 'text', media_type: 'text/plain', data: 'a'.repeat(25_000) },
+                  title: 'Specification',
+                },
+                { type: 'text', text: 'Summarize.' },
+              ],
+            },
+            { role: 'assistant', content: 'Done.' },
+            { role: 'user', content: 'Follow up.' },
+          ],
+        },
+      },
+      'claude-haiku-4-5-20251001',
+    );
+    expect(largeTextDoc.cache_control).toEqual({ type: 'ephemeral' });
+
+    // Tiny plain-text document (100 chars) stays unmarked on Haiku 4.5's 4,096-token floor.
+    const tinyTextDoc = await buildPayload(
+      [{ role: 'user', content: 'replaced' }],
+      {
+        customModelParams: {
+          messages: [
+            {
+              role: 'user',
+              content: [
+                {
+                  type: 'document',
+                  source: { type: 'text', media_type: 'text/plain', data: 'short note' },
+                },
+              ],
+            },
+            { role: 'assistant', content: 'Ok.' },
+            { role: 'user', content: 'Next.' },
+          ],
+        },
+      },
+      'claude-haiku-4-5-20251001',
+    );
+    expect(tinyTextDoc.cache_control).toBeUndefined();
+
+    // Opaque binary PDF document and image URL have unbounded token count -> never falsely dropped on Haiku 4.5.
+    const opaquePdf = await buildPayload(
+      [{ role: 'user', content: 'replaced' }],
+      {
+        customModelParams: {
+          messages: [
+            {
+              role: 'user',
+              content: [
+                {
+                  type: 'document',
+                  source: { type: 'base64', media_type: 'application/pdf', data: 'JVBERi0xLjQK' },
+                },
+              ],
+            },
+            { role: 'assistant', content: 'Ok.' },
+            { role: 'user', content: 'Next.' },
+          ],
+        },
+      },
+      'claude-haiku-4-5-20251001',
+    );
+    expect(opaquePdf.cache_control).toEqual({ type: 'ephemeral' });
+
+    const opaqueImage = await buildPayload(
+      [
+        {
+          role: 'user',
+          content: [
+            { type: 'image_url', image_url: { url: 'https://example.com/diagram.png' } },
+            { type: 'text', text: 'Inspect.' },
+          ],
+        },
+        { role: 'assistant', content: 'Looks good.' },
+        { role: 'user', content: 'Detail?' },
+      ],
+      {},
+      'claude-haiku-4-5-20251001',
+    );
+    expect(opaqueImage.cache_control).toEqual({ type: 'ephemeral' });
   });
 
   it('skips auto-stamping top-level cache_control on tiny multi-turn utility prompts below the model floor', async () => {
@@ -1712,14 +1830,14 @@ describe('AnthropicProvider cache-leak floors via generateCompletion', () => {
   /** First argument of every console.warn call in the current test. */
   const warned: string[] = [];
 
-  /** A completed SSE reply whose usage reports 700 uncached input tokens. */
-  function uncachedReply(model: string): Response {
+  /** A completed SSE reply whose usage reports `inputTokens` uncached input tokens. */
+  function uncachedReply(model: string, inputTokens = 700): Response {
     const events = [
       {
         type: 'message_start',
         message: {
           id: 'msg_floor', type: 'message', role: 'assistant', content: [], model,
-          stop_reason: null, stop_sequence: null, usage: { input_tokens: 700, output_tokens: 1 },
+          stop_reason: null, stop_sequence: null, usage: { input_tokens: inputTokens, output_tokens: 1 },
         },
       },
       { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
@@ -1734,16 +1852,17 @@ describe('AnthropicProvider cache-leak floors via generateCompletion', () => {
     });
   }
 
-  /** Makes eight calls from one callsite and returns the `unmarked` warnings. */
+  /** Makes eight calls from one callsite with a cacheable system prompt and returns the `unmarked` warnings. */
   async function unmarkedWarnings(model: string, options: ModelCompletionOptions = {}): Promise<string[]> {
     const provider = new AnthropicProvider();
     await provider.initialize({ apiKey: 'test-anthropic-key' });
-    fetchMock.mockImplementation(async () => uncachedReply(model));
+    fetchMock.mockImplementation(async () => uncachedReply(model, 700));
+    const cacheableSystem = `Floor probe system prompt for ${model}. ${'Reusable rubric context. '.repeat(90)}`;
     for (let i = 0; i < 8; i++) {
       await provider.generateCompletion(
         model,
         [
-          { role: 'system', content: `Floor probe system prompt for ${model}.` },
+          { role: 'system', content: cacheableSystem },
           { role: 'user', content: `turn ${i}` },
         ],
         options,
@@ -1779,5 +1898,31 @@ describe('AnthropicProvider cache-leak floors via generateCompletion', () => {
 
   it('stays quiet when the caller turned caching off (cache: false)', async () => {
     expect(await unmarkedWarnings('claude-sonnet-5-5', { cache: false })).toHaveLength(0);
+  });
+
+  it('stays quiet for 8 large single-turn requests with no qualifying system prompt (intentionally unmarked)', async () => {
+    const provider = new AnthropicProvider();
+    await provider.initialize({ apiKey: 'test-anthropic-key' });
+    fetchMock.mockImplementation(async () => uncachedReply('claude-sonnet-5-5', 1500));
+
+    // Both no-system and tiny-system single-turn requests intentionally emit zero cache_control markers.
+    for (let i = 0; i < 8; i++) {
+      await provider.generateCompletion(
+        'claude-sonnet-5-5',
+        [{ role: 'user', content: `Unique one-shot input ${i}. ${'Document text. '.repeat(200)}` }],
+        {},
+      );
+      await provider.generateCompletion(
+        'claude-sonnet-5-5',
+        [
+          { role: 'system', content: 'Summarize briefly.' },
+          { role: 'user', content: `Unique one-shot input ${i}. ${'Document text. '.repeat(200)}` },
+        ],
+        {},
+      );
+    }
+
+    const unmarked = warned.filter((message) => /cache-leak\] unmarked/.test(message));
+    expect(unmarked).toHaveLength(0);
   });
 });

@@ -1635,3 +1635,122 @@ describe('a key the model writes twice in a structured reply', () => {
     expect(session.messages()).toEqual([]);
   });
 });
+
+describe('generateObject per-leg Anthropic schema cache floor on the wire', () => {
+  it('strips the auto schema breakpoint below the model floor while keeping explicit caller system breakpoints', async () => {
+    route({ 'claude-sonnet-5-5': [textTurn('claude-sonnet-5-5', '{"answer":"ok"}')] });
+
+    const result = await generateObject({
+      model: 'anthropic:claude-sonnet-5-5',
+      schema: z.object({ answer: z.string() }),
+      system: [
+        { text: 'Short caller block.', cacheBreakpoint: true },
+        { text: 'Dynamic note.' },
+      ],
+      prompt: 'Answer ok.',
+      fallbackProviders: [],
+    });
+
+    expect(result.object).toEqual({ answer: 'ok' });
+    const [body] = postedBodies();
+    const system = body.system as Json[];
+    expect(Array.isArray(system)).toBe(true);
+    expect(system[0].cache_control).toEqual({ type: 'ephemeral' });
+    expect(system[2].text).toContain('JSON Schema');
+    expect(system[2].cache_control).toBeUndefined();
+  });
+
+  it('retains the auto schema breakpoint on Sonnet 4.6 when the forced schema tool + system prefix clears the 1,024-token floor', async () => {
+    // Record schema routes to a forced tool on Sonnet 4.6. System + schema text alone
+    // sits below 2,048 chars (1,024 tokens at 2 chars/token), while wire tools + system clears it.
+    const extraFields = Object.fromEntries(
+      Array.from({ length: 20 }, (_, i) => [
+        `criterion_evaluation_field_${String(i).padStart(2, '0')}`,
+        z.string().optional(),
+      ]),
+    );
+    const richRecordSchema = z.object({
+      scores: z.record(z.string(), z.number()),
+      ...extraFields,
+    });
+    route({ 'claude-sonnet-4-6': [toolTurn('claude-sonnet-4-6', 'scores', { scores: { a: 1 } })] });
+
+    const result = await generateObject({
+      model: 'anthropic:claude-sonnet-4-6',
+      schema: richRecordSchema,
+      schemaName: 'scores',
+      system: [
+        { text: 'Short caller rubric.', cacheBreakpoint: true },
+        { text: 'Dynamic note.' },
+      ],
+      prompt: 'Score a.',
+      fallbackProviders: [],
+    });
+
+    expect(result.object).toEqual({ scores: { a: 1 } });
+    const [body] = postedBodies();
+    expect(Array.isArray(body.tools)).toBe(true);
+    const system = body.system as Json[];
+    const systemChars = system.reduce((sum, block) => sum + String(block.text ?? '').length, 0);
+    expect(systemChars).toBeLessThan(2048);
+    expect(JSON.stringify(body.tools).length + systemChars).toBeGreaterThanOrEqual(2048);
+    expect(system[0].cache_control).toEqual({ type: 'ephemeral' });
+    expect(system[2].text).toContain('JSON Schema');
+    expect(system[2].cache_control).toEqual({ type: 'ephemeral' });
+  });
+
+  it('evaluates the schema floor per leg so Haiku 4.5 primary failing over to Sonnet 5.5 retains the schema breakpoint on the fallback leg', async () => {
+    // ~1,500-char rubric + ~180-char schema: below Haiku 4.5's 4,096 floor (8,192 chars),
+    // but above Sonnet 5.5's 512 floor (1,024 chars).
+    route({
+      'claude-haiku-4-5-20251001': [refusalTurn('claude-haiku-4-5-20251001')],
+      'claude-sonnet-5-5': [textTurn('claude-sonnet-5-5', '{"answer":"ok"}')],
+    });
+
+    const result = await generateObject({
+      model: 'anthropic:claude-haiku-4-5-20251001',
+      schema: z.object({ answer: z.string() }),
+      system: [
+        { text: 'Detailed grading rubric. '.repeat(60), cacheBreakpoint: true },
+        { text: 'Dynamic note.' },
+      ],
+      cache: { tail: false },
+      prompt: 'Answer ok.',
+      fallbackProviders: [{ provider: 'anthropic', model: 'claude-sonnet-5-5' }],
+    });
+
+    expect(result.object).toEqual({ answer: 'ok' });
+    const [primaryBody, fallbackBody] = postedBodies();
+    expect(primaryBody.model).toBe('claude-haiku-4-5-20251001');
+    expect(fallbackBody.model).toBe('claude-sonnet-5-5');
+
+    // Primary leg (Haiku 4.5, 4,096 floor): drops the auto schema breakpoint, keeps caller's block 0.
+    const primarySystem = primaryBody.system as Json[];
+    expect(primarySystem[0].cache_control).toEqual({ type: 'ephemeral' });
+    expect(primarySystem[2].cache_control).toBeUndefined();
+
+    // Fallback leg (Sonnet 5.5, 512 floor): retains the schema breakpoint AND caller's block 0.
+    const fallbackSystem = fallbackBody.system as Json[];
+    expect(fallbackSystem[0].cache_control).toEqual({ type: 'ephemeral' });
+    expect(fallbackSystem[2].cache_control).toEqual({ type: 'ephemeral' });
+  });
+
+  it('honors explicit schemaCacheTtl even when system + schema sits below the floor', async () => {
+    route({ 'claude-sonnet-5-5': [textTurn('claude-sonnet-5-5', '{"answer":"ok"}')] });
+
+    const result = await generateObject({
+      model: 'anthropic:claude-sonnet-5-5',
+      schema: z.object({ answer: z.string() }),
+      system: [{ text: 'Short caller block.' }],
+      schemaCacheTtl: '1h',
+      prompt: 'Answer ok.',
+      fallbackProviders: [],
+    });
+
+    expect(result.object).toEqual({ answer: 'ok' });
+    const [body] = postedBodies();
+    const system = body.system as Json[];
+    expect(system[1].text).toContain('JSON Schema');
+    expect(system[1].cache_control).toEqual({ type: 'ephemeral', ttl: '1h' });
+  });
+});

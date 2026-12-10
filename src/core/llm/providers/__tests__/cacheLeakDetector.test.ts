@@ -116,6 +116,46 @@ describe('cacheLeakDetector', () => {
     expect(warns).toHaveLength(0);
   });
 
+  it('does not also emit low_amortization after zero_read has already warned for the bucket', () => {
+    const perCallCreate = Math.ceil(T.zeroReadCreateFloor / T.minCalls) + 100;
+    for (let i = 0; i < T.minCalls; i++) {
+      recordCacheUsage(
+        sample({
+          systemPrefix: 'Zero-read then trickle-read prefix',
+          cacheCreationTokens: perCallCreate,
+          cacheReadTokens: 0,
+        }),
+        warn,
+      );
+    }
+    // 9th sample brings positive reads still well below 0.5x of creates.
+    recordCacheUsage(
+      sample({
+        systemPrefix: 'Zero-read then trickle-read prefix',
+        cacheCreationTokens: perCallCreate,
+        cacheReadTokens: 100,
+      }),
+      warn,
+    );
+    expect(warns.filter((w) => w.includes('zero_read'))).toHaveLength(1);
+    expect(warns.filter((w) => w.includes('low_amortization'))).toHaveLength(0);
+  });
+
+  it('stays silent on unmarked warnings when requests are intentionally unmarked', () => {
+    for (let i = 0; i < T.minCalls + 4; i++) {
+      recordCacheUsage(
+        sample({
+          model: 'claude-sonnet-5-5',
+          systemPrefix: 'Single-turn unmarked callsite',
+          uncachedInputTokens: 2_500,
+          intentionallyUnmarked: true,
+        }),
+        warn,
+      );
+    }
+    expect(warns).toHaveLength(0);
+  });
+
   it('warns once on repeated large uncached prompts with no cache activity (unmarked signature)', () => {
     for (let i = 0; i < T.minCalls + 4; i++) {
       recordCacheUsage(sample({ uncachedInputTokens: T.uncachedAvgFloor + 500 }), warn);

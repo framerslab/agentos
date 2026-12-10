@@ -259,6 +259,14 @@ export interface ModelCompletionOptions {
    */
   cache?: { ttl?: '5m' | '1h'; tail?: boolean } | false;
   /**
+   * @internal Indices into the first system message's text content blocks whose
+   * `cache_control` breakpoint was auto-placed (for example, by `generateObject`)
+   * and should be evaluated per leg against the target Anthropic model's
+   * `minCacheablePrefixTokens` including wire `tools` + `system`. Other
+   * providers ignore this field.
+   */
+  autoCacheFloorSystemBlockIndices?: number[];
+  /**
    * Per-conversation affinity key. OpenRouter forwards it as `session_id`
    * to pin provider sticky routing: upstream prompt caches are host-scoped,
    * so load-balanced conversations otherwise cold-miss the cache a prior
