@@ -827,7 +827,10 @@ export function createCompletionGateway(defaults: Partial<CompletionRoute> = {})
       const primary = await selectPrimary(route);
       // The tier the walkers read: route params, the call's own, the host policy's, the router's.
       const tier = resolvePolicyTier({ routerParams: route.routerParams, policyTier: route.policyTier, hostPolicy: route.hostPolicy, router: route.router });
-      const fallbacks = route.fallbackProviders ?? buildPolicyAwareFallbackChain(tier, primary.provider);
+      // The route's content intent filters the ladder as it filters the router's first pick.
+      const fallbacks =
+        route.fallbackProviders ??
+        buildPolicyAwareFallbackChain(tier, primary.provider, { contentIntent: route.routerParams?.contentIntent });
       // Resolved once, as generateText and streamText resolve a walk's chain:
       // the policy chain's entry for the first model is dropped, the route's
       // explicit capability and exclusion requirements apply to every entry

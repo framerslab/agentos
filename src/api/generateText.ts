@@ -2483,9 +2483,14 @@ const NEVER_A_LEG_MODEL = 'meta-llama/llama-3.1-8b-instruct';
  * primary walks to an uncensored model before the availability legs.
  *
  * Mature and private-adult: the tier's catalog ladder
- * (the catalog's `getFallbackLadder`; private-adult keeps the
- * models that permit `erotic`) as OpenRouter legs in the `uncensored`
+ * (the catalog's `getFallbackLadder`) as OpenRouter legs in the `uncensored`
  * group, llama-3.1-8b left out, then the {@link buildFallbackChain} suffix.
+ * Private-adult always keeps only the models that permit `erotic`. With
+ * `call.contentIntent` set, either tier also keeps only the models that
+ * permit that intent, so a mature chain agrees with the first model a
+ * `PolicyAwareRouter` picks for the same intent, and another intent never
+ * widens the private-adult ladder past the erotic filter. Without an intent,
+ * mature takes its whole ranking.
  * Every entry is tagged `origin: 'policy-default'`, which lets the walk drop
  * the leg naming the failed first model, keep two standing uncensored legs,
  * and pass over Claude legs after a refusal. Safe, standard and an absent
@@ -2500,12 +2505,14 @@ const NEVER_A_LEG_MODEL = 'meta-llama/llama-3.1-8b-instruct';
  *   (typically the failed primary's). The ladder legs ignore it: another
  *   model on the same provider is a valid rescue, and the walk drops the
  *   exact failed model.
- * @param call - The call the chain rescues, passed to {@link buildFallbackChain}.
+ * @param call - The call the chain rescues. `toolChoice` is passed to
+ *   {@link buildFallbackChain}; `contentIntent` (the call's
+ *   `routerParams.contentIntent`) filters the ladder.
  */
 export function buildPolicyAwareFallbackChain(
   tier: 'safe' | 'standard' | 'mature' | 'private-adult' | undefined,
   excludeProvider?: string,
-  call?: { toolChoice?: GenerateTextOptions['toolChoice'] },
+  call?: { toolChoice?: GenerateTextOptions['toolChoice']; contentIntent?: ModelRouteParams['contentIntent'] },
 ): FallbackProviderEntry[] {
   if (tier !== 'mature' && tier !== 'private-adult') {
     return buildFallbackChain(excludeProvider, call);
@@ -2513,10 +2520,12 @@ export function buildPolicyAwareFallbackChain(
 
   const chain: FallbackProviderEntry[] = [];
   if (process.env.OPENROUTER_API_KEY) {
-    const ladder =
-      tier === 'private-adult'
-        ? POLICY_CATALOG.getFallbackLadder('private-adult', { contentIntent: 'erotic' })
-        : POLICY_CATALOG.getFallbackLadder('mature');
+    // A blank intent from an untyped caller counts as none.
+    const intent = call?.contentIntent || undefined;
+    const ladder = POLICY_CATALOG.getFallbackLadder(
+      tier,
+      tier === 'private-adult' ? { contentIntent: 'erotic' } : undefined,
+    ).filter((entry) => !intent || entry.contentPermissions.includes(intent));
     for (const entry of ladder) {
       if (entry.modelId === NEVER_A_LEG_MODEL) continue;
       chain.push({
@@ -3934,9 +3943,14 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
     // model, applies the call's explicit capability and exclusion
     // requirements, and marks the uncensored group's standing legs and
     // refills. A leg receives its resolved slice and never resolves it again.
+    // The call's content intent filters the ladder as it filters the router's
+    // first pick, so a fallback leg permits what the first model permits.
     const walkTier = resolvePolicyTier(opts);
     const chainEntries = opts.fallbackProviders === undefined
-      ? buildPolicyAwareFallbackChain(walkTier, metricProviderId, { toolChoice: opts.toolChoice })
+      ? buildPolicyAwareFallbackChain(walkTier, metricProviderId, {
+          toolChoice: opts.toolChoice,
+          contentIntent: opts.routerParams?.contentIntent,
+        })
       : opts.fallbackProviders;
     // A seat's legs resolve strictly: no Anthropic to OpenRouter reroute.
     const strictLegs = opts.__strictCredentials === true;

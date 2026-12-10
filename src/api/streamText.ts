@@ -1843,9 +1843,13 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
       // the uncensored prefix) — streaming previously used the plain
       // availability chain, so a mature streamed turn that lost its
       // primary fell onto refuse-happy legs first.
+      // The call's content intent filters the ladder as it filters the
+      // router's first pick.
       const walkTier = resolvePolicyTier(opts);
       const chainEntries = opts.fallbackProviders === undefined
-        ? buildPolicyAwareFallbackChain(walkTier, recordedProviderId)
+        ? buildPolicyAwareFallbackChain(walkTier, recordedProviderId, {
+            contentIntent: opts.routerParams?.contentIntent,
+          })
         : opts.fallbackProviders;
       // A seat's legs resolve strictly: no Anthropic to OpenRouter reroute.
       const strictLegs = opts.__strictCredentials === true;
