@@ -90,7 +90,7 @@ describe('MiniMax Chat Completions transport', () => {
     const instance = await provider();
     await expect(instance.generateCompletion('MiniMax-M4', [], {
       customModelParams: { reasoning_split: false },
-    })).rejects.toThrow(/reasoning_split/);
+    })).rejects.toThrow(RangeError);
     expect(requests).toHaveLength(0);
   });
 
@@ -121,7 +121,7 @@ describe('MiniMax Chat Completions transport', () => {
     const instance = await provider();
     await instance.generateCompletion('MiniMax-M4', [{ role: 'user', content: 'Hello' }], { effort });
     expect(requests[0].body).toMatchObject({ model: 'MiniMax-M4', reasoning_effort: effort });
-    await expect(instance.generateCompletion('MiniMax-M4', [], { thinking: false })).rejects.toThrow(/requires adaptive thinking/);
+    await expect(instance.generateCompletion('MiniMax-M4', [], { thinking: false })).rejects.toThrow(RangeError);
     expect(requests).toHaveLength(1);
   });
 
@@ -211,7 +211,7 @@ describe('MiniMax Chat Completions transport', () => {
     { customModelParams: { service_tier: 'fast' } },
   ])('rejects unsupported Flash controls before HTTP: %j', async options => {
     const instance = await provider();
-    await expect(instance.generateCompletion(FLASH, [], options as any)).rejects.toThrow(/MiniMax-M3.1-Flash/);
+    await expect(instance.generateCompletion(FLASH, [], options as any)).rejects.toThrow(RangeError);
     expect(requests).toEqual([]);
   });
 

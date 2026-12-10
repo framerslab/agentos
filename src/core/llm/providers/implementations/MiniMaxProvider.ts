@@ -117,13 +117,13 @@ export class MiniMaxProvider extends OpenAIProvider {
         const thinking = payload.thinking as { type?: string } | undefined;
         const effort = payload.reasoning_effort ?? options.effort;
         if ((thinking?.type !== undefined && thinking.type !== 'adaptive') || (effort !== undefined && !ADAPTIVE_EFFORTS.includes(String(effort)))) {
-          throw new Error(`${modelId} requires adaptive thinking and effort low, medium, high, xhigh, or max.`);
+          throw new RangeError(`${modelId} requires adaptive thinking and effort low, medium, high, xhigh, or max.`);
         }
         if (payload.reasoning_split === false) {
-          throw new Error(`${modelId} does not support reasoning_split=false.`);
+          throw new RangeError(`${modelId} does not support reasoning_split=false.`);
         }
         if (modelId === 'MiniMax-M3.1-Flash' && payload.service_tier !== undefined) {
-          throw new Error('MiniMax-M3.1-Flash does not support service_tier.');
+          throw new RangeError('MiniMax-M3.1-Flash does not support service_tier.');
         }
         if (effort !== undefined) payload.reasoning_effort = effort;
       }
