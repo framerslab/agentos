@@ -4,7 +4,11 @@
  * and `createAgentCognitiveMemory`, with zero external `graphology` dependency required.
  */
 import { describe, expect, it } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { createAgentCognitiveMemory } from '../../src/api/runtime/agentCognitiveMemory';
+import { Brain } from '../../src/cognition/memory/retrieval/store/Brain';
 import type { IPersonaDefinition } from '../../src/cognition/substrate/personas/IPersonaDefinition';
 import type { PADState } from '../../src/cognition/memory/core/config';
 import type { IEmbeddingManager } from '../../src/core/embeddings/IEmbeddingManager';
@@ -211,5 +215,77 @@ describe('Stacked GraphRAG + Layer 1 Entity Graph Activation', () => {
         embeddingManager: makeKeywordEmbedder(),
       }),
     ).rejects.toThrow(TypeError);
+  });
+
+  it('survives durable Brain restart (hydrating Layer 1 entity graph and Layer 2 GraphRAG) while preserving explicit empty entities: [] and filtering ineligible Related Context', async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'stacked-graphrag-brain-'));
+    const dbPath = path.join(dir, 'brain.sqlite');
+    try {
+      const brain1 = await Brain.openSqlite(dbPath, { brainId: 'stacked-restart' });
+      const mem1 = await createAgentCognitiveMemory({
+        persona: PERSONA,
+        brain: brain1,
+        memory: {
+          graphActivation: true,
+          graphRag: { enabled: true, minRelevance: 0.1 },
+          recall: { retrieval: 'hybrid', capture: 'metadata' },
+        },
+        embeddingManager: makeKeywordEmbedder(),
+      });
+      await mem1.manager.encode(
+        'Aurora Project connects directly to Zephyr Engine.',
+        NEUTRAL,
+        'neutral',
+        { scope: 'user', scopeId: 'restart-u1', type: 'semantic' },
+      );
+      await mem1.manager.encode(
+        'Zephyr Engine backs up secrets to Cobalt Vault.',
+        NEUTRAL,
+        'neutral',
+        { scope: 'user', scopeId: 'restart-u1', type: 'semantic' },
+      );
+      // Explicit empty entities: [] opt-out must stay empty after restart.
+      const optedOut = await mem1.manager.encode(
+        'Aurora Project opted out of entity extraction.',
+        NEUTRAL,
+        'neutral',
+        { scope: 'user', scopeId: 'restart-u1', type: 'episodic', entities: [] },
+      );
+      await mem1.close();
+      await brain1.close();
+
+      // Reopen durable Brain on a brand-new manager instance.
+      const brain2 = await Brain.openSqlite(dbPath, { brainId: 'stacked-restart' });
+      const mem2 = await createAgentCognitiveMemory({
+        persona: PERSONA,
+        brain: brain2,
+        memory: {
+          graphActivation: true,
+          graphRag: { enabled: true, minRelevance: 0.1 },
+          recall: { retrieval: 'hybrid', capture: 'metadata' },
+        },
+        embeddingManager: makeKeywordEmbedder(),
+      });
+      try {
+        await mem2.manager.getStore().hydrateScope('user', 'restart-u1');
+        expect(mem2.manager.getStore().getTrace(optedOut.id)?.entities).toEqual([]);
+
+        // Filter to types: ['semantic'] only — episodic optedOut must not appear in Related Context or recall.
+        const assembled = await mem2.manager.assembleForPrompt(
+          'Tell me about Aurora Project',
+          2400,
+          NEUTRAL,
+          { scopes: [{ scope: 'user', scopeId: 'restart-u1' }], types: ['semantic'], topK: 5 },
+        );
+        expect(assembled.capture?.legs.find((l) => l.leg === 'graph_rag')?.ran).toBe(true);
+        expect(assembled.contextText).toContain('Cobalt Vault');
+        expect(assembled.contextText).not.toContain('opted out of entity extraction');
+      } finally {
+        await mem2.close();
+        await brain2.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

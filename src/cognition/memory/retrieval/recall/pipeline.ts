@@ -263,12 +263,13 @@ export class RecallPipeline {
           )
       : Promise.resolve(null);
 
+    const denseOpts = denseOptionsFor(input.options, settings?.order);
     const [dense, graphRagRes] = await Promise.all([
       denseLeg(
         { store, graph: this.deps.graph(), graphConfig: this.deps.graphConfig() },
         input.denseQuery,
         input.mood,
-        denseOptionsFor(input.options, settings?.order),
+        denseOpts,
       ),
       graphRagPromise,
     ]);
@@ -284,24 +285,32 @@ export class RecallPipeline {
     const supplied = Array.isArray(input.options.supplied) ? input.options.supplied.length : 0;
     logSuppliedRejected(0, supplied);
 
-    // When Layer 2 GraphRAG is active under dense retrieval, append any unique live traces discovered via entity/1-hop
-    // graph traversal before rerank (scored cognitively by the store), capped at denseTopK + graphRag.topK.
-    const combinedTraces: ScoredMemoryTrace[] = [...dense.traces];
+    // Dense leg's own order (never includes graph-only additions so recall capture denseRanks stay accurate).
+    const denseOrder = dense.traces.map((trace) => trace.id);
+
+    // When Layer 2 GraphRAG is active under dense retrieval, score unique live GraphRAG-only traces with the same
+    // options as dense recall and keep them inside the candidate set so reranking can evaluate them alongside dense
+    // hits even when dense hits fill the reranker's maxCandidates window.
+    let combinedTraces: ScoredMemoryTrace[] = [...dense.traces];
     if (graphRagRes && graphRagRes.ran && graphRagRes.traces.length > 0) {
       const seenIds = new Set(combinedTraces.map((t) => t.id));
       const extras = graphRagRes.traces.filter((t) => !seenIds.has(t.id) && isLive(store, t.id));
       if (extras.length > 0) {
         const scoredExtras = store.scoreForRecall(extras, input.mood, {
-          neutralMood: input.options.neutralMood,
-          scoringWeights: input.options.scoringWeights,
+          neutralMood: denseOpts.neutralMood,
+          scoringWeights: denseOpts.scoringWeights,
           now: denseNow,
         });
-        combinedTraces.push(...scoredExtras);
+        const maxGraphSlots = Math.min(scoredExtras.length, Math.max(2, Math.floor(denseTopK / 4)));
+        const denseKeep = Math.max(0, denseTopK - maxGraphSlots);
+        combinedTraces =
+          combinedTraces.length > denseKeep
+            ? [...combinedTraces.slice(0, denseKeep), ...scoredExtras.slice(0, maxGraphSlots), ...combinedTraces.slice(denseKeep), ...scoredExtras.slice(maxGraphSlots)]
+            : [...combinedTraces, ...scoredExtras];
       }
     }
 
     // The rerank blends each scored trace's retrieval score with its rerank score, and the blend orders them.
-    const denseOrder = combinedTraces.map((trace) => trace.id);
     const reranked = await this.rerankCut(
       denseQueryText,
       combinedTraces.map((trace) => ({ id: trace.id, trace })),

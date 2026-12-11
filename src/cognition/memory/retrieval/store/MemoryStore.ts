@@ -2127,7 +2127,10 @@ export class MemoryStore {
           this.embeddingCache.set(trace.id, embedding);
           this.registerScope(trace.scope, trace.scopeId);
           if (this.config.enableGraphActivation) {
-            if (trace.entities.length === 0) {
+            // Only extract heuristic entities for legacy rows that never stored an `entities` array; preserve an
+            // explicitly encoded empty `entities: []` opt-out across restarts.
+            const meta = row.metadata ? safeParseJson<Record<string, unknown>>(row.metadata) : undefined;
+            if (trace.entities.length === 0 && !Array.isArray(meta?.entities)) {
               trace.entities = extractEntities(trace.content);
             }
             await this.ingestEntityGraph(trace);
@@ -2540,9 +2543,20 @@ export class MemoryStore {
               return rels
                 .filter((r) => {
                   if (r.type !== 'related_to' || r.label !== 'co_occurs') return false;
-                  if (allowedScopeKeys === null) return true;
                   const relScope = r.properties?.scopeKey;
-                  return typeof relScope === 'string' && allowedScopeKeys.has(relScope);
+                  if (allowedScopeKeys !== null && !(typeof relScope === 'string' && allowedScopeKeys.has(relScope))) {
+                    return false;
+                  }
+                  // Exclude edges whose originating trace was deleted, deactivated, or re-filed to another scope.
+                  const relTraceId = r.properties?.traceId;
+                  if (typeof relTraceId === 'string') {
+                    if (this.isDeleted(relTraceId)) return false;
+                    const cached = this.traceCache.get(relTraceId);
+                    if (cached && (!cached.isActive || (typeof relScope === 'string' && scopeKey(cached.scope, cached.scopeId) !== relScope))) {
+                      return false;
+                    }
+                  }
+                  return true;
                 })
                 .map((r) => ({
                   id: r.sourceId === nodeId ? r.targetId : r.sourceId,
@@ -4324,6 +4338,10 @@ export class MemoryStore {
       }
     }
 
+    // Key each co_occurs edge by (scopeKey, traceId, sorted entity pair):
+    // - `scopeKey` isolates tenants so identical entity pairs across different users never merge or bleed signals.
+    // - `traceId` preserves additive co-occurrence weight across multiple traces while keeping re-hydration of the
+    //   same trace idempotent, and lets read-side filtering ignore edges from deleted or re-filed traces.
     const traceScopeKey = scopeKey(trace.scope, trace.scopeId);
     for (let i = 0; i < ids.length; i++) {
       for (let j = i + 1; j < ids.length; j++) {
@@ -4331,7 +4349,7 @@ export class MemoryStore {
         const b = ids[i] < ids[j] ? ids[j] : ids[i];
         try {
           await kg.upsertRelation({
-            id: `co:${traceScopeKey}:${a}:${b}`,
+            id: `co:${traceScopeKey}:${trace.id}:${a}:${b}`,
             sourceId: a,
             targetId: b,
             type: 'related_to',

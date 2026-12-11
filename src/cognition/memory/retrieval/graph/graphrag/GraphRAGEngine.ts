@@ -989,9 +989,8 @@ ${content.slice(0, 8000)}`;
   // ===========================================================================
 
   private async detectCommunities(): Promise<number> {
-    if (this.graph.order < 2) return 0;
-
     this.communities.clear();
+    if (this.graph.order < 2) return 0;
 
     // Run Louvain community detection (lazy-loaded)
     const louvainFn = await resolveLouvain();
