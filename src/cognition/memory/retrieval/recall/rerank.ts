@@ -237,6 +237,14 @@ export class RecallReranker {
   }
 
   /**
+   * Whether a rerank call right now will invoke the provider instead of short-circuiting as loading, unavailable,
+   * disposed, or in failure back-off. Lets recall skip widening retrieval when no rerank pass will run.
+   */
+  canAttemptRerank(): boolean {
+    return this.state === 'ready' && !this.disposed && Date.now() >= this.backoffUntil;
+  }
+
+  /**
    * Stops the reranker: later calls, and the calls running now, keep the order (`unavailable`); a call running now
    * settles at once, without waiting for its provider or its deadline. The judge starts no further model call for
    * them, and the local model is released once its load and the reranks using it have ended. Never rejects.

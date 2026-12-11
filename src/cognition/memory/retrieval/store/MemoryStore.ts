@@ -2511,7 +2511,19 @@ export class MemoryStore {
   async query(
     queryText: string,
     currentMood: PADState,
-    options: CognitiveRetrievalOptions = {}
+    options: CognitiveRetrievalOptions = {},
+    internal?: {
+      /**
+       * Un-widened `topK` when dense recall widens retrieval for a reranker: captures each scope's first
+       * `baselineTopK * 2` vector hits and scores that exact baseline slice without a second vector or embedding call.
+       */
+      baselineTopK?: number;
+      /**
+       * When true, skips invoking `mechanismsEngine.onRetrieval` inside `query()` and returns `completeRetrieval`
+       * so the recall pipeline can invoke RIF/FOK once after reranking or fallback selects the final `topK`.
+       */
+      deferMechanisms?: boolean;
+    },
   ): Promise<{
     scored: ScoredMemoryTrace[];
     partial: PartiallyRetrievedTrace[];
@@ -2526,11 +2538,23 @@ export class MemoryStore {
     };
     /** The embedding manager returned no usable vector for the query: nothing was searched. */
     emptyQueryVector?: true;
+    /** Exact baseline cognitive ranking at `internal.baselineTopK` (present only when widening `topK`). */
+    baselineScored?: ScoredMemoryTrace[];
+    /** Exact baseline tip-of-the-tongue traces at `internal.baselineTopK` (present only when widening `topK`). */
+    baselinePartial?: PartiallyRetrievedTrace[];
+    /** Deferred retrieval-time mechanisms hook (present only when `internal.deferMechanisms` is true). */
+    completeRetrieval?: (selected: ScoredMemoryTrace[], useBaselinePool?: boolean) => void;
   }> {
     this.beginOperation();
     // The call's clock (`options.at`, which the manager checks), for the scoring and the tip-of-the-tongue check.
     const now = options.at ?? Date.now();
     const topK = options.topK ?? 20;
+    const baselineTopK =
+      internal?.baselineTopK !== undefined && internal.baselineTopK < topK
+        ? Math.max(0, internal.baselineTopK)
+        : undefined;
+    const baselineVectorLimit = baselineTopK !== undefined ? baselineTopK * 2 : undefined;
+    const deferMechanisms = internal?.deferMechanisms === true;
     const namespace = this.coordinationNamespace;
     const brain = this.brain;
 
@@ -2778,6 +2802,7 @@ export class MemoryStore {
 
     // Search across scopes
     const allCandidates: CandidateTrace[] = [];
+    const baselineCandidates: CandidateTrace[] | null = baselineTopK !== undefined ? [] : null;
     const vectorSearchStart = Date.now();
 
     if (this.tombstonedTraceIds.size > 0) {
@@ -2816,7 +2841,8 @@ export class MemoryStore {
         if (!durable.ok) continue;
 
         const staleDocuments: string[] = [];
-        for (const result of results.documents) {
+        for (let docIndex = 0; docIndex < results.documents.length; docIndex++) {
+          const result = results.documents[docIndex];
           if (
             this.tombstonedTraceIds.has(result.id) ||
             isTraceDeletePending(namespace, result.id)
@@ -2887,11 +2913,17 @@ export class MemoryStore {
               }
             }
           }
-          allCandidates.push({
+          const candidate: CandidateTrace = {
             trace,
             vectorSimilarity: result.similarityScore ?? 0,
             graphActivation,
-          });
+          };
+          allCandidates.push(candidate);
+          // Preserve each scope's un-widened `baselineTopK * 2` vector prefix (by raw index before per-doc filtering)
+          // so rerank fallback reproduces ordinary recall bit for bit without a second vector query.
+          if (baselineCandidates && docIndex < baselineVectorLimit!) {
+            baselineCandidates.push(candidate);
+          }
         }
         if (staleDocuments.length > 0) await this.deleteStaleDocuments(collection, staleDocuments);
       } catch {
@@ -2926,13 +2958,43 @@ export class MemoryStore {
     const partial = detectPartiallyRetrieved(activeCandidates, now, scoringContext);
     const scoringMs = Date.now() - scoringStart;
 
-    // Cognitive mechanisms: RIF + FOK
-    if (this.mechanismsEngine && scored.length > 0) {
-      const cutoff = scored[scored.length - 1].retrievalScore;
-      this.mechanismsEngine.onRetrieval(scored, activeCandidates, cutoff, []);
+    let baselineScored: ScoredMemoryTrace[] | undefined;
+    let baselinePartial: PartiallyRetrievedTrace[] | undefined;
+    let baselineActiveCandidates: CandidateTrace[] | undefined;
+    if (baselineCandidates) {
+      baselineActiveCandidates = baselineCandidates.filter(
+        (candidate) =>
+          candidate.trace.isActive &&
+          !this.tombstonedTraceIds.has(candidate.trace.id) &&
+          !isTraceDeletePending(namespace, candidate.trace.id),
+      );
+      baselineScored = scoreAndRankTraces(baselineActiveCandidates, scoringContext).slice(0, baselineTopK!);
+      baselinePartial = detectPartiallyRetrieved(baselineActiveCandidates, now, scoringContext);
     }
 
-    return { scored, partial, timings: { vectorSearchMs, scoringMs } };
+    const runMechanisms = (
+      selected: ScoredMemoryTrace[],
+      useBaselinePool = false,
+    ): void => {
+      if (!this.mechanismsEngine || selected.length === 0) return;
+      const candidatePool =
+        useBaselinePool && baselineActiveCandidates ? baselineActiveCandidates : activeCandidates;
+      const cutoff = selected[selected.length - 1].retrievalScore;
+      this.mechanismsEngine.onRetrieval(selected, candidatePool, cutoff, []);
+    };
+
+    // Cognitive mechanisms: RIF + FOK (deferred when the caller narrows candidates after reranking)
+    if (!deferMechanisms) {
+      runMechanisms(scored, false);
+    }
+
+    return {
+      scored,
+      partial,
+      timings: { vectorSearchMs, scoringMs },
+      ...(baselineScored !== undefined ? { baselineScored, baselinePartial } : {}),
+      ...(deferMechanisms ? { completeRetrieval: runMechanisms } : {}),
+    };
   }
 
   // =========================================================================

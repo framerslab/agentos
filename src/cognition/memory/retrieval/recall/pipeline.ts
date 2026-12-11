@@ -281,13 +281,16 @@ function legEntry(leg: { leg: MemoryRecallCapture['legs'][number]['leg']; ran: b
  * With a `recall.rerank` that names a provider ({@link RecallReranker}), the best candidates are scored against the
  * turn's own text and reordered by the blend of the score each holds and its rerank score
  * (`0.7 × score + 0.3 × rerank score`); the candidates the reranker was not sent keep their order after them. When
- * `maxCandidates` exceeds `topK`, both `'dense'` and `'hybrid'` retrieve and rerank up to `maxCandidates` candidates
- * before cutting to `topK`, and fall back to the top `topK` pre-rerank hits when the rerank does not answer. Under
- * `'dense'` the score is the trace's retrieval score, which the blend replaces. Under `'hybrid'` it is the fused score
- * over the best fused score of the rerank window's recalled candidates, at most 1 (a supplied candidate's score, on
- * the caller's scale, is never read as the best), so both terms run from 0 to 1 as under `'dense'`; the fused scores
- * and each trace's retrieval score stay, and a memory question's reserved candidates not already promoted into the
- * top `topK` follow, unscored. A rerank that does not answer leaves the order as it was. The reranker is built by
+ * `maxCandidates` exceeds `topK`, `'dense'` widens retrieval (when the reranker can run, up to
+ * `min(maxCandidates, topK × overFetch)`) and `'hybrid'` draws up to `maxCandidates` candidates from its ordinary
+ * `topK × overFetch` fused pool before slicing to `topK`, falling back bit for bit to the ordinary top `topK` hits
+ * when the rerank does not answer. Under `'dense'` the score is the trace's retrieval score, which the blend replaces.
+ * Under `'hybrid'` it is the fused score over the best fused score of the rerank window's recalled candidates, at most
+ * 1 (a supplied candidate's score, on the caller's scale, is never read as the best), so both terms run from 0 to 1 as
+ * under `'dense'`; the fused scores and each trace's retrieval score stay, a memory question's reserved candidate
+ * promoted into the final `topK` is not repeated (and carries no `reserve` flag), and any remaining reserved candidate
+ * follows the cut (carrying its `rerankScore` when it fell inside the scored window, or none when it sat past it). A
+ * rerank that does not answer leaves the order as it was. The reranker is built by
  * {@link RecallPipeline.configureRerank}, never by a run.
  */
 export class RecallPipeline {
@@ -377,10 +380,17 @@ export class RecallPipeline {
     const denseQueryText = input.query ?? input.denseQuery;
     const denseTopK = input.options.topK ?? RECALL_CONSTANTS.topK;
     const safeDenseTopK = Math.max(0, denseTopK);
-    const denseFetchTopK =
-      this.reranker && safeDenseTopK > 0
-        ? Math.max(safeDenseTopK, this.reranker.maxCandidates)
-        : safeDenseTopK;
+    // Bound dense widening to `topK × overFetch` and skip widening whenever the reranker cannot attempt a pass
+    // (loading, unavailable, disposed, or in backoff), so oversized `maxCandidates` cannot stall a turn.
+    const maxWidenedDenseTopK = Math.max(safeDenseTopK, safeDenseTopK * RECALL_CONSTANTS.overFetch);
+    const denseWidenForRerank =
+      this.reranker !== null &&
+      safeDenseTopK > 0 &&
+      this.reranker.canAttemptRerank() &&
+      this.reranker.maxCandidates > safeDenseTopK;
+    const denseFetchTopK = denseWidenForRerank
+      ? Math.min(this.reranker!.maxCandidates, maxWidenedDenseTopK)
+      : safeDenseTopK;
     const denseNow = input.options.at ?? Date.now();
     const denseGraphRagQuery: LegQuery = {
       query: denseQueryText,
@@ -416,14 +426,16 @@ export class RecallPipeline {
       : Promise.resolve(null);
 
     const denseOpts = denseOptionsFor(input.options, settings?.order);
+    const denseWidened = denseFetchTopK > safeDenseTopK;
     const denseLegOpts =
-      denseFetchTopK > denseTopK ? { ...denseOpts, topK: denseFetchTopK } : denseOpts;
+      denseWidened || denseFetchTopK > denseTopK ? { ...denseOpts, topK: denseFetchTopK } : denseOpts;
     const [dense, graphRagRes] = await Promise.all([
       denseLeg(
         { store, graph: this.deps.graph(), graphConfig: this.deps.graphConfig() },
         input.denseQuery,
         input.mood,
         denseLegOpts,
+        denseWidened ? { baselineTopK: safeDenseTopK, deferSideEffects: true } : undefined,
       ),
       graphRagPromise,
     ]);
@@ -441,29 +453,39 @@ export class RecallPipeline {
 
     // Recheck liveness after concurrent retrieval legs settle so soft-deleted traces cannot reach the return path.
     const liveDense = dense.traces.filter((trace) => isLive(store, trace.id));
-    // Dense leg's own order (never includes graph-only additions so recall capture denseRanks stay accurate).
-    const denseOrder = liveDense.map((trace) => trace.id);
 
     // When Layer 2 GraphRAG is active under dense retrieval, score unique live GraphRAG-only traces with the same
     // options as dense recall. Build both:
-    // - `fallbackOrder`: stays within `safeDenseTopK` dense hits and reserves GraphRAG slots inside `safeDenseTopK`
-    //   (used when no reranker is configured or reranking skips),
-    // - `rerankPool`: holds the full over-fetched `liveDense` pool and reserves GraphRAG slots inside the reranker's
+    // - `fallbackOrder`: uses `dense.baseline` (exact un-widened vector prefix + trust filter + graph activation)
+    //   and reserves GraphRAG slots inside `safeDenseTopK` (used when no reranker is configured or reranking skips),
+    // - `rerankPool`: holds the full widened `liveDense` pool and reserves GraphRAG slots inside the reranker's
     //   `maxCandidates` window (independent of `safeDenseTopK`).
-    const denseBase = liveDense.slice(0, safeDenseTopK);
+    const denseBase = dense.baseline
+      ? dense.baseline.traces.filter((trace) => isLive(store, trace.id))
+      : liveDense.slice(0, safeDenseTopK);
     let fallbackOrder: ScoredMemoryTrace[] = [...denseBase];
     let rerankPool: ScoredMemoryTrace[] = this.reranker ? [...liveDense] : fallbackOrder;
-    const denseGraphRagOnlyIds = new Set<string>();
+    // Track GraphRAG-only IDs separately for the reranked and fallback orders: a trace admitted into `fallbackOrder`
+    // via GraphRAG that only appeared past `denseBase` in the widened dense list is NOT baseline-verified on fallback,
+    // so it must still trigger durable revalidation (and be dropped on verification outage) if fallback is selected.
+    const rerankGraphRagOnlyIds = new Set<string>();
+    const fallbackGraphRagOnlyIds = new Set<string>();
     if (graphRagRes && graphRagRes.ran && graphRagRes.traces.length > 0) {
       const seenInDense = new Set(liveDense.map((t) => t.id));
       const rerankExtras = graphRagRes.traces.filter((t) => !seenInDense.has(t.id) && isLive(store, t.id));
-      for (const extra of rerankExtras) denseGraphRagOnlyIds.add(extra.id);
+      for (const extra of rerankExtras) rerankGraphRagOnlyIds.add(extra.id);
 
+      // Reuse `rerankExtras` only when `denseBase` holds the exact same trace set as `liveDense`; otherwise re-filter
+      // against `denseBase` so GraphRAG hits absent from the un-widened baseline still enter `fallbackOrder` and are
+      // marked GraphRAG-only for fallback verification.
+      const sameDenseSet =
+        denseBase.length === liveDense.length &&
+        denseBase.every((trace, index) => trace.id === liveDense[index].id);
       const seenInBase = new Set(denseBase.map((t) => t.id));
-      const fallbackExtras =
-        denseBase.length === liveDense.length
-          ? rerankExtras
-          : graphRagRes.traces.filter((t) => !seenInBase.has(t.id) && isLive(store, t.id));
+      const fallbackExtras = sameDenseSet
+        ? rerankExtras
+        : graphRagRes.traces.filter((t) => !seenInBase.has(t.id) && isLive(store, t.id));
+      for (const extra of fallbackExtras) fallbackGraphRagOnlyIds.add(extra.id);
 
       const uniqueExtras = new Map<string, MemoryTrace>();
       for (const extra of [...rerankExtras, ...fallbackExtras]) uniqueExtras.set(extra.id, extra);
@@ -481,13 +503,12 @@ export class RecallPipeline {
           const scored = scoredById.get(t.id);
           return scored ? [scored] : [];
         });
-        const scoredRerankExtras =
-          denseBase.length === liveDense.length
-            ? scoredFallbackExtras
-            : rerankExtras.flatMap((t) => {
-                const scored = scoredById.get(t.id);
-                return scored ? [scored] : [];
-              });
+        const scoredRerankExtras = sameDenseSet
+          ? scoredFallbackExtras
+          : rerankExtras.flatMap((t) => {
+              const scored = scoredById.get(t.id);
+              return scored ? [scored] : [];
+            });
         if (scoredFallbackExtras.length > 0) {
           fallbackOrder = placeGraphExtrasInWindow(denseBase, scoredFallbackExtras, safeDenseTopK);
         }
@@ -517,17 +538,20 @@ export class RecallPipeline {
       usableFor: denseGraphRagQuery.usableFor,
     };
     // Use reranked order when the provider scored; otherwise fall back to `fallbackOrder` so skipped reranks keep
-    // GraphRAG slots within `denseTopK`. Revalidate liveness, content version, scope, and eligibility after reranking
-    // and context verification settle, then cap at `denseTopK`.
-    const orderedTraces =
-      reranked.scores.size > 0
-        ? reranked.cut.map((entry) => entry.trace)
-        : fallbackOrder;
+    // exact baseline dense hits and GraphRAG slots within `safeDenseTopK`. Revalidate liveness, content version, scope,
+    // and eligibility after reranking and context verification settle, then cap at `safeDenseTopK`.
+    const rerankApplied = reranked.scores.size > 0;
+    const orderedTraces = rerankApplied
+      ? reranked.cut.map((entry) => entry.trace)
+      : fallbackOrder;
+    const activeGraphRagOnlyIds = rerankApplied
+      ? rerankGraphRagOnlyIds
+      : fallbackGraphRagOnlyIds;
     const { graphRagItems, isCandidateValid } = await verifyRecallOutputs(
       store,
       graphRag,
       orderedTraces.map((trace) => trace.id),
-      denseGraphRagOnlyIds,
+      activeGraphRagOnlyIds,
       graphRagRes?.contextItems,
       denseEligibility,
     );
@@ -535,15 +559,30 @@ export class RecallPipeline {
     const finalScored = orderedTraces
       .filter(isCandidateValid)
       .slice(0, safeDenseTopK);
+
+    // Run deferred retrieval-time mechanisms (RIF/FOK) and Hebbian co-activation once on the final selected dense hits
+    // so unshown candidates from the widened rerank window never create graph links or escape forgetting.
+    const finalDenseSelected = finalScored.filter((trace) => !activeGraphRagOnlyIds.has(trace.id));
+    await dense.completeSideEffects?.(finalDenseSelected, !rerankApplied);
+
+    // Dense leg's own order (never includes graph-only additions so recall capture denseRanks stay accurate).
+    // On fallback from a widened query, report the baseline leg's order, counts, and partials.
+    const denseLegForReport =
+      !rerankApplied && dense.baseline
+        ? { ...dense, traces: dense.baseline.traces, ineligible: dense.baseline.ineligible }
+        : dense;
+    const denseOrder = (!rerankApplied && dense.baseline ? denseBase : liveDense).map((trace) => trace.id);
+    const finalPartial = !rerankApplied && dense.baseline ? dense.baseline.partial : dense.partial;
+
     return {
       scored: finalScored,
       denseOrder,
-      partial: dense.partial,
+      partial: finalPartial,
       storeTimings: dense.storeTimings,
-      legs: [legEntry(dense), ...(graphRagRes ? [legEntry(graphRagRes)] : [])],
+      legs: [legEntry(denseLegForReport), ...(graphRagRes ? [legEntry(graphRagRes)] : [])],
       retrieval: 'dense',
       reranker: reranked.record,
-      ...(reranked.scores.size > 0 ? { rerankScores: Object.fromEntries(reranked.scores) } : {}),
+      ...(rerankApplied ? { rerankScores: Object.fromEntries(reranked.scores) } : {}),
       rerankMs: reranked.ms,
       reserve: { fired: false, ids: [] },
       suppliedIds: [],
@@ -584,11 +623,9 @@ export class RecallPipeline {
     const now = options.at ?? Date.now();
     const topK = options.topK ?? c.topK;
     const safeTopK = Math.max(0, topK);
-    const rerankLimit =
-      this.reranker && safeTopK > 0
-        ? Math.max(safeTopK, this.reranker.maxCandidates)
-        : safeTopK;
-    const fetch = Math.max(safeTopK * c.overFetch, rerankLimit);
+    // Keep leg fetch and supplied admission strictly bounded by `safeTopK * c.overFetch` so fusion, dedupe, reserve,
+    // and skipped-rerank fallback stay bit-for-bit identical to baseline recall even when `maxCandidates` is large.
+    const fetch = safeTopK * c.overFetch;
     const legQuery: LegQuery = {
       query: input.query ?? input.denseQuery,
       scopes: options.scopes ?? [],
@@ -727,12 +764,16 @@ export class RecallPipeline {
     const rejected = supplied && supplied.outOfScope + supplied.ineligible > 0 ? { outOfScope: supplied.outOfScope, ineligible: supplied.ineligible } : null;
     const shownSupplied = new Set(suppliedIds);
 
-    // The rerank orders the broad candidate window (`max(topK, maxCandidates)`) before slicing to `topK`, with any
-    // remaining reserved candidates after it. A fused score is at most `1 / (rrfK + 1)`, so it is blended as its share
-    // of the best fused score among the window's recalled candidates: both terms then run from 0 to 1, as under dense.
-    // A supplied candidate's score is on the caller's own scale, so it is not read as the best (it would shrink every
-    // recalled share), and its own share is at most 1. Each fused score and each trace's retrieval score stay as they
-    // were; only the order changes.
+    // The rerank orders the broad candidate window inside the already-bounded deduped pool (`max(topK, min(maxCandidates, kept.length))`)
+    // before slicing to `topK`, with any remaining reserved candidates after it. A fused score is at most
+    // `1 / (rrfK + 1)`, so it is blended as its share of the best fused score among the window's recalled candidates:
+    // both terms then run from 0 to 1, as under dense. A supplied candidate's score is on the caller's own scale, so
+    // it is not read as the best (it would shrink every recalled share), and its own share is at most 1. Each fused
+    // score and each trace's retrieval score stay as they were; only the order changes.
+    const rerankLimit =
+      this.reranker && safeTopK > 0 && this.reranker.canAttemptRerank()
+        ? Math.max(safeTopK, Math.min(this.reranker.maxCandidates, kept.length))
+        : safeTopK;
     const rerankWindow = kept.slice(0, rerankLimit);
     const bestOf = (entries: typeof rerankWindow): number => entries.reduce((best, entry) => Math.max(best, entry.fusedScore), 0);
     const bestFused = bestOf(rerankWindow.filter((entry) => entry.ranks.supplied === undefined)) || bestOf(rerankWindow);
