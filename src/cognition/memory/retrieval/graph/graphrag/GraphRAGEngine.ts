@@ -349,6 +349,8 @@ export class GraphRAGEngine implements IGraphRAGEngine {
   /** Monotonic mutation counter tracking unpersisted in-memory changes for durable retry safety. */
   private stateVersion = 0;
   private persistenceDirty = false;
+  /** Tail of the serialized persistence-save chain (see {@link persistAll}). */
+  private persistChain: Promise<void> = Promise.resolve();
   /** Community IDs whose LLM summary needs (re-)generation without necessarily reclustering topology. */
   private communitiesNeedingSummary: Set<string> = new Set();
   /** Community IDs with generated summaries whose vector upsert has not yet been confirmed. */
@@ -619,46 +621,8 @@ export class GraphRAGEngine implements IGraphRAGEngine {
     };
 
     const freqAffected = collectWithAncestors(frequencyChangedEntityIds);
-    if (freqAffected.size > 0) {
-      const ordered = [...freqAffected]
-        .map((id) => this.communities.get(id))
-        .filter((c): c is GraphCommunity => c !== undefined)
-        .sort((a, b) => a.level - b.level);
-      for (const community of ordered) {
-        if (community.level === 0) {
-          let importance = community.relationshipIds.length;
-          const sortedEntities: GraphEntity[] = [];
-          for (const eId of community.entityIds) {
-            const entity = this.entities.get(eId);
-            if (entity) {
-              importance += entity.frequency;
-              sortedEntities.push(entity);
-            }
-          }
-          sortedEntities.sort((a, b) => b.frequency - a.frequency);
-          const nextTitle = sortedEntities.slice(0, 3).map((e) => e.name).join(', ') || community.title;
-          if (community.importance !== importance || community.title !== nextTitle) {
-            community.importance = importance;
-            community.title = nextTitle;
-            this.markPersistenceDirty();
-          }
-        } else {
-          let totalImportance = 0;
-          const childTitles: string[] = [];
-          for (const childId of community.childCommunityIds) {
-            const child = this.communities.get(childId);
-            if (!child) continue;
-            totalImportance += child.importance;
-            if (child.title) childTitles.push(child.title);
-          }
-          const nextTitle = childTitles.length > 0 ? childTitles.slice(0, 3).join(' + ') : community.title;
-          if (community.importance !== totalImportance || community.title !== nextTitle) {
-            community.importance = totalImportance;
-            community.title = nextTitle;
-            this.markPersistenceDirty();
-          }
-        }
-      }
+    if (freqAffected.size > 0 && this.refreshCommunityMetrics(this.communities, freqAffected)) {
+      this.markPersistenceDirty();
     }
 
     const contentAffected = collectWithAncestors(contentChangedEntityIds);
@@ -680,6 +644,55 @@ export class GraphRAGEngine implements IGraphRAGEngine {
     }
 
     return invalidatedCommunityIds;
+  }
+
+  /**
+   * Recomputes `importance` and `title` for the given communities of `communities` (and
+   * nothing else) from current entity frequencies, lowest level first so parent communities
+   * aggregate refreshed children. Returns true when any value changed.
+   */
+  private refreshCommunityMetrics(
+    communities: Map<string, GraphCommunity>,
+    ids: Iterable<string>,
+  ): boolean {
+    let changed = false;
+    const ordered = [...ids]
+      .map((id) => communities.get(id))
+      .filter((c): c is GraphCommunity => c !== undefined)
+      .sort((a, b) => a.level - b.level);
+    for (const community of ordered) {
+      let importance: number;
+      let nextTitle: string;
+      if (community.level === 0) {
+        importance = community.relationshipIds.length;
+        const sortedEntities: GraphEntity[] = [];
+        for (const eId of community.entityIds) {
+          const entity = this.entities.get(eId);
+          if (entity) {
+            importance += entity.frequency;
+            sortedEntities.push(entity);
+          }
+        }
+        sortedEntities.sort((a, b) => b.frequency - a.frequency);
+        nextTitle = sortedEntities.slice(0, 3).map((e) => e.name).join(', ') || community.title;
+      } else {
+        importance = 0;
+        const childTitles: string[] = [];
+        for (const childId of community.childCommunityIds) {
+          const child = communities.get(childId);
+          if (!child) continue;
+          importance += child.importance;
+          if (child.title) childTitles.push(child.title);
+        }
+        nextTitle = childTitles.length > 0 ? childTitles.slice(0, 3).join(' + ') : community.title;
+      }
+      if (community.importance !== importance || community.title !== nextTitle) {
+        community.importance = importance;
+        community.title = nextTitle;
+        changed = true;
+      }
+    }
+    return changed;
   }
 
   private async deleteStaleVectors(
@@ -1736,6 +1749,9 @@ ${content.slice(0, 8000)}`;
    * per-community summary, vector, and revision bookkeeping to match it.
    */
   private installCommunities(next: Map<string, GraphCommunity>): void {
+    // Entity frequencies can change during the hierarchy await without a topology change;
+    // recompute importance and titles from the current entities before publishing.
+    this.refreshCommunityMetrics(next, next.keys());
     this.communities = next;
     this.rebuildEntityCommunityIndex();
     this.communitiesNeedingSummary.clear();
@@ -2578,7 +2594,10 @@ Provide a comprehensive answer based on the information above.`,
     }> = [];
 
     const seenCommunities = new Set<string>();
-    for (const entity of matchedEntities) {
+    // While a rebuild is pending, the retained community map may still describe removed
+    // documents; omit community summaries until membership is current again.
+    const communityEntities = this.communitiesDirty ? [] : matchedEntities;
+    for (const entity of communityEntities) {
       const communityIds = this.entityToCommunities.get(entity.id);
       if (!communityIds) continue;
       for (const communityId of communityIds) {
@@ -2721,6 +2740,7 @@ Provide a comprehensive answer based on the information above.`,
     try {
       await this.communityRebuildPromise?.catch(() => undefined);
       await this.vectorWriteChain.catch(() => undefined);
+      await this.persistChain;
       this.entities.clear();
       this.entitiesByNormalizedName.clear();
       this.relationships.clear();
@@ -3072,7 +3092,17 @@ Provide a comprehensive answer based on the information above.`,
     return loadedEntitiesWithEmbedding;
   }
 
-  private async persistAll(): Promise<void> {
+  /**
+   * Serializes whole saves: each save deletes and rewrites every table across several awaited
+   * statements, so overlapping saves could interleave rows from different snapshots.
+   */
+  private persistAll(): Promise<void> {
+    const run = this.persistChain.then(() => this.persistAllNow());
+    this.persistChain = run.catch(() => undefined);
+    return run;
+  }
+
+  private async persistAllNow(): Promise<void> {
     if (!this.persistenceAdapter) return;
     const versionBeforePersist = this.stateVersion;
 

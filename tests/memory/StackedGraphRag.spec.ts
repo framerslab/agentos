@@ -1455,81 +1455,92 @@ describe('Stacked GraphRAG + Layer 1 Entity Graph Activation', () => {
     try {
       const brain1 = await Brain.openSqlite(dbPath, { brainId: 'graphrag-interrupted-detect' });
       const vs1 = new InMemoryVectorStore();
-      await vs1.initialize({
-        id: 'interrupted-detect-vs1',
-        type: 'in_memory',
-        similarityMetric: 'cosine',
-        defaultEmbeddingDimension: 8,
-      });
-      const llmProvider = {
-        generateText: async (prompt: string) => {
-          if (prompt.startsWith('Extract all entities') && prompt.includes('First topology document')) {
-            return JSON.stringify({
-              entities: [
-                { name: 'Aurora Project', type: 'concept', description: 'Snapshot service' },
-                { name: 'Cobalt Vault', type: 'concept', description: 'Snapshot storage' },
-              ],
-              relationships: [
-                { source: 'Aurora Project', target: 'Cobalt Vault', type: 'uses', description: 'stores snapshots' },
-              ],
-            });
-          }
-          if (prompt.startsWith('Extract all entities') && prompt.includes('Second topology document')) {
-            return JSON.stringify({
-              entities: [
-                { name: 'Zephyr Relay', type: 'concept', description: 'Message relay' },
-                { name: 'Vulcan Engine', type: 'concept', description: 'Job runner' },
-              ],
-              relationships: [
-                { source: 'Zephyr Relay', target: 'Vulcan Engine', type: 'uses', description: 'dispatches jobs' },
-              ],
-            });
-          }
-          return 'Community summary.';
-        },
-      };
-      const base = makeKeywordEmbedder();
-      let abortOnText: string | null = null;
-      let activeAbortController: AbortController | null = null;
-      const abortingEmbedder: IEmbeddingManager = {
-        ...base,
-        generateEmbeddings: async (req) => {
-          const texts = Array.isArray(req.texts) ? req.texts : [req.texts];
-          const needle = abortOnText;
-          if (needle && texts.some((t) => t.includes(needle))) {
-            activeAbortController?.abort();
-          }
-          return base.generateEmbeddings(req);
-        },
-      } as IEmbeddingManager;
-      const engine1 = new GraphRAGEngine({
-        vectorStore: vs1,
-        embeddingManager: abortingEmbedder,
-        llmProvider,
-        persistenceAdapter: brain1,
-      });
-      await engine1.initialize(engineConfig);
+      let engine1: GraphRAGEngine | undefined;
+      try {
+        await vs1.initialize({
+          id: 'interrupted-detect-vs1',
+          type: 'in_memory',
+          similarityMetric: 'cosine',
+          defaultEmbeddingDimension: 8,
+        });
+        const llmProvider = {
+          generateText: async (prompt: string) => {
+            if (prompt.startsWith('Extract all entities') && prompt.includes('First topology document')) {
+              return JSON.stringify({
+                entities: [
+                  { name: 'Aurora Project', type: 'concept', description: 'Snapshot service' },
+                  { name: 'Cobalt Vault', type: 'concept', description: 'Snapshot storage' },
+                ],
+                relationships: [
+                  { source: 'Aurora Project', target: 'Cobalt Vault', type: 'uses', description: 'stores snapshots' },
+                ],
+              });
+            }
+            if (prompt.startsWith('Extract all entities') && prompt.includes('Second topology document')) {
+              return JSON.stringify({
+                entities: [
+                  { name: 'Zephyr Relay', type: 'concept', description: 'Message relay' },
+                  { name: 'Vulcan Engine', type: 'concept', description: 'Job runner' },
+                ],
+                relationships: [
+                  { source: 'Zephyr Relay', target: 'Vulcan Engine', type: 'uses', description: 'dispatches jobs' },
+                ],
+              });
+            }
+            return 'Community summary.';
+          },
+        };
+        const base = makeKeywordEmbedder();
+        let abortOnText: string | null = null;
+        let activeAbortController: AbortController | null = null;
+        const abortingEmbedder: IEmbeddingManager = {
+          ...base,
+          generateEmbeddings: async (req) => {
+            const texts = Array.isArray(req.texts) ? req.texts : [req.texts];
+            const needle = abortOnText;
+            if (needle && texts.some((t) => t.includes(needle))) {
+              activeAbortController?.abort();
+            }
+            return base.generateEmbeddings(req);
+          },
+        } as IEmbeddingManager;
+        engine1 = new GraphRAGEngine({
+          vectorStore: vs1,
+          embeddingManager: abortingEmbedder,
+          llmProvider,
+          persistenceAdapter: brain1,
+        });
+        await engine1.initialize(engineConfig);
 
-      // Completed first ingest: communities exist and are persisted.
-      await engine1.ingestDocuments([{ id: 'doc-1', content: 'First topology document.' }]);
-      expect((await engine1.getCommunities()).length).toBeGreaterThan(0);
+        // Completed first ingest: communities exist and are persisted.
+        await engine1.ingestDocuments([{ id: 'doc-1', content: 'First topology document.' }]);
+        const initialCommunityIds = (await engine1.getCommunities()).map((c) => c.id).sort();
+        expect(initialCommunityIds.length).toBeGreaterThan(0);
 
-      // Second ingest commits new topology, then aborts before community detection runs.
-      const controller = new AbortController();
-      activeAbortController = controller;
-      abortOnText = 'Zephyr Relay';
-      await engine1.ingestDocuments(
-        [{ id: 'doc-2', content: 'Second topology document.' }],
-        { signal: controller.signal },
-      );
-      abortOnText = null;
+        // Second ingest commits new topology, then aborts before community detection runs.
+        const controller = new AbortController();
+        activeAbortController = controller;
+        abortOnText = 'Zephyr Relay';
+        await engine1.ingestDocuments(
+          [{ id: 'doc-2', content: 'Second topology document.' }],
+          { signal: controller.signal },
+        );
+        abortOnText = null;
 
-      // Start the pending rebuild and shut down while it waits on its first await.
-      const pendingRead = engine1.getCommunities().catch(() => []);
-      await engine1.shutdown();
-      await pendingRead;
-      await vs1.shutdown();
-      await brain1.close();
+        // Start the pending rebuild and shut down while it waits on its first await. The
+        // interrupted rebuild must not publish: the read still sees the initial communities.
+        const pendingRead = engine1.getCommunities();
+        await engine1.shutdown();
+        const readDuringShutdown = await pendingRead;
+        expect(readDuringShutdown.map((c) => c.id).sort()).toEqual(initialCommunityIds);
+      } finally {
+        try {
+          await engine1?.shutdown();
+          await vs1.shutdown();
+        } finally {
+          await brain1.close();
+        }
+      }
 
       // Restart from the same SQLite state: the unfinished rebuild must run again.
       const brain2 = await Brain.openSqlite(dbPath, { brainId: 'graphrag-interrupted-detect' });
