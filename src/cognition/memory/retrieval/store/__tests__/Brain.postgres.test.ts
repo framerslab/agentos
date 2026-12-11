@@ -24,9 +24,9 @@ import {
   type StorageRunResult,
 } from '@framers/sql-storage-adapter';
 import { Brain } from '../Brain.js';
-import { MigrationRunner, MIGRATIONS, type Migration } from '../migrations/index.js';
+import { MigrationRunner, MIGRATIONS, LATEST_SCHEMA_VERSION, type Migration } from '../migrations/index.js';
 import { fillScopeIds } from '../migrations/v2-to-v3.js';
-import { PORTABLE_TABLES } from '../portable-tables.js';
+import { PORTABLE_TABLES, RELATIONSHIP_TABLES } from '../portable-tables.js';
 
 const POSTGRES_URL = process.env.AGENTOS_TEST_POSTGRES_URL;
 const describeIfPostgres = POSTGRES_URL ? describe : describe.skip;
@@ -37,7 +37,7 @@ function uniqueBrainId(): string {
 
 async function cleanup(brain: Brain): Promise<void> {
   // Order matters: child tables before parents to satisfy FKs.
-  for (const table of [...PORTABLE_TABLES].reverse()) {
+  for (const table of [...PORTABLE_TABLES, ...RELATIONSHIP_TABLES].reverse()) {
     try {
       await brain.run(`DELETE FROM ${table} WHERE brain_id = ?`, [brain.brainId]);
     } catch (err) {
@@ -316,7 +316,7 @@ describeIfPostgres('Brain.openPostgres', () => {
 
     // Schema initialised; brain_meta seeded.
     const ver = await brain.getMeta('schema_version');
-    expect(ver).toBe('3');
+    expect(ver).toBe(String(LATEST_SCHEMA_VERSION));
   });
 
   it('throws when brainId is missing', async () => {
@@ -381,14 +381,14 @@ describeIfPostgres('Brain.openPostgres', () => {
 
     const brain1 = await Brain.openPostgres(POSTGRES_URL!, { brainId });
     openedBrains.push(brain1);
-    expect(await brain1.getMeta('schema_version')).toBe('3');
+    expect(await brain1.getMeta('schema_version')).toBe(String(LATEST_SCHEMA_VERSION));
     await brain1.close();
     openedBrains.pop();
 
-    // Second open should detect v3 and skip migration without error.
+    // Second open should detect latest schema version and skip migration without error.
     const brain2 = await Brain.openPostgres(POSTGRES_URL!, { brainId });
     openedBrains.push(brain2);
-    expect(await brain2.getMeta('schema_version')).toBe('3');
+    expect(await brain2.getMeta('schema_version')).toBe(String(LATEST_SCHEMA_VERSION));
   });
 
   it('files at the next open a trace a release without scope_id wrote to a brain at version 3', async () => {
@@ -493,12 +493,12 @@ describeIfPostgres('Brain.openPostgres', () => {
     ]);
     openedBrains.push(brainA, brainB);
 
-    // Both must see schema_version = '3' (latest). MigrationRunner's lock
+    // Both must see schema_version = latest. MigrationRunner's lock
     // and transaction let one open run the migrations while the other waits;
     // both run the schema step, where a create that loses the race to the
     // other connection runs again and finds the object.
-    expect(await brainA.getMeta('schema_version')).toBe('3');
-    expect(await brainB.getMeta('schema_version')).toBe('3');
+    expect(await brainA.getMeta('schema_version')).toBe(String(LATEST_SCHEMA_VERSION));
+    expect(await brainB.getMeta('schema_version')).toBe(String(LATEST_SCHEMA_VERSION));
 
     // Both must be able to write and read independently (no corruption).
     await brainA.run(
@@ -540,7 +540,7 @@ describeIfPostgres('Brain.openPostgres', () => {
         }
         expect(failures).toEqual([]);
         for (const brain of fresh) {
-          expect(await brain.getMeta('schema_version')).toBe('3');
+          expect(await brain.getMeta('schema_version')).toBe(String(LATEST_SCHEMA_VERSION));
         }
         const created = await admin.all<{ n: string | number }>(
           `SELECT count(*) AS n FROM information_schema.tables WHERE table_schema = $1 AND table_name = 'memory_traces'`,
@@ -592,7 +592,7 @@ describeIfPostgres('Brain.openPostgres', () => {
       });
       brain = await Brain.openWithAdapter(racing, { brainId: uniqueBrainId() });
       expect(lost).toEqual(SCOPE_ID_INDEXES);
-      expect(await brain.getMeta('schema_version')).toBe('3');
+      expect(await brain.getMeta('schema_version')).toBe(String(LATEST_SCHEMA_VERSION));
       const indexes = await admin.all<{ indexname: string }>(
         `SELECT indexname FROM pg_indexes WHERE schemaname = $1 AND tablename = 'memory_traces'`,
         [schema],
@@ -632,7 +632,7 @@ describeIfPostgres('Brain.openPostgres', () => {
       });
       brain = await Brain.openWithAdapter(racing, { brainId });
       expect(lost).toEqual([false]);
-      expect(await brain.getMeta('schema_version')).toBe('3');
+      expect(await brain.getMeta('schema_version')).toBe(String(LATEST_SCHEMA_VERSION));
       const indexes = await admin.all<{ indexname: string }>(
         `SELECT indexname FROM pg_indexes WHERE schemaname = $1 AND tablename = 'memory_traces'`,
         [schema],
@@ -662,8 +662,9 @@ describeIfPostgres('Brain.openPostgres', () => {
       await first.close();
       const statement = 'CREATE INDEX IF NOT EXISTS idx_memory_traces_brain_strength ON memory_traces (brain_id, strength)';
       let runs = 0;
-      const v4: Migration = {
-        version: 4,
+      const nextVersion = LATEST_SCHEMA_VERSION + 1;
+      const nextMigration: Migration = {
+        version: nextVersion,
         async up(adapter) {
           runs += 1;
           await adapter.exec(statement);
@@ -676,15 +677,15 @@ describeIfPostgres('Brain.openPostgres', () => {
         lost.push(inTransaction);
         await loseRace(rival, admin, script, run);
       });
-      const result = await MigrationRunner.runPending(racing, createStorageFeatures(racing), brainId, [...MIGRATIONS, v4]);
+      const result = await MigrationRunner.runPending(racing, createStorageFeatures(racing), brainId, [...MIGRATIONS, nextMigration]);
       expect(lost).toEqual([true]);
       expect(runs).toBe(2);
-      expect(result.applied).toEqual([4]);
+      expect(result.applied).toEqual([nextVersion]);
       const version = await admin.get<{ value: string }>(
         `SELECT value FROM ${schema}.brain_meta WHERE brain_id = $1 AND key = 'schema_version'`,
         [brainId],
       );
-      expect(version?.value).toBe('4');
+      expect(version?.value).toBe(String(nextVersion));
       const indexes = await admin.all<{ indexname: string }>(
         `SELECT indexname FROM pg_indexes WHERE schemaname = $1 AND tablename = 'memory_traces'`,
         [schema],
@@ -792,7 +793,7 @@ describeIfPostgres('Brain.openPostgres', () => {
       await writing;
       const opened = await Brain.openPostgres(url.toString(), { brainId: uniqueBrainId() });
       openedBrains.push(opened);
-      expect(await opened.getMeta('schema_version')).toBe('3');
+      expect(await opened.getMeta('schema_version')).toBe(String(LATEST_SCHEMA_VERSION));
     } finally {
       release();
       await transaction;

@@ -1,12 +1,18 @@
 import type { StorageAdapter } from '@framers/sql-storage-adapter';
 import { sha256Hex } from '../../../../core/utils/sha256.js';
 import { createContentSafeConsole } from '../../../../core/logging/contentSafeConsole.js';
-import { CONVERSATION_SCOPE_TABLES, LEGACY_OWNER_TABLE, PORTABLE_TABLES } from './portable-tables.js';
+import {
+  CONVERSATION_SCOPE_TABLES,
+  LEGACY_OWNER_TABLE,
+  PORTABLE_TABLES,
+  RELATIONSHIP_TABLES,
+} from './portable-tables.js';
 
 const BRAIN_TABLES = [
   ...PORTABLE_TABLES,
   ...CONVERSATION_SCOPE_TABLES,
   LEGACY_OWNER_TABLE,
+  ...RELATIONSHIP_TABLES,
   'memory_traces_fts',
 ] as const;
 

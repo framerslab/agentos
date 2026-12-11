@@ -12,11 +12,12 @@
 import type { Migration } from './types.js';
 import { v1ToV2 } from './v1-to-v2.js';
 import { v2ToV3 } from './v2-to-v3.js';
+import { v3ToV4 } from './v3-to-v4.js';
 
 export type { Migration } from './types.js';
 export { MigrationRunner } from './MigrationRunner.js';
 
-export const MIGRATIONS: Migration[] = [v1ToV2, v2ToV3];
+export const MIGRATIONS: Migration[] = [v1ToV2, v2ToV3, v3ToV4];
 
 /**
  * The highest schema version among registered migrations. Used by

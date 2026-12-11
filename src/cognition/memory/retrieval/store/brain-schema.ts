@@ -1,4 +1,5 @@
 import { archiveSchemaSql } from '../../archive/SqlStorageMemoryArchive.js';
+import { relationshipSchemaSql } from '../../../relationship/RelationshipStore.js';
 import { brainIndexName, type BrainTableNames } from './brain-tables.js';
 
 /** Table and index DDL in foreign-key dependency order. */
@@ -234,5 +235,6 @@ CREATE TABLE IF NOT EXISTS ${tables.prospective_items} (
 );
 `,
     ...archiveSchemaSql(prefix),
+    ...relationshipSchemaSql(tables, prefix),
   ];
 }
