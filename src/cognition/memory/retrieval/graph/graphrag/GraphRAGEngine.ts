@@ -18,11 +18,180 @@
 import { v4 as uuidv4 } from 'uuid';
 import { contentSafeConsole } from '../../../../../core/logging/contentSafeConsole.js';
 
-// Lazy-loaded graphology (optional peer dependency)
+/**
+ * Lightweight zero-dependency undirected graph fallback used when optional
+ * peer dependency `graphology` is not installed. Implements the minimal
+ * surface {@link GraphRAGEngine} calls (`addNode`, `hasNode`, `addEdge`,
+ * `addEdgeWithKey`, `setEdgeAttribute`, `dropEdge`, `dropNode`, `neighbors`,
+ * `order`, `size`).
+ */
+class InMemoryUndirectedGraph {
+  private readonly nodeAttrs = new Map<string, Record<string, unknown>>();
+  private readonly edgeStore = new Map<
+    string,
+    { source: string; target: string; attrs: Record<string, unknown> }
+  >();
+  private readonly adjacency = new Map<string, Map<string, string>>();
+  private autoEdgeSeq = 0;
+
+  get order(): number {
+    return this.nodeAttrs.size;
+  }
+
+  get size(): number {
+    return this.edgeStore.size;
+  }
+
+  hasNode(nodeId: string): boolean {
+    return this.nodeAttrs.has(nodeId);
+  }
+
+  addNode(nodeId: string, attrs?: Record<string, unknown>): void {
+    if (!this.nodeAttrs.has(nodeId)) {
+      this.nodeAttrs.set(nodeId, { ...(attrs ?? {}) });
+      this.adjacency.set(nodeId, new Map());
+    }
+  }
+
+  addEdgeWithKey(
+    key: string,
+    source: string,
+    target: string,
+    attrs?: Record<string, unknown>,
+  ): void {
+    if (source === target) return;
+    if (!this.nodeAttrs.has(source) || !this.nodeAttrs.has(target)) return;
+    const srcAdj = this.adjacency.get(source)!;
+    if (srcAdj.has(target)) return;
+    this.edgeStore.set(key, { source, target, attrs: { ...(attrs ?? {}) } });
+    srcAdj.set(target, key);
+    this.adjacency.get(target)!.set(source, key);
+  }
+
+  addEdge(source: string, target: string, attrs?: Record<string, unknown>): void {
+    const key = `edge-${++this.autoEdgeSeq}`;
+    this.addEdgeWithKey(key, source, target, attrs);
+  }
+
+  setEdgeAttribute(key: string, attr: string, value: unknown): void {
+    const edge = this.edgeStore.get(key);
+    if (edge) edge.attrs[attr] = value;
+  }
+
+  dropEdge(key: string): void {
+    const edge = this.edgeStore.get(key);
+    if (!edge) return;
+    this.edgeStore.delete(key);
+    this.adjacency.get(edge.source)?.delete(edge.target);
+    this.adjacency.get(edge.target)?.delete(edge.source);
+  }
+
+  dropNode(nodeId: string): void {
+    const neighbors = this.adjacency.get(nodeId);
+    if (neighbors) {
+      for (const edgeKey of [...neighbors.values()]) {
+        this.dropEdge(edgeKey);
+      }
+    }
+    this.adjacency.delete(nodeId);
+    this.nodeAttrs.delete(nodeId);
+  }
+
+  neighbors(nodeId: string): string[] {
+    const adj = this.adjacency.get(nodeId);
+    return adj ? [...adj.keys()] : [];
+  }
+
+  /** @internal Used by {@link fallbackDetectCommunities}. */
+  nodes(): string[] {
+    return [...this.nodeAttrs.keys()];
+  }
+
+  /** @internal Used by {@link fallbackDetectCommunities}. */
+  edgeWeight(source: string, target: string, weightAttr = 'weight'): number {
+    const key = this.adjacency.get(source)?.get(target);
+    if (!key) return 0;
+    const raw = this.edgeStore.get(key)?.attrs?.[weightAttr];
+    return typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? raw : 1;
+  }
+}
+
+/**
+ * Deterministic weighted label-propagation community detector used when
+ * optional peer dependency `graphology-communities-louvain` is not installed.
+ */
+function fallbackDetectCommunities(
+  graph: any,
+  options?: { getEdgeWeight?: string },
+): Record<string, number> {
+  const nodeList: string[] =
+    typeof graph?.nodes === 'function' ? graph.nodes() : [];
+  if (nodeList.length === 0) return {};
+
+  const weightAttr = typeof options?.getEdgeWeight === 'string' ? options.getEdgeWeight : 'weight';
+  const sortedNodes = [...nodeList].sort();
+  const labelOf = new Map<string, string>();
+  for (const id of sortedNodes) labelOf.set(id, id);
+
+  const edgeWeightOf = (a: string, b: string): number => {
+    if (typeof graph.edgeWeight === 'function') return graph.edgeWeight(a, b, weightAttr);
+    if (typeof graph.edge === 'function' && typeof graph.getEdgeAttribute === 'function') {
+      const key = graph.edge(a, b);
+      if (key !== undefined) {
+        const w = graph.getEdgeAttribute(key, weightAttr);
+        if (typeof w === 'number' && Number.isFinite(w) && w > 0) return w;
+      }
+    }
+    return 1;
+  };
+
+  for (let iter = 0; iter < 16; iter++) {
+    let changed = false;
+    for (const nodeId of sortedNodes) {
+      const neighbors: string[] = typeof graph.neighbors === 'function' ? graph.neighbors(nodeId) : [];
+      if (neighbors.length === 0) continue;
+      const weights = new Map<string, number>();
+      for (const nId of neighbors) {
+        const lbl = labelOf.get(nId);
+        if (lbl === undefined) continue;
+        weights.set(lbl, (weights.get(lbl) ?? 0) + edgeWeightOf(nodeId, nId));
+      }
+      let bestLabel = labelOf.get(nodeId)!;
+      let bestWeight = -1;
+      for (const [lbl, w] of weights) {
+        if (w > bestWeight || (w === bestWeight && lbl < bestLabel)) {
+          bestWeight = w;
+          bestLabel = lbl;
+        }
+      }
+      if (bestLabel !== labelOf.get(nodeId)) {
+        labelOf.set(nodeId, bestLabel);
+        changed = true;
+      }
+    }
+    if (!changed) break;
+  }
+
+  const labelToCommunity = new Map<string, number>();
+  let nextIdx = 0;
+  const assignments: Record<string, number> = {};
+  for (const nodeId of sortedNodes) {
+    const lbl = labelOf.get(nodeId)!;
+    let cIdx = labelToCommunity.get(lbl);
+    if (cIdx === undefined) {
+      cIdx = nextIdx++;
+      labelToCommunity.set(lbl, cIdx);
+    }
+    assignments[nodeId] = cIdx;
+  }
+  return assignments;
+}
+
+// Lazy-loaded graphology (optional peer dependency; falls back to built-in undirected graph)
 type GraphInstance = import('graphology').default;
 type GraphConstructor = new (opts?: Record<string, unknown>) => GraphInstance;
 let _GraphCtor: GraphConstructor | undefined;
- 
+
 let _louvain: ((graph: any, options?: any) => Record<string, number>) | undefined;
 
 async function resolveGraph(): Promise<GraphConstructor> {
@@ -36,32 +205,31 @@ async function resolveGraph(): Promise<GraphConstructor> {
       (mod as any).default ??
       (mod as any).Graph ??
       mod;
-    if (typeof candidate !== 'function') {
-      throw new Error('graphology module did not expose a constructor');
+    if (typeof candidate === 'function') {
+      _GraphCtor = candidate as GraphConstructor;
+      return _GraphCtor;
     }
-    _GraphCtor = candidate as GraphConstructor;
-    return _GraphCtor;
-  } catch (e) {
-    throw new Error(
-      'graphology is required for GraphRAGEngine but was not found or unusable. ' +
-        'Install it: npm install graphology graphology-types' +
-        (e instanceof Error ? ` (${e.message})` : ''),
-    );
+  } catch {
+    // Optional peer dependency not installed; fall back to built-in undirected graph.
   }
+  _GraphCtor = InMemoryUndirectedGraph as unknown as GraphConstructor;
+  return _GraphCtor;
 }
 
 async function resolveLouvain(): Promise<NonNullable<typeof _louvain>> {
   if (_louvain) return _louvain;
   try {
     const mod = await import('graphology-communities-louvain');
-    _louvain = (mod.default ?? mod) as unknown as NonNullable<typeof _louvain>;
-    return _louvain;
+    const candidate = (mod.default ?? mod) as unknown;
+    if (typeof candidate === 'function') {
+      _louvain = candidate as NonNullable<typeof _louvain>;
+      return _louvain;
+    }
   } catch {
-    throw new Error(
-      'graphology-communities-louvain is required for community detection but was not found. ' +
-        'Install it: npm install graphology-communities-louvain',
-    );
+    // Optional peer dependency not installed; fall back to deterministic label propagation.
   }
+  _louvain = fallbackDetectCommunities;
+  return _louvain;
 }
 
 import type {
@@ -1472,6 +1640,11 @@ Provide a comprehensive answer based on the information above.`,
       results = results.filter(e => e.type === options.type);
     }
     return results.slice(0, options?.limit ?? 100);
+  }
+
+  /** Synchronously look up an entity by its canonical id, or undefined if absent. */
+  getEntityById(entityId: string): GraphEntity | undefined {
+    return this.entities.get(entityId);
   }
 
   async getRelationships(entityId: string): Promise<GraphRelationship[]> {

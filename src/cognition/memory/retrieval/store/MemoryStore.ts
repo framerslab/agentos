@@ -2126,6 +2126,12 @@ export class MemoryStore {
           this.cacheTrace(trace);
           this.embeddingCache.set(trace.id, embedding);
           this.registerScope(trace.scope, trace.scopeId);
+          if (this.config.enableGraphActivation) {
+            if (trace.entities.length === 0) {
+              trace.entities = extractEntities(trace.content);
+            }
+            await this.ingestEntityGraph(trace);
+          }
           loaded += 1;
         },
       );
@@ -2519,6 +2525,10 @@ export class MemoryStore {
         .map(slugifyEntityId)
         .filter((id) => id.length > 0);
       if (seedIds.length > 0) {
+        const allowedScopeKeys =
+          options.scopes && options.scopes.length > 0
+            ? new Set(options.scopes.map((s) => scopeKey(s.scope, s.scopeId)))
+            : null;
         try {
           const activated = await spreadActivation({
             seedIds,
@@ -2528,7 +2538,12 @@ export class MemoryStore {
                 { direction: 'both' },
               );
               return rels
-                .filter((r) => r.type === 'related_to' && r.label === 'co_occurs')
+                .filter((r) => {
+                  if (r.type !== 'related_to' || r.label !== 'co_occurs') return false;
+                  if (allowedScopeKeys === null) return true;
+                  const relScope = r.properties?.scopeKey;
+                  return typeof relScope === 'string' && allowedScopeKeys.has(relScope);
+                })
                 .map((r) => ({
                   id: r.sourceId === nodeId ? r.targetId : r.sourceId,
                   weight: r.weight ?? 1,
@@ -4309,19 +4324,23 @@ export class MemoryStore {
       }
     }
 
+    const traceScopeKey = scopeKey(trace.scope, trace.scopeId);
     for (let i = 0; i < ids.length; i++) {
       for (let j = i + 1; j < ids.length; j++) {
+        const a = ids[i] < ids[j] ? ids[i] : ids[j];
+        const b = ids[i] < ids[j] ? ids[j] : ids[i];
         try {
           await kg.upsertRelation({
-            sourceId: ids[i],
-            targetId: ids[j],
+            id: `co:${traceScopeKey}:${a}:${b}`,
+            sourceId: a,
+            targetId: b,
             type: 'related_to',
             label: 'co_occurs',
             weight: 1,
             bidirectional: true,
             confidence: 1,
             source: { type: 'conversation', timestamp: now },
-            properties: { traceId: trace.id, timestamp: now },
+            properties: { traceId: trace.id, scopeKey: traceScopeKey, timestamp: now },
           });
         } catch {
           // Non-critical.

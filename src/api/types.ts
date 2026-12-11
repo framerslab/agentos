@@ -149,6 +149,27 @@ export interface MemoryConfig {
    */
   persistAccessState?: boolean;
   /**
+   * On the GMI path, enables Layer 1 entity-graph Anderson spreading activation
+   * (`CognitiveMemoryConfig.enableGraphActivation`, zero LLM cost). When `true`,
+   * traces automatically extract heuristic entities at encode/hydrate time, build
+   * scoped `co_occurs` relations in the knowledge graph, and add the sixth
+   * `graphActivation` signal (weight 0.10) to retrieval scoring.
+   *
+   * @default false
+   */
+  graphActivation?: boolean;
+  /**
+   * On the GMI path, enables Layer 2 per-scope GraphRAG retrieval
+   * (`CognitiveMemoryConfig.graphRag`), stacking cleanly on top of Layer 1
+   * (`IMemoryGraph` + `graphActivation`) and `recall.retrieval: 'hybrid'`.
+   * Pass `true` for zero-LLM-cost per-scope entity/relationship + community
+   * retrieval, or a {@link import('../cognition/memory/retrieval/recall/scopedGraphRag.js').MemoryGraphRagConfig}
+   * object to supply an optional LLM invoker and tuning weights.
+   *
+   * @default false
+   */
+  graphRag?: boolean | import('../cognition/memory/retrieval/recall/scopedGraphRag.js').MemoryGraphRagConfig;
+  /**
    * Recall settings for cognitive memory on the GMI path (`gmi()`, `agent({ runtime: 'gmi' })`):
    * `budget.totalTokens` sizes the memory block (default 6400, preamble included), `capture` sets what a turn
    * records about its recall (default `'metadata'`), `retrieval` sets how a turn finds its memories (default
@@ -1621,7 +1642,7 @@ export interface BaseAgentConfig {
   /**
    * Memory configuration. With `runtime: 'gmi'`, `true` or a `MemoryConfig` turns
    * on cognitive memory for the agent's sessions (its `embedding`, `consolidation`,
-   * `persistAccessState`, `store` and `recall` fields are read) and `false` keeps it
+   * `persistAccessState`, `graphActivation`, `graphRag`, `store` and `recall` fields are read) and `false` keeps it
    * off, also under `cognition: 'full'`. Without it, `agent()` reads the `working`
    * callback and `recall.budget.totalTokens` (see {@link MemoryConfig.recall}). A
    * session's message history is set by `history`, not by this field.

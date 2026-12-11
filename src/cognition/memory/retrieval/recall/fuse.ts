@@ -50,21 +50,23 @@ export interface PoolEntry<T extends MemoryTrace = MemoryTrace> {
  * @param c - The constants.
  */
 export function fuseLegs<T extends MemoryTrace>(
-  legs: { dense: readonly T[]; exactWords: readonly T[]; recency: readonly T[] },
-  c: Pick<RecallConstants, 'rrfK' | 'denseWeight' | 'sparseWeight' | 'recencyWeight'>,
+  legs: { dense: readonly T[]; exactWords: readonly T[]; recency: readonly T[]; graphRag?: readonly T[] },
+  c: Pick<RecallConstants, 'rrfK' | 'denseWeight' | 'sparseWeight' | 'recencyWeight'> & { graphRagWeight?: number },
 ): PoolEntry<T>[] {
   const ranked = (traces: readonly T[]) => traces.map((trace, i) => ({ id: trace.id, rank: i + 1 }));
+  const graphRag = legs.graphRag ?? [];
   const traceOf = new Map<string, T>();
-  for (const trace of [...legs.recency, ...legs.exactWords, ...legs.dense]) traceOf.set(trace.id, trace);
-  const fused = fuseRankedLists(
-    [
-      { ranked: ranked(legs.dense), weight: c.denseWeight },
-      { ranked: ranked(legs.exactWords), weight: c.sparseWeight },
-      { ranked: ranked(legs.recency), weight: c.recencyWeight },
-    ],
-    { k: c.rrfK },
-  );
-  const pool: PoolEntry<T>[] = fused.map(({ id, score, ranks: [dense, exactWords, recency] }) => ({
+  for (const trace of [...legs.recency, ...graphRag, ...legs.exactWords, ...legs.dense]) traceOf.set(trace.id, trace);
+  const lists = [
+    { ranked: ranked(legs.dense), weight: c.denseWeight },
+    { ranked: ranked(legs.exactWords), weight: c.sparseWeight },
+    { ranked: ranked(legs.recency), weight: c.recencyWeight },
+  ];
+  if (graphRag.length > 0) {
+    lists.push({ ranked: ranked(graphRag), weight: c.graphRagWeight ?? 0.25 });
+  }
+  const fused = fuseRankedLists(lists, { k: c.rrfK });
+  const pool: PoolEntry<T>[] = fused.map(({ id, score, ranks: [dense, exactWords, recency, graphRagRank] }) => ({
     id,
     trace: traceOf.get(id)!,
     fusedScore: score,
@@ -72,6 +74,7 @@ export function fuseLegs<T extends MemoryTrace>(
       ...(dense !== undefined ? { dense } : {}),
       ...(exactWords !== undefined ? { exact_words: exactWords } : {}),
       ...(recency !== undefined ? { recency } : {}),
+      ...(graphRagRank !== undefined ? { graph_rag: graphRagRank } : {}),
     },
   }));
   // Two infinite ranks subtract to NaN, which `||` passes over to the next key.
@@ -80,6 +83,7 @@ export function fuseLegs<T extends MemoryTrace>(
     (a, b) =>
       b.fusedScore - a.fusedScore ||
       rankOr(a.ranks.exact_words) - rankOr(b.ranks.exact_words) ||
+      rankOr(a.ranks.graph_rag) - rankOr(b.ranks.graph_rag) ||
       rankOr(a.ranks.recency) - rankOr(b.ranks.recency) ||
       (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
   );

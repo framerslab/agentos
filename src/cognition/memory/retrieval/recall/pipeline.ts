@@ -20,6 +20,7 @@ import { recencyLeg } from './legs/recency.js';
 import { oncePerProcess, recallLog } from './log.js';
 import { isMemoryQuestion, reserveFor } from './memoryQuestion.js';
 import { RecallReranker, RERANK_DEFAULTS } from './rerank.js';
+import type { GraphRagLegResult, ScopedGraphRagManager } from './scopedGraphRag.js';
 import { admitSupplied } from './supplied.js';
 
 /** What a pipeline reads, each at every run: a manager's store, graph and settings can change after it is made. */
@@ -27,6 +28,8 @@ export interface RecallPipelineDeps {
   store: () => MemoryStore;
   graph: () => IMemoryGraph | null;
   graphConfig: () => Partial<MemoryGraphConfig> | undefined;
+  /** Optional Layer 2 per-scope GraphRAG manager stacked alongside Layer 1 MemoryGraph. */
+  graphRag?: () => ScopedGraphRagManager | null;
   /**
    * The manager's recall settings (`retrieval`, `order`, `constants`, `rerank`); unset is `retrieval: 'dense'` in the
    * cognitive order with no rerank.
@@ -72,6 +75,8 @@ export interface RecallRun {
   suppliedIds: string[];
   /** Counts of the call's supplied candidates that were refused, set only when one was. */
   suppliedRejected?: { outOfScope: number; ineligible: number };
+  /** Compact, scope-isolated GraphRAG entity/relationship/community summary lines when Layer 2 GraphRAG ran. */
+  graphRagContext?: string[];
 }
 
 /** Writes the line for refused supplied candidates: counts, never an id. */
@@ -223,24 +228,83 @@ export class RecallPipeline {
   async run(input: { denseQuery: string; query?: string; mood: PADState; options: CognitiveRetrievalOptions }): Promise<RecallRun> {
     const settings = this.deps.recall?.();
     if (settings?.retrieval === 'hybrid') return this.runHybrid(input, constantsOf(settings), settings);
-    const dense = await denseLeg(
-      { store: this.deps.store(), graph: this.deps.graph(), graphConfig: this.deps.graphConfig() },
-      input.denseQuery,
-      input.mood,
-      denseOptionsFor(input.options, settings?.order),
-    );
+    const store = this.deps.store();
+    const graphRag = this.deps.graphRag?.() ?? null;
+    const denseQueryText = input.query ?? input.denseQuery;
+    const denseTopK = input.options.topK ?? RECALL_CONSTANTS.topK;
+    const denseNow = input.options.at ?? Date.now();
+    const graphRagPromise: Promise<GraphRagLegResult | null> = graphRag
+      ? graphRag
+          .query(store, {
+            query: denseQueryText,
+            scopes: input.options.scopes ?? [],
+            types: input.options.types,
+            minConfidence: input.options.minConfidence,
+            after: input.options.timeRange?.after,
+            limit: denseTopK,
+            now: denseNow,
+            usableFor:
+              input.options.usableFor === undefined
+                ? undefined
+                : Array.isArray(input.options.usableFor)
+                  ? input.options.usableFor
+                  : [input.options.usableFor],
+          })
+          .catch(
+            (): GraphRagLegResult => ({
+              leg: 'graph_rag',
+              ran: false,
+              reason: 'query_error',
+              traces: [],
+              ineligible: 0,
+              ms: 0,
+              contextLines: [],
+            }),
+          )
+      : Promise.resolve(null);
+
+    const [dense, graphRagRes] = await Promise.all([
+      denseLeg(
+        { store, graph: this.deps.graph(), graphConfig: this.deps.graphConfig() },
+        input.denseQuery,
+        input.mood,
+        denseOptionsFor(input.options, settings?.order),
+      ),
+      graphRagPromise,
+    ]);
     if (!dense.ran && dense.reason) {
       const reason = dense.reason;
       oncePerProcess(`dense:${reason}`, () => recallLog.warn('memory.recall.leg_absent', { leg: 'dense', reason }));
     }
+    if (graphRagRes && !graphRagRes.ran && graphRagRes.reason) {
+      const reason = graphRagRes.reason;
+      oncePerProcess(`graph_rag:${reason}`, () => recallLog.warn('memory.recall.leg_absent', { leg: 'graph_rag', reason }));
+    }
     // Dense recall has no pool: supplied candidates are not read, and are counted so the call is never silent.
     const supplied = Array.isArray(input.options.supplied) ? input.options.supplied.length : 0;
     logSuppliedRejected(0, supplied);
+
+    // When Layer 2 GraphRAG is active under dense retrieval, append any unique live traces discovered via entity/1-hop
+    // graph traversal before rerank (scored cognitively by the store), capped at denseTopK + graphRag.topK.
+    const combinedTraces: ScoredMemoryTrace[] = [...dense.traces];
+    if (graphRagRes && graphRagRes.ran && graphRagRes.traces.length > 0) {
+      const seenIds = new Set(combinedTraces.map((t) => t.id));
+      const extras = graphRagRes.traces.filter((t) => !seenIds.has(t.id) && isLive(store, t.id));
+      if (extras.length > 0) {
+        const scoredExtras = store.scoreForRecall(extras, input.mood, {
+          neutralMood: input.options.neutralMood,
+          scoringWeights: input.options.scoringWeights,
+          now: denseNow,
+        });
+        combinedTraces.push(...scoredExtras);
+      }
+    }
+
     // The rerank blends each scored trace's retrieval score with its rerank score, and the blend orders them.
-    const denseOrder = dense.traces.map((trace) => trace.id);
+    const denseOrder = combinedTraces.map((trace) => trace.id);
     const reranked = await this.rerankCut(
-      input.query ?? input.denseQuery,
-      dense.traces.map((trace) => ({ id: trace.id, trace })),
+      denseQueryText,
+      combinedTraces.map((trace) => ({ id: trace.id, trace })),
       (entry) => entry.trace.retrievalScore,
       (entry, blended) => {
         entry.trace.retrievalScore = blended;
@@ -251,7 +315,7 @@ export class RecallPipeline {
       denseOrder,
       partial: dense.partial,
       storeTimings: dense.storeTimings,
-      legs: [legEntry(dense)],
+      legs: [legEntry(dense), ...(graphRagRes ? [legEntry(graphRagRes)] : [])],
       retrieval: 'dense',
       reranker: reranked.record,
       ...(reranked.scores.size > 0 ? { rerankScores: Object.fromEntries(reranked.scores) } : {}),
@@ -259,6 +323,7 @@ export class RecallPipeline {
       reserve: { fired: false, ids: [] },
       suppliedIds: [],
       ...(supplied > 0 ? { suppliedRejected: { outOfScope: 0, ineligible: supplied } } : {}),
+      ...(graphRagRes && graphRagRes.contextLines.length > 0 ? { graphRagContext: graphRagRes.contextLines } : {}),
     };
   }
 
@@ -303,8 +368,9 @@ export class RecallPipeline {
       usableFor: options.usableFor === undefined ? undefined : Array.isArray(options.usableFor) ? options.usableFor : [options.usableFor],
     };
     const lexical = this.lexicalIndex(store);
+    const graphRag = this.deps.graphRag?.() ?? null;
     const legsStarted = performance.now();
-    const [dense, words, recent] = await Promise.all([
+    const [dense, words, recent, graphRagRes] = await Promise.all([
       // The order sets the dense leg's list alone: the other legs, the fusion and the scores of what only they found read
       // the call's options as given.
       denseLeg({ store, graph: this.deps.graph(), graphConfig: this.deps.graphConfig() }, input.denseQuery, input.mood, {
@@ -324,9 +390,22 @@ export class RecallPipeline {
       ),
       exactWordsLeg({ store, lexical }, legQuery),
       recencyLeg({ store }, { ...legQuery, limit: c.recentTopK }),
+      graphRag
+        ? graphRag.query(store, legQuery).catch(
+            (): GraphRagLegResult => ({
+              leg: 'graph_rag',
+              ran: false,
+              reason: 'query_error',
+              traces: [],
+              ineligible: 0,
+              ms: Math.round(performance.now() - legsStarted),
+              contextLines: [],
+            }),
+          )
+        : Promise.resolve(null),
     ]);
     const legsMs = Math.round(performance.now() - legsStarted);
-    for (const leg of [dense, words, recent]) {
+    for (const leg of [dense, words, recent, ...(graphRagRes ? [graphRagRes] : [])]) {
       if (leg.ran || !leg.reason) continue;
       const { leg: name, reason } = leg;
       oncePerProcess(`${name}:${reason}`, () => recallLog.warn('memory.recall.leg_absent', { leg: name, reason }));
@@ -337,7 +416,9 @@ export class RecallPipeline {
     // with similarity 0, so its retrievalScore is a cognitive score and never a rank-fusion score.
     const byDense = new Map(dense.traces.map((trace) => [trace.id, trace]));
     const others = new Map<string, MemoryTrace>();
-    for (const trace of [...words.traces, ...recent.traces]) if (!byDense.has(trace.id)) others.set(trace.id, trace);
+    for (const trace of [...words.traces, ...recent.traces, ...(graphRagRes?.traces ?? [])]) {
+      if (!byDense.has(trace.id)) others.set(trace.id, trace);
+    }
     const scoredOthers = new Map(
       store
         .scoreForRecall([...others.values()], input.mood, { neutralMood: options.neutralMood, scoringWeights: options.scoringWeights, now })
@@ -351,8 +432,13 @@ export class RecallPipeline {
     // A trace deleted while the legs ran (this process's soft delete, or a tombstone) leaves the pool.
     const live = (trace: MemoryTrace): boolean => isLive(store, trace.id);
     const pool: Array<PoolEntry<ScoredMemoryTrace> & { undated?: boolean }> = fuseLegs(
-      { dense: dense.traces.filter(live), exactWords: asScored(words.traces).filter(live), recency: asScored(recent.traces).filter(live) },
-      c,
+      {
+        dense: dense.traces.filter(live),
+        exactWords: asScored(words.traces).filter(live),
+        recency: asScored(recent.traces).filter(live),
+        ...(graphRagRes && graphRagRes.traces.length > 0 ? { graphRag: asScored(graphRagRes.traces).filter(live) } : {}),
+      },
+      { ...c, ...(graphRag ? { graphRagWeight: graphRag.weight } : {}) },
     );
     // Supplied candidates join the pool before the dedupe and the cut, each at its own score or the pool's lowest. One
     // whose id names a memory the pool or the store holds is that memory, and is not added: it would otherwise share
@@ -457,6 +543,7 @@ export class RecallPipeline {
         legEntry(dense),
         legEntry(words),
         legEntry(recent),
+        ...(graphRagRes ? [legEntry(graphRagRes)] : []),
         ...(supplied ? [{ leg: 'supplied' as const, ran: true, candidates: suppliedIds.length, ineligible: supplied.ineligible, ms: 0 }] : []),
       ],
       retrieval: 'hybrid',
@@ -467,6 +554,7 @@ export class RecallPipeline {
       // The supplied candidates the call shows or may show: those the dedupe kept.
       suppliedIds: kept.filter((entry) => shownSupplied.has(entry.id)).map((entry) => entry.id),
       ...(rejected ? { suppliedRejected: rejected } : {}),
+      ...(graphRagRes && graphRagRes.contextLines.length > 0 ? { graphRagContext: graphRagRes.contextLines } : {}),
     };
   }
 }

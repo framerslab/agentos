@@ -57,7 +57,9 @@ import { assertRecallConfig } from './retrieval/recall/budget.js';
 import { dedupeTokens, nearDuplicate } from './retrieval/recall/dedupe.js';
 import { RECALL_CONSTANTS } from './retrieval/recall/fuse.js';
 import { RecallPipeline } from './retrieval/recall/pipeline.js';
+import { ScopedGraphRagManager } from './retrieval/recall/scopedGraphRag.js';
 import { recallLog } from './retrieval/recall/log.js';
+import { extractEntities } from './retrieval/graph/extraction/index.js';
 import { CognitiveWorkingMemory } from './core/working/CognitiveWorkingMemory.js';
 import {
   assembleMemoryContext,
@@ -443,6 +445,7 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
 
   // Batch 2 modules (optional)
   private graph: IMemoryGraph | null = null;
+  private graphRag: ScopedGraphRagManager | null = null;
   private observer: MemoryObserver | null = null;
   private reflector: MemoryReflector | null = null;
   private prospective: ProspectiveMemoryManager | null = null;
@@ -465,6 +468,7 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
     store: () => this.store,
     graph: () => this.graph,
     graphConfig: () => this.config?.graph,
+    graphRag: () => this.graphRag,
     recall: () => this.config?.recall,
   });
 
@@ -476,9 +480,13 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
 
   /**
    * What the block needs of each result `retrieveWith` returned, whatever `recall.capture` says: the candidates a
-   * memory question reserved room for, and the supplied ones, which seed no graph walk. Keyed by the result object.
+   * memory question reserved room for, the supplied ones, which seed no graph walk, and any scope-isolated GraphRAG
+   * summary lines. Keyed by the result object.
    */
-  private readonly recallSelections = new WeakMap<CognitiveRetrievalResult, { reserveFired: boolean; reservedIds: string[]; suppliedIds: string[] }>();
+  private readonly recallSelections = new WeakMap<
+    CognitiveRetrievalResult,
+    { reserveFired: boolean; reservedIds: string[]; suppliedIds: string[]; graphRagContext?: string[] }
+  >();
 
   // Memory archive for write-ahead verbatim preservation
   private archive: import('./archive/IMemoryArchive.js').IMemoryArchive | null = null;
@@ -604,6 +612,11 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
         this.graph = new KnowledgeGraphMemoryGraph(config.knowledgeGraph);
       }
       await this.graph.initialize();
+    }
+
+    // --- Layer 2: Per-scope GraphRAG (optional, stacks cleanly with Layer 1 MemoryGraph) ---
+    if (config.graphRag?.enabled === true) {
+      this.graphRag = new ScopedGraphRagManager(config.graphRag, config.embeddingManager);
     }
 
     // --- Batch 2: Observer ---
@@ -912,6 +925,13 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
     // Build emotional context
     const emotionalContext = buildEmotionalContext(mood, gmiMood, options.contentSentiment);
 
+    const resolvedEntities =
+      options.entities !== undefined
+        ? options.entities
+        : this.config.enableGraphActivation
+          ? extractEntities(input)
+          : [];
+
     // Create trace
     const resolvedSourceType = options.sourceType ?? 'user_statement';
     const trace: MemoryTrace = {
@@ -920,7 +940,7 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
       scope: options.scope ?? 'user',
       scopeId: options.scopeId ?? this.config.agentId,
       content: input,
-      entities: options.entities ?? [],
+      entities: resolvedEntities,
       tags: options.tags ?? [],
       provenance: {
         sourceType: resolvedSourceType,
@@ -994,6 +1014,9 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
         createdAt: trace.createdAt,
       });
     }
+
+    // --- Layer 2: Buffer for per-scope GraphRAG lazy batch ingestion (O(1)) ---
+    this.graphRag?.enqueue(trace);
 
     // --- Stage E: typed-network extraction (optional, OFF by default) ---
     // Gated on `config.typedNetwork.extractAtEncode` (default false). When
@@ -1118,7 +1141,12 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
           ...(run.suppliedRejected ? { suppliedRejected: { ...run.suppliedRejected } } : {}),
         }
       : undefined;
-    const selection = { reserveFired: run.reserve.fired, reservedIds: run.reserve.ids, suppliedIds: run.suppliedIds };
+    const selection = {
+      reserveFired: run.reserve.fired,
+      reservedIds: run.reserve.ids,
+      suppliedIds: run.suppliedIds,
+      ...(run.graphRagContext && run.graphRagContext.length > 0 ? { graphRagContext: run.graphRagContext } : {}),
+    };
     // A supplied candidate is the caller's data: never recorded as accessed, focused or used to seed the graph.
     const suppliedIds = new Set(run.suppliedIds);
 
@@ -1350,8 +1378,8 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
       ? new Map<string, MemoryTrace>(result.retrieved.map((trace) => [trace.id, trace]))
       : undefined;
 
-    // --- Batch 2: Graph associations ---
-    const graphContext: MemoryGraphAssociation[] = [];
+    // --- Batch 2: Graph associations (Layer 1) + Layer 2 GraphRAG summaries ---
+    const graphContext: Array<string | MemoryGraphAssociation> = [];
     // A supplied candidate seeds no walk: it is the caller's data, not a memory the graph holds.
     const seeds = result.retrieved.filter((trace) => !suppliedIds.has(trace.id));
     if (this.graph && seeds.length > 0) {
@@ -1386,6 +1414,10 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
       } catch {
         /* non-critical */
       }
+    }
+
+    if (selection?.graphRagContext && selection.graphRagContext.length > 0) {
+      graphContext.push(...selection.graphRagContext);
     }
 
     const input: MemoryAssemblerInput = {
@@ -1908,6 +1940,9 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
       ...(options.turnUserId !== undefined ? { turnUserId: options.turnUserId } : {}),
       beforeDelete: (traceIds) => this.forgetTraces(traceIds),
     });
+    if (options.turnUserId === undefined) {
+      await this.graphRag?.deleteScope(scope, scopeId);
+    }
     return this.deletionOf(deleted);
   }
 
@@ -1937,6 +1972,7 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
   private async forgetTraces(traceIds: readonly string[]): Promise<void> {
     const graph = this.graph;
     if (graph) for (const id of traceIds) await graph.removeNode(id);
+    if (this.graphRag) await this.graphRag.forgetTraces(traceIds);
     const archive = this.archive;
     if (archive) for (const id of traceIds) await archive.drop(id);
     const typedFacts = this.typedNetworkStore;
@@ -1981,6 +2017,11 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
 
   getGraph(): IMemoryGraph | null {
     return this.graph;
+  }
+
+  /** Layer 2 per-scope GraphRAG manager, or `null` when `config.graphRag?.enabled` is not true. */
+  getGraphRag(): ScopedGraphRagManager | null {
+    return this.graphRag;
   }
 
   getObserver(): MemoryObserver | null {
@@ -2157,13 +2198,18 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
   private async cleanupResources(): Promise<void> {
     const consolidation = this.consolidation;
     const graph = this.graph;
+    const graphRag = this.graphRag;
     const store = this.store;
     try {
       try {
         consolidation?.stop();
         await consolidation?.waitForIdle();
       } finally {
-        await graph?.shutdown();
+        try {
+          await graph?.shutdown();
+        } finally {
+          await graphRag?.dispose();
+        }
       }
     } finally {
       try {
@@ -2172,6 +2218,7 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
       } finally {
         this.initialized = false;
         this.graph = null;
+        this.graphRag = null;
         this.observer = null;
         this.reflector = null;
         this.prospective = null;
