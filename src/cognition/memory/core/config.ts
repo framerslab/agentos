@@ -389,9 +389,10 @@ export interface CognitiveMemoryConfig {
 
   /**
    * Step 13: enable graph activation. Propagates to
-   * `MemoryStoreConfig.enableGraphActivation`. When true, the internal
-   * `MemoryStore` upserts entity nodes + `related_to:co_occurs` edges
-   * at encode time (from `trace.entities`), and seeds Anderson
+   * `MemoryStoreConfig.enableGraphActivation`. When true, `encode()`
+   * populates `trace.entities` via heuristic entity extraction when omitted,
+   * the internal `MemoryStore` upserts entity nodes + scoped
+   * `related_to:co_occurs` edges at encode/hydrate time, and seeds Anderson
    * spreading activation from query-extracted entities at retrieve to
    * compute the sixth composite-scoring signal. Default: false (legacy
    * behavior, `graphActivation` signal is a silent zero).
@@ -399,6 +400,18 @@ export interface CognitiveMemoryConfig {
    * @default false
    */
   enableGraphActivation?: boolean;
+
+  /**
+   * Optional Layer 2 per-scope GraphRAG retrieval
+   * ({@link MemoryGraphRagConfig}). Stacks cleanly on top of Layer 1
+   * (`IMemoryGraph` + `enableGraphActivation`) and `recall.retrieval: 'hybrid'`:
+   * maintains an isolated {@link GraphRAGEngine} per `(scope, scopeId)` with
+   * lazy batched ingestion, 1-hop entity/relationship trace expansion as a
+   * `graph_rag` recall leg, and optional bounded community/entity context.
+   *
+   * @default undefined (disabled)
+   */
+  graphRag?: import('../retrieval/recall/scopedGraphRag.js').MemoryGraphRagConfig;
 
   // --- Persistence (optional) ---
   /**

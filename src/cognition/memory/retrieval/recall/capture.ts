@@ -21,7 +21,7 @@ import type { AssembledLineOutcome, MemoryBudgetAllocation } from '../../core/ty
 export const MEMORY_RECALL_CAPTURE_VERSION = 'memory-recall-capture/1' as const;
 
 /** A recall leg: one way of finding candidates for a turn. */
-export type RecallLeg = 'dense' | 'exact_words' | 'recency' | 'supplied';
+export type RecallLeg = 'dense' | 'exact_words' | 'recency' | 'graph_rag' | 'supplied';
 
 /**
  * Why a recall leg did not run. `no_scopes`: the turn passed no `scopes`, so the exact-words and recency legs, which

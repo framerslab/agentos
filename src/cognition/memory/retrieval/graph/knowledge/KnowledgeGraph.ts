@@ -57,6 +57,9 @@ export class KnowledgeGraph implements IKnowledgeGraph {
   private readonly relationsBySource = new Map<EntityId, Set<RelationId>>();
   private readonly relationsByTarget = new Map<EntityId, Set<RelationId>>();
   private readonly entitiesByOwner = new Map<string, Set<EntityId>>();
+  /** Secondary indexes for O(1) lookup of entity `co_occurs` relations during trace/scope deletion. */
+  private readonly coOccursByTraceId = new Map<string, Set<RelationId>>();
+  private readonly coOccursByScopeKey = new Map<string, Set<RelationId>>();
 
   private readonly embeddingManager?: IEmbeddingManager;
   private readonly logger?: ILogger;
@@ -208,8 +211,17 @@ export class KnowledgeGraph implements IKnowledgeGraph {
     const relation: KnowledgeRelation = {
       ...relationInput,
       id: relationInput.id || `rel-${uuidv4()}`,
+      source: { ...relationInput.source },
+      ...(relationInput.properties ? { properties: { ...relationInput.properties } } : {}),
       createdAt: now,
     };
+
+    const previous = this.relations.get(relation.id);
+    if (previous) {
+      this.relationsBySource.get(previous.sourceId)?.delete(relation.id);
+      this.relationsByTarget.get(previous.targetId)?.delete(relation.id);
+      this.unindexCoOccurs(previous);
+    }
 
     this.relations.set(relation.id, relation);
 
@@ -223,6 +235,7 @@ export class KnowledgeGraph implements IKnowledgeGraph {
       this.relationsByTarget.set(relation.targetId, new Set());
     }
     this.relationsByTarget.get(relation.targetId)!.add(relation.id);
+    this.indexCoOccurs(relation);
 
     this.logger?.debug?.('Relation upserted', {
       relationId: relation.id,
@@ -230,7 +243,7 @@ export class KnowledgeGraph implements IKnowledgeGraph {
       target: relation.targetId,
       type: relation.type,
     });
-    return relation;
+    return this.cloneRelation(relation);
   }
 
   async getRelations(
@@ -246,7 +259,7 @@ export class KnowledgeGraph implements IKnowledgeGraph {
       for (const relId of outgoing) {
         const rel = this.relations.get(relId);
         if (rel && (!types || types.has(rel.type))) {
-          results.push(rel);
+          results.push(this.cloneRelation(rel));
         }
       }
     }
@@ -256,7 +269,7 @@ export class KnowledgeGraph implements IKnowledgeGraph {
       for (const relId of incoming) {
         const rel = this.relations.get(relId);
         if (rel && (!types || types.has(rel.type))) {
-          results.push(rel);
+          results.push(this.cloneRelation(rel));
         }
       }
     }
@@ -264,16 +277,21 @@ export class KnowledgeGraph implements IKnowledgeGraph {
     return results;
   }
 
-  async deleteRelation(id: RelationId): Promise<boolean> {
+  private removeRelationSync(id: RelationId): boolean {
     const relation = this.relations.get(id);
     if (!relation) return false;
 
     this.relationsBySource.get(relation.sourceId)?.delete(id);
     this.relationsByTarget.get(relation.targetId)?.delete(id);
+    this.unindexCoOccurs(relation);
     this.relations.delete(id);
 
     this.logger?.debug?.('Relation deleted', { relationId: id });
     return true;
+  }
+
+  async deleteRelation(id: RelationId): Promise<boolean> {
+    return this.removeRelationSync(id);
   }
 
   // ============================================================================
@@ -416,8 +434,20 @@ export class KnowledgeGraph implements IKnowledgeGraph {
     for (const id of ids) {
       this.memories.delete(id);
       const named = [...(this.relationsBySource.get(id) ?? []), ...(this.relationsByTarget.get(id) ?? [])];
-      for (const relationId of named) await this.deleteRelation(relationId);
+      for (const relationId of named) this.removeRelationSync(relationId);
     }
+    // Also remove entity `co_occurs` edges whose originating trace or scope was deleted synchronously
+    // (no await yields between snapshot and delete so concurrent `upsertRelation` calls cannot interleave).
+    const staleCoOccurs = new Set<RelationId>();
+    for (const traceId of filterTraceIds(filter)) {
+      const relIds = this.coOccursByTraceId.get(traceId);
+      if (relIds) for (const relId of relIds) staleCoOccurs.add(relId);
+    }
+    for (const s of filter.scopes ?? []) {
+      const relIds = this.coOccursByScopeKey.get(`${s.scope}:${s.scopeId}`);
+      if (relIds) for (const relId of relIds) staleCoOccurs.add(relId);
+    }
+    for (const relId of staleCoOccurs) this.removeRelationSync(relId);
     return ids.size;
   }
 
@@ -518,10 +548,13 @@ export class KnowledgeGraph implements IKnowledgeGraph {
         if (nextId === targetId) {
           // Found path!
           const fullPath = [...path, { entityId: nextId, relationId: rel.id }];
-          return fullPath.map(({ entityId: eid, relationId }) => ({
-            entity: this.entities.get(eid)!,
-            relation: relationId ? this.relations.get(relationId) : undefined,
-          }));
+          return fullPath.map(({ entityId: eid, relationId }) => {
+            const storedRel = relationId ? this.relations.get(relationId) : undefined;
+            return {
+              entity: this.entities.get(eid)!,
+              relation: storedRel ? this.cloneRelation(storedRel) : undefined,
+            };
+          });
         }
 
         if (!visited.has(nextId)) {
@@ -696,11 +729,13 @@ export class KnowledgeGraph implements IKnowledgeGraph {
       // Redirect relations
       const relations = await this.getRelations(id, { direction: 'both' });
       for (const rel of relations) {
-        if (rel.sourceId === id) {
-          rel.sourceId = primaryId;
+        const stored = this.relations.get(rel.id);
+        if (!stored) continue;
+        if (stored.sourceId === id) {
+          stored.sourceId = primaryId;
         }
-        if (rel.targetId === id) {
-          rel.targetId = primaryId;
+        if (stored.targetId === id) {
+          stored.targetId = primaryId;
         }
       }
 
@@ -781,7 +816,59 @@ export class KnowledgeGraph implements IKnowledgeGraph {
     this.relationsBySource.clear();
     this.relationsByTarget.clear();
     this.entitiesByOwner.clear();
+    this.coOccursByTraceId.clear();
+    this.coOccursByScopeKey.clear();
     this.logger?.info?.('Knowledge graph cleared');
+  }
+
+  private cloneRelation(relation: KnowledgeRelation): KnowledgeRelation {
+    return {
+      ...relation,
+      source: { ...relation.source },
+      ...(relation.properties ? { properties: { ...relation.properties } } : {}),
+    };
+  }
+
+  private indexCoOccurs(relation: KnowledgeRelation): void {
+    if (relation.type !== 'related_to' || relation.label !== 'co_occurs') return;
+    const traceId = relation.properties?.traceId;
+    if (typeof traceId === 'string' && traceId.length > 0) {
+      let set = this.coOccursByTraceId.get(traceId);
+      if (!set) {
+        set = new Set();
+        this.coOccursByTraceId.set(traceId, set);
+      }
+      set.add(relation.id);
+    }
+    const scopeKeyVal = relation.properties?.scopeKey;
+    if (typeof scopeKeyVal === 'string' && scopeKeyVal.length > 0) {
+      let set = this.coOccursByScopeKey.get(scopeKeyVal);
+      if (!set) {
+        set = new Set();
+        this.coOccursByScopeKey.set(scopeKeyVal, set);
+      }
+      set.add(relation.id);
+    }
+  }
+
+  private unindexCoOccurs(relation: KnowledgeRelation): void {
+    if (relation.type !== 'related_to' || relation.label !== 'co_occurs') return;
+    const traceId = relation.properties?.traceId;
+    if (typeof traceId === 'string') {
+      const set = this.coOccursByTraceId.get(traceId);
+      if (set) {
+        set.delete(relation.id);
+        if (set.size === 0) this.coOccursByTraceId.delete(traceId);
+      }
+    }
+    const scopeKeyVal = relation.properties?.scopeKey;
+    if (typeof scopeKeyVal === 'string') {
+      const set = this.coOccursByScopeKey.get(scopeKeyVal);
+      if (set) {
+        set.delete(relation.id);
+        if (set.size === 0) this.coOccursByScopeKey.delete(scopeKeyVal);
+      }
+    }
   }
 
   // ============================================================================
