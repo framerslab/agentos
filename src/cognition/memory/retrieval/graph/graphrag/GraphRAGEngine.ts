@@ -353,6 +353,10 @@ export class GraphRAGEngine implements IGraphRAGEngine {
   private communitiesNeedingSummary: Set<string> = new Set();
   /** Community IDs with generated summaries whose vector upsert has not yet been confirmed. */
   private communitiesNeedingVector: Set<string> = new Set();
+  /** Per-community content revision bumped on invalidation so stale in-flight summaries/vectors are discarded. */
+  private communityRevisions: Map<string, number> = new Map();
+  /** Shared in-flight community detection promise preventing overlapping rebuilds from duplicating IDs. */
+  private communityRebuildPromise: Promise<number> | null = null;
   /** True after a full community rebuild until the community vector collection has been wiped once. */
   private communityVectorResetNeeded = false;
   private ingestedDocumentIds: Set<string> = new Set();
@@ -662,6 +666,7 @@ export class GraphRAGEngine implements IGraphRAGEngine {
     for (const commId of contentAffected) {
       const community = this.communities.get(commId);
       if (!community) continue;
+      this.communityRevisions.set(commId, (this.communityRevisions.get(commId) ?? 0) + 1);
       if (community.summary || community.findings.length > 0) {
         community.summary = '';
         community.findings = [];
@@ -801,6 +806,8 @@ export class GraphRAGEngine implements IGraphRAGEngine {
     this.persistenceDirty = false;
     this.communitiesNeedingSummary.clear();
     this.communitiesNeedingVector.clear();
+    this.communityRevisions.clear();
+    this.communityRebuildPromise = null;
     this.communityVectorResetNeeded = false;
 
     this.config = {
@@ -1677,7 +1684,7 @@ ${content.slice(0, 8000)}`;
     lifecycleSignal?: AbortSignal,
   ): Promise<number> {
     const effectiveLifecycle = lifecycleSignal ?? this.shutdownController.signal;
-    if (this.communitiesDirty && !this.isCancelled(signal, effectiveLifecycle)) {
+    while (this.communitiesDirty && !this.isCancelled(signal, effectiveLifecycle)) {
       await this.detectCommunities();
     }
     if (
@@ -1693,11 +1700,25 @@ ${content.slice(0, 8000)}`;
   }
 
   private async detectCommunities(): Promise<number> {
+    if (this.communityRebuildPromise) {
+      return this.communityRebuildPromise;
+    }
+    const run = this.runDetectCommunities().finally(() => {
+      if (this.communityRebuildPromise === run) {
+        this.communityRebuildPromise = null;
+      }
+    });
+    this.communityRebuildPromise = run;
+    return run;
+  }
+
+  private async runDetectCommunities(): Promise<number> {
     const snapshotTopologyVersion = this.topologyVersion;
     this.communities.clear();
     this.entityToCommunities.clear();
     this.communitiesNeedingSummary.clear();
     this.communitiesNeedingVector.clear();
+    this.communityRevisions.clear();
     this.communityVectorResetNeeded = true;
     if (this.graph.order < 2) {
       if (this.topologyVersion === snapshotTopologyVersion) {
@@ -1709,6 +1730,7 @@ ${content.slice(0, 8000)}`;
 
     // Run community detection matched to the graph backend in use
     const louvainFn = await resolveLouvain(this.graph);
+    if (this.disposed || this.clearing) return 0;
     const communityAssignments = louvainFn(this.graph, {
       resolution: this.config.communityResolution ?? 1.0,
       getEdgeWeight: 'weight',
@@ -1793,6 +1815,7 @@ ${content.slice(0, 8000)}`;
 
     // Build hierarchy: create higher-level communities by merging small ones
     await this.buildCommunityHierarchy();
+    if (this.disposed || this.clearing) return 0;
     this.rebuildEntityCommunityIndex();
     if (this.llmProvider) {
       for (const communityId of this.communities.keys()) {
@@ -1970,7 +1993,7 @@ ${content.slice(0, 8000)}`;
       const levelCommunities = Array.from(this.communities.values()).filter(
         c =>
           c.level === level &&
-          (!c.summary ||
+          (!c.summary.trim() ||
             this.communitiesNeedingSummary.has(c.id) ||
             this.communitiesNeedingVector.has(c.id)),
       );
@@ -1978,15 +2001,23 @@ ${content.slice(0, 8000)}`;
       for (const community of levelCommunities) {
         if (this.isCancelled(signal, effectiveLifecycle)) return;
         try {
-          if (!community.summary || this.communitiesNeedingSummary.has(community.id)) {
+          if (!community.summary.trim() || this.communitiesNeedingSummary.has(community.id)) {
+            const revBeforeSummary = this.communityRevisions.get(community.id) ?? 0;
             const summary = await this.summarizeCommunity(community);
             if (this.isCancelled(signal, effectiveLifecycle)) return;
             if (this.communities.get(community.id) !== community) continue;
+            if ((this.communityRevisions.get(community.id) ?? 0) !== revBeforeSummary) {
+              continue;
+            }
+            if (!summary || summary.trim().length === 0) {
+              this.communitiesNeedingSummary.add(community.id);
+              continue;
+            }
             community.summary = summary;
             community.findings = this.extractFindings(summary);
             this.communitiesNeedingSummary.delete(community.id);
             this.markPersistenceDirty();
-            if (this.embeddingManager && this.vectorStore && summary) {
+            if (this.embeddingManager && this.vectorStore) {
               this.communitiesNeedingVector.add(community.id);
             }
           }
@@ -1995,10 +2026,11 @@ ${content.slice(0, 8000)}`;
           if (
             this.embeddingManager &&
             this.vectorStore &&
-            community.summary &&
+            community.summary.trim().length > 0 &&
             this.communitiesNeedingVector.has(community.id)
           ) {
             if (this.isCancelled(signal, effectiveLifecycle)) return;
+            const revBeforeVector = this.communityRevisions.get(community.id) ?? 0;
             const summarySnapshot = community.summary;
             const titleSnapshot = community.title;
             const textContent = `${titleSnapshot}: ${summarySnapshot}`;
@@ -2007,6 +2039,7 @@ ${content.slice(0, 8000)}`;
               modelId: this.config.embeddingModelId,
             });
             if (this.isCancelled(signal, effectiveLifecycle) || !this.vectorStore) return;
+            if ((this.communityRevisions.get(community.id) ?? 0) !== revBeforeVector) continue;
             const vector = embedResult.embeddings[0];
             if (Array.isArray(vector) && vector.length > 0) {
               const vectorStore = this.vectorStore;
@@ -2014,6 +2047,7 @@ ${content.slice(0, 8000)}`;
               await this.serializeVectorWrite(async () => {
                 if (this.isCancelled(signal, effectiveLifecycle)) return;
                 if (this.communities.get(community.id) !== community) return;
+                if ((this.communityRevisions.get(community.id) ?? 0) !== revBeforeVector) return;
                 if (community.summary !== summarySnapshot) return;
                 const upsertResult = await vectorStore.upsert(collection, [{
                   id: community.id,
@@ -2026,6 +2060,7 @@ ${content.slice(0, 8000)}`;
                   },
                 }]);
                 if (this.isCancelled(signal, effectiveLifecycle)) return;
+                if ((this.communityRevisions.get(community.id) ?? 0) !== revBeforeVector) return;
                 const failedIds = new Set((upsertResult?.errors ?? []).map((e) => e.id));
                 const succeeded =
                   !failedIds.has(community.id) &&
@@ -2624,7 +2659,7 @@ Provide a comprehensive answer based on the information above.`,
 
   async getCommunities(level?: number): Promise<GraphCommunity[]> {
     this.ensureInitialized();
-    if (this.communitiesDirty && !this.isCancelled()) {
+    while (this.communitiesDirty && !this.isCancelled()) {
       await this.detectCommunities();
     }
     let results = Array.from(this.communities.values());
@@ -2656,6 +2691,7 @@ Provide a comprehensive answer based on the information above.`,
     this.clearing = true;
     this.shutdownController.abort();
     try {
+      await this.communityRebuildPromise?.catch(() => undefined);
       await this.vectorWriteChain.catch(() => undefined);
       this.entities.clear();
       this.entitiesByNormalizedName.clear();
@@ -2667,6 +2703,7 @@ Provide a comprehensive answer based on the information above.`,
       this.communitiesDirty = false;
       this.communitiesNeedingSummary.clear();
       this.communitiesNeedingVector.clear();
+      this.communityRevisions.clear();
       this.communityVectorResetNeeded = false;
       this.ingestedDocumentIds.clear();
       this.ingestedDocumentHashes.clear();
@@ -2703,6 +2740,7 @@ Provide a comprehensive answer based on the information above.`,
     const wasInitialized = this.isInitialized;
     this.disposed = true;
     this.shutdownController.abort();
+    await this.communityRebuildPromise?.catch(() => undefined);
     await this.vectorWriteChain.catch(() => undefined);
     if (wasInitialized && this.persistenceAdapter) {
       await this.persistAll();
@@ -2717,6 +2755,7 @@ Provide a comprehensive answer based on the information above.`,
     this.communitiesDirty = false;
     this.communitiesNeedingSummary.clear();
     this.communitiesNeedingVector.clear();
+    this.communityRevisions.clear();
     this.communityVectorResetNeeded = false;
     this.persistenceDirty = false;
     this.pendingEntityEmbeddingIds.clear();
@@ -3222,13 +3261,21 @@ Provide a comprehensive answer based on the information above.`,
     entity.updatedAt = new Date().toISOString();
 
     const nextText = GraphRAGEngine.entityEmbeddingText(entity);
+    const textChanged = nextText !== prevText;
+    const textDiffersFromCached =
+      this.entityEmbeddedTexts.has(entityId) && this.entityEmbeddedTexts.get(entityId) !== nextText;
     const hasLiveVector = this.hasCurrentEntityVector(entity);
     if (
-      nextText !== prevText ||
+      textChanged ||
       !hasLiveVector ||
       this.entityEmbeddedTexts.get(entityId) !== nextText
     ) {
       this.bumpEntityVersion(entityId);
+      if (textChanged || textDiffersFromCached) {
+        entity.embedding = undefined;
+        this.indexedEntityVersions.delete(entityId);
+        this.entityEmbeddedTexts.delete(entityId);
+      }
       if (this.config.generateEntityEmbeddings && this.embeddingManager && this.vectorStore) {
         entity.embedding = undefined;
         this.pendingEntityEmbeddingIds.add(entityId);

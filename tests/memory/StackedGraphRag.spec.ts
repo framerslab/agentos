@@ -850,9 +850,7 @@ describe('Stacked GraphRAG + Layer 1 Entity Graph Activation', () => {
         });
       }
 
-      const startedAt = performance.now();
       const result = await engine.ingestDocuments(docs);
-      const elapsedMs = performance.now() - startedAt;
 
       const stats = await engine.getStats();
       expect(stats.totalEntities).toBe(numCliques * cliqueSize);
@@ -875,17 +873,22 @@ describe('Stacked GraphRAG + Layer 1 Entity Graph Activation', () => {
         }
       }
 
-      // O(E + R) full ingest + clustering setup should complete rapidly.
-      expect(elapsedMs).toBeLessThan(5_000);
-
-      // Measure an isolated community detection + hierarchy rebuild over all 90+ communities
-      // and 2,566 relationships (excluding bulk 135-doc regex/hash setup).
-      const rebuildStartedAt = performance.now();
-      await engine.ingestDocuments([
-        { id: 'bridge-extra', content: `${memberName(0, 1)} bridges with ${memberName(1, 1)}.` },
-      ]);
-      const rebuildElapsedMs = performance.now() - rebuildStartedAt;
-      expect(rebuildElapsedMs).toBeLessThan(100);
+      // Verify an isolated community detection + hierarchy rebuild over all 90+ communities
+      // and 2,566 relationships avoids quadratic Array.prototype.includes() scans
+      // (deterministic work-count check independent of CI worker scheduling).
+      const includesSpy = vi.spyOn(Array.prototype, 'includes');
+      let rebuildIncludesCalls = 0;
+      let rebuildResult!: Awaited<ReturnType<typeof engine.ingestDocuments>>;
+      try {
+        rebuildResult = await engine.ingestDocuments([
+          { id: 'bridge-extra', content: `${memberName(0, 1)} bridges with ${memberName(1, 1)}.` },
+        ]);
+        rebuildIncludesCalls = includesSpy.mock.calls.length;
+      } finally {
+        includesSpy.mockRestore();
+      }
+      expect(rebuildResult.communitiesDetected).toBeGreaterThanOrEqual(120);
+      expect(rebuildIncludesCalls).toBeLessThan(100);
     } finally {
       await engine.shutdown();
     }

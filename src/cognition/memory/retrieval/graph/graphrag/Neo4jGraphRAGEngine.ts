@@ -296,100 +296,105 @@ export class Neo4jGraphRAGEngine implements IGraphRAGEngine {
 
     let communitySummaries: GlobalSearchResult['communitySummaries'] = [];
 
-    // Try vector search on community summaries
-    if (this.deps.embeddingManager) {
-      const embStart = Date.now();
-      const { embeddings } = await this.deps.embeddingManager.generateEmbeddings({ texts: query });
-      if (signal?.aborted) return emptyGlobal();
-      const embTime = Date.now() - embStart;
+    try {
+      // Try vector search on community summaries
+      if (this.deps.embeddingManager) {
+        const embStart = Date.now();
+        const { embeddings } = await this.deps.embeddingManager.generateEmbeddings({ texts: query });
+        if (signal?.aborted) return emptyGlobal();
+        const embTime = Date.now() - embStart;
 
-      const searchStart = Date.now();
+        const searchStart = Date.now();
+        const results = await this.cypher.read<{
+          communityId: string;
+          level: number;
+          title: string;
+          summary: string;
+          score: number;
+        }>(
+          `CALL db.index.vector.queryNodes($idx, $topK, $queryVec)
+           YIELD node, score
+           RETURN node.communityId AS communityId,
+                  node.level AS level,
+                  node.title AS title,
+                  node.summary AS summary,
+                  score
+           ORDER BY score DESC`,
+          { idx: COMMUNITY_VEC_INDEX, topK, queryVec: embeddings[0] },
+        );
+        if (signal?.aborted) return emptyGlobal();
+        const searchTime = Date.now() - searchStart;
+
+        communitySummaries = results.map((r) => ({
+          communityId: r.communityId,
+          level: Number(r.level),
+          title: r.title,
+          summary: r.summary,
+          relevanceScore: r.score,
+        }));
+
+        // Synthesize answer from community summaries
+        let answer = communitySummaries.map((c) => c.summary).join('\n\n');
+        if (this.deps.llmProvider && communitySummaries.length > 0) {
+          if (signal?.aborted) return emptyGlobal();
+          const prompt = `Based on the following community summaries from a knowledge graph, answer this question: "${query}"\n\n${communitySummaries.map((c) => `## ${c.title}\n${c.summary}`).join('\n\n')}`;
+          try {
+            answer = await this.deps.llmProvider.generateText(prompt, { maxTokens: this.config.maxSummaryTokens ?? 500 });
+          } catch { /* Use concatenated summaries as fallback */ }
+          if (signal?.aborted) return emptyGlobal();
+        }
+
+        const totalCommunities = await this.cypher.read<{ count: number }>(
+          `MATCH (c:${COMMUNITY_LABEL}) RETURN count(c) AS count`,
+        );
+        if (signal?.aborted) return emptyGlobal();
+
+        return {
+          query,
+          answer,
+          communitySummaries,
+          totalCommunitiesSearched: Number(totalCommunities[0]?.count ?? 0),
+          diagnostics: {
+            embeddingTimeMs: embTime,
+            searchTimeMs: searchTime,
+            synthesisTimeMs: Date.now() - startTime - embTime - searchTime,
+          },
+        };
+      }
+
+      // Fallback: text-based community search
       const results = await this.cypher.read<{
         communityId: string;
         level: number;
         title: string;
         summary: string;
-        score: number;
       }>(
-        `CALL db.index.vector.queryNodes($idx, $topK, $queryVec)
-         YIELD node, score
-         RETURN node.communityId AS communityId,
-                node.level AS level,
-                node.title AS title,
-                node.summary AS summary,
-                score
-         ORDER BY score DESC`,
-        { idx: COMMUNITY_VEC_INDEX, topK, queryVec: embeddings[0] },
-      );
-      if (signal?.aborted) return emptyGlobal();
-      const searchTime = Date.now() - searchStart;
-
-      communitySummaries = results.map((r) => ({
-        communityId: r.communityId,
-        level: Number(r.level),
-        title: r.title,
-        summary: r.summary,
-        relevanceScore: r.score,
-      }));
-
-      // Synthesize answer from community summaries
-      let answer = communitySummaries.map((c) => c.summary).join('\n\n');
-      if (this.deps.llmProvider && communitySummaries.length > 0) {
-        if (signal?.aborted) return emptyGlobal();
-        const prompt = `Based on the following community summaries from a knowledge graph, answer this question: "${query}"\n\n${communitySummaries.map((c) => `## ${c.title}\n${c.summary}`).join('\n\n')}`;
-        try {
-          answer = await this.deps.llmProvider.generateText(prompt, { maxTokens: this.config.maxSummaryTokens ?? 500 });
-        } catch { /* Use concatenated summaries as fallback */ }
-        if (signal?.aborted) return emptyGlobal();
-      }
-
-      const totalCommunities = await this.cypher.read<{ count: number }>(
-        `MATCH (c:${COMMUNITY_LABEL}) RETURN count(c) AS count`,
+        `MATCH (c:${COMMUNITY_LABEL})
+         WHERE c.summary CONTAINS $query OR c.title CONTAINS $query
+         RETURN c.communityId AS communityId, c.level AS level,
+                c.title AS title, c.summary AS summary
+         LIMIT $topK`,
+        { query, topK },
       );
       if (signal?.aborted) return emptyGlobal();
 
       return {
         query,
-        answer,
-        communitySummaries,
-        totalCommunitiesSearched: Number(totalCommunities[0]?.count ?? 0),
-        diagnostics: {
-          embeddingTimeMs: embTime,
-          searchTimeMs: searchTime,
-          synthesisTimeMs: Date.now() - startTime - embTime - searchTime,
-        },
+        answer: results.map((r) => r.summary).join('\n\n'),
+        communitySummaries: results.map((r) => ({
+          communityId: r.communityId,
+          level: Number(r.level),
+          title: r.title,
+          summary: r.summary,
+          relevanceScore: 0.5,
+        })),
+        totalCommunitiesSearched: results.length,
+        diagnostics: { searchTimeMs: Date.now() - startTime },
       };
+    } catch (error) {
+      if (signal?.aborted) return emptyGlobal();
+      throw error;
     }
-
-    // Fallback: text-based community search
-    const results = await this.cypher.read<{
-      communityId: string;
-      level: number;
-      title: string;
-      summary: string;
-    }>(
-      `MATCH (c:${COMMUNITY_LABEL})
-       WHERE c.summary CONTAINS $query OR c.title CONTAINS $query
-       RETURN c.communityId AS communityId, c.level AS level,
-              c.title AS title, c.summary AS summary
-       LIMIT $topK`,
-      { query, topK },
-    );
-    if (signal?.aborted) return emptyGlobal();
-
-    return {
-      query,
-      answer: results.map((r) => r.summary).join('\n\n'),
-      communitySummaries: results.map((r) => ({
-        communityId: r.communityId,
-        level: Number(r.level),
-        title: r.title,
-        summary: r.summary,
-        relevanceScore: 0.5,
-      })),
-      totalCommunitiesSearched: results.length,
-      diagnostics: { searchTimeMs: Date.now() - startTime },
-    };
   }
 
   async localSearch(
@@ -419,185 +424,190 @@ export class Neo4jGraphRAGEngine implements IGraphRAGEngine {
     let relationships: GraphRelationship[] = [];
     let communityContext: LocalSearchResult['communityContext'] = [];
 
-    if (this.deps.embeddingManager) {
-      const embStart = Date.now();
-      const { embeddings } = await this.deps.embeddingManager.generateEmbeddings({ texts: query });
-      if (signal?.aborted) return emptyLocal();
-      const embTime = Date.now() - embStart;
-
-      // Entity vector search
-      const searchStart = Date.now();
-      const entityResults = await this.cypher.read<{
-        entityId: string;
-        name: string;
-        type: string;
-        description: string;
-        properties_json: string;
-        frequency: number;
-        sourceDocumentIds: string[];
-        createdAt: string;
-        updatedAt: string;
-        score: number;
-      }>(
-        `CALL db.index.vector.queryNodes($idx, $topK, $queryVec)
-         YIELD node, score
-         RETURN node.entityId AS entityId,
-                node.name AS name,
-                node.type AS type,
-                node.description AS description,
-                node.properties_json AS properties_json,
-                node.frequency AS frequency,
-                node.sourceDocumentIds AS sourceDocumentIds,
-                node.createdAt AS createdAt,
-                node.updatedAt AS updatedAt,
-                score
-         ORDER BY score DESC`,
-        { idx: ENTITY_VEC_INDEX, topK, queryVec: embeddings[0] },
-      );
-      if (signal?.aborted) return emptyLocal();
-      const searchTime = Date.now() - searchStart;
-
-      matchedEntities = entityResults.map((r) => ({
-        id: r.entityId,
-        name: r.name,
-        type: r.type,
-        description: r.description,
-        properties: this.safeParseJson(r.properties_json, {}),
-        sourceDocumentIds: r.sourceDocumentIds ?? [],
-        frequency: Number(r.frequency ?? 0),
-        createdAt: r.createdAt ?? '',
-        updatedAt: r.updatedAt ?? '',
-        relevanceScore: r.score,
-      }));
-
-      // 1-hop expansion for matched entities
-      const graphStart = Date.now();
-      const entityIds = matchedEntities.map((e) => e.id);
-      if (entityIds.length > 0) {
+    try {
+      if (this.deps.embeddingManager) {
+        const embStart = Date.now();
+        const { embeddings } = await this.deps.embeddingManager.generateEmbeddings({ texts: query });
         if (signal?.aborted) return emptyLocal();
-        const neighborResults = await this.cypher.read<{
-          relId: string;
-          sourceId: string;
-          targetId: string;
-          relType: string;
+        const embTime = Date.now() - embStart;
+
+        // Entity vector search
+        const searchStart = Date.now();
+        const entityResults = await this.cypher.read<{
+          entityId: string;
+          name: string;
+          type: string;
           description: string;
-          weight: number;
+          properties_json: string;
+          frequency: number;
           sourceDocumentIds: string[];
           createdAt: string;
+          updatedAt: string;
+          score: number;
         }>(
-          `UNWIND $entityIds AS eid
-           MATCH (e:${ENTITY_LABEL} { entityId: eid })-[r:${REL_TYPE}]-(neighbor:${ENTITY_LABEL})
-           RETURN r.relId AS relId,
-                  CASE WHEN startNode(r) = e THEN e.entityId ELSE neighbor.entityId END AS sourceId,
-                  CASE WHEN endNode(r) = e THEN e.entityId ELSE neighbor.entityId END AS targetId,
-                  r.relType AS relType,
-                  r.description AS description,
-                  r.weight AS weight,
-                  r.sourceDocumentIds AS sourceDocumentIds,
-                  r.createdAt AS createdAt`,
-          { entityIds },
+          `CALL db.index.vector.queryNodes($idx, $topK, $queryVec)
+           YIELD node, score
+           RETURN node.entityId AS entityId,
+                  node.name AS name,
+                  node.type AS type,
+                  node.description AS description,
+                  node.properties_json AS properties_json,
+                  node.frequency AS frequency,
+                  node.sourceDocumentIds AS sourceDocumentIds,
+                  node.createdAt AS createdAt,
+                  node.updatedAt AS updatedAt,
+                  score
+           ORDER BY score DESC`,
+          { idx: ENTITY_VEC_INDEX, topK, queryVec: embeddings[0] },
         );
         if (signal?.aborted) return emptyLocal();
+        const searchTime = Date.now() - searchStart;
 
-        relationships = neighborResults.map((r) => ({
-          id: r.relId ?? '',
-          sourceEntityId: r.sourceId,
-          targetEntityId: r.targetId,
-          type: r.relType,
-          description: r.description ?? '',
-          weight: Number(r.weight ?? 0),
-          properties: {},
+        matchedEntities = entityResults.map((r) => ({
+          id: r.entityId,
+          name: r.name,
+          type: r.type,
+          description: r.description,
+          properties: this.safeParseJson(r.properties_json, {}),
           sourceDocumentIds: r.sourceDocumentIds ?? [],
+          frequency: Number(r.frequency ?? 0),
           createdAt: r.createdAt ?? '',
+          updatedAt: r.updatedAt ?? '',
+          relevanceScore: r.score,
         }));
-      }
-      const graphTime = Date.now() - graphStart;
 
-      // Get community context for matched entities
-      if (entityIds.length > 0) {
-        if (signal?.aborted) return emptyLocal();
-        const comResults = await this.cypher.read<{
-          communityId: string;
-          title: string;
-          summary: string;
-          level: number;
-        }>(
-          `UNWIND $entityIds AS eid
-           MATCH (e:${ENTITY_LABEL} { entityId: eid })-[:${MEMBER_OF}]->(c:${COMMUNITY_LABEL})
-           RETURN DISTINCT c.communityId AS communityId,
-                  c.title AS title,
-                  c.summary AS summary,
-                  c.level AS level`,
-          { entityIds },
-        );
-        if (signal?.aborted) return emptyLocal();
+        // 1-hop expansion for matched entities
+        const graphStart = Date.now();
+        const entityIds = matchedEntities.map((e) => e.id);
+        if (entityIds.length > 0) {
+          if (signal?.aborted) return emptyLocal();
+          const neighborResults = await this.cypher.read<{
+            relId: string;
+            sourceId: string;
+            targetId: string;
+            relType: string;
+            description: string;
+            weight: number;
+            sourceDocumentIds: string[];
+            createdAt: string;
+          }>(
+            `UNWIND $entityIds AS eid
+             MATCH (e:${ENTITY_LABEL} { entityId: eid })-[r:${REL_TYPE}]-(neighbor:${ENTITY_LABEL})
+             RETURN r.relId AS relId,
+                    CASE WHEN startNode(r) = e THEN e.entityId ELSE neighbor.entityId END AS sourceId,
+                    CASE WHEN endNode(r) = e THEN e.entityId ELSE neighbor.entityId END AS targetId,
+                    r.relType AS relType,
+                    r.description AS description,
+                    r.weight AS weight,
+                    r.sourceDocumentIds AS sourceDocumentIds,
+                    r.createdAt AS createdAt`,
+            { entityIds },
+          );
+          if (signal?.aborted) return emptyLocal();
 
-        communityContext = comResults.map((r) => ({
-          communityId: r.communityId,
-          title: r.title,
-          summary: r.summary,
-          level: Number(r.level),
-        }));
+          relationships = neighborResults.map((r) => ({
+            id: r.relId ?? '',
+            sourceEntityId: r.sourceId,
+            targetEntityId: r.targetId,
+            type: r.relType,
+            description: r.description ?? '',
+            weight: Number(r.weight ?? 0),
+            properties: {},
+            sourceDocumentIds: r.sourceDocumentIds ?? [],
+            createdAt: r.createdAt ?? '',
+          }));
+        }
+        const graphTime = Date.now() - graphStart;
+
+        // Get community context for matched entities
+        if (entityIds.length > 0) {
+          if (signal?.aborted) return emptyLocal();
+          const comResults = await this.cypher.read<{
+            communityId: string;
+            title: string;
+            summary: string;
+            level: number;
+          }>(
+            `UNWIND $entityIds AS eid
+             MATCH (e:${ENTITY_LABEL} { entityId: eid })-[:${MEMBER_OF}]->(c:${COMMUNITY_LABEL})
+             RETURN DISTINCT c.communityId AS communityId,
+                    c.title AS title,
+                    c.summary AS summary,
+                    c.level AS level`,
+            { entityIds },
+          );
+          if (signal?.aborted) return emptyLocal();
+
+          communityContext = comResults.map((r) => ({
+            communityId: r.communityId,
+            title: r.title,
+            summary: r.summary,
+            level: Number(r.level),
+          }));
+        }
+
+        // Assemble augmented context
+        const contextParts: string[] = [];
+        for (const e of matchedEntities.slice(0, 5)) {
+          contextParts.push(`[${e.type}] ${e.name}: ${e.description}`);
+        }
+        for (const r of relationships.slice(0, 10)) {
+          contextParts.push(`${r.sourceEntityId} --[${r.type}]--> ${r.targetEntityId}: ${r.description}`);
+        }
+        for (const c of communityContext.slice(0, 3)) {
+          contextParts.push(`Community "${c.title}": ${c.summary}`);
+        }
+
+        return {
+          query,
+          entities: matchedEntities,
+          relationships,
+          communityContext,
+          augmentedContext: contextParts.join('\n'),
+          diagnostics: {
+            embeddingTimeMs: embTime,
+            searchTimeMs: searchTime,
+            graphTraversalTimeMs: graphTime,
+          },
+        };
       }
 
-      // Assemble augmented context
-      const contextParts: string[] = [];
-      for (const e of matchedEntities.slice(0, 5)) {
-        contextParts.push(`[${e.type}] ${e.name}: ${e.description}`);
-      }
-      for (const r of relationships.slice(0, 10)) {
-        contextParts.push(`${r.sourceEntityId} --[${r.type}]--> ${r.targetEntityId}: ${r.description}`);
-      }
-      for (const c of communityContext.slice(0, 3)) {
-        contextParts.push(`Community "${c.title}": ${c.summary}`);
-      }
+      // Fallback: text-based search
+      const textResults = await this.cypher.read<any>(
+        `MATCH (e:${ENTITY_LABEL})
+         WHERE e.name CONTAINS $query OR e.description CONTAINS $query
+         RETURN e LIMIT $topK`,
+        { query, topK },
+      );
+      if (signal?.aborted) return emptyLocal();
+
+      matchedEntities = textResults.map((r: any) => {
+        const props = r.e?.properties ?? r.e ?? {};
+        return {
+          id: props.entityId ?? '',
+          name: props.name ?? '',
+          type: props.type ?? '',
+          description: props.description ?? '',
+          properties: this.safeParseJson(props.properties_json, {}),
+          sourceDocumentIds: props.sourceDocumentIds ?? [],
+          frequency: Number(props.frequency ?? 0),
+          createdAt: props.createdAt ?? '',
+          updatedAt: props.updatedAt ?? '',
+          relevanceScore: 0.5,
+        };
+      });
 
       return {
         query,
         entities: matchedEntities,
-        relationships,
-        communityContext,
-        augmentedContext: contextParts.join('\n'),
-        diagnostics: {
-          embeddingTimeMs: embTime,
-          searchTimeMs: searchTime,
-          graphTraversalTimeMs: graphTime,
-        },
+        relationships: [],
+        communityContext: [],
+        augmentedContext: matchedEntities.map((e) => `[${e.type}] ${e.name}: ${e.description}`).join('\n'),
       };
+    } catch (error) {
+      if (signal?.aborted) return emptyLocal();
+      throw error;
     }
-
-    // Fallback: text-based search
-    const textResults = await this.cypher.read<any>(
-      `MATCH (e:${ENTITY_LABEL})
-       WHERE e.name CONTAINS $query OR e.description CONTAINS $query
-       RETURN e LIMIT $topK`,
-      { query, topK },
-    );
-    if (signal?.aborted) return emptyLocal();
-
-    matchedEntities = textResults.map((r: any) => {
-      const props = r.e?.properties ?? r.e ?? {};
-      return {
-        id: props.entityId ?? '',
-        name: props.name ?? '',
-        type: props.type ?? '',
-        description: props.description ?? '',
-        properties: this.safeParseJson(props.properties_json, {}),
-        sourceDocumentIds: props.sourceDocumentIds ?? [],
-        frequency: Number(props.frequency ?? 0),
-        createdAt: props.createdAt ?? '',
-        updatedAt: props.updatedAt ?? '',
-        relevanceScore: 0.5,
-      };
-    });
-
-    return {
-      query,
-      entities: matchedEntities,
-      relationships: [],
-      communityContext: [],
-      augmentedContext: matchedEntities.map((e) => `[${e.type}] ${e.name}: ${e.description}`).join('\n'),
-    };
   }
 
   async getEntities(options?: { type?: string; limit?: number }): Promise<GraphEntity[]> {
