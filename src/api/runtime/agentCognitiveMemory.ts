@@ -29,6 +29,10 @@ import { registerLiveMemoryManager } from '../../cognition/memory/io/liveMemoryM
 import { CognitiveMemoryManager } from '../../cognition/memory/CognitiveMemoryManager.js';
 import { assertRecallConfig } from '../../cognition/memory/retrieval/recall/budget.js';
 import type { CognitiveMemoryConfig, CognitiveMemoryPersonaConfig, HexacoTraits, ManagerRecallConfig, PADState } from '../../cognition/memory/core/config.js';
+import {
+  MAX_GRAPH_RAG_QUERY_TIMEOUT_MS,
+  type MemoryGraphRagConfig,
+} from '../../cognition/memory/retrieval/recall/scopedGraphRag.js';
 import type { CognitiveMechanismsConfig } from '../../cognition/memory/mechanisms/types.js';
 import { SqlStorageMemoryArchive } from '../../cognition/memory/archive/SqlStorageMemoryArchive.js';
 import { KnowledgeGraph } from '../../cognition/memory/retrieval/graph/knowledge/KnowledgeGraph.js';
@@ -508,6 +512,66 @@ function recallFor(opts: AgentCognitiveMemoryOptions, embedder: BuiltEmbedding['
   return Object.keys(recall).length > 0 ? { recall } : {};
 }
 
+function resolveGraphActivation(memory: MemoryConfig): boolean | undefined {
+  const value: unknown = memory.graphActivation;
+  if (value === undefined) return undefined;
+  if (typeof value !== 'boolean') {
+    throw new TypeError('createAgentCognitiveMemory: memory.graphActivation must be a boolean.');
+  }
+  return value;
+}
+
+function resolveGraphRag(memory: MemoryConfig): MemoryGraphRagConfig | undefined {
+  const value: unknown = memory.graphRag;
+  if (value === undefined || value === false) return undefined;
+  if (value === true) return { enabled: true };
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    throw new TypeError('createAgentCognitiveMemory: memory.graphRag must be a boolean or { enabled, llmInvoker?, topK?, weight?, minRelevance?, includeContext?, queryTimeoutMs? }.');
+  }
+  const cfg = value as Record<string, unknown>;
+  if (typeof cfg.enabled !== 'boolean') {
+    throw new TypeError('createAgentCognitiveMemory: memory.graphRag.enabled must be a boolean.');
+  }
+  if (!cfg.enabled) return undefined;
+  if (cfg.llmInvoker !== undefined && typeof cfg.llmInvoker !== 'function') {
+    throw new TypeError('createAgentCognitiveMemory: memory.graphRag.llmInvoker must be a function.');
+  }
+  if (cfg.topK !== undefined && !(typeof cfg.topK === 'number' && Number.isInteger(cfg.topK) && cfg.topK >= 1)) {
+    throw new TypeError('createAgentCognitiveMemory: memory.graphRag.topK must be a positive integer.');
+  }
+  if (cfg.weight !== undefined && !(typeof cfg.weight === 'number' && Number.isFinite(cfg.weight) && cfg.weight >= 0)) {
+    throw new TypeError('createAgentCognitiveMemory: memory.graphRag.weight must be a finite number of at least 0.');
+  }
+  if (cfg.minRelevance !== undefined && !(typeof cfg.minRelevance === 'number' && Number.isFinite(cfg.minRelevance) && cfg.minRelevance >= 0 && cfg.minRelevance <= 1)) {
+    throw new TypeError('createAgentCognitiveMemory: memory.graphRag.minRelevance must be a number from 0 to 1.');
+  }
+  if (cfg.includeContext !== undefined && typeof cfg.includeContext !== 'boolean') {
+    throw new TypeError('createAgentCognitiveMemory: memory.graphRag.includeContext must be a boolean.');
+  }
+  if (
+    cfg.queryTimeoutMs !== undefined &&
+    !(
+      typeof cfg.queryTimeoutMs === 'number' &&
+      Number.isFinite(cfg.queryTimeoutMs) &&
+      cfg.queryTimeoutMs > 0 &&
+      cfg.queryTimeoutMs <= MAX_GRAPH_RAG_QUERY_TIMEOUT_MS
+    )
+  ) {
+    throw new TypeError(
+      `createAgentCognitiveMemory: memory.graphRag.queryTimeoutMs must be a positive finite number of at most ${MAX_GRAPH_RAG_QUERY_TIMEOUT_MS}.`,
+    );
+  }
+  return {
+    enabled: true,
+    ...(cfg.llmInvoker !== undefined ? { llmInvoker: cfg.llmInvoker as MemoryGraphRagConfig['llmInvoker'] } : {}),
+    ...(cfg.topK !== undefined ? { topK: cfg.topK as number } : {}),
+    ...(cfg.weight !== undefined ? { weight: cfg.weight as number } : {}),
+    ...(cfg.minRelevance !== undefined ? { minRelevance: cfg.minRelevance as number } : {}),
+    ...(cfg.includeContext !== undefined ? { includeContext: cfg.includeContext as boolean } : {}),
+    ...(cfg.queryTimeoutMs !== undefined ? { queryTimeoutMs: cfg.queryTimeoutMs as number } : {}),
+  };
+}
+
 /**
  * Builds and initialises the cognitive memory manager an agent's GMIs share.
  *
@@ -524,6 +588,8 @@ export async function createAgentCognitiveMemory(opts: AgentCognitiveMemoryOptio
   // The recall settings are checked before anything starts: a refused value leaves nothing to close.
   assertRecallConfig(opts.persona.cognitiveMemoryConfig?.recall, 'createAgentCognitiveMemory');
   assertRecallConfig(opts.memory.recall, 'createAgentCognitiveMemory');
+  const graphActivation = resolveGraphActivation(opts.memory);
+  const graphRag = resolveGraphRag(opts.memory);
   // The archive shares the Brain's adapter and its brain id, as a Brain-backed archive does. Its tables are made first,
   // so a store that cannot take them fails the build before anything else starts.
   const archive = opts.brain ? new SqlStorageMemoryArchive(opts.brain.adapter, opts.brain.features, opts.brain.brainId, { tablePrefix: opts.brain.tablePrefix }) : undefined;
@@ -588,6 +654,8 @@ export async function createAgentCognitiveMemory(opts: AgentCognitiveMemoryOptio
     ...(opts.rows === 'mind' ? { rows: 'mind' as const } : {}),
     ...(opts.hydration === 'scopes' ? { hydration: 'scopes' as const } : {}),
     ...(opts.memory.persistAccessState === false ? { persistAccessState: false } : {}),
+    ...(graphActivation !== undefined ? { enableGraphActivation: graphActivation } : {}),
+    ...(graphRag !== undefined ? { graphRag } : {}),
     // The block's budget and the capture (memory.recall), checked again by the manager's initialize().
     ...recallFor(opts, embedding.label),
   };

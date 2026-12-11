@@ -11,6 +11,7 @@ import type { IMemoryGraph } from '../graph/IMemoryGraph.js';
 import { isQueryEmbeddingFailure, type MemoryStore } from '../store/MemoryStore.js';
 import type { MemoryRecallCapture, MemoryRecallReranker, RankedRecallCandidate } from './capture.js';
 import { dedupePool } from './dedupe.js';
+import { isEligibleForRecall } from './eligibility.js';
 import { fuseLegs, RECALL_CONSTANTS, type PoolEntry, type RecallConstants } from './fuse.js';
 import { ScopedLexicalIndex } from './lexical.js';
 import { denseLeg, type DenseLegResult } from './legs/dense.js';
@@ -20,6 +21,14 @@ import { recencyLeg } from './legs/recency.js';
 import { oncePerProcess, recallLog } from './log.js';
 import { isMemoryQuestion, reserveFor } from './memoryQuestion.js';
 import { RecallReranker, RERANK_DEFAULTS } from './rerank.js';
+import {
+  filterVerifiedGraphRagContextItems,
+  loadTracesWithinDeadline,
+  type GraphRagContextEligibilityQuery,
+  type GraphRagContextItem,
+  type GraphRagLegResult,
+  type ScopedGraphRagManager,
+} from './scopedGraphRag.js';
 import { admitSupplied } from './supplied.js';
 
 /** What a pipeline reads, each at every run: a manager's store, graph and settings can change after it is made. */
@@ -27,6 +36,8 @@ export interface RecallPipelineDeps {
   store: () => MemoryStore;
   graph: () => IMemoryGraph | null;
   graphConfig: () => Partial<MemoryGraphConfig> | undefined;
+  /** Optional Layer 2 per-scope GraphRAG manager stacked alongside Layer 1 MemoryGraph. */
+  graphRag?: () => ScopedGraphRagManager | null;
   /**
    * The manager's recall settings (`retrieval`, `order`, `constants`, `rerank`); unset is `retrieval: 'dense'` in the
    * cognitive order with no rerank.
@@ -72,6 +83,12 @@ export interface RecallRun {
   suppliedIds: string[];
   /** Counts of the call's supplied candidates that were refused, set only when one was. */
   suppliedRejected?: { outOfScope: number; ineligible: number };
+  /** Compact, scope-isolated GraphRAG entity/relationship/community summary lines when Layer 2 GraphRAG ran. */
+  graphRagContext?: string[];
+  /** Structured GraphRAG context items retaining source IDs, scopes, and indexed content snapshots for downstream rechecks. */
+  graphRagContextItems?: GraphRagContextItem[];
+  /** Eligibility query captured from the recall so downstream assembly and budget rerenders re-verify GraphRAG items. */
+  graphRagEligibility?: GraphRagContextEligibilityQuery;
 }
 
 /** Writes the line for refused supplied candidates: counts, never an id. */
@@ -105,7 +122,129 @@ function denseOptionsFor(options: CognitiveRetrievalOptions, order: MemoryRecall
 
 /** False for a memory deleted while recall ran (this process's soft delete, or a tombstone). */
 function isLive(store: MemoryStore, id: string): boolean {
-  return !store.isDeleted(id) && store.getTrace(id)?.isActive !== false;
+  if (typeof store.isDeleted === 'function' && store.isDeleted(id)) return false;
+  if (typeof store.getTrace === 'function' && store.getTrace(id)?.isActive === false) return false;
+  return true;
+}
+
+/**
+ * Authoritatively verifies GraphRAG context items and recall candidates after reranking settles.
+ * Keeps the extra durable verification read off the baseline path when GraphRAG is inactive so a
+ * secondary verification outage never turns successful baseline legs into empty recall results,
+ * while verifying candidate content, scope, liveness, and eligibility whenever GraphRAG is active
+ * (and dropping unverified GraphRAG summaries/additions on verification outage).
+ */
+async function verifyRecallOutputs(
+  store: MemoryStore,
+  graphRag: ScopedGraphRagManager | null,
+  candidateIds: readonly string[],
+  graphRagOnlyIds: ReadonlySet<string>,
+  contextItems: readonly GraphRagContextItem[] | undefined,
+  eligibility: GraphRagContextEligibilityQuery,
+): Promise<{
+  graphRagItems: GraphRagContextItem[];
+  isCandidateValid: (trace: MemoryTrace) => boolean;
+}> {
+  const brain = typeof store.getBrain === 'function' ? store.getBrain() : null;
+  const allowedScopeKeys =
+    eligibility.scopes.length > 0
+      ? new Set(eligibility.scopes.map((s) => `${s.scope}:${s.scopeId}`))
+      : null;
+  const contextIds = (contextItems ?? []).flatMap((item) => item.sourceTraceIds);
+  const hasGraphRagActivity = contextIds.length > 0 || graphRagOnlyIds.size > 0;
+  // Never run a secondary durable read on the baseline path when GraphRAG did not contribute context or candidates.
+  const candidateIdsToLoad = brain && allowedScopeKeys && hasGraphRagActivity ? candidateIds : [];
+  const idsToLoad = [...new Set([...contextIds, ...candidateIdsToLoad])];
+
+  let loadedById: Map<string, MemoryTrace> | null = null;
+  let loadFailed = false;
+  if (idsToLoad.length > 0 && typeof store.loadTracesForRecall === 'function') {
+    const loaded = await loadTracesWithinDeadline(
+      store,
+      idsToLoad,
+      graphRag?.queryTimeoutMs,
+      'recall verification',
+    );
+    if (!loaded || (loaded.unread > 0 && loaded.traces.size === 0)) {
+      loadFailed = true;
+    } else {
+      loadedById = loaded.traces;
+    }
+  }
+
+  const graphRagItems =
+    contextItems && contextItems.length > 0
+      ? loadFailed
+        ? []
+        : filterVerifiedGraphRagContextItems(store, graphRag, contextItems, eligibility, loadedById)
+      : [];
+
+  const matchesScoredVersionAndEligibility = (trace: MemoryTrace, current: MemoryTrace): boolean => {
+    if (!current.isActive) return false;
+    if (current.content !== trace.content) return false;
+    if (current.scope !== trace.scope || current.scopeId !== trace.scopeId) return false;
+    if (allowedScopeKeys && !allowedScopeKeys.has(`${current.scope}:${current.scopeId}`)) return false;
+    const effectiveEligibility: GraphRagContextEligibilityQuery =
+      eligibility.scopes.length > 0
+        ? eligibility
+        : { ...eligibility, scopes: [{ scope: current.scope, scopeId: current.scopeId }] };
+    return isEligibleForRecall(current, effectiveEligibility);
+  };
+
+  const isCandidateValid = (trace: MemoryTrace): boolean => {
+    if (!isLive(store, trace.id)) return false;
+    if (brain && allowedScopeKeys && hasGraphRagActivity) {
+      if (loadFailed) {
+        // On a verification outage, drop unverified GraphRAG-only additions without wiping baseline hits.
+        if (graphRagOnlyIds.has(trace.id)) return false;
+      } else {
+        const current = loadedById?.get(trace.id);
+        if (!current) return false;
+        return matchesScoredVersionAndEligibility(trace, current);
+      }
+    }
+    const current = typeof store.getTrace === 'function' ? store.getTrace(trace.id) : undefined;
+    if (current) {
+      if (!brain) {
+        return matchesScoredVersionAndEligibility(trace, current);
+      }
+      // On Brain-backed baseline paths without a secondary durable read, `traceCache` may lag behind
+      // row-level word edits returned by `loadTracesForRecall`, so only enforce liveness and scope here.
+      if (!current.isActive) return false;
+      if (allowedScopeKeys && !allowedScopeKeys.has(`${current.scope}:${current.scopeId}`)) return false;
+      return true;
+    }
+    if (allowedScopeKeys && !allowedScopeKeys.has(`${trace.scope}:${trace.scopeId}`)) return false;
+    return true;
+  };
+
+  return { graphRagItems, isCandidateValid };
+}
+
+/**
+ * Reserves slots for GraphRAG-only hits inside `window` (either the reranker's `maxCandidates`
+ * window or `denseTopK`), without displacing the sole dense hit when `window <= 1`.
+ */
+function placeGraphExtrasInWindow(
+  denseHits: readonly ScoredMemoryTrace[],
+  extras: readonly ScoredMemoryTrace[],
+  window: number,
+): ScoredMemoryTrace[] {
+  if (extras.length === 0) return [...denseHits];
+  if (window <= 1) return [...denseHits, ...extras];
+  const maxGraphSlots = Math.min(
+    extras.length,
+    Math.min(window - 1, Math.max(2, Math.floor(window / 4))),
+  );
+  const denseKeep = Math.max(0, window - maxGraphSlots);
+  return denseHits.length > denseKeep
+    ? [
+        ...denseHits.slice(0, denseKeep),
+        ...extras.slice(0, maxGraphSlots),
+        ...denseHits.slice(denseKeep),
+        ...extras.slice(maxGraphSlots),
+      ]
+    : [...denseHits, ...extras];
 }
 
 /** The defined values of a manager's `recall.constants`, over the starting ones. */
@@ -191,7 +330,15 @@ export class RecallPipeline {
     scoreOf: (entry: E) => number,
     apply: (entry: E, blended: number) => void,
   ): Promise<{ cut: E[]; record: MemoryRecallReranker; scores: Map<string, number>; ms: number }> {
-    if (!this.reranker) return { cut, record: { provider: 'none', reason: 'none_configured' }, scores: new Map(), ms: 0 };
+    if (!this.reranker) {
+      const store = this.deps.store();
+      return {
+        cut: cut.filter((entry) => isLive(store, entry.id)),
+        record: { provider: 'none', reason: 'none_configured' },
+        scores: new Map(),
+        ms: 0,
+      };
+    }
     const started = performance.now();
     const { record, scores } = await this.reranker.rerank(
       query,
@@ -223,35 +370,137 @@ export class RecallPipeline {
   async run(input: { denseQuery: string; query?: string; mood: PADState; options: CognitiveRetrievalOptions }): Promise<RecallRun> {
     const settings = this.deps.recall?.();
     if (settings?.retrieval === 'hybrid') return this.runHybrid(input, constantsOf(settings), settings);
-    const dense = await denseLeg(
-      { store: this.deps.store(), graph: this.deps.graph(), graphConfig: this.deps.graphConfig() },
-      input.denseQuery,
-      input.mood,
-      denseOptionsFor(input.options, settings?.order),
-    );
+    const store = this.deps.store();
+    const graphRag = this.deps.graphRag?.() ?? null;
+    const denseQueryText = input.query ?? input.denseQuery;
+    const denseTopK = input.options.topK ?? RECALL_CONSTANTS.topK;
+    const denseNow = input.options.at ?? Date.now();
+    const denseGraphRagQuery: LegQuery = {
+      query: denseQueryText,
+      scopes: input.options.scopes ?? [],
+      types: input.options.types,
+      minConfidence: input.options.minConfidence,
+      after: input.options.timeRange?.after,
+      // Over-fetch so 1-hop GraphRAG discoveries are not crowded out by direct hits already found by denseLeg.
+      limit: Math.max(denseTopK, denseTopK * RECALL_CONSTANTS.overFetch),
+      now: denseNow,
+      usableFor:
+        input.options.usableFor === undefined
+          ? undefined
+          : Array.isArray(input.options.usableFor)
+            ? input.options.usableFor
+            : [input.options.usableFor],
+    };
+    const graphRagPromise: Promise<GraphRagLegResult | null> = graphRag
+      ? graphRag
+          .query(store, denseGraphRagQuery)
+          .catch(
+            (): GraphRagLegResult => ({
+              leg: 'graph_rag',
+              ran: false,
+              reason: 'query_error',
+              traces: [],
+              ineligible: 0,
+              ms: 0,
+              contextLines: [],
+              contextItems: [],
+            }),
+          )
+      : Promise.resolve(null);
+
+    const denseOpts = denseOptionsFor(input.options, settings?.order);
+    const [dense, graphRagRes] = await Promise.all([
+      denseLeg(
+        { store, graph: this.deps.graph(), graphConfig: this.deps.graphConfig() },
+        input.denseQuery,
+        input.mood,
+        denseOpts,
+      ),
+      graphRagPromise,
+    ]);
     if (!dense.ran && dense.reason) {
       const reason = dense.reason;
       oncePerProcess(`dense:${reason}`, () => recallLog.warn('memory.recall.leg_absent', { leg: 'dense', reason }));
     }
+    if (graphRagRes && !graphRagRes.ran && graphRagRes.reason) {
+      const reason = graphRagRes.reason;
+      oncePerProcess(`graph_rag:${reason}`, () => recallLog.warn('memory.recall.leg_absent', { leg: 'graph_rag', reason }));
+    }
     // Dense recall has no pool: supplied candidates are not read, and are counted so the call is never silent.
     const supplied = Array.isArray(input.options.supplied) ? input.options.supplied.length : 0;
     logSuppliedRejected(0, supplied);
+
+    // Recheck liveness after concurrent retrieval legs settle so soft-deleted traces cannot reach the return path.
+    const liveDense = dense.traces.filter((trace) => isLive(store, trace.id));
+    // Dense leg's own order (never includes graph-only additions so recall capture denseRanks stay accurate).
+    const denseOrder = liveDense.map((trace) => trace.id);
+
+    // When Layer 2 GraphRAG is active under dense retrieval, score unique live GraphRAG-only traces with the same
+    // options as dense recall. Build both:
+    // - `fallbackOrder`: reserves GraphRAG slots inside `denseTopK` (used when no reranker is configured or reranking skips),
+    // - `rerankPool`: reserves GraphRAG slots inside the reranker's `maxCandidates` window (independent of `denseTopK`).
+    let fallbackOrder: ScoredMemoryTrace[] = [...liveDense];
+    let rerankPool: ScoredMemoryTrace[] = fallbackOrder;
+    const denseGraphRagOnlyIds = new Set<string>();
+    if (graphRagRes && graphRagRes.ran && graphRagRes.traces.length > 0) {
+      const seenIds = new Set(liveDense.map((t) => t.id));
+      const extras = graphRagRes.traces.filter((t) => !seenIds.has(t.id) && isLive(store, t.id));
+      if (extras.length > 0) {
+        for (const extra of extras) denseGraphRagOnlyIds.add(extra.id);
+        const scoredExtras = store.scoreForRecall(extras, input.mood, {
+          neutralMood: denseOpts.neutralMood,
+          scoringWeights: denseOpts.scoringWeights,
+          now: denseNow,
+        });
+        fallbackOrder = placeGraphExtrasInWindow(liveDense, scoredExtras, denseTopK);
+        rerankPool = this.reranker
+          ? placeGraphExtrasInWindow(liveDense, scoredExtras, this.reranker.maxCandidates)
+          : fallbackOrder;
+      }
+    }
+
     // The rerank blends each scored trace's retrieval score with its rerank score, and the blend orders them.
-    const denseOrder = dense.traces.map((trace) => trace.id);
     const reranked = await this.rerankCut(
-      input.query ?? input.denseQuery,
-      dense.traces.map((trace) => ({ id: trace.id, trace })),
+      denseQueryText,
+      rerankPool.map((trace) => ({ id: trace.id, trace })),
       (entry) => entry.trace.retrievalScore,
       (entry, blended) => {
         entry.trace.retrievalScore = blended;
       },
     );
+    const denseEligibility: GraphRagContextEligibilityQuery = {
+      scopes: denseGraphRagQuery.scopes,
+      types: denseGraphRagQuery.types,
+      minConfidence: denseGraphRagQuery.minConfidence,
+      after: denseGraphRagQuery.after,
+      now: denseGraphRagQuery.now,
+      usableFor: denseGraphRagQuery.usableFor,
+    };
+    // Use reranked order when the provider scored; otherwise fall back to `fallbackOrder` so skipped reranks keep
+    // GraphRAG slots within `denseTopK`. Revalidate liveness, content version, scope, and eligibility after reranking
+    // and context verification settle, then cap at `denseTopK`.
+    const orderedTraces =
+      reranked.scores.size > 0
+        ? reranked.cut.map((entry) => entry.trace)
+        : fallbackOrder;
+    const { graphRagItems, isCandidateValid } = await verifyRecallOutputs(
+      store,
+      graphRag,
+      orderedTraces.map((trace) => trace.id),
+      denseGraphRagOnlyIds,
+      graphRagRes?.contextItems,
+      denseEligibility,
+    );
+    const graphRagContext = graphRagItems.map((item) => item.text);
+    const finalScored = orderedTraces
+      .filter(isCandidateValid)
+      .slice(0, Math.max(0, denseTopK));
     return {
-      scored: reranked.cut.map((entry) => entry.trace),
+      scored: finalScored,
       denseOrder,
       partial: dense.partial,
       storeTimings: dense.storeTimings,
-      legs: [legEntry(dense)],
+      legs: [legEntry(dense), ...(graphRagRes ? [legEntry(graphRagRes)] : [])],
       retrieval: 'dense',
       reranker: reranked.record,
       ...(reranked.scores.size > 0 ? { rerankScores: Object.fromEntries(reranked.scores) } : {}),
@@ -259,6 +508,9 @@ export class RecallPipeline {
       reserve: { fired: false, ids: [] },
       suppliedIds: [],
       ...(supplied > 0 ? { suppliedRejected: { outOfScope: 0, ineligible: supplied } } : {}),
+      ...(graphRagContext.length > 0
+        ? { graphRagContext, graphRagContextItems: graphRagItems, graphRagEligibility: denseEligibility }
+        : {}),
     };
   }
 
@@ -303,8 +555,9 @@ export class RecallPipeline {
       usableFor: options.usableFor === undefined ? undefined : Array.isArray(options.usableFor) ? options.usableFor : [options.usableFor],
     };
     const lexical = this.lexicalIndex(store);
+    const graphRag = this.deps.graphRag?.() ?? null;
     const legsStarted = performance.now();
-    const [dense, words, recent] = await Promise.all([
+    const [dense, words, recent, graphRagRes] = await Promise.all([
       // The order sets the dense leg's list alone: the other legs, the fusion and the scores of what only they found read
       // the call's options as given.
       denseLeg({ store, graph: this.deps.graph(), graphConfig: this.deps.graphConfig() }, input.denseQuery, input.mood, {
@@ -324,9 +577,23 @@ export class RecallPipeline {
       ),
       exactWordsLeg({ store, lexical }, legQuery),
       recencyLeg({ store }, { ...legQuery, limit: c.recentTopK }),
+      graphRag
+        ? graphRag.query(store, legQuery).catch(
+            (): GraphRagLegResult => ({
+              leg: 'graph_rag',
+              ran: false,
+              reason: 'query_error',
+              traces: [],
+              ineligible: 0,
+              ms: Math.round(performance.now() - legsStarted),
+              contextLines: [],
+              contextItems: [],
+            }),
+          )
+        : Promise.resolve(null),
     ]);
     const legsMs = Math.round(performance.now() - legsStarted);
-    for (const leg of [dense, words, recent]) {
+    for (const leg of [dense, words, recent, ...(graphRagRes ? [graphRagRes] : [])]) {
       if (leg.ran || !leg.reason) continue;
       const { leg: name, reason } = leg;
       oncePerProcess(`${name}:${reason}`, () => recallLog.warn('memory.recall.leg_absent', { leg: name, reason }));
@@ -337,7 +604,9 @@ export class RecallPipeline {
     // with similarity 0, so its retrievalScore is a cognitive score and never a rank-fusion score.
     const byDense = new Map(dense.traces.map((trace) => [trace.id, trace]));
     const others = new Map<string, MemoryTrace>();
-    for (const trace of [...words.traces, ...recent.traces]) if (!byDense.has(trace.id)) others.set(trace.id, trace);
+    for (const trace of [...words.traces, ...recent.traces, ...(graphRagRes?.traces ?? [])]) {
+      if (!byDense.has(trace.id)) others.set(trace.id, trace);
+    }
     const scoredOthers = new Map(
       store
         .scoreForRecall([...others.values()], input.mood, { neutralMood: options.neutralMood, scoringWeights: options.scoringWeights, now })
@@ -351,8 +620,13 @@ export class RecallPipeline {
     // A trace deleted while the legs ran (this process's soft delete, or a tombstone) leaves the pool.
     const live = (trace: MemoryTrace): boolean => isLive(store, trace.id);
     const pool: Array<PoolEntry<ScoredMemoryTrace> & { undated?: boolean }> = fuseLegs(
-      { dense: dense.traces.filter(live), exactWords: asScored(words.traces).filter(live), recency: asScored(recent.traces).filter(live) },
-      c,
+      {
+        dense: dense.traces.filter(live),
+        exactWords: asScored(words.traces).filter(live),
+        recency: asScored(recent.traces).filter(live),
+        ...(graphRagRes && graphRagRes.traces.length > 0 ? { graphRag: asScored(graphRagRes.traces).filter(live) } : {}),
+      },
+      { ...c, ...(graphRag ? { graphRagWeight: graphRag.weight } : {}) },
     );
     // Supplied candidates join the pool before the dedupe and the cut, each at its own score or the pool's lowest. One
     // whose id names a memory the pool or the store holds is that memory, and is not added: it would otherwise share
@@ -419,21 +693,55 @@ export class RecallPipeline {
       () => undefined,
     );
 
-    // A memory deleted while the reranker ran is in neither the result nor the record, as one deleted while the legs ran
-    // is in neither. Each list is read against the store once more here, so the result and the record agree.
-    const shownCut = reranked.cut.filter((entry) => live(entry.trace));
-    const shownReserved = reserved.filter((entry) => live(entry.trace));
+    const hybridEligibility: GraphRagContextEligibilityQuery = {
+      scopes: legQuery.scopes,
+      types: legQuery.types,
+      minConfidence: legQuery.minConfidence,
+      after: legQuery.after,
+      now: legQuery.now,
+      usableFor: legQuery.usableFor,
+    };
+    const storedPoolIds = pool.filter((entry) => !shownSupplied.has(entry.id)).map((entry) => entry.id);
+    const baselineHybridIds = new Set<string>([
+      ...dense.traces.map((trace) => trace.id),
+      ...words.traces.map((trace) => trace.id),
+      ...recent.traces.map((trace) => trace.id),
+    ]);
+    const hybridGraphRagOnlyIds = new Set<string>(
+      (graphRagRes?.traces ?? []).filter((trace) => !baselineHybridIds.has(trace.id)).map((trace) => trace.id),
+    );
+    const { graphRagItems, isCandidateValid } = await verifyRecallOutputs(
+      store,
+      graphRag,
+      storedPoolIds,
+      hybridGraphRagOnlyIds,
+      graphRagRes?.contextItems,
+      hybridEligibility,
+    );
+    const graphRagContext = graphRagItems.map((item) => item.text);
+
+    // A memory deleted, edited, or moved out of the recall's allowed scopes while the reranker or verification ran
+    // is in neither the result nor the record; caller-supplied candidates stay intact.
+    const entryValid = (entry: { id: string; trace: MemoryTrace }): boolean =>
+      shownSupplied.has(entry.id) || isCandidateValid(entry.trace);
+    const shownCut = reranked.cut.filter(entryValid);
+    const shownReserved = reserved.filter(entryValid);
+    const validPool = pool.filter(entryValid);
+    const validPoolIds = new Set(validPool.map((entry) => entry.id));
     // The whole pool by fused score, a kept candidate with the score it holds; equal scores keep the pool's order.
-    const byFused: RankedRecallCandidate[] = pool
-      .filter(({ id }) => isLive(store, id))
-      .map(({ id, ranks, fusedScore }) => ({
-        id,
-        ranks,
-        fusedScore: keptScore.get(id) ?? fusedScore,
-        ...(reranked.scores.has(id) ? { rerankScore: reranked.scores.get(id)! } : {}),
-        ...(duplicateOf.has(id) ? { duplicateOf: duplicateOf.get(id)! } : {}),
-        ...(reservedIds.has(id) ? { reserve: true } : {}),
-      }))
+    // Reconcile `duplicateOf` so a surviving candidate never references a dedupe winner dropped by validation.
+    const byFused: RankedRecallCandidate[] = validPool
+      .map(({ id, ranks, fusedScore }) => {
+        const dupTarget = duplicateOf.get(id);
+        return {
+          id,
+          ranks,
+          fusedScore: keptScore.get(id) ?? fusedScore,
+          ...(reranked.scores.has(id) ? { rerankScore: reranked.scores.get(id)! } : {}),
+          ...(dupTarget !== undefined && validPoolIds.has(dupTarget) ? { duplicateOf: dupTarget } : {}),
+          ...(reservedIds.has(id) ? { reserve: true } : {}),
+        };
+      })
       .sort((a, b) => b.fusedScore - a.fusedScore);
     // A rerank that answered reordered the cut: its candidates hold the places the cut holds in the list, in the
     // order the rerank gave them, so the record lists them as the block shows them. The rest keep their places.
@@ -457,6 +765,7 @@ export class RecallPipeline {
         legEntry(dense),
         legEntry(words),
         legEntry(recent),
+        ...(graphRagRes ? [legEntry(graphRagRes)] : []),
         ...(supplied ? [{ leg: 'supplied' as const, ran: true, candidates: suppliedIds.length, ineligible: supplied.ineligible, ms: 0 }] : []),
       ],
       retrieval: 'hybrid',
@@ -467,6 +776,9 @@ export class RecallPipeline {
       // The supplied candidates the call shows or may show: those the dedupe kept.
       suppliedIds: kept.filter((entry) => shownSupplied.has(entry.id)).map((entry) => entry.id),
       ...(rejected ? { suppliedRejected: rejected } : {}),
+      ...(graphRagContext.length > 0
+        ? { graphRagContext, graphRagContextItems: graphRagItems, graphRagEligibility: hybridEligibility }
+        : {}),
     };
   }
 }

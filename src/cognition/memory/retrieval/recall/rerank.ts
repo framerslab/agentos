@@ -231,6 +231,11 @@ export class RecallReranker {
     return this.settled;
   }
 
+  /** Maximum number of top candidates passed to the reranker provider per call. */
+  get maxCandidates(): number {
+    return this.setting.maxCandidates ?? RERANK_DEFAULTS.maxCandidates;
+  }
+
   /**
    * Stops the reranker: later calls, and the calls running now, keep the order (`unavailable`); a call running now
    * settles at once, without waiting for its provider or its deadline. The judge starts no further model call for
