@@ -260,11 +260,14 @@ export function resolveRelationshipConfig(
         !Number.isFinite(min) ||
         typeof max !== 'number' ||
         !Number.isFinite(max) ||
+        min < -Number.MAX_SAFE_INTEGER ||
+        max > Number.MAX_SAFE_INTEGER ||
         min >= max ||
-        !Number.isFinite(max - min)
+        !Number.isFinite(max - min) ||
+        max - min > Number.MAX_SAFE_INTEGER
       ) {
         throw new RangeError(
-          `relationship: customAxes.${key} requires finite min < max with finite range`,
+          `relationship: customAxes.${key} requires finite min < max within [-Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER] with (max - min) <= Number.MAX_SAFE_INTEGER`,
         );
       }
       if (typeof initial !== 'number' || !Number.isFinite(initial) || initial < min || initial > max) {

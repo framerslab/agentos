@@ -18,6 +18,7 @@ import { runEmulatedToolLoop, toShimMessages, type ToolMode } from './runtime/to
 import { APPROVAL_GRANTED, askApprovalGate } from './runtime/approval-gate.js';
 import {
   advanceFallbackWalk,
+  awaitWithAbort,
   buildPolicyAwareFallbackChain,
   createPlan,
   explicitRequiredCapabilities,
@@ -679,8 +680,11 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
         const startUserText = extractStartUserText(opts);
         let preparedSystem: string | SystemContentBlock[] | undefined;
         try {
-          preparedSystem = await opts.__systemAtStart(
-            startUserText !== undefined ? { userText: startUserText } : undefined,
+          preparedSystem = await awaitWithAbort(
+            opts.__systemAtStart(
+              startUserText !== undefined ? { userText: startUserText } : undefined,
+            ),
+            opts.abortSignal,
           );
         } catch (prepErr) {
           startupPrepFailed = true;

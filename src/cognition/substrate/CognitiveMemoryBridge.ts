@@ -238,6 +238,13 @@ export interface CognitiveMemoryEncodeOptions {
    * `lastAccessedAt`, through the manager's own `at`, on every manager, a souled agent's mind included. Unset, now.
    */
   at?: number;
+  /**
+   * Explicit raw user ID associated with this write when `scopeId` may be a session ID or encoded scope key,
+   * used to prevent cross-user relationship mood/salience leakage.
+   *
+   * @internal
+   */
+  relationshipUserId?: string;
 }
 
 
@@ -308,6 +315,7 @@ export class CognitiveMemoryBridge {
       at?: number;
       person?: MemoryBlockPerson;
       relationshipSalience?: number;
+      relationshipUserId?: string | null;
     }
   >();
 
@@ -331,7 +339,11 @@ export class CognitiveMemoryBridge {
     /** True while the turn may send no request the user's id: its traces are not tagged with the user's id. */
     private readonly withholdsUserId: () => boolean = () => false,
     /** Optional per-turn relational mood offset and memory salience context from RelationshipEngine. */
-    private readonly getRelationshipContext?: () => { padOffset?: PADState | null; salienceMultiplier: number } | null,
+    private readonly getRelationshipContext?: () => {
+      userId?: string;
+      padOffset?: PADState | null;
+      salienceMultiplier: number;
+    } | null,
   ) {}
 
   // ---------------------------------------------------------------------------
@@ -346,7 +358,34 @@ export class CognitiveMemoryBridge {
    *
    * @returns The PAD state vector corresponding to the current mood.
    */
-  public getPadState(): PADState {
+  /**
+   * Resolves the active relationship context only when it applies to `targetUserId`
+   * (or when no user-scoping metadata was provided by the callback).
+   */
+  private resolveRelationshipContext(
+    targetUserId?: string | null,
+    exactRaw = false,
+  ): { padOffset?: PADState | null; salienceMultiplier: number } | null {
+    const relCtx = this.getRelationshipContext?.();
+    if (!relCtx) return null;
+    if (relCtx.userId) {
+      if (targetUserId === undefined) {
+        return relCtx;
+      }
+      if (targetUserId === null) {
+        return null;
+      }
+      const matches = exactRaw
+        ? targetUserId === relCtx.userId
+        : targetUserId === relCtx.userId || targetUserId === scopeIdOf(relCtx.userId);
+      if (!matches) {
+        return null;
+      }
+    }
+    return relCtx;
+  }
+
+  public getPadState(targetUserId?: string | null): PADState {
     const mood = this.getMood();
     let base: PADState;
     switch (mood) {
@@ -376,7 +415,7 @@ export class CognitiveMemoryBridge {
         base = { valence: 0, arousal: 0, dominance: 0 };
         break;
     }
-    const offset = this.getRelationshipContext?.()?.padOffset;
+    const offset = this.resolveRelationshipContext(targetUserId)?.padOffset;
     if (!offset) return base;
     return {
       valence: safeClamp(base.valence + safeClamp(offset.valence, -0.25, 0.25, 0), -1, 1, base.valence),
@@ -615,7 +654,9 @@ export class CognitiveMemoryBridge {
       const at = turn?.at;
       // Whose turn it is, so a line of what a person said reads `They said: ` only on that person's turn.
       const person = this.blockPersonOf(turn);
-      const relSalience = this.getRelationshipContext?.()?.salienceMultiplier;
+      const targetUserId = turn?.learning?.turnUserId ?? nonBlank(this.getUserContext()?.userId) ?? null;
+      const relCtx = this.resolveRelationshipContext(targetUserId);
+      const relSalience = relCtx?.salienceMultiplier;
       const relationshipSalience =
         typeof relSalience === 'number' && Number.isFinite(relSalience) && relSalience !== 1
           ? relSalience
@@ -624,7 +665,7 @@ export class CognitiveMemoryBridge {
       const context = await this.cognitiveMemory.assembleForPrompt(
         query,
         recallBudgetTokens(this.recallConfig()),
-        this.getPadState(),
+        this.getPadState(relCtx ? undefined : null),
         {
           scopes,
           ...(skipReconsolidation ? { skipReconsolidation: true } : {}),
@@ -661,6 +702,7 @@ export class CognitiveMemoryBridge {
         ...(at !== undefined ? { at } : {}),
         ...(person ? { person } : {}),
         ...(relationshipSalience !== undefined ? { relationshipSalience } : {}),
+        relationshipUserId: targetUserId,
       });
       return context;
     } catch (error: unknown) {
@@ -760,7 +802,11 @@ export class CognitiveMemoryBridge {
       } else {
         const turn = this.turns.get(context);
         if (!turn) return null;
-        next = await this.cognitiveMemory.assembleForPrompt(turn.query, budget.effective, this.getPadState(), {
+        next = await this.cognitiveMemory.assembleForPrompt(
+          turn.query,
+          budget.effective,
+          this.getPadState(turn.relationshipUserId),
+          {
           scopes: turn.scopes,
           ...(turn.skipReconsolidation ? { skipReconsolidation: true } : {}),
           ...(turn.at !== undefined ? { at: turn.at } : {}),
@@ -814,16 +860,24 @@ export class CognitiveMemoryBridge {
     const learning = options.learning;
     const userCtx = this.getUserContext();
     const scopeId = learning ? learning.scopes.userScopeId : options.scopeId ?? userCtx.userId ?? this.getGmiId();
-    const observe = async (): Promise<void> => {
-      await this.cognitiveMemory.observe?.(options.role, content, this.getPadState());
-    };
-    const relSalience = this.getRelationshipContext?.()?.salienceMultiplier;
+    const hasExplicitRelUser = options.relationshipUserId !== undefined;
+    const targetUserId: string | null = hasExplicitRelUser
+      ? (nonBlank(options.relationshipUserId) ?? null)
+      : learning
+        ? (learning.turnUserId ?? nonBlank(userCtx.userId) ?? null)
+        : (nonBlank(options.scopeId) ?? nonBlank(userCtx.userId) ?? null);
+    const relCtx = this.resolveRelationshipContext(targetUserId, hasExplicitRelUser);
+    const relSalience = relCtx?.salienceMultiplier;
     const relationshipSalience =
       typeof relSalience === 'number' && Number.isFinite(relSalience) && relSalience !== 1
         ? relSalience
         : undefined;
+    const padForWrite = this.getPadState(relCtx ? undefined : null);
+    const observe = async (): Promise<void> => {
+      await this.cognitiveMemory.observe?.(options.role, content, padForWrite);
+    };
     const file = async (): Promise<MemoryTrace> =>
-      this.cognitiveMemory.encode(content, this.getPadState(), this.getMood(), {
+      this.cognitiveMemory.encode(content, padForWrite, this.getMood(), {
         type: options.type,
         scope: 'user',
         scopeId,
@@ -910,7 +964,11 @@ export class CognitiveMemoryBridge {
     const userCtx = this.getUserContext();
     // The time the turn's words were said, when it names one: both sides are filed at it.
     const turnTime = turnInput.metadata?.turnTime;
-    const dated = turnTime !== undefined ? { at: turnTime } : {};
+    const turnRelUserId = nonBlank(turnInput.userId);
+    const dated = {
+      ...(turnTime !== undefined ? { at: turnTime } : {}),
+      ...(turnRelUserId !== undefined ? { relationshipUserId: turnRelUserId } : {}),
+    };
     const filing = learning ? { learning, ...dated } : dated;
     const filesInput =
       inputText !== null &&
@@ -980,9 +1038,14 @@ export class CognitiveMemoryBridge {
       return Promise.resolve(entry);
     }
     // Read when the filing starts: the person's chain may reach the write after the next turn has changed them.
-    const pad = this.getPadState();
+    const hasExplicitRelUser = options.relationshipUserId !== undefined;
+    const targetUserId = hasExplicitRelUser
+      ? (nonBlank(options.relationshipUserId) ?? null)
+      : (nonBlank(this.getUserContext()?.userId) ?? null);
+    const relCtx = this.resolveRelationshipContext(targetUserId, hasExplicitRelUser);
+    const pad = this.getPadState(relCtx ? undefined : null);
     const mood = this.getMood();
-    const relSalience = this.getRelationshipContext?.()?.salienceMultiplier;
+    const relSalience = relCtx?.salienceMultiplier;
     const relationshipSalience =
       typeof relSalience === 'number' && Number.isFinite(relSalience) && relSalience !== 1
         ? relSalience

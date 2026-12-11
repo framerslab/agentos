@@ -1418,7 +1418,11 @@ export function agent(opts: AgentOptions): Agent {
   const sessionBuffers = new Map<string, SessionHistoryBuffer | null>();
   let closeGeneration = 0;
   let finalizedCloseGen = 0;
-  const abandonedStreamRelFinishers = new Set<{ readonly release: () => void; readonly generation: number }>();
+  const abandonedStreamRelFinishers = new Set<{
+    readonly release: () => void;
+    readonly generation: number;
+    readonly bounded: Promise<void>;
+  }>();
   // The user each open session was opened with, `undefined` for none: one session is one user.
   const sessionUsers = new Map<string, string | undefined>();
   // Each open session's opening and when it opened, in epoch milliseconds: every handle of an open id reads the same
@@ -2040,11 +2044,16 @@ export function agent(opts: AgentOptions): Agent {
             const releaseOnClose = (): void => {
               if (!streamRelDone) resolveAbandonedStream();
             };
-            const finisher = { release: releaseOnClose, generation: streamCloseGen };
-            abandonedStreamRelFinishers.add(finisher);
+            let finisher!: {
+              readonly release: () => void;
+              readonly generation: number;
+              readonly bounded: Promise<void>;
+            };
             const bounded = Promise.race([streamRelWork, abandonedStream]).finally(() => {
               abandonedStreamRelFinishers.delete(finisher);
             });
+            finisher = { release: releaseOnClose, generation: streamCloseGen, bounded };
+            abandonedStreamRelFinishers.add(finisher);
             relationshipEngine.trackExternalPending(handleUser, bounded);
           };
           const streamWithRel: Partial<GenerateTextOptions> =
@@ -2274,13 +2283,17 @@ export function agent(opts: AgentOptions): Agent {
       await Promise.resolve();
       await Promise.resolve();
       finalizedCloseGen = Math.max(finalizedCloseGen, targetCloseGen);
-      for (const finisher of [...abandonedStreamRelFinishers]) {
-        if (finisher.generation < targetCloseGen) {
-          finisher.release();
-        }
+      const priorStreams = [...abandonedStreamRelFinishers].filter(
+        (finisher) => finisher.generation < targetCloseGen,
+      );
+      for (const finisher of priorStreams) {
+        finisher.release();
+      }
+      if (priorStreams.length > 0) {
+        await Promise.allSettled(priorStreams.map((finisher) => finisher.bounded));
       }
       for (let i = 0; i < 5; i += 1) {
-        const { drained, pendingAtDeadline } = await relationshipEngine.drain();
+        const { drained, pendingAtDeadline } = await relationshipEngine.drainWrites();
         if (drained === 0 && pendingAtDeadline === 0) break;
       }
     },

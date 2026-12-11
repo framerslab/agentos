@@ -69,13 +69,18 @@ export interface RelationshipAxes {
   tension: number;
 }
 
-/** Specification for a host-defined domain axis (e.g. rapport, masteryConfidence, factionStanding). */
+/**
+ * Specification for a host-defined domain axis (e.g. rapport, masteryConfidence, factionStanding).
+ * Bounds and span (`max - min`) must lie within `[-Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER]`
+ * so integer values and supersession reversals remain exact without float64 precision loss;
+ * fractional values follow standard IEEE-754 double precision.
+ */
 export interface RelationshipAxisSpec {
   /** Starting value for new relationships; must lie within [min, max]. */
   initial: number;
-  /** Inclusive lower bound (must be finite and < max). */
+  /** Inclusive lower bound (must be finite, >= -Number.MAX_SAFE_INTEGER, and < max). */
   min: number;
-  /** Inclusive upper bound (must be finite and > min). */
+  /** Inclusive upper bound (must be finite, <= Number.MAX_SAFE_INTEGER, > min, with max - min <= Number.MAX_SAFE_INTEGER). */
   max: number;
   /** Optional linear decay rate toward baseline per hour (>= 0, default 0). */
   decayPerHour?: number;
@@ -318,7 +323,12 @@ export interface RelationshipConfig {
   neutralTerms?: readonly string[];
   /** Optional custom evaluator hook (runs in addition to or instead of lexicon when lexiconMode === 'off'). */
   evaluator?: RelationshipEvaluator;
-  /** Hard token ceiling for prompt posture block (default 120, max 120, chars <= 480). */
+  /**
+   * Hard token ceiling for prompt posture block (default 120, max 120, chars <= 480).
+   * If a reopened store already persists locked boundaries that exceed a lowered budget,
+   * `prepareTurn()` reports the conflict through `onError` and `relationship.storage_failed`,
+   * omits optional posture/milestones, and keeps the persisted locked boundaries verbatim so turns continue safely.
+   */
   maxPromptTokens?: number;
   /** Write mode for automatic post-turn updates (default 'tracked-async'). Explicit API calls always await synchronously. */
   writeMode?: RelationshipWriteMode;
@@ -342,11 +352,14 @@ export interface RelationshipConfig {
   onCrisisSignal?: (ctx: CrisisSignalContext) => CrisisSignalResult | null | undefined | Promise<CrisisSignalResult | null | undefined>;
   /** Optional zero-PII callback invoked whenever onCrisisSignal triggers a bypass. */
   onCrisisBypassed?: (meta: CrisisBypassMeta) => void;
-  /** Loud error hook invoked on any background read/write/hook failure (never silently dropped). */
+  /**
+   * Loud error hook invoked on any background read/write/hook failure (never silently dropped).
+   * Synchronous callbacks and async functions returning a Promise are both supported; rejected promises are caught non-blockingly.
+   */
   onError?: (
     error: Error,
     context: { operation: 'read' | 'score_write' | 'prune' | 'hook'; counterpartyKind: RelationshipCounterpartyKind },
-  ) => void | Promise<void>;
+  ) => void;
 }
 
 /** Ergonomic option shape accepted by AgentOptions.relationship and BaseAgentConfig.relationship. */
@@ -399,7 +412,7 @@ export interface ResolvedRelationshipConfig {
   readonly onError?: (
     error: Error,
     context: { operation: 'read' | 'score_write' | 'prune' | 'hook'; counterpartyKind: RelationshipCounterpartyKind },
-  ) => void | Promise<void>;
+  ) => void;
 }
 
 /** HEXACO-derived sensitivity multipliers for relationship transitions. */
@@ -520,9 +533,8 @@ export interface IRelationshipStore {
     eventId: string,
   ): Promise<RelationshipEventRecord | null>;
   /**
-   * Sum event deltas strictly after the commit cursor `sinceEventId` (when provided, including `''`
-   * to start a commit-ordered cursor from the beginning of the pair's history) or strictly after
-   * `sinceMs` (when `sinceEventId` is omitted), returning the exact commit watermark actually read.
+   * Sum event deltas strictly after `sinceMs` (timestamp query) or strictly after `sinceEventId`
+   * when supplied, returning the watermark of the summed rows.
    */
   sumDeltasSince(
     brainId: string,
@@ -534,6 +546,24 @@ export interface IRelationshipStore {
   ): Promise<
     RelationshipDriftInput & {
       readonly lastCreatedAtMs: number;
+      readonly lastEventId: string | null;
+      readonly historyToken?: string;
+    }
+  >;
+  /**
+   * Sum event deltas strictly after commit cursor `sinceEventId` (`''` for the beginning of the
+   * pair's history) in deterministic commit order, returning the exact commit watermark read.
+   * Required on custom stores whenever `consumers.driftFeed` is enabled; timestamps are never
+   * used as resumable drift cursors.
+   */
+  sumDeltasAfterCursor?(
+    brainId: string,
+    agentId: string,
+    counterpartyKind: RelationshipCounterpartyKind,
+    counterpartyId: string,
+    sinceEventId: string,
+  ): Promise<
+    RelationshipDriftInput & {
       readonly lastEventId: string | null;
       readonly historyToken?: string;
     }

@@ -26,6 +26,7 @@ import {
   derivePadOffset,
   measureLockedPromptChars,
   promptCharBudgetOf,
+  renderLockedBoundariesOnly,
   renderPromptPosture,
   resolveHexacoMap,
 } from './transitions.js';
@@ -101,8 +102,7 @@ interface SessionDisclosureState {
 }
 
 interface ConsolidationCursor {
-  readonly createdAtMs: number;
-  readonly eventId?: string;
+  readonly eventId: string;
   readonly historyToken?: string;
 }
 
@@ -206,6 +206,11 @@ export class RelationshipEngine {
 
     this.config = resolved;
     this.store = options.store ?? resolved.store ?? new InMemoryRelationshipStore();
+    if (this.config.consumers.driftFeed && typeof this.store.sumDeltasAfterCursor !== 'function') {
+      throw new TypeError(
+        'relationship: store must implement sumDeltasAfterCursor() when consumers.driftFeed is enabled',
+      );
+    }
     this.isCustomExternalStore = options.isCustomExternalStore ?? false;
     this.hexaco = Object.freeze(resolveHexacoMap(options.hexaco));
     this.isUserAllowed = options.isUserAllowed;
@@ -321,8 +326,8 @@ export class RelationshipEngine {
     const handler = this.config.onError;
     if (!handler) return;
     try {
-      const result = handler(asError(error), context);
-      if (result && typeof (result as PromiseLike<void>).then === 'function') {
+      const result: unknown = handler(asError(error), context);
+      if (result && typeof (result as PromiseLike<unknown>).then === 'function') {
         void Promise.resolve(result).catch(() => undefined);
       }
     } catch {
@@ -825,6 +830,9 @@ export class RelationshipEngine {
       try {
         loadedSnapshot = await this.readSnapshotRaw('user', counterpartyId, now);
       } catch (err) {
+        if (input.abortSignal?.aborted) {
+          return abortedResult();
+        }
         relationshipLog.warn('relationship.storage_failed', {
           operation: 'read',
           ...listedErrorFields(err),
@@ -901,9 +909,22 @@ export class RelationshipEngine {
           );
         }
       }
-      const promptBlock = this.config.consumers.promptContext
-        ? renderPromptPosture(decayed, this.config)
-        : null;
+      let promptBlock: string | null = null;
+      if (this.config.consumers.promptContext) {
+        try {
+          promptBlock = renderPromptPosture(decayed, this.config);
+        } catch (err) {
+          relationshipLog.warn('relationship.storage_failed', {
+            operation: 'read',
+            ...listedErrorFields(err),
+          });
+          this.invokeOnError(err, { operation: 'read', counterpartyKind: 'user' });
+          // Stored locked boundaries exceed a lowered maxPromptTokens on a reopened store:
+          // report the conflict to the operator, omit optional posture/milestones, and keep
+          // persisted locked boundaries verbatim so ordinary turns keep running safely.
+          promptBlock = renderLockedBoundariesOnly(decayed);
+        }
+      }
       const padOffset = this.config.consumers.moodCoupling ? derivePadOffset(decayed) : null;
       const salienceMultiplier = this.config.consumers.memorySalience
         ? deriveMemorySalience(decayed, turnImpactDelta)
@@ -944,271 +965,321 @@ export class RelationshipEngine {
     if (prep.suppressed || (prep.crisisActive && prep.suppressScoring)) {
       return { skipped: true, snapshot: prep.snapshot, event: null, gmiEvents: [] };
     }
-    if (!(await this.checkUserAllowed(counterpartyId, input.turnContext))) {
-      this.setObservedEntry(counterpartyId, { snapshot: null, suppressed: true });
-      return { skipped: true, snapshot: null, event: null, gmiEvents: [] };
-    }
 
-    const now =
-      input.nowMs !== undefined ? assertFiniteTimestamp(input.nowMs, 'nowMs') : this.nowMs();
-    const lex = scoreTurn(input.userText, this.config, this.hexaco);
-
-    // Anchor preview and evaluator reads to the raw undecayed snapshot (or prep.preparedAtMs for
-    // synthetic preps) so time decay is applied exactly once up to `now`.
-    const rawFromPrep = this.prepRawSnapshots.get(prep);
-    const previewSource =
-      rawFromPrep ??
-      (prep.snapshot
-        ? { ...prep.snapshot, updatedAtMs: prep.preparedAtMs ?? now }
-        : createBaselineSnapshot({
-            brainId: this.brainId,
-            agentId: this.agentId,
-            counterpartyKind: 'user',
-            counterpartyId,
-            config: this.config,
-            nowMs: now,
-            version: 0,
-          }));
-    const previewAtEval = applyDecay(previewSource, now, this.config, this.hexaco);
-
-    let evalResult: RelationshipEvaluatorResult | null = null;
-    if (this.config.evaluator) {
-      try {
-        const rawEval = await this.config.evaluator({
-          agentId: this.agentId,
-          counterpartyId,
-          userText: input.userText,
-          assistantText: input.assistantText,
-          snapshot: previewAtEval,
-          hexaco: this.hexaco,
-          nowMs: now,
-        });
-        if (rawEval !== null && rawEval !== undefined) {
-          this.validateEventInput(rawEval, true);
-          if (rawEval.addBoundaries && rawEval.addBoundaries.length > 0) {
-            const boundaryCheck = applyDelta(
-              previewSource,
-              {
-                source: 'evaluator',
-                reasonCode: rawEval.reasonCode,
-                addBoundaries: rawEval.addBoundaries,
-              },
-              this.config,
-              this.hexaco,
-              now,
-            );
-            this.assertLockedBoundaryBudget(boundaryCheck.next);
-          }
-          evalResult = rawEval;
+    const observeOp = this.beginOp('user', counterpartyId);
+    let opTransferred = false;
+    try {
+      if (!(await this.checkUserAllowed(counterpartyId, input.turnContext))) {
+        if (!this.isOpStale(observeOp)) {
+          this.setObservedEntry(counterpartyId, { snapshot: null, suppressed: true });
         }
-      } catch (err) {
-        this.reportHookError(err, 'user');
-        evalResult = null;
+        return { skipped: true, snapshot: null, event: null, gmiEvents: [] };
       }
-    }
-
-    const dTrust = (lex.skipWrite ? 0 : lex.deltas.trust) + (evalResult?.deltas?.trust ?? 0);
-    const dRespect = (lex.skipWrite ? 0 : lex.deltas.respect) + (evalResult?.deltas?.respect ?? 0);
-    const dAffection = this.config.axes.affection.enabled
-      ? (lex.skipWrite ? 0 : lex.deltas.affection) + (evalResult?.deltas?.affection ?? 0)
-      : 0;
-    const dTension = (lex.skipWrite ? 0 : lex.deltas.tension) + (evalResult?.deltas?.tension ?? 0);
-    const customAxes = evalResult?.deltas?.customAxes;
-
-    let maxCustom = 0;
-    if (customAxes) {
-      for (const v of Object.values(customAxes)) {
-        maxCustom = Math.max(maxCustom, Math.abs(v));
+      if (this.isOpStale(observeOp)) {
+        return { skipped: true, snapshot: null, event: null, gmiEvents: [] };
       }
-    }
-    const maxAbs = Math.max(
-      Math.abs(dTrust),
-      Math.abs(dRespect),
-      Math.abs(dAffection),
-      Math.abs(dTension),
-      maxCustom,
-    );
-    const hasStructured = Boolean(
-      (evalResult?.addMilestones && evalResult.addMilestones.length > 0) ||
-        (evalResult?.addBoundaries && evalResult.addBoundaries.length > 0),
-    );
 
-    if (maxAbs < 0.01 && !hasStructured) {
-      this.metricsState.skippedNoOpCount += 1;
-      return { skipped: true, snapshot: prep.snapshot, event: null, gmiEvents: [] };
-    }
+      const now =
+        input.nowMs !== undefined ? assertFiniteTimestamp(input.nowMs, 'nowMs') : this.nowMs();
+      const lex = scoreTurn(input.userText, this.config, this.hexaco);
 
-    const source: RelationshipEventSource = evalResult ? 'evaluator' : 'lexicon';
-    const reasonCode = evalResult ? evalResult.reasonCode : lex.reasonCode;
-    const eventInput: RelationshipEventInput & { source: RelationshipEventSource } = {
-      source,
-      reasonCode,
-      deltas: {
-        trust: dTrust,
-        respect: dRespect,
-        ...(this.config.axes.affection.enabled ? { affection: dAffection } : {}),
-        tension: dTension,
-        ...(customAxes ? { customAxes } : {}),
-      },
-      addMilestones: evalResult?.addMilestones,
-      addBoundaries: evalResult?.addBoundaries,
-    };
+      // Anchor preview and evaluator reads to the raw undecayed snapshot (or prep.preparedAtMs for
+      // synthetic preps) so time decay is applied exactly once up to `now`.
+      const rawFromPrep = this.prepRawSnapshots.get(prep);
+      const previewSource =
+        rawFromPrep ??
+        (prep.snapshot
+          ? { ...prep.snapshot, updatedAtMs: prep.preparedAtMs ?? now }
+          : createBaselineSnapshot({
+              brainId: this.brainId,
+              agentId: this.agentId,
+              counterpartyKind: 'user',
+              counterpartyId,
+              config: this.config,
+              nowMs: now,
+              version: 0,
+            }));
+      const previewAtEval = applyDecay(previewSource, now, this.config, this.hexaco);
 
-    const runWrite = async (): Promise<RelationshipTurnObserveResult> => {
-      const writeOp = this.beginOp('user', counterpartyId);
-      let previousSnapshot: RelationshipSnapshot | undefined;
-      let addedMilestoneCount = 0;
-
-      try {
-        const outcome = await this.runStoreTransition('user', counterpartyId, () =>
-          this.store.applyTransition({
-            brainId: this.brainId,
+      let evalResult: RelationshipEvaluatorResult | null = null;
+      if (this.config.evaluator) {
+        try {
+          const rawEval = await this.config.evaluator({
             agentId: this.agentId,
-            counterpartyKind: 'user',
             counterpartyId,
-            createDefault: (ts) =>
-              createBaselineSnapshot({
-                brainId: this.brainId,
-                agentId: this.agentId,
-                counterpartyKind: 'user',
-                counterpartyId,
-                config: this.config,
-                nowMs: ts,
-                version: 0,
-              }),
-            compute: (current) => {
-              previousSnapshot = applyDecay(current, now, this.config, this.hexaco);
-              const applied = applyDelta(current, eventInput, this.config, this.hexaco, now);
-              if (eventInput.addBoundaries && eventInput.addBoundaries.length > 0) {
-                this.assertLockedBoundaryBudget(applied.next);
-              }
-              addedMilestoneCount = applied.appliedDeltas.addedMilestones.length;
-              const deltasPayload: RelationshipDeltas = {};
-              if (applied.appliedDeltas.trust !== 0) deltasPayload.trust = applied.appliedDeltas.trust;
-              if (applied.appliedDeltas.respect !== 0) deltasPayload.respect = applied.appliedDeltas.respect;
-              if (this.config.axes.affection.enabled && applied.appliedDeltas.affection !== 0) {
-                deltasPayload.affection = applied.appliedDeltas.affection;
-              }
-              if (applied.appliedDeltas.tension !== 0) deltasPayload.tension = applied.appliedDeltas.tension;
-              if (Object.keys(applied.appliedDeltas.customAxes).length > 0) {
-                deltasPayload.customAxes = applied.appliedDeltas.customAxes;
-              }
-              if (applied.appliedDeltas.addedMilestones.length > 0) {
-                deltasPayload.addedMilestones = applied.appliedDeltas.addedMilestones;
-              }
-              if (applied.appliedDeltas.addedBoundaries.length > 0) {
-                deltasPayload.addedBoundaries = applied.appliedDeltas.addedBoundaries;
-              }
+            userText: input.userText,
+            assistantText: input.assistantText,
+            snapshot: previewAtEval,
+            hexaco: this.hexaco,
+            nowMs: now,
+          });
+          if (this.isOpStale(observeOp)) {
+            return { skipped: true, snapshot: null, event: null, gmiEvents: [] };
+          }
+          if (rawEval !== null && rawEval !== undefined) {
+            this.validateEventInput(rawEval, true);
+            if (rawEval.addBoundaries && rawEval.addBoundaries.length > 0) {
+              const boundaryCheck = applyDelta(
+                previewSource,
+                {
+                  source: 'evaluator',
+                  reasonCode: rawEval.reasonCode,
+                  addBoundaries: rawEval.addBoundaries,
+                },
+                this.config,
+                this.hexaco,
+                now,
+              );
+              this.assertLockedBoundaryBudget(boundaryCheck.next);
+            }
+            evalResult = rawEval;
+          }
+        } catch (err) {
+          if (this.isOpStale(observeOp)) {
+            return { skipped: true, snapshot: null, event: null, gmiEvents: [] };
+          }
+          this.reportHookError(err, 'user');
+          evalResult = null;
+        }
+      }
 
-              return {
-                next: applied.next,
-                event: {
+      if (this.isOpStale(observeOp)) {
+        return { skipped: true, snapshot: null, event: null, gmiEvents: [] };
+      }
+
+      const dTrust = (lex.skipWrite ? 0 : lex.deltas.trust) + (evalResult?.deltas?.trust ?? 0);
+      const dRespect = (lex.skipWrite ? 0 : lex.deltas.respect) + (evalResult?.deltas?.respect ?? 0);
+      const dAffection = this.config.axes.affection.enabled
+        ? (lex.skipWrite ? 0 : lex.deltas.affection) + (evalResult?.deltas?.affection ?? 0)
+        : 0;
+      const dTension = (lex.skipWrite ? 0 : lex.deltas.tension) + (evalResult?.deltas?.tension ?? 0);
+      const customAxes = evalResult?.deltas?.customAxes;
+
+      let maxCustom = 0;
+      if (customAxes) {
+        for (const v of Object.values(customAxes)) {
+          maxCustom = Math.max(maxCustom, Math.abs(v));
+        }
+      }
+      const maxAbs = Math.max(
+        Math.abs(dTrust),
+        Math.abs(dRespect),
+        Math.abs(dAffection),
+        Math.abs(dTension),
+        maxCustom,
+      );
+      const hasStructured = Boolean(
+        (evalResult?.addMilestones && evalResult.addMilestones.length > 0) ||
+          (evalResult?.addBoundaries && evalResult.addBoundaries.length > 0),
+      );
+
+      if (maxAbs < 0.01 && !hasStructured) {
+        this.metricsState.skippedNoOpCount += 1;
+        return { skipped: true, snapshot: prep.snapshot, event: null, gmiEvents: [] };
+      }
+
+      const source: RelationshipEventSource = evalResult ? 'evaluator' : 'lexicon';
+      const reasonCode = evalResult ? evalResult.reasonCode : lex.reasonCode;
+      const eventInput: RelationshipEventInput & { source: RelationshipEventSource } = {
+        source,
+        reasonCode,
+        deltas: {
+          trust: dTrust,
+          respect: dRespect,
+          ...(this.config.axes.affection.enabled ? { affection: dAffection } : {}),
+          tension: dTension,
+          ...(customAxes ? { customAxes } : {}),
+        },
+        addMilestones: evalResult?.addMilestones,
+        addBoundaries: evalResult?.addBoundaries,
+      };
+
+      const runWrite = async (): Promise<RelationshipTurnObserveResult> => {
+        let previousSnapshot: RelationshipSnapshot | undefined;
+        let addedMilestoneCount = 0;
+
+        try {
+          if (this.isOpStale(observeOp)) {
+            return { skipped: true, snapshot: null, event: null, gmiEvents: [] };
+          }
+          const outcome = await this.runStoreTransition('user', counterpartyId, () =>
+            this.store.applyTransition({
+              brainId: this.brainId,
+              agentId: this.agentId,
+              counterpartyKind: 'user',
+              counterpartyId,
+              createDefault: (ts) =>
+                createBaselineSnapshot({
                   brainId: this.brainId,
                   agentId: this.agentId,
                   counterpartyKind: 'user',
                   counterpartyId,
-                  source,
-                  reasonCode,
-                  deltas: deltasPayload,
-                  supersedesEventId: null,
-                  createdAtMs: now,
-                },
-                skipWrite: false,
-              };
-            },
-            maxEventsPerPair: this.config.maxEventsPerPair,
-            retentionDays: this.config.retentionDays,
-            nowMs: now,
-          }),
-        );
+                  config: this.config,
+                  nowMs: ts,
+                  version: 0,
+                }),
+              compute: (current) => {
+                previousSnapshot = applyDecay(current, now, this.config, this.hexaco);
+                const applied = applyDelta(current, eventInput, this.config, this.hexaco, now);
+                if (eventInput.addBoundaries && eventInput.addBoundaries.length > 0) {
+                  this.assertLockedBoundaryBudget(applied.next);
+                }
+                addedMilestoneCount = applied.appliedDeltas.addedMilestones.length;
+                const hasAppliedStructured =
+                  applied.appliedDeltas.addedMilestones.length > 0 ||
+                  applied.appliedDeltas.supersededMilestones.length > 0 ||
+                  applied.appliedDeltas.addedBoundaries.length > 0;
+                if (applied.maxAbsAxisDelta < 0.01 && !hasAppliedStructured) {
+                  return {
+                    next: current,
+                    event: null,
+                    skipWrite: true,
+                  };
+                }
+                const deltasPayload: RelationshipDeltas = {};
+                if (applied.appliedDeltas.trust !== 0) deltasPayload.trust = applied.appliedDeltas.trust;
+                if (applied.appliedDeltas.respect !== 0) deltasPayload.respect = applied.appliedDeltas.respect;
+                if (this.config.axes.affection.enabled && applied.appliedDeltas.affection !== 0) {
+                  deltasPayload.affection = applied.appliedDeltas.affection;
+                }
+                if (applied.appliedDeltas.tension !== 0) deltasPayload.tension = applied.appliedDeltas.tension;
+                if (Object.keys(applied.appliedDeltas.customAxes).length > 0) {
+                  deltasPayload.customAxes = applied.appliedDeltas.customAxes;
+                }
+                if (applied.appliedDeltas.addedMilestones.length > 0) {
+                  deltasPayload.addedMilestones = applied.appliedDeltas.addedMilestones;
+                }
+                if (applied.appliedDeltas.addedBoundaries.length > 0) {
+                  deltasPayload.addedBoundaries = applied.appliedDeltas.addedBoundaries;
+                }
 
-        if (outcome.refused || !outcome.snapshot) {
-          return { skipped: true, snapshot: null, event: null, gmiEvents: [] };
-        }
+                return {
+                  next: applied.next,
+                  event: {
+                    brainId: this.brainId,
+                    agentId: this.agentId,
+                    counterpartyKind: 'user',
+                    counterpartyId,
+                    source,
+                    reasonCode,
+                    deltas: deltasPayload,
+                    supersedesEventId: null,
+                    createdAtMs: now,
+                  },
+                  skipWrite: false,
+                };
+              },
+              maxEventsPerPair: this.config.maxEventsPerPair,
+              retentionDays: this.config.retentionDays,
+              nowMs: now,
+            }),
+          );
 
-        if (!this.isOpStale(writeOp)) {
+          if (outcome.refused || !outcome.snapshot) {
+            return { skipped: true, snapshot: null, event: null, gmiEvents: [] };
+          }
+          if (!outcome.event) {
+            this.metricsState.skippedNoOpCount += 1;
+            return {
+              skipped: true,
+              snapshot: this.isOpStale(observeOp)
+                ? null
+                : outcome.snapshot.version > 0
+                  ? (previousSnapshot ?? outcome.snapshot)
+                  : null,
+              event: null,
+              gmiEvents: [],
+            };
+          }
+          this.emitCommitTelemetry('user', outcome.snapshot, outcome.event, outcome.casRetries ?? 0);
+          if (this.isOpStale(observeOp)) {
+            return { skipped: true, snapshot: null, event: null, gmiEvents: [] };
+          }
           this.setInTtlCache('user', counterpartyId, outcome.snapshot, now);
           this.setObservedEntry(counterpartyId, { snapshot: outcome.snapshot, suppressed: false });
-        }
 
-        const gmiEvents = this.computeGmiEvents(
-          previousSnapshot,
-          outcome.snapshot,
-          addedMilestoneCount,
-          source,
-        );
-        if (outcome.event) {
-          this.emitCommitTelemetry('user', outcome.snapshot, outcome.event, outcome.casRetries ?? 0);
-        }
-        if (gmiEvents.length > 0 && input.onCommitted) {
-          try {
-            input.onCommitted(gmiEvents);
-          } catch {
-            // Never fail write completion on observer callback.
+          const gmiEvents = this.computeGmiEvents(
+            previousSnapshot,
+            outcome.snapshot,
+            addedMilestoneCount,
+            source,
+          );
+          if (gmiEvents.length > 0 && input.onCommitted) {
+            try {
+              input.onCommitted(gmiEvents);
+            } catch {
+              // Never fail write completion on observer callback.
+            }
           }
+          return {
+            skipped: false,
+            snapshot: outcome.snapshot,
+            event: outcome.event,
+            gmiEvents,
+          };
+        } finally {
+          observeOp.release();
         }
-        return {
-          skipped: false,
-          snapshot: outcome.snapshot,
-          event: outcome.event ?? null,
-          gmiEvents,
-        };
-      } finally {
-        writeOp.release();
+      };
+
+      const reportWriteFailure = (error: unknown): void => {
+        this.metricsState.writeFailureCount += 1;
+        relationshipLog.warn('relationship.storage_failed', {
+          operation: 'write',
+          ...listedErrorFields(error),
+        });
+        this.invokeOnError(error, {
+          operation: 'score_write',
+          counterpartyKind: 'user',
+        });
+      };
+
+      if (this.config.writeMode === 'sync') {
+        opTransferred = true;
+        try {
+          return await runWrite();
+        } catch (error) {
+          reportWriteFailure(error);
+          return { skipped: false, snapshot: prep.snapshot, event: null, gmiEvents: [] };
+        }
       }
-    };
 
-    const reportWriteFailure = (error: unknown): void => {
-      this.metricsState.writeFailureCount += 1;
-      relationshipLog.warn('relationship.storage_failed', {
-        operation: 'write',
-        ...listedErrorFields(error),
-      });
-      this.invokeOnError(error, {
-        operation: 'score_write',
-        counterpartyKind: 'user',
-      });
-    };
+      // Compute immediate turn-scoped GMI event hints synchronously using the single-decayed
+      // evaluation snapshot so metaprompts match the committed transition without double-decay.
+      const previewApplied = applyDelta(previewSource, eventInput, this.config, this.hexaco, now);
+      const provisionalGmiEvents = this.computeGmiEvents(
+        previewAtEval,
+        previewApplied.next,
+        previewApplied.appliedDeltas.addedMilestones.length,
+        source,
+      );
 
-    if (this.config.writeMode === 'sync') {
-      try {
-        return await runWrite();
-      } catch (error) {
-        reportWriteFailure(error);
-        return { skipped: false, snapshot: prep.snapshot, event: null, gmiEvents: [] };
+      // Tracked-async background write (always tracked for drain() and never silently dropped on failure)
+      let bucket = this.pendingWrites.get(counterpartyId);
+      if (!bucket) {
+        bucket = new Set<Promise<void>>();
+        this.pendingWrites.set(counterpartyId, bucket);
+      }
+      opTransferred = true;
+      const tracked: Promise<void> = runWrite()
+        .then(() => undefined)
+        .catch((error) => {
+          reportWriteFailure(error);
+        })
+        .finally(() => {
+          bucket!.delete(tracked);
+          if (bucket!.size === 0) {
+            this.pendingWrites.delete(counterpartyId);
+          }
+        });
+      bucket.add(tracked);
+
+      return { skipped: false, snapshot: prep.snapshot, event: null, gmiEvents: provisionalGmiEvents };
+    } finally {
+      if (!opTransferred) {
+        observeOp.release();
       }
     }
-
-    // Compute immediate turn-scoped GMI event hints synchronously using the single-decayed
-    // evaluation snapshot so metaprompts match the committed transition without double-decay.
-    const previewApplied = applyDelta(previewSource, eventInput, this.config, this.hexaco, now);
-    const provisionalGmiEvents = this.computeGmiEvents(
-      previewAtEval,
-      previewApplied.next,
-      previewApplied.appliedDeltas.addedMilestones.length,
-      source,
-    );
-
-    // Tracked-async background write (always tracked for drain() and never silently dropped on failure)
-    let bucket = this.pendingWrites.get(counterpartyId);
-    if (!bucket) {
-      bucket = new Set<Promise<void>>();
-      this.pendingWrites.set(counterpartyId, bucket);
-    }
-    const tracked: Promise<void> = runWrite()
-      .then(() => undefined)
-      .catch((error) => {
-        reportWriteFailure(error);
-      })
-      .finally(() => {
-        bucket!.delete(tracked);
-        if (bucket!.size === 0) {
-          this.pendingWrites.delete(counterpartyId);
-        }
-      });
-    bucket.add(tracked);
-
-    return { skipped: false, snapshot: prep.snapshot, event: null, gmiEvents: provisionalGmiEvents };
   }
 
   /**
@@ -1587,6 +1658,12 @@ export class RelationshipEngine {
     userId: string,
   ): Promise<RelationshipDriftInput | undefined> {
     const id = assertNonEmptyId(userId, 'userId');
+    if (typeof this.store.sumDeltasAfterCursor !== 'function') {
+      throw new TypeError(
+        'relationship: store must implement sumDeltasAfterCursor() for resumable drift consumption',
+      );
+    }
+    const sumAfterCursor = this.store.sumDeltasAfterCursor.bind(this.store);
     const prev = this.consolidationLocks.get(id) ?? Promise.resolve();
     const run = prev
       .catch(() => undefined)
@@ -1612,17 +1689,15 @@ export class RelationshipEngine {
               cursor.historyToken !== currentHistoryToken,
           );
           let effectiveCursor = historySwapped ? undefined : cursor;
-          const queryStartedMs = this.nowMs();
-          let raw = await this.store.sumDeltasSince(
+          let raw = await sumAfterCursor(
             this.brainId,
             this.agentId,
             'user',
             id,
-            effectiveCursor?.createdAtMs ?? 0,
-            effectiveCursor ? effectiveCursor.eventId : '',
+            effectiveCursor?.eventId ?? '',
           );
-          // If an import replaced this pair's history between reading the token and querying,
-          // rebase once from commit start so events from the new lineage are not skipped.
+          // If an import or reset replaced this pair's history between reading the token and
+          // querying, rebase once from commit start so events from the new lineage are not skipped.
           if (
             !historySwapped &&
             cursor &&
@@ -1632,7 +1707,7 @@ export class RelationshipEngine {
           ) {
             historySwapped = true;
             effectiveCursor = undefined;
-            raw = await this.store.sumDeltasSince(this.brainId, this.agentId, 'user', id, 0, '');
+            raw = await sumAfterCursor(this.brainId, this.agentId, 'user', id, '');
           }
           if (this.isOpStale(op)) {
             return undefined;
@@ -1640,6 +1715,20 @@ export class RelationshipEngine {
           const stillAllowed = await this.checkUserAllowed(id);
           if (!stillAllowed || this.isOpStale(op)) {
             return undefined;
+          }
+          if (raw.historyToken !== undefined) {
+            const latestHistoryToken = await this.store.getHistoryToken?.(
+              this.brainId,
+              this.agentId,
+              'user',
+              id,
+            );
+            if (
+              this.isOpStale(op) ||
+              (latestHistoryToken !== undefined && latestHistoryToken !== raw.historyToken)
+            ) {
+              return undefined;
+            }
           }
           const resolvedHistoryToken = raw.historyToken ?? currentHistoryToken;
           const rawLastEventId = raw.lastEventId;
@@ -1650,29 +1739,14 @@ export class RelationshipEngine {
             raw.tensionDelta !== 0;
 
           if (typeof rawLastEventId === 'string' && rawLastEventId.length > 0) {
-            const prevTs = effectiveCursor?.createdAtMs ?? 0;
-            const nextTs =
-              typeof raw.lastCreatedAtMs === 'number' && Number.isFinite(raw.lastCreatedAtMs)
-                ? raw.lastCreatedAtMs
-                : prevTs;
             this.consolidationCursors.set(id, {
-              createdAtMs: nextTs,
               eventId: rawLastEventId,
               ...(resolvedHistoryToken !== undefined ? { historyToken: resolvedHistoryToken } : {}),
             });
           } else if (hasNonZeroDelta) {
-            const prevTs = effectiveCursor?.createdAtMs ?? 0;
-            const nextTs =
-              typeof raw.lastCreatedAtMs === 'number' &&
-              Number.isFinite(raw.lastCreatedAtMs) &&
-              raw.lastCreatedAtMs > prevTs
-                ? raw.lastCreatedAtMs
-                : Math.max(prevTs, queryStartedMs);
-            this.consolidationCursors.set(id, {
-              createdAtMs: nextTs,
-              eventId: undefined,
-              ...(resolvedHistoryToken !== undefined ? { historyToken: resolvedHistoryToken } : {}),
-            });
+            throw new TypeError(
+              'relationship: store.sumDeltasAfterCursor() must return a non-empty lastEventId commit watermark when returning non-zero drift deltas',
+            );
           } else if (historySwapped || (effectiveCursor?.eventId && rawLastEventId === null)) {
             this.consolidationCursors.delete(id);
           }

@@ -3136,8 +3136,6 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
       const run = async (): Promise<UserMemoryExport> => {
         // The owner of the older memory gets it in their export too.
         const owns = legacyOwnerKey !== undefined && key === legacyOwnerKey;
-        // Writes from turns that already resolved are tracked by the engine, not the memory chain.
-        if (relationshipEngine) await relationshipEngine.drainWrites(userId);
         const days = policyDays.get(key);
         const exportLearned = built.learning?.exportLearnedState;
         const liveGraph = mindManagers.values().next().value?.getGraph();
@@ -3151,15 +3149,28 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
           retention: { period: retention?.traces ?? 'none', ...(days !== undefined ? { policyDays: days } : {}) },
           profilingOf: sentimentOf,
           relationshipProfilingOf,
-          relationship: () =>
-            relationshipEngine?.isCustomExternalStore
+          relationship: async () => {
+            // Drain already-started relationship writes within the pending-writes deadline; report
+            // a timeout via `unread` rather than blocking the subject chain indefinitely or returning
+            // an incomplete export as complete.
+            if (relationshipEngine) {
+              const { pendingAtDeadline } = await relationshipEngine.drainWrites(
+                userId,
+                closing ? closeWaitLeft() : waitMs,
+              );
+              if (pendingAtDeadline > 0) {
+                throw new Error('Relationship writes did not settle before export deadline.');
+              }
+            }
+            return relationshipEngine?.isCustomExternalStore
               ? relationshipEngine.exportUser(userId)
               : readBrainRelationshipExport(
                   soulBrain,
                   agentId,
                   userId,
                   relationshipEngine?.config.profile,
-                ),
+                );
+          },
           archive: mindArchive,
           ...(liveGraph ? { liveGraph } : {}),
           ...(exportLearned ? { learner: () => exportLearned.call(built.learning, userId) } : {}),

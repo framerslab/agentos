@@ -722,6 +722,7 @@ describe('GDPR erasure (forgetUser), sibling Brains, failure reporting, tombston
       listEvents: backing.listEvents.bind(backing),
       getEvent: backing.getEvent.bind(backing),
       sumDeltasSince: backing.sumDeltasSince.bind(backing),
+      sumDeltasAfterCursor: backing.sumDeltasAfterCursor.bind(backing),
       resetPair: backing.resetPair.bind(backing),
       exportUser: async () => {
         throw new Error('external export unavailable');
@@ -1083,6 +1084,7 @@ describe('Round-2 lifecycle, guard, export drain, and startup failure hardening'
       listEvents: backing.listEvents.bind(backing),
       getEvent: backing.getEvent.bind(backing),
       sumDeltasSince: backing.sumDeltasSince.bind(backing),
+      sumDeltasAfterCursor: backing.sumDeltasAfterCursor.bind(backing),
       resetPair: backing.resetPair.bind(backing),
       eraseUser: backing.eraseUser.bind(backing),
       exportUser: backing.exportUser.bind(backing),
@@ -1108,5 +1110,259 @@ describe('Round-2 lifecycle, guard, export drain, and startup failure hardening'
     const exported = await a.exportUserMemory!('u-exp-drain');
     expect(exported.held.relationship).toBeDefined();
     expect(exported.held.relationship!.axes.trust).toBeGreaterThan(50);
+  });
+});
+
+describe('Round-3 lifecycle, empty prompt, abort, export timeout, and bridge scoping hardening', () => {
+  it('does not hang close() when a post-close session opens and abandons a stream during drain', async () => {
+    const apiKey = nextKey();
+    script('openai', apiKey, { whole: true, replies: spareReplies() });
+
+    const backing = new InMemoryRelationshipStore();
+    let releasePreWrite!: () => void;
+    let markPreWriteStarted!: () => void;
+    const preWriteStarted = new Promise<void>((r) => {
+      markPreWriteStarted = r;
+    });
+    const preWriteGate = new Promise<void>((r) => {
+      releasePreWrite = r;
+    });
+
+    const slowStore: IRelationshipStore = {
+      persistence: 'memory',
+      dialect: 'memory',
+      getSnapshot: backing.getSnapshot.bind(backing),
+      applyTransition: async (params) => {
+        if (params.counterpartyId === 'u-pre') {
+          markPreWriteStarted();
+          await preWriteGate;
+        }
+        return backing.applyTransition(params);
+      },
+      listEvents: backing.listEvents.bind(backing),
+      getEvent: backing.getEvent.bind(backing),
+      sumDeltasSince: backing.sumDeltasSince.bind(backing),
+      sumDeltasAfterCursor: backing.sumDeltasAfterCursor.bind(backing),
+      resetPair: backing.resetPair.bind(backing),
+      eraseUser: backing.eraseUser.bind(backing),
+      exportUser: backing.exportUser.bind(backing),
+      pruneExpiredEvents: backing.pruneExpiredEvents.bind(backing),
+      listHeldUserIds: backing.listHeldUserIds.bind(backing),
+    };
+
+    const a = agent({
+      provider: 'openai',
+      model: 'stub-model',
+      apiKey,
+      fallbackProviders: [],
+      relationship: { profile: 'friendly', writeMode: 'tracked-async', store: slowStore },
+    });
+    closables.push(a);
+
+    try {
+      await a
+        .session('s-pre', { userId: 'u-pre' })
+        .send('Thank you so much, you are wonderful and brilliant!');
+      await preWriteStarted;
+
+      const closing = a.close();
+      // Start a post-close stream and pull once so its external finisher is registered, then abandon it
+      const postAbandoned = a.session('s-post-abandoned', { userId: 'u-post' }).stream('Hello');
+      const postIter = postAbandoned.fullStream[Symbol.asyncIterator]();
+      await postIter.next();
+
+      releasePreWrite();
+      // close() must settle promptly without waiting on the post-close abandoned stream
+      await closing;
+      expect((await backing.getSnapshot('default', 'default', 'user', 'u-pre'))?.axes.trust).toBeGreaterThan(50);
+    } finally {
+      releasePreWrite?.();
+    }
+  });
+
+  it('passes empty prompt text rather than historical user text on send("") and aborts promptly while onDisclosureDue is suspended', async () => {
+    const apiKey = nextKey();
+    script('openai', apiKey, { whole: true, replies: spareReplies() });
+
+    const seenCrisisTexts: string[] = [];
+    const emptyPromptAgent = agent({
+      provider: 'openai',
+      model: 'stub-model',
+      apiKey,
+      fallbackProviders: [],
+      relationship: {
+        profile: 'friendly',
+        writeMode: 'sync',
+        onCrisisSignal: ({ text }) => {
+          seenCrisisTexts.push(text);
+          return { active: false };
+        },
+      },
+    });
+    closables.push(emptyPromptAgent);
+
+    const sess = emptyPromptAgent.session('s-reseed-empty', { userId: 'u-empty' });
+    sess.reseed([{ role: 'user', content: 'HISTORICAL_TRAILING_USER_MESSAGE' }]);
+    await sess.send('');
+    expect(seenCrisisTexts).toEqual(['']);
+
+    // Aborting send() while onDisclosureDue is suspended rejects immediately without starting onCrisisSignal
+    let releaseDisclosure!: () => void;
+    let markDisclosureEntered!: () => void;
+    const disclosureEntered = new Promise<void>((r) => {
+      markDisclosureEntered = r;
+    });
+    let crisisCalledAfterAbort = false;
+    const abortAgent = agent({
+      provider: 'openai',
+      model: 'stub-model',
+      apiKey,
+      fallbackProviders: [],
+      relationship: {
+        profile: 'companion',
+        writeMode: 'sync',
+        onDisclosureDue: () => {
+          markDisclosureEntered();
+          return new Promise<void>((r) => {
+            releaseDisclosure = r;
+          });
+        },
+        onCrisisSignal: () => {
+          crisisCalledAfterAbort = true;
+          return { active: false };
+        },
+      },
+    });
+    closables.push(abortAgent);
+
+    const ac = new AbortController();
+    const pendingSend = abortAgent
+      .session('s-abort-disc', { userId: 'u-abort-disc' })
+      .send('Hello there', { abortSignal: ac.signal });
+    await disclosureEntered;
+    ac.abort(new Error('caller cancelled during disclosure'));
+    await expect(pendingSend).rejects.toThrow(/caller cancelled during disclosure/i);
+
+    releaseDisclosure();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(crisisCalledAfterAbort).toBe(false);
+  });
+
+  it('bounds exportUserMemory relationship drain with pendingWritesTimeoutMs and reports relationship store in unread on timeout', async () => {
+    const apiKey = nextKey();
+    script('openai', apiKey, { whole: true, replies: spareReplies() });
+    const soul = makeSoulDir();
+
+    const backing = new InMemoryRelationshipStore();
+    let releaseWrite!: () => void;
+    let markWriteEntered!: () => void;
+    const writeEntered = new Promise<void>((r) => {
+      markWriteEntered = r;
+    });
+    const writeBlocked = new Promise<void>((r) => {
+      releaseWrite = r;
+    });
+
+    const stalledStore: IRelationshipStore = {
+      persistence: 'memory',
+      dialect: 'memory',
+      getSnapshot: backing.getSnapshot.bind(backing),
+      applyTransition: async (params) => {
+        markWriteEntered();
+        await writeBlocked;
+        return backing.applyTransition(params);
+      },
+      listEvents: backing.listEvents.bind(backing),
+      getEvent: backing.getEvent.bind(backing),
+      sumDeltasSince: backing.sumDeltasSince.bind(backing),
+      sumDeltasAfterCursor: backing.sumDeltasAfterCursor.bind(backing),
+      resetPair: backing.resetPair.bind(backing),
+      eraseUser: backing.eraseUser.bind(backing),
+      exportUser: backing.exportUser.bind(backing),
+      pruneExpiredEvents: backing.pruneExpiredEvents.bind(backing),
+      listHeldUserIds: backing.listHeldUserIds.bind(backing),
+    };
+
+    const a = await souledAgent({
+      provider: 'openai',
+      model: 'stub-model',
+      apiKey,
+      fallbackProviders: [],
+      soul,
+      retention: { traces: 'until-deletion' },
+      tombstoneKey: 'k-export-timeout',
+      pendingWritesTimeoutMs: 50,
+      relationship: { profile: 'friendly', writeMode: 'tracked-async', store: stalledStore },
+    });
+    closables.push(a);
+
+    try {
+      await a
+        .session('s-exp-stall', { userId: 'u-exp-stall' })
+        .send('Thank you so much, you are amazing, brilliant, and wonderful!');
+      await writeEntered;
+
+      const exported = await a.exportUserMemory!('u-exp-stall');
+      expect(exported.unread.some((u) => u.store === 'relationship store')).toBe(true);
+      expect(exported.held.relationship).toBeUndefined();
+    } finally {
+      releaseWrite?.();
+    }
+  });
+
+  it('scopes CognitiveMemoryBridge relationship PAD offset and salience multiplier to the matching user', async () => {
+    const recorded: Array<{ scopeId?: string; pad: { valence: number; arousal: number; dominance: number }; salience?: number }> = [];
+    const mockMemoryManager = {
+      encode: async (
+        _content: string,
+        pad: { valence: number; arousal: number; dominance: number },
+        _mood: string,
+        opts?: { scopeId?: string; relationshipSalience?: number },
+      ) => {
+        recorded.push({ scopeId: opts?.scopeId, pad, salience: opts?.relationshipSalience });
+        return { id: 'tr-scoped' };
+      },
+      assembleForPrompt: async () => ({ formattedText: '', tokensUsed: 0, includedMemoryIds: [] }),
+    } as unknown as ConstructorParameters<typeof CognitiveMemoryBridge>[0];
+
+    const bridge = new CognitiveMemoryBridge(
+      mockMemoryManager,
+      () => GMIMood.NEUTRAL,
+      () => ({ userId: 'alice', preferences: {} } as unknown as ReturnType<ConstructorParameters<typeof CognitiveMemoryBridge>[2]>),
+      () => 'persona-1',
+      () => 'gmi-1',
+      () => undefined,
+      () => false,
+      () => ({
+        userId: 'alice',
+        padOffset: { valence: 0.2, arousal: 0.1, dominance: 0.05 },
+        salienceMultiplier: 1.3,
+      }),
+    );
+
+    expect(bridge.getPadState('alice').valence).toBeCloseTo(0.2, 5);
+    expect(bridge.getPadState('bob')).toEqual({ valence: 0, arousal: 0, dominance: 0 });
+
+    await bridge.encode('Alice note', {
+      type: 'episodic',
+      sourceType: 'user_statement',
+      role: 'user',
+      scopeId: 'alice',
+      relationshipUserId: 'alice',
+    });
+    await bridge.encode('Bob feedback', {
+      type: 'episodic',
+      sourceType: 'user_statement',
+      role: 'user',
+      scopeId: 'bob',
+      relationshipUserId: 'bob',
+    });
+
+    expect(recorded).toHaveLength(2);
+    expect(recorded[0]!.pad.valence).toBeCloseTo(0.2, 5);
+    expect(recorded[0]!.salience).toBe(1.3);
+    expect(recorded[1]!.pad).toEqual({ valence: 0, arousal: 0, dominance: 0 });
+    expect(recorded[1]!.salience).toBeUndefined();
   });
 });

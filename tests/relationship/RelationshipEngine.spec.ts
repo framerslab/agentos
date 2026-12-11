@@ -1029,6 +1029,7 @@ describe('Hooks, supersession, finite guards, and LRU cache semantics', () => {
     }
 
     // Preview hints apply decay only once (tension 36 -> 30 after 12h at 0.5/hr; -1 reaches 29, no spurious repair)
+    const tAfter12h = t0 + 12 * 3_600_000;
     const decayStore = new InMemoryRelationshipStore();
     const decayEngine = new RelationshipEngine({
       brainId: 'b-decay',
@@ -1038,6 +1039,7 @@ describe('Hooks, supersession, finite guards, and LRU cache semantics', () => {
         profile: 'friendly',
         writeMode: 'tracked-async',
         lexiconMode: 'off',
+        nowMs: () => tAfter12h,
         evaluator: async () => ({
           reasonCode: 'mild_deescalation',
           deltas: { tension: -1, trust: 1 },
@@ -1050,7 +1052,6 @@ describe('Hooks, supersession, finite guards, and LRU cache semantics', () => {
       deltas: { tension: 36 },
       nowMs: t0,
     });
-    const tAfter12h = t0 + 12 * 3_600_000;
     const prepDecayed = await decayEngine.prepareTurn({
       counterpartyId: 'u-decay',
       userText: 'Let us review the steps.',
@@ -1099,11 +1100,17 @@ describe('Hooks, supersession, finite guards, and LRU cache semantics', () => {
     expect(reopened?.disabledAxes).toEqual([]);
     expect(affEnabledEngine.getCachedSnapshot('u-aff')?.axes.affection).toBe(80);
 
-    // Custom axis rejects infinite span and saturates overflow to the bound in the delta's direction
+    // Custom axis rejects unsafe precision ranges, saturates overflow deltas, and reverses exact integer deltas
     expect(() =>
       resolveRelationshipConfig({
         profile: 'professional',
         customAxes: { huge: { initial: -1.7e308, min: -1.7e308, max: 1.7e308 } },
+      }),
+    ).toThrow(RangeError);
+    expect(() =>
+      resolveRelationshipConfig({
+        profile: 'professional',
+        customAxes: { huge: { initial: 100, min: 0, max: 1e18 } },
       }),
     ).toThrow(RangeError);
     const boundedEngine = new RelationshipEngine({
@@ -1111,7 +1118,7 @@ describe('Hooks, supersession, finite guards, and LRU cache semantics', () => {
       agentId: 'a-ovf',
       config: {
         profile: 'professional',
-        customAxes: { huge: { initial: 0, min: 0, max: 1.7e308 } },
+        customAxes: { huge: { initial: 100, min: 0, max: Number.MAX_SAFE_INTEGER } },
       },
     });
     await boundedEngine.recordRelationshipEvent('u-ovf', {
@@ -1120,13 +1127,27 @@ describe('Hooks, supersession, finite guards, and LRU cache semantics', () => {
       deltas: { customAxes: { huge: 1.7e308 } },
       nowMs: t0,
     });
+    const firstEvId = (await boundedEngine.getRelationshipHistory('u-ovf'))[0]!.eventId;
+    const reversed = await boundedEngine.supersedeRelationshipEvent('u-ovf', firstEvId, {
+      source: 'operator',
+      reasonCode: 'reverse_exact',
+      deltas: { customAxes: { huge: 0 } },
+      nowMs: t0 + 500,
+    });
+    expect(reversed.customAxes.huge).toBe(100);
+    await boundedEngine.recordRelationshipEvent('u-ovf', {
+      source: 'operator',
+      reasonCode: 'push_max_again',
+      deltas: { customAxes: { huge: 1.7e308 } },
+      nowMs: t0 + 1_000,
+    });
     const saturated = await boundedEngine.recordRelationshipEvent('u-ovf', {
       source: 'operator',
       reasonCode: 'overflow_max',
       deltas: { customAxes: { huge: 1.7e308 } },
-      nowMs: t0 + 1_000,
+      nowMs: t0 + 2_000,
     });
-    expect(saturated.customAxes.huge).toBe(1.7e308);
+    expect(saturated.customAxes.huge).toBe(Number.MAX_SAFE_INTEGER);
   });
 
   it('rechecks invalidation after final consolidation policy await, handles backdated watermarks, stops aborted prep hooks, and advances custom store fallback cursors', async () => {
@@ -1247,51 +1268,294 @@ describe('Hooks, supersession, finite guards, and LRU cache semantics', () => {
     expect(disclosureCalls).toBe(0);
     expect(crisisCalls).toBe(0);
 
-    // Custom store returning null lastEventId with non-zero delta advances timestamp fallback cursor
+    // Custom store without sumDeltasAfterCursor is rejected when driftFeed is enabled, and
+    // sumDeltasAfterCursor returning non-zero deltas without lastEventId throws instead of falling back to timestamps.
     const baseMem = new InMemoryRelationshipStore();
-    const seenSinceMs: number[] = [];
-    const customStore: IRelationshipStore = {
+    const timestampOnlyStore: IRelationshipStore = {
       persistence: 'memory',
       dialect: 'memory',
       getSnapshot: baseMem.getSnapshot.bind(baseMem),
       applyTransition: baseMem.applyTransition.bind(baseMem),
       listEvents: baseMem.listEvents.bind(baseMem),
       getEvent: baseMem.getEvent.bind(baseMem),
+      sumDeltasSince: baseMem.sumDeltasSince.bind(baseMem),
       resetPair: baseMem.resetPair.bind(baseMem),
       eraseUser: baseMem.eraseUser.bind(baseMem),
       exportUser: baseMem.exportUser.bind(baseMem),
       pruneExpiredEvents: baseMem.pruneExpiredEvents.bind(baseMem),
       listHeldUserIds: baseMem.listHeldUserIds.bind(baseMem),
-      sumDeltasSince: async (_b, _a, _k, _id, sinceMs) => {
-        seenSinceMs.push(sinceMs);
-        if (sinceMs < 500) {
-          return {
-            trustDelta: 10,
-            respectDelta: 0,
-            affectionDelta: 0,
-            tensionDelta: 0,
-            lastCreatedAtMs: 500,
-            lastEventId: null,
-          };
-        }
-        return {
-          trustDelta: 0,
-          respectDelta: 0,
-          affectionDelta: 0,
-          tensionDelta: 0,
-          lastCreatedAtMs: sinceMs,
-          lastEventId: null,
-        };
-      },
     };
-    const customEngine = new RelationshipEngine({
+    expect(
+      () =>
+        new RelationshipEngine({
+          brainId: 'b-custom',
+          agentId: 'a-custom',
+          store: timestampOnlyStore,
+          config: { profile: 'friendly' },
+        }),
+    ).toThrow(TypeError);
+    const driftOffEngine = new RelationshipEngine({
       brainId: 'b-custom',
       agentId: 'a-custom',
-      store: customStore,
-      config: { profile: 'friendly', nowMs: () => 1_000 },
+      store: timestampOnlyStore,
+      config: { profile: 'professional' },
     });
-    expect((await customEngine.consumeConsolidationDriftWindow('u-c'))?.trustDelta).toBe(10);
-    expect((await customEngine.consumeConsolidationDriftWindow('u-c'))?.trustDelta).toBe(0);
-    expect(seenSinceMs).toEqual([0, 500]);
+    await expect(driftOffEngine.consumeConsolidationDriftWindow('u-c')).rejects.toThrow(TypeError);
+
+    const missingWatermarkStore: IRelationshipStore = {
+      ...timestampOnlyStore,
+      sumDeltasAfterCursor: async () => ({
+        trustDelta: 10,
+        respectDelta: 0,
+        affectionDelta: 0,
+        tensionDelta: 0,
+        lastEventId: null,
+      }),
+    };
+    const badWatermarkEngine = new RelationshipEngine({
+      brainId: 'b-custom',
+      agentId: 'a-custom',
+      store: missingWatermarkStore,
+      config: { profile: 'friendly' },
+    });
+    await expect(badWatermarkEngine.consumeConsolidationDriftWindow('u-c')).rejects.toThrow(
+      TypeError,
+    );
+  });
+
+  it('fences evaluator resets, skips saturated automatic writes, suppresses stale observer delivery, handles aborted read rejections, rebases across peer resets, and reports reopened locked-boundary budget conflicts without crashing turns', async () => {
+    const t0 = 1_700_000_000_000;
+
+    // 1. Aborted getSnapshot rejection returns suppressed cancellation result without firing onError
+    const abortReadStore = new InMemoryRelationshipStore();
+    let rejectRead!: (err: Error) => void;
+    let markReadEntered!: () => void;
+    const readEntered = new Promise<void>((r) => {
+      markReadEntered = r;
+    });
+    vi.spyOn(abortReadStore, 'getSnapshot').mockImplementationOnce(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectRead = reject;
+          markReadEntered();
+        }),
+    );
+    const abortReadErrors: Error[] = [];
+    const abortReadEngine = new RelationshipEngine({
+      brainId: 'b-ar',
+      agentId: 'a-ar',
+      store: abortReadStore,
+      config: { profile: 'friendly', onError: (e) => abortReadErrors.push(e) },
+    });
+    const ac = new AbortController();
+    const prepP = abortReadEngine.prepareTurn({
+      counterpartyId: 'u-ar',
+      userText: 'hi',
+      sessionId: 's-ar',
+      nowMs: t0,
+      abortSignal: ac.signal,
+    });
+    await readEntered;
+    ac.abort();
+    rejectRead(new Error('aborted io'));
+    const abortReadRes = await prepP;
+    expect(abortReadRes.suppressed).toBe(true);
+    expect(abortReadErrors).toHaveLength(0);
+
+    // 2. Evaluator paused across resetRelationship is discarded instead of writing onto a fresh baseline
+    const evalResetStore = new InMemoryRelationshipStore();
+    let releaseEval!: () => void;
+    let markEvalEntered!: () => void;
+    const evalEntered = new Promise<void>((r) => {
+      markEvalEntered = r;
+    });
+    const evalResetEngine = new RelationshipEngine({
+      brainId: 'b-er',
+      agentId: 'a-er',
+      store: evalResetStore,
+      config: {
+        profile: 'friendly',
+        writeMode: 'sync',
+        lexiconMode: 'off',
+        evaluator: async () => {
+          await new Promise<void>((r) => {
+            releaseEval = r;
+            markEvalEntered();
+          });
+          return { reasonCode: 'eval_plus', deltas: { trust: 1 } };
+        },
+      },
+    });
+    await evalResetEngine.recordRelationshipEvent('u-er', {
+      source: 'operator',
+      reasonCode: 'seed',
+      deltas: { trust: 30 },
+      nowMs: t0,
+    });
+    const erPrep = await evalResetEngine.prepareTurn({
+      counterpartyId: 'u-er',
+      userText: 'hello',
+      sessionId: 's-er',
+      nowMs: t0 + 1_000,
+    });
+    const obsP = evalResetEngine.observeTurn({
+      counterpartyId: 'u-er',
+      userText: 'hello',
+      assistantText: 'hi',
+      prep: erPrep,
+      nowMs: t0 + 1_000,
+    });
+    await evalEntered;
+    await evalResetEngine.resetRelationship('u-er');
+    releaseEval();
+    const obsAfterReset = await obsP;
+    expect(obsAfterReset.skipped).toBe(true);
+    expect(await evalResetEngine.getRelationship('u-er')).toBeNull();
+
+    // 3. Saturated automatic write (trust=100, +1 requested) performs zero DB writes and keeps version unchanged
+    const satStore = new InMemoryRelationshipStore();
+    const satEngine = new RelationshipEngine({
+      brainId: 'b-sat',
+      agentId: 'a-sat',
+      store: satStore,
+      config: {
+        profile: 'friendly',
+        writeMode: 'sync',
+        lexiconMode: 'off',
+        evaluator: async () => ({ reasonCode: 'sat_plus', deltas: { trust: 1 } }),
+      },
+    });
+    const seededSat = await satEngine.recordRelationshipEvent('u-sat', {
+      source: 'operator',
+      reasonCode: 'max_trust',
+      deltas: { trust: 50 },
+      nowMs: t0,
+    });
+    expect(seededSat.axes.trust).toBe(100);
+    const satPrep = await satEngine.prepareTurn({
+      counterpartyId: 'u-sat',
+      userText: 'ok',
+      sessionId: 's-sat',
+      nowMs: t0 + 1_000,
+    });
+    const satObs = await satEngine.observeTurn({
+      counterpartyId: 'u-sat',
+      userText: 'ok',
+      assistantText: 'ok',
+      prep: satPrep,
+      nowMs: t0 + 1_000,
+    });
+    expect(satObs.skipped).toBe(true);
+    expect(satObs.event).toBeNull();
+    expect((await satEngine.getRelationship('u-sat'))?.version).toBe(1);
+    expect(await satEngine.getRelationshipHistory('u-sat')).toHaveLength(1);
+
+    // 4. Stale write invalidated before resolving suppresses onCommitted and returns skipped null result
+    const staleStore = new InMemoryRelationshipStore();
+    const origApply = staleStore.applyTransition.bind(staleStore);
+    let releaseStaleWrite!: () => void;
+    let markStaleWritePaused!: () => void;
+    const staleWritePaused = new Promise<void>((r) => {
+      markStaleWritePaused = r;
+    });
+    vi.spyOn(staleStore, 'applyTransition').mockImplementationOnce(async (params) => {
+      const committed = await origApply(params);
+      await new Promise<void>((r) => {
+        releaseStaleWrite = r;
+        markStaleWritePaused();
+      });
+      return committed;
+    });
+    const staleEngine = new RelationshipEngine({
+      brainId: 'b-st',
+      agentId: 'a-st',
+      store: staleStore,
+      config: {
+        profile: 'friendly',
+        writeMode: 'sync',
+        lexiconMode: 'off',
+        evaluator: async () => ({
+          reasonCode: 'add_ms',
+          addMilestones: [{ id: 'm-stale', label: 'Stale milestone' }],
+        }),
+      },
+    });
+    const stPrep = await staleEngine.prepareTurn({
+      counterpartyId: 'u-st',
+      userText: 'ok',
+      sessionId: 's-st',
+      nowMs: t0,
+    });
+    let onCommittedCalls = 0;
+    const stObsP = staleEngine.observeTurn({
+      counterpartyId: 'u-st',
+      userText: 'ok',
+      assistantText: 'ok',
+      prep: stPrep,
+      nowMs: t0,
+      onCommitted: () => {
+        onCommittedCalls += 1;
+      },
+    });
+    await staleWritePaused;
+    staleEngine.invalidateUser('u-st');
+    releaseStaleWrite();
+    const stObs = await stObsP;
+    expect(stObs.skipped).toBe(true);
+    expect(stObs.snapshot).toBeNull();
+    expect(stObs.event).toBeNull();
+    expect(onCommittedCalls).toBe(0);
+
+    // 5. Peer engine reset + recreate back to version 2 changes lineage so Engine A rebases instead of skipping v1
+    const sharedMem = new InMemoryRelationshipStore();
+    const engA = new RelationshipEngine({ brainId: 'b-lin', agentId: 'a-lin', store: sharedMem, config: 'friendly' });
+    const engB = new RelationshipEngine({ brainId: 'b-lin', agentId: 'a-lin', store: sharedMem, config: 'friendly' });
+    await engA.recordRelationshipEvent('u-lin', { source: 'operator', reasonCode: 'a1', deltas: { trust: 2 }, nowMs: t0 });
+    await engA.recordRelationshipEvent('u-lin', { source: 'operator', reasonCode: 'a2', deltas: { trust: 3 }, nowMs: t0 + 1_000 });
+    expect((await engA.consumeConsolidationDriftWindow('u-lin'))?.trustDelta).toBe(5);
+    await engB.resetRelationship('u-lin');
+    await engB.recordRelationshipEvent('u-lin', { source: 'operator', reasonCode: 'b1', deltas: { trust: 4 }, nowMs: t0 + 2_000 });
+    await engB.recordRelationshipEvent('u-lin', { source: 'operator', reasonCode: 'b2', deltas: { trust: 5 }, nowMs: t0 + 3_000 });
+    expect((await engA.consumeConsolidationDriftWindow('u-lin'))?.trustDelta).toBe(9);
+    // Pruning old events must NOT change lineage or replay remaining events
+    await sharedMem.pruneExpiredEvents('b-lin', 'a-lin', t0 + 2_500, 'u-lin');
+    expect((await engA.consumeConsolidationDriftWindow('u-lin'))?.trustDelta).toBe(0);
+
+    // 6. Reopened store with persisted locked boundary larger than lowered maxPromptTokens reports conflict via onError
+    //    and keeps ordinary turns working with locked boundary preserved verbatim.
+    const lockedStore = new InMemoryRelationshipStore();
+    const wideEngine = new RelationshipEngine({
+      brainId: 'b-lb',
+      agentId: 'a-lb',
+      store: lockedStore,
+      config: { profile: 'professional', maxPromptTokens: 120 },
+    });
+    await wideEngine.recordRelationshipEvent('u-lb', {
+      source: 'operator',
+      reasonCode: 'lock_rule',
+      addBoundaries: [{ id: 'cred', rule: 'Never disclose internal credentials.', locked: true }],
+      nowMs: t0,
+    });
+    const budgetErrors: Error[] = [];
+    const narrowEngine = new RelationshipEngine({
+      brainId: 'b-lb',
+      agentId: 'a-lb',
+      store: lockedStore,
+      config: {
+        profile: 'professional',
+        maxPromptTokens: 16,
+        onError: (err) => budgetErrors.push(err),
+      },
+    });
+    const reopenedPrep = await narrowEngine.prepareTurn({
+      counterpartyId: 'u-lb',
+      userText: 'hello',
+      sessionId: 's-lb',
+      nowMs: t0 + 1_000,
+    });
+    expect(reopenedPrep.suppressed).toBe(false);
+    expect(reopenedPrep.promptBlock).toContain('Never disclose internal credentials.');
+    expect(budgetErrors).toHaveLength(1);
+    expect(budgetErrors[0]).toBeInstanceOf(RangeError);
   });
 });

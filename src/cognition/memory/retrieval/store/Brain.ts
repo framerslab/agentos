@@ -405,6 +405,36 @@ function rememberedAdapterCoordinationToken(
   return adapterCoordinationTokens.get(physicalAdapterOf(adapter))?.get(brainId);
 }
 
+interface RelationshipLineageState {
+  replaceGen: number;
+  readonly pairGen: Map<string, number>;
+}
+const relationshipLineages = new WeakMap<object, RelationshipLineageState>();
+function relationshipLineageOf(coordinationToken: object): RelationshipLineageState {
+  let state = relationshipLineages.get(coordinationToken);
+  if (!state) {
+    state = { replaceGen: 0, pairGen: new Map() };
+    relationshipLineages.set(coordinationToken, state);
+  }
+  return state;
+}
+
+function withFreshRelationshipLineage(row: Record<string, unknown>): Record<string, unknown> {
+  let bandsObj: Record<string, unknown> = {};
+  if (typeof row.bands_json === 'string' && row.bands_json.length > 0) {
+    try {
+      const parsed: unknown = JSON.parse(row.bands_json);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        bandsObj = { ...(parsed as Record<string, unknown>) };
+      }
+    } catch {
+      // Fall back to empty bands object carrying only the fresh lineage tag.
+    }
+  }
+  bandsObj._lineage = uuidv4();
+  return { ...row, bands_json: JSON.stringify(bandsObj) };
+}
+
 async function sqliteCoordinationIdentity(
   dbPath: string,
   brainId: string,
@@ -767,12 +797,6 @@ export class Brain {
    */
   #fileIdentity: { dbPath: string; adapterKind: string; resource: SqliteOpenedResource } | undefined;
 
-  /** Monotonic counter bumped when a committed `replace` import swaps all relationship histories. */
-  #relationshipReplaceGen = 0;
-
-  /** Per-pair counter bumped only for relationship pairs replaced by a committed `merge` import. */
-  readonly #relationshipPairImportGen = new Map<string, number>();
-
   // ---------------------------------------------------------------------------
   // Constructor (private — use Brain.open())
   // ---------------------------------------------------------------------------
@@ -825,8 +849,9 @@ export class Brain {
     counterpartyKind: string,
     counterpartyId: string,
   ): string {
+    const lineage = relationshipLineageOf(this.#coordinationToken);
     const key = JSON.stringify([agentId, counterpartyKind, counterpartyId]);
-    return `${this.#relationshipReplaceGen}:${this.#relationshipPairImportGen.get(key) ?? 0}`;
+    return `${lineage.replaceGen}:${lineage.pairGen.get(key) ?? 0}`;
   }
 
   // ---------------------------------------------------------------------------
@@ -1787,12 +1812,13 @@ export class Brain {
           if (!(error instanceof ScopeIdFormChangedWhileCopied) || pass >= SCOPE_ID_FORM_PASSES) throw error;
         }
       }
+      const lineage = relationshipLineageOf(this.#coordinationToken);
       if (importResult.replacedRelPairs === 'all') {
-        this.#relationshipReplaceGen += 1;
-        this.#relationshipPairImportGen.clear();
+        lineage.replaceGen += 1;
+        lineage.pairGen.clear();
       } else {
         for (const key of importResult.replacedRelPairs) {
-          this.#relationshipPairImportGen.set(key, (this.#relationshipPairImportGen.get(key) ?? 0) + 1);
+          lineage.pairGen.set(key, (lineage.pairGen.get(key) ?? 0) + 1);
         }
       }
     } finally {
@@ -2015,8 +2041,9 @@ export class Brain {
       });
     }
     if (strategy === 'replace') {
-      tablesImported['agentos_relationships'] = relationshipsToCopy.length;
-      await this._bulkCopy(this, 'agentos_relationships', relationshipsToCopy, this.#brainId, {
+      const retaggedRelationships = relationshipsToCopy.map(withFreshRelationshipLineage);
+      tablesImported['agentos_relationships'] = retaggedRelationships.length;
+      await this._bulkCopy(this, 'agentos_relationships', retaggedRelationships, this.#brainId, {
         upsert: true,
         db: trx,
       });
@@ -2043,8 +2070,9 @@ export class Brain {
           ],
         );
       }
-      tablesImported['agentos_relationships'] = relationshipsToCopy.length;
-      await this._bulkCopy(this, 'agentos_relationships', relationshipsToCopy, this.#brainId, {
+      const retaggedRelationships = relationshipsToCopy.map(withFreshRelationshipLineage);
+      tablesImported['agentos_relationships'] = retaggedRelationships.length;
+      await this._bulkCopy(this, 'agentos_relationships', retaggedRelationships, this.#brainId, {
         upsert: true,
         db: trx,
       });

@@ -403,6 +403,28 @@ function parseBands(raw: unknown): RelationshipBands | null {
   }
 }
 
+function parseLineage(raw: unknown): string | undefined {
+  if (typeof raw !== 'string' || raw.length === 0) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
+    const val = (parsed as Record<string, unknown>)._lineage;
+    return typeof val === 'string' && val.length > 0 ? val : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function serializeBands(bands: Readonly<RelationshipBands>, lineage: string): string {
+  return JSON.stringify({
+    warmth: bands.warmth,
+    trust: bands.trust,
+    respect: bands.respect,
+    tension: bands.tension,
+    _lineage: lineage,
+  });
+}
+
 function rowToSnapshot(row: Record<string, unknown>): RelationshipSnapshot {
   const affectionRaw = row.affection;
   const affection =
@@ -653,6 +675,8 @@ abstract class BaseSqlRelationshipStore implements IRelationshipStore {
         const sanitizedDeltas = validateEventForInsert(computed.event);
         const nextVersion = existingRow ? current.version + 1 : 1;
         const eventId = `${String(nextVersion).padStart(12, '0')}-${uuidv4()}`;
+        const lineage = existingRow ? (parseLineage(existingRow.bands_json) ?? uuidv4()) : uuidv4();
+        const serializedBands = serializeBands(computed.next.bands, lineage);
 
         if (!existingRow) {
           const cols = [
@@ -689,7 +713,7 @@ abstract class BaseSqlRelationshipStore implements IRelationshipStore {
             computed.next.axes.affection,
             computed.next.axes.tension,
             JSON.stringify(computed.next.customAxes),
-            JSON.stringify(computed.next.bands),
+            serializedBands,
             JSON.stringify(computed.next.milestones),
             JSON.stringify(computed.next.boundaries),
             1,
@@ -714,7 +738,7 @@ abstract class BaseSqlRelationshipStore implements IRelationshipStore {
               computed.next.axes.affection,
               computed.next.axes.tension,
               JSON.stringify(computed.next.customAxes),
-              JSON.stringify(computed.next.bands),
+              serializedBands,
               JSON.stringify(computed.next.milestones),
               JSON.stringify(computed.next.boundaries),
               computed.next.lastSource,
@@ -863,6 +887,53 @@ abstract class BaseSqlRelationshipStore implements IRelationshipStore {
     return row ? rowToEvent(row) : null;
   }
 
+  async getHistoryToken(
+    brainId: string,
+    agentId: string,
+    counterpartyKind: RelationshipCounterpartyKind,
+    counterpartyId: string,
+  ): Promise<string> {
+    const target = await this.resolveTarget();
+    const row = await target.adapter.get<{ bands_json: unknown }>(
+      `SELECT bands_json FROM ${target.tables.agentos_relationships}
+        WHERE brain_id = ? AND agent_id = ? AND counterparty_kind = ? AND counterparty_id = ?`,
+      [brainId, agentId, counterpartyKind, counterpartyId],
+    );
+    const brainToken = target.getHistoryToken?.(agentId, counterpartyKind, counterpartyId) ?? '';
+    const rowLineage = row ? (parseLineage(row.bands_json) ?? '') : '';
+    return `${brainToken}|${rowLineage}`;
+  }
+
+  async sumDeltasAfterCursor(
+    brainId: string,
+    agentId: string,
+    counterpartyKind: RelationshipCounterpartyKind,
+    counterpartyId: string,
+    sinceEventId: string,
+  ): Promise<
+    RelationshipDriftInput & {
+      readonly lastEventId: string | null;
+      readonly historyToken?: string;
+    }
+  > {
+    const res = await this.sumDeltasSince(
+      brainId,
+      agentId,
+      counterpartyKind,
+      counterpartyId,
+      0,
+      sinceEventId,
+    );
+    return {
+      trustDelta: res.trustDelta,
+      affectionDelta: res.affectionDelta,
+      tensionDelta: res.tensionDelta,
+      respectDelta: res.respectDelta,
+      lastEventId: res.lastEventId,
+      ...(res.historyToken !== undefined ? { historyToken: res.historyToken } : {}),
+    };
+  }
+
   async sumDeltasSince(
     brainId: string,
     agentId: string,
@@ -879,18 +950,16 @@ abstract class BaseSqlRelationshipStore implements IRelationshipStore {
   > {
     const target = await this.resolveTarget();
     return target.runTransaction(async (trx) => {
+      const snapRow = await trx.get<{ version: number | string; bands_json: unknown }>(
+        `SELECT version, bands_json FROM ${target.tables.agentos_relationships}
+          WHERE brain_id = ? AND agent_id = ? AND counterparty_kind = ? AND counterparty_id = ?`,
+        [brainId, agentId, counterpartyKind, counterpartyId],
+      );
       let effectiveSinceEventId = sinceEventId;
       if (effectiveSinceEventId !== undefined && effectiveSinceEventId.length > 0) {
         const cursorVersion = parseEventVersion(effectiveSinceEventId);
-        if (cursorVersion !== null) {
-          const snapRow = await trx.get<{ version: number | string }>(
-            `SELECT version FROM ${target.tables.agentos_relationships}
-              WHERE brain_id = ? AND agent_id = ? AND counterparty_kind = ? AND counterparty_id = ?`,
-            [brainId, agentId, counterpartyKind, counterpartyId],
-          );
-          if (!snapRow || Number(snapRow.version) < cursorVersion) {
-            effectiveSinceEventId = '';
-          }
+        if (cursorVersion !== null && (!snapRow || Number(snapRow.version) < cursorVersion)) {
+          effectiveSinceEventId = '';
         }
       }
       const rows =
@@ -929,7 +998,9 @@ abstract class BaseSqlRelationshipStore implements IRelationshipStore {
         if (createdAt > lastCreatedAtMs) lastCreatedAtMs = createdAt;
         if (lastEventId === null || evId > lastEventId) lastEventId = evId;
       }
-      const historyToken = target.getHistoryToken?.(agentId, counterpartyKind, counterpartyId);
+      const brainToken = target.getHistoryToken?.(agentId, counterpartyKind, counterpartyId) ?? '';
+      const rowLineage = snapRow ? (parseLineage(snapRow.bands_json) ?? '') : '';
+      const historyToken = `${brainToken}|${rowLineage}`;
       return {
         trustDelta,
         affectionDelta,
@@ -937,7 +1008,7 @@ abstract class BaseSqlRelationshipStore implements IRelationshipStore {
         respectDelta,
         lastCreatedAtMs,
         lastEventId,
-        ...(historyToken !== undefined ? { historyToken } : {}),
+        historyToken,
       };
     });
   }
@@ -1082,20 +1153,6 @@ export class BrainRelationshipStore extends BaseSqlRelationshipStore {
     return this.detectedDialect;
   }
 
-  async getHistoryToken(
-    brainId: string,
-    agentId: string,
-    counterpartyKind: RelationshipCounterpartyKind,
-    counterpartyId: string,
-  ): Promise<string | undefined> {
-    const brain =
-      typeof this.brainOrResolver === 'function'
-        ? await this.brainOrResolver()
-        : this.brainOrResolver;
-    if (brain.brainId !== brainId) return undefined;
-    return brain.getRelationshipHistoryToken(agentId, counterpartyKind, counterpartyId);
-  }
-
   private ensureSerialized(adapter: StorageAdapter): void {
     if (!this.serializedAdapters.has(adapter)) {
       serializeTransactionsOn(adapter);
@@ -1202,6 +1259,7 @@ export class InMemoryRelationshipStore implements IRelationshipStore {
   private readonly snapshots = new Map<string, RelationshipSnapshot>();
   private readonly events = new Map<string, RelationshipEventRecord[]>();
   private readonly insertCounts = new Map<string, number>();
+  private readonly pairLineages = new Map<string, string>();
 
   async getSnapshot(
     brainId: string,
@@ -1274,6 +1332,9 @@ export class InMemoryRelationshipStore implements IRelationshipStore {
       deltas: Object.freeze(sanitizedDeltas),
     });
 
+    if (!existing) {
+      this.pairLineages.set(key, uuidv4());
+    }
     this.snapshots.set(key, persistedSnapshot);
     const updatedEvents = [...pairEvents, persistedEvent];
     this.events.set(key, updatedEvents);
@@ -1331,6 +1392,45 @@ export class InMemoryRelationshipStore implements IRelationshipStore {
     return (this.events.get(key) ?? []).find((e) => e.eventId === eventId) ?? null;
   }
 
+  getHistoryToken(
+    brainId: string,
+    agentId: string,
+    counterpartyKind: RelationshipCounterpartyKind,
+    counterpartyId: string,
+  ): string {
+    return this.pairLineages.get(pairCounterKey(brainId, agentId, counterpartyKind, counterpartyId)) ?? '';
+  }
+
+  async sumDeltasAfterCursor(
+    brainId: string,
+    agentId: string,
+    counterpartyKind: RelationshipCounterpartyKind,
+    counterpartyId: string,
+    sinceEventId: string,
+  ): Promise<
+    RelationshipDriftInput & {
+      readonly lastEventId: string | null;
+      readonly historyToken?: string;
+    }
+  > {
+    const res = await this.sumDeltasSince(
+      brainId,
+      agentId,
+      counterpartyKind,
+      counterpartyId,
+      0,
+      sinceEventId,
+    );
+    return {
+      trustDelta: res.trustDelta,
+      affectionDelta: res.affectionDelta,
+      tensionDelta: res.tensionDelta,
+      respectDelta: res.respectDelta,
+      lastEventId: res.lastEventId,
+      historyToken: res.historyToken,
+    };
+  }
+
   async sumDeltasSince(
     brainId: string,
     agentId: string,
@@ -1342,6 +1442,7 @@ export class InMemoryRelationshipStore implements IRelationshipStore {
     RelationshipDriftInput & {
       readonly lastCreatedAtMs: number;
       readonly lastEventId: string | null;
+      readonly historyToken?: string;
     }
   > {
     const key = pairCounterKey(brainId, agentId, counterpartyKind, counterpartyId);
@@ -1389,7 +1490,16 @@ export class InMemoryRelationshipStore implements IRelationshipStore {
       if (ev.createdAtMs > lastCreatedAtMs) lastCreatedAtMs = ev.createdAtMs;
       if (lastEventId === null || ev.eventId > lastEventId) lastEventId = ev.eventId;
     }
-    return { trustDelta, affectionDelta, tensionDelta, respectDelta, lastCreatedAtMs, lastEventId };
+    const historyToken = this.pairLineages.get(key) ?? '';
+    return {
+      trustDelta,
+      affectionDelta,
+      tensionDelta,
+      respectDelta,
+      lastCreatedAtMs,
+      lastEventId,
+      historyToken,
+    };
   }
 
   async resetPair(
@@ -1404,6 +1514,7 @@ export class InMemoryRelationshipStore implements IRelationshipStore {
     this.snapshots.delete(key);
     this.events.delete(key);
     this.insertCounts.delete(key);
+    this.pairLineages.delete(key);
     return evCount + snapCount;
   }
 
@@ -1417,6 +1528,7 @@ export class InMemoryRelationshipStore implements IRelationshipStore {
       if (snap.brainId === brainId && snap.counterpartyKind === 'user' && snap.counterpartyId === userId) {
         this.snapshots.delete(key);
         this.insertCounts.delete(key);
+        this.pairLineages.delete(key);
         snapshotsDeleted += 1;
       }
     }

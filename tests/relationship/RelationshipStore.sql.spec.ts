@@ -749,6 +749,124 @@ describe('RelationshipStore SQLite durability, v3->v4 migration, and portability
     );
     expect(second.trustDelta).toBe(0);
   });
+
+  it('rebases peer-handle consolidation cursors on cross-handle merge import and same-version reset/recreate via persisted lineage', async () => {
+    const sharedPath = tempSqlitePath('lineage-shared');
+    const srcPath = tempSqlitePath('lineage-src');
+    const dumpSrc = tempSqlitePath('lineage-dump');
+
+    const brainA = await Brain.openSqlite(sharedPath, { brainId: 'b-shared-lineage' });
+    const brainB = await Brain.openSqlite(sharedPath, {
+      brainId: 'b-shared-lineage',
+      coordinationToken: {},
+    });
+    const srcBrain = await Brain.openSqlite(srcPath, { brainId: 'b-src-lineage' });
+    openBrains.push(
+      { brain: brainA, dbPath: sharedPath },
+      { brain: brainB, dbPath: sharedPath },
+      { brain: srcBrain, dbPath: srcPath },
+    );
+
+    const engineA = new RelationshipEngine({
+      brainId: brainA.brainId,
+      agentId: 'a-peer',
+      config: { profile: 'friendly', cacheTtlMs: 0 },
+      store: new BrainRelationshipStore(brainA),
+    });
+    const engineB = new RelationshipEngine({
+      brainId: brainB.brainId,
+      agentId: 'a-peer',
+      config: { profile: 'friendly', cacheTtlMs: 0 },
+      store: new BrainRelationshipStore(brainB),
+    });
+    const srcEngine = new RelationshipEngine({
+      brainId: srcBrain.brainId,
+      agentId: 'a-peer',
+      config: 'friendly',
+      store: new BrainRelationshipStore(srcBrain),
+    });
+
+    const t0 = 1_700_000_000_000;
+    // Seed u1 (v2, older) and u2 (v2, newer) on brainA and consume both windows
+    await engineA.recordRelationshipEvent('u1', {
+      source: 'operator',
+      reasonCode: 'a_u1_1',
+      deltas: { trust: 3 },
+      nowMs: t0,
+    });
+    await engineA.recordRelationshipEvent('u1', {
+      source: 'operator',
+      reasonCode: 'a_u1_2',
+      deltas: { trust: 4 },
+      nowMs: t0 + 1_000,
+    });
+    await engineA.recordRelationshipEvent('u2', {
+      source: 'operator',
+      reasonCode: 'a_u2_1',
+      deltas: { trust: 5 },
+      nowMs: t0 + 50_000,
+    });
+    await engineA.recordRelationshipEvent('u2', {
+      source: 'operator',
+      reasonCode: 'a_u2_2',
+      deltas: { trust: 5 },
+      nowMs: t0 + 51_000,
+    });
+    expect((await engineA.consumeConsolidationDriftWindow('u1'))?.trustDelta).toBe(7);
+    expect((await engineA.consumeConsolidationDriftWindow('u2'))?.trustDelta).toBe(10);
+
+    // Source has u1 at SAME version 2 with newer updated_at (wins) and u2 older (loses)
+    await srcEngine.recordRelationshipEvent('u1', {
+      source: 'operator',
+      reasonCode: 'src_u1_1',
+      deltas: { trust: 10 },
+      nowMs: t0 + 20_000,
+    });
+    await srcEngine.recordRelationshipEvent('u1', {
+      source: 'operator',
+      reasonCode: 'src_u1_2',
+      deltas: { trust: 2 },
+      nowMs: t0 + 21_000,
+    });
+    await srcEngine.recordRelationshipEvent('u2', {
+      source: 'operator',
+      reasonCode: 'src_u2_old',
+      deltas: { trust: 1 },
+      nowMs: t0 + 1_000,
+    });
+    await srcBrain.exportToSqlite(dumpSrc);
+
+    // Import runs on separate handle brainB (distinct coordinationToken) -> winning u1 gets fresh _lineage, losing u2 stays untouched
+    await brainB.importFromSqlite(dumpSrc, { strategy: 'merge' });
+    expect((await engineA.consumeConsolidationDriftWindow('u1'))?.trustDelta).toBe(12);
+    expect((await engineA.consumeConsolidationDriftWindow('u2'))?.trustDelta).toBe(0);
+
+    // Reset + recreate u1 back to the exact same version 2 on brainB -> persisted _lineage forces rebase on engineA
+    await engineB.resetRelationship('u1');
+    await engineB.recordRelationshipEvent('u1', {
+      source: 'operator',
+      reasonCode: 'recreated_1',
+      deltas: { trust: 6 },
+      nowMs: t0 + 80_000,
+    });
+    await engineB.recordRelationshipEvent('u1', {
+      source: 'operator',
+      reasonCode: 'recreated_2',
+      deltas: { trust: 7 },
+      nowMs: t0 + 81_000,
+    });
+    expect((await engineA.consumeConsolidationDriftWindow('u1'))?.trustDelta).toBe(13);
+
+    // Retention pruning preserves _lineage and does not replay events
+    await engineA.pruneExpiredEvents(t0 + 90_000, 'u1');
+    await engineA.recordRelationshipEvent('u1', {
+      source: 'operator',
+      reasonCode: 'post_prune_v3',
+      deltas: { trust: 2 },
+      nowMs: t0 + 95_000,
+    });
+    expect((await engineA.consumeConsolidationDriftWindow('u1'))?.trustDelta).toBe(2);
+  });
 });
 
 describeIfPostgres('RelationshipStore PostgreSQL durability, concurrency, cache coherence & portability', () => {

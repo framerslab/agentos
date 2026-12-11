@@ -611,6 +611,20 @@ export function measureLockedPromptChars(
 }
 
 /**
+ * Render heading plus persisted locked boundaries verbatim (omitting posture, unlocked boundaries,
+ * and milestones). Used by `RelationshipEngine.prepareTurn` after reporting a budget conflict when
+ * a reopened store already contains locked boundaries larger than a lowered `maxPromptTokens`.
+ */
+export function renderLockedBoundariesOnly(snapshot: RelationshipSnapshot): string | null {
+  const locked = snapshot.boundaries.filter((b) => b.locked);
+  if (locked.length === 0) return null;
+  return [
+    RELATIONSHIP_PROMPT_HEADING,
+    ...locked.map((b) => `${LOCKED_BOUNDARY_PREFIX}${b.rule}`),
+  ].join('\n');
+}
+
+/**
  * Render bounded `## Relationship Context` prompt posture block (<= 120 tokens / <= 480 chars).
  *
  * Returns `null` at neutral baseline with no active milestones or boundaries.

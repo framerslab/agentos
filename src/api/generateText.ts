@@ -2613,7 +2613,7 @@ function buildHelperToolExecutionContext(
  */
 export function extractStartUserText(opts: GenerateTextOptions): string | undefined {
   if (opts.__emptyPrompt) return '';
-  if (typeof opts.prompt === 'string' && opts.prompt.length > 0) return opts.prompt;
+  if (typeof opts.prompt === 'string') return opts.prompt;
   const last = opts.messages?.[opts.messages.length - 1];
   if (last && last.role === 'user') {
     if (typeof last.content === 'string') return last.content;
@@ -2623,7 +2623,33 @@ export function extractStartUserText(opts: GenerateTextOptions): string | undefi
       .map((p) => p.text)
       .join('\n');
   }
-  return typeof opts.prompt === 'string' ? opts.prompt : undefined;
+  return undefined;
+}
+
+/**
+ * @internal Await a startup preparation promise while releasing immediately with the signal's
+ * abort reason if `signal` aborts before preparation finishes.
+ */
+export async function awaitWithAbort<T>(work: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return work;
+  signal.throwIfAborted();
+  let onAbort!: () => void;
+  const aborted = new Promise<never>((_, reject) => {
+    onAbort = () => {
+      try {
+        signal.throwIfAborted();
+      } catch (err) {
+        reject(err);
+      }
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+  void work.catch(() => undefined);
+  try {
+    return await Promise.race([work, aborted]);
+  } finally {
+    signal.removeEventListener('abort', onAbort);
+  }
 }
 
 export async function generateText(opts: GenerateTextOptions): Promise<GenerateTextResult> {
@@ -2633,8 +2659,9 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
   if (opts.guards && !opts.__guardRun) return guardedGenerateText(opts, generateText);
   if (opts.__systemAtStart) {
     const startUserText = extractStartUserText(opts);
-    const preparedSystem = await opts.__systemAtStart(
-      startUserText !== undefined ? { userText: startUserText } : undefined,
+    const preparedSystem = await awaitWithAbort(
+      opts.__systemAtStart(startUserText !== undefined ? { userText: startUserText } : undefined),
+      opts.abortSignal,
     );
     opts.abortSignal?.throwIfAborted();
     opts = { ...opts, system: preparedSystem, __systemAtStart: undefined };
