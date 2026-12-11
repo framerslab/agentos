@@ -54,4 +54,4 @@ export type { RecallRerankProvider, RecallRerankerDeps, RerankOutcome, RerankSet
 export { RecallPipeline } from './pipeline.js';
 export type { RecallPipelineDeps, RecallRun } from './pipeline.js';
 export { ScopedGraphRagManager } from './scopedGraphRag.js';
-export type { GraphRagLegResult, MemoryGraphRagConfig } from './scopedGraphRag.js';
+export type { GraphRagContextItem, GraphRagLegResult, MemoryGraphRagConfig } from './scopedGraphRag.js';

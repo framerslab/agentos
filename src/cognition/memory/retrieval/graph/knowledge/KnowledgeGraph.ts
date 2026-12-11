@@ -418,6 +418,24 @@ export class KnowledgeGraph implements IKnowledgeGraph {
       const named = [...(this.relationsBySource.get(id) ?? []), ...(this.relationsByTarget.get(id) ?? [])];
       for (const relationId of named) await this.deleteRelation(relationId);
     }
+    // Also remove entity `co_occurs` edges whose originating trace or scope was deleted.
+    const traceIdSet = new Set(filterTraceIds(filter));
+    const scopeKeySet = new Set((filter.scopes ?? []).map((s) => `${s.scope}:${s.scopeId}`));
+    if (traceIdSet.size > 0 || scopeKeySet.size > 0) {
+      const staleCoOccurs: string[] = [];
+      for (const [relId, rel] of this.relations) {
+        if (rel.type !== 'related_to' || rel.label !== 'co_occurs') continue;
+        const rTraceId = rel.properties?.traceId;
+        const rScopeKey = rel.properties?.scopeKey;
+        if (
+          (typeof rTraceId === 'string' && traceIdSet.has(rTraceId)) ||
+          (typeof rScopeKey === 'string' && scopeKeySet.has(rScopeKey))
+        ) {
+          staleCoOccurs.push(relId);
+        }
+      }
+      for (const relId of staleCoOccurs) await this.deleteRelation(relId);
+    }
     return ids.size;
   }
 

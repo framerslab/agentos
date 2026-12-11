@@ -523,7 +523,7 @@ function resolveGraphRag(memory: MemoryConfig): MemoryGraphRagConfig | undefined
   if (value === undefined || value === false) return undefined;
   if (value === true) return { enabled: true };
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
-    throw new TypeError('createAgentCognitiveMemory: memory.graphRag must be a boolean or { enabled, llmInvoker?, topK?, weight?, minRelevance?, includeContext? }.');
+    throw new TypeError('createAgentCognitiveMemory: memory.graphRag must be a boolean or { enabled, llmInvoker?, topK?, weight?, minRelevance?, includeContext?, queryTimeoutMs? }.');
   }
   const cfg = value as Record<string, unknown>;
   if (typeof cfg.enabled !== 'boolean') {
@@ -545,6 +545,9 @@ function resolveGraphRag(memory: MemoryConfig): MemoryGraphRagConfig | undefined
   if (cfg.includeContext !== undefined && typeof cfg.includeContext !== 'boolean') {
     throw new TypeError('createAgentCognitiveMemory: memory.graphRag.includeContext must be a boolean.');
   }
+  if (cfg.queryTimeoutMs !== undefined && !(typeof cfg.queryTimeoutMs === 'number' && Number.isFinite(cfg.queryTimeoutMs) && cfg.queryTimeoutMs > 0)) {
+    throw new TypeError('createAgentCognitiveMemory: memory.graphRag.queryTimeoutMs must be a positive finite number.');
+  }
   return {
     enabled: true,
     ...(cfg.llmInvoker !== undefined ? { llmInvoker: cfg.llmInvoker as MemoryGraphRagConfig['llmInvoker'] } : {}),
@@ -552,6 +555,7 @@ function resolveGraphRag(memory: MemoryConfig): MemoryGraphRagConfig | undefined
     ...(cfg.weight !== undefined ? { weight: cfg.weight as number } : {}),
     ...(cfg.minRelevance !== undefined ? { minRelevance: cfg.minRelevance as number } : {}),
     ...(cfg.includeContext !== undefined ? { includeContext: cfg.includeContext as boolean } : {}),
+    ...(cfg.queryTimeoutMs !== undefined ? { queryTimeoutMs: cfg.queryTimeoutMs as number } : {}),
   };
 }
 

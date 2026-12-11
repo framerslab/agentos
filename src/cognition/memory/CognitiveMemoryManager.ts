@@ -57,7 +57,7 @@ import { assertRecallConfig } from './retrieval/recall/budget.js';
 import { dedupeTokens, nearDuplicate } from './retrieval/recall/dedupe.js';
 import { RECALL_CONSTANTS } from './retrieval/recall/fuse.js';
 import { RecallPipeline } from './retrieval/recall/pipeline.js';
-import { ScopedGraphRagManager } from './retrieval/recall/scopedGraphRag.js';
+import { ScopedGraphRagManager, type GraphRagContextItem } from './retrieval/recall/scopedGraphRag.js';
 import { recallLog } from './retrieval/recall/log.js';
 import { extractEntities } from './retrieval/graph/extraction/index.js';
 import { CognitiveWorkingMemory } from './core/working/CognitiveWorkingMemory.js';
@@ -485,7 +485,13 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
    */
   private readonly recallSelections = new WeakMap<
     CognitiveRetrievalResult,
-    { reserveFired: boolean; reservedIds: string[]; suppliedIds: string[]; graphRagContext?: string[] }
+    {
+      reserveFired: boolean;
+      reservedIds: string[];
+      suppliedIds: string[];
+      graphRagContext?: string[];
+      graphRagContextItems?: GraphRagContextItem[];
+    }
   >();
 
   // Memory archive for write-ahead verbatim preservation
@@ -1146,6 +1152,7 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
       reservedIds: run.reserve.ids,
       suppliedIds: run.suppliedIds,
       ...(run.graphRagContext && run.graphRagContext.length > 0 ? { graphRagContext: run.graphRagContext } : {}),
+      ...(run.graphRagContextItems && run.graphRagContextItems.length > 0 ? { graphRagContextItems: run.graphRagContextItems } : {}),
     };
     // A supplied candidate is the caller's data: never recorded as accessed, focused or used to seed the graph.
     const suppliedIds = new Set(run.suppliedIds);
@@ -1416,7 +1423,20 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
       }
     }
 
-    if (selection?.graphRagContext && selection.graphRagContext.length > 0) {
+    if (selection?.graphRagContextItems && selection.graphRagContextItems.length > 0) {
+      // Recheck source trace liveness and content version after assembly waits (`spreadingActivation`, etc.).
+      for (const item of selection.graphRagContextItems) {
+        const stillValid =
+          item.sourceTraceIds.length > 0 &&
+          item.sourceTraceIds.every((id) => {
+            if (this.store.isDeleted(id) || this.graphRag?.isDeleting(id)) return false;
+            const current = this.store.getTrace(id);
+            if (current && (!current.isActive || current.content !== item.sourceContents[id])) return false;
+            return true;
+          });
+        if (stillValid) graphContext.push(item.text);
+      }
+    } else if (selection?.graphRagContext && selection.graphRagContext.length > 0) {
       graphContext.push(...selection.graphRagContext);
     }
 
@@ -1936,14 +1956,39 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
    */
   async deleteScope(scope: MemoryScope, scopeId: string, options: { turnUserId?: string } = {}): Promise<MemoryDeletion> {
     this.ensureInitialized();
-    const deleted = await this.store.deleteScope(scope, scopeId, {
-      ...(options.turnUserId !== undefined ? { turnUserId: options.turnUserId } : {}),
-      beforeDelete: (traceIds) => this.forgetTraces(traceIds),
-    });
-    if (options.turnUserId === undefined) {
-      await this.graphRag?.deleteScope(scope, scopeId);
+    const graphRag = this.graphRag;
+    const fencedIds = new Set<string>();
+    const fence = (ids: readonly string[]): void => {
+      if (!graphRag) return;
+      const added: string[] = [];
+      for (const id of ids) {
+        if (!fencedIds.has(id)) {
+          fencedIds.add(id);
+          added.push(id);
+        }
+      }
+      if (added.length > 0) graphRag.beginDeleting(added);
+    };
+    try {
+      const deleted = await this.store.deleteScope(scope, scopeId, {
+        ...(options.turnUserId !== undefined ? { turnUserId: options.turnUserId } : {}),
+        beforeDelete: async (traceIds) => {
+          fence(traceIds);
+          await this.forgetTraces(traceIds);
+        },
+      });
+      if (options.turnUserId === undefined) {
+        await graphRag?.deleteScope(scope, scopeId);
+      } else if (graphRag && fencedIds.size > 0) {
+        // Re-purge after MemoryStore tombstoning so nothing re-ingested concurrently can survive.
+        await graphRag.forgetTraces([...fencedIds]);
+      }
+      return this.deletionOf(deleted);
+    } finally {
+      if (graphRag && fencedIds.size > 0) {
+        graphRag.endDeleting([...fencedIds]);
+      }
     }
-    return this.deletionOf(deleted);
   }
 
   /**
@@ -1952,10 +1997,38 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
    */
   async deleteTraces(traceIds: readonly string[]): Promise<MemoryDeletion> {
     this.ensureInitialized();
-    const deleted = await this.store.deleteTraces([...new Set(traceIds)], {
-      beforeDelete: (found) => this.forgetTraces(found),
-    });
-    return this.deletionOf(deleted);
+    const uniqueIds = [...new Set(traceIds)];
+    const graphRag = this.graphRag;
+    const fencedIds = new Set<string>();
+    const fence = (ids: readonly string[]): void => {
+      if (!graphRag) return;
+      const added: string[] = [];
+      for (const id of ids) {
+        if (!fencedIds.has(id)) {
+          fencedIds.add(id);
+          added.push(id);
+        }
+      }
+      if (added.length > 0) graphRag.beginDeleting(added);
+    };
+    fence(uniqueIds);
+    try {
+      const deleted = await this.store.deleteTraces(uniqueIds, {
+        beforeDelete: async (found) => {
+          fence(found);
+          await this.forgetTraces(found);
+        },
+      });
+      if (graphRag && fencedIds.size > 0) {
+        // Re-purge after MemoryStore tombstoning so nothing re-ingested concurrently can survive.
+        await graphRag.forgetTraces([...fencedIds]);
+      }
+      return this.deletionOf(deleted);
+    } finally {
+      if (graphRag && fencedIds.size > 0) {
+        graphRag.endDeleting([...fencedIds]);
+      }
+    }
   }
 
   async ensureEncodedScopeIds(): Promise<number> {

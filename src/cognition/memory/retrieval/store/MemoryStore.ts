@@ -2085,6 +2085,15 @@ export class MemoryStore {
             return;
           }
           const trace = this.rowToTrace(row);
+          if (this.config.enableGraphActivation && trace.entities.length === 0) {
+            // Only extract heuristic entities for legacy rows that never stored an `entities` array; preserve an
+            // explicitly encoded empty `entities: []` opt-out across restarts. Extract before vector upsert and
+            // `cacheTrace()` so the vector index, cache listeners, and entity graph all see the same entities.
+            const meta = row.metadata ? safeParseJson<Record<string, unknown>>(row.metadata) : undefined;
+            if (!Array.isArray(meta?.entities)) {
+              trace.entities = extractEntities(trace.content);
+            }
+          }
           const collection = collectionName(
             this.config.collectionPrefix,
             trace.scope,
@@ -2127,12 +2136,6 @@ export class MemoryStore {
           this.embeddingCache.set(trace.id, embedding);
           this.registerScope(trace.scope, trace.scopeId);
           if (this.config.enableGraphActivation) {
-            // Only extract heuristic entities for legacy rows that never stored an `entities` array; preserve an
-            // explicitly encoded empty `entities: []` opt-out across restarts.
-            const meta = row.metadata ? safeParseJson<Record<string, unknown>>(row.metadata) : undefined;
-            if (trace.entities.length === 0 && !Array.isArray(meta?.entities)) {
-              trace.entities = extractEntities(trace.content);
-            }
             await this.ingestEntityGraph(trace);
           }
           loaded += 1;
@@ -2533,6 +2536,9 @@ export class MemoryStore {
             ? new Set(options.scopes.map((s) => scopeKey(s.scope, s.scopeId)))
             : null;
         try {
+          // Memoize durable edge-source trace checks per query so an uncached/restarted deleted or re-filed
+          // trace's persisted `co_occurs` edge can never boost live candidates.
+          const validatedEdgeTraces = new Map<string, { live: boolean; scopeKey?: string }>();
           const activated = await spreadActivation({
             seedIds,
             getNeighbors: async (nodeId) => {
@@ -2540,21 +2546,62 @@ export class MemoryStore {
                 nodeId,
                 { direction: 'both' },
               );
-              return rels
-                .filter((r) => {
-                  if (r.type !== 'related_to' || r.label !== 'co_occurs') return false;
-                  const relScope = r.properties?.scopeKey;
-                  if (allowedScopeKeys !== null && !(typeof relScope === 'string' && allowedScopeKeys.has(relScope))) {
+              const candidates = rels.filter((r) => {
+                if (r.type !== 'related_to' || r.label !== 'co_occurs') return false;
+                const relScope = r.properties?.scopeKey;
+                if (allowedScopeKeys !== null && !(typeof relScope === 'string' && allowedScopeKeys.has(relScope))) {
+                  return false;
+                }
+                // Exclude edges whose originating trace was deleted, deactivated, or re-filed to another scope.
+                const relTraceId = r.properties?.traceId;
+                if (typeof relTraceId === 'string') {
+                  if (this.isDeleted(relTraceId)) return false;
+                  const cached = this.traceCache.get(relTraceId);
+                  if (cached && (!cached.isActive || (typeof relScope === 'string' && scopeKey(cached.scope, cached.scopeId) !== relScope))) {
                     return false;
                   }
-                  // Exclude edges whose originating trace was deleted, deactivated, or re-filed to another scope.
+                }
+                return true;
+              });
+
+              if (brain && candidates.length > 0) {
+                const toValidate: string[] = [];
+                for (const r of candidates) {
                   const relTraceId = r.properties?.traceId;
-                  if (typeof relTraceId === 'string') {
-                    if (this.isDeleted(relTraceId)) return false;
-                    const cached = this.traceCache.get(relTraceId);
-                    if (cached && (!cached.isActive || (typeof relScope === 'string' && scopeKey(cached.scope, cached.scopeId) !== relScope))) {
-                      return false;
+                  if (typeof relTraceId === 'string' && !validatedEdgeTraces.has(relTraceId)) {
+                    toValidate.push(relTraceId);
+                  }
+                }
+                if (toValidate.length > 0) {
+                  const uniqueToValidate = [...new Set(toValidate)];
+                  const durable = await this.getDurableTraceRows(uniqueToValidate, brain);
+                  for (const id of uniqueToValidate) {
+                    if (!durable.ok) {
+                      validatedEdgeTraces.set(id, { live: false });
+                      continue;
                     }
+                    const row = durable.rows.get(id);
+                    if (!row || Number(row.deleted ?? 0) !== 0 || (this.mindRowsOnly && !isMindRow(row))) {
+                      validatedEdgeTraces.set(id, { live: false });
+                    } else {
+                      validatedEdgeTraces.set(id, {
+                        live: true,
+                        scopeKey: scopeKey(row.scope as MemoryScope, rowScopeId(row)),
+                      });
+                    }
+                  }
+                }
+              }
+
+              return candidates
+                .filter((r) => {
+                  const relTraceId = r.properties?.traceId;
+                  if (typeof relTraceId !== 'string') return true;
+                  if (brain) {
+                    const status = validatedEdgeTraces.get(relTraceId);
+                    if (!status?.live) return false;
+                    const relScope = r.properties?.scopeKey;
+                    if (typeof relScope === 'string' && status.scopeKey !== relScope) return false;
                   }
                   return true;
                 })
@@ -3442,6 +3489,27 @@ export class MemoryStore {
       }
       if (copies > 0) await this.recordGraphCopy(trace, embedding ?? blobToEmbedding(read?.embedding) ?? undefined);
     }
+
+    // Move or invalidate Layer 1 entity `co_occurs` edges so recall in the destination scope gets activation
+    // boost and the source scope no longer retains stale edges for the moved trace.
+    if (this.config.enableGraphActivation) {
+      const oldEntities = held?.entities ?? trace.entities;
+      await this.removeEntityGraphEdgesForTrace(
+        traceId,
+        oldEntities.length > 0 ? oldEntities : extractEntities(trace.content),
+        [scopeKey(scope, fromScopeId)],
+      );
+      if (live) {
+        if (trace.entities.length === 0 && read) {
+          const meta = read.metadata ? safeParseJson<Record<string, unknown>>(read.metadata) : undefined;
+          if (!Array.isArray(meta?.entities)) {
+            trace.entities = extractEntities(trace.content);
+            if (held) held.entities = [...trace.entities];
+          }
+        }
+        await this.ingestEntityGraph(trace);
+      }
+    }
     return true;
   }
 
@@ -3757,6 +3825,18 @@ export class MemoryStore {
     } catch {
       // Non-critical, as recording the copy is (store()).
     }
+    if (this.config.enableGraphActivation) {
+      const edgeEntities = trace
+        ? trace.entities.length > 0
+          ? trace.entities
+          : extractEntities(trace.content)
+        : undefined;
+      await this.removeEntityGraphEdgesForTrace(
+        traceId,
+        edgeEntities,
+        trace ? [scopeKey(trace.scope, trace.scopeId)] : undefined,
+      );
+    }
     if (durableDeleteError) {
       throw new Error('MemoryStore.softDelete: durable tombstone write failed');
     }
@@ -3943,6 +4023,9 @@ export class MemoryStore {
             error instanceof Error ? error.message : String(error)
           }`,
         );
+      }
+      if (this.config.enableGraphActivation) {
+        await this.removeEntityGraphEdgesForScope(scope, scopeId);
       }
     }
     return deleted;
@@ -4364,6 +4447,110 @@ export class MemoryStore {
           // Non-critical.
         }
       }
+    }
+  }
+
+  /**
+   * Removes `co_occurs` entity edges written by {@link ingestEntityGraph} for `traceId`
+   * across both standard {@link IKnowledgeGraph} relation methods and persisted Brain
+   * `knowledge_edges` rows. Non-critical: swallows KG/SQL errors.
+   */
+  private async removeEntityGraphEdgesForTrace(
+    traceId: string,
+    entities?: readonly string[],
+    scopeKeys?: readonly string[],
+  ): Promise<void> {
+    const kg = this.config.knowledgeGraph;
+    const deletedRelIds = new Set<string>();
+    const deleteRel = async (relId: string): Promise<void> => {
+      if (deletedRelIds.has(relId)) return;
+      deletedRelIds.add(relId);
+      try {
+        await kg.deleteRelation(relId);
+      } catch {
+        // Non-critical.
+      }
+    };
+
+    const slugs = [...new Set((entities ?? []).map(slugifyEntityId).filter((id) => id.length > 0))];
+    if (slugs.length > 0) {
+      if (scopeKeys && scopeKeys.length > 0) {
+        for (const sk of scopeKeys) {
+          for (let i = 0; i < slugs.length; i++) {
+            for (let j = i + 1; j < slugs.length; j++) {
+              const a = slugs[i] < slugs[j] ? slugs[i] : slugs[j];
+              const b = slugs[i] < slugs[j] ? slugs[j] : slugs[i];
+              await deleteRel(`co:${sk}:${traceId}:${a}:${b}`);
+            }
+          }
+        }
+      }
+      for (const entityId of slugs) {
+        try {
+          const rels = await kg.getRelations(entityId, { direction: 'both', types: ['related_to'] });
+          for (const rel of rels) {
+            if (rel.label === 'co_occurs' && rel.properties?.traceId === traceId) {
+              await deleteRel(rel.id);
+            }
+          }
+        } catch {
+          // Non-critical.
+        }
+      }
+    }
+
+    const brain = this.brain;
+    if (brain) {
+      try {
+        const needle = `"traceId":${JSON.stringify(traceId)}`;
+        const escaped = needle.replace(/[!%_]/g, '!$&');
+        const rows = await brain.all<{ id: string; metadata: string }>(
+          `SELECT id, metadata
+             FROM ${brain.tables.knowledge_edges}
+            WHERE brain_id = ? AND type = 'related_to' AND metadata LIKE ? ESCAPE '!'`,
+          [brain.brainId, `%${escaped}%`],
+        );
+        for (const row of rows) {
+          const meta = row.metadata
+            ? safeParseJson<{ _label?: unknown; _properties?: Record<string, unknown> }>(row.metadata)
+            : undefined;
+          if (meta?._label === 'co_occurs' && meta._properties?.traceId === traceId) {
+            await deleteRel(row.id);
+          }
+        }
+      } catch {
+        // Non-critical: table may not hold edges when a non-SQL knowledge graph is in use.
+      }
+    }
+  }
+
+  /**
+   * Removes any remaining persisted `co_occurs` entity edges stamped with `(scope, scopeId)`
+   * after full scope deletion. Non-critical: swallows KG/SQL errors.
+   */
+  private async removeEntityGraphEdgesForScope(scope: MemoryScope, scopeId: string): Promise<void> {
+    const brain = this.brain;
+    if (!brain) return;
+    const targetScopeKey = scopeKey(scope, scopeId);
+    try {
+      const needle = `"scopeKey":${JSON.stringify(targetScopeKey)}`;
+      const escaped = needle.replace(/[!%_]/g, '!$&');
+      const rows = await brain.all<{ id: string; metadata: string }>(
+        `SELECT id, metadata
+           FROM ${brain.tables.knowledge_edges}
+          WHERE brain_id = ? AND type = 'related_to' AND metadata LIKE ? ESCAPE '!'`,
+        [brain.brainId, `%${escaped}%`],
+      );
+      for (const row of rows) {
+        const meta = row.metadata
+          ? safeParseJson<{ _label?: unknown; _properties?: Record<string, unknown> }>(row.metadata)
+          : undefined;
+        if (meta?._label === 'co_occurs' && meta._properties?.scopeKey === targetScopeKey) {
+          await this.config.knowledgeGraph.deleteRelation(row.id).catch(() => undefined);
+        }
+      }
+    } catch {
+      // Non-critical.
     }
   }
 }

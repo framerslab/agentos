@@ -8,7 +8,17 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createAgentCognitiveMemory } from '../../src/api/runtime/agentCognitiveMemory';
+import { CognitiveMemoryManager } from '../../src/cognition/memory/CognitiveMemoryManager';
+import {
+  GraphRAGEngine,
+  InMemoryUndirectedGraph,
+  fallbackDetectCommunities,
+  resolveLouvain,
+} from '../../src/cognition/memory/retrieval/graph/graphrag/GraphRAGEngine';
 import { Brain } from '../../src/cognition/memory/retrieval/store/Brain';
+import { SqlKnowledgeGraph } from '../../src/cognition/memory/retrieval/store/SqlKnowledgeGraph';
+import { InMemoryVectorStore } from '../../src/cognition/rag/vector_stores/InMemoryVectorStore';
+import { InMemoryWorkingMemory } from '../../src/cognition/substrate/memory/InMemoryWorkingMemory';
 import type { IPersonaDefinition } from '../../src/cognition/substrate/personas/IPersonaDefinition';
 import type { PADState } from '../../src/cognition/memory/core/config';
 import type { IEmbeddingManager } from '../../src/core/embeddings/IEmbeddingManager';
@@ -286,6 +296,391 @@ describe('Stacked GraphRAG + Layer 1 Entity Graph Activation', () => {
       }
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('pairs the built-in InMemoryUndirectedGraph with the built-in community detector', async () => {
+    const graph = new InMemoryUndirectedGraph();
+    graph.addNode('a');
+    graph.addNode('b');
+    graph.addNode('c');
+    graph.addNode('d');
+    graph.addEdgeWithKey('e1', 'a', 'b', { weight: 3 });
+    graph.addEdgeWithKey('e2', 'c', 'd', { weight: 3 });
+
+    const detector = await resolveLouvain(graph);
+    expect(detector).toBe(fallbackDetectCommunities);
+    const communities = detector(graph, { getEdgeWeight: 'weight' });
+    expect(communities.a).toBe(communities.b);
+    expect(communities.c).toBe(communities.d);
+    expect(communities.a).not.toBe(communities.c);
+  });
+
+  it('bounds entity/pair extraction per document and removes exact whitespace-padded document IDs', async () => {
+    const vectorStore = new InMemoryVectorStore();
+    await vectorStore.initialize({
+      id: 'bounded-graphrag-test',
+      type: 'in_memory',
+      similarityMetric: 'cosine',
+      defaultEmbeddingDimension: 8,
+    });
+    const engine = new GraphRAGEngine({
+      vectorStore,
+      embeddingManager: makeKeywordEmbedder(),
+    });
+    try {
+      await engine.initialize({
+        engineId: 'bounded-graphrag-test',
+        embeddingDimension: 8,
+        generateEntityEmbeddings: true,
+        minCommunitySize: 2,
+      });
+
+      const letters = 'abcdefghijklmnopqrstuvwxyz';
+      const names = Array.from({ length: 65 }, (_, i) =>
+        `Alpha${letters[Math.floor(i / 26)]}${letters[i % 26]}`,
+      );
+      const hugeSentence = `${names.join(' and ')} collaborate together.`;
+      await engine.ingestDocuments([{ id: 'doc-huge', content: hugeSentence }]);
+      const hugeStats = await engine.getStats();
+      expect(hugeStats.totalEntities).toBe(40);
+      expect(hugeStats.totalRelationships).toBe(150);
+
+      await engine.clear();
+      const paddedId = ' trace-padded-1 ';
+      await engine.ingestDocuments([
+        { id: paddedId, content: 'Aurora Project connects to Zephyr Engine.' },
+      ]);
+      expect((await engine.getStats()).documentsIngested).toBe(1);
+      const removed = await engine.removeDocuments([paddedId]);
+      expect(removed.documentsRemoved).toBe(1);
+      expect((await engine.getStats()).documentsIngested).toBe(0);
+    } finally {
+      await engine.shutdown();
+      await vectorStore.shutdown();
+    }
+  });
+
+  it('caps dense-mode results at topK, places GraphRAG hits inside rerank maxCandidates, and drops Related Context for traces deleted during reranking', async () => {
+    const seenByReranker: string[] = [];
+    let deleteDuringRerank: (() => Promise<void>) | null = null;
+
+    const mem = await createAgentCognitiveMemory({
+      persona: PERSONA,
+      memory: {
+        graphRag: { enabled: true, minRelevance: 0.1 },
+        recall: {
+          retrieval: 'dense',
+          rerank: {
+            kind: 'llm',
+            model: 'mock-judge',
+            maxCandidates: 4,
+            invoke: async (_system, user) => {
+              // Phase 1 pointwise prompt lists [1] ..., [2] ...
+              const pointwise = [...user.matchAll(/^\[(\d+)\] (.+)$/gm)];
+              if (pointwise.length > 0 && pointwise.every((m, idx) => Number(m[1]) === idx + 1)) {
+                for (const m of pointwise) seenByReranker.push(m[2]);
+                if (deleteDuringRerank) {
+                  const fn = deleteDuringRerank;
+                  deleteDuringRerank = null;
+                  await fn();
+                }
+                return JSON.stringify(pointwise.map(() => 0.9));
+              }
+              // Phase 2 listwise prompt lists [<traceId>] ...
+              const listwise = [...user.matchAll(/^\[([^\]]+)\] /gm)].map((m) => m[1]);
+              return JSON.stringify(listwise);
+            },
+          },
+        },
+      },
+      embeddingManager: makeKeywordEmbedder(),
+    });
+    try {
+      // Seed 12 direct Aurora Project traces (exceeding topK: 10 and maxCandidates: 4) + 1 bridge + 1 graph-only Cobalt Vault trace.
+      for (let i = 0; i < 12; i++) {
+        await mem.manager.encode(`Aurora Project milestone note ${i}.`, NEUTRAL, 'neutral', {
+          scope: 'user',
+          scopeId: 'dense-u1',
+          type: 'semantic',
+        });
+      }
+      await mem.manager.encode('Aurora Project links to Zephyr Engine.', NEUTRAL, 'neutral', {
+        scope: 'user',
+        scopeId: 'dense-u1',
+        type: 'semantic',
+      });
+      const graphOnly = await mem.manager.encode('Zephyr Engine mirrors keys into Cobalt Vault.', NEUTRAL, 'neutral', {
+        scope: 'user',
+        scopeId: 'dense-u1',
+        type: 'semantic',
+      });
+
+      // With topK: 1, dense mode MUST return at most 1 result even when GraphRAG finds distinct hits.
+      const single = await mem.manager.retrieve('Aurora Project', NEUTRAL, {
+        scopes: [{ scope: 'user', scopeId: 'dense-u1' }],
+        topK: 1,
+      });
+      expect(single.retrieved.length).toBeLessThanOrEqual(1);
+
+      // With topK: 10 and maxCandidates: 4, the graph-only hit MUST enter the 4-candidate reranker window.
+      seenByReranker.length = 0;
+      const beforeDelete = await mem.manager.assembleForPrompt('Aurora Project', 2400, NEUTRAL, {
+        scopes: [{ scope: 'user', scopeId: 'dense-u1' }],
+        topK: 10,
+      });
+      expect(seenByReranker.some((text) => text.includes('Cobalt Vault'))).toBe(true);
+      expect(beforeDelete.contextText).toContain('Cobalt Vault');
+
+      // Soft-deleting a trace while reranking is awaiting must exclude BOTH the trace and its GraphRAG Related Context.
+      deleteDuringRerank = () => mem.manager.getStore().softDelete(graphOnly.id);
+      const assembled = await mem.manager.assembleForPrompt('Aurora Project', 2400, NEUTRAL, {
+        scopes: [{ scope: 'user', scopeId: 'dense-u1' }],
+        topK: 10,
+      });
+      expect(assembled.contextText).not.toContain('Cobalt Vault');
+    } finally {
+      await mem.close();
+    }
+  });
+
+  it('rebuilds Layer 1 entity co_occurs edges on refileScope() and invalidates them in the source scope', async () => {
+    const mem = await createAgentCognitiveMemory({
+      persona: PERSONA,
+      memory: { graphActivation: true },
+      embeddingManager: makeKeywordEmbedder(),
+    });
+    try {
+      await mem.manager.encode('Aurora Project connects to Zephyr Engine.', NEUTRAL, 'neutral', {
+        scope: 'user',
+        scopeId: 'scope-a',
+        type: 'semantic',
+      });
+      const targetInB = await mem.manager.encode('Zephyr Engine stores snapshots inside Cobalt Vault.', NEUTRAL, 'neutral', {
+        scope: 'user',
+        scopeId: 'scope-b',
+        type: 'semantic',
+      });
+
+      await mem.manager.getStore().refileScope('user', 'scope-a', 'scope-b');
+      const postMoveInA = await mem.manager.encode('Zephyr Engine monitors alerts in Seattle Office.', NEUTRAL, 'neutral', {
+        scope: 'user',
+        scopeId: 'scope-a',
+        type: 'semantic',
+      });
+
+      const resB = await mem.manager.retrieve('Aurora Project', NEUTRAL, {
+        scopes: [{ scope: 'user', scopeId: 'scope-b' }],
+        topK: 5,
+      });
+      const hitB = resB.retrieved.find((t) => t.id === targetInB.id);
+      expect(hitB).toBeDefined();
+      expect(hitB!.scoreBreakdown.graphActivationScore).toBeGreaterThan(0);
+
+      const resA = await mem.manager.retrieve('Aurora Project', NEUTRAL, {
+        scopes: [{ scope: 'user', scopeId: 'scope-a' }],
+        topK: 5,
+      });
+      const hitA = resA.retrieved.find((t) => t.id === postMoveInA.id);
+      expect(hitA).toBeDefined();
+      expect(hitA!.scoreBreakdown.graphActivationScore).toBe(0);
+    } finally {
+      await mem.close();
+    }
+  });
+
+  it('removes durable co_occurs edges on deletion and validates persisted edges after restart', async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'stacked-sqlkg-restart-'));
+    const dbPath = path.join(dir, 'brain.sqlite');
+    try {
+      const brain1 = await Brain.openSqlite(dbPath, { brainId: 'sqlkg-restart' });
+      const kg1 = new SqlKnowledgeGraph(brain1);
+      await kg1.initialize();
+      const vs1 = new InMemoryVectorStore();
+      await vs1.initialize({ id: 'sqlkg-vs1', type: 'in_memory', similarityMetric: 'cosine', defaultEmbeddingDimension: 8 });
+      const wm1 = new InMemoryWorkingMemory();
+      await wm1.initialize('sqlkg-wm1');
+      const mgr1 = new CognitiveMemoryManager();
+      await mgr1.initialize({
+        workingMemory: wm1,
+        knowledgeGraph: kg1,
+        vectorStore: vs1,
+        embeddingManager: makeKeywordEmbedder(),
+        agentId: PERSONA.id,
+        traits: {},
+        moodProvider: () => ({ ...NEUTRAL }),
+        featureDetectionStrategy: 'keyword',
+        brain: brain1,
+        enableGraphActivation: true,
+        consolidation: { enabled: false },
+      });
+
+      const bridge = await mgr1.encode('Aurora Project links directly to Zephyr Engine.', NEUTRAL, 'neutral', {
+        scope: 'user',
+        scopeId: 'sql-u1',
+        type: 'semantic',
+      });
+      const liveTarget = await mgr1.encode('Zephyr Engine archives snapshots in Cobalt Vault.', NEUTRAL, 'neutral', {
+        scope: 'user',
+        scopeId: 'sql-u1',
+        type: 'semantic',
+      });
+
+      // Soft-delete the bridge trace and verify its persisted co_occurs edge is removed.
+      await mgr1.getStore().softDelete(bridge.id);
+      const remainingAfterDelete = await kg1.getRelations('aurora-project', { direction: 'both', types: ['related_to'] });
+      expect(remainingAfterDelete.some((r) => r.label === 'co_occurs' && r.properties?.traceId === bridge.id)).toBe(false);
+
+      // Also inject a simulated orphaned durable co_occurs edge pointing to the deleted trace
+      // to verify post-restart durable source validation blocks stale edges even if cleanup was skipped.
+      await kg1.upsertRelation({
+        id: `co:user:sql-u1:${bridge.id}:aurora-project:zephyr-engine`,
+        sourceId: 'aurora-project',
+        targetId: 'zephyr-engine',
+        type: 'related_to',
+        label: 'co_occurs',
+        weight: 1,
+        bidirectional: true,
+        confidence: 1,
+        source: { type: 'conversation', timestamp: new Date().toISOString() },
+        properties: { traceId: bridge.id, scopeKey: 'user:sql-u1' },
+      });
+      await mgr1.shutdown();
+      await vs1.shutdown();
+      await brain1.close();
+
+      // Restart with a fresh manager over the same durable Brain and SqlKnowledgeGraph.
+      const brain2 = await Brain.openSqlite(dbPath, { brainId: 'sqlkg-restart' });
+      const kg2 = new SqlKnowledgeGraph(brain2);
+      await kg2.initialize();
+      const vs2 = new InMemoryVectorStore();
+      await vs2.initialize({ id: 'sqlkg-vs2', type: 'in_memory', similarityMetric: 'cosine', defaultEmbeddingDimension: 8 });
+      const wm2 = new InMemoryWorkingMemory();
+      await wm2.initialize('sqlkg-wm2');
+      const mgr2 = new CognitiveMemoryManager();
+      await mgr2.initialize({
+        workingMemory: wm2,
+        knowledgeGraph: kg2,
+        vectorStore: vs2,
+        embeddingManager: makeKeywordEmbedder(),
+        agentId: PERSONA.id,
+        traits: {},
+        moodProvider: () => ({ ...NEUTRAL }),
+        featureDetectionStrategy: 'keyword',
+        brain: brain2,
+        enableGraphActivation: true,
+        consolidation: { enabled: false },
+      });
+      try {
+        await mgr2.getStore().hydrateScope('user', 'sql-u1');
+        const res = await mgr2.retrieve('Aurora Project', NEUTRAL, {
+          scopes: [{ scope: 'user', scopeId: 'sql-u1' }],
+          topK: 5,
+        });
+        const targetHit = res.retrieved.find((t) => t.id === liveTarget.id);
+        expect(targetHit).toBeDefined();
+        expect(targetHit!.scoreBreakdown.graphActivationScore).toBe(0);
+      } finally {
+        await mgr2.shutdown();
+        await vs2.shutdown();
+        await brain2.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('bounds a hung GraphRAG llmInvoker with queryTimeoutMs and detaches the scope queue so deletion and close complete', async () => {
+    const mem = await createAgentCognitiveMemory({
+      persona: PERSONA,
+      memory: {
+        graphRag: {
+          enabled: true,
+          queryTimeoutMs: 40,
+          llmInvoker: () => new Promise<string>(() => {
+            // Deliberately never settles to verify deadline detachment.
+          }),
+        },
+        recall: { retrieval: 'hybrid', capture: 'metadata' },
+      },
+      embeddingManager: makeKeywordEmbedder(),
+    });
+    try {
+      const trace = await mem.manager.encode('Aurora Project uses Zephyr Engine.', NEUTRAL, 'neutral', {
+        scope: 'user',
+        scopeId: 'hung-u1',
+        type: 'semantic',
+      });
+
+      const res = await mem.manager.retrieve('Aurora Project', NEUTRAL, {
+        scopes: [{ scope: 'user', scopeId: 'hung-u1' }],
+        topK: 5,
+      });
+      // Dense + lexical legs still return the trace while GraphRAG degrades cleanly on timeout.
+      expect(res.retrieved.some((t) => t.id === trace.id)).toBe(true);
+      const leg = res.diagnostics.recall?.legs.find((l) => l.leg === 'graph_rag');
+      expect(leg?.ran).toBe(false);
+      expect(leg?.reason).toBe('query_error');
+
+      // Deletion and shutdown must complete promptly without hanging on the detached scope queue.
+      await mem.manager.deleteTraces([trace.id]);
+      await mem.manager.deleteScope('user', 'hung-u1');
+    } finally {
+      await mem.close();
+    }
+  });
+
+  it('retries failed entity embeddings on the next recall without double-counting document ingestion', async () => {
+    const base = makeKeywordEmbedder();
+    let remainingBatchFailures = 2;
+    const flakyEmbedder: IEmbeddingManager = {
+      ...base,
+      generateEmbeddings: async (req) => {
+        // Fail both the initial entity batch during ingest and the immediate retry inside the first turn's localSearch.
+        if (remainingBatchFailures > 0 && Array.isArray(req.texts)) {
+          remainingBatchFailures -= 1;
+          throw new Error('transient embedder error');
+        }
+        return base.generateEmbeddings(req);
+      },
+    } as IEmbeddingManager;
+
+    const mem = await createAgentCognitiveMemory({
+      persona: PERSONA,
+      memory: {
+        graphRag: { enabled: true, minRelevance: 0.1 },
+        recall: { retrieval: 'hybrid', capture: 'metadata' },
+      },
+      embeddingManager: flakyEmbedder,
+    });
+    try {
+      await mem.manager.encode('Aurora Project connects directly to Zephyr Engine.', NEUTRAL, 'neutral', {
+        scope: 'user',
+        scopeId: 'retry-u1',
+        type: 'semantic',
+      });
+      await mem.manager.encode('Zephyr Engine backs up secrets to Cobalt Vault.', NEUTRAL, 'neutral', {
+        scope: 'user',
+        scopeId: 'retry-u1',
+        type: 'semantic',
+      });
+
+      // First recall hits the transient entity embedding batch failures; GraphRAG finds 0 entity hits.
+      const first = await mem.manager.retrieve('Aurora Project', NEUTRAL, {
+        scopes: [{ scope: 'user', scopeId: 'retry-u1' }],
+        topK: 5,
+      });
+      expect(first.diagnostics.recall?.legs.find((l) => l.leg === 'graph_rag')?.candidates).toBe(0);
+
+      // Second recall (no new mutations) automatically retries pending entity embeddings and finds 1-hop Cobalt Vault.
+      const second = await mem.manager.assembleForPrompt('Aurora Project', 2400, NEUTRAL, {
+        scopes: [{ scope: 'user', scopeId: 'retry-u1' }],
+        topK: 5,
+      });
+      expect(second.capture?.legs.find((l) => l.leg === 'graph_rag')?.ran).toBe(true);
+      expect(second.contextText).toContain('Cobalt Vault');
+    } finally {
+      await mem.close();
     }
   });
 });
