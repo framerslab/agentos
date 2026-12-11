@@ -2956,7 +2956,6 @@ export class MemoryStore {
     );
     const scored = scoreAndRankTraces(activeCandidates, scoringContext).slice(0, topK);
     const partial = detectPartiallyRetrieved(activeCandidates, now, scoringContext);
-    const scoringMs = Date.now() - scoringStart;
 
     let baselineScored: ScoredMemoryTrace[] | undefined;
     let baselinePartial: PartiallyRetrievedTrace[] | undefined;
@@ -2971,6 +2970,7 @@ export class MemoryStore {
       baselineScored = scoreAndRankTraces(baselineActiveCandidates, scoringContext).slice(0, baselineTopK!);
       baselinePartial = detectPartiallyRetrieved(baselineActiveCandidates, now, scoringContext);
     }
+    const scoringMs = Date.now() - scoringStart;
 
     const runMechanisms = (
       selected: ScoredMemoryTrace[],

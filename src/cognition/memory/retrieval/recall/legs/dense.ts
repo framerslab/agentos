@@ -145,42 +145,51 @@ export async function denseLeg(
     : DEFAULT_SCORING_WEIGHTS;
   if (graph && (scored.length > 0 || (baselineTraces && baselineTraces.length > 0))) {
     const graphStartedAt = performance.now();
-    let rankedAt: number | undefined;
-    try {
-      const activationOpts = {
-        maxDepth: graphConfig?.maxDepth,
-        decayPerHop: graphConfig?.decayPerHop,
-        activationThreshold: graphConfig?.activationThreshold,
-      };
-      const widenedSeeds = scored.slice(0, 5).map((t) => t.id);
-      let widenedActivated: Array<{ memoryId: string; activation: number }> = [];
-      if (scored.length > 0) {
+    const activationOpts = {
+      maxDepth: graphConfig?.maxDepth,
+      decayPerHop: graphConfig?.decayPerHop,
+      activationThreshold: graphConfig?.activationThreshold,
+    };
+    const widenedSeeds = scored.slice(0, 5).map((t) => t.id);
+    let widenedActivated: Array<{ memoryId: string; activation: number }> | undefined;
+    if (scored.length > 0) {
+      try {
         widenedActivated = await graph.spreadingActivation(widenedSeeds, activationOpts);
         scored = applyActivatedScores(scored, widenedActivated, w);
+      } catch {
+        // Graph operations are non-critical; keep baseline activation independent when seeds differ.
       }
-      if (baselineTraces && baselineTraces.length > 0) {
-        const baselineSeeds = baselineTraces.slice(0, 5).map((t) => t.id);
-        const sameSeeds =
-          baselineSeeds.length === widenedSeeds.length &&
-          baselineSeeds.every((id, index) => id === widenedSeeds[index]);
-        const baselineActivated = sameSeeds
-          ? widenedActivated
-          : await graph.spreadingActivation(baselineSeeds, activationOpts);
-        baselineTraces = applyActivatedScores(baselineTraces, baselineActivated, w);
+    }
+    if (baselineTraces && baselineTraces.length > 0) {
+      const baselineSeeds = baselineTraces.slice(0, 5).map((t) => t.id);
+      const sameSeeds =
+        baselineSeeds.length === widenedSeeds.length &&
+        baselineSeeds.every((id, index) => id === widenedSeeds[index]);
+      if (sameSeeds && widenedActivated !== undefined) {
+        baselineTraces = applyActivatedScores(baselineTraces, widenedActivated, w);
+      } else {
+        try {
+          const baselineActivated = await graph.spreadingActivation(baselineSeeds, activationOpts);
+          baselineTraces = applyActivatedScores(baselineTraces, baselineActivated, w);
+        } catch {
+          // Graph operations are non-critical.
+        }
       }
-      rankedAt = performance.now();
-      // Co-activation for Hebbian learning: after the ranking, outside the leg's time.
-      // When widening for reranking (`deferSideEffects`), defer until the pipeline chooses the final topK.
-      if (!internal?.deferSideEffects && scored.length > 0) {
+    }
+    const rankedAt = performance.now();
+    // Co-activation for Hebbian learning: after the ranking, outside the leg's time.
+    // When widening for reranking (`deferSideEffects`), defer until the pipeline chooses the final topK.
+    if (!internal?.deferSideEffects && scored.length > 0) {
+      try {
         await graph.recordCoActivation(
           scored.slice(0, 5).map((t) => t.id),
           graphConfig?.hebbianLearningRate ?? 0.1,
         );
+      } catch {
+        // Graph operations are non-critical.
       }
-    } catch {
-      // Graph operations are non-critical.
     }
-    ms += (rankedAt ?? performance.now()) - graphStartedAt;
+    ms += rankedAt - graphStartedAt;
   }
 
   const completeSideEffects = internal?.deferSideEffects

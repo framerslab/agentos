@@ -282,16 +282,18 @@ function legEntry(leg: { leg: MemoryRecallCapture['legs'][number]['leg']; ran: b
  * turn's own text and reordered by the blend of the score each holds and its rerank score
  * (`0.7 × score + 0.3 × rerank score`); the candidates the reranker was not sent keep their order after them. When
  * `maxCandidates` exceeds `topK`, `'dense'` widens retrieval (when the reranker can run, up to
- * `min(maxCandidates, topK × overFetch)`) and `'hybrid'` draws up to `maxCandidates` candidates from its ordinary
- * `topK × overFetch` fused pool before slicing to `topK`, falling back bit for bit to the ordinary top `topK` hits
- * when the rerank does not answer. Under `'dense'` the score is the trace's retrieval score, which the blend replaces.
- * Under `'hybrid'` it is the fused score over the best fused score of the rerank window's recalled candidates, at most
- * 1 (a supplied candidate's score, on the caller's scale, is never read as the best), so both terms run from 0 to 1 as
- * under `'dense'`; the fused scores and each trace's retrieval score stay, a memory question's reserved candidate
- * promoted into the final `topK` is not repeated (and carries no `reserve` flag), and any remaining reserved candidate
- * follows the cut (carrying its `rerankScore` when it fell inside the scored window, or none when it sat past it). A
- * rerank that does not answer leaves the order as it was. The reranker is built by
- * {@link RecallPipeline.configureRerank}, never by a run.
+ * `min(maxCandidates, topK × overFetch)`) and `'hybrid'` keeps per-source fetch limits at `topK × overFetch` while
+ * drawing up to `maxCandidates` candidates from the existing deduplicated pool (which can hold candidates across
+ * multiple legs) before slicing to `topK`, falling back bit for bit to the ordinary top `topK` hits when the rerank
+ * does not answer. Under `'dense'` the score is the trace's retrieval score, which the blend replaces. Under `'hybrid'`
+ * it is the fused score over the best positive recalled fused score in the rerank window, at most 1 (supplied scores,
+ * on the caller's scale, do not set the denominator when the window holds a positive recalled score; when only
+ * supplied entries have positive scores, the highest positive score in the window sets it, and if none is positive
+ * every entry gets 0), so both terms run from 0 to 1 as under `'dense'`; the fused scores and each trace's retrieval
+ * score stay, a memory question's reserved candidate promoted into the final `topK` is not repeated (and carries no
+ * `reserve` flag), and any remaining reserved candidate follows the cut (carrying its `rerankScore` when it fell
+ * inside the scored window, or none when it sat past it). A rerank that does not answer leaves the order as it was.
+ * The reranker is built by {@link RecallPipeline.configureRerank}, never by a run.
  */
 export class RecallPipeline {
   /** The in-process exact-words index of a store with no Brain, and the store it follows. */
@@ -575,7 +577,7 @@ export class RecallPipeline {
     const finalPartial = !rerankApplied && dense.baseline ? dense.baseline.partial : dense.partial;
 
     return {
-      scored: finalScored,
+      scored: finalScored.filter((trace) => isLive(store, trace.id)),
       denseOrder,
       partial: finalPartial,
       storeTimings: dense.storeTimings,
