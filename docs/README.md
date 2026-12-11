@@ -56,6 +56,7 @@
 - [**A Character That Remembers Each User: Which Call to Use**](./SOUL_ENTRY_POINTS.md): what `souledAgent()`, `gmi({ soul })` and `agent({ soul })` each store about a user, where and for how long, and which call exports, corrects and deletes it
 - [**Cognitive Memory**](./memory/COGNITIVE_MEMORY.md) — Personality-modulated memory with Ebbinghaus decay, Baddeley's working memory, spreading activation, HEXACO-driven encoding, and the consolidation loop
 - [**Stacked GraphRAG & Entity-Graph Activation**](./memory/STACKED_GRAPHRAG.md) — Layer 1 scoped entity-graph spreading activation + Layer 2 per-scope `GraphRAGEngine` community retrieval stacked over dense and hybrid recall
+- [**RelationshipEngine (Per-User State)**](./memory/RELATIONSHIP_ENGINE.md) — Opt-in per-user and peer-agent trust, respect, affection, tension, milestones, and boundaries with HEXACO sensitivity, Brain v4 SQL persistence, GDPR erasure, and closed-loop mood/memory/drift/avatar wiring
 - [**RAG Memory Configuration**](./memory/RAG_MEMORY_CONFIGURATION.md) — Vector storage and retrieval setup
 - [**SQL Storage Quickstart**](./getting-started/SQL_STORAGE_QUICKSTART.md) — Database integration guide
 - [**Client-Side Storage**](./memory/CLIENT_SIDE_STORAGE.md) — Browser-based persistence

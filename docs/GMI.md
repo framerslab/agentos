@@ -742,6 +742,8 @@ The classes in [`src/agents/agency/`](https://github.com/framerslab/agentos/tree
 
 ## Relationship State (Opt-In)
 
+> Full architecture, preset defaults, concurrency/lineage invariants, and privacy reference: [RelationshipEngine](./memory/RELATIONSHIP_ENGINE.md).
+
 `relationship` on `agent()`, `gmi()`, and `souledAgent()` enables a per-user and peer-agent [`RelationshipEngine`](https://github.com/framerslab/agentos/blob/master/src/cognition/relationship/RelationshipEngine.ts). When omitted or `false`, nothing is constructed and turn behavior is unchanged.
 
 ```typescript
