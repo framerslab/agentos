@@ -1442,4 +1442,125 @@ describe('Stacked GraphRAG + Layer 1 Entity Graph Activation', () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('re-detects communities after restart when shutdown interrupts a pending community rebuild', async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'graphrag-interrupted-detect-'));
+    const dbPath = path.join(dir, 'brain.sqlite');
+    const engineConfig = {
+      engineId: 'interrupted-detect-test',
+      tablePrefix: 'interrupted_gr_',
+      embeddingDimension: 8,
+      generateEntityEmbeddings: true,
+    };
+    try {
+      const brain1 = await Brain.openSqlite(dbPath, { brainId: 'graphrag-interrupted-detect' });
+      const vs1 = new InMemoryVectorStore();
+      await vs1.initialize({
+        id: 'interrupted-detect-vs1',
+        type: 'in_memory',
+        similarityMetric: 'cosine',
+        defaultEmbeddingDimension: 8,
+      });
+      const llmProvider = {
+        generateText: async (prompt: string) => {
+          if (prompt.startsWith('Extract all entities') && prompt.includes('First topology document')) {
+            return JSON.stringify({
+              entities: [
+                { name: 'Aurora Project', type: 'concept', description: 'Snapshot service' },
+                { name: 'Cobalt Vault', type: 'concept', description: 'Snapshot storage' },
+              ],
+              relationships: [
+                { source: 'Aurora Project', target: 'Cobalt Vault', type: 'uses', description: 'stores snapshots' },
+              ],
+            });
+          }
+          if (prompt.startsWith('Extract all entities') && prompt.includes('Second topology document')) {
+            return JSON.stringify({
+              entities: [
+                { name: 'Zephyr Relay', type: 'concept', description: 'Message relay' },
+                { name: 'Vulcan Engine', type: 'concept', description: 'Job runner' },
+              ],
+              relationships: [
+                { source: 'Zephyr Relay', target: 'Vulcan Engine', type: 'uses', description: 'dispatches jobs' },
+              ],
+            });
+          }
+          return 'Community summary.';
+        },
+      };
+      const base = makeKeywordEmbedder();
+      let abortOnText: string | null = null;
+      let activeAbortController: AbortController | null = null;
+      const abortingEmbedder: IEmbeddingManager = {
+        ...base,
+        generateEmbeddings: async (req) => {
+          const texts = Array.isArray(req.texts) ? req.texts : [req.texts];
+          const needle = abortOnText;
+          if (needle && texts.some((t) => t.includes(needle))) {
+            activeAbortController?.abort();
+          }
+          return base.generateEmbeddings(req);
+        },
+      } as IEmbeddingManager;
+      const engine1 = new GraphRAGEngine({
+        vectorStore: vs1,
+        embeddingManager: abortingEmbedder,
+        llmProvider,
+        persistenceAdapter: brain1,
+      });
+      await engine1.initialize(engineConfig);
+
+      // Completed first ingest: communities exist and are persisted.
+      await engine1.ingestDocuments([{ id: 'doc-1', content: 'First topology document.' }]);
+      expect((await engine1.getCommunities()).length).toBeGreaterThan(0);
+
+      // Second ingest commits new topology, then aborts before community detection runs.
+      const controller = new AbortController();
+      activeAbortController = controller;
+      abortOnText = 'Zephyr Relay';
+      await engine1.ingestDocuments(
+        [{ id: 'doc-2', content: 'Second topology document.' }],
+        { signal: controller.signal },
+      );
+      abortOnText = null;
+
+      // Start the pending rebuild and shut down while it waits on its first await.
+      const pendingRead = engine1.getCommunities().catch(() => []);
+      await engine1.shutdown();
+      await pendingRead;
+      await vs1.shutdown();
+      await brain1.close();
+
+      // Restart from the same SQLite state: the unfinished rebuild must run again.
+      const brain2 = await Brain.openSqlite(dbPath, { brainId: 'graphrag-interrupted-detect' });
+      const engine2 = new GraphRAGEngine({ persistenceAdapter: brain2 });
+      let restoredCommunityIds: string[] = [];
+      try {
+        await engine2.initialize(engineConfig);
+        const zephyr = (await engine2.getEntities()).find((e) => e.name === 'Zephyr Relay');
+        expect(zephyr).toBeDefined();
+        const restored = await engine2.getCommunities();
+        expect(restored.length).toBeGreaterThan(0);
+        expect(restored.some((c) => c.entityIds.includes(zephyr!.id))).toBe(true);
+        restoredCommunityIds = restored.map((c) => c.id).sort();
+      } finally {
+        await engine2.shutdown();
+        await brain2.close();
+      }
+
+      // A completed snapshot keeps its communities on the next restart without re-detection.
+      const brain3 = await Brain.openSqlite(dbPath, { brainId: 'graphrag-interrupted-detect' });
+      const engine3 = new GraphRAGEngine({ persistenceAdapter: brain3 });
+      try {
+        await engine3.initialize(engineConfig);
+        const reloaded = await engine3.getCommunities();
+        expect(reloaded.map((c) => c.id).sort()).toEqual(restoredCommunityIds);
+      } finally {
+        await engine3.shutdown();
+        await brain3.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

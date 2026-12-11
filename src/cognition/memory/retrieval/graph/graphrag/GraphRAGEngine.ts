@@ -831,6 +831,12 @@ export class GraphRAGEngine implements IGraphRAGEngine {
     if (this.persistenceAdapter) {
       await this.createPersistenceSchema();
       loadedEntitiesWithEmbedding = await this.loadFromPersistence();
+      // A saved graph with no communities was persisted before detection finished
+      // (persistAll skips community rows while a rebuild is pending): re-detect on demand.
+      // Completed snapshots keep their communities without re-running detection.
+      if (this.graph.order >= 2 && this.communities.size === 0) {
+        this.communitiesDirty = true;
+      }
       if (!this.warnedAboutPrefix && (this.tablePrefix === 'graphrag_' || this.tablePrefix === '')) {
         contentSafeConsole.warn('GraphRAGEngine uses a generic table prefix. Set tablePrefix to separate its tables.');
         this.warnedAboutPrefix = true;
@@ -1712,25 +1718,56 @@ ${content.slice(0, 8000)}`;
     return run;
   }
 
-  private async runDetectCommunities(): Promise<number> {
-    const snapshotTopologyVersion = this.topologyVersion;
-    this.communities.clear();
-    this.entityToCommunities.clear();
+  /**
+   * True when a rebuild started at `snapshotTopologyVersion` must not install its result:
+   * the engine is shutting down or clearing, or the graph topology changed underneath it.
+   */
+  private isDetectionInterrupted(snapshotTopologyVersion: number): boolean {
+    return (
+      this.disposed ||
+      this.clearing ||
+      this.shutdownController.signal.aborted ||
+      this.topologyVersion !== snapshotTopologyVersion
+    );
+  }
+
+  /**
+   * Atomically replaces the community set with a completed rebuild and resets the
+   * per-community summary, vector, and revision bookkeeping to match it.
+   */
+  private installCommunities(next: Map<string, GraphCommunity>): void {
+    this.communities = next;
+    this.rebuildEntityCommunityIndex();
     this.communitiesNeedingSummary.clear();
     this.communitiesNeedingVector.clear();
     this.communityRevisions.clear();
     this.communityVectorResetNeeded = true;
-    if (this.graph.order < 2) {
-      if (this.topologyVersion === snapshotTopologyVersion) {
-        this.communitiesDirty = false;
+    if (this.llmProvider) {
+      for (const communityId of next.keys()) {
+        this.communitiesNeedingSummary.add(communityId);
       }
-      this.markPersistenceDirty();
+    }
+    this.communitiesDirty = false;
+    this.markPersistenceDirty();
+  }
+
+  /**
+   * Rebuilds communities into local maps and swaps them in only after the last await.
+   * An interrupted rebuild leaves the prior communities in place and `communitiesDirty`
+   * set, so the next read or ingest re-runs detection.
+   */
+  private async runDetectCommunities(): Promise<number> {
+    if (this.graph.order < 2) {
+      this.installCommunities(new Map());
       return 0;
     }
 
     // Run community detection matched to the graph backend in use
     const louvainFn = await resolveLouvain(this.graph);
-    if (this.disposed || this.clearing) return 0;
+    // Everything from here to the hierarchy await runs synchronously on the current graph.
+    const snapshotTopologyVersion = this.topologyVersion;
+    if (this.isDetectionInterrupted(snapshotTopologyVersion)) return this.communities.size;
+    const next = new Map<string, GraphCommunity>();
     const communityAssignments = louvainFn(this.graph, {
       resolution: this.config.communityResolution ?? 1.0,
       getEdgeWeight: 'weight',
@@ -1810,32 +1847,23 @@ ${content.slice(0, 8000)}`;
         createdAt: now,
       };
 
-      this.communities.set(community.id, community);
+      next.set(community.id, community);
     }
 
     // Build hierarchy: create higher-level communities by merging small ones
-    await this.buildCommunityHierarchy();
-    if (this.disposed || this.clearing) return 0;
-    this.rebuildEntityCommunityIndex();
-    if (this.llmProvider) {
-      for (const communityId of this.communities.keys()) {
-        this.communitiesNeedingSummary.add(communityId);
-      }
-    }
-    if (this.topologyVersion === snapshotTopologyVersion) {
-      this.communitiesDirty = false;
-    }
-    this.markPersistenceDirty();
+    await this.buildCommunityHierarchy(next);
+    if (this.isDetectionInterrupted(snapshotTopologyVersion)) return this.communities.size;
+    this.installCommunities(next);
 
-    return this.communities.size;
+    return next.size;
   }
 
-  private async buildCommunityHierarchy(): Promise<void> {
+  private async buildCommunityHierarchy(communities: Map<string, GraphCommunity>): Promise<void> {
     const maxLevels = this.config.maxCommunityLevels ?? 3;
     const now = new Date().toISOString();
 
     for (let level = 1; level < maxLevels; level++) {
-      const prevLevelCommunities = Array.from(this.communities.values())
+      const prevLevelCommunities = Array.from(communities.values())
         .filter(c => c.level === level - 1);
 
       if (prevLevelCommunities.length <= 1) break;
@@ -1909,7 +1937,7 @@ ${content.slice(0, 8000)}`;
         let totalImportance = 0;
 
         for (const childId of childCommIds) {
-          const child = this.communities.get(childId);
+          const child = communities.get(childId);
           if (child) {
             allEntityIds.push(...child.entityIds);
             allRelIds.push(...child.relationshipIds);
@@ -1919,7 +1947,7 @@ ${content.slice(0, 8000)}`;
         }
 
         const parentTitle = childCommIds
-          .map(id => this.communities.get(id)?.title ?? '')
+          .map(id => communities.get(id)?.title ?? '')
           .filter(Boolean)
           .slice(0, 3)
           .join(' + ');
@@ -1938,7 +1966,7 @@ ${content.slice(0, 8000)}`;
           createdAt: now,
         };
 
-        this.communities.set(parent.id, parent);
+        communities.set(parent.id, parent);
       }
     }
   }
@@ -3137,8 +3165,11 @@ Provide a comprehensive answer based on the information above.`,
       );
     }
 
-    // Persist communities (see entity comment above).
-    for (const community of this.communities.values()) {
+    // Persist communities (see entity comment above). While a rebuild is pending the
+    // in-memory set no longer matches the graph, so no community rows are written and
+    // the next initialize() re-detects communities from the restored graph.
+    const communitiesToPersist = this.communitiesDirty ? [] : Array.from(this.communities.values());
+    for (const community of communitiesToPersist) {
       await this.persistenceAdapter.run(
         `INSERT INTO ${this.tablePrefix}communities
          (id, level, parent_community_id, child_community_ids_json, entity_ids_json, relationship_ids_json, summary, findings_json, importance, title, created_at)
