@@ -3,7 +3,7 @@
  * (`graphRag` per-scope GraphRAGEngine) stacked cleanly inside CognitiveMemoryManager
  * and `createAgentCognitiveMemory`, with zero external `graphology` dependency required.
  */
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -805,6 +805,1075 @@ describe('Stacked GraphRAG + Layer 1 Entity Graph Activation', () => {
       } finally {
         await mgr2.shutdown();
         await vs2.shutdown();
+        await brain2.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('detects 80+ communities and builds hierarchy over 2,000+ relationships in linear time', async () => {
+    const engine = new GraphRAGEngine();
+    await engine.initialize({
+      engineId: 'scale-community-test',
+      generateEntityEmbeddings: false,
+      minCommunitySize: 2,
+      maxCommunityLevels: 3,
+      communityResolution: 1.0,
+    });
+    try {
+      const letters = 'abcdefghijklmnopqrstuvwxyz';
+      const numCliques = 90;
+      const cliqueSize = 8;
+      const memberName = (cliqueIdx: number, memberIdx: number): string => {
+        const c1 = letters[Math.floor(cliqueIdx / 26)];
+        const c2 = letters[cliqueIdx % 26];
+        const m = letters[memberIdx];
+        return `Node${c1}${c2}${m}`;
+      };
+
+      const docs: Array<{ id: string; content: string }> = [];
+      // 90 tight 8-node cliques (weight 5 on each of 28 internal pairs => 2,520 internal edges).
+      for (let c = 0; c < numCliques; c++) {
+        const members = Array.from({ length: cliqueSize }, (_, m) => memberName(c, m));
+        const sentence = `${members.join(', ')} collaborate closely.`;
+        docs.push({
+          id: `clique-${c}`,
+          content: Array.from({ length: 5 }, () => sentence).join(' '),
+        });
+      }
+      // 45 weak cross-clique bridges linking clique 2k <-> clique 2k+1 (weight 1 => 2,565 total edges).
+      for (let k = 0; k < numCliques / 2; k++) {
+        docs.push({
+          id: `bridge-${k}`,
+          content: `${memberName(2 * k, 0)} bridges with ${memberName(2 * k + 1, 0)}.`,
+        });
+      }
+
+      const result = await engine.ingestDocuments(docs);
+
+      const stats = await engine.getStats();
+      expect(stats.totalEntities).toBe(numCliques * cliqueSize);
+      expect(stats.totalRelationships).toBeGreaterThanOrEqual(2000);
+
+      const level0 = await engine.getCommunities(0);
+      const level1 = await engine.getCommunities(1);
+      expect(level0.length).toBeGreaterThanOrEqual(80);
+      expect(level1.length).toBeGreaterThanOrEqual(40);
+      expect(result.communitiesDetected).toBe(stats.totalCommunities);
+
+      // Verify parent/child hierarchy links and entity coverage are consistent.
+      const level0ById = new Map(level0.map((c) => [c.id, c]));
+      for (const parent of level1) {
+        expect(parent.childCommunityIds.length).toBeGreaterThanOrEqual(2);
+        for (const childId of parent.childCommunityIds) {
+          const child = level0ById.get(childId);
+          expect(child).toBeDefined();
+          expect(child!.parentCommunityId).toBe(parent.id);
+        }
+      }
+
+      // Verify an isolated community detection + hierarchy rebuild over all 90+ communities
+      // and 2,566 relationships avoids quadratic Array.prototype.includes() scans
+      // (deterministic work-count check independent of CI worker scheduling).
+      const includesSpy = vi.spyOn(Array.prototype, 'includes');
+      let rebuildIncludesCalls = 0;
+      let rebuildResult!: Awaited<ReturnType<typeof engine.ingestDocuments>>;
+      try {
+        rebuildResult = await engine.ingestDocuments([
+          { id: 'bridge-extra', content: `${memberName(0, 1)} bridges with ${memberName(1, 1)}.` },
+        ]);
+        rebuildIncludesCalls = includesSpy.mock.calls.length;
+      } finally {
+        includesSpy.mockRestore();
+      }
+      expect(rebuildResult.communitiesDetected).toBeGreaterThanOrEqual(120);
+      expect(rebuildIncludesCalls).toBeLessThan(100);
+    } finally {
+      await engine.shutdown();
+    }
+  });
+
+  it('skips redundant entity embeddings and community rebuilds when entity text and topology are unchanged, and re-embeds on description changes', async () => {
+    const base = makeKeywordEmbedder();
+    const entityBatchCalls: string[][] = [];
+    const countingEmbedder: IEmbeddingManager = {
+      ...base,
+      generateEmbeddings: async (req) => {
+        if (Array.isArray(req.texts)) {
+          entityBatchCalls.push([...req.texts]);
+        }
+        return base.generateEmbeddings(req);
+      },
+    } as IEmbeddingManager;
+
+    const vectorStore = new InMemoryVectorStore();
+    await vectorStore.initialize({
+      id: 'embed-cache-test',
+      type: 'in_memory',
+      similarityMetric: 'cosine',
+      defaultEmbeddingDimension: 8,
+    });
+    const engine = new GraphRAGEngine({
+      vectorStore,
+      embeddingManager: countingEmbedder,
+    });
+    try {
+      await engine.initialize({
+        engineId: 'embed-cache-test',
+        embeddingDimension: 8,
+        generateEntityEmbeddings: true,
+        minCommunitySize: 2,
+      });
+
+      // Turn 1: initial mention embeds Aurora Project and Zephyr Engine.
+      await engine.ingestDocuments([
+        { id: 'turn-1', content: 'Aurora Project connects to Zephyr Engine.' },
+      ]);
+      expect(entityBatchCalls).toHaveLength(1);
+      expect(entityBatchCalls[0].length).toBe(2);
+
+      // Turn 2: new document ID mentioning the exact same unchanged descriptions -> ZERO embedding calls.
+      await engine.ingestDocuments([
+        { id: 'turn-2', content: 'Aurora Project connects to Zephyr Engine.' },
+      ]);
+      expect(entityBatchCalls).toHaveLength(1);
+
+      // Turn 3: description of Aurora Project changes + Cobalt Vault is introduced -> re-embeds Aurora Project and Cobalt Vault, not Zephyr Engine.
+      await engine.ingestDocuments([
+        { id: 'turn-3', content: 'Aurora Project deploys to Cobalt Vault.' },
+      ]);
+      expect(entityBatchCalls).toHaveLength(2);
+      const turn3Texts = entityBatchCalls[1];
+      expect(turn3Texts.some((t) => t.startsWith('Aurora Project:'))).toBe(true);
+      expect(turn3Texts.some((t) => t.startsWith('Cobalt Vault:'))).toBe(true);
+      expect(turn3Texts.some((t) => t.startsWith('Zephyr Engine:'))).toBe(false);
+
+      // Updated Aurora Project vector remains searchable via localSearch (entityVersion in sync).
+      const searchAfterUpdate = await engine.localSearch('Cobalt Vault', { minRelevance: 0.1, topK: 5 });
+      expect(searchAfterUpdate.entities.some((e) => e.name === 'Aurora Project')).toBe(true);
+      expect(searchAfterUpdate.entities.some((e) => e.name === 'Cobalt Vault')).toBe(true);
+
+      // Turns 4-6: fill Aurora Project up to its 5-description aggregate cap (no new nodes or edges).
+      await engine.ingestDocuments([{ id: 'turn-4', content: 'Aurora Project handles analytics.' }]);
+      await engine.ingestDocuments([{ id: 'turn-5', content: 'Aurora Project tracks telemetry.' }]);
+      await engine.ingestDocuments([{ id: 'turn-6', content: 'Aurora Project audits logs.' }]);
+      const callsAfterCap = entityBatchCalls.length;
+      const communityIdsBeforeTurn7 = (await engine.getCommunities()).map((c) => c.id);
+      expect(communityIdsBeforeTurn7.length).toBeGreaterThanOrEqual(1);
+
+      // Turn 7: 6th distinct sentence leaves aggregated description and graph topology unchanged ->
+      // ZERO embedding calls AND communitiesDirty skips community rebuild (same community IDs preserved).
+      await engine.ingestDocuments([{ id: 'turn-7', content: 'Aurora Project reviews metrics.' }]);
+      expect(entityBatchCalls.length).toBe(callsAfterCap);
+      const communityIdsAfterTurn7 = (await engine.getCommunities()).map((c) => c.id);
+      expect(communityIdsAfterTurn7).toEqual(communityIdsBeforeTurn7);
+    } finally {
+      await engine.shutdown();
+      await vectorStore.shutdown();
+    }
+  });
+
+  it('halts in-flight embedding batches cleanly on GraphRAGEngine.shutdown() and timed-out ScopedGraphRagManager flushes with zero not-initialized errors', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const letters = 'abcdefghijklmnopqrstuvwxyz';
+    const makeEntityDoc = (prefix: string, count: number): string => {
+      const names = Array.from({ length: count }, (_, i) =>
+        `${prefix}${letters[Math.floor(i / 26)]}${letters[i % 26]}`,
+      );
+      return `${names.join(', ')} collaborate.`;
+    };
+
+    try {
+      // Part 1: Direct GraphRAGEngine.shutdown() mid-multi-batch embedding.
+      const base = makeKeywordEmbedder();
+      let directBatchCalls = 0;
+      let directEmbedderDown = false;
+      let resolveDirectStarted!: () => void;
+      const directStarted = new Promise<void>((r) => { resolveDirectStarted = r; });
+      let releaseDirectBatch1!: () => void;
+      const directBatch1Gate = new Promise<void>((r) => { releaseDirectBatch1 = r; });
+
+      const directEmbedder: IEmbeddingManager = {
+        ...base,
+        generateEmbeddings: async (req) => {
+          if (Array.isArray(req.texts)) {
+            directBatchCalls += 1;
+          }
+          if (directEmbedderDown) {
+            throw new Error('EmbeddingManager is not initialized.');
+          }
+          if (Array.isArray(req.texts) && directBatchCalls === 1) {
+            resolveDirectStarted();
+            await directBatch1Gate;
+          }
+          return base.generateEmbeddings(req);
+        },
+      } as IEmbeddingManager;
+
+      const vectorStore = new InMemoryVectorStore();
+      await vectorStore.initialize({
+        id: 'abort-direct-test',
+        type: 'in_memory',
+        similarityMetric: 'cosine',
+        defaultEmbeddingDimension: 8,
+      });
+      const engine = new GraphRAGEngine({ vectorStore, embeddingManager: directEmbedder });
+      await engine.initialize({
+        engineId: 'abort-direct-test',
+        embeddingDimension: 8,
+        generateEntityEmbeddings: true,
+      });
+
+      // 3 docs x 35 entities = 105 entities (> 3 batches of 32).
+      const ingestPromise = engine.ingestDocuments([
+        { id: 'd1', content: makeEntityDoc('Directa', 35) },
+        { id: 'd2', content: makeEntityDoc('Directb', 35) },
+        { id: 'd3', content: makeEntityDoc('Directc', 35) },
+      ]);
+      await directStarted;
+      await engine.shutdown();
+      await vectorStore.shutdown();
+      directEmbedderDown = true;
+      releaseDirectBatch1();
+      await ingestPromise;
+      expect(directBatchCalls).toBe(1);
+
+      // Part 2: ScopedGraphRagManager timeout detach mid-multi-batch embedding + mem.close().
+      let scopedBatchCalls = 0;
+      let blockNextScopedBatch = false;
+      let scopedEmbedderDown = false;
+      let resolveScopedStarted!: () => void;
+      const scopedStarted = new Promise<void>((r) => { resolveScopedStarted = r; });
+      let releaseScopedBatch1!: () => void;
+      const scopedBatch1Gate = new Promise<void>((r) => { releaseScopedBatch1 = r; });
+
+      const scopedEmbedder: IEmbeddingManager = {
+        ...base,
+        generateEmbeddings: async (req) => {
+          if (Array.isArray(req.texts) && blockNextScopedBatch) {
+            scopedBatchCalls += 1;
+          }
+          if (scopedEmbedderDown) {
+            throw new Error('EmbeddingManager is not initialized.');
+          }
+          if (Array.isArray(req.texts) && blockNextScopedBatch && scopedBatchCalls === 1) {
+            resolveScopedStarted();
+            await scopedBatch1Gate;
+          }
+          return base.generateEmbeddings(req);
+        },
+        shutdown: async () => {
+          scopedEmbedderDown = true;
+        },
+      } as IEmbeddingManager;
+
+      const mem = await createAgentCognitiveMemory({
+        persona: PERSONA,
+        memory: {
+          graphRag: { enabled: true, queryTimeoutMs: 200 },
+          recall: { retrieval: 'hybrid', capture: 'metadata' },
+        },
+        embeddingManager: scopedEmbedder,
+      });
+      try {
+        // Warm up the scope engine so initialization completes before the timed-out batch starts.
+        await mem.manager.encode('Warmup Anchor links to Warmup Target.', NEUTRAL, 'neutral', {
+          scope: 'user',
+          scopeId: 'abort-scope-u1',
+          type: 'semantic',
+        });
+        await mem.manager.retrieve('Warmup Anchor', NEUTRAL, {
+          scopes: [{ scope: 'user', scopeId: 'abort-scope-u1' }],
+          topK: 2,
+        });
+
+        blockNextScopedBatch = true;
+        await mem.manager.encode(makeEntityDoc('Scopeda', 35), NEUTRAL, 'neutral', {
+          scope: 'user',
+          scopeId: 'abort-scope-u1',
+          type: 'semantic',
+        });
+        await mem.manager.encode(makeEntityDoc('Scopedb', 35), NEUTRAL, 'neutral', {
+          scope: 'user',
+          scopeId: 'abort-scope-u1',
+          type: 'semantic',
+        });
+        await mem.manager.encode(makeEntityDoc('Scopedc', 35), NEUTRAL, 'neutral', {
+          scope: 'user',
+          scopeId: 'abort-scope-u1',
+          type: 'semantic',
+        });
+
+        const retrievePromise = mem.manager.retrieve('Scopeda', NEUTRAL, {
+          scopes: [{ scope: 'user', scopeId: 'abort-scope-u1' }],
+          topK: 5,
+        });
+        await scopedStarted;
+        expect(scopedBatchCalls).toBe(1);
+        const res = await retrievePromise;
+        const leg = res.diagnostics.recall?.legs.find((l) => l.leg === 'graph_rag');
+        expect(leg?.ran).toBe(false);
+        expect(leg?.reason).toBe('query_error');
+      } finally {
+        await mem.close();
+        scopedEmbedderDown = true;
+        releaseScopedBatch1();
+      }
+
+      // Let detached microtasks/timers settle and verify zero subsequent batches or not-initialized errors.
+      await new Promise((r) => setTimeout(r, 40));
+      expect(scopedBatchCalls).toBe(1);
+
+      const allLogged = [
+        ...warnSpy.mock.calls.flatMap((args) => args.map(String)),
+        ...errorSpy.mock.calls.flatMap((args) => args.map(String)),
+      ];
+      expect(allLogged.filter((msg) => /not initialized|SYS_NOT_INITIALIZED/i.test(msg))).toEqual([]);
+    } finally {
+      warnSpy.mockRestore();
+      errorSpy.mockRestore();
+    }
+  });
+
+  it('reconciles durable Brain scopes incrementally without reloading unchanged traces via loadTracesForRecall', async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'stacked-graphrag-delta-'));
+    const dbPath = path.join(dir, 'brain.sqlite');
+    try {
+      const brain = await Brain.openSqlite(dbPath, { brainId: 'graphrag-delta' });
+      const mem = await createAgentCognitiveMemory({
+        persona: PERSONA,
+        brain,
+        memory: {
+          graphRag: { enabled: true, minRelevance: 0.1 },
+          recall: { retrieval: 'hybrid', capture: 'metadata' },
+        },
+        embeddingManager: makeKeywordEmbedder(),
+      });
+      try {
+        for (let i = 0; i < 12; i++) {
+          await mem.manager.encode(
+            `Seattle Office note ${i} about Aurora Project.`,
+            NEUTRAL,
+            'neutral',
+            { scope: 'user', scopeId: 'delta-u1', type: 'semantic' },
+          );
+        }
+
+        const graphRag = mem.manager.getGraphRag()!;
+        const store = mem.manager.getStore();
+        // Initial query indexes all 12 traces.
+        const first = await graphRag.query(store, {
+          query: 'Aurora Project',
+          scopes: [{ scope: 'user', scopeId: 'delta-u1' }],
+          limit: 2,
+          now: Date.now(),
+        });
+        expect(first.ran).toBe(true);
+
+        const loadSpy = vi.spyOn(store, 'loadTracesForRecall');
+
+        // Encode 1 new trace; durable reconciliation should load ONLY the 1 delta ID (never all 13).
+        // Querying orthogonal keyword 'Python' yields 0 localSearch hits so loadSpy reflects syncScope alone.
+        const added = await mem.manager.encode(
+          'Portland Office tracks Vulcan Release.',
+          NEUTRAL,
+          'neutral',
+          { scope: 'user', scopeId: 'delta-u1', type: 'semantic' },
+        );
+        const second = await graphRag.query(store, {
+          query: 'Python',
+          scopes: [{ scope: 'user', scopeId: 'delta-u1' }],
+          limit: 2,
+          now: Date.now(),
+        });
+        expect(second.ran).toBe(true);
+        expect(loadSpy.mock.calls).toEqual([[[added.id]]]);
+
+        // Unchanged read-only query with no matching entities makes ZERO loadTracesForRecall calls.
+        loadSpy.mockClear();
+        const third = await graphRag.query(store, {
+          query: 'Python',
+          scopes: [{ scope: 'user', scopeId: 'delta-u1' }],
+          limit: 2,
+          now: Date.now(),
+        });
+        expect(third.ran).toBe(true);
+        expect(loadSpy).not.toHaveBeenCalled();
+
+        // Confirm the delta-synced trace is searchable via GraphRAG.
+        const fourth = await graphRag.query(store, {
+          query: 'Vulcan Release',
+          scopes: [{ scope: 'user', scopeId: 'delta-u1' }],
+          limit: 2,
+          now: Date.now(),
+        });
+        expect(fourth.ran).toBe(true);
+        expect(fourth.traces.some((t) => t.id === added.id)).toBe(true);
+        loadSpy.mockRestore();
+      } finally {
+        await mem.close();
+        await brain.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('invalidates and regenerates community summaries when a description-only document is removed without changing graph topology', async () => {
+    const vectorStore = new InMemoryVectorStore();
+    await vectorStore.initialize({
+      id: 'summary-invalidation-test',
+      type: 'in_memory',
+      similarityMetric: 'cosine',
+      defaultEmbeddingDimension: 8,
+    });
+    const llmProvider = {
+      generateText: async (prompt: string) => {
+        if (prompt.startsWith('Extract all entities')) {
+          if (prompt.includes('SECRET4471')) {
+            return JSON.stringify({
+              entities: [{ name: 'Aurora Project', type: 'concept', description: 'Holds SECRET4471 key' }],
+              relationships: [],
+            });
+          }
+          return JSON.stringify({
+            entities: [
+              { name: 'Aurora Project', type: 'concept', description: 'Public indexing service' },
+              { name: 'Zephyr Engine', type: 'concept', description: 'Batch worker runtime' },
+            ],
+            relationships: [
+              { source: 'Aurora Project', target: 'Zephyr Engine', type: 'uses', description: 'Uses batch worker' },
+            ],
+          });
+        }
+        // Summary prompt echoes the entity descriptions supplied in the prompt.
+        const entitiesSection = prompt.split('Entities:')[1]?.split('Relationships:')[0] ?? '';
+        return `Summary: ${entitiesSection.replace(/\s+/g, ' ').trim()}`;
+      },
+    };
+    const engine = new GraphRAGEngine({
+      vectorStore,
+      embeddingManager: makeKeywordEmbedder(),
+      llmProvider,
+    });
+    try {
+      await engine.initialize({
+        engineId: 'summary-invalidation-test',
+        embeddingDimension: 8,
+        generateEntityEmbeddings: true,
+        minCommunitySize: 2,
+      });
+
+      await engine.ingestDocuments([
+        { id: 'doc-secret', content: 'Aurora Project holds SECRET4471.' },
+        { id: 'doc-public', content: 'Aurora Project uses Zephyr Engine.' },
+      ]);
+      const beforeComms = await engine.getCommunities();
+      expect(beforeComms.length).toBeGreaterThanOrEqual(1);
+      expect(beforeComms.some((c) => c.summary.includes('SECRET4471'))).toBe(true);
+      const beforeIds = beforeComms.map((c) => c.id);
+
+      // Remove doc-secret: Aurora Project and its edge to Zephyr Engine survive (topology unchanged).
+      await engine.removeDocuments(['doc-secret']);
+      const afterComms = await engine.getCommunities();
+      expect(afterComms.map((c) => c.id)).toEqual(beforeIds);
+      expect(afterComms.some((c) => c.summary.includes('SECRET4471'))).toBe(false);
+      expect(afterComms.some((c) => c.summary.includes('Public indexing service'))).toBe(true);
+    } finally {
+      await engine.shutdown();
+      await vectorStore.shutdown();
+    }
+  });
+
+  it('preserves prior document on cancelled replacement and keeps committed entities pending across cancelled multi-doc ingest', async () => {
+    const vectorStore = new InMemoryVectorStore();
+    await vectorStore.initialize({
+      id: 'cancel-recovery-test',
+      type: 'in_memory',
+      similarityMetric: 'cosine',
+      defaultEmbeddingDimension: 8,
+    });
+    let abortOnPromptSubstring: string | null = null;
+    let activeAbortController: AbortController | null = null;
+    const llmProvider = {
+      generateText: async (prompt: string) => {
+        if (abortOnPromptSubstring && prompt.includes(abortOnPromptSubstring)) {
+          activeAbortController?.abort();
+        }
+        if (prompt.includes('Replacement text')) {
+          return JSON.stringify({
+            entities: [{ name: 'Vulcan System', type: 'concept', description: 'Replacement service' }],
+            relationships: [],
+          });
+        }
+        if (prompt.includes('Aurora original')) {
+          return JSON.stringify({
+            entities: [{ name: 'Aurora Project', type: 'concept', description: 'Original Aurora service' }],
+            relationships: [],
+          });
+        }
+        if (prompt.includes('Cobalt second')) {
+          return JSON.stringify({
+            entities: [{ name: 'Cobalt Vault', type: 'concept', description: 'Second doc vault' }],
+            relationships: [],
+          });
+        }
+        return 'Community summary.';
+      },
+    };
+    const engine = new GraphRAGEngine({
+      vectorStore,
+      embeddingManager: makeKeywordEmbedder(),
+      llmProvider,
+    });
+    try {
+      await engine.initialize({
+        engineId: 'cancel-recovery-test',
+        embeddingDimension: 8,
+        generateEntityEmbeddings: true,
+      });
+
+      // Part 1: Abort during extraction of doc-2 after doc-1 committed.
+      const c1 = new AbortController();
+      activeAbortController = c1;
+      abortOnPromptSubstring = 'Cobalt second';
+      await engine.ingestDocuments(
+        [
+          { id: 'doc-1', content: 'Aurora original.' },
+          { id: 'doc-2', content: 'Cobalt second.' },
+        ],
+        { signal: c1.signal },
+      );
+
+      // doc-1's committed entity must be pending and immediately repaired on localSearch.
+      abortOnPromptSubstring = null;
+      const searchAfterCancel = await engine.localSearch('Aurora Project', { minRelevance: 0.1, topK: 5 });
+      expect(searchAfterCancel.entities.some((e) => e.name === 'Aurora Project')).toBe(true);
+
+      // Part 2: Abort during replacement extraction of doc-1; original Aurora Project must remain intact.
+      const c2 = new AbortController();
+      activeAbortController = c2;
+      abortOnPromptSubstring = 'Replacement text';
+      await engine.ingestDocuments([{ id: 'doc-1', content: 'Replacement text.' }], { signal: c2.signal });
+
+      abortOnPromptSubstring = null;
+      const entitiesAfterAbortedReplace = await engine.getEntities();
+      expect(entitiesAfterAbortedReplace.some((e) => e.name === 'Aurora Project')).toBe(true);
+      expect(entitiesAfterAbortedReplace.some((e) => e.name === 'Vulcan System')).toBe(false);
+    } finally {
+      await engine.shutdown();
+      await vectorStore.shutdown();
+    }
+  });
+
+  it('restores SQL-persisted entity vectors into a fresh empty vector store on restart without re-embedding', async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'graphrag-sql-restore-'));
+    const dbPath = path.join(dir, 'brain.sqlite');
+    try {
+      const brain1 = await Brain.openSqlite(dbPath, { brainId: 'graphrag-restore' });
+      const vs1 = new InMemoryVectorStore();
+      await vs1.initialize({
+        id: 'restore-vs1',
+        type: 'in_memory',
+        similarityMetric: 'cosine',
+        defaultEmbeddingDimension: 8,
+      });
+      const engine1 = new GraphRAGEngine({
+        vectorStore: vs1,
+        embeddingManager: makeKeywordEmbedder(),
+        persistenceAdapter: brain1,
+      });
+      await engine1.initialize({
+        engineId: 'restore-test',
+        tablePrefix: 'restore_gr_',
+        embeddingDimension: 8,
+        generateEntityEmbeddings: true,
+      });
+      await engine1.ingestDocuments([
+        { id: 'doc-1', content: 'Aurora Project stores snapshots inside Cobalt Vault.' },
+      ]);
+      await engine1.shutdown();
+      await vs1.shutdown();
+      await brain1.close();
+
+      // Reopen against the same SQLite database with a brand-new empty InMemoryVectorStore.
+      const brain2 = await Brain.openSqlite(dbPath, { brainId: 'graphrag-restore' });
+      const vs2 = new InMemoryVectorStore();
+      await vs2.initialize({
+        id: 'restore-vs2',
+        type: 'in_memory',
+        similarityMetric: 'cosine',
+        defaultEmbeddingDimension: 8,
+      });
+      const base = makeKeywordEmbedder();
+      let batchEmbedCalls = 0;
+      const countingEmbedder: IEmbeddingManager = {
+        ...base,
+        generateEmbeddings: async (req) => {
+          if (Array.isArray(req.texts)) batchEmbedCalls += 1;
+          return base.generateEmbeddings(req);
+        },
+      } as IEmbeddingManager;
+      const engine2 = new GraphRAGEngine({
+        vectorStore: vs2,
+        embeddingManager: countingEmbedder,
+        persistenceAdapter: brain2,
+      });
+      try {
+        await engine2.initialize({
+          engineId: 'restore-test',
+          tablePrefix: 'restore_gr_',
+          embeddingDimension: 8,
+          generateEntityEmbeddings: true,
+        });
+
+        // Restored entities are immediately searchable on the fresh vector store with 0 entity re-embeddings.
+        const search = await engine2.localSearch('Cobalt Vault', { minRelevance: 0.1, topK: 5 });
+        expect(search.entities.some((e) => e.name === 'Cobalt Vault')).toBe(true);
+        expect(batchEmbedCalls).toBe(0);
+      } finally {
+        await engine2.shutdown();
+        await vs2.shutdown();
+        await brain2.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('re-detects communities after restart when shutdown interrupts a pending community rebuild', async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'graphrag-interrupted-detect-'));
+    const dbPath = path.join(dir, 'brain.sqlite');
+    const engineConfig = {
+      engineId: 'interrupted-detect-test',
+      tablePrefix: 'interrupted_gr_',
+      embeddingDimension: 8,
+      generateEntityEmbeddings: true,
+    };
+    try {
+      const brain1 = await Brain.openSqlite(dbPath, { brainId: 'graphrag-interrupted-detect' });
+      const vs1 = new InMemoryVectorStore();
+      let engine1: GraphRAGEngine | undefined;
+      try {
+        await vs1.initialize({
+          id: 'interrupted-detect-vs1',
+          type: 'in_memory',
+          similarityMetric: 'cosine',
+          defaultEmbeddingDimension: 8,
+        });
+        const llmProvider = {
+          generateText: async (prompt: string) => {
+            if (prompt.startsWith('Extract all entities') && prompt.includes('First topology document')) {
+              return JSON.stringify({
+                entities: [
+                  { name: 'Aurora Project', type: 'concept', description: 'Snapshot service' },
+                  { name: 'Cobalt Vault', type: 'concept', description: 'Snapshot storage' },
+                ],
+                relationships: [
+                  { source: 'Aurora Project', target: 'Cobalt Vault', type: 'uses', description: 'stores snapshots' },
+                ],
+              });
+            }
+            if (prompt.startsWith('Extract all entities') && prompt.includes('Second topology document')) {
+              return JSON.stringify({
+                entities: [
+                  { name: 'Zephyr Relay', type: 'concept', description: 'Message relay' },
+                  { name: 'Vulcan Engine', type: 'concept', description: 'Job runner' },
+                ],
+                relationships: [
+                  { source: 'Zephyr Relay', target: 'Vulcan Engine', type: 'uses', description: 'dispatches jobs' },
+                ],
+              });
+            }
+            return 'Community summary.';
+          },
+        };
+        const base = makeKeywordEmbedder();
+        let abortOnText: string | null = null;
+        let activeAbortController: AbortController | null = null;
+        const abortingEmbedder: IEmbeddingManager = {
+          ...base,
+          generateEmbeddings: async (req) => {
+            const texts = Array.isArray(req.texts) ? req.texts : [req.texts];
+            const needle = abortOnText;
+            if (needle && texts.some((t) => t.includes(needle))) {
+              activeAbortController?.abort();
+            }
+            return base.generateEmbeddings(req);
+          },
+        } as IEmbeddingManager;
+        engine1 = new GraphRAGEngine({
+          vectorStore: vs1,
+          embeddingManager: abortingEmbedder,
+          llmProvider,
+          persistenceAdapter: brain1,
+        });
+        await engine1.initialize(engineConfig);
+
+        // Completed first ingest: communities exist and are persisted.
+        await engine1.ingestDocuments([{ id: 'doc-1', content: 'First topology document.' }]);
+        const initialCommunityIds = (await engine1.getCommunities()).map((c) => c.id).sort();
+        expect(initialCommunityIds.length).toBeGreaterThan(0);
+
+        // Second ingest commits new topology, then aborts before community detection runs.
+        const controller = new AbortController();
+        activeAbortController = controller;
+        abortOnText = 'Zephyr Relay';
+        await engine1.ingestDocuments(
+          [{ id: 'doc-2', content: 'Second topology document.' }],
+          { signal: controller.signal },
+        );
+        abortOnText = null;
+
+        // Start the pending rebuild and shut down while it waits on its first await. The
+        // interrupted rebuild must not publish: the read still sees the initial communities.
+        const pendingRead = engine1.getCommunities();
+        await engine1.shutdown();
+        const readDuringShutdown = await pendingRead;
+        expect(readDuringShutdown.map((c) => c.id).sort()).toEqual(initialCommunityIds);
+      } finally {
+        try {
+          await engine1?.shutdown();
+          await vs1.shutdown();
+        } finally {
+          await brain1.close();
+        }
+      }
+
+      // Restart from the same SQLite state: the unfinished rebuild must run again.
+      const brain2 = await Brain.openSqlite(dbPath, { brainId: 'graphrag-interrupted-detect' });
+      const engine2 = new GraphRAGEngine({ persistenceAdapter: brain2 });
+      let restoredCommunityIds: string[] = [];
+      try {
+        await engine2.initialize(engineConfig);
+        const zephyr = (await engine2.getEntities()).find((e) => e.name === 'Zephyr Relay');
+        expect(zephyr).toBeDefined();
+        const restored = await engine2.getCommunities();
+        expect(restored.length).toBeGreaterThan(0);
+        expect(restored.some((c) => c.entityIds.includes(zephyr!.id))).toBe(true);
+        restoredCommunityIds = restored.map((c) => c.id).sort();
+      } finally {
+        await engine2.shutdown();
+        await brain2.close();
+      }
+
+      // A completed snapshot keeps its communities on the next restart without re-detection.
+      const brain3 = await Brain.openSqlite(dbPath, { brainId: 'graphrag-interrupted-detect' });
+      const engine3 = new GraphRAGEngine({ persistenceAdapter: brain3 });
+      try {
+        await engine3.initialize(engineConfig);
+        const reloaded = await engine3.getCommunities();
+        expect(reloaded.map((c) => c.id).sort()).toEqual(restoredCommunityIds);
+      } finally {
+        await engine3.shutdown();
+        await brain3.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('recomputes surviving entities and invalidates summaries synchronously before removeDocuments yields', async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'graphrag-sync-remove-'));
+    const dbPath = path.join(dir, 'brain.sqlite');
+    const engineConfig = {
+      engineId: 'graphrag-sync-remove',
+      tablePrefix: 'sync_remove_gr_',
+      embeddingDimension: 8,
+      generateEntityEmbeddings: true,
+      maxCommunityLevels: 2,
+      minCommunitySize: 1,
+    };
+
+    try {
+      const brain1 = await Brain.openSqlite(dbPath, { brainId: 'graphrag-sync-remove' });
+      const vs1 = new InMemoryVectorStore();
+      await vs1.initialize({
+        id: 'sync-remove-vs',
+        type: 'in_memory',
+        similarityMetric: 'cosine',
+        defaultEmbeddingDimension: 8,
+      });
+      let engine1: GraphRAGEngine | undefined;
+      try {
+        const llmProvider = {
+          generateText: async (prompt: string) => {
+            if (prompt.startsWith('Extract all entities') && prompt.includes('Secret alpha')) {
+              return JSON.stringify({
+                entities: [
+                  { name: 'Shared Core', type: 'concept', description: 'Secret alpha detail' },
+                  { name: 'Partner Node', type: 'concept', description: 'Connected partner' },
+                ],
+                relationships: [
+                  { source: 'Shared Core', target: 'Partner Node', type: 'uses', description: 'links to' },
+                ],
+              });
+            }
+            if (prompt.startsWith('Extract all entities') && prompt.includes('Public beta')) {
+              return JSON.stringify({
+                entities: [
+                  { name: 'Shared Core', type: 'concept', description: 'Public beta detail' },
+                  { name: 'Partner Node', type: 'concept', description: 'Connected partner' },
+                ],
+                relationships: [
+                  { source: 'Shared Core', target: 'Partner Node', type: 'uses', description: 'links to' },
+                ],
+              });
+            }
+            if (prompt.startsWith('Extract all entities') && prompt.includes('Third gamma')) {
+              return JSON.stringify({
+                entities: [
+                  { name: 'Third Node', type: 'concept', description: 'Standalone third node' },
+                ],
+                relationships: [],
+              });
+            }
+            return prompt.includes('Secret alpha detail')
+              ? 'Summary mentioning Secret alpha detail.'
+              : 'Summary without removed detail.';
+          },
+        };
+        engine1 = new GraphRAGEngine({
+          vectorStore: vs1,
+          embeddingManager: makeKeywordEmbedder(),
+          llmProvider,
+          persistenceAdapter: brain1,
+        });
+        await engine1.initialize(engineConfig);
+        await engine1.ingestDocuments([
+          { id: 'doc-a', content: 'Secret alpha document.' },
+          { id: 'doc-b', content: 'Public beta document.' },
+          { id: 'doc-c', content: 'Third gamma document.' },
+        ]);
+
+        // Clear doc-c's in-memory contributions so removeDocuments(['doc-a', 'doc-c']) awaits SQL hydration for doc-c.
+        (engine1 as any).documentEntityContributions.delete('doc-c');
+        (engine1 as any).documentRelationshipContributions.delete('doc-c');
+
+        const origAll = brain1.all.bind(brain1);
+        let releaseHydrate!: () => void;
+        const hydrateBlocked = new Promise<void>((resolve) => {
+          releaseHydrate = resolve;
+        });
+        let hitDocCHydrate!: () => void;
+        const docCHydrating = new Promise<void>((resolve) => {
+          hitDocCHydrate = resolve;
+        });
+        brain1.all = (async (sql: string, params?: any[]) => {
+          if (sql.includes('document_entities') && params?.[0] === 'doc-c') {
+            hitDocCHydrate();
+            await hydrateBlocked;
+          }
+          return origAll(sql, params);
+        }) as typeof brain1.all;
+
+        const removalPromise = engine1.removeDocuments(['doc-a', 'doc-c']);
+        await docCHydrating;
+
+        // Shut down while doc-c is awaiting hydration; doc-a was already committed synchronously.
+        const shutdownPromise = engine1.shutdown();
+        releaseHydrate();
+        await Promise.all([removalPromise, shutdownPromise]);
+      } finally {
+        await vs1.shutdown();
+        await brain1.close();
+      }
+
+      // Reload from SQLite: Shared Core must have dropped doc-a's description and embedding,
+      // and the saved community summary must not retain doc-a's text.
+      const brain2 = await Brain.openSqlite(dbPath, { brainId: 'graphrag-sync-remove' });
+      const engine2 = new GraphRAGEngine({ persistenceAdapter: brain2 });
+      try {
+        await engine2.initialize(engineConfig);
+        const shared = (await engine2.getEntities()).find((e) => e.name === 'Shared Core');
+        expect(shared).toBeDefined();
+        expect(shared!.sourceDocumentIds).toEqual(['doc-b']);
+        expect(shared!.description).not.toContain('Secret alpha');
+        expect(shared!.description).toContain('Public beta');
+        expect(shared!.embedding).toBeUndefined();
+        const communities = await engine2.getCommunities();
+        for (const c of communities) {
+          expect(c.summary).not.toContain('Secret alpha');
+        }
+      } finally {
+        await engine2.shutdown();
+        await brain2.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('globalSearch omits retained community summaries when a concurrent removal marks communitiesDirty', async () => {
+    const vs = new InMemoryVectorStore();
+    await vs.initialize({
+      id: 'global-dirty-vs',
+      type: 'in_memory',
+      similarityMetric: 'cosine',
+      defaultEmbeddingDimension: 8,
+    });
+    const baseEmbedder = makeKeywordEmbedder();
+    let pauseQueryEmbed = false;
+    let releaseQueryEmbed!: () => void;
+    const queryEmbedBlocked = new Promise<void>((resolve) => {
+      releaseQueryEmbed = resolve;
+    });
+    let hitQueryEmbed!: () => void;
+    const queryEmbedReached = new Promise<void>((resolve) => {
+      hitQueryEmbed = resolve;
+    });
+    const gatingEmbedder: IEmbeddingManager = {
+      ...baseEmbedder,
+      generateEmbeddings: async (req) => {
+        if (pauseQueryEmbed) {
+          pauseQueryEmbed = false;
+          hitQueryEmbed();
+          await queryEmbedBlocked;
+        }
+        return baseEmbedder.generateEmbeddings(req);
+      },
+    } as IEmbeddingManager;
+
+    const llmProvider = {
+      generateText: async (prompt: string) => {
+        if (prompt.startsWith('Extract all entities') && prompt.includes('Alpha')) {
+          return JSON.stringify({
+            entities: [
+              { name: 'Alpha Vault', type: 'concept', description: 'Secret vault' },
+              { name: 'Beta Key', type: 'concept', description: 'Vault key' },
+            ],
+            relationships: [
+              { source: 'Alpha Vault', target: 'Beta Key', type: 'uses', description: 'unlocks' },
+            ],
+          });
+        }
+        if (prompt.startsWith('Extract all entities') && prompt.includes('Gamma')) {
+          return JSON.stringify({
+            entities: [{ name: 'Gamma Note', type: 'concept', description: 'Independent note' }],
+            relationships: [],
+          });
+        }
+        return 'Community summary containing Alpha Vault secret.';
+      },
+    };
+
+    const engine = new GraphRAGEngine({
+      vectorStore: vs,
+      embeddingManager: gatingEmbedder,
+      llmProvider,
+    });
+    try {
+      await engine.initialize({
+        engineId: 'global-dirty',
+        embeddingDimension: 8,
+        generateEntityEmbeddings: true,
+        maxCommunityLevels: 2,
+        minCommunitySize: 1,
+      });
+      await engine.ingestDocuments([
+        { id: 'doc-1', content: 'Alpha vault with beta key.' },
+        { id: 'doc-2', content: 'Gamma note.' },
+      ]);
+
+      pauseQueryEmbed = true;
+      const searchPromise = engine.globalSearch('Alpha Vault secret');
+      await queryEmbedReached;
+
+      // Remove doc-1 concurrently (changing topology -> sets communitiesDirty = true), aborting
+      // during vector cleanup so communitiesDirty stays true when globalSearch resumes.
+      const abortRemoval = new AbortController();
+      const origDelete = vs.delete.bind(vs);
+      vs.delete = (async (...args: Parameters<typeof vs.delete>) => {
+        abortRemoval.abort();
+        return origDelete(...args);
+      }) as typeof vs.delete;
+      await engine.removeDocuments(['doc-1'], { signal: abortRemoval.signal });
+      vs.delete = origDelete;
+      expect((engine as any).communitiesDirty).toBe(true);
+
+      releaseQueryEmbed();
+      const result = await searchPromise;
+      expect(result.communitySummaries).toEqual([]);
+    } finally {
+      await engine.shutdown();
+      await vs.shutdown();
+    }
+  });
+
+  it('keeps persistenceDirty set when a save fails mid-rewrite and skips redundant queued incremental saves', async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'graphrag-persist-retry-'));
+    const dbPath = path.join(dir, 'brain.sqlite');
+    const engineConfig = {
+      engineId: 'graphrag-persist-retry',
+      tablePrefix: 'persist_retry_gr_',
+      generateEntityEmbeddings: false,
+      maxCommunityLevels: 2,
+      minCommunitySize: 1,
+    };
+
+    try {
+      const brain1 = await Brain.openSqlite(dbPath, { brainId: 'graphrag-persist-retry' });
+      const engine1 = new GraphRAGEngine({ persistenceAdapter: brain1 });
+      try {
+        await engine1.initialize(engineConfig);
+        await engine1.ingestDocuments([
+          { id: 'doc-1', content: 'Ada Lovelace designed the Analytical Engine.' },
+        ]);
+
+        // Inject a failure on the first INSERT during a forced save after DELETE runs.
+        const origRun = brain1.run.bind(brain1);
+        let failNextInsert = true;
+        brain1.run = (async (sql: string, params?: any[]) => {
+          if (failNextInsert && sql.includes('INSERT INTO') && sql.includes('entities')) {
+            failNextInsert = false;
+            throw new Error('simulated mid-rewrite insert failure');
+          }
+          return origRun(sql, params);
+        }) as typeof brain1.run;
+
+        await expect((engine1 as any).persistAll({ force: true })).rejects.toThrow(
+          'simulated mid-rewrite insert failure',
+        );
+        expect((engine1 as any).persistenceDirty).toBe(true);
+
+        // Next identical ingest must retry persistence (because persistenceDirty stayed true),
+        // and an incremental save queued while that save is in flight must skip a redundant rewrite.
+        let deleteCount = 0;
+        let queuedSave: Promise<void> | undefined;
+        const origExec = brain1.exec.bind(brain1);
+        brain1.exec = (async (sql: string) => {
+          if (sql.includes('DELETE FROM')) {
+            deleteCount += 1;
+            if (deleteCount === 1) {
+              queuedSave = (engine1 as any).persistAll();
+            }
+          }
+          return origExec(sql);
+        }) as typeof brain1.exec;
+
+        await engine1.ingestDocuments([
+          { id: 'doc-1', content: 'Ada Lovelace designed the Analytical Engine.' },
+        ]);
+        expect(queuedSave).toBeDefined();
+        await queuedSave;
+        expect(deleteCount).toBe(1);
+        expect((engine1 as any).persistenceDirty).toBe(false);
+      } finally {
+        await engine1.shutdown();
+        await brain1.close();
+      }
+
+      // Restart and verify the repaired snapshot contains the persisted entity.
+      const brain2 = await Brain.openSqlite(dbPath, { brainId: 'graphrag-persist-retry' });
+      const engine2 = new GraphRAGEngine({ persistenceAdapter: brain2 });
+      try {
+        await engine2.initialize(engineConfig);
+        const entities = await engine2.getEntities();
+        expect(entities.length).toBeGreaterThan(0);
+      } finally {
+        await engine2.shutdown();
         await brain2.close();
       }
     } finally {
