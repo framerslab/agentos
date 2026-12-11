@@ -277,7 +277,7 @@ export class KnowledgeGraph implements IKnowledgeGraph {
     return results;
   }
 
-  async deleteRelation(id: RelationId): Promise<boolean> {
+  private removeRelationSync(id: RelationId): boolean {
     const relation = this.relations.get(id);
     if (!relation) return false;
 
@@ -288,6 +288,10 @@ export class KnowledgeGraph implements IKnowledgeGraph {
 
     this.logger?.debug?.('Relation deleted', { relationId: id });
     return true;
+  }
+
+  async deleteRelation(id: RelationId): Promise<boolean> {
+    return this.removeRelationSync(id);
   }
 
   // ============================================================================
@@ -430,9 +434,10 @@ export class KnowledgeGraph implements IKnowledgeGraph {
     for (const id of ids) {
       this.memories.delete(id);
       const named = [...(this.relationsBySource.get(id) ?? []), ...(this.relationsByTarget.get(id) ?? [])];
-      for (const relationId of named) await this.deleteRelation(relationId);
+      for (const relationId of named) this.removeRelationSync(relationId);
     }
-    // Also remove entity `co_occurs` edges whose originating trace or scope was deleted using O(1) indexes.
+    // Also remove entity `co_occurs` edges whose originating trace or scope was deleted synchronously
+    // (no await yields between snapshot and delete so concurrent `upsertRelation` calls cannot interleave).
     const staleCoOccurs = new Set<RelationId>();
     for (const traceId of filterTraceIds(filter)) {
       const relIds = this.coOccursByTraceId.get(traceId);
@@ -442,7 +447,7 @@ export class KnowledgeGraph implements IKnowledgeGraph {
       const relIds = this.coOccursByScopeKey.get(`${s.scope}:${s.scopeId}`);
       if (relIds) for (const relId of relIds) staleCoOccurs.add(relId);
     }
-    for (const relId of staleCoOccurs) await this.deleteRelation(relId);
+    for (const relId of staleCoOccurs) this.removeRelationSync(relId);
     return ids.size;
   }
 

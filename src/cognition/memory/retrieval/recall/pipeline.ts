@@ -21,7 +21,8 @@ import { oncePerProcess, recallLog } from './log.js';
 import { isMemoryQuestion, reserveFor } from './memoryQuestion.js';
 import { RecallReranker, RERANK_DEFAULTS } from './rerank.js';
 import {
-  verifyGraphRagContextItems,
+  filterVerifiedGraphRagContextItems,
+  loadTracesWithinDeadline,
   type GraphRagContextEligibilityQuery,
   type GraphRagContextItem,
   type GraphRagLegResult,
@@ -123,6 +124,73 @@ function isLive(store: MemoryStore, id: string): boolean {
   if (typeof store.isDeleted === 'function' && store.isDeleted(id)) return false;
   if (typeof store.getTrace === 'function' && store.getTrace(id)?.isActive === false) return false;
   return true;
+}
+
+/**
+ * Authoritatively verifies both GraphRAG context items and returned candidate traces in one bounded
+ * pass after reranking settles, dropping any trace deleted or moved out of `eligibility.scopes`
+ * (e.g. via `refileScope()`) while retaining unchanged same-scope candidates.
+ */
+async function verifyRecallOutputs(
+  store: MemoryStore,
+  graphRag: ScopedGraphRagManager | null,
+  candidateIds: readonly string[],
+  contextItems: readonly GraphRagContextItem[] | undefined,
+  eligibility: GraphRagContextEligibilityQuery,
+): Promise<{
+  graphRagItems: GraphRagContextItem[];
+  isCandidateValid: (trace: MemoryTrace) => boolean;
+}> {
+  const brain = typeof store.getBrain === 'function' ? store.getBrain() : null;
+  const allowedScopeKeys =
+    eligibility.scopes.length > 0
+      ? new Set(eligibility.scopes.map((s) => `${s.scope}:${s.scopeId}`))
+      : null;
+  const contextIds = (contextItems ?? []).flatMap((item) => item.sourceTraceIds);
+  const candidateIdsToLoad = brain && allowedScopeKeys ? candidateIds : [];
+  const idsToLoad = [...new Set([...contextIds, ...candidateIdsToLoad])];
+
+  let loadedById: Map<string, MemoryTrace> | null = null;
+  let loadFailed = false;
+  if (idsToLoad.length > 0 && typeof store.loadTracesForRecall === 'function') {
+    const loaded = await loadTracesWithinDeadline(
+      store,
+      idsToLoad,
+      graphRag?.queryTimeoutMs,
+      'recall verification',
+    );
+    if (!loaded || (loaded.unread > 0 && loaded.traces.size === 0)) {
+      loadFailed = true;
+    } else {
+      loadedById = loaded.traces;
+    }
+  }
+
+  const graphRagItems =
+    contextItems && contextItems.length > 0
+      ? loadFailed
+        ? []
+        : filterVerifiedGraphRagContextItems(store, graphRag, contextItems, eligibility, loadedById)
+      : [];
+
+  const isCandidateValid = (trace: MemoryTrace): boolean => {
+    if (!isLive(store, trace.id)) return false;
+    if (!allowedScopeKeys) return true;
+    if (brain) {
+      if (loadFailed) return false;
+      const current = loadedById?.get(trace.id);
+      if (!current || !current.isActive) return false;
+      return allowedScopeKeys.has(`${current.scope}:${current.scopeId}`);
+    }
+    const current = typeof store.getTrace === 'function' ? store.getTrace(trace.id) : undefined;
+    if (current) {
+      if (!current.isActive) return false;
+      return allowedScopeKeys.has(`${current.scope}:${current.scopeId}`);
+    }
+    return allowedScopeKeys.has(`${trace.scope}:${trace.scopeId}`);
+  };
+
+  return { graphRagItems, isCandidateValid };
 }
 
 /**
@@ -378,17 +446,23 @@ export class RecallPipeline {
       now: denseGraphRagQuery.now,
       usableFor: denseGraphRagQuery.usableFor,
     };
-    const graphRagItems = await verifyGraphRagContextItems(store, graphRag, graphRagRes?.contextItems, denseEligibility);
-    const graphRagContext = graphRagItems.map((item) => item.text);
     // Use reranked order when the provider scored; otherwise fall back to `fallbackOrder` so skipped reranks keep
-    // GraphRAG slots within `denseTopK`. Always recheck liveness after both reranking and GraphRAG context
-    // verification settle, and cap at `denseTopK`.
+    // GraphRAG slots within `denseTopK`. Revalidate both liveness and authoritative scope membership after reranking
+    // and context verification settle, then cap at `denseTopK`.
     const orderedTraces =
       reranked.scores.size > 0
         ? reranked.cut.map((entry) => entry.trace)
         : fallbackOrder;
+    const { graphRagItems, isCandidateValid } = await verifyRecallOutputs(
+      store,
+      graphRag,
+      orderedTraces.map((trace) => trace.id),
+      graphRagRes?.contextItems,
+      denseEligibility,
+    );
+    const graphRagContext = graphRagItems.map((item) => item.text);
     const finalScored = orderedTraces
-      .filter((trace) => isLive(store, trace.id))
+      .filter(isCandidateValid)
       .slice(0, Math.max(0, denseTopK));
     return {
       scored: finalScored,
@@ -596,17 +670,25 @@ export class RecallPipeline {
       now: legQuery.now,
       usableFor: legQuery.usableFor,
     };
-    const graphRagItems = await verifyGraphRagContextItems(store, graphRag, graphRagRes?.contextItems, hybridEligibility);
+    const storedPoolIds = pool.filter((entry) => !shownSupplied.has(entry.id)).map((entry) => entry.id);
+    const { graphRagItems, isCandidateValid } = await verifyRecallOutputs(
+      store,
+      graphRag,
+      storedPoolIds,
+      graphRagRes?.contextItems,
+      hybridEligibility,
+    );
     const graphRagContext = graphRagItems.map((item) => item.text);
 
-    // A memory deleted while the reranker or GraphRAG context verification ran is in neither the result nor the
-    // record, as one deleted while the legs ran is in neither. Each list is read against the store once more here,
-    // so the returned traces, `ranked`, and `reserve.ids` all agree.
-    const shownCut = reranked.cut.filter((entry) => live(entry.trace));
-    const shownReserved = reserved.filter((entry) => live(entry.trace));
+    // A memory deleted or moved out of the recall's allowed scopes while the reranker or verification ran is in
+    // neither the result nor the record; caller-supplied candidates stay intact.
+    const entryValid = (entry: { id: string; trace: MemoryTrace }): boolean =>
+      shownSupplied.has(entry.id) || isCandidateValid(entry.trace);
+    const shownCut = reranked.cut.filter(entryValid);
+    const shownReserved = reserved.filter(entryValid);
     // The whole pool by fused score, a kept candidate with the score it holds; equal scores keep the pool's order.
     const byFused: RankedRecallCandidate[] = pool
-      .filter(({ id }) => isLive(store, id))
+      .filter(entryValid)
       .map(({ id, ranks, fusedScore }) => ({
         id,
         ranks,

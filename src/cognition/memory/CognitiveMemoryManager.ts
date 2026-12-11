@@ -60,6 +60,7 @@ import { RECALL_CONSTANTS } from './retrieval/recall/fuse.js';
 import { RecallPipeline } from './retrieval/recall/pipeline.js';
 import {
   ScopedGraphRagManager,
+  filterVerifiedGraphRagContextItems,
   liveBrainGraphRags,
   loadTracesWithinDeadline,
   registerBrainGraphRag,
@@ -456,6 +457,7 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
   private graph: IMemoryGraph | null = null;
   private graphRag: ScopedGraphRagManager | null = null;
   private unregisterBrainGraphRag: (() => void) | null = null;
+  private unregisterBrainListener: (() => void) | null = null;
   private observer: MemoryObserver | null = null;
   private reflector: MemoryReflector | null = null;
   private prospective: ProspectiveMemoryManager | null = null;
@@ -489,10 +491,18 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
   private readonly rendered = new WeakMap<
     AssembledMemoryContext,
     {
+      /** Original immutable assembler input from first assembly (never overwritten by transient rerender timeouts). */
       input: MemoryAssemblerInput;
+      /** Original Layer 1 graph associations from first assembly. */
       baseGraphContext: Array<string | MemoryGraphAssociation>;
+      /** Original `shownTexts` snapshot from first assembly, when text capture was active. */
+      shownTexts?: AssembledMemoryContext['shownTexts'];
+      /** Caller-supplied candidate IDs, kept separate from stored traces during rerender revalidation. */
       suppliedIds: ReadonlySet<string>;
+      /** Explicit scope filter passed at first assembly (empty when omitted), matching `filterRecallableTraceIds`. */
+      associationScopes: ReadonlyArray<{ scope: MemoryScope; scopeId: string }>;
       recallEligibility?: GraphRagContextEligibilityQuery;
+      /** Original verified GraphRAG provenance items from first assembly. */
       graphRagContextItems?: GraphRagContextItem[];
       graphRagEligibility?: GraphRagContextEligibilityQuery;
       requested: number;
@@ -645,11 +655,16 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
 
     // --- Layer 2: Per-scope GraphRAG (optional, stacks cleanly with Layer 1 MemoryGraph) ---
     if (config.graphRag?.enabled === true) {
-      this.graphRag = new ScopedGraphRagManager(config.graphRag, config.embeddingManager);
-      const token = config.brain?.coordinationToken;
-      if (token) {
-        this.unregisterBrainGraphRag = registerBrainGraphRag(token, this.graphRag);
-      }
+      const graphRag = new ScopedGraphRagManager(config.graphRag, config.embeddingManager);
+      this.graphRag = graphRag;
+      const bindGraphRagToBrain = (token: object | undefined): void => {
+        this.unregisterBrainGraphRag?.();
+        this.unregisterBrainGraphRag = token ? registerBrainGraphRag(token, graphRag) : null;
+      };
+      bindGraphRagToBrain(this.store.getBrain()?.coordinationToken ?? config.brain?.coordinationToken);
+      this.unregisterBrainListener = this.store.addBrainListener((attachedBrain) => {
+        bindGraphRagToBrain(attachedBrain.coordinationToken);
+      });
     }
 
     // --- Batch 2: Observer ---
@@ -1569,7 +1584,9 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
     this.rendered.set(context, {
       input,
       baseGraphContext,
+      ...(context.shownTexts ? { shownTexts: context.shownTexts } : {}),
       suppliedIds,
+      associationScopes: options.scopes ? options.scopes.map((s) => ({ scope: s.scope, scopeId: s.scopeId })) : [],
       ...(recallEligibility ? { recallEligibility } : {}),
       ...(verifiedGraphRagItems && verifiedGraphRagItems.length > 0
         ? { graphRagContextItems: verifiedGraphRagItems, graphRagEligibility }
@@ -1586,43 +1603,44 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
     if (!kept) throw new Error('reassembleForBudget: this memory manager did not return that context.');
     const startedAt = performance.now();
 
-    let nextGraphRagItems = kept.graphRagContextItems;
-    if (kept.graphRagContextItems && kept.graphRagContextItems.length > 0 && kept.graphRagEligibility) {
-      // Re-verify GraphRAG provenance on every budget rerender so summaries of traces deleted, edited, or moved
-      // since the first assembly are dropped without requiring a full new recall.
-      nextGraphRagItems = await verifyGraphRagContextItems(
-        this.store,
-        this.graphRag,
-        kept.graphRagContextItems,
-        kept.graphRagEligibility,
-      );
-    }
-
-    // Revalidate stored (non-supplied) candidates across both `retrievedTraces` and `recallTraces` as well as
-    // Layer 1 graph associations after GraphRAG verification settles, keeping caller-supplied candidates separate.
+    // Gather all stored (non-supplied) candidate IDs, Layer 1 association IDs, and GraphRAG summary
+    // source IDs into ONE single bounded authoritative load so candidates and summaries are evaluated
+    // against one consistent snapshot immediately before assembly.
     const prevRetrieved = kept.input.retrievedTraces ?? [];
     const prevRecall = kept.input.recallTraces;
-    const storedCandidateIds = new Set<string>();
+    const hasGraphRagItems = Boolean(
+      kept.graphRagContextItems && kept.graphRagContextItems.length > 0 && kept.graphRagEligibility,
+    );
+    const idsToLoad = new Set<string>();
     for (const trace of prevRetrieved) {
-      if (!kept.suppliedIds.has(trace.id)) storedCandidateIds.add(trace.id);
+      if (!kept.suppliedIds.has(trace.id)) idsToLoad.add(trace.id);
     }
     for (const trace of prevRecall ?? []) {
-      if (!kept.suppliedIds.has(trace.id)) storedCandidateIds.add(trace.id);
+      if (!kept.suppliedIds.has(trace.id)) idsToLoad.add(trace.id);
     }
     for (const item of kept.baseGraphContext) {
       if (typeof item !== 'string' && !kept.suppliedIds.has(item.traceId)) {
-        storedCandidateIds.add(item.traceId);
+        idsToLoad.add(item.traceId);
+      }
+    }
+    if (hasGraphRagItems) {
+      for (const item of kept.graphRagContextItems!) {
+        for (const id of item.sourceTraceIds) idsToLoad.add(id);
       }
     }
 
     let loadedById: Map<string, MemoryTrace> | null = null;
     let loadFailed = false;
-    if (kept.recallEligibility && storedCandidateIds.size > 0 && typeof this.store.loadTracesForRecall === 'function') {
+    if (
+      (kept.recallEligibility || hasGraphRagItems) &&
+      idsToLoad.size > 0 &&
+      typeof this.store.loadTracesForRecall === 'function'
+    ) {
       const loaded = await loadTracesWithinDeadline(
         this.store,
-        [...storedCandidateIds],
+        [...idsToLoad],
         this.graphRag?.queryTimeoutMs,
-        'reassemble candidate verification',
+        'reassemble verification',
       );
       if (!loaded || (loaded.unread > 0 && loaded.traces.size === 0)) {
         loadFailed = true;
@@ -1667,6 +1685,8 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
       ? kept.input.reservedIds.filter((id) => survivingTraceIds.has(id))
       : undefined;
 
+    // Layer 1 associations use the exact same scope + liveness rule as first assembly (`filterRecallableTraceIds`),
+    // never filtering associations by `types`, and allowing any active scope when `scopes` was omitted.
     const nextBaseGraphContext = kept.baseGraphContext.filter((item) => {
       if (typeof item === 'string') return true;
       if (kept.suppliedIds.has(item.traceId)) return true;
@@ -1681,19 +1701,35 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
       if (loadedById && !current) return false;
       if (!current) return true;
       if (!current.isActive) return false;
-      if (eligibility && eligibility.scopes.length > 0 && !isEligibleForRecall(current, eligibility)) {
+      if (
+        kept.associationScopes.length > 0 &&
+        !kept.associationScopes.some((s) => s.scope === current.scope && s.scopeId === current.scopeId)
+      ) {
         return false;
       }
       return true;
     });
 
+    // Evaluate GraphRAG summaries against the exact same snapshot + current tombstones (independent of
+    // whether any source trace fits as a regular memory line in this budget).
+    const nextGraphRagItems = hasGraphRagItems
+      ? loadFailed
+        ? []
+        : filterVerifiedGraphRagContextItems(
+            this.store,
+            this.graphRag,
+            kept.graphRagContextItems,
+            kept.graphRagEligibility!,
+            loadedById,
+          )
+      : undefined;
+
     const prevGraphContext = kept.input.graphContext ?? [];
-    const graphContext: Array<string | MemoryGraphAssociation> =
-      kept.graphRagContextItems && kept.graphRagContextItems.length > 0 && kept.graphRagEligibility
-        ? [...nextBaseGraphContext, ...(nextGraphRagItems ?? []).map((item) => item.text)]
-        : prevGraphContext.length > kept.baseGraphContext.length
-          ? [...nextBaseGraphContext, ...prevGraphContext.slice(kept.baseGraphContext.length)]
-          : nextBaseGraphContext;
+    const graphContext: Array<string | MemoryGraphAssociation> = hasGraphRagItems
+      ? [...nextBaseGraphContext, ...(nextGraphRagItems ?? []).map((item) => item.text)]
+      : prevGraphContext.length > kept.baseGraphContext.length
+        ? [...nextBaseGraphContext, ...prevGraphContext.slice(kept.baseGraphContext.length)]
+        : nextBaseGraphContext;
 
     const { recallTraces: _prevRecall, reservedIds: _prevReserved, ...baseInput } = kept.input;
     const nextInput: MemoryAssemblerInput = {
@@ -1705,12 +1741,13 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
       totalTokenBudget: tokenBudget,
     };
     const next = assembleMemoryContext(nextInput);
-    if (context.shownTexts) {
+    const sourceShownTexts = kept.shownTexts ?? context.shownTexts;
+    if (sourceShownTexts) {
       const allowedShownIds = new Set<string>(survivingTraceIds);
       for (const item of nextBaseGraphContext) {
         if (typeof item !== 'string') allowedShownIds.add(item.traceId);
       }
-      next.shownTexts = context.shownTexts.filter((entry) => allowedShownIds.has(entry.id));
+      next.shownTexts = sourceShownTexts.filter((entry) => allowedShownIds.has(entry.id));
     }
     if (kept.capture) {
       // The same candidates in the same order, with this rendering's outcomes: one no section had a line for is left
@@ -1740,11 +1777,10 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
         timings: { ...kept.capture.timings, assembleMs: Math.round(performance.now() - startedAt) },
       };
     }
+    // Preserve the original candidates, Layer 1 associations, GraphRAG provenance, and `shownTexts` across
+    // rerenders so a transient verification timeout on one render does not permanently discard live items.
     this.rendered.set(next, {
       ...kept,
-      input: nextInput,
-      baseGraphContext: nextBaseGraphContext,
-      graphRagContextItems: nextGraphRagItems,
       ...(next.capture ? { capture: next.capture } : {}),
     });
     return next;
@@ -2500,6 +2536,8 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
         try {
           await graph?.shutdown();
         } finally {
+          this.unregisterBrainListener?.();
+          this.unregisterBrainListener = null;
           this.unregisterBrainGraphRag?.();
           this.unregisterBrainGraphRag = null;
           await graphRag?.dispose();

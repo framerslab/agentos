@@ -1311,6 +1311,8 @@ export class MemoryStore {
   private readonly rowSeen = new WeakMap<MemoryTrace, SeenRow>();
   /** The callers told when this store files or stops serving a trace ({@link addTraceListener}). */
   private readonly traceListeners = new Set<(event: MemoryStoreTraceEvent) => void>();
+  /** Callbacks notified when a Brain is attached via {@link setBrain}. */
+  private readonly brainListeners = new Set<(brain: import('./Brain.js').Brain) => void>();
 
   constructor(config: MemoryStoreConfig) {
     this.config = config;
@@ -1432,6 +1434,21 @@ export class MemoryStore {
     if (previousRegistration) {
       unregisterCoordinationTarget(previousRegistration);
     }
+    for (const listener of [...this.brainListeners]) {
+      listener(brain);
+    }
+  }
+
+  /**
+   * Registers a callback invoked when a Brain is attached via {@link setBrain}.
+   * Returns an unsubscribe handle.
+   * @internal
+   */
+  addBrainListener(listener: (brain: import('./Brain.js').Brain) => void): () => void {
+    this.brainListeners.add(listener);
+    return () => {
+      this.brainListeners.delete(listener);
+    };
   }
 
   /**
@@ -1453,6 +1470,7 @@ export class MemoryStore {
       this.coordinationRegistration = null;
     }
     this.traceListeners.clear();
+    this.brainListeners.clear();
     this.disposed = true;
   }
 

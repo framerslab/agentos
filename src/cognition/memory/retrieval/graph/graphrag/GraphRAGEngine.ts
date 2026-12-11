@@ -1078,18 +1078,17 @@ ${content.slice(0, 8000)}`;
 
           const upsertResult = await this.vectorStore.upsert(this.config.entityCollectionName!, vectorDocs);
           const failedIds = new Set((upsertResult?.errors ?? []).map((e) => e.id));
-          const hasExplicitUpsertedIds =
-            Array.isArray(upsertResult?.upsertedIds) && upsertResult.upsertedIds.length > 0;
-          const succeededIds = hasExplicitUpsertedIds
+          // Respect an explicit `upsertedIds` list verbatim (including `[]` as zero confirmations).
+          // Only fall back to confirming the whole batch when `upsertedIds` is omitted and counts confirm all docs.
+          const succeededIds = Array.isArray(upsertResult?.upsertedIds)
             ? new Set(upsertResult.upsertedIds)
             : (upsertResult?.failedCount ?? 0) === 0 &&
                 (upsertResult?.upsertedCount ?? vectorDocs.length) >= vectorDocs.length
               ? new Set(vectorDocs.map((d) => d.id))
-              : null;
+              : new Set<string>();
           for (const doc of vectorDocs) {
             if (failedIds.has(doc.id)) continue;
-            if (succeededIds && !succeededIds.has(doc.id)) continue;
-            if (!succeededIds && (upsertResult?.failedCount ?? 0) > 0) continue;
+            if (!succeededIds.has(doc.id)) continue;
             const expectedVersion = expectedVersions.get(doc.id);
             const currentEntity = this.entities.get(doc.id);
             if (

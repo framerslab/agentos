@@ -122,6 +122,8 @@ interface ScopeEntry {
   pending: Map<string, { id: string; content: string }>;
   /** True while this scope's serialized sync is reading live traces from the store/Brain before selecting IDs. */
   readingStore: boolean;
+  /** Trace IDs whose deletion ran while `readingStore` was true; excluded when the in-flight read settles. */
+  deletedWhileReading: Set<string>;
   /** Trace IDs selected by the currently executing serialized sync before and during ingestion/rebuild. */
   selectedIds: Set<string>;
   /** Trace IDs currently inside an active `engine.ingestDocuments(batch)` call on this scope. */
@@ -271,39 +273,24 @@ export async function loadTracesWithinDeadline(
 }
 
 /**
- * Authoritatively re-verifies {@link GraphRagContextItem}s after reranking,
- * assembly waits, or budget rerenders. Uses {@link MemoryStore.loadTracesForRecall}
- * under a bounded deadline when available so Brain-backed deletes, external edits,
- * trust-policy changes, and `refileScope()` moves are caught without letting a
- * slow durable read stall recall past `queryTimeoutMs`.
+ * Filters {@link GraphRagContextItem}s synchronously against an already-loaded
+ * authoritative trace snapshot (when `loadedById` is non-null) and current
+ * deletion tombstones/fences, checking liveness, exact indexed text version,
+ * recorded scope, allowed scopes, and recall eligibility.
+ * @internal
  */
-export async function verifyGraphRagContextItems(
+export function filterVerifiedGraphRagContextItems(
   store: MemoryStore,
   graphRag: ScopedGraphRagManager | null,
   items: readonly GraphRagContextItem[] | undefined,
   eligibilityQuery: GraphRagContextEligibilityQuery,
-  timeoutMs?: number,
-): Promise<GraphRagContextItem[]> {
+  loadedById: ReadonlyMap<string, MemoryTrace> | null,
+): GraphRagContextItem[] {
   if (!items || items.length === 0) return [];
-  const allIds = [...new Set(items.flatMap((item) => item.sourceTraceIds))];
-  if (allIds.length === 0) return [];
-
   const allowedScopeKeys =
     eligibilityQuery.scopes.length > 0
       ? new Set(eligibilityQuery.scopes.map((s) => scopeKeyOf(s.scope, s.scopeId)))
       : null;
-
-  let loadedById: Map<string, MemoryTrace> | null = null;
-  if (typeof store.loadTracesForRecall === 'function') {
-    const loaded = await loadTracesWithinDeadline(
-      store,
-      allIds,
-      timeoutMs ?? graphRag?.queryTimeoutMs,
-      'context verification',
-    );
-    if (!loaded || (loaded.unread > 0 && loaded.traces.size === 0)) return [];
-    loadedById = loaded.traces;
-  }
 
   const fullQuery: LegQuery = {
     query: '',
@@ -311,7 +298,7 @@ export async function verifyGraphRagContextItems(
     types: eligibilityQuery.types,
     minConfidence: eligibilityQuery.minConfidence,
     after: eligibilityQuery.after,
-    limit: allIds.length,
+    limit: items.length,
     now: eligibilityQuery.now,
     usableFor: eligibilityQuery.usableFor,
   };
@@ -349,6 +336,39 @@ export async function verifyGraphRagContextItems(
       return true;
     });
   });
+}
+
+/**
+ * Authoritatively re-verifies {@link GraphRagContextItem}s after reranking,
+ * assembly waits, or budget rerenders. Uses {@link MemoryStore.loadTracesForRecall}
+ * under a bounded deadline when available so Brain-backed deletes, external edits,
+ * trust-policy changes, and `refileScope()` moves are caught without letting a
+ * slow durable read stall recall past `queryTimeoutMs`.
+ */
+export async function verifyGraphRagContextItems(
+  store: MemoryStore,
+  graphRag: ScopedGraphRagManager | null,
+  items: readonly GraphRagContextItem[] | undefined,
+  eligibilityQuery: GraphRagContextEligibilityQuery,
+  timeoutMs?: number,
+): Promise<GraphRagContextItem[]> {
+  if (!items || items.length === 0) return [];
+  const allIds = [...new Set(items.flatMap((item) => item.sourceTraceIds))];
+  if (allIds.length === 0) return [];
+
+  let loadedById: Map<string, MemoryTrace> | null = null;
+  if (typeof store.loadTracesForRecall === 'function') {
+    const loaded = await loadTracesWithinDeadline(
+      store,
+      allIds,
+      timeoutMs ?? graphRag?.queryTimeoutMs,
+      'context verification',
+    );
+    if (!loaded || (loaded.unread > 0 && loaded.traces.size === 0)) return [];
+    loadedById = loaded.traces;
+  }
+
+  return filterVerifiedGraphRagContextItems(store, graphRag, items, eligibilityQuery, loadedById);
 }
 
 /**
@@ -444,23 +464,27 @@ export class ScopedGraphRagManager {
     const uniqueIds = [...new Set(traceIds)];
     const idSet = new Set(uniqueIds);
     for (const entry of [...this.scopes.values()]) {
-      let affectsScope = entry.readingStore;
+      // If this scope is mid-read, record the deleted IDs synchronously so the in-flight read drops
+      // them upon settling without queuing cleanup behind an unrelated scope's slow store read.
+      if (entry.readingStore) {
+        for (const id of idSet) entry.deletedWhileReading.add(id);
+      }
+      let affectsScope = false;
       for (const id of idSet) {
         if (entry.pending.delete(id)) affectsScope = true;
         if (entry.ingestedContent.has(id) || entry.inFlightIds.has(id) || entry.selectedIds.has(id)) {
           affectsScope = true;
         }
       }
-      // Skip scopes that hold none of the target IDs (committed, pending, selected, or in-flight) and
-      // are not mid-store-read so deletion never blocks behind an unrelated scope's slow or hung llmInvoker.
+      // Skip scopes that hold none of the target IDs (committed, pending, selected, or in-flight) so
+      // deletion never blocks behind an unrelated scope's slow store read or hung llmInvoker.
       if (!affectsScope) continue;
       if (
         !entry.engine &&
         !entry.initPromise &&
         entry.ingestedContent.size === 0 &&
         entry.inFlightIds.size === 0 &&
-        entry.selectedIds.size === 0 &&
-        !entry.readingStore
+        entry.selectedIds.size === 0
       ) {
         continue;
       }
@@ -510,6 +534,7 @@ export class ScopedGraphRagManager {
     this.scopes.delete(key);
     entry.detached = true;
     entry.readingStore = false;
+    entry.deletedWhileReading.clear();
     entry.graphVersion += 1;
     entry.pending.clear();
     entry.selectedIds.clear();
@@ -815,6 +840,7 @@ export class ScopedGraphRagManager {
       entries.map(async (entry) => {
         entry.detached = true;
         entry.readingStore = false;
+        entry.deletedWhileReading.clear();
         entry.graphVersion += 1;
         entry.pending.clear();
         entry.selectedIds.clear();
@@ -934,6 +960,7 @@ export class ScopedGraphRagManager {
   private detachEntry(entry: ScopeEntry): void {
     entry.detached = true;
     entry.readingStore = false;
+    entry.deletedWhileReading.clear();
     entry.graphVersion += 1;
     if (this.scopes.get(entry.key) === entry) {
       this.scopes.delete(entry.key);
@@ -1000,6 +1027,7 @@ export class ScopedGraphRagManager {
         vectorStore: null,
         pending: new Map(),
         readingStore: false,
+        deletedWhileReading: new Set(),
         selectedIds: new Set(),
         inFlightIds: new Set(),
         ingestedContent: new Map(),
@@ -1143,11 +1171,12 @@ export class ScopedGraphRagManager {
 
       // Read the live scope INSIDE the serialized queue so a recall queued behind an
       // earlier ingestion never imports a stale snapshot of traces deleted while waiting.
-      // Hold `readingStore` while the read runs, then hand off the exact selected IDs to
-      // `entry.selectedIds` synchronously before releasing `readingStore`, so `forgetTraces`
-      // never misses a trace mid-selection while still skipping unrelated scopes stuck in LLM work.
+      // Record any IDs deleted while the read is in flight in `entry.deletedWhileReading`,
+      // then hand off surviving IDs to `entry.selectedIds` synchronously before clearing
+      // `readingStore`, so `forgetTraces` never misses a trace without blocking on unrelated reads.
       const liveById = new Map<string, MemoryTrace>();
       const toRemove: string[] = [];
+      entry.deletedWhileReading.clear();
       entry.readingStore = true;
       try {
         const liveTraces = await this.readLiveScopeTraces(store, entry.scope, entry.scopeId, remainingMs);
@@ -1155,7 +1184,7 @@ export class ScopedGraphRagManager {
           throw new Error('ScopedGraphRagManager scope detached');
         }
         for (const trace of liveTraces) {
-          if (isTraceStillLive(trace.id)) {
+          if (!entry.deletedWhileReading.has(trace.id) && isTraceStillLive(trace.id)) {
             liveById.set(trace.id, trace);
             entry.selectedIds.add(trace.id);
           }
@@ -1173,6 +1202,7 @@ export class ScopedGraphRagManager {
         }
       } finally {
         entry.readingStore = false;
+        entry.deletedWhileReading.clear();
       }
 
       try {

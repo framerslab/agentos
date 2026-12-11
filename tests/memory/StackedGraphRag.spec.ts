@@ -727,7 +727,7 @@ describe('Stacked GraphRAG + Layer 1 Entity Graph Activation', () => {
   });
 
   it('purges persisted SQL co_occurs edges on bulk deleteTraces even after reopening with graphActivation disabled', async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cogmem-sqlkg-off-'));
+    const dir = mkdtempSync(path.join(tmpdir(), 'cogmem-sqlkg-off-'));
     const dbPath = path.join(dir, 'brain.sqlite');
     try {
       const brain1 = await Brain.openSqlite(dbPath, { brainId: 'sqlkg-off' });
@@ -808,7 +808,7 @@ describe('Stacked GraphRAG + Layer 1 Entity Graph Activation', () => {
         await brain2.close();
       }
     } finally {
-      fs.rmSync(dir, { recursive: true, force: true });
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });
