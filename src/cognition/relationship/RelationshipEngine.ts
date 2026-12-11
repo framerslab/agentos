@@ -24,6 +24,8 @@ import {
   createBaselineSnapshot,
   deriveMemorySalience,
   derivePadOffset,
+  measureLockedPromptChars,
+  promptCharBudgetOf,
   renderPromptPosture,
   resolveHexacoMap,
 } from './transitions.js';
@@ -101,11 +103,17 @@ interface SessionDisclosureState {
 interface ConsolidationCursor {
   readonly createdAtMs: number;
   readonly eventId?: string;
+  readonly historyToken?: string;
 }
 
-interface ReadGeneration {
+interface InFlightOpMarker {
+  invalidated: boolean;
+}
+
+interface OpGuard {
   readonly global: number;
-  readonly user: number;
+  readonly marker?: InFlightOpMarker;
+  release(): void;
 }
 
 function assertNonEmptyId(value: unknown, field: string): string {
@@ -166,10 +174,12 @@ export class RelationshipEngine {
   private readonly lastObservedSnapshots = new Map<string, ObservedEntry>();
   private readonly sessionDisclosureState = new Map<string, SessionDisclosureState>();
   private readonly pendingWrites = new Map<string, Set<Promise<void>>>();
+  private readonly pendingExternal = new Map<string, Set<Promise<void>>>();
+  private readonly prepRawSnapshots = new WeakMap<RelationshipTurnPrepResult, RelationshipSnapshot>();
   private readonly consolidationCursors = new Map<string, ConsolidationCursor>();
   private readonly consolidationLocks = new Map<string, Promise<unknown>>();
   private invalidationGen = 0;
-  private readonly userInvalidationGen = new Map<string, number>();
+  private readonly activeUserOps = new Map<string, Set<InFlightOpMarker>>();
 
   private metricsState = {
     readCount: 0,
@@ -265,29 +275,71 @@ export class RelationshipEngine {
     }
   }
 
-  private currentReadGen(
+  private beginOp(
     counterpartyKind: RelationshipCounterpartyKind,
     counterpartyId: string,
-  ): ReadGeneration {
+  ): OpGuard {
+    const global = this.invalidationGen;
+    if (counterpartyKind !== 'user') {
+      return { global, release: () => undefined };
+    }
+    const marker: InFlightOpMarker = { invalidated: false };
+    let bucket = this.activeUserOps.get(counterpartyId);
+    if (!bucket) {
+      bucket = new Set<InFlightOpMarker>();
+      this.activeUserOps.set(counterpartyId, bucket);
+    }
+    bucket.add(marker);
+    let released = false;
     return {
-      global: this.invalidationGen,
-      user: counterpartyKind === 'user' ? (this.userInvalidationGen.get(counterpartyId) ?? 0) : 0,
+      global,
+      marker,
+      release: () => {
+        if (released) return;
+        released = true;
+        const current = this.activeUserOps.get(counterpartyId);
+        if (!current) return;
+        current.delete(marker);
+        if (current.size === 0) {
+          this.activeUserOps.delete(counterpartyId);
+        }
+      },
     };
   }
 
-  private isReadGenStale(
-    counterpartyKind: RelationshipCounterpartyKind,
-    counterpartyId: string,
-    captured: ReadGeneration,
-  ): boolean {
-    if (this.invalidationGen !== captured.global) return true;
-    if (
-      counterpartyKind === 'user' &&
-      (this.userInvalidationGen.get(counterpartyId) ?? 0) !== captured.user
-    ) {
-      return true;
+  private isOpStale(op: OpGuard): boolean {
+    return this.invalidationGen !== op.global || op.marker?.invalidated === true;
+  }
+
+  private invokeOnError(
+    error: unknown,
+    context: {
+      operation: 'read' | 'score_write' | 'prune' | 'hook';
+      counterpartyKind: RelationshipCounterpartyKind;
+    },
+  ): void {
+    const handler = this.config.onError;
+    if (!handler) return;
+    try {
+      const result = handler(asError(error), context);
+      if (result && typeof (result as PromiseLike<void>).then === 'function') {
+        void Promise.resolve(result).catch(() => undefined);
+      }
+    } catch {
+      // Never allow an onError callback failure to crash the turn or trigger an unhandled rejection.
     }
-    return false;
+  }
+
+  private assertLockedBoundaryBudget(snapshot: RelationshipSnapshot): void {
+    if (!this.config.consumers.promptContext) return;
+    if (!snapshot.boundaries.some((b) => b.locked)) return;
+    const charBudget = promptCharBudgetOf(this.config.maxPromptTokens);
+    const requiredLockedChars = measureLockedPromptChars(snapshot.boundaries);
+    if (requiredLockedChars > charBudget) {
+      throw new RangeError(
+        `relationship: locked boundaries require ${requiredLockedChars} chars, exceeding prompt budget of ${charBudget} chars (maxPromptTokens=${this.config.maxPromptTokens})`,
+      );
+    }
   }
 
   private reportHookError(error: unknown, counterpartyKind: RelationshipCounterpartyKind): void {
@@ -295,13 +347,7 @@ export class RelationshipEngine {
       operation: 'hook',
       ...listedErrorFields(error),
     });
-    if (this.config.onError) {
-      try {
-        this.config.onError(asError(error), { operation: 'hook', counterpartyKind });
-      } catch {
-        // Never allow an onError callback failure to crash the turn.
-      }
-    }
+    this.invokeOnError(error, { operation: 'hook', counterpartyKind });
   }
 
   private async checkUserAllowed(userId: string, turnContext?: unknown): Promise<boolean> {
@@ -453,20 +499,24 @@ export class RelationshipEngine {
       return cached;
     }
     this.metricsState.cacheMisses += 1;
-    const gen = this.currentReadGen(counterpartyKind, counterpartyId);
-    const loaded = await this.store.getSnapshot(
-      this.brainId,
-      this.agentId,
-      counterpartyKind,
-      counterpartyId,
-    );
-    if (this.isReadGenStale(counterpartyKind, counterpartyId, gen)) {
-      return null;
+    const op = this.beginOp(counterpartyKind, counterpartyId);
+    try {
+      const loaded = await this.store.getSnapshot(
+        this.brainId,
+        this.agentId,
+        counterpartyKind,
+        counterpartyId,
+      );
+      if (this.isOpStale(op)) {
+        return null;
+      }
+      if (loaded) {
+        this.setInTtlCache(counterpartyKind, counterpartyId, loaded, now);
+      }
+      return loaded;
+    } finally {
+      op.release();
     }
-    if (loaded) {
-      this.setInTtlCache(counterpartyKind, counterpartyId, loaded, now);
-    }
-    return loaded;
   }
 
   private async runStoreTransition(
@@ -606,16 +656,35 @@ export class RelationshipEngine {
     nowMs?: number;
     policySuppressed?: boolean;
     turnContext?: unknown;
+    abortSignal?: AbortSignal;
   }): Promise<RelationshipTurnPrepResult> {
     const counterpartyId = assertNonEmptyId(input.counterpartyId, 'counterpartyId');
     const sessionId = assertNonEmptyId(input.sessionId, 'sessionId');
     const now =
       input.nowMs !== undefined ? assertFiniteTimestamp(input.nowMs, 'nowMs') : this.nowMs();
+    const abortedResult = (): RelationshipTurnPrepResult => ({
+      suppressed: true,
+      crisisActive: false,
+      suppressScoring: true,
+      suppressPrompt: true,
+      snapshot: null,
+      promptBlock: null,
+      padOffset: null,
+      salienceMultiplier: 1.0,
+      preparedAtMs: now,
+    });
+
+    if (input.abortSignal?.aborted) {
+      return abortedResult();
+    }
 
     // Step 1: Unconditional policy & tombstone kill-switch (policySuppressed is strictly deny-only)
     const suppressed =
       input.policySuppressed === true ||
       !(await this.checkUserAllowed(counterpartyId, input.turnContext));
+    if (input.abortSignal?.aborted) {
+      return abortedResult();
+    }
     if (suppressed) {
       this.setObservedEntry(counterpartyId, { snapshot: null, suppressed: true });
       return {
@@ -627,11 +696,15 @@ export class RelationshipEngine {
         promptBlock: null,
         padOffset: null,
         salienceMultiplier: 1.0,
+        preparedAtMs: now,
       };
     }
 
     // Step 2: Pure nowMs disclosure cadence check (zero setInterval timers)
     if (this.config.onDisclosureDue) {
+      if (input.abortSignal?.aborted) {
+        return abortedResult();
+      }
       const existing = this.sessionDisclosureState.get(sessionId);
       if (!existing) {
         this.sessionDisclosureState.set(sessionId, {
@@ -649,6 +722,9 @@ export class RelationshipEngine {
           });
         } catch (err) {
           this.reportHookError(err, 'user');
+        }
+        if (input.abortSignal?.aborted) {
+          return abortedResult();
         }
       } else {
         if (now < existing.lastDisclosedAtMs) {
@@ -672,6 +748,9 @@ export class RelationshipEngine {
           } catch (err) {
             this.reportHookError(err, 'user');
           }
+          if (input.abortSignal?.aborted) {
+            return abortedResult();
+          }
         }
       }
     }
@@ -680,6 +759,9 @@ export class RelationshipEngine {
     let crisisActive = false;
     let suppressScoring = false;
     if (this.config.onCrisisSignal) {
+      if (input.abortSignal?.aborted) {
+        return abortedResult();
+      }
       let result: CrisisSignalResult | null | undefined;
       try {
         result = await this.config.onCrisisSignal({
@@ -691,6 +773,10 @@ export class RelationshipEngine {
       } catch (err) {
         this.reportHookError(err, 'user');
         result = { active: true, suppressScoring: true, suppressPrompt: true };
+      }
+
+      if (input.abortSignal?.aborted) {
+        return abortedResult();
       }
 
       if (result?.active === true) {
@@ -722,105 +808,123 @@ export class RelationshipEngine {
             promptBlock: null,
             padOffset: null,
             salienceMultiplier: 1.0,
+            preparedAtMs: now,
           };
         }
       }
     }
 
-    // Step 4: Hot-path snapshot read (snapshot table only; fail-open to neutral on storage error)
-    const readGen = this.currentReadGen('user', counterpartyId);
-    let loadedSnapshot: RelationshipSnapshot | null;
-    try {
-      loadedSnapshot = await this.readSnapshotRaw('user', counterpartyId, now);
-    } catch (err) {
-      relationshipLog.warn('relationship.storage_failed', {
-        operation: 'read',
-        ...listedErrorFields(err),
-      });
-      if (this.config.onError) {
-        try {
-          this.config.onError(asError(err), { operation: 'read', counterpartyKind: 'user' });
-        } catch {
-          // Never allow an onError callback failure to crash the turn.
-        }
-      }
-      return {
-        suppressed: false,
-        crisisActive,
-        suppressScoring,
-        suppressPrompt: false,
-        snapshot: null,
-        promptBlock: null,
-        padOffset: null,
-        salienceMultiplier: 1.0,
-      };
+    if (input.abortSignal?.aborted) {
+      return abortedResult();
     }
 
-    if (this.isReadGenStale('user', counterpartyId, readGen)) {
-      if (!(await this.checkUserAllowed(counterpartyId, input.turnContext))) {
-        this.setObservedEntry(counterpartyId, { snapshot: null, suppressed: true });
+    // Step 4: Hot-path snapshot read (snapshot table only; fail-open to neutral on storage error)
+    const readOp = this.beginOp('user', counterpartyId);
+    let loadedSnapshot: RelationshipSnapshot | null;
+    try {
+      try {
+        loadedSnapshot = await this.readSnapshotRaw('user', counterpartyId, now);
+      } catch (err) {
+        relationshipLog.warn('relationship.storage_failed', {
+          operation: 'read',
+          ...listedErrorFields(err),
+        });
+        this.invokeOnError(err, { operation: 'read', counterpartyKind: 'user' });
         return {
-          suppressed: true,
-          crisisActive: false,
-          suppressScoring: true,
-          suppressPrompt: true,
+          suppressed: false,
+          crisisActive,
+          suppressScoring,
+          suppressPrompt: false,
           snapshot: null,
           promptBlock: null,
           padOffset: null,
           salienceMultiplier: 1.0,
+          preparedAtMs: now,
         };
       }
-      loadedSnapshot = null;
-    }
 
-    const rawSnapshot =
-      loadedSnapshot ??
-      createBaselineSnapshot({
-        brainId: this.brainId,
-        agentId: this.agentId,
-        counterpartyKind: 'user',
-        counterpartyId,
-        config: this.config,
-        nowMs: now,
-        version: 0,
-      });
-
-    if (!this.isReadGenStale('user', counterpartyId, readGen)) {
-      this.setObservedEntry(counterpartyId, { snapshot: rawSnapshot, suppressed: false });
-    }
-    const decayed = applyDecay(rawSnapshot, now, this.config, this.hexaco);
-
-    // Step 5: Compute consumer outputs (synchronous lexical turn impact feeds memory salience pre-filing)
-    let turnImpactDelta = 0;
-    if (!suppressScoring && this.config.consumers.memorySalience && input.userText.length > 0) {
-      const lexPreview = scoreTurn(input.userText, this.config, this.hexaco);
-      if (!lexPreview.skipWrite) {
-        turnImpactDelta = Math.max(
-          Math.abs(lexPreview.deltas.trust),
-          Math.abs(lexPreview.deltas.respect),
-          this.config.axes.affection.enabled ? Math.abs(lexPreview.deltas.affection) : 0,
-          Math.abs(lexPreview.deltas.tension),
-        );
+      if (input.abortSignal?.aborted) {
+        return abortedResult();
       }
-    }
-    const promptBlock = this.config.consumers.promptContext
-      ? renderPromptPosture(decayed, this.config)
-      : null;
-    const padOffset = this.config.consumers.moodCoupling ? derivePadOffset(decayed) : null;
-    const salienceMultiplier = this.config.consumers.memorySalience
-      ? deriveMemorySalience(decayed, turnImpactDelta)
-      : 1.0;
 
-    return {
-      suppressed: false,
-      crisisActive,
-      suppressScoring,
-      suppressPrompt: false,
-      snapshot: decayed,
-      promptBlock,
-      padOffset,
-      salienceMultiplier,
-    };
+      if (this.isOpStale(readOp)) {
+        if (!(await this.checkUserAllowed(counterpartyId, input.turnContext))) {
+          if (input.abortSignal?.aborted) {
+            return abortedResult();
+          }
+          this.setObservedEntry(counterpartyId, { snapshot: null, suppressed: true });
+          return {
+            suppressed: true,
+            crisisActive: false,
+            suppressScoring: true,
+            suppressPrompt: true,
+            snapshot: null,
+            promptBlock: null,
+            padOffset: null,
+            salienceMultiplier: 1.0,
+            preparedAtMs: now,
+          };
+        }
+        if (input.abortSignal?.aborted) {
+          return abortedResult();
+        }
+        loadedSnapshot = null;
+      }
+
+      const rawSnapshot =
+        loadedSnapshot ??
+        createBaselineSnapshot({
+          brainId: this.brainId,
+          agentId: this.agentId,
+          counterpartyKind: 'user',
+          counterpartyId,
+          config: this.config,
+          nowMs: now,
+          version: 0,
+        });
+
+      if (!this.isOpStale(readOp)) {
+        this.setObservedEntry(counterpartyId, { snapshot: rawSnapshot, suppressed: false });
+      }
+      const decayed = applyDecay(rawSnapshot, now, this.config, this.hexaco);
+
+      // Step 5: Compute consumer outputs (synchronous lexical turn impact feeds memory salience pre-filing)
+      let turnImpactDelta = 0;
+      if (!suppressScoring && this.config.consumers.memorySalience && input.userText.length > 0) {
+        const lexPreview = scoreTurn(input.userText, this.config, this.hexaco);
+        if (!lexPreview.skipWrite) {
+          turnImpactDelta = Math.max(
+            Math.abs(lexPreview.deltas.trust),
+            Math.abs(lexPreview.deltas.respect),
+            this.config.axes.affection.enabled ? Math.abs(lexPreview.deltas.affection) : 0,
+            Math.abs(lexPreview.deltas.tension),
+          );
+        }
+      }
+      const promptBlock = this.config.consumers.promptContext
+        ? renderPromptPosture(decayed, this.config)
+        : null;
+      const padOffset = this.config.consumers.moodCoupling ? derivePadOffset(decayed) : null;
+      const salienceMultiplier = this.config.consumers.memorySalience
+        ? deriveMemorySalience(decayed, turnImpactDelta)
+        : 1.0;
+
+      const prepResult: RelationshipTurnPrepResult = {
+        suppressed: false,
+        crisisActive,
+        suppressScoring,
+        suppressPrompt: false,
+        snapshot: decayed,
+        promptBlock,
+        padOffset,
+        salienceMultiplier,
+        preparedAtMs: now,
+      };
+      this.prepRawSnapshots.set(prepResult, rawSnapshot);
+      return prepResult;
+    } finally {
+      readOp.release();
+    }
   }
 
   /**
@@ -849,31 +953,52 @@ export class RelationshipEngine {
       input.nowMs !== undefined ? assertFiniteTimestamp(input.nowMs, 'nowMs') : this.nowMs();
     const lex = scoreTurn(input.userText, this.config, this.hexaco);
 
+    // Anchor preview and evaluator reads to the raw undecayed snapshot (or prep.preparedAtMs for
+    // synthetic preps) so time decay is applied exactly once up to `now`.
+    const rawFromPrep = this.prepRawSnapshots.get(prep);
+    const previewSource =
+      rawFromPrep ??
+      (prep.snapshot
+        ? { ...prep.snapshot, updatedAtMs: prep.preparedAtMs ?? now }
+        : createBaselineSnapshot({
+            brainId: this.brainId,
+            agentId: this.agentId,
+            counterpartyKind: 'user',
+            counterpartyId,
+            config: this.config,
+            nowMs: now,
+            version: 0,
+          }));
+    const previewAtEval = applyDecay(previewSource, now, this.config, this.hexaco);
+
     let evalResult: RelationshipEvaluatorResult | null = null;
     if (this.config.evaluator) {
-      const snapshotForEval =
-        prep.snapshot ??
-        createBaselineSnapshot({
-          brainId: this.brainId,
-          agentId: this.agentId,
-          counterpartyKind: 'user',
-          counterpartyId,
-          config: this.config,
-          nowMs: now,
-          version: 0,
-        });
       try {
         const rawEval = await this.config.evaluator({
           agentId: this.agentId,
           counterpartyId,
           userText: input.userText,
           assistantText: input.assistantText,
-          snapshot: snapshotForEval,
+          snapshot: previewAtEval,
           hexaco: this.hexaco,
           nowMs: now,
         });
         if (rawEval !== null && rawEval !== undefined) {
           this.validateEventInput(rawEval, true);
+          if (rawEval.addBoundaries && rawEval.addBoundaries.length > 0) {
+            const boundaryCheck = applyDelta(
+              previewSource,
+              {
+                source: 'evaluator',
+                reasonCode: rawEval.reasonCode,
+                addBoundaries: rawEval.addBoundaries,
+              },
+              this.config,
+              this.hexaco,
+              now,
+            );
+            this.assertLockedBoundaryBudget(boundaryCheck.next);
+          }
           evalResult = rawEval;
         }
       } catch (err) {
@@ -930,100 +1055,107 @@ export class RelationshipEngine {
     };
 
     const runWrite = async (): Promise<RelationshipTurnObserveResult> => {
-      const writeGen = this.currentReadGen('user', counterpartyId);
+      const writeOp = this.beginOp('user', counterpartyId);
       let previousSnapshot: RelationshipSnapshot | undefined;
       let addedMilestoneCount = 0;
 
-      const outcome = await this.runStoreTransition('user', counterpartyId, () =>
-        this.store.applyTransition({
-          brainId: this.brainId,
-          agentId: this.agentId,
-          counterpartyKind: 'user',
-          counterpartyId,
-          createDefault: (ts) =>
-            createBaselineSnapshot({
-              brainId: this.brainId,
-              agentId: this.agentId,
-              counterpartyKind: 'user',
-              counterpartyId,
-              config: this.config,
-              nowMs: ts,
-              version: 0,
-            }),
-          compute: (current) => {
-            previousSnapshot = applyDecay(current, now, this.config, this.hexaco);
-            const applied = applyDelta(current, eventInput, this.config, this.hexaco, now);
-            addedMilestoneCount = applied.appliedDeltas.addedMilestones.length;
-            const deltasPayload: RelationshipDeltas = {};
-            if (applied.appliedDeltas.trust !== 0) deltasPayload.trust = applied.appliedDeltas.trust;
-            if (applied.appliedDeltas.respect !== 0) deltasPayload.respect = applied.appliedDeltas.respect;
-            if (this.config.axes.affection.enabled && applied.appliedDeltas.affection !== 0) {
-              deltasPayload.affection = applied.appliedDeltas.affection;
-            }
-            if (applied.appliedDeltas.tension !== 0) deltasPayload.tension = applied.appliedDeltas.tension;
-            if (Object.keys(applied.appliedDeltas.customAxes).length > 0) {
-              deltasPayload.customAxes = applied.appliedDeltas.customAxes;
-            }
-            if (applied.appliedDeltas.addedMilestones.length > 0) {
-              deltasPayload.addedMilestones = applied.appliedDeltas.addedMilestones;
-            }
-            if (applied.appliedDeltas.addedBoundaries.length > 0) {
-              deltasPayload.addedBoundaries = applied.appliedDeltas.addedBoundaries;
-            }
-
-            return {
-              next: applied.next,
-              event: {
+      try {
+        const outcome = await this.runStoreTransition('user', counterpartyId, () =>
+          this.store.applyTransition({
+            brainId: this.brainId,
+            agentId: this.agentId,
+            counterpartyKind: 'user',
+            counterpartyId,
+            createDefault: (ts) =>
+              createBaselineSnapshot({
                 brainId: this.brainId,
                 agentId: this.agentId,
                 counterpartyKind: 'user',
                 counterpartyId,
-                source,
-                reasonCode,
-                deltas: deltasPayload,
-                supersedesEventId: null,
-                createdAtMs: now,
-              },
-              skipWrite: false,
-            };
-          },
-          maxEventsPerPair: this.config.maxEventsPerPair,
-          retentionDays: this.config.retentionDays,
-          nowMs: now,
-        }),
-      );
+                config: this.config,
+                nowMs: ts,
+                version: 0,
+              }),
+            compute: (current) => {
+              previousSnapshot = applyDecay(current, now, this.config, this.hexaco);
+              const applied = applyDelta(current, eventInput, this.config, this.hexaco, now);
+              if (eventInput.addBoundaries && eventInput.addBoundaries.length > 0) {
+                this.assertLockedBoundaryBudget(applied.next);
+              }
+              addedMilestoneCount = applied.appliedDeltas.addedMilestones.length;
+              const deltasPayload: RelationshipDeltas = {};
+              if (applied.appliedDeltas.trust !== 0) deltasPayload.trust = applied.appliedDeltas.trust;
+              if (applied.appliedDeltas.respect !== 0) deltasPayload.respect = applied.appliedDeltas.respect;
+              if (this.config.axes.affection.enabled && applied.appliedDeltas.affection !== 0) {
+                deltasPayload.affection = applied.appliedDeltas.affection;
+              }
+              if (applied.appliedDeltas.tension !== 0) deltasPayload.tension = applied.appliedDeltas.tension;
+              if (Object.keys(applied.appliedDeltas.customAxes).length > 0) {
+                deltasPayload.customAxes = applied.appliedDeltas.customAxes;
+              }
+              if (applied.appliedDeltas.addedMilestones.length > 0) {
+                deltasPayload.addedMilestones = applied.appliedDeltas.addedMilestones;
+              }
+              if (applied.appliedDeltas.addedBoundaries.length > 0) {
+                deltasPayload.addedBoundaries = applied.appliedDeltas.addedBoundaries;
+              }
 
-      if (outcome.refused || !outcome.snapshot) {
-        return { skipped: true, snapshot: null, event: null, gmiEvents: [] };
-      }
+              return {
+                next: applied.next,
+                event: {
+                  brainId: this.brainId,
+                  agentId: this.agentId,
+                  counterpartyKind: 'user',
+                  counterpartyId,
+                  source,
+                  reasonCode,
+                  deltas: deltasPayload,
+                  supersedesEventId: null,
+                  createdAtMs: now,
+                },
+                skipWrite: false,
+              };
+            },
+            maxEventsPerPair: this.config.maxEventsPerPair,
+            retentionDays: this.config.retentionDays,
+            nowMs: now,
+          }),
+        );
 
-      if (!this.isReadGenStale('user', counterpartyId, writeGen)) {
-        this.setInTtlCache('user', counterpartyId, outcome.snapshot, now);
-        this.setObservedEntry(counterpartyId, { snapshot: outcome.snapshot, suppressed: false });
-      }
-
-      const gmiEvents = this.computeGmiEvents(
-        previousSnapshot,
-        outcome.snapshot,
-        addedMilestoneCount,
-        source,
-      );
-      if (outcome.event) {
-        this.emitCommitTelemetry('user', outcome.snapshot, outcome.event, outcome.casRetries ?? 0);
-      }
-      if (gmiEvents.length > 0 && input.onCommitted) {
-        try {
-          input.onCommitted(gmiEvents);
-        } catch {
-          // Never fail write completion on observer callback.
+        if (outcome.refused || !outcome.snapshot) {
+          return { skipped: true, snapshot: null, event: null, gmiEvents: [] };
         }
+
+        if (!this.isOpStale(writeOp)) {
+          this.setInTtlCache('user', counterpartyId, outcome.snapshot, now);
+          this.setObservedEntry(counterpartyId, { snapshot: outcome.snapshot, suppressed: false });
+        }
+
+        const gmiEvents = this.computeGmiEvents(
+          previousSnapshot,
+          outcome.snapshot,
+          addedMilestoneCount,
+          source,
+        );
+        if (outcome.event) {
+          this.emitCommitTelemetry('user', outcome.snapshot, outcome.event, outcome.casRetries ?? 0);
+        }
+        if (gmiEvents.length > 0 && input.onCommitted) {
+          try {
+            input.onCommitted(gmiEvents);
+          } catch {
+            // Never fail write completion on observer callback.
+          }
+        }
+        return {
+          skipped: false,
+          snapshot: outcome.snapshot,
+          event: outcome.event ?? null,
+          gmiEvents,
+        };
+      } finally {
+        writeOp.release();
       }
-      return {
-        skipped: false,
-        snapshot: outcome.snapshot,
-        event: outcome.event ?? null,
-        gmiEvents,
-      };
     };
 
     const reportWriteFailure = (error: unknown): void => {
@@ -1032,16 +1164,10 @@ export class RelationshipEngine {
         operation: 'write',
         ...listedErrorFields(error),
       });
-      if (this.config.onError) {
-        try {
-          this.config.onError(asError(error), {
-            operation: 'score_write',
-            counterpartyKind: 'user',
-          });
-        } catch {
-          // Never allow onError to trigger an unhandled rejection or fail a turn.
-        }
-      }
+      this.invokeOnError(error, {
+        operation: 'score_write',
+        counterpartyKind: 'user',
+      });
     };
 
     if (this.config.writeMode === 'sync') {
@@ -1053,21 +1179,11 @@ export class RelationshipEngine {
       }
     }
 
-    // Compute immediate turn-scoped GMI event hints synchronously so metaprompts react on this turn.
-    const previewBase =
-      prep.snapshot ??
-      createBaselineSnapshot({
-        brainId: this.brainId,
-        agentId: this.agentId,
-        counterpartyKind: 'user',
-        counterpartyId,
-        config: this.config,
-        nowMs: now,
-        version: 0,
-      });
-    const previewApplied = applyDelta(previewBase, eventInput, this.config, this.hexaco, now);
+    // Compute immediate turn-scoped GMI event hints synchronously using the single-decayed
+    // evaluation snapshot so metaprompts match the committed transition without double-decay.
+    const previewApplied = applyDelta(previewSource, eventInput, this.config, this.hexaco, now);
     const provisionalGmiEvents = this.computeGmiEvents(
-      previewBase,
+      previewAtEval,
       previewApplied.next,
       previewApplied.appliedDeltas.addedMilestones.length,
       source,
@@ -1106,13 +1222,17 @@ export class RelationshipEngine {
       return null;
     }
     const now = this.nowMs();
-    const readGen = this.currentReadGen('user', id);
-    const raw = await this.readSnapshotRaw('user', id, now);
-    if (!raw || this.isReadGenStale('user', id, readGen)) {
-      return null;
+    const readOp = this.beginOp('user', id);
+    try {
+      const raw = await this.readSnapshotRaw('user', id, now);
+      if (!raw || this.isOpStale(readOp)) {
+        return null;
+      }
+      this.setObservedEntry(id, { snapshot: raw, suppressed: false });
+      return applyDecay(raw, now, this.config, this.hexaco);
+    } finally {
+      readOp.release();
     }
-    this.setObservedEntry(id, { snapshot: raw, suppressed: false });
-    return applyDecay(raw, now, this.config, this.hexaco);
   }
 
   /**
@@ -1157,120 +1277,134 @@ export class RelationshipEngine {
         : this.nowMs();
     const source: RelationshipEventSource = replacement.source ?? 'system';
 
-    const writeGen = this.currentReadGen('user', id);
-    const outcome = await this.runStoreTransition('user', id, () =>
-      this.store.applyTransition({
-        brainId: this.brainId,
-        agentId: this.agentId,
-        counterpartyKind: 'user',
-        counterpartyId: id,
-        supersedeEventId: targetEventId,
-        createDefault: (ts) =>
-          createBaselineSnapshot({
-            brainId: this.brainId,
-            agentId: this.agentId,
-            counterpartyKind: 'user',
-            counterpartyId: id,
-            config: this.config,
-            nowMs: ts,
-            version: 0,
-          }),
-        compute: (current, supersededEvent) => {
-          const orig = supersededEvent?.deltas ?? {};
-          const rep = replacement.deltas ?? {};
-
-          const netTrust = (rep.trust ?? 0) - (orig.trust ?? 0);
-          const netRespect = (rep.respect ?? 0) - (orig.respect ?? 0);
-          const netAffection = this.config.axes.affection.enabled
-            ? (rep.affection ?? 0) - (orig.affection ?? 0)
-            : 0;
-          const netTension = (rep.tension ?? 0) - (orig.tension ?? 0);
-
-          const customKeys = new Set<string>([
-            ...Object.keys(orig.customAxes ?? {}),
-            ...Object.keys(rep.customAxes ?? {}),
-          ]);
-          const netCustomAxes: Record<string, number> = {};
-          for (const k of customKeys) {
-            if (!Object.prototype.hasOwnProperty.call(this.config.customAxes, k)) continue;
-            netCustomAxes[k] = (rep.customAxes?.[k] ?? 0) - (orig.customAxes?.[k] ?? 0);
-          }
-
-          const applied = applyDelta(
-            current,
-            {
-              source,
-              reasonCode: replacement.reasonCode,
-              deltas: {
-                trust: netTrust,
-                respect: netRespect,
-                ...(this.config.axes.affection.enabled ? { affection: netAffection } : {}),
-                tension: netTension,
-                ...(Object.keys(netCustomAxes).length > 0 ? { customAxes: netCustomAxes } : {}),
-              },
-              addMilestones: replacement.addMilestones,
-              supersedeMilestones: replacement.supersedeMilestones,
-              addBoundaries: replacement.addBoundaries,
-            },
-            this.config,
-            this.hexaco,
-            now,
-          );
-
-          const netDeltas: RelationshipDeltas = {};
-          if (applied.appliedDeltas.trust !== 0) netDeltas.trust = applied.appliedDeltas.trust;
-          if (applied.appliedDeltas.respect !== 0) netDeltas.respect = applied.appliedDeltas.respect;
-          if (this.config.axes.affection.enabled && applied.appliedDeltas.affection !== 0) {
-            netDeltas.affection = applied.appliedDeltas.affection;
-          }
-          if (applied.appliedDeltas.tension !== 0) netDeltas.tension = applied.appliedDeltas.tension;
-          if (Object.keys(applied.appliedDeltas.customAxes).length > 0) {
-            netDeltas.customAxes = applied.appliedDeltas.customAxes;
-          }
-          if (applied.appliedDeltas.addedMilestones.length > 0) {
-            netDeltas.addedMilestones = applied.appliedDeltas.addedMilestones;
-          }
-          if (applied.appliedDeltas.supersededMilestones.length > 0) {
-            netDeltas.supersededMilestones = applied.appliedDeltas.supersededMilestones;
-          }
-          if (applied.appliedDeltas.addedBoundaries.length > 0) {
-            netDeltas.addedBoundaries = applied.appliedDeltas.addedBoundaries;
-          }
-
-          return {
-            next: applied.next,
-            event: {
+    const writeOp = this.beginOp('user', id);
+    try {
+      const outcome = await this.runStoreTransition('user', id, () =>
+        this.store.applyTransition({
+          brainId: this.brainId,
+          agentId: this.agentId,
+          counterpartyKind: 'user',
+          counterpartyId: id,
+          supersedeEventId: targetEventId,
+          createDefault: (ts) =>
+            createBaselineSnapshot({
               brainId: this.brainId,
               agentId: this.agentId,
               counterpartyKind: 'user',
               counterpartyId: id,
-              source,
-              reasonCode: replacement.reasonCode,
-              deltas: netDeltas,
-              supersedesEventId: targetEventId,
-              createdAtMs: now,
-            },
-            skipWrite: false,
-          };
-        },
-        maxEventsPerPair: this.config.maxEventsPerPair,
-        retentionDays: this.config.retentionDays,
-        nowMs: now,
-      }),
-    );
+              config: this.config,
+              nowMs: ts,
+              version: 0,
+            }),
+          compute: (current, supersededEvent) => {
+            const orig = supersededEvent?.deltas ?? {};
+            const rep = replacement.deltas ?? {};
 
-    if (outcome.refused || !outcome.snapshot) {
-      throw new Error('Relationship updates are suppressed for this user.');
-    }
+            const netTrust = (rep.trust ?? 0) - (orig.trust ?? 0);
+            const netRespect = (rep.respect ?? 0) - (orig.respect ?? 0);
+            const netAffection = this.config.axes.affection.enabled
+              ? (rep.affection ?? 0) - (orig.affection ?? 0)
+              : 0;
+            const netTension = (rep.tension ?? 0) - (orig.tension ?? 0);
 
-    if (!this.isReadGenStale('user', id, writeGen)) {
-      this.setInTtlCache('user', id, outcome.snapshot, now);
-      this.setObservedEntry(id, { snapshot: outcome.snapshot, suppressed: false });
+            const customKeys = new Set<string>([
+              ...Object.keys(orig.customAxes ?? {}),
+              ...Object.keys(rep.customAxes ?? {}),
+            ]);
+            const netCustomAxes: Record<string, number> = {};
+            for (const k of customKeys) {
+              if (!Object.prototype.hasOwnProperty.call(this.config.customAxes, k)) continue;
+              const repVal = rep.customAxes?.[k] ?? 0;
+              const origVal = orig.customAxes?.[k] ?? 0;
+              const diff = repVal - origVal;
+              netCustomAxes[k] = Number.isFinite(diff)
+                ? diff
+                : repVal > origVal
+                  ? Number.MAX_VALUE
+                  : -Number.MAX_VALUE;
+            }
+
+            const applied = applyDelta(
+              current,
+              {
+                source,
+                reasonCode: replacement.reasonCode,
+                deltas: {
+                  trust: netTrust,
+                  respect: netRespect,
+                  ...(this.config.axes.affection.enabled ? { affection: netAffection } : {}),
+                  tension: netTension,
+                  ...(Object.keys(netCustomAxes).length > 0 ? { customAxes: netCustomAxes } : {}),
+                },
+                addMilestones: replacement.addMilestones,
+                supersedeMilestones: replacement.supersedeMilestones,
+                addBoundaries: replacement.addBoundaries,
+              },
+              this.config,
+              this.hexaco,
+              now,
+            );
+            if (replacement.addBoundaries && replacement.addBoundaries.length > 0) {
+              this.assertLockedBoundaryBudget(applied.next);
+            }
+
+            const netDeltas: RelationshipDeltas = {};
+            if (applied.appliedDeltas.trust !== 0) netDeltas.trust = applied.appliedDeltas.trust;
+            if (applied.appliedDeltas.respect !== 0) netDeltas.respect = applied.appliedDeltas.respect;
+            if (this.config.axes.affection.enabled && applied.appliedDeltas.affection !== 0) {
+              netDeltas.affection = applied.appliedDeltas.affection;
+            }
+            if (applied.appliedDeltas.tension !== 0) netDeltas.tension = applied.appliedDeltas.tension;
+            if (Object.keys(applied.appliedDeltas.customAxes).length > 0) {
+              netDeltas.customAxes = applied.appliedDeltas.customAxes;
+            }
+            if (applied.appliedDeltas.addedMilestones.length > 0) {
+              netDeltas.addedMilestones = applied.appliedDeltas.addedMilestones;
+            }
+            if (applied.appliedDeltas.supersededMilestones.length > 0) {
+              netDeltas.supersededMilestones = applied.appliedDeltas.supersededMilestones;
+            }
+            if (applied.appliedDeltas.addedBoundaries.length > 0) {
+              netDeltas.addedBoundaries = applied.appliedDeltas.addedBoundaries;
+            }
+
+            return {
+              next: applied.next,
+              event: {
+                brainId: this.brainId,
+                agentId: this.agentId,
+                counterpartyKind: 'user',
+                counterpartyId: id,
+                source,
+                reasonCode: replacement.reasonCode,
+                deltas: netDeltas,
+                supersedesEventId: targetEventId,
+                createdAtMs: now,
+              },
+              skipWrite: false,
+            };
+          },
+          maxEventsPerPair: this.config.maxEventsPerPair,
+          retentionDays: this.config.retentionDays,
+          nowMs: now,
+        }),
+      );
+
+      if (outcome.refused || !outcome.snapshot) {
+        throw new Error('Relationship updates are suppressed for this user.');
+      }
+
+      if (!this.isOpStale(writeOp)) {
+        this.setInTtlCache('user', id, outcome.snapshot, now);
+        this.setObservedEntry(id, { snapshot: outcome.snapshot, suppressed: false });
+      }
+      if (outcome.event) {
+        this.emitCommitTelemetry('user', outcome.snapshot, outcome.event, outcome.casRetries ?? 0);
+      }
+      return outcome.snapshot;
+    } finally {
+      writeOp.release();
     }
-    if (outcome.event) {
-      this.emitCommitTelemetry('user', outcome.snapshot, outcome.event, outcome.casRetries ?? 0);
-    }
-    return outcome.snapshot;
   }
 
   /** Read newest-first zero-PII provenance history for a user. Returns `[]` if suppressed/forgotten. */
@@ -1288,7 +1422,7 @@ export class RelationshipEngine {
   /** Reset relationship snapshot and events for a single user on this agent. */
   async resetRelationship(userId: string): Promise<void> {
     const id = assertNonEmptyId(userId, 'userId');
-    for (let i = 0; i < 5 && (this.pendingWrites.get(id)?.size ?? 0) > 0; i += 1) {
+    for (let i = 0; i < 5 && this.pendingWritesOf(id).size > 0; i += 1) {
       await this.drain(id);
     }
     await this.store.resetPair(this.brainId, this.agentId, 'user', id);
@@ -1330,92 +1464,99 @@ export class RelationshipEngine {
       input.nowMs !== undefined ? assertFiniteTimestamp(input.nowMs, 'nowMs') : this.nowMs();
     const source: RelationshipEventSource = input.source ?? 'system';
 
-    const writeGen = this.currentReadGen(counterpartyKind, counterpartyId);
-    const outcome = await this.runStoreTransition(counterpartyKind, counterpartyId, () =>
-      this.store.applyTransition({
-        brainId: this.brainId,
-        agentId: this.agentId,
-        counterpartyKind,
-        counterpartyId,
-        createDefault: (ts) =>
-          createBaselineSnapshot({
-            brainId: this.brainId,
-            agentId: this.agentId,
-            counterpartyKind,
-            counterpartyId,
-            config: this.config,
-            nowMs: ts,
-            version: 0,
-          }),
-        compute: (current) => {
-          const applied = applyDelta(
-            current,
-            { ...input, source },
-            this.config,
-            this.hexaco,
-            now,
-          );
-          const deltasPayload: RelationshipDeltas = {};
-          if (applied.appliedDeltas.trust !== 0) deltasPayload.trust = applied.appliedDeltas.trust;
-          if (applied.appliedDeltas.respect !== 0) deltasPayload.respect = applied.appliedDeltas.respect;
-          if (this.config.axes.affection.enabled && applied.appliedDeltas.affection !== 0) {
-            deltasPayload.affection = applied.appliedDeltas.affection;
-          }
-          if (applied.appliedDeltas.tension !== 0) deltasPayload.tension = applied.appliedDeltas.tension;
-          if (Object.keys(applied.appliedDeltas.customAxes).length > 0) {
-            deltasPayload.customAxes = applied.appliedDeltas.customAxes;
-          }
-          if (applied.appliedDeltas.addedMilestones.length > 0) {
-            deltasPayload.addedMilestones = applied.appliedDeltas.addedMilestones;
-          }
-          if (applied.appliedDeltas.supersededMilestones.length > 0) {
-            deltasPayload.supersededMilestones = applied.appliedDeltas.supersededMilestones;
-          }
-          if (applied.appliedDeltas.addedBoundaries.length > 0) {
-            deltasPayload.addedBoundaries = applied.appliedDeltas.addedBoundaries;
-          }
-
-          return {
-            next: applied.next,
-            event: {
+    const writeOp = this.beginOp(counterpartyKind, counterpartyId);
+    try {
+      const outcome = await this.runStoreTransition(counterpartyKind, counterpartyId, () =>
+        this.store.applyTransition({
+          brainId: this.brainId,
+          agentId: this.agentId,
+          counterpartyKind,
+          counterpartyId,
+          createDefault: (ts) =>
+            createBaselineSnapshot({
               brainId: this.brainId,
               agentId: this.agentId,
               counterpartyKind,
               counterpartyId,
-              source,
-              reasonCode: input.reasonCode,
-              deltas: deltasPayload,
-              supersedesEventId: null,
-              createdAtMs: now,
-            },
-            skipWrite: false,
-          };
-        },
-        maxEventsPerPair: this.config.maxEventsPerPair,
-        retentionDays: this.config.retentionDays,
-        nowMs: now,
-      }),
-    );
+              config: this.config,
+              nowMs: ts,
+              version: 0,
+            }),
+          compute: (current) => {
+            const applied = applyDelta(
+              current,
+              { ...input, source },
+              this.config,
+              this.hexaco,
+              now,
+            );
+            if (input.addBoundaries && input.addBoundaries.length > 0) {
+              this.assertLockedBoundaryBudget(applied.next);
+            }
+            const deltasPayload: RelationshipDeltas = {};
+            if (applied.appliedDeltas.trust !== 0) deltasPayload.trust = applied.appliedDeltas.trust;
+            if (applied.appliedDeltas.respect !== 0) deltasPayload.respect = applied.appliedDeltas.respect;
+            if (this.config.axes.affection.enabled && applied.appliedDeltas.affection !== 0) {
+              deltasPayload.affection = applied.appliedDeltas.affection;
+            }
+            if (applied.appliedDeltas.tension !== 0) deltasPayload.tension = applied.appliedDeltas.tension;
+            if (Object.keys(applied.appliedDeltas.customAxes).length > 0) {
+              deltasPayload.customAxes = applied.appliedDeltas.customAxes;
+            }
+            if (applied.appliedDeltas.addedMilestones.length > 0) {
+              deltasPayload.addedMilestones = applied.appliedDeltas.addedMilestones;
+            }
+            if (applied.appliedDeltas.supersededMilestones.length > 0) {
+              deltasPayload.supersededMilestones = applied.appliedDeltas.supersededMilestones;
+            }
+            if (applied.appliedDeltas.addedBoundaries.length > 0) {
+              deltasPayload.addedBoundaries = applied.appliedDeltas.addedBoundaries;
+            }
 
-    if (outcome.refused || !outcome.snapshot) {
-      throw new Error('Relationship updates are suppressed for this user.');
-    }
-
-    if (!this.isReadGenStale(counterpartyKind, counterpartyId, writeGen)) {
-      this.setInTtlCache(counterpartyKind, counterpartyId, outcome.snapshot, now);
-      if (counterpartyKind === 'user') {
-        this.setObservedEntry(counterpartyId, { snapshot: outcome.snapshot, suppressed: false });
-      }
-    }
-    if (outcome.event) {
-      this.emitCommitTelemetry(
-        counterpartyKind,
-        outcome.snapshot,
-        outcome.event,
-        outcome.casRetries ?? 0,
+            return {
+              next: applied.next,
+              event: {
+                brainId: this.brainId,
+                agentId: this.agentId,
+                counterpartyKind,
+                counterpartyId,
+                source,
+                reasonCode: input.reasonCode,
+                deltas: deltasPayload,
+                supersedesEventId: null,
+                createdAtMs: now,
+              },
+              skipWrite: false,
+            };
+          },
+          maxEventsPerPair: this.config.maxEventsPerPair,
+          retentionDays: this.config.retentionDays,
+          nowMs: now,
+        }),
       );
+
+      if (outcome.refused || !outcome.snapshot) {
+        throw new Error('Relationship updates are suppressed for this user.');
+      }
+
+      if (!this.isOpStale(writeOp)) {
+        this.setInTtlCache(counterpartyKind, counterpartyId, outcome.snapshot, now);
+        if (counterpartyKind === 'user') {
+          this.setObservedEntry(counterpartyId, { snapshot: outcome.snapshot, suppressed: false });
+        }
+      }
+      if (outcome.event) {
+        this.emitCommitTelemetry(
+          counterpartyKind,
+          outcome.snapshot,
+          outcome.event,
+          outcome.casRetries ?? 0,
+        );
+      }
+      return outcome.snapshot;
+    } finally {
+      writeOp.release();
     }
-    return outcome.snapshot;
   }
 
   /**
@@ -1454,27 +1595,91 @@ export class RelationshipEngine {
           this.setObservedEntry(id, { snapshot: null, suppressed: true });
           return undefined;
         }
-        await this.drain(id);
-        const gen = this.currentReadGen('user', id);
-        const cursor = this.consolidationCursors.get(id);
-        const raw = await this.store.sumDeltasSince(
-          this.brainId,
-          this.agentId,
-          'user',
-          id,
-          cursor?.createdAtMs ?? 0,
-          cursor?.eventId ?? '',
-        );
-        if (this.isReadGenStale('user', id, gen) || !(await this.checkUserAllowed(id))) {
-          return undefined;
+        await this.drainWrites(id);
+        const op = this.beginOp('user', id);
+        try {
+          const cursor = this.consolidationCursors.get(id);
+          const currentHistoryToken = await this.store.getHistoryToken?.(
+            this.brainId,
+            this.agentId,
+            'user',
+            id,
+          );
+          let historySwapped = Boolean(
+            cursor &&
+              cursor.historyToken !== undefined &&
+              currentHistoryToken !== undefined &&
+              cursor.historyToken !== currentHistoryToken,
+          );
+          let effectiveCursor = historySwapped ? undefined : cursor;
+          const queryStartedMs = this.nowMs();
+          let raw = await this.store.sumDeltasSince(
+            this.brainId,
+            this.agentId,
+            'user',
+            id,
+            effectiveCursor?.createdAtMs ?? 0,
+            effectiveCursor ? effectiveCursor.eventId : '',
+          );
+          // If an import replaced this pair's history between reading the token and querying,
+          // rebase once from commit start so events from the new lineage are not skipped.
+          if (
+            !historySwapped &&
+            cursor &&
+            cursor.historyToken !== undefined &&
+            raw.historyToken !== undefined &&
+            cursor.historyToken !== raw.historyToken
+          ) {
+            historySwapped = true;
+            effectiveCursor = undefined;
+            raw = await this.store.sumDeltasSince(this.brainId, this.agentId, 'user', id, 0, '');
+          }
+          if (this.isOpStale(op)) {
+            return undefined;
+          }
+          const stillAllowed = await this.checkUserAllowed(id);
+          if (!stillAllowed || this.isOpStale(op)) {
+            return undefined;
+          }
+          const resolvedHistoryToken = raw.historyToken ?? currentHistoryToken;
+          const rawLastEventId = raw.lastEventId;
+          const hasNonZeroDelta =
+            raw.trustDelta !== 0 ||
+            raw.respectDelta !== 0 ||
+            raw.affectionDelta !== 0 ||
+            raw.tensionDelta !== 0;
+
+          if (typeof rawLastEventId === 'string' && rawLastEventId.length > 0) {
+            const prevTs = effectiveCursor?.createdAtMs ?? 0;
+            const nextTs =
+              typeof raw.lastCreatedAtMs === 'number' && Number.isFinite(raw.lastCreatedAtMs)
+                ? raw.lastCreatedAtMs
+                : prevTs;
+            this.consolidationCursors.set(id, {
+              createdAtMs: nextTs,
+              eventId: rawLastEventId,
+              ...(resolvedHistoryToken !== undefined ? { historyToken: resolvedHistoryToken } : {}),
+            });
+          } else if (hasNonZeroDelta) {
+            const prevTs = effectiveCursor?.createdAtMs ?? 0;
+            const nextTs =
+              typeof raw.lastCreatedAtMs === 'number' &&
+              Number.isFinite(raw.lastCreatedAtMs) &&
+              raw.lastCreatedAtMs > prevTs
+                ? raw.lastCreatedAtMs
+                : Math.max(prevTs, queryStartedMs);
+            this.consolidationCursors.set(id, {
+              createdAtMs: nextTs,
+              eventId: undefined,
+              ...(resolvedHistoryToken !== undefined ? { historyToken: resolvedHistoryToken } : {}),
+            });
+          } else if (historySwapped || (effectiveCursor?.eventId && rawLastEventId === null)) {
+            this.consolidationCursors.delete(id);
+          }
+          return clampDriftInput(raw, this.config.axes.affection.enabled);
+        } finally {
+          op.release();
         }
-        if (raw.lastEventId && raw.lastEventId.length > 0) {
-          this.consolidationCursors.set(id, {
-            createdAtMs: raw.lastCreatedAtMs ?? cursor?.createdAtMs ?? 0,
-            eventId: raw.lastEventId,
-          });
-        }
-        return clampDriftInput(raw, this.config.axes.affection.enabled);
       });
     const marker = run.then(
       () => undefined,
@@ -1506,10 +1711,10 @@ export class RelationshipEngine {
   /** Track an external post-turn async work item so `drain()` and `close()` wait for it. */
   trackExternalPending(userId: string, work: Promise<void>): void {
     const id = assertNonEmptyId(userId, 'userId');
-    let bucket = this.pendingWrites.get(id);
+    let bucket = this.pendingExternal.get(id);
     if (!bucket) {
       bucket = new Set<Promise<void>>();
-      this.pendingWrites.set(id, bucket);
+      this.pendingExternal.set(id, bucket);
     }
     const tracked: Promise<void> = work
       .then(
@@ -1519,32 +1724,36 @@ export class RelationshipEngine {
       .finally(() => {
         bucket!.delete(tracked);
         if (bucket!.size === 0) {
-          this.pendingWrites.delete(id);
+          this.pendingExternal.delete(id);
         }
       });
     bucket.add(tracked);
   }
 
-  /** Expose live pending background write promises for a user (used by `waitForSet`/`runningSinceDrain`). */
+  /** Expose live pending background write and stream promises for a user (used by `waitForSet`/`runningSinceDrain`). */
   pendingWritesOf(userId: string): ReadonlySet<Promise<void>> {
-    return this.pendingWrites.get(userId) ?? EMPTY_PROMISE_SET;
+    const writes = this.pendingWrites.get(userId);
+    const external = this.pendingExternal.get(userId);
+    if (!writes && !external) return EMPTY_PROMISE_SET;
+    if (writes && !external) return writes;
+    if (!writes && external) return external;
+    return new Set<Promise<void>>([...writes!, ...external!]);
   }
 
-  /**
-   * Wait for tracked background writes to settle, optionally bounded by `timeoutMs`.
-   * Matches `ForgetUserMemoryOptions.drain` return contract.
-   */
-  async drain(
+  private async drainBuckets(
+    buckets: readonly Map<string, Set<Promise<void>>>[],
     userId?: string,
     timeoutMs?: number,
   ): Promise<{ drained: number; pendingAtDeadline: number }> {
     const promises: Promise<void>[] = [];
-    if (userId !== undefined) {
-      const set = this.pendingWrites.get(userId);
-      if (set) promises.push(...set);
-    } else {
-      for (const set of this.pendingWrites.values()) {
-        promises.push(...set);
+    for (const map of buckets) {
+      if (userId !== undefined) {
+        const set = map.get(userId);
+        if (set) promises.push(...set);
+      } else {
+        for (const set of map.values()) {
+          promises.push(...set);
+        }
       }
     }
 
@@ -1584,6 +1793,28 @@ export class RelationshipEngine {
     };
   }
 
+  /**
+   * Wait for tracked background writes and external pending work to settle, optionally bounded by `timeoutMs`.
+   * Matches `ForgetUserMemoryOptions.drain` return contract.
+   */
+  async drain(
+    userId?: string,
+    timeoutMs?: number,
+  ): Promise<{ drained: number; pendingAtDeadline: number }> {
+    return this.drainBuckets([this.pendingWrites, this.pendingExternal], userId, timeoutMs);
+  }
+
+  /**
+   * Wait only for already-started store writes (`observeTurn` writes) to settle, without waiting
+   * on external streams that have not finished yet (used by `exportUserMemory` and consolidation).
+   */
+  async drainWrites(
+    userId?: string,
+    timeoutMs?: number,
+  ): Promise<{ drained: number; pendingAtDeadline: number }> {
+    return this.drainBuckets([this.pendingWrites], userId, timeoutMs);
+  }
+
   /** Clear per-session disclosure cadence state (called on session close / session forget). */
   clearSessionState(sessionId: string): void {
     this.sessionDisclosureState.delete(sessionId);
@@ -1591,7 +1822,12 @@ export class RelationshipEngine {
 
   /** Immediately evict all cached snapshots and avatar projections for a user. */
   invalidateUser(userId: string): void {
-    this.userInvalidationGen.set(userId, (this.userInvalidationGen.get(userId) ?? 0) + 1);
+    const active = this.activeUserOps.get(userId);
+    if (active) {
+      for (const marker of active) {
+        marker.invalidated = true;
+      }
+    }
     const suffix = `,${JSON.stringify(['user', userId]).slice(1)}`;
     for (const key of [...this.ttlCache.keys()]) {
       if (key.endsWith(suffix)) {
@@ -1604,7 +1840,11 @@ export class RelationshipEngine {
   /** Immediately evict all cached snapshots and avatar projections (e.g. after `importFromSqlite` or Brain rotation). */
   clearCache(): void {
     this.invalidationGen += 1;
-    this.userInvalidationGen.clear();
+    for (const active of this.activeUserOps.values()) {
+      for (const marker of active) {
+        marker.invalidated = true;
+      }
+    }
     this.ttlCache.clear();
     this.lastObservedSnapshots.clear();
   }

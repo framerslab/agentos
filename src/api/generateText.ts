@@ -999,12 +999,12 @@ export interface GenerateTextOptions {
   __historyAtStart?: () => Promise<Message[]>;
   /**
    * Internal — set by a session of the default runtime to prepare per-turn system guidance
-   * (such as relationship posture) once before messages, prompt-emulated tool shims, multi-step
-   * native tool rounds, or fallback legs are built.
+   * (such as relationship posture) once after input guardrails run and before messages,
+   * prompt-emulated tool shims, multi-step native tool rounds, or fallback legs are built.
    *
    * @internal
    */
-  __systemAtStart?: () => Promise<string | SystemContentBlock[] | undefined>;
+  __systemAtStart?: (ctx?: { userText?: string }) => Promise<string | SystemContentBlock[] | undefined>;
   /**
    * Internal — set by `streamObject()`. `streamText()` calls it each time it
    * counts usage a provider reported into the stream's `usage`: a provider
@@ -2607,11 +2607,38 @@ function buildHelperToolExecutionContext(
  * console.log(result.text);
  * ```
  */
+/**
+ * @internal Extract the active user turn text from `GenerateTextOptions` after any
+ * input guardrails have rewritten `prompt` or the trailing `user` message.
+ */
+export function extractStartUserText(opts: GenerateTextOptions): string | undefined {
+  if (opts.__emptyPrompt) return '';
+  if (typeof opts.prompt === 'string' && opts.prompt.length > 0) return opts.prompt;
+  const last = opts.messages?.[opts.messages.length - 1];
+  if (last && last.role === 'user') {
+    if (typeof last.content === 'string') return last.content;
+    if (!Array.isArray(last.content)) return undefined;
+    return last.content
+      .filter((p): p is { type: 'text'; text: string } => p.type === 'text' && typeof (p as { text?: unknown }).text === 'string')
+      .map((p) => p.text)
+      .join('\n');
+  }
+  return typeof opts.prompt === 'string' ? opts.prompt : undefined;
+}
+
 export async function generateText(opts: GenerateTextOptions): Promise<GenerateTextResult> {
   // A call whose signal has already aborted is refused before anything is set up or sent.
   opts.abortSignal?.throwIfAborted();
   // A call with guards runs its input and output stages once, around every leg (runtime/textGuardrails).
   if (opts.guards && !opts.__guardRun) return guardedGenerateText(opts, generateText);
+  if (opts.__systemAtStart) {
+    const startUserText = extractStartUserText(opts);
+    const preparedSystem = await opts.__systemAtStart(
+      startUserText !== undefined ? { userText: startUserText } : undefined,
+    );
+    opts.abortSignal?.throwIfAborted();
+    opts = { ...opts, system: preparedSystem, __systemAtStart: undefined };
+  }
   // One budget instance for the whole call: every options object built from
   // `opts` below (a fallback hop, a continuation leg) carries it, so each hop
   // is charged to the same budget.

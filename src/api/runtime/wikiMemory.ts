@@ -3136,6 +3136,8 @@ export async function resolveWikiMemory(input: ResolveWikiMemoryInput): Promise<
       const run = async (): Promise<UserMemoryExport> => {
         // The owner of the older memory gets it in their export too.
         const owns = legacyOwnerKey !== undefined && key === legacyOwnerKey;
+        // Writes from turns that already resolved are tracked by the engine, not the memory chain.
+        if (relationshipEngine) await relationshipEngine.drainWrites(userId);
         const days = policyDays.get(key);
         const exportLearned = built.learning?.exportLearnedState;
         const liveGraph = mindManagers.values().next().value?.getGraph();

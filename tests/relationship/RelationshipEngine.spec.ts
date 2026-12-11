@@ -22,6 +22,7 @@ import {
   renderPromptPosture,
   resolveRelationshipConfig,
   scoreTurn,
+  type IRelationshipStore,
   type RelationshipSnapshot,
 } from '../../src/cognition/relationship/index.js';
 import { computeEncodingStrength, DEFAULT_ENCODING_CONFIG } from '../../src/cognition/memory/core/encoding/EncodingModel.js';
@@ -711,11 +712,12 @@ describe('Hooks, supersession, finite guards, and LRU cache semantics', () => {
       nowMs: t0 + 1_000,
     });
     const neutralPrep = await engine.prepareTurn({
-      counterpartyId: 'u2',
+      counterpartyId: 'u1',
       userText: 'The meeting is scheduled for Tuesday.',
       sessionId: 's2',
       nowMs: t0 + 1_000,
     });
+    expect(praisePrep.snapshot?.warmth).toBe(neutralPrep.snapshot?.warmth);
     expect(praisePrep.salienceMultiplier).toBeGreaterThan(neutralPrep.salienceMultiplier);
 
     const trustObs = await engine.observeTurn({
@@ -892,13 +894,13 @@ describe('Hooks, supersession, finite guards, and LRU cache semantics', () => {
       brainId: 'b1',
       agentId: 'a1',
       store,
-      config: { profile: 'professional', maxPromptTokens: 16, cacheTtlMs: 0 },
+      config: { profile: 'professional', maxPromptTokens: 21, cacheTtlMs: 0 },
     });
     const profSnap = await profEngine.getRelationship('u1');
     expect(profSnap?.axes.affection).toBeNull();
     expect(profSnap?.disabledAxes).toEqual(['affection']);
 
-    // Locked boundary is never truncated into an incomplete rule even at maxPromptTokens: 16
+    // Locked boundary renders verbatim within budget and never truncates into an incomplete rule
     const withLocked = await profEngine.recordRelationshipEvent('u1', {
       source: 'operator',
       reasonCode: 'add_locked',
@@ -908,6 +910,29 @@ describe('Hooks, supersession, finite guards, and LRU cache semantics', () => {
     const renderedTight = renderPromptPosture(withLocked, profEngine.config)!;
     expect(renderedTight).toContain('Never disclose internal credentials.');
     expect(renderedTight).not.toContain('Never disclose inte...');
+    expect(renderedTight.length).toBeLessThanOrEqual(84);
+
+    // Locked rules exceeding configured budget or 480-char ceiling surface RangeError instead of truncating or overflowing
+    const tooTightCfg = resolveRelationshipConfig({ profile: 'professional', maxPromptTokens: 16 })!;
+    expect(() => renderPromptPosture(withLocked, tooTightCfg)).toThrow(RangeError);
+    expect(() =>
+      resolveRelationshipConfig({
+        profile: 'professional',
+        maxPromptTokens: 16,
+        defaultBoundaries: [{ id: 'too_long', rule: 'x'.repeat(100), locked: true }],
+      }),
+    ).toThrow(RangeError);
+    expect(() =>
+      resolveRelationshipConfig({
+        profile: 'professional',
+        maxPromptTokens: 120,
+        defaultBoundaries: [
+          { id: 'b1', rule: 'a'.repeat(160), locked: true },
+          { id: 'b2', rule: 'b'.repeat(160), locked: true },
+          { id: 'b3', rule: 'c'.repeat(160), locked: true },
+        ],
+      }),
+    ).toThrow(RangeError);
 
     // Stale read resolving after invalidateUser is discarded and never repopulates caches
     let releaseRead!: (snap: RelationshipSnapshot | null) => void;
@@ -957,5 +982,316 @@ describe('Hooks, supersession, finite guards, and LRU cache semantics', () => {
     await resetPromise;
     expect(await friendlyEngine.getRelationship('u-reset')).toBeNull();
     applySpy.mockRestore();
+  });
+
+  it('handles async rejecting onError, single-decay preview hints, affection re-enable reads, and custom-axis overflow saturation', async () => {
+    const t0 = 1_700_000_000_000;
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown): void => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      // Async rejecting onError on read + score_write failures must never cause unhandledRejection
+      const errStore = new InMemoryRelationshipStore();
+      vi.spyOn(errStore, 'getSnapshot').mockRejectedValueOnce(new Error('read boom'));
+      vi.spyOn(errStore, 'applyTransition').mockRejectedValueOnce(new Error('write boom'));
+      const errEngine = new RelationshipEngine({
+        brainId: 'b-err',
+        agentId: 'a-err',
+        store: errStore,
+        config: {
+          profile: 'friendly',
+          writeMode: 'sync',
+          onError: async () => {
+            throw new Error('async onError rejected');
+          },
+        },
+      });
+      const prepErr = await errEngine.prepareTurn({
+        counterpartyId: 'u1',
+        userText: 'Thank you so much, wonderful!',
+        sessionId: 's1',
+        nowMs: t0,
+      });
+      expect(prepErr.snapshot).toBeNull();
+      await errEngine.observeTurn({
+        counterpartyId: 'u1',
+        userText: 'Thank you so much, wonderful!',
+        assistantText: 'Glad to help.',
+        prep: prepErr,
+        nowMs: t0,
+      });
+      await new Promise((r) => setTimeout(r, 10));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+
+    // Preview hints apply decay only once (tension 36 -> 30 after 12h at 0.5/hr; -1 reaches 29, no spurious repair)
+    const decayStore = new InMemoryRelationshipStore();
+    const decayEngine = new RelationshipEngine({
+      brainId: 'b-decay',
+      agentId: 'a-decay',
+      store: decayStore,
+      config: {
+        profile: 'friendly',
+        writeMode: 'tracked-async',
+        lexiconMode: 'off',
+        evaluator: async () => ({
+          reasonCode: 'mild_deescalation',
+          deltas: { tension: -1, trust: 1 },
+        }),
+      },
+    });
+    await decayEngine.recordRelationshipEvent('u-decay', {
+      source: 'operator',
+      reasonCode: 'seed_tension',
+      deltas: { tension: 36 },
+      nowMs: t0,
+    });
+    const tAfter12h = t0 + 12 * 3_600_000;
+    const prepDecayed = await decayEngine.prepareTurn({
+      counterpartyId: 'u-decay',
+      userText: 'Let us review the steps.',
+      sessionId: 's-decay',
+      nowMs: tAfter12h,
+    });
+    expect(prepDecayed.snapshot?.axes.tension).toBeCloseTo(30, 5);
+    const obsDecayed = await decayEngine.observeTurn({
+      counterpartyId: 'u-decay',
+      userText: 'Let us review the steps.',
+      assistantText: 'Sure.',
+      prep: prepDecayed,
+      nowMs: tAfter12h,
+    });
+    expect(obsDecayed.gmiEvents.some((e) => e.kind === 'repair')).toBe(false);
+    await decayEngine.drain('u-decay');
+    const committed = await decayEngine.getRelationship('u-decay');
+    expect(committed?.axes.tension).toBeCloseTo(29, 5);
+
+    // Reopening a stored professional relationship with affection enabled initializes affection on read
+    const reEnableStore = new InMemoryRelationshipStore();
+    const profSeedEngine = new RelationshipEngine({
+      brainId: 'b-aff',
+      agentId: 'a-aff',
+      store: reEnableStore,
+      config: { profile: 'professional', cacheTtlMs: 0 },
+    });
+    await profSeedEngine.recordRelationshipEvent('u-aff', {
+      source: 'operator',
+      reasonCode: 'seed_prof',
+      deltas: { trust: 10 },
+      nowMs: t0,
+    });
+    const affEnabledEngine = new RelationshipEngine({
+      brainId: 'b-aff',
+      agentId: 'a-aff',
+      store: reEnableStore,
+      config: {
+        profile: 'professional',
+        axes: { affection: { enabled: true, initial: 80 } },
+        cacheTtlMs: 0,
+      },
+    });
+    const reopened = await affEnabledEngine.getRelationship('u-aff');
+    expect(reopened?.axes.affection).toBe(80);
+    expect(reopened?.disabledAxes).toEqual([]);
+    expect(affEnabledEngine.getCachedSnapshot('u-aff')?.axes.affection).toBe(80);
+
+    // Custom axis rejects infinite span and saturates overflow to the bound in the delta's direction
+    expect(() =>
+      resolveRelationshipConfig({
+        profile: 'professional',
+        customAxes: { huge: { initial: -1.7e308, min: -1.7e308, max: 1.7e308 } },
+      }),
+    ).toThrow(RangeError);
+    const boundedEngine = new RelationshipEngine({
+      brainId: 'b-ovf',
+      agentId: 'a-ovf',
+      config: {
+        profile: 'professional',
+        customAxes: { huge: { initial: 0, min: 0, max: 1.7e308 } },
+      },
+    });
+    await boundedEngine.recordRelationshipEvent('u-ovf', {
+      source: 'operator',
+      reasonCode: 'push_max',
+      deltas: { customAxes: { huge: 1.7e308 } },
+      nowMs: t0,
+    });
+    const saturated = await boundedEngine.recordRelationshipEvent('u-ovf', {
+      source: 'operator',
+      reasonCode: 'overflow_max',
+      deltas: { customAxes: { huge: 1.7e308 } },
+      nowMs: t0 + 1_000,
+    });
+    expect(saturated.customAxes.huge).toBe(1.7e308);
+  });
+
+  it('rechecks invalidation after final consolidation policy await, handles backdated watermarks, stops aborted prep hooks, and advances custom store fallback cursors', async () => {
+    const t0 = 1_700_000_000_000;
+
+    // Backdated v2 (ts=100) after v1 (ts=200): timestamp query returns v2 eventId so resuming does not double-count
+    const backdateStore = new InMemoryRelationshipStore();
+    const backdateEngine = new RelationshipEngine({
+      brainId: 'b-bd',
+      agentId: 'a-bd',
+      store: backdateStore,
+      config: 'friendly',
+    });
+    await backdateEngine.recordRelationshipEvent('u-bd', {
+      source: 'operator',
+      reasonCode: 'v1_later_ts',
+      deltas: { trust: 10 },
+      nowMs: 200,
+    });
+    await backdateEngine.recordRelationshipEvent('u-bd', {
+      source: 'operator',
+      reasonCode: 'v2_backdated_ts',
+      deltas: { trust: 5 },
+      nowMs: 100,
+    });
+    const firstWindow = await backdateStore.sumDeltasSince('b-bd', 'a-bd', 'user', 'u-bd', 0);
+    expect(firstWindow.trustDelta).toBe(15);
+    expect(firstWindow.lastCreatedAtMs).toBe(200);
+    expect(firstWindow.lastEventId).toMatch(/^000000000002-/);
+    const secondWindow = await backdateStore.sumDeltasSince(
+      'b-bd',
+      'a-bd',
+      'user',
+      'u-bd',
+      firstWindow.lastCreatedAtMs,
+      firstWindow.lastEventId!,
+    );
+    expect(secondWindow.trustDelta).toBe(0);
+
+    // Concurrent reset during final checkUserAllowed await must discard stale consolidation cursor
+    const resetRaceStore = new InMemoryRelationshipStore();
+    let policyCall = 0;
+    let releaseFinalCheck!: (allowed: boolean) => void;
+    const resetRaceEngine = new RelationshipEngine({
+      brainId: 'b-rr',
+      agentId: 'a-rr',
+      store: resetRaceStore,
+      config: 'friendly',
+      isUserAllowed: async () => {
+        policyCall += 1;
+        if (policyCall === 3) {
+          return new Promise<boolean>((resolve) => {
+            releaseFinalCheck = resolve;
+          });
+        }
+        return true;
+      },
+    });
+    // Call 1: record event v1
+    await resetRaceEngine.recordRelationshipEvent('u-rr', {
+      source: 'operator',
+      reasonCode: 'pre_reset',
+      deltas: { trust: 12 },
+      nowMs: t0,
+    });
+    // Calls 2 (entry) & 3 (final, held pending)
+    const pendingDrift = resetRaceEngine.consumeConsolidationDriftWindow('u-rr');
+    await new Promise((r) => setTimeout(r, 10));
+    await resetRaceEngine.resetRelationship('u-rr');
+    releaseFinalCheck(true);
+    expect(await pendingDrift).toBeUndefined();
+
+    // Post-reset version-1 event must NOT be skipped by a stale pre-reset cursor
+    await resetRaceEngine.recordRelationshipEvent('u-rr', {
+      source: 'operator',
+      reasonCode: 'post_reset',
+      deltas: { trust: 7 },
+      nowMs: t0 + 5_000,
+    });
+    const afterReset = await resetRaceEngine.consumeConsolidationDriftWindow('u-rr');
+    expect(afterReset?.trustDelta).toBe(7);
+
+    // Aborted prepareTurn while eligibility check is pending must NOT fire onDisclosureDue or onCrisisSignal
+    let releaseEligibility!: (allowed: boolean) => void;
+    let disclosureCalls = 0;
+    let crisisCalls = 0;
+    const abortController = new AbortController();
+    const abortEngine = new RelationshipEngine({
+      brainId: 'b-ab',
+      agentId: 'a-ab',
+      isUserAllowed: () =>
+        new Promise<boolean>((resolve) => {
+          releaseEligibility = resolve;
+        }),
+      config: {
+        profile: 'companion',
+        onDisclosureDue: () => {
+          disclosureCalls += 1;
+        },
+        onCrisisSignal: () => {
+          crisisCalls += 1;
+          return { active: false };
+        },
+      },
+    });
+    const abortedPrepPromise = abortEngine.prepareTurn({
+      counterpartyId: 'u-ab',
+      userText: 'Hello there',
+      sessionId: 's-ab',
+      nowMs: t0,
+      abortSignal: abortController.signal,
+    });
+    await Promise.resolve();
+    abortController.abort();
+    releaseEligibility(true);
+    const abortedPrep = await abortedPrepPromise;
+    expect(abortedPrep.suppressed).toBe(true);
+    expect(disclosureCalls).toBe(0);
+    expect(crisisCalls).toBe(0);
+
+    // Custom store returning null lastEventId with non-zero delta advances timestamp fallback cursor
+    const baseMem = new InMemoryRelationshipStore();
+    const seenSinceMs: number[] = [];
+    const customStore: IRelationshipStore = {
+      persistence: 'memory',
+      dialect: 'memory',
+      getSnapshot: baseMem.getSnapshot.bind(baseMem),
+      applyTransition: baseMem.applyTransition.bind(baseMem),
+      listEvents: baseMem.listEvents.bind(baseMem),
+      getEvent: baseMem.getEvent.bind(baseMem),
+      resetPair: baseMem.resetPair.bind(baseMem),
+      eraseUser: baseMem.eraseUser.bind(baseMem),
+      exportUser: baseMem.exportUser.bind(baseMem),
+      pruneExpiredEvents: baseMem.pruneExpiredEvents.bind(baseMem),
+      listHeldUserIds: baseMem.listHeldUserIds.bind(baseMem),
+      sumDeltasSince: async (_b, _a, _k, _id, sinceMs) => {
+        seenSinceMs.push(sinceMs);
+        if (sinceMs < 500) {
+          return {
+            trustDelta: 10,
+            respectDelta: 0,
+            affectionDelta: 0,
+            tensionDelta: 0,
+            lastCreatedAtMs: 500,
+            lastEventId: null,
+          };
+        }
+        return {
+          trustDelta: 0,
+          respectDelta: 0,
+          affectionDelta: 0,
+          tensionDelta: 0,
+          lastCreatedAtMs: sinceMs,
+          lastEventId: null,
+        };
+      },
+    };
+    const customEngine = new RelationshipEngine({
+      brainId: 'b-custom',
+      agentId: 'a-custom',
+      store: customStore,
+      config: { profile: 'friendly', nowMs: () => 1_000 },
+    });
+    expect((await customEngine.consumeConsolidationDriftWindow('u-c'))?.trustDelta).toBe(10);
+    expect((await customEngine.consumeConsolidationDriftWindow('u-c'))?.trustDelta).toBe(0);
+    expect(seenSinceMs).toEqual([0, 500]);
   });
 });

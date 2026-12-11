@@ -21,6 +21,7 @@ import {
   buildPolicyAwareFallbackChain,
   createPlan,
   explicitRequiredCapabilities,
+  extractStartUserText,
   fallbackEntrySentAs,
   fallbackHopOverrides,
   gateFallbackEntry,
@@ -44,6 +45,7 @@ import {
   type GenerationHookContext,
   type GenerationHookResult,
   type Plan,
+  type SystemContentBlock,
   type TokenUsage,
   type ToolCallHookInfo,
   type ToolCallRecord,
@@ -554,10 +556,6 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
       const history = await opts.__historyAtStart();
       opts = { ...opts, messages: [...history, ...(opts.messages ?? [])], __historyAtStart: undefined };
     }
-    if (opts.__systemAtStart) {
-      const preparedSystem = await opts.__systemAtStart();
-      opts = { ...opts, system: preparedSystem, __systemAtStart: undefined };
-    }
     // A tool's error text as the call's mask leaves it (an agency seat's), one
     // redacted string for the call record, the tool-result part and the tool
     // turn. Declared first so the prompt shim and the native loop both see it.
@@ -670,10 +668,27 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
         ? (opts.cacheDiagnostics.previousMessageId ?? null)
         : null;
     let lastCacheDiagnostics: CacheDiagnostics | null = null;
+    // Set when `__systemAtStart` rejects so the catch block emits an error part and settles all
+    // stream promises without falling back to another provider.
+    let startupPrepFailed = false;
 
     try {
       // A stream whose signal has already aborted ends before anything is set up or sent.
       opts.abortSignal?.throwIfAborted();
+      if (opts.__systemAtStart) {
+        const startUserText = extractStartUserText(opts);
+        let preparedSystem: string | SystemContentBlock[] | undefined;
+        try {
+          preparedSystem = await opts.__systemAtStart(
+            startUserText !== undefined ? { userText: startUserText } : undefined,
+          );
+        } catch (prepErr) {
+          startupPrepFailed = true;
+          throw prepErr;
+        }
+        opts.abortSignal?.throwIfAborted();
+        opts = { ...opts, system: preparedSystem, __systemAtStart: undefined };
+      }
       let { providerId, modelId } = resolveModelOption(opts, 'text');
       // The provider the call's own key and base URL are for. A router that
       // moves the call to another provider sends it there on that provider's
@@ -1884,7 +1899,7 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
       // a fresh one, and tools could run twice.
       // firstPartAt is stamped when the first part reaches the consumer.
       const deliveredOutput = firstPartAt !== undefined || shimRanTool;
-      const walks = !stoppedBy && isRetryableError(error) && !deliveredOutput;
+      const walks = !stoppedBy && !startupPrepFailed && isRetryableError(error) && !deliveredOutput;
       // The top-level walk resolves the chain once (the failed first model's
       // policy leg dropped, explicit requirements applied, standing legs and
       // refills marked); a leg receives its resolved slice. Resolved only

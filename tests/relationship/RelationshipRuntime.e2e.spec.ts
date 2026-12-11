@@ -16,8 +16,10 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { agent, type Agent } from '../../src/api/agent.js';
+import type { StreamPart } from '../../src/api/streamText.js';
 import { gmi } from '../../src/api/gmi.js';
 import { souledAgent, type SouledAgent, type SouledAgentOptions } from '../../src/api/souledAgent.js';
+import { GuardrailAction, type IGuardrailService } from '../../src/safety/guardrails/IGuardrailService.js';
 import { reply, script, type ProviderScript } from '../../src/api/__tests__/helpers/stubProviders.js';
 import { globalLLMProviderHealth } from '../../src/core/safety/LLMProviderHealthRegistry.js';
 import { HARD_LIMITS_HEADING } from '../../src/cognition/substrate/personas/hardLimits.js';
@@ -909,5 +911,202 @@ describe('Content-safe logging verification', () => {
         nowMs: 1_700_000_002_000,
       });
     });
+  });
+});
+
+describe('Round-2 lifecycle, guard, export drain, and startup failure hardening', () => {
+  it('keeps close() session teardown synchronous when relationship is off, ignores stale unpulled pre-close streams, and keeps post-close observation working', async () => {
+    const apiKey = nextKey();
+    script('openai', apiKey, { whole: true, replies: spareReplies() });
+
+    // Relationship disabled: close() clears session maps synchronously before returning
+    const disabled = agent({
+      provider: 'openai',
+      model: 'stub-model',
+      apiKey,
+      fallbackProviders: [],
+      relationship: false,
+    });
+    closables.push(disabled);
+    disabled.session('shared-id', { userId: 'u1' });
+    const closePromise = disabled.close();
+    expect(() => disabled.session('shared-id', { userId: 'u2' })).not.toThrow();
+    await closePromise;
+
+    // Relationship enabled: unpulled pre-close stream does not prepare or leak pending work;
+    // fresh sessions opened after close() still observe send() and stream() turns.
+    const seenCrisisUsers: string[] = [];
+    const enabled = agent({
+      provider: 'openai',
+      model: 'stub-model',
+      apiKey,
+      fallbackProviders: [],
+      relationship: {
+        profile: 'friendly',
+        writeMode: 'sync',
+        onCrisisSignal: ({ counterpartyId }) => {
+          seenCrisisUsers.push(counterpartyId);
+          return { active: false };
+        },
+      },
+    });
+    closables.push(enabled);
+
+    const unpulledBeforeClose = enabled
+      .session('s-stale', { userId: 'u-stale' })
+      .stream('Thank you so much, wonderful!');
+    await enabled.close();
+
+    // Pulling the pre-close stream after close() must not run prepareTurn or record state
+    for await (const _ of unpulledBeforeClose.fullStream) {
+      // drain
+    }
+    await unpulledBeforeClose.text;
+    expect(seenCrisisUsers).not.toContain('u-stale');
+    expect(await enabled.getRelationship!('u-stale')).toBeNull();
+    await enabled.close();
+
+    // Post-close send() and stream() still record relationship updates
+    await enabled
+      .session('s-post-send', { userId: 'u-post-send' })
+      .send('Thank you so much, you are brilliant and wonderful!');
+    expect((await enabled.getRelationship!('u-post-send'))?.axes.trust).toBeGreaterThan(50);
+
+    const postStream = enabled
+      .session('s-post-stream', { userId: 'u-post-stream' })
+      .stream('Thank you so much, you are brilliant and wonderful!');
+    for await (const _ of postStream.fullStream) {
+      // drain
+    }
+    await postStream.text;
+    expect((await enabled.getRelationship!('u-post-stream'))?.axes.trust).toBeGreaterThan(50);
+  });
+
+  it('passes guard-rewritten input to startup relationship hooks and settles stream results cleanly when relationship clock throws', async () => {
+    const apiKey = nextKey();
+    const s = script('openai', apiKey, { whole: true, replies: spareReplies() });
+
+    const seenCrisisTexts: string[] = [];
+    const sanitizer: IGuardrailService = {
+      id: 'san-rel',
+      config: { canSanitize: true },
+      evaluateInput: async () => ({
+        action: GuardrailAction.SANITIZE,
+        modifiedText: 'sanitized safe message',
+      }),
+    };
+
+    const guards = {
+      services: [sanitizer],
+      context: { userId: 'u-guard', sessionId: 's-guard' },
+      stages: ['input'] as const,
+    };
+    const guarded = agent({
+      provider: 'openai',
+      model: 'stub-model',
+      apiKey,
+      fallbackProviders: [],
+      relationship: {
+        profile: 'friendly',
+        writeMode: 'sync',
+        onCrisisSignal: ({ text }) => {
+          seenCrisisTexts.push(text);
+          return { active: false };
+        },
+      },
+    });
+    closables.push(guarded);
+
+    const guardedStream = guarded
+      .session('s-guard', { userId: 'u-guard' })
+      .stream('RAW_UNGUARDED_SECRET', { guards });
+    for await (const _ of guardedStream.fullStream) {
+      // drain
+    }
+    await guardedStream.text;
+
+    await guarded
+      .session('s-guard-send', { userId: 'u-guard' })
+      .send('RAW_UNGUARDED_SECRET', { guards });
+    expect(seenCrisisTexts).toEqual(['sanitized safe message', 'sanitized safe message']);
+
+    // Startup preparation rejection (throwing clock with retryable-looking 503 message) settles
+    // stream promises with an error part and never triggers provider fallback
+    const clkKey = nextKey();
+    const clkScript = script('openai', clkKey, { whole: true, replies: spareReplies() });
+    let fallbackCalls = 0;
+    const brokenClock = agent({
+      provider: 'openai',
+      model: 'stub-model',
+      apiKey: clkKey,
+      fallbackProviders: [{ provider: 'openai', model: 'fallback-model' }],
+      onFallback: () => {
+        fallbackCalls += 1;
+      },
+      relationship: {
+        profile: 'friendly',
+        nowMs: () => {
+          throw new Error('503 relationship clock unavailable');
+        },
+      },
+    });
+    closables.push(brokenClock);
+
+    const errStream = brokenClock.session('s-clk', { userId: 'u-clk' }).stream('Hello');
+    const parts: StreamPart[] = [];
+    for await (const part of errStream.fullStream) {
+      parts.push(part);
+    }
+    expect(parts.some((p) => p.type === 'error' && p.error.message.includes('clock unavailable'))).toBe(true);
+    expect(await errStream.finishReason).toBe('error');
+    expect(await errStream.text).toBe('');
+    expect((await errStream.usage).totalTokens).toBe(0);
+    expect(fallbackCalls).toBe(0);
+    expect(clkScript.seen).toHaveLength(0);
+    expect(s.seen.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it('drains pending tracked-async relationship writes before exportUserMemory reads relationship state', async () => {
+    const apiKey = nextKey();
+    script('openai', apiKey, { whole: true, replies: spareReplies() });
+    const soul = makeSoulDir();
+
+    const backing = new InMemoryRelationshipStore();
+    const delayedStore: IRelationshipStore = {
+      persistence: 'memory',
+      dialect: 'memory',
+      getSnapshot: backing.getSnapshot.bind(backing),
+      applyTransition: async (params) => {
+        await new Promise((r) => setTimeout(r, 30));
+        return backing.applyTransition(params);
+      },
+      listEvents: backing.listEvents.bind(backing),
+      getEvent: backing.getEvent.bind(backing),
+      sumDeltasSince: backing.sumDeltasSince.bind(backing),
+      resetPair: backing.resetPair.bind(backing),
+      eraseUser: backing.eraseUser.bind(backing),
+      exportUser: backing.exportUser.bind(backing),
+      pruneExpiredEvents: backing.pruneExpiredEvents.bind(backing),
+      listHeldUserIds: backing.listHeldUserIds.bind(backing),
+    };
+
+    const a = await souledAgent({
+      provider: 'openai',
+      model: 'stub-model',
+      apiKey,
+      fallbackProviders: [],
+      soul,
+      retention: { traces: 'until-deletion' },
+      tombstoneKey: 'k-export-drain',
+      relationship: { profile: 'friendly', writeMode: 'tracked-async', store: delayedStore },
+    });
+    closables.push(a);
+
+    await a
+      .session('s-exp-drain', { userId: 'u-exp-drain' })
+      .send('Thank you so much, you are amazing, brilliant, and wonderful!');
+    const exported = await a.exportUserMemory!('u-exp-drain');
+    expect(exported.held.relationship).toBeDefined();
+    expect(exported.held.relationship!.axes.trust).toBeGreaterThan(50);
   });
 });

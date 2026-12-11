@@ -767,6 +767,12 @@ export class Brain {
    */
   #fileIdentity: { dbPath: string; adapterKind: string; resource: SqliteOpenedResource } | undefined;
 
+  /** Monotonic counter bumped when a committed `replace` import swaps all relationship histories. */
+  #relationshipReplaceGen = 0;
+
+  /** Per-pair counter bumped only for relationship pairs replaced by a committed `merge` import. */
+  readonly #relationshipPairImportGen = new Map<string, number>();
+
   // ---------------------------------------------------------------------------
   // Constructor (private — use Brain.open())
   // ---------------------------------------------------------------------------
@@ -808,6 +814,19 @@ export class Brain {
    */
   get coordinationToken(): object {
     return this.#coordinationToken;
+  }
+
+  /**
+   * @internal Lineage token for one relationship pair's event history. Changes when
+   * `importFromSqlite` replaces that pair's history and stays stable for unchanged pairs.
+   */
+  getRelationshipHistoryToken(
+    agentId: string,
+    counterpartyKind: string,
+    counterpartyId: string,
+  ): string {
+    const key = JSON.stringify([agentId, counterpartyKind, counterpartyId]);
+    return `${this.#relationshipReplaceGen}:${this.#relationshipPairImportGen.get(key) ?? 0}`;
   }
 
   // ---------------------------------------------------------------------------
@@ -1744,7 +1763,10 @@ export class Brain {
       ? await Brain.openSqlite(sourcePath, { brainId: sourceBrainId, tablePrefix: '' })
       : await Brain.openSqlite(sourcePath, { tablePrefix: '' });
 
-    let tablesImported: Record<string, number> = {};
+    let importResult: { tablesImported: Record<string, number>; replacedRelPairs: 'all' | string[] } = {
+      tablesImported: {},
+      replacedRelPairs: [],
+    };
 
     try {
       // One transaction holds the import: the handshake of this Brain's scope-id form (scopeIdForm.ts), read in it (on
@@ -1759,10 +1781,18 @@ export class Brain {
         withAdapterTransactionLock(this._adapter, () => this._adapter.transaction((trx) => this._importSource(trx, source, strategy)));
       for (let pass = 1; ; pass += 1) {
         try {
-          tablesImported = mayRecordForm ? await inScopeIdFormTurn(this._adapter, copied) : await copied();
+          importResult = mayRecordForm ? await inScopeIdFormTurn(this._adapter, copied) : await copied();
           break;
         } catch (error) {
           if (!(error instanceof ScopeIdFormChangedWhileCopied) || pass >= SCOPE_ID_FORM_PASSES) throw error;
+        }
+      }
+      if (importResult.replacedRelPairs === 'all') {
+        this.#relationshipReplaceGen += 1;
+        this.#relationshipPairImportGen.clear();
+      } else {
+        for (const key of importResult.replacedRelPairs) {
+          this.#relationshipPairImportGen.set(key, (this.#relationshipPairImportGen.get(key) ?? 0) + 1);
         }
       }
     } finally {
@@ -1780,7 +1810,7 @@ export class Brain {
       await this._rebuildFullTextIndex();
     }
 
-    return { tablesImported };
+    return { tablesImported: importResult.tablesImported };
   }
 
   /**
@@ -1792,7 +1822,7 @@ export class Brain {
    * one. Every row of each portable table of the file is then copied under this brain's id, the record but: the
    * handshake writes it where this brain holds the encoded form once the copy is in.
    *
-   * @returns The rows copied per table.
+   * @returns The rows copied per table and which relationship pairs had their history replaced.
    * @throws When the handshake refuses the source, naming the record; or {@link ScopeIdFormChangedWhileCopied} when
    *   the source's record changed while the copy read it.
    */
@@ -1800,7 +1830,7 @@ export class Brain {
     trx: StorageAdapter,
     source: Brain,
     strategy: 'merge' | 'replace',
-  ): Promise<Record<string, number>> {
+  ): Promise<{ tablesImported: Record<string, number>; replacedRelPairs: 'all' | string[] }> {
     const sourceRecord = await brainHoldsScopeIdFormRecord(source);
     // The traces and the knowledge-graph nodes are read first: a source whose user and persona scope ids read the same
     // in both forms is taken as a plain one, so a Brain without the record keeps its plain form.
@@ -1946,10 +1976,19 @@ export class Brain {
         String(row.counterparty_kind),
         String(row.counterparty_id),
       ]);
-    const sourceRelationships = await source.all<Record<string, unknown>>('SELECT * FROM agentos_relationships');
+    // Read snapshots and provenance events from one committed source state inside a single source read transaction.
+    const { sourceRelationships, sourceRelEvents } = await source.transaction(async (srcTrx) => ({
+      sourceRelationships: await srcTrx.all<Record<string, unknown>>(
+        'SELECT * FROM agentos_relationships',
+      ),
+      sourceRelEvents: await srcTrx.all<Record<string, unknown>>(
+        'SELECT * FROM agentos_relationship_events',
+      ),
+    }));
     let relationshipsToCopy: Record<string, unknown>[];
     const heldRelMap = new Map<string, { updatedAt: number; version: number }>();
     const winningSourcePairs = new Set<string>();
+    const modifiedRelPairs = new Set<string>();
     if (strategy === 'replace') {
       relationshipsToCopy = sourceRelationships;
     } else {
@@ -1968,13 +2007,13 @@ export class Brain {
           !existing ||
           Number(row.updated_at) > existing.updatedAt ||
           (Number(row.updated_at) === existing.updatedAt && Number(row.version) > existing.version);
-        if (wins) winningSourcePairs.add(key);
+        if (wins) {
+          winningSourcePairs.add(key);
+          modifiedRelPairs.add(key);
+        }
         return wins;
       });
     }
-    const sourceRelEvents = await source.all<Record<string, unknown>>(
-      'SELECT * FROM agentos_relationship_events',
-    );
     if (strategy === 'replace') {
       tablesImported['agentos_relationships'] = relationshipsToCopy.length;
       await this._bulkCopy(this, 'agentos_relationships', relationshipsToCopy, this.#brainId, {
@@ -2031,7 +2070,10 @@ export class Brain {
             winningSourcePairs.has(key) ? insertSql : insertIgnoreSql,
             values as never[],
           );
-          if (res.changes > 0) relEventsCopied += 1;
+          if (res.changes > 0) {
+            relEventsCopied += 1;
+            modifiedRelPairs.add(key);
+          }
         }
       }
       tablesImported['agentos_relationship_events'] = relEventsCopied;
@@ -2051,7 +2093,10 @@ export class Brain {
           `${SCOPE_ID_FORM_PASSES} passes`,
       );
     }
-    return tablesImported;
+    return {
+      tablesImported,
+      replacedRelPairs: strategy === 'replace' ? 'all' : [...modifiedRelPairs],
+    };
   }
 
   /**

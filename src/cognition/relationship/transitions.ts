@@ -47,6 +47,19 @@ function zeroNeg(n: number): number {
   return n === 0 ? 0 : n;
 }
 
+/** Overflow-aware bounded addition that saturates toward the delta's bound on +/-Infinity. */
+function boundedAdd(base: number, delta: number, min: number, max: number): number {
+  const clampedBase = safeClamp(base, min, max, min);
+  if (typeof delta !== 'number' || !Number.isFinite(delta) || delta === 0) {
+    return clampedBase;
+  }
+  const sum = clampedBase + delta;
+  if (!Number.isFinite(sum)) {
+    return delta > 0 ? max : min;
+  }
+  return Math.min(max, Math.max(min, sum));
+}
+
 /** Normalize HEXACO traits into a complete finite map in [0, 1] (missing -> 0.5). */
 export function resolveHexacoMap(raw?: HexacoTraitValues | null): Record<HexacoTraitKey, number> {
   const normalized = normalizeHexacoTraits(raw);
@@ -165,6 +178,7 @@ function decayToward(
   const clamped = safeClamp(current, min, max, target);
   if (ratePerHour <= 0 || dtHours <= 0) return clamped;
   const step = ratePerHour * dtHours;
+  if (!Number.isFinite(step)) return target;
   if (clamped > target) return Math.max(target, clamped - step);
   if (clamped < target) return Math.min(target, clamped + step);
   return clamped;
@@ -262,11 +276,19 @@ export function applyDecay(
 
   const nextTrust = decayToward(snapshot.axes.trust, trustBase, trustRate, dtHours, 0, 100);
   const nextRespect = decayToward(snapshot.axes.respect, respectBase, respectRate, dtHours, 0, 100);
-  const affectionDisabled = config?.axes.affection.enabled === false;
-  const nextAffection =
-    affectionDisabled || snapshot.axes.affection === null
+  const affectionEnabled = config?.axes.affection.enabled;
+  const rawAffection =
+    affectionEnabled === false
       ? null
-      : decayToward(snapshot.axes.affection, affectionBase, affectionRate, dtHours, 0, 100);
+      : snapshot.axes.affection !== null
+        ? snapshot.axes.affection
+        : affectionEnabled === true
+          ? affectionBase
+          : null;
+  const nextAffection =
+    rawAffection === null
+      ? null
+      : decayToward(rawAffection, affectionBase, affectionRate, dtHours, 0, 100);
   const currentTension = safeClamp(snapshot.axes.tension, 0, 100, 0);
   const nextTension = safeClamp(Math.max(0, currentTension - tensionRate * dtHours), 0, 100, 0);
 
@@ -364,9 +386,14 @@ export function applyDelta(
     for (const [key, rawDelta] of Object.entries(deltas.customAxes)) {
       const spec = config.customAxes[key];
       if (!spec) continue;
-      const base = nextCustomAxes[key] ?? spec.initial;
+      const base = safeClamp(
+        nextCustomAxes[key] ?? spec.initial,
+        spec.min,
+        spec.max,
+        spec.initial,
+      );
       const finiteDelta = typeof rawDelta === 'number' && Number.isFinite(rawDelta) ? rawDelta : 0;
-      const nextVal = zeroNeg(safeClamp(base + finiteDelta, spec.min, spec.max, spec.initial));
+      const nextVal = zeroNeg(boundedAdd(base, finiteDelta, spec.min, spec.max));
       nextCustomAxes[key] = nextVal;
       const effCustom = zeroNeg(nextVal - base);
       if (effCustom !== 0) {
@@ -557,11 +584,39 @@ const STAGE_POSTURE_LINES: Readonly<Record<RelationshipStage, string>> = Object.
   trusted: 'Posture: established rapport. Communicate directly and warmly while upholding all boundaries.',
 });
 
+const RELATIONSHIP_PROMPT_HEADING = '## Relationship Context';
+const LOCKED_BOUNDARY_PREFIX = '- Boundary (locked): ';
+
+/** Compute the strict character budget for `renderPromptPosture` from `maxPromptTokens`. */
+export function promptCharBudgetOf(maxPromptTokens?: number): number {
+  const maxTokens = safeClamp(
+    maxPromptTokens ?? RELATIONSHIP_PROMPT_MAX_TOKENS,
+    16,
+    RELATIONSHIP_PROMPT_MAX_TOKENS,
+    RELATIONSHIP_PROMPT_MAX_TOKENS,
+  );
+  return Math.min(Math.floor(maxTokens) * 4, RELATIONSHIP_PROMPT_MAX_CHARS);
+}
+
+/** Compute exact character count required for the heading plus all locked boundaries verbatim. */
+export function measureLockedPromptChars(
+  boundaries: readonly Pick<RelationshipBoundary, 'rule' | 'locked'>[],
+): number {
+  let chars = RELATIONSHIP_PROMPT_HEADING.length;
+  for (const boundary of boundaries) {
+    if (!boundary.locked) continue;
+    chars += 1 + LOCKED_BOUNDARY_PREFIX.length + boundary.rule.length;
+  }
+  return chars;
+}
+
 /**
  * Render bounded `## Relationship Context` prompt posture block (<= 120 tokens / <= 480 chars).
  *
  * Returns `null` at neutral baseline with no active milestones or boundaries.
  * Prioritizes `locked: true` boundaries before posture line, non-locked boundaries, and milestones.
+ * Throws `RangeError` if locked boundaries alone exceed the configured prompt budget rather than
+ * truncating rules or silently exceeding the ceiling.
  */
 export function renderPromptPosture(
   snapshot: RelationshipSnapshot,
@@ -595,9 +650,18 @@ export function renderPromptPosture(
     RELATIONSHIP_PROMPT_MAX_TOKENS,
     RELATIONSHIP_PROMPT_MAX_TOKENS,
   );
-  const charBudget = Math.min(Math.floor(maxTokens) * 4, RELATIONSHIP_PROMPT_MAX_CHARS);
+  const charBudget = promptCharBudgetOf(maxTokens);
 
-  const heading = '## Relationship Context';
+  const heading = RELATIONSHIP_PROMPT_HEADING;
+  if (lockedBoundaries.length > 0) {
+    const requiredLockedChars = measureLockedPromptChars(lockedBoundaries);
+    if (requiredLockedChars > charBudget) {
+      throw new RangeError(
+        `relationship: locked boundaries require ${requiredLockedChars} chars, exceeding prompt budget of ${charBudget} chars (maxPromptTokens=${Math.floor(maxTokens)})`,
+      );
+    }
+  }
+
   const lines: string[] = [heading];
   let usedChars = heading.length;
 
@@ -611,9 +675,9 @@ export function renderPromptPosture(
     return false;
   };
 
-  // Priority 1: locked boundaries (NEVER silently dropped or truncated into incomplete instructions)
+  // Priority 1: locked boundaries (guaranteed above to fit verbatim within charBudget)
   for (const boundary of lockedBoundaries) {
-    const line = `- Boundary (locked): ${boundary.rule}`;
+    const line = `${LOCKED_BOUNDARY_PREFIX}${boundary.rule}`;
     lines.push(line);
     usedChars += 1 + line.length;
   }

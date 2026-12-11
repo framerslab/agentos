@@ -546,11 +546,23 @@ function pairCounterKey(
   return JSON.stringify([brainId, agentId, counterpartyKind, counterpartyId]);
 }
 
+function parseEventVersion(eventId: string): number | null {
+  const match = /^(\d{12})-/.exec(eventId);
+  if (!match) return null;
+  const v = Number(match[1]);
+  return Number.isSafeInteger(v) && v >= 1 ? v : null;
+}
+
 interface SqlTarget {
   readonly adapter: StorageAdapter;
   readonly features: StorageFeatures;
   readonly tables: RelationshipTableNames;
   runTransaction<T>(fn: (trx: StorageAdapter) => Promise<T>): Promise<T>;
+  getHistoryToken?(
+    agentId: string,
+    counterpartyKind: RelationshipCounterpartyKind,
+    counterpartyId: string,
+  ): string;
 }
 
 /** Shared SQL implementation used by both BrainRelationshipStore and SqlRelationshipStore. */
@@ -862,41 +874,72 @@ abstract class BaseSqlRelationshipStore implements IRelationshipStore {
     RelationshipDriftInput & {
       readonly lastCreatedAtMs: number;
       readonly lastEventId: string | null;
+      readonly historyToken?: string;
     }
   > {
     const target = await this.resolveTarget();
-    const rows =
-      sinceEventId !== undefined
-        ? await target.adapter.all<{ event_id: string; created_at: number | string; deltas_json: string }>(
-            `SELECT event_id, created_at, deltas_json FROM ${target.tables.agentos_relationship_events}
-              WHERE brain_id = ? AND agent_id = ? AND counterparty_kind = ? AND counterparty_id = ?
-                AND event_id > ?
-              ORDER BY event_id ASC`,
-            [brainId, agentId, counterpartyKind, counterpartyId, sinceEventId],
-          )
-        : await target.adapter.all<{ event_id: string; created_at: number | string; deltas_json: string }>(
-            `SELECT event_id, created_at, deltas_json FROM ${target.tables.agentos_relationship_events}
-              WHERE brain_id = ? AND agent_id = ? AND counterparty_kind = ? AND counterparty_id = ?
-                AND created_at > ?
-              ORDER BY created_at ASC, event_id ASC`,
-            [brainId, agentId, counterpartyKind, counterpartyId, sinceMs],
+    return target.runTransaction(async (trx) => {
+      let effectiveSinceEventId = sinceEventId;
+      if (effectiveSinceEventId !== undefined && effectiveSinceEventId.length > 0) {
+        const cursorVersion = parseEventVersion(effectiveSinceEventId);
+        if (cursorVersion !== null) {
+          const snapRow = await trx.get<{ version: number | string }>(
+            `SELECT version FROM ${target.tables.agentos_relationships}
+              WHERE brain_id = ? AND agent_id = ? AND counterparty_kind = ? AND counterparty_id = ?`,
+            [brainId, agentId, counterpartyKind, counterpartyId],
           );
-    let trustDelta = 0;
-    let affectionDelta = 0;
-    let tensionDelta = 0;
-    let respectDelta = 0;
-    let lastCreatedAtMs = sinceMs;
-    let lastEventId: string | null = sinceEventId ?? null;
-    for (const row of rows) {
-      const d = parseDeltas(row.deltas_json);
-      trustDelta += d.trust ?? 0;
-      affectionDelta += d.affection ?? 0;
-      tensionDelta += d.tension ?? 0;
-      respectDelta += d.respect ?? 0;
-      lastCreatedAtMs = Number(row.created_at);
-      lastEventId = String(row.event_id);
-    }
-    return { trustDelta, affectionDelta, tensionDelta, respectDelta, lastCreatedAtMs, lastEventId };
+          if (!snapRow || Number(snapRow.version) < cursorVersion) {
+            effectiveSinceEventId = '';
+          }
+        }
+      }
+      const rows =
+        effectiveSinceEventId !== undefined
+          ? await trx.all<{ event_id: string; created_at: number | string; deltas_json: string }>(
+              `SELECT event_id, created_at, deltas_json FROM ${target.tables.agentos_relationship_events}
+                WHERE brain_id = ? AND agent_id = ? AND counterparty_kind = ? AND counterparty_id = ?
+                  AND event_id > ?
+                ORDER BY event_id ASC`,
+              [brainId, agentId, counterpartyKind, counterpartyId, effectiveSinceEventId],
+            )
+          : await trx.all<{ event_id: string; created_at: number | string; deltas_json: string }>(
+              `SELECT event_id, created_at, deltas_json FROM ${target.tables.agentos_relationship_events}
+                WHERE brain_id = ? AND agent_id = ? AND counterparty_kind = ? AND counterparty_id = ?
+                  AND created_at > ?
+                ORDER BY created_at ASC, event_id ASC`,
+              [brainId, agentId, counterpartyKind, counterpartyId, sinceMs],
+            );
+      let trustDelta = 0;
+      let affectionDelta = 0;
+      let tensionDelta = 0;
+      let respectDelta = 0;
+      let lastCreatedAtMs = effectiveSinceEventId === '' ? 0 : sinceMs;
+      let lastEventId: string | null =
+        effectiveSinceEventId !== undefined && effectiveSinceEventId.length > 0
+          ? effectiveSinceEventId
+          : null;
+      for (const row of rows) {
+        const d = parseDeltas(row.deltas_json);
+        trustDelta += d.trust ?? 0;
+        affectionDelta += d.affection ?? 0;
+        tensionDelta += d.tension ?? 0;
+        respectDelta += d.respect ?? 0;
+        const createdAt = Number(row.created_at);
+        const evId = String(row.event_id);
+        if (createdAt > lastCreatedAtMs) lastCreatedAtMs = createdAt;
+        if (lastEventId === null || evId > lastEventId) lastEventId = evId;
+      }
+      const historyToken = target.getHistoryToken?.(agentId, counterpartyKind, counterpartyId);
+      return {
+        trustDelta,
+        affectionDelta,
+        tensionDelta,
+        respectDelta,
+        lastCreatedAtMs,
+        lastEventId,
+        ...(historyToken !== undefined ? { historyToken } : {}),
+      };
+    });
   }
 
   async resetPair(
@@ -1039,6 +1082,20 @@ export class BrainRelationshipStore extends BaseSqlRelationshipStore {
     return this.detectedDialect;
   }
 
+  async getHistoryToken(
+    brainId: string,
+    agentId: string,
+    counterpartyKind: RelationshipCounterpartyKind,
+    counterpartyId: string,
+  ): Promise<string | undefined> {
+    const brain =
+      typeof this.brainOrResolver === 'function'
+        ? await this.brainOrResolver()
+        : this.brainOrResolver;
+    if (brain.brainId !== brainId) return undefined;
+    return brain.getRelationshipHistoryToken(agentId, counterpartyKind, counterpartyId);
+  }
+
   private ensureSerialized(adapter: StorageAdapter): void {
     if (!this.serializedAdapters.has(adapter)) {
       serializeTransactionsOn(adapter);
@@ -1058,6 +1115,8 @@ export class BrainRelationshipStore extends BaseSqlRelationshipStore {
       features: brain.features,
       tables: brain.tables,
       runTransaction: <T>(fn: (trx: StorageAdapter) => Promise<T>) => brain.transaction(fn),
+      getHistoryToken: (agentId, counterpartyKind, counterpartyId) =>
+        brain.getRelationshipHistoryToken(agentId, counterpartyKind, counterpartyId),
     };
   }
 }
@@ -1286,13 +1345,25 @@ export class InMemoryRelationshipStore implements IRelationshipStore {
     }
   > {
     const key = pairCounterKey(brainId, agentId, counterpartyKind, counterpartyId);
+    let effectiveSinceEventId = sinceEventId;
+    if (effectiveSinceEventId !== undefined && effectiveSinceEventId.length > 0) {
+      const cursorVersion = parseEventVersion(effectiveSinceEventId);
+      if (cursorVersion !== null) {
+        const snap = this.snapshots.get(key);
+        if (!snap || snap.version < cursorVersion) {
+          effectiveSinceEventId = '';
+        }
+      }
+    }
     const list = (this.events.get(key) ?? [])
       .filter((ev) =>
-        sinceEventId !== undefined ? ev.eventId > sinceEventId : ev.createdAtMs > sinceMs,
+        effectiveSinceEventId !== undefined
+          ? ev.eventId > effectiveSinceEventId
+          : ev.createdAtMs > sinceMs,
       )
       .slice()
       .sort((a, b) =>
-        sinceEventId !== undefined
+        effectiveSinceEventId !== undefined
           ? a.eventId < b.eventId
             ? -1
             : a.eventId > b.eventId
@@ -1305,15 +1376,18 @@ export class InMemoryRelationshipStore implements IRelationshipStore {
     let affectionDelta = 0;
     let tensionDelta = 0;
     let respectDelta = 0;
-    let lastCreatedAtMs = sinceMs;
-    let lastEventId: string | null = sinceEventId ?? null;
+    let lastCreatedAtMs = effectiveSinceEventId === '' ? 0 : sinceMs;
+    let lastEventId: string | null =
+      effectiveSinceEventId !== undefined && effectiveSinceEventId.length > 0
+        ? effectiveSinceEventId
+        : null;
     for (const ev of list) {
       trustDelta += ev.deltas.trust ?? 0;
       affectionDelta += ev.deltas.affection ?? 0;
       tensionDelta += ev.deltas.tension ?? 0;
       respectDelta += ev.deltas.respect ?? 0;
-      lastCreatedAtMs = ev.createdAtMs;
-      lastEventId = ev.eventId;
+      if (ev.createdAtMs > lastCreatedAtMs) lastCreatedAtMs = ev.createdAtMs;
+      if (lastEventId === null || ev.eventId > lastEventId) lastEventId = ev.eventId;
     }
     return { trustDelta, affectionDelta, tensionDelta, respectDelta, lastCreatedAtMs, lastEventId };
   }

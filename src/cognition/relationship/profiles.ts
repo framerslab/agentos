@@ -5,6 +5,7 @@
  * @module agentos/cognition/relationship/profiles
  */
 
+import { measureLockedPromptChars, promptCharBudgetOf } from './transitions.js';
 import {
   RELATIONSHIP_BOUNDARY_RULE_MAX,
   RELATIONSHIP_KEY_REGEX,
@@ -259,9 +260,12 @@ export function resolveRelationshipConfig(
         !Number.isFinite(min) ||
         typeof max !== 'number' ||
         !Number.isFinite(max) ||
-        min >= max
+        min >= max ||
+        !Number.isFinite(max - min)
       ) {
-        throw new RangeError(`relationship: customAxes.${key} requires finite min < max`);
+        throw new RangeError(
+          `relationship: customAxes.${key} requires finite min < max with finite range`,
+        );
       }
       if (typeof initial !== 'number' || !Number.isFinite(initial) || initial < min || initial > max) {
         throw new RangeError(`relationship: customAxes.${key}.initial must lie within [min, max]`);
@@ -363,6 +367,16 @@ export function resolveRelationshipConfig(
     throw new RangeError(
       `relationship: maxPromptTokens must be an integer in [16, ${RELATIONSHIP_PROMPT_MAX_TOKENS}]`,
     );
+  }
+
+  if (consumers.promptContext && defaultBoundaries.some((b) => b.locked)) {
+    const charBudget = promptCharBudgetOf(maxPromptTokens);
+    const requiredLockedChars = measureLockedPromptChars(defaultBoundaries);
+    if (requiredLockedChars > charBudget) {
+      throw new RangeError(
+        `relationship: locked defaultBoundaries require ${requiredLockedChars} chars, exceeding prompt budget of ${charBudget} chars (maxPromptTokens=${maxPromptTokens})`,
+      );
+    }
   }
 
   const maxEventsPerPair = raw.maxEventsPerPair ?? preset.maxEventsPerPair;

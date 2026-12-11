@@ -1416,8 +1416,9 @@ export function agent(opts: AgentOptions): Agent {
     return limits ? withHardLimitsLast(withPosture, hardLimits) : withPosture;
   };
   const sessionBuffers = new Map<string, SessionHistoryBuffer | null>();
-  let agentClosing = false;
-  const abandonedStreamRelFinishers = new Set<() => void>();
+  let closeGeneration = 0;
+  let finalizedCloseGen = 0;
+  const abandonedStreamRelFinishers = new Set<{ readonly release: () => void; readonly generation: number }>();
   // The user each open session was opened with, `undefined` for none: one session is one user.
   const sessionUsers = new Map<string, string | undefined>();
   // Each open session's opening and when it opened, in epoch milliseconds: every handle of an open id reads the same
@@ -1738,6 +1739,7 @@ export function agent(opts: AgentOptions): Agent {
           input: MessageContent,
           sendOpts?: SessionSendOptions<ZodType>,
         ): Promise<GenerateTextResult | SessionSendStructuredResult<unknown>> {
+          const sendCloseGen = closeGeneration;
           // The host's note needs the GMI runtime; refused here, before the turn's memory hooks or any model call.
           refuseApplicationNote(sendOpts);
           // The turn's time, checked as the note is: a time it refuses starts no turn.
@@ -1851,25 +1853,39 @@ export function agent(opts: AgentOptions): Agent {
               createLogger('api').warn('memory.working failed; continuing without the working-memory block.');
             }
           }
+          let sendRelPrepPromise: Promise<RelationshipTurnPrepResult> | undefined;
           let relPrep: RelationshipTurnPrepResult | undefined;
-          if (relationshipEngine && handleUser) {
-            relPrep = await relationshipEngine.prepareTurn({
-              counterpartyId: handleUser,
-              userText: textForMemory,
-              sessionId,
-              ...(at !== undefined ? { nowMs: at } : {}),
-              turnContext: turn.context,
-            });
-            if (relPrep.promptBlock) {
-              system = injectRelationshipPrompt(system, relPrep.promptBlock);
-            }
-          }
+          const baseSystemForSend = system;
 
           const generationOptions: GenerateTextOptions = {
             ...baseForRequest,
             ...pickSendGenerationOverrides(sendOpts),
             system,
             messages: requestMessages,
+            ...(relationshipEngine && handleUser
+              ? {
+                  __systemAtStart: async (ctx?: { userText?: string }) => {
+                    if (sendCloseGen < closeGeneration) {
+                      return baseSystemForSend;
+                    }
+                    if (!sendRelPrepPromise) {
+                      const guardedUserText = ctx?.userText ?? textForMemory;
+                      sendRelPrepPromise = relationshipEngine.prepareTurn({
+                        counterpartyId: handleUser,
+                        userText: guardedUserText,
+                        sessionId,
+                        ...(at !== undefined ? { nowMs: at } : {}),
+                        turnContext: turn.context,
+                        ...(sendOpts?.abortSignal ? { abortSignal: sendOpts.abortSignal } : {}),
+                      });
+                    }
+                    relPrep = await sendRelPrepPromise;
+                    return relPrep.promptBlock
+                      ? injectRelationshipPrompt(baseSystemForSend, relPrep.promptBlock)
+                      : baseSystemForSend;
+                  },
+                }
+              : {}),
             ...(inputIsString
               ? { prompt: input as string }
               : { _transcriptIncludeTrailingCallerMessages: 1 }),
@@ -1935,7 +1951,7 @@ export function agent(opts: AgentOptions): Agent {
             if (delta.length > 0) historyBuffer.appendSendDelta(delta, sendOpts?.blockLabel, epochAtStart);
           }
 
-          if (relationshipEngine && handleUser && relPrep && !tookInput && !agentClosing) {
+          if (relationshipEngine && handleUser && relPrep && !tookInput && sendCloseGen === closeGeneration) {
             await relationshipEngine.observeTurn({
               counterpartyId: handleUser,
               userText: textForMemory,
@@ -1959,6 +1975,7 @@ export function agent(opts: AgentOptions): Agent {
           input: MessageContent,
           streamOpts?: { abortSignal?: AbortSignal; budget?: SpendBudget | SpendBudgetOptions; guards?: GenerateTextOptions['guards']; applicationNote?: string; at?: number },
         ): StreamTextResult {
+          const streamCloseGen = closeGeneration;
           // As in send(): thrown when called, before the turn's memory hooks or any model call.
           refuseApplicationNote(streamOpts);
           const at = sessionTurnTimeOf(streamOpts, 'stream');
@@ -1983,6 +2000,9 @@ export function agent(opts: AgentOptions): Agent {
                   __historyAtStart: async () => {
                     const epochBeforeCheck = historyBuffer?.epoch();
                     const emptiedByCheck = (await checkSessionTurn(turn.context, streamOpts?.abortSignal)) === 'drop';
+                    if (emptiedByCheck && handleUser) {
+                      relationshipEngine?.invalidateUser(handleUser);
+                    }
                     if (emptiedByCheck && historyBuffer && epochBeforeCheck === epochAtStreamStart) {
                       epochAtStreamStart = historyBuffer.epoch();
                     }
@@ -2015,13 +2035,15 @@ export function agent(opts: AgentOptions): Agent {
           let streamRelWork: Promise<void> | undefined;
           const trackStreamRelWork = (): void => {
             if (!relationshipEngine || !handleUser || streamRelTracked || !streamRelWork) return;
+            if (streamCloseGen < closeGeneration) return;
             streamRelTracked = true;
             const releaseOnClose = (): void => {
               if (!streamRelDone) resolveAbandonedStream();
             };
-            abandonedStreamRelFinishers.add(releaseOnClose);
+            const finisher = { release: releaseOnClose, generation: streamCloseGen };
+            abandonedStreamRelFinishers.add(finisher);
             const bounded = Promise.race([streamRelWork, abandonedStream]).finally(() => {
-              abandonedStreamRelFinishers.delete(releaseOnClose);
+              abandonedStreamRelFinishers.delete(finisher);
             });
             relationshipEngine.trackExternalPending(handleUser, bounded);
           };
@@ -2029,16 +2051,21 @@ export function agent(opts: AgentOptions): Agent {
             relationshipEngine && handleUser
               ? {
                   ...streamBase,
-                  __systemAtStart: async () => {
+                  __systemAtStart: async (ctx?: { userText?: string }) => {
+                    if (streamCloseGen < closeGeneration) {
+                      return streamBase.system;
+                    }
                     streamRelStarted = true;
                     trackStreamRelWork();
+                    const guardedUserText = ctx?.userText ?? textForMemory;
                     if (!streamRelPrepPromise) {
                       streamRelPrepPromise = relationshipEngine.prepareTurn({
                         counterpartyId: handleUser,
-                        userText: textForMemory,
+                        userText: guardedUserText,
                         sessionId,
                         ...(at !== undefined ? { nowMs: at } : {}),
                         turnContext: turn.context,
+                        ...(streamOpts?.abortSignal ? { abortSignal: streamOpts.abortSignal } : {}),
                       });
                     }
                     const prep = await streamRelPrepPromise;
@@ -2070,7 +2097,7 @@ export function agent(opts: AgentOptions): Agent {
               rawStreamResult.guardReport,
             ])
               .then(async ([replyText, finishReason, report]) => {
-                if (agentClosing) {
+                if (streamCloseGen < finalizedCloseGen) {
                   streamRelDone = true;
                   return;
                 }
@@ -2234,22 +2261,27 @@ export function agent(opts: AgentOptions): Agent {
     },
 
     async close() {
-      // Allow any just-finished stream's microtask continuation to flip streamRelDone
-      // and launch observeTurn before marking agentClosing for abandoned streams.
-      await Promise.resolve();
-      await Promise.resolve();
-      agentClosing = true;
-      for (const release of [...abandonedStreamRelFinishers]) {
-        release();
-      }
+      const targetCloseGen = ++closeGeneration;
       sessionBuffers.clear();
       sessionUsers.clear();
       sessionOpenings.clear();
-      if (relationshipEngine) {
-        for (let i = 0; i < 5; i += 1) {
-          const { drained, pendingAtDeadline } = await relationshipEngine.drain();
-          if (drained === 0 && pendingAtDeadline === 0) break;
+      if (!relationshipEngine) {
+        finalizedCloseGen = Math.max(finalizedCloseGen, targetCloseGen);
+        return;
+      }
+      // Allow any just-finished stream's microtask continuation to flip streamRelDone
+      // and launch observeTurn before releasing abandoned streams from prior generations.
+      await Promise.resolve();
+      await Promise.resolve();
+      finalizedCloseGen = Math.max(finalizedCloseGen, targetCloseGen);
+      for (const finisher of [...abandonedStreamRelFinishers]) {
+        if (finisher.generation < targetCloseGen) {
+          finisher.release();
         }
+      }
+      for (let i = 0; i < 5; i += 1) {
+        const { drained, pendingAtDeadline } = await relationshipEngine.drain();
+        if (drained === 0 && pendingAtDeadline === 0) break;
       }
     },
 

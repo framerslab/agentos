@@ -583,11 +583,17 @@ export class GMI implements IGMI {
   private turnSoulMemory: SoulTurnMemory | undefined;
   private turnSoulAnswer: SoulTurnAnswer | undefined;
   private relationshipEngine: RelationshipEngine | undefined;
-  private turnRelationshipResult: RelationshipTurnPrepResult | undefined;
-  private turnRelationshipUserId: string | undefined;
-  private turnRelationshipUserText: string | undefined;
-  private turnRelationshipContext: unknown;
-  private turnRelationshipObserved = false;
+  private activeLogicalRelationshipTurnId = 0;
+  private turnRelationshipState:
+    | {
+        readonly logicalTurnId: number;
+        readonly result: RelationshipTurnPrepResult;
+        readonly userId: string;
+        readonly userText: string;
+        readonly context: unknown;
+        observed: boolean;
+      }
+    | undefined;
 
   /**
    * The gate the turn's tool round asks before each call runs, when the turn
@@ -727,7 +733,7 @@ export class GMI implements IGMI {
         (type, message, details) => this.addTraceEntry(type as ReasoningEntryType, message, details),
         () => this.turnWithholdsUserId,
         () => {
-          const rel = this.turnRelationshipResult;
+          const rel = this.turnRelationshipState?.result;
           if (!rel || rel.suppressed || (rel.crisisActive && rel.suppressPrompt)) return null;
           if (!rel.padOffset && rel.salienceMultiplier === 1) return null;
           return { padOffset: rel.padOffset, salienceMultiplier: rel.salienceMultiplier };
@@ -1842,15 +1848,12 @@ export class GMI implements IGMI {
     this.turnRagSources = undefined;
     this.turnRetrievedContext = undefined;
     const relUserId =
-      this.turnRelationshipUserId ??
+      this.turnRelationshipState?.userId ??
       (typeof this.currentUserContext?.userId === 'string' && this.currentUserContext.userId.trim()
         ? this.currentUserContext.userId
         : undefined);
-    this.turnRelationshipResult = undefined;
-    this.turnRelationshipUserId = undefined;
-    this.turnRelationshipUserText = undefined;
-    this.turnRelationshipContext = undefined;
-    this.turnRelationshipObserved = false;
+    this.activeLogicalRelationshipTurnId += 1;
+    this.turnRelationshipState = undefined;
     if (relUserId) {
       this.relationshipEngine?.invalidateUser(relUserId);
     }
@@ -1899,11 +1902,8 @@ export class GMI implements IGMI {
         this.turnWithholdsUserId = false;
         this.turnSoulMemory = undefined;
         this.turnSoulAnswer = undefined;
-        this.turnRelationshipResult = undefined;
-        this.turnRelationshipUserId = undefined;
-        this.turnRelationshipUserText = undefined;
-        this.turnRelationshipContext = undefined;
-        this.turnRelationshipObserved = false;
+        this.activeLogicalRelationshipTurnId += 1;
+        this.turnRelationshipState = undefined;
         this.turnToolCallGate = undefined;
         this.turnModelSelection = {};
         this.turnLearning = undefined;
@@ -2138,7 +2138,7 @@ export class GMI implements IGMI {
       onStop = () => resolve(undefined);
       stop.addEventListener('abort', onStop, { once: true });
     });
-    const prepWork = engine.prepareTurn(input);
+    const prepWork = engine.prepareTurn({ ...input, abortSignal: stop });
     void prepWork.catch(() => undefined);
     try {
       return await Promise.race([prepWork, stopped]);
@@ -2162,17 +2162,18 @@ export class GMI implements IGMI {
     const turnNumber = ++this.turnSequence;
     // A user turn starts at the primary hop; a tool continuation stays on the
     // hop that served the step it continues.
+    let streamLogicalRelTurnId: number;
+    let inheritedRelState: typeof this.turnRelationshipState;
     if (turnInput.metadata?.isToolContinuation !== true) {
       this.turnResolution = undefined;
       this.turnMemoryScope = memoryScopeOf(turnInput);
       this.turnWithholdsUserId = turnInput.metadata?.withholdUserId === true;
       this.turnSoulMemory = soulMemoryOf(turnInput);
       this.turnSoulAnswer = undefined;
-      this.turnRelationshipResult = undefined;
-      this.turnRelationshipUserId = undefined;
-      this.turnRelationshipUserText = undefined;
-      this.turnRelationshipContext = undefined;
-      this.turnRelationshipObserved = false;
+      this.activeLogicalRelationshipTurnId += 1;
+      this.turnRelationshipState = undefined;
+      streamLogicalRelTurnId = this.activeLogicalRelationshipTurnId;
+      inheritedRelState = undefined;
       this.turnLearning = undefined;
       this.turnToolCallGate = toolCallGateOf(turnInput);
       this.turnModelSelection = modelSelectionOf(turnInput);
@@ -2180,6 +2181,8 @@ export class GMI implements IGMI {
       this.turnRagSources = undefined;
       this.turnRetrievedContext = undefined;
     } else {
+      streamLogicalRelTurnId = this.activeLogicalRelationshipTurnId;
+      inheritedRelState = this.turnRelationshipState;
       // A continuation that names another model or provider than its turn's (a resume whose host passed others) runs
       // on that pair from here on: the hop of the turn's last step serves another route, so the route is resolved
       // again. One that names the turn's own pair, or none, stays on the hop.
@@ -2419,7 +2422,7 @@ export class GMI implements IGMI {
         typeof turnInput.userId === 'string' &&
         turnInput.userId.trim().length > 0;
       const relUserId = continuesTurn
-        ? this.turnRelationshipUserId
+        ? inheritedRelState?.userId
         : namesRelUser
           ? turnInput.userId
           : undefined;
@@ -2428,12 +2431,13 @@ export class GMI implements IGMI {
           ? turnInput.metadata.turnTime
           : undefined;
       const relTurnContext = continuesTurn
-        ? this.turnRelationshipContext
+        ? inheritedRelState?.context
         : turnInput.metadata?.turnMemoryContext;
+      let streamRelState = continuesTurn ? inheritedRelState : undefined;
       let turnRelResult: RelationshipTurnPrepResult | undefined;
       if (activeRelEngine && relUserId) {
-        if (continuesTurn && this.turnRelationshipResult) {
-          turnRelResult = this.turnRelationshipResult;
+        if (continuesTurn && streamRelState) {
+          turnRelResult = streamRelState.result;
         } else {
           const relSessionId =
             typeof turnInput.sessionId === 'string' && turnInput.sessionId.trim().length > 0
@@ -2464,11 +2468,15 @@ export class GMI implements IGMI {
             );
           }
           if (!stop.signal.aborted && ownsState() && turnRelResult) {
-            this.turnRelationshipResult = turnRelResult;
-            this.turnRelationshipUserId = relUserId;
-            this.turnRelationshipUserText = currentTurnText;
-            this.turnRelationshipContext = relTurnContext;
-            this.turnRelationshipObserved = false;
+            streamRelState = {
+              logicalTurnId: streamLogicalRelTurnId,
+              result: turnRelResult,
+              userId: relUserId,
+              userText: currentTurnText,
+              context: relTurnContext,
+              observed: false,
+            };
+            this.turnRelationshipState = streamRelState;
           }
         }
       }
@@ -3654,19 +3662,19 @@ export class GMI implements IGMI {
           turnInput.type === GMIInteractionType.MULTIMODAL_CONTENT);
       if (
         (isUserTurn || continuesTurn) &&
-        !this.turnRelationshipObserved &&
         activeRelEngine &&
-        relUserId &&
-        turnRelResult
+        streamRelState &&
+        !streamRelState.observed &&
+        this.activeLogicalRelationshipTurnId === streamRelState.logicalTurnId
       ) {
-        this.turnRelationshipObserved = true;
+        streamRelState.observed = true;
         const obs = await activeRelEngine.observeTurn({
-          counterpartyId: relUserId,
-          userText: continuesTurn ? (this.turnRelationshipUserText ?? '') : currentTurnText,
+          counterpartyId: streamRelState.userId,
+          userText: streamRelState.userText,
           assistantText: aggregatedResponseText,
-          prep: turnRelResult,
+          prep: streamRelState.result,
           ...(relTurnTime !== undefined ? { nowMs: relTurnTime } : {}),
-          ...(relTurnContext !== undefined ? { turnContext: relTurnContext } : {}),
+          ...(streamRelState.context !== undefined ? { turnContext: streamRelState.context } : {}),
         });
         for (const hint of obs.gmiEvents) {
           const eventType =

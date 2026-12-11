@@ -346,7 +346,7 @@ export interface RelationshipConfig {
   onError?: (
     error: Error,
     context: { operation: 'read' | 'score_write' | 'prune' | 'hook'; counterpartyKind: RelationshipCounterpartyKind },
-  ) => void;
+  ) => void | Promise<void>;
 }
 
 /** Ergonomic option shape accepted by AgentOptions.relationship and BaseAgentConfig.relationship. */
@@ -399,7 +399,7 @@ export interface ResolvedRelationshipConfig {
   readonly onError?: (
     error: Error,
     context: { operation: 'read' | 'score_write' | 'prune' | 'hook'; counterpartyKind: RelationshipCounterpartyKind },
-  ) => void;
+  ) => void | Promise<void>;
 }
 
 /** HEXACO-derived sensitivity multipliers for relationship transitions. */
@@ -438,6 +438,8 @@ export interface RelationshipTurnPrepResult {
   readonly promptBlock: string | null;
   readonly padOffset: PADState | null;
   readonly salienceMultiplier: number;
+  /** Timestamp in Unix ms at which `snapshot` was decayed during preparation. */
+  readonly preparedAtMs?: number;
 }
 
 /** GMI event hint emitted when a turn crosses a threshold, spikes tension, repairs rapport, or records milestones. */
@@ -518,8 +520,9 @@ export interface IRelationshipStore {
     eventId: string,
   ): Promise<RelationshipEventRecord | null>;
   /**
-   * Sum event deltas strictly after `(sinceMs, sinceEventId)` for PersonaDriftMechanism
-   * consolidation window, returning the exact commit watermark actually read.
+   * Sum event deltas strictly after the commit cursor `sinceEventId` (when provided, including `''`
+   * to start a commit-ordered cursor from the beginning of the pair's history) or strictly after
+   * `sinceMs` (when `sinceEventId` is omitted), returning the exact commit watermark actually read.
    */
   sumDeltasSince(
     brainId: string,
@@ -530,10 +533,21 @@ export interface IRelationshipStore {
     sinceEventId?: string,
   ): Promise<
     RelationshipDriftInput & {
-      readonly lastCreatedAtMs?: number;
-      readonly lastEventId?: string | null;
+      readonly lastCreatedAtMs: number;
+      readonly lastEventId: string | null;
+      readonly historyToken?: string;
     }
   >;
+  /**
+   * Optional lineage token identifying a pair's current event history. Changes when an import
+   * replaces that pair's history and stays stable for pairs an import leaves unchanged.
+   */
+  getHistoryToken?(
+    brainId: string,
+    agentId: string,
+    counterpartyKind: RelationshipCounterpartyKind,
+    counterpartyId: string,
+  ): string | undefined | Promise<string | undefined>;
   /** Reset a single pair (deletes snapshot + events for that exact (brainId, agentId, kind, id)). */
   resetPair(
     brainId: string,

@@ -637,6 +637,118 @@ describe('RelationshipStore SQLite durability, v3->v4 migration, and portability
     const mergedSum = await engA.store.sumDeltasSince(forkA.brainId, 'a-merge', 'user', 'u1', 0);
     expect(mergedSum.trustDelta).toBeCloseTo(12, 5);
   });
+
+  it('rebases consolidation cursors for import-replaced pairs while preserving unchanged pairs and handles backdated SQL watermarks', async () => {
+    const destPath = tempSqlitePath('cursor-dest');
+    const srcPath = tempSqlitePath('cursor-src');
+    const dumpSrc = tempSqlitePath('cursor-src-dump');
+    const destBrain = await Brain.openSqlite(destPath, { brainId: 'b-cursor-dest' });
+    const srcBrain = await Brain.openSqlite(srcPath, { brainId: 'b-cursor-src' });
+    openBrains.push(
+      { brain: destBrain, dbPath: destPath },
+      { brain: srcBrain, dbPath: srcPath },
+    );
+
+    const destEngine = new RelationshipEngine({
+      brainId: destBrain.brainId,
+      agentId: 'a-cur',
+      config: 'friendly',
+      store: new BrainRelationshipStore(destBrain),
+    });
+    const srcEngine = new RelationshipEngine({
+      brainId: srcBrain.brainId,
+      agentId: 'a-cur',
+      config: 'friendly',
+      store: new BrainRelationshipStore(srcBrain),
+    });
+
+    const t0 = 1_700_000_000_000;
+    // Destination: u1 reaches version 10 (older timestamp); u2 reaches version 5 (newer timestamp)
+    for (let i = 0; i < 10; i += 1) {
+      await destEngine.recordRelationshipEvent('u1', {
+        source: 'operator',
+        reasonCode: `dest_u1_${i}`,
+        deltas: { trust: 1 },
+        nowMs: t0 + i * 1_000,
+      });
+    }
+    for (let i = 0; i < 5; i += 1) {
+      await destEngine.recordRelationshipEvent('u2', {
+        source: 'operator',
+        reasonCode: `dest_u2_${i}`,
+        deltas: { trust: 2 },
+        nowMs: t0 + 100_000 + i * 1_000,
+      });
+    }
+    // Consolidate both pairs on destination so u1 cursor is at version 10 and u2 cursor is at version 5
+    expect((await destEngine.consumeConsolidationDriftWindow('u1'))?.trustDelta).toBe(10);
+    expect((await destEngine.consumeConsolidationDriftWindow('u2'))?.trustDelta).toBe(10);
+
+    // Source: u1 has newer updated_at at version 2 (source wins); u2 has older updated_at at version 2 (dest wins)
+    await srcEngine.recordRelationshipEvent('u1', {
+      source: 'operator',
+      reasonCode: 'src_u1_1',
+      deltas: { trust: 3 },
+      nowMs: t0 + 50_000,
+    });
+    await srcEngine.recordRelationshipEvent('u1', {
+      source: 'operator',
+      reasonCode: 'src_u1_2',
+      deltas: { trust: 4 },
+      nowMs: t0 + 60_000,
+    });
+    await srcEngine.recordRelationshipEvent('u2', {
+      source: 'operator',
+      reasonCode: 'src_u2_old',
+      deltas: { trust: 1 },
+      nowMs: t0 + 1_000,
+    });
+    await srcBrain.exportToSqlite(dumpSrc);
+
+    // Merge import replaces u1 (version 2) and leaves u2 untouched (version 5)
+    await destBrain.importFromSqlite(dumpSrc, { strategy: 'merge' });
+    destEngine.clearCache();
+
+    // Write local version 3 on u1 after merge -> must NOT be excluded by the old version-10 cursor
+    await destEngine.recordRelationshipEvent('u1', {
+      source: 'operator',
+      reasonCode: 'local_u1_v3',
+      deltas: { trust: 6 },
+      nowMs: t0 + 70_000,
+    });
+    const u1AfterMerge = await destEngine.consumeConsolidationDriftWindow('u1');
+    expect(u1AfterMerge?.trustDelta).toBe(13); // 3 + 4 + 6 from the new lineage
+    // u2 was NOT changed by the merge -> existing cursor stays valid and returns 0
+    const u2AfterMerge = await destEngine.consumeConsolidationDriftWindow('u2');
+    expect(u2AfterMerge?.trustDelta).toBe(0);
+
+    // SQLite backdated watermark: v1 at ts=200, v2 at ts=100 -> timestamp query returns v2 eventId
+    await destEngine.recordRelationshipEvent('u-bd-sql', {
+      source: 'operator',
+      reasonCode: 'sql_v1',
+      deltas: { trust: 8 },
+      nowMs: 200,
+    });
+    await destEngine.recordRelationshipEvent('u-bd-sql', {
+      source: 'operator',
+      reasonCode: 'sql_v2_backdated',
+      deltas: { trust: 4 },
+      nowMs: 100,
+    });
+    const first = await destEngine.store.sumDeltasSince(destBrain.brainId, 'a-cur', 'user', 'u-bd-sql', 0);
+    expect(first.trustDelta).toBe(12);
+    expect(first.lastCreatedAtMs).toBe(200);
+    expect(first.lastEventId).toMatch(/^000000000002-/);
+    const second = await destEngine.store.sumDeltasSince(
+      destBrain.brainId,
+      'a-cur',
+      'user',
+      'u-bd-sql',
+      first.lastCreatedAtMs,
+      first.lastEventId!,
+    );
+    expect(second.trustDelta).toBe(0);
+  });
 });
 
 describeIfPostgres('RelationshipStore PostgreSQL durability, concurrency, cache coherence & portability', () => {
