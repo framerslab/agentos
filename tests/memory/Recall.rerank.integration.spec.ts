@@ -12,7 +12,7 @@ import type { PADState } from '../../src/cognition/memory/core/config';
 import type { MemoryTrace, ScoredMemoryTrace } from '../../src/cognition/memory/core/types';
 import { resetRecallLogOnce } from '../../src/cognition/memory/retrieval/recall/log';
 import { RecallReranker, RERANK_DEFAULTS, type RecallRerankProvider } from '../../src/cognition/memory/retrieval/recall/rerank';
-import { FlatEmbedder, U1, WordHashEmbedder } from './helpers/recallFixtures';
+import { FixedVectorEmbedder, FlatEmbedder, QUESTION_VECTOR, U1, WordHashEmbedder, vectorAtCosine } from './helpers/recallFixtures';
 import { memoryWith, plant, rerankWith } from './helpers/recallMemory';
 
 const NEUTRAL: PADState = { valence: 0, arousal: 0, dominance: 0 };
@@ -699,5 +699,208 @@ describe('rerank in a turn', () => {
     const mem = await memoryWith({ rerank: { kind: 'llm', invoke: async () => '[]', model: 'judge-model' } }, new WordHashEmbedder());
     expect(mem.manager.getHydeRetriever()).toBeNull();
     await mem.close();
+  });
+
+  it('under hybrid maxCandidates > topK reranks the broader pool before slicing to topK, updates ranked cleanly, deduplicates promoted reserve hits, and falls back on error', async () => {
+    // 95 garden notes + 1 older gold note outside dense's 90. Under RRF (0.7 dense / 0.3 exact_words, k=60),
+    // dense ranks 1..82 score 0.7/61..0.7/142 while gold (exact_words: 1, no dense) scores 0.3/61 = 0.004918,
+    // landing at fused rank #83. With topK: 20 and maxCandidates: 90, gold enters the rerank window, blends to
+    // 0.7 * (0.3/0.7) + 0.3 * 1 = 0.6000 (beating dense rank #12's 0.5931), and climbs into the top 20.
+    const plain = await memoryWith({ retrieval: 'hybrid' }, new FlatEmbedder());
+    const broad = await memoryWith({ retrieval: 'hybrid' }, new FlatEmbedder());
+    const failing = await memoryWith({ retrieval: 'hybrid' }, new FlatEmbedder());
+    for (const mem of [plain, broad, failing]) {
+      await plant(mem, 'gold', 'The bike shed code is XQ7Z, set in March.', at(0));
+      for (let i = 0; i < 95; i++) await plant(mem, `n${i}`, `Garden note ${i}: the tomatoes on row ${i} were watered.`, at(i + 1));
+    }
+
+    const seenIds: string[][] = [];
+    await rerankWith(
+      broad.manager,
+      {
+        providerId: 'local',
+        isAvailable: async () => true,
+        rerank: async ({ documents }) => {
+          seenIds.push(documents.map((d) => d.id));
+          return {
+            results: documents.map((d) => ({
+              id: d.id,
+              content: d.content,
+              relevanceScore: d.id === 'gold' ? 1 : 0,
+            })),
+            diagnostics: { providerId: 'local', modelId: 'stub-model', latencyMs: 1, documentsProcessed: documents.length },
+          };
+        },
+      },
+      { maxCandidates: 90 },
+    );
+    await rerankWith(
+      failing.manager,
+      {
+        providerId: 'local',
+        isAvailable: async () => true,
+        rerank: async () => {
+          throw new Error('provider down');
+        },
+      },
+      { maxCandidates: 90 },
+    );
+
+    const plainRun = await plain.manager.retrieve('What is the bike shed code?', NEUTRAL, { scopes: U1, topK: 20 });
+    const plainCut = plainRun.retrieved.map((t) => t.id);
+    expect(plainCut).toHaveLength(20);
+    expect(plainCut).not.toContain('gold');
+
+    const broadRun = await broad.manager.retrieve('What is the bike shed code?', NEUTRAL, { scopes: U1, topK: 20 });
+    const broadCut = broadRun.retrieved.map((t) => t.id);
+    expect(seenIds[0]).toHaveLength(90);
+    expect(seenIds[0]).toContain('gold');
+    expect(broadRun.diagnostics.reranker).toMatchObject({ provider: 'local', model: 'stub-model', revision: 'r1', candidates: 90 });
+    expect(broadCut).toHaveLength(20);
+    expect(broadCut).toContain('gold');
+    expect(broadCut.indexOf('gold')).toBe(11);
+    const demotedId = plainCut[19];
+    expect(broadCut).not.toContain(demotedId);
+
+    const ranked = broadRun.diagnostics.recall!.ranked!;
+    expect(new Set(ranked.map((c) => c.id)).size).toBe(ranked.length);
+    expect(ranked.slice(0, 20).map((c) => c.id)).toEqual(broadCut);
+    const rest = ranked.slice(20);
+    expect(rest[0].id).toBe(demotedId);
+    expect(rest.map((c) => c.fusedScore)).toEqual([...rest.map((c) => c.fusedScore)].sort((a, b) => b - a));
+    expect(ranked.find((c) => c.id === 'gold')!.rerankScore).toBe(1);
+
+    // Memory question: reserveFor selects gold (beyond fused topK: 20), but reranking promoted gold into shownCut,
+    // so gold appears once in retrieved and is not marked reserve: true.
+    const askedRun = await broad.manager.retrieve('Do you remember the bike shed code?', NEUTRAL, { scopes: U1, topK: 20 });
+    const askedIds = askedRun.retrieved.map((t) => t.id);
+    expect(askedIds).toHaveLength(20);
+    expect(askedIds.filter((id) => id === 'gold')).toHaveLength(1);
+    expect(askedRun.diagnostics.recall!.reserve).toEqual({ fired: true, ids: [] });
+    expect(askedRun.diagnostics.recall!.ranked!.find((c) => c.id === 'gold')!.reserve).toBeUndefined();
+
+    // Failing rerank falls back cleanly to kept.slice(0, topK), preserving reserve on memory questions.
+    const failedRun = await failing.manager.retrieve('What is the bike shed code?', NEUTRAL, { scopes: U1, topK: 20 });
+    expect(failedRun.diagnostics.reranker).toEqual({ provider: 'none', reason: 'error' });
+    expect(failedRun.retrieved.map((t) => t.id)).toEqual(plainCut);
+
+    const plainAsked = await plain.manager.retrieve('Do you remember the bike shed code?', NEUTRAL, { scopes: U1, topK: 20 });
+    const failedAsked = await failing.manager.retrieve('Do you remember the bike shed code?', NEUTRAL, { scopes: U1, topK: 20 });
+    expect(failedAsked.diagnostics.reranker).toEqual({ provider: 'none', reason: 'error' });
+    expect(failedAsked.retrieved.map((t) => t.id)).toEqual(plainAsked.retrieved.map((t) => t.id));
+    expect(failedAsked.diagnostics.recall!.reserve).toEqual({ fired: true, ids: ['gold'] });
+
+    await plain.close();
+    await broad.close();
+    await failing.close();
+  });
+
+  it('under hybrid maxCandidates > topK preserves duplicateOf slots in ranked while moving promoted candidates ahead of demoted ones', async () => {
+    const mem = await memoryWith({ retrieval: 'hybrid' }, new FlatEmbedder());
+    for (let i = 0; i < 5; i++) await plant(mem, `m${i}`, `Ledger entry ${i}: parcel ${i} cleared customs.`, at(i));
+    await plant(mem, 'm5dup', 'Ledger entry 5: parcel 5 cleared customs!', at(5));
+    await plant(mem, 'm5', 'Ledger entry 5: parcel 5 cleared customs.', at(6));
+
+    await rerankWith(
+      mem.manager,
+      {
+        providerId: 'local',
+        isAvailable: async () => true,
+        rerank: async ({ documents }) => ({
+          results: documents.map((d) => ({ id: d.id, content: d.content, relevanceScore: d.id === 'm0' ? 1 : 0 })),
+          diagnostics: { providerId: 'local', modelId: 'stub-model', latencyMs: 1, documentsProcessed: documents.length },
+        }),
+      },
+      { maxCandidates: 6 },
+    );
+
+    const run = await mem.manager.retrieve('What about the harbor ferry?', NEUTRAL, { scopes: U1, topK: 3 });
+    const cut = run.retrieved.map((t) => t.id);
+    expect(cut).toEqual(['m0', 'm5', 'm4']);
+    const ranked = run.diagnostics.recall!.ranked!;
+    expect(new Set(ranked.map((c) => c.id)).size).toBe(ranked.length);
+    expect(ranked.filter((c) => cut.includes(c.id)).map((c) => c.id)).toEqual(cut);
+    expect(ranked[1]).toMatchObject({ id: 'm5dup', duplicateOf: 'm5' });
+    expect(ranked.filter((c) => !cut.includes(c.id) && c.duplicateOf === undefined).map((c) => c.id)).toEqual(['m3', 'm2', 'm1']);
+    await mem.close();
+  });
+
+  it('under dense maxCandidates > topK over-fetches denseLeg, promotes a lower-ranked dense hit into topK, retains denseRanks, and falls back to liveDense.slice(0, topK) on error', async () => {
+    const question = 'Which trail note mentions the overlook?';
+    const vectors: Record<string, readonly number[]> = { [question]: QUESTION_VECTOR };
+    for (let i = 0; i < 30; i++) {
+      vectors[NOTE(i)] = vectorAtCosine(0.99 - i * 0.01, (i % 30) + 1);
+    }
+
+    const baseline = await memoryWith({ retrieval: 'dense' }, new FixedVectorEmbedder(vectors));
+    const plain = await memoryWith({ retrieval: 'dense' }, new FixedVectorEmbedder(vectors));
+    const broad = await memoryWith({ retrieval: 'dense' }, new FixedVectorEmbedder(vectors));
+    const failing = await memoryWith({ retrieval: 'dense' }, new FixedVectorEmbedder(vectors));
+    for (const mem of [baseline, plain, broad, failing]) {
+      for (let i = 0; i < 30; i++) await plant(mem, `t${i}`, NOTE(i), at(29 - i));
+    }
+
+    const seenIds: string[][] = [];
+    await rerankWith(
+      broad.manager,
+      {
+        providerId: 'local',
+        isAvailable: async () => true,
+        rerank: async ({ documents }) => {
+          seenIds.push(documents.map((d) => d.id));
+          return {
+            results: documents.map((d) => ({
+              id: d.id,
+              content: d.content,
+              relevanceScore: d.id === 't29' ? 1 : 0,
+            })),
+            diagnostics: { providerId: 'local', modelId: 'stub-model', latencyMs: 1, documentsProcessed: documents.length },
+          };
+        },
+      },
+      { maxCandidates: 30 },
+    );
+    await rerankWith(
+      failing.manager,
+      {
+        providerId: 'local',
+        isAvailable: async () => true,
+        rerank: async () => {
+          throw new Error('provider down');
+        },
+      },
+      { maxCandidates: 30 },
+    );
+
+    const plainFull = await baseline.manager.retrieve(question, NEUTRAL, { scopes: U1, topK: 30 });
+    const scoreBefore = new Map(plainFull.retrieved.map((t) => [t.id, t.retrievalScore]));
+
+    const plainTop5 = await plain.manager.retrieve(question, NEUTRAL, { scopes: U1, topK: 5 });
+    expect(plainTop5.retrieved.map((t) => t.id)).toEqual(['t0', 't1', 't2', 't3', 't4']);
+
+    const broadRun = await broad.manager.retrieve(question, NEUTRAL, { scopes: U1, topK: 5 });
+    expect(seenIds[0]).toHaveLength(30);
+    expect(seenIds[0]).toContain('t29');
+    expect(broadRun.diagnostics.reranker).toMatchObject({ provider: 'local', model: 'stub-model', revision: 'r1', candidates: 30 });
+    expect(broadRun.retrieved.map((t) => t.id)).toEqual(['t29', 't0', 't1', 't2', 't3']);
+    expect(broadRun.diagnostics.recall!.denseRanks.t29).toBe(30);
+    expect(broadRun.diagnostics.recall!.rerankScores!.t29).toBe(1);
+    expect(broadRun.retrieved[0].retrievalScore).toBeCloseTo(0.7 * scoreBefore.get('t29')! + 0.3 * 1, 9);
+
+    // Failing rerank falls back cleanly to liveDense.slice(0, topK) with untouched scores and byte-identical context.
+    const failedRun = await failing.manager.retrieve(question, NEUTRAL, { scopes: U1, topK: 5 });
+    expect(failedRun.diagnostics.reranker).toEqual({ provider: 'none', reason: 'error' });
+    expect(failedRun.retrieved.map((t) => t.id)).toEqual(['t0', 't1', 't2', 't3', 't4']);
+    expect(failedRun.retrieved.map((t) => t.retrievalScore)).toEqual(plainTop5.retrieved.map((t) => t.retrievalScore));
+
+    const plainBlock = await plain.manager.assembleForPrompt(question, 1600, NEUTRAL, { scopes: U1, topK: 5 });
+    const failedBlock = await failing.manager.assembleForPrompt(question, 1600, NEUTRAL, { scopes: U1, topK: 5 });
+    expect(failedBlock.capture!.reranker).toEqual({ provider: 'none', reason: 'error' });
+    expect(failedBlock.contextText).toBe(plainBlock.contextText);
+
+    await baseline.close();
+    await plain.close();
+    await broad.close();
+    await failing.close();
   });
 });
