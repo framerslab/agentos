@@ -2972,6 +2972,16 @@ export class MemoryStore {
     }
     const scoringMs = Date.now() - scoringStart;
 
+    // Snapshot pre-rerank cognitive scores so deferred FOK cutoff and candidate comparisons stay on one scale even
+    // after dense reranking overwrites `trace.retrievalScore` with a blended score.
+    const preRerankScores = new Map<string, number>();
+    for (const trace of scored) preRerankScores.set(trace.id, trace.retrievalScore);
+    if (baselineScored) {
+      for (const trace of baselineScored) {
+        if (!preRerankScores.has(trace.id)) preRerankScores.set(trace.id, trace.retrievalScore);
+      }
+    }
+
     const runMechanisms = (
       selected: ScoredMemoryTrace[],
       useBaselinePool = false,
@@ -2979,8 +2989,19 @@ export class MemoryStore {
       if (!this.mechanismsEngine || selected.length === 0) return;
       const candidatePool =
         useBaselinePool && baselineActiveCandidates ? baselineActiveCandidates : activeCandidates;
-      const cutoff = selected[selected.length - 1].retrievalScore;
-      this.mechanismsEngine.onRetrieval(selected, candidatePool, cutoff, []);
+      const selectedForMechanisms = useBaselinePool
+        ? selected
+        : selected.map((trace) => {
+            const preRerankScore = preRerankScores.get(trace.id);
+            return preRerankScore !== undefined && preRerankScore !== trace.retrievalScore
+              ? { ...trace, retrievalScore: preRerankScore }
+              : trace;
+          });
+      const cutoff = selectedForMechanisms.reduce(
+        (min, trace) => Math.min(min, trace.retrievalScore),
+        Number.POSITIVE_INFINITY,
+      );
+      this.mechanismsEngine.onRetrieval(selectedForMechanisms, candidatePool, cutoff, []);
     };
 
     // Cognitive mechanisms: RIF + FOK (deferred when the caller narrows candidates after reranking)

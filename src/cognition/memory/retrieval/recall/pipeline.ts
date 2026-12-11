@@ -286,8 +286,8 @@ function legEntry(leg: { leg: MemoryRecallCapture['legs'][number]['leg']; ran: b
  * drawing up to `maxCandidates` candidates from the existing deduplicated pool (which can hold candidates across
  * multiple legs) before slicing to `topK`, falling back bit for bit to the ordinary top `topK` hits when the rerank
  * does not answer. Under `'dense'` the score is the trace's retrieval score, which the blend replaces. Under `'hybrid'`
- * it is the fused score over the best positive recalled fused score in the rerank window, at most 1 (supplied scores,
- * on the caller's scale, do not set the denominator when the window holds a positive recalled score; when only
+ * it is the fused score over the best positive recalled fused score in the rerank window, clamped to 0–1 (supplied
+ * scores, on the caller's scale, do not set the denominator when the window holds a positive recalled score; when only
  * supplied entries have positive scores, the highest positive score in the window sets it, and if none is positive
  * every entry gets 0), so both terms run from 0 to 1 as under `'dense'`; the fused scores and each trace's retrieval
  * score stay, a memory question's reserved candidate promoted into the final `topK` is not repeated (and carries no
@@ -782,7 +782,7 @@ export class RecallPipeline {
     const reranked = await this.rerankCut(
       legQuery.query,
       rerankWindow,
-      (entry) => (bestFused > 0 ? Math.min(1, entry.fusedScore / bestFused) : 0),
+      (entry) => (bestFused > 0 ? Math.max(0, Math.min(1, entry.fusedScore / bestFused)) : 0),
       () => undefined,
     );
 
