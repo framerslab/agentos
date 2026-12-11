@@ -738,6 +738,41 @@ A GMI with `agencies.launch` launches temporary teams from a turn with the `laun
 
 The classes in [`src/agents/agency/`](https://github.com/framerslab/agentos/tree/master/src/agents/agency) ([`AgencyRegistry`](https://github.com/framerslab/agentos/blob/master/src/agents/agency/AgencyRegistry.ts), [`AgencyMemoryManager`](https://github.com/framerslab/agentos/blob/master/src/agents/agency/AgencyMemoryManager.ts) and [`AgentCommunicationBus`](https://github.com/framerslab/agentos/blob/master/src/agents/agency/AgentCommunicationBus.ts)) serve the full runtime's workflow layer ([`WorkflowRuntime`](https://github.com/framerslab/agentos/blob/master/src/orchestration/workflows/runtime/WorkflowRuntime.ts)), and `AgencyRegistry` also holds the teams the runtime's GMIs launch, while they run (`AgentOS.listAgencies()`); `agency()` itself uses none of them.
 
+## Relationship State (Opt-In)
+
+`relationship` on `agent()`, `gmi()`, and `souledAgent()` enables a per-user and peer-agent [`RelationshipEngine`](https://github.com/framerslab/agentos/blob/master/src/cognition/relationship/RelationshipEngine.ts). When omitted or `false`, nothing is constructed and turn behavior is unchanged.
+
+```typescript
+import { souledAgent } from '@framers/agentos';
+
+const guide = await souledAgent({
+  soul: './my-soul',
+  provider: 'openai',
+  model: 'gpt-4o-mini',
+  relationship: {
+    profile: 'friendly',
+    onDisclosureDue: ({ reason }) => {
+      // Surface an AI disclosure banner at session start or after the configured interval.
+    },
+    onCrisisSignal: ({ text }) => ({ active: false }),
+  },
+});
+
+const snap = await guide.getRelationship?.('user-42');
+const bindings = guide.getAvatarBindings('user-42');
+```
+
+- **Presets.** Bare `relationship: true` resolves to `'professional'` (`affection` disabled, low decay, neutral posture). `'friendly'` enables `affection` with steady rapport growth; `'companion'` deepens reciprocity and tension sensitivity. Custom domain axes (`customAxes`), bounded milestones, and locked boundaries can be added alongside the four built-in axes (`trust`, `respect`, `affection`, `tension`).
+- **Closed-loop consumers.** Each turn updates five opt-in consumers (individually toggleable under `relationship.consumers`):
+  - `promptContext`: injects a bounded `## Relationship Context` section (on the GMI path at turn stability; on the legacy path before the soul's hard limits so hard limits always close the prompt).
+  - `moodCoupling`: adds a clamped `[-0.25, +0.25]` PAD offset in `CognitiveMemoryBridge.getPadState()`.
+  - `memorySalience`: applies a clamped `[0.85, 1.35]` multiplier in `EncodingModel` and `RetrievalPriorityScorer` (ignored when `neutralMood: true`).
+  - `avatarBindings`: exposes live decayed `trust`, `affection`, and `relationshipWarmth` synchronously from `agent.getAvatarBindings(userId?)`.
+  - `driftFeed`: aggregates capped `[-25, +25]` deltas into `CognitiveMechanismsEngine.onConsolidation()` when `personaDrift.enabled` is turned on; operator-only traits (`honesty`, `emotionality`) remain locked against relationship drift.
+- **Storage and portability.** Under `souledAgent()`, state persists automatically in the soul's `Brain` (schema version 4: `agentos_relationships` and `agentos_relationship_events`, SQLite and PostgreSQL parity) on both `runtime: 'gmi'` (including `cognition: 'light'`) and `runtime: 'legacy'`, and travels with `Brain.exportToSqlite()` / `Brain.importFromSqlite()`. Standalone `gmi()` reuses `memory.store` when set; plain `agent()` without a store defaults to `InMemoryRelationshipStore`.
+- **Policy, minors, and GDPR lifecycle.** On `souledAgent()`, `memoryPolicy` returning `minor: true`, `profiling: 'off'`, `longTerm: 'off'`, or failing suppresses relationship scoring, prompt injection, and direct handle reads/writes for that user. For K-12 or educational mastery tracking, use `SqlLearningStore` instead of affective relationship tracking. `forgetUser()` drains pending writes, writes tombstones, erases user relationship rows across native and sibling Brains (and custom stores) while preserving peer-agent rows, and invalidates caches; `exportUserMemory()` includes zero-PII `held.relationship` (even when `relationship` was later disabled) and `profiling.relationship`; `sweepRetention()` prunes expired provenance events; `applyTombstones()` replays erasure after restore.
+- **Safety hooks and operator duties.** `onDisclosureDue` fires on pure timestamp elapsed checks (no background timers). `onCrisisSignal` runs fail-closed before scoring: when active or throwing, scoring and relational prompt modulation are bypassed for that turn. Built-in scoring is strictly text-based; under EU AI Act Article 5(1)(f), do not connect biometric, voice-affect, or camera emotion inference in workplace or education settings, and under GDPR Article 22(1), do not use inferred relationship scores for solely automated legal or similarly significant decisions. Per Apache-2.0 Sections 7 and 8, the deploying operator remains responsible for domain compliance, youth safeguards, disclosure presentation, and crisis routing.
+
 ## Where things live
 
 - [`src/api/AgentOS.ts`](https://github.com/framerslab/agentos/blob/master/src/api/AgentOS.ts): the full runtime and `processRequest()`
@@ -752,6 +787,7 @@ The classes in [`src/agents/agency/`](https://github.com/framerslab/agentos/tree
 - [`src/api/runtime/agencyLaunch/`](https://github.com/framerslab/agentos/tree/master/src/api/runtime/agencyLaunch): `sessionSeat()` and `launch_agency`, its engine and its two surfaces; guides: [Seats served by GMIs](./AGENCIES.md#seats-served-by-gmis) and [Teams a GMI launches](./AGENCIES.md#teams-a-gmi-launches)
 - [`src/cognition/emergent/`](https://github.com/framerslab/agentos/tree/master/src/cognition/emergent): emergent tool and agent forging
 - [`src/cognition/learning/`](https://github.com/framerslab/agentos/tree/master/src/cognition/learning): the learning layer (`createLearningLayer()`, learner sessions, the loop manifest, what a tool reads about its turn); [`src/cognition/substrate/personas/personalityPrompt.ts`](https://github.com/framerslab/agentos/blob/master/src/cognition/substrate/personas/personalityPrompt.ts): the personality section
+- [`src/cognition/relationship/`](https://github.com/framerslab/agentos/tree/master/src/cognition/relationship): opt-in per-user and peer-agent `RelationshipEngine`, presets, pure scoring and decay transitions, and Brain/SQL/in-memory stores
 
 ## Further reading
 

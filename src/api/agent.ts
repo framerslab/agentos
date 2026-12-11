@@ -45,8 +45,19 @@ import type { SkillEntry } from '../cognition/skills/types.js';
 import { loadSoulSync, parseSoul, SoulLoadError, type LoadedSoul } from '../cognition/substrate/personas/SoulLoader.js';
 import { renderPersonalitySection } from '../cognition/substrate/personas/personalityPrompt.js';
 import { hardLimitsBlock } from '../cognition/substrate/personas/hardLimits.js';
-import { withHardLimitsLast } from './runtime/hardLimitsSystem.js';
+import { splitHardLimits, withHardLimitsLast } from './runtime/hardLimitsSystem.js';
 import { withMemoryRecallLine } from './runtime/memoryDataBlock.js';
+import { sharedSoulRelationshipContextOf } from './runtime/soulStore.js';
+import {
+  BrainRelationshipStore,
+  InMemoryRelationshipStore,
+  RelationshipEngine,
+  resolveRelationshipConfig,
+  type RelationshipEventInput,
+  type RelationshipEventRecord,
+  type RelationshipSnapshot,
+  type RelationshipTurnPrepResult,
+} from '../cognition/relationship/index.js';
 import type { ForgetReport, ImportReport, LearnedStateDocument, LearningConfig, LedgerEntry, LoopManifest } from '../cognition/learning/types.js';
 import type { HexacoTraitValues } from '../cognition/substrate/personas/hexaco.js';
 import type { AgencyLaunchOptions } from './runtime/agencyLaunch/types.js';
@@ -817,6 +828,27 @@ export interface Agent {
    * The agent's learning layer as its host reads it. Set only with `runtime: 'gmi'` and `learning` on.
    */
   learning?: AgentLearning;
+  /** Read live relationship snapshot for a user (counterparty_kind = 'user'). Returns null if disabled or suppressed. */
+  getRelationship?(userId: string): Promise<RelationshipSnapshot | null>;
+  /** Explicitly record a provenance-tracked relationship event for a user (always synchronous write; throws on failure). */
+  recordRelationshipEvent?(userId: string, event: RelationshipEventInput): Promise<RelationshipSnapshot>;
+  /** Append a compensating event superseding a prior event without mutating audit history. */
+  supersedeRelationshipEvent?(
+    userId: string,
+    eventId: string,
+    replacement: RelationshipEventInput,
+  ): Promise<RelationshipSnapshot>;
+  /** Read bounded zero-PII relationship provenance history for a user (newest first). */
+  getRelationshipHistory?(userId: string, opts?: { limit?: number; sinceMs?: number }): Promise<RelationshipEventRecord[]>;
+  /** Reset relationship state and events for a single user on this agent. */
+  resetRelationship?(userId: string): Promise<void>;
+  /**
+   * Segregated peer-agent relationship APIs (counterparty_kind = 'agent').
+   * Never store natural-person data or user-reputation aggregates inside 'agent' rows.
+   */
+  getAgentRelationship?(peerAgentId: string): Promise<RelationshipSnapshot | null>;
+  recordAgentRelationshipEvent?(peerAgentId: string, event: RelationshipEventInput): Promise<RelationshipSnapshot>;
+  resetAgentRelationship?(peerAgentId: string): Promise<void>;
   /**
    * Exports the agent's configuration as a portable object. Secrets are
    * redacted unless `options.redactSecrets` is `false`.
@@ -833,8 +865,8 @@ export interface Agent {
    * @returns JSON string.
    */
   exportJSON(metadata?: AgentExportConfig['metadata'], options?: ExportAgentConfigOptions): string;
-  /** Read current avatar binding state (auto-populated from mood/voice/relationship). */
-  getAvatarBindings(): import('./types').AvatarBindingInputs & Record<string, unknown>;
+  /** Read current avatar binding state synchronously (auto-populated from mood/voice/relationship cache). */
+  getAvatarBindings(userId?: string): import('./types').AvatarBindingInputs & Record<string, unknown>;
   /** Inject game-specific binding overrides (healthBand, combatMode, etc.). */
   setAvatarBindingOverrides(overrides: Record<string, unknown>): void;
   /** Prepares the configured scoped voice call when given a voice.session factory. */
@@ -1339,6 +1371,49 @@ export function agent(opts: AgentOptions): Agent {
   const hardLimitsText = hardLimitsBlock(hardLimits) ?? undefined;
   // The agent's stable id, which the memory hooks are told: its soul's id, else a named agent's id.
   const agentId = agentStableIdOf(opts, loadedSoul);
+  // Opt-in per-user RelationshipEngine (fail-loud sync validation; never instantiated when omitted or false).
+  const relConfig = resolveRelationshipConfig(opts.relationship);
+  const soulRelCtx = sharedSoulRelationshipContextOf(opts);
+  const relationshipEngine = relConfig
+    ? (() => {
+        const isCustomExternalStore = Boolean(relConfig.store && soulRelCtx);
+        const relStore =
+          relConfig.store ??
+          (soulRelCtx?.brain
+            ? new BrainRelationshipStore(soulRelCtx.brain)
+            : new InMemoryRelationshipStore());
+        const engine = new RelationshipEngine({
+          brainId: soulRelCtx?.brain.brainId ?? 'default',
+          agentId: soulRelCtx?.agentId ?? agentId ?? opts.name ?? 'default',
+          config: relConfig,
+          hexaco: opts.personality ?? loadedSoul?.frontmatter.hexaco,
+          store: relStore,
+          isCustomExternalStore,
+          ...(soulRelCtx
+            ? {
+                isUserAllowed: (uid) => soulRelCtx.isUserAllowed(uid),
+                ledger: soulRelCtx.ledger,
+              }
+            : {}),
+        });
+        soulRelCtx?.attachEngine(engine);
+        return engine;
+      })()
+    : null;
+  // Inject relationship posture before hardLimits so hard limits always close the system prompt.
+  const injectRelationshipPrompt = (
+    system: string | SystemContentBlock[] | undefined,
+    promptBlock: string | null,
+  ): string | SystemContentBlock[] | undefined => {
+    if (!promptBlock) return system;
+    const { head, limits } = splitHardLimits(system, hardLimitsText);
+    const withPosture: string | SystemContentBlock[] = Array.isArray(head)
+      ? [...head, { text: promptBlock }]
+      : typeof head === 'string' && head.length > 0
+        ? `${head}\n\n${promptBlock}`
+        : promptBlock;
+    return limits ? withHardLimitsLast(withPosture, hardLimits) : withPosture;
+  };
   const sessionBuffers = new Map<string, SessionHistoryBuffer | null>();
   // The user each open session was opened with, `undefined` for none: one session is one user.
   const sessionUsers = new Map<string, string | undefined>();
@@ -1675,6 +1750,9 @@ export function agent(opts: AgentOptions): Agent {
           // emptied the session.
           const epochAtEntry = historyBuffer?.epoch();
           const emptiedByCheck = sessionTurnCheck ? (await checkSessionTurn(turn.context, sendOpts?.abortSignal)) === 'drop' : false;
+          if (emptiedByCheck && handleUser) {
+            relationshipEngine?.invalidateUser(handleUser);
+          }
           const userMessage: Message = { role: 'user', content: input };
           const epochAtStart = emptiedByCheck ? historyBuffer?.epoch() : epochAtEntry;
           const priorHistory = historyBuffer
@@ -1770,6 +1848,22 @@ export function agent(opts: AgentOptions): Agent {
               createLogger('api').warn('memory.working failed; continuing without the working-memory block.');
             }
           }
+          let relPrep: RelationshipTurnPrepResult | undefined;
+          if (relationshipEngine && handleUser) {
+            const relPolicySuppressed = soulRelCtx
+              ? !(await soulRelCtx.isUserAllowed(handleUser, turn.context))
+              : undefined;
+            relPrep = await relationshipEngine.prepareTurn({
+              counterpartyId: handleUser,
+              userText: textForMemory,
+              sessionId,
+              ...(at !== undefined ? { nowMs: at } : {}),
+              ...(relPolicySuppressed !== undefined ? { policySuppressed: relPolicySuppressed } : {}),
+            });
+            if (relPrep.promptBlock) {
+              system = injectRelationshipPrompt(system, relPrep.promptBlock);
+            }
+          }
 
           const generationOptions: GenerateTextOptions = {
             ...baseForRequest,
@@ -1841,6 +1935,16 @@ export function agent(opts: AgentOptions): Agent {
             if (delta.length > 0) historyBuffer.appendSendDelta(delta, sendOpts?.blockLabel, epochAtStart);
           }
 
+          if (relationshipEngine && handleUser && relPrep && !tookInput) {
+            await relationshipEngine.observeTurn({
+              counterpartyId: handleUser,
+              userText: textForMemory,
+              assistantText: result.text,
+              prep: relPrep,
+              ...(at !== undefined ? { nowMs: at } : {}),
+            });
+          }
+
           // Backwards-compat: when no schema, return plain GenerateTextResult.
           // When schema, attach typed object. The overload signature on
           // AgentSession.send narrows the return type for callers; runtime
@@ -1899,15 +2003,74 @@ export function agent(opts: AgentOptions): Agent {
             _callerUser: callerUserOf(turn.context),
           };
           // Verification after the stream retrieves with the turn as it was sent.
-          const sentTurn = opts.verifyCitations ? keepSentTurn(streamBase) : undefined;
+          let streamRelPrepPromise: Promise<RelationshipTurnPrepResult> | undefined;
+          const streamWithRel: Partial<GenerateTextOptions> =
+            relationshipEngine && handleUser
+              ? (() => {
+                  const priorHook = streamBase.onBeforeGeneration;
+                  let injectedPromptBlock: string | null | undefined;
+                  return {
+                    ...streamBase,
+                    onBeforeGeneration: async (ctx: GenerationHookContext) => {
+                      if (!streamRelPrepPromise) {
+                        streamRelPrepPromise = (async () => {
+                          const relPolicySuppressed = soulRelCtx
+                            ? !(await soulRelCtx.isUserAllowed(handleUser, turn.context))
+                            : undefined;
+                          return relationshipEngine.prepareTurn({
+                            counterpartyId: handleUser,
+                            userText: textForMemory,
+                            sessionId,
+                            ...(at !== undefined ? { nowMs: at } : {}),
+                            ...(relPolicySuppressed !== undefined
+                              ? { policySuppressed: relPolicySuppressed }
+                              : {}),
+                          });
+                        })();
+                      }
+                      const prep = await streamRelPrepPromise;
+                      let workingCtx = ctx;
+                      if (prep.promptBlock && injectedPromptBlock === undefined) {
+                        injectedPromptBlock = prep.promptBlock;
+                        const msgs = [...ctx.messages];
+                        if (msgs[0]?.role === 'system' && typeof msgs[0].content === 'string') {
+                          const nextSys = injectRelationshipPrompt(msgs[0].content, prep.promptBlock);
+                          msgs[0] = { ...msgs[0], content: typeof nextSys === 'string' ? nextSys : msgs[0].content };
+                        } else {
+                          msgs.unshift({ role: 'system', content: prep.promptBlock });
+                        }
+                        workingCtx = { ...ctx, messages: msgs };
+                      }
+                      return priorHook ? ((await priorHook(workingCtx)) ?? workingCtx) : workingCtx;
+                    },
+                  };
+                })()
+              : streamBase;
+          const sentTurn = opts.verifyCitations ? keepSentTurn(streamWithRel) : undefined;
           const wrappedOpts = applyMemoryProvider(
-            sentTurn?.options ?? streamBase,
+            sentTurn?.options ?? streamWithRel,
             opts.memoryProvider,
             turn,
             memoryProviderOptions,
           );
 
           const result = observeStreamWhenDone(streamText(wrappedOpts as GenerateTextOptions), opts.memoryProvider, turn, true);
+          if (relationshipEngine && handleUser) {
+            void Promise.all([result.text, result.finishReason, result.guardReport])
+              .then(async ([replyText, finishReason, report]) => {
+                if (finishReason === 'error' || guardTookInput(report)) return;
+                const prep = streamRelPrepPromise ? await streamRelPrepPromise : undefined;
+                if (!prep) return;
+                await relationshipEngine.observeTurn({
+                  counterpartyId: handleUser,
+                  userText: textForMemory,
+                  assistantText: replyText,
+                  prep,
+                  ...(at !== undefined ? { nowMs: at } : {}),
+                });
+              })
+              .catch(() => undefined);
+          }
           if (opts.verifyCitations) {
             const verification = opts.verifyCitations;
             result.grounding = Promise.all([result.text, result.guardReport]).then(
@@ -2009,6 +2172,7 @@ export function agent(opts: AgentOptions): Agent {
           // append; the next session(id) builds a new buffer. The usage tally
           // stays, as agent.close() keeps it, so agent.usage(id) still counts.
           historyBuffer?.reseed([]);
+          relationshipEngine?.clearSessionState(sessionId);
           if (sessionOpenings.get(sessionId) === opening) {
             sessionBuffers.delete(sessionId);
             sessionUsers.delete(sessionId);
@@ -2046,6 +2210,7 @@ export function agent(opts: AgentOptions): Agent {
       sessionBuffers.clear();
       sessionUsers.clear();
       sessionOpenings.clear();
+      await relationshipEngine?.drain();
     },
 
     /**
@@ -2068,25 +2233,60 @@ export function agent(opts: AgentOptions): Agent {
       return exportAgentConfigJSON(agentInstance, metadata, options);
     },
 
-    getAvatarBindings() {
+    getAvatarBindings(userId?: string) {
       const cfg = opts.avatar;
-      if (!cfg?.enabled) return {} as any;
+      const avatarRelOn = Boolean(
+        relationshipEngine && relationshipEngine.config.consumers.avatarBindings,
+      );
+      if (!cfg?.enabled && !avatarRelOn) return {} as any;
+      const snap = avatarRelOn ? relationshipEngine!.getCachedSnapshot(userId) : null;
+      const relBindings = {
+        trust: snap ? snap.axes.trust / 100 : 0,
+        affection: snap && snap.axes.affection !== null ? snap.axes.affection / 100 : 0,
+        relationshipWarmth: snap ? snap.warmth : 0,
+      };
+      if (!cfg?.enabled) {
+        return { ...relBindings, ...avatarBindingOverrides } as any;
+      }
       const base: Record<string, unknown> = {
         speaking: false,
         emotion: 'neutral',
         intensity: 0,
         stress: 0,
         anger: 0,
-        affection: 0,
-        trust: 0,
-        relationshipWarmth: 0,
+        affection: avatarRelOn ? relBindings.affection : 0,
+        trust: avatarRelOn ? relBindings.trust : 0,
+        relationshipWarmth: avatarRelOn ? relBindings.relationshipWarmth : 0,
       };
-      return { ...base, ...avatarBindingOverrides };
+      return { ...base, ...avatarBindingOverrides } as any;
     },
 
     setAvatarBindingOverrides(overrides: Record<string, unknown>) {
       avatarBindingOverrides = { ...avatarBindingOverrides, ...overrides };
     },
+    ...(relationshipEngine
+      ? {
+          getRelationship: (userId: string) => relationshipEngine.getRelationship(userId),
+          recordRelationshipEvent: (userId: string, event: RelationshipEventInput) =>
+            relationshipEngine.recordRelationshipEvent(userId, event),
+          supersedeRelationshipEvent: (
+            userId: string,
+            eventId: string,
+            replacement: RelationshipEventInput,
+          ) => relationshipEngine.supersedeRelationshipEvent(userId, eventId, replacement),
+          getRelationshipHistory: (
+            userId: string,
+            historyOpts?: { limit?: number; sinceMs?: number },
+          ) => relationshipEngine.getRelationshipHistory(userId, historyOpts),
+          resetRelationship: (userId: string) => relationshipEngine.resetRelationship(userId),
+          getAgentRelationship: (peerAgentId: string) =>
+            relationshipEngine.getAgentRelationship(peerAgentId),
+          recordAgentRelationshipEvent: (peerAgentId: string, event: RelationshipEventInput) =>
+            relationshipEngine.recordAgentRelationshipEvent(peerAgentId, event),
+          resetAgentRelationship: (peerAgentId: string) =>
+            relationshipEngine.resetAgentRelationship(peerAgentId),
+        }
+      : {}),
   };
 
   if (opts.voice?.session) {

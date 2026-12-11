@@ -200,9 +200,9 @@ export async function sweepRetention(options: RetentionSweepOptions): Promise<{ 
     // Sweep agent-wide expired relationship events so users with no remaining memory_scopes row are never orphaned.
     const agentTraceDays = daysOf(retention.traces);
     if (agentTraceDays !== undefined && options.sweepRelationshipEvents) {
-      anyPeriod = true;
       try {
-        await options.sweepRelationshipEvents(now() - agentTraceDays * DAY_MS);
+        const pruned = await options.sweepRelationshipEvents(now() - agentTraceDays * DAY_MS);
+        if (pruned > 0) anyPeriod = true;
       } catch (error) {
         failure ??= error;
       }

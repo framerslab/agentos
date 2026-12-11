@@ -130,9 +130,19 @@ import {
   registerSessionEvictor,
   registerSessionTraceDropper,
   sessionTurnCheckOf,
+  sharedSoulRelationshipContextOf,
   sharedSoulStoreOf,
   type SessionEviction,
 } from './runtime/soulStore.js';
+import type { MemoryTrace } from '../cognition/memory/core/types.js';
+import type { RelationshipDriftInput } from '../cognition/memory/mechanisms/PersonaDriftMechanism.js';
+import {
+  BrainRelationshipStore,
+  InMemoryRelationshipStore,
+  RelationshipEngine,
+  resolveRelationshipConfig,
+  type RelationshipEventInput,
+} from '../cognition/relationship/index.js';
 import { memoryLog } from '../cognition/memory/log.js';
 import { errorFields } from '../core/logging/events.js';
 import { settlesWithin } from '../cognition/substrate/shutdownBound.js';
@@ -778,6 +788,7 @@ export function gmi(opts: GmiOptions): GmiHandle {
   // And its store, read once: each session turn's view of the soul's memory rules, whether the end user's id goes to
   // the model provider, and the Brain its cognitive memory files into.
   const soulStore = sharedSoulStoreOf(opts);
+  const soulRelCtx = sharedSoulRelationshipContextOf(opts);
   /**
    * The soul's store, when this agent's cognitive memory is the soul's mind: a souled agent's own Brain, with cognitive
    * memory on. Its manager files and reads there the rows it marks as the mind's, under each person's key, and loads a
@@ -794,6 +805,73 @@ export function gmi(opts: GmiOptions): GmiHandle {
     (legacyStore?.open ?? openAgentMemoryBrain)(memoryStore!, brainKey!),
   );
   let storeBrain = memoryStore ? openStoreBrain() : undefined;
+  // Opt-in per-user RelationshipEngine (fail-loud sync validation; never instantiated when omitted or false).
+  // Binds soulStore.brain directly regardless of cognitiveMemoryOn, or dynamically resolves storeBrain across close().
+  const relConfig = resolveRelationshipConfig(opts.relationship);
+  const relationshipEngine = relConfig
+    ? (() => {
+        const directSoulBrain = soulStore?.brain ?? soulRelCtx?.brain;
+        const isCustomExternalStore = Boolean(relConfig.store && (soulStore || soulRelCtx));
+        const relStore =
+          relConfig.store ??
+          (directSoulBrain
+            ? new BrainRelationshipStore(directSoulBrain)
+            : storeBrain
+              ? new BrainRelationshipStore(
+                  async () => (await storeBrain!.get()).brain,
+                  {
+                    dialectHint:
+                      memoryStore &&
+                      'adapter' in memoryStore &&
+                      String(memoryStore.adapter.kind).includes('postgres')
+                        ? 'postgres'
+                        : 'sqlite',
+                  },
+                )
+              : new InMemoryRelationshipStore());
+        const relBrainId =
+          directSoulBrain?.brainId ??
+          (memoryStore && 'adapter' in memoryStore && memoryStore.brainId?.trim()
+            ? memoryStore.brainId.trim()
+            : brainKey) ??
+          'default';
+        const engine = new RelationshipEngine({
+          brainId: relBrainId,
+          agentId: soulRelCtx?.agentId ?? soulStore?.agentId ?? agentStableId ?? opts.name ?? 'default',
+          config: relConfig,
+          hexaco: opts.personality ?? soul?.frontmatter.hexaco,
+          store: relStore,
+          isCustomExternalStore,
+          ...(soulRelCtx
+            ? {
+                isUserAllowed: (uid) => soulRelCtx.isUserAllowed(uid),
+                ledger: soulRelCtx.ledger,
+              }
+            : forgotten
+              ? { ledger: forgotten }
+              : {}),
+        });
+        soulRelCtx?.attachEngine(engine);
+        return engine;
+      })()
+    : null;
+  const getRelationshipDeltas =
+    relationshipEngine && relationshipEngine.config.consumers.driftFeed
+      ? async (batch: MemoryTrace[]): Promise<RelationshipDriftInput | undefined> => {
+          const userIds = new Set<string>();
+          for (const trace of batch) {
+            const uid =
+              (typeof trace.turnUserId === 'string' && trace.turnUserId.trim()) ||
+              (trace.scope === 'user' && typeof trace.scopeId === 'string' && trace.scopeId.trim()
+                ? trace.scopeId
+                : '');
+            if (uid) userIds.add(uid);
+          }
+          if (userIds.size !== 1) return undefined;
+          const [onlyUser] = userIds;
+          return relationshipEngine.consumeConsolidationDriftWindow(onlyUser!);
+        }
+      : undefined;
   /** The host calls still running: close lets them finish before closing what they use. */
   const runningHostCalls = new Set<Promise<unknown>>();
   /** The learning store of a passed adapter without transactions: one for the agent's life. */
@@ -1056,7 +1134,13 @@ export function gmi(opts: GmiOptions): GmiHandle {
       }
       // With memory.store, the memory files into this generation's Brain; a store that does not open fails the build.
       const opened = brain ? await brain.get() : undefined;
-      const builtMemory = await createAgentCognitiveMemory({ persona, memory: cognition.memory, mechanisms: cognition.mechanisms, ...(opened ? { brain: opened.brain } : {}) });
+      const builtMemory = await createAgentCognitiveMemory({
+        persona,
+        memory: cognition.memory,
+        mechanisms: cognition.mechanisms,
+        ...(opened ? { brain: opened.brain } : {}),
+        ...(getRelationshipDeltas ? { getRelationshipDeltas } : {}),
+      });
       const embedder = embeddingBuiltFor(builtMemory);
       if (embedder) routeObserver?.embedding(embedder);
       return builtMemory;
@@ -1374,6 +1458,7 @@ export function gmi(opts: GmiOptions): GmiHandle {
           messageTexts: additions.memoryContext ? [additions.memoryContext] : [],
         };
       },
+      ...(relationshipEngine ? { relationshipEngine } : {}),
     };
     await instance.initialize(persona, config);
     return {
@@ -1699,6 +1784,9 @@ export function gmi(opts: GmiOptions): GmiHandle {
             throw error;
           }
         }
+        if (hookUser) {
+          relationshipEngine?.invalidateUser(hookUser);
+        }
         answer.emptied();
       };
 
@@ -1915,6 +2003,7 @@ export function gmi(opts: GmiOptions): GmiHandle {
         // builds a new session, which starts empty. With memory.store, close() also records in the store that the
         // id's generation ended, and rejects when the store does not record it.
         close: async (): Promise<void> => {
+          relationshipEngine?.clearSessionState(sessionId);
           if (!end) return shutdown();
           // Registered before the session leaves the agent's list, so an opening of the id made while this closes, or
           // after the store refused the end, records it first.
@@ -2018,6 +2107,8 @@ export function gmi(opts: GmiOptions): GmiHandle {
       await Promise.allSettled([...unrecordedEnds.values()].map((end) => end.peek()));
       // A host call already running finishes on the memory and the Brain it holds before they close.
       await Promise.allSettled([...runningHostCalls]);
+      // Drain tracked-async relationship writes before closing the memory manager or Brain.
+      await relationshipEngine?.drain();
       const mem = await closingMemory.close()?.catch(() => undefined);
       // The soul's mind stores the turns its sessions finished before it shuts down, within the soul's close deadline:
       // a write still running would otherwise fail on a manager that is shut.
@@ -2032,6 +2123,7 @@ export function gmi(opts: GmiOptions): GmiHandle {
       if (closingBrain && closingBrain !== storeBrain) {
         // The learning store ran on this Brain: its next use opens it on the next generation's.
         if (layer) releaseLearningStore(layer);
+        relationshipEngine?.clearCache();
         const opened = await closingBrain.peek()?.catch(() => undefined);
         await opened?.close();
       }
@@ -2043,12 +2135,43 @@ export function gmi(opts: GmiOptions): GmiHandle {
     exportJSON(metadata, options) {
       return exportAgentConfigJSON(handle, metadata, options);
     },
-    getAvatarBindings() {
-      return {} as ReturnType<Agent['getAvatarBindings']>;
+    getAvatarBindings(userId?: string) {
+      if (!relationshipEngine || !relationshipEngine.config.consumers.avatarBindings) {
+        return {} as ReturnType<Agent['getAvatarBindings']>;
+      }
+      const snap = relationshipEngine.getCachedSnapshot(userId);
+      return {
+        trust: snap ? snap.axes.trust / 100 : 0,
+        affection: snap && snap.axes.affection !== null ? snap.axes.affection / 100 : 0,
+        relationshipWarmth: snap ? snap.warmth : 0,
+      } as ReturnType<Agent['getAvatarBindings']>;
     },
     setAvatarBindingOverrides() {
       // avatar is not available on the GMI path
     },
+    ...(relationshipEngine
+      ? {
+          getRelationship: (userId: string) => relationshipEngine.getRelationship(userId),
+          recordRelationshipEvent: (userId: string, event: RelationshipEventInput) =>
+            relationshipEngine.recordRelationshipEvent(userId, event),
+          supersedeRelationshipEvent: (
+            userId: string,
+            eventId: string,
+            replacement: RelationshipEventInput,
+          ) => relationshipEngine.supersedeRelationshipEvent(userId, eventId, replacement),
+          getRelationshipHistory: (
+            userId: string,
+            historyOpts?: { limit?: number; sinceMs?: number },
+          ) => relationshipEngine.getRelationshipHistory(userId, historyOpts),
+          resetRelationship: (userId: string) => relationshipEngine.resetRelationship(userId),
+          getAgentRelationship: (peerAgentId: string) =>
+            relationshipEngine.getAgentRelationship(peerAgentId),
+          recordAgentRelationshipEvent: (peerAgentId: string, event: RelationshipEventInput) =>
+            relationshipEngine.recordAgentRelationshipEvent(peerAgentId, event),
+          resetAgentRelationship: (peerAgentId: string) =>
+            relationshipEngine.resetAgentRelationship(peerAgentId),
+        }
+      : {}),
     // With learning on: the layer as the agent's host reads it and the operator's calls, with the agent's key and
     // namespace filled in. agent.close() ends every session's learner session as it closes the session, without ending
     // the session id's memory, and leaves the layer open, because the agent serves sessions opened after close().

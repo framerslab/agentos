@@ -19,6 +19,8 @@ import type { IMemoryArchive } from '../../cognition/memory/archive/IMemoryArchi
 import type { ICognitiveMemoryManager } from '../../cognition/memory/CognitiveMemoryManager.js';
 import type { CognitiveMechanismsConfig } from '../../cognition/memory/mechanisms/types.js';
 import type { Brain } from '../../cognition/memory/retrieval/store/Brain.js';
+import type { ForgottenLedger } from '../../cognition/memory/suppression/ForgottenLedger.js';
+import type { RelationshipEngine } from '../../cognition/relationship/RelationshipEngine.js';
 import type { SoulTurnMemory } from '../../cognition/substrate/soulTurnMemory.js';
 
 /** A passed GMI store, opened and closed with the soul's store. Its manager serves deletion only. */
@@ -86,6 +88,34 @@ export function shareSoulStore(options: object, store: SoulStore): void {
  */
 export function sharedSoulStoreOf(options: object): SoulStore | undefined {
   return sharedStores.get(options);
+}
+
+/**
+ * Soul-backed relationship wiring shared by `wikiMemory.ts` to BOTH legacy `agent()`
+ * and `gmi()` runtimes regardless of whether cognitive memory is enabled.
+ *
+ * @internal
+ */
+export interface SoulRelationshipContext {
+  readonly agentId: string;
+  readonly brain: Brain;
+  readonly ledger: ForgottenLedger;
+  /** Checks MemoryPolicy (`minor`, `profiling: 'off'`, `longTerm: 'off'`, hook failure) AND `!isForgotten`. */
+  isUserAllowed(userId: string, context?: MemoryHookContext): Promise<boolean>;
+  /** Registers the constructed RelationshipEngine back with wikiMemory for drain/erasure/export/retention. */
+  attachEngine(engine: RelationshipEngine): void;
+}
+
+const sharedRelationshipContexts = new WeakMap<object, SoulRelationshipContext>();
+
+/** Hands a souled agent's relationship store/policy/ledger context to `agent()` or `gmi()`. @internal */
+export function shareSoulRelationshipContext(options: object, ctx: SoulRelationshipContext): void {
+  sharedRelationshipContexts.set(options, ctx);
+}
+
+/** Reads the soul relationship context shared for `options`, if any. @internal */
+export function sharedSoulRelationshipContextOf(options: object): SoulRelationshipContext | undefined {
+  return sharedRelationshipContexts.get(options);
 }
 
 /** The longest delay a timer takes; a longer deadline is held to it. */

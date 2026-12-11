@@ -290,6 +290,11 @@
       "default": "./dist/cognition/learning/index.js",
       "types": "./dist/cognition/learning/index.d.ts"
     },
+    "./cognition/relationship": {
+      "import": "./dist/cognition/relationship/index.js",
+      "default": "./dist/cognition/relationship/index.js",
+      "types": "./dist/cognition/relationship/index.d.ts"
+    },
     "./cognition/substrate": {
       "import": "./dist/cognition/substrate/index.js",
       "default": "./dist/cognition/substrate/index.js",

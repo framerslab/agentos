@@ -237,7 +237,7 @@ describe(`one person's export, on runtime ${RUNTIME}`, () => {
     expect(doc.recipients).toEqual(OWN_ROUTE);
     expect(doc.retention).toEqual({ period: 'until-deletion' });
     // The legacy runtime scores no sentiment, and the soul files every trace with a neutral emotional context.
-    expect(doc.profiling).toEqual({ sentiment: 'off', moodStamps: 0 });
+    expect(doc.profiling).toEqual({ sentiment: 'off', moodStamps: 0, relationship: 'off' });
     expect(doc.unread).toEqual([]);
   });
 
@@ -386,7 +386,7 @@ describe("one person's export, on runtime 'gmi' with cognitive memory off", () =
     expect(doc.recipients).toEqual(OWN_ROUTE);
     expect(doc.retention).toEqual({ period: 'until-deletion' });
     // The GMI runtime's default profile scores no sentiment, and every trace is filed with a neutral emotional context.
-    expect(doc.profiling).toEqual({ sentiment: 'off', moodStamps: 0 });
+    expect(doc.profiling).toEqual({ sentiment: 'off', moodStamps: 0, relationship: 'off' });
     expect(doc.unread).toEqual([]);
     const text = JSON.stringify(doc);
     expect(text).not.toContain('WREN-2');
@@ -625,7 +625,7 @@ describe(`a tombstone ledger the export cannot read, on runtime ${RUNTIME}`, () 
     expect(doc.recipients).toEqual(OWN_ROUTE);
     // Nothing the host answered for the person: the agent's period alone.
     expect(doc.retention).toEqual({ period: 'until-deletion' });
-    expect(doc.profiling).toEqual({ sentiment: 'off', moodStamps: 0 });
+    expect(doc.profiling).toEqual({ sentiment: 'off', moodStamps: 0, relationship: 'off' });
     expect(JSON.stringify(doc)).not.toContain('LARK-7');
     const unread = events.filter((line) => line.event === 'memory.export_unread');
     expect(unread).toHaveLength(1);

@@ -1698,6 +1698,36 @@ shutdown. If the refresh starts first, a competing continuation returns
 
 `AgentOSConfig.learning` turns on the runtime's learning layer: every GMI sends its persona's personality section as a system prompt of its own on every turn, each session is bound to its user under the turn's resolved organization, and `AgentOS.getLearningLayer()` returns the layer (`undefined` while learning is off), which carries the operator's calls (`freeze`, `unfreeze`, `suspend`, `unsuspend`, `operatorSet`, `revert`, `exportLearnedState`, `importLearnedState` and `forgetUser`). [Learning](../GMI.md#learning) has the rules.
 
+## Relationship State (Opt-In)
+
+Pass `relationship` to `agent()`, `gmi()`, or `souledAgent()` to track per-user and peer-agent relationship axes (`trust`, `respect`, `affection`, `tension`), milestones, and boundaries across turns. Leaving `relationship` unset or `false` adds zero overhead.
+
+```ts
+import { agent } from '@framers/agentos';
+
+const assistant = agent({
+  runtime: 'gmi',
+  provider: 'openai',
+  model: 'gpt-4o-mini',
+  relationship: 'friendly', // or true ('professional'), 'companion', or a RelationshipConfig object
+});
+
+const session = assistant.session('chat-1', { userId: 'alice' });
+await session.send('Thanks for walking me through the architecture.');
+
+const snapshot = await assistant.getRelationship?.('alice');
+await assistant.recordRelationshipEvent?.('alice', {
+  source: 'operator',
+  reasonCode: 'onboarding_verified',
+  trust: 10,
+});
+```
+
+- **Presets and handle methods.** Bare `relationship: true` selects `'professional'` (`affection` disabled). `'friendly'` and `'companion'` enable `affection` with progressively warmer decay and reciprocity curves. Enabled agents expose `getRelationship`, `recordRelationshipEvent`, `supersedeRelationshipEvent`, `getRelationshipHistory`, `resetRelationship`, `getAgentRelationship`, `recordAgentRelationshipEvent`, `resetAgentRelationship`, and per-user `getAvatarBindings(userId?)`.
+- **Closed-loop integration.** Relationship state feeds five toggleable consumers: bounded prompt posture injection (`## Relationship Context`, placed before a soul's hard limits), PAD mood coupling, memory encoding/retrieval salience, live avatar bindings, and consolidation persona-drift input (still gated by `personaDrift.enabled` with `honesty` and `emotionality` locked to operator configuration).
+- **Persistence, policy, and GDPR.** Under `souledAgent()`, relationship rows persist in the soul's `Brain` (schema version 4) on both legacy and GMI runtimes, honor `memoryPolicy` (`minor: true`, `profiling: 'off'`, `longTerm: 'off'`, and hook failures suppress reads and writes), and integrate with `forgetUser()`, `exportUserMemory()`, `sweepRetention()`, and `applyTombstones()`. Use `SqlLearningStore` instead of affective relationship tracking for K-12 mastery workflows.
+- **Safety hooks and operator responsibility.** Configure `onDisclosureDue` for pure timestamp-based AI disclosure cadence and `onCrisisSignal` for fail-closed pre-scoring crisis bypass. Relationship scoring uses text cues and explicit events only; do not wire biometric or emotion-recognition signals in workplace or educational deployments (EU AI Act Article 5(1)(f)), and do not use relationship scores for solely automated legal or similarly significant decisions (GDPR Article 22(1)). Under Apache-2.0 Sections 7 and 8, deploying operators are responsible for compliance, youth protections, disclosure copy, and crisis escalation. See [Relationship State in the GMI Guide](../GMI.md#relationship-state-opt-in).
+
 ## Guidance
 
 - Show high-level examples first in README and landing guides.
