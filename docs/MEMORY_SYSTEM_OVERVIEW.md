@@ -52,6 +52,7 @@ If a term in the doc below sounds new, here's where it plugs in:
 | **Ebbinghaus decay** | the forgetting curve that ages every trace | runs at retrieve time; consolidation prunes traces below threshold |
 | **HEXACO modulation** | personality vector that biases encoding strength, working-memory capacity and the cognitive mechanisms | optional; runtime works personality-neutral by default |
 | **Spreading activation (ACT-R)** | graph BFS that raises the score of retrieved traces linked in the memory graph | seeded by the top five retrieved traces; adds no trace retrieval did not return |
+| **Stacked GraphRAG (Layer 1 + Layer 2)** | scoped entity-graph `co_occurs` activation plus per-scope `GraphRAGEngine` community retrieval (`graph_rag` RRF leg) | opt-in (`memory.graphActivation`, `memory.graphRag`); see [Stacked GraphRAG](./memory/STACKED_GRAPHRAG.md) |
 | **OM-v10 / OM-v11** | observational-memory backends MemoryRouter can dispatch to | below canonical-hybrid with a semantic embedder in the benchmark runs; kept for cost-tolerant workloads |
 | **LLM-as-judge** | how each classifier labels a query: QueryClassifier a tier (T0-T3), MemoryRouter a memory category, ReadRouter a read intent | one classifier call each; `ReadRouter.decide()` makes none when the host passes `manualIntent`; `selectReader()` reuses the MemoryRouter's category |
 | **Tiered presets** | shipped routing tables — `minimize-cost` / `balanced` / `maximize-accuracy` | calibrated from Phase B per-category cost-accuracy points |
