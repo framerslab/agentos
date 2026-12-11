@@ -933,10 +933,9 @@ export class GraphRAGEngine implements IGraphRAGEngine {
     let totalEntities = 0;
     let totalRelationships = 0;
     let documentsProcessed = 0;
-    const touchedEntityIds = new Set<string>();
-    const touchedRelationshipIds = new Set<string>();
     const entitiesNeedingEmbedding = new Set<string>();
     const deletedEntityIdsForVectorStore: string[] = [];
+    const invalidatedCommunityIdSet = new Set<string>();
 
     // Step 1: Extract entities and relationships from each document
     for (const doc of documents) {
@@ -973,15 +972,25 @@ export class GraphRAGEngine implements IGraphRAGEngine {
       }
 
       const extraction = await this.extractEntitiesAndRelationships(doc.id, doc.content);
-      if (this.isCancelled(signal, lifecycleSignal)) break;
+      if (
+        this.isCancelled(signal, lifecycleSignal) ||
+        !this.isInitialized ||
+        this.disposed ||
+        this.clearing
+      ) {
+        break;
+      }
+
+      const docTouchedEntityIds = new Set<string>();
+      const docTouchedRelationshipIds = new Set<string>();
 
       // Commit replacement (subtract prior contributions + install new contributions) synchronously
       // without any intervening await so cancelled updates never leave a deleted gap.
-      if (wasIngested) {
+      if (wasIngested && this.ingestedDocumentIds.has(doc.id)) {
         const removed = this.removeDocumentContributionsSync(doc.id);
         this.ingestedDocumentIds.delete(doc.id);
-        for (const id of removed.touchedEntityIds) touchedEntityIds.add(id);
-        for (const id of removed.touchedRelationshipIds) touchedRelationshipIds.add(id);
+        for (const id of removed.touchedEntityIds) docTouchedEntityIds.add(id);
+        for (const id of removed.touchedRelationshipIds) docTouchedRelationshipIds.add(id);
         for (const id of removed.entitiesNeedingEmbedding) entitiesNeedingEmbedding.add(id);
         for (const id of removed.deletedEntityIds) deletedEntityIdsForVectorStore.push(id);
       }
@@ -998,7 +1007,7 @@ export class GraphRAGEngine implements IGraphRAGEngine {
       for (const entity of extraction.entities) {
         const canonical = this.mergeEntity(entity);
         extractedToCanonicalEntityId.set(entity.id, canonical.id);
-        touchedEntityIds.add(canonical.id);
+        docTouchedEntityIds.add(canonical.id);
         entitiesNeedingEmbedding.add(canonical.id);
 
         const frequency = Number.isFinite(entity.frequency) ? entity.frequency : 1;
@@ -1031,7 +1040,7 @@ export class GraphRAGEngine implements IGraphRAGEngine {
         });
         if (!canonicalRel) continue;
 
-        touchedRelationshipIds.add(canonicalRel.id);
+        docTouchedRelationshipIds.add(canonicalRel.id);
 
         const docRelContribs =
           this.documentRelationshipContributions.get(doc.id) ?? new Map<string, DocumentRelationshipContribution>();
@@ -1061,27 +1070,30 @@ export class GraphRAGEngine implements IGraphRAGEngine {
       this.ingestedDocumentIds.add(doc.id);
       this.ingestedDocumentHashes.set(doc.id, contentHash);
       this.markPersistenceDirty();
-    }
 
-    let invalidatedCommunityIds: string[] = [];
-    if (this.isInitialized && !this.disposed && !this.clearing) {
+      // Recompute affected aggregates and invalidate stale community summaries synchronously
+      // before yielding to the next document so shutdown/cancel cannot persist stale derived data.
       const contentChangedEntityIds = new Set<string>();
-      for (const entityId of touchedEntityIds) {
+      for (const entityId of docTouchedEntityIds) {
         const diff = this.recomputeEntityAggregates(entityId);
         if (diff.contentChanged) contentChangedEntityIds.add(entityId);
       }
-      for (const relId of touchedRelationshipIds) {
+      for (const relId of docTouchedRelationshipIds) {
         const relDiff = this.recomputeRelationshipAggregates(relId);
         if (relDiff?.contentChanged) {
           contentChangedEntityIds.add(relDiff.sourceEntityId);
           contentChangedEntityIds.add(relDiff.targetEntityId);
         }
       }
-      invalidatedCommunityIds = this.refreshOrInvalidateCommunities(
+      for (const communityId of this.refreshOrInvalidateCommunities(
         contentChangedEntityIds,
-        touchedEntityIds,
-      );
+        docTouchedEntityIds,
+      )) {
+        invalidatedCommunityIdSet.add(communityId);
+      }
     }
+
+    const invalidatedCommunityIds = Array.from(invalidatedCommunityIdSet);
 
     if (deletedEntityIdsForVectorStore.length > 0 || invalidatedCommunityIds.length > 0) {
       await this.deleteStaleVectors(deletedEntityIdsForVectorStore, invalidatedCommunityIds);
@@ -1150,10 +1162,9 @@ export class GraphRAGEngine implements IGraphRAGEngine {
       return { documentsRemoved: 0, communitiesDetected: this.communities.size };
     }
 
-    const touchedEntityIds = new Set<string>();
-    const touchedRelationshipIds = new Set<string>();
     const entitiesNeedingEmbedding = new Set<string>();
     const deletedEntityIdsForVectorStore: string[] = [];
+    const invalidatedCommunityIdSet = new Set<string>();
     let documentsRemoved = 0;
 
     const seenIds = new Set<string>();
@@ -1167,16 +1178,44 @@ export class GraphRAGEngine implements IGraphRAGEngine {
 
       try {
         await this.hydrateDocumentContributionsFromPersistence(documentId);
-        if (this.isCancelled(signal, lifecycleSignal)) break;
+        if (
+          this.isCancelled(signal, lifecycleSignal) ||
+          !this.isInitialized ||
+          this.disposed ||
+          this.clearing
+        ) {
+          break;
+        }
+        if (!this.ingestedDocumentIds.has(documentId)) continue;
         const removed = this.removeDocumentContributionsSync(documentId);
         documentsRemoved += 1;
-        for (const id of removed.touchedEntityIds) touchedEntityIds.add(id);
-        for (const id of removed.touchedRelationshipIds) touchedRelationshipIds.add(id);
         for (const id of removed.entitiesNeedingEmbedding) entitiesNeedingEmbedding.add(id);
         for (const id of removed.deletedEntityIds) deletedEntityIdsForVectorStore.push(id);
         this.ingestedDocumentIds.delete(documentId);
         this.ingestedDocumentHashes.delete(documentId);
         this.markPersistenceDirty();
+
+        // Synchronously recompute surviving aggregates and invalidate affected communities
+        // before yielding to the next document so shutdown/cancel can never persist stale
+        // descriptions, embeddings, or community summaries for a committed removal.
+        const contentChangedEntityIds = new Set<string>();
+        for (const entityId of removed.touchedEntityIds) {
+          const diff = this.recomputeEntityAggregates(entityId);
+          if (diff.contentChanged) contentChangedEntityIds.add(entityId);
+        }
+        for (const relId of removed.touchedRelationshipIds) {
+          const relDiff = this.recomputeRelationshipAggregates(relId);
+          if (relDiff?.contentChanged) {
+            contentChangedEntityIds.add(relDiff.sourceEntityId);
+            contentChangedEntityIds.add(relDiff.targetEntityId);
+          }
+        }
+        for (const communityId of this.refreshOrInvalidateCommunities(
+          contentChangedEntityIds,
+          removed.touchedEntityIds,
+        )) {
+          invalidatedCommunityIdSet.add(communityId);
+        }
       } catch (error) {
         console.warn(
           `[GraphRAGEngine] Failed to remove document '${documentId}' contributions: ${
@@ -1186,25 +1225,7 @@ export class GraphRAGEngine implements IGraphRAGEngine {
       }
     }
 
-    let invalidatedCommunityIds: string[] = [];
-    if (documentsRemoved > 0 && this.isInitialized && !this.disposed && !this.clearing) {
-      const contentChangedEntityIds = new Set<string>();
-      for (const entityId of touchedEntityIds) {
-        const diff = this.recomputeEntityAggregates(entityId);
-        if (diff.contentChanged) contentChangedEntityIds.add(entityId);
-      }
-      for (const relId of touchedRelationshipIds) {
-        const relDiff = this.recomputeRelationshipAggregates(relId);
-        if (relDiff?.contentChanged) {
-          contentChangedEntityIds.add(relDiff.sourceEntityId);
-          contentChangedEntityIds.add(relDiff.targetEntityId);
-        }
-      }
-      invalidatedCommunityIds = this.refreshOrInvalidateCommunities(
-        contentChangedEntityIds,
-        touchedEntityIds,
-      );
-    }
+    const invalidatedCommunityIds = Array.from(invalidatedCommunityIdSet);
 
     if (deletedEntityIdsForVectorStore.length > 0 || invalidatedCommunityIds.length > 0) {
       await this.deleteStaleVectors(deletedEntityIdsForVectorStore, invalidatedCommunityIds);
@@ -2278,29 +2299,34 @@ Respond with a clear, informative summary of what this group represents and its 
           return emptyResult();
         }
 
-        for (const doc of searchResult.documents) {
-          const community = this.communities.get(doc.id);
-          if (!community) continue;
-          if (!community.summary && this.communitiesNeedingSummary.has(community.id)) continue;
+        // A concurrent removal may have marked topology dirty while we awaited embedding/vector I/O.
+        // Omit retained summaries while a rebuild is pending so removed content cannot leak.
+        if (!this.communitiesDirty) {
+          for (const doc of searchResult.documents) {
+            const community = this.communities.get(doc.id);
+            if (!community) continue;
+            if (!community.summary && this.communitiesNeedingSummary.has(community.id)) continue;
 
-          // Filter by community level
-          if (options?.communityLevels && !options.communityLevels.includes(community.level)) {
-            continue;
+            // Filter by community level
+            if (options?.communityLevels && !options.communityLevels.includes(community.level)) {
+              continue;
+            }
+
+            matchedCommunities.push({
+              communityId: community.id,
+              level: community.level,
+              title: community.title,
+              summary: community.summary,
+              relevanceScore: doc.similarityScore,
+            });
           }
-
-          matchedCommunities.push({
-            communityId: community.id,
-            level: community.level,
-            title: community.title,
-            summary: community.summary,
-            relevanceScore: doc.similarityScore,
-          });
         }
       }
-    } else {
+    } else if (!this.communitiesDirty) {
       // Fallback: text-based matching on community summaries
       const queryLower = query.toLowerCase();
       for (const community of this.communities.values()) {
+        if (!community.summary && this.communitiesNeedingSummary.has(community.id)) continue;
         const text = `${community.title} ${community.summary}`.toLowerCase();
         if (text.includes(queryLower) || queryLower.split(' ').some(w => text.includes(w))) {
           matchedCommunities.push({
@@ -2791,7 +2817,7 @@ Provide a comprehensive answer based on the information above.`,
     await this.communityRebuildPromise?.catch(() => undefined);
     await this.vectorWriteChain.catch(() => undefined);
     if (wasInitialized && this.persistenceAdapter) {
-      await this.persistAll();
+      await this.persistAll({ force: true });
     }
     this.entities.clear();
     this.entitiesByNormalizedName.clear();
@@ -3096,18 +3122,21 @@ Provide a comprehensive answer based on the information above.`,
    * Serializes whole saves: each save deletes and rewrites every table across several awaited
    * statements, so overlapping saves could interleave rows from different snapshots.
    */
-  private persistAll(): Promise<void> {
-    const run = this.persistChain.then(() => this.persistAllNow());
+  private persistAll(options?: { force?: boolean }): Promise<void> {
+    const force = options?.force === true;
+    const run = this.persistChain.then(() => this.persistAllNow(force));
     this.persistChain = run.catch(() => undefined);
     return run;
   }
 
-  private async persistAllNow(): Promise<void> {
+  private async persistAllNow(force = false): Promise<void> {
     if (!this.persistenceAdapter) return;
+    if (!force && !this.persistenceDirty) return;
     const versionBeforePersist = this.stateVersion;
 
-    // Keep persistence consistent with in-memory state (communities are recomputed with fresh IDs each ingest).
-    await this.persistenceAdapter.exec(`
+    try {
+      // Keep persistence consistent with in-memory state (communities are recomputed with fresh IDs each ingest).
+      await this.persistenceAdapter.exec(`
       DELETE FROM ${this.tablePrefix}document_relationships;
       DELETE FROM ${this.tablePrefix}document_entities;
       DELETE FROM ${this.tablePrefix}communities;
@@ -3265,6 +3294,12 @@ Provide a comprehensive answer based on the information above.`,
           ],
         );
       }
+    }
+    } catch (error) {
+      // Tables may have been partially cleared or rewritten before the error; leave
+      // persistence marked dirty so a subsequent save retries and repairs the snapshot.
+      this.markPersistenceDirty();
+      throw error;
     }
 
     if (this.stateVersion === versionBeforePersist) {

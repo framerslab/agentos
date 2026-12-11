@@ -271,4 +271,26 @@ describe('QdrantVectorStore', () => {
     expect(body.with_payload).toBe(true);
     expect(body.with_vector).toBe(true);
   });
+
+  it('getStats surfaces result.points_count (including 0) as top-level documentCount while preserving the response envelope', async () => {
+    const serverEnvelope = {
+      result: {
+        status: 'green',
+        points_count: 0,
+        indexed_vectors_count: 0,
+      },
+      status: 'ok',
+      time: 0.001,
+    };
+    fetchStub.mockImplementationOnce(async (url: any, init: any) => {
+      calls.push({ url: String(url), init });
+      return jsonResponse(serverEnvelope, 200);
+    });
+
+    const stats = await store.getStats('test-col');
+    expect(stats.documentCount).toBe(0);
+    expect(stats.status).toBe('ok');
+    expect(stats.time).toBe(0.001);
+    expect(stats.result).toEqual(serverEnvelope.result);
+  });
 });

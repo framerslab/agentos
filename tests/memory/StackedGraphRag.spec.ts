@@ -1574,4 +1574,310 @@ describe('Stacked GraphRAG + Layer 1 Entity Graph Activation', () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('recomputes surviving entities and invalidates summaries synchronously before removeDocuments yields', async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'graphrag-sync-remove-'));
+    const dbPath = path.join(dir, 'brain.sqlite');
+    const engineConfig = {
+      engineId: 'graphrag-sync-remove',
+      tablePrefix: 'sync_remove_gr_',
+      embeddingDimension: 8,
+      generateEntityEmbeddings: true,
+      maxCommunityLevels: 2,
+      minCommunitySize: 1,
+    };
+
+    try {
+      const brain1 = await Brain.openSqlite(dbPath, { brainId: 'graphrag-sync-remove' });
+      const vs1 = new InMemoryVectorStore();
+      await vs1.initialize({
+        id: 'sync-remove-vs',
+        type: 'in_memory',
+        similarityMetric: 'cosine',
+        defaultEmbeddingDimension: 8,
+      });
+      let engine1: GraphRAGEngine | undefined;
+      try {
+        const llmProvider = {
+          generateText: async (prompt: string) => {
+            if (prompt.startsWith('Extract all entities') && prompt.includes('Secret alpha')) {
+              return JSON.stringify({
+                entities: [
+                  { name: 'Shared Core', type: 'concept', description: 'Secret alpha detail' },
+                  { name: 'Partner Node', type: 'concept', description: 'Connected partner' },
+                ],
+                relationships: [
+                  { source: 'Shared Core', target: 'Partner Node', type: 'uses', description: 'links to' },
+                ],
+              });
+            }
+            if (prompt.startsWith('Extract all entities') && prompt.includes('Public beta')) {
+              return JSON.stringify({
+                entities: [
+                  { name: 'Shared Core', type: 'concept', description: 'Public beta detail' },
+                  { name: 'Partner Node', type: 'concept', description: 'Connected partner' },
+                ],
+                relationships: [
+                  { source: 'Shared Core', target: 'Partner Node', type: 'uses', description: 'links to' },
+                ],
+              });
+            }
+            if (prompt.startsWith('Extract all entities') && prompt.includes('Third gamma')) {
+              return JSON.stringify({
+                entities: [
+                  { name: 'Third Node', type: 'concept', description: 'Standalone third node' },
+                ],
+                relationships: [],
+              });
+            }
+            return prompt.includes('Secret alpha detail')
+              ? 'Summary mentioning Secret alpha detail.'
+              : 'Summary without removed detail.';
+          },
+        };
+        engine1 = new GraphRAGEngine({
+          vectorStore: vs1,
+          embeddingManager: makeKeywordEmbedder(),
+          llmProvider,
+          persistenceAdapter: brain1,
+        });
+        await engine1.initialize(engineConfig);
+        await engine1.ingestDocuments([
+          { id: 'doc-a', content: 'Secret alpha document.' },
+          { id: 'doc-b', content: 'Public beta document.' },
+          { id: 'doc-c', content: 'Third gamma document.' },
+        ]);
+
+        // Clear doc-c's in-memory contributions so removeDocuments(['doc-a', 'doc-c']) awaits SQL hydration for doc-c.
+        (engine1 as any).documentEntityContributions.delete('doc-c');
+        (engine1 as any).documentRelationshipContributions.delete('doc-c');
+
+        const origAll = brain1.all.bind(brain1);
+        let releaseHydrate!: () => void;
+        const hydrateBlocked = new Promise<void>((resolve) => {
+          releaseHydrate = resolve;
+        });
+        let hitDocCHydrate!: () => void;
+        const docCHydrating = new Promise<void>((resolve) => {
+          hitDocCHydrate = resolve;
+        });
+        brain1.all = (async (sql: string, params?: any[]) => {
+          if (sql.includes('document_entities') && params?.[0] === 'doc-c') {
+            hitDocCHydrate();
+            await hydrateBlocked;
+          }
+          return origAll(sql, params);
+        }) as typeof brain1.all;
+
+        const removalPromise = engine1.removeDocuments(['doc-a', 'doc-c']);
+        await docCHydrating;
+
+        // Shut down while doc-c is awaiting hydration; doc-a was already committed synchronously.
+        const shutdownPromise = engine1.shutdown();
+        releaseHydrate();
+        await Promise.all([removalPromise, shutdownPromise]);
+      } finally {
+        await vs1.shutdown();
+        await brain1.close();
+      }
+
+      // Reload from SQLite: Shared Core must have dropped doc-a's description and embedding,
+      // and the saved community summary must not retain doc-a's text.
+      const brain2 = await Brain.openSqlite(dbPath, { brainId: 'graphrag-sync-remove' });
+      const engine2 = new GraphRAGEngine({ persistenceAdapter: brain2 });
+      try {
+        await engine2.initialize(engineConfig);
+        const shared = (await engine2.getEntities()).find((e) => e.name === 'Shared Core');
+        expect(shared).toBeDefined();
+        expect(shared!.sourceDocumentIds).toEqual(['doc-b']);
+        expect(shared!.description).not.toContain('Secret alpha');
+        expect(shared!.description).toContain('Public beta');
+        expect(shared!.embedding).toBeUndefined();
+        const communities = await engine2.getCommunities();
+        for (const c of communities) {
+          expect(c.summary).not.toContain('Secret alpha');
+        }
+      } finally {
+        await engine2.shutdown();
+        await brain2.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('globalSearch omits retained community summaries when a concurrent removal marks communitiesDirty', async () => {
+    const vs = new InMemoryVectorStore();
+    await vs.initialize({
+      id: 'global-dirty-vs',
+      type: 'in_memory',
+      similarityMetric: 'cosine',
+      defaultEmbeddingDimension: 8,
+    });
+    const baseEmbedder = makeKeywordEmbedder();
+    let pauseQueryEmbed = false;
+    let releaseQueryEmbed!: () => void;
+    const queryEmbedBlocked = new Promise<void>((resolve) => {
+      releaseQueryEmbed = resolve;
+    });
+    let hitQueryEmbed!: () => void;
+    const queryEmbedReached = new Promise<void>((resolve) => {
+      hitQueryEmbed = resolve;
+    });
+    const gatingEmbedder: IEmbeddingManager = {
+      ...baseEmbedder,
+      generateEmbeddings: async (req) => {
+        if (pauseQueryEmbed) {
+          pauseQueryEmbed = false;
+          hitQueryEmbed();
+          await queryEmbedBlocked;
+        }
+        return baseEmbedder.generateEmbeddings(req);
+      },
+    } as IEmbeddingManager;
+
+    const llmProvider = {
+      generateText: async (prompt: string) => {
+        if (prompt.startsWith('Extract all entities') && prompt.includes('Alpha')) {
+          return JSON.stringify({
+            entities: [
+              { name: 'Alpha Vault', type: 'concept', description: 'Secret vault' },
+              { name: 'Beta Key', type: 'concept', description: 'Vault key' },
+            ],
+            relationships: [
+              { source: 'Alpha Vault', target: 'Beta Key', type: 'uses', description: 'unlocks' },
+            ],
+          });
+        }
+        if (prompt.startsWith('Extract all entities') && prompt.includes('Gamma')) {
+          return JSON.stringify({
+            entities: [{ name: 'Gamma Note', type: 'concept', description: 'Independent note' }],
+            relationships: [],
+          });
+        }
+        return 'Community summary containing Alpha Vault secret.';
+      },
+    };
+
+    const engine = new GraphRAGEngine({
+      vectorStore: vs,
+      embeddingManager: gatingEmbedder,
+      llmProvider,
+    });
+    try {
+      await engine.initialize({
+        engineId: 'global-dirty',
+        embeddingDimension: 8,
+        generateEntityEmbeddings: true,
+        maxCommunityLevels: 2,
+        minCommunitySize: 1,
+      });
+      await engine.ingestDocuments([
+        { id: 'doc-1', content: 'Alpha vault with beta key.' },
+        { id: 'doc-2', content: 'Gamma note.' },
+      ]);
+
+      pauseQueryEmbed = true;
+      const searchPromise = engine.globalSearch('Alpha Vault secret');
+      await queryEmbedReached;
+
+      // Remove doc-1 concurrently (changing topology -> sets communitiesDirty = true), aborting
+      // during vector cleanup so communitiesDirty stays true when globalSearch resumes.
+      const abortRemoval = new AbortController();
+      const origDelete = vs.delete.bind(vs);
+      vs.delete = (async (...args: Parameters<typeof vs.delete>) => {
+        abortRemoval.abort();
+        return origDelete(...args);
+      }) as typeof vs.delete;
+      await engine.removeDocuments(['doc-1'], { signal: abortRemoval.signal });
+      vs.delete = origDelete;
+      expect((engine as any).communitiesDirty).toBe(true);
+
+      releaseQueryEmbed();
+      const result = await searchPromise;
+      expect(result.communitySummaries).toEqual([]);
+    } finally {
+      await engine.shutdown();
+      await vs.shutdown();
+    }
+  });
+
+  it('keeps persistenceDirty set when a save fails mid-rewrite and skips redundant queued incremental saves', async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'graphrag-persist-retry-'));
+    const dbPath = path.join(dir, 'brain.sqlite');
+    const engineConfig = {
+      engineId: 'graphrag-persist-retry',
+      tablePrefix: 'persist_retry_gr_',
+      generateEntityEmbeddings: false,
+      maxCommunityLevels: 2,
+      minCommunitySize: 1,
+    };
+
+    try {
+      const brain1 = await Brain.openSqlite(dbPath, { brainId: 'graphrag-persist-retry' });
+      const engine1 = new GraphRAGEngine({ persistenceAdapter: brain1 });
+      try {
+        await engine1.initialize(engineConfig);
+        await engine1.ingestDocuments([
+          { id: 'doc-1', content: 'Ada Lovelace designed the Analytical Engine.' },
+        ]);
+
+        // Inject a failure on the first INSERT during a forced save after DELETE runs.
+        const origRun = brain1.run.bind(brain1);
+        let failNextInsert = true;
+        brain1.run = (async (sql: string, params?: any[]) => {
+          if (failNextInsert && sql.includes('INSERT INTO') && sql.includes('entities')) {
+            failNextInsert = false;
+            throw new Error('simulated mid-rewrite insert failure');
+          }
+          return origRun(sql, params);
+        }) as typeof brain1.run;
+
+        await expect((engine1 as any).persistAll({ force: true })).rejects.toThrow(
+          'simulated mid-rewrite insert failure',
+        );
+        expect((engine1 as any).persistenceDirty).toBe(true);
+
+        // Next identical ingest must retry persistence (because persistenceDirty stayed true),
+        // and an incremental save queued while that save is in flight must skip a redundant rewrite.
+        let deleteCount = 0;
+        let queuedSave: Promise<void> | undefined;
+        const origExec = brain1.exec.bind(brain1);
+        brain1.exec = (async (sql: string) => {
+          if (sql.includes('DELETE FROM')) {
+            deleteCount += 1;
+            if (deleteCount === 1) {
+              queuedSave = (engine1 as any).persistAll();
+            }
+          }
+          return origExec(sql);
+        }) as typeof brain1.exec;
+
+        await engine1.ingestDocuments([
+          { id: 'doc-1', content: 'Ada Lovelace designed the Analytical Engine.' },
+        ]);
+        expect(queuedSave).toBeDefined();
+        await queuedSave;
+        expect(deleteCount).toBe(1);
+        expect((engine1 as any).persistenceDirty).toBe(false);
+      } finally {
+        await engine1.shutdown();
+        await brain1.close();
+      }
+
+      // Restart and verify the repaired snapshot contains the persisted entity.
+      const brain2 = await Brain.openSqlite(dbPath, { brainId: 'graphrag-persist-retry' });
+      const engine2 = new GraphRAGEngine({ persistenceAdapter: brain2 });
+      try {
+        await engine2.initialize(engineConfig);
+        const entities = await engine2.getEntities();
+        expect(entities.length).toBeGreaterThan(0);
+      } finally {
+        await engine2.shutdown();
+        await brain2.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

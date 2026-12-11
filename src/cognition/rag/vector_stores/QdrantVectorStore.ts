@@ -594,13 +594,20 @@ export class QdrantVectorStore implements IVectorStore {
     }
 
     const encoded = encodeURIComponent(collectionName);
-    const resp = await this.requestJson<QdrantOkResponse<{ collection: QdrantCollectionInfo }>>({
+    const resp = await this.requestJson<
+      QdrantOkResponse<QdrantCollectionInfo & { collection?: QdrantCollectionInfo }>
+    >({
       method: 'GET',
       path: `/collections/${encoded}`,
     });
     const data = resp.data as Record<string, any>;
     // Expose the point count as top-level `documentCount`, matching the other vector stores.
-    const info = (data?.collection ?? data) as QdrantCollectionInfo | undefined;
+    const result = data?.result as
+      | (QdrantCollectionInfo & { collection?: QdrantCollectionInfo })
+      | undefined;
+    const info = (result?.collection ?? result ?? data?.collection ?? data) as
+      | QdrantCollectionInfo
+      | undefined;
     const documentCount = typeof info?.points_count === 'number' ? info.points_count : undefined;
     return documentCount === undefined ? data : { ...data, documentCount };
   }
