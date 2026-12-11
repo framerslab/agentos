@@ -9,6 +9,7 @@ import {
   RELATIONSHIP_BOUNDARY_RULE_MAX,
   RELATIONSHIP_KEY_REGEX,
   RELATIONSHIP_PROMPT_MAX_TOKENS,
+  type RelationshipAxesConfig,
   type RelationshipConfig,
   type RelationshipConsumersConfig,
   type RelationshipLexiconMode,
@@ -102,7 +103,7 @@ export const RELATIONSHIP_PRESETS: Readonly<Record<RelationshipProfile, Relation
   },
 });
 
-function isPlainObject(value: unknown): value is Record<string, unknown> {
+function isPlainObject(value: unknown): boolean {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
   const proto = Object.getPrototypeOf(value);
   return proto === Object.prototype || proto === null;
@@ -174,9 +175,21 @@ export function resolveRelationshipConfig(
   const preset = RELATIONSHIP_PRESETS[profile];
 
   // Validate axes
-  const rawAxes = raw.axes;
+  const rawAxes: RelationshipAxesConfig | undefined = raw.axes;
   if (rawAxes !== undefined && !isPlainObject(rawAxes)) {
     throw new TypeError('relationship: axes must be a plain object');
+  }
+  if (rawAxes?.trust !== undefined && !isPlainObject(rawAxes.trust)) {
+    throw new TypeError('relationship: axes.trust must be a plain object');
+  }
+  if (rawAxes?.respect !== undefined && !isPlainObject(rawAxes.respect)) {
+    throw new TypeError('relationship: axes.respect must be a plain object');
+  }
+  if (rawAxes?.affection !== undefined && !isPlainObject(rawAxes.affection)) {
+    throw new TypeError('relationship: axes.affection must be a plain object');
+  }
+  if (rawAxes?.tension !== undefined && !isPlainObject(rawAxes.tension)) {
+    throw new TypeError('relationship: axes.tension must be a plain object');
   }
 
   const trustInitial =
